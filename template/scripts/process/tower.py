@@ -192,6 +192,30 @@ def overlaps(wts: list[dict], integration_names: tuple[str, ...] = INTEGRATION_N
 
 # --- plans, reviews, gates, lanes ----------------------------------------------
 
+MAX_PLAN_BYTES = 256 * 1024
+
+
+def _read_contained_plan(path: Path, root_resolved: Path) -> str | None:
+    """Read a plan file only if its resolved target is a regular file inside `root_resolved`."""
+    import stat as _stat
+    try:
+        resolved = path.resolve()
+        resolved.relative_to(root_resolved)
+        st = resolved.stat()
+    except (OSError, ValueError):
+        return None
+    if not _stat.S_ISREG(st.st_mode):
+        return None
+    try:
+        with resolved.open("rb") as fh:
+            raw = fh.read(MAX_PLAN_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > MAX_PLAN_BYTES:
+        raw = raw[:MAX_PLAN_BYTES]
+    return raw.decode("utf-8", errors="replace")
+
+
 def plans(root: Path) -> list[dict]:
     files: list[Path] = []
     d = root / PLANS_ACTIVE
@@ -200,13 +224,13 @@ def plans(root: Path) -> list[dict]:
     s = root / SPECS_DIR
     if s.is_dir():
         files += sorted(s.glob("*/plan.md"))
+    root_resolved = root.resolve()
     out: list[dict] = []
     for p in files:
         if p.name != "plan.md" and not PLAN_NAME.match(p.name):
             continue  # a README or a note in the plans folder is not a plan
-        try:
-            raw = p.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        raw = _read_contained_plan(p, root_resolved)
+        if raw is None:
             continue
         text = _review._unfenced(raw)
         tier = _review.plan_tier(text)
@@ -277,10 +301,10 @@ def questions(root: Path, wts: list[dict], elsewhere: list[dict] | None = None) 
         wroot = Path(wt["path"])
         if wt.get("missing") or not wroot.is_dir():
             continue
+        wroot_resolved = wroot.resolve()
         for p in plans(wroot):
-            try:
-                text = (wroot / p["path"]).read_text(encoding="utf-8", errors="replace")
-            except OSError:
+            text = _read_contained_plan(wroot / p["path"], wroot_resolved)
+            if text is None:
                 continue
             for q in _questions_in(text, p["path"], wt.get("branch"), p.get("issue")):
                 key = (q["plan"], q["date"], q["question"])
