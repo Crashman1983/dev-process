@@ -9,6 +9,46 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.28.2:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.104.0 — Weniger Review-Runden, schlankere Bundles und begrenzter Kontext · 2026-11-29
+
+**Warum.** Lange Reviews und parallele Worktree-Sitzungen verloren Tokens und Runden durch unbegrenzten Kontext, wiederkehrende Befunde und sechs Fehler in Bundles und Gates (#449):
+- das 3-Runden-Limit im Review war nur Prosa, Plan-Review-Freigaben stuften unattestierte Folgerunden still auf Runde 1 herab, und spekulative „ein künftiger Autor könnte …“-Befunde öffneten statische Guards immer wieder;
+- Delta-Bundles mit Binärdateien druckten den Diff doppelt, ließen begleitende `specs/<dir>/spec.md`-Dateien aus und schickten Plan-Reviewern volle Code-Checklisten und doppelte Neuplan-Diffs;
+- JS-Tests mit `.skip` in String-Literalen lösten Fehlalarme aus, und Standing-Block-Prüfungen konnten `#42` und `42` verfehlen;
+- `rehydrate --codex` injizierte Kernel und Pflichtregeln doppelt, `process_context` übersah `journal/issue-<N>/`-Shards, `tower --json` wuchs unbegrenzt mit alten `done`-Reports und großen Diffs, `compact_journal` löschte `ROOT-CAUSE`/`REPLAN`/`REFUTE`/`skipped`/`DECISION owner:`-Zeilen, und `model-policy*.json` trug 9 KB Kommentartext.
+
+**Was sich ändert.**
+- [required] **Durchgesetztes 3-Runden-Limit, attestierte Plan-Review-Kette und geschlossene Bypass-Liste für statische Guards** (#449).
+  - Nach drei distinct geblockten Runden (`len(blocks) >= 3`) verlangt eine weitere Runde eine Cap-gebundene Owner-Entscheidung (`DECISION <YYYY-MM-DD> owner: round-cap work=<id> …`) oder `--exception` / `REVIEW-EXCEPTION` (nur auf neu gepushten Records geprüft — bestehende Historie bleibt grün).
+  - Ein Plan-Review-`pass` ab Runde 2 wird verweigert, wenn nicht jede Vorrunde als `block` attestiert ist.
+  - Pläne für statische/strukturelle Guards nennen ihre abgedeckten Bypass-Klassen als geschlossene Liste; hypothetische Zukunfts-Szenarien ohne erreichbaren Pfad im Diff sind `minor`, nie `block`.
+- [required] **Korrekte Review-Bundles und Evidenzprüfungen**.
+  - `--since`-Bundles mit Binärdateien geben `--stat=200` einmal aus statt den Delta-Diff zu verdoppeln; `specs/<dir>/spec.md` wird neben `plan.md` eingebettet; `--plan-review`-Bundles filtern die Checkliste auf Plan-Review-Pflichten, lassen Code-Warnungen weg und überspringen doppelte Diff-Hunks neu angelegter Pläne.
+  - `--since`-Code-Bundles (ab Tier 2) warnen früh bei fehlenden `ROOT-CAUSE`- oder `REPLAN`-Records (optional bricht `--strict-records` ab).
+  - JS/TS-Skip-Prüfungen ignorieren String-Literale, behalten aber Template-Interpolationen (`${...}`) und Nicht-JS-Sprachen (etwa Rust-Lifetimes) fail-closed; `latest_verdicts` und Standing-Block-Prüfungen normalisieren `#42` und `42` kanonisch.
+- [recommended] **Begrenzter Langzeit-Kontext, echte Lazy-Tower-Sektionen und sicheres Aufräumen**.
+  - `rehydrate --codex` entfernt doppelte Kernel-/Regel-/Overlay-Blöcke und hält frühe, `[pinned]`- und aktuelle Entscheidungen im 12er-Budget; `process_context` löst `journal/issue-<N>/` nach `_scope()` auf und kappt Plan-/Spec-Indizes.
+  - `tower --json` filtert `done`-Reports älter als 7 Tage (`--all-reports` behält alle) und kappt `in_flight` auf 20 Pfade (`--full-paths` behält alle) nach `overlaps()`/`findings()`; `--section` berechnet nur benötigte Abhängigkeiten; `codex_findings` dedupliziert identische Shards über Worktrees; `prompt_minutes` sinkt von 10 auf 3 Minuten; `/steward` fragt schlanke Sektionen ab.
+  - `compact_journal` nutzt `markdown_read` und bewahrt alle strukturierten Gate-Records; `tidy` entfernt gemergte oder verwaiste `.process-work/state/<slug>.md`-Dateien per `git rm` und schützt ungemergte Branches; `model-policy*.json`-Kommentare schrumpfen um über 70 %, und die `REVIEW model=`-Doku nennt durchgängig konkrete Model-IDs.
+
+**Wirkung.**
+- Reviews konvergieren innerhalb von drei Runden mit kleineren, fehlerfreien Bundles und weniger verschwendeten Läufen; langlebige Codex-, Steward- und Tower-Schleifen bleiben im Token-Budget begrenzt und erkennen hängende Prompts schneller.
+
+**Geänderte Abschnitte.**
+- `journal-state-plans.md` (Review attestations)
+- `review-checklist.md` (Design — one owner per behavior)
+- `tower.md` (Findings (deterministic))
+- `verification-independence.md` (The review bundle — the portable interface to any reviewer; Independence is attested, not assumed)
+- `.claude/commands/review.md` (/review)
+- `.claude/commands/steward.md` (/steward; Loop)
+- `.github/prompts/review.prompt.md` (review)
+
+**Update.**
+- Reines Update. Keine Schritte.
+- `prompt_minutes` steht standardmäßig auf `3` (bisher `10`); Projekte mit anderer Schwelle können sie in `docs/process/model-policy.local.json` überschreiben.
+
+Details: [Plan](docs/analysis/2026-11-28-v2.104.md) #449
+
 ## v2.103.0 — Der Zug mergt, was auf origin liegt; eine volle Platte warnt, bevor sie hält; eine Faltung trägt keine Arbeit · 2026-11-25
 
 **Warum.** Kennis Zug verlor am 24. und 25. November Läufe an vier Fehlern im Zug und im Review-Gate (#445–#448):

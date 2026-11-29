@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.104.0 — Fewer review rounds, leaner bundles and bounded context
+
+A review now stops after three blocking rounds until the owner decides how to continue, and a plan review can no longer jump to a later round without recording the earlier ones. Speculative objections about imaginary future changes no longer block a review. Review packages are noticeably smaller and more accurate: plan reviews only carry what a plan reviewer needs, companion specifications are included automatically, binary changes no longer double the diff, and missing fix notes are flagged before a re-review starts. Long-running sessions stay light as well: Codex sessions no longer load the core rules twice, the overview table hides old finished reports and oversized file lists unless asked, tidying safely removes stale branch state files, and stalled permission prompts are flagged after three minutes instead of ten.
+
 ## v2.103.0 — The train merges what is on origin; a full disk warns before it halts; a fold carries no work
 
 The merge train no longer reports a merge conflict, or blames a worker, when its own copy of a branch is simply older than the one on the server. It takes the server's copy. A nearly full disk now gets a warning; the train stops only when less than 2 GB is left. Tidying the journal no longer makes the review check red for work merged long ago. A test that tries several lanes and finds one busy no longer turns every failed run into an "aborted" one, so a broken main line is recognised as broken again.
