@@ -450,6 +450,73 @@ def _bound(root: Path, ref: str, rel: str) -> bool:
     return before is None or (plan_tier(_quoted_blank(before)) or 0) < 2
 
 
+def bound_set(root: Path, ref: str, rels: list[str]) -> set[str]:
+    """Batched equivalent of `{rel for rel in rels if _bound(root, ref, rel)}` using
+    1× `git ls-tree -r -z` + 1× `git cat-file --batch` instead of ~4×N serial git calls.
+    Falls back to `_bound` on any git read error (fail closed)."""
+    if not rels:
+        return set()
+    listed = subprocess.run(
+        ["git", "-C", str(root), "ls-tree", "-r", "-z", ref, "--", PLANS_ACTIVE, SPECS_DIR],
+        capture_output=True, env=git_environment(),
+    )
+    if listed.returncode != 0:
+        return {rel for rel in rels if _bound(root, ref, rel)}
+    ref_blobs: dict[str, str] = {}
+    for rec in listed.stdout.split(b"\0"):
+        if not rec or b"\t" not in rec:
+            continue
+        meta, path_b = rec.split(b"\t", 1)
+        parts = meta.decode("ascii", errors="replace").split()
+        if len(parts) >= 3 and parts[1] == "blob":
+            ref_blobs[path_b.decode("utf-8", errors="surrogateescape")] = parts[2]
+    needed_shas: set[str] = set()
+    plan_homes: dict[str, tuple[list[str], str | None]] = {}
+    for rel in rels:
+        homes = [rel]
+        spec_home = None
+        if rel.startswith(f"{PLANS_ACTIVE}/archive/"):
+            name = rel.rsplit("/", 1)[1]
+            homes.append(f"{PLANS_ACTIVE}/{name}")
+            spec_home = f"{SPECS_DIR}/{name.removesuffix('.md')}/plan.md"
+        plan_homes[rel] = (homes, spec_home)
+        for h in homes:
+            if h in ref_blobs:
+                needed_shas.add(ref_blobs[h])
+                break
+        else:
+            if spec_home and spec_home in ref_blobs:
+                needed_shas.add(ref_blobs[spec_home])
+    from check_review import _blob_texts  # noqa: PLC0415
+    texts = _blob_texts(root, sorted(needed_shas)) if needed_shas else {}
+    out: set[str] = set()
+    for rel in rels:
+        homes, spec_home = plan_homes[rel]
+        before: str | None = None
+        unreadable = False
+        for h in homes:
+            sha = ref_blobs.get(h)
+            if sha is not None:
+                if sha not in texts:
+                    unreadable = True
+                else:
+                    before = texts[sha]
+                break
+        if not unreadable and before is None and spec_home and spec_home in ref_blobs:
+            sha = ref_blobs[spec_home]
+            if sha not in texts:
+                unreadable = True
+            else:
+                try:
+                    if texts[sha] == (root / rel).read_text(encoding="utf-8", errors="replace"):
+                        before = texts[sha]
+                except OSError:
+                    unreadable = True
+        if unreadable or before is None or (plan_tier(_quoted_blank(before)) or 0) < 2:
+            out.add(rel)
+    return out
+
+
 def _spec_plan_findings(root: Path, ref: str, plans: list[Path]) -> list[str]:
     """Spec Kit plans (`specs/<name>/plan.md`) answer for their Transitions section only,
     its test cells from the first push like a plan folder's (#327) — the plan folder's
@@ -457,6 +524,7 @@ def _spec_plan_findings(root: Path, ref: str, plans: list[Path]) -> list[str]:
     Tier 2+ and absent at the integration ref or below Tier 2 there (unreadable there:
     bound)."""
     out: list[str] = []
+    tiered: list[tuple[str, str]] = []
     for p in plans:
         rel = p.relative_to(root).as_posix()
         try:
@@ -464,7 +532,11 @@ def _spec_plan_findings(root: Path, ref: str, plans: list[Path]) -> list[str]:
         except OSError as exc:
             out.append(f"{rel}: could not read: {exc}")
             continue
-        if (plan_tier(_quoted_blank(raw)) or 0) < 2 or not _bound(root, ref, rel):
+        if (plan_tier(_quoted_blank(raw)) or 0) >= 2:
+            tiered.append((rel, raw))
+    bound = bound_set(root, ref, [rel for rel, _ in tiered])
+    for rel, raw in tiered:
+        if rel not in bound:
             continue  # stood at the ref at Tier 2+: history, not a new duty
         out += _ambiguity(rel, raw)
         out += transitions_findings(rel, raw, need_tests=True)
@@ -575,6 +647,7 @@ def check(root: Path, env: dict[str, str] | None = None) -> tuple[list[str], lis
     archive = pdir / "archive"
     plans = [*sorted(pdir.glob("*.md")), *(sorted(archive.glob("*.md")) if archive.is_dir() else [])] \
         if pdir.is_dir() else []
+    tiered_plans: list[tuple[str, str, str]] = []
     for p in plans:
         rel = p.relative_to(root).as_posix()
         if p.name.startswith("design-"):
@@ -586,8 +659,13 @@ def check(root: Path, env: dict[str, str] | None = None) -> tuple[list[str], lis
             continue
         text = _quoted_blank(raw)
         tier = plan_tier(text)
-        if tier is None or tier < 2 or not _bound(root, ref, rel):
-            continue  # untiered plans are the review gate's finding; old plans are history
+        if tier is None or tier < 2:
+            continue  # untiered plans are the review gate's finding
+        tiered_plans.append((rel, raw, text))
+    bound_rels = bound_set(root, ref, [rel for rel, _, _ in tiered_plans])
+    for rel, raw, text in tiered_plans:
+        if rel not in bound_rels:
+            continue  # old plans are history
         # #327: owed from the first push, not from the first tick or the merge — a branch
         # whose plan owed them only at the merge passed branch push and review and failed at main
         need_tests = True

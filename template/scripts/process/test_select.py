@@ -101,8 +101,22 @@ def changed_paths(root: Path, base: str | None) -> set[str]:
     return paths
 
 
+PROSE_DOC_SUFFIXES = frozenset({".md", ".rst", ".adoc"})
+
+
+def _is_prose_doc(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1]
+    stem, dot, suffix = name.rpartition(".")
+    return bool(stem) and bool(dot) and f".{suffix.lower()}" in PROSE_DOC_SUFFIXES
+
+
 def _stack_of(stacks: list[dict], path: str) -> dict | None:
-    return next((s for s in stacks if any(path_matches(p, path) for p in s["paths"])), None)
+    for s in stacks:
+        if any(path_matches(p, path) for p in s["paths"]):
+            if any(path_matches(ex, path) for ex in s.get("exclude", ())):
+                continue
+            return s
+    return None
 
 
 def _is_test(stack: dict, path: str) -> bool:
@@ -191,16 +205,19 @@ def plan(root: Path, cfg: dict, changed: set[str], klass: str,
                            "unmapped": [], "pins": [], "missing_pins": []})
             continue
         mine = by_stack.get(stack["name"], [])
-        test_files = {p for p in tracked if _is_test(stack, p)} if (mine and stack["map"]) else set()
+        need_test_dirs = bool(mine and (stack["map"] or not stack.get("include_docs")))
+        test_files = {p for p in tracked if _is_test(stack, p)} if need_test_dirs else set()
         test_dirs = _dir_ancestors(test_files) if test_files else set()
         targets: list[str] = []
         fallbacks: list[str] = []
         unmapped: list[str] = []
+        select_paths: list[str] = []
         for path in mine:
             if _is_test(stack, path):
                 if path not in tracked:
                     continue  # a deleted test has nothing left to run
                 targets.append(path)
+                select_paths.append(path)
                 continue
             # a deleted source still maps: the tests that imported it must
             # show they no longer need it
@@ -213,12 +230,23 @@ def plan(root: Path, cfg: dict, changed: set[str], klass: str,
                     stack, t, tracked, test_files=test_files, test_dirs=test_dirs)), None)
                 if found:
                     targets.append(found)
+                    select_paths.append(path)
                     if found != chain[0]:
                         fallbacks.append(f"{path} → {found} (no tests in {chain[0]})")
                     break
             else:
+                # Prose docs inside a stack (`frontend/README.md`, `backend/docs/api.md`)
+                # do not escalate `unmapped="full"` unless `include_docs: true`, pinned, or
+                # living inside a test/fixture directory.
+                parent_dir = path.rsplit("/", 1)[0] if "/" in path else ""
+                in_test_dir = bool(parent_dir) and any(
+                    parent_dir == d or parent_dir.startswith(d + "/") for d in test_dirs
+                )
+                if _is_prose_doc(path) and not stack.get("include_docs") and not in_test_dir:
+                    continue
                 unmapped.append(path)
-        selected = _local_select(root, stack, mine) if (stack["select"] and mine) else []
+                select_paths.append(path)
+        selected = _local_select(root, stack, select_paths) if (stack["select"] and select_paths) else []
         targets += selected
         pinned = sorted(pins.get(stack["name"], set()))
         targets = _dedupe([*targets, *(t for t in pinned
@@ -524,6 +552,8 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
                 print(f"test_select: environment — {problem}; no test ran, nothing certified "
                       f"(fix the host, not the tests)", file=sys.stderr)
                 return EX_CANNOT_JUDGE
+            if klass == "merge" and cfg["merge_suite"]:
+                certificate.clear_run(root)
             for argv, cwd, timeout, label in work:
                 if _run(root, argv, cwd, timeout, label) != 0:
                     print(f"test_select: red — {label}", file=sys.stderr)
@@ -534,7 +564,7 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
         return EX_TEMPFAIL
     print(f"test_select: green in {int(time.monotonic() - started)} s"
           + (f" — owed on the gate host: {', '.join(deferred)}" if deferred else ""))
-    return _certify(root, cfg, certify and not deferred, before)
+    return _certify(root, cfg, certify and not deferred, before, klass=klass)
 
 
 class _no_hold:
@@ -548,8 +578,20 @@ class _no_hold:
         return False
 
 
-def _certify(root: Path, cfg: dict, certify: bool, before: str | None) -> int:
+def _certify(root: Path, cfg: dict, certify: bool, before: str | None, *, klass: str = "branch") -> int:
     if certify and before:
+        if klass == "merge":
+            if not cfg["merge_suite"]:
+                return 0
+            ev = certificate.run_evidence(root, cfg["merge_suite"], cfg.get("merge_scope"))
+            if ev is None:
+                print("test_select: no merge certificate — the scope of the run is unknown")
+                return 0
+            ok, why = certificate.write(root, "merge", ev, before_tree=before,
+                                        writer="test_select --class merge --certify",
+                                        env_names=cfg["certificate_env"])
+            print(f"test_select: {'merge certificate written' if ok else 'no merge certificate — ' + why}")
+            return 0
         ok, why = certificate.write(root, "push", push_evidence(cfg), before_tree=before,
                                     writer="test_select --certify", env_names=cfg["certificate_env"])
         print(f"test_select: {'push certificate written' if ok else 'no certificate — ' + why}")
@@ -582,6 +624,12 @@ def check(root: Path, cfg: dict) -> list[str]:
     return findings
 
 
+def touched_stacks(root: Path, cfg: dict, changed: set[str]) -> list[str]:
+    """Sorted stack names that have work for `changed` — ready to plug into `merge_scope`."""
+    steps = plan(root, cfg, changed, "branch")
+    return sorted(s["name"] for s in steps if s["action"] in ("run", "full", "owed") or s["unmapped"])
+
+
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="test_select.py", description=(__doc__ or "").split("\n\n")[0])
     sub = p.add_subparsers(dest="command", required=True)
@@ -592,20 +640,29 @@ def main(argv: list[str]) -> int:
         if name == "plan":
             sp.add_argument("--json", action="store_true")
         else:
-            sp.add_argument("--certify", action="store_true", help="write the push certificate after green")
+            sp.add_argument("--certify", action="store_true", help="write the certificate after green")
+    sc = sub.add_parser("scope", help="print sorted stack names touched since --base (for merge_scope)")
+    sc.add_argument("--base", default=None, help="the fork point (default: from the integration branch)")
     sub.add_parser("check")
     args = p.parse_args(argv)
     try:
         root = repo_root()
         cfg = testing_config.load(root)
         if cfg is None:
-            print("test_select: no test configuration (docs/process/testing.local.json) — nothing selected")
+            if args.command != "scope":
+                print("test_select: no test configuration (docs/process/testing.local.json) — nothing selected")
             return 0
         if args.command == "check":
             findings = check(root, cfg)
             for f in findings:
                 print(f"test_select: stale — {f}", file=sys.stderr)
             return 1 if findings else 0
+        if args.command == "scope":
+            changed = changed_paths(root, args.base)
+            names = touched_stacks(root, cfg, changed)
+            if names:
+                print(" ".join(names))
+            return 0
         changed = set() if args.klass == "merge" and args.command == "run" else changed_paths(root, args.base)
         if args.command == "plan":
             steps = plan(root, cfg, changed, args.klass)

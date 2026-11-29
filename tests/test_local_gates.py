@@ -434,3 +434,39 @@ def test_p32_clean_head_stamp_caches_default_repo_and_rejects_fail_open_vectors(
     assert r_fail.returncode == 1 and "— cached" not in r_fail.stdout, r_fail.stdout + r_fail.stderr
 
 
+def test_skipped_exec_gate_allows_clean_head_stamp(render, tmp_path):
+    """P8.3 (AC-10): a path-filtered `exec` local gate that does not match the current
+    branch's diff must not disable clean-HEAD stamp caching; branch-target `PROCESS_PUSH_TARGETS`
+    shares the stamp with unset targets."""
+    import os
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=out, check=True)
+    subprocess.run(["git", "config", "user.email", "t@t"], cwd=out, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=out, check=True)
+    (out / "docs/process/gates.local.json").write_text(json.dumps({
+        "backend-exec": {
+            "module": None,
+            "exec": [sys.executable, "-c", "print('exec ran')"],
+            "paths": ["backend/**"],
+        }
+    }), encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=out, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init with exec gate"], cwd=out, check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "-q", "-b", "feat/docs"], cwd=out, check=True, capture_output=True)
+    (out / "README.md").write_text("# changed\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=out, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-q", "-m", "docs change"], cwd=out, check=True, capture_output=True)
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CI", "GITHUB_", "PROCESS_"))}
+    r1 = subprocess.run([sys.executable, "scripts/process/gate_runner.py"], cwd=out,
+                        capture_output=True, text=True, env=env)
+    assert r1.returncode == 0 and "skipped" in r1.stdout, r1.stdout + r1.stderr
+
+    # Second run with non-integration PROCESS_PUSH_TARGETS hits the exact same stamp!
+    env2 = {**env, "PROCESS_PUSH_TARGETS": "refs/heads/feat/docs"}
+    r2 = subprocess.run([sys.executable, "scripts/process/gate_runner.py"], cwd=out,
+                        capture_output=True, text=True, env=env2)
+    assert r2.returncode == 0 and "— cached" in r2.stdout, r2.stdout + r2.stderr
+
+
+

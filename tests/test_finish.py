@@ -1548,3 +1548,57 @@ def test_p51_finish_writes_extended_cost_line_valid_for_attest_and_kpis(render, 
     finally:
         _drop_modules(out, shared)
 
+
+def test_finish_tests_honours_quiet_and_merge_cert(render, tmp_path):
+    """P8.2 (AC-9): `test_select --class merge --certify` writes a `merge` certificate
+    that `finish --apply --tests <merge_suite>` reuses, while a custom `--tests` command
+    still runs; and `finish --apply --tests <merge_suite>` skips on a quiet range."""
+    import json
+    marker = tmp_path / "suite-ran"
+    merge_suite = f"{sys.executable} -c \"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran')\""
+    out = render(tmp_path / "work", {"project_name": "demo", "modules": {}})
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    _git(out, "init", "-q", "-b", "main")
+    _git(out, "config", "user.email", "t@t")
+    _git(out, "config", "user.name", "t")
+    (out / "docs/process/testing.local.json").write_text(json.dumps({
+        "merge_suite": merge_suite,
+        "areas": {"inert": "default"},
+        "stacks": {"app": {"paths": ["app/**"], "runner": [sys.executable, "-c", "pass", "{paths}"],
+                           "full": [sys.executable, "-c", "pass"]}},
+    }), encoding="utf-8")
+    (out / "app").mkdir()
+    (out / "app/a.py").write_text("x = 1\n", encoding="utf-8")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "base")
+    _git(out, "remote", "add", "origin", str(bare))
+    _git(out, "push", "-q", "origin", "main")
+
+    # 1. Code branch certified by `test_select run --class merge --certify` -> finish skips suite
+    _git(out, "checkout", "-q", "-b", "feat/code")
+    (out / "app/a.py").write_text("x = 2\n", encoding="utf-8")
+    _git(out, "commit", "-qam", "feat: update a")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PROCESS_", "GIT_"))}
+    env["PROCESS_LANE_DIR"] = str(tmp_path / "lanes")
+    r_cert = subprocess.run([sys.executable, "scripts/process/test_select.py", "run",
+                             "--class", "merge", "--certify"], cwd=out, capture_output=True, text=True, env=env)
+    assert r_cert.returncode == 0 and "merge certificate written" in r_cert.stdout, r_cert.stdout + r_cert.stderr
+    assert marker.exists()
+    marker.unlink()
+
+    r_fin = _run_args(out, "--apply", "--tests", merge_suite)
+    assert r_fin.returncode == 0, r_fin.stdout + r_fin.stderr
+    assert "skipping redundant full suite" in r_fin.stdout, r_fin.stdout
+    assert not marker.exists()
+
+    # 2. Quiet docs-only branch with `--tests <merge_suite>` -> skips suite via quiet range
+    _git(out, "checkout", "-q", "-b", "docs/readme", "main")
+    (out / "README.md").write_text("# Updated\n", encoding="utf-8")
+    _git(out, "add", "README.md")
+    _git(out, "commit", "-q", "-m", "docs: update readme")
+    r_q = _run_args(out, "--apply", "--tests", merge_suite)
+    assert r_q.returncode == 0 and "range is quiet" in r_q.stdout, r_q.stdout + r_q.stderr
+    assert not marker.exists()
+
+

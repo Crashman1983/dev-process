@@ -132,7 +132,7 @@ def ui_globs(root: Path, ref: str | None, regs: list[dict]) -> tuple[list[str], 
 
 def bound_plans(root: Path, ref: str) -> dict[str, str]:
     """rel → text of the Tier 2+ plans this branch answers for."""
-    from check_plan_structure import _bound  # noqa: PLC0415 — one owner of binding
+    from check_plan_structure import bound_set  # noqa: PLC0415 — one owner of binding
 
     pdir = root / PLANS_ACTIVE
     found: list[Path] = []
@@ -142,16 +142,17 @@ def bound_plans(root: Path, ref: str) -> dict[str, str]:
             found += sorted((pdir / "archive").glob("*.md"))
     if (root / SPECS_DIR).is_dir():
         found += sorted((root / SPECS_DIR).glob("*/plan.md"))
-    out: dict[str, str] = {}
+    tiered: dict[str, str] = {}
     for p in found:
         rel = p.relative_to(root).as_posix()
         try:
             text = p.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if (plan_tier(text) or 0) >= 2 and _bound(root, ref, rel):
-            out[rel] = text
-    return out
+        if (plan_tier(text) or 0) >= 2:
+            tiered[rel] = text
+    bound = bound_set(root, ref, list(tiered))
+    return {rel: text for rel, text in tiered.items() if rel in bound}
 
 
 def _readable(text: str) -> str:

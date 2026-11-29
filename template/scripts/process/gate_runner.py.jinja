@@ -630,7 +630,8 @@ def _stamp_context(root: Path, active: list[str], gates: dict, local: dict,
             return None
         local_scripts.append((name, digest))
     is_integration, _ = check_review.integration_push(env, root)
-    targets = sorted(check_review.push_targets(env))
+    integ_set = set(check_review.integration_targets(root))
+    matched_targets = sorted(t for t in check_review.push_targets(env) if t in integ_set)
     ref_names = set(check_review.integration_refs(root))
     if base_name:
         ref_names.add(base_name)
@@ -648,11 +649,11 @@ def _stamp_context(root: Path, active: list[str], gates: dict, local: dict,
     if "arch-onboarding" in active:
         arch_bins = {b: shutil.which(b) or "" for b in ("lint-imports", "depcruise")}
     payload = {
-        "v": 1,
+        "v": 2,
         "head": head,
         "branch": branch,
         "integration_push": bool(is_integration),
-        "push_targets": targets,
+        "push_targets": matched_targets,
         "refs": refs,
         "shallow": shallow,
         "local_configs": local_hashes,
@@ -667,21 +668,39 @@ def _stamp_context(root: Path, active: list[str], gates: dict, local: dict,
     return common / STAMP_STORE, key, head, branch, mode_label
 
 
-def _stamp_hit(store: Path, key: str) -> bool:
+def _stamp_hit(store: Path, key: str) -> tuple[bool, list[str]]:
     path = store / key
     try:
         st = path.stat()
+        if (time.time() - st.st_mtime) > STAMP_TTL_S:
+            return False, []
+        raw = path.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
-        return False
-    return (time.time() - st.st_mtime) <= STAMP_TTL_S
+        return False, []
+    shadow: list[str] = []
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict) and isinstance(data.get("shadow_failed"), list):
+                shadow = [str(x) for x in data["shadow_failed"] if isinstance(x, str)]
+        except ValueError:
+            pass
+    return True, shadow
 
 
-def _stamp_write(store: Path, key: str, head: str, branch: str, mode_label: str) -> None:
+def _stamp_write(store: Path, key: str, head: str, branch: str, mode_label: str,
+                 shadow_failed: list[str] | None = None) -> None:
     try:
         store.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".stamp-", dir=str(store))
         try:
-            os.write(fd, f"{head} {branch} {mode_label}\n".encode("utf-8"))
+            body = json.dumps({
+                "head": head,
+                "branch": branch,
+                "mode": mode_label,
+                "shadow_failed": list(shadow_failed or []),
+            }) + "\n"
+            os.write(fd, body.encode("utf-8"))
         finally:
             os.close(fd)
         os.replace(tmp, store / key)
@@ -839,30 +858,16 @@ def main() -> int:
         if node_mode != "block":
             weakened.append(f"{name} {node_mode}")
 
-    # P3.2: fail-closed clean-HEAD gate stamp — checked only after all pre-checks
-    # pass cleanly, never under CI/--warn/--all-notes/--no-cache
-    stamp_ctx = (None if (warn or show_all or no_cache or failed)
-                 else _stamp_context(root, active, gates, local, modes, env, gm_base))
-    if stamp_ctx is not None and _stamp_hit(stamp_ctx[0], stamp_ctx[1]):
-        _store, _key, s_head, _s_branch, s_mode = stamp_ctx
-        if _read_red(red_path):
-            _write_red(red_path, {}, {})
-        print(f"gate-runner: {s_head[:10]} passed gates on this clean tree ({s_mode}) "
-              f"— cached (--no-cache reruns)")
-        if weakened:
-            print(f"gate-runner: {len(weakened)} gate(s) not blocking by record: {', '.join(weakened)}",
-                  file=sys.stderr)
-        return 0
-
     skipped: list[str] = []
     shadow_failed: list[str] = []
     not_run: list[str] = []  # off, or not sampled this commit
 
     # P3.1: perform all pre-checks and shared-state mutations (`in_flight`) on the
-    # main thread in `active` order, then run eligible gate subprocesses in parallel
-    # and emit output + gate_events serially in `active` order.
+    # main thread in `active` order, then evaluate clean-HEAD stamp over `runnable_names`
+    # (P8.3) before running eligible gate subprocesses in parallel.
     plan: list[tuple] = []
     runnable_indices: list[int] = []
+    plan_problem = False
     for name in active:
         _key, cmd = gates[name]
         spec = local.get(name, {})
@@ -880,6 +885,7 @@ def main() -> int:
             area_globs, area_problem = (_area_globs(root, spec["areas"], in_flight)
                                         if spec.get("areas") else ([], None))
             if area_problem:
+                plan_problem = True
                 plan.append(("area_problem", name, node, mode, area_problem))
                 continue
             fresh = in_flight.get("fresh", {}).get(tuple(spec.get("areas") or ()))
@@ -892,14 +898,35 @@ def main() -> int:
         # an `exec` argv runs as given: the project owns what it names
         script = None if spec.get("exec") else root / cmd[1]
         if script is not None and name in local and not script.is_file():
+            plan_problem = True
             plan.append(("missing_local", name, node, mode, cmd[1], fresh))
             continue
         if script is not None and not script.is_file():
+            plan_problem = True
             plan.append(("missing_module", name, node, mode, cmd[1], fresh))
             continue
         argv = cmd if spec.get("exec") else child_argv(root, cmd)
         runnable_indices.append(len(plan))
         plan.append(("run", name, node, mode, argv, fresh))
+
+    runnable_names = [plan[i][1] for i in runnable_indices]
+    stamp_ctx = (None if (warn or show_all or no_cache or failed or plan_problem)
+                 else _stamp_context(root, runnable_names, gates, local, modes, env, gm_base))
+    if stamp_ctx is not None:
+        hit, cached_shadow = _stamp_hit(stamp_ctx[0], stamp_ctx[1])
+        if hit:
+            _store, _key, s_head, _s_branch, s_mode = stamp_ctx
+            if _read_red(red_path):
+                _write_red(red_path, {}, {})
+            print(f"gate-runner: {s_head[:10]} passed gates on this clean tree ({s_mode}) "
+                  f"— cached (--no-cache reruns)")
+            if cached_shadow:
+                print(f"gate-runner: shadow gate(s) failed without blocking (cached): "
+                      f"{', '.join(cached_shadow)}", file=sys.stderr)
+            if weakened:
+                print(f"gate-runner: {len(weakened)} gate(s) not blocking by record: {', '.join(weakened)}",
+                      file=sys.stderr)
+            return 0
 
     results: dict[int, tuple[str, object, float, float]] = {}
     if jobs > 1 and len(runnable_indices) > 1:
@@ -1045,15 +1072,15 @@ def main() -> int:
                   "and the finding behind it stops being true or false. Fix it, or "
                   "waive it with a named owner, today.")
         return 1
-    # Write clean-HEAD stamp only after verifying the worktree and HEAD stayed
-    # unchanged throughout the run and no shadow gate failed.
-    if stamp_ctx is not None and not shadow_failed:
+    # Write clean-HEAD stamp after verifying the worktree and HEAD stayed unchanged
+    # throughout the run; shadow_failed names are stored and replayed on cache hit.
+    if stamp_ctx is not None:
         try:
             import certificate  # noqa: PLC0415
             store, key, s_head, s_branch, s_mode = stamp_ctx
             if (certificate.clean_tree_problem(root) is None
                     and _head_and_branch(root) == (s_head, s_branch)):
-                _stamp_write(store, key, s_head, s_branch, s_mode)
+                _stamp_write(store, key, s_head, s_branch, s_mode, shadow_failed=shadow_failed)
         except Exception:  # noqa: BLE001
             pass
     # never claim a check that did not run, or did not pass, as passed
