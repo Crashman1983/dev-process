@@ -913,9 +913,9 @@ def _done(root: Path, branch: str) -> None:
     print(f"finish: {tokens}")
     try:
         import dispatch as _dispatch
-        _dispatch.close_windows(root, branch)  # the issues' token windows end with the merge
+        _dispatch.forget_branch(root, branch)  # closes token windows, kills dead tmux windows, clears map
     except (Exception, SystemExit) as exc:  # noqa: BLE001
-        print(f"finish: merged, but the token windows of {branch} stay open ({exc})", file=sys.stderr)
+        print(f"finish: merged, but dispatch cleanup for {branch} failed ({exc})", file=sys.stderr)
     try:
         import report as _report
         _report.write_report(root, "done", issue=issue, note=tokens,

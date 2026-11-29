@@ -48,7 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import certificate  # noqa: E402
 import testing_config  # noqa: E402
 from check_review import GitReadError, _git_bytes, integration_refs, merge_base, paths_in_flight  # noqa: E402
-from process_git import git_environment, path_captures, path_matches  # noqa: E402
+from process_git import git_environment, path_captures, path_matches, run_isolated  # noqa: E402
 
 EX_TEMPFAIL = 75
 EX_CANNOT_JUDGE = 2
@@ -156,8 +156,8 @@ def _local_select(root: Path, stack: dict, paths: list[str]) -> list[str]:
     (NUL- or newline-separated). Failing to answer is no "nothing selected"."""
     data = "\0".join(paths).encode("utf-8", "surrogateescape")
     try:
-        r = subprocess.run(stack["select"], cwd=root, input=data, capture_output=True,
-                           timeout=SELECT_TIMEOUT_S, env=git_environment())
+        r = run_isolated(stack["select"], cwd=root, input=data, capture_output=True,
+                         timeout=SELECT_TIMEOUT_S, env=git_environment())
     except subprocess.TimeoutExpired as exc:
         raise Unjudgeable(f"stack {stack['name']}: the selector did not answer in "
                           f"{SELECT_TIMEOUT_S} s") from exc
@@ -270,7 +270,7 @@ def push_evidence(cfg: dict) -> str:
 def _run(root: Path, argv: list[str], cwd: str, timeout: float, label: str) -> int:
     print(f"test_select: $ {shlex.join(argv)}   # {label}", flush=True)
     try:
-        return subprocess.run(argv, cwd=root / cwd, timeout=timeout).returncode
+        return run_isolated(argv, cwd=root / cwd, timeout=timeout).returncode
     except subprocess.TimeoutExpired:
         print(f"test_select: {label} exceeded {int(timeout)} s — red", file=sys.stderr)
         return 1
@@ -286,7 +286,7 @@ def _preflight_problem(root: Path, cfg: dict) -> str | None:
         return None
     print(f"test_select: $ {shlex.join(argv)}   # preflight", flush=True)
     try:
-        rc = subprocess.run(argv, cwd=root, timeout=timeout, env=git_environment()).returncode
+        rc = run_isolated(argv, cwd=root, timeout=timeout, env=git_environment()).returncode
     except subprocess.TimeoutExpired:
         return f"the preflight did not finish in {timeout:g} s"
     except OSError as exc:
@@ -299,7 +299,7 @@ def _stack_preflight(root: Path, cfg: dict, stack: dict) -> int | str:
     argv, timeout = stack["preflight"], cfg["preflight_timeout"]
     print(f"test_select: $ {shlex.join(argv)}   # preflight of {stack['name']}", flush=True)
     try:
-        return subprocess.run(argv, cwd=root, timeout=timeout, env=git_environment()).returncode
+        return run_isolated(argv, cwd=root, timeout=timeout, env=git_environment()).returncode
     except subprocess.TimeoutExpired:
         return f"the preflight of {stack['name']} did not finish in {timeout:g} s"
     except OSError as exc:

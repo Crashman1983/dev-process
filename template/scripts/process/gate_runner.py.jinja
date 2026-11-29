@@ -707,12 +707,16 @@ def _stamp_write(store: Path, key: str, head: str, branch: str, mode_label: str)
 def _run_gate_process(argv: list[str], root: Path,
                       env: dict[str, str]) -> tuple[str, object, float, float]:
     """Run one gate subprocess in a worker thread; reads module-global
-    `GATE_TIMEOUT_S` dynamically and captures exact start/end monotonic times."""
+    `GATE_TIMEOUT_S` dynamically and captures exact start/end monotonic times.
+    Isolates the child in its own process group so timeouts never leave orphans
+    holding stdout/stderr open."""
+    import process_git  # noqa: PLC0415
+
     started = time.monotonic()
     try:
-        proc = subprocess.run(argv, cwd=root, env=env,
-                              timeout=GATE_TIMEOUT_S, capture_output=True,
-                              text=True, encoding="utf-8", errors="replace")
+        proc = process_git.run_isolated(argv, cwd=root, env=env,
+                                        timeout=GATE_TIMEOUT_S, capture_output=True,
+                                        text=True, encoding="utf-8", errors="replace")
         return "ok", proc, started, time.monotonic()
     except subprocess.TimeoutExpired as exc:
         return "timeout", exc, started, time.monotonic()

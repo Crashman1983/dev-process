@@ -3383,3 +3383,86 @@ def test_p45_remote_heads_scope_caches_within_scope_and_skips_empty_batch(render
     assert mod._remote_head(out, "feat/one") == sha
     assert len(calls) == 2
 
+
+# --- v2.106 P6: auto-reap, empty worktree grace, dead tmux kill, non-blocking chain ---
+
+def test_start_auto_reaps_merged_worktrees(render, tmp_path):
+    """P6.1: auto_reap_worktrees removes clean merged worktrees & their local branch,
+    never touching `exclude_branch`."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    wt_a = tmp_path / "wt-a"
+    wt_b = tmp_path / "wt-b"
+    _git(out, "worktree", "add", "-q", "-b", "feat/a", str(wt_a))
+    (wt_a / "a.txt").write_text("a\n")
+    _git(wt_a, "add", "a.txt")
+    _git(wt_a, "commit", "-q", "-m", "feat: a")
+    _git(out, "merge", "--ff-only", "feat/a")
+    _git(out, "worktree", "add", "-q", "-b", "feat/b", str(wt_b))
+    (wt_b / "b.txt").write_text("b\n")
+    _git(wt_b, "add", "b.txt")
+    _git(wt_b, "commit", "-q", "-m", "feat: b")
+    _git(out, "merge", "--ff-only", "feat/b")
+
+    mod = _load_dispatch(out)
+    removed = mod.auto_reap_worktrees(out, exclude_branch="feat/b")
+    assert removed == ["feat/a"]
+    assert not wt_a.exists()
+    assert wt_b.exists()
+    branches = _git(out, "branch", "--format=%(refname:short)").stdout.splitlines()
+    assert "feat/a" not in branches and "feat/b" in branches
+
+
+def test_empty_worktree_grace_period(render, tmp_path, monkeypatch):
+    """P6.1: an abandoned worktree with no own commits is kept within the grace window
+    and becomes removable once aged past `PROCESS_EMPTY_WORKTREE_GRACE_S`."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    wt = tmp_path / "wt-empty"
+    _git(out, "worktree", "add", "-q", "-b", "feat/empty", str(wt))
+    mod = _load_dispatch(out)
+    entry = next(e for e in mod.worktree_entries(out) if e["branch"] == "feat/empty")
+
+    # Fresh empty worktree -> kept
+    monkeypatch.setenv("PROCESS_EMPTY_WORKTREE_GRACE_S", "86400")
+    why_fresh = mod.worktree_keep_reason(out, entry, "main", [])
+    assert why_fresh and "no commits of its own" in why_fresh
+
+    # Aged past grace window -> removable
+    monkeypatch.setenv("PROCESS_EMPTY_WORKTREE_GRACE_S", "0")
+    assert mod.worktree_keep_reason(out, entry, "main", []) is None
+
+
+def test_dead_tmux_window_killed_on_stop_and_forget(render, tmp_path, monkeypatch):
+    """P6.2: dead and remote tmux windows are killed by stop() and forget_branch(),
+    and _ChainLock returns exit 75 when already held."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    mod = _load_dispatch(out)
+    killed: list[str] = []
+
+    def fake_tmux(*args):
+        if args[:2] == ("kill-window", "-t"):
+            killed.append(args[2])
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if args[:1] == ("display-message",):
+            return subprocess.CompletedProcess(args, 0, "1\n", "")  # dead pane
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(mod, "_tmux", fake_tmux)
+    mod._write_record(out, "feat/dead1", {"branch": "feat/dead1", "issue": 1, "phase": "plan",
+                                          "tmux_window": "@91", "started": 1})
+    rc = mod.stop(out, "feat/dead1", force=False)
+    assert rc == 0 and "@91" in killed
+
+    mod._write_record(out, "feat/dead2", {"branch": "feat/dead2", "issue": 2, "phase": "plan",
+                                          "tmux_window": "@92", "started": 1})
+    mod.forget_branch(out, "feat/dead2")
+    assert "@92" in killed
+
+    # Non-blocking _ChainLock returns 75 on contention (Unix)
+    if os.name != "nt":
+        with mod._ChainLock(out):
+            assert mod.chain(out, dry_run=True) == 75
+
+

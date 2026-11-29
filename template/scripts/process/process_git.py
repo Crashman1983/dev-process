@@ -3,6 +3,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 from pathlib import Path
 from typing import NamedTuple
@@ -387,3 +388,88 @@ def path_captures(pattern: str, path: str) -> dict[str, str] | None:
 
 def path_matches(pattern: str, path: str) -> bool:
     return path_captures(pattern, path) is not None
+
+
+def kill_process_group(proc: subprocess.Popen, *, grace_s: float = 2.0) -> None:
+    """Terminate `proc` and, on Unix when started with `start_new_session=True`,
+    its entire process group (`proc.pid == pgid`). Safe to call repeatedly."""
+    if proc.poll() is not None:
+        return
+    if os.name != "nt" and hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=grace_s)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+    else:
+        try:
+            proc.terminate()
+            proc.wait(timeout=grace_s)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.kill()
+                proc.wait(timeout=5.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+
+def run_isolated(argv: list[str], *, cwd=None, env=None, timeout: float | None = None,
+                 capture_output: bool = False, text: bool = False, encoding: str | None = None,
+                 errors: str | None = None, input=None,
+                 stdin=None, stdout=None, stderr=None) -> subprocess.CompletedProcess:
+    """Like `subprocess.run`, but isolates the child in its own process group on Unix
+    (`start_new_session=True`) and kills the whole group on timeout or interrupt so
+    grandchildren (test runners, browsers, simulators) never survive past the timeout
+    or wedge `communicate()` by holding stdout/stderr open."""
+    if capture_output:
+        stdout = subprocess.PIPE
+        stderr = subprocess.PIPE
+    if input is not None and stdin is None:
+        stdin = subprocess.PIPE
+    kwargs: dict = {
+        "cwd": cwd,
+        "env": env,
+        "stdin": stdin,
+        "stdout": stdout,
+        "stderr": stderr,
+        "text": text,
+    }
+    if encoding is not None:
+        kwargs["encoding"] = encoding
+    if errors is not None:
+        kwargs["errors"] = errors
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(argv, **kwargs)
+    try:
+        out, err = proc.communicate(input=input, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        kill_process_group(proc)
+        try:
+            out2, err2 = proc.communicate(timeout=2.0)
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            out2, err2 = exc.output, exc.stderr
+        raise subprocess.TimeoutExpired(argv, timeout, output=out2, stderr=err2) from exc
+    except BaseException:
+        kill_process_group(proc)
+        raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+

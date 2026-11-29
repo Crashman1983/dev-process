@@ -21,6 +21,12 @@ UNMAPPED = ("full", "skip")
 DEFAULT_TIMEOUT = 3600.0
 DEFAULT_PREFLIGHT_TIMEOUT = 600.0
 DEFAULT_PREBOARD_TIMEOUT = 120.0
+DEFAULT_MERGE_SUITE_TIMEOUT = 3600.0
+DEFAULT_DEPLOY_TIMEOUT = 1800.0
+DEFAULT_INERT = (
+    "README.md", "README-*.md", "CHANGELOG.md", "CHANGELOG-*.md",
+    "NEWS.md", "NEWS-*.md", "docs/**", "specs/**",
+)
 
 
 def _finite(value) -> bool:
@@ -67,7 +73,24 @@ def _lanes(raw) -> dict[str, dict]:
             raise ConfigError(f"lanes.{name}.wait must be finite seconds ≥ 0")
         if isinstance(nice, bool) or not isinstance(nice, int) or not 0 <= nice <= 19:
             raise ConfigError(f"lanes.{name}.nice must be an integer 0-19")
-        lanes[name] = {"wait": float(wait), "nice": nice}
+        entry: dict = {"wait": float(wait), "nice": nice}
+        slots_raw = spec.get("slots")
+        resources_raw = spec.get("resources")
+        if slots_raw is not None:
+            if isinstance(slots_raw, bool) or not isinstance(slots_raw, int) or slots_raw < 1:
+                raise ConfigError(f"lanes.{name}.slots must be an integer ≥ 1")
+            entry["slots"] = slots_raw
+        if resources_raw is not None:
+            res = _strings(resources_raw, f"lanes.{name}.resources")
+            if not res:
+                raise ConfigError(f"lanes.{name}.resources must be a non-empty list of unique strings")
+            if len(set(res)) != len(res):
+                raise ConfigError(f"lanes.{name}.resources contains duplicate entries")
+            if slots_raw is not None and slots_raw != len(res):
+                raise ConfigError(f"lanes.{name}.slots ({slots_raw}) must equal len(resources) ({len(res)})")
+            entry["slots"] = len(res)
+            entry["resources"] = res
+        lanes[name] = entry
     return lanes
 
 
@@ -132,6 +155,15 @@ def _stack(name: str, raw) -> dict:
     preflight = _argv(raw.get("preflight"), f"{where}.preflight", required=False)
     if preflight:
         stack["preflight"] = preflight
+    if "exclude" in raw:
+        excl = _strings(raw["exclude"], f"{where}.exclude")
+        if excl:
+            stack["exclude"] = excl
+    if "include_docs" in raw:
+        if not isinstance(raw["include_docs"], bool):
+            raise ConfigError(f"{where}.include_docs must be a boolean")
+        if raw["include_docs"]:
+            stack["include_docs"] = True
     if not stack["paths"]:
         raise ConfigError(f"{where}.paths names no path prefix")
     if unmapped == "full" and stack["full"] is None:
@@ -141,14 +173,59 @@ def _stack(name: str, raw) -> dict:
 
 def _areas(raw) -> dict[str, list[str]]:
     """{area name: globs} — what a change contains (`testing.md`, "Areas"). An
-    empty list is a statement: this repository has no such content."""
+    empty list is a statement: this repository has no such content. Only `inert`
+    accepts `"default"` or `"@default"` in its list to opt into `DEFAULT_INERT`."""
     if not isinstance(raw, dict):
         raise ConfigError("areas must be an object of area name → list of globs")
     out: dict[str, list[str]] = {}
     for name, globs in raw.items():
         if not (isinstance(name, str) and name):
             raise ConfigError("areas: an area needs a name")
-        out[name] = _strings(globs, f"areas.{name}")
+        if name == "inert" and globs == "default":
+            out[name] = list(DEFAULT_INERT)
+            continue
+        items = _strings(globs, f"areas.{name}")
+        if name == "inert" and "@default" in items:
+            expanded: list[str] = []
+            for item in items:
+                for cand in (DEFAULT_INERT if item == "@default" else (item,)):
+                    if cand not in expanded:
+                        expanded.append(cand)
+            out[name] = expanded
+        else:
+            out[name] = items
+    return out
+
+
+_FORBIDDEN_DISPOSABLE = frozenset({"*", "**", ".*", ".env", ".env*"})
+
+
+def _worktree_disposable(raw) -> list[str]:
+    """Single basename patterns for project-specific disposable ignored dirs/files
+    in worktrees (no path separators, no `..`, no catch-all or `.env*` wildcards)."""
+    items = _strings(raw, "worktree_disposable_ignored")
+    for item in items:
+        s = item.strip()
+        if not s or "/" in s or "\\" in s or ".." in s:
+            raise ConfigError(f"worktree_disposable_ignored: {item!r} must be a single basename pattern")
+        low = s.lower()
+        if low in _FORBIDDEN_DISPOSABLE or low.startswith(".env") or s.strip("*?") == "":
+            raise ConfigError(f"worktree_disposable_ignored: {item!r} is too broad or secret-bearing")
+    return items
+
+
+def _parcels(raw) -> dict[str, list[str]]:
+    """{parcel name: [globs]} — logical code/UI parcels for scope/split guidance."""
+    if not isinstance(raw, dict):
+        raise ConfigError("parcels must be an object of parcel name → list of globs")
+    out: dict[str, list[str]] = {}
+    for name, globs in raw.items():
+        if not (isinstance(name, str) and name.strip()):
+            raise ConfigError("parcels: a parcel needs a non-empty name")
+        items = _strings(globs, f"parcels.{name}")
+        if not items:
+            raise ConfigError(f"parcels.{name} must list at least one glob")
+        out[name] = items
     return out
 
 
@@ -199,7 +276,8 @@ def parse(data) -> dict:
     if not isinstance(data, dict):
         raise ConfigError("the configuration must be a JSON object")
     known = {"lane_dir", "lanes", "certificate_env", "merge_suite", "merge_scope", "preflight",
-             "preflight_timeout", "preboard", "preboard_timeout", "stacks", "areas", "red_ids"}
+             "preflight_timeout", "preboard", "preboard_timeout", "stacks", "areas", "red_ids",
+             "worktree_disposable_ignored", "parcels", "merge_suite_timeout", "deploy_timeout"}
     unknown = sorted(set(data) - known)
     if unknown:
         raise ConfigError(f"unknown key(s): {', '.join(unknown)} (known: {', '.join(sorted(known))})")
@@ -225,7 +303,7 @@ def parse(data) -> dict:
         raise ConfigError("preboard_timeout must be finite seconds > 0")
     if "preboard_timeout" in data and data.get("preboard") is None:
         raise ConfigError("preboard_timeout without a preboard times nothing")
-    return {
+    parsed: dict = {
         "lane_dir": lane_dir,  # a relative one is the project root's (`lane.config`)
         "lanes": _lanes(data.get("lanes")),
         "certificate_env": _strings(data.get("certificate_env", []), "certificate_env"),
@@ -244,6 +322,17 @@ def parse(data) -> dict:
         # pytest's `lastfailed` files the train reads after a suite-red run (v2.88, #378)
         "red_ids": _red_ids(data.get("red_ids")),
     }
+    if "worktree_disposable_ignored" in data:
+        parsed["worktree_disposable_ignored"] = _worktree_disposable(data["worktree_disposable_ignored"])
+    if "parcels" in data:
+        parsed["parcels"] = _parcels(data["parcels"])
+    for key in ("merge_suite_timeout", "deploy_timeout"):
+        if key in data:
+            val = data[key]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not _finite(val) or val <= 0:
+                raise ConfigError(f"{key} must be finite seconds > 0")
+            parsed[key] = float(val)
+    return parsed
 
 
 def config_at(root: Path, ref: str | None) -> dict | None:

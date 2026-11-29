@@ -110,11 +110,27 @@ def _paths(where: Path, lane: str) -> tuple[Path, Path]:
     return where / f"test-lane-{lane}.lock", where / f"test-lane-{lane}.status"
 
 
-def _lock_free(where: Path, lane: str) -> bool | None:
-    """True when nobody holds the lane (the kernel's lock says so), None when
-    it cannot be told (no fcntl, unreadable lock file)."""
+SLOT_ENV = "PROCESS_LANE_SLOT"
+RESOURCE_ENV = "PROCESS_LANE_RESOURCE"
+
+
+def _slot_paths(where: Path, lane: str, slot: int | None = None) -> tuple[Path, Path]:
+    if slot is None:
+        return _paths(where, lane)
+    return where / f"test-lane-{lane}-slot-{slot}.lock", where / f"test-lane-{lane}-slot-{slot}.status"
+
+
+def _slot_spec(settings: dict | None, lane: str) -> tuple[int, list[str] | None]:
+    if not settings or lane not in settings.get("lanes", {}):
+        return 1, None
+    spec = settings["lanes"][lane]
+    resources = spec.get("resources")
+    slots = int(spec.get("slots", len(resources) if resources else 1))
+    return max(1, slots), list(resources) if resources else None
+
+
+def _slot_lock_free(lock: Path) -> bool | None:
     fcntl = _fcntl()
-    lock, _status = _paths(where, lane)
     if fcntl is None or not lock.exists():
         return None if fcntl is None else True
     try:
@@ -128,10 +144,15 @@ def _lock_free(where: Path, lane: str) -> bool | None:
         return None
 
 
-def holder(where: Path, lane: str) -> dict | None:
-    """The holder's status record, None when the lane is free."""
-    _lock, status = _paths(where, lane)
-    free = _lock_free(where, lane)
+def _lock_free(where: Path, lane: str) -> bool | None:
+    """True when nobody holds the lane (the kernel's lock says so), None when
+    it cannot be told (no fcntl, unreadable lock file)."""
+    lock, _status = _paths(where, lane)
+    return _slot_lock_free(lock)
+
+
+def _holder_at(lock: Path, status: Path, lane: str) -> dict | None:
+    free = _slot_lock_free(lock)
     if free:
         with contextlib.suppress(OSError):
             status.unlink()  # a crashed holder's leftover; the lock says free
@@ -144,17 +165,42 @@ def holder(where: Path, lane: str) -> dict | None:
         return {"lane": lane, "label": "unknown holder (status file unreadable)", "pid": 0, "started": 0}
 
 
-def describe(where: Path, lane: str) -> str:
-    """`<lane>: free` or `<lane>: held by pid <p> — <label> (<branch>) since HH:MM (<n> min)`
-    — the line the train, the tower and dispatch read."""
-    h = holder(where, lane)
-    if h is None:
-        return f"{lane}: free"
+def holder(where: Path, lane: str, slot: int | None = None) -> dict | None:
+    """The holder's status record, None when the lane (or slot) is free."""
+    lock, status = _slot_paths(where, lane, slot)
+    return _holder_at(lock, status, lane)
+
+
+def _format_holder(h: dict) -> str:
     started = float(h.get("started") or 0)
     mins = int((time.time() - started) // 60) if started else 0
     since = _dt.datetime.fromtimestamp(started).strftime("%H:%M") if started else "?"
-    return (f"{lane}: held by pid {h.get('pid') or '?'} — {h.get('label') or 'unlabelled'} "
+    return (f"held by pid {h.get('pid') or '?'} — {h.get('label') or 'unlabelled'} "
             f"({h.get('branch') or h.get('cwd') or '?'}) since {since} ({mins} min)")
+
+
+def describe(where: Path, lane: str, settings: dict | None = None) -> str:
+    """`<lane>: free` or `<lane>: held by pid <p> — <label> (<branch>) since HH:MM (<n> min)`
+    — the line the train, the tower and dispatch read. Multi-slot lanes report busy/total slots."""
+    slots, resources = _slot_spec(settings, lane)
+    if slots == 1 and resources is None:
+        h = holder(where, lane)
+        if h is None:
+            return f"{lane}: free"
+        return f"{lane}: {_format_holder(h)}"
+    parts: list[str] = []
+    busy = 0
+    for i in range(slots):
+        h = holder(where, lane, slot=i)
+        tag = f"slot {i}" + (f" ({resources[i]})" if resources and i < len(resources) else "")
+        if h is None:
+            parts.append(f"{tag}: free")
+        else:
+            busy += 1
+            parts.append(f"{tag}: {_format_holder(h)}")
+    if busy == 0:
+        return f"{lane}: free ({slots} slots)"
+    return f"{lane}: {busy}/{slots} slots busy — " + "; ".join(parts)
 
 
 def _held_marks() -> list[str]:
@@ -191,10 +237,15 @@ def give_up(lane: str, holder: str, *, settings: dict | None = None,
     process_git.note_suite_abort(f"lane-busy {lane} dir={named} {who}")
 
 
-def _write_status(where: Path, lane: str, label: str) -> None:
-    _lock, status = _paths(where, lane)
-    record = {"lane": lane, "label": label, "pid": os.getpid(), "started": time.time(),
-              "cwd": os.getcwd(), "branch": _git(None, "rev-parse", "--abbrev-ref", "HEAD")}
+def _write_status(where: Path, lane: str, label: str, *,
+                  slot: int | None = None, resource: str | None = None) -> None:
+    _lock, status = _slot_paths(where, lane, slot)
+    record: dict = {"lane": lane, "label": label, "pid": os.getpid(), "started": time.time(),
+                    "cwd": os.getcwd(), "branch": _git(None, "rev-parse", "--abbrev-ref", "HEAD")}
+    if slot is not None:
+        record["slot"] = slot
+    if resource is not None:
+        record["resource"] = resource
     tmp = status.with_name(f"{status.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(record), encoding="utf-8")
     os.replace(tmp, status)
@@ -203,15 +254,18 @@ def _write_status(where: Path, lane: str, label: str) -> None:
 @contextlib.contextmanager
 def hold(lane: str, *, wait: float | None = None, label: str = "", quiet: bool = False,
          settings: dict | None = None):
-    """Hold `lane` for the body: wait up to `wait` seconds (the lane's own
-    budget by default), raise LaneBusy past it — and write nothing: a caller that
-    stops then calls `give_up`. A hold of a lane this process
-    tree already holds passes through. Children inherit the mark."""
+    """Hold `lane` (or one free slot of a multi-slot lane) for the body: wait up to
+    `wait` seconds (the lane's own budget by default), raise LaneBusy past it — and
+    write nothing: a caller that stops then calls `give_up`. A hold of a lane this
+    process tree already holds passes through. Children inherit the mark (and for
+    multi-slot lanes, `PROCESS_LANE_SLOT` / `PROCESS_LANE_RESOURCE`)."""
     settings = settings or config()
     if lane not in settings["lanes"]:
         raise ValueError(f"no lane {lane!r} (configured: {', '.join(settings['lanes'])})")
     where = settings["dir"]
     budget = settings["lanes"][lane]["wait"] if wait is None else wait
+    slots, resources = _slot_spec(settings, lane)
+    multi = slots > 1 or resources is not None
     mark = _mark(where, lane) if where.exists() else f"{where}\n{lane}"
     if mark in _held_marks():
         yield
@@ -220,32 +274,89 @@ def hold(lane: str, *, wait: float | None = None, label: str = "", quiet: bool =
     if fcntl is None:
         if not quiet:
             print(f"lane: no fcntl on this platform — {lane} runs unqueued", file=sys.stderr)
-        yield
+        prev_slot = os.environ.get(SLOT_ENV)
+        prev_res = os.environ.get(RESOURCE_ENV)
+        if multi:
+            os.environ[SLOT_ENV] = "0"
+            if resources:
+                os.environ[RESOURCE_ENV] = resources[0]
+        try:
+            yield
+        finally:
+            if multi:
+                if prev_slot is None:
+                    os.environ.pop(SLOT_ENV, None)
+                else:
+                    os.environ[SLOT_ENV] = prev_slot
+                if prev_res is None:
+                    os.environ.pop(RESOURCE_ENV, None)
+                else:
+                    os.environ[RESOURCE_ENV] = prev_res
         return
     where.mkdir(parents=True, exist_ok=True)
     mark = _mark(where, lane)
-    lock, status = _paths(where, lane)
-    fh = open(lock, "a+")
     deadline = time.monotonic() + budget
     last_note = time.monotonic() - NOTE_EVERY_S
+    fh = None
+    chosen_slot: int | None = None
+    chosen_status: Path | None = None
     try:
-        while True:
-            try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                pass
-            now = time.monotonic()
-            if now >= deadline:
-                raise LaneBusy(describe(where, lane))  # the caller decides whether it gives up
-            if not quiet and now - last_note >= NOTE_EVERY_S:
-                print(f"… lane {describe(where, lane)} — waiting, "
-                      f"{int(deadline - now) // 60} min budget left", file=sys.stderr, flush=True)
-                last_note = now
-            time.sleep(min(POLL_S, max(0.05, deadline - now)))
-        _write_status(where, lane, label or "lane hold")
+        if not multi:
+            lock, status = _paths(where, lane)
+            fh = open(lock, "a+")
+            chosen_status = status
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    pass
+                now = time.monotonic()
+                if now >= deadline:
+                    raise LaneBusy(describe(where, lane, settings))
+                if not quiet and now - last_note >= NOTE_EVERY_S:
+                    print(f"… lane {describe(where, lane, settings)} — waiting, "
+                          f"{int(deadline - now) // 60} min budget left", file=sys.stderr, flush=True)
+                    last_note = now
+                time.sleep(min(POLL_S, max(0.05, deadline - now)))
+        else:
+            while True:
+                for i in range(slots):
+                    lock_i, status_i = _slot_paths(where, lane, i)
+                    cand = open(lock_i, "a+")
+                    try:
+                        fcntl.flock(cand.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fh = cand
+                        chosen_slot = i
+                        chosen_status = status_i
+                        break
+                    except BlockingIOError:
+                        cand.close()
+                if fh is not None:
+                    break
+                now = time.monotonic()
+                if now >= deadline:
+                    raise LaneBusy(describe(where, lane, settings))
+                if not quiet and now - last_note >= NOTE_EVERY_S:
+                    print(f"… lane {describe(where, lane, settings)} — waiting, "
+                          f"{int(deadline - now) // 60} min budget left", file=sys.stderr, flush=True)
+                    last_note = now
+                time.sleep(min(POLL_S, max(0.05, deadline - now)))
+
+        chosen_resource = (resources[chosen_slot]
+                           if (resources is not None and chosen_slot is not None and chosen_slot < len(resources))
+                           else None)
+        _write_status(where, lane, label or "lane hold", slot=chosen_slot, resource=chosen_resource)
         previous = os.environ.get(HELD_ENV)
+        prev_slot = os.environ.get(SLOT_ENV)
+        prev_res = os.environ.get(RESOURCE_ENV)
         os.environ[HELD_ENV] = json.dumps([*_held_marks(), mark])
+        if multi and chosen_slot is not None:
+            os.environ[SLOT_ENV] = str(chosen_slot)
+            if chosen_resource is not None:
+                os.environ[RESOURCE_ENV] = chosen_resource
+            else:
+                os.environ.pop(RESOURCE_ENV, None)
         try:
             yield
         finally:
@@ -253,11 +364,22 @@ def hold(lane: str, *, wait: float | None = None, label: str = "", quiet: bool =
                 os.environ.pop(HELD_ENV, None)
             else:
                 os.environ[HELD_ENV] = previous
-            with contextlib.suppress(OSError):
-                status.unlink()
+            if multi:
+                if prev_slot is None:
+                    os.environ.pop(SLOT_ENV, None)
+                else:
+                    os.environ[SLOT_ENV] = prev_slot
+                if prev_res is None:
+                    os.environ.pop(RESOURCE_ENV, None)
+                else:
+                    os.environ[RESOURCE_ENV] = prev_res
+            if chosen_status is not None:
+                with contextlib.suppress(OSError):
+                    chosen_status.unlink()
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
     finally:
-        fh.close()
+        if fh is not None:
+            fh.close()
 
 
 def niced(settings: dict, lane: str, argv: list[str]) -> list[str]:
@@ -284,16 +406,26 @@ def cmd_run(args, settings: dict) -> int:
     proc = None
 
     def _forward(signum, _frame):
-        if proc is not None:
-            proc.send_signal(signum)
+        if proc is not None and proc.poll() is None:
+            if os.name != "nt" and hasattr(os, "killpg"):
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signum)
+            else:
+                with contextlib.suppress(OSError):
+                    proc.send_signal(signum)
 
     try:
         with hold(args.lane, wait=wait, label=args.label or " ".join(cmd)[:80], settings=settings):
             for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)):
                 if sig is not None:
                     signal.signal(sig, _forward)
-            proc = subprocess.Popen(argv)
-            return proc.wait()
+            popen_kw = {"start_new_session": True} if os.name != "nt" else {}
+            proc = subprocess.Popen(argv, **popen_kw)
+            try:
+                return proc.wait()
+            except BaseException:
+                process_git.kill_process_group(proc, grace_s=1.0)
+                raise
     except LaneBusy as busy:
         give_up(args.lane, str(busy), settings=settings)
         print(tempfail_message(busy, wait), file=sys.stderr)
@@ -313,7 +445,7 @@ def cmd_wait(args, settings: dict) -> int:
 
 def cmd_status(_args, settings: dict) -> int:
     for lane in settings["lanes"]:
-        print(describe(settings["dir"], lane))
+        print(describe(settings["dir"], lane, settings))
     return 0
 
 

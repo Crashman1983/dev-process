@@ -170,9 +170,41 @@ def write_report(root: Path, state: str, *, issue: int | None, note: str, worker
     p = reports_path(root)
     if p is None:
         raise SystemExit("report: not a git clone — nowhere shared to write")
+    _append_report(p, record)
+    return record
+
+
+MAX_REPORT_LINES = 500
+MAX_REPORT_BYTES = 512 * 1024
+
+
+def _trim_reports(path: Path) -> None:
+    """Keep `reports.jsonl` bounded in lines and bytes so sync blobs never grow unboundedly."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return
+    if size <= MAX_REPORT_BYTES:
+        return
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return
+    kept = lines[-MAX_REPORT_LINES:]
+    while len(kept) > 1 and sum(len(ln.encode("utf-8")) + 1 for ln in kept) > MAX_REPORT_BYTES:
+        kept.pop(0)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+
+
+def _append_report(p: Path, record: dict) -> None:
     with p.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-    return record
+    _trim_reports(p)
 
 
 def _parse(text: str, host: str | None) -> list[dict]:
@@ -229,9 +261,10 @@ def _run(argv: list[str], timeout: float = 60) -> bool:
 
 def fetch_reports(root: Path, remote: str = "origin", timeout: float = 60) -> bool:
     """Fetch every host's published reports; `timeout` bounds the call in seconds (dispatch asks
-    with 15 before it counts the work in progress)."""
-    return _run(["git", "-C", str(root), "fetch", "--quiet", remote, f"+{REPORT_REFS}/*:{REPORT_REFS}/*"],
-                timeout)
+    with 15 before it counts the work in progress). `--prune` removes stale host refs deleted
+    on the remote."""
+    return _run(["git", "-C", str(root), "fetch", "--quiet", "--prune", remote,
+                 f"+{REPORT_REFS}/*:{REPORT_REFS}/*"], timeout)
 
 
 def sync_reports(root: Path, remote: str = "origin", timeout: float = 60) -> bool:

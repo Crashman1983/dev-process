@@ -447,6 +447,13 @@ def stamp_guard_run(root: Path, lines: list[RefLine], folder_name: str = STAMP_D
     folder = _common_dir(root) / folder_name
     try:
         folder.mkdir(exist_ok=True)
+        now = time.time()
+        for old in folder.iterdir():
+            try:
+                if now - old.stat().st_mtime > STAMP_TTL_S:
+                    old.unlink(missing_ok=True)
+            except OSError:
+                continue
         (folder / f"{os.getpid()}-{time.time_ns()}{'.' + verdict if verdict else ''}").write_text(
             "".join(" ".join(line) + "\n" for line in lines), encoding="utf-8")
     except OSError:

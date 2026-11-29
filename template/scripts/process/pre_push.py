@@ -50,7 +50,7 @@ import testing_config  # noqa: E402
 from check_review import PUSH_TARGETS_ENV, integration_targets  # noqa: E402
 
 import quiet  # noqa: E402
-from process_git import drop_local_env, git_environment, pushed_commit_problem  # noqa: E402
+from process_git import drop_local_env, git_environment, pushed_commit_problem, run_isolated  # noqa: E402
 
 STAMP = "process-push-ok"
 STAMPS_KEPT = 400
@@ -145,8 +145,8 @@ def _gates(root: Path, env: dict[str, str], targets: list[str]) -> int:
         return 1
     told = " ".join(dict.fromkeys([*env.get(PUSH_TARGETS_ENV, "").split(), *targets]))
     try:
-        r = subprocess.run(argv, cwd=root, timeout=GATES_TIMEOUT_S,
-                           env={**env, "PYTHONDONTWRITEBYTECODE": "1", PUSH_TARGETS_ENV: told})
+        r = run_isolated(argv, cwd=root, timeout=GATES_TIMEOUT_S,
+                         env={**env, "PYTHONDONTWRITEBYTECODE": "1", PUSH_TARGETS_ENV: told})
     except subprocess.TimeoutExpired:
         _say(f"the process gates did not finish in {GATES_TIMEOUT_S} s — refused")
         return 1

@@ -801,3 +801,76 @@ def test_p44_nested_repository_finds_scoped_npm_and_venv_src_without_deep_site_p
     assert d._nested_repository(wt4) == nested
 
 
+def test_tidy_cleans_local_branches_logs_bundles_and_caches(render, tmp_path):
+    """P6.4: tidy --apply --purge-caches removes merged local branches, stale train/*
+    branches, old .bundle.md and dispatch/train logs, and purges only disposable
+    caches without nested repos inside inactive worktrees."""
+    import os as _os
+    import time as _t
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _git(out, "init", "-q", "-b", "main")
+    _git(out, "config", "user.email", "t@t")
+    _git(out, "config", "user.name", "t")
+    (out / ".gitignore").write_text(".vite/\nnode_modules/\n.env\n", encoding="utf-8")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "init")
+
+    # Merged local branch + stale train/* branch
+    _git(out, "checkout", "-q", "-b", "feat/merged")
+    (out / "m.txt").write_text("m\n")
+    _git(out, "add", "m.txt")
+    _git(out, "commit", "-q", "-m", "merged work")
+    _git(out, "checkout", "-q", "main")
+    _git(out, "merge", "--ff-only", "feat/merged")
+    _git(out, "branch", "train/20260101-0000")
+
+    # Old bundle + old dispatch/train logs + old codex dir
+    old_ts = _t.time() - 40 * 86400
+    bundle = out / ".process-work/reviews/old.bundle.md"
+    bundle.parent.mkdir(parents=True, exist_ok=True)
+    bundle.write_text("bundle\n")
+    _os.utime(bundle, (old_ts, old_ts))
+    dlog = out / ".git/process-dispatch/old.log"
+    dlog.parent.mkdir(parents=True, exist_ok=True)
+    dlog.write_text("log\n")
+    _os.utime(dlog, (old_ts, old_ts))
+    tlog = out / ".git/process-train/old.log"
+    tlog.parent.mkdir(parents=True, exist_ok=True)
+    tlog.write_text("log\n")
+    _os.utime(tlog, (old_ts, old_ts))
+    cdir = out / ".git/process-dispatch/codex/old-uuid"
+    cdir.mkdir(parents=True, exist_ok=True)
+    (cdir / "stdout.log").write_text("x\n")
+    _os.utime(cdir, (old_ts, old_ts))
+
+    # Inactive unmerged worktree with disposable .vite, secret .env, and nested repo inside node_modules
+    wt = tmp_path / "wt-active"
+    _git(out, "worktree", "add", "-q", "-b", "feat/wip", str(wt))
+    (wt / "wip.txt").write_text("wip\n")
+    _git(wt, "add", "wip.txt")
+    _git(wt, "commit", "-q", "-m", "wip")
+    (wt / ".vite").mkdir()
+    (wt / ".vite/cache.bin").write_text("x" * 100)
+    (wt / ".env").write_text("SECRET=1\n")
+    nested = wt / "node_modules/editable"
+    (nested / ".git").mkdir(parents=True)
+
+    dry = _run(out)
+    assert dry.returncode == 0, dry.stdout + dry.stderr
+    assert "local branches already merged" in dry.stdout
+    assert "stale local train/* staging branches" in dry.stdout
+    assert "old generated review bundles" in dry.stdout
+    assert "old dispatch/train logs" in dry.stdout
+
+    res = _run(out, "--apply", "--purge-caches")
+    assert res.returncode == 0, res.stdout + res.stderr
+    branches = _git(out, "branch", "--format=%(refname:short)").stdout.splitlines()
+    assert "feat/merged" not in branches and "train/20260101-0000" not in branches
+    assert not bundle.exists() and not dlog.exists() and not tlog.exists() and not cdir.exists()
+    # Disposable .vite purged; .env and nested git repo in node_modules preserved!
+    assert not (wt / ".vite").exists()
+    assert (wt / ".env").is_file()
+    assert (nested / ".git").is_dir()
+
+
+

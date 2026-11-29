@@ -294,6 +294,16 @@ code. A project supplies data; the template owns the sequence:
   `lane.py` only, never over a lane script of the project's own. Whoever wants
   `full` during a train waits at most the lane's `wait` (3600 s by default)
   and then stops with 75, naming the train — a red round can run longer.
+  A lane may declare `"slots": N` (or `"resources": [...]`) in
+  `testing.local.json` to cap parallel holders at `N` and export
+  `PROCESS_LANE_SLOT` / `PROCESS_LANE_RESOURCE` to the child.
+- **`scripts/process/sim_pool.py`** (macOS) — reuses a bounded pool of
+  named `dp-pool-*` iOS simulators (default 3 slots on lane `ios-sim`)
+  instead of running `xcrun simctl create` per issue or worktree. Agents
+  must never create one-off simulators per issue; run simulator tests via
+  `sim_pool.py run -- <cmd>` (exports `PROCESS_SIM_UDID` / `SIMULATOR_UDID`)
+  and prune unavailable or excess pool simulators with `sim_pool.py prune --apply`
+  (or `tidy.py --apply` for unavailable devices).
 - **`scripts/process/certificate.py`** — `push` and `merge` certificates,
   keyed by the evidence tree (without `.process-work/`) and what ran.
   Written only on a clean tree that the run left unchanged, with no

@@ -500,8 +500,204 @@ def old_state_files(root: Path, state_days: int = DEFAULT_STATE_DAYS) -> list[st
 
 # --- report and apply -----------------------------------------------------------
 
-def report(root: Path, days: int, keep: tuple[str, ...] = DEFAULT_KEEP,
-           *, with_remote: bool = True, sizes: bool | None = None,
+def _common_dir(root: Path) -> Path | None:
+    out = (_git(root, "rev-parse", "--git-common-dir") or "").strip()
+    if not out:
+        return None
+    p = Path(out)
+    return p if p.is_absolute() else (root / p)
+
+
+def merged_local_branches(root: Path, keep: tuple[str, ...],
+                          removing_worktrees: set[Path] | None = None) -> list[str]:
+    """Local branches contained in `worktree_base(root)` (not protected by `keep` and not
+    checked out in any worktree that will remain)."""
+    base = worktree_base(root)
+    out = _git(root, "branch", "--format=%(refname:short)", "--merged", base)
+    if not out:
+        return []
+    head = (_git(root, "rev-parse", "--abbrev-ref", "HEAD") or "").strip()
+    removing = {p.resolve() for p in (removing_worktrees or ())}
+    checked_out: set[str] = {head} if head and head != "HEAD" else set()
+    try:
+        import dispatch as _dispatch  # noqa: PLC0415
+        for wt in _dispatch.worktree_entries(root):
+            b = wt.get("branch")
+            if b and wt["path"].resolve() not in removing:
+                checked_out.add(b)
+    except ImportError:
+        pass
+    names: list[str] = []
+    for line in out.splitlines():
+        name = line.strip()
+        if not name or name in checked_out:
+            continue
+        if any(fnmatch.fnmatch(name, pat) for pat in keep):
+            continue
+        names.append(name)
+    return names
+
+
+def stale_train_branches(root: Path) -> list[str]:
+    """Local `train/*` staging branches not checked out in any worktree."""
+    out = _git(root, "for-each-ref", "--format=%(refname:short)", "refs/heads/train/")
+    if not out:
+        return []
+    active: set[str] = set()
+    try:
+        import dispatch as _dispatch  # noqa: PLC0415
+        for wt in _dispatch.worktree_entries(root):
+            if wt.get("branch"):
+                active.add(wt["branch"])
+    except ImportError:
+        pass
+    return [b.strip() for b in out.splitlines() if b.strip() and b.strip() not in active]
+
+
+def old_review_bundles(root: Path, days: int) -> list[Path]:
+    """Gitignored `.process-work/reviews/*.bundle.md` files older than `days`."""
+    rdir = root / ".process-work/reviews"
+    if not rdir.is_dir():
+        return []
+    cutoff = dt.datetime.now().timestamp() - max(0, days) * 86400
+    out: list[Path] = []
+    for p in sorted(rdir.glob("*.bundle.md")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        try:
+            if p.stat().st_mtime < cutoff:
+                out.append(p)
+        except OSError:
+            continue
+    return out
+
+
+def old_process_logs(root: Path, days: int) -> list[Path]:
+    """Old `.log` files in `<git-common-dir>/process-dispatch/` & `process-train/`, plus
+    old `<git-common-dir>/process-dispatch/codex/<uuid>/` directories not referenced by
+    any live or unknown dispatch record."""
+    common = _common_dir(root)
+    if common is None or not common.is_dir():
+        return []
+    cutoff = dt.datetime.now().timestamp() - max(0, days) * 86400
+    live_paths: set[Path] = set()
+    try:
+        import dispatch as _dispatch  # noqa: PLC0415
+        for rec in _dispatch.records(root):
+            if rec.get("alive") or rec.get("state") == "unknown":
+                for k in ("log", "evidence"):
+                    if rec.get(k):
+                        live_paths.add(Path(rec[k]).resolve())
+    except Exception:  # noqa: BLE001
+        pass
+    out: list[Path] = []
+    for sub in ("process-dispatch", "process-train"):
+        d = common / sub
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.log")):
+            if not p.is_file() or p.is_symlink():
+                continue
+            try:
+                if p.resolve() not in live_paths and p.stat().st_mtime < cutoff:
+                    out.append(p)
+            except OSError:
+                continue
+    codex_dir = common / "process-dispatch" / "codex"
+    if codex_dir.is_dir():
+        for p in sorted(codex_dir.iterdir()):
+            if not p.is_dir() or p.is_symlink():
+                continue
+            try:
+                rp = p.resolve()
+                if any(lp == rp or rp in lp.parents for lp in live_paths):
+                    continue
+                if p.stat().st_mtime < cutoff:
+                    out.append(p)
+            except OSError:
+                continue
+    return out
+
+
+def purge_worktree_caches(root: Path) -> tuple[int, int]:
+    """Delete ONLY git-ignored (`!!`) disposable caches (`dispatch._disposable`) inside
+    inactive non-main/non-current/unlocked worktrees without live or unknown sessions,
+    never following symlinks and skipping any entry containing a nested repository.
+    Returns `(entries_removed, bytes_freed)`."""
+    try:
+        import dispatch as _dispatch  # noqa: PLC0415
+    except ImportError:
+        return 0, 0
+    recs = _dispatch.records(root)
+    entries = _dispatch.worktree_entries(root)
+    base = worktree_base(root)
+    extra = _dispatch.extra_disposable_ignored(root, base)
+    here = {p for p in (_dispatch._toplevel(root), _dispatch._toplevel(Path.cwd())) if p}
+    removed_n, freed_b = 0, 0
+    for wt in entries:
+        path = wt["path"]
+        if wt["main"] or wt["locked"] or not path.is_dir():
+            continue
+        real = path.resolve()
+        if real in here:
+            continue
+        branch = wt.get("branch")
+        busy = False
+        for rec in recs:
+            same = (branch and rec.get("branch") == branch) or (
+                rec.get("worktree") and Path(rec["worktree"]).resolve() == real
+            )
+            if same and (rec.get("alive") or rec.get("state") == "unknown"):
+                busy = True
+                break
+        if busy:
+            continue
+        st = _git(path, "status", "--porcelain", "-z", "--ignored=matching", "--untracked-files=normal")
+        if st is None:
+            continue
+        for item in st.split("\0"):
+            if not item.startswith("!! "):
+                continue
+            rel = item[3:]
+            if not _dispatch._disposable(rel, extra):
+                continue
+            target = path / rel.rstrip("/")
+            if target.is_symlink() or not target.exists():
+                continue
+            try:
+                if target.resolve() == real or real not in target.resolve().parents:
+                    continue
+            except OSError:
+                continue
+            if target.is_dir() and _dispatch._nested_repository(target) is not None:
+                continue
+            sz = tree_size(target)[0] if target.is_dir() else (target.stat().st_size if target.is_file() else 0)
+            try:
+                if target.is_dir():
+                    shutil.rmtree(target)
+                else:
+                    target.unlink()
+                removed_n += 1
+                freed_b += sz
+            except OSError:
+                continue
+    return removed_n, freed_b
+
+
+def simctl_residue() -> dict | None:
+    """On macOS when `xcrun simctl` is available, report unavailable and non-pool
+    simulators via `sim_pool.summary()`. None on non-macOS or when simctl is absent."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import sim_pool as _sim_pool  # noqa: PLC0415
+        return _sim_pool.summary()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def report(root: Path, days: int = 30, keep: tuple[str, ...] = DEFAULT_KEEP, *,
+           with_remote: bool = True, sizes: bool | None = None,
            state_days: int = DEFAULT_STATE_DAYS) -> tuple[list[str], dict]:
     """(lines, items) — the digest section and the raw findings. `sizes` (default:
     `with_remote`) walks each merged worktree for its size — the offline digest skips it."""
@@ -529,11 +725,26 @@ def report(root: Path, days: int, keep: tuple[str, ...] = DEFAULT_KEEP,
     wts = merged_worktrees(root)
     items["worktrees"] = [wt["path"] for wt, why in wts if why is None]
     items["worktrees_kept"] = {str(wt["path"]): why for wt, why in wts if why}
+    items["local_branches"] = merged_local_branches(root, keep, set(items["worktrees"]))
+    items["train_branches"] = stale_train_branches(root)
+    items["old_bundles"] = old_review_bundles(root, days)
+    items["old_logs"] = old_process_logs(root, days)
+    items["simulators"] = simctl_residue()
 
     b = items["branches"]
     lines.append(f"- remote branches already merged into the default branch: {len(b)}"
                  + (f" (e.g. {', '.join(b[:3])}{', …' if len(b) > 3 else ''})" if b else "")
                  + (" — `tidy.py --apply` deletes them (nothing unmerged is lost)" if b else ""))
+    lb = items["local_branches"]
+    if lb:
+        lines.append(f"- local branches already merged into the default branch: {len(lb)}"
+                     + f" (e.g. {', '.join(lb[:3])}{', …' if len(lb) > 3 else ''})"
+                     + " — `tidy.py --apply` deletes them (`git branch -d`)")
+    tb = items["train_branches"]
+    if tb:
+        lines.append(f"- stale local train/* staging branches: {len(tb)}"
+                     + f" (e.g. {', '.join(tb[:3])}{', …' if len(tb) > 3 else ''})"
+                     + " — `tidy.py --apply` removes them")
     s = items["specs"]
     lines.append(f"- spec directories fully ticked but not published/pruned: {len(s)}"
                  + (f" ({', '.join(s[:4])}{', …' if len(s) > 4 else ''}) — `tidy.py --apply` "
@@ -567,6 +778,14 @@ def report(root: Path, days: int, keep: tuple[str, ...] = DEFAULT_KEEP,
         lines.append("    …")
     for rel, why in items["reviews_skipped"].items():
         lines.append(f"    kept: {rel} — {why}; YOUR call (commit or discard the change first)")
+    ob = items["old_bundles"]
+    if ob:
+        lines.append(f"- old generated review bundles (*.bundle.md > {days} days): {len(ob)}"
+                     " — `tidy.py --apply` removes them")
+    ol = items["old_logs"]
+    if ol:
+        lines.append(f"- old dispatch/train logs & Codex receipts (> {days} days): {len(ol)}"
+                     " — `tidy.py --apply` removes them")
     st = items["state_files"]
     if st or items["state_skipped"]:
         lines.append(f"- stale state files (merged or orphaned > {state_days} days): {len(st)}"
@@ -592,6 +811,14 @@ def report(root: Path, days: int, keep: tuple[str, ...] = DEFAULT_KEEP,
     lines.extend(f"    {x}" for x in shown)
     for path, why in items["worktrees_kept"].items():
         lines.append(f"    kept: {path} — {why}")
+    sims = items["simulators"]
+    if sims is not None and (sims["unavailable"] or sims["excess_pool"] or len(sims["other_available"]) > 6):
+        lines.append(
+            f"- macOS simulators: {len(sims['unavailable'])} unavailable, "
+            f"{len(sims['pool'])} pool, {len(sims['other_available'])} non-pool"
+            + (" — `tidy.py --apply` runs `xcrun simctl delete unavailable`; "
+               "`sim_pool.py prune --apply` trims excess pool slots" if sims["unavailable"] else "")
+        )
     iss = items["issues"]
     if iss is None:
         lines.append(f"- open issues untouched for {days} days: (needs `gh` on PATH — not checked)")
@@ -602,14 +829,34 @@ def report(root: Path, days: int, keep: tuple[str, ...] = DEFAULT_KEEP,
     return lines, items
 
 
-def apply(root: Path, items: dict, days: int) -> int:
+def _delete_remote_branches(root: Path, names: list[str]) -> int:
+    """Delete merged remote branches in chunks; fall back per-branch if a chunk fails."""
     rc = 0
-    for name in items["branches"]:
-        print(f"tidy: $ git push origin --delete {name}")
-        r = subprocess.run(["git", "-C", str(root), "push", "--quiet", "origin",
-                            "--delete", name], capture_output=True, text=True)
-        if r.returncode != 0:
-            print(f"tidy: could not delete {name}: {r.stderr.strip()}")
+    chunk = 20
+    for i in range(0, len(names), chunk):
+        batch = names[i:i + chunk]
+        print(f"tidy: $ git push origin --delete {' '.join(batch)}")
+        r = subprocess.run(["git", "-C", str(root), "push", "--quiet", "--porcelain",
+                            "origin", "--delete", *batch], capture_output=True, text=True)
+        if r.returncode == 0:
+            continue
+        if len(batch) == 1:
+            print(f"tidy: could not delete {batch[0]}: {r.stderr.strip()}")
+            rc = 1
+            continue
+        for name in batch:
+            r1 = subprocess.run(["git", "-C", str(root), "push", "--quiet", "origin",
+                                 "--delete", name], capture_output=True, text=True)
+            if r1.returncode != 0:
+                print(f"tidy: could not delete {name}: {r1.stderr.strip()}")
+                rc = 1
+    return rc
+
+
+def apply(root: Path, items: dict, days: int, *, purge_caches: bool = False) -> int:
+    rc = 0
+    if items["branches"]:
+        if _delete_remote_branches(root, items["branches"]) != 0:
             rc = 1
     pp = root / "scripts/process/publish_and_prune.py"
     for d in items["specs"]:
@@ -669,9 +916,44 @@ def apply(root: Path, items: dict, days: int) -> int:
             if failed:
                 print(f"tidy: could not remove {path}: {failed}")
                 rc = 1
+    for name in items.get("local_branches", []):
+        print(f"tidy: $ git branch -d {name}")
+        r = subprocess.run(["git", "-C", str(root), "branch", "-d", name], capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"tidy: kept local branch {name}: {r.stderr.strip()}")
+    for name in items.get("train_branches", []):
+        print(f"tidy: $ git branch -D {name}")
+        subprocess.run(["git", "-C", str(root), "branch", "-D", name], capture_output=True, text=True)
+    for bundle in items.get("old_bundles", []):
+        try:
+            bundle.unlink(missing_ok=True)
+        except OSError:
+            pass
+    for log_path in items.get("old_logs", []):
+        try:
+            if log_path.is_dir() and not log_path.is_symlink():
+                shutil.rmtree(log_path)
+            elif log_path.is_file() or log_path.is_symlink():
+                log_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if purge_caches:
+        removed_n, freed_b = purge_worktree_caches(root)
+        print(f"tidy: purged {removed_n} disposable cache entry/entries in inactive worktrees "
+              f"({_human(freed_b)})")
+    sims = items.get("simulators")
+    if sims and sims.get("unavailable"):
+        print("tidy: $ xcrun simctl delete unavailable")
+        r = subprocess.run(["xcrun", "simctl", "delete", "unavailable"], capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"tidy: could not delete unavailable simulators: {r.stderr.strip()}")
     if items["delta"]:
         print(f"tidy: rm -r {DELTA_DIR}")
-        shutil.rmtree(root / DELTA_DIR, ignore_errors=True)
+        try:
+            shutil.rmtree(root / DELTA_DIR)
+        except OSError as exc:
+            print(f"tidy: could not remove {DELTA_DIR}: {exc}")
+            rc = 1
     print("tidy: done — commit the tree changes as an ordinary change "
           "(\"history is pruned in a commit that says so\")")
     return rc
@@ -698,6 +980,7 @@ def main() -> int:
         keep.append(args[i + 1])
         del args[i:i + 2]
     do_apply = "--apply" in args
+    purge_caches = "--purge-caches" in args
     positional = [a for a in args if not a.startswith("--")]
     root = Path(positional[0] if positional else ".").resolve()
     lines, items = report(root, days, tuple(keep), state_days=state_days)
@@ -707,9 +990,10 @@ def main() -> int:
     if not do_apply:
         print("tidy: dry run — re-run with --apply to execute the safe part "
               "(branches, finished specs, journal, old archive, old review reports, "
-              "stale state files, delta dir, merged worktrees)")
+              "stale state files, delta dir, merged worktrees; add --purge-caches to "
+              "strip disposable caches in inactive worktrees)")
         return 0
-    return apply(root, items, days)
+    return apply(root, items, days, purge_caches=purge_caches)
 
 
 if __name__ == "__main__":
