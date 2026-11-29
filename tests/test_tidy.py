@@ -873,9 +873,10 @@ def test_tidy_cleans_local_branches_logs_bundles_and_caches(render, tmp_path):
     assert (nested / ".git").is_dir()
 
 
-def test_v2107_apply_host_skips_tracked_bundles_and_respects_train_lock(render, tmp_path):
-    """v2.107: apply_host() never deletes tracked *.bundle.md or template-delta, and
-    respects `<git-common-dir>/process-train/train.lock` when pruning `train/*` branches."""
+def test_v2107_apply_host_skips_tracked_bundles_and_respects_train_lock(render, tmp_path, monkeypatch):
+    """v2.107: apply_host() never deletes tracked *.bundle.md (even under leaked GIT_DIR/
+    GIT_INDEX_FILE hook env vars) or template-delta, and respects `<git-common-dir>/
+    process-train/train.lock` (even when read-only 0444) when pruning `train/*` branches."""
     import os as _os
     import time as _t
 
@@ -907,7 +908,13 @@ def test_v2107_apply_host_skips_tracked_bundles_and_respects_train_lock(render, 
     _git(out, "branch", "train/20261129-live")
 
     mod = _tidy(out)
-    # Hold the exact train lock path used by train.py on POSIX
+    # Leaked hook env (GIT_DIR / GIT_INDEX_FILE) must NOT trick apply_host into deleting tracked bundles
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "nonexistent-git-dir"))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "empty-index"))
+    assert mod._is_untracked_file(out, ".process-work/reviews/tracked.bundle.md") is False
+    assert mod._is_untracked_file(out, ".process-work/reviews/untracked.bundle.md") is True
+
+    # Hold the exact train lock path used by train.py on POSIX, including read-only 0444 mode
     lock_file = out / ".git/process-train/train.lock"
     lock_file.parent.mkdir(parents=True, exist_ok=True)
     lock_file.write_text("")
@@ -916,6 +923,8 @@ def test_v2107_apply_host_skips_tracked_bundles_and_respects_train_lock(render, 
         fh = lock_file.open("r+")
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_file.chmod(0o444)
+            assert mod._train_lock_held(out) is True
             items = mod.collect_host_items(out, days=30)
             assert items["train_branches"] == []
             assert tracked_b not in items["old_bundles"]
@@ -927,9 +936,14 @@ def test_v2107_apply_host_skips_tracked_bundles_and_respects_train_lock(render, 
             assert tracked_b.is_file()
             assert not untracked_b.exists()
             assert delta.is_dir()
+            monkeypatch.delenv("GIT_DIR", raising=False)
+            monkeypatch.delenv("GIT_INDEX_FILE", raising=False)
             branches = _git(out, "branch", "--format=%(refname:short)").stdout.splitlines()
             assert "train/20261129-live" in branches
         finally:
+            monkeypatch.delenv("GIT_DIR", raising=False)
+            monkeypatch.delenv("GIT_INDEX_FILE", raising=False)
+            lock_file.chmod(0o644)
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
             fh.close()
 

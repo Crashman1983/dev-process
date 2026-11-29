@@ -3547,22 +3547,26 @@ def test_v2107_warm_build_fail_closed_and_prompt(render, tmp_path, monkeypatch, 
                      dry_run=True, owner_approved=True) == 3
     assert "brainstorm awaits owner approval" in capsys.readouterr().err
 
-    # override_refusal checks plan.md as well as execute.md on warm builds
+    # Warm build checks plan.md as well as execute.md via 6-arg override_refusal
     plan_cmd = out / ".claude/commands/plan.md"
     plan_cmd.write_text("---\nmodel: claude-opus-5\n---\n# /plan\n")
     _git(out, "add", ".claude/commands/plan.md")
     _git(out, "commit", "-q", "-m", "chore: model override in plan.md")
-    argv = mod.build_argv(mod.load_policy(out), "claude-sonnet-5", "hi", "10-w", 10, "execute")
-    assert mod.override_refusal(out, "execute", "claude-sonnet-5", argv, "10-w", warm=False) is None
-    why = mod.override_refusal(out, "execute", "claude-sonnet-5", argv, "10-w", warm=True)
-    assert why and ".claude/commands/plan.md" in why
+    assert mod.start(out, issue=10, phase="execute", tier=2, branch="10-w", title=None, dry_run=True) == 0
+    assert mod.start(out, issue=10, phase="build", tier=2, branch="10-w", title=None, dry_run=True) == 3
+    assert ".claude/commands/plan.md" in capsys.readouterr().err
 
 
 def test_v2107_auto_fix_round_canonical_and_epic_isolation(render, tmp_path, capsys):
-    """v2.107 T2: has_review_block() uses canonical verdict keys (42 == #42), isolates package
-    branches from epic blocks, and selects the Tier 2 `fix` cell without downgrading."""
+    """v2.107 T2: has_review_block() uses canonical verdict keys (42 == #42), ranks across
+    aliases, ignores fenced issue lines, reads remote-ahead origin tips, isolates unplaced
+    package branches from epic plans, and never activates for Tier 0/1 /quick runs."""
     out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
     _repo(out)
+    bare = tmp_path / "origin.git"
+    _git(tmp_path, "init", "-q", "--bare", str(bare))
+    _git(out, "remote", "add", "origin", str(bare))
+    _git(out, "push", "-q", "origin", "main")
     mod = _load_dispatch(out)
 
     # Branch 42-feat with round-1 block on work=42
@@ -3581,6 +3585,7 @@ def test_v2107_auto_fix_round_canonical_and_epic_isolation(render, tmp_path, cap
                  f"base={base} head={head} diff={'0' * 64}\n")
     _git(out, "add", "-A")
     _git(out, "commit", "-q", "-m", "review: block 42")
+    _git(out, "push", "-q", "origin", "42-feat")
     _git(out, "checkout", "-q", "main")
 
     assert mod.has_review_block(out, "42-feat", 42) is True
@@ -3595,33 +3600,79 @@ def test_v2107_auto_fix_round_canonical_and_epic_isolation(render, tmp_path, cap
                  f"base={base} head={head} diff={'0' * 64}\n")
     _git(out, "add", "-A")
     _git(out, "commit", "-q", "-m", "review: pass #42")
+    _git(out, "push", "-q", "origin", "42-feat")
     _git(out, "checkout", "-q", "main")
     assert mod.has_review_block(out, "42-feat", 42) is False
     assert mod.start(out, issue=42, phase="execute", tier=2, branch="42-feat", title=None, dry_run=True) == 0
     assert "with claude-sonnet-5" in capsys.readouterr().out
 
-    # Explicit --fix forces fix cell; --fix refused with --warm or plan
+    # Cross-alias: round-1 block on plan slug `81-alias` cleared by round-2 pass on `81`
+    _git(out, "checkout", "-q", "-b", "81-alias")
+    p81 = out / ".process-work/plans/2026-11-29-81-alias.md"
+    p81.write_text("# Plan\n- tier: 2\n- issue: #81\n\n```\n- issue: #70\n```\n")
+    j.write_text(f"REVIEW work=81-alias tier=2 reviewer=fresh model=claude-opus-5 "
+                 f"independence=bundle,non-implementing verdict=block round=1 "
+                 f"base={base} head={head} diff={'0' * 64}\n"
+                 f"REVIEW work=81 tier=2 reviewer=fresh model=claude-opus-5 "
+                 f"independence=bundle,non-implementing verdict=pass round=2 "
+                 f"base={base} head={head} diff={'0' * 64}\n"
+                 f"REVIEW work=70 tier=2 reviewer=fresh model=claude-opus-5 "
+                 f"independence=bundle,non-implementing verdict=block round=1 "
+                 f"base={base} head={head} diff={'0' * 64}\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "review: 81 cross-alias pass + fenced 70")
+    _git(out, "checkout", "-q", "main")
+    # Fenced `- issue: #70` ignored AND round-2 pass on 81 supersedes round-1 block on 81-alias
+    assert mod.has_review_block(out, "81-alias", 81) is False
+
+    # Explicit --fix forces fix cell; --fix refused with --warm
     assert mod.start(out, issue=42, phase="execute", tier=2, branch="42-feat", title=None,
                      dry_run=True, fix=True) == 0
     assert "with claude-opus-5" in capsys.readouterr().out
     assert mod.start(out, issue=42, phase="build", tier=2, branch="42-feat", title=None,
                      dry_run=True, fix=True) == 3
 
-    # Epic branch isolation: block on epic #70 must NOT trigger fix round for package #72 on 70-pkg-auth
+    # Tier 1 /quick run (no own plan) NEVER selects fix cell even with a standing block or default.fix
+    (out / "docs/process/model-policy.local.json").write_text(json.dumps({
+        "tiers": {"1": {"plan": "claude-sonnet-5", "execute": "claude-sonnet-5", "review": "claude-sonnet-5",
+                        "brainstorm": "claude-sonnet-5"}},
+    }))
+    _git(out, "checkout", "-q", "-b", "90-quick")
+    j.write_text(f"REVIEW work=90 tier=1 reviewer=self model=claude-sonnet-5 "
+                 f"independence=bundle verdict=block round=1 base={base} head={head} diff={'0' * 64}\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "review: quick 90 block")
+    _git(out, "checkout", "-q", "main")
+    assert mod.start(out, issue=90, phase="execute", tier=1, branch="90-quick", title=None, dry_run=True) == 0
+    out_q = capsys.readouterr().out
+    assert "with claude-sonnet-5" in out_q and "using fix cell" not in out_q
+    assert mod.start(out, issue=90, phase="execute", tier=1, branch="90-quick", title=None,
+                     dry_run=True, fix=True) == 3
+    (out / "docs/process/model-policy.local.json").unlink(missing_ok=True)
+
+    # Epic branch isolation (even when unplaced and touching epic plan on main!)
+    epic_p = out / ".process-work/plans/2026-11-29-70-epic.md"
+    epic_p.parent.mkdir(parents=True, exist_ok=True)
+    epic_p.write_text("# Epic\n- tier: 2\n- issue: #70\n\n- [ ] pkg\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "plan: epic 70")
+    _git(out, "push", "-q", "origin", "main")
     _git(out, "checkout", "-q", "-b", "70-pkg-auth")
+    epic_p.write_text(epic_p.read_text().replace("- [ ] pkg", "- [x] pkg"))
     j.write_text(f"REVIEW work=70 tier=2 reviewer=fresh model=claude-opus-5 "
                  f"independence=bundle,non-implementing verdict=block round=1 "
                  f"base={base} head={head} diff={'0' * 64}\n")
     _git(out, "add", "-A")
-    _git(out, "commit", "-q", "-m", "review: epic 70 block")
+    _git(out, "commit", "-q", "-m", "review: epic 70 block on unplaced pkg branch")
     _git(out, "checkout", "-q", "main")
     assert mod.has_review_block(out, "70-pkg-auth", 72) is False
 
 
-def test_v2107_replan_rebuild_guard_in_start_and_chain(render, tmp_path, capsys):
-    """v2.107 T2: REPLAN … rebuild invalidates prior plan review pass (ignoring fenced
-    examples and REPLAN … increment), blocks execute & warm starts and chain code-review
-    queuing, and clears automatically once a new plan review passes."""
+def test_v2107_replan_rebuild_guard_in_start_and_chain(render, tmp_path, monkeypatch, capsys):
+    """v2.107 T2: REPLAN … rebuild invalidates prior plan pass (ignoring fenced examples and
+    REPLAN … increment), blocks execute/warm/review starts and chain code-review queuing,
+    clears once a new plan review passes AND stays cleared after execute ticks `- [x]` tasks
+    so `_chain()` queues code review without deadlocking, then re-blocks on round-3 rebuild."""
     out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
     _repo(out)
     bare = tmp_path / "origin.git"
@@ -3633,9 +3684,8 @@ def test_v2107_replan_rebuild_guard_in_start_and_chain(render, tmp_path, capsys)
     _git(out, "checkout", "-q", "-b", "55-replan")
     plan = out / ".process-work/plans/2026-11-29-55-replan.md"
     plan.parent.mkdir(parents=True, exist_ok=True)
-    # Include a fenced REPLAN rebuild example in the plan text before review: must be ignored
     plan.write_text("# Plan\n- tier: 2\n- issue: #55\n\n```\n"
-                    "REPLAN work=55 round=2: rebuild — example only\n```\n\n## Decisions\n- [x] done\n")
+                    "REPLAN work=55 round=2: rebuild — example only\n```\n\n## Decisions\n- [ ] task 1\n")
     _git(out, "add", "-A")
     _git(out, "commit", "-q", "-m", "plan: 55")
     plan_head = _git(out, "rev-parse", "HEAD").stdout.strip()
@@ -3658,7 +3708,7 @@ def test_v2107_replan_rebuild_guard_in_start_and_chain(render, tmp_path, capsys)
     assert mod.plan_review_state_at(out, tip_inc, "55-replan") == (2, True)
     assert mod.rebuild_needs_plan_review(out, "55-replan", tip_inc) == []
 
-    # Real REPLAN rebuild invalidates plan pass and blocks start (normal and warm) + chain
+    # Real REPLAN rebuild invalidates plan pass and blocks execute, warm, AND code review starts
     plan.write_text(plan.read_text() + "\nREPLAN work=55 round=2: rebuild — new design needed\n")
     (out / "app.py").write_text("x = 1\n")
     _git(out, "add", "-A")
@@ -3673,25 +3723,57 @@ def test_v2107_replan_rebuild_guard_in_start_and_chain(render, tmp_path, capsys)
     assert "REPLAN" in capsys.readouterr().err
     assert mod.start(out, issue=55, phase="build", tier=2, branch="55-replan", title=None, dry_run=True) == 3
     assert "REPLAN" in capsys.readouterr().err
+    assert mod.start(out, issue=55, phase="review", tier=2, branch="55-replan", title=None, dry_run=True) == 3
+    assert "REPLAN" in capsys.readouterr().err
 
-    # A new plan review pass covering tip_reb clears the guard
+    # A new plan review pass covering tip_reb clears the guard...
     _git(out, "checkout", "-q", "55-replan")
     j.write_text(j.read_text() + f"REVIEW work=55-plan tier=2 reviewer=fresh model=claude-opus-5 "
                  f"independence=bundle,non-implementing verdict=pass round=2 "
                  f"base={base} head={tip_reb} diff={'0' * 64}\n")
     _git(out, "add", "-A")
     _git(out, "commit", "-q", "-m", "review: 55-plan rebuild pass")
+    # ...AND execute ticking `- [ ] task 1` -> `- [x] task 1` keeps it cleared (no Catch-22 deadlock!)
+    plan.write_text(plan.read_text().replace("- [ ] task 1", "- [x] task 1"))
+    (out / "app.py").write_text("x = 2\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: complete rebuilt task")
     _git(out, "push", "-q", "origin", "55-replan")
-    tip_ok = _git(out, "rev-parse", "HEAD").stdout.strip()
+    tip_done = _git(out, "rev-parse", "HEAD").stdout.strip()
     _git(out, "checkout", "-q", "main")
-    assert mod.rebuild_needs_plan_review(out, "55-replan", tip_ok) == []
+
+    assert mod.rebuild_needs_plan_review(out, "55-replan", tip_done) == []
     assert mod.start(out, issue=55, phase="execute", tier=2, branch="55-replan", title=None, dry_run=True) == 0
+
+    # Real `_chain()` test: after execute ticks `- [x]` and reports `pushed`, `_chain()` queues review!
+    queued: list[tuple[int, str, bool]] = []
+    monkeypatch.setattr(mod, "stop", lambda *a, **k: 0)
+    monkeypatch.setattr(mod, "drain", lambda *a, **k: 0)
+    monkeypatch.setattr(mod, "queue_add", lambda r, *, issue, phase, plan_review=False, **k:
+                        queued.append((issue, phase, plan_review)))
+    mod._write_record(out, "55-replan", {"branch": "55-replan", "issue": 55, "phase": "execute",
+                                         "tier": 2, "started": 1, "pid": 999999, "pid_start": "1"})
+    mod._report.write_report(out, "pushed", issue=55, note="done", worker="55-replan", model="claude-sonnet-5")
+    assert mod.chain(out) == 0
+    assert queued == [(55, "review", False)]
+
+    # Adding a brand-new round-3 rebuild re-blocks `_chain()`!
+    queued.clear()
+    _git(out, "checkout", "-q", "55-replan")
+    plan.write_text(plan.read_text() + "\nREPLAN work=55 round=3: rebuild — second rebuild\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "plan: round-3 rebuild")
+    _git(out, "push", "-q", "origin", "55-replan")
+    _git(out, "checkout", "-q", "main")
+    assert mod.chain(out) == 0
+    assert queued == []
+    assert "REPLAN" in capsys.readouterr().err
 
 
 def test_v2107_brief_refs_validation_queue_and_single_pass_argv(render, tmp_path, monkeypatch):
-    """v2.107 T2: --brief and --ref are refused on review, validated against traversal/symlinks/
-    control chars, persisted in queue.json without _same_line collision, and never corrupted by
-    single-pass build_argv()."""
+    """v2.107 T2: --brief and --ref are refused on review, validated against traversal/symlinks
+    (including non-existent leaves under symlinked parents)/control chars, persisted in queue.json
+    without _same_line collision, and never corrupted by single-pass build_argv()."""
     out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
     _repo(out)
     mod = _load_dispatch(out)
@@ -3703,11 +3785,13 @@ def test_v2107_brief_refs_validation_queue_and_single_pass_argv(render, tmp_path
     _git(out, "add", "-A")
     _git(out, "commit", "-q", "-m", "docs: draft")
 
-    # Symlink escaping repo root
-    outside = tmp_path / "secret.txt"
+    # Symlink file & symlink parent directory escaping repo root
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    outside = outside_dir / "secret.txt"
     outside.write_text("secret\n")
-    link = out / "escape.txt"
-    link.symlink_to(outside)
+    (out / "escape.txt").symlink_to(outside)
+    (out / "escape_dir").symlink_to(outside_dir)
 
     # Refused on review
     assert mod.start(out, issue=20, phase="review", tier=2, branch="20-b", title=None,
@@ -3715,8 +3799,9 @@ def test_v2107_brief_refs_validation_queue_and_single_pass_argv(render, tmp_path
     assert mod.start(out, issue=20, phase="review", tier=2, branch="20-b", title=None,
                      dry_run=True, refs=["docs/design/draft.html"]) == 3
 
-    # Bad refs & brief rejected
-    for bad_ref in ("../outside", "/etc/passwd", "a\\b", "`id`", "-flag", "escape.txt"):
+    # Bad refs & brief rejected (including non-existent leaf under escaping symlink parent!)
+    for bad_ref in ("../outside", "/etc/passwd", "a\\b", "`id`", "-flag",
+                    "escape.txt", "escape_dir/nonexistent.txt"):
         assert mod.start(out, issue=20, phase="plan", tier=2, branch="20-b", title=None,
                          dry_run=True, refs=[bad_ref]) == 3, bad_ref
     assert mod.start(out, issue=20, phase="plan", tier=2, branch="20-b", title=None,
@@ -3731,6 +3816,7 @@ def test_v2107_brief_refs_validation_queue_and_single_pass_argv(render, tmp_path
     assert mod.start(out, issue=20, phase="plan", tier=2, branch="20-b", title=None,
                      dry_run=True, brief=brief_text, refs=["docs/design/draft.html"]) == 0
     assert brief_text in seen[-1] and "`docs/design/draft.html`" in seen[-1]
+    assert "(read before starting)" in seen[-1]
     argv = mod.build_argv(mod.load_policy(out), "claude-opus-5", seen[-1], "20-b", 20, "plan")
     assert brief_text in argv[-1]
 
@@ -3746,26 +3832,58 @@ def test_v2107_brief_refs_validation_queue_and_single_pass_argv(render, tmp_path
     assert warm_entry["refs"] == ["docs/design/draft.html"]
     # Tampered queue entry is dropped on load
     assert mod._valid_entry({"issue": 20, "phase": "review", "tier": 2, "brief": "no"}, root=out) is None
-    assert mod._valid_entry({"issue": 20, "phase": "plan", "tier": 2, "refs": ["escape.txt"]}, root=out) is None
+    assert mod._valid_entry({"issue": 20, "phase": "plan", "tier": 2, "refs": ["escape_dir/x"]}, root=out) is None
 
 
 def test_v2107_autopilot_codex_handoff_bounds_env_and_host_tidy(render, tmp_path, monkeypatch):
-    """v2.107 T3: autopilot holds _ChainLock (exit 75), bounds Codex handoff retries/failures
-    without report spam, restores PROCESS_PHASE in handoff(), and gates host-only tidy on
-    non-.json autopilot-tidy.stamp (untouched on --dry-run)."""
+    """v2.107 T3: autopilot holds _ChainLock (exit 75), rejects NaN/inf/<=0 --tidy-hours,
+    isolates SystemExit from failing Codex handoffs, bounds push retries & restores
+    PROCESS_PHASE in real handoff(), and gates host-only tidy on non-.json stamp."""
     out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
     _repo(out)
     mod = _load_dispatch(out)
 
-    # Invalid --tidy-hours refused
-    assert mod.autopilot(out, tidy=True, tidy_hours=0) == 2
+    # Invalid / non-finite --tidy-hours refused
+    for bad_h in (0, -1, float("nan"), float("inf"), float("-inf")):
+        assert mod.autopilot(out, tidy=True, tidy_hours=bad_h) == 2
 
     # Lock contention -> exit 75
     if os.name != "nt":
         with mod._ChainLock(out):
             assert mod.autopilot(out, dry_run=True) == 75
 
-    # Corrupt handoff.json emits at most ONE blocked report and does not abort chain/drain
+    # Real handoff() PROCESS_PHASE save/restore + push-retry "now pushed" transition
+    import _dispatch_codex as codex_mod
+    ev_push = out / ".git/process-dispatch/codex/ev-push"
+    ev_push.mkdir(parents=True, exist_ok=True)
+    head_sha = _git(out, "rev-parse", "HEAD").stdout.strip()
+    (ev_push / "handoff.json").write_text(json.dumps({
+        "state": "attested", "pushed": False, "attest_commit": head_sha,
+    }))
+    mod._write_record(out, "feat/push-ok", {
+        "branch": "feat/push-ok", "issue": 80, "phase": "review", "harness": "codex",
+        "model": "gpt-6-sol", "started": 1, "pid": 999999, "pid_start": "1",
+        "worktree": str(out), "evidence": str(ev_push),
+    })
+    mod._report.write_report(out, "blocked", issue=80,
+                             note="Codex block attested (r.md); the attest commit is NOT pushed: net",
+                             worker="feat/push-ok", model="gpt-6-sol")
+    monkeypatch.setenv("PROCESS_PHASE", "execute")
+    monkeypatch.setattr(codex_mod, "handoff", lambda r, rec, implementer=None: {
+        "state": "attested", "verdict": "block", "report": "r.md", "pushed": True,
+    })
+    # Real handoff() transitions from "NOT pushed" to pushed (writing updated report) AND restores env
+    assert mod.handoff(out, "feat/push-ok", suppress_duplicate_block=True) == 0
+    assert os.environ.get("PROCESS_PHASE") == "execute"
+    reps_80 = [r for r in mod._report.read_reports(out) if r.get("worker") == "feat/push-ok"]
+    assert len(reps_80) == 2 and "NOT pushed" not in reps_80[-1]["note"]
+    # A duplicate blocked call with no transition IS suppressed
+    assert mod.handoff(out, "feat/push-ok", suppress_duplicate_block=True) == 0
+    assert len([r for r in mod._report.read_reports(out) if r.get("worker") == "feat/push-ok"]) == 2
+    monkeypatch.delenv("PROCESS_PHASE", raising=False)
+    mod.forget_branch(out, "feat/push-ok")
+
+    # Corrupt handoff.json + refused handoff.json + moved-HEAD unpushed + SystemExit handoff
     ev_corrupt = out / ".git/process-dispatch/codex/ev-corrupt"
     ev_corrupt.mkdir(parents=True, exist_ok=True)
     (ev_corrupt / "handoff.json").write_text("{corrupt")
@@ -3775,7 +3893,15 @@ def test_v2107_autopilot_codex_handoff_bounds_env_and_host_tidy(render, tmp_path
         "worktree": str(out), "evidence": str(ev_corrupt),
     })
 
-    # Attested + pushed=False with moved HEAD is skipped (0 spam)
+    ev_refused = out / ".git/process-dispatch/codex/ev-refused"
+    ev_refused.mkdir(parents=True, exist_ok=True)
+    (ev_refused / "handoff.json").write_text(json.dumps({"state": "refused", "reasons": "missing"}))
+    mod._write_record(out, "feat/refused", {
+        "branch": "feat/refused", "issue": 84, "phase": "review", "harness": "codex",
+        "model": "gpt-6-sol", "started": 1, "pid": 999999, "pid_start": "1",
+        "worktree": str(out), "evidence": str(ev_refused),
+    })
+
     ev_moved = out / ".git/process-dispatch/codex/ev-moved"
     ev_moved.mkdir(parents=True, exist_ok=True)
     (ev_moved / "handoff.json").write_text(json.dumps({
@@ -3787,7 +3913,7 @@ def test_v2107_autopilot_codex_handoff_bounds_env_and_host_tidy(render, tmp_path
         "worktree": str(out), "evidence": str(ev_moved),
     })
 
-    # Completed Codex run whose handoff returns 3 without writing handoff.json -> one-shot failed marker
+    # Completed Codex run whose handoff raises SystemExit -> caught, marked failed, does NOT abort autopilot!
     ev_fail = out / ".git/process-dispatch/codex/ev-fail"
     ev_fail.mkdir(parents=True, exist_ok=True)
     mod._write_record(out, "feat/fail", {
@@ -3795,35 +3921,36 @@ def test_v2107_autopilot_codex_handoff_bounds_env_and_host_tidy(render, tmp_path
         "model": "gpt-6-sol", "started": 1, "pid": 999999, "pid_start": "1",
         "worktree": str(out), "evidence": str(ev_fail),
     })
-    import _dispatch_codex as codex_mod
     monkeypatch.setattr(codex_mod, "outcome", lambda rec, alive: "completed")
     handoff_calls: list[str] = []
 
     def fake_handoff(r, b, implementer=None, *, suppress_duplicate_block=False):
         handoff_calls.append(b)
-        return 3
+        raise SystemExit("simulated report failure")
 
     monkeypatch.setattr(mod, "handoff", fake_handoff)
-    monkeypatch.delenv("PROCESS_PHASE", raising=False)
 
-    # First tick: handles feat/fail once, records corrupt once, runs chain+drain; --dry-run leaves no stamp
+    # --dry-run --tidy leaves no stamp
     assert mod.autopilot(out, dry_run=True, tidy=True) == 0
     stamp = out / ".git/process-dispatch/autopilot-tidy.stamp"
     assert not stamp.exists()
 
+    # Live tick isolates SystemExit, runs one-shot push retry on feat/push-ok, skips refused & moved-HEAD
     assert mod.autopilot(out, tidy=True, tidy_hours=24) == 0
-    assert handoff_calls == ["feat/fail"]
+    assert sorted(handoff_calls) == ["feat/fail", "feat/push-ok"]
     assert (ev_fail / "autopilot-failed.marker").is_file()
+    assert (ev_push / "autopilot-push-retried.marker").is_file()
     assert (ev_corrupt / "autopilot-failed.marker").is_file()
     assert stamp.is_file() and not stamp.name.endswith(".json")
     assert "PROCESS_PHASE" not in os.environ
 
-    # Second tick: zero re-runs of failed handoff and zero duplicate blocked reports!
+    # Second tick: zero retries, zero duplicate blocked reports, tidy interval-gated
     rep_count_before = len(mod._report.read_reports(out))
     tidy_calls: list[int] = []
     import tidy as tidy_mod
     monkeypatch.setattr(tidy_mod, "apply_host", lambda *a, **k: (tidy_calls.append(1), 0)[1])
     assert mod.autopilot(out, tidy=True, tidy_hours=24) == 0
-    assert handoff_calls == ["feat/fail"]  # not retried
-    assert len(mod._report.read_reports(out)) == rep_count_before  # no blocked spam
-    assert tidy_calls == []  # interval-gated by stamp
+    assert sorted(handoff_calls) == ["feat/fail", "feat/push-ok"]
+    assert len(mod._report.read_reports(out)) == rep_count_before
+    assert tidy_calls == []
+

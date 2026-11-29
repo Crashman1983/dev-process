@@ -648,31 +648,28 @@ def _override_source(root: Path, rel: str, branch: str, remote: bool) -> tuple[s
 
 
 def override_refusal(root: Path, phase: str, model: str, argv: list[str], branch: str,
-                     remote: bool = False, *, warm: bool = False) -> str | None:
+                     remote: bool = False) -> str | None:
     """Why the phase's command file, as the worker will see it, would (or
     might) override the dispatched cell; None when it does not or the
     command's harness has no such file. model-policy*.json is the one owner
-    of the model; what cannot be read or parsed strictly refuses. A warm
-    combined plan+execute session checks both `plan` and `execute` files."""
+    of the model; what cannot be read or parsed strictly refuses."""
     pattern = PHASE_FILES.get(os.path.basename(_command_word(argv)))
     if pattern is None:
         return None
-    check_phases = ("plan", "execute") if (warm and phase == "execute") else (phase,)
-    for ph in check_phases:
-        rel = pattern.format(phase=ph)
-        text, why = _override_source(root, rel, branch, remote)
-        if why:
-            return f"one owner for the model: {why}; an override cannot be ruled out"
-        if text is None:
-            continue
-        keys, undecided = frontmatter_reading(text)
-        if keys is None:
-            return (f"one owner for the model: the frontmatter of {rel} cannot be decided strictly — "
-                    f"{undecided}; make it a plain top-level `key: value` header closed by a `---` line "
-                    "(`model: inherit` as a plain line, or no model line)")
-        if keys:
-            return (f"one owner for the model: {rel} declares {' and '.join(k + ':' for k in keys)}, which "
-                    f"overrides the dispatched {model}; remove it (model-policy*.json owns this)")
+    rel = pattern.format(phase=phase)
+    text, why = _override_source(root, rel, branch, remote)
+    if why:
+        return f"one owner for the model: {why}; an override cannot be ruled out"
+    if text is None:
+        return None
+    keys, undecided = frontmatter_reading(text)
+    if keys is None:
+        return (f"one owner for the model: the frontmatter of {rel} cannot be decided strictly — "
+                f"{undecided}; make it a plain top-level `key: value` header closed by a `---` line "
+                "(`model: inherit` as a plain line, or no model line)")
+    if keys:
+        return (f"one owner for the model: {rel} declares {' and '.join(k + ':' for k in keys)}, which "
+                f"overrides the dispatched {model}; remove it (model-policy*.json owns this)")
     return None
 
 
@@ -1550,12 +1547,11 @@ def _validate_refs(refs: object, phase: str, root: Path | None = None) -> tuple[
             return [], f"--ref {raw!r} must stay inside the repository (no absolute path or `..`)"
         if root_res is not None:
             candidate = root / p
-            if candidate.exists() or candidate.is_symlink():
-                try:
-                    resolved = candidate.resolve()
-                    resolved.relative_to(root_res)
-                except (OSError, ValueError):
-                    return [], f"--ref {raw!r} resolves outside the repository root"
+            try:
+                resolved = candidate.resolve()
+                resolved.relative_to(root_res)
+            except (OSError, ValueError):
+                return [], f"--ref {raw!r} resolves outside the repository root"
         if s not in out:
             out.append(s)
     return out, None
@@ -1624,7 +1620,7 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
             context_extra += f"\n\nSteward brief:\n{brief}"
         if refs:
             joined = ", ".join(f"`{r}`" for r in refs)
-            context_extra += (f"\n\nReference artifacts in this worktree (read before planning): {joined}.")
+            context_extra += (f"\n\nReference artifacts in this worktree (read before starting): {joined}.")
     if phase == "brainstorm":
         return (f"/brainstorm issue #{issue}: discuss the design with the owner, record the outcome, and wait "
                 f"for the owner's approval before a plan session. Do not report planned or start execute."
@@ -2975,18 +2971,47 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     runner, remote = pp["runner"], pp["remote"]
     branch_tip = ""
     if phase == "execute":
+        remote_sha = _remote_head_or_none(root, branch)
+        if remote_sha is None:
+            print(f"dispatch: not starting — origin cannot be asked; cannot verify plans or REPLAN state for {branch}",
+                  file=sys.stderr)
+            return 3
         rt = reviewed_tip(root, branch, remote=remote, fetch=not dry_run)
-        if rt:
-            branch_tip = rt
-        elif not remote:
-            branch_tip = _out(root, "rev-parse", "--verify", "-q", f"{branch}^{{commit}}")
+        if remote_sha and (not rt or _git(root, "cat-file", "-e", f"{remote_sha}^{{commit}}").returncode != 0):
+            print(f"dispatch: not starting — origin's tip of {branch} ({remote_sha[:12]}) is not fetched locally; "
+                  "fetch before starting", file=sys.stderr)
+            return 3
+        branch_tip = rt or ""
+        if branch_tip:
+            fork = fork_problem(root, branch_tip)
+            if fork:
+                print(f"dispatch: not starting — {fork}; cannot verify plans or REPLAN state for {branch}",
+                      file=sys.stderr)
+                return 3
+    quick = False
+    if phase == "execute" and not warm and tier is not None and tier <= 1:
+        # a Tier 0/1 start without an own plan runs the quick flow (#376)
+        quick, why = quick_start(root, branch, remote=remote, fetch=not dry_run)
+        if why:
+            print(f"dispatch: not starting — {why}", file=sys.stderr)
+            return 3
+        if quick and remote and _review.branch_issue(branch) != str(issue):
+            # its attest learns the issue from the name alone: the placement
+            # (`attest._placed_issues`) lives on this host only (#384)
+            print(f"dispatch: not starting — a remote quick run attests its issue by the branch name — "
+                  f"name the branch `{issue}-…`", file=sys.stderr)
+            return 3
+        if quick and fix:
+            print("dispatch: not starting — --fix is not valid for a /quick run without an own plan",
+                  file=sys.stderr)
+            return 3
     if warm and branch_tip:
         existing_tier, _ = plan_review_state_at(root, branch_tip, branch)
         if existing_tier is not None and existing_tier >= 3:
             print(f"dispatch: not starting — {branch} already carries a Tier {existing_tier} plan; "
                   "warm build (`--warm` / `--phase build`) is for Tier 1–2 only", file=sys.stderr)
             return 3
-    if phase == "execute":
+    if phase == "execute" and not quick:
         rebuilds = rebuild_needs_plan_review(root, branch, branch_tip)
         if rebuilds:
             print(f"dispatch: not starting — {', '.join(rebuilds)} recorded `REPLAN … rebuild` and needs a "
@@ -2994,7 +3019,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                   file=sys.stderr)
             return 3
     fix_round = False
-    if phase == "execute" and not warm:
+    if phase == "execute" and not quick and not warm:
         fix_round = bool(fix) or has_review_block(root, branch, issue, tip=branch_tip, remote=remote, fetch=False)
     cell_key = "build" if warm else ("fix" if fix_round else phase)
     cell = cell_for(policy, tier, cell_key, cls)  # the task class picks the cell, as `policy --class` (#270)
@@ -3087,7 +3112,14 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if phase == "review" and not plan_review:
         # the tip the session will review — origin's, as `plan_review_due_plans` reads
         # it — not a stale local ref the sync is about to move (refute v2.87)
-        why = review_conflict(root, branch, reviewed_tip(root, branch, remote=remote, fetch=not dry_run))
+        rev_tip = reviewed_tip(root, branch, remote=remote, fetch=not dry_run)
+        rebuilds = rebuild_needs_plan_review(root, branch, rev_tip)
+        if rebuilds:
+            print(f"dispatch: not starting — {', '.join(rebuilds)} recorded `REPLAN … rebuild` and needs a "
+                  f"new plan review before code review (`dispatch.py start --issue {issue} --phase review --plan-review`)",
+                  file=sys.stderr)
+            return 3
+        why = review_conflict(root, branch, rev_tip)
         if why:
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 3
@@ -3097,19 +3129,6 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
               f"review attests one plan per run — review them one by one, or with --harness claude",
               file=sys.stderr)
         return 3
-    quick = False
-    if phase == "execute" and not warm and tier is not None and tier <= 1:
-        # a Tier 0/1 start without an own plan runs the quick flow (#376)
-        quick, why = quick_start(root, branch, remote=remote, fetch=not dry_run)
-        if why:
-            print(f"dispatch: not starting — {why}", file=sys.stderr)
-            return 3
-        if quick and remote and _review.branch_issue(branch) != str(issue):
-            # its attest learns the issue from the name alone: the placement
-            # (`attest._placed_issues`) lives on this host only (#384)
-            print(f"dispatch: not starting — a remote quick run attests its issue by the branch name — "
-                  f"name the branch `{issue}-…`", file=sys.stderr)
-            return 3
     drift_note = None
     if phase == "execute" and not quick:
         has_own_plan = bool(branch_tip and own_plans_at(root, branch_tip, branch, include_base=True))
@@ -3139,7 +3158,9 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if block:
         prompt += "\n\n" + block
     argv = build_argv(policy, model, prompt, branch, issue, phase, effort, cell.command)
-    why = override_refusal(root, phase, model, argv, branch, remote, warm=warm)
+    why = override_refusal(root, phase, model, argv, branch, remote)
+    if not why and warm and phase == "execute":
+        why = override_refusal(root, "plan", model, argv, branch, remote)
     if why:
         print(f"dispatch: not starting — {why}", file=sys.stderr)
         return 3
@@ -3394,7 +3415,10 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
     if suppress_duplicate_block and state == "blocked":
         prev_rep = session_report(rec, _report.read_reports(root))
         if prev_rep and prev_rep.get("state") == "blocked":
-            skip_report = True
+            prev_unpushed = "NOT pushed" in str(prev_rep.get("note") or "")
+            now_pushed = bool(attested and done.get("pushed"))
+            if not (prev_unpushed and now_pushed):
+                skip_report = True
     if not skip_report:
         prev_phase = os.environ.get("PROCESS_PHASE")
         os.environ["PROCESS_PHASE"] = "review"
@@ -4388,21 +4412,59 @@ def _plan_states(root: Path, head: str, branch: str = "") -> list[tuple[int, str
     return [(t, rel, waived or cleared(t, rel, ids)) for t, rel, ids, waived in plans]
 
 
+def _rebuild_lines(text: str) -> Counter[str]:
+    """Multiset of readable `REPLAN … rebuild` lines in `text` (ignores fenced/commented examples)."""
+    import check_review as _review  # noqa: PLC0415
+    return Counter(m.group(0).strip() for m in _review.REPLAN_LINE.finditer(_review.readable(text))
+                   if m.group("mode") == "rebuild")
+
+
 def rebuild_needs_plan_review(root: Path, branch: str, tip: str | None) -> list[str]:
-    """Own Tier 2+ plans at `tip` that carry a readable `REPLAN … rebuild` line and have
-    no covering plan-review pass after it. Cleared automatically once a new plan review
-    passes covering `tip`."""
+    """Own non-waived Tier 2+ plans at `tip` carrying readable `REPLAN … rebuild` lines
+    not yet covered by a passing Tier >= plan_tier `-plan` review. Comparing rebuild
+    multisets against each passing `-plan` review's snapshot allows execute to tick
+    `- [ ]` -> `- [x]` tasks after the rebuild review passes without deadlocking `chain`,
+    while re-blocking immediately if a new `REPLAN … rebuild` line is added later."""
     import check_review as _review  # noqa: PLC0415
     if not tip:
         return []
-    needed: list[str] = []
-    for tier, rel, is_cleared in _plan_states(root, tip, branch):
-        if tier < 2 or is_cleared:
+    seen: set[str] = set()
+    candidates: list[tuple[int, str, set[str], Counter[str]]] = []
+    for rel in own_plans_at(root, tip, branch, include_base=bool(branch)):
+        if rel.endswith("/tasks.md"):
+            rel = rel[: -len("tasks.md")] + "plan.md"
+        if rel in seen:
             continue
+        seen.add(rel)
         text = _out(root, "show", f"{tip}:{rel}")
-        if not text:
+        if not text or _review.review_waived(text):
             continue
-        if any(m.group("mode") == "rebuild" for m in _review.REPLAN_LINE.finditer(_review.readable(text))):
+        tier = _review.plan_tier(text)
+        if tier is None or tier < 2:
+            continue
+        rebuilds = _rebuild_lines(text)
+        if not rebuilds:
+            continue
+        ids = _review._plan_work_ids(_review.plan_stem(rel), _review.readable(text), include_dedated=True)
+        candidates.append((tier, rel, ids, rebuilds))
+    if not candidates:
+        return []
+    names = [n for n in _out(root, "ls-tree", "-r", "--name-only", tip, "--", _review.JOURNAL_DIR).splitlines()
+             if n.endswith(".md")]
+    passes = _review.review_passes(root, (_out(root, "show", f"{tip}:{n}") for n in names), tip)
+    needed: list[str] = []
+    for tier, rel, ids, rebuilds in candidates:
+        plan_works = {f"{i}-plan" for i in ids}
+        covered = False
+        for r in passes:
+            if (r.get("work") not in plan_works or not str(r.get("tier", "")).isdigit()
+                    or int(r["tier"]) < tier or not r.get("head")):
+                continue
+            then_text = _out(root, "show", f"{r['head']}:{rel}")
+            if then_text and not (rebuilds - _rebuild_lines(then_text)):
+                covered = True
+                break
+        if not covered:
             needed.append(rel)
     return needed
 
@@ -4411,21 +4473,25 @@ def has_review_block(root: Path, branch: str, issue: int, *, tip: str | None = N
                      remote: bool = False, fetch: bool = True) -> bool:
     """True when this branch's own non-plan work IDs currently have a standing `block`
     verdict in `.process-work/journal/` at `tip` (normalized canonically so `42` and `#42`
-    merge). Never leaks an epic's ID from a package branch name like `70-pkg-auth`."""
+    merge, ranked across aliases via `_verdict_rank` so a newer pass clears an older alias
+    block). Never leaks an epic's ID from a package branch name or base epic plan."""
     import check_review as _review  # noqa: PLC0415
     at = tip if tip is not None else reviewed_tip(root, branch, remote=remote, fetch=fetch)
     if not at:
         return False
     own_ids: set[str] = {str(issue)}
-    bi = _review.branch_issue(branch)
-    if bi and bi == str(issue):
-        own_ids.add(bi)
-    for rel in own_plans_at(root, at, branch, include_base=True):
-        if rel.endswith("/tasks.md"):
-            rel = rel[: -len("tasks.md")] + "plan.md"
-        text = _out(root, "show", f"{at}:{rel}")
-        if text:
-            own_ids.update(_review._plan_work_ids(_review.plan_stem(rel), text, include_dedated=True))
+    branch_plans = set(own_plans_at(root, at, branch, include_base=False))
+    all_plans = own_plans_at(root, at, branch, include_base=True)
+    for rel in all_plans:
+        is_branch_own = rel in branch_plans
+        norm_rel = rel[: -len("tasks.md")] + "plan.md" if rel.endswith("/tasks.md") else rel
+        text = _out(root, "show", f"{at}:{norm_rel}")
+        if not text:
+            continue
+        ids = _review._plan_work_ids(_review.plan_stem(norm_rel), _review.readable(text), include_dedated=True)
+        # Base-modified plans (e.g. an epic plan on main) only join own_ids if they name this issue
+        if is_branch_own or str(issue) in ids:
+            own_ids.update(ids)
     own_keys = {_review._verdict_key(w) for w in own_ids if w and not str(w).endswith("-plan")}
     if not own_keys:
         return False
@@ -4441,7 +4507,10 @@ def has_review_block(root: Path, branch: str, issue: int, *, tip: str | None = N
     if not all_fields:
         return False
     standing = _review.latest_verdicts(all_fields, canonical=True)
-    return any(standing.get(k, {}).get("verdict") == "block" for k in own_keys)
+    matched = [standing[k] for k in own_keys if k in standing]
+    if not matched:
+        return False
+    return max(matched, key=_review._verdict_rank).get("verdict") == "block"
 
 
 def _has_surrogate(text: str) -> bool:
@@ -4659,11 +4728,13 @@ def _autopilot_codex_handoffs(root: Path, *, dry_run: bool = False) -> int:
                     continue
                 try:
                     push_marker.write_text("1\n", encoding="utf-8")
-                except OSError:
-                    pass
+                except OSError as exc:
+                    print(f"dispatch: autopilot skipping push retry on {branch} (cannot write marker: {exc})",
+                          file=sys.stderr)
+                    continue
                 try:
                     handoff(root, branch, suppress_duplicate_block=True)
-                except Exception as exc:  # noqa: BLE001
+                except (Exception, SystemExit) as exc:  # noqa: BLE001
                     print(f"dispatch: autopilot push retry failed on {branch}: {exc}", file=sys.stderr)
                 handled += 1
             continue
@@ -4681,7 +4752,7 @@ def _autopilot_codex_handoffs(root: Path, *, dry_run: bool = False) -> int:
             continue
         try:
             rc = handoff(root, branch, suppress_duplicate_block=True)
-        except Exception as exc:  # noqa: BLE001
+        except (Exception, SystemExit) as exc:  # noqa: BLE001
             print(f"dispatch: autopilot handoff error on {branch}: {exc}", file=sys.stderr)
             try:
                 failed_marker.write_text(f"{exc}\n", encoding="utf-8")
@@ -4728,8 +4799,8 @@ def autopilot(root: Path, *, dry_run: bool = False, tidy: bool = False,
               tidy_hours: float = 24.0, purge_caches: bool = False) -> int:
     """Zero-LLM mechanical tick under `_ChainLock`: completed Codex review handoffs ->
     fresh `_remote_heads_scope` chain+drain -> optional interval-gated host-only tidy."""
-    if isinstance(tidy_hours, bool) or tidy_hours <= 0:
-        print(f"dispatch: --tidy-hours must be > 0, got {tidy_hours!r}", file=sys.stderr)
+    if isinstance(tidy_hours, bool) or not math.isfinite(tidy_hours) or tidy_hours <= 0:
+        print(f"dispatch: --tidy-hours must be a finite number > 0, got {tidy_hours!r}", file=sys.stderr)
         return 2
     try:
         with _ChainLock(root):
