@@ -20,6 +20,10 @@ import re
 import sys
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling import
+from check_review import readable  # noqa: E402
+
 LINK = re.compile(r"\[[^\]]+\]\(([^)]+)\)")          # markdown links
 BACKTICK = re.compile(r"`([^`]+\.[a-z]{1,5})`")      # `path/to/file.ext`
 POINTER = re.compile(r"`([^`]+?\.[a-z]{1,5})::([^`]*)`")  # `path/to/file.ext::symbol`
@@ -51,11 +55,11 @@ def anchor_budget_notes(root: Path) -> list[str]:
 
 def _candidates(text: str):
     for m in LINK.finditer(text):
-        yield m.group(1)
+        yield "link", m.group(1)
     for m in BACKTICK.finditer(text):
-        yield m.group(1)
+        yield "backtick", m.group(1)
     for m in POINTER.finditer(text):
-        yield m.group(1) + "::" + m.group(2)
+        yield "pointer", m.group(1) + "::" + m.group(2)
 
 
 def _is_local_path(ref: str, *, pointer: bool = False) -> bool:
@@ -70,7 +74,66 @@ def _is_local_path(ref: str, *, pointer: bool = False) -> bool:
     return "/" in ref or pointer
 
 
+def _contained(root_resolved: Path, target: Path) -> bool:
+    return target == root_resolved or root_resolved in target.parents
+
+
+def _resolve_target(root_resolved: Path, doc: Path, kind: str, ref_clean: str) -> tuple[Path | None, bool]:
+    """Return (resolved_target_or_None, escaped_root).
+    Markdown links resolve doc.parent-first then root; backticks/pointers resolve
+    doc.parent-first for explicit ./ or ../ and root-first otherwise."""
+    if ref_clean.startswith("/"):
+        return None, True
+    if kind == "link":
+        bases = [doc.parent, root_resolved]
+    elif ref_clean.startswith(("./", "../")):
+        bases = [doc.parent, root_resolved]
+    else:
+        bases = [root_resolved]
+    escaped = False
+    for base in bases:
+        try:
+            cand = (base / ref_clean).resolve()
+        except OSError:
+            continue
+        if not _contained(root_resolved, cand):
+            escaped = True
+            continue
+        if cand.exists():
+            return cand, False
+    return None, escaped
+
+
+def _python_definitions(tree: ast.AST) -> set[str]:
+    """Collect classes, functions, methods, and module/class-level constants."""
+    definitions: set[str] = set()
+
+    def visit(node: ast.AST, prefix: str = "", *, in_func: bool = False) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                qualified = prefix + child.name
+                definitions.add(qualified)
+                visit(child, qualified + ".", in_func=False)
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qualified = prefix + child.name
+                definitions.add(qualified)
+                visit(child, qualified + ".", in_func=True)
+            elif not in_func and isinstance(child, ast.Assign):
+                for tgt in child.targets:
+                    if isinstance(tgt, ast.Name):
+                        definitions.add(prefix + tgt.id)
+            elif not in_func and isinstance(child, ast.AnnAssign):
+                if isinstance(child.target, ast.Name):
+                    definitions.add(prefix + child.target.id)
+            else:
+                visit(child, prefix, in_func=in_func)
+
+    visit(tree)
+    return definitions
+
+
 def find_drift(root: Path) -> list[str]:
+    root_resolved = root.resolve()
     targets: list[Path] = []
     for d in SCAN_DIRS:
         # decision records are point-in-time documents — their code references
@@ -85,38 +148,30 @@ def find_drift(root: Path) -> list[str]:
     problems: list[str] = []
     for doc in targets:
         try:
-            text = doc.read_text(encoding="utf-8")
+            raw = doc.read_text(encoding="utf-8")
         except UnicodeDecodeError as exc:
             problems.append(f"{doc.relative_to(root)} -> not valid UTF-8: {exc}")
             continue
-        for ref in _candidates(text):
+        text = readable(raw)
+        for kind, ref in _candidates(text):
             ref_clean, _, symbol = ref.split("#", 1)[0].strip().partition("::")
             if not _is_local_path(ref_clean, pointer=bool(symbol)):
                 continue
-            # standard markdown: ./ and ../ are document-relative; bare paths
-            # keep the repo-root convention
-            base = doc.parent if ref_clean.startswith(("./", "../")) else root
-            target = (base / ref_clean).resolve()
-            if not target.exists():
+            target, escaped = _resolve_target(root_resolved, doc, kind, ref_clean)
+            if escaped and target is None:
+                problems.append(f"{doc.relative_to(root)} -> escapes repo root '{ref_clean}'")
+                continue
+            if target is None:
                 # a `*.local.*` file is a checkout's own, never shipped (the
                 # template_verify convention): absent is not drift; present, it is checked
                 if any('.local.' in part for part in Path(ref_clean).parts):
                     continue
                 problems.append(f"{doc.relative_to(root)} -> missing '{ref_clean}'")
             elif symbol and target.suffix == ".py":
-                name = symbol.split("(", 1)[0].strip()
+                name = symbol.split("(", 1)[0].split("[", 1)[0].strip()
                 try:
                     tree = ast.parse(target.read_text(encoding="utf-8"))
-                    definitions = set()
-                    def visit(node, prefix=""):
-                        for child in ast.iter_child_nodes(node):
-                            if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-                                qualified = prefix + child.name
-                                definitions.add(qualified)
-                                visit(child, qualified + ".")
-                            else:
-                                visit(child, prefix)
-                    visit(tree)
+                    definitions = _python_definitions(tree)
                     if name not in definitions:
                         problems.append(f"{doc.relative_to(root)} -> missing symbol '{name}' in '{ref_clean}'")
                 except (OSError, UnicodeError, SyntaxError) as exc:

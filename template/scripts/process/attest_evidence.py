@@ -225,13 +225,32 @@ def _changed(root: Path, base: str, head: str) -> list[str] | None:
     return [p for p in r.stdout.split("\0") if p] if r.returncode == 0 else None
 
 
+_CLAUSE_BREAK = re.compile(r"(?:[,;.:—–(]|\b(?:but|however|except|whereas)\b)", re.IGNORECASE)
+_NEGATED_GATE_MENTION = re.compile(
+    r"\b(?:does\s+not\s+(?:touch|edit|modify|change|alter)|"
+    r"doesn't\s+(?:touch|edit|modify|change|alter)|"
+    r"do\s+not\s+(?:touch|edit|modify|change|alter)|"
+    r"no\s+(?:changes?|edits?|modifications?)\s+(?:to|in)|"
+    r"without\s+(?:touching|editing|modifying|changing)|"
+    r"not\s+(?:touching|editing|modifying|changing|in)|"
+    r"touching\s+no|leaves?\s+|outside(?:\s+of)?)\s+(?:the\s+)?(?:[\w`./-]+\s+(?:or|and)\s+)*[`'\"]?$",
+    re.IGNORECASE,
+)
+
+
 def plan_names_gate_code(text: str) -> bool:
-    """Does plan prose name a gate path it may change? A token cited as `path:line`
-    or run as a command does not count; spellings (`./`, `/abs/…`, backslashes) are
-    normalized here, for plan text only — a diff's paths go to `is_gate_path` as is."""
+    """Does plan prose name a gate path it may change? A token cited as `path:line`,
+    run as a command, or explicitly negated in the same clause (`does not touch Makefile`,
+    `no changes to Makefile`, `outside Makefile`) does not count; spellings (`./`, `/abs/…`,
+    backslashes) are normalized here, for plan text only — a diff's paths go to
+    `is_gate_path` as is."""
     for line in text.splitlines():
         for m in _PATH_TOKEN.finditer(line):
-            if _RUN_BEFORE.search(line[:m.start()]):
+            prefix = line[:m.start()]
+            if _RUN_BEFORE.search(prefix):
+                continue
+            clause = _CLAUSE_BREAK.split(prefix)[-1]
+            if _NEGATED_GATE_MENTION.search(clause):
                 continue
             norm = re.sub(r"^(?:\./|/)+", "", m.group("path").replace("\\", "/"))
             parts = norm.split("/")

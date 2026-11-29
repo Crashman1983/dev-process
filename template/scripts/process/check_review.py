@@ -54,6 +54,7 @@ Pure stdlib. Owns the `REVIEW` grammar.
 from __future__ import annotations
 
 import functools
+import hashlib
 import os
 import re
 import subprocess
@@ -240,6 +241,9 @@ ARTIFACT_FIELDS = {"base", "head"}
 # never written (v2.52: a diff digest is a function of base and head — the
 # SHAs already name the reviewed change; `mode=delta` marked a delta bundle)
 LEGACY_FIELDS = {"diff", "mode"}
+# optional artifact fields written by attest.py next to base/head (v2.106 P10.2:
+# strict canonical diff digest surviving clean rebase + force-push)
+OPTIONAL_ARTIFACT_FIELDS = {"patch"}
 INDEP_TOKENS = {"bundle", "non-implementing", "cross-model", "single-family"}
 VERDICTS = {"pass", "block"}
 # tolerant of a leading list bullet and **bold**/_emphasis_ on the key, and of
@@ -278,6 +282,7 @@ def waiver_debt_notes(rel: str, text: str, pattern: re.Pattern[str],
                          f"'issue:' link")
     return notes
 GIT_SHA = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+PATCH_DIGEST = re.compile(r"^[0-9a-f]{32}$")
 
 # issue-ref grammar — owned here (core) so both this gate and the issue gate
 # read the same shapes; only these count as issue declarations
@@ -648,7 +653,7 @@ def parse_review_lines(text: str) -> tuple[list[tuple[int, dict]], list[tuple[in
         artifact = shape & ARTIFACT_FIELDS
         expected = REQUIRED | (ARTIFACT_FIELDS if artifact else set())
         if artifact:
-            expected |= shape & LEGACY_FIELDS
+            expected |= shape & (LEGACY_FIELDS | OPTIONAL_ARTIFACT_FIELDS)
         if "mode" in shape and fields["mode"] not in ("full", "delta"):
             errors.append((i, "mode must be full or delta"))
             continue
@@ -670,6 +675,9 @@ def parse_review_lines(text: str) -> tuple[list[tuple[int, dict]], list[tuple[in
                     bad = key
                     break
             if bad:
+                continue
+            if "patch" in shape and not PATCH_DIGEST.fullmatch(fields["patch"]):
+                errors.append((i, "patch must be a 32-character lowercase hex digest"))
                 continue
         # isascii guards unicode digits ("²"): isdigit() is True but int() raises
         if not (fields["tier"].isascii() and fields["tier"].isdigit()) or \
@@ -2112,7 +2120,8 @@ def round_gate_findings(root: Path, scope_base: str | None,
             continue
         blocks = sorted({int(f["round"]) for f in parsed_all
                          if f["verdict"] == "block" and work_key(f["work"]) in round_work_keys})
-        prior_blocks = [b for b in blocks if b < rnd]
+        merged_pass = last_merged_pass_round(compared.at_base, round_work_keys)
+        prior_blocks = [b for b in blocks if merged_pass < b < rnd]
         if len(prior_blocks) >= ROUND_CAP and not has_cap_owner_decision(all_texts, cap_work_ids):
             hard.append(
                 f"work {work} round {rnd}: {len(prior_blocks)} prior blocking round(s) "
@@ -2122,7 +2131,8 @@ def round_gate_findings(root: Path, scope_base: str | None,
                 f"journal (or attest with --exception)")
         if work.endswith("-plan") and rec["verdict"] == "pass" and rnd >= 2:
             block_set = set(blocks)
-            missing = [k for k in range(1, rnd) if k not in block_set]
+            min_round = merged_pass + 1
+            missing = [k for k in range(min_round, rnd) if k not in block_set]
             if missing:
                 hard.append(
                     f"work {work} round {rnd}: plan-review pass claims round {rnd} without "
@@ -2131,7 +2141,114 @@ def round_gate_findings(root: Path, scope_base: str | None,
     return hard, []
 
 
+def last_merged_pass_round(base_records: Iterable[dict], work_keys: set) -> int:
+    """Highest `round` of a `verdict=pass` record in `base_records` (which MUST come
+    exclusively from the integration ref) whose `work_key` is in `work_keys`, else 0.
+    Used to isolate phased-issue `ROUND_CAP` counts while keeping `round` strictly
+    monotonic across phases."""
+    rounds = [int(f["round"]) for f in base_records
+              if f.get("verdict") == "pass" and work_key(f["work"]) in work_keys]
+    return max(rounds) if rounds else 0
+
+
+def merged_pass_round(root: Path, work_keys: set) -> int:
+    """Read `last_merged_pass_round` exclusively from the integration ref's journal.
+    Fails closed to 0 when no integration ref exists or the journal cannot be read."""
+    try:
+        ref = integration_ref(root)
+    except GitReadError:
+        return 0
+    if not ref:
+        return 0
+    texts = record_texts(root, ("journal",), ref=ref)
+    if texts is None:
+        return 0
+    base_records = [f for _rel, text in texts for _ln, f in parse_review_lines(text)[0]]
+    return last_merged_pass_round(base_records, work_keys)
+
+
 BOOKKEEPING = ".process-work/"
+
+
+def _is_post_review_bookkeeping(rel: str) -> bool:
+    """Paths whose edits after a REVIEW do not invalidate the reviewed code diff:
+    `.process-work/`, `specs/<feature>/tasks.md`, top-level `NEWS*.md`/`CHANGELOG*.md`,
+    and `changelog.d/*`. Shared by `_unreviewed_at()` and `canonical_diff_digest()`."""
+    if rel.startswith(BOOKKEEPING):
+        return True
+    parts = rel.split("/")
+    if len(parts) == 3 and parts[0] == SPECS_DIR and parts[1] and parts[2] == "tasks.md":
+        return True
+    if len(parts) == 2 and parts[0] == "changelog.d" and bool(parts[1]):
+        return True
+    if len(parts) == 1:
+        if rel in ("NEWS.md", "CHANGELOG.md"):
+            return True
+        if (rel.startswith("NEWS-") or rel.startswith("CHANGELOG-")) and rel.endswith(".md"):
+            return True
+    return False
+
+
+_DIFF_INDEX_LINE = re.compile(rb"^index [0-9a-f]+\.\.[0-9a-f]+(?P<mode> [0-7]+)?(?P<eol>\r?\n)?$")
+_DIFF_HUNK_LINE = re.compile(rb"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?: .*)?(?P<eol>\r?\n)?$")
+
+
+def canonical_diff_digest(root: Path, base: str, tip: str) -> str | None:
+    """Strict 32-hex SHA-256 digest of the non-bookkeeping diff `base..tip` that survives
+    clean rebases without losing precision: preserves exact whitespace/indentation, file
+    modes, symlinks, new/delete headers and binary hunks, normalizing ONLY header blob-hash
+    pairs (`index <old>..<new>`) while keeping the mode suffix and hunk line-number headers
+    (`@@ -a,b +c,d @@`). Returns None if git cannot read the range."""
+    base_id = _commit_id(root, base)
+    tip_id = _commit_id(root, tip)
+    if not base_id or not tip_id:
+        return None
+    raw_names = _git_pure(root, (base_id, tip_id), "diff", "--name-only", "--no-renames",
+                          "--ignore-submodules=none", "-z", base_id, tip_id)
+    changed = _names(raw_names)
+    if changed is None:
+        return None
+    paths = sorted(p for p in changed if not _is_post_review_bookkeeping(p))
+    if not paths:
+        return hashlib.sha256(b"").hexdigest()[:32]
+    diff = _git_pure(root, (base_id, tip_id), "diff", "--binary", "--no-renames",
+                     "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+                     "-U3", base_id, tip_id, "--", *(f":(literal){p}" for p in paths))
+    if diff is None:
+        return None
+    h = hashlib.sha256()
+    in_header = False
+    in_binary = False
+    for line in diff.splitlines(keepends=True):
+        if line.startswith(b"diff --git "):
+            in_header = True
+            in_binary = False
+            h.update(line)
+            continue
+        if in_header:
+            if line.startswith(b"GIT binary patch"):
+                in_header = False
+                in_binary = True
+                h.update(line)
+                continue
+            m_idx = _DIFF_INDEX_LINE.match(line)
+            if m_idx:
+                h.update(b"index" + (m_idx.group("mode") or b"") + (m_idx.group("eol") or b"\n"))
+                continue
+            m_hunk = _DIFF_HUNK_LINE.match(line)
+            if m_hunk:
+                in_header = False
+                h.update(b"@@" + (m_hunk.group("eol") or b"\n"))
+                continue
+            h.update(line)
+            continue
+        if not in_binary:
+            m_hunk = _DIFF_HUNK_LINE.match(line)
+            if m_hunk:
+                h.update(b"@@" + (m_hunk.group("eol") or b"\n"))
+                continue
+        h.update(line)
+    return h.hexdigest()[:32]
 
 
 # --- the size of a review (v2.94 E3) ------------------------------------------------
@@ -2474,7 +2591,7 @@ def _unreviewed_at(root: Path, head: str, head_base: str, judged: str, integ: st
                                "--ignore-submodules=none", "-z", first, judged))
     if changed is None:
         return None
-    left = {p for p in changed | first_conflicted if not p.startswith(BOOKKEEPING)}
+    left = {p for p in changed | first_conflicted if not _is_post_review_bookkeeping(p)}
     if not left:
         return left
     at_tip = _entries(root, judged, left)
@@ -2535,7 +2652,8 @@ def _records_since_review(root: Path, rel: str, judged: str,
 
 
 def _history(root: Path, head: str, tip: str = "HEAD",
-             reviewed: tuple[tuple[str, str], ...] = (), base: str = "") -> History:
+             reviewed: tuple[tuple[str, str], ...] = (), base: str = "",
+             patch: str = "") -> History:
     """Step B of the review-gate teardown: what is pushed counts as reviewed
     where its content is a reviewed state, not where its history reads right.
 
@@ -2558,6 +2676,12 @@ def _history(root: Path, head: str, tip: str = "HEAD",
     keeps the branch's file where main had changed it or that throws the
     reviewed change away, evil merges.
 
+    When a reviewed branch was cleanly rebased and force-pushed so the old
+    pre-rebase `head` commit is absent on another clone, an optional `patch=`
+    strict canonical diff digest (`canonical_diff_digest`) proves equivalence
+    without relaxing whitespace, indentation, mode, symlink or binary fidelity
+    (and preserving the `_auto_merge` anti-evil-merge check on `train/*`).
+
     On the merge train's staging branch every carrier of this work is judged
     at its own branch tip, and every train merge must be git's own merge:
     what a train merge adds is the carrier's code (`late`) or another
@@ -2566,6 +2690,50 @@ def _history(root: Path, head: str, tip: str = "HEAD",
     error = History(git_error=True)
     head_id = _commit_id(root, head)
     if not head_id:
+        if patch and PATCH_DIGEST.fullmatch(patch):
+            tip_id = _commit_id(root, tip)
+            if not tip_id:
+                return error
+            try:
+                integ = _integration_ref(root, tip_id)
+            except GitReadError:
+                return error
+            if integ:
+                staging = tip == "HEAD" and (_git_bytes(root, "symbolic-ref", "--short", "-q", "HEAD") or b"") \
+                    .decode(errors="replace").strip().startswith("train/")
+                if staging:
+                    walk = _git_bytes(root, "rev-list", "--first-parent", "--parents", tip_id, f"^{integ}")
+                    if walk is None:
+                        return error
+                    chain = [ln.split() for ln in walk.decode(errors="replace").splitlines() if ln.strip()]
+                    if chain and all(len(c) == 3 for c in chain):
+                        carriers = []
+                        for c in chain:
+                            mb = _git_bytes(root, "merge-base", "--all", c[2], integ)
+                            met_c = mb.decode(errors="replace").split() if mb is not None else []
+                            if len(met_c) == 1 and canonical_diff_digest(root, met_c[0], c[2]) == patch:
+                                carriers.append(c)
+                        if carriers:
+                            fellow_p, carrier_own_p = [], set()
+                            for merge, first, second in chain:
+                                auto = _auto_merge(root, first, second)
+                                if auto is None:
+                                    return error
+                                added = _names(_git_pure(root, (auto[0], merge), "diff", "--name-only", "--no-renames",
+                                                         "--ignore-submodules=none", "-z", auto[0], merge))
+                                if added is None:
+                                    return error
+                                added = {p for p in added | auto[1] if not p.startswith(BOOKKEEPING)}
+                                if any(c[0] == merge for c in carriers):
+                                    carrier_own_p |= added
+                                elif added:
+                                    fellow_p.append((merge, frozenset(added)))
+                            return History(late=frozenset(carrier_own_p), fellow=tuple(fellow_p))
+                else:
+                    mb = _git_bytes(root, "merge-base", "--all", tip_id, integ)
+                    met = mb.decode(errors="replace").split() if mb is not None else []
+                    if len(met) == 1 and canonical_diff_digest(root, met[0], tip_id) == patch:
+                        return History()
         return History(shallow_missing=True) if is_shallow(root) else History(in_history=False)
     tip_id = _commit_id(root, tip)
     if not tip_id:
@@ -2621,10 +2789,11 @@ def _history(root: Path, head: str, tip: str = "HEAD",
 
 
 def _unreviewed_paths(root: Path, head: str, tip: str = "HEAD",
-                      reviewed: tuple[tuple[str, str], ...] = (), base: str = "") -> set[str] | None:
+                      reviewed: tuple[tuple[str, str], ...] = (), base: str = "",
+                      patch: str = "") -> set[str] | None:
     """Paths of code in `tip` that no review covers — None when git cannot
     tell (the merge train's boarding judges a branch by this)."""
-    h = _history(root, head, tip, reviewed=reviewed, base=base)
+    h = _history(root, head, tip, reviewed=reviewed, base=base, patch=patch)
     if h.git_error or h.shallow_missing or not h.in_history:
         return None  # not "nothing unreviewed": the review covers none of it
     return set(h.late).union(*(paths for _m, paths in h.fellow))
@@ -3103,7 +3272,8 @@ def stale_review(root: Path, passes: list[dict], ids: set[str], tier: int,
         return None
     reason = None
     for r in with_head:
-        verdict, why = decide(_history(root, r["head"], reviewed=reviewed, base=r.get("base") or ""), r["head"])
+        verdict, why = decide(_history(root, r["head"], reviewed=reviewed, base=r.get("base") or "",
+                                       patch=r.get("patch") or ""), r["head"])
         if verdict == "fresh":
             return None
         reason = why
@@ -3119,6 +3289,29 @@ def issues_on_integration(root: Path, limit: int = 2000) -> set[int]:
             return {number for message in out.decode(errors="replace").split("\0")
                     for number, _kind in _claims_in_message(message)}
     return set()
+
+
+def passed_issues_on_integration(root: Path) -> set[int]:
+    """Issue numbers that already carry a `verdict=pass` REVIEW record in the
+    journal at the integration ref (fail-closed empty set when unreadable).
+    Distinguishes phased-issue follow-ups from unreviewed merges."""
+    try:
+        ref = integration_ref(root)
+    except GitReadError:
+        return set()
+    if not ref:
+        return set()
+    texts = record_texts(root, ("journal",), ref=ref)
+    if texts is None:
+        return set()
+    out: set[int] = set()
+    for _rel, text in texts:
+        for _ln, f in parse_review_lines(text)[0]:
+            if f.get("verdict") == "pass":
+                k = work_key(f["work"])
+                if isinstance(k, tuple):
+                    out.add(k[1])
+    return out
 
 
 def declared_issue_numbers(text: str) -> list[int]:
@@ -3424,7 +3617,7 @@ def template_review_findings(root: Path, update: dict, passes: list[dict],
             else:  # AC-N2: a review of this update names why it stopped covering (review v2.75 r1/r2)
                 dropped.append(f"the REVIEW of {r['work']} at {r['head'][:12]} no longer covers it: {why}")
         if not any(_unreviewed_paths(root, r['head'], tip, _reviewed_heads(passes, tier, known),
-                                     r.get('base') or '') == set()
+                                     r.get('base') or '', r.get('patch') or '') == set()
                    for r in covering):
             findings.append(f'template update: tier {tier} REVIEW of the update range required for '
                             + ('the enforcement migration' if update['migration'] else
@@ -3707,6 +3900,7 @@ def check(root: Path) -> tuple[list[str], list[str]]:
         in_flight = {f"{PLANS_ACTIVE}/{p.name}" for p in active}
     phases.enter("stale_review")
     merged_issues = issues_on_integration(root)
+    merged_pass_issues = passed_issues_on_integration(root)
     if (root / PLANS_ACTIVE).is_dir():
         active_tier2 = 0
         active_dedated = slug_counts(p.stem for p in active)
@@ -3764,11 +3958,14 @@ def check(root: Path) -> tuple[list[str], list[str]]:
             # after the fact: a Tier 3 plan still active while commits claiming
             # its issue already sit on the integration branch was merged past
             # the process (a bypassed hook, a platform merge button) — hard,
-            # whatever this push carries: nothing else would ever see it
-            if (tier >= 3 and not _cleared(passes, ids, tier)
-                    and _plan_issue_numbers(text) & merged_issues):
+            # whatever this push carries: nothing else would ever see it.
+            # P10.1: if the integration branch already holds a `verdict=pass`
+            # REVIEW for that issue, earlier commits were a completed phase,
+            # not an unreviewed merge — let normal presence/stale checks run.
+            unreviewed_merged = (_plan_issue_numbers(text) & merged_issues) - merged_pass_issues
+            if tier >= 3 and not _cleared(passes, ids, tier) and unreviewed_merged:
                 hard.append(f"{rel}: tier {tier} work already merged — commits on the "
-                            f"integration branch claim #{sorted(_plan_issue_numbers(text) & merged_issues)[0]}"
+                            f"integration branch claim #{sorted(unreviewed_merged)[0]}"
                             f" — without a clearing REVIEW; review it now and attest, or record "
                             f"the exception with a 'review-waived:' line")
                 continue
