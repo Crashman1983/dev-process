@@ -119,6 +119,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from collections import Counter
@@ -3819,23 +3820,86 @@ def _queue_path(root: Path) -> Path:
     return _queue_dir(root) / QUEUE_FILE
 
 
+def _queue_file_read_only(root: Path) -> Path | None:
+    """Resolve the existing queue file without creating directories or migrating."""
+    base = common_dir(root) / DISPATCH_DIR
+    new = base / "queue" / QUEUE_FILE
+    if new.is_file():
+        return new
+    old = base / QUEUE_FILE
+    return old if old.is_file() else None
+
+
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _path_thread_lock(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_LOCKS[key] = lock
+        return lock
+
+
 class _FileLock:
-    """One writer at a time for whatever `path` guards (an exclusive flock on it)."""
+    """One writer at a time for whatever `path` guards (thread lock + OS file lock)."""
 
     def __init__(self, path: Path):
         self.path = path
         self.fh = None
+        self._tlock: threading.Lock | None = None
 
     def __enter__(self):
-        import fcntl
-        self.fh = open(self.path, "a+")
-        fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
+        tlock = _path_thread_lock(self.path)
+        tlock.acquire()
+        self._tlock = tlock
+        try:
+            self.fh = open(self.path, "a+b")
+            if os.name == "nt":
+                import msvcrt
+                self.fh.seek(0)
+                if self.fh.tell() == 0:
+                    self.fh.seek(0, os.SEEK_END)
+                    if self.fh.tell() == 0:
+                        self.fh.write(b"\0")
+                        self.fh.flush()
+                    self.fh.seek(0)
+                msvcrt.locking(self.fh.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
+        except Exception:
+            if self.fh is not None:
+                try:
+                    self.fh.close()
+                finally:
+                    self.fh = None
+            tlock.release()
+            self._tlock = None
+            raise
         return self
 
     def __exit__(self, *_exc):
-        import fcntl
-        fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
-        self.fh.close()
+        try:
+            if self.fh is not None:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        self.fh.seek(0)
+                        msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+                finally:
+                    self.fh.close()
+                    self.fh = None
+        finally:
+            if self._tlock is not None:
+                self._tlock.release()
+                self._tlock = None
 
 
 class _QueueLock(_FileLock):
@@ -3914,8 +3978,10 @@ def _valid_entry(e: object, root: Path | None = None) -> dict | None:
     return entry
 
 
-def queue_load(root: Path) -> list[dict]:
-    path = _queue_path(root)
+def queue_load(root: Path, *, read_only: bool = False) -> list[dict]:
+    path = _queue_file_read_only(root) if read_only else _queue_path(root)
+    if path is None:
+        return []
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except OSError:
@@ -3923,6 +3989,8 @@ def queue_load(root: Path) -> list[dict]:
     except ValueError:
         data = None
     if not isinstance(data, list):
+        if read_only:
+            return []
         aside = path.with_name(f"queue.corrupt-{time.time_ns()}-{os.getpid()}.json")
         path.replace(aside)
         print(f"dispatch: the queue was unreadable — kept as {aside.name}, starting empty", file=sys.stderr)
@@ -3931,7 +3999,8 @@ def queue_load(root: Path) -> list[dict]:
     for e in data:
         v = _valid_entry(e, root=root)
         if v is None:
-            print(f"dispatch: dropping an invalid queue line: {e!r}", file=sys.stderr)
+            if not read_only:
+                print(f"dispatch: dropping an invalid queue line: {e!r}", file=sys.stderr)
         else:
             out.append(v)
     return out
@@ -3939,7 +4008,7 @@ def queue_load(root: Path) -> list[dict]:
 
 def _queue_save(root: Path, entries: list[dict]) -> None:
     path = _queue_path(root)
-    tmp = path.with_name(f"queue.{os.getpid()}.tmp")
+    tmp = path.with_name(f"queue.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(entries, indent=2), encoding="utf-8")
     tmp.replace(path)
 
@@ -3949,6 +4018,110 @@ def _same_line(a: dict, b: dict) -> bool:
             and bool(a.get("plan_review")) == bool(b.get("plan_review"))
             and bool(a.get("warm")) == bool(b.get("warm"))
             and bool(a.get("fix")) == bool(b.get("fix")))
+
+
+def _is_strict_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _select_queue_index(entries: list[dict], *, index: int | None = None, issue: int | None = None,
+                        phase: str | None = None, plan_review: bool = False,
+                        warm: bool = False, fix: bool = False) -> tuple[int | None, str | None]:
+    """Resolve a single 0-based queue index fail-closed by 1-based --index or canonical key."""
+    if (index is None) == (issue is None):
+        return None, "pass exactly one of --index or --issue"
+    if index is not None:
+        if phase is not None or plan_review or warm or fix:
+            return None, "--index cannot be combined with --phase, --plan-review, --warm, or --fix"
+        if not _is_strict_int(index) or index < 1 or index > len(entries):
+            return None, f"queue index {index} out of range (1..{len(entries)})"
+        return index - 1, None
+    if not _is_strict_int(issue) or issue <= 0:
+        return None, f"--issue must be a positive integer, got {issue!r}"
+    if phase is None:
+        if plan_review or warm or fix:
+            return None, "--plan-review, --warm, and --fix require --phase"
+        matches = [i for i, e in enumerate(entries) if e["issue"] == issue]
+        if not matches:
+            return None, f"no queued entry for #{issue}"
+        if len(matches) > 1:
+            pos = ", ".join(str(i + 1) for i in matches)
+            return None, f"multiple queued entries for #{issue} (indices {pos}) — specify --phase or --index"
+        return matches[0], None
+    if phase not in (*PHASES, "build"):
+        return None, f"unknown phase {phase!r}"
+    norm_phase, norm_warm = _normalize_phase_warm(phase, bool(warm))
+    if norm_warm and norm_phase != "execute":
+        return None, "--warm is only valid with `--phase execute` or `--phase build`"
+    if fix and (norm_phase != "execute" or norm_warm):
+        return None, "--fix is only valid with non-warm `--phase execute`"
+    if plan_review and norm_phase != "review":
+        return None, "--plan-review is only valid with `--phase review`"
+    target = {"issue": issue, "phase": norm_phase, "plan_review": bool(plan_review),
+              "warm": norm_warm, "fix": bool(fix)}
+    matches = [i for i, e in enumerate(entries) if _same_line(e, target)]
+    if not matches:
+        return None, f"no matching queued entry for #{issue} {norm_phase}"
+    if len(matches) > 1:
+        pos = ", ".join(str(i + 1) for i in matches)
+        return None, f"duplicate queued entries for #{issue} {norm_phase} (indices {pos}) — use --index"
+    return matches[0], None
+
+
+def queue_drop(root: Path, *, index: int | None = None, issue: int | None = None,
+               phase: str | None = None, plan_review: bool = False,
+               warm: bool = False, fix: bool = False) -> int:
+    """Remove one matching line from queue.json under _QueueLock; exit 2 if missing/ambiguous."""
+    with _QueueLock(root):
+        entries = queue_load(root)
+        idx, why = _select_queue_index(entries, index=index, issue=issue, phase=phase,
+                                       plan_review=plan_review, warm=warm, fix=fix)
+        if why is not None or idx is None:
+            print(f"dispatch: queue drop failed — {why}", file=sys.stderr)
+            return 2
+        removed = entries.pop(idx)
+        _queue_save(root, entries)
+    print(f"dispatch: dropped #{removed['issue']} {removed['phase']} from queue")
+    return 0
+
+
+def queue_move(root: Path, *, index: int | None = None, issue: int | None = None,
+               phase: str | None = None, plan_review: bool = False,
+               warm: bool = False, fix: bool = False,
+               to: int | None = None, delta: int | None = None) -> int:
+    """Move one matching line in queue.json to 1-based --to or by --delta under _QueueLock."""
+    if (to is None) == (delta is None):
+        print("dispatch: queue move failed — pass exactly one of --to or --delta", file=sys.stderr)
+        return 2
+    if to is not None and (not _is_strict_int(to) or to < 1):
+        print(f"dispatch: queue move failed — --to must be >= 1, got {to!r}", file=sys.stderr)
+        return 2
+    if delta is not None and (not _is_strict_int(delta) or delta == 0):
+        print(f"dispatch: queue move failed — --delta must be a non-zero integer, got {delta!r}", file=sys.stderr)
+        return 2
+    with _QueueLock(root):
+        entries = queue_load(root)
+        idx, why = _select_queue_index(entries, index=index, issue=issue, phase=phase,
+                                       plan_review=plan_review, warm=warm, fix=fix)
+        if why is not None or idx is None:
+            print(f"dispatch: queue move failed — {why}", file=sys.stderr)
+            return 2
+        if to is not None:
+            if to > len(entries):
+                print(f"dispatch: queue move failed — --to {to} out of range (1..{len(entries)})",
+                      file=sys.stderr)
+                return 2
+            dest = to - 1
+        else:
+            assert delta is not None
+            dest = max(0, min(len(entries) - 1, idx + delta))
+        entry = entries[idx]
+        if dest != idx:
+            entries.pop(idx)
+            entries.insert(dest, entry)
+            _queue_save(root, entries)
+    print(f"dispatch: #{entry['issue']} {entry['phase']} is at queue position {dest + 1}")
+    return 0
 
 
 def _needs_track(root: Path, issue: int, settings: dict) -> bool:
@@ -5031,7 +5204,26 @@ def main(argv: list[str]) -> int:
                     help="committed repo-relative reference path for the worker (repeatable)")
     qa.add_argument("--track", help="the issue's track, passed to start")
     qa.add_argument("--over-wip", metavar="REASON", help="passed to start: over the track's limit, with this reason")
-    qsub.add_parser("list")
+    ql = qsub.add_parser("list")
+    ql.add_argument("--json", dest="as_json", action="store_true", help="print the queue as JSON")
+    for qname, qhelp in (("drop", "remove one matching entry from queue.json"),
+                         ("move", "reorder one matching entry in queue.json")):
+        qp = qsub.add_parser(qname, help=qhelp)
+        qsel = qp.add_mutually_exclusive_group(required=True)
+        qsel.add_argument("--index", type=int, help="1-based position in queue.json")
+        qsel.add_argument("--issue", type=int, help="issue number")
+        qp.add_argument("--phase", choices=(*PHASES, "build"),
+                        help="with --issue: disambiguate by phase")
+        qp.add_argument("--plan-review", action="store_true",
+                        help="with --issue --phase review: match a plan review entry")
+        qp.add_argument("--warm", action="store_true",
+                        help="with --issue --phase execute|build: match a warm build entry")
+        qp.add_argument("--fix", action="store_true",
+                        help="with --issue --phase execute: match a fix-cell entry")
+        if qname == "move":
+            qdest = qp.add_mutually_exclusive_group(required=True)
+            qdest.add_argument("--to", type=int, help="1-based target position")
+            qdest.add_argument("--delta", type=int, help="relative non-zero offset (e.g. --delta=-1)")
     sub.add_parser("drain")
     po = sub.add_parser("policy")
     po.add_argument("--harness", choices=HARNESSES)
@@ -5066,13 +5258,27 @@ def main(argv: list[str]) -> int:
         return autopilot(root, dry_run=a.dry_run, tidy=a.tidy, tidy_hours=a.tidy_hours,
                          purge_caches=a.purge_caches)
     if a.command == "queue":
+        if a.queue_command == "drop":
+            return queue_drop(root, index=a.index, issue=a.issue, phase=a.phase,
+                              plan_review=a.plan_review, warm=a.warm, fix=a.fix)
+        if a.queue_command == "move":
+            return queue_move(root, index=a.index, issue=a.issue, phase=a.phase,
+                              plan_review=a.plan_review, warm=a.warm, fix=a.fix,
+                              to=a.to, delta=a.delta)
         if a.queue_command == "add":
             queue_add(root, issue=a.issue, phase=a.phase, tier=a.tier, branch=a.branch,
                       plan_review=a.plan_review and a.phase == "review", harness=a.harness, cls=a.cls,
                       track=a.track, over_wip=a.over_wip, warm=a.warm, fix=a.fix,
                       brief=a.brief, refs=a.refs)
-        for e in queue_load(root):
+            entries = queue_load(root, read_only=True)
+        else:
+            entries = queue_load(root, read_only=True)
+            if a.as_json:
+                print(json.dumps(entries, indent=2))
+                return 0
+        for e in entries:
             print(f"#{e['issue']} {e['phase']}"
+                  + (" (plan-review)" if e.get("plan_review") else "")
                   + (" (warm)" if e.get("warm") else "")
                   + (" (fix)" if e.get("fix") else "")
                   + (f" tier {e['tier']}" if e.get("tier") is not None else "")
