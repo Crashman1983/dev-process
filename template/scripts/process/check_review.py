@@ -409,6 +409,41 @@ DECISION_LINE = re.compile(_RECORD_LEAD + r"[*_]*DECISION[*_]*[ \t]+\d{4}-\d{2}-
 # — what a `review-waived:` line stands on (required_records, #282)
 OWNER_DECISION = re.compile(_RECORD_LEAD + r"[*_]*DECISION[*_]*[ \t]+\d{4}-\d{2}-\d{2}[ \t]+owner\b",
                             re.MULTILINE)
+# an owner's override written by `attest.py --exception`: `REVIEW-EXCEPTION work=<id> round=<r>: …`
+REVIEW_EXCEPTION_LINE = re.compile(
+    _RECORD_LEAD + r"REVIEW-EXCEPTION[ \t]+work=(?P<work>(?!<)(?!TODO\b)[^\s:]+)[ \t]+round=(?P<round>\d+):",
+    re.MULTILINE)
+_CAP_TAG = re.compile(r"\bround-cap\b", re.IGNORECASE)
+_CAP_WORK = re.compile(r"\bwork=(?P<work>[\w#./-]+)|(?<![\w/])#(?P<num>\d+)\b")
+
+
+def review_exceptions(texts: list[str]) -> set[tuple[str, int]]:
+    """(_verdict_key(work), round) of every REVIEW-EXCEPTION line in `texts` (readable)."""
+    out: set[tuple[str, int]] = set()
+    for text in texts:
+        for m in REVIEW_EXCEPTION_LINE.finditer(readable(text)):
+            out.add((_verdict_key(m.group("work")), int(m.group("round"))))
+    return out
+
+
+def has_cap_owner_decision(texts: list[str], work_ids: set[str]) -> bool:
+    """True when `texts` carries a dated `DECISION <date> owner:` line bound to the round cap
+    and to one of `work_ids` (`round-cap` + `work=<id>` or `#<N>` on the same line, readable).
+    General planning decisions (`D0`–`D3`) do not satisfy the cap (#449)."""
+    want = {work_key(w) for w in work_ids if w}
+    if not want:
+        return False
+    for text in texts:
+        for line in readable(text).splitlines():
+            if not (OWNER_DECISION.match(line) and _CAP_TAG.search(line)):
+                continue
+            for m in _CAP_WORK.finditer(line):
+                token = m.group("work") or m.group("num")
+                if token and work_key(token) in want:
+                    return True
+    return False
+
+
 # a reasoned way past one evidence rule of attest.py (#225, attest_evidence.py):
 # `skipped <kind> work=<id>: <reason>` — a record like REFUTE, so one appended
 # after the plan rides the attestation as REFUTE lines do (`records_only`);
@@ -1237,7 +1272,7 @@ CANONICAL_DIFF = (
 
 
 def delta_commands(root: Path, base: str, head: str, *, binary: bool = True,
-                   names: bool = False) -> list[tuple[str, ...]] | None:
+                   names: bool = False, stat: bool = False) -> list[tuple[str, ...]] | None:
     """Own first-parent commits plus merge resolutions, never the imported side."""
     ancestors = _git_bytes(root, "rev-list", "--first-parent", head)
     if ancestors is None or base.encode() not in ancestors.splitlines():
@@ -1248,7 +1283,9 @@ def delta_commands(root: Path, base: str, head: str, *, binary: bool = True,
     flags = [a for a in CANONICAL_DIFF if binary or a not in ("--binary", "--full-index")]
     index = flags.index("diff")
     config, options = flags[:index], flags[index + 1:]
-    if names:
+    if stat:
+        options = ["--stat=200", "--no-renames", "--no-ext-diff", "--no-textconv"]
+    elif names:
         options = ["--name-status", "-z", "--no-renames", "--no-ext-diff", "--no-textconv"]
     commands = []
     for commit in commits.decode().splitlines():
@@ -1272,8 +1309,8 @@ def delta_commands(root: Path, base: str, head: str, *, binary: bool = True,
 
 
 def delta_diff(root: Path, base: str, head: str, *, binary: bool = True,
-               names: bool = False) -> bytes | None:
-    commands = delta_commands(root, base, head, binary=binary, names=names)
+               names: bool = False, stat: bool = False) -> bytes | None:
+    commands = delta_commands(root, base, head, binary=binary, names=names, stat=stat)
     if commands is None:
         return None
     parts = []
@@ -1691,16 +1728,29 @@ IN_FLIGHT_UNKNOWN = ("git could not list the paths this push carries (`git diff 
 # latest verdict per work id counts (highest round; an equal round goes to
 # the block), read from the commits of the pushed range, never the worktree.
 
-def latest_verdicts(records: list[dict]) -> dict[str, dict]:
+def _verdict_key(work):
+    """Canonical string key for a REVIEW work id: `#<n>` for issue refs (`42`, `#42`,
+    `owner/repo#42`), `slug:<work>` for slugs; pre-normalized non-string keys (e.g.
+    `tidy.py`'s tuples) pass through unchanged so sorting/equality never crashes."""
+    if not isinstance(work, str):
+        return work
+    k = work_key(work)
+    return f"#{k[1]}" if isinstance(k, tuple) else f"slug:{k}"
+
+
+def latest_verdicts(records: list[dict], *, canonical: bool = False) -> dict:
     """The REVIEW record that stands per work id: the highest round; on
     equal rounds a block wins. `round` is the only order a line carries
     (shards have no global sequence), and an equal-round pair only exists
-    where two reviews ran in parallel — there failing closed is right."""
-    standing: dict[str, dict] = {}
+    where two reviews ran in parallel — there failing closed is right.
+    With `canonical=True`, string keys are normalized via `_verdict_key` so
+    `42` and `#42` merge into one work (P1.8)."""
+    standing: dict = {}
     for fields in records:
-        current = standing.get(fields["work"])
+        key = _verdict_key(fields["work"]) if canonical else fields["work"]
+        current = standing.get(key)
         if current is None or _verdict_rank(fields) > _verdict_rank(current):
-            standing[fields["work"]] = fields
+            standing[key] = fields
     return standing
 
 
@@ -1868,11 +1918,11 @@ def pushed_work_ids(root: Path, records: list[dict], in_flight: set[str] | None,
     return carried
 
 
-def _blocks(located: list[tuple[str, dict]]) -> dict[str, tuple[str, dict]]:
+def _blocks(located: list[tuple[str, dict]], *, canonical: bool = False) -> dict[str, tuple[str, dict]]:
     """(location, record) of the block that stands per work — `latest_verdicts` over the list."""
     where = {id(fields): loc for loc, fields in located}
     return {work: (where[id(rec)], rec)
-            for work, rec in latest_verdicts([fields for _loc, fields in located]).items()
+            for work, rec in latest_verdicts([fields for _loc, fields in located], canonical=canonical).items()
             if rec["verdict"] == "block"}
 
 
@@ -1939,10 +1989,10 @@ def standing_block_findings(root: Path, tip: str = "HEAD", *, remote_sha: str | 
     if remote_sha is not None and GIT_SHA.fullmatch(remote_sha) and not remote_sha.strip("0"):
         # the remote has no such ref: this push creates main and carries its
         # whole history, so every work standing blocked at the tip is carried
-        return [f"work {work}: the latest REVIEW is verdict=block (round {rec['round']}, "
+        return [f"work {rec['work']}: the latest REVIEW is verdict=block (round {rec['round']}, "
                 f"{loc}) and this push creates the integration branch with that work — a "
                 f"later round with verdict=pass has to clear it before the merge"
-                for work, (loc, rec) in sorted(_blocks(at_tip).items())]
+                for _key, (loc, rec) in sorted(_blocks(at_tip, canonical=True).items())]
     if remote_sha is None:
         try:
             base, bases = merge_base(root, tip, strict=True), integration_refs(root)
@@ -1956,14 +2006,14 @@ def standing_block_findings(root: Path, tip: str = "HEAD", *, remote_sha: str | 
             base = common.decode().strip() if common else None
         bases = (f"the remote SHA {remote_sha or '(empty)'}",)
     if base is None:
-        if remote_sha is None and not _blocks(at_tip):
+        if remote_sha is None and not _blocks(at_tip, canonical=True):
             return []
         return [f"cannot determine the pushed range of {tip}: none of {', '.join(bases)} "
                 f"resolves, and without the range neither the blocks it held nor the commit "
                 f"that claims a work can be read — fetch the remote, then push again"]
     try:
         compared = range_records(root, base, tip)
-        standing = _blocks(at_tip + _history_blocks(compared, root, tip))
+        standing = _blocks(at_tip + _history_blocks(compared, root, tip), canonical=True)
         if not standing:
             return []
         in_flight = paths_in_flight(root, tip, base=base, strict=True)
@@ -1984,10 +2034,78 @@ def standing_block_findings(root: Path, tip: str = "HEAD", *, remote_sha: str | 
         if claimed & _plan_issue_numbers(text):
             unique = dedated[DATE_PREFIX.sub("", plan_stem(rel))] == 1
             carried |= _plan_work_ids(plan_stem(rel), text, include_dedated=unique)
-    return [f"work {work}: the latest REVIEW is verdict=block (round {rec['round']}, "
+    carried_keys = {_verdict_key(w) for w in carried}
+    return [f"work {rec['work']}: the latest REVIEW is verdict=block (round {rec['round']}, "
             f"{loc}) and this push carries that work — a later round with "
             f"verdict=pass has to clear it before the merge"
-            for work, (loc, rec) in sorted(standing.items()) if work in carried]
+            for key, (loc, rec) in sorted(standing.items()) if key in carried_keys]
+
+
+# #449: after three distinct blocking rounds on a work, starting a further round
+# requires a cap-bound owner decision (`DECISION <YYYY-MM-DD> owner: round-cap
+# work=<id> …`) or an explicit `REVIEW-EXCEPTION`.
+ROUND_CAP = 3
+
+
+def round_gate_findings(root: Path, scope_base: str | None,
+                        all_records: list[tuple[int, dict]],
+                        all_texts: list[str]) -> tuple[list[str], list[str]]:
+    """(#449 P1.4, P1.6) Check newly added REVIEW records in `scope_base..HEAD` for:
+    1. Round-cap: a record whose round follows `ROUND_CAP` (3) or more distinct prior
+       blocking rounds for that work requires a cap-bound owner decision or REVIEW-EXCEPTION.
+    2. Plan-review chain: a `work=<id>-plan` pass claiming `round >= 2` requires every
+       prior round `1 .. round-1` to be attested as `verdict=block` (or REVIEW-EXCEPTION).
+    Scoped strictly to `range_records(root, scope_base, "HEAD").added` so historical
+    records already on the integration branch never break (`migration: false`)."""
+    if scope_base is None:
+        if any(int(f["round"]) >= 2 for _ln, f in all_records):
+            return [], ["round-cap and plan-review round chain not checked: no integration base "
+                        "to bound added REVIEW records"]
+        return [], []
+    try:
+        compared = range_records(root, scope_base, "HEAD")
+    except GitReadError as exc:
+        return [f"cannot check pushed REVIEW rounds: {exc}"], []
+    if not compared.added:
+        return [], []
+    exceptions = review_exceptions(all_texts)
+    parsed_all = [f for _ln, f in all_records]
+    hard: list[str] = []
+    for rec in compared.added:
+        work = rec["work"]
+        rnd = int(rec["round"])
+        wkey = _verdict_key(work)
+        if work.endswith("-plan"):
+            base_work = work[:-len("-plan")]
+            round_work_keys = {work_key(work)}
+            cap_work_ids = {work} | (expand_work(root, {base_work})[0] if base_work else set())
+            exc_keys = {wkey}
+        else:
+            expanded_ids, _ = expand_work(root, {work})
+            round_work_keys = {work_key(i) for i in expanded_ids}
+            cap_work_ids = expanded_ids
+            exc_keys = {_verdict_key(i) for i in expanded_ids}
+        if any((ek, rnd) in exceptions for ek in exc_keys):
+            continue
+        blocks = sorted({int(f["round"]) for f in parsed_all
+                         if f["verdict"] == "block" and work_key(f["work"]) in round_work_keys})
+        prior_blocks = [b for b in blocks if b < rnd]
+        if len(prior_blocks) >= ROUND_CAP and not has_cap_owner_decision(all_texts, cap_work_ids):
+            hard.append(
+                f"work {work} round {rnd}: {len(prior_blocks)} prior blocking round(s) "
+                f"({', '.join(map(str, prior_blocks))}) reached the {ROUND_CAP}-round cap "
+                f"without a cap-bound owner decision — record "
+                f"`DECISION <YYYY-MM-DD> owner: round-cap work={work} …` in the plan or "
+                f"journal (or attest with --exception)")
+        if work.endswith("-plan") and rec["verdict"] == "pass" and rnd >= 2:
+            block_set = set(blocks)
+            missing = [k for k in range(1, rnd) if k not in block_set]
+            if missing:
+                hard.append(
+                    f"work {work} round {rnd}: plan-review pass claims round {rnd} without "
+                    f"attested blocking round(s) {', '.join(map(str, missing))} — attest every "
+                    f"prior plan-review block first (or record a REVIEW-EXCEPTION)")
+    return hard, []
 
 
 BOOKKEEPING = ".process-work/"
@@ -3353,7 +3471,8 @@ def check(root: Path) -> tuple[list[str], list[str]]:
         located += [(rel, lineno, f) for lineno, f in records]
     # a fence open at end of file reads every later declaration as quoted —
     # hard where a gate reads it now, a note on archived history (#250)
-    for rel, text in record_texts(root) or []:
+    all_record_texts = record_texts(root) or []
+    for rel, text in all_record_texts:
         if Path(rel).name.startswith("design-"):
             continue  # a design document declares nothing the gates read
         problem = unclosed_fence_problem(text)
@@ -3720,6 +3839,13 @@ def check(root: Path) -> tuple[list[str], list[str]]:
     phases.enter("standing_block")
     for finding in standing_block_findings(root, refuse_unreadable=False):
         presence(finding)
+
+    if base_error is None:
+        phases.enter("round_gates")
+        rg_hard, rg_soft = round_gate_findings(
+            root, scope_base, all_records, [text for _rel, text in all_record_texts])
+        hard.extend(rg_hard)
+        soft.extend(rg_soft)
 
     phases.enter("unhomed")
     hard.extend(_unhomed_plans(root))

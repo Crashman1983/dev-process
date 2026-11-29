@@ -1952,3 +1952,65 @@ def test_a_plan_that_reads_two_ways_is_hard(render, tmp_path, rel):
         p.write_text("# Plan\n\ntier: 1\n\n" + tail, encoding="utf-8")
         r = _run(out)
         assert r.returncode == 1 and f"{rel}: {needle}" in r.stdout, r.stdout
+
+
+# --- v2.104 (#449): round-cap and plan-review chain on pushed records (migration: false) ---
+
+def test_round_cap_and_plan_chain_enforced_only_on_newly_pushed_records(render, tmp_path):
+    """P1.4 & P1.6: historical round-4 and unattested plan-review round-2 records already on
+    `main` stay green (migration: false), while newly pushed ones fail unless unlocked by a
+    cap-bound owner decision or REVIEW-EXCEPTION."""
+    out = render(tmp_path, {"project_name": "demo"})
+    _git(out, "init", "-q", "-b", "main")
+    _git(out, "config", "user.email", "t@example.com")
+    _git(out, "config", "user.name", "Test")
+    jdir = out / ".process-work/journal"
+    jdir.mkdir(parents=True, exist_ok=True)
+    # historical violations already on main must remain green
+    (jdir / "2026-01-01.md").write_text(
+        "REVIEW work=legacy tier=2 reviewer=r model=m independence=bundle,non-implementing verdict=block round=1\n"
+        "REVIEW work=legacy tier=2 reviewer=r model=m independence=bundle,non-implementing verdict=block round=2\n"
+        "REVIEW work=legacy tier=2 reviewer=r model=m independence=bundle,non-implementing verdict=block round=3\n"
+        "REVIEW work=legacy tier=2 reviewer=r model=m independence=bundle,non-implementing verdict=pass round=4\n"
+        "REVIEW work=old-plan tier=2 reviewer=r model=m independence=bundle,non-implementing verdict=pass round=2\n"
+    )
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "base with legacy history")
+    _git(out, "checkout", "-q", "-b", "feat")
+    (out / "a.txt").write_text("ok\n")
+    _git(out, "add", "a.txt")
+    _git(out, "commit", "-q", "-m", "feat: touch")
+    assert _run(out).returncode == 0  # legacy history on main stays green
+
+    # new round-4 without cap-bound owner decision -> hard fail
+    shard = jdir / "2026-11-28.md"
+    shard.write_text(
+        "REVIEW work=42 tier=1 reviewer=r model=m independence=bundle,non-implementing verdict=block round=1\n"
+        "REVIEW work=42 tier=1 reviewer=r model=m independence=bundle,non-implementing verdict=block round=2\n"
+        "REVIEW work=42 tier=1 reviewer=r model=m independence=bundle,non-implementing verdict=block round=3\n"
+        "REVIEW work=42 tier=1 reviewer=r model=m independence=bundle,non-implementing verdict=pass round=4\n"
+    )
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "docs: add round 4")
+    r_cap = _run(out)
+    assert r_cap.returncode == 1 and "3-round cap" in r_cap.stdout, r_cap.stdout
+
+    # adding cap-bound owner decision clears it
+    shard.write_text(shard.read_text() + "DECISION 2026-11-28 owner: round-cap work=42 continue\n")
+    _git(out, "commit", "-qam", "docs: owner cap decision")
+    assert _run(out).returncode == 0
+
+    # new plan-review pass round=2 without attested round=1 block -> hard fail
+    shard.write_text(
+        shard.read_text()
+        + "REVIEW work=77-plan tier=1 reviewer=r model=m independence=bundle,non-implementing verdict=pass round=2\n"
+    )
+    _git(out, "commit", "-qam", "docs: unattested plan pass r2")
+    r_plan = _run(out)
+    assert r_plan.returncode == 1 and "without attested blocking round(s) 1" in r_plan.stdout, r_plan.stdout
+
+    # REVIEW-EXCEPTION overrides it
+    shard.write_text(shard.read_text() + "REVIEW-EXCEPTION work=77-plan round=2: owner override\n")
+    _git(out, "commit", "-qam", "docs: exception")
+    assert _run(out).returncode == 0
+

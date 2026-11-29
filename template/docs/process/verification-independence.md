@@ -209,7 +209,12 @@ verdict of a second model family alike: its `block` is a claim the score
 decides (downstream: a project rule let a Codex block stop a plan pass whose
 findings scored 75 and below). Never a block: what a linter, type checker
 or the test suite catches, a quality wish no rule or criterion asks for, a
-change the plan intends. From the second blocked
+change the plan intends. A plan for a static or structural guard (AST pin,
+import ban, writer inventory) names the bypass classes it closes as a closed
+list: a finding outside that list without a reachable production path in the
+diff, or a failure scenario that rests only on a hypothetical future edit
+("a future writer could …"), is a residual (`minor`), never a block. From the
+second blocked
 round of the work the fix session — a fresh one, on the model the policy
 names for the tier's plan phase — decides *increment vs. rebuild the owning
 layer* and records it in the plan before the next round as
@@ -218,9 +223,14 @@ every blocked round after the first (mandatory rule 4; `attest.py` asks for
 them); a `rebuild` gets a new plan review before the code changes. That is
 not an owner question. After the third blocking round the owner
 decides once — merge with named residuals, cut scope, or rebuild — and the
-decision covers the rest of the work: a later round goes back to the owner
-only when the decision's premise no longer holds (downstream: one feature,
-eight rounds, six owner decisions, and the rebuild came after round four).
+decision covers the rest of the work: record it as
+`DECISION <YYYY-MM-DD> owner: round-cap work=<id> …` in the plan or journal
+(`attest.py` and `check_review.py` refuse a further round without it or an
+explicit `--exception`), and go back to the owner on a later round only when
+the decision's premise no longer holds (downstream: one feature, eight
+rounds, six owner decisions, and the rebuild came after round four). Every
+prior blocking round of a plan review is attested in the journal before a
+later plan-review pass can claim `round >= 2`.
 A project's `review.local.md` may tighten the cap — never the score
 threshold; it keeps the one decision per cap, not one per round.
 

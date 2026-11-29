@@ -1448,3 +1448,21 @@ def test_follow_up_issues_are_grouped_by_cause_in_one_owner(render, tmp_path):
     assert ("grouped by cause, one issue per cause — `refute.md` (\"What happens with the findings\") "
             "owns that rule") in discovered
     assert "not one issue per finding" not in module  # a pointer, not a copy
+
+
+def test_p15_static_guard_closed_bypass_list_is_synced_across_docs_and_bundle(render, tmp_path):
+    """P1.5 (#449 AC-2, AC-3): static/structural guard closed bypass list and no hypothetical
+    future-edit blockers stay synchronized across verification-independence.md, review-checklist.md,
+    .claude/commands/review.md and make_review_bundle.py:BLOCK_RULE."""
+    out = render(tmp_path, {"project_name": "demo"})
+    vi = _flat(out / "docs/process/verification-independence.md")
+    checklist = _flat(out / "docs/process/review-checklist.md")
+    review = _flat(out / ".claude/commands/review.md")
+    bundle = " ".join(re.sub(r'"\s*\n\s*"', "", (out / "scripts/process/make_review_bundle.py").read_text()).split())
+    block_rule = bundle.split("BLOCK_RULE = (", 1)[1].split("DELTA_ROUND_RULE", 1)[0]
+    for name, text in (("verification-independence", vi), ("review-checklist", checklist),
+                       ("review", review), ("BLOCK_RULE", block_rule)):
+        assert "closed list" in text, name
+        assert "a future writer could" in text, name
+        assert "never a block" in text, name
+

@@ -119,8 +119,11 @@ from check_review import (  # noqa: E402  (one owner for grammar, digest, record
     BOOKKEEPING,
     COST_LINE,
     JOURNAL_DIR,
+    REVIEW_REPORTS,
+    ROUND_CAP,
     TELEMETRY_MODULE,
     full_round_base_problem,
+    has_cap_owner_decision,
     integration_targets,
     PLAN_KINDS,
     PLANS_ARCHIVE,
@@ -131,6 +134,7 @@ from check_review import (  # noqa: E402  (one owner for grammar, digest, record
     _unfenced,
     branch_issue,
     plan_stem,
+    report_header,
     SPEC_PLAN,
     SPECS_DIR,
     DATE_PREFIX,
@@ -406,16 +410,38 @@ def uncommitted_blocks(args, root: Path, journal_dir: Path, records: list) -> li
     return out
 
 
-def round_problems(args, root: Path, journal_dir: Path, records: list | None = None
-                   ) -> tuple[int, list[str], list[str]]:
+def _report_claimed_rounds(snap) -> list[int]:
+    """Integer rounds >= 1 claimed in the `round:` header of any report file in `snap`."""
+    if snap is None:
+        return []
+    out: list[int] = []
+    for f in snap.files:
+        if not (f.rel.startswith(REVIEW_REPORTS + "/") and f.data is not None):
+            continue
+        hdr = report_header(f.data.decode("utf-8", errors="replace"))
+        for val in hdr.get("round", []):
+            m = re.fullmatch(r"r?(\d+)", val.strip(), re.IGNORECASE)
+            if m and int(m.group(1)) >= 1:
+                out.append(int(m.group(1)))
+    return out
+
+
+def round_problems(args, root: Path, journal_dir: Path, records: list | None = None,
+                   *, snapshot=None) -> tuple[int, list[str], list[str]]:
     """(the round to write, notes, refusals). A claim above the count and a
     missing cause are bookkeeping about a review that already ran — notes, since
     a refusal there cost a whole mechanical round downstream and caught nothing.
     A claim below the last blocked round is refused: written as the count, a late
     pass of an old round would outrank the blocks recorded since (refutation).
+    (#449) A plan-review pass claiming round >= 2 (via --round or report header)
+    is refused before any silent downgrade unless every prior round 1..r-1 is
+    attested as a block. After `ROUND_CAP` (3) distinct prior blocking rounds,
+    starting a further round requires a cap-bound owner decision (`DECISION
+    <YYYY-MM-DD> owner: round-cap work=<id> …`).
     The blocks are those of `records` (T0, D-1), else the worktree's (D-7)."""
     texts = _texts(root, journal_dir, records)
-    mine = {work_key(w) for w in round_ids(args, root, records)}
+    rids = round_ids(args, root, records)
+    mine = {work_key(w) for w in rids}
     # distinct rounds, not lines: several reviewers (lenses) of one round each
     # write their block line — that is one round (observed downstream: 21
     # duplicated block lines would have over-counted)
@@ -426,6 +452,24 @@ def round_problems(args, root: Path, journal_dir: Path, records: list | None = N
     last = blocks[-1] if blocks else None
     notes: list[str] = []
     refusals: list[str] = []
+    # P1.6 (#449): check plan-review pass predecessor chain BEFORE silently downgrading --round
+    plan_chain_refused = False
+    if getattr(args, "plan_review", False) and getattr(args, "verdict", "") == "pass":
+        claimed_plan = [r for r in _report_claimed_rounds(snapshot) if r >= 2]
+        if args.round_ is not None and str(args.round_).isdigit() and int(args.round_) >= 2:
+            claimed_plan.append(int(args.round_))
+        if counted >= 2:
+            claimed_plan.append(counted)
+        if claimed_plan:
+            target_r = max(claimed_plan)
+            missing_prior = [k for k in range(1, target_r) if k not in set(blocks)]
+            if missing_prior:
+                plan_chain_refused = True
+                refusals.append(
+                    f"plan-review pass for work={args.work} claims round {target_r}, but prior "
+                    f"blocking round(s) {', '.join(map(str, missing_prior))} are not attested in "
+                    f"the journal — attest every prior plan-review block first (or override with "
+                    f"--exception)")
     claimed = str(args.round_) if args.round_ is not None else str(counted)
     # the next round, or another reviewer (lens) of the round that just blocked
     allowed = {str(counted)} | ({str(last)} if last is not None else set())
@@ -437,12 +481,28 @@ def round_problems(args, root: Path, journal_dir: Path, records: list | None = N
             + (f" (or {last}, for another reviewer of that round)" if last is not None else "")
             + "; a verdict on an older round no longer stands against the blocks since — "
             "review the current head")
-    elif claimed not in allowed:
+    elif claimed not in allowed and not plan_chain_refused:
         notes.append(
             f"round {args.round_} claimed, but {len(blocks)} blocking round(s) are recorded for "
             f"work={args.work} — written as round {counted}"
             + (f" (pass --round {last} for another reviewer of that round)" if last is not None else "")
             + "; a re-check after a pass or a rebase keeps the round")
+    # P1.4 (#449): after ROUND_CAP (3) distinct prior blocking rounds, starting a new round
+    # (written > those blocks; a second lens on round 3 or gap rounds [1, 3] remain allowed)
+    # requires a cap-bound owner decision in the snapshot/plan/journal
+    prior_blocks = [b for b in blocks if b < written]
+    if len(prior_blocks) >= ROUND_CAP:
+        if getattr(args, "plan_review", False):
+            plain = args.work.removesuffix("-plan")
+            cap_ids = {args.work} | round_ids(argparse.Namespace(work=plain), root, records)
+        else:
+            cap_ids = set(rids)
+        if not has_cap_owner_decision(texts, cap_ids):
+            refusals.append(
+                f"work={args.work} has {len(prior_blocks)} prior blocking round(s) "
+                f"({', '.join(map(str, prior_blocks))}) — reached the {ROUND_CAP}-round cap; "
+                f"record `DECISION <YYYY-MM-DD> owner: round-cap work={args.work} …` in the "
+                f"plan or journal before starting round {written} (or override with --exception)")
     # a cause is read as rendered: a quoted example or a commented line is no cause
     causes = {int(m.group("round")) for t in texts for m in ROOT_CAUSE.finditer(readable(t))
               if work_key(m.group("work")) in mine}
@@ -976,7 +1036,8 @@ def main() -> int:
                   "the tree); replace it by the file or directory itself"]:
             print(f"  - {p}", file=sys.stderr)
         return 1
-    counted, round_notes, round_issues = round_problems(args, root, journal_dir, records)
+    counted, round_notes, round_issues = round_problems(
+        args, root, journal_dir, records, snapshot=snap)
     round_issues += work_problems(args, root, records)  # an owner exception overrides it too
     args.round_ = counted
     line, problems = build_line(args, root, journal_dir, rng)
@@ -1015,11 +1076,13 @@ def main() -> int:
         for p in problems:
             print(f"  - {p}", file=sys.stderr)
         return 1
+    total_blocks = (len({r for r, _line in block_lines(args, root, journal_dir, records)} | {counted})
+                    if args.verdict == "block" else 0)
     print(line)
     if args.dry_run:
         print(f"attest: dry run — would append to {target.relative_to(root) if target.is_relative_to(root) else target}")
         _fix_streak_notes(root, args.verdict)
-        _block_notes(args, written=False)
+        _block_notes(args, written=False, total_blocks=total_blocks)
         return 0
     # what the evidence check read is what this attestation writes: the checked bytes,
     # never a fresh read after the validation (R4 TOCTOU)
@@ -1046,7 +1109,7 @@ def main() -> int:
         return 1
     print(f"attest: appended to {_shown(root, target)}")
     _fix_streak_notes(root, args.verdict)
-    _block_notes(args, written=True)
+    _block_notes(args, written=True, total_blocks=total_blocks)
     if args.commit:
         print(f"attest: committed: {message}")
     elif staged:
@@ -1054,11 +1117,20 @@ def main() -> int:
     return 0
 
 
-def _block_notes(args, *, written: bool) -> None:
+def _block_notes(args, *, written: bool, total_blocks: int = 0) -> None:
     """What a code review's block leaves the fix to record (#332): the round the
     ROOT-CAUSE (and from the second block the REPLAN) line names, and, once the block is
-    written, what the pass will ask. A plan review owes neither."""
-    if args.verdict != "block" or args.plan_review:
+    written, what the pass will ask. A plan review owes neither. Once a work reaches
+    `ROUND_CAP` (3) blocking rounds, both code and plan reviews warn that the next
+    round requires a cap-bound owner decision (#449)."""
+    if args.verdict != "block":
+        return
+    if total_blocks >= ROUND_CAP:
+        print(f"attest: note — work={args.work} reached {total_blocks} blocking round(s) "
+              f"(round-cap={ROUND_CAP}): before starting the next round, get an owner decision "
+              f"and record `DECISION <YYYY-MM-DD> owner: round-cap work={args.work} …` in the "
+              f"plan or journal", file=sys.stderr)
+    if args.plan_review:
         return
     r = args.round_
     if not written:
