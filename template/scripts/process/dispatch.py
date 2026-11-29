@@ -1615,7 +1615,10 @@ TOKEN_FIELDS = ("output_tokens", "input_tokens", "cache_read_input_tokens", "cac
 USAGE_TOKENS = re.compile(r'"(' + "|".join(TOKEN_FIELDS) + r')":\s*(\d+)')
 _EXTRA_USAGE_KEYS = ("prompt_tokens", "completion_tokens", "cached_input_tokens", "cached_tokens")
 _USAGE_LINE_RE = re.compile(r'"(' + "|".join((*TOKEN_FIELDS, *_EXTRA_USAGE_KEYS)) + r')":\s*\d+')
-_SKIPPED_DETAIL_DICTS = frozenset({"prompt_tokens_details", "completion_tokens_details"})
+_SKIPPED_DETAIL_DICTS = frozenset({
+    "prompt_tokens_details", "completion_tokens_details",
+    "input_tokens_details", "output_tokens_details",
+})
 _USAGE_CACHE: dict[tuple[str, int, int], tuple[list[tuple], list[float | None]]] = {}
 _USAGE_CACHE_MAX = 2048
 
@@ -1796,8 +1799,12 @@ def _usage_events(data: object) -> list[dict[str, int]]:
             if "cache_read_input_tokens" not in got:
                 cached = node.get("cached_input_tokens")
                 if not _is_nonneg_int(cached):
-                    pdet = node.get("prompt_tokens_details")
-                    cached = pdet.get("cached_tokens") if isinstance(pdet, dict) else None
+                    for dkey in ("prompt_tokens_details", "input_tokens_details"):
+                        pdet = node.get(dkey)
+                        cand = pdet.get("cached_tokens") if isinstance(pdet, dict) else None
+                        if _is_nonneg_int(cand):
+                            cached = cand
+                            break
                 if _is_nonneg_int(cached):
                     got["cache_read_input_tokens"] = cached
                     if "input_tokens" in got:
@@ -1870,6 +1877,9 @@ def _parse_transcript_file(f: str) -> tuple[list[tuple], list[float | None]] | N
                 continue
             usage_rows.append(("opaque", n_line, None, None, None, UNKNOWN_MODEL, [usage]))
             continue
+        evs = _usage_events(data)
+        if not evs:
+            continue
         t = _timestamp(data.get("timestamp")) if isinstance(data, dict) else None
         message = data.get("message") if isinstance(data, dict) else None
         model = message.get("model") if isinstance(message, dict) else None
@@ -1878,7 +1888,7 @@ def _parse_transcript_file(f: str) -> tuple[list[tuple], list[float | None]] | N
             model = top_model if (isinstance(top_model, str) and top_model and not top_model.startswith("<")) else UNKNOWN_MODEL
         mid = message.get("id") if isinstance(message, dict) else None
         req_id = data.get("requestId") if isinstance(data, dict) else None
-        usage_rows.append(("json", n_line, t, mid if isinstance(mid, str) else None, req_id, model, _usage_events(data)))
+        usage_rows.append(("json", n_line, t, mid if isinstance(mid, str) else None, req_id, model, evs))
     if len(_USAGE_CACHE) >= _USAGE_CACHE_MAX:
         _USAGE_CACHE.clear()
     _USAGE_CACHE[key] = (usage_rows, compact_ts)

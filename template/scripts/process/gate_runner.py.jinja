@@ -612,12 +612,29 @@ def _stamp_context(root: Path, active: list[str], gates: dict, local: dict,
     local_hashes = _local_config_hashes(root)
     if local_hashes is None:
         return None
+    # Hash active local `command` gate scripts (catches edits to gitignored local gate
+    # scripts — v2.105 refute BUG 2) and fail closed on active `exec` local gates.
+    local_scripts: list[tuple[str, str]] = []
+    for name in active:
+        meta = local.get(name)
+        if not meta:
+            continue
+        if meta.get("exec"):
+            return None
+        cmd = gates[name][1]
+        if len(cmd) < 2:
+            return None
+        try:
+            digest = hashlib.sha256((root / cmd[1]).read_bytes()).hexdigest()
+        except OSError:
+            return None
+        local_scripts.append((name, digest))
     is_integration, _ = check_review.integration_push(env, root)
     targets = sorted(check_review.push_targets(env))
     ref_names = set(check_review.integration_refs(root))
     if base_name:
         ref_names.add(base_name)
-    refs = {r: (_git_run(root, "rev-parse", "--verify", "--quiet", f"{r}^{{commit}}") or "")
+    refs = {r: (_git_run(root, "rev-parse", "--verify", "--quiet", r + "^{commit}") or "")
             for r in sorted(ref_names)}
     shallow_path = common / "shallow"
     shallow = None
@@ -639,6 +656,7 @@ def _stamp_context(root: Path, active: list[str], gates: dict, local: dict,
         "refs": refs,
         "shallow": shallow,
         "local_configs": local_hashes,
+        "local_scripts": local_scripts,
         "active": [(n, gates[n][1], local.get(n)) for n in active],
         "modes": {n: modes.get(n, {}) for n in active},
         "anchor_budget": env.get("ANCHOR_LINE_BUDGET", ""),
@@ -667,9 +685,14 @@ def _stamp_write(store: Path, key: str, head: str, branch: str, mode_label: str)
         finally:
             os.close(fd)
         os.replace(tmp, store / key)
+        def _mtime(p: Path) -> float:
+            try:
+                return p.stat().st_mtime
+            except OSError:
+                return 0.0
         entries = sorted(
             (p for p in store.iterdir() if p.is_file() and not p.name.startswith(".")),
-            key=lambda p: p.stat().st_mtime,
+            key=_mtime,
             reverse=True,
         )
         for old in entries[STAMP_MAX:]:
