@@ -105,4 +105,11 @@ def test_pinned_middle_decisions_survive_slicing(render, tmp_path):
     assert "d10 [pinned]" in text and "d12 [pinned]" in text
     assert "d24 " in text and "d8 " not in text
     assert "13 earlier/middle decisions in the plan" in text
+    # boundary pinned indices [16, 17] still fill all 12 slots and put divider at the actual gap
+    lines_b = [f"- DECISION 2026-11-28 owner: b{i}{' [pinned]' if i in (16, 17) else ''} — because\n"
+               for i in range(25)]
+    (d / "2026-11-28-panel.md").write_text("# P\n\ntier: 2\nissue: #12\n\n## Decisions\n" + "".join(lines_b))
+    text_b = _run(out).stdout
+    assert "13 earlier/middle decisions in the plan" in text_b
+    assert text_b.index("b1 ") < text_b.index("13 earlier/middle") < text_b.index("b16 [pinned]") < text_b.index("b17 [pinned]")
 

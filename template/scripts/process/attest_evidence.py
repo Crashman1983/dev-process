@@ -1725,16 +1725,21 @@ _REGEX_AFTER = set("(,=:[!&|?{};+-*%<>~^") | {"", "return", "typeof", "case", "i
 _WORD = re.compile(r"[\w$]+")
 
 
-def _code_only(text: str) -> str:
+_LINE_BREAKS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+
+
+def _code_only(text: str, *, keep_interpolations: bool = False) -> str:
     """`text` with the insides of strings, template literals, regex literals and comments
-    blanked (newlines kept, a template's backticks kept), so a bracket there is no bracket.
-    Simple rules: a regex literal starts after an operator or keyword and ends on its line;
-    a `${…}` counts braces only."""
+    blanked (all line-break characters kept so `splitlines()` indices match 1-to-1, a
+    template's backticks kept), so a bracket there is no bracket. Simple rules: a regex
+    literal starts after an operator or keyword and ends on its line; a `${…}` counts
+    braces only. With `keep_interpolations=True`, executable `${…}` expressions inside
+    template literals stay unblanked so runtime skips inside them remain visible."""
     out, n, i, prev = list(text), len(text), 0, ""
 
     def blank(a: int, b: int) -> None:
         for k in range(a, min(b, n)):
-            if out[k] != "\n":
+            if out[k] not in _LINE_BREAKS:
                 out[k] = " "
 
     while i < n:
@@ -1756,16 +1761,21 @@ def _code_only(text: str) -> str:
             blank(i, j + 1 if j < n and text[j] == c else j)
             i, prev = j + 1 if j < n and text[j] == c else j, "a"
         elif c == "`":
-            j, depth = i + 1, 0
+            j, depth, seg = i + 1, 0, i + 1
             while j < n and (depth or text[j] != "`"):
                 if not depth and text[j] == "\\":
                     j += 1
                 elif not depth and text.startswith("${", j):
+                    if keep_interpolations:
+                        blank(seg, j)
                     depth, j = 1, j + 1
                 elif depth and text[j] in "{}":
                     depth += 1 if text[j] == "{" else -1
+                    if keep_interpolations and depth == 0:
+                        seg = j + 1
                 j += 1
-            blank(i + 1, j)
+            if not (keep_interpolations and depth):
+                blank(seg if keep_interpolations else i + 1, j)
             i, prev = j + 1, "a"
         elif c == "/" and prev in _REGEX_AFTER and prev != "<" and not text.startswith("/>", i):
             # `</tag>` and `<X />` are JSX, never a regex literal (refute v2.86)
@@ -1868,11 +1878,12 @@ def _other_status(text: str, file: str, name: str, rules: dict) -> str | None:
     """None: `file` declares the test `name` (`_declares_test`) and no skip marker stands on
     its attribute lines, its declaring line, its body up to the next declaration, or a setup
     of the file, nor (JS/TS) does it sit inside a skipped suite (`_skipped_suites`); else why
-    not. Raw lines, plain line rules — no JavaScript is parsed beyond bracket nesting.
-    Named residuals: a string whose text is a whole test call (`"it('x')"`) declares `x`; a
-    test inside a block comment whose lines start with neither `*` nor `//` still counts; a
-    skip word inside a string counts as a skip (fail-closed); whether an `.each` row yields
-    the exact name is not checked (`_each_title_matches`)."""
+    not. Raw lines for non-JS languages; JS/TS blanks strings/comments via `_code_only`
+    (keeping executable `${…}` interpolations). Named residuals: a string whose text is a
+    whole test call (`"it('x')"`) declares `x`; a test inside a block comment whose lines
+    start with neither `*` nor `//` still counts; for non-JS languages a skip word inside a
+    string counts as a skip (fail-closed); whether an `.each` row yields the exact name is
+    not checked (`_each_title_matches`)."""
     if file.lower().endswith(_NOT_CODE) or not any(fnmatch.fnmatchcase(file, g) for g in rules["test_files"]):
         return (f"{file} is no test file this project declares (test_files: review_evidence in "
                 f"model-policy.json)")
@@ -1889,7 +1900,9 @@ def _other_status(text: str, file: str, name: str, rules: dict) -> str | None:
                 f"`@Test`/`#[test]` function)")
 
     is_js = file.lower().endswith(_JS)
-    skip_lines = _code_only(text).splitlines() if is_js else lines
+    skip_lines = _code_only(text, keep_interpolations=True).splitlines() if is_js else lines
+    if len(skip_lines) != len(lines):
+        skip_lines = lines  # fail closed if line splitting ever disagrees
 
     def span(i: int) -> list[str]:
         # the attribute lines right above, the declaring line (an `.each` opener's line, so

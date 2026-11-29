@@ -100,31 +100,32 @@ def _inline_overlays(root: Path, docs: tuple[str, ...]) -> list[str]:
 
 
 def _slice_decisions(decisions: list[str], limit: int = MAX_DECISIONS) -> tuple[list[str], list[str], int]:
-    """(head+pinned decisions, tail decisions, omitted count) within `limit` slots.
+    """(before-gap decisions, after-gap decisions, omitted count) within `limit` slots.
     When `len(decisions) > limit`, preserves up to 4 middle `[pinned]` decisions, early
     architectural decisions at the start (at least 2, up to 4 - len(pinned)), and the
-    most recent decisions at the end — deduplicated in original order."""
+    most recent decisions at the end — always filling `limit` distinct slots in original
+    order and placing the omission divider at the largest index gap."""
     n = len(decisions)
     if n <= limit:
         return list(decisions), [], 0
     mid_pinned = [i for i in range(2, max(2, n - 6)) if "[pinned]" in decisions[i].lower()][:4]
     head_count = max(2, 4 - len(mid_pinned))
-    head_idx = list(range(min(head_count, n)))
-    mid_pinned = [i for i in mid_pinned if i >= len(head_idx)]
-    tail_budget = max(0, limit - len(head_idx) - len(mid_pinned))
-    tail_start = max(len(head_idx), n - tail_budget)
-    tail_idx = list(range(tail_start, n))
-    mid_pinned = [i for i in mid_pinned if i < (tail_idx[0] if tail_idx else n)]
-    # top up tail if pinned overlapped tail_start so total stays == limit
-    while len(head_idx) + len(mid_pinned) + len(tail_idx) < limit and tail_idx and tail_idx[0] > len(head_idx):
-        prev = tail_idx[0] - 1
-        if prev not in mid_pinned:
-            tail_idx.insert(0, prev)
-        else:
+    selected: set[int] = set(range(min(head_count, n))) | {i for i in mid_pinned if i < n}
+    for idx in range(n - 1, -1, -1):
+        if len(selected) >= limit:
             break
-    top = [decisions[i] for i in sorted(set(head_idx) | set(mid_pinned))]
-    bottom = [decisions[i] for i in tail_idx]
-    omitted = n - len(top) - len(bottom)
+        selected.add(idx)
+    ordered = sorted(selected)
+    # split at the largest non-adjacent gap so the omission line sits where items are missing
+    split = next((k for k in range(1, len(ordered)) if ordered[k] - ordered[k - 1] > 1), len(ordered))
+    best_gap = 0
+    for k in range(1, len(ordered)):
+        gap = ordered[k] - ordered[k - 1] - 1
+        if gap > best_gap:
+            best_gap, split = gap, k
+    top = [decisions[i] for i in ordered[:split]]
+    bottom = [decisions[i] for i in ordered[split:]]
+    omitted = n - len(ordered)
     return top, bottom, omitted
 
 

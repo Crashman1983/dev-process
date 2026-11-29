@@ -469,7 +469,7 @@ def old_state_files(root: Path, state_days: int = DEFAULT_STATE_DAYS) -> list[st
     merged_remote = _git(root, "branch", "-r", "--merged", base)
     if None in (wt_raw, unmerged_local, unmerged_remote, merged_local, merged_remote):
         return []  # fail closed on any git error
-    protected: set[str] = {"main", "master"}
+    protected: set[str] = {"main", "master", base.split("/", 1)[-1].replace("/", "-")}
     cur = _git(root, "symbolic-ref", "--short", "HEAD")
     if cur and cur.strip():
         protected.add(cur.strip().replace("/", "-"))

@@ -1461,6 +1461,7 @@ def test_p23_done_report_filter_and_all_reports_flag(render, tmp_path, monkeypat
     workers = {r["worker"] for r in t["reports"]}
     assert workers == {"recent-done", "old-blocked", "main"}
     assert t["historical_done_count"] == 1
+    assert tower.build(out, sections=["reports"])["reports"] == t["reports"]
 
     t_all = tower.build(out, all_reports=True)
     assert len(t_all["reports"]) == 4 and t_all["historical_done_count"] == 0

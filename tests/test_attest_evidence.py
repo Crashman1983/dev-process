@@ -389,14 +389,15 @@ OTHER_CASES = [
     ("it.runIf(c)", "web/a.test.ts", 'it.runIf(isMac())("opens the dock", () => {})\n', "opens the dock", None),
     ("a template matching a substring", "web/a.test.ts", 'it.each([[2]])("adds %d", (n) => {})\n',
      "it adds 2 twice", "declares no test"),
-    # strings are read raw (v2.79 fix round 1): a string whose text is a whole test call declares
-    # (a named residual), a skip word inside a string is a skip (fail-closed)
+    # v2.104 P1.8: JS/TS skip scan reads `_code_only(..., keep_interpolations=True)` so string
+    # literals containing `.skip`/`.todo` (like test titles or table cells) are not false-positived
+    # as skipped, while regex/U+2028/interpolations stay fail-closed (non-JS languages stay raw).
     ("a call in a string", "web/a.test.ts", "const rows = [[\"it('ghost')\"]]\nit.each(rows)(\"row %s\", (r) => {})\n",
      "ghost", None),
     ("a skip word in a title", "web/a.test.ts", 'it("handles .skip flags", () => {})\n', "handles .skip flags",
-     "skip"),
+     None),
     ("a skip word in a cell", "web/a.test.ts", 'it.each([["state.todo"]])("reads %s", (k) => {})\n',
-     "reads state.todo", "skip"),
+     "reads state.todo", None),
     # #300: vitest's own file name
     ("vitest file", "web/a.vitest.ts", 'it("shows the banner", () => {})\n', "shows the banner", None),
     # v2.79 fix round 1: the title literal directly follows the keyword chain, in call or space form
@@ -1744,7 +1745,10 @@ def test_an_earlier_works_journal_record_on_main_relieves_nothing(repo, earlier)
 
 
 def test_replan_is_owed_per_follow_up_block_in_the_plan(repo):
-    _append(repo, PLAN_FILE, "skipped class-test work=widget: this test pins the REPLAN row", commit="docs: skip")
+    _append(repo, PLAN_FILE,
+            "skipped class-test work=widget: this test pins the REPLAN row",
+            "DECISION 2026-09-10 owner: round-cap work=widget this test pins the REPLAN row",
+            commit="docs: skip")
     _append(repo, SHARD, _review("widget", 1))
     r = _pass(repo)
     assert r.returncode == 0, r.stderr  # one block: no follow-up yet
@@ -3076,14 +3080,20 @@ def test_423_a_loop_title_proves_its_criterion_end_to_end(repo):
     assert r.returncode == 0, r.stderr
 
 
-def test_p18_js_skip_in_string_literal_allowed_while_real_skip_and_rust_lifetime_refused(mod):
-    """P1.8: `_other_status` applies `_code_only()` to JS/TS only, so a string literal naming
-    `it.skip` does not false-positive, a real JS `it.skip` still refuses, and a Rust test
-    with lifetime `'a` followed by `todo!()` stays fail-closed."""
+def test_p18_js_skip_in_string_literal_allowed_while_real_skip_and_rust_lifetime_refused(ev_mod):
+    """P1.8: `_other_status` applies `_code_only()` to JS/TS only (preserving linebreaks and
+    executable `${...}` interpolations), so a string literal naming `it.skip` does not
+    false-positive, a real JS `it.skip` or `${this.skip()}` still refuses, lone `\\r`/`\\x0c`
+    never crashes, and a Rust test with lifetime `'a` followed by `todo!()` stays fail-closed."""
+    mod, _out = ev_mod
     js_string = 'it("detects skip marker", () => {\n  expect(sample).toContain("it.skip");\n});\n'
     js_real = 'it.skip("skipped test", () => {\n  expect(1).toBe(1);\n});\n'
+    js_tmpl_exec = 'it("tmpl exec", () => {\n  const x = `${this.skip()}`;\n  expect(x).toBeDefined();\n});\n'
+    js_cr = 'it("cr test", () => {\n  const s = "a\rb\x0cc";\n  expect(s).toBeTruthy();\n});\n'
     rust_lifetime = "#[test]\nfn parses_ref() {\n    let _s: &'a str = x;\n    todo!();\n}\n"
     assert mod._other_status(js_string, "web/a.test.ts", "detects skip marker", mod.DEFAULTS) is None
     assert mod._other_status(js_real, "web/a.test.ts", "skipped test", mod.DEFAULTS) is not None
+    assert mod._other_status(js_tmpl_exec, "web/a.test.ts", "tmpl exec", mod.DEFAULTS) is not None
+    assert mod._other_status(js_cr, "web/a.test.ts", "cr test", mod.DEFAULTS) is None
     assert mod._other_status(rust_lifetime, "src/lib.rs", "parses_ref", mod.DEFAULTS) is not None
 

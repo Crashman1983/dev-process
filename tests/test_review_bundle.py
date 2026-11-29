@@ -2379,18 +2379,21 @@ def test_plan_review_bundle_slims_checklist_drops_code_warnings_and_omits_added_
     assert "REVIEW_ARTIFACT base=" in text
     assert "**REFUTE WARNING:**" not in text
     assert "## UI evidence" not in text
+    checklist_part = text.split("## What a review checks", 1)[1].split(
+        "## Product frame (judge direction against this)", 1)[0]
     for heading in ("## Does the declared tier hold?", "## Decisions",
                     "## Product frame", "## Specification quality"):
-        assert heading in text, heading
-    assert "**Plan decides:**" in text and "- In a plan review:" in text
-    assert "## Definition of Done" not in text.split("## Product frame", 1)[0]
-    assert "(bundled above — new file, diff hunks omitted)" in text
+        assert heading in checklist_part, heading
+    assert "**Plan decides:**" in checklist_part and "- In a plan review:" in checklist_part
+    assert "## Definition of Done" not in checklist_part
+    assert "plan-review checklist:" in checklist_part
+    assert "duplicate diff hunks skipped:" in text
     assert text.count("UNIQUE_PLAN_LINE") == 1  # bundled once, not duplicated as `+` diff
 
     # dirty worktree on the plan keeps diff hunks
     plan.write_text(plan.read_text() + "\nUNCOMMITTED_EDIT\n")
     dirty_text = _bundle(out, "--base", "main", "--plan-review").stdout
-    assert "(bundled above — new file, diff hunks omitted)" not in dirty_text
+    assert "duplicate diff hunks skipped:" not in dirty_text
     assert "+UNIQUE_PLAN_LINE" in dirty_text
     plan.write_text("# Plan\n\ntier: 3\nissue: #55\n\nUNIQUE_PLAN_LINE\n")
 
@@ -2400,6 +2403,18 @@ def test_plan_review_bundle_slims_checklist_drops_code_warnings_and_omits_added_
     _git(out, "commit", "-qam", "docs: fix plan r2")
     delta_text = _bundle(out, "--base", "main", "--plan-review", "--since", r1).stdout
     assert "+ROUND2_FIX_LINE" in delta_text
+
+    # modified (`M`) plan committed on main keeps its diff hunks on a full bundle
+    _git(out, "checkout", "-q", "main")
+    (plans / "2026-11-20-existing.md").write_text("# Existing\n\ntier: 2\nissue: #56\n\nOLD_LINE\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "docs: seed existing plan on main")
+    _git(out, "checkout", "-q", "-b", "mod-plan")
+    (plans / "2026-11-20-existing.md").write_text("# Existing\n\ntier: 2\nissue: #56\n\nMODIFIED_LINE\n")
+    _git(out, "commit", "-qam", "docs: modify existing plan")
+    mod_text = _bundle(out, "--base", "main", "--plan-review").stdout
+    assert "duplicate diff hunks skipped:" not in mod_text
+    assert "+MODIFIED_LINE" in mod_text
 
 
 def test_round_cap_warning_appears_after_three_blocks(render, tmp_path):
@@ -2419,7 +2434,8 @@ def test_round_cap_warning_appears_after_three_blocks(render, tmp_path):
 
 def test_since_warns_on_missing_fix_round_records_and_strict_records_blocks(render, tmp_path):
     """P1.7 (D1): `--since` on Tier 2+ code bundles warns via attest_evidence when a blocked
-    round lacks ROOT-CAUSE/class-test, and `--strict-records` fails with exit 1."""
+    round lacks ROOT-CAUSE/class-test, and `--strict-records` fails with exit 1 only when
+    the bundle preamble itself carries the warning (not when quoted in the diff/plan)."""
     out = render(tmp_path, {"project_name": "d", "modules": {}})
     _seed_repo(out)
     r1 = _git(out, "rev-parse", "HEAD").stdout.strip()
@@ -2436,10 +2452,12 @@ def test_since_warns_on_missing_fix_round_records_and_strict_records_blocks(rend
     r_strict = _run(out, "--skip-preflight", "--base", "main", "--since", r1, "--strict-records")
     assert r_strict.returncode == 1 and "strict-records" in r_strict.stderr
 
-    # skipping class-test clears the warning via the single owner (attest_evidence)
+    # skipping class-test clears the warning; quoting the marker in the plan must not false-trigger
     plan = out / ".process-work/plans/2026-07-09-widget.md"
-    plan.write_text(plan.read_text() + "\nskipped class-test work=9: test-only scenario\n")
+    plan.write_text(plan.read_text() + "\nNote: mentions **MISSING RECORD WARNING:** in prose.\n"
+                    "skipped class-test work=9: test-only scenario\n")
     _git(out, "commit", "-qam", "docs: skip class-test")
     r_ok = _run(out, "--skip-preflight", "--base", "main", "--since", r1, "--strict-records")
-    assert r_ok.returncode == 0 and "**MISSING RECORD WARNING:**" not in r_ok.stdout
+    assert r_ok.returncode == 0
+    assert "**MISSING RECORD WARNING:**" not in r_ok.stdout.split("\n## The binding rules (kernel)\n", 1)[0]
 
