@@ -414,7 +414,8 @@ REVIEW_EXCEPTION_LINE = re.compile(
     _RECORD_LEAD + r"REVIEW-EXCEPTION[ \t]+work=(?P<work>(?!<)(?!TODO\b)[^\s:]+)[ \t]+round=(?P<round>\d+):",
     re.MULTILINE)
 _CAP_TAG = re.compile(r"\bround-cap\b", re.IGNORECASE)
-_CAP_WORK = re.compile(r"\bwork=(?P<work>[\w#./-]+)|(?<![\w/])#(?P<num>\d+)\b")
+_CAP_EXPLICIT_WORK = re.compile(r"\bwork=(?P<work>[^\s,;()]+)")
+_CAP_ISSUE_REF = re.compile(r"(?<![\w/])#(?P<num>\d+)\b")
 
 
 def review_exceptions(texts: list[str]) -> set[tuple[str, int]]:
@@ -428,8 +429,9 @@ def review_exceptions(texts: list[str]) -> set[tuple[str, int]]:
 
 def has_cap_owner_decision(texts: list[str], work_ids: set[str]) -> bool:
     """True when `texts` carries a dated `DECISION <date> owner:` line bound to the round cap
-    and to one of `work_ids` (`round-cap` + `work=<id>` or `#<N>` on the same line, readable).
-    General planning decisions (`D0`–`D3`) do not satisfy the cap (#449)."""
+    and to one of `work_ids` (`round-cap` + `work=<id>`, or bare `#<N>` when no explicit
+    `work=` appears on the line, readable). General planning decisions (`D0`–`D3`) and a
+    stray `#<N>` in the rationale of another work's `work=other` line do not match (#449)."""
     want = {work_key(w) for w in work_ids if w}
     if not want:
         return False
@@ -437,8 +439,9 @@ def has_cap_owner_decision(texts: list[str], work_ids: set[str]) -> bool:
         for line in readable(text).splitlines():
             if not (OWNER_DECISION.match(line) and _CAP_TAG.search(line)):
                 continue
-            for m in _CAP_WORK.finditer(line):
-                token = m.group("work") or m.group("num")
+            explicit = [m.group("work").rstrip(".,;:)`'\"") for m in _CAP_EXPLICIT_WORK.finditer(line)]
+            tokens = explicit if explicit else [m.group("num") for m in _CAP_ISSUE_REF.finditer(line)]
+            for token in tokens:
                 if token and work_key(token) in want:
                     return True
     return False
@@ -2047,6 +2050,26 @@ def standing_block_findings(root: Path, tip: str = "HEAD", *, remote_sha: str | 
 ROUND_CAP = 3
 
 
+def round_work_ids(root: Path, work: str) -> set[str]:
+    """Work ids belonging to the ONE plan `work` names for round counting — mirrors
+    `attest.round_ids` so an archived phase-1 plan sharing an issue number does not
+    lend its blocks to an active phase-2 plan."""
+    if work.endswith("-plan"):
+        return {work}
+    key = work_key(work)
+    plans = [(rel, _plan_work_ids(plan_stem(rel), _unfenced(text), include_dedated=True))
+             for rel, text in (record_texts(root, PLAN_KINDS + ("plan-archive",)) or ())]
+    hits = [(rel, ids) for rel, ids in plans if key in {work_key(i) for i in ids}]
+    active = [(rel, ids) for rel, ids in hits if record_kind(rel) != "plan-archive"]
+    cands = active if (isinstance(key, tuple) or active) else hits
+    if len(cands) > 1:
+        raw_leaf = _git_bytes(root, "symbolic-ref", "--short", "HEAD") or b""
+        leaf = raw_leaf.decode("utf-8", errors="replace").strip().rsplit("/", 1)[-1]
+        cands = [(rel, ids) for rel, ids in cands
+                 if _slug_in_name(DATE_PREFIX.sub("", plan_stem(rel)), leaf)]
+    return {work} | cands[0][1] if len(cands) == 1 else {work}
+
+
 def round_gate_findings(root: Path, scope_base: str | None,
                         all_records: list[tuple[int, dict]],
                         all_texts: list[str]) -> tuple[list[str], list[str]]:
@@ -2078,10 +2101,10 @@ def round_gate_findings(root: Path, scope_base: str | None,
         if work.endswith("-plan"):
             base_work = work[:-len("-plan")]
             round_work_keys = {work_key(work)}
-            cap_work_ids = {work} | (expand_work(root, {base_work})[0] if base_work else set())
+            cap_work_ids = {work} | (round_work_ids(root, base_work) if base_work else set())
             exc_keys = {wkey}
         else:
-            expanded_ids, _ = expand_work(root, {work})
+            expanded_ids = round_work_ids(root, work)
             round_work_keys = {work_key(i) for i in expanded_ids}
             cap_work_ids = expanded_ids
             exc_keys = {_verdict_key(i) for i in expanded_ids}

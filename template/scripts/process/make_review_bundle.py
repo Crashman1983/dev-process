@@ -592,14 +592,16 @@ def _plan_review_checklist(text: str) -> tuple[str, str]:
     return "".join(kept), note
 
 
-def _strip_added_bundled_hunks(diff: str, omit_paths: set[str]) -> str:
+def _strip_added_bundled_hunks(diff: str, omit_paths: set[str]) -> tuple[str, set[str]]:
     """Drop unified diff chunks strictly for newly added (`--- /dev/null`) files whose
     path is in `omit_paths` (bundled verbatim above and byte-identical to HEAD:<path>).
-    Modified (`M`) files and quoted/unrecognized paths stay untouched (fail closed)."""
+    Returns `(rendered_diff, actually_omitted)` so `Files in this diff` only annotates
+    paths whose hunks were actually dropped (never contradicts quoted non-ASCII diffs)."""
     if not omit_paths:
-        return diff
+        return diff, set()
     chunks = re.split(r"(?m)^(?=diff --git )", diff)
     kept: list[str] = []
+    omitted: set[str] = set()
     for chunk in chunks:
         if not chunk:
             continue
@@ -615,9 +617,10 @@ def _strip_added_bundled_hunks(diff: str, omit_paths: set[str]) -> str:
                 b_path = ln[6:]
                 break
         if is_new and b_path and b_path in omit_paths:
+            omitted.add(b_path)
             continue
         kept.append(chunk)
-    return "".join(kept)
+    return "".join(kept), omitted
 
 
 def _round_cap_warning(root: Path, work: set[str], plan_review: bool) -> str | None:
@@ -634,9 +637,9 @@ def _round_cap_warning(root: Path, work: set[str], plan_review: bool) -> str | N
         effective = f"{w}-plan" if plan_review else w
         if plan_review:
             round_keys = {_review_gate.work_key(effective)}
-            cap_ids = {effective} | _review_gate.expand_work(root, {w})[0]
+            cap_ids = {effective} | _review_gate.round_work_ids(root, w)
         else:
-            exp = _review_gate.expand_work(root, {w})[0]
+            exp = _review_gate.round_work_ids(root, w)
             round_keys = {_review_gate.work_key(i) for i in exp}
             cap_ids = exp
         group = frozenset(round_keys)
@@ -1277,12 +1280,14 @@ def build(root: Path, base: str | None, plan_filter: str | None = None,
                                 wt_bytes = None
                             if head_bytes is not None and wt_bytes == head_bytes:
                                 omit_paths.add(path)
+                rendered_diff, omitted = _strip_added_bundled_hunks(diff, omit_paths) if omit_paths else (diff, set())
                 if entries:
                     add(f"Files in this diff ({len(entries)}):\n" + _fenced(
-                        "\n".join(
-                            f"{letter}\t{_shown(path)}"
-                            + (" (bundled above — new file, diff hunks omitted)" if path in omit_paths else "")
-                            for letter, _source, path in entries)))
+                        "\n".join(f"{letter}\t{_shown(path)}" for letter, _source, path in entries)))
+                if omitted:
+                    shown_omitted = ", ".join(f"`{_shown(p)}`" for p in sorted(omitted))
+                    add("*(new plan/spec file(s) already bundled in full above — duplicate diff hunks "
+                        f"skipped: {shown_omitted})*\n")
                 if artifact.binaries:
                     # a binary reads as `Binary files … differ`, without a size:
                     # the stat block names path and bytes, so the gap is not
@@ -1305,8 +1310,7 @@ def build(root: Path, base: str | None, plan_filter: str | None = None,
                 if status and status.strip():
                     add("*(working tree dirty — uncommitted changes are NOT in this "
                         "diff; only committed work is under review)*\n")
-                rendered_diff = _strip_added_bundled_hunks(diff, omit_paths) if omit_paths else diff
-                if omit_paths and not rendered_diff.strip():
+                if omitted and not rendered_diff.strip():
                     add("*(all newly added plan/spec file(s) in this diff are bundled verbatim "
                         "above — diff hunks omitted)*\n")
                 else:
@@ -1544,11 +1548,12 @@ def main(argv: list[str]) -> int:
     if merge_note:  # the reviewer reads the bundle, not this stderr (refute v2.87)
         head, sep, rest = text.partition("\n")
         text = f"{head}{sep}\n**MERGE WARNING:** {merge_note}\n{sep}{rest}"
-    for warn in (ln for ln in text.splitlines() if ln.startswith(("**SIZE WARNING:**", "**REFUTE WARNING:**",
-                                                                 "**FIX-PASS WARNING:**", "**ROUND-CAP WARNING:**",
-                                                                 "**MISSING RECORD WARNING:**", "DELTA_TOUCHES "))):
+    preamble_lines = text.split("\n## The binding rules (kernel)\n", 1)[0].splitlines()
+    for warn in (ln for ln in preamble_lines if ln.startswith(("**SIZE WARNING:**", "**REFUTE WARNING:**",
+                                                               "**FIX-PASS WARNING:**", "**ROUND-CAP WARNING:**",
+                                                               "**MISSING RECORD WARNING:**", "DELTA_TOUCHES "))):
         print("make_review_bundle: " + warn.replace("**", ""), file=sys.stderr)
-    if strict_records and "**MISSING RECORD WARNING:**" in text:
+    if strict_records and any(ln.startswith("**MISSING RECORD WARNING:**") for ln in preamble_lines):
         print("make_review_bundle: blocked by --strict-records — commit the missing fix-round "
               "records before building the bundle", file=sys.stderr)
         return 1

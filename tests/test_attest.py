@@ -1264,28 +1264,35 @@ def test_round_cap_refuses_fourth_round_without_cap_bound_owner_decision(render,
     head = _git(out, "rev-parse", "HEAD").stdout.strip()
     ab = ("--base", base, "--head", head)
 
-    assert _attest(out, *ab, "--verdict", "block", "--commit").returncode == 0
-    assert _attest(out, *ab, "--verdict", "block", "--commit").returncode == 0
-    r3 = _attest(out, *ab, "--verdict", "block", "--commit")
+    assert _attest(out, *ab, "--verdict", "block", "--round", "1", "--commit").returncode == 0
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    ab = ("--base", base, "--head", head)
+    assert _attest(out, *ab, "--verdict", "block", "--round", "2", "--commit").returncode == 0
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    ab = ("--base", base, "--head", head)
+    r3 = _attest(out, *ab, "--verdict", "block", "--round", "3", "--commit")
     assert r3.returncode == 0, r3.stderr
     assert "round-cap=3" in r3.stderr
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    ab = ("--base", base, "--head", head)
 
     # second lens on round 3 is still allowed (only 2 prior blocks < 3)
     r3_lens = _attest(out, *ab, "--verdict", "block", "--round", "3", "--dry-run")
     assert r3_lens.returncode == 0, r3_lens.stderr
 
     # round 4 (block or pass) is refused without cap-bound owner decision
-    r4_block = _attest(out, *ab, "--verdict", "block", "--dry-run")
+    r4_block = _attest(out, *ab, "--verdict", "block", "--round", "4", "--dry-run")
     assert r4_block.returncode == 1 and "round-cap" in r4_block.stderr, r4_block.stderr
 
     # --exception overrides the cap
-    r4_exc = _attest(out, *ab, "--verdict", "block", "--exception", "owner approved extra round",
-                     "--dry-run")
+    r4_exc = _attest(out, *ab, "--verdict", "block", "--round", "4",
+                     "--exception", "owner approved extra round", "--dry-run")
     assert r4_exc.returncode == 0, r4_exc.stderr
 
     # cap-bound owner decision unlocks round 4
     plan.write_text(plan.read_text() + "\nDECISION 2026-09-11 owner: round-cap work=widget continue\n")
-    r4_ok = _attest(out, *ab, "--verdict", "block", "--with", str(plan.relative_to(out)), "--dry-run")
+    r4_ok = _attest(out, *ab, "--verdict", "block", "--round", "4",
+                    "--with", str(plan.relative_to(out)), "--dry-run")
     assert r4_ok.returncode == 0, r4_ok.stderr
 
 
@@ -1294,9 +1301,11 @@ def test_plan_review_pass_refuses_unattested_prior_rounds_before_downgrade(rende
     is refused when round 1 was not attested as a block, instead of silently downgrading to 1."""
     out, base, head = _repo(render, tmp_path)
     ab = ("--base", base, "--head", head)
-    # CLI --round 2 without attested round 1 block -> hard refusal
+    # CLI --round 2 without attested round 1 block -> hard refusal (with or without --plan-review)
     r_cli = _attest(out, *ab, "--plan-review", "--verdict", "pass", "--round", "2", "--dry-run")
     assert r_cli.returncode == 1 and "prior blocking round(s) 1" in r_cli.stderr, r_cli.stderr
+    r_lit = _attest(out, *ab, "--work", "widget-plan", "--verdict", "pass", "--round", "2", "--dry-run")
+    assert r_lit.returncode == 1 and "prior blocking round(s) 1" in r_lit.stderr, r_lit.stderr
 
     # Report header round: 2 without --round flag -> also refused
     report = out / ".process-work/reviews/widget-plan-r2.md"

@@ -453,8 +453,10 @@ def round_problems(args, root: Path, journal_dir: Path, records: list | None = N
     notes: list[str] = []
     refusals: list[str] = []
     # P1.6 (#449): check plan-review pass predecessor chain BEFORE silently downgrading --round
+    # Key on both `--plan-review` and literal `work=<id>-plan` (matches attest.round_ids & check_review)
+    is_plan_review = bool(getattr(args, "plan_review", False) or str(getattr(args, "work", "")).endswith("-plan"))
     plan_chain_refused = False
-    if getattr(args, "plan_review", False) and getattr(args, "verdict", "") == "pass":
+    if is_plan_review and getattr(args, "verdict", "") == "pass":
         claimed_plan = [r for r in _report_claimed_rounds(snapshot) if r >= 2]
         if args.round_ is not None and str(args.round_).isdigit() and int(args.round_) >= 2:
             claimed_plan.append(int(args.round_))
@@ -492,7 +494,7 @@ def round_problems(args, root: Path, journal_dir: Path, records: list | None = N
     # requires a cap-bound owner decision in the snapshot/plan/journal
     prior_blocks = [b for b in blocks if b < written]
     if len(prior_blocks) >= ROUND_CAP:
-        if getattr(args, "plan_review", False):
+        if is_plan_review:
             plain = args.work.removesuffix("-plan")
             cap_ids = {args.work} | round_ids(argparse.Namespace(work=plain), root, records)
         else:
