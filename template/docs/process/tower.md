@@ -296,31 +296,48 @@ acts on — the tasks read at origin as last fetched, no network. When the
 phase end cannot be read, the finding is still raised, at medium. A worker
 on another host shows no screen here; its reports speak for it.
 
-Phases chain themselves: `dispatch.py chain` (from the steward's tick)
-stops a `planned` plan session and queues `execute` once the process
-gates are green on the plan's worktree (a red verdict is said on every tick
-until a new plan commit) and a Tier 2+ plan carries its plan pass — at Tier
-3 it first queues a plan review (`review --plan-review`), whose pass queues
-execute. A `start --phase review` without the flag is a plan review on its
-own when the branch changes nothing beyond plans and bookkeeping and an own
-Tier 2+ plan has no pass for its current text (`plan_review_due`; downstream
-two sessions started for a changed plan stopped with "no code"); stops a `pushed`
-execute session and queues `review` once the branch's plan on origin has
-no open task (`pushed` comes at the first push) and origin carries code
-beyond the last attestation (a commit recording a REVIEW line — an
-attestation-only push reviews nothing); stops a `review-pass` review
-session once its attestation is on origin — the report is the train's
-ticket. `blocked` queues nothing: the steward decides. A plan that gained
-`REPLAN … rebuild` after a blocked round goes through a new plan review
-before execute resumes (mandatory rule 4): the steward queues it by hand
-(`dispatch.py queue add … --phase review --plan-review`) — the chain does
-not check this yet. A report older than
-the session, a worker with uncommitted work, or a pane tmux cannot be
-asked about is left alone. A chained stop keeps the worker's report. `dispatch.py queue add`
-queues a phase by hand, `dispatch.py drain` starts what may start now, in
-order, under a lock (two steward ticks never start a line twice): a line
-the caps or lanes refuse, or whose start fails, stays queued and does not
-hold the lines behind it; one line per issue and phase.
+Phases chain themselves: `dispatch.py chain` (from the steward's tick or
+`dispatch.py autopilot`) stops a `planned` plan session and queues `execute`
+once the process gates are green on the plan's worktree (a red verdict is said
+on every tick until a new plan commit) and a Tier 2+ plan carries its plan
+pass — at Tier 3 it first queues a plan review (`review --plan-review`), whose
+pass queues execute. A `start --phase review` without the flag is a plan review
+on its own when the branch changes nothing beyond plans and bookkeeping and an
+own Tier 2+ plan has no pass for its current text (`plan_review_due`;
+downstream two sessions started for a changed plan stopped with "no code");
+stops a `pushed` execute session and queues `review` once the branch's plan on
+origin has no open task (`pushed` comes at the first push) and origin carries
+code beyond the last attestation (a commit recording a REVIEW line — an
+attestation-only push reviews nothing); stops a `review-pass` review session
+once its attestation is on origin — the report is the train's ticket. `blocked`
+queues nothing: the steward decides. A plan that gained `REPLAN … rebuild`
+after a blocked round invalidates its prior plan review pass and requires a
+new plan review before execute resumes (mandatory rule 4): `dispatch.py start`
+refuses `execute` (and `chain` refuses to queue a code review) until a fresh
+plan review passes covering the rebuilt plan (`REPLAN … increment` keeps the
+prior plan pass intact). A report older than the session, a worker with
+uncommitted work, or a pane tmux cannot be asked about is left alone. A
+chained stop keeps the worker's report. `dispatch.py queue add` queues a phase
+by hand, `dispatch.py drain` starts what may start now, in order, under a lock
+(two steward ticks never start a line twice): a line the caps or lanes refuse,
+or whose start fails, stays queued and does not hold the lines behind it; one
+line per issue and phase.
+
+**Zero-LLM autopilot (`dispatch.py autopilot`).** Routine transitions need no
+LLM session: `dispatch.py autopilot [--dry-run] [--tidy] [--tidy-hours N]
+[--purge-caches]` acquires the chain lock non-blockingly (exit 75 if already
+running), hands off completed local Codex review runs (with bounded one-shot
+push retry and failure markers so broken runs never spam `blocked` reports),
+runs `chain` and `drain` under a fresh remote-head cache, and with `--tidy`
+runs interval-gated host-only hygiene (`tidy.apply_host()` — merged worktrees,
+merged local branches, stale `train/*` branches when no train holds its lock,
+untracked old bundles, old process logs, unavailable macOS simulators; never
+touches tracked working-tree files or the git index). Run it on a schedule or
+hook so the Steward watches only exception/judgment events
+(`blocked,failed,stale,prompt,review-pass`).
+
+**Warm builds, post-block `fix` cells, and Steward briefs.** For Tier 1 and
+Tier-2-Light parcels, `dispatch.py start --issue N --phase build --tier 2 [--track <name>]` (alias for `--phase execute --warm`; `--track` is required once `steering.tracks` is set) runs plan and execute warm in one session without a cold-start handoff (refused without explicit Tier 1–2, on branches carrying a Tier 3+ plan, or on an uncleared `REPLAN … rebuild`, and never bypassing `brainstorm` approval); Tier 2 still runs a fresh subagent plan check before coding and hands off to an independent `review` on `pushed`. Optional policy cells `fix` and `build` in `model-policy*.json` fall back to `execute` when omitted (and never widen `PHASES` or `merge_route.KNOWN_PHASES`): on a non-warm `execute` after a blocking `REVIEW` verdict on the branch's own work IDs (or with `--fix`), `dispatch.py` selects the `fix` cell (unless overridden by `--class`) so Tier 2+ post-block fixes stay at reviewer strength. Pass `--brief "<text>"` for compact brainstorm decisions and repeatable `--ref <repo-relative-path>` for committed repo files visible inside the worker's worktree (both refused on `review` to preserve reviewer independence; untracked local drafts travel via `--brief` or issue comment).
 
 A phase may run on another host. The policy's `phases.<phase>` overrides
 `command` and `runner` for that phase; `remote: true` makes dispatch hand

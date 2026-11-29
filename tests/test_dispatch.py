@@ -3466,3 +3466,364 @@ def test_dead_tmux_window_killed_on_stop_and_forget(render, tmp_path, monkeypatc
             assert mod.chain(out, dry_run=True) == 75
 
 
+def test_v2107_optional_cells_precedence_merge_and_codex_compat(render, tmp_path):
+    """v2.107 T1: OPTIONAL_CELLS (fix, build) preserve PHASES, honor --class over tier,
+    merge atomically without inheriting effort, map effort_refusal to phases.execute, and
+    stay optional in model-policy.codex.json."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    mod = _load_dispatch(out)
+    assert mod.PHASES == ("brainstorm", "plan", "execute", "review")
+    policy = mod.load_policy(out)
+    # Tier 2 execute is sonnet, Tier 2 fix is opus; build falls back to execute
+    assert mod.model_for(policy, 2, "execute") == "claude-sonnet-5"
+    assert mod.model_for(policy, 2, "fix") == "claude-opus-5"
+    assert mod.model_for(policy, 2, "build") == "claude-sonnet-5"
+    # Explicit --class mechanical wins over tiers.2.fix
+    assert mod.model_for(policy, 2, "fix", "mechanical") == "claude-haiku-5"
+    # Explicit classes.<c>.fix wins over classes.<c>.execute
+    (out / "docs/process/model-policy.local.json").write_text(json.dumps({
+        "classes": {"mechanical": {"execute": "claude-haiku-5", "fix": "claude-sonnet-5"}},
+        "tiers": {"3": {"fix": {"model": "claude-opus-5", "effort": "high"}}},
+        "phases": {"execute": {"command": "claude -p --model {model} --effort={effort} {prompt}"}},
+    }))
+    pol2 = mod.load_policy(out)
+    assert mod.model_for(pol2, 2, "fix", "mechanical") == "claude-sonnet-5"
+    assert mod.cell_for(pol2, 3, "fix").effort == "high"
+    # effort_refusal maps optional cell `fix` to `phases.execute.command`
+    pol_no_top_effort = {**pol2, "command": "claude -p --model {model} {prompt}"}
+    assert mod.effort_refusal(pol_no_top_effort, "fix", mod.cell_for(pol2, 3, "fix")) is None
+    # Atomic cell replacement: overriding fix with plain model drops effort
+    merged = mod._merged(pol2, {"tiers": {"3": {"fix": {"model": "claude-sonnet-5"}}}})
+    assert mod.cell_for(merged, 3, "fix").effort is None
+    # Codex variant remains valid when fix/build are omitted
+    codex_raw = json.loads((out / "docs/process/model-policy.codex.json").read_text())
+    codex_raw["default"].pop("fix", None)
+    for t in ("0", "1", "2", "3"):
+        codex_raw["tiers"][t].pop("fix", None)
+    (out / "docs/process/model-policy.codex.json").write_text(json.dumps(codex_raw))
+    codex_pol = mod.load_policy(out, harness="codex")
+    assert mod.model_for(codex_pol, 2, "fix") == codex_pol["tiers"]["2"]["execute"]
+    # `dispatch.py policy --tier 2` prints configured fix cell
+    r = _dispatch(out, "policy", "--tier", "2")
+    assert r.returncode == 0 and "fix: claude-opus-5" in r.stdout, r.stdout + r.stderr
+
+
+def test_v2107_warm_build_fail_closed_and_prompt(render, tmp_path, monkeypatch, capsys):
+    """v2.107 T2: --warm / --phase build requires explicit Tier 1 or 2, refuses Tier 3 plans,
+    never bypasses brainstorm approval, checks both plan.md and execute.md in override_refusal."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}, "harnesses": {"claude": True}})
+    _repo(out)
+    mod = _load_dispatch(out)
+    seen = _started_prompts(mod, monkeypatch)
+
+    # Refused when tier is None, 0, 3, or phase is non-execute
+    assert mod.start(out, issue=10, phase="build", tier=None, branch="10-w", title=None, dry_run=True) == 3
+    assert mod.start(out, issue=10, phase="build", tier=0, branch="10-w", title=None, dry_run=True) == 3
+    assert mod.start(out, issue=10, phase="build", tier=3, branch="10-w", title=None, dry_run=True) == 3
+    assert mod.start(out, issue=10, phase="plan", tier=2, branch="10-w", title=None, dry_run=True, warm=True) == 3
+
+    # Allowed for explicit Tier 2 on clean branch; prompt names plan + subagent check + execute
+    assert mod.start(out, issue=10, phase="build", tier=2, branch="10-w", title=None, dry_run=True) == 0
+    assert "/plan then /execute issue #10 warm" in seen[-1]
+    assert "attest.py --plan-review" in seen[-1]
+
+    # Refused when branch already carries an own Tier 3 plan
+    _git(out, "checkout", "-q", "-b", "11-t3")
+    p = out / ".process-work/plans/2026-11-29-11-t3.md"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("# Plan\n- tier: 3\n- issue: #11\n\n## Decisions\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "plan: tier 3")
+    _git(out, "checkout", "-q", "main")
+    assert mod.start(out, issue=11, phase="build", tier=2, branch="11-t3", title=None, dry_run=True) == 3
+    assert "Tier 3" in capsys.readouterr().err
+
+    # Never bypasses brainstorm approval gate (even with --owner-approved)
+    phases = out / ".git/process-dispatch/phases"
+    phases.mkdir(parents=True, exist_ok=True)
+    (phases / "12.json").write_text(json.dumps({"phase": "brainstorm", "branch": "12-bs"}))
+    assert mod.start(out, issue=12, phase="build", tier=2, branch="12-bs", title=None,
+                     dry_run=True, owner_approved=True) == 3
+    assert "brainstorm awaits owner approval" in capsys.readouterr().err
+
+    # override_refusal checks plan.md as well as execute.md on warm builds
+    plan_cmd = out / ".claude/commands/plan.md"
+    plan_cmd.write_text("---\nmodel: claude-opus-5\n---\n# /plan\n")
+    _git(out, "add", ".claude/commands/plan.md")
+    _git(out, "commit", "-q", "-m", "chore: model override in plan.md")
+    argv = mod.build_argv(mod.load_policy(out), "claude-sonnet-5", "hi", "10-w", 10, "execute")
+    assert mod.override_refusal(out, "execute", "claude-sonnet-5", argv, "10-w", warm=False) is None
+    why = mod.override_refusal(out, "execute", "claude-sonnet-5", argv, "10-w", warm=True)
+    assert why and ".claude/commands/plan.md" in why
+
+
+def test_v2107_auto_fix_round_canonical_and_epic_isolation(render, tmp_path, capsys):
+    """v2.107 T2: has_review_block() uses canonical verdict keys (42 == #42), isolates package
+    branches from epic blocks, and selects the Tier 2 `fix` cell without downgrading."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    mod = _load_dispatch(out)
+
+    # Branch 42-feat with round-1 block on work=42
+    _git(out, "checkout", "-q", "-b", "42-feat")
+    plan = out / ".process-work/plans/2026-11-29-42-feat.md"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text("# Plan\n- tier: 2\n- issue: #42\n\n## Decisions\n- [ ] task\n")
+    j = out / ".process-work/journal/2026-W48.md"
+    j.parent.mkdir(parents=True, exist_ok=True)
+    base = _git(out, "rev-parse", "main").stdout.strip()
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "plan: 42")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    j.write_text(f"REVIEW work=42 tier=2 reviewer=fresh model=claude-opus-5 "
+                 f"independence=bundle,non-implementing verdict=block round=1 "
+                 f"base={base} head={head} diff={'0' * 64}\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "review: block 42")
+    _git(out, "checkout", "-q", "main")
+
+    assert mod.has_review_block(out, "42-feat", 42) is True
+    assert mod.start(out, issue=42, phase="execute", tier=2, branch="42-feat", title=None, dry_run=True) == 0
+    stdout = capsys.readouterr().out
+    assert "using fix cell claude-opus-5" in stdout and "with claude-opus-5" in stdout
+
+    # Round-2 pass on canonical `#42` clears the block -> back to sonnet
+    _git(out, "checkout", "-q", "42-feat")
+    j.write_text(j.read_text() + f"REVIEW work=#42 tier=2 reviewer=fresh model=claude-opus-5 "
+                 f"independence=bundle,non-implementing verdict=pass round=2 "
+                 f"base={base} head={head} diff={'0' * 64}\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "review: pass #42")
+    _git(out, "checkout", "-q", "main")
+    assert mod.has_review_block(out, "42-feat", 42) is False
+    assert mod.start(out, issue=42, phase="execute", tier=2, branch="42-feat", title=None, dry_run=True) == 0
+    assert "with claude-sonnet-5" in capsys.readouterr().out
+
+    # Explicit --fix forces fix cell; --fix refused with --warm or plan
+    assert mod.start(out, issue=42, phase="execute", tier=2, branch="42-feat", title=None,
+                     dry_run=True, fix=True) == 0
+    assert "with claude-opus-5" in capsys.readouterr().out
+    assert mod.start(out, issue=42, phase="build", tier=2, branch="42-feat", title=None,
+                     dry_run=True, fix=True) == 3
+
+    # Epic branch isolation: block on epic #70 must NOT trigger fix round for package #72 on 70-pkg-auth
+    _git(out, "checkout", "-q", "-b", "70-pkg-auth")
+    j.write_text(f"REVIEW work=70 tier=2 reviewer=fresh model=claude-opus-5 "
+                 f"independence=bundle,non-implementing verdict=block round=1 "
+                 f"base={base} head={head} diff={'0' * 64}\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "review: epic 70 block")
+    _git(out, "checkout", "-q", "main")
+    assert mod.has_review_block(out, "70-pkg-auth", 72) is False
+
+
+def test_v2107_replan_rebuild_guard_in_start_and_chain(render, tmp_path, capsys):
+    """v2.107 T2: REPLAN … rebuild invalidates prior plan review pass (ignoring fenced
+    examples and REPLAN … increment), blocks execute & warm starts and chain code-review
+    queuing, and clears automatically once a new plan review passes."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    bare = tmp_path / "origin.git"
+    _git(tmp_path, "init", "-q", "--bare", str(bare))
+    _git(out, "remote", "add", "origin", str(bare))
+    _git(out, "push", "-q", "origin", "main")
+    mod = _load_dispatch(out)
+
+    _git(out, "checkout", "-q", "-b", "55-replan")
+    plan = out / ".process-work/plans/2026-11-29-55-replan.md"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    # Include a fenced REPLAN rebuild example in the plan text before review: must be ignored
+    plan.write_text("# Plan\n- tier: 2\n- issue: #55\n\n```\n"
+                    "REPLAN work=55 round=2: rebuild — example only\n```\n\n## Decisions\n- [x] done\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "plan: 55")
+    plan_head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    assert mod.rebuild_needs_plan_review(out, "55-replan", plan_head) == []
+    base = _git(out, "rev-parse", "main").stdout.strip()
+    j = out / ".process-work/journal/2026-W48.md"
+    j.parent.mkdir(parents=True, exist_ok=True)
+    j.write_text(f"REVIEW work=55-plan tier=2 reviewer=fresh model=claude-opus-5 "
+                 f"independence=bundle,non-implementing verdict=pass round=1 "
+                 f"base={base} head={plan_head} diff={'0' * 64}\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "review: 55-plan pass")
+    assert mod.plan_review_state(out, out, "55-replan") == (2, True)
+
+    # Real REPLAN increment appended after plan pass does NOT invalidate plan pass
+    plan.write_text(plan.read_text() + "\nREPLAN work=55 round=2: increment — localized fix\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "plan: increment")
+    tip_inc = _git(out, "rev-parse", "HEAD").stdout.strip()
+    assert mod.plan_review_state_at(out, tip_inc, "55-replan") == (2, True)
+    assert mod.rebuild_needs_plan_review(out, "55-replan", tip_inc) == []
+
+    # Real REPLAN rebuild invalidates plan pass and blocks start (normal and warm) + chain
+    plan.write_text(plan.read_text() + "\nREPLAN work=55 round=2: rebuild — new design needed\n")
+    (out / "app.py").write_text("x = 1\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "plan: rebuild")
+    _git(out, "push", "-q", "origin", "55-replan")
+    tip_reb = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _git(out, "checkout", "-q", "main")
+
+    assert mod.plan_review_state_at(out, tip_reb, "55-replan") == (2, False)
+    assert mod.rebuild_needs_plan_review(out, "55-replan", tip_reb) == [".process-work/plans/2026-11-29-55-replan.md"]
+    assert mod.start(out, issue=55, phase="execute", tier=2, branch="55-replan", title=None, dry_run=True) == 3
+    assert "REPLAN" in capsys.readouterr().err
+    assert mod.start(out, issue=55, phase="build", tier=2, branch="55-replan", title=None, dry_run=True) == 3
+    assert "REPLAN" in capsys.readouterr().err
+
+    # A new plan review pass covering tip_reb clears the guard
+    _git(out, "checkout", "-q", "55-replan")
+    j.write_text(j.read_text() + f"REVIEW work=55-plan tier=2 reviewer=fresh model=claude-opus-5 "
+                 f"independence=bundle,non-implementing verdict=pass round=2 "
+                 f"base={base} head={tip_reb} diff={'0' * 64}\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "review: 55-plan rebuild pass")
+    _git(out, "push", "-q", "origin", "55-replan")
+    tip_ok = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _git(out, "checkout", "-q", "main")
+    assert mod.rebuild_needs_plan_review(out, "55-replan", tip_ok) == []
+    assert mod.start(out, issue=55, phase="execute", tier=2, branch="55-replan", title=None, dry_run=True) == 0
+
+
+def test_v2107_brief_refs_validation_queue_and_single_pass_argv(render, tmp_path, monkeypatch):
+    """v2.107 T2: --brief and --ref are refused on review, validated against traversal/symlinks/
+    control chars, persisted in queue.json without _same_line collision, and never corrupted by
+    single-pass build_argv()."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    mod = _load_dispatch(out)
+    seen = _started_prompts(mod, monkeypatch)
+
+    draft = out / "docs/design/draft.html"
+    draft.parent.mkdir(parents=True, exist_ok=True)
+    draft.write_text("<h1>Draft</h1>\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "docs: draft")
+
+    # Symlink escaping repo root
+    outside = tmp_path / "secret.txt"
+    outside.write_text("secret\n")
+    link = out / "escape.txt"
+    link.symlink_to(outside)
+
+    # Refused on review
+    assert mod.start(out, issue=20, phase="review", tier=2, branch="20-b", title=None,
+                     dry_run=True, brief="steer reviewer") == 3
+    assert mod.start(out, issue=20, phase="review", tier=2, branch="20-b", title=None,
+                     dry_run=True, refs=["docs/design/draft.html"]) == 3
+
+    # Bad refs & brief rejected
+    for bad_ref in ("../outside", "/etc/passwd", "a\\b", "`id`", "-flag", "escape.txt"):
+        assert mod.start(out, issue=20, phase="plan", tier=2, branch="20-b", title=None,
+                         dry_run=True, refs=[bad_ref]) == 3, bad_ref
+    assert mod.start(out, issue=20, phase="plan", tier=2, branch="20-b", title=None,
+                     dry_run=True, brief="   ") == 3
+    assert mod.start(out, issue=20, phase="plan", tier=2, branch="20-b", title=None,
+                     dry_run=True, brief="x" * 2001) == 3
+    assert mod.start(out, issue=20, phase="plan", tier=2, branch="20-b", title=None,
+                     dry_run=True, brief="bad\x00nul") == 3
+
+    # Valid brief containing `{issue}` is preserved verbatim by single-pass build_argv
+    brief_text = "Keep literal {issue} and {branch} placeholders intact"
+    assert mod.start(out, issue=20, phase="plan", tier=2, branch="20-b", title=None,
+                     dry_run=True, brief=brief_text, refs=["docs/design/draft.html"]) == 0
+    assert brief_text in seen[-1] and "`docs/design/draft.html`" in seen[-1]
+    argv = mod.build_argv(mod.load_policy(out), "claude-opus-5", seen[-1], "20-b", 20, "plan")
+    assert brief_text in argv[-1]
+
+    # Queue separates execute vs build (warm) vs fix, validates on load, and preserves brief/refs
+    mod.queue_add(out, issue=20, phase="execute", tier=2, branch="20-b")
+    mod.queue_add(out, issue=20, phase="build", tier=2, branch="20-b",
+                  brief="parcel note", refs=["docs/design/draft.html"])
+    mod.queue_add(out, issue=20, phase="execute", tier=2, branch="20-b", fix=True)
+    loaded = mod.queue_load(out)
+    assert len(loaded) == 3
+    warm_entry = next(e for e in loaded if e.get("warm"))
+    assert warm_entry["phase"] == "execute" and warm_entry["brief"] == "parcel note"
+    assert warm_entry["refs"] == ["docs/design/draft.html"]
+    # Tampered queue entry is dropped on load
+    assert mod._valid_entry({"issue": 20, "phase": "review", "tier": 2, "brief": "no"}, root=out) is None
+    assert mod._valid_entry({"issue": 20, "phase": "plan", "tier": 2, "refs": ["escape.txt"]}, root=out) is None
+
+
+def test_v2107_autopilot_codex_handoff_bounds_env_and_host_tidy(render, tmp_path, monkeypatch):
+    """v2.107 T3: autopilot holds _ChainLock (exit 75), bounds Codex handoff retries/failures
+    without report spam, restores PROCESS_PHASE in handoff(), and gates host-only tidy on
+    non-.json autopilot-tidy.stamp (untouched on --dry-run)."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    mod = _load_dispatch(out)
+
+    # Invalid --tidy-hours refused
+    assert mod.autopilot(out, tidy=True, tidy_hours=0) == 2
+
+    # Lock contention -> exit 75
+    if os.name != "nt":
+        with mod._ChainLock(out):
+            assert mod.autopilot(out, dry_run=True) == 75
+
+    # Corrupt handoff.json emits at most ONE blocked report and does not abort chain/drain
+    ev_corrupt = out / ".git/process-dispatch/codex/ev-corrupt"
+    ev_corrupt.mkdir(parents=True, exist_ok=True)
+    (ev_corrupt / "handoff.json").write_text("{corrupt")
+    mod._write_record(out, "feat/corrupt", {
+        "branch": "feat/corrupt", "issue": 81, "phase": "review", "harness": "codex",
+        "model": "gpt-6-sol", "started": 1, "pid": 999999, "pid_start": "1",
+        "worktree": str(out), "evidence": str(ev_corrupt),
+    })
+
+    # Attested + pushed=False with moved HEAD is skipped (0 spam)
+    ev_moved = out / ".git/process-dispatch/codex/ev-moved"
+    ev_moved.mkdir(parents=True, exist_ok=True)
+    (ev_moved / "handoff.json").write_text(json.dumps({
+        "state": "attested", "pushed": False, "attest_commit": "deadbeef" * 5,
+    }))
+    mod._write_record(out, "feat/moved", {
+        "branch": "feat/moved", "issue": 82, "phase": "review", "harness": "codex",
+        "model": "gpt-6-sol", "started": 1, "pid": 999999, "pid_start": "1",
+        "worktree": str(out), "evidence": str(ev_moved),
+    })
+
+    # Completed Codex run whose handoff returns 3 without writing handoff.json -> one-shot failed marker
+    ev_fail = out / ".git/process-dispatch/codex/ev-fail"
+    ev_fail.mkdir(parents=True, exist_ok=True)
+    mod._write_record(out, "feat/fail", {
+        "branch": "feat/fail", "issue": 83, "phase": "review", "harness": "codex",
+        "model": "gpt-6-sol", "started": 1, "pid": 999999, "pid_start": "1",
+        "worktree": str(out), "evidence": str(ev_fail),
+    })
+    import _dispatch_codex as codex_mod
+    monkeypatch.setattr(codex_mod, "outcome", lambda rec, alive: "completed")
+    handoff_calls: list[str] = []
+
+    def fake_handoff(r, b, implementer=None, *, suppress_duplicate_block=False):
+        handoff_calls.append(b)
+        return 3
+
+    monkeypatch.setattr(mod, "handoff", fake_handoff)
+    monkeypatch.delenv("PROCESS_PHASE", raising=False)
+
+    # First tick: handles feat/fail once, records corrupt once, runs chain+drain; --dry-run leaves no stamp
+    assert mod.autopilot(out, dry_run=True, tidy=True) == 0
+    stamp = out / ".git/process-dispatch/autopilot-tidy.stamp"
+    assert not stamp.exists()
+
+    assert mod.autopilot(out, tidy=True, tidy_hours=24) == 0
+    assert handoff_calls == ["feat/fail"]
+    assert (ev_fail / "autopilot-failed.marker").is_file()
+    assert (ev_corrupt / "autopilot-failed.marker").is_file()
+    assert stamp.is_file() and not stamp.name.endswith(".json")
+    assert "PROCESS_PHASE" not in os.environ
+
+    # Second tick: zero re-runs of failed handoff and zero duplicate blocked reports!
+    rep_count_before = len(mod._report.read_reports(out))
+    tidy_calls: list[int] = []
+    import tidy as tidy_mod
+    monkeypatch.setattr(tidy_mod, "apply_host", lambda *a, **k: (tidy_calls.append(1), 0)[1])
+    assert mod.autopilot(out, tidy=True, tidy_hours=24) == 0
+    assert handoff_calls == ["feat/fail"]  # not retried
+    assert len(mod._report.read_reports(out)) == rep_count_before  # no blocked spam
+    assert tidy_calls == []  # interval-gated by stamp

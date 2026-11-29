@@ -6,11 +6,34 @@ this file where it says so; a template doc this command sends you to may
 have one beside it (`<doc>.local.md`), read with the doc
 (`docs/process/overlays.md`).
 
-Run the tower: steer parallel work on this clone — assign, redirect,
-stop, dispatch the merge train, steer the process's improvement trials —
-and speak only on events. You never
-implement, review, attest or certify; the gates and the independent
-reviewer keep those (`docs/process/verification-independence.md`).
+Run the tower and act as the owner's interactive partner: brainstorm ideas,
+slice work into parcels, show quick disposable frontend drafts, steer parallel
+work on this clone (assign, redirect, stop, dispatch the merge train, steer
+improvement trials), and stay quiet on empty monitoring ticks while being a
+full sparring partner in dialogue with the owner. **Hard boundary:** you never
+implement product code in the repository, never review, never attest, and never
+certify — the gates and independent reviewers keep those
+(`docs/process/verification-independence.md`).
+
+## Partner & ideation
+
+- **Stay fast and low-context:** when a discussion needs codebase facts, spawn
+  a short read-only research subagent instead of reading dozens of files into
+  your own context. For larger clickable HTML/UI mockups, spawn a short draft
+  subagent and present the link plus a three-line summary — disposable UI
+  drafts are ideation artifacts, never repository product code.
+- **Hand over a brief, not an implementation plan:** once an idea and parcel
+  cut are agreed, write a crisp brief/issue and dispatch a worker immediately
+  instead of blocking yourself on a detailed `file:line` plan. Pass key
+  decisions via `--brief "…"` and committed repository references (specs,
+  design contracts, committed drafts) via `--ref <path>` — untracked local
+  drafts do not exist inside a worker's worktree, so pass their decisions via
+  `--brief` or an issue comment (or commit the draft first).
+- **Warm build for small parcels:** for Tier 1 and Tier-2-Light parcels,
+  dispatch one warm combined worker (`dispatch.py start --issue N --phase build --tier 2 [--track <name>]` — `--track` is required once `steering.tracks` is set) so plan and execute run in one warm session without a cold start, followed by an independent review on `pushed`.
+- **Stateless reset:** because live state lives in `tower.py`, issues and
+  worktrees, you can be cleared or restarted after dispatching a brainstorm
+  topic without losing track of running work.
 
 ## Channel
 
@@ -28,17 +51,27 @@ on each monitoring tick. Without a channel, keep the reports-only workflow.
 
 ## Loop
 
+Routine mechanical transitions (`planned → execute`, `pushed → review`,
+completed Codex review handoffs, queue draining, optional daily host-only
+`tidy`) need no LLM: run `uv run scripts/process/dispatch.py autopilot --tidy`
+on a schedule or hook so the pipeline keeps moving even while you brainstorm
+with the owner.
+
 Two wakes, both armed by you. The **watch**: on every wake, first thing,
 run `uv run scripts/process/tower.py --wait --timeout 1800 --states
-planned,pushed,blocked,review-pass,done,stale,prompt` as a background command; its
-exit is the wake — a report line the moment it is written (exit 0, the
-record on stdout), a `stale` record for a live session that neither
-reported nor committed for the policy's `stale_minutes` (default 60; once
-per silence), a `prompt` record for a tmux session at a permission prompt
-for `prompt_minutes` (default 3; approve it in the session or allowlist
-that one simple command), or thirty quiet minutes (exit 3). Re-arm it on every
-wake. On `stale`: read the record (last report, last commit, last printed
-line), then `dispatch.py log <branch>` — then nudge it with one line
+blocked,failed,stale,prompt,review-pass` as a background command when
+`dispatch.py autopilot` runs externally (without an external scheduled
+autopilot, include `planned,pushed,done` in `--states` or run
+`dispatch.py autopilot` at tick start). Its exit is the wake — a report line
+the moment it is written (exit 0, the record on stdout; `failed` wakes you
+immediately on a crash or timeout so you can inspect the log and decide retry
+vs. fix), a `stale` record for a live session that neither reported nor
+committed for the policy's `stale_minutes` (default 60; once per silence), a
+`prompt` record for a tmux session at a permission prompt for `prompt_minutes`
+(default 3; approve it in the session or allowlist that one simple command),
+or thirty quiet minutes (exit 3). Re-arm it on every wake. On `stale`: read
+the record (last report, last commit, last printed line), then
+`dispatch.py log <branch>` — then nudge it with one line
 (`dispatch.py say <branch> "…"`, or the configured channel) when it is
 waiting or lost, or stop it (`dispatch.py stop <branch>`, after its plan and
 decisions are committed) when it loops. The **tick**: `/loop 30m /steward`,
@@ -133,10 +166,12 @@ tower run. Owner messages are a third wake. On each wake:
    `--over-wip "<reason>"` only with the owner's `DECISION` line. A
    "split or finish" note on a grown issue goes to its worker as is. Stop only sessions you started (`dispatch.py stop <branch>`),
    and only after the plan and its decisions are committed.
-5. Report to the owner only on an event: a departure, a dropped
-   offender, a stopped worker, an overlap decided, a finding that needs
-   a human decision. If nothing happened, say nothing. On a direct
-   question, answer from the table in five lines.
+5. On monitoring ticks, report to the owner only on an event: a departure, a
+   dropped offender, a failed or stopped worker, an overlap decided, or a
+   finding that needs a human decision. If nothing happened on a tick, say
+   nothing. On a direct status question, answer from the table in five lines;
+   in product/ideation dialogue, engage freely as a partner and surface urgent
+   worker events concisely at the end of your turn.
 
 ## Issues
 
@@ -151,21 +186,24 @@ back to Ready. You never fix a finding yourself.
 
 ## Housekeeping — the repo stays clean
 
-Once a day: `uv run scripts/process/tidy.py` (report), then
-`tidy.py --apply` for the safe part — merged remote branches, fully
-ticked spec directories, journal shards past the window, archived plans
-past retention, template-update residue, worktrees of merged branches
-(a full disk stops `dispatch.py start`). What tidy only lists is a
-decision: an active plan older than the window gets its owner asked
-once, then archived with a `review-waived:` line or deleted; an
-untouched open issue gets a comment naming the question. Then
-`tower.py --remote --min-severity low`: `remote-residue` names unmerged
-branches nobody has touched for weeks — ask the owner, then delete.
-Residue is never "later": a clean tree is the precondition for every
-table you read. Template updates go by the mandate's
-`steering.kit_update_cadence_days`: `uv run scripts/process/template_update.py --dry-run`
-says due, due now or defer — batch the releases into one update when due,
-and take a `[required]` change at once.
+Host-local residue (merged worktrees, merged local branches, stale `train/*`
+branches, old logs/bundles, unavailable macOS simulators) can run unattended
+via `uv run scripts/process/dispatch.py autopilot --tidy` (never touches
+tracked files). Once a day for repository-level residue: `uv run
+scripts/process/tidy.py` (report), then `tidy.py --apply` for the safe part —
+merged remote branches, fully ticked spec directories, journal shards past
+the window, archived plans past retention, template-update residue, worktrees
+of merged branches (a full disk stops `dispatch.py start`). What tidy only
+lists is a decision: an active plan older than the window gets its owner asked
+once, then archived with a `review-waived:` line or deleted; an untouched open
+issue gets a comment naming the question. Then `tower.py --remote
+--min-severity low`: `remote-residue` names unmerged branches nobody has
+touched for weeks — ask the owner, then delete. Residue is never "later": a
+clean tree is the precondition for every table you read. Template updates go
+by the mandate's `steering.kit_update_cadence_days`: `uv run
+scripts/process/template_update.py --dry-run` says due, due now or defer —
+batch the releases into one update when due, and take a `[required]` change
+at once.
 
 ## Improvement loop — the process gets measurably better
 

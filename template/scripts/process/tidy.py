@@ -530,7 +530,7 @@ def merged_local_branches(root: Path, keep: tuple[str, ...],
     names: list[str] = []
     for line in out.splitlines():
         name = line.strip()
-        if not name or name in checked_out:
+        if not name or name in checked_out or name.startswith("train/"):
             continue
         if any(fnmatch.fnmatch(name, pat) for pat in keep):
             continue
@@ -538,8 +538,54 @@ def merged_local_branches(root: Path, keep: tuple[str, ...],
     return names
 
 
+def _train_lock_held(root: Path) -> bool:
+    """True when another process currently holds `<git-common-dir>/process-train/train.lock`."""
+    common = _common_dir(root)
+    if common is None:
+        return False
+    lock_path = common / "process-train" / "train.lock"
+    if not lock_path.exists():
+        return False
+    fd: int | None = None
+    try:
+        fd = os.open(str(lock_path), os.O_RDWR)
+        if os.name == "nt":
+            import msvcrt  # noqa: PLC0415
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return True
+            try:
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            return False
+        import fcntl  # noqa: PLC0415
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def stale_train_branches(root: Path) -> list[str]:
-    """Local `train/*` staging branches not checked out in any worktree."""
+    """Local `train/*` staging branches not checked out in any worktree and not held by a live train."""
+    if _train_lock_held(root):
+        return []
     out = _git(root, "for-each-ref", "--format=%(refname:short)", "refs/heads/train/")
     if not out:
         return []
@@ -555,7 +601,7 @@ def stale_train_branches(root: Path) -> list[str]:
 
 
 def old_review_bundles(root: Path, days: int) -> list[Path]:
-    """Gitignored `.process-work/reviews/*.bundle.md` files older than `days`."""
+    """Untracked `.process-work/reviews/*.bundle.md` files older than `days`."""
     rdir = root / ".process-work/reviews"
     if not rdir.is_dir():
         return []
@@ -565,10 +611,17 @@ def old_review_bundles(root: Path, days: int) -> list[Path]:
         if not p.is_file() or p.is_symlink():
             continue
         try:
-            if p.stat().st_mtime < cutoff:
-                out.append(p)
-        except OSError:
+            if p.stat().st_mtime >= cutoff:
+                continue
+            rel = p.relative_to(root).as_posix()
+        except (OSError, ValueError):
             continue
+        # Never unlink a tracked file from the working tree
+        chk = subprocess.run(["git", "-C", str(root), "ls-files", "--error-unmatch", "--", rel],
+                             capture_output=True, text=True)
+        if chk.returncode == 0:
+            continue
+        out.append(p)
     return out
 
 
@@ -909,8 +962,44 @@ def apply(root: Path, items: dict, days: int, *, purge_caches: bool = False) -> 
         if r.returncode != 0:
             print(f"tidy: could not remove {rel}: {r.stderr.strip()}")
             rc = 1
-    if items["worktrees"]:
-        import dispatch as _dispatch  # noqa: E402  (sibling; one owner for the worktrees)
+    if apply_host(root, items, purge_caches=purge_caches) != 0:
+        rc = 1
+    if items["delta"]:
+        print(f"tidy: rm -r {DELTA_DIR}")
+        try:
+            shutil.rmtree(root / DELTA_DIR)
+        except OSError as exc:
+            print(f"tidy: could not remove {DELTA_DIR}: {exc}")
+            rc = 1
+    print("tidy: done — commit the tree changes as an ordinary change "
+          "(\"history is pruned in a commit that says so\")")
+    return rc
+
+
+def collect_host_items(root: Path, days: int = 30, keep: tuple[str, ...] = DEFAULT_KEEP) -> dict:
+    """Collect host-local residue only (never runs `git fetch --prune`, never calls `gh`,
+    never inspects tracked repo docs/specs/journal/delta)."""
+    wts = merged_worktrees(root)
+    worktrees = [wt["path"] for wt, why in wts if why is None]
+    return {
+        "worktrees": worktrees,
+        "worktrees_kept": {str(wt["path"]): why for wt, why in wts if why},
+        "local_branches": merged_local_branches(root, keep, set(worktrees)),
+        "train_branches": stale_train_branches(root),
+        "old_bundles": old_review_bundles(root, days),
+        "old_logs": old_process_logs(root, days),
+        "simulators": simctl_residue(),
+    }
+
+
+def apply_host(root: Path, items: dict, *, purge_caches: bool = False) -> int:
+    """Apply ONLY host-local cleanup — merged worktrees, merged local branches, stale
+    `train/*` staging branches (never while train lock is held), untracked old bundles,
+    old process logs, optional inactive worktree caches, and unavailable macOS simulators.
+    Never modifies tracked files or the git index in the main checkout."""
+    rc = 0
+    if items.get("worktrees"):
+        import dispatch as _dispatch  # noqa: E402, PLC0415  (sibling; one owner for the worktrees)
         for path in items["worktrees"]:
             print(f"tidy: $ git worktree remove {path}")
             failed = _dispatch.remove_worktree(root, path, worktree_base(root))
@@ -930,10 +1019,19 @@ def apply(root: Path, items: dict, days: int, *, purge_caches: bool = False) -> 
         r = subprocess.run(["git", "-C", str(root), "branch", "-D", name], capture_output=True, text=True)
         if r.returncode != 0:
             print(f"tidy: kept local branch {name}: {r.stderr.strip()}")
-    for name in items.get("train_branches", []):
-        print(f"tidy: $ git branch -D {name}")
-        subprocess.run(["git", "-C", str(root), "branch", "-D", name], capture_output=True, text=True)
+    if not _train_lock_held(root):
+        for name in items.get("train_branches", []):
+            print(f"tidy: $ git branch -D {name}")
+            subprocess.run(["git", "-C", str(root), "branch", "-D", name], capture_output=True, text=True)
     for bundle in items.get("old_bundles", []):
+        try:
+            rel = bundle.relative_to(root).as_posix()
+            chk = subprocess.run(["git", "-C", str(root), "ls-files", "--error-unmatch", "--", rel],
+                                 capture_output=True, text=True)
+            if chk.returncode == 0:
+                continue
+        except (OSError, ValueError):
+            continue
         try:
             bundle.unlink(missing_ok=True)
         except OSError:
@@ -956,15 +1054,6 @@ def apply(root: Path, items: dict, days: int, *, purge_caches: bool = False) -> 
         r = subprocess.run(["xcrun", "simctl", "delete", "unavailable"], capture_output=True, text=True)
         if r.returncode != 0:
             print(f"tidy: could not delete unavailable simulators: {r.stderr.strip()}")
-    if items["delta"]:
-        print(f"tidy: rm -r {DELTA_DIR}")
-        try:
-            shutil.rmtree(root / DELTA_DIR)
-        except OSError as exc:
-            print(f"tidy: could not remove {DELTA_DIR}: {exc}")
-            rc = 1
-    print("tidy: done — commit the tree changes as an ordinary change "
-          "(\"history is pruned in a commit that says so\")")
     return rc
 
 

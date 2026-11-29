@@ -1485,3 +1485,19 @@ def test_p25_model_policy_comments_stay_lean_and_review_model_docs_match_bundle(
         assert "model=same" not in text, rel
 
 
+def test_v2107_partner_steward_profile_and_autopilot_docs(render, tmp_path):
+    """v2.107: Partner-Steward profile preserves the non-implementing boundary while
+    documenting ideation/draft subagents, exception watch with `failed`, autopilot,
+    warm builds, fix cells, and REPLAN rebuild enforcement."""
+    out = render(tmp_path, {"project_name": "demo", "harnesses": {"claude": True}})
+    steward = (out / ".claude/commands/steward.md").read_text()
+    assert "## Partner & ideation" in steward
+    assert "never implement product code" in " ".join(steward.split()).lower()
+    assert "blocked,failed,stale,prompt,review-pass" in steward
+    assert "dispatch.py autopilot" in steward
+    assert "--phase build" in steward and "--brief" in steward and "--ref" in steward
+    tower = (out / "docs/process/tower.md").read_text()
+    assert "dispatch.py autopilot" in tower
+    assert "tidy.apply_host()" in tower
+    assert "--phase build" in tower and "fix" in tower and "REPLAN" in tower
+
