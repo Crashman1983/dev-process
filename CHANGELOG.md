@@ -10,6 +10,49 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.28.2:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.106.0 — Host hygiene, simulator pool, quiet docs, parceling and re-review relief · 2026-11-29
+
+**Why.** Real-world multi-agent operation exposed five everyday friction points across host resources, documentation changes, UI iteration and re-reviews:
+- finished agent worktrees, dead tmux windows, orphaned grandchild test processes, stale `train/*` branches, old logs/bundles/stamps and per-issue macOS CoreSimulator instances piled up until disks filled;
+- pure documentation edits (`README.md`, `frontend/README.md`, `docs/process/adr/*.md`) still triggered frontend/backend test suites in `train.py`, `finish.py` and `test_select.py`, while `test_select --class merge --certify` wrote a `"push"` certificate instead of `"merge"`, `gate_runner.py` invalidated its clean-HEAD stamp on path-skipped `exec` gates, feature-branch push targets and `shadow_failed` notes, and `check_plan_structure.py`/`check_ui.py` ran ~4 serial git subprocesses per archived plan;
+- routine auto-escaped UI layout/styling changes were escalated to Tier 3, design-contract redesigns lacked an unsealed iteration mode, and `check_ui.py` triggered on docs/lockfiles and bled another surface's `extra_axes` onto undeclared plans;
+- splitting work across phased PRs for one issue inherited Phase 1's blocking rounds and could hit a Tier-3 push deadlock, post-review `tasks.md`/`NEWS.md`/`CHANGELOG.md` updates or clean rebases + force-pushes invalidated reviews, and `check_doc_drift.py` / `plan_names_gate_code()` tripped on fenced examples, bare relative links, constants, parametrized pytest IDs and negated mentions.
+
+**What changes.**
+- [recommended] **Worktree, process, tmux and disk hygiene**.
+  - `dispatch.py` auto-reaps clean merged worktrees (and their verified-merged local branches) on `start()`/`chain()`, extends `DISPOSABLE_IGNORED` for common frontend/mobile/test caches plus strictly validated `worktree_disposable_ignored` in `testing.local.json` (read at the integration ref, fail-closed), adds a 24h activity grace period (`PROCESS_EMPTY_WORKTREE_GRACE_S`) before reaping empty aborted worktrees, supports optional `max_worktrees` in `model-policy.json`, kills dead/stopped tmux windows on `stop()`, `_start()` overwrite and `forget_branch()`, uses `os.killpg` on stop timeouts, and makes `_ChainLock` non-blocking (Exit `75`).
+  - `process_git.run_isolated()` and `kill_process_group()` isolate test/gate/lane subprocesses in their own Unix process group and terminate surviving grandchildren on timeout/interrupt (with Windows fallback); `train.py` adds configurable `merge_suite_timeout`/`deploy_timeout`, `SIGTERM` handling and full `_cleanup()` (including `refs/heads/train/<stamp>`) on abort; `merge_route.py` prunes expired stamps on write; `report.py` rotates `reports.jsonl` (max 500 lines / 512 KiB) and fetches with `--prune`; `finish.py` calls `dispatch.forget_branch()`; `tidy.py --apply` cleans merged local branches, stale `train/*` branches, old `.bundle.md` files and dispatch/train logs, batches remote deletes, and adds `--purge-caches` for safe cache cleanup inside inactive worktrees (preserving the `rc = 1` contract).
+- [recommended] **Multi-slot lanes and bounded macOS simulator pool**.
+  - `testing_config.py` and `lane.py` add optional per-lane `"slots": N` and `"resources": [...]` (leaving `DEFAULT_LANES` and single-slot lock/status contracts unchanged), acquiring exclusive slot locks with `PROCESS_LANE_SLOT`/`PROCESS_LANE_RESOURCE` export and clean FD/env restoration.
+  - New stdlib tool `scripts/process/sim_pool.py` (`run`, `status`, `prune`) reuses a bounded pool of `dp-pool-*` macOS iOS simulators (default 3 slots on local `ios-sim` lane), exports `PROCESS_SIM_UDID`/`SIMULATOR_UDID`/`PROCESS_SIM_NAME`, and resets app state without creating a simulator per issue; `tidy.py` reports simulator residue on macOS and runs safe `xcrun simctl delete unavailable` on `--apply`.
+- [recommended] **Honest quiet docs, working merge certificates and faster gates**.
+  - `testing_config.py` adds opt-in `"inert": "default"` / `"@default"` (`DEFAULT_INERT`, intersected with branch narrowing) and per-stack `"exclude"` / `"include_docs"`; `quiet.py` exempts pure ADR prose `docs/process/adr/*.md` while keeping process rules protected; `test_select.py` stops in-stack prose docs outside test directories from escalating `unmapped="full"`, fixes `run --class merge --certify` to call `clear_run()` and write a `"merge"` certificate via `run_evidence()`, and adds `test_select.py scope`.
+  - `train.py` skips `merge_suite` on quiet batches (gates still run), keys `green-suites` on `certificate.evidence_tree()` and reuses valid `"merge"` certificates; `finish.py --apply --tests <merge_suite>` honors quiet ranges and merge certificates while still running custom `--tests` commands.
+  - `gate_runner.py` computes `_stamp_context()` over runnable gates (so skipped `exec` gates still cache), normalizes feature-branch `push_targets`, and replays `shadow_failed` notes on cache hits; `check_review._unhomed_plans()` prunes `node_modules`/`.venv`/build directories via `os.walk`; `check_plan_structure.bound_set()` and `check_ui.py` batch archived plan checks in ~2 git calls instead of ~4×N.
+- [recommended] **Parceling, UI tier clarity and `design-contracts` iterating mode**.
+  - `risk-tiers.md` adds `## Parceling, UI changes and Tier-2-Light` (preserving the core tier table, questions and intact-guard section verbatim): clarifies auto-escaped UI styling/layout in one parcel as Tier 1, shared UI primitives/tokens as Tier 2, a single-parcel Tier-2-Light fast track using existing `skipped plan-review`, and risk peeling; `workflow.md` cross-references it.
+  - `testing_config.py` and `make_review_bundle.py` add optional `"parcels"` configuration with touched-parcel reporting and a non-blocking split advisory when > 2 parcels are touched.
+  - `check_design_contracts.py` supports `status: "iterating"` (single note, defers ADR/GO/seal checks while keeping contract/pin/ID checks hard); `check_ui.py` ignores non-UI docs/lockfiles in `branch_ui`, stops cross-surface `extra_axes` bleed on undeclared plans, and normalizes relative `./`/`../` paths in `rules:`.
+- [required] **Phased-issue support, strict rebase digest, post-review bookkeeping and doc-drift fixes**.
+  - `check_review.py` and `attest.py` keep `round` strictly monotonic across phases of an issue while isolating `ROUND_CAP` and plan-review predecessor checks to rounds strictly above the last merged `verdict=pass` on the integration ref, and avoid the Tier-3 push deadlock for new follow-up phase plans when the integration ref already holds a standing `tier >= 2` pass.
+  - Shared `_is_post_review_bookkeeping()` exempts `.process-work/`, `specs/*/tasks.md`, `NEWS*.md`, `CHANGELOG*.md` and `changelog.d/*` from invalidating a review; `check_review.canonical_diff_digest()` and `attest.py` add optional `patch=<32-hex>` (strict LF-split, host-config-independent SHA-256 preserving whitespace/indentation, modes, symlinks, hunk function context and binaries, plus anti-evil-merge checks on `train/*`) so clean rebases + force-pushes pass on fresh clones without weakening review security.
+  - `check_doc_drift.py` strips fences/comments via `check_review.readable`, enforces repo-root containment, resolves `./`/`../` strictly against `doc.parent` and bare Markdown links `doc.parent`-first, and recognizes module constants and parametrized pytest IDs; `attest_evidence.plan_names_gate_code()` ignores explicitly negated gate-path mentions in the same clause.
+
+**Effect.**
+- Agent hosts stay clean on disk, processes and macOS simulators; pure doc edits skip redundant front/backend test runs; frontend overhauls stay parcel-sized at Tier 1/2 instead of Tier 3; and clean rebases, post-review bookkeeping and phased issues stop triggering false re-reviews.
+
+**Changed sections.**
+- `risk-tiers.md` (Parceling, UI changes and Tier-2-Light)
+- `testing.md` (Test economy — scoped inner loop, full merge boundary)
+- `workflow.md` (Plan)
+- `modules/design-contracts.md` (The registry entry)
+
+**Update.**
+- Pure update (`migration: false`). No mandatory project steps.
+- Optional: set `"areas": {"inert": "default"}` and `"parcels": {...}` in `docs/process/testing.local.json`, use `scripts/process/sim_pool.py run -- <cmd>` on macOS instead of `xcrun simctl create`, and set `"status": "iterating"` on a design contract during active UI redesigns.
+
+Details: [Plan](docs/analysis/2026-11-29-v2.106.md)
+
 ## v2.105.0 — Parallel gates, faster merge train and honest telemetry · 2026-11-29
 
 **Why.** Local pushes, the merge train and KPI reporting spent minutes on serial or redundant work, while token and context measurements left blind spots:

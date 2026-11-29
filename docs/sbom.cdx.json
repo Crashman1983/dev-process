@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:a7e2ab20-8332-5920-985d-f9093192bb9e",
+  "serialNumber": "urn:uuid:d936bdb2-e7c8-5960-a92b-993530f3ee27",
   "version": 1,
   "metadata": {
     "tools": {
@@ -14,9 +14,9 @@
     },
     "component": {
       "type": "application",
-      "bom-ref": "pkg:github/Crashman1983/dev-process@2.105.0",
+      "bom-ref": "pkg:github/Crashman1983/dev-process@2.106.0",
       "name": "dev-process",
-      "version": "2.105.0",
+      "version": "2.106.0",
       "description": "Portable, harness-agnostic AI-assisted development process (copier template)",
       "licenses": [
         {
@@ -25,7 +25,7 @@
           }
         }
       ],
-      "purl": "pkg:github/Crashman1983/dev-process@2.105.0"
+      "purl": "pkg:github/Crashman1983/dev-process@2.106.0"
     }
   },
   "components": [
@@ -608,7 +608,7 @@
   ],
   "dependencies": [
     {
-      "ref": "pkg:github/Crashman1983/dev-process@2.105.0",
+      "ref": "pkg:github/Crashman1983/dev-process@2.106.0",
       "dependsOn": [
         "pkg:pypi/copier@9.16.0",
         "pkg:pypi/pytest-xdist@3.8.0",
