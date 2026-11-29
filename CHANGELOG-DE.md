@@ -9,6 +9,30 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.28.2:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.107.0 — Partner-Steward-Profil, Zero-LLM-Autopilot und schlanke Worker-Übergänge · 2026-11-29
+
+**Warum.** Im Mehr-Agenten-Betrieb zeigte sich, dass ein rein stummer „Fluglotsen“-Steward in beide Richtungen bremst:
+- rein mechanische Routine-Übergänge (`planned → execute`, `pushed → review`, fertige Codex-Review-Handoffs, Queue-Nachrücken und Host-Aufräumen) weckten immer wieder das Steward-LLM und stockten, sobald der Owner mit dem Steward Ideen entwickelte oder Frontend-Drafts besprach;
+- kleine Parzellen (Tier 1 und Tier-2-Light) zahlten zwischen `plan` und `execute` unnötig einen Kaltstart samt Modellwechsel, während Fix-Runden nach einem Review-Block wieder auf ein kleineres Modell zurückfielen (was Runde-2/3-Folgefehler begünstigte) und `chain`/`start` ein neues Plan-Review nach `REPLAN … rebuild` noch nicht automatisch erzwangen.
+
+**Was sich ändert.**
+- [recommended] **Partner-Steward-Profil:** `steward.md` und `tower.md` richten den Steward als interaktiven Produkt- und Engineering-Partner aus (Ideenentwicklung, Brainstorming, Parzellenschnitt, Brief-Übergabe und wegwerfbare Frontend-Drafts über kurze Research-/Draft-Subagents), bei strikt erhaltener Grenze (niemals Produktcode implementieren, reviewen oder attestieren). Der Steward-Watch ergänzt `failed` und beschränkt sich bei aktivem `dispatch.py autopilot` auf Ausnahme-/Entscheidungs-Events (`blocked,failed,stale,prompt,review-pass`).
+- [recommended] **Zero-LLM-Autopilot & Host-only-Tidy:** `dispatch.py autopilot [--dry-run] [--tidy] [--tidy-hours N] [--purge-caches]` läuft unter nicht-blockierendem `_ChainLock` (Exit 75 bei Konkurrenz): übernimmt fertige lokale Codex-Review-Handoffs (mit begrenztem einmaligem Push-Retry, Fehler-Markern, `SystemExit`-Isolation und `PROCESS_PHASE`-Wiederherstellung), führt `chain` + `drain` mit frischem Remote-Head-Cache aus und erledigt optional intervallgesteuert reine Host-Hygiene über `tidy.collect_host_items()` + `tidy.apply_host()` (bereinigte Git-Umgebung ohne Hook-`LOCAL_ENV_VARS`, fail-closed Prüfung ungetrackter `.bundle.md`, exklusiver nicht-blockierender `train.lock`-Schutz beim `train/*`-Pruning; fasst getrackte Arbeitsbaum-Dateien oder den Git-Index niemals an).
+- [recommended] **Schlanke Worker-Übergänge & `REPLAN … rebuild`-Schutz:** `PHASES` bleibt unverändert `("brainstorm", "plan", "execute", "review")` (`merge_route.KNOWN_PHASES` und bestehende `model-policy*.local.json` bleiben voll kompatibel). Optionale Policy-Zellen `fix` und `build` fallen auf `execute` zurück (`--class` gewinnt weiterhin vor dem Tier); Post-Block-Execute-Runden ab Tier 2 wählen automatisch die `fix`-Zelle (über kanonisches `has_review_block()` oder explizites `--fix`, nie bei `/quick`). Tier-1/2-Parzellen können mit `--phase build` / `--warm` warm kombiniert planen und umsetzen (fail-closed auf explizites Tier 1–2; blockiert Tier-3-Pläne, `brainstorm`-Abkürzungen und ungeklärte `REPLAN … rebuild`). `--brief` und wiederholbares `--ref` übergeben Steward-Entscheidungen und committete Repo-Referenzen sauber an Nicht-Review-Worker (Single-Pass-`build_argv`, Symlink-Eindämmung). `REPLAN … rebuild` entwertet ältere Plan-Passes und blockiert `execute`, `build`, `review` und `chain`-Code-Review-Queuing, bis ein neues Plan-Review die Rebuild-Zeilen abdeckt (bleibt nach `- [x]`-Task-Abhaken offen).
+
+**Wirkung.**
+- Der Steward bleibt für Brainstorming, UI-Drafts und Entscheidungen reaktionsschnell und token-arm, während Routine-Übergänge und Host-Hygiene deterministisch mit 0 LLM-Tokens durchlaufen; kleine Parzellen sparen Kaltstarts, und Fix-Runden nach Review-Blockern behalten Reviewer-Modellstärke.
+
+**Geänderte Abschnitte.**
+- `tower.md` (The tower — situation table for parallel work; Dispatch and the model policy)
+- `.claude/commands/steward.md` (/steward; Partner & ideation; Loop; Housekeeping — the repo stays clean)
+
+**Update.**
+- Reines Update (`migration: false`). Bestehende `model-policy*.local.json`-Dateien bleiben unverändert lauffähig.
+- Optional: `uv run scripts/process/dispatch.py autopilot --tidy` per Cron/Timer oder Hook einplanen und im `/steward` auf `--states blocked,failed,stale,prompt,review-pass` warten.
+
+Details: [Plan](docs/analysis/2026-11-29-v2.107.md)
+
 ## v2.106.0 — Host-Hygiene, Simulator-Pool, Doku-Quietness, Parzellierung und Re-Review-Entlastung · 2026-11-29
 
 **Warum.** Der Praxisbetrieb mit parallelen Agenten zeigte fünf wiederkehrende Reibungspunkte bei Systemressourcen, Doku-Änderungen, UI-Überarbeitungen und Re-Reviews:

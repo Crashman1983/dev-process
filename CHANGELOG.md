@@ -10,6 +10,30 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.28.2:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.107.0 — Partner-Steward profile, zero-LLM autopilot and lean worker transitions · 2026-11-29
+
+**Why.** Multi-agent operation showed that keeping the Steward as a silent air-traffic controller created friction in both directions:
+- routine mechanical phase transitions (`planned → execute`, `pushed → review`, completed Codex review handoffs, queue draining and host-local cleanup) repeatedly woke the Steward LLM and stalled whenever the owner was brainstorming ideas or reviewing frontend drafts with the Steward;
+- Tier 1 and Tier-2-Light parcels paid a cold-start session and model switch between `plan` and `execute` even though production needs no independence, while post-review-block `execute` rounds downgraded back to a smaller model (increasing round-2/3 fix-induced blockers), and `chain`/`start` did not yet enforce a fresh plan review after `REPLAN … rebuild`.
+
+**What changes.**
+- [recommended] **Partner-Steward profile:** `steward.md` and `tower.md` reframe the Steward as the owner's interactive product/engineering partner (ideation, brainstorming, parcel slicing, brief authoring and disposable frontend drafts via short research/draft subagents) while preserving the strict non-implementing, non-reviewing, non-attesting boundary. Steward watch states add `failed` and narrow to exception/judgment events (`blocked,failed,stale,prompt,review-pass`) when `dispatch.py autopilot` handles routine transitions.
+- [recommended] **Zero-LLM autopilot & host-only tidy:** `dispatch.py autopilot [--dry-run] [--tidy] [--tidy-hours N] [--purge-caches]` runs under a non-blocking `_ChainLock` (exit 75 on contention): hands off completed local Codex review runs (with bounded one-shot push retry, failure markers, `SystemExit` isolation and `PROCESS_PHASE` restoration), runs `chain` + `drain` under a fresh remote-head cache, and optionally runs interval-gated host-only hygiene via `tidy.collect_host_items()` + `tidy.apply_host()` (sanitized git env stripping hook `LOCAL_ENV_VARS`, fail-closed untracked `.bundle.md` check, exclusive non-blocking `train.lock` guard around `train/*` pruning; never modifies tracked working-tree files or the git index).
+- [recommended] **Lean worker transitions & `REPLAN … rebuild` guard:** `PHASES` remains `("brainstorm", "plan", "execute", "review")` for full backwards compatibility (`merge_route.KNOWN_PHASES` and existing `model-policy*.local.json` stay valid). Optional policy cells `fix` and `build` fall back to `execute` (`--class` still wins over tier); Tier 2+ post-block execute rounds automatically select the `fix` cell (via canonical `has_review_block()`, or explicit `--fix`, never on `/quick`). Tier 1–2 parcels can run warm combined plan+execute via `--phase build` / `--warm` (fail-closed to explicit Tier 1–2, refusing Tier 3 plans, `brainstorm` bypasses and uncleared `REPLAN … rebuild`). `--brief` and repeatable committed `--ref` paths pass Steward decisions and references cleanly to non-review workers (single-pass `build_argv` placeholder substitution, symlink containment check). `REPLAN … rebuild` invalidates prior plan passes and blocks `execute`, `build`, `review` and `chain` code-review queuing until a fresh plan review passes covering the rebuild lines (staying clear after `- [x]` task ticking).
+
+**Effect.**
+- The Steward stays fast, conversational and low-token for ideation, UI drafts and decisions while routine phase chaining and host cleanup run deterministically at zero LLM tokens; small parcels skip unnecessary cold starts, and post-block fixes keep reviewer-grade model strength.
+
+**Changed sections.**
+- `tower.md` (The tower — situation table for parallel work; Dispatch and the model policy)
+- `.claude/commands/steward.md` (/steward; Partner & ideation; Loop; Housekeeping — the repo stays clean)
+
+**Update.**
+- Pure update (`migration: false`). Existing `model-policy*.local.json` files need no changes.
+- Optional: schedule `uv run scripts/process/dispatch.py autopilot --tidy` on a cron/timer or hook and watch `--states blocked,failed,stale,prompt,review-pass` in `/steward`.
+
+Details: [Plan](docs/analysis/2026-11-29-v2.107.md)
+
 ## v2.106.0 — Host hygiene, simulator pool, quiet docs, parceling and re-review relief · 2026-11-29
 
 **Why.** Real-world multi-agent operation exposed five everyday friction points across host resources, documentation changes, UI iteration and re-reviews:
