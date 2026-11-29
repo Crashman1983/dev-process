@@ -10,6 +10,46 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.28.2:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.104.0 — Fewer review rounds, leaner bundles and bounded context · 2026-11-29
+
+**Why.** Long-running reviews and multi-worktree sessions lost tokens and rounds to unbounded context, repeated findings and six bundle/gate defects (#449):
+- the 3-round review limit was prose only, plan-review passes could silently downgrade unattested follow-up rounds to round 1, and speculative "a future writer could …" findings kept reopening static guards;
+- delta review bundles with binary files printed the diff twice, omitted companion `specs/<dir>/spec.md` files, and sent full code checklists and duplicated new-plan diffs to plan reviewers;
+- JS tests mentioning `.skip` in string literals false-positived as skipped, and standing-block checks could mismatch `#42` vs `42`;
+- `rehydrate --codex` injected the kernel and mandatory rules twice, `process_context` missed `journal/issue-<N>/` shards, `tower --json` grew unboundedly with old `done` reports and large diffs, `compact_journal` dropped `ROOT-CAUSE`/`REPLAN`/`REFUTE`/`skipped`/`DECISION owner:` lines, and `model-policy*.json` carried 9 KB of prose comments.
+
+**What changes.**
+- [required] **Enforced 3-round review cap, attested plan-review chain and static-guard boundary** (#449).
+  - After three distinct blocking rounds (`len(blocks) >= 3`), starting another round requires a cap-bound owner decision (`DECISION <YYYY-MM-DD> owner: round-cap work=<id> …`) or `--exception` / `REVIEW-EXCEPTION` (checked on newly pushed records only — existing history stays green).
+  - A plan-review `pass` claiming round 2 or higher is refused unless every prior round is attested as a `block`.
+  - Plans for static/structural guards list their covered bypass classes as a closed list; hypothetical future-writer scenarios without a reachable path in the diff are `minor`, not `block`.
+- [required] **Correct review bundles and evidence checks**.
+  - `--since` bundles with binary files emit `--stat=200` once instead of doubling the delta diff; `specs/<dir>/spec.md` is embedded alongside `plan.md`; `--plan-review` bundles filter the checklist to plan-review obligations, omit code-only warnings and skip duplicate diff hunks for newly added plans.
+  - `--since` code bundles (Tier 2+) warn early when `ROOT-CAUSE` or `REPLAN` records are missing (optional `--strict-records` fails closed).
+  - JS/TS skip checks ignore string literals while keeping template interpolations (`${...}`) and non-JS languages (such as Rust lifetimes) fail-closed; `latest_verdicts` and standing-block checks normalize `#42` and `42` canonically.
+- [recommended] **Bounded long-running context, lazy tower sections and safer cleanup**.
+  - `rehydrate --codex` drops the duplicated kernel/rules/overlay block and preserves early, `[pinned]` and recent decisions within its 12-item budget; `process_context` resolves `journal/issue-<N>/` after `_scope()` and caps plan/spec indexes.
+  - `tower --json` filters `done` reports older than 7 days (`--all-reports` keeps all) and caps `in_flight` to 20 paths (`--full-paths` keeps all) after `overlaps()`/`findings()`; `--section` computes only required dependencies; `codex_findings` deduplicates identical shards across worktrees; `prompt_minutes` default drops from 10 to 3 minutes; `/steward` polls lean sections.
+  - `compact_journal` uses `markdown_read` and preserves all structured gate records; `tidy` safely `git rm`s merged or stale `.process-work/state/<slug>.md` files while protecting unmerged branches; `model-policy*.json` comments shrink by over 70 %, and `REVIEW model=` docs consistently name concrete model IDs.
+
+**Effect.**
+- Reviews converge within three rounds with smaller, accurate bundles and fewer wasted re-runs; long-running Codex, Steward and Tower loops stay bounded in tokens and surface stalled prompts faster.
+
+**Changed sections.**
+- `journal-state-plans.md` (Review attestations)
+- `review-checklist.md` (Design — one owner per behavior)
+- `tower.md` (Findings (deterministic))
+- `verification-independence.md` (The review bundle — the portable interface to any reviewer; Independence is attested, not assumed)
+- `.claude/commands/review.md` (/review)
+- `.claude/commands/steward.md` (/steward; Loop)
+- `.github/prompts/review.prompt.md` (review)
+
+**Update.**
+- Pure update. No project steps.
+- `prompt_minutes` now defaults to `3` (was `10`); projects wanting another threshold can set it in `docs/process/model-policy.local.json`.
+
+Details: [Plan](docs/analysis/2026-11-28-v2.104.md) #449
+
 ## v2.103.0 — The train merges what is on origin; a full disk warns before it halts; a fold carries no work · 2026-11-25
 
 **Why.** Kenni's train lost runs on 24 and 25 November to four defects in the train and the review gate (#445–#448):

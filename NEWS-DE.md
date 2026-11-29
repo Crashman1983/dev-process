@@ -7,6 +7,10 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.104.0 — Weniger Review-Runden, schlankere Bundles und begrenzter Kontext
+
+Ein Review hält jetzt nach drei blockierenden Runden an, bis der Owner entscheidet, wie es weitergeht, und ein Plan-Review kann keine spätere Runde mehr freigeben, ohne die Vorrunden festzuhalten. Spekulative Einwände über erdachte künftige Änderungen blockieren ein Review nicht mehr. Review-Pakete sind spürbar schlanker und fehlerfreier: Plan-Reviews enthalten nur noch, was ein Plan-Reviewer wirklich braucht, zugehörige Spezifikationen liegen automatisch bei, Binärdateien verdoppeln den Diff nicht mehr, und fehlende Fix-Notizen fallen schon vor dem erneuten Review auf. Auch langlebige Sitzungen bleiben leicht: Codex lädt die Kernregeln nicht mehr doppelt, die Übersicht blendet alte abgeschlossene Berichte und überlange Dateilisten standardmäßig aus, das Aufräumen entfernt alte Branch-Zustandsdateien sicher, und hängende Rückfragen werden schon nach drei statt zehn Minuten gemeldet.
+
 ## v2.103.0 — Der Zug mergt, was auf origin liegt; eine volle Platte warnt, bevor sie hält; eine Faltung trägt keine Arbeit
 
 Der Merge-Zug meldet keinen Merge-Konflikt mehr und gibt keinem Worker die Schuld, wenn seine eigene Kopie eines Branches nur älter ist als die auf dem Server. Er nimmt dann die Kopie des Servers. Eine fast volle Platte bekommt jetzt eine Warnung; der Zug hält erst, wenn weniger als 2 GB frei sind. Das Aufräumen des Journals macht die Review-Prüfung nicht mehr rot für Arbeit, die längst gemergt ist. Ein Test, der mehrere Lanes ausprobiert und eine besetzt findet, macht nicht mehr jeden gescheiterten Lauf zum „Abbruch“, so dass eine kaputte Hauptlinie wieder als kaputt erkannt wird.
