@@ -50,10 +50,13 @@ import shlex
 import shutil
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling imports
+
+from process_git import LOCAL_ENV_VARS, git_environment  # noqa: E402
 
 PLANS_ACTIVE = ".process-work/plans"
 PLANS_ARCHIVE = ".process-work/plans/archive"
@@ -66,10 +69,16 @@ SIZE_CAP = 200_000  # directory entries counted per worktree before the size rea
 DEFAULT_KEEP = ("main", "master", "HEAD", "release/*", "gh-pages")
 
 
+def _git_env() -> dict[str, str]:
+    """Sanitized environment for `git -C <root>` calls: strips hook-exported repo vars
+    (`GIT_DIR`, `GIT_INDEX_FILE`, `GIT_WORK_TREE`, …) so `-C <root>` always targets `root`."""
+    return git_environment({k: v for k, v in os.environ.items() if k not in LOCAL_ENV_VARS})
+
+
 def _git(root: Path, *args: str, timeout: int = 120) -> str | None:
     try:
         r = subprocess.run(["git", "-C", str(root), *args], capture_output=True,
-                           text=True, timeout=timeout)
+                           text=True, timeout=timeout, env=_git_env())
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.stdout if r.returncode == 0 else None
@@ -538,48 +547,82 @@ def merged_local_branches(root: Path, keep: tuple[str, ...],
     return names
 
 
-def _train_lock_held(root: Path) -> bool:
-    """True when another process currently holds `<git-common-dir>/process-train/train.lock`."""
+@contextmanager
+def _try_train_lock(root: Path, *, exclusive: bool = True):
+    """Non-blocking lock probe/guard on `<git-common-dir>/process-train/train.lock`.
+    Yields `True` when it is safe to touch `train/*` branches (no lock file exists, or
+    the lock was acquired for the duration of the `with` block), and `False` when another
+    process holds the lock or the lock file cannot be opened (fail closed)."""
     common = _common_dir(root)
     if common is None:
-        return False
+        yield False
+        return
     lock_path = common / "process-train" / "train.lock"
     if not lock_path.exists():
-        return False
+        yield True
+        return
     fd: int | None = None
+    locked = False
     try:
-        fd = os.open(str(lock_path), os.O_RDWR)
+        flags = os.O_RDWR if os.name == "nt" else os.O_RDONLY
+        fd = os.open(str(lock_path), flags)
         if os.name == "nt":
             import msvcrt  # noqa: PLC0415
             try:
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                locked = True
             except OSError:
-                return True
+                yield False
+                return
+        else:
+            import fcntl  # noqa: PLC0415
+            mode = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB
             try:
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                fcntl.flock(fd, mode)
+                locked = True
             except OSError:
-                pass
-            return False
-        import fcntl  # noqa: PLC0415
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        except OSError:
-            return True
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        return False
+                yield False
+                return
+        yield True
+    except FileNotFoundError:
+        yield True
     except OSError:
-        return False
+        yield False
     finally:
         if fd is not None:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt  # noqa: PLC0415
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl  # noqa: PLC0415
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
             try:
                 os.close(fd)
             except OSError:
                 pass
+
+
+def _train_lock_held(root: Path) -> bool:
+    """True when another process currently holds `<git-common-dir>/process-train/train.lock`
+    (or the lock file exists and cannot be probed — fail closed)."""
+    with _try_train_lock(root, exclusive=False) as ok:
+        return not ok
+
+
+def _is_untracked_file(root: Path, rel: str) -> bool:
+    """True ONLY when git explicitly confirms `rel` is untracked (`ls-files --error-unmatch`
+    returns exit 1 under a sanitized git environment). Fails closed on exit 0 (tracked)
+    and on any git/index error (e.g. exit 128)."""
+    try:
+        chk = subprocess.run(["git", "-C", str(root), "ls-files", "--error-unmatch", "--", rel],
+                             capture_output=True, text=True, timeout=30, env=_git_env())
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return chk.returncode == 1
 
 
 def stale_train_branches(root: Path) -> list[str]:
@@ -616,10 +659,7 @@ def old_review_bundles(root: Path, days: int) -> list[Path]:
             rel = p.relative_to(root).as_posix()
         except (OSError, ValueError):
             continue
-        # Never unlink a tracked file from the working tree
-        chk = subprocess.run(["git", "-C", str(root), "ls-files", "--error-unmatch", "--", rel],
-                             capture_output=True, text=True)
-        if chk.returncode == 0:
+        if not _is_untracked_file(root, rel):
             continue
         out.append(p)
     return out
@@ -776,14 +816,7 @@ def report(root: Path, days: int = 30, keep: tuple[str, ...] = DEFAULT_KEEP, *,
     items["state_files"] = [r for r in old_states if r not in items["state_skipped"]]
     items["delta"] = (root / DELTA_DIR).is_dir()
     items["issues"] = quiet_open_issues(root, days)
-    wts = merged_worktrees(root)
-    items["worktrees"] = [wt["path"] for wt, why in wts if why is None]
-    items["worktrees_kept"] = {str(wt["path"]): why for wt, why in wts if why}
-    items["local_branches"] = merged_local_branches(root, keep, set(items["worktrees"]))
-    items["train_branches"] = stale_train_branches(root)
-    items["old_bundles"] = old_review_bundles(root, days)
-    items["old_logs"] = old_process_logs(root, days)
-    items["simulators"] = simctl_residue()
+    items.update(collect_host_items(root, days=days, keep=keep))
 
     b = items["branches"]
     lines.append(f"- remote branches already merged into the default branch: {len(b)}"
@@ -1007,30 +1040,33 @@ def apply_host(root: Path, items: dict, *, purge_caches: bool = False) -> int:
                 print(f"tidy: could not remove {path}: {failed}")
                 rc = 1
     base_ref = worktree_base(root)
+    git_env = _git_env()
     for name in items.get("local_branches", []):
         chk = subprocess.run(
             ["git", "-C", str(root), "merge-base", "--is-ancestor", f"refs/heads/{name}", base_ref],
-            capture_output=True, text=True,
+            capture_output=True, text=True, env=git_env,
         )
         if chk.returncode != 0:
             print(f"tidy: kept local branch {name}: not contained in {base_ref}")
             continue
         print(f"tidy: $ git branch -D {name}")
-        r = subprocess.run(["git", "-C", str(root), "branch", "-D", name], capture_output=True, text=True)
+        r = subprocess.run(["git", "-C", str(root), "branch", "-D", name],
+                           capture_output=True, text=True, env=git_env)
         if r.returncode != 0:
             print(f"tidy: kept local branch {name}: {r.stderr.strip()}")
-    if not _train_lock_held(root):
-        for name in items.get("train_branches", []):
-            print(f"tidy: $ git branch -D {name}")
-            subprocess.run(["git", "-C", str(root), "branch", "-D", name], capture_output=True, text=True)
+    if items.get("train_branches"):
+        with _try_train_lock(root, exclusive=True) as can_prune_train:
+            if can_prune_train:
+                for name in items["train_branches"]:
+                    print(f"tidy: $ git branch -D {name}")
+                    subprocess.run(["git", "-C", str(root), "branch", "-D", name],
+                                   capture_output=True, text=True, env=git_env)
     for bundle in items.get("old_bundles", []):
         try:
             rel = bundle.relative_to(root).as_posix()
-            chk = subprocess.run(["git", "-C", str(root), "ls-files", "--error-unmatch", "--", rel],
-                                 capture_output=True, text=True)
-            if chk.returncode == 0:
-                continue
-        except (OSError, ValueError):
+        except ValueError:
+            continue
+        if not _is_untracked_file(root, rel):
             continue
         try:
             bundle.unlink(missing_ok=True)
