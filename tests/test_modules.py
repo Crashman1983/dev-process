@@ -172,3 +172,34 @@ def test_gate_checks_the_path_of_a_symbol_pointer(render, tmp_path):
         "Owner: `scripts/process/gone.py::main`.\n", encoding="utf-8")
     r = subprocess.run([sys.executable, str(script), str(out)], capture_output=True, text=True)
     assert r.returncode != 0 and "scripts/process/gone.py" in r.stdout + r.stderr, r.stdout
+
+
+def test_fenced_paths_ignored_and_relative_links_resolved(render, tmp_path):
+    """P10.3 (AC-17): check_doc_drift ignores paths in fenced blocks/HTML comments, resolves
+    bare relative Markdown links doc.parent-first, recognizes module constants and parametrized
+    pytest IDs, and refuses paths escaping the repo root."""
+    out = render(tmp_path, {"project_name": "d", "modules": {"doc_drift_gate": True}})
+    script = out / "scripts/process/check_doc_drift.py"
+    (out / "docs/process/sub").mkdir(parents=True, exist_ok=True)
+    (out / "docs/process/sub/sibling.md").write_text("# Sibling\n", encoding="utf-8")
+    (out / "mod.py").write_text("MAX_ITEMS = 10\nTYPED: int = 5\ndef test_calc():\n    pass\n",
+                                encoding="utf-8")
+    (out / "docs/process/sub/guide.md").write_text(
+        "# Guide\n\n"
+        "See [sibling](sibling.md), `mod.py::MAX_ITEMS`, `mod.py::TYPED`, and "
+        "`mod.py::test_calc[param1]`.\n\n"
+        "```bash\n"
+        "See `does/not/exist.py` and [fake](nope/missing.md).\n"
+        "```\n\n"
+        "<!-- hidden: `also/not/real.py` -->\n",
+        encoding="utf-8",
+    )
+    r = subprocess.run([sys.executable, str(script), str(out)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+    # Path escaping the repo root must be rejected
+    (out / "docs/process/sub/escape.md").write_text("Bad: [out](../../../../etc/hosts)\n",
+                                                    encoding="utf-8")
+    r_esc = subprocess.run([sys.executable, str(script), str(out)], capture_output=True, text=True)
+    assert r_esc.returncode == 1 and "escapes repo root" in r_esc.stdout, r_esc.stdout + r_esc.stderr
+

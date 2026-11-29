@@ -2014,3 +2014,147 @@ def test_round_cap_and_plan_chain_enforced_only_on_newly_pushed_records(render, 
     _git(out, "commit", "-qam", "docs: exception")
     assert _run(out).returncode == 0
 
+
+def test_clean_rebase_accepted_by_patch_digest_without_old_sha(render, tmp_path):
+    """P10.2 (AC-15): a reviewed branch with `patch=<32-hex>` cleanly rebased and force-pushed
+    to a fresh clone lacking the pre-rebase commit SHA is accepted; changing Python indentation
+    or file mode fails closed."""
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    out = render(tmp_path / "work", {"project_name": "demo"})
+    _git(out, "init", "-q", "-b", "main")
+    _git(out, "config", "user.email", "t@example.com")
+    _git(out, "config", "user.name", "Test")
+    (out / "app.py").write_text("def f(x):\n    if x:\n        return 1\n    return 0\n")
+    (out / "other.py").write_text("a = 1\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "base")
+    _git(out, "remote", "add", "origin", str(bare))
+    _git(out, "push", "-q", "-u", "origin", "main")
+
+    # Feature branch with Tier 2 plan and code change
+    _git(out, "checkout", "-q", "-b", "feat")
+    base = _git(out, "rev-parse", "HEAD").stdout.strip()
+    pdir = out / ".process-work/plans"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "2026-11-29-feat.md").write_text(
+        "# Feat\n\ntier: 2\nissue: #10\n\n## Decisions\n\n- ok\n\nskipped ac-trace work=10: fixture\n"
+    )
+    (out / "app.py").write_text("def f(x):\n    if x:\n        return 2\n    return 0\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: return 2 (#10)")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+
+    # Attest with patch= digest
+    rep = out / ".process-work/reviews/r1.md"
+    rep.parent.mkdir(parents=True, exist_ok=True)
+    rep.write_text("review: feat\nwork: #10\n\nAll good.\n")
+    att = subprocess.run(
+        [sys.executable, str(out / "scripts/process/attest.py"),
+         "--work", "10", "--tier", "2", "--reviewer", "r", "--model", "claude-opus",
+         "--independence", "bundle,non-implementing", "--verdict", "pass",
+         "--base", base, "--head", head, "--with", ".process-work/reviews/r1.md", "--commit"],
+        cwd=out, capture_output=True, text=True,
+    )
+    assert att.returncode == 0 and "patch=" in att.stdout, att.stdout + att.stderr
+
+    # Advance main on unrelated file and rebase feat cleanly
+    _git(out, "checkout", "-q", "main")
+    (out / "other.py").write_text("a = 2\n")
+    _git(out, "commit", "-qam", "chore: advance main")
+    _git(out, "push", "-q", "origin", "main")
+    _git(out, "checkout", "-q", "feat")
+    _git(out, "rebase", "-q", "main")
+    _git(out, "push", "-q", "--force", "origin", "feat")
+
+    # Fresh clone has NO pre-rebase `head` SHA
+    clone1 = tmp_path / "clone1"
+    subprocess.run(["git", "clone", "-q", "--branch", "feat", str(bare), str(clone1)], check=True)
+    assert subprocess.run(["git", "-C", str(clone1), "cat-file", "-e", f"{head}^{{commit}}"]).returncode != 0
+    import os
+    env = {**os.environ, "PROCESS_PUSH_TARGETS": "refs/heads/main"}
+    r_ok = subprocess.run([sys.executable, str(clone1 / "scripts/process/check_review.py"), str(clone1)],
+                          capture_output=True, text=True, env=env)
+    assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
+
+    # Indentation-only change after rebase MUST be refused (proves whitespace fidelity)
+    (out / "app.py").write_text("def f(x):\n    if x:\n      return 2\n    return 0\n")
+    _git(out, "commit", "-qam", "sneaky indent edit")
+    _git(out, "push", "-q", "--force", "origin", "feat")
+    clone2 = tmp_path / "clone2"
+    subprocess.run(["git", "clone", "-q", "--branch", "feat", str(bare), str(clone2)], check=True)
+    r_indent = subprocess.run([sys.executable, str(clone2 / "scripts/process/check_review.py"), str(clone2)],
+                              capture_output=True, text=True, env=env)
+    assert r_indent.returncode == 1, r_indent.stdout
+
+    # Mode-only change (chmod +x) after rebase MUST also be refused
+    _git(out, "reset", "-q", "--hard", "HEAD~1")
+    _git(out, "update-index", "--chmod=+x", "app.py")
+    _git(out, "commit", "-qm", "sneaky chmod")
+    _git(out, "push", "-q", "--force", "origin", "feat")
+    clone3 = tmp_path / "clone3"
+    subprocess.run(["git", "clone", "-q", "--branch", "feat", str(bare), str(clone3)], check=True)
+    r_mode = subprocess.run([sys.executable, str(clone3 / "scripts/process/check_review.py"), str(clone3)],
+                            capture_output=True, text=True, env=env)
+    assert r_mode.returncode == 1, r_mode.stdout
+
+
+def test_post_review_tasks_and_news_do_not_stale_review(render, tmp_path):
+    """P10.2 (AC-16): updating specs/<f>/tasks.md, NEWS.md, CHANGELOG.md or changelog.d/*
+    after a REVIEW does not mark the review stale; editing product code still does."""
+    out = render(tmp_path, {"project_name": "demo"})
+    _git(out, "init", "-q", "-b", "main")
+    _git(out, "config", "user.email", "t@example.com")
+    _git(out, "config", "user.name", "Test")
+    (out / "app.py").write_text("x = 1\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "base")
+
+    _git(out, "checkout", "-q", "-b", "feat")
+    base = _git(out, "rev-parse", "HEAD").stdout.strip()
+    pdir = out / ".process-work/plans"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "2026-11-29-feat.md").write_text(
+        "# Feat\n\ntier: 2\nissue: #11\n\n## Decisions\n\n- ok\n\nskipped ac-trace work=11: fixture\n"
+    )
+    (out / "app.py").write_text("x = 2\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: change (#11)")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+
+    rep = out / ".process-work/reviews/r1.md"
+    rep.parent.mkdir(parents=True, exist_ok=True)
+    rep.write_text("review: feat\nwork: #11\n\nAll good.\n")
+    att = subprocess.run(
+        [sys.executable, str(out / "scripts/process/attest.py"),
+         "--work", "11", "--tier", "2", "--reviewer", "r", "--model", "claude-opus",
+         "--independence", "bundle,non-implementing", "--verdict", "pass",
+         "--base", base, "--head", head, "--with", ".process-work/reviews/r1.md", "--commit"],
+        cwd=out, capture_output=True, text=True,
+    )
+    assert att.returncode == 0, att.stdout + att.stderr
+
+    # Post-review bookkeeping edits: tasks.md, NEWS.md, CHANGELOG-DE.md, changelog.d/*
+    (out / "specs/feat").mkdir(parents=True)
+    (out / "specs/feat/tasks.md").write_text("- [x] T1 done\n")
+    (out / "NEWS.md").write_text("## Unreleased\n- Done.\n")
+    (out / "CHANGELOG-DE.md").write_text("## v1\n- Fertig.\n")
+    (out / "changelog.d").mkdir()
+    (out / "changelog.d/2026-11-29.md").write_text("- Fragment.\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "docs: post-review bookkeeping")
+
+    import os
+    env = {**os.environ, "PROCESS_PUSH_TARGETS": "refs/heads/main"}
+    r_ok = subprocess.run([sys.executable, str(out / "scripts/process/check_review.py"), str(out)],
+                          capture_output=True, text=True, env=env)
+    assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
+
+    # Editing real code still stales the review
+    (out / "app.py").write_text("x = 3\n")
+    _git(out, "commit", "-qam", "feat: unreviewed code")
+    r_stale = subprocess.run([sys.executable, str(out / "scripts/process/check_review.py"), str(out)],
+                             capture_output=True, text=True, env=env)
+    assert r_stale.returncode == 1, r_stale.stdout
+
+

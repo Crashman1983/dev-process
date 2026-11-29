@@ -1321,3 +1321,63 @@ def test_plan_review_pass_refuses_unattested_prior_rounds_before_downgrade(rende
                    "--with", str(report.relative_to(out)), "--dry-run")
     assert r_ok.returncode == 0, r_ok.stderr
 
+
+def test_phased_issue_resets_round_cap_monotonically(render, tmp_path):
+    """P10.1 (AC-14): after Phase 1 of #9 merges with 3 blocks + pass at round 4,
+    Phase 2 of #9 starts at monotonic round 5 with 0 counted prior blocks, does not
+    hit a Tier-3 push deadlock, and a round-5 block is NOT cleared by round 4's pass."""
+    out = render(tmp_path, {"project_name": "demo", "modules": {}})
+    _git(out, "init", "-q", "-b", "main")
+    _git(out, "config", "user.email", "t@t")
+    _git(out, "config", "user.name", "t")
+    jdir = out / ".process-work/journal"
+    jdir.mkdir(parents=True, exist_ok=True)
+    (out / "phase1.py").write_text("x = 1\n")
+    (jdir / "2026-11-28.md").write_text(
+        "REVIEW work=9 tier=2 reviewer=r model=m independence=bundle,non-implementing verdict=block round=1\n"
+        "REVIEW work=9 tier=2 reviewer=r model=m independence=bundle,non-implementing verdict=block round=2\n"
+        "REVIEW work=9 tier=2 reviewer=r model=m independence=bundle,non-implementing verdict=block round=3\n"
+        "DECISION 2026-11-28 owner: round-cap work=9 continue\n"
+        "REVIEW work=9 tier=2 reviewer=r model=m independence=bundle,non-implementing verdict=pass round=4\n"
+    )
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: phase 1 (#9)")
+    base = _git(out, "rev-parse", "HEAD").stdout.strip()
+
+    # Phase 2 branch: new active Tier-3 plan for the same issue #9
+    _git(out, "checkout", "-q", "-b", "phase2")
+    pdir = out / ".process-work/plans"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "2026-11-29-phase2.md").write_text(
+        "# Phase 2\n\ntier: 3\nissue: #9\n\n## Decisions\n\n- phase 2\n"
+    )
+    (out / "phase2.py").write_text("y = 2\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: phase 2 (#9)")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+
+    # No Tier-3 push deadlock on feature branch push when Phase 1 already passed on main
+    gate = subprocess.run([sys.executable, str(out / "scripts/process/check_review.py"), str(out)],
+                          capture_output=True, text=True)
+    assert gate.returncode == 0, gate.stdout + gate.stderr
+    assert "tier 3 work already merged" not in gate.stdout, gate.stdout
+
+    # Attesting Phase 2 without --round auto-assigns monotonic round 5 with 0 prior blocks (no ROUND_CAP refusal)
+    r5 = subprocess.run(
+        [sys.executable, str(out / "scripts/process/attest.py"),
+         "--work", "9", "--tier", "3", "--reviewer", "r", "--model", "claude-opus",
+         "--independence", "bundle,non-implementing,cross-model",
+         "--base", base, "--head", head, "--verdict", "block", "--commit"],
+        cwd=out, capture_output=True, text=True,
+    )
+    assert r5.returncode == 0, r5.stderr
+    assert "round=5" in r5.stdout, r5.stdout
+
+    # Round-5 block MUST stand (not outranked by Phase 1's merged round-4 pass)
+    import os
+    gate2 = subprocess.run([sys.executable, str(out / "scripts/process/check_review.py"), str(out)],
+                           capture_output=True, text=True,
+                           env={**os.environ, "PROCESS_PUSH_TARGETS": "refs/heads/main"})
+    assert gate2.returncode == 1 and "verdict=block (round 5" in gate2.stdout, gate2.stdout
+
+

@@ -133,6 +133,8 @@ from check_review import (  # noqa: E402  (one owner for grammar, digest, record
     _plan_work_ids,
     _unfenced,
     branch_issue,
+    canonical_diff_digest,
+    merged_pass_round,
     plan_stem,
     report_header,
     SPEC_PLAN,
@@ -446,10 +448,15 @@ def round_problems(args, root: Path, journal_dir: Path, records: list | None = N
     # write their block line — that is one round (observed downstream: 21
     # duplicated block lines would have over-counted)
     blocks = sorted({r for r, _line in _block_lines(texts, mine)})
-    # past the highest block round, gaps included (#397): 1 + len undercounts after a
-    # replaced round, and a pass then ties with the block it should clear
-    counted = (blocks[-1] if blocks else 0) + 1
-    last = blocks[-1] if blocks else None
+    # P10.1: phased-issue isolation — read last merged pass exclusively from
+    # the integration ref (fail-closed 0). `round` stays strictly monotonic so
+    # an earlier merged pass never outranks a later phase's block; only the
+    # ROUND_CAP count and plan-review predecessor chain reset after it.
+    merged_pass = merged_pass_round(root, mine)
+    phase_blocks = [b for b in blocks if b > merged_pass]
+    # past the highest block round (and any merged pass round), gaps included (#397)
+    counted = max(blocks[-1] if blocks else 0, merged_pass) + 1
+    last = phase_blocks[-1] if phase_blocks else None
     notes: list[str] = []
     refusals: list[str] = []
     # P1.6 (#449): check plan-review pass predecessor chain BEFORE silently downgrading --round
@@ -457,14 +464,15 @@ def round_problems(args, root: Path, journal_dir: Path, records: list | None = N
     is_plan_review = bool(getattr(args, "plan_review", False) or str(getattr(args, "work", "")).endswith("-plan"))
     plan_chain_refused = False
     if is_plan_review and getattr(args, "verdict", "") == "pass":
-        claimed_plan = [r for r in _report_claimed_rounds(snapshot) if r >= 2]
+        min_round = merged_pass + 1
+        claimed_plan = [r for r in _report_claimed_rounds(snapshot) if r > merged_pass and r >= 2]
         if args.round_ is not None and str(args.round_).isdigit() and int(args.round_) >= 2:
             claimed_plan.append(int(args.round_))
         if counted >= 2:
             claimed_plan.append(counted)
         if claimed_plan:
             target_r = max(claimed_plan)
-            missing_prior = [k for k in range(1, target_r) if k not in set(blocks)]
+            missing_prior = [k for k in range(min_round, target_r) if k not in set(blocks)]
             if missing_prior:
                 plan_chain_refused = True
                 refusals.append(
@@ -478,21 +486,21 @@ def round_problems(args, root: Path, journal_dir: Path, records: list | None = N
     written = int(claimed) if claimed in allowed else counted
     if claimed not in allowed and not (claimed.isdigit() and int(claimed) > counted):
         refusals.append(
-            f"round {args.round_} claimed, but {len(blocks)} blocking round(s) are recorded for "
+            f"round {args.round_} claimed, but {len(phase_blocks)} blocking round(s) are recorded for "
             f"work={args.work} — this is round {counted}"
             + (f" (or {last}, for another reviewer of that round)" if last is not None else "")
             + "; a verdict on an older round no longer stands against the blocks since — "
             "review the current head")
     elif claimed not in allowed and not plan_chain_refused:
         notes.append(
-            f"round {args.round_} claimed, but {len(blocks)} blocking round(s) are recorded for "
+            f"round {args.round_} claimed, but {len(phase_blocks)} blocking round(s) are recorded for "
             f"work={args.work} — written as round {counted}"
             + (f" (pass --round {last} for another reviewer of that round)" if last is not None else "")
             + "; a re-check after a pass or a rebase keeps the round")
-    # P1.4 (#449): after ROUND_CAP (3) distinct prior blocking rounds, starting a new round
-    # (written > those blocks; a second lens on round 3 or gap rounds [1, 3] remain allowed)
-    # requires a cap-bound owner decision in the snapshot/plan/journal
-    prior_blocks = [b for b in blocks if b < written]
+    # P1.4 (#449) + P10.1: after ROUND_CAP (3) distinct prior blocking rounds
+    # in the current phase (> merged_pass), starting a new round requires a
+    # cap-bound owner decision in the snapshot/plan/journal
+    prior_blocks = [b for b in blocks if merged_pass < b < written]
     if len(prior_blocks) >= ROUND_CAP:
         if is_plan_review:
             plain = args.work.removesuffix("-plan")
@@ -508,7 +516,7 @@ def round_problems(args, root: Path, journal_dir: Path, records: list | None = N
     # a cause is read as rendered: a quoted example or a commented line is no cause
     causes = {int(m.group("round")) for t in texts for m in ROOT_CAUSE.finditer(readable(t))
               if work_key(m.group("work")) in mine}
-    missing = [r for r in blocks if r < written and r not in causes]
+    missing = [r for r in blocks if merged_pass < r < written and r not in causes]
     if missing:
         notes.append(
             "no root cause for the fix of blocking round(s) " + ", ".join(map(str, missing))
@@ -559,6 +567,9 @@ def build_line(args, root: Path, journal_dir: Path | None = None,
             if why:
                 problems.append(why)
             fields += [f"base={base}", f"head={head}"]
+            digest = canonical_diff_digest(root, base, head)
+            if digest:
+                fields.append(f"patch={digest}")
     line = "REVIEW " + " ".join(fields)
     # a short SHA that resolves names the one to pass (#332); an ambiguous one names none
     full = {key: _commit_id(root, sha) for key, sha in (("base", base), ("head", head)) if sha}

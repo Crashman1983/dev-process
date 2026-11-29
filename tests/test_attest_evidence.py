@@ -3097,3 +3097,18 @@ def test_p18_js_skip_in_string_literal_allowed_while_real_skip_and_rust_lifetime
     assert mod._other_status(js_cr, "web/a.test.ts", "cr test", mod.DEFAULTS) is None
     assert mod._other_status(rust_lifetime, "src/lib.rs", "parses_ref", mod.DEFAULTS) is not None
 
+
+def test_plan_names_gate_code_ignores_explicit_negations(ev_mod):
+    """P10.3: explicit negations in the same clause (`does not touch Makefile`,
+    `no changes to Makefile`, `outside Makefile`) do not false-trigger gate-code detection,
+    while affirmative mentions and follow-up affirmative clauses still trigger."""
+    mod, _out = ev_mod
+    names = mod.plan_names_gate_code
+    assert not names("This plan does not touch Makefile or `scripts/process/check_review.py`.")
+    assert not names("Scope: frontend only (no changes to `Makefile`).")
+    assert not names("All work stays outside `Makefile` and `.githooks/pre-push`.")
+    assert names("Does not touch tests, but edits Makefile.")
+    assert names("No changes to docs; update scripts/process/attest.py.")
+    assert names("Edit the Makefile target.")
+
+
