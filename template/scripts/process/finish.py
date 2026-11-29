@@ -617,12 +617,16 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
                     print(f"  - {b}")
                 return 1
     # 3. the batch pays completeness once, here — unless the range is quiet:
-    # bookkeeping and inert paths only, judged now, after the rebase (#366)
-    quiet_range = not tests and not tests_passed and _quiet_range(root)
+    # bookkeeping and inert paths only, judged now, after the rebase (#366).
+    # When `--tests` runs the configured `merge_suite` (never a custom command),
+    # honour both a quiet range and an already-matching local merge certificate.
+    configured_suite, _broken_suite = _configured_merge_suite(root)
+    is_configured_suite = bool(tests and configured_suite and tests.strip() == configured_suite)
+    quiet_range = (not tests_passed and (not tests or is_configured_suite) and _quiet_range(root))
     if quiet_range:
         print("finish: the range is quiet (bookkeeping and inert paths only) — merging "
               "without a test run; no merge certificate (#255: none without a run)")
-    if tests:
+    if tests and not quiet_range:
         argv, assigned = run_tests
         shown = shlex.join([*(f"{k}={v}" for k, v in assigned.items()), *argv])
         # the host checks first, as the train's (#373): a red one is the host's, not the suite's
@@ -631,34 +635,44 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
         except testing_config.ConfigError as exc:
             print(f"finish: {exc} — not merging")
             return 1
-        # one heavy run per host (v2.97 B7): the host check and the suite under the lane
-        # `full`, as `test_select.run` holds it; a held lane past its wait merges nothing
-        try:
-            with _full_lane(root):
-                if cfg:
-                    import test_select  # noqa: PLC0415
+        cert_hit = None
+        if is_configured_suite and cfg and not local_only:
+            ev = certificate.merge_evidence(root, cfg["merge_suite"], cfg.get("merge_scope"))
+            if ev is not None:
+                cert_hit = certificate.find(root, ("merge",), {"merge": ev})
+        if cert_hit is not None:
+            print(f"finish: {certificate.describe(cert_hit)} — skipping redundant full suite")
+            green = True
+            before = None
+        else:
+            # one heavy run per host (v2.97 B7): the host check and the suite under the lane
+            # `full`, as `test_select.run` holds it; a held lane past its wait merges nothing
+            try:
+                with _full_lane(root):
+                    if cfg:
+                        import test_select  # noqa: PLC0415
 
-                    problem = test_select.merge_environment_problem(root, cfg)
-                    if problem:
-                        print(f"finish: environment — {problem}; the suite did not run, not merging "
-                              f"(fix the host, or merge on the gate host)")
+                        problem = test_select.merge_environment_problem(root, cfg)
+                        if problem:
+                            print(f"finish: environment — {problem}; the suite did not run, not merging "
+                                  f"(fix the host, or merge on the gate host)")
+                            return 1
+                    # the certificate serves the pre-push only; a local merge pushes nothing
+                    before = None if local_only else _certifiable_tree(root, tests)
+                    certificate.clear_run(root)  # the `stages` file the certificate reads is this run's
+                    print(f"finish: $ {shown}   # the FULL suite, once per batch")
+                    try:
+                        green = subprocess.run(argv, cwd=str(root),
+                                               env={**git_environment(), **assigned}).returncode == 0
+                    except OSError as exc:  # no such command, not executable
+                        print(f"finish: --tests cannot run ({exc}) — not merging")
                         return 1
-                # the certificate serves the pre-push only; a local merge pushes nothing
-                before = None if local_only else _certifiable_tree(root, tests)
-                certificate.clear_run(root)  # the `stages` file the certificate reads is this run's
-                print(f"finish: $ {shown}   # the FULL suite, once per batch")
-                try:
-                    green = subprocess.run(argv, cwd=str(root),
-                                           env={**git_environment(), **assigned}).returncode == 0
-                except OSError as exc:  # no such command, not executable
-                    print(f"finish: --tests cannot run ({exc}) — not merging")
-                    return 1
-        except lane.LaneBusy as busy:
-            lane.give_up(FULL_LANE, str(busy), settings=lane.config(root))  # finish stops here
-            print(f"finish: lane {busy} — its wait ran out; the suite did not run, nothing merged. "
-                  f"Not a red suite: re-run once it is free (`scripts/process/lane.py status`)",
-                  file=sys.stderr)
-            return lane.EX_TEMPFAIL
+            except lane.LaneBusy as busy:
+                lane.give_up(FULL_LANE, str(busy), settings=lane.config(root))  # finish stops here
+                print(f"finish: lane {busy} — its wait ran out; the suite did not run, nothing merged. "
+                      f"Not a red suite: re-run once it is free (`scripts/process/lane.py status`)",
+                      file=sys.stderr)
+                return lane.EX_TEMPFAIL
         if not green:
             print("finish: full suite red — not merging")
             return 1

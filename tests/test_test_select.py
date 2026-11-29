@@ -603,3 +603,35 @@ def test_timeout_kills_process_group(tmp_path):
             pytest.fail(f"grandchild pid {gpid} survived run_isolated timeout")
 
 
+def test_in_stack_prose_does_not_escalate_to_full(repo):
+    """P8.1 (AC-8): prose docs (`frontend/README.md`, `backend/docs/api.md`) inside a stack
+    with `unmapped='full'` do not escalate to `full`, while `scope` lists only touched stacks."""
+    _write(repo, "docs/process/testing.local.json", json.dumps({
+        "areas": {"inert": "default"},
+        "stacks": {
+            "backend": {**BACKEND, "unmapped": "full"},
+            "frontend": {
+                "paths": ["frontend/**"],
+                "runner": [sys.executable, "-c", "pass", "{paths}"],
+                "full": [sys.executable, "-c", "pass"],
+                "tests": ["frontend/tests/*.test.ts"],
+                "unmapped": "full",
+                "exclude": ["frontend/storybook/**"],
+            },
+        },
+    }))
+    _git(repo, "commit", "-qam", "config two stacks")
+    # Prose inside stack does NOT escalate to full
+    _change(repo, "frontend/README.md", "frontend/storybook/foo.ts")
+    p = _plan(repo)
+    assert p["frontend"]["action"] == "none" and p["backend"]["action"] == "none", p
+    sc = _sel(repo, "scope")
+    assert sc.returncode == 0 and sc.stdout.strip() == "", sc.stdout + sc.stderr
+
+    # Real code inside backend -> scope reports only backend
+    _change(repo, "backend/src/app/api/orders.py")
+    sc2 = _sel(repo, "scope")
+    assert sc2.returncode == 0 and sc2.stdout.strip() == "backend", sc2.stdout + sc2.stderr
+
+
+

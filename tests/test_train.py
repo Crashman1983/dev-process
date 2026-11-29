@@ -6160,3 +6160,30 @@ def test_p44_batched_remote_delete_handles_mixed_batch_and_non_lease_error(rende
     err2 = capsys.readouterr().err
     assert "origin's moved not deleted" in err2 and "moved since boarding" not in err2, err2
 
+
+def test_train_skips_suite_on_quiet_batch(render, tmp_path, capsys):
+    """P8.2 (AC-7): when a train batch changes only bookkeeping and configured inert
+    docs, train skips `merge_suite` while still running process gates and merging."""
+    marker = tmp_path / "train-suite-ran"
+    suite_cmd = f"{sys.executable} -c \"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran')\""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    (out / "docs/process/testing.local.json").write_text(json.dumps({
+        "merge_suite": suite_cmd,
+        "areas": {"inert": "default"},
+        "stacks": {"app": {"paths": ["src/**"], "runner": [sys.executable, "-c", "pass", "{paths}"],
+                           "full": [sys.executable, "-c", "pass"]}},
+    }), encoding="utf-8")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "config quiet inert")
+    _with_origin(out, tmp_path)
+    _branch(out, "docs-guide", {"docs/guide.md": "# Guide\n"})
+    _git(out, "push", "-q", "origin", "docs-guide")
+    train = _load_train(out)
+    rc = _run_in_process(train, out, suite=suite_cmd, push=False)
+    said = capsys.readouterr()
+    assert rc == 0, said.out + said.err
+    assert "skipping merge suite" in said.out, said.out + said.err
+    assert not marker.exists(), "merge_suite must not run on a quiet docs-only train batch"
+
+

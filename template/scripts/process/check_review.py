@@ -3938,16 +3938,27 @@ def _gitignored(root: Path, rels: list[str]) -> set[str]:
 
 def _unhomed_plans(root: Path) -> list[str]:
     candidates: list[tuple[Path, str]] = []
-    for p in sorted(root.rglob("*.md")):
-        rel = p.relative_to(root)
-        parts = rel.parts
-        if any(part in _UNHOMED_PRUNE for part in parts):
-            continue
-        rel_s = str(rel).replace("\\", "/")
-        if any(rel_s == s or rel_s.startswith(s + "/")
-               for s in _UNHOMED_SANCTIONED):
-            continue
-        candidates.append((p, rel_s))
+    root_s = str(root)
+    for dirpath, dirnames, filenames in os.walk(root_s, followlinks=False):
+        rel_dir = os.path.relpath(dirpath, root_s).replace("\\", "/")
+        # Prune ignored/vendored and sanctioned directories in-place before descending
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in _UNHOMED_PRUNE:
+                continue
+            sub_rel = d if rel_dir == "." else f"{rel_dir}/{d}"
+            if any(sub_rel == s or sub_rel.startswith(s + "/") for s in _UNHOMED_SANCTIONED):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            if not fname.endswith(".md"):
+                continue
+            rel_s = fname if rel_dir == "." else f"{rel_dir}/{fname}"
+            if any(rel_s == s or rel_s.startswith(s + "/") for s in _UNHOMED_SANCTIONED):
+                continue
+            candidates.append((Path(dirpath) / fname, rel_s))
+    candidates.sort(key=lambda item: item[1])
     ignored = _gitignored(root, [rel_s for _, rel_s in candidates])
     hard: list[str] = []
     for p, rel_s in candidates:

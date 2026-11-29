@@ -1787,10 +1787,10 @@ GREEN_SUITES_KEPT = 200
 
 
 def _suite_key(wt: Path, suite: str, scope_argv: list[str] | None = None) -> str:
-    """`<tree> <evidence digest>`, or "" when the tree or the scope cannot be read (no
-    memo). The digest is the merge certificate's evidence, scope included: a green that
-    covered a narrowed run is never the memo of the full one."""
-    tree = _out(wt, "rev-parse", "HEAD^{tree}")
+    """`<evidence_tree> <evidence digest>`, or "" when the tree or the scope cannot be
+    read (no memo). Uses `certificate.evidence_tree()` (excluding `.process-work/`) so
+    bookkeeping-only commits on `main` never invalidate the base suite memo."""
+    tree = certificate.evidence_tree(wt) or _out(wt, "rev-parse", "HEAD^{tree}")
     evidence = certificate.merge_evidence(wt, suite, scope_argv)
     # the digest is certificate's: memo and merge certificate name a suite alike (S6)
     return f"{tree} {certificate.evidence_hash(evidence)}" if tree and evidence else ""
@@ -3058,6 +3058,27 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         red_in = "suite"
         if not suite:
             return "green"
+        # P8.2: a train batch whose combined diff against `base` is quiet (bookkeeping
+        # and configured inert paths only) runs the gates above and skips the product suite.
+        if not bare_base and not fresh:
+            try:
+                import quiet as _quiet  # noqa: PLC0415
+                paths = _review.paths_in_flight(wt, base=base, no_renames=True)
+                if paths:
+                    classes = _quiet.classify(wt, paths)
+                    if _quiet.is_quiet(classes):
+                        log(f"{kind}: range is quiet (bookkeeping/inert only, {len(paths)} path(s)) — "
+                            f"skipping merge suite (gates ran)")
+                        _echo(f"train: {kind} is quiet ({len(paths)} bookkeeping/inert path(s)) — "
+                              f"skipping merge suite")
+                        return "green"
+                    code_paths = [p for p, c in sorted(classes.items())
+                                  if c not in (_quiet.BOOKKEEPING_CLASS, _quiet.INERT_CLASS)]
+                    if code_paths:
+                        log(f"{kind}: suite required by {code_paths[0]}"
+                            + (f" (+{len(code_paths) - 1} more)" if len(code_paths) > 1 else ""))
+            except Exception:  # noqa: BLE001 — fail closed: run the suite
+                pass
         key = _suite_key(wt, suite, merge_scope)
         if key and key in green_here and not fresh:
             # a bisection probe went green on this very tree minutes ago; the
@@ -3066,6 +3087,15 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             # train's green on a passenger's tree is not trusted for a merge
             log(f"tree {key.split()[0][:12]}: suite green earlier in this train — not run again")
             return "green"
+        if not fresh:
+            ev = certificate.merge_evidence(wt, suite, merge_scope)
+            if ev is not None:
+                hit = certificate.find(wt, ("merge",), {"merge": ev})
+                if hit is not None:
+                    log(f"{kind}: {certificate.describe(hit)} — not run again")
+                    if bare_base:
+                        base_from_memo = True
+                    return "green"
         if bare_base and memo and not fresh and _suite_seen_green(root, key):
             log(f"base tree {key.split()[0][:12]}: suite green on an earlier train — not run again")
             base_from_memo = True

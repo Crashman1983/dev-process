@@ -58,7 +58,11 @@ INERT_CLASS = "inert"
 
 
 def is_protected_path(rel: str) -> bool:
-    """Never inert, whatever `inert` names: what runs, configures or reviews the process."""
+    """Never inert, whatever `inert` names: what runs, configures or reviews the process.
+    Pure ADR prose under `docs/process/adr/*.md` is exempt — process gates still run
+    on every quiet push, only product test suites are skipped."""
+    if rel.startswith("docs/process/adr/") and rel.endswith(".md"):
+        return False
     return is_gate_path(rel) or rel.startswith(PROTECTED_PATHS) or rel in PROTECTED_FILES
 
 
@@ -86,8 +90,9 @@ def _fixed_prefix(template: str) -> str:
 def test_input_of(cfg: dict, rel: str) -> str | None:
     """The stack whose tests may read `rel`, by the configuration alone."""
     for stack in cfg["stacks"]:
-        globs = [*stack["paths"], *stack["tests"], *stack["pins"], *(m["from"] for m in stack["map"])]
-        if any(rel == g or path_matches(g, rel) for g in globs):
+        # Explicit tests, pins, and map sources/targets always count as test inputs
+        direct = [*stack["tests"], *stack["pins"], *(m["from"] for m in stack["map"])]
+        if any(rel == g or path_matches(g, rel) for g in direct):
             return stack["name"]
         # a fixture beside the tests a `tests` glob names is their input too
         if any(_under(rel, _fixed_prefix(g)) for g in stack["tests"]):
@@ -98,6 +103,10 @@ def test_input_of(cfg: dict, rel: str) -> str | None:
             for target in entry["to"]:
                 if path_matches(target, rel) or _under(rel, _fixed_prefix(target)):
                     return stack["name"]
+        # Stack source paths, honoring optional `exclude`
+        excluded = any(path_matches(ex, rel) for ex in stack.get("exclude", ()))
+        if not excluded and any(rel == g or path_matches(g, rel) for g in stack["paths"]):
+            return stack["name"]
     return None
 
 
@@ -133,6 +142,7 @@ def classify(root: Path, paths: set[str] | list[str], tip: str = "HEAD") -> dict
         why = f"`{testing_config.CONFIG}` cannot be read on {ref}"
     if tree is None:
         why = why or f"`{testing_config.CONFIG}` cannot be read here"
+    here_has_inert = bool(tree and "inert" in tree["areas"])
     here = tree["areas"].get("inert", []) if tree else []
     for rel in candidates:
         named_here = any(path_matches(g, rel) for g in here)
@@ -140,9 +150,15 @@ def classify(root: Path, paths: set[str] | list[str], tip: str = "HEAD") -> dict
             # a reason only where this checkout names the path inert: elsewhere it is plain code
             out[rel] = f"code — {why}" if named_here else "code"
             continue
-        if not any(path_matches(g, rel) for g in base["areas"].get("inert", [])):
+        base_inert = base["areas"].get("inert", [])
+        in_base = any(path_matches(g, rel) for g in base_inert)
+        # If the branch explicitly narrowed `areas.inert`, intersect fail-closed
+        in_tree = named_here if here_has_inert else True
+        if not in_base:
             out[rel] = ("code — inert only on this branch, not yet on the integration branch"
                         if named_here else "code")
+        elif not in_tree:
+            out[rel] = "code — narrowed out of `inert` on this branch"
         elif is_protected_path(rel):
             out[rel] = "code — protected (process, gate or harness configuration)"
         elif (stack := test_input_of(tree, rel) or test_input_of(base, rel)):
