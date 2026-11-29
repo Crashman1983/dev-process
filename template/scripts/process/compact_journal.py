@@ -32,28 +32,27 @@ import re
 import sys
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+from check_review import OWNER_DECISION, SKIP_LINE  # noqa: E402
+from markdown_read import visible_lines  # noqa: E402
+
 JOURNAL = ".process-work/journal"
 ARCHIVE = "archive"
 DATE_IN_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})")
 # the record grammars the tools own; kept verbatim, matched loosely here
 # (a malformed record stays a malformed record — this tool never repairs)
-RECORD = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*(?:REVIEW|GRADE|SIZE|COST)\b")
-FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
+RECORD = re.compile(
+    r"^\s*(?:[-*+]\s+)?[*_]*(?:REVIEW-EXCEPTION|REVIEW|GRADE|SIZE|COST|ROOT-CAUSE|REPLAN|REFUTE)\b"
+)
 
 
 def _records(text: str) -> list[str]:
     out: list[str] = []
-    fence: str | None = None
-    for line in text.splitlines():
-        m = FENCE.match(line)
-        if m:
-            marker = m.group(1)
-            if fence is None:
-                fence = marker
-            elif marker[0] == fence[0] and len(marker) >= len(fence):
-                fence = None
-            continue
-        if fence is None and RECORD.match(line):
+    for _ln, line in visible_lines(text):
+        if RECORD.match(line) or SKIP_LINE.match(line) or OWNER_DECISION.match(line):
             out.append(line.rstrip())
     return out
 
@@ -111,7 +110,7 @@ def compact(root: Path, weeks: int, apply: bool) -> int:
             target.parent.mkdir(parents=True, exist_ok=True)
             head = "" if target.is_file() else \
                 f"# Journal archive {month}\n\n<!-- folded by compact_journal.py: " \
-                f"only REVIEW/SIZE/COST/GRADE records kept; full text in git history -->\n\n"
+                f"only REVIEW/SIZE/COST/GRADE and structured process records kept; full text in git history -->\n\n"
             with target.open("a", encoding="utf-8") as fh:
                 fh.write(head + "\n".join(sections) + "\n")
             for p in shards:

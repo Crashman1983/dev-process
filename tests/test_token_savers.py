@@ -128,6 +128,33 @@ def test_compact_leaves_undated_and_recent_shards(render, tmp_path):
     assert (out / JOURNAL / "notes.md").is_file()
 
 
+def test_compact_keeps_structured_records_and_drops_commented_ones(render, tmp_path):
+    """P2.4: `compact_journal.py` uses `markdown_read.visible_lines()` and preserves
+    REVIEW-EXCEPTION, ROOT-CAUSE, REPLAN, REFUTE, SKIP_LINE and OWNER_DECISION while
+    dropping HTML-commented and fenced records."""
+    out = render(tmp_path, {"project_name": "d"})
+    old = (dt.date.today() - dt.timedelta(weeks=20)).isoformat()
+    kept_lines = [
+        "REVIEW-EXCEPTION work=7 round=4: owner override",
+        "ROOT-CAUSE work=7 round=1: null guard — sites: none — bookkeeping",
+        "REPLAN work=7 round=2: increment — localized",
+        "REFUTE work=7 round=1: survives: 2 scenarios",
+        "skipped class-test work=7: doc-only change",
+        "DECISION 2026-01-01 owner: round-cap work=7 continue",
+    ]
+    _shard(out, f"issue-7/{old}.md", "# Day", "prose to drop",
+           *kept_lines,
+           "<!--", "ROOT-CAUSE work=99 round=1: hidden in comment", "-->",
+           "```", "REFUTE work=99 round=1: hidden in fence", "```")
+    r = _py(out, "compact_journal.py", "--apply")
+    assert r.returncode == 0, r.stdout + r.stderr
+    archive = (out / JOURNAL / "archive" / f"{old[:7]}.md").read_text(encoding="utf-8")
+    for line in kept_lines:
+        assert line in archive, line
+    assert "work=99" not in archive
+    assert "prose to drop" not in archive
+
+
 # --- template update with an owner list --------------------------------------
 
 def test_owned_patterns_and_delta_writing(render, tmp_path):

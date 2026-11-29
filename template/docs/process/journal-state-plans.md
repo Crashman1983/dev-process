@@ -243,7 +243,7 @@ structured record of how independent the review actually was (see
 order, values without spaces:
 
 ```
-REVIEW work=42 tier=2 reviewer=fresh-agent model=same independence=bundle,non-implementing verdict=pass round=1
+REVIEW work=42 tier=2 reviewer=fresh-agent model=claude-opus-5 independence=bundle,non-implementing verdict=pass round=1
 ```
 
 A REVIEW names the range it reviewed with `base` and `head`. **Write the
@@ -257,7 +257,7 @@ the writer"). Never type the SHAs (observed on one deployment: 15 of 16
 typed integrity values matched no commit):
 
 ```
-REVIEW work=42 tier=2 reviewer=fresh-agent model=same independence=bundle,non-implementing verdict=pass round=1 base=<git-sha> head=<git-sha>
+REVIEW work=42 tier=2 reviewer=fresh-agent model=claude-opus-5 independence=bundle,non-implementing verdict=pass round=1 base=<git-sha> head=<git-sha>
 ```
 
 | field | meaning |
@@ -265,7 +265,7 @@ REVIEW work=42 tier=2 reviewer=fresh-agent model=same independence=bundle,non-im
 | `work` | attribution: the issue number, or the archived plan's slug it reviews |
 | `tier` | the reviewed change's tier (0–3) |
 | `reviewer` | an id for the reviewing process (presence gated; truthfulness attested) |
-| `model` | reviewing model-family slug, or `same` if the producer's family; a plan-review pass names the concrete model id (`attest.py` compares its class with the plan session's, `verification-independence.md`) |
+| `model` | concrete reviewing model id (e.g. `claude-opus-5`, `gpt-6-astra`); `independence` records the relation to the implementer (`attest.py` compares plan-review classes via `review_evidence.ranks`; legacy family slugs remain readable) |
 | `independence` | comma set ⊆ `bundle,non-implementing,cross-model,single-family` |
 | `verdict` | `pass` \| `block` |
 | `round` | the highest blocked round already recorded for this `work` + 1, gaps included (#397) (further reviewers of the round that just blocked attest that round) — counted by `attest.py`, not claimed: a re-check after a pass or a rebase keeps the round; plan reviews count apart as `work=<id>-plan` |

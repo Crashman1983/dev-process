@@ -319,7 +319,7 @@ than assumed.
 The record is a structured `REVIEW` line in the journal, one per review:
 
 ```
-REVIEW work=42 tier=2 reviewer=fresh-agent model=same independence=bundle,non-implementing verdict=pass round=1
+REVIEW work=42 tier=2 reviewer=fresh-agent model=claude-opus-5 independence=bundle,non-implementing verdict=pass round=1
 ```
 
 A record written by `scripts/process/attest.py` additionally carries `base`

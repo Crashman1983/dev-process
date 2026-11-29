@@ -1466,3 +1466,22 @@ def test_p15_static_guard_closed_bypass_list_is_synced_across_docs_and_bundle(re
         assert "a future writer could" in text, name
         assert "never a block" in text, name
 
+
+def test_p25_model_policy_comments_stay_lean_and_review_model_docs_match_bundle(render, tmp_path):
+    """P2.5: model-policy*.json comments stay compact (>70% smaller than the 11.5 KB bloat)
+    while keeping Claude Code transcript guidance, and REVIEW `model=` docs consistently
+    ask for the concrete model id."""
+    out = render(tmp_path, {"project_name": "demo",
+                            "harnesses": {"claude": True, "copilot": True}})
+    mp = out / "docs/process/model-policy.json"
+    mp_codex = out / "docs/process/model-policy.codex.json"
+    assert len(mp.read_bytes()) < 3400, len(mp.read_bytes())
+    assert len(mp_codex.read_bytes()) < 1600, len(mp_codex.read_bytes())
+    for rel in (".claude/commands/review.md", ".github/prompts/review.prompt.md"):
+        text = (out / rel).read_text()
+        assert "--model <model-id>" in text and "--model <family>" not in text, rel
+    for rel in ("docs/process/journal-state-plans.md", "docs/process/verification-independence.md"):
+        text = (out / rel).read_text()
+        assert "model=same" not in text, rel
+
+

@@ -708,3 +708,67 @@ def test_untracked_or_locally_changed_reports_are_never_deleted(tmp_path):
     assert tidy.apply(root, items, 30) == 1
     assert "LOCAL EDIT" in (root / f".process-work/reviews/{old}-w.md").read_text()
     assert "UNTRACKED" in (root / f".process-work/reviews/{mid}-w-r1b.md").read_text()
+
+
+def test_p24_state_cleanup_protects_unmerged_slug_collisions_and_uses_git_rm(render, tmp_path):
+    """P2.4 (r2 M4): tidy removes state files for merged branches via `git rm`, protects
+    slug collisions (`feat/a-b` merged vs `feat-a/b` unmerged), protects `main`, and
+    never unlinks untracked or locally edited state files."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _git(out, "init", "-q", "-b", "main")
+    _git(out, "config", "user.email", "t@t")
+    _git(out, "config", "user.name", "t")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "base")
+
+    sdir = out / ".process-work/state"
+    sdir.mkdir(parents=True, exist_ok=True)
+    # 1. merged branch `feat/done` -> removable once clean & tracked
+    _git(out, "checkout", "-q", "-b", "feat/done")
+    (sdir / "feat-done.md").write_text("done state\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: done")
+    _git(out, "checkout", "-q", "main")
+    _git(out, "merge", "-q", "--no-ff", "feat/done", "-m", "merge feat/done")
+
+    # 2. slug collision: `feat/a-b` merged, `feat-a/b` unmerged -> MUST be protected!
+    _git(out, "checkout", "-q", "-b", "feat/a-b")
+    (sdir / "feat-a-b.md").write_text("collision state\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: a-b")
+    _git(out, "checkout", "-q", "main")
+    _git(out, "merge", "-q", "--no-ff", "feat/a-b", "-m", "merge feat/a-b")
+    _git(out, "checkout", "-q", "-b", "feat-a/b")
+    (out / "unmerged.txt").write_text("wip\n")
+    _git(out, "add", "unmerged.txt")
+    _git(out, "commit", "-q", "-m", "wip: unmerged")
+    _git(out, "checkout", "-q", "main")
+
+    # 3. merged branch `feat/dirty` with local uncommitted edit -> kept (never unlinked)
+    _git(out, "checkout", "-q", "-b", "feat/dirty")
+    (sdir / "feat-dirty.md").write_text("committed\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: dirty")
+    _git(out, "checkout", "-q", "main")
+    _git(out, "merge", "-q", "--no-ff", "feat/dirty", "-m", "merge feat/dirty")
+    (sdir / "feat-dirty.md").write_text("committed + LOCAL EDIT\n")
+
+    # 4. integration branch state `main.md` -> always protected
+    (sdir / "main.md").write_text("main state\n")
+    _git(out, "add", ".process-work/state/main.md")
+    _git(out, "commit", "-q", "-m", "docs: main state")
+
+    tidy = _tidy_mod()
+    _lines, items = tidy.report(out, 30, with_remote=False, sizes=False)
+    assert items["state_files"] == [".process-work/state/feat-done.md"], items
+    assert ".process-work/state/feat-dirty.md" in items["state_skipped"]
+    assert ".process-work/state/feat-a-b.md" not in items["state_files"]
+    assert ".process-work/state/main.md" not in items["state_files"]
+
+    rc = tidy.apply(out, items, 30)
+    assert rc == 1  # state_skipped causes non-zero exit like reviews_skipped
+    assert not (sdir / "feat-done.md").exists()
+    assert (sdir / "feat-a-b.md").is_file()
+    assert "LOCAL EDIT" in (sdir / "feat-dirty.md").read_text()
+    assert (sdir / "main.md").is_file()
+

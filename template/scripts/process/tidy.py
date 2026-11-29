@@ -59,6 +59,8 @@ PLANS_ACTIVE = ".process-work/plans"
 PLANS_ARCHIVE = ".process-work/plans/archive"
 SPECS = "specs"
 DELTA_DIR = ".process-work/template-delta"
+STATE_DIR = ".process-work/state"
+DEFAULT_STATE_DAYS = 14
 DATE_PREFIX = re.compile(r"^(\d{4}-\d{2}-\d{2})")
 SIZE_CAP = 200_000  # directory entries counted per worktree before the size reads "≥"
 DEFAULT_KEEP = ("main", "master", "HEAD", "release/*", "gh-pages")
@@ -431,10 +433,76 @@ def quiet_open_issues(root: Path, days: int) -> list[str] | None:
         return None
 
 
+def _branch_slugs(raw: str, *, remote: bool = False) -> set[str]:
+    """Branch names from `git branch` / `git branch -r` normalized to state-file slugs."""
+    out: set[str] = set()
+    for line in raw.splitlines():
+        ref = line.lstrip("*+ ").strip()
+        if not ref or ref.startswith("(") or "->" in ref:
+            continue
+        if remote:
+            if "/" not in ref:
+                continue
+            ref = ref.split("/", 1)[1]
+        out.add(ref.replace("/", "-"))
+    return out
+
+
+def old_state_files(root: Path, state_days: int = DEFAULT_STATE_DAYS) -> list[str]:
+    """State files under `.process-work/state/<slug>.md` that are safe to remove:
+    never integration branches, current branch, active worktrees, or ANY unmerged local
+    or remote branch slug (protects slug collisions like `feat/a-b` vs `feat-a/b`, fail
+    closed on any git error). Candidates outside that protection set either match an
+    existing merged branch or are orphaned (no living branch) and last committed at
+    least `state_days` ago. Callers filter through `unremovable()` and remove only via
+    `git rm` so untracked or locally edited files are never deleted."""
+    sdir = root / STATE_DIR
+    if not sdir.is_dir():
+        return []
+    base = worktree_base(root)
+    if _git(root, "rev-parse", "--verify", "--quiet", base) is None:
+        return []
+    wt_raw = _git(root, "worktree", "list", "--porcelain")
+    unmerged_local = _git(root, "branch", "--no-merged", base)
+    unmerged_remote = _git(root, "branch", "-r", "--no-merged", base)
+    merged_local = _git(root, "branch", "--merged", base)
+    merged_remote = _git(root, "branch", "-r", "--merged", base)
+    if None in (wt_raw, unmerged_local, unmerged_remote, merged_local, merged_remote):
+        return []  # fail closed on any git error
+    protected: set[str] = {"main", "master"}
+    cur = _git(root, "symbolic-ref", "--short", "HEAD")
+    if cur and cur.strip():
+        protected.add(cur.strip().replace("/", "-"))
+    for line in wt_raw.splitlines():
+        if line.startswith("branch refs/heads/"):
+            protected.add(line[len("branch refs/heads/"):].strip().replace("/", "-"))
+    protected |= _branch_slugs(unmerged_local, remote=False)
+    protected |= _branch_slugs(unmerged_remote, remote=True)
+    merged_slugs = (_branch_slugs(merged_local, remote=False)
+                    | _branch_slugs(merged_remote, remote=True)) - {"main", "master"}
+    cutoff_ts = int((dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=state_days)).timestamp())
+    candidates: list[str] = []
+    for p in sorted(sdir.glob("*.md")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        slug = p.stem
+        rel = f"{STATE_DIR}/{p.name}"
+        if slug in protected:
+            continue
+        if slug in merged_slugs:
+            candidates.append(rel)
+            continue
+        ts = _git(root, "log", "-1", "--format=%ct", "--", rel)
+        if ts and ts.strip().isdigit() and int(ts.strip()) <= cutoff_ts:
+            candidates.append(rel)
+    return candidates
+
+
 # --- report and apply -----------------------------------------------------------
 
 def report(root: Path, days: int, keep: tuple[str, ...] = DEFAULT_KEEP,
-           *, with_remote: bool = True, sizes: bool | None = None) -> tuple[list[str], dict]:
+           *, with_remote: bool = True, sizes: bool | None = None,
+           state_days: int = DEFAULT_STATE_DAYS) -> tuple[list[str], dict]:
     """(lines, items) — the digest section and the raw findings. `sizes` (default:
     `with_remote`) walks each merged worktree for its size — the offline digest skips it."""
     items: dict = {}
@@ -453,6 +521,9 @@ def report(root: Path, days: int, keep: tuple[str, ...] = DEFAULT_KEEP,
     old_reports = old_review_reports(root, days)
     items["reviews_skipped"] = unremovable(root, old_reports)
     items["reviews"] = [r for r in old_reports if r not in items["reviews_skipped"]]
+    old_states = old_state_files(root, state_days)
+    items["state_skipped"] = unremovable(root, old_states)
+    items["state_files"] = [r for r in old_states if r not in items["state_skipped"]]
     items["delta"] = (root / DELTA_DIR).is_dir()
     items["issues"] = quiet_open_issues(root, days)
     wts = merged_worktrees(root)
@@ -496,6 +567,16 @@ def report(root: Path, days: int, keep: tuple[str, ...] = DEFAULT_KEEP,
         lines.append("    …")
     for rel, why in items["reviews_skipped"].items():
         lines.append(f"    kept: {rel} — {why}; YOUR call (commit or discard the change first)")
+    st = items["state_files"]
+    if st or items["state_skipped"]:
+        lines.append(f"- stale state files (merged or orphaned > {state_days} days): {len(st)}"
+                     + (" — `tidy.py --apply` removes them with `git rm` (tracked and unchanged, so "
+                        "git history keeps them)" if st else ""))
+        lines.extend(f"    {x}" for x in st[:10])
+        if len(st) > 10:
+            lines.append("    …")
+        for rel, why in items["state_skipped"].items():
+            lines.append(f"    kept: {rel} — {why}; YOUR call (commit or discard the change first)")
     if items["delta"]:
         lines.append(f"- {DELTA_DIR}/ left over from a template update — `tidy.py --apply` removes it")
     w = items["worktrees"]
@@ -570,6 +651,16 @@ def apply(root: Path, items: dict, days: int) -> int:
         if r.returncode != 0:
             print(f"tidy: could not remove {rel}: {r.stderr.strip()}")
             rc = 1
+    for rel, why in items.get("state_skipped", {}).items():
+        print(f"tidy: kept {rel} — {why}")
+        rc = 1
+    for rel in items.get("state_files", []):
+        print(f"tidy: $ git rm -q -- {shlex.quote(rel)}")
+        # never a plain unlink: git rm refuses an untracked or locally changed state file
+        r = subprocess.run(["git", "-C", str(root), "rm", "-q", "--", rel], capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"tidy: could not remove {rel}: {r.stderr.strip()}")
+            rc = 1
     if items["worktrees"]:
         import dispatch as _dispatch  # noqa: E402  (sibling; one owner for the worktrees)
         for path in items["worktrees"]:
@@ -592,10 +683,15 @@ def main() -> int:
         print(__doc__)
         return 0
     days = 30
+    state_days = DEFAULT_STATE_DAYS
     keep = list(DEFAULT_KEEP)
     if "--days" in args:
         i = args.index("--days")
         days = int(args[i + 1])
+        del args[i:i + 2]
+    if "--state-days" in args:
+        i = args.index("--state-days")
+        state_days = int(args[i + 1])
         del args[i:i + 2]
     while "--keep" in args:
         i = args.index("--keep")
@@ -604,14 +700,14 @@ def main() -> int:
     do_apply = "--apply" in args
     positional = [a for a in args if not a.startswith("--")]
     root = Path(positional[0] if positional else ".").resolve()
-    lines, items = report(root, days, tuple(keep))
+    lines, items = report(root, days, tuple(keep), state_days=state_days)
     print(f"tidy: residue report (window {days} days)")
     for ln in lines:
         print(ln)
     if not do_apply:
         print("tidy: dry run — re-run with --apply to execute the safe part "
-              "(branches, finished specs, journal, old archive, old review reports, delta dir, "
-              "merged worktrees)")
+              "(branches, finished specs, journal, old archive, old review reports, "
+              "stale state files, delta dir, merged worktrees)")
         return 0
     return apply(root, items, days)
 

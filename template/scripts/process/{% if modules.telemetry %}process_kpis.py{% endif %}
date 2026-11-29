@@ -1188,8 +1188,8 @@ def _old_line(c: dict) -> str:
 def _skips_by_kind(root: Path, ids: dict[object, set[str]]) -> dict[str, int]:
     """Works of the window with a reasoned skip, per kind (`skipped <kind> work=<id>:`,
     `check_review.SKIP_LINE`, in the journal and the plans as rendered) — a skip covers
-    its whole work, so a work counts once per kind. Known limit: `compact_journal` drops
-    skip lines, so read the baseline before it runs (improvement-monthly.md)."""
+    its whole work, so a work counts once per kind. Note: `compact_journal` preserves skip
+    lines from v2.104 on (older archives folded by earlier releases may have dropped them)."""
     import check_review as _review
     seen: set[tuple[str, object]] = set()
     for _rel, text in _review.record_texts(root) or []:
