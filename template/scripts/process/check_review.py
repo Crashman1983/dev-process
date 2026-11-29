@@ -3924,6 +3924,10 @@ def check(root: Path) -> tuple[list[str], list[str]]:
     phases.enter("stale_review")
     merged_issues = issues_on_integration(root)
     merged_pass_issues = passed_issues_on_integration(root)
+    try:
+        active_integ_ref = integration_ref(root) if merged_pass_issues else None
+    except GitReadError:
+        active_integ_ref = None
     if (root / PLANS_ACTIVE).is_dir():
         active_tier2 = 0
         active_dedated = slug_counts(p.stem for p in active)
@@ -3987,8 +3991,7 @@ def check(root: Path) -> tuple[list[str], list[str]]:
             # branch (not already sitting unreviewed on the integration ref),
             # earlier commits were a completed phase — let normal presence/stale
             # checks run.
-            integ_ref = integration_ref(root)
-            plan_on_integ = bool(integ_ref and _show(root, integ_ref, rel) is not None)
+            plan_on_integ = bool(active_integ_ref and _show(root, active_integ_ref, rel) is not None)
             exempt = set() if plan_on_integ else merged_pass_issues
             unreviewed_merged = (_plan_issue_numbers(text) & merged_issues) - exempt
             if tier >= 3 and not _cleared(passes, ids, tier) and unreviewed_merged:
