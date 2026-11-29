@@ -459,8 +459,8 @@ def _sanitize_tower_table(table: dict[str, Any], *, redact_screen: bool = False)
     for f in (table.get("findings") or []):
         kind = f.get("kind")
         what = f.get("what")
-        if redact_screen and kind in ("permission-prompt", "prompt"):
-            what = "Worker waiting at prompt (unlock to view details)"
+        if redact_screen and kind in ("permission-prompt", "prompt", "question-unrouted"):
+            what = "Worker screen output redacted (unlock to view details)"
         findings.append({
             "kind": kind, "severity": f.get("severity"),
             "what": what, "because": f.get("because"),
