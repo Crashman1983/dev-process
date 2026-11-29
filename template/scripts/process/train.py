@@ -3087,7 +3087,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             log(f"tree {key.split()[0][:12]}: suite green earlier in this train — not run again")
             return "green"
         if not fresh:
-            ev = certificate.merge_evidence(wt, suite, merge_scope)
+            import test_select as _select  # noqa: PLC0415
+            ev = _select.merge_certificate_evidence(wt, {"merge_suite": suite, "merge_scope": merge_scope})
             if ev is not None:
                 hit = certificate.find(wt, ("merge",), {"merge": ev})
                 if hit is not None:

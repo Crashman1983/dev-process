@@ -637,7 +637,8 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
             return 1
         cert_hit = None
         if is_configured_suite and cfg and not local_only:
-            ev = certificate.merge_evidence(root, cfg["merge_suite"], cfg.get("merge_scope"))
+            import test_select as _select  # noqa: PLC0415
+            ev = _select.merge_certificate_evidence(root, cfg)
             if ev is not None:
                 cert_hit = certificate.find(root, ("merge",), {"merge": ev})
         if cert_hit is not None:
