@@ -318,7 +318,10 @@ plan review passes covering the rebuilt plan (`REPLAN … increment` keeps the
 prior plan pass intact). A report older than the session, a worker with
 uncommitted work, or a pane tmux cannot be asked about is left alone. A
 chained stop keeps the worker's report. `dispatch.py queue add` queues a phase
-by hand, `dispatch.py drain` starts what may start now, in order, under a lock
+by hand, `dispatch.py queue list [--json]` inspects it read-only, `dispatch.py queue move`
+and `dispatch.py queue drop` reorder or remove one entry under the same queue lock
+(selected by 1-based `--index` or canonical `--issue` + `--phase` + flags, failing closed
+when ambiguous), and `dispatch.py drain` starts what may start now, in order, under a lock
 (two steward ticks never start a line twice): a line the caps or lanes refuse,
 or whose start fails, stays queued and does not hold the lines behind it; one
 line per issue and phase.
@@ -504,3 +507,28 @@ block, done, red gate or CI, refused push gate, and scope or plan conflict.
 The tower and reports stay the record. On steward start or restart, notify
 all live, remote or unknown sessions once that the steward is back and events
 go there. Without a channel, keep reports only.
+
+## Minimal LAN view (`tower_ui.py`)
+
+`uv run scripts/process/tower_ui.py` serves a single-repo, zero-dependency web
+view of active worktrees/workers (with inline plan tasks and on-demand log
+tails), `queue.json`, red gates, and overlaps — no external CDN, pure inline
+HTML/CSS/JS, stdlib only.
+
+- **Loopback default:** binds `127.0.0.1:8765` unless explicitly passed
+  `--host 0.0.0.0` (or a specific interface IP / IPv6 address). Use
+  `--allowed-host` (repeatable) when accessing via a custom LAN or Tailscale
+  hostname; every request checks its `Host` header against the bound allowlist
+  (preventing DNS rebinding).
+- **Read-only by default & Bearer token:** write actions (`drain`, `autopilot`,
+  `say`, `stop`, Codex `handoff`, and `queue move` / `queue drop`) invoke only
+  allowlisted `dispatch.py` subcommands (`shell=False`) and require a Bearer
+  token (from `$TOWER_UI_TOKEN` or generated once at startup) plus same-origin
+  `Origin` / `Sec-Fetch-Site` checks. `--read-only` disables all write
+  endpoints; on non-loopback binds, `/api/log` also requires the Bearer token
+  by default (and `--auth-all` gates `/api/state` as well).
+- **Safety boundaries:** `tower_ui.py` never passes `--force` to `dispatch.py
+  stop` and never bypasses `dispatch.py say`'s exit-5 dialog guard. Stdlib
+  HTTP provides no TLS — expose `--host` only on a trusted private LAN or over
+  an SSH/WireGuard tunnel.
+

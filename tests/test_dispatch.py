@@ -3954,3 +3954,81 @@ def test_v2107_autopilot_codex_handoff_bounds_env_and_host_tidy(render, tmp_path
     assert len(mod._report.read_reports(out)) == rep_count_before
     assert tidy_calls == []
 
+
+def test_v2108_queue_drop_move_and_read_only_load(render, tmp_path):
+    """v2.108: queue_load(read_only=True) never mutates disk or quarantines corrupt JSON;
+    queue move/drop support 1-based --index and race-safe canonical keys fail-closed."""
+    out = render(tmp_path / "repo", {"project_name": "qops", "modules": {}})
+    _repo(out)
+    # Side-effect-free queue list on fresh repo creates no process-dispatch/queue directory
+    r0 = _dispatch(out, "queue", "list", "--json")
+    assert r0.returncode == 0 and json.loads(r0.stdout) == []
+    assert not (out / ".git/process-dispatch").exists()
+
+    # Corrupt queue.json is NOT renamed/quarantined by read-only `queue list`
+    qdir = out / ".git/process-dispatch/queue"
+    qdir.mkdir(parents=True)
+    qfile = qdir / "queue.json"
+    qfile.write_text("{corrupt", encoding="utf-8")
+    r_ro = _dispatch(out, "queue", "list", "--json")
+    assert r_ro.returncode == 0 and json.loads(r_ro.stdout) == []
+    assert qfile.is_file() and qfile.read_text(encoding="utf-8") == "{corrupt"
+    assert not list(qdir.glob("queue.corrupt-*.json"))
+    qfile.unlink()
+
+    # Populate diverse canonical entries including --phase build (--warm), --fix, --plan-review
+    assert _dispatch(out, "queue", "add", "--issue", "10", "--phase", "plan", "--tier", "2").returncode == 0
+    assert _dispatch(out, "queue", "add", "--issue", "10", "--phase", "execute", "--tier", "2").returncode == 0
+    assert _dispatch(out, "queue", "add", "--issue", "10", "--phase", "execute", "--fix", "--tier", "2").returncode == 0
+    assert _dispatch(out, "queue", "add", "--issue", "11", "--phase", "build", "--tier", "2").returncode == 0
+    assert _dispatch(out, "queue", "add", "--issue", "12", "--phase", "review", "--plan-review", "--tier", "3").returncode == 0
+
+    txt = _dispatch(out, "queue", "list").stdout
+    assert "(plan-review)" in txt and "(warm)" in txt and "(fix)" in txt
+    data = json.loads(_dispatch(out, "queue", "list", "--json").stdout)
+    assert [(e["issue"], e["phase"], bool(e.get("warm")), bool(e.get("fix")), bool(e.get("plan_review"))) for e in data] == [
+        (10, "plan", False, False, False),
+        (10, "execute", False, False, False),
+        (10, "execute", False, True, False),
+        (11, "execute", True, False, False),
+        (12, "review", False, False, True),
+    ]
+
+    # Fail-closed validation on bad selectors/flags/bounds
+    assert _dispatch(out, "queue", "drop", "--issue", "10").returncode == 2  # ambiguous (3 lines)
+    assert _dispatch(out, "queue", "drop", "--index", "0").returncode == 2
+    assert _dispatch(out, "queue", "drop", "--index", "-1").returncode == 2
+    assert _dispatch(out, "queue", "drop", "--index", "99").returncode == 2
+    assert _dispatch(out, "queue", "drop", "--issue", "10", "--phase", "execute", "--plan-review").returncode == 2
+    assert _dispatch(out, "queue", "drop", "--issue", "10", "--phase", "plan", "--warm").returncode == 2
+    assert _dispatch(out, "queue", "drop", "--issue", "10", "--warm").returncode == 2
+    assert _dispatch(out, "queue", "move", "--index", "1", "--to", "0").returncode == 2
+    assert _dispatch(out, "queue", "move", "--index", "1", "--to", "99").returncode == 2
+    assert _dispatch(out, "queue", "move", "--index", "1", "--delta", "0").returncode == 2
+
+    # Move by canonical key + --delta=-1 (including --phase build normalization)
+    r_m1 = _dispatch(out, "queue", "move", "--issue", "11", "--phase", "build", "--delta=-1")
+    assert r_m1.returncode == 0, r_m1.stderr
+    data = json.loads(_dispatch(out, "queue", "list", "--json").stdout)
+    assert data[2]["issue"] == 11 and data[2].get("warm") is True
+
+    # Boundary no-op with --delta=-1 on position 1
+    assert _dispatch(out, "queue", "move", "--issue", "10", "--phase", "plan", "--delta=-1").returncode == 0
+    # Move by --to 1
+    assert _dispatch(out, "queue", "move", "--issue", "12", "--phase", "review", "--plan-review", "--to", "1").returncode == 0
+    data = json.loads(_dispatch(out, "queue", "list", "--json").stdout)
+    assert data[0]["issue"] == 12 and data[0].get("plan_review") is True
+
+    # Drop exact canonical entry without touching sibling #10 entries
+    r_d1 = _dispatch(out, "queue", "drop", "--issue", "10", "--phase", "execute", "--fix")
+    assert r_d1.returncode == 0, r_d1.stderr
+    data = json.loads(_dispatch(out, "queue", "list", "--json").stdout)
+    assert not any(e["issue"] == 10 and e.get("fix") for e in data)
+    assert any(e["issue"] == 10 and e["phase"] == "execute" and not e.get("fix") for e in data)
+
+    # Drop by 1-based --index
+    assert _dispatch(out, "queue", "drop", "--index", "1").returncode == 0
+    data = json.loads(_dispatch(out, "queue", "list", "--json").stdout)
+    assert all(e["issue"] != 12 for e in data)
+
+

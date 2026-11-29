@@ -1501,3 +1501,15 @@ def test_v2107_partner_steward_profile_and_autopilot_docs(render, tmp_path):
     assert "tidy.apply_host()" in tower
     assert "--phase build" in tower and "fix" in tower and "REPLAN" in tower
 
+
+def test_v2108_tower_ui_rendered_and_documented(render, tmp_path):
+    """v2.108: minimalist LAN tower_ui.py renders alongside tower.py and is documented in tower.md."""
+    out = render(tmp_path, {"project_name": "demo", "harnesses": {"claude": True}})
+    ui_script = out / "scripts/process/tower_ui.py"
+    assert ui_script.is_file()
+    tower = (out / "docs/process/tower.md").read_text()
+    assert "## Minimal LAN view (`tower_ui.py`)" in tower
+    assert "dispatch.py queue move" in tower and "dispatch.py queue drop" in tower
+    assert "TOWER_UI_TOKEN" in tower and "--read-only" in tower and "no TLS" in tower
+
+
