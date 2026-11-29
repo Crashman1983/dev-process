@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.105.0 — Parallel gates, faster merge train and honest telemetry
+
+Local process checks now run in parallel and remember a clean passing commit so finishing and pushing no longer repeat the exact same checks twice, while still re-running whenever branch, push target, local configuration or local gate scripts change. A stack with a custom test selector now runs its selected tests instead of falling back to the full suite, and the merge train reuses its own staging worktree safely in place, guards against overlapping runs, reads journal history in batches and deletes merged remote branches together instead of one by one. Cost and context reports now measure honestly across Claude and OpenAI/Codex transcripts without double-counting cached or reasoning tokens, track context compactions and cache hit rates, support optional model pricing, and show real per-phase context budgets alongside review sizes and exceptions.
+
 ## v2.104.0 — Fewer review rounds, leaner bundles and bounded context
 
 A review now stops after three blocking rounds until the owner decides how to continue, and a plan review can no longer jump to a later round without recording the earlier ones. Speculative objections about imaginary future changes no longer block a review. Review packages are noticeably smaller and more accurate: plan reviews only carry what a plan reviewer needs, companion specifications are included automatically, binary changes no longer double the diff, and missing fix notes are flagged before a re-review starts. Long-running sessions stay light as well: Codex sessions no longer load the core rules twice, the overview table hides old finished reports and oversized file lists unless asked, tidying safely removes stale branch state files, and stalled permission prompts are flagged after three minutes instead of ten.
