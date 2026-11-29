@@ -143,6 +143,10 @@ DISPATCH_DIR = "process-dispatch"
 ISSUES_FILE = "issues.json"
 QUEUE_FILE = "queue.json"
 PHASES = ("brainstorm", "plan", "execute", "review")
+# Optional policy cell keys (not execution phases): allowed in default/tiers/classes with
+# fallback to `execute`, never required by Codex variant or widened into merge_route.KNOWN_PHASES.
+OPTIONAL_CELLS = ("build", "fix")
+POLICY_CELLS = (*PHASES, *OPTIONAL_CELLS)
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")  # the reasoning-effort levels a cell may name
 STRIP_ENV_PREFIXES = ("CLAUDECODE", "CLAUDE_CODE_")  # a nested session must not inherit the steward's identity
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\x1b[=>]|\r")
@@ -231,15 +235,15 @@ def load_policy(root: Path, harness: str | None = None) -> dict:
     classes = data.get("classes")
     if classes is not None and not (
             isinstance(classes, dict) and all(
-                isinstance(row, dict) and all(ph in PHASES for ph in row) for row in classes.values())):
+                isinstance(row, dict) and all(ph in POLICY_CELLS for ph in row) for row in classes.values())):
         raise SystemExit(f"dispatch: {name} `classes` must map each task class to "
-                         f"{{phase: model}} with phases brainstorm|plan|execute|review")
+                         f"{{phase: model}} with phases {'|'.join(POLICY_CELLS)}")
     rows = [("default", data.get("default")),
             *((f"tiers.{t}", row) for t, row in (data.get("tiers") or {}).items()),
             *((f"classes.{c}", row) for c, row in (classes or {}).items())]
     for where, row in rows:
         for ph, cell in (row.items() if isinstance(row, dict) else ()):
-            if ph in PHASES:
+            if ph in POLICY_CELLS:
                 _cell(cell, f"{where}.{ph}")
     return data
 
@@ -314,8 +318,8 @@ def _merged(base: dict, over: dict, path: tuple[str, ...] = ()) -> dict:
     out = dict(base)
     for key, value in over.items():
         where = (*path, key)
-        cell = key in PHASES and ((len(where) == 2 and where[0] == "default")
-                                  or (len(where) == 3 and where[0] in ("tiers", "classes")))
+        cell = key in POLICY_CELLS and ((len(where) == 2 and where[0] == "default")
+                                        or (len(where) == 3 and where[0] in ("tiers", "classes")))
         out[key] = (_merged(out[key], value, where)
                     if isinstance(value, dict) and isinstance(out.get(key), dict) and not cell else value)
     return out
@@ -430,16 +434,25 @@ def phase_policy(policy: dict, phase: str) -> dict:
 def cell_for(policy: dict, tier: int | None, phase: str, cls: str | None = None) -> Cell:
     """The cell (model, effort, command) for one phase: `classes[cls][phase]`
     first, then the tier's cell, then `default` — the one owner of that
-    precedence. A cell wins whole: a class cell without an effort does not
-    inherit the tier's."""
+    precedence. For `OPTIONAL_CELLS` (`build`, `fix`), explicit `--class`
+    checks `classes[cls][phase]` then `classes[cls]["execute"]` before falling
+    back to `tiers[tier][phase]` -> `default[phase]` -> `tiers[tier]["execute"]`
+    -> `default["execute"]`. A cell wins whole: a class cell without an effort
+    does not inherit the tier's."""
     classes = policy.get("classes") or {}
     if cls is not None and cls != "standard" and cls not in classes:  # `--class ""` is no class
         raise SystemExit(f"dispatch: policy names no task class {cls!r} "
                          f"(known: {', '.join(['standard', *classes])})")
-    by_class = (classes.get(cls) or {}).get(phase) if cls else None
+    cls_row = (classes.get(cls) or {}) if cls and cls != "standard" else {}
     tiers = policy.get("tiers") or {}
     row = (tiers.get(str(tier)) if tier is not None else None) or {}
-    cell = by_class or row.get(phase) or (policy.get("default") or {}).get(phase)  # per-phase fallback
+    default = policy.get("default") or {}
+    if phase in OPTIONAL_CELLS:
+        cell = (cls_row.get(phase) or cls_row.get("execute")
+                or row.get(phase) or default.get(phase)
+                or row.get("execute") or default.get("execute"))
+    else:
+        cell = cls_row.get(phase) or row.get(phase) or default.get(phase)  # per-phase fallback
     if not cell:
         raise SystemExit(f"dispatch: policy names no model for tier {tier} phase {phase}")
     return _cell(cell, f"tier {tier} phase {phase}")
@@ -458,8 +471,10 @@ def labelled(model: str, effort: str | None) -> str:
 def command_of(policy: dict, phase: str, cell: Cell) -> str:
     """The start command for a cell: its own `command`, else
     `phases.<phase>.command`, else the top-level `command` (runner, host and
-    env stay the phase's)."""
-    return cell.command or phase_policy(policy, phase)["command"]
+    env stay the phase's). Optional execute-family cells (`build`, `fix`)
+    inherit `phases.execute`."""
+    base_phase = "execute" if phase in OPTIONAL_CELLS else phase
+    return cell.command or phase_policy(policy, base_phase)["command"]
 
 
 def effort_refusal(policy: dict, phase: str, cell: Cell) -> str | None:
@@ -633,28 +648,31 @@ def _override_source(root: Path, rel: str, branch: str, remote: bool) -> tuple[s
 
 
 def override_refusal(root: Path, phase: str, model: str, argv: list[str], branch: str,
-                     remote: bool = False) -> str | None:
+                     remote: bool = False, *, warm: bool = False) -> str | None:
     """Why the phase's command file, as the worker will see it, would (or
     might) override the dispatched cell; None when it does not or the
     command's harness has no such file. model-policy*.json is the one owner
-    of the model; what cannot be read or parsed strictly refuses."""
+    of the model; what cannot be read or parsed strictly refuses. A warm
+    combined plan+execute session checks both `plan` and `execute` files."""
     pattern = PHASE_FILES.get(os.path.basename(_command_word(argv)))
     if pattern is None:
         return None
-    rel = pattern.format(phase=phase)
-    text, why = _override_source(root, rel, branch, remote)
-    if why:
-        return f"one owner for the model: {why}; an override cannot be ruled out"
-    if text is None:
-        return None
-    keys, undecided = frontmatter_reading(text)
-    if keys is None:
-        return (f"one owner for the model: the frontmatter of {rel} cannot be decided strictly — "
-                f"{undecided}; make it a plain top-level `key: value` header closed by a `---` line "
-                "(`model: inherit` as a plain line, or no model line)")
-    if keys:
-        return (f"one owner for the model: {rel} declares {' and '.join(k + ':' for k in keys)}, which "
-                f"overrides the dispatched {model}; remove it (model-policy*.json owns this)")
+    check_phases = ("plan", "execute") if (warm and phase == "execute") else (phase,)
+    for ph in check_phases:
+        rel = pattern.format(phase=ph)
+        text, why = _override_source(root, rel, branch, remote)
+        if why:
+            return f"one owner for the model: {why}; an override cannot be ruled out"
+        if text is None:
+            continue
+        keys, undecided = frontmatter_reading(text)
+        if keys is None:
+            return (f"one owner for the model: the frontmatter of {rel} cannot be decided strictly — "
+                    f"{undecided}; make it a plain top-level `key: value` header closed by a `---` line "
+                    "(`model: inherit` as a plain line, or no model line)")
+        if keys:
+            return (f"one owner for the model: {rel} declares {' and '.join(k + ':' for k in keys)}, which "
+                    f"overrides the dispatched {model}; remove it (model-policy*.json owns this)")
     return None
 
 
@@ -709,6 +727,7 @@ def max_worktrees(policy: dict) -> int | None:
 
 
 _EFFORT_VALUE = re.compile(r"(?:[A-Za-z_][\w.]*=)?\{effort\}")
+_ARGV_PLACEHOLDER = re.compile(r"\{(?:model|prompt|branch|issue|effort)\}")
 
 
 def build_argv(policy: dict, model: str, prompt: str, branch: str = "", issue: int | None = None,
@@ -730,9 +749,7 @@ def build_argv(policy: dict, model: str, prompt: str, branch: str = "", issue: i
                 raw.pop()
             continue
         raw.append(a)
-        for k, v in subs.items():
-            a = a.replace(k, v)
-        out.append(a)
+        out.append(_ARGV_PLACEHOLDER.sub(lambda m: subs[m.group(0)], a))
     return out
 
 
@@ -1477,13 +1494,95 @@ def shell_form(policy: dict) -> str:
     return policy.get("worker_shell_form", SHELL_FORM)
 
 
+MAX_BRIEF_CHARS = 2000
+MAX_REFS = 10
+
+
+def _normalize_phase_warm(phase: str, warm: bool = False) -> tuple[str, bool]:
+    """Normalize CLI `--phase build` alias to (`execute`, True)."""
+    if phase == "build":
+        return "execute", True
+    return phase, bool(warm)
+
+
+def _validate_brief(brief: object, phase: str) -> tuple[str | None, str | None]:
+    """Validate optional Steward brief text; returns `(cleaned, error)`."""
+    if brief is None:
+        return None, None
+    if phase == "review":
+        return None, "--brief is not allowed on review phases (reviewers stay independent)"
+    if not isinstance(brief, str):
+        return None, "--brief must be a string"
+    cleaned = brief.strip()
+    if not cleaned:
+        return None, "--brief must not be empty"
+    if len(cleaned) > MAX_BRIEF_CHARS:
+        return None, f"--brief exceeds {MAX_BRIEF_CHARS} characters ({len(cleaned)})"
+    if any(ord(ch) < 32 and ch not in ("\t", "\n") for ch in cleaned):
+        return None, "--brief must not contain NUL or control characters"
+    return cleaned, None
+
+
+def _validate_refs(refs: object, phase: str, root: Path | None = None) -> tuple[list[str], str | None]:
+    """Validate optional repo-relative `--ref` paths; returns `(cleaned_list, error)`."""
+    if refs is None or refs == [] or refs == ():
+        return [], None
+    if phase == "review":
+        return [], "--ref is not allowed on review phases (reviewers stay independent)"
+    if not isinstance(refs, (list, tuple)):
+        return [], "--ref must be a list of repository-relative paths"
+    if len(refs) > MAX_REFS:
+        return [], f"at most {MAX_REFS} --ref paths allowed (got {len(refs)})"
+    root_res = root.resolve() if root is not None else None
+    out: list[str] = []
+    for raw in refs:
+        if not isinstance(raw, str):
+            return [], "--ref entries must be strings"
+        s = raw.strip()
+        if not s:
+            return [], "--ref must not be empty"
+        if "\\" in s or "`" in s or any(ord(ch) < 32 for ch in s):
+            return [], f"--ref {raw!r} contains forbidden characters (backslash, backtick, or control char)"
+        if s.startswith(("/", "~", "-")):
+            return [], f"--ref {raw!r} must be a clean repository-relative path"
+        p = Path(s)
+        if p.is_absolute() or ".." in p.parts:
+            return [], f"--ref {raw!r} must stay inside the repository (no absolute path or `..`)"
+        if root_res is not None:
+            candidate = root / p
+            if candidate.exists() or candidate.is_symlink():
+                try:
+                    resolved = candidate.resolve()
+                    resolved.relative_to(root_res)
+                except (OSError, ValueError):
+                    return [], f"--ref {raw!r} resolves outside the repository root"
+        if s not in out:
+            out.append(s)
+    return out, None
+
+
+def _warm_refusal(phase: str, tier: int | None, warm: bool) -> str | None:
+    """Validate `--warm` / `--phase build` rules (fail-closed to explicit Tier 1 or 2)."""
+    if not warm:
+        return None
+    if phase != "execute":
+        return "--warm is only valid with `--phase execute` (or `--phase build`)"
+    if tier is None or tier not in (1, 2):
+        return (f"warm build (`--warm` / `--phase build`) requires explicit `--tier 1` or `--tier 2` "
+                f"(got {tier!r}; Tier 0 uses /quick and Tier 3 requires an upfront independent plan review)")
+    return None
+
+
 def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str, remote: bool = False,
                channel: str | None = None, effort: str | None = None, attests: bool = True,
                plan_review: bool = False, plan_paths: list[str] | tuple[str, ...] = (),
-               quick: bool = False) -> str:
+               quick: bool = False, warm: bool = False, brief: str | None = None,
+               refs: list[str] | tuple[str, ...] = ()) -> str:
     """The start prompt. `attests=False`: a cell on another harness (a Codex
     review runs read-only) reports its verdict as text; the steward attests.
-    `quick`: a Tier 0/1 execute without an own plan runs /quick (#376)."""
+    `quick`: a Tier 0/1 execute without an own plan runs /quick (#376).
+    `warm`: a Tier 1–2 execute writes a compact parcel plan and continues warm
+    into /execute in the same session without a cold-start handoff."""
     tier_s = f"tier {tier}" if tier is not None else "tier to be derived from the scope (risk-tiers.md)"
     # `--sync` on the report command, not environment variables to set: the
     # shell-form block forbids them (#323); the host name defaults to the machine's
@@ -1519,12 +1618,35 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
         # the pre-push hook (merge_route.py) refuses it anyway; the sentence saves the failed attempt
         tail += (f" Push only branch `{branch}` — never push to main: the merge belongs to the train "
                  f"or finish.py, and the pre-push hook refuses a push to main from this phase.")
+    context_extra = ""
+    if phase != "review":
+        if brief:
+            context_extra += f"\n\nSteward brief:\n{brief}"
+        if refs:
+            joined = ", ".join(f"`{r}`" for r in refs)
+            context_extra += (f"\n\nReference artifacts in this worktree (read before planning): {joined}.")
     if phase == "brainstorm":
-        return f"/brainstorm issue #{issue}: discuss the design with the owner, record the outcome, and wait for the owner's approval before a plan session. Do not report planned or start execute." + tail
+        return (f"/brainstorm issue #{issue}: discuss the design with the owner, record the outcome, and wait "
+                f"for the owner's approval before a plan session. Do not report planned or start execute."
+                + tail + context_extra)
     if phase == "plan":
         return (f"/plan issue #{issue}: plan it, commit the plan with its `## Decisions` ledger, run the gates "
                 f"(`uv run {RUNNER_REL}`) and fix in the plan what it turns red, report `planned`, stop."
-                + tail)
+                + tail + context_extra)
+    if phase == "execute" and warm:
+        plan_check = (
+            " Before writing product code, run one independent plan check on the committed plan with a fresh "
+            "subagent (`make_review_bundle.py --plan <slug> --plan-review`, docs/process/refute.md \"Refuting "
+            "a plan\") and attest it with `attest.py --plan-review`."
+            if tier == 2 else ""
+        )
+        return (f"/plan then /execute issue #{issue} warm in this session (Tier {tier}, parcel-sized): "
+                f"first write and commit a compact plan file with `tier: {tier}`, `issue: #{issue}`, and a "
+                f"`## Decisions` ledger (escalate with `blocked` instead of continuing if the real scope turns "
+                f"out to be Tier 3).{plan_check} Then continue warm in this same session into /execute (TDD, "
+                f"commits, tests, gates), push branch `{branch}`, report `pushed` when all tasks are committed "
+                f"and pushed, and stop — the independent review runs in a fresh session afterwards."
+                + tail + context_extra)
     if phase == "execute" and quick:
         # the train boards a branch without an archived plan on `review-pass` plus a
         # REVIEW pass covering its head (train.py): the self-check writes that pass
@@ -1539,7 +1661,7 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
                 f"attest it with `attest.py --work {issue} --tier {tier} --reviewer self --model {model} "
                 f"--independence bundle --verdict pass --bundle <bundle> --commit`, push branch `{branch}`, "
                 f"then report `review-pass` — the train boards the branch on that report and the REVIEW pass "
-                f"covering its head; stop." + tail)
+                f"covering its head; stop." + tail + context_extra)
     if phase == "execute":
         return (f"/execute the committed plan for issue #{issue}: report `pushed` at the first push; stop after "
                 f"the last task is committed and pushed. The duties before `pushed` are in /execute. Fixing a "
@@ -1550,7 +1672,7 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
                 f"work in steps by failure class; from the second blocked round write "
                 f"`REPLAN work=<id> round=<r>: increment|rebuild — <reason>` into the plan first, and a rebuild "
                 f"needs a new plan review. `attest.py --dry-run` names no missing record before you report."
-                + tail)
+                + tail + context_extra)
     if plan_review:
         verdict = ("attest each plan's pass with `attest.py --plan-review` and report `review-pass`, or report "
                    "`blocked` with the findings" if attests else
@@ -2784,15 +2906,19 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
           dry_run: bool, owner_approved: bool = False, plan_review: bool = False,
           stale_plan_ok: bool = False, harness: str | None = None, cls: str | None = None,
           track: str | None = None, over_wip: str | None = None,
+          warm: bool = False, fix: bool = False, brief: str | None = None,
+          refs: list[str] | tuple[str, ...] = (),
           net: tuple[bool | None, bool | None] | None = None) -> int:
     """Start a phase. With the mandate's `steering` block, a start the local history has no phase
     start for may be the issue's first: the reports are published and fetched first (`net`, when
     `drain` did that once already), outside the start lock; then the lock (`dispatch-start.lock`)
     holds from the WIP check to the record, so two first starts never pass a limit together."""
+    phase, warm = _normalize_phase_warm(phase, warm)
     settings = steering_settings(root)
     kw = {"issue": issue, "phase": phase, "tier": tier, "branch": branch, "title": title, "dry_run": dry_run,
           "owner_approved": owner_approved, "plan_review": plan_review, "stale_plan_ok": stale_plan_ok,
-          "harness": harness, "cls": cls, "track": track, "over_wip": over_wip, "settings": settings}
+          "harness": harness, "cls": cls, "track": track, "over_wip": over_wip,
+          "warm": warm, "fix": fix, "brief": brief, "refs": refs, "settings": settings}
     import optimize  # noqa: PLC0415
     with _remote_heads_scope(root):
         if not optimize.holds_wip(settings) or history_starts(issue_history(root, issue)):
@@ -2805,7 +2931,25 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
 def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str | None, title: str | None,
            dry_run: bool, owner_approved: bool, plan_review: bool, stale_plan_ok: bool, harness: str | None,
            cls: str | None, track: str | None, over_wip: str | None, settings: dict,
-           net: tuple[bool | None, bool | None] | None) -> int:
+           warm: bool = False, fix: bool = False, brief: str | None = None,
+           refs: list[str] | tuple[str, ...] = (),
+           net: tuple[bool | None, bool | None] | None = None) -> int:
+    phase, warm = _normalize_phase_warm(phase, warm)
+    why = _warm_refusal(phase, tier, warm)
+    if why:
+        print(f"dispatch: not starting — {why}", file=sys.stderr)
+        return 3
+    if fix and (phase != "execute" or warm):
+        print("dispatch: not starting — --fix is only valid with non-warm `--phase execute`", file=sys.stderr)
+        return 3
+    clean_brief, why = _validate_brief(brief, phase)
+    if why:
+        print(f"dispatch: not starting — {why}", file=sys.stderr)
+        return 3
+    clean_refs, why = _validate_refs(refs, phase, root)
+    if why:
+        print(f"dispatch: not starting — {why}", file=sys.stderr)
+        return 3
     history = _records_dir(root) / "phases" / f"{issue}.json"
     try:
         previous = json.loads(history.read_text()) if history.exists() else {}
@@ -2826,7 +2970,34 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     track = track or history_track(previous if isinstance(previous, dict) else {})
     codex = harness == "codex"
     policy = load_policy(root, harness=harness)
-    cell = cell_for(policy, tier, phase, cls)  # the task class picks the cell, as `policy --class` (#270)
+    branch = branch or find_branch(root, issue) or default_branch(issue, title)
+    pp = phase_policy(policy, phase)
+    runner, remote = pp["runner"], pp["remote"]
+    branch_tip = ""
+    if phase == "execute":
+        rt = reviewed_tip(root, branch, remote=remote, fetch=not dry_run)
+        if rt:
+            branch_tip = rt
+        elif not remote:
+            branch_tip = _out(root, "rev-parse", "--verify", "-q", f"{branch}^{{commit}}")
+    if warm and branch_tip:
+        existing_tier, _ = plan_review_state_at(root, branch_tip, branch)
+        if existing_tier is not None and existing_tier >= 3:
+            print(f"dispatch: not starting — {branch} already carries a Tier {existing_tier} plan; "
+                  "warm build (`--warm` / `--phase build`) is for Tier 1–2 only", file=sys.stderr)
+            return 3
+    if phase == "execute":
+        rebuilds = rebuild_needs_plan_review(root, branch, branch_tip)
+        if rebuilds:
+            print(f"dispatch: not starting — {', '.join(rebuilds)} recorded `REPLAN … rebuild` and needs a "
+                  f"new plan review first (`dispatch.py start --issue {issue} --phase review --plan-review`)",
+                  file=sys.stderr)
+            return 3
+    fix_round = False
+    if phase == "execute" and not warm:
+        fix_round = bool(fix) or has_review_block(root, branch, issue, tip=branch_tip, remote=remote, fetch=False)
+    cell_key = "build" if warm else ("fix" if fix_round else phase)
+    cell = cell_for(policy, tier, cell_key, cls)  # the task class picks the cell, as `policy --class` (#270)
     model, effort, status_file = cell.model, cell.effort, cell.status_file
     why = effort_refusal(policy, phase, cell)
     if why:
@@ -2838,15 +3009,14 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 3
     label = labelled(model, effort)
-    branch = branch or find_branch(root, issue) or default_branch(issue, title)
+    if fix_round:
+        print(f"dispatch: post-block fix round on {branch} — using {cell_key} cell {label}")
     all_records = records(root)
     if any(r.get("branch") == branch and r.get("state") == "unknown" for r in all_records):
         print(f"dispatch: {branch} has unknown liveness — run dispatch.py stop {branch} first", file=sys.stderr)
         return 3
     live = [r for r in all_records if r["alive"]]
     cap = max_workers(policy)
-    pp = phase_policy(policy, phase)
-    runner, remote = pp["runner"], pp["remote"]
     if any(r["branch"] == branch for r in live):
         print(f"dispatch: {branch} already has a live session — stop it first", file=sys.stderr)
         return 3
@@ -2928,7 +3098,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
               file=sys.stderr)
         return 3
     quick = False
-    if phase == "execute" and tier is not None and tier <= 1:
+    if phase == "execute" and not warm and tier is not None and tier <= 1:
         # a Tier 0/1 start without an own plan runs the quick flow (#376)
         quick, why = quick_start(root, branch, remote=remote, fetch=not dry_run)
         if why:
@@ -2942,18 +3112,21 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             return 3
     drift_note = None
     if phase == "execute" and not quick:
-        # a plan the base has moved far past costs the worker its first hour (plan_drift.py)
-        import plan_drift  # noqa: PLC0415
-        # the branch's commit as this phase will see it: origin's for a remote one
-        tip = _remote_head(root, branch) if remote else (
-            _out(root, "rev-parse", "--verify", "-q", f"{branch}^{{commit}}") or None)
-        why, drift_note = plan_drift.check_execute(root, issue, branch, dry_run=dry_run,
-                                                   stale_plan_ok=stale_plan_ok, tip=tip or None)
-        if why:
-            print(f"dispatch: not starting — {why}", file=sys.stderr)
-            return 3
+        has_own_plan = bool(branch_tip and own_plans_at(root, branch_tip, branch, include_base=True))
+        if not warm or has_own_plan:
+            # a plan the base has moved far past costs the worker its first hour (plan_drift.py)
+            import plan_drift  # noqa: PLC0415
+            # the branch's commit as this phase will see it: origin's for a remote one
+            tip = _remote_head(root, branch) if remote else (
+                _out(root, "rev-parse", "--verify", "-q", f"{branch}^{{commit}}") or None)
+            why, drift_note = plan_drift.check_execute(root, issue, branch, dry_run=dry_run,
+                                                       stale_plan_ok=stale_plan_ok, tip=tip or None)
+            if why:
+                print(f"dispatch: not starting — {why}", file=sys.stderr)
+                return 3
     prompt = prompt_for(phase, issue, tier, branch, model, remote=remote, channel=channel, effort=effort,
-                        attests=not other_harness, plan_review=plan_review, plan_paths=plan_paths, quick=quick)
+                        attests=not other_harness, plan_review=plan_review, plan_paths=plan_paths,
+                        quick=quick, warm=warm, brief=clean_brief, refs=clean_refs)
     if drift_note:
         prompt += "\n\n" + drift_note
     grown = growth_note(root, issue, settings) if phase in ("plan", "execute") else None
@@ -2966,7 +3139,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if block:
         prompt += "\n\n" + block
     argv = build_argv(policy, model, prompt, branch, issue, phase, effort, cell.command)
-    why = override_refusal(root, phase, model, argv, branch, remote)
+    why = override_refusal(root, phase, model, argv, branch, remote, warm=warm)
     if why:
         print(f"dispatch: not starting — {why}", file=sys.stderr)
         return 3
@@ -3026,7 +3199,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         rec = {"branch": branch, "issue": issue, "phase": phase, "tier": tier, "model": model, "effort": effort, "remote": True,
                "started": int(time.time()), "ts": _dt.datetime.now().isoformat(timespec="seconds"),
                "runner": runner, "handover_id": pp["handover_id"], "plan_review": plan_review,
-               **({"quick": True} if quick else {}), **({"cls": cls} if cls else {}),
+               **({"quick": True} if quick else {}), **({"warm": True} if warm else {}),
+               **({"fix_round": True} if fix_round else {}), **({"cls": cls} if cls else {}),
                **({"track": track} if track else {})}
         if runner == "tmux":
             # some hand-over CLIs refuse to start without a terminal (observed
@@ -3084,7 +3258,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     rec = {"branch": branch, "issue": issue, "phase": phase, "tier": tier, "model": model, "effort": effort,
            "worktree": str(wt), "log": str(log), "started": int(time.time()),
            "ts": _dt.datetime.now().isoformat(timespec="seconds"), "runner": runner, "plan_review": plan_review,
-           **({"quick": True} if quick else {}), **({"cls": cls} if cls else {}),
+           **({"quick": True} if quick else {}), **({"warm": True} if warm else {}),
+           **({"fix_round": True} if fix_round else {}), **({"cls": cls} if cls else {}),
            **({"track": track} if track else {}),
            **({"status_file": str(wt / status_file)} if status_file else {})}
     if codex:
@@ -3183,7 +3358,8 @@ def set_track(root: Path, issue: int, track: str) -> int:
     return 0
 
 
-def handoff(root: Path, branch: str, implementer: str | None = None) -> int:
+def handoff(root: Path, branch: str, implementer: str | None = None, *,
+            suppress_duplicate_block: bool = False) -> int:
     """A finished Codex review: verified, attested and pushed by `_dispatch_codex.handoff`,
     then reported for the worker — `review-pass`, or `blocked` with the findings or the
     reasons attest refused — so the chain moves on as after any review."""
@@ -3214,8 +3390,21 @@ def handoff(root: Path, branch: str, implementer: str | None = None) -> int:
     if attested and not done.get("pushed"):
         note += f"; the attest commit is NOT pushed: {done.get('push_error')}"
         state = "blocked"
-    os.environ["PROCESS_PHASE"] = "review"
-    _report.write_report(root, state, issue=rec.get("issue"), note=note, worker=branch, model=rec.get("model"))
+    skip_report = False
+    if suppress_duplicate_block and state == "blocked":
+        prev_rep = session_report(rec, _report.read_reports(root))
+        if prev_rep and prev_rep.get("state") == "blocked":
+            skip_report = True
+    if not skip_report:
+        prev_phase = os.environ.get("PROCESS_PHASE")
+        os.environ["PROCESS_PHASE"] = "review"
+        try:
+            _report.write_report(root, state, issue=rec.get("issue"), note=note, worker=branch, model=rec.get("model"))
+        finally:
+            if prev_phase is None:
+                os.environ.pop("PROCESS_PHASE", None)
+            else:
+                os.environ["PROCESS_PHASE"] = prev_phase
     print(f"dispatch: handoff {branch}: {state} — {note}")
     return 0 if state == "review-pass" or (attested and done.get("verdict") == "block") else 1
 
@@ -3639,9 +3828,18 @@ class _QueueLock(_FileLock):
         return self
 
 
-def _valid_entry(e: object) -> dict | None:
-    if not isinstance(e, dict) or e.get("phase") not in PHASES:
+def _valid_entry(e: object, root: Path | None = None) -> dict | None:
+    if not isinstance(e, dict):
         return None
+    raw_phase = e.get("phase")
+    if raw_phase not in (*PHASES, "build"):
+        return None
+    if e.get("warm") is not None and not isinstance(e.get("warm"), bool):
+        return None
+    if e.get("fix") is not None and not isinstance(e.get("fix"), bool):
+        return None
+    phase, warm = _normalize_phase_warm(raw_phase, bool(e.get("warm")))
+    fix = bool(e.get("fix"))
     def as_int(v: object) -> int | None:
         if isinstance(v, bool):
             return None
@@ -3652,16 +3850,34 @@ def _valid_entry(e: object) -> dict | None:
     tier = None if e.get("tier") is None else as_int(e.get("tier"))
     if issue is None or (e.get("tier") is not None and tier is None):
         return None
+    if _warm_refusal(phase, tier, warm):
+        return None
+    if fix and (phase != "execute" or warm):
+        return None
     branch = e.get("branch")
     if branch is not None and not isinstance(branch, str):
         return None
-    entry = {"issue": issue, "phase": e["phase"], "tier": tier, "branch": branch}
+    clean_brief, why = _validate_brief(e.get("brief"), phase)
+    if why:
+        return None
+    clean_refs, why = _validate_refs(e.get("refs"), phase, root)
+    if why:
+        return None
+    entry: dict = {"issue": issue, "phase": phase, "tier": tier, "branch": branch}
     if e.get("harness") is not None:
         if e["harness"] not in HARNESSES:
             return None
         entry["harness"] = e["harness"]
     if e.get("plan_review") is True:
         entry["plan_review"] = True
+    if warm:
+        entry["warm"] = True
+    if fix:
+        entry["fix"] = True
+    if clean_brief is not None:
+        entry["brief"] = clean_brief
+    if clean_refs:
+        entry["refs"] = clean_refs
     if e.get("cls") is not None:
         if not isinstance(e["cls"], str) or not e["cls"]:
             return None
@@ -3689,7 +3905,7 @@ def queue_load(root: Path) -> list[dict]:
         return []
     out = []
     for e in data:
-        v = _valid_entry(e)
+        v = _valid_entry(e, root=root)
         if v is None:
             print(f"dispatch: dropping an invalid queue line: {e!r}", file=sys.stderr)
         else:
@@ -3706,7 +3922,9 @@ def _queue_save(root: Path, entries: list[dict]) -> None:
 
 def _same_line(a: dict, b: dict) -> bool:
     return (a["issue"] == b["issue"] and a["phase"] == b["phase"]
-            and bool(a.get("plan_review")) == bool(b.get("plan_review")))
+            and bool(a.get("plan_review")) == bool(b.get("plan_review"))
+            and bool(a.get("warm")) == bool(b.get("warm"))
+            and bool(a.get("fix")) == bool(b.get("fix")))
 
 
 def _needs_track(root: Path, issue: int, settings: dict) -> bool:
@@ -3725,10 +3943,25 @@ def _needs_track(root: Path, issue: int, settings: dict) -> bool:
 
 def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: str | None,
               plan_review: bool = False, harness: str | None = None, cls: str | None = None,
-              track: str | None = None, over_wip: str | None = None) -> None:
-    if harness is not None or cls is not None:
+              track: str | None = None, over_wip: str | None = None,
+              warm: bool = False, fix: bool = False, brief: str | None = None,
+              refs: list[str] | tuple[str, ...] = ()) -> None:
+    phase, warm = _normalize_phase_warm(phase, warm)
+    why = _warm_refusal(phase, tier, warm)
+    if why:
+        raise SystemExit(f"dispatch: not queued — {why}")
+    if fix and (phase != "execute" or warm):
+        raise SystemExit("dispatch: not queued — --fix is only valid with non-warm `--phase execute`")
+    clean_brief, why = _validate_brief(brief, phase)
+    if why:
+        raise SystemExit(f"dispatch: not queued — {why}")
+    clean_refs, why = _validate_refs(refs, phase, root)
+    if why:
+        raise SystemExit(f"dispatch: not queued — {why}")
+    if harness is not None or cls is not None or warm or fix:
         # a line that cannot start is refused now, not at drain: an unknown class too
-        cell_for(load_policy(root, harness=harness), tier, phase, cls)
+        cell_key = "build" if warm else ("fix" if fix else phase)
+        cell_for(load_policy(root, harness=harness), tier, cell_key, cls)
     settings = steering_settings(root)
     why = track_refusal(settings, track)
     if why:
@@ -3738,11 +3971,19 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
                          f"steering.tracks is set: pass --track")
     with _QueueLock(root):
         entries = queue_load(root)
-        entry = {"issue": int(issue), "phase": phase, "tier": tier, "branch": branch}
+        entry: dict = {"issue": int(issue), "phase": phase, "tier": tier, "branch": branch}
         if harness is not None:
             entry["harness"] = harness
         if plan_review:
             entry["plan_review"] = True
+        if warm:
+            entry["warm"] = True
+        if fix:
+            entry["fix"] = True
+        if clean_brief is not None:
+            entry["brief"] = clean_brief
+        if clean_refs:
+            entry["refs"] = clean_refs
         if cls is not None:
             entry["cls"] = cls
         if track is not None:
@@ -3781,7 +4022,9 @@ def drain(root: Path) -> int:
                     rc = start(root, issue=e["issue"], phase=e["phase"], tier=e.get("tier"),
                                branch=e.get("branch"), title=None, dry_run=False,
                                plan_review=bool(e.get("plan_review")), harness=e.get("harness"),
-                               cls=e.get("cls"), track=e.get("track"), over_wip=e.get("over_wip"), net=net)
+                               cls=e.get("cls"), track=e.get("track"), over_wip=e.get("over_wip"),
+                               warm=bool(e.get("warm")), fix=bool(e.get("fix")),
+                               brief=e.get("brief"), refs=e.get("refs") or (), net=net)
             except SystemExit as exc:
                 print(f"dispatch: queued #{e['issue']} {e['phase']} could not start: {exc}", file=said)
                 rc = 1
@@ -4118,11 +4361,18 @@ def _plan_states(root: Path, head: str, branch: str = "") -> list[tuple[int, str
         r_then, r_now = _git(root, "show", f"{at}:{rel}"), _git(root, "show", f"{head}:{rel}")
         if r_then.returncode or r_now.returncode or not _review.records_only(r_then.stdout, r_now.stdout):
             return False
-        # a DECISION binds the executor — added after the pass, it is plan content the
-        # review did not see, record grammar or not (#225 refute round 2)
-        before = Counter(r_then.stdout.splitlines())
-        added = Counter(r_now.stdout.splitlines()) - before
-        return not any(_review.DECISION_LINE.match(ln) for ln in added)
+        # a DECISION binds the executor and a REPLAN … rebuild invalidates the prior
+        # plan review (mandatory rule 4) — read through `readable()` so fenced examples
+        # or HTML comments do not trigger false positives
+        before = Counter(_review.readable(r_then.stdout).splitlines())
+        added = Counter(_review.readable(r_now.stdout).splitlines()) - before
+        for ln in added:
+            if _review.DECISION_LINE.match(ln):
+                return False
+            m = _review.REPLAN_LINE.match(ln)
+            if m and m.group("mode") == "rebuild":
+                return False
+        return True
 
     def cleared(tier: int, rel: str, ids: set[str]) -> bool:
         # a pass counts only for the plan text it reviewed: its head holds this
@@ -4136,6 +4386,63 @@ def _plan_states(root: Path, head: str, branch: str = "") -> list[tuple[int, str
     # a waived plan owes no plan review — the review gate's rule (#207); its
     # tier still names the model of the next phase
     return [(t, rel, waived or cleared(t, rel, ids)) for t, rel, ids, waived in plans]
+
+
+def rebuild_needs_plan_review(root: Path, branch: str, tip: str | None) -> list[str]:
+    """Own Tier 2+ plans at `tip` that carry a readable `REPLAN … rebuild` line and have
+    no covering plan-review pass after it. Cleared automatically once a new plan review
+    passes covering `tip`."""
+    import check_review as _review  # noqa: PLC0415
+    if not tip:
+        return []
+    needed: list[str] = []
+    for tier, rel, is_cleared in _plan_states(root, tip, branch):
+        if tier < 2 or is_cleared:
+            continue
+        text = _out(root, "show", f"{tip}:{rel}")
+        if not text:
+            continue
+        if any(m.group("mode") == "rebuild" for m in _review.REPLAN_LINE.finditer(_review.readable(text))):
+            needed.append(rel)
+    return needed
+
+
+def has_review_block(root: Path, branch: str, issue: int, *, tip: str | None = None,
+                     remote: bool = False, fetch: bool = True) -> bool:
+    """True when this branch's own non-plan work IDs currently have a standing `block`
+    verdict in `.process-work/journal/` at `tip` (normalized canonically so `42` and `#42`
+    merge). Never leaks an epic's ID from a package branch name like `70-pkg-auth`."""
+    import check_review as _review  # noqa: PLC0415
+    at = tip if tip is not None else reviewed_tip(root, branch, remote=remote, fetch=fetch)
+    if not at:
+        return False
+    own_ids: set[str] = {str(issue)}
+    bi = _review.branch_issue(branch)
+    if bi and bi == str(issue):
+        own_ids.add(bi)
+    for rel in own_plans_at(root, at, branch, include_base=True):
+        if rel.endswith("/tasks.md"):
+            rel = rel[: -len("tasks.md")] + "plan.md"
+        text = _out(root, "show", f"{at}:{rel}")
+        if text:
+            own_ids.update(_review._plan_work_ids(_review.plan_stem(rel), text, include_dedated=True))
+    own_keys = {_review._verdict_key(w) for w in own_ids if w and not str(w).endswith("-plan")}
+    if not own_keys:
+        return False
+    names = [n for n in _out(root, "ls-tree", "-r", "--name-only", at, "--", _review.JOURNAL_DIR).splitlines()
+             if n.endswith(".md")]
+    all_fields: list[dict] = []
+    for n in names:
+        text = _out(root, "show", f"{at}:{n}")
+        if not text:
+            continue
+        recs, _errs = _review.parse_review_lines(text)
+        all_fields.extend(fields for _ln, fields in recs)
+    if not all_fields:
+        return False
+    standing = _review.latest_verdicts(all_fields, canonical=True)
+    return any(standing.get(k, {}).get("verdict") == "block" for k in own_keys)
+
 
 def _has_surrogate(text: str) -> bool:
     return any("\udc80" <= ch <= "\udcff" for ch in text)
@@ -4262,18 +4569,177 @@ class _ChainLock(_QueueLock):
             self.fh = None
 
 
+def _run_chain_unlocked(root: Path, *, dry_run: bool = False) -> int:
+    """Internal chain+drain run called while `_ChainLock` is already held."""
+    if not dry_run:
+        auto_reap_worktrees(root)
+    branches = [r["branch"] for r in records(root)
+                if not r.get("remote") and r.get("state") != "unknown" and r.get("branch")]
+    with _remote_heads_scope(root, branches=branches):
+        return _chain(root, dry_run=dry_run)
+
+
 def chain(root: Path, *, dry_run: bool = False) -> int:
     """One chain run at a time (two overlapping runs judged stale snapshots
     and stopped a fresh session — refutation). Non-blocking: returns exit 75
     immediately when another chain already holds the lock."""
     try:
         with _ChainLock(root):
-            if not dry_run:
-                auto_reap_worktrees(root)
-            branches = [r["branch"] for r in records(root)
-                        if not r.get("remote") and r.get("state") != "unknown" and r.get("branch")]
-            with _remote_heads_scope(root, branches=branches):
-                return _chain(root, dry_run=dry_run)
+            return _run_chain_unlocked(root, dry_run=dry_run)
+    except _ChainBusy as exc:
+        print(f"dispatch: {exc} — not stacking", file=sys.stderr)
+        return 75
+
+
+def _emit_once_blocked(root: Path, rec: dict, note: str) -> None:
+    """Emit a single `blocked` report for a Codex review session unless its latest
+    session report is already `blocked`, restoring PROCESS_PHASE afterwards."""
+    prev_rep = session_report(rec, _report.read_reports(root))
+    if prev_rep and prev_rep.get("state") == "blocked":
+        return
+    prev_phase = os.environ.get("PROCESS_PHASE")
+    os.environ["PROCESS_PHASE"] = "review"
+    try:
+        _report.write_report(root, "blocked", issue=rec.get("issue"), note=note,
+                             worker=rec["branch"], model=rec.get("model"))
+    except (OSError, SystemExit):
+        pass
+    finally:
+        if prev_phase is None:
+            os.environ.pop("PROCESS_PHASE", None)
+        else:
+            os.environ["PROCESS_PHASE"] = prev_phase
+
+
+def _autopilot_codex_handoffs(root: Path, *, dry_run: bool = False) -> int:
+    """Run eligible completed local Codex review handoffs with bounded one-shot retries
+    and failure markers so corrupt/unpushable/off-schema runs never loop or spam reports."""
+    import _dispatch_codex as codex_run  # noqa: PLC0415
+    handled = 0
+    for rec in records(root):
+        if (rec.get("harness") != "codex" or rec.get("phase") != "review"
+                or rec.get("remote") or rec.get("state") == "unknown"):
+            continue
+        branch = rec.get("branch")
+        ev_raw = rec.get("evidence")
+        if not branch or not ev_raw:
+            continue
+        evidence = Path(ev_raw)
+        done_path = evidence / codex_run.HANDOFF
+        failed_marker = evidence / "autopilot-failed.marker"
+        push_marker = evidence / "autopilot-push-retried.marker"
+        if done_path.exists():
+            try:
+                prev = json.loads(done_path.read_text(encoding="utf-8"))
+                if not isinstance(prev, dict):
+                    raise ValueError("handoff receipt is not a JSON object")
+            except (OSError, ValueError) as exc:
+                if not failed_marker.exists() and not dry_run:
+                    try:
+                        failed_marker.write_text(f"{exc}\n", encoding="utf-8")
+                    except OSError:
+                        pass
+                    _emit_once_blocked(root, rec, f"Codex handoff receipt unreadable ({done_path.name}): {exc}")
+                continue
+            pstate = prev.get("state")
+            if pstate == "refused":
+                continue
+            if pstate == "attested" and prev.get("pushed") is not False:
+                continue
+            if pstate == "attested" and prev.get("pushed") is False:
+                commit = prev.get("attest_commit")
+                wt_raw = rec.get("worktree")
+                if not commit or not wt_raw or push_marker.exists():
+                    continue
+                if _out(Path(wt_raw), "rev-parse", "HEAD") != commit:
+                    continue
+                if dry_run:
+                    print(f"dispatch: autopilot would retry push for Codex handoff on {branch}")
+                    handled += 1
+                    continue
+                try:
+                    push_marker.write_text("1\n", encoding="utf-8")
+                except OSError:
+                    pass
+                try:
+                    handoff(root, branch, suppress_duplicate_block=True)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"dispatch: autopilot push retry failed on {branch}: {exc}", file=sys.stderr)
+                handled += 1
+            continue
+        if failed_marker.exists():
+            continue
+        try:
+            ended = codex_run.outcome(rec, _same_process(rec))
+        except Exception:  # noqa: BLE001
+            continue
+        if ended != "completed":
+            continue
+        if dry_run:
+            print(f"dispatch: autopilot would run Codex handoff on {branch}")
+            handled += 1
+            continue
+        try:
+            rc = handoff(root, branch, suppress_duplicate_block=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"dispatch: autopilot handoff error on {branch}: {exc}", file=sys.stderr)
+            try:
+                failed_marker.write_text(f"{exc}\n", encoding="utf-8")
+            except OSError:
+                pass
+            _emit_once_blocked(root, rec, f"Codex handoff failed: {exc}")
+            handled += 1
+            continue
+        if rc != 0 and not done_path.exists():
+            try:
+                failed_marker.write_text(f"exit {rc}\n", encoding="utf-8")
+            except OSError:
+                pass
+            _emit_once_blocked(root, rec, f"Codex handoff refused (exit {rc}) — see dispatch.py handoff {branch}")
+        handled += 1
+    return handled
+
+
+def _autopilot_host_tidy(root: Path, *, dry_run: bool = False, tidy_hours: float = 24.0,
+                         purge_caches: bool = False) -> bool:
+    """Run interval-gated host-only hygiene via `tidy.apply_host()`. Never touches tracked
+    working-tree files or the git index, and never updates the stamp on `--dry-run`."""
+    stamp = _records_dir(root) / "autopilot-tidy.stamp"
+    if stamp.exists():
+        try:
+            if time.time() - stamp.stat().st_mtime < tidy_hours * 3600:
+                return False
+        except OSError:
+            pass
+    if dry_run:
+        print("dispatch: autopilot would run host-only tidy")
+        return True
+    import tidy as _tidy  # noqa: PLC0415
+    items = _tidy.collect_host_items(root, days=30)
+    _tidy.apply_host(root, items, purge_caches=purge_caches)
+    try:
+        stamp.write_text(f"{int(time.time())}\n", encoding="utf-8")
+    except OSError:
+        pass
+    return True
+
+
+def autopilot(root: Path, *, dry_run: bool = False, tidy: bool = False,
+              tidy_hours: float = 24.0, purge_caches: bool = False) -> int:
+    """Zero-LLM mechanical tick under `_ChainLock`: completed Codex review handoffs ->
+    fresh `_remote_heads_scope` chain+drain -> optional interval-gated host-only tidy."""
+    if isinstance(tidy_hours, bool) or tidy_hours <= 0:
+        print(f"dispatch: --tidy-hours must be > 0, got {tidy_hours!r}", file=sys.stderr)
+        return 2
+    try:
+        with _ChainLock(root):
+            handoffs = _autopilot_codex_handoffs(root, dry_run=dry_run)
+            rc = _run_chain_unlocked(root, dry_run=dry_run)
+            tidied = _autopilot_host_tidy(root, dry_run=dry_run, tidy_hours=tidy_hours,
+                                          purge_caches=purge_caches) if tidy else False
+            if handoffs or tidied or dry_run:
+                print(f"dispatch: autopilot — {handoffs} codex handoff(s), host tidy={'yes' if tidied else 'no'}")
+            return rc
     except _ChainBusy as exc:
         print(f"dispatch: {exc} — not stacking", file=sys.stderr)
         return 75
@@ -4322,7 +4788,13 @@ def _chain(root: Path, *, dry_run: bool = False) -> int:
                 print(f"dispatch: {branch} reported pushed, but origin has no code beyond its last "
                       "attestation — not queuing a review")
                 continue
-            why = review_conflict(root, branch, _tip_on_origin(root, branch, fetch=False))
+            origin_tip = _tip_on_origin(root, branch, fetch=False)
+            rebuilds = rebuild_needs_plan_review(root, branch, origin_tip)
+            if rebuilds:
+                print(f"dispatch: {branch} reported pushed — {', '.join(rebuilds)} recorded `REPLAN … rebuild` "
+                      "and needs a new plan review before code review; not queuing a review", file=sys.stderr)
+                continue
+            why = review_conflict(root, branch, origin_tip)
             if why:
                 print(f"dispatch: {branch} reported pushed — {why}; not queuing a review", file=sys.stderr)
                 continue
@@ -4418,7 +4890,7 @@ def main(argv: list[str]) -> int:
     sub = p.add_subparsers(dest="command", required=True)
     s = sub.add_parser("start")
     s.add_argument("--issue", type=int, required=True)
-    s.add_argument("--phase", choices=PHASES, required=True)
+    s.add_argument("--phase", choices=(*PHASES, "build"), required=True)
     s.add_argument("--owner-approved", action="store_true", help="owner approved the brainstorm; start plan")
     s.add_argument("--tier", type=int)
     s.add_argument("--branch")
@@ -4427,6 +4899,13 @@ def main(argv: list[str]) -> int:
                    help="codex: the Codex variant (model-policy.codex.json) under the supervisor")
     s.add_argument("--class", dest="cls", metavar="CLASS",
                    help="task class (mechanical, design, …): its cell wins over the tier's, as for `policy`")
+    s.add_argument("--warm", action="store_true",
+                   help="Tier 1–2 warm combined plan+execute in one session (alias: --phase build)")
+    s.add_argument("--fix", action="store_true",
+                   help="with --phase execute: use the policy `fix` cell (no downgrade after review block)")
+    s.add_argument("--brief", help="compact Steward brief appended to the worker prompt (not allowed on review)")
+    s.add_argument("--ref", dest="refs", action="append", default=[], metavar="PATH",
+                   help="committed repo-relative reference path for the worker (repeatable; not allowed on review)")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--plan-review", action="store_true",
                    help="with --phase review: review the plan before execute, not the code")
@@ -4455,16 +4934,30 @@ def main(argv: list[str]) -> int:
     st.add_argument("--force", action="store_true")
     ch = sub.add_parser("chain")
     ch.add_argument("--dry-run", action="store_true")
+    ap = sub.add_parser("autopilot",
+                        help="zero-LLM mechanical tick: completed Codex handoffs, chain, drain, optional host tidy")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--tidy", action="store_true",
+                    help="also run interval-gated host-only tidy (never touches tracked repo files)")
+    ap.add_argument("--tidy-hours", type=float, default=24.0,
+                    help="minimum hours between host-only tidy runs (default: 24)")
+    ap.add_argument("--purge-caches", action="store_true",
+                    help="with --tidy: also purge disposable caches in inactive worktrees")
     qu = sub.add_parser("queue")
     qsub = qu.add_subparsers(dest="queue_command", required=True)
     qa = qsub.add_parser("add")
     qa.add_argument("--issue", type=int, required=True)
-    qa.add_argument("--phase", choices=PHASES, required=True)
+    qa.add_argument("--phase", choices=(*PHASES, "build"), required=True)
     qa.add_argument("--harness", choices=HARNESSES)
     qa.add_argument("--tier", type=int)
     qa.add_argument("--branch")
     qa.add_argument("--plan-review", action="store_true", help="with --phase review: a plan review")
     qa.add_argument("--class", dest="cls", metavar="CLASS", help="task class, chosen once at queue time")
+    qa.add_argument("--warm", action="store_true", help="Tier 1–2 warm combined plan+execute")
+    qa.add_argument("--fix", action="store_true", help="with --phase execute: use the policy `fix` cell")
+    qa.add_argument("--brief", help="compact Steward brief appended to the worker prompt")
+    qa.add_argument("--ref", dest="refs", action="append", default=[], metavar="PATH",
+                    help="committed repo-relative reference path for the worker (repeatable)")
     qa.add_argument("--track", help="the issue's track, passed to start")
     qa.add_argument("--over-wip", metavar="REASON", help="passed to start: over the track's limit, with this reason")
     qsub.add_parser("list")
@@ -4483,7 +4976,7 @@ def main(argv: list[str]) -> int:
         return start(root, issue=a.issue, phase=a.phase, tier=a.tier, branch=a.branch, title=a.title,
                      dry_run=a.dry_run, owner_approved=a.owner_approved, plan_review=a.plan_review,
                      stale_plan_ok=a.stale_plan_ok, harness=a.harness, cls=a.cls, track=a.track,
-                     over_wip=a.over_wip)
+                     over_wip=a.over_wip, warm=a.warm, fix=a.fix, brief=a.brief, refs=a.refs)
     if a.command == "track":
         return set_track(root, a.issue, a.track)
     if a.command == "handoff":
@@ -4498,13 +4991,20 @@ def main(argv: list[str]) -> int:
         return stop(root, a.branch, force=a.force)
     if a.command == "chain":
         return chain(root, dry_run=a.dry_run)
+    if a.command == "autopilot":
+        return autopilot(root, dry_run=a.dry_run, tidy=a.tidy, tidy_hours=a.tidy_hours,
+                         purge_caches=a.purge_caches)
     if a.command == "queue":
         if a.queue_command == "add":
             queue_add(root, issue=a.issue, phase=a.phase, tier=a.tier, branch=a.branch,
                       plan_review=a.plan_review and a.phase == "review", harness=a.harness, cls=a.cls,
-                      track=a.track, over_wip=a.over_wip)
+                      track=a.track, over_wip=a.over_wip, warm=a.warm, fix=a.fix,
+                      brief=a.brief, refs=a.refs)
         for e in queue_load(root):
-            print(f"#{e['issue']} {e['phase']}" + (f" tier {e['tier']}" if e.get("tier") is not None else "")
+            print(f"#{e['issue']} {e['phase']}"
+                  + (" (warm)" if e.get("warm") else "")
+                  + (" (fix)" if e.get("fix") else "")
+                  + (f" tier {e['tier']}" if e.get("tier") is not None else "")
                   + (f" on {e['branch']}" if e.get("branch") else "")
                   + (f" class {e['cls']}" if e.get("cls") else "")
                   + (f" track {e['track']}" if e.get("track") else "")
@@ -4513,7 +5013,14 @@ def main(argv: list[str]) -> int:
     if a.command == "drain":
         return drain(root)
     policy = load_policy(root, harness=a.harness)
-    for ph in PHASES:
+    shown_phases: list[str] = list(PHASES)
+    tier_row = (policy.get("tiers") or {}).get(str(a.tier)) if a.tier is not None else {}
+    cls_row = (policy.get("classes") or {}).get(a.cls) if a.cls and a.cls != "standard" else {}
+    for opt in OPTIONAL_CELLS:
+        if ((cls_row or {}).get(opt) or (tier_row or {}).get(opt)
+                or (policy.get("default") or {}).get(opt)):
+            shown_phases.append(opt)
+    for ph in shown_phases:
         cell = cell_for(policy, a.tier, ph, a.cls)
         why = effort_refusal(policy, ph, cell)
         print(f"{ph}: {labelled(cell.model, cell.effort)}" + (f"  via `{cell.command}`" if cell.command else "")

@@ -873,4 +873,71 @@ def test_tidy_cleans_local_branches_logs_bundles_and_caches(render, tmp_path):
     assert (nested / ".git").is_dir()
 
 
+def test_v2107_apply_host_skips_tracked_bundles_and_respects_train_lock(render, tmp_path):
+    """v2.107: apply_host() never deletes tracked *.bundle.md or template-delta, and
+    respects `<git-common-dir>/process-train/train.lock` when pruning `train/*` branches."""
+    import os as _os
+    import time as _t
+
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _git(out, "init", "-q", "-b", "main")
+    _git(out, "config", "user.email", "t@t")
+    _git(out, "config", "user.name", "t")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "init")
+    old_ts = _t.time() - 40 * 86400
+
+    # Tracked bundle vs untracked bundle, plus template-delta (repo-level, must stay untouched)
+    rdir = out / ".process-work/reviews"
+    rdir.mkdir(parents=True, exist_ok=True)
+    tracked_b = rdir / "tracked.bundle.md"
+    tracked_b.write_text("tracked\n")
+    _git(out, "add", "-f", ".process-work/reviews/tracked.bundle.md")
+    _git(out, "commit", "-q", "-m", "chore: tracked bundle")
+    _os.utime(tracked_b, (old_ts, old_ts))
+
+    untracked_b = rdir / "untracked.bundle.md"
+    untracked_b.write_text("untracked\n")
+    _os.utime(untracked_b, (old_ts, old_ts))
+
+    delta = out / ".process-work/template-delta"
+    delta.mkdir(parents=True, exist_ok=True)
+    (delta / "keep.txt").write_text("x\n")
+
+    _git(out, "branch", "train/20261129-live")
+
+    mod = _tidy(out)
+    # Hold the exact train lock path used by train.py on POSIX
+    lock_file = out / ".git/process-train/train.lock"
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_file.write_text("")
+    if _os.name != "nt":
+        import fcntl
+        fh = lock_file.open("r+")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            items = mod.collect_host_items(out, days=30)
+            assert items["train_branches"] == []
+            assert tracked_b not in items["old_bundles"]
+            assert untracked_b in items["old_bundles"]
+            # Even if a caller passes tracked_b explicitly, apply_host refuses to unlink it
+            items_with_tracked = {**items, "old_bundles": [tracked_b, untracked_b],
+                                  "train_branches": ["train/20261129-live"]}
+            assert mod.apply_host(out, items_with_tracked) == 0
+            assert tracked_b.is_file()
+            assert not untracked_b.exists()
+            assert delta.is_dir()
+            branches = _git(out, "branch", "--format=%(refname:short)").stdout.splitlines()
+            assert "train/20261129-live" in branches
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            fh.close()
+
+    # Once train lock is released, collect_host_items + apply_host cleans stale train/*
+    items2 = mod.collect_host_items(out, days=30)
+    assert "train/20261129-live" in items2["train_branches"]
+    assert mod.apply_host(out, items2) == 0
+    branches2 = _git(out, "branch", "--format=%(refname:short)").stdout.splitlines()
+    assert "train/20261129-live" not in branches2
+    assert tracked_b.is_file() and delta.is_dir()
 

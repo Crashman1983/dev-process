@@ -10,6 +10,7 @@
     "brainstorm": "gpt-6-sol",
     "plan": "gpt-6-sol",
     "execute": "gpt-6-sol",
+    "fix": "gpt-6-sol",
     "review": "gpt-6-sol"
   },
   "tiers": {
@@ -17,24 +18,28 @@
       "brainstorm": "gpt-6-luna",
       "plan": "gpt-6-luna",
       "execute": "gpt-6-luna",
+      "fix": "gpt-6-luna",
       "review": "gpt-6-luna"
     },
     "1": {
       "brainstorm": "gpt-6-luna",
       "plan": "gpt-6-luna",
       "execute": "gpt-6-luna",
+      "fix": "gpt-6-luna",
       "review": "gpt-6-luna"
     },
     "2": {
       "brainstorm": "gpt-6-sol",
       "plan": "gpt-6-sol",
       "execute": "gpt-6-sol",
+      "fix": "gpt-6-sol",
       "review": "gpt-6-sol"
     },
     "3": {
       "brainstorm": "gpt-6-astra",
       "plan": "gpt-6-astra",
       "execute": "gpt-6-sol",
+      "fix": "gpt-6-astra",
       "review": "gpt-6-astra"
     }
   },
