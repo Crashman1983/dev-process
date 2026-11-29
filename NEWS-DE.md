@@ -7,6 +7,10 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.105.0 — Parallele Gates, schneller Merge-Train und ehrliche Telemetrie
+
+Lokale Prozessprüfungen laufen jetzt parallel und merken sich einen sauberen grünen Commit, sodass Abschluss und Push dieselben Prüfungen nicht mehr zweimal fahren — bei jeder Änderung an Branch, Push-Ziel, lokaler Konfiguration oder lokalen Gate-Skripten prüfen sie weiterhin neu. Ein Stack mit eigenem Test-Selector führt seine ausgewählten Tests jetzt tatsächlich aus statt auf die volle Suite zurückzufallen, und der Merge-Train nutzt sein eigenes Staging-Worktree sicher wieder, schützt sich gegen parallele Doppelstarts, liest das Journal gebündelt und löscht gemergte Remote-Branches gemeinsam statt einzeln. Kosten- und Kontextberichte messen jetzt ehrlich über Claude- und OpenAI/Codex-Transkripte ohne Doppelzählung von Cache- oder Reasoning-Tokens, erfassen Kontext-Compactions und Cache-Trefferquoten, unterstützen optionale Modellpreise und zeigen realistische Phasen-Budgets samt Review-Größen und Ausnahmen.
+
 ## v2.104.0 — Weniger Review-Runden, schlankere Bundles und begrenzter Kontext
 
 Ein Review hält jetzt nach drei blockierenden Runden an, bis der Owner entscheidet, wie es weitergeht, und ein Plan-Review kann keine spätere Runde mehr freigeben, ohne die Vorrunden festzuhalten. Spekulative Einwände über erdachte künftige Änderungen blockieren ein Review nicht mehr. Review-Pakete sind spürbar schlanker und fehlerfreier: Plan-Reviews enthalten nur noch, was ein Plan-Reviewer wirklich braucht, zugehörige Spezifikationen liegen automatisch bei, Binärdateien verdoppeln den Diff nicht mehr, und fehlende Fix-Notizen fallen schon vor dem erneuten Review auf. Auch langlebige Sitzungen bleiben leicht: Codex lädt die Kernregeln nicht mehr doppelt, die Übersicht blendet alte abgeschlossene Berichte und überlange Dateilisten standardmäßig aus, das Aufräumen entfernt alte Branch-Zustandsdateien sicher, und hängende Rückfragen werden schon nach drei statt zehn Minuten gemeldet.

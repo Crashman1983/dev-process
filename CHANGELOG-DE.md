@@ -9,6 +9,42 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.28.2:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.105.0 — Parallele Gates, schneller Merge-Train und ehrliche Telemetrie · 2026-11-29
+
+**Warum.** Lokale Pushes, der Merge-Train und die KPI-Auswertung verloren Minuten an serielle oder wiederholte Arbeit, während Token- und Kontextmessungen blinde Flecken ließen:
+- `gate_runner.py` führte alle aktiven Gates seriell aus, wiederholte Setup-Abfragen je Gate, lief auf unveränderten sauberen Commits zwischen `finish` und `pre-push` doppelt, und `certificate.evidence_tree()` startete drei Git-Subprozesse samt losen Tree-Objekten; reine Stdlib-Hooks (`merge_route.py`, `report.py`) zahlten `uv run`-Overhead, und `process-gates.yml` cachte `uv` nicht;
+- in `test_select.py` eskalierte ein Stack mit `select`-Befehl und Standard `unmapped="full"` auf `full`, selbst wenn der Selector konkrete Targets lieferte; Merge-Pushes starteten Stack-Preflights vor der Prüfung eines bereits gültigen lokalen Merge-Zertifikats;
+- `train.py` las Journal-Shards mit je einem `git show` pro Datei, baute das Staging-Worktree bei jedem Probe/Retry ohne exklusiven Run-Lock neu, löschte gemergte Remote-Branches einzeln nacheinander und durchsuchte komplette `node_modules`/`.venv`-Bäume in `_nested_repository()`; `plan_drift.py` startete drei vollständige `git ls-tree -r`-Läufe für wenige benannte Pfade, und `dispatch._remote_head()` wiederholte ungescopte `ls-remote`-Aufrufe in `start()`/`chain()`;
+- das Transkript-Parsing kannte weder OpenAI/Codex-Cache-/Reasoning-Felder (Gefahr der Doppelzählung) noch Claude-Code-`compact_boundary`-Events, `process_kpis.py report` berechnete `flow_items()` fünfmal, `rounds` fehlten `--window`/`--json` sowie `SIZE`/`REVIEW-EXCEPTION`, und `process_context.py --cost` warf alle On-Demand-Commands in `mandatory`.
+
+**Was sich ändert.**
+- [recommended] **Parallele Gate-Ausführung, fail-closed Clean-HEAD-Gate-Stamp, 1-Subprozess-`evidence_tree()` und schlankere CI/Hooks**.
+  - `gate_runner.py` führt unabhängige aktive Gates parallel aus (`--jobs N`, Default `min(4, cpu_count)`; `--jobs 1` erzwingt seriell) mit deterministischer Hauptthread-Ausgabe und seriellem `gate_events`-Log, dedupliziert `base_ref`/`protected_gates`/`_pep723` und cacht grüne Clean-HEAD-Läufe unter `<git-common-dir>/process-gates-ok/<sha256>` (`--no-cache` umgeht den Cache; fail-closed über symbolischen Branch vs. `train/*` vs. detached HEAD, Push-Modus/-Ziele, Integrations-Refs, `.copier-answers.yml`, alle `docs/process/**/*.local.*`, aktive lokale `command`-Gate-Skripte, `certificate_env`, `SKIP_SBOM`, `CI`, `--warn`, `--all-notes`, `shadow_failed` und aktive lokale `exec`-Gates; räumt veraltetes per-Worktree-`process-red-ledger` bei Treffer ab).
+  - `certificate.evidence_tree()` berechnet die bit-identische Git-Tree-OID aus einem einzigen `git ls-tree -z HEAD` ohne lose Objekte, und `pre_push.py` reicht sie an `test_select.run()` weiter.
+  - `.pre-commit-config.yaml` startet reines Stdlib-`merge_route.py --hook-check` per `language: python` (`python scripts/process/merge_route.py --hook-check`), `dispatch.py` nutzt `python3` für `report.py`, und `process-gates.yml` aktiviert den `uv`-Cache (`enable-cache: true`, `cache-dependency-glob: "scripts/process/gate_runner.py"`).
+- [required] **Reparierte `test_select`-Selektion, schnellerer Merge-Train und gebündelte Git-Prüfungen**.
+  - `test_select.py` führt nicht-leere Selector-Targets auch bei Default `unmapped="full"` aus (`action="run"`) und eskaliert bei leerem Selector weiter fail-closed auf `full`; indiziert getrackte Verzeichnisse und Test-Ordner vor (`O(1)`, geteilt mit `graph.py`); und prüft lokale Zertifikate vor Merge-Stack-Preflights (`#373` bleibt geschlossen).
+  - `train.py` liest Journal-Shards gebündelt per `cat-file --batch` über `check_review._blob_texts()` (`git diff --raw --no-abbrev` auf Branches), schützt schreibende `run()`-Läufe mit einem exklusiven `train.lock` (Exit `75` bei Belegung), verwendet bestehende `refs/heads/train/*`-Worktrees sicher in-place per `checkout --force -B` + `clean -ffdx` wieder (`fresh_tree=True` bei Retry und `disk-full`; verweigert detached/fremde Worktrees und Submodule) und löscht gemergte Remote-Branches in nicht-atomaren `--porcelain`-Batches (trennt serverseitige `[remote rejected]`-Hook-/Auth-Fehler sauber von Lease-Rejects).
+  - `dispatch._nested_repository()` begrenzt Walks in `node_modules` (Tiefe 1 + `@scope/<pkg>/.git`), `.venv`/`venv` (`src/<pkg>/.git`) und Cache-Ordnern; `_remote_head_or_none()` ruft zuerst `ls-remote` auf und memoisiert strikt gescopt innerhalb von `start()`/`chain()`; `plan_drift.py` ersetzt 3× `ls-tree -r` durch 1× `cat-file --batch-check=%(objecttype)` + `git_environment()` und meldet fehlende explizite Tips als `unknown`.
+- [recommended] **Ehrliche Token-, Compaction-, Preis- und Kontextkosten-Telemetrie**.
+  - `dispatch.py` normalisiert OpenAI/Codex-Usage (`prompt_tokens`, `completion_tokens`, `cached_input_tokens`, `prompt_tokens_details.cached_tokens`, `input_tokens_details.cached_tokens`) ohne Doppelzählung von Cache- oder Reasoning-Tokens, zählt Claude-Code-`compact_boundary`-Events ohne `unstamped`/`sessions` zu verfälschen, cacht geparste Transkripte pro Prozess über `(realpath, mtime_ns, size)` und stellt `phase_usage_details()` in einem Durchlauf bereit (Tupel-Arities von `PhaseCost` und `issue_token_coverage` bleiben unverändert).
+  - `check_review.COST_LINE` / `cost_line()` und `finish.py --apply` schreiben optionale `in=`-, `cr=`-, `cw=`- und `compactions=`-Felder bei gemessenen Transkripten (weggelassen bei `tokens=-`; valide für `attest._cost_only`); `check_review.SIZE_LINE` bildet den einen Grammatik-Owner für Journal-`SIZE`-Zeilen.
+  - `process_kpis.py` ruft `flow_items()` in `report()` genau einmal auf, ergänzt `rounds --window SINCE:UNTIL --json` sowie `SIZE`-/`REVIEW-EXCEPTION`-Auswertung, nutzt `#`-normalisiertes `_rounds_of_issue()` mit single-issue-sicherem `_work_group()` einheitlich in `models()` und `execution()`, bewahrt 4-Key-Dicts auf Legacy-`COST`-Zeilen und berechnet Cache-Hit-Rate sowie optionale USD-Schätzungen aus `"pricing"` in `docs/process/model-policy*.local.json` (`not configured` / `partial: unpriced models: …` / `estimated`, niemals still `$0`).
+  - `process_context.py --cost` ergänzt additiv `startup_always_on`, `on_demand_commands` (inkl. Command-Overlays) und `phase_budgets` (identisch mit und ohne `--all`) bei unveränderten Legacy-Schlüsseln.
+
+**Wirkung.**
+- Saubere Wiederholungen lokaler Gates laufen in Millisekunden, volle Gate-Läufe parallel deutlich schneller, der Merge-Train spart Worktree-Neubauten und serielle Git-/Push-Aufrufe, und das Cockpit liefert eine ehrliche Baseline für Tokens, Cache-Hit-Rate, Compactions und Kosten.
+
+**Geänderte Abschnitte.**
+- `journal-state-plans.md` (Journal)
+- `modules/telemetry.md` (The KPI cockpit)
+
+**Update.**
+- Reines Update. Keine Schritte.
+- Optional: Für USD-Schätzungen in `process_kpis.py cost` eine `"pricing"`-Tabelle (USD pro 1M Tokens) in `docs/process/model-policy.local.json` hinterlegen.
+
+Details: [Plan](docs/analysis/2026-11-29-v2.105.md)
+
 ## v2.104.0 — Weniger Review-Runden, schlankere Bundles und begrenzter Kontext · 2026-11-29
 
 **Warum.** Lange Reviews und parallele Worktree-Sitzungen verloren Tokens und Runden durch unbegrenzten Kontext, wiederkehrende Befunde und sechs Fehler in Bundles und Gates (#449):
