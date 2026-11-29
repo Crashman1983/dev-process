@@ -807,6 +807,37 @@ def _gate_files(root: Path, base_ref: str) -> list[str] | None:
                   if n and _review_gate.is_gate_path(n))
 
 
+def _parcel_summary(root: Path, base_ref: str) -> str:
+    """List logical parcels (from testing.local.json `parcels`) touched by this branch,
+    plus a non-blocking split advisory when more than two parcels are touched."""
+    try:
+        import testing_config  # noqa: PLC0415
+        cfg = testing_config.load(root)
+    except Exception:
+        return ""
+    if not cfg:
+        return ""
+    parcels = cfg.get("parcels") or {}
+    if not parcels:
+        return ""
+    out = _git(root, "diff", "--name-only", "--no-renames", "-z", f"{base_ref}...HEAD")
+    if out is None:
+        return ""
+    changed = [n for n in out.split("\0") if n]
+    touched = sorted(
+        name for name, globs in parcels.items()
+        if any(path_matches(g, path) for path in changed for g in globs)
+    )
+    if not touched:
+        return ""
+    line = f"Parcels touched ({len(touched)}): {', '.join(touched)}."
+    if len(touched) > 2:
+        line += (" **PARCEL SPLIT ADVISORY:** this branch touches more than 2 parcels — "
+                 "consider splitting by parcel (or peeling risk-bearing code into its own small "
+                 "parcel; see `docs/process/risk-tiers.md`) to keep the tier and review rounds low.")
+    return line + "\n"
+
+
 def _refute_entries(text: str) -> set[tuple[str, int, str]]:
     """(work, round, what was found — whitespace-normalized) of the REFUTE
     lines a reader sees: outside fenced blocks and HTML comments — an example
@@ -1065,6 +1096,9 @@ def build(root: Path, base: str | None, plan_filter: str | None = None,
             add(f"Review size: {size.lines} changed lines in {size.files} file(s), tests, bookkeeping, "
                 "lock files and changelogs left out (the round's `SIZE` journal line).\n" if size else
                 "*(review size unavailable: git could not count the branch's changed lines)*\n")
+            parcel_line = _parcel_summary(root, resolved)
+            if parcel_line:
+                add(parcel_line)
 
     bundled = _bundled_work(root, plan_filter, plan_texts)
     cap_warn = _round_cap_warning(root, bundled, plan_review)

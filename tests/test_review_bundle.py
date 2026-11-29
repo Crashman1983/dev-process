@@ -2461,3 +2461,40 @@ def test_since_warns_on_missing_fix_round_records_and_strict_records_blocks(rend
     assert r_ok.returncode == 0
     assert "**MISSING RECORD WARNING:**" not in r_ok.stdout.split("\n## The binding rules (kernel)\n", 1)[0]
 
+
+def test_bundle_reports_touched_parcels_and_split_hint(render, tmp_path):
+    """P9.2 (AC-13): make_review_bundle lists touched parcels from testing.local.json and
+    emits a split advisory when more than two parcels are touched."""
+    import json
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _seed_repo(out)
+    cfg = out / "docs/process/testing.local.json"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(json.dumps({
+        "parcels": {
+            "ui": ["ui/**"],
+            "api": ["api/**"],
+            "jobs": ["jobs/**"],
+        }
+    }), encoding="utf-8")
+    (out / "ui").mkdir()
+    (out / "ui/btn.tsx").write_text("export const Btn = () => null;\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: touch 1 parcel")
+
+    t1 = _bundle(out, "--base", "main").stdout
+    assert "Parcels touched (1): ui." in t1
+    assert "PARCEL SPLIT ADVISORY" not in t1
+
+    (out / "api").mkdir()
+    (out / "api/routes.py").write_text("def route(): return 1\n")
+    (out / "jobs").mkdir()
+    (out / "jobs/sync.py").write_text("def sync(): return 1\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: touch 3 parcels")
+
+    t3 = _bundle(out, "--base", "main").stdout
+    assert "Parcels touched (3): api, jobs, ui." in t3
+    assert "**PARCEL SPLIT ADVISORY:**" in t3
+
+

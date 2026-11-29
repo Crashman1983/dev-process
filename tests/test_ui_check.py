@@ -517,3 +517,29 @@ def test_the_registry_key_list_knows_the_seed_and_every_key_this_gate_reads(proj
             "print(sorted((set(seed) | read | {'state_catalogue', '_comment'}) - known))")
     r = subprocess.run([sys.executable, "-c", code], cwd=project, capture_output=True, text=True, env=_env())
     assert r.returncode == 0 and r.stdout.strip() == "[]", r.stdout + r.stderr
+
+
+def test_docs_no_ui_trigger_and_no_cross_surface_extra_axes(project):
+    """P9.3 (AC-12): non-UI docs/lockfiles under a UI path do not trigger ui-check,
+    an undeclared surface does not bleed another surface's extra_axes, and relative
+    paths in `rules:` normalize cleanly."""
+    out = project
+    # 1. Docs-only change under web/** must NOT require a ui-check block
+    _plan(out, "Just updating frontend docs.\n")
+    _commit(out, "web/README.md", "web/package.json")
+    r = _check(out)
+    assert r.returncode == 0 and "no `ui-check:` block" not in r.stdout, r.stdout
+
+    # 2. Add an ios surface with extra_axes; a plan without design-contract touching app/ui/**
+    # must NOT require ios's extra_axes, and relative rules path `./docs/design/rules.md` passes.
+    _write(out, "docs/process/design-contracts/ios.json", json.dumps({
+        "surface": "ios", "contract": "docs/design/ios.md", "status": "draft",
+        "pin": "x", "id_prefixes": ["I"], "paths": ["ios/**"],
+        "extra_axes": ["dynamic-type"],
+    }))
+    rel_block = BLOCK.replace("`docs/design/rules.md`", "`./docs/design/rules.md`")
+    _plan(out, rel_block)
+    _commit(out, "app/ui/button.tsx")
+    r2 = _check(out)
+    assert r2.returncode == 0 and "dynamic-type" not in r2.stdout, r2.stdout
+

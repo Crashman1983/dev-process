@@ -259,28 +259,55 @@ def _indent(line: str) -> int:
 _LINK = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
 
 
-def _cited_paths(root: Path, value: str) -> list[str]:
+_NON_UI_SUFFIXES = frozenset({".md", ".rst", ".adoc"})
+_NON_UI_NAMES = frozenset({
+    "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+    "bun.lock", "bun.lockb", "tsconfig.json",
+})
+
+
+def _is_non_ui_path(rel: str) -> bool:
+    name = rel.rsplit("/", 1)[-1]
+    low = name.lower()
+    if low in _NON_UI_NAMES or (low.startswith("tsconfig.") and low.endswith(".json")):
+        return True
+    stem, dot, suffix = name.rpartition(".")
+    return bool(stem) and bool(dot) and f".{suffix.lower()}" in _NON_UI_SUFFIXES
+
+
+def _cited_paths(root: Path, value: str, plan_path: Path | None = None) -> list[str]:
     """The repository files a `rules` value cites: `path`, `path:12`, `path#anchor`,
-    `[text](path)`. Never outside the repository."""
-    out = []
+    `[text](path)`. Resolves relative links against `plan_path.parent` then `root`,
+    stays strictly inside `root`, and returns normalized repo-relative POSIX paths."""
+    out: list[str] = []
     top = root.resolve()
     tokens = [m.group(1) for m in _LINK.finditer(value)]
     tokens += [(m.group(1) or m.group(2) or "") for m in _TOKEN.finditer(_LINK.sub(" ", value))]
+    bases = [plan_path.parent, root] if plan_path is not None else [root]
     for token in tokens:
-        token = token.strip(".,;:()[]\"'")
+        token = token.lstrip(",;:()[]\"'").rstrip(".,;:()[]\"'")
         token = re.sub(r"#.*$", "", token)
         token = re.sub(r":\d+(?:-\d+)?$", "", token)
         if not token or token.startswith(("http://", "https://", "/")):
             continue
-        target = (root / token).resolve()
-        if top in target.parents and target.is_file() and token not in out:
-            out.append(token)
+        for base in bases:
+            try:
+                target = (base / token).resolve()
+            except OSError:
+                continue
+            if top in target.parents and target.is_file():
+                norm = target.relative_to(top).as_posix()
+                if norm not in out:
+                    out.append(norm)
+                break
     return out
 
 
 def block_findings(root: Path, rel: str, header: int, entries: list[tuple[int, str, str]],
                    reg: dict | None, regs: list[dict]) -> list[str]:
-    extra = reg["extra_axes"] if reg else sorted({a for r in regs for a in r["extra_axes"]})
+    # Only a surface bound to `reg` owes that surface's `extra_axes` (never bleed iOS
+    # extra_axes onto a web or unbound plan).
+    extra = reg["extra_axes"] if reg else []
     defaults = {k.lower() for k in (reg["defaults"] if reg else
                                    {k for r in regs for k in r["defaults"]})}
     sources = reg["rule_sources"] if reg else sorted({s for r in regs for s in r["rule_sources"]})
@@ -290,6 +317,7 @@ def block_findings(root: Path, rel: str, header: int, entries: list[tuple[int, s
         return [f"{rel}:{header}: `ui-check:` with no axis line under it — one line per axis "
                 f"({', '.join(wanted)})"]
     seen: dict[str, int] = {}
+    plan_path = root / rel
     for line, axis, value in entries:
         where = f"{rel}:{line}"
         if axis not in wanted:
@@ -316,7 +344,7 @@ def block_findings(root: Path, rel: str, header: int, entries: list[tuple[int, s
                 out.append(f"{where}: `rules: n/a`, but the project names its UI rules "
                            f"({', '.join(sources)}) — say which were checked")
         elif axis == "rules":
-            cited = _cited_paths(root, value)
+            cited = _cited_paths(root, value, plan_path=plan_path)
             if not cited:
                 out.append(f"{where}: `rules` names no existing file — the rule files this work "
                            f"was checked against, the reuse decision and every deviation")
@@ -375,7 +403,7 @@ def check(root: Path) -> tuple[list[str], list[str]]:
         branch_ui = True
         soft.append("the branch's change cannot be listed — every bound plan is held to the block")
     else:
-        branch_ui = any(path_matches(g, p) for p in changed for g in globs)
+        branch_ui = any(path_matches(g, p) for p in changed if not _is_non_ui_path(p) for g in globs)
     by_surface = {r["surface"]: r for r in regs}
     for rel, raw in sorted(plans.items()):
         text = _readable(raw)

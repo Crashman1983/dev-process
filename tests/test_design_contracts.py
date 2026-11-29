@@ -2094,3 +2094,24 @@ def test_a_plan_whose_trace_reads_two_ways_is_hard(render, tmp_path, tail, needl
     r = _gate(out)
     hard = "\n".join(_hard(r))
     assert r.returncode == 1 and f"{PLAN}: line" in hard and needle in hard, r.stdout
+
+
+def test_iterating_status_allows_redesign_without_seal(render, tmp_path):
+    """P9.3 (AC-11): status='iterating' emits a single note and skips ADR, GO review,
+    reference seal verification and touched-round checks, while still checking the contract
+    file and its sha256 pin."""
+    out = _render(render, tmp_path)
+    _write(out, f"{ROUND}/board.png", "not-sealed-yet\n")
+    _entry(out, status="iterating", reference=ROUND)
+    r = _gate(out)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _hard(r) == [], r.stdout
+    notes = [ln for ln in r.stdout.splitlines() if "is iterating" in ln]
+    assert len(notes) == 1, r.stdout
+    assert "manifest.sha256" not in r.stdout and "requires 'adr'" not in r.stdout, r.stdout
+
+    # Contract integrity (sha256 pin) is still enforced while iterating
+    _write(out, CONTRACT, CONTRACT_TEXT + "\n### C03 New widget\n")
+    r2 = _gate(out)
+    assert r2.returncode == 1 and "changed without a re-pin" in r2.stdout, r2.stdout
+
