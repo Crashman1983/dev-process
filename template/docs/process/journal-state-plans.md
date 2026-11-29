@@ -27,13 +27,15 @@ commit message carries them.
 **Lines the tools write.** With the `telemetry` module, two measures land in the
 journal that no agent writes: `attest.py` puts a `SIZE` line beside each code
 review's REVIEW line, and `finish.py --apply` records a work's cost — one line per
-phase, `COST work=<issue> phase=<p> wall_seconds=<n> tokens=<n>|- [not-measured: <reason>]`,
+phase, `COST work=<issue> phase=<p> wall_seconds=<n> tokens=<n>|- [in=<n>] [cr=<n>] [cw=<n>] [compactions=<n>] [not-measured: <reason>]`,
 in the issue's shard — in a commit of its own (`docs: record cost — #<issue>`)
 directly before the archive commit, which stays the branch's last. Wall time is
-the phase's stretch of the dispatch window, waits included; a work without a
-dispatch record or without an issue in its branch name gets no line. No gate
-requires or refuses either line. `process_kpis.py cost` reads the COST lines; the
-SIZE lines are kept for a later evaluation, one per work and round counts.
+the phase's stretch of the dispatch window, waits included; the optional `in=`,
+`cr=`, `cw=` and `compactions=` fields are added when transcripts were measured
+and omitted when `tokens=-`; a work without a dispatch record or without an issue
+in its branch name gets no line. No gate requires or refuses either line.
+`process_kpis.py cost` reads the COST lines; `process_kpis.py rounds` and
+`baseline` evaluate the SIZE lines, one per work and round counts.
 
 ## Branch-scoped state
 

@@ -2205,14 +2205,37 @@ def review_lines(root: Path, base: str, head: str) -> ReviewSize | None:
 # The telemetry module, rendered or not ("optional stays optional"): its readers count the
 # SIZE and COST lines, so a project without it gets none.
 TELEMETRY_MODULE = "scripts/process/process_kpis.py"
-COST_LINE = re.compile(r"^COST work=(?P<work>\d+) phase=(?P<phase>[a-z]+) wall_seconds=(?P<wall>\d+) "
-                       r"tokens=(?P<tokens>\d+|-)(?: not-measured: (?P<reason>\S.*?))?\s*$")
+SIZE_LINE = re.compile(
+    r"^SIZE work=(?P<work>(?!<)(?!TODO\b)\S+) round=(?P<round>\d+) "
+    r"lines=(?P<lines>\d+) files=(?P<files>\d+)\s*$"
+)
+COST_LINE = re.compile(
+    r"^COST work=(?P<work>\d+) phase=(?P<phase>[a-z]+) wall_seconds=(?P<wall>\d+) "
+    r"tokens=(?P<tokens>\d+|-)"
+    r"(?: in=(?P<input>\d+))?"
+    r"(?: cr=(?P<cache_read>\d+))?"
+    r"(?: cw=(?P<cache_write>\d+))?"
+    r"(?: compactions=(?P<compactions>\d+))?"
+    r"(?: not-measured: (?P<reason>\S.*?))?\s*$"
+)
 
 
-def cost_line(work: int, phase: str, wall_seconds: int, tokens: int | None, reason: str | None) -> str:
-    """`COST work=<issue> phase=<p> wall_seconds=<n> tokens=<n>|- [not-measured: <reason>]` —
-    `-` and the reason where the tokens are not (or only partly) measured, never a 0."""
+def cost_line(work: int, phase: str, wall_seconds: int, tokens: int | None, reason: str | None, *,
+              input_tokens: int | None = None, cache_read: int | None = None,
+              cache_write: int | None = None, compactions: int | None = None) -> str:
+    """`COST work=<issue> phase=<p> wall_seconds=<n> tokens=<n>|- [in=<n>] [cr=<n>] [cw=<n>] [compactions=<n>] [not-measured: <reason>]` —
+    `-` and the reason where the tokens are not (or only partly) measured, never a 0;
+    optional breakdown fields are omitted whenever `tokens is None` (v2.105 P5.1)."""
     line = f"COST work={work} phase={phase} wall_seconds={wall_seconds} tokens={'-' if tokens is None else tokens}"
+    if tokens is not None:
+        if input_tokens is not None:
+            line += f" in={input_tokens}"
+        if cache_read is not None:
+            line += f" cr={cache_read}"
+        if cache_write is not None:
+            line += f" cw={cache_write}"
+        if compactions is not None:
+            line += f" compactions={compactions}"
     return f"{line} not-measured: {reason or 'unknown'}" if reason or tokens is None else line
 
 

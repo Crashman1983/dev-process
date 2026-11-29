@@ -1502,3 +1502,49 @@ def test_finish_with_the_projects_own_lane_script_holds_nothing(render, tmp_path
         holder.wait()
     assert r.returncode == 0, r.stdout + r.stderr
     assert "merged feature into main" in r.stdout, r.stdout
+
+
+def test_p51_finish_writes_extended_cost_line_valid_for_attest_and_kpis(render, tmp_path):
+    """P5.1 (r1 N3): when transcripts are measured, `finish --apply` writes `in= cr= cw= compactions=`
+    between `tokens=<n>` and optional `not-measured:`, accepted by both `attest._cost_only` and
+    `process_kpis.recorded_costs`."""
+    import datetime as dt
+    import json
+    repo_dir = tmp_path / "repo"
+    out = _costed_repo(render, repo_dir)
+    (out / ".gitignore").write_text("docs/process/model-policy.local.json\n", encoding="utf-8")
+    _git(out, "add", ".gitignore")
+    _git(out, "commit", "-q", "-m", "chore: ignore local model policy")
+    (out / "docs/process/model-policy.local.json").write_text(
+        json.dumps({"transcripts": "{worktree}/t/*.jsonl"}), encoding="utf-8")
+    pfile = out / ".git/process-dispatch/phases/7.json"
+    phases = json.loads(pfile.read_text(encoding="utf-8"))
+    wt = tmp_path / "wt"
+    phases["branches"]["7-widget"]["worktrees"] = [str(wt)]
+    pfile.write_text(json.dumps(phases), encoding="utf-8")
+    t0 = phases["branches"]["7-widget"]["starts"][0][1]
+    iso = lambda s: dt.datetime.fromtimestamp(s, tz=dt.timezone.utc).isoformat().replace("+00:00", "Z")  # noqa: E731
+    (wt / "t").mkdir(parents=True, exist_ok=True)
+    (wt / "t/s.jsonl").write_text(
+        json.dumps({"timestamp": iso(t0 + 5), "message": {"id": "m1", "model": "claude-opus-5",
+                    "usage": {"input_tokens": 400, "cache_read_input_tokens": 3000,
+                              "cache_creation_input_tokens": 200, "output_tokens": 80}}, "requestId": "r1"}) + "\n"
+        + json.dumps({"type": "system", "subtype": "compact_boundary", "timestamp": iso(t0 + 10)}) + "\n",
+        encoding="utf-8",
+    )
+    r = _run_args(out, "--apply")
+    assert r.returncode == 0, r.stdout + r.stderr
+    shard = f".process-work/journal/issue-7/{dt.date.today().isoformat()}.md"
+    costs = [ln for ln in (out / shard).read_text(encoding="utf-8").splitlines() if ln.startswith("COST ")]
+    assert costs[0] == "COST work=7 phase=plan wall_seconds=100 tokens=80 in=400 cr=3000 cw=200 compactions=1", costs
+    (attest, kpis), shared = _modules(out, "attest", "process_kpis")
+    try:
+        head, cost_commit, payload = (_git(out, "rev-parse", f"HEAD~{n}").stdout.strip() for n in range(3))
+        assert attest._archive_only(out, cost_commit, head)
+        assert attest._cost_only(out, payload, cost_commit)
+        rec = kpis.recorded_costs(out)[7][0]
+        assert rec == {"phase": "plan", "wall_seconds": 100, "tokens": 80, "reason": None,
+                       "input_tokens": 400, "cache_read": 3000, "cache_write": 200, "compactions": 1}, rec
+    finally:
+        _drop_modules(out, shared)
+

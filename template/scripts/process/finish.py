@@ -750,7 +750,7 @@ def _record_cost(root: Path, branch: str) -> None:
     issue = int(number)
     try:
         import dispatch as _dispatch  # lazy, as `usage`: bookkeeping never blocks the merge
-        costs = _dispatch.phase_costs(root, issue, branch)
+        costs = _dispatch.phase_usage_details(root, issue, branch)
     except (Exception, SystemExit) as exc:  # noqa: BLE001
         print(f"finish: the cost of #{issue} was not recorded ({exc})", file=sys.stderr)
         return
@@ -779,7 +779,12 @@ def _record_cost(root: Path, branch: str) -> None:
     text = (old or b"").decode("utf-8", errors="surrogateescape")
     if text:
         text += "\n" if text.endswith("\n") else "\n\n"
-    text += "".join(cost_line(issue, c.phase, c.wall_seconds, c.tokens, c.reason) + "\n" for c in costs)
+    text += "".join(
+        cost_line(issue, c.phase, c.wall_seconds, c.tokens, c.reason,
+                  input_tokens=c.input_tokens, cache_read=c.cache_read,
+                  cache_write=c.cache_write, compactions=c.compactions) + "\n"
+        for c in costs
+    )
     try:
         shard.parent.mkdir(parents=True, exist_ok=True)
         shard.write_bytes(text.encode("utf-8", errors="surrogateescape"))
