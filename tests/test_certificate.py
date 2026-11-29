@@ -150,3 +150,38 @@ def test_a_merge_certificate_serves_a_branch_push(repo):
     rec = c.find(repo, ("push", "merge"), {"push": "stacks", "merge": "make test-merge"})
     assert rec and rec["kind"] == "merge"
     assert c.find(repo, ("merge",), {"merge": "make other"}) is None
+
+
+def test_p33_evidence_tree_matches_legacy_across_entry_types_and_empty_commit(tmp_path):
+    """P3.3: 1-subprocess `evidence_tree()` produces bit-identical git tree OIDs to the
+    legacy 3-subprocess index implementation for normal files, subdirectories (`040000`),
+    executables (`100755`), symlinks (`120000`), `.process-work/` exclusion, and empty commits."""
+    c = _cert()
+    r = tmp_path / "tree_repo"
+    r.mkdir()
+    for cmd in (["init", "-q", "-b", "main"], ["config", "user.email", "t@t"],
+                ["config", "user.name", "t"], ["commit", "-q", "--allow-empty", "-m", "empty"]):
+        subprocess.run(["git", *cmd], cwd=r, check=True, capture_output=True)
+    # Empty commit
+    assert c.evidence_tree(r) == c._evidence_tree_legacy(r)
+    # Mix of files, nested subdir (mode 040000), executable, symlink, and .process-work/
+    (r / "sub").mkdir()
+    (r / "sub/mod.py").write_text("x = 1\n", encoding="utf-8")
+    exe = r / "run.sh"
+    exe.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    exe.chmod(0o755)
+    try:
+        (r / "link.txt").symlink_to("sub/mod.py")
+    except OSError:
+        pass
+    (r / ".process-work/journal").mkdir(parents=True)
+    (r / ".process-work/journal/2026-11-29.md").write_text("note\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=r, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-qm", "mixed"], cwd=r, check=True, capture_output=True)
+    oid = c.evidence_tree(r)
+    assert oid is not None and oid == c._evidence_tree_legacy(r)
+    # Editing only .process-work/ keeps the exact same evidence_tree OID
+    (r / ".process-work/journal/2026-11-29.md").write_text("updated\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-qam", "docs: journal"], cwd=r, check=True, capture_output=True)
+    assert c.evidence_tree(r) == oid
+

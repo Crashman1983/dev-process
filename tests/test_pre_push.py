@@ -251,8 +251,9 @@ def test_the_pre_commit_gate_entry_does_not_run_the_gates_a_second_time(project,
     r = subprocess.run(runner, cwd=out, capture_output=True, text=True, env=hook_env)
     assert r.returncode == 0 and "not again" in r.stderr, r.stdout + r.stderr
     assert _probe(tmp_path) == []
-    # the stamp is consumed: a second run is no push the frame saw
-    r = subprocess.run(runner, cwd=out, capture_output=True, text=True, env=hook_env)
+    # the stamp is consumed: a second run is no push the frame saw (--no-cache
+    # bypasses the clean-HEAD gate stamp to verify the frame-ran stamp alone)
+    r = subprocess.run([*runner, "--no-cache"], cwd=out, capture_output=True, text=True, env=hook_env)
     assert r.returncode == 0 and _probe(tmp_path) == ["g"], r.stdout + r.stderr
 
 

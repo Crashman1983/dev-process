@@ -128,8 +128,7 @@ def evidence_hash(evidence: str) -> str:
     return hashlib.sha256(evidence.encode("utf-8", "surrogateescape")).hexdigest()[:16]
 
 
-def evidence_tree(root: Path) -> str | None:
-    """HEAD's tree without the bookkeeping paths; None when git cannot tell."""
+def _evidence_tree_legacy(root: Path) -> str | None:
     with tempfile.TemporaryDirectory() as tmp:
         env = {**git_environment(), "GIT_INDEX_FILE": str(Path(tmp) / "index")}
         if _git(root, "read-tree", "HEAD", env=env).returncode != 0:
@@ -140,6 +139,48 @@ def evidence_tree(root: Path) -> str | None:
         r = _git(root, "write-tree", env=env)
     out = r.stdout.decode().strip()
     return out if r.returncode == 0 and out else None
+
+
+def evidence_tree(root: Path) -> str | None:
+    """HEAD's tree without the bookkeeping paths; None when git cannot tell.
+    Computes the bit-identical git tree OID from one read-only `git ls-tree -z HEAD`
+    (no temp index, no loose tree objects in `.git/objects/` — v2.105 P3.3)."""
+    top = BOOKKEEPING.rstrip("/")
+    if "/" in top or not top:
+        return _evidence_tree_legacy(root)
+    r = _git(root, "ls-tree", "-z", "HEAD")
+    if r.returncode != 0:
+        return None
+    top_b = top.encode("utf-8")
+    body = bytearray()
+    oid_len = 0
+    for rec in r.stdout.split(b"\0"):
+        if not rec:
+            continue
+        meta, sep, name = rec.partition(b"\t")
+        if not sep:
+            return None
+        parts = meta.split(b" ")
+        if len(parts) != 3:
+            return None
+        mode, _typ, oid = parts
+        if not oid_len:
+            oid_len = len(oid)
+        if name == top_b:
+            continue
+        try:
+            raw_oid = bytes.fromhex(oid.decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            return None
+        body += mode.lstrip(b"0") + b" " + name + b"\0" + raw_oid
+    if not oid_len:
+        # empty commit (0 entries): check HEAD OID length to pick sha1 vs sha256
+        head = _git(root, "rev-parse", "--verify", "HEAD")
+        if head.returncode != 0:
+            return None
+        oid_len = len(head.stdout.strip())
+    hasher = hashlib.sha256 if oid_len == 64 else hashlib.sha1
+    return hasher(f"tree {len(body)}\0".encode("ascii") + bytes(body)).hexdigest()
 
 
 def clean_tree_problem(root: Path) -> str | None:

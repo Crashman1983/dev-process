@@ -175,25 +175,26 @@ def guardrails(root: Path) -> tuple[list[dict], list[str]]:
     return out, problems
 
 
-def effective(root: Path, core: set[str] = frozenset()) -> tuple[dict[str, dict], list[str]]:
+def effective(root: Path, core: set[str] = frozenset(), *,
+              base: str | None = None, protected: set[str] | None = None) -> tuple[dict[str, dict], list[str]]:
     """{gate: {"mode", "rate", "since", "record", "guardrails", "locked"}} for every gate a
     record names, and the problems. Gates without records are `block`.
 
     A weakening counts only once it is on the integration branch: a branch
     cannot record its own "owner" line and push past a gate with it. A
     restore counts at once, from the working tree — stricter never waits."""
-    ref = base_ref(root)
-    protected = protected_gates(root, ref)
+    ref = base_ref(root) if base is None else base
+    prot = protected_gates(root, ref) if protected is None else protected
     defaults = observe_defaults(root, ref)
     tree_rows, problems = read_changes(root)
-    tree, more = fold(tree_rows, core, protected, defaults)
+    tree, more = fold(tree_rows, core, prot, defaults)
     problems += more
     base_rows, base_problems = read_changes(root, ref) if ref else ([], [])
-    base, more = fold(base_rows, core, protected, defaults)
+    base_state, more = fold(base_rows, core, prot, defaults)
     problems += [f"{ref}: {p}" for p in base_problems + more if p not in problems]
     state = {}
-    for gate in sorted(set(base) | set(tree)):
-        b, t = base.get(gate), tree.get(gate)
+    for gate in sorted(set(base_state) | set(tree)):
+        b, t = base_state.get(gate), tree.get(gate)
         if t is not None and t["mode"] == "block":
             state[gate] = t  # restored here: blocks now, whatever the base says
         elif b is not None:
@@ -399,11 +400,12 @@ def observe_defaults(root: Path, ref: str | None) -> set[str]:
     return names - here - there
 
 
-def handover_problems(root: Path) -> list[str]:
+def handover_problems(root: Path, *, base: str | None = None,
+                      protected: set[str] | None = None) -> list[str]:
     """A local gate of an `OBSERVE_FIRST` name that the integration branch has
     and this checkout dropped, with no record for the name: the template's gate
     would start observing where the project's one blocked. A record decides it."""
-    ref = base_ref(root)
+    ref = base_ref(root) if base is None else base
     names = set(_observe_first())
     if not ref or not names:
         return []
@@ -417,7 +419,8 @@ def handover_problems(root: Path) -> list[str]:
         return []
     rows, _problems = read_changes(root)
     # a record that decides the handover is one `fold` honours — not any line naming the gate
-    state, _more = fold(rows, _core(root), protected_gates(root, ref))
+    prot = protected_gates(root, ref) if protected is None else protected
+    state, _more = fold(rows, _core(root), prot)
     recorded = {gate for gate, st in state.items() if st.get("record")}
     return [f"{name}: {LOCAL_GATES} drops the project's own `{name}` gate, so the template's "
             f"starts observing instead of blocking — record the handover: "

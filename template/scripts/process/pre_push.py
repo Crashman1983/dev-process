@@ -237,7 +237,7 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
         _say(f"tree {tree[:12]} passed this push before ({klass}, {scope}) — gates only")
     elif testable and scope == "code" and "tests" not in skips:
         try:
-            rc = test_select.run(root, cfg, changed or set(), klass, certify=False, owed=owed)
+            rc = test_select.run(root, cfg, changed or set(), klass, certify=False, owed=owed, tree=tree)
         except test_select.Unjudgeable as exc:
             _say(f"cannot select tests: {exc}")
             return 2

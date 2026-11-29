@@ -108,7 +108,11 @@ def test_runner_without_git_fails_once(render, tmp_path):
 
 def test_workflow_rendered(render, tmp_path):
     out = render(tmp_path, {"project_name": "d"})
-    assert (out / ".github/workflows/process-gates.yml").is_file()
+    wf = out / ".github/workflows/process-gates.yml"
+    assert wf.is_file()
+    text = wf.read_text(encoding="utf-8")
+    assert "enable-cache: true" in text
+    assert 'cache-dependency-glob: "scripts/process/gate_runner.py"' in text
 
 
 def test_runner_fails_clean_without_pyyaml(render, tmp_path):

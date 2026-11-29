@@ -1235,7 +1235,7 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
             f"`## Decisions` as {needed}, committed, then `report.py blocked`")
     tail = (f" You are the {phase} session for issue #{issue} on branch `{branch}` ({tier_s}), running as "
             f"{labelled(model, effort)}; {where}. Report each state transition with "
-            f"`uv run scripts/process/report.py <state> --issue {issue} --model {model}"
+            f"`python3 scripts/process/report.py <state> --issue {issue} --model {model}"
             f"{f' --effort {effort}' if effort else ''}"
             f"{' --sync' if remote else ''}`. Your decision partner is the steward, not the owner: a "
             f"{asks} — never {'only ' if channel else ''}a question in chat, never decided by yourself "

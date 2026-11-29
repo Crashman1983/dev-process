@@ -27,8 +27,8 @@ repos:
       # This hook refuses a push to main that guard did not see.
       - id: merge-route
         name: dev-process merge route (pushes to main)
-        entry: uv run scripts/process/merge_route.py --hook-check
-        language: system
+        entry: python scripts/process/merge_route.py --hook-check
+        language: python
         pass_filenames: false
         always_run: true
         stages: [pre-push]
