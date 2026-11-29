@@ -468,16 +468,23 @@ def test_tower_ui_regressions_review_and_refutation(render, tmp_path, monkeypatc
     assert mod._finding_matches_branch({"kind": "overlap", "what": "a and feat/77 both carry x"}, "feat/77")
     assert mod._finding_matches_branch({"kind": "question", "what": "plan [feat/77]"}, "feat/77")
 
-    # Non-127.0.0.1 loopback bind (127.0.0.2) accepts its own Host header
-    srv2, _tok2, th2 = _start_server(mod, out, host="127.0.0.2", read_only=True)
+    # Non-127.0.0.1 loopback bind (127.0.0.2) is in allowlist and accepts its own Host header
+    assert ("127.0.0.2", 8765) in mod._build_allowed_hosts("127.0.0.2", 8765, True, False)
     try:
-        st2, _, _ = _raw_http(
-            "127.0.0.2", srv2.bound_port,
-            f"GET /api/state HTTP/1.1\r\nHost: 127.0.0.2:{srv2.bound_port}\r\nConnection: close\r\n\r\n".encode(),
-        )
-        assert st2 == 200
-    finally:
-        _stop_server(srv2, th2)
+        srv2, _tok2, th2 = _start_server(mod, out, host="127.0.0.2", read_only=True)
+    except OSError as exc:
+        import errno
+        if exc.errno != errno.EADDRNOTAVAIL:
+            raise
+    else:
+        try:
+            st2, _, _ = _raw_http(
+                "127.0.0.2", srv2.bound_port,
+                f"GET /api/state HTTP/1.1\r\nHost: 127.0.0.2:{srv2.bound_port}\r\nConnection: close\r\n\r\n".encode(),
+            )
+            assert st2 == 200
+        finally:
+            _stop_server(srv2, th2)
 
     # Server checks on 127.0.0.1
     token = "regression_valid_token_99"

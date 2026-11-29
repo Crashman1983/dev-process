@@ -7,6 +7,10 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.108.0 — Minimalistisches LAN-Frontend (`tower_ui.py`) und race-sichere Queue-Operationen
+
+Mit `uv run scripts/process/tower_ui.py` steht jetzt eine ruhige, minimalistische Single-Repo-Webansicht bereit, die laufende Worktrees und Worker (samt inline aufklappbarer Plan- und Spec-Kit-Checklisten sowie On-Demand-Log-Tail), `queue.json`, rote Gates und Overlaps auch von anderen Geräten im eigenen privaten LAN anzeigt — komplett ohne externe Abhängigkeiten oder CDN. Der Server bindet standardmäßig nur lokal, bleibt bis zum Entsperren mit einem Bearer-Token (`$TOWER_UI_TOKEN` oder beim Start generiert) im Read-only-Modus, schützt Logs und Live-Terminal-Snippets im LAN und führt ausschließlich sicher erlaubte `dispatch.py`-Aktionen aus (`drain`, `autopilot`, `say`, Codex-`handoff`, `stop` ohne `--force` sowie die neuen race-sicheren Befehle `queue move` und `queue drop`).
+
 ## v2.107.0 — Partner-Steward-Profil, Zero-LLM-Autopilot und schlanke Worker-Übergänge
 
 Der Steward arbeitet jetzt als interaktiver Partner zum Ideenentwickeln, Parzellenschneiden und Zeigen schneller wegwerfbarer Frontend-Drafts (über kurze Research- und Draft-Subagents, damit sein Kontext schlank bleibt), ohne jemals Produktcode zu implementieren, zu reviewen oder zu attestieren. Mechanische Phasenübergänge, fertige Codex-Review-Handoffs, Queue-Nachrücken und sichere Host-only-Hygiene (`tidy.apply_host`) laufen über `dispatch.py autopilot --tidy` deterministisch mit 0 LLM-Tokens im Hintergrund weiter — so bleibt die Pipeline auch während eines Brainstormings in Bewegung und der Steward meldet sich nur bei Ausnahmen, Abstürzen (`failed`) und echten Entscheidungen. Kleine Tier-1- und Tier-2-Light-Parzellen lassen sich warm in einer Session planen und umsetzen (`--phase build` / `--warm`) samt `--brief`/`--ref`-Kontext, Fix-Runden nach Review-Blockern behalten über die optionale `fix`-Policy-Zelle automatisch Reviewer-Modellstärke, und `REPLAN … rebuild` erzwingt automatisch ein neues Plan-Review ohne Deadlock nach dem Abhaken der Tasks.

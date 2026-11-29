@@ -9,6 +9,26 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.28.2:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.108.0 — Minimalistisches LAN-Frontend (`tower_ui.py`) und race-sichere Queue-Operationen · 2026-11-29
+
+**Warum.** Im Betrieb mit parallelen Workern und dem Zero-LLM-Autopilot fehlte eine ruhige, abhängigkeitsfreie Web-Ansicht für andere Geräte im eigenen LAN, die laufende Items, Plan-Fortschritt, Queue, rote Gates und Overlaps zeigt sowie rudimentäre sichere Eingriffe erlaubt, ohne Logik aus `dispatch.py` oder `tower.py` zu duplizieren.
+
+**Was sich ändert.**
+- [optional] **Minimalistische Single-Repo-LAN-Ansicht (`scripts/process/tower_ui.py`):** stdlib-only `ThreadingHTTPServer` mit einer ruhigen Offline-Seite (reines Inline-HTML/CSS/JS, kein CDN, Hell/Dunkel per `prefers-color-scheme`, reines DOM-`textContent` mit strikter CSP, 5-Sekunden-Polling nur bei sichtbarem Tab unter Erhalt aktiver Eingaben und Scroll-Positionen). Zeigt aktive Worktrees/Sessions (mit inline ausklappbaren Plan- + Spec-Kit-`tasks.md`-Checklisten, On-Demand-`/api/log`-Tail sowie `say`, Codex-`handoff` und `stop` ohne `--force`), `queue.json` (`↑` / `↓` / `✕`), rote Gates und Overlaps. Bindet standardmäßig `127.0.0.1:8765`; explizites `--host` schaltet LAN-Zugriff frei mit `Host`-Allowlist (DNS-Rebinding-Schutz), `Origin` + `Sec-Fetch-Site: same-origin`-CSRF-Prüfung, Pro-Client-Auth-Throttling, fail-closed Bearer-Token (`$TOWER_UI_TOKEN` oder beim Start generiert) für Schreibaktionen und Nicht-Loopback-`/api/log` (plus `--read-only`, `--auth-all`, `--allowed-host`), Redaktion von Live-Terminal-Snippets auf unauthentifiziertem LAN-`/api/state`, entfernten lokalen Dateipfaden, Prozessgruppen-Cleanup bei Timeouts und Entfernen von `TOWER_UI_TOKEN` aus gestarteten `dispatch.py`-Kindprozessen.
+- [recommended] **Race-sichere Queue-Operationen & gehärtetes Locking (`scripts/process/dispatch.py`, `scripts/process/tower.py`):** ergänzt `dispatch.py queue move` (`--to` oder `--delta`), `dispatch.py queue drop` (1-basierter `--index` oder kanonischer Schlüssel `--issue` + `--phase` + `--plan-review`/`--warm`/`--fix`, fail-closed bei Mehrdeutigkeit oder ungültigen Grenzen), `dispatch.py queue list --json` und seiteneffektfreies `queue_load(read_only=True)` (legt keine Verzeichnisse an und benennt defekte `queue.json` beim Lesen nicht um). Härtet `_FileLock` plattformübergreifend (POSIX `fcntl` + Windows `msvcrt.LK_NBLCK`-Retry + `BaseException`-Cleanup), `_QueueLock`-Rollback bei Migration sowie Worktree-Symlink-Eindämmung und 256-KiB-Dateigrößenlimit in `tower.plans()` und `tower.questions()`.
+
+**Wirkung.**
+- Teams erhalten eine sofort einsatzbereite, ruhige LAN-Statusansicht mit sicheren Basis-Eingriffen ohne zusätzliche Abhängigkeiten — alle Prozess-Invarianten, Locks und Vertrauensgrenzen bleiben strikt in `dispatch.py` und `tower.py`.
+
+**Geänderte Abschnitte.**
+- `tower.md` (Dispatch and the model policy; Minimal LAN view (`tower_ui.py`))
+
+**Update.**
+- Reines Update (`migration: false`).
+- Optional: lokal mit `uv run scripts/process/tower_ui.py` starten oder in einem vertrauenswürdigen privaten LAN bzw. über SSH-/WireGuard-Tunnel mit `uv run scripts/process/tower_ui.py --host 0.0.0.0` (stdlib-HTTP hat kein TLS).
+
+Details: [Plan](docs/analysis/2026-11-29-v2.108.md)
+
 ## v2.107.0 — Partner-Steward-Profil, Zero-LLM-Autopilot und schlanke Worker-Übergänge · 2026-11-29
 
 **Warum.** Im Mehr-Agenten-Betrieb zeigte sich, dass ein rein stummer „Fluglotsen“-Steward in beide Richtungen bremst:

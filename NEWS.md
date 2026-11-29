@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.108.0 — Minimalist LAN frontend (`tower_ui.py`) and race-safe queue operations
+
+You can now inspect a repository's active worktrees, worker progress (including inline plan and Spec Kit task checklists and on-demand log tails), `queue.json`, red gates and overlaps from a single minimalist web page reachable over your trusted private LAN via `uv run scripts/process/tower_ui.py` — pure Python stdlib with zero external dependencies and no CDN. It binds to loopback by default, stays read-only until unlocked with a startup or environment Bearer token (`$TOWER_UI_TOKEN`), protects LAN logs and live terminal snippets, and exposes only safe allowlisted `dispatch.py` operations (`drain`, `autopilot`, `say`, Codex `handoff`, non-`--force` `stop`, and the new race-safe `queue move` / `queue drop`).
+
 ## v2.107.0 — Partner-Steward profile, zero-LLM autopilot and lean worker transitions
 
 The Steward now acts as your interactive partner for brainstorming ideas, slicing parcels and showing quick disposable frontend drafts (via short research and draft subagents so its context stays lean) while never implementing, reviewing or attesting repository code. Routine phase handoffs, completed Codex review handoffs, queue draining and safe host-only cleanup (`tidy.apply_host`) now run deterministically with zero LLM tokens through `dispatch.py autopilot --tidy`, so the pipeline keeps moving while you talk and the Steward wakes only on exceptions, crashes (`failed`) and real decisions. Small Tier 1 and Tier-2-Light parcels can run plan and execute warm in one session (`--phase build` / `--warm`) with Steward `--brief`/`--ref` context, post-review-block fixes automatically stay at reviewer model strength via the optional `fix` policy cell, and `REPLAN … rebuild` now enforces a fresh plan review automatically without deadlocking after tasks are ticked off.
