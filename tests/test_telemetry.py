@@ -3541,3 +3541,111 @@ def test_the_test_path_rule_has_one_owner(render, tmp_path):
     assert "_review._fix_pass_counted(" in source
     bundle = (out / "scripts/process/make_review_bundle.py").read_text(encoding="utf-8")
     assert "def _is_test_path" not in bundle
+
+
+# --- v2.105 P5.2: 1x flow_items, rounds --window --json, SIZE/REVIEW-EXCEPTION, pricing ---
+
+def test_p52_report_calls_flow_items_once(render, tmp_path, monkeypatch):
+    """P5.2: `process_kpis.report()` computes `flow_items(ROOT)` exactly once instead of 5x."""
+    out = _alpha_beta(render, tmp_path)
+    m = _flow_module(out)
+    monkeypatch.setattr(m, "ROOT", out)
+    calls = 0
+    real_flow_items = m.flow_items
+
+    def counting_flow_items(*a, **kw):
+        nonlocal calls
+        calls += 1
+        return real_flow_items(*a, **kw)
+
+    monkeypatch.setattr(m, "flow_items", counting_flow_items)
+    assert m.report() == 0
+    assert calls == 1, f"expected 1 flow_items() call in report(), got {calls}"
+
+
+def test_p52_rounds_window_json_sizes_exceptions_and_hash_normalization(render, tmp_path):
+    """P5.2 (M7): `rounds --window --json` filters by merged window, evaluates journal `SIZE`
+    and `REVIEW-EXCEPTION` lines, keeps `-plan` rows separate, and `_rounds_of_issue` matches
+    `#7` / `7` / single-issue plan slug without bleeding multi-issue plans."""
+    import json
+    out = _alpha_beta(render, tmp_path)
+    _journal(out, (
+        _review("#7", 1, "block") + _review("#7", 2, "pass")
+        + _review("7-plan", 1, "pass")
+        + _review("8", 1, "pass")
+        + "SIZE work=#7 round=1 lines=120 files=4\n"
+        + "SIZE work=#7 round=2 lines=40 files=2\n"
+        + "SIZE work=8 round=1 lines=300 files=9\n"
+        + "REVIEW-EXCEPTION work=#7 round=2: owner waived re-run after doc tweak\n"
+    ), name="2026-03-04.md")
+    # Full JSON without window (works without git filtering too)
+    full = json.loads(_cli(out, "rounds", "--json"))
+    assert full["window"] is None
+    assert full["review_sizes"]["count"] == 3
+    assert full["review_sizes"]["lines_total"] == 460
+    assert full["review_exceptions"]["count"] == 1
+    assert full["review_exceptions"]["works"] == ["7"]
+    assert any(w["work"] == "7-plan" for w in full["works"])
+
+    # Window containing only #7 (alpha merged 2026-03-04, beta merged 2026-03-12)
+    win = json.loads(_cli(out, "rounds", "--window", "2026-03-01:2026-03-08", "--json"))
+    work_names = {w["work"] for w in win["works"]}
+    assert "#7" in work_names and "7-plan" in work_names and "8" not in work_names, work_names
+    assert win["review_sizes"]["count"] == 2 and win["review_sizes"]["lines_total"] == 160
+    assert win["review_exceptions"]["count"] == 1
+
+    # Unified #-normalized `_rounds_of_issue` with `single_issue_only=True`
+    m = _flow_module(out)
+    rnds = m._review_rounds(out)
+    got7 = m._rounds_of_issue(out, rnds, "7", single_issue_only=True)
+    assert got7 is not None and got7["max_round"] == 2 and got7["pass_round"] == 2 and got7["tier"] == "2", got7
+
+
+def test_p52_pricing_and_cache_hit_rate_honest_not_configured_partial_and_estimated(render, tmp_path):
+    """P5.2 (M7): `estimate_cost()` computes cache-hit rate and honest USD estimates
+    (`not configured`, `partial: unpriced models: ...`, or `estimated`), matching exact
+    model id first then longest prefix, never silent `$0`."""
+    import json
+    out = _render(render, tmp_path)
+    m = _flow_module(out)
+    usage = {
+        "claude-opus-5-20261001": {"input_tokens": 100_000, "cache_read_input_tokens": 900_000,
+                                   "cache_creation_input_tokens": 0, "output_tokens": 50_000},
+        "gpt-6-sol": {"input_tokens": 200_000, "cache_read_input_tokens": 800_000, "output_tokens": 100_000},
+    }
+    # 1. No pricing configured -> honest "not configured"
+    e0 = m.estimate_cost(usage, {})
+    assert e0["status"] == "not configured" and e0["usd"] is None
+    assert e0["cache_hit_rate"] == round(1_700_000 / 2_000_000, 4)
+
+    # 2. Partial pricing (prefix match for claude-opus-5, gpt-6-sol unpriced) -> honest "partial"
+    partial_pricing = {"claude-opus-5": {"input": 10.0, "cache_read": 1.0, "cache_write": 12.5, "output": 50.0}}
+    e1 = m.estimate_cost(usage, partial_pricing)
+    assert e1["status"] == "partial" and e1["unpriced_models"] == ["gpt-6-sol"]
+    # 0.1*10 + 0.9*1 + 0.05*50 = 1.0 + 0.9 + 2.5 = 4.4
+    assert e1["usd"] == 4.4
+
+    # 3. Full pricing (exact + longest prefix wins over shorter prefix)
+    full_pricing = {
+        "claude-": {"input": 99.0, "cache_read": 99.0, "cache_write": 99.0, "output": 99.0},
+        "claude-opus-5": {"input": 10.0, "cache_read": 1.0, "cache_write": 12.5, "output": 50.0},
+        "gpt-6-sol": {"input": 5.0, "cache_read": 0.5, "cache_write": 0.0, "output": 20.0},
+    }
+    e2 = m.estimate_cost(usage, full_pricing)
+    assert e2["status"] == "estimated" and e2["unpriced_models"] == []
+    # gpt-6-sol: 0.2*5 + 0.8*0.5 + 0.1*20 = 1.0 + 0.4 + 2.0 = 3.4; total = 7.8
+    assert e2["usd"] == 7.8
+
+    # End-to-end via model-policy.local.json + dispatch.load_pricing
+    (out / "docs/process/model-policy.local.json").write_text(json.dumps({"pricing": full_pricing}), encoding="utf-8")
+    sys.path.insert(0, str(out / "scripts/process"))
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_disp_p52", out / "scripts/process/dispatch.py")
+        disp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(disp)
+        loaded = disp.load_pricing(out)
+        assert loaded["claude-opus-5"]["output"] == 50.0 and loaded["gpt-6-sol"]["input"] == 5.0
+    finally:
+        sys.path.remove(str(out / "scripts/process"))
+

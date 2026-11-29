@@ -161,7 +161,95 @@ def session_output_tokens(transcript_dir: Path) -> dict[str, int]:
     return out
 
 
-def cost(transcripts: str | None) -> int:
+def _match_pricing(model: str, pricing: dict[str, dict[str, float]]) -> dict[str, float] | None:
+    """Match a model id against `pricing` keys: exact match first (raw or bare model id),
+    then longest prefix match (v2.105 P5.2 M7)."""
+    if not pricing or not model or model == "model not recorded":
+        return None
+    import dispatch as _dispatch  # noqa: PLC0415
+    bare = _dispatch._bare_model(model)
+    for cand in (model, bare):
+        if cand in pricing:
+            return pricing[cand]
+    best_key = ""
+    for key in pricing:
+        if (model.startswith(key) or bare.startswith(key)) and len(key) > len(best_key):
+            best_key = key
+    return pricing[best_key] if best_key else None
+
+
+def estimate_cost(usage_by_model: dict[str, dict[str, int]],
+                  pricing: dict[str, dict[str, float]] | None) -> dict:
+    """Compute cache-hit rate and honest USD estimate over `{model: {token_field: n}}`.
+    Never reports `$0` for unpriced models: returns `status='not configured'` when no pricing
+    matches, `'partial'` with `unpriced_models` when only a subset is priced, or `'estimated'`
+    when every observed model has configured rates (v2.105 P5.2 M7)."""
+    inp = sum(u.get("input_tokens", 0) for u in usage_by_model.values())
+    cr = sum(u.get("cache_read_input_tokens", 0) for u in usage_by_model.values())
+    cw = sum(u.get("cache_creation_input_tokens", 0) for u in usage_by_model.values())
+    out = sum(u.get("output_tokens", 0) for u in usage_by_model.values())
+    in_denom = inp + cr + cw
+    hit_rate = round(cr / in_denom, 4) if in_denom > 0 else None
+    if not usage_by_model:
+        return {"usd": None, "status": "not measured", "unpriced_models": [],
+                "cache_hit_rate": hit_rate, "totals": {"input": inp, "cache_read": cr,
+                                                       "cache_write": cw, "output": out}}
+    if not pricing:
+        return {"usd": None, "status": "not configured", "unpriced_models": sorted(usage_by_model),
+                "cache_hit_rate": hit_rate, "totals": {"input": inp, "cache_read": cr,
+                                                       "cache_write": cw, "output": out}}
+    total_usd = 0.0
+    priced = 0
+    unpriced: list[str] = []
+    for model, u in sorted(usage_by_model.items()):
+        rates = _match_pricing(model, pricing)
+        if rates is None:
+            unpriced.append(model)
+            continue
+        priced += 1
+        total_usd += (
+            u.get("input_tokens", 0) * rates.get("input", 0.0)
+            + u.get("cache_read_input_tokens", 0) * rates.get("cache_read", 0.0)
+            + u.get("cache_creation_input_tokens", 0) * rates.get("cache_write", 0.0)
+            + u.get("output_tokens", 0) * rates.get("output", 0.0)
+        ) / 1_000_000.0
+    if priced == 0:
+        status, usd = "not configured", None
+    elif unpriced:
+        status, usd = "partial", round(total_usd, 4)
+    else:
+        status, usd = "estimated", round(total_usd, 4)
+    return {"usd": usd, "status": status, "unpriced_models": unpriced,
+            "cache_hit_rate": hit_rate, "totals": {"input": inp, "cache_read": cr,
+                                                   "cache_write": cw, "output": out}}
+
+
+def _format_estimate(est: dict) -> list[str]:
+    lines: list[str] = []
+    if est["cache_hit_rate"] is not None:
+        t = est["totals"]
+        lines.append(f"  cache hit rate: {est['cache_hit_rate'] * 100:.1f}% "
+                     f"(cache_read {t['cache_read']:,} / {t['input'] + t['cache_read'] + t['cache_write']:,} input)")
+    if est["status"] == "not configured":
+        lines.append("  estimated USD (policy pricing): not configured")
+    elif est["status"] == "partial":
+        lines.append(f"  estimated USD (policy pricing): ~${est['usd']:.2f} "
+                     f"(partial: unpriced models: {', '.join(est['unpriced_models'])})")
+    elif est["status"] == "estimated":
+        lines.append(f"  estimated USD (policy pricing): ~${est['usd']:.2f}")
+    return lines
+
+
+def cost(transcripts: str | None, *, as_json: bool = False) -> int:
+    import dispatch as _dispatch  # noqa: PLC0415
+    import json  # noqa: PLC0415
+    got = _dispatch.model_token_usage(ROOT)
+    usage = got[0] if got else {}
+    est = estimate_cost(usage, _dispatch.load_pricing(ROOT)) if usage else None
+    if as_json:
+        print(json.dumps({"recorded": recorded_costs(ROOT), "usage_by_model": usage,
+                          "estimate": est}, sort_keys=True))
+        return 0
     print("[cost] ~approx")
     if transcripts:
         tokens = session_output_tokens(Path(transcripts))
@@ -177,6 +265,9 @@ def cost(transcripts: str | None) -> int:
     else:
         print("  tokens: not read (pass --transcripts DIR with harness "
               "transcript JSONL; harness-specific)")
+    if est is not None:
+        for ln in _format_estimate(est):
+            print(ln)
     _print_recorded_costs(ROOT, None)
     return 0
 
@@ -185,12 +276,11 @@ _DATE_IN_NAME = re.compile(r"\d{4}-\d{2}(?:-\d{2})?")
 
 
 def recorded_costs(root: Path) -> dict[int, list[dict]]:
-    """{issue: [{"phase", "wall_seconds", "tokens" (None: not measured), "reason"}]} from the
+    """{issue: [{"phase", "wall_seconds", "tokens" (None: not measured), "reason", ...}]} from the
     journal's COST lines (`check_review.COST_LINE`; `finish --apply` writes one set per work, in
-    the commit right before its archive commit — v2.94 E2). With several sets for one work (a
-    second branch of the issue) the last counts: journal files by the date in their name, then
-    lines in file order. A set is a run of one work's COST lines naming no phase twice — two
-    shards folded into one archive month stay two sets."""
+    the commit right before its archive commit — v2.94 E2). Legacy lines keep the exact 4-key
+    dict; extended lines (v2.105 P5.1) add `input_tokens`, `cache_read`, `cache_write`,
+    `compactions` only when present on the line."""
     import check_review as _review  # noqa: PLC0415 — the one COST grammar
     jdir = root / _review.JOURNAL_DIR
     if not jdir.is_dir():
@@ -213,8 +303,12 @@ def recorded_costs(root: Path) -> dict[int, list[dict]]:
                 run = None
                 continue
             work, phase = int(m["work"]), m["phase"]
-            row = {"phase": phase, "wall_seconds": int(m["wall"]),
-                   "tokens": None if m["tokens"] == "-" else int(m["tokens"]), "reason": m["reason"]}
+            row: dict = {"phase": phase, "wall_seconds": int(m["wall"]),
+                         "tokens": None if m["tokens"] == "-" else int(m["tokens"]), "reason": m["reason"]}
+            for gname, rkey in (("input", "input_tokens"), ("cache_read", "cache_read"),
+                                ("cache_write", "cache_write"), ("compactions", "compactions")):
+                if m[gname] is not None:
+                    row[rkey] = int(m[gname])
             if run is None or run[0] != work or any(r["phase"] == phase for r in run[1]):
                 run = (work, [])
                 got[work] = run[1]  # a later set replaces an earlier one
@@ -236,7 +330,13 @@ def _print_recorded_costs(root: Path, issue: int | None) -> None:
     for work in sorted(costs):
         for c in costs[work]:
             tokens = "-" if c["tokens"] is None else c["tokens"]
-            print(f"    #{work} {c['phase']} wall {c['wall_seconds']} s, tokens {tokens}"
+            extra = []
+            for rkey, lbl in (("input_tokens", "in"), ("cache_read", "cr"),
+                              ("cache_write", "cw"), ("compactions", "compactions")):
+                if rkey in c:
+                    extra.append(f"{lbl} {c[rkey]}")
+            suffix = (", " + ", ".join(extra)) if extra else ""
+            print(f"    #{work} {c['phase']} wall {c['wall_seconds']} s, tokens {tokens}{suffix}"
                   + (f" (not-measured: {c['reason']})" if c["reason"] else ""))
 
 
@@ -495,17 +595,32 @@ def _issue_ids(issue, plans: list[tuple[str, str]]) -> set[str]:
 
 
 def _rounds_of_issue(root: Path, rounds: dict[str, dict], issue,
-                     plans: list[tuple[str, str]] | None = None) -> dict | None:
-    """The review rounds of one issue, merged over its work ids (`_issue_ids`)."""
-    ids = _issue_ids(issue, _plans(root) if plans is None else plans)
-    hits = [rounds[i] for i in ids if i in rounds]
+                     plans: list[tuple[str, str]] | None = None, *,
+                     single_issue_only: bool = False) -> dict | None:
+    """The review rounds of one issue, merged over its work ids (`_issue_ids`, or
+    single-issue-safe `_work_group` when `single_issue_only=True`), normalizing `#` on
+    lookup and returning `pass_round` and `tier` (v2.105 P5.2 M7)."""
+    plans_list = _plans(root) if plans is None else plans
+    if single_issue_only:
+        ids_norm = _work_group(str(issue), plans_list)
+    else:
+        ids_norm = {str(i).lstrip("#") for i in _issue_ids(issue, plans_list)}
+    hits = [e for w, e in rounds.items()
+            if not w.endswith("-plan") and w.lstrip("#") in ids_norm]
     if not hits:
         return None
     heads: dict[int, set[str]] = {}
     for h in hits:
         for rnd, shas in h["heads"].items():
             heads.setdefault(rnd, set()).update(shas)
+    pass_rounds = [h["pass_round"] for h in hits if h.get("pass_round") is not None]
+    tier: str | None = None
+    for h in hits:
+        t = str(h.get("tier") or "")
+        if t.isdigit() and not (str(tier or "").isdigit() and int(tier) >= int(t)):
+            tier = t
     return {"max_round": max(h["max_round"] for h in hits), "passed": any(h["passed"] for h in hits),
+            "pass_round": min(pass_rounds) if pass_rounds else None, "tier": tier,
             "blocked": set().union(*(h["blocked"] for h in hits)), "heads": heads}
 
 
@@ -587,7 +702,7 @@ def models(root: Path | None = None) -> int:
     if not by:
         print("  no worker reports with a model yet (report.py … --model, or PROCESS_MODEL in the session env)")
         return 0
-    rounds = _review_rounds(root)
+    rounds, plans = _review_rounds(root), _plans(root)
     # one issue is one unit: the LAST model reported per phase did the work
     # that the review counted (a re-dispatch with another model supersedes),
     # blocks are counted per report, rounds once per issue and phase
@@ -600,7 +715,8 @@ def models(root: Path | None = None) -> int:
         for r in sorted(recs, key=lambda x: x.get("epoch", 0)):
             if _model(r) and r.get("phase"):
                 last_model[r["phase"]] = _model(r)
-        tier = rounds[issue].get("tier") if issue and issue in rounds else None
+        rinfo = _rounds_of_issue(root, rounds, issue, plans, single_issue_only=True) if issue else None
+        tier = rinfo.get("tier") if rinfo else None
         for r in recs:
             m, ph = _model(r), r.get("phase") or ""
             if not m or not ph or (last_model.get(ph) != m and not isinstance(r.get("usage"), dict)):
@@ -619,10 +735,10 @@ def models(root: Path | None = None) -> int:
             if r.get("state") in ("blocked", "failed"):
                 cell["blocked"] += 1
             key = (unit, ph, m)
-            if issue and issue in rounds and ph == "execute" and key not in seen_rounds:
+            if issue and rinfo and ph == "execute" and key not in seen_rounds:
                 seen_rounds.add(key)
-                cell["rounds"].append(rounds[issue]["max_round"])
-                cell["passed"] += int(rounds[issue]["passed"])
+                cell["rounds"].append(rinfo["max_round"])
+                cell["passed"] += int(rinfo["passed"])
     if not cells:
         print("  reports carry no model/phase yet — start sessions via dispatch.py or set PROCESS_MODEL/PROCESS_PHASE")
         return 0
@@ -658,15 +774,16 @@ def execution(root: Path | None = None) -> int:
         print("  nothing measured yet — `/execute` reports each packet's mode "
               "(report.py … --execution delegate|retain-context)")
         return 0
-    rounds = _review_rounds(root)
+    rounds, plans = _review_rounds(root), _plans(root)
     cells: dict[str, dict] = {}
     for issue, seen in modes.items():
         mode = next(iter(seen)) if len(seen) == 1 else "mixed"
         cell = cells.setdefault(mode, {"issues": 0, "rounds": [], "blocked": 0})
         cell["issues"] += 1
-        if issue in rounds:
-            cell["rounds"].append(rounds[issue]["pass_round"] or rounds[issue]["max_round"])
-            cell["blocked"] += len(rounds[issue]["blocked"])
+        rinfo = _rounds_of_issue(root, rounds, issue, plans, single_issue_only=True)
+        if rinfo:
+            cell["rounds"].append(rinfo["pass_round"] or rinfo["max_round"])
+            cell["blocked"] += len(rinfo["blocked"])
     print(f"  {'mode':<15} {'issues':>6} {'rounds→pass':>12} {'blocked rounds':>15}")
     for mode, c in sorted(cells.items()):
         avg = f"{sum(c['rounds']) / len(c['rounds']):.1f}" if c["rounds"] else "—"
@@ -1379,6 +1496,8 @@ def baseline_numbers(root: Path, lo: datetime, hi: datetime, *, items: list[dict
         "skips_by_kind": _skips_by_kind(root, ids),
         # #311: blocks of round >= 2 on lines round 1 saw, over the window's works
         "blocks_on_unchanged": _blocks_since_round1(root, _window_works([it["issue"] for it in merged], plans)),
+        "review_sizes": _review_sizes(root, _window_works([it["issue"] for it in merged], plans) if merged else set()),
+        "review_exceptions": _review_exceptions(root, _window_works([it["issue"] for it in merged], plans) if merged else set()),
         "findings_per_work": None if isinstance(found, str) else med([by_work.get(str(it["issue"]), 0)
                                                                      for it in merged]),
         "lead_hours": med([it["lead_s"]["value"] / 3600 if it["lead_s"]["value"] else None for it in merged]),
@@ -1466,7 +1585,8 @@ def _tokens_missing(groups: list[dict]) -> bool:
 
 
 def baseline(root: Path | None = None, windows: list[tuple[datetime, datetime]] | None = None,
-             *, as_json: bool = False, split_version: str | None = None) -> int:
+             *, as_json: bool = False, split_version: str | None = None,
+             items: list[dict] | None = None) -> int:
     """One or two windows side by side, so a change's effect is the difference of
     two runs (#277). The numbers a deterministic check should move: fewer fix rounds
     and tokens per work, with escaped defects as the guard that nothing slipped."""
@@ -1474,7 +1594,7 @@ def baseline(root: Path | None = None, windows: list[tuple[datetime, datetime]] 
     import tower  # noqa: PLC0415 — the one owner of the integration branch
     root = root or Path.cwd()
     windows = windows or [(datetime.min.replace(tzinfo=timezone.utc), datetime.max.replace(tzinfo=timezone.utc))]
-    items = flow_items(root)
+    items = flow_items(root) if items is None else items
     ref = tower.integration_ref(root)
     try:
         commits = _git_commits(ref, root=root) if ref else None
@@ -1672,7 +1792,71 @@ def _review_costs(root: Path) -> dict[int, list[int]]:
     return {n: [t for _e, t in sorted(v)] for n, v in runs.items()}
 
 
-def rounds_by_number(root: Path, old: dict | None = None) -> dict:
+def _review_sizes(root: Path, allowed: set[str] | None = None) -> dict:
+    """Parse journal `SIZE` lines (`check_review.SIZE_LINE`, one per work and round —
+    last entry wins per `(work, round)`, unfenced only — v2.105 P5.2)."""
+    import check_review as _review  # noqa: PLC0415
+    jdir = root / _review.JOURNAL_DIR
+    if not jdir.is_dir():
+        return {"count": 0, "lines_median": None, "lines_total": 0, "files_median": None, "entries": []}
+
+    def order(p: Path) -> tuple[str, str]:
+        m = _DATE_IN_NAME.search(p.name)
+        return (m.group(0) if m else "", p.relative_to(jdir).as_posix())
+
+    by_key: dict[tuple[str, int], dict] = {}
+    for f in sorted(jdir.glob("**/*.md"), key=order):
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for _ln, line in _review.fenced_lines(text)[0]:
+            m = _review.SIZE_LINE.match(line.strip())
+            if m is None:
+                continue
+            work = m["work"].lstrip("#")
+            if allowed is not None and work.removesuffix("-plan") not in allowed:
+                continue
+            rnd = int(m["round"])
+            by_key[(work, rnd)] = {"work": work, "round": rnd,
+                                   "lines": int(m["lines"]), "files": int(m["files"])}
+    entries = [by_key[k] for k in sorted(by_key)]
+    if not entries:
+        return {"count": 0, "lines_median": None, "lines_total": 0, "files_median": None, "entries": []}
+    return {
+        "count": len(entries),
+        "lines_median": statistics.median(e["lines"] for e in entries),
+        "lines_total": sum(e["lines"] for e in entries),
+        "files_median": statistics.median(e["files"] for e in entries),
+        "entries": entries,
+    }
+
+
+def _review_exceptions(root: Path, allowed: set[str] | None = None) -> dict:
+    """Count `REVIEW-EXCEPTION` lines (`check_review.REVIEW_EXCEPTION_LINE`) across
+    unfenced journal and plan texts (v2.105 P5.2)."""
+    import check_review as _review  # noqa: PLC0415
+    texts: list[str] = [text for _rel, text in _plans(root)]
+    jdir = root / _review.JOURNAL_DIR
+    if jdir.is_dir():
+        for f in sorted(jdir.glob("**/*.md")):
+            try:
+                texts.append(_review._unfenced(f.read_text(encoding="utf-8", errors="replace")))
+            except OSError:
+                continue
+    seen: set[tuple[str, int]] = set()
+    for text in texts:
+        for m in _review.REVIEW_EXCEPTION_LINE.finditer(text):
+            work = m.group("work").lstrip("#")
+            if allowed is not None and work.removesuffix("-plan") not in allowed:
+                continue
+            seen.add((work, int(m.group("round"))))
+    entries = [{"work": w, "round": r} for w, r in sorted(seen)]
+    return {"count": len(entries), "works": sorted({e["work"] for e in entries}), "entries": entries}
+
+
+def rounds_by_number(root: Path, old: dict | None = None, *,
+                     allowed: set[str] | None = None) -> dict:
     """#318: per round number (1, 2, 3, >=4), code reviews apart from plan reviews: the median
     blockers per work and round (FINDING lines; "not read" without the reader, None where no
     report of that round exists), the works whose round blocked of all works reviewed, the share
@@ -1683,10 +1867,13 @@ def rounds_by_number(root: Path, old: dict | None = None) -> dict:
     for w, e in rounds.items():
         key = w.lstrip("#")
         phase = "plan" if key.endswith("-plan") else "code"
-        cur = works[phase].setdefault(key.removesuffix("-plan"), {"max_round": 0, "blocked": set()})
+        base_key = key.removesuffix("-plan")
+        if allowed is not None and base_key not in allowed:
+            continue
+        cur = works[phase].setdefault(base_key, {"max_round": 0, "blocked": set()})
         cur["max_round"] = max(cur["max_round"], e["max_round"])
         cur["blocked"] |= e["blocked"]
-    old = _blocks_since_round1(root) if old is None else old
+    old = _blocks_since_round1(root, allowed) if old is None else old
     costs = _review_costs(root)
     out: dict[str, dict] = {}
     for phase in ("code", "plan"):
@@ -1892,16 +2079,51 @@ def _compliance_text(c: dict) -> list[str]:
     return lines
 
 
-def rounds(root: Path | None = None) -> int:
+def rounds(root: Path | None = None, window: tuple[datetime, datetime] | None = None, *,
+           as_json: bool = False) -> int:
     """Per work item: tier, rounds to the first pass, blocked rounds (journal
-    REVIEW lines) and blockers per FINDING, by `origin=` where the reports
-    carry it. Many `fix` blockers ask for regression tests and a re-check of the
-    fixed class; many `late` ones for a more complete first round."""
+    REVIEW lines), blockers per FINDING (`origin=`), journal `SIZE` lines and
+    `REVIEW-EXCEPTION` records. `--window SINCE:UNTIL` filters to works merged
+    in the window; without `--window`, runs without git (v2.105 P5.2)."""
+    import json  # noqa: PLC0415
     root = root or Path.cwd()
-    print("[rounds] ~proxy — review rounds per work item × blockers by origin")
     rnds = _review_rounds(root)
+    allowed: set[str] | None = None
+    if window is not None:
+        plans = _plans(root)
+        merged = _merged_in(flow_items(root), *window)
+        allowed = _window_works([it["issue"] for it in merged], plans)
+        rnds = {w: e for w, e in rnds.items() if w.lstrip("#").removesuffix("-plan") in allowed}
+    sizes = _review_sizes(root, allowed)
+    exceptions = _review_exceptions(root, allowed)
+    if as_json:
+        old = _blocks_since_round1(root, allowed)
+        steps = rounds_by_number(root, old, allowed=allowed)
+        blockers = _blockers_by_work(root)
+        rows = []
+        for work, e in sorted(rnds.items()):
+            counts = None if isinstance(blockers, str) else blockers.get(work.lstrip("#"), {})
+            rows.append({
+                "work": work, "tier": e["tier"], "pass_round": e["pass_round"],
+                "max_round": e["max_round"], "blocked": sorted(e["blocked"]),
+                "verdicts": e["verdicts"], "distinct_scopes": len(e["scopes"]),
+                "unknown_scope": e["unknown_scope"], "blockers": counts,
+            })
+        payload = {
+            "window": [window[0].isoformat(), window[1].isoformat()] if window else None,
+            "works": rows,
+            "by_round": steps,
+            "old_code_blocks": old,
+            "review_sizes": sizes,
+            "review_exceptions": exceptions,
+            "compliance": compliance_table(root),
+        }
+        print(json.dumps(payload, default=str, sort_keys=True))
+        return 0
+    print("[rounds] ~proxy — review rounds per work item × blockers by origin")
     if not rnds:
-        print("  no REVIEW lines in the journal yet")
+        print("  no REVIEW lines in the journal yet"
+              + (" (for this window)" if window is not None else ""))
         return 0
     blockers = _blockers_by_work(root)
     print(f"  {'work':<24} {'tier':>4} {'rounds→pass':>11} {'blocked':>7}  blockers")
@@ -1953,7 +2175,7 @@ def rounds(root: Path | None = None) -> int:
                 by_line[line_family or "-"] = by_line.get(line_family or "-", 0) + 1
         print(f"  blockers without by=, by (review line): {_kind_text(by_line)}")
     # #311: blocking findings of round >= 2 on lines unchanged since round 1 (`at=`)
-    old = _blocks_since_round1(root)
+    old = _blocks_since_round1(root, allowed)
     print(f"  old-code blocks (rounds >= 2): {_old_line(old)}")
     if "not_read" not in old:
         for rnd, c in sorted(old["per_round"].items()):
@@ -1961,16 +2183,23 @@ def rounds(root: Path | None = None) -> int:
         for work, c in sorted(old["per_work"].items()):
             print(f"    {work}: {_old_line(c)}")
     # #318: what round 1, 2, 3 and >= 4 still find, against what they cost
-    steps = rounds_by_number(root, old)
+    steps = rounds_by_number(root, old, allowed=allowed)
     for phase, name in (("code", "code reviews"), ("plan", "plan reviews")):
         print(f"  by round — {name} over {steps['works'][phase]} works (blockers: median per work and round):")
         print(f"    {'round':<6} {'blockers':>8} {'blocked works':>16} {'unchanged since r1':>20}  cost")
         for step, c in steps[phase].items():
             b = c["blockers_median"]
-            blockers = "—" if b is None else b if isinstance(b, str) else f"{b:g}"
+            blockers_s = "—" if b is None else b if isinstance(b, str) else f"{b:g}"
             hit, of = c["blocked"]
             blocked = f"{hit}/{of}" + (f" ({round(100 * hit / of)} %)" if of else "")
-            print(f"    {step:<6} {blockers:>8} {blocked:>16} {c['unchanged']:>20}  {_cost_text(c['cost'])}")
+            print(f"    {step:<6} {blockers_s:>8} {blocked:>16} {c['unchanged']:>20}  {_cost_text(c['cost'])}")
+    if sizes["count"]:
+        print(f"  review sizes (SIZE lines): n={sizes['count']}, "
+              f"median {_num(sizes['lines_median'])} lines ({sizes['lines_total']:,} total), "
+              f"median {_num(sizes['files_median'])} files")
+    if exceptions["count"]:
+        print(f"  review exceptions (REVIEW-EXCEPTION): {exceptions['count']} "
+              f"across {len(exceptions['works'])} work(s)")
     n = len(rnds)
     lvl = _level(n, True, False, _N_THRESHOLD)
     for line in _compliance_text(compliance_table(root)):
@@ -3196,11 +3425,12 @@ def _token_text(tok: dict) -> str:
 
 
 def flow(root: Path | None = None, *, issue: int | None = None, as_json: bool = False,
-         follow_up_days: int = _FOLLOW_UP_DAYS) -> int:
+         follow_up_days: int = _FOLLOW_UP_DAYS, items: list[dict] | None = None) -> int:
     import json  # noqa: PLC0415
 
     root = root or Path.cwd()
-    items = flow_items(root, issue=issue, follow_up_days=follow_up_days)
+    if items is None or issue is not None or follow_up_days != _FOLLOW_UP_DAYS:
+        items = flow_items(root, issue=issue, follow_up_days=follow_up_days)
     if as_json:
         def _plain(o):
             return o.isoformat() if isinstance(o, datetime) else str(o)
@@ -3260,10 +3490,12 @@ def _sum_measure(items: list[dict], key: str) -> dict:
                         "measured" if qualities == {"measured"} and len(present) == len(items) else "estimated")}
 
 
-def losses_table(root: Path, *, days: int = _LOSS_DAYS, now: datetime | None = None) -> dict:
+def losses_table(root: Path, *, days: int = _LOSS_DAYS, now: datetime | None = None,
+                 items: list[dict] | None = None) -> dict:
     now = now or datetime.now(timezone.utc)
     since = now - timedelta(days=days)
-    items = [it for it in flow_items(root, now=now)
+    base_items = flow_items(root, now=now) if items is None else items
+    items = [it for it in base_items
              if (it["start"]["value"] or it["merged"]["value"] or now) >= since]
     tokens: dict[str, int] = {}
     with_tokens = [it["tokens"] for it in items if it["tokens"]["value"]]
@@ -3297,11 +3529,12 @@ def losses_confidence(t: dict) -> str:
     return confidence(n, sample_biased=n < t["issues"])
 
 
-def losses(root: Path | None = None, *, days: int = _LOSS_DAYS, as_json: bool = False) -> int:
+def losses(root: Path | None = None, *, days: int = _LOSS_DAYS, as_json: bool = False,
+           items: list[dict] | None = None) -> int:
     import json  # noqa: PLC0415
 
     root = root or Path.cwd()
-    t = losses_table(root, days=days)
+    t = losses_table(root, days=days) if items is None else losses_table(root, days=days, items=items)
     if as_json:
         print(json.dumps(t, indent=2))
         return 0
@@ -3421,10 +3654,10 @@ def _num(v) -> str:
 
 
 def works(root: Path | None = None, window: tuple[datetime, datetime] | None = None, *,
-          as_json: bool = False) -> int:
+          as_json: bool = False, items: list[dict] | None = None) -> int:
     import json  # noqa: PLC0415
     root = root or Path.cwd()
-    t = works_table(root, *(window or _ALL_TIME))
+    t = works_table(root, *(window or _ALL_TIME)) if items is None else works_table(root, *(window or _ALL_TIME), items=items)
     if window:  # only in a window: without one every fix of the whole history would be blamed
         t["regression_suspicion"] = regression_suspicion(root, *window)
     if as_json:
@@ -3666,10 +3899,10 @@ def _cell_text(c: dict) -> str:
 
 
 def size(root: Path | None = None, window: tuple[datetime, datetime] | None = None, *,
-         as_json: bool = False) -> int:
+         as_json: bool = False, items: list[dict] | None = None) -> int:
     import json  # noqa: PLC0415
     root = root or Path.cwd()
-    t = size_table(root, *(window or _ALL_TIME))
+    t = size_table(root, *(window or _ALL_TIME)) if items is None else size_table(root, *(window or _ALL_TIME), items=items)
     if as_json:
         print(json.dumps(t, default=str, sort_keys=True))
         return 0
@@ -4528,6 +4761,7 @@ def nodes(root: Path | None = None, *, days: int = _NODE_DAYS, as_json: bool = F
 
 def report() -> int:
     print("=== process KPI cockpit (read-only) ===\n")
+    items = flow_items(ROOT)
     cost(None)
     print()
     cfr(None)
@@ -4536,19 +4770,19 @@ def report() -> int:
     print()
     share()
     print()
-    flow()
+    flow(items=items)
     print()
-    losses()
+    losses(items=items)
     print()
     nodes()
     print()
-    baseline()
+    baseline(items=items)
     print()
-    works()
+    works(items=items)
     print()
     load()
     print()
-    size()
+    size(items=items)
     return 0
 
 
@@ -4559,6 +4793,7 @@ def main() -> int:
     k.add_argument("--transcripts")
     k.add_argument("--issue", type=int,
                    help="one issue's dispatched sessions (policy `transcripts`)")
+    k.add_argument("--json", action="store_true")
     c = sub.add_parser("cfr")
     c.add_argument("--branch")
     cl = sub.add_parser("clusters")
@@ -4569,7 +4804,10 @@ def main() -> int:
                     help="minimum fixes to call it a cluster (default 3)")
     sub.add_parser("models")
     sub.add_parser("execution")
-    sub.add_parser("rounds")
+    rd = sub.add_parser("rounds")
+    rd.add_argument("--window", type=_window, metavar="SINCE:UNTIL",
+                    help="filter to works merged in a date window (UNTIL exclusive)")
+    rd.add_argument("--json", action="store_true")
     bl = sub.add_parser("baseline")
     bl.add_argument("--window", type=_window, action="append", metavar="SINCE:UNTIL",
                     help="a date window (UNTIL exclusive; repeat once to compare)")
@@ -4634,7 +4872,7 @@ def main() -> int:
     if args.cmd == "findings":
         return findings(min_works=args.min_works, as_json=args.json)
     if args.cmd == "rounds":
-        return rounds()
+        return rounds(window=args.window, as_json=args.json)
     if args.cmd == "share":
         return share(args.weeks)
     if args.cmd == "train-phases":
@@ -4656,7 +4894,7 @@ def main() -> int:
         _print_recorded_costs(ROOT, args.issue)
         return 0
     if args.cmd == "cost":
-        return cost(args.transcripts)
+        return cost(args.transcripts, as_json=args.json)
     if args.cmd == "cfr":
         return cfr(args.branch)
     if args.cmd == "clusters":

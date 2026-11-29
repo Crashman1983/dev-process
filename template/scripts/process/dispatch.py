@@ -1613,6 +1613,11 @@ OUTPUT_TOKENS = re.compile(r'"output_tokens":\s*(\d+)')
 # none of them — then they read as not measured, never as zero)
 TOKEN_FIELDS = ("output_tokens", "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 USAGE_TOKENS = re.compile(r'"(' + "|".join(TOKEN_FIELDS) + r')":\s*(\d+)')
+_EXTRA_USAGE_KEYS = ("prompt_tokens", "completion_tokens", "cached_input_tokens", "cached_tokens")
+_USAGE_LINE_RE = re.compile(r'"(' + "|".join((*TOKEN_FIELDS, *_EXTRA_USAGE_KEYS)) + r')":\s*\d+')
+_SKIPPED_DETAIL_DICTS = frozenset({"prompt_tokens_details", "completion_tokens_details"})
+_USAGE_CACHE: dict[tuple[str, int, int], tuple[list[tuple], list[float | None]]] = {}
+_USAGE_CACHE_MAX = 2048
 
 
 Windows = list[list[float | None]] | None  # [[start, end|None], …]; None: no time bound
@@ -1704,18 +1709,26 @@ def _token_state(root: Path, issue: int | None, *, every: bool) -> tuple[str | N
 def _sources_state(pattern: str, sources: list[dict]) -> tuple[str | None, tuple | None]:
     """(reason, `_coverage` tuple or None) of the transcripts the sources name — the
     wording `token_reason` documents, for an issue's sessions or one phase's stretch."""
+    reason, coverage, _compactions = _sources_state_detail(pattern, sources)
+    return reason, coverage
+
+
+def _sources_state_detail(pattern: str, sources: list[dict]) -> tuple[str | None, tuple | None, int | None]:
+    """Like `_sources_state`, also returning counted `compact_boundary` events within the
+    sources' windows (None when nothing was measured — v2.105 P5.1)."""
     if not sources:
-        return "no-record", None
+        return "no-record", None, None
     files, missing = _source_files(pattern, sources)
     remote = any(src["remote"] for src in sources)
     if not files:
-        return (f"no-files:{pattern}" if missing or not remote else "remote"), None
-    coverage = _coverage(files)
+        return (f"no-files:{pattern}" if missing or not remote else "remote"), None, None
+    compactions: list[int] = []
+    coverage = _coverage(files, compactions=compactions)
     if not coverage[1]:  # files found, but no line in any window: nothing was measured
-        return (f"no-files:{pattern}" if missing or not remote else "remote"), None
+        return (f"no-files:{pattern}" if missing or not remote else "remote"), None, None
     gaps = [*(["remote"] if remote else []), *([f"no-files:{pattern}"] if missing else []),
             *(["unknown"] if coverage[4] else [])]
-    return (f"partial: {', '.join(gaps)}" if gaps else None), coverage
+    return (f"partial: {', '.join(gaps)}" if gaps else None), coverage, len(compactions)
 
 
 UNKNOWN_MODEL = "model not recorded"
@@ -1752,9 +1765,14 @@ def issue_token_usage(root: Path, issue: int) -> tuple[dict[str, int], int] | No
 SKIPPED_USAGE = ("total_token_usage", "toolUseResult")
 
 
+def _is_nonneg_int(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
 def _usage_events(data: object) -> list[dict[str, int]]:
     """The usage events of one parsed transcript line: every JSON object that
-    carries a TOKEN_FIELDS count, with the fields it carries."""
+    carries token counts, normalized to TOKEN_FIELDS without double-counting
+    OpenAI/Codex cached input or reasoning output tokens (v2.105 P5.1 M6)."""
     events: list[dict[str, int]] = []
     stack = [data]
     while stack:
@@ -1766,10 +1784,29 @@ def _usage_events(data: object) -> list[dict[str, int]]:
             # subagent's own transcript already counts it, under its model
             node = {k: v for k, v in node.items() if k not in SKIPPED_USAGE}
             got = {k: v for k, v in node.items()
-                   if k in TOKEN_FIELDS and isinstance(v, int) and not isinstance(v, bool)}
+                   if k in TOKEN_FIELDS and _is_nonneg_int(v)}
+            if "input_tokens" not in got and _is_nonneg_int(node.get("prompt_tokens")):
+                got["input_tokens"] = node["prompt_tokens"]
+            if "output_tokens" not in got and _is_nonneg_int(node.get("completion_tokens")):
+                got["output_tokens"] = node["completion_tokens"]
+            # In OpenAI/Codex JSONL, input_tokens/prompt_tokens already include cached tokens
+            # and output_tokens/completion_tokens already include reasoning tokens. Subtract
+            # cached into cache_read_input_tokens so sum(u.values()) never double-counts, and
+            # never add reasoning_output_tokens into the summed dict (M6).
+            if "cache_read_input_tokens" not in got:
+                cached = node.get("cached_input_tokens")
+                if not _is_nonneg_int(cached):
+                    pdet = node.get("prompt_tokens_details")
+                    cached = pdet.get("cached_tokens") if isinstance(pdet, dict) else None
+                if _is_nonneg_int(cached):
+                    got["cache_read_input_tokens"] = cached
+                    if "input_tokens" in got:
+                        got["input_tokens"] = max(0, got["input_tokens"] - cached)
             if got:
                 events.append(got)
-            stack.extend(node.values())
+            # Skip *_details subdicts so nested cached_tokens/reasoning_tokens are not
+            # walked and emitted a second time (M6).
+            stack.extend(v for k, v in node.items() if k not in _SKIPPED_DETAIL_DICTS)
         elif isinstance(node, list):
             stack.extend(node)
     return events
@@ -1790,7 +1827,66 @@ def _in_windows(t: float, windows: list) -> bool:
     return any(start <= t < (math.inf if end is None else end) for start, end in windows)
 
 
-def _transcript_usage(files: set[str] | dict[str, Windows], kept: set[str] | None = None,
+def _parse_transcript_file(f: str) -> tuple[list[tuple], list[float | None]] | None:
+    """Parse one transcript JSONL into `(usage_rows, compact_timestamps)`, cached per
+    process by `(realpath, mtime_ns, size)` (v2.105 P5.1). Returns None on OSError."""
+    try:
+        st = os.stat(f)
+        key = (os.path.realpath(f), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    cached = _USAGE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        text = Path(f).read_text(errors="ignore")
+    except OSError:
+        return None
+    usage_rows: list[tuple] = []
+    compact_ts: list[float | None] = []
+    for n_line, line in enumerate(text.splitlines()):
+        # Handle Claude Code `compact_boundary` in its own branch BEFORE usage/unstamped/kept
+        # so an unstamped compaction event neither marks tokens partial nor inflates sessions (M6).
+        if '"compact_boundary"' in line:
+            try:
+                cdata = json.loads(line)
+            except ValueError:
+                cdata = None
+            if (isinstance(cdata, dict) and cdata.get("type") == "system"
+                    and cdata.get("subtype") == "compact_boundary"):
+                compact_ts.append(_timestamp(cdata.get("timestamp")))
+                continue
+        if not _USAGE_LINE_RE.search(line):
+            continue
+        try:
+            data = json.loads(line)
+        except ValueError:
+            data = None
+        if data is None:
+            usage: dict[str, int] = {}
+            for field, n in USAGE_TOKENS.findall(line):
+                usage[field] = usage.get(field, 0) + int(n)
+            if not usage:
+                continue
+            usage_rows.append(("opaque", n_line, None, None, None, UNKNOWN_MODEL, [usage]))
+            continue
+        t = _timestamp(data.get("timestamp")) if isinstance(data, dict) else None
+        message = data.get("message") if isinstance(data, dict) else None
+        model = message.get("model") if isinstance(message, dict) else None
+        if not (isinstance(model, str) and model and not model.startswith("<")):
+            top_model = data.get("model") if isinstance(data, dict) else None
+            model = top_model if (isinstance(top_model, str) and top_model and not top_model.startswith("<")) else UNKNOWN_MODEL
+        mid = message.get("id") if isinstance(message, dict) else None
+        req_id = data.get("requestId") if isinstance(data, dict) else None
+        usage_rows.append(("json", n_line, t, mid if isinstance(mid, str) else None, req_id, model, _usage_events(data)))
+    if len(_USAGE_CACHE) >= _USAGE_CACHE_MAX:
+        _USAGE_CACHE.clear()
+    _USAGE_CACHE[key] = (usage_rows, compact_ts)
+    return usage_rows, compact_ts
+
+
+def _transcript_usage(files: set[str] | dict[str, Windows], kept: set[str] | None = None, *,
+                      compactions: list[int] | None = None,
                       ) -> tuple[list[tuple[str, dict[str, int], bool]], int]:
     """([(model, usage, opaque)] per usage event, unknown sources) — the one
     reading of the transcripts' token counts. Claude Code writes one
@@ -1803,7 +1899,8 @@ def _transcript_usage(files: set[str] | dict[str, Windows], kept: set[str] | Non
     `files` may map each file to its time windows: a line stamped outside
     them is not read; a line without a stamp is, and its message counts as an
     unknown source beside the unreadable transcripts. `kept` collects the
-    files a counted line came from."""
+    files a counted line came from. `compactions`, when given, receives `1` per
+    counted `compact_boundary` event without affecting `unstamped` or `kept`."""
     windows_of = files if isinstance(files, dict) else dict.fromkeys(files)
     events: list[tuple[str, dict[str, int], bool]] = []
     unreadable = 0
@@ -1811,49 +1908,36 @@ def _transcript_usage(files: set[str] | dict[str, Windows], kept: set[str] | Non
     messages: dict[tuple[str, object], tuple[str, dict[str, int]]] = {}
     for f in sorted(windows_of):
         windows = windows_of[f]
-        try:
-            text = Path(f).read_text(errors="ignore")
-        except OSError:
+        parsed = _parse_transcript_file(f)
+        if parsed is None:
             unreadable += 1
             continue
-        for n_line, line in enumerate(text.splitlines()):
-            if not USAGE_TOKENS.search(line):
-                continue
-            try:
-                data = json.loads(line)
-            except ValueError:
-                data = None
-            if windows is not None and data is not None:
-                t = _timestamp(data.get("timestamp")) if isinstance(data, dict) else None
+        usage_rows, compact_ts = parsed
+        if compactions is not None:
+            for ct in compact_ts:
+                if windows is None or ct is None or _in_windows(ct, windows):
+                    compactions.append(1)
+        for kind, n_line, t, mid, req_id, model, evs in usage_rows:
+            if windows is not None and kind == "json":
                 if t is None:
-                    message = data.get("message") if isinstance(data, dict) else None
-                    mid = message.get("id") if isinstance(message, dict) else None
-                    unstamped.add((mid, data.get("requestId")) if isinstance(mid, str) else (f, n_line))
+                    unstamped.add((mid, req_id) if mid is not None else (f, n_line))
                 elif not _in_windows(t, windows):
                     continue
             if kept is not None:
                 kept.add(f)
-            if data is None:
-                usage: dict[str, int] = {}
-                for field, n in USAGE_TOKENS.findall(line):
-                    usage[field] = usage.get(field, 0) + int(n)
-                events.append((UNKNOWN_MODEL, usage, True))
+            if kind == "opaque":
+                events.append((UNKNOWN_MODEL, dict(evs[0]), True))
                 continue
-            message = data.get("message") if isinstance(data, dict) else None
-            model = message.get("model") if isinstance(message, dict) else None
-            if not (isinstance(model, str) and model and not model.startswith("<")):
-                model = UNKNOWN_MODEL
-            mid = message.get("id") if isinstance(message, dict) else None
-            if isinstance(mid, str):
-                key = (mid, data.get("requestId"))
+            if mid is not None:
+                key = (mid, req_id)
                 seen, merged = messages.setdefault(key, (model, {}))
                 if seen == UNKNOWN_MODEL and model != UNKNOWN_MODEL:  # any line may name it
                     messages[key] = (model, merged)
-                for event in _usage_events(data):
+                for event in evs:
                     for field, n in event.items():
                         merged[field] = max(merged.get(field, 0), n)
                 continue
-            events += [(model, event, False) for event in _usage_events(data)]
+            events += [(model, dict(event), False) for event in evs]
     events += [(model, merged, False) for model, merged in messages.values() if merged]
     return events, unreadable + len(unstamped)
 
@@ -1876,9 +1960,10 @@ def issue_token_coverage(root: Path, issue: int) -> tuple[dict[str, int], int, d
     return _coverage(files) if files else None
 
 
-def _coverage(files: dict[str, Windows]) -> tuple[dict[str, int], int, dict[str, int], int, int]:
+def _coverage(files: dict[str, Windows], *,
+              compactions: list[int] | None = None) -> tuple[dict[str, int], int, dict[str, int], int, int]:
     kept: set[str] = set()
-    events, unknown = _transcript_usage(files, kept)
+    events, unknown = _transcript_usage(files, kept, compactions=compactions)
     totals: dict[str, int] = {}
     covered: dict[str, int] = {}
     for _model, usage, opaque in events:
@@ -2084,15 +2169,22 @@ class PhaseCost(NamedTuple):
     reason: str | None  # `token_reason`'s wording; None when fully measured
 
 
-def phase_costs(root: Path, issue: int, branch: str, now: float | None = None) -> list[PhaseCost] | None:
-    """Wall time and tokens per phase of `issue` on `branch` (v2.94 E2), one row per
-    phase in the order it first started: the phase history's windows cut at its `starts`,
-    each stretch running to the next start or the window's end (an open window: `now`
-    for the wall time, unbounded for the tokens, as `tokens_line` reads it). A window
-    whose first start is not its own start — a history an older version wrote without
-    `starts` — gives one row `all` over every window instead of a wrong split. The
-    tokens go through `_coverage`, the reason through the wording `token_reason` owns.
-    None when the branch has no phase record of the issue (no dispatch chain)."""
+class PhaseUsageDetail(NamedTuple):
+    phase: str
+    wall_seconds: int
+    tokens: int | None
+    reason: str | None
+    input_tokens: int | None
+    cache_read: int | None
+    cache_write: int | None
+    compactions: int | None
+
+
+def phase_usage_details(root: Path, issue: int, branch: str,
+                        now: float | None = None) -> list[PhaseUsageDetail] | None:
+    """Single-pass per-phase wall time, output/input/cache token breakdown and compaction
+    count of `issue` on `branch` (v2.105 P5.1 N3). Returns None when the branch has no
+    phase record of the issue."""
     history = _load_json_dict(common_dir(root) / DISPATCH_DIR / "phases" / f"{issue}.json")
     branches = history.get("branches") if isinstance(history.get("branches"), dict) else {}
     if not isinstance(branches.get(branch), dict):
@@ -2111,16 +2203,63 @@ def phase_costs(root: Path, issue: int, branch: str, now: float | None = None) -
         for i, (phase, at) in enumerate(inside):
             stretches.setdefault(phase, []).append([at, inside[i + 1][1] if i + 1 < len(inside) else w1])
     pattern = transcripts_pattern(root)
-    out: list[PhaseCost] = []
+    out: list[PhaseUsageDetail] = []
     for phase, spans in stretches.items():
         wall = sum((now if end is None else end) - start for start, end in spans)
         if pattern is None:
-            reason, coverage = "not-configured", None
+            reason, coverage, comp = "not-configured", None, None
         else:
-            reason, coverage = _sources_state(pattern, [{"worktrees": entry["worktrees"], "windows": spans,
-                                                         "remote": entry["remote"]}])
-        out.append(PhaseCost(phase, max(0, int(wall)),
-                             None if coverage is None else coverage[0].get("output_tokens", 0), reason))
+            reason, coverage, comp = _sources_state_detail(
+                pattern, [{"worktrees": entry["worktrees"], "windows": spans, "remote": entry["remote"]}])
+        if coverage is None:
+            out.append(PhaseUsageDetail(phase, max(0, int(wall)), None, reason, None, None, None, None))
+        else:
+            totals = coverage[0]
+            out.append(PhaseUsageDetail(
+                phase, max(0, int(wall)),
+                totals.get("output_tokens", 0), reason,
+                totals.get("input_tokens"),
+                totals.get("cache_read_input_tokens"),
+                totals.get("cache_creation_input_tokens"),
+                comp,
+            ))
+    return out
+
+
+def phase_costs(root: Path, issue: int, branch: str, now: float | None = None) -> list[PhaseCost] | None:
+    """Wall time and tokens per phase of `issue` on `branch` (v2.94 E2), one row per
+    phase in the order it first started — 4-tuple PhaseCost preserved for compatibility."""
+    details = phase_usage_details(root, issue, branch, now=now)
+    if details is None:
+        return None
+    return [PhaseCost(d.phase, d.wall_seconds, d.tokens, d.reason) for d in details]
+
+
+def load_pricing(root: Path) -> dict[str, dict[str, float]]:
+    """Optional USD-per-1M-tokens pricing map merged from `model-policy*.local.json`
+    (and base policy files if ever present). Invalid entries are skipped safely."""
+    out: dict[str, dict[str, float]] = {}
+    for rel in (POLICY, CODEX_POLICY, CODEX_LOCAL_POLICY, LOCAL_POLICY):
+        p = root / rel
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        pricing = data.get("pricing") if isinstance(data, dict) else None
+        if not isinstance(pricing, dict):
+            continue
+        for model_key, rates in pricing.items():
+            if not isinstance(model_key, str) or not model_key.strip() or not isinstance(rates, dict):
+                continue
+            clean: dict[str, float] = {}
+            for k in ("input", "cache_read", "cache_write", "output"):
+                v = rates.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0:
+                    clean[k] = float(v)
+            if clean:
+                out[model_key.strip()] = clean
     return out
 
 

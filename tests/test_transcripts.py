@@ -577,3 +577,83 @@ def test_phase_costs_name_why_tokens_are_not_measured_and_none_without_a_record(
     (out / "docs/process/model-policy.local.json").write_text(json.dumps({"transcripts": "{worktree}/t/*.jsonl"}))
     (cost,) = d.phase_costs(out, 7, "7-w")
     assert cost.tokens is None and cost.reason == "no-files:{worktree}/t/*.jsonl"
+
+
+# --- v2.105 P5.1: OpenAI/Codex normalization, compact_boundary & transcript cache ---
+
+def test_p51_openai_and_codex_usage_normalized_without_double_counting(render, tmp_path):
+    """P5.1 (r1 M6): OpenAI/Codex `cached_input_tokens`, `prompt_tokens_details.cached_tokens`,
+    and `reasoning_output_tokens` are normalized to TOKEN_FIELDS without double-counting,
+    and `*_details` subdicts are never walked/emitted a second time."""
+    out, records = _setup(render, tmp_path, "{worktree}/t/*.jsonl")
+    d = _load_dispatch(out)
+    wt, t0 = tmp_path / "wt", 1_800_000_000
+    _phase(d, out, "7-w", 7, t0, wt=wt, phase="execute")
+    d._close_window(records / "phases", 7, "7-w", t0 + 100)
+    ts = "2027-01-15T08:00:10Z"
+    # Codex format: input_tokens=1000 includes cached_input_tokens=800; output_tokens=200 includes reasoning=120
+    codex_line = json.dumps({
+        "timestamp": ts, "model": "gpt-6-sol",
+        "info": {"last_token_usage": {
+            "input_tokens": 1000, "cached_input_tokens": 800,
+            "output_tokens": 200, "reasoning_output_tokens": 120,
+        }},
+    })
+    # OpenAI chat-completions format: prompt_tokens=500 includes prompt_tokens_details.cached_tokens=300
+    openai_line = json.dumps({
+        "timestamp": ts, "model": "gpt-6-sol",
+        "usage": {
+            "prompt_tokens": 500, "completion_tokens": 100,
+            "prompt_tokens_details": {"cached_tokens": 300},
+            "completion_tokens_details": {"reasoning_tokens": 40},
+        },
+    })
+    _write(wt / "t" / "s.jsonl", codex_line + "\n", openai_line + "\n")
+    # _usage_events must emit 1 event per line (never a 2nd from *_details)
+    assert d._usage_events(json.loads(codex_line)) == [
+        {"input_tokens": 200, "output_tokens": 200, "cache_read_input_tokens": 800}]
+    assert d._usage_events(json.loads(openai_line)) == [
+        {"input_tokens": 200, "output_tokens": 100, "cache_read_input_tokens": 300}]
+    # Total across both: input=400, cache_read=1100, output=300 -> sum=1800 (== 1000+200 + 500+100)
+    usage, sessions = d.issue_token_usage(out, 7)
+    assert sessions == 1
+    assert usage == {"input_tokens": 400, "cache_read_input_tokens": 1100, "output_tokens": 300}
+    assert sum(usage.values()) == 1800
+
+
+def test_p51_compact_boundary_counts_compactions_without_contaminating_unstamped_or_sessions(render, tmp_path):
+    """P5.1 (r1 M6): Claude Code `compact_boundary` events count in `phase_usage_details()`
+    respecting time windows, and an unstamped compaction event neither marks tokens partial
+    nor inflates sessions on a usage-free file."""
+    out, records = _setup(render, tmp_path, "{worktree}/t/*.jsonl")
+    d = _load_dispatch(out)
+    wt, t0 = tmp_path / "wt", 1_800_000_000
+    _phase(d, out, "7-w", 7, t0, wt=wt, phase="execute")
+    d._close_window(records / "phases", 7, "7-w", t0 + 200)
+    import datetime as dt
+    iso = lambda s: dt.datetime.fromtimestamp(s, tz=dt.timezone.utc).isoformat().replace("+00:00", "Z")  # noqa: E731
+    # Main file with 1 usage event + 1 in-window compaction + 1 out-of-window compaction
+    _write(
+        wt / "t" / "main.jsonl",
+        json.dumps({"timestamp": iso(t0 + 10), "message": {"id": "m1", "model": "claude-opus-5",
+                    "usage": {"input_tokens": 500, "cache_read_input_tokens": 4000,
+                              "cache_creation_input_tokens": 300, "output_tokens": 50}}, "requestId": "r1"}) + "\n",
+        json.dumps({"type": "system", "subtype": "compact_boundary", "timestamp": iso(t0 + 50)}) + "\n",
+        json.dumps({"type": "system", "subtype": "compact_boundary", "timestamp": iso(t0 + 500)}) + "\n",
+    )
+    # Second file with ONLY an unstamped compact_boundary (no usage lines): must NOT inflate sessions or mark partial!
+    _write(
+        wt / "t" / "compaction-only.jsonl",
+        json.dumps({"type": "system", "subtype": "compact_boundary"}) + "\n",
+    )
+    (detail,) = d.phase_usage_details(out, 7, "7-w")
+    assert detail.phase == "execute"
+    assert detail.tokens == 50
+    assert detail.input_tokens == 500
+    assert detail.cache_read == 4000
+    assert detail.cache_write == 300
+    assert detail.compactions == 2  # 1 in-window stamped + 1 unstamped (out-of-window excluded)
+    assert detail.reason is None, f"unstamped compact_boundary must not mark partial: {detail.reason}"
+    # Sessions must still be 1 (compaction-only file has no usage lines)
+    assert "over 1 sessions" in d.tokens_line(out, 7) and "partial" not in d.tokens_line(out, 7)
+

@@ -177,3 +177,33 @@ def test_release_parser_has_one_owner(render, tmp_path):
     assert pg.answers_release("_commit: v2.9.1.post2.dev0+gabc\n") is None
     kpis = (out / "scripts/process/process_kpis.py").read_text(encoding="utf-8")
     assert "from process_git import answers_release" in kpis and "_RELEASE_TAG" not in kpis
+
+
+def test_p53_cost_reports_startup_always_on_on_demand_commands_and_phase_budgets(render, tmp_path):
+    """P5.3: `process_context.py --cost` exposes additive `startup_always_on`,
+    `on_demand_commands`, and `phase_budgets` identical with and without `--all`,
+    without altering legacy keys."""
+    out = render(tmp_path, {"project_name": "d"})
+    _repo(out)
+    cmds = out / "docs/process/commands"
+    cmds.mkdir(parents=True, exist_ok=True)
+    (cmds / "plan.local.md").write_text("overlay-of: .claude/commands/plan.md\n\nextra guidance\n", encoding="utf-8")
+    _commit(out, "base")
+
+    scoped = _cost(out)
+    unscoped = _cost(out, "--all")
+    assert scoped == unscoped
+    # Always-on startup equals harness root anchor without double-counting kernel or commands
+    assert scoped["startup_always_on"]["harnesses"]["claude"] == scoped["entry_load"]["harnesses"]["claude"]
+    assert scoped["startup_always_on"]["harnesses"]["claude"]["tokens"] < scoped["session_start_estimate_tokens"]
+    # On-demand commands list each command individually and include matching command overlay
+    od = scoped["on_demand_commands"]
+    assert od["total"] == scoped["mandatory"]["commands"]
+    assert "plan" in od["by_command"] and "overlay" in od["by_command"]["plan"]
+    assert od["by_command"]["plan"]["total_tokens"] == (
+        od["by_command"]["plan"]["tokens"] + od["by_command"]["plan"]["overlay"]["tokens"])
+    # Phase budgets cover all 6 phases with non-zero realistic token counts
+    pb = scoped["phase_budgets"]
+    assert set(pb) == {"session_start", "rehydrate", "plan", "execute", "review", "steward"}
+    assert all(v["tokens"] > 0 and v["files"] for v in pb.values()), pb
+    assert pb["plan"]["tokens"] < scoped["session_start_estimate_tokens"]

@@ -413,6 +413,69 @@ def context_cost(root: Path, ctx: dict, *, trend: bool = False) -> dict:
         load["subtree_anchors"] = {"files": None, "tokens": None, "lines": None,
                                    "paths": [], "missing": why}
     report["entry_load"] = load
+    # P5.3 (v2.105): realistic always-on startup, per-command on-demand costs, and per-phase
+    # budgets — strictly additive alongside the legacy `mandatory`/`session_start_estimate_tokens`
+    # keys, and computed over the unscoped context so `--cost` == `--all --cost`.
+    cmd_overlays = load["overlays"]["commands"].get("by_command", {})
+    by_command: dict[str, dict] = {}
+    cmd_paths = sorted(p for p in tree if p.rpartition("/")[0] in COMMAND_DIRS and p.endswith(".md"))
+    for rel in cmd_paths:
+        stem = Path(rel).name
+        name = stem[:-len(".prompt.md")] if stem.endswith(".prompt.md") else stem[:-len(".md")]
+        base = _size([_read(root / rel)])
+        ov = cmd_overlays.get(name)
+        entry_c: dict = {"file": rel, "tokens": base["tokens"], "lines": base["lines"],
+                         "total_tokens": base["tokens"] + (ov["tokens"] if ov else 0)}
+        if ov:
+            entry_c["overlay"] = ov
+        # Keep the primary harness command (`.claude/commands/` before `.github/prompts/`) if both exist
+        if name not in by_command:
+            by_command[name] = entry_c
+        else:
+            by_command[rel] = entry_c
+    report["startup_always_on"] = {
+        "harnesses": dict(load["harnesses"]),
+        "subtree_anchors": {k: load["subtree_anchors"][k] for k in ("files", "tokens", "lines")},
+    }
+    report["on_demand_commands"] = {
+        "total": _tokens(mandatory["commands"]),
+        "by_command": by_command,
+    }
+    primary_harness = next((h for h in ("claude", "agents_md", "copilot") if h in load["harnesses"]), None)
+    anchor_files = list(_entry_files(tree)["harnesses"].get(primary_harness, ())) if primary_harness else []
+
+    def _cmd_files(cmd_name: str) -> list[str]:
+        c = by_command.get(cmd_name)
+        if not c:
+            return []
+        out_f = [c["file"]]
+        if "overlay" in c:
+            out_f.append(c["overlay"]["file"])
+        return out_f
+
+    def _existing(rels: list[str]) -> list[str]:
+        seen_f: list[str] = []
+        for r in rels:
+            if r and r not in seen_f and (root / r).is_file():
+                seen_f.append(r)
+        return seen_f
+
+    def _budget(rels: list[str]) -> dict:
+        fs = _existing(rels)
+        sz = _size([_read(root / r) for r in fs])
+        return {"files": fs, "tokens": sz["tokens"], "lines": sz["lines"]}
+
+    state_and_journal = [f for f in (ctx.get("state_file"), ctx.get("latest_journal")) if f]
+    report["phase_budgets"] = {
+        "session_start": _budget([*anchor_files, *_cmd_files("prime")]),
+        "rehydrate": _budget([*anchor_files, *_cmd_files("prime"), *state_and_journal]),
+        "plan": _budget([*anchor_files, *_cmd_files("plan"), "docs/process/plan.md"]),
+        "execute": _budget([*anchor_files, *_cmd_files("execute"), "docs/process/testing.md"]),
+        "review": _budget([*anchor_files, *_cmd_files("review"),
+                           "docs/process/review-checklist.md",
+                           "docs/process/verification-independence.md"]),
+        "steward": _budget([*anchor_files, "docs/process/tower.md", "docs/process/train.md"]),
+    }
     groups = {**mandatory, **available}
     everything = sorted({p for ps in groups.values() for p in ps if p.is_file()},
                         key=lambda p: -len(_read(p)))
