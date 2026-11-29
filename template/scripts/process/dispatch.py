@@ -898,7 +898,7 @@ def forget_branch(root: Path, branch: str) -> None:
             continue
         own = rec["branch"] == branch
         if own or (rec.get("state") != "remote" and _record_issue(rec) in done):
-            if rec.get("tmux_window"):
+            if rec.get("tmux_window") and rec.get("state") != "gone":
                 _tmux("kill-window", "-t", rec["tmux_window"])
             try:
                 _record_path(root, rec["branch"]).unlink()
@@ -3132,7 +3132,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                 return 1
         rec.update({"pid": proc.pid, "pid_start": _proc_start(proc.pid)})
         where = f"pid {proc.pid}"
-    prior = next((r for r in all_records if r.get("branch") == branch and not r.get("alive")), None)
+    prior = next((r for r in all_records if r.get("branch") == branch and r.get("state") == "dead"), None)
     if prior and prior.get("tmux_window") and prior.get("tmux_window") != rec.get("tmux_window"):
         _tmux("kill-window", "-t", prior["tmux_window"])
     _write_record(root, branch, rec)
@@ -3522,7 +3522,7 @@ def stop(root: Path, branch: str, *, force: bool, keep_report: bool = False) -> 
               "not stopped, record kept", file=sys.stderr)
         return 3
     if rec["state"] != "live":
-        if rec.get("tmux_window"):
+        if rec.get("tmux_window") and rec["state"] == "dead":
             _tmux("kill-window", "-t", rec["tmux_window"])
         print(f"dispatch: {branch} is {rec['state']} — record removed")
         p.unlink()
