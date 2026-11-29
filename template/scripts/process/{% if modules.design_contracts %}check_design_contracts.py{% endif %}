@@ -61,7 +61,8 @@ PLANS_ACTIVE = ".process-work/plans"
 SPECS_DIR = "specs"
 # legacy: a norm older than the registry (no ADR made it one, no independent GO
 # exists), registered so plans can declare it — one note, no further claims (#257)
-STATUSES = {"draft", "accepted", "legacy"}
+STATUSES = {"draft", "accepted", "legacy", "iterating"}
+_UNSEALED_STATUSES = frozenset({"legacy", "iterating"})
 _HASH_PIN = re.compile(r"^sha256:([0-9a-f]{64})$")
 # the seal a review verified is named, not scavenged: a review also carries the
 # review-artifact digest (64 hex) — grabbing any hex read that as "a different seal"
@@ -402,7 +403,7 @@ def _check_one(root: Path, path: Path, data: dict, citations: dict[str, set[str]
                         f"(pin sha256:{m.group(1)[:12]}…, file sha256:{actual[:12]}…) — an "
                         "amendment is deliberate: record its provenance in the contract, then re-pin")
     else:
-        if status != "legacy":  # the legacy note says it already
+        if status not in _UNSEALED_STATUSES:  # the legacy/iterating note says it already
             soft.append(f"{rel}: opaque pin {data['pin'].strip()!r} — drift is not machine-checked")
 
     # --- IDs: defined once, cited from something real ------------------------
@@ -410,7 +411,7 @@ def _check_one(root: Path, path: Path, data: dict, citations: dict[str, set[str]
     # a `DECISION` line quotes IDs, it defines none (the pin above still covers it)
     defined = {canonical(i, ids) for i in ids.findall(_without_decisions(text))}
     if not defined:
-        if status != "legacy":
+        if status not in _UNSEALED_STATUSES:
             soft.append(f"{rel}: contract defines no ID of the families {data['id_prefixes']} yet")
     seen: dict[str, list[str]] = {}
     for h in headings(raw):  # as rendered: none in a code block or a comment (#443)
@@ -437,6 +438,9 @@ def _check_one(root: Path, path: Path, data: dict, citations: dict[str, set[str]
     elif status == "legacy":
         soft.append(f"{rel}: {surface} is a legacy norm — registered so plans can declare it, "
                     "not machine-checked beyond the IDs plans cite")
+    elif status == "iterating":
+        soft.append(f"{rel}: {surface} is iterating — registered for active UI redesign; "
+                    "ADR, GO review and reference seal checks are deferred until accepted")
     else:
         for key, what in (("adr", "decision record"), ("review", "independent review")):
             val = data.get(key, "").strip() if isinstance(data.get(key), str) else ""
@@ -460,7 +464,7 @@ def _check_one(root: Path, path: Path, data: dict, citations: dict[str, set[str]
 
     # --- the reference: sealed boards -----------------------------------------
     ref = data.get("reference", "").strip() if isinstance(data.get("reference"), str) else ""
-    if ref:
+    if ref and status != "iterating":
         rdir = _inside(root, ref)
         if rdir is None or not rdir.is_dir():
             hard.append(f"{rel}: reference {ref!r} is not a directory in the repo")
@@ -485,7 +489,7 @@ def _check_one(root: Path, path: Path, data: dict, citations: dict[str, set[str]
 
     # Notes may cite older seals only when their sentence says historical.
     notes = _notes_text(path, data)
-    if notes:
+    if notes and status != "iterating":
         current = ""
         seal_path = _inside(root, ref + "/manifest.sha256") if ref else None
         if seal_path and seal_path.is_file():
@@ -1018,12 +1022,12 @@ class Round:
 
 
 def touched_rounds(root: Path, entries: list[tuple[str, dict]], base: str | None) -> list[Round]:
-    """Every round a non-legacy registry entry references, with the triggers by which this
-    push touches it (`entry_triggers`; none without a fork point). Two entries on one
+    """Every round a non-legacy/non-iterating registry entry references, with the triggers by which
+    this push touches it (`entry_triggers`; none without a fork point). Two entries on one
     folder (`x` and `x/` alike) are one round. The one owner of "hard or note"."""
     found: dict[str, Round] = {}
     for rel, data in entries:
-        if _status(data) == "legacy" or not _norm(data.get("reference")):
+        if _status(data) in _UNSEALED_STATUSES or not _norm(data.get("reference")):
             continue
         rdir = _inside(root, data["reference"].strip())
         if rdir is None or not rdir.is_dir():
@@ -1055,7 +1059,7 @@ def round_catalogue(root: Path, rnd: Round, base: str | None) -> list[str] | Non
     # an entry of the round at the fork point that this push deletes or moves away keeps
     # its catalogue: dropping the entry drops no state (DeepSeek review v2.93)
     for rel, old in _base_entries(root, base) if base else []:
-        if rel not in present and _status(old) != "legacy" and _norm(old.get("reference")) \
+        if rel not in present and _status(old) not in _UNSEALED_STATUSES and _norm(old.get("reference")) \
                 and posixpath.normpath(_norm(old["reference"])) == rnd.key:
             values.append((old.get("state_catalogue"), at_base))
     for value, read in values:
@@ -1302,7 +1306,7 @@ def _base_sources(root: Path, base: str, rnd: Round) -> Sources:
                     if rel.endswith(".md") and posixpath.dirname(rel) == rnd.key]
     seen: set[tuple[str, str]] = set()
     for _entry_rel, data in _entries_at(root, base):
-        if _status(data) == "legacy" or _norm(data.get("reference")) != rnd.key:
+        if _status(data) in _UNSEALED_STATUSES or _norm(data.get("reference")) != rnd.key:
             continue
         for kind in ("review", "contract"):
             val = _norm(data.get(kind))

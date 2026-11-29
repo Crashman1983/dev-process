@@ -42,7 +42,7 @@ On by default in the standard set; inert until the first registry entry exists.
 | ----- | -------- | ------- |
 | `surface` | yes | slug, equals the filename stem |
 | `contract` | yes | repo-relative path to the committed contract |
-| `status` | yes | `draft` (being written, not yet the norm), `accepted`, or `legacy` (a norm older than the registry: no ADR made it one and no GO exists — registered so plans can declare it; one note, no pin or ID notes, cited IDs still checked) |
+| `status` | yes | `draft` (being written, not yet the norm), `iterating` (active redesign wave — contract pin and cited IDs stay checked while ADR, GO review and reference sealing pause until the redesign settles), `accepted`, or `legacy` (a norm older than the registry: no ADR made it one and no GO exists — registered so plans can declare it; one note, no pin or ID notes, cited IDs still checked) |
 | `pin` | yes | `sha256:<hex>` of the contract file (`sha256sum`), or an opaque marker |
 | `id_prefixes` | yes | the ID families the contract defines; an ID is `<prefix><digits>[a-z]` |
 | `adr` | accepted | the decision record that made it normative |
