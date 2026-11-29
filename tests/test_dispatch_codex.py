@@ -685,6 +685,9 @@ def test_rehydrate_gives_a_codex_session_the_whole_context_or_stops(render, tmp_
     got = json.loads(subprocess.run(run, cwd=out, capture_output=True, text=True, check=True).stdout)
     text = got["hookSpecificOutput"]["additionalContext"]
     assert "## Source: docs/process/kernel.md" in text and "## Source: docs/process/model-policy.codex.json" in text
+    assert text.count("## Always-on kernel") == 1
+    assert "## Mandatory rules (full text)" not in text
+    assert "# Rehydrated process context" not in text
     (out / "docs/process/model-policy.codex.local.json").write_text(json.dumps({"context_sources": ["NOTES.md"]}))
     got = json.loads(subprocess.run(run, cwd=out, capture_output=True, text=True, check=True).stdout)
     assert got["continue"] is False and "NOTES.md" in got["stopReason"]  # a missing source: no partial context

@@ -270,3 +270,33 @@ def test_next_task_without_a_policy_omits_the_model(render, tmp_path):
     (p / "2026-08-06-thing.md").write_text("# Plan\n\ntier: 1\nissue: #9\n\n- [ ] T1 plain\n")
     plan = _run(out, "--issue", "9")["active_plans"][0]
     assert plan["next_task_class"] == "standard" and "next_task_model" not in plan
+
+
+def test_p22_latest_journal_resolves_issue_shard_after_scope_and_caps_index(render, tmp_path):
+    """P2.2: `latest_journal` resolves `journal/issue-<N>/` using `_scope()` (so Spec-Kit
+    branch `003-chat` with `issue: #12` picks `issue-12`, not `issue-3`, even under `--all`),
+    and scoped mode caps `other_plans`/`other_specs` at 15 while reporting `*_total`."""
+    out = render(tmp_path, {"project_name": "d", "modules": {"speckit": True}})
+    _git(out, "003-chat")
+    _spec(out, "003-chat", spec="# S\n\nissue: #12\n")
+    jroot = out / ".process-work/journal"
+    (jroot / "issue-3").mkdir(parents=True)
+    (jroot / "issue-3/2026-11-20.md").write_text("wrong\n")
+    (jroot / "issue-12").mkdir(parents=True)
+    (jroot / "issue-12/2026-11-28.md").write_text("right\n")
+    (jroot / "2026-11-29.md").write_text("flat\n")
+
+    ctx = _run(out)
+    assert ctx["latest_journal"] == ".process-work/journal/issue-12/2026-11-28.md"
+    ctx_all = _run(out, "--all")
+    assert ctx_all["latest_journal"] == ".process-work/journal/issue-12/2026-11-28.md"
+    assert "scope" not in ctx_all
+
+    plans = out / ".process-work/plans"
+    plans.mkdir(parents=True, exist_ok=True)
+    for i in range(1, 25):
+        (plans / f"2026-11-01-p{i:02d}.md").write_text(f"# P\n\ntier: 1\nissue: #{100 + i}\n")
+    ctx_capped = _run(out)
+    assert len(ctx_capped["other_plans"]) == 15
+    assert ctx_capped["other_plans_total"] == 24
+

@@ -38,7 +38,7 @@ def test_hook_prints_kernel_rules_and_ledger_only(render, tmp_path):
     (d / "2026-09-11-log.md").write_text(
         "# L\n\ntier: 2\nissue: #12\n\n## Decisions\n" + "".join(f"- DECISION 2026-09-11 owner: d{i} — because\n" for i in range(40)))
     text = _run(out).stdout
-    assert "28 earlier decisions in the plan" in text and "d39" in text and "d11" not in text
+    assert "28 earlier/middle decisions in the plan" in text and "d0" in text and "d39" in text and "d11" not in text
 
 
 def test_hook_stays_bounded_with_forty_plans_and_specs(render, tmp_path):
@@ -86,3 +86,23 @@ def test_install_is_idempotent_and_keeps_the_projects_settings(render, tmp_path)
     s.unlink()
     assert _run(out, "--install").returncode == 0
     assert list(json.loads(s.read_text())) == ["hooks"]
+
+
+def test_pinned_middle_decisions_survive_slicing(render, tmp_path):
+    """P2.1: with >12 decisions, early + [pinned] middle + latest decisions all stay in
+    the 12-slot budget and the omitted count matches `len(decisions) - shown`."""
+    out = render(tmp_path, {"project_name": "d"})
+    _git(out, "feat/12-panel")
+    d = out / ".process-work/plans"
+    d.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for i in range(25):
+        tag = " [pinned]" if i in (10, 12) else ""
+        lines.append(f"- DECISION 2026-11-28 owner: d{i}{tag} — because\n")
+    (d / "2026-11-28-panel.md").write_text("# P\n\ntier: 2\nissue: #12\n\n## Decisions\n" + "".join(lines))
+    text = _run(out).stdout
+    assert "d0 " in text and "d1 " in text
+    assert "d10 [pinned]" in text and "d12 [pinned]" in text
+    assert "d24 " in text and "d8 " not in text
+    assert "13 earlier/middle decisions in the plan" in text
+
