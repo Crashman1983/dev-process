@@ -26,6 +26,7 @@ import re
 import secrets
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -58,14 +59,19 @@ MAX_CONCURRENT_REQUESTS = 32
 SOCKET_TIMEOUT_SECONDS = 10.0
 AUTH_WINDOW_SECONDS = 60.0
 AUTH_MAX_FAILURES = 10
+AUTH_MAX_TRACKED_CLIENTS = 256
 MIN_TOKEN_LEN = 12
 SHORT_ACTION_TIMEOUT = 20.0
 LONG_ACTION_TIMEOUT = 60.0
 
 _CLOSED_TASK = re.compile(r"^\s*[-*+]\s+\[[xX]\]\s+(.+)$", re.MULTILINE)
-_OPEN_TASK_LINE = re.compile(r"^\s*[-*+]\s+\[\s\]\s+(.+)$", re.MULTILINE)
 _HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
-_BRANCH_SAFE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@+-]{0,254}$")
+_BRANCH_SAFE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/@+=-]{0,254}$")
+
+_FAILED_KINDS = frozenset({
+    "failed", "dead-worker", "session-defect", "codex-handoff-failed", "handover-failed",
+})
+_STALE_KINDS = frozenset({"stale", "stale-worker"})
 
 _URGENCY = {
     "prompt": 0,
@@ -83,6 +89,10 @@ _CSP_HTML = (
     "script-src 'unsafe-inline'; "
     "connect-src 'self'"
 )
+
+
+def _is_ascii_digits(s: str) -> bool:
+    return bool(s) and s.isascii() and s.isdigit()
 
 
 def _sanitize(obj: Any) -> Any:
@@ -183,7 +193,7 @@ def _parse_host_port(raw: str, default_port: int) -> tuple[str, int] | None:
             host = low
     if not port_str:
         return host, default_port
-    if not port_str.isdigit():
+    if not _is_ascii_digits(port_str):
         return None
     port = int(port_str)
     if port < 1 or port > 65535:
@@ -197,13 +207,13 @@ def _parse_origin(origin: str) -> tuple[str, int] | None:
         return None
     if any(ord(c) <= 32 or ord(c) >= 127 for c in origin):
         return None
+    if "?" in origin or "#" in origin:
+        return None
     parsed = urllib.parse.urlsplit(origin)
     if parsed.scheme.lower() not in ("http", "https"):
         return None
-    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
-        return None
-    if parsed.path == "/":
-        return None  # Origin never carries a trailing slash
+    if parsed.path != "":
+        return None  # Origin never carries a path or trailing slash
     if not parsed.netloc or "@" in parsed.netloc:
         return None
     default_port = 443 if parsed.scheme.lower() == "https" else 80
@@ -245,7 +255,7 @@ def _build_allowed_hosts(bind_host: str, bound_port: int, is_loopback: bool,
     if is_wildcard:
         for h in _detect_local_ips():
             allowed.add((h, bound_port))
-    elif not is_loopback:
+    else:
         allowed.add((bind_host, bound_port))
     for raw in extra_hosts:
         hp = _parse_host_port(raw.strip(), bound_port)
@@ -258,6 +268,21 @@ def _build_allowed_hosts(bind_host: str, bound_port: int, is_loopback: bool,
 def _format_url(host: str, port: int, is_ipv6: bool) -> str:
     shown = f"[{host}]" if is_ipv6 else host
     return f"http://{shown}:{port}/"
+
+
+def _startup_urls(bind_host: str, bound_port: int, is_ipv6: bool, is_wildcard: bool) -> list[str]:
+    if not is_wildcard:
+        return [_format_url(bind_host, bound_port, is_ipv6)]
+    urls = [_format_url("::1" if is_ipv6 else "127.0.0.1", bound_port, is_ipv6)]
+    for addr in sorted(_detect_local_ips()):
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if ip.is_loopback or ip.is_unspecified or ip.is_link_local:
+            continue
+        urls.append(_format_url(str(ip), bound_port, ip.version == 6))
+    return urls
 
 
 def _validate_token_value(raw: str) -> str:
@@ -281,8 +306,7 @@ def _valid_branch_syntax(branch: object) -> str | None:
 def _valid_say_text(text: object) -> str | None:
     if not isinstance(text, str):
         return None
-    stripped = text.strip()
-    if not stripped or len(text) > MAX_SAY_CHARS:
+    if not text.strip() or len(text) > MAX_SAY_CHARS:
         return None
     if any(ord(c) < 32 or ord(c) == 127 or 0x80 <= ord(c) <= 0x9F for c in text):
         return None
@@ -293,9 +317,10 @@ def _extract_tasks_from_file(wroot_resolved: Path, rel: str) -> list[dict[str, A
     try:
         candidate = (wroot_resolved / rel).resolve()
         candidate.relative_to(wroot_resolved)
+        st = candidate.stat()
     except (OSError, ValueError):
         return []
-    if not candidate.is_file():
+    if not stat.S_ISREG(st.st_mode):
         return []
     try:
         with candidate.open("rb") as fh:
@@ -307,14 +332,14 @@ def _extract_tasks_from_file(wroot_resolved: Path, rel: str) -> list[dict[str, A
     text = _review._unfenced(raw_bytes.decode("utf-8", errors="replace"))
     tasks: list[dict[str, Any]] = []
     for ln in text.splitlines():
-        if _review.OPEN_TASK.match(ln):
-            m = _OPEN_TASK_LINE.match(ln)
-            label = (m.group(1) if m else ln).strip()[:MAX_TASK_TEXT_CHARS]
+        m_open = _review.OPEN_TASK.match(ln)
+        if m_open:
+            label = (m_open.group("task") or "").strip()[:MAX_TASK_TEXT_CHARS]
             tasks.append({"text": label, "done": False})
         else:
-            m = _CLOSED_TASK.match(ln)
-            if m:
-                tasks.append({"text": m.group(1).strip()[:MAX_TASK_TEXT_CHARS], "done": True})
+            m_closed = _CLOSED_TASK.match(ln)
+            if m_closed:
+                tasks.append({"text": m_closed.group(1).strip()[:MAX_TASK_TEXT_CHARS], "done": True})
         if len(tasks) >= MAX_TASKS_PER_ITEM:
             break
     return tasks
@@ -328,10 +353,14 @@ def _worktree_plans_and_tasks(wt_path: Path) -> tuple[list[dict[str, Any]], list
     tasks: list[dict[str, Any]] = []
     seen_files: set[str] = set()
     for p in plans:
-        rel = str(p.get("path") or "")
-        files_to_read = [rel]
-        if rel.startswith(f"{_tower.SPECS_DIR}/") and rel.endswith("/plan.md"):
-            files_to_read.append(str(Path(rel).with_name("tasks.md").as_posix()))
+        rel_raw = str(p.get("path") or "")
+        if not rel_raw:
+            continue
+        rel_posix = Path(rel_raw.replace("\\", "/")).as_posix()
+        p["path"] = rel_posix
+        files_to_read = [rel_posix]
+        if rel_posix.startswith(f"{_tower.SPECS_DIR}/") and rel_posix.endswith("/plan.md"):
+            files_to_read.append(Path(rel_posix).with_name("tasks.md").as_posix())
         for target in files_to_read:
             if not target or target in seen_files:
                 continue
@@ -352,7 +381,7 @@ def _issue_int(value: object) -> int | None:
         return value if value > 0 else None
     if isinstance(value, str):
         s = value.strip().lstrip("#")
-        return int(s) if s.isdigit() and int(s) > 0 else None
+        return int(s) if _is_ascii_digits(s) and int(s) > 0 else None
     return None
 
 
@@ -364,30 +393,49 @@ def _finding_matches_branch(finding: dict[str, Any], branch: str) -> bool:
         return True
     if what.startswith(branch + " ") or what.startswith(branch + ":"):
         return True
-    if f"({branch})" in what:
+    if f"({branch})" in what or f"[{branch}]" in what:
         return True
+    if what.endswith(f" on {branch}") or f" on {branch} " in what:
+        return True
+    if finding.get("kind") == "overlap":
+        if what.startswith(f"{branch} and ") or f" and {branch} " in what or what.endswith(f" and {branch}"):
+            return True
     return False
 
 
+def _report_note(rec: dict[str, Any] | None) -> str:
+    if not rec:
+        return ""
+    for key in ("note", "message", "detail", "reason"):
+        val = rec.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
 def _derive_status(session: dict[str, Any] | None, report: dict[str, Any] | None,
-                   branch_findings: list[dict[str, Any]], hold: dict[str, Any] | None) -> tuple[str, str]:
+                   branch_findings: list[dict[str, Any]], hold: dict[str, Any] | None,
+                   *, redact_screen: bool = False) -> tuple[str, str]:
     if session and session.get("prompt"):
-        return "prompt", str(session["prompt"])
+        msg = "Waiting at prompt (unlock to view details)" if redact_screen else str(session["prompt"])
+        return "prompt", msg
     rep_state = (report or {}).get("state") or (session or {}).get("report_state")
-    rep_msg = str((report or {}).get("message") or (report or {}).get("detail") or "")
+    rep_msg = _report_note(report)
     if rep_state == "failed":
         return "failed", rep_msg or "Worker reported failed"
-    if any(f.get("kind") in ("failed", "codex-handoff-failed", "handover-failed") for f in branch_findings):
-        f0 = next(f for f in branch_findings if f.get("kind") in ("failed", "codex-handoff-failed", "handover-failed"))
-        return "failed", str(f0.get("because") or f0.get("what") or "Worker failed")
+    failed_finding = next((f for f in branch_findings if f.get("kind") in _FAILED_KINDS), None)
+    if failed_finding is not None:
+        return "failed", str(failed_finding.get("because") or failed_finding.get("what") or "Worker failed")
     if rep_state == "blocked":
         return "blocked", rep_msg or "Blocked — awaiting decision"
     if hold:
-        return "blocked", str(hold.get("reason") or hold.get("message") or "Held by merge train")
-    if any(f.get("kind") == "stale" for f in branch_findings):
-        f0 = next(f for f in branch_findings if f.get("kind") == "stale")
-        return "stale", str(f0.get("because") or "Worker appears stale")
+        return "blocked", _report_note(hold) or "Held by merge train"
+    stale_finding = next((f for f in branch_findings if f.get("kind") in _STALE_KINDS), None)
+    if stale_finding is not None:
+        return "stale", str(stale_finding.get("because") or "Worker appears stale")
     if session and session.get("alive"):
+        if redact_screen:
+            return "running", "Running (unlock to view live output)"
         return "running", str(session.get("last_output") or "")
     if rep_state == "review-pass":
         return "review-pass", rep_msg or "Review passed"
@@ -396,8 +444,8 @@ def _derive_status(session: dict[str, Any] | None, report: dict[str, Any] | None
     return "idle", rep_msg
 
 
-def _sanitize_tower_table(table: dict[str, Any]) -> dict[str, Any]:
-    """Strip local filesystem paths before returning data over HTTP."""
+def _sanitize_tower_table(table: dict[str, Any], *, redact_screen: bool = False) -> dict[str, Any]:
+    """Strip local filesystem paths (and optional live screen snippets) for HTTP responses."""
     gates = [
         {"gate": g.get("gate"), "since": g.get("since"), "age_days": g.get("age_days"),
          "reason": g.get("reason", "")}
@@ -407,11 +455,16 @@ def _sanitize_tower_table(table: dict[str, Any]) -> dict[str, Any]:
         {"a": o.get("a"), "b": o.get("b"), "kind": o.get("kind"), "paths": list(o.get("paths") or [])}
         for o in (table.get("overlaps") or [])
     ]
-    findings = [
-        {"kind": f.get("kind"), "severity": f.get("severity"),
-         "what": f.get("what"), "because": f.get("because")}
-        for f in (table.get("findings") or [])
-    ]
+    findings = []
+    for f in (table.get("findings") or []):
+        kind = f.get("kind")
+        what = f.get("what")
+        if redact_screen and kind in ("permission-prompt", "prompt"):
+            what = "Worker waiting at prompt (unlock to view details)"
+        findings.append({
+            "kind": kind, "severity": f.get("severity"),
+            "what": what, "because": f.get("because"),
+        })
     questions = [
         {"plan": q.get("plan"), "branch": q.get("branch"), "issue": q.get("issue"),
          "date": q.get("date"), "who": q.get("who"), "question": q.get("question"),
@@ -436,19 +489,62 @@ def _sanitize_tower_table(table: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _apply_remote_preserve(table: dict[str, Any], preserved: dict[str, Any] | None) -> None:
+    """Keep previously fetched remote slices during remote-fetch cooldown so UI does not flicker."""
+    if not preserved:
+        return
+    table["remote_fetched"] = preserved.get("remote_fetched")
+    if not table.get("elsewhere") and preserved.get("elsewhere"):
+        table["elsewhere"] = list(preserved["elsewhere"])
+    local_reports = list(table.get("reports") or [])
+    local_keys = {(r.get("worker") or r.get("branch")) for r in local_reports}
+    for r in preserved.get("remote_reports") or []:
+        rk = r.get("worker") or r.get("branch")
+        if rk and rk not in local_keys:
+            local_reports.append(r)
+            local_keys.add(rk)
+    table["reports"] = local_reports
+    local_qs = list(table.get("questions") or [])
+    seen_q = {(q.get("plan"), q.get("date"), q.get("question")) for q in local_qs}
+    for q in preserved.get("remote_questions") or []:
+        qk = (q.get("plan"), q.get("date"), q.get("question"))
+        if qk not in seen_q:
+            local_qs.append(q)
+            seen_q.add(qk)
+    table["questions"] = local_qs
+
+
+def _extract_remote_preserve(table: dict[str, Any]) -> dict[str, Any]:
+    host = table.get("host")
+    return {
+        "remote_fetched": table.get("remote_fetched"),
+        "elsewhere": list(table.get("elsewhere") or []),
+        "remote_reports": [r for r in (table.get("reports") or []) if r.get("host") and r.get("host") != host],
+        "remote_questions": [q for q in (table.get("questions") or []) if q.get("remote")],
+    }
+
+
 def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
                    auth_all: bool = False, needs_token: bool = True,
-                   is_loopback: bool = True) -> dict[str, Any]:
+                   is_loopback: bool = True, redact_screen: bool = False,
+                   preserved_remote: dict[str, Any] | None = None,
+                   remote_out: dict[str, Any] | None = None) -> dict[str, Any]:
     """Assemble sanitized JSON state for GET /api/state from tower.py + dispatch.py."""
     stale_m = _tower.resolve_stale_minutes(root)
     prompt_m = _tower.resolve_prompt_minutes(root)
     table = _tower.build(root, stale_minutes=stale_m, prompt_minutes=prompt_m, remote=remote)
+    if remote:
+        if remote_out is not None:
+            remote_out.clear()
+            remote_out.update(_extract_remote_preserve(table))
+    elif preserved_remote:
+        _apply_remote_preserve(table, preserved_remote)
+
     queue = _dispatch.queue_load(root, read_only=True)
-    # Also read live records once to detect codex-review eligibility for handoff button
     raw_records = {r["branch"]: r for r in _dispatch.records(root) if isinstance(r.get("branch"), str)}
 
     integration_ref = table.get("integration_ref") or ""
-    integration_branch = integration_ref.split("/")[-1] if integration_ref else ""
+    integration_branch = integration_ref.removeprefix("origin/") if integration_ref else ""
 
     sessions_by_branch: dict[str, dict[str, Any]] = {}
     for s in table.get("sessions") or []:
@@ -456,17 +552,18 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
         if isinstance(b, str) and b:
             sessions_by_branch[b] = s
 
+    # tower.py / report.py key reports and holds by `worker` (newest-first); preserve newest via setdefault
     reports_by_branch: dict[str, dict[str, Any]] = {}
     for r in table.get("reports") or []:
-        b = r.get("branch")
+        b = r.get("worker") or r.get("branch")
         if isinstance(b, str) and b:
-            reports_by_branch[b] = r
+            reports_by_branch.setdefault(b, r)
 
     holds_by_branch: dict[str, dict[str, Any]] = {}
     for h in table.get("holds") or []:
-        b = h.get("branch")
+        b = h.get("worker") or h.get("branch")
         if isinstance(b, str) and b:
-            holds_by_branch[b] = h
+            holds_by_branch.setdefault(b, h)
 
     all_findings = list(table.get("findings") or [])
     items: list[dict[str, Any]] = []
@@ -474,12 +571,14 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
     detached_idx = 0
 
     for wt in table.get("worktrees") or []:
-        branch = wt.get("branch") or "detached"
-        is_detached = branch == "detached"
+        raw_branch = wt.get("branch") or ""
+        is_detached = raw_branch in ("", "detached", "?")
         if is_detached:
             detached_idx += 1
+            branch = raw_branch or "detached"
             key = f"detached:{detached_idx}"
         else:
+            branch = raw_branch
             key = branch
             seen_branches.add(branch)
 
@@ -498,7 +597,7 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
             continue
 
         b_findings = [] if is_detached else [f for f in all_findings if _finding_matches_branch(f, branch)]
-        status, note = _derive_status(sess, rep, b_findings, hold)
+        status, note = _derive_status(sess, rep, b_findings, hold, redact_screen=redact_screen)
         first_plan = wt_plans[0] if wt_plans else {}
         issue = _issue_int((sess or {}).get("issue")) or _issue_int(first_plan.get("issue")) or _issue_int((rep or {}).get("issue"))
         tier = first_plan.get("tier")
@@ -532,7 +631,7 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
             "tasks": tasks,
             "tasks_done": sum(1 for t in tasks if t["done"]),
             "tasks_total": len(tasks),
-            "plan_paths": [p.get("path") for p in wt_plans if p.get("path")],
+            "plan_paths": [p["path"] for p in wt_plans if p.get("path")],
             "findings": [{"kind": f.get("kind"), "severity": f.get("severity"),
                           "because": f.get("because")} for f in b_findings],
         })
@@ -545,7 +644,7 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
         hold = holds_by_branch.get(branch)
         raw_rec = raw_records.get(branch)
         b_findings = [f for f in all_findings if _finding_matches_branch(f, branch)]
-        status, note = _derive_status(sess, rep, b_findings, hold)
+        status, note = _derive_status(sess, rep, b_findings, hold, redact_screen=redact_screen)
         items.append({
             "key": branch,
             "branch": branch,
@@ -576,7 +675,7 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
         })
 
     items.sort(key=lambda it: (it["urgency"], it["branch"]))
-    sanitized = _sanitize_tower_table(table)
+    sanitized = _sanitize_tower_table(table, redact_screen=redact_screen)
     clean_queue = []
     for idx, e in enumerate(queue, 1):
         clean_queue.append({
@@ -681,17 +780,21 @@ def _build_action_argv(root: Path, payload: dict[str, Any]) -> tuple[list[str] |
     return None, SHORT_ACTION_TIMEOUT, f"unsupported action: {action!r}"
 
 
-def _run_dispatch_action(root: Path, sub_argv: list[str], timeout: float) -> tuple[int, dict[str, Any]]:
+def _run_dispatch_action(root: Path, sub_argv: list[str], timeout: float,
+                         *, strip_env_vars: tuple[str, ...] = ("TOWER_UI_TOKEN",)) -> tuple[int, dict[str, Any]]:
     dispatch_py = Path(__file__).resolve().with_name("dispatch.py")
     full_argv = [sys.executable, str(dispatch_py), "--root", str(root), *sub_argv]
     display_cmd = "dispatch.py " + " ".join(sub_argv)
+    child_env = process_git.git_environment()
+    for var in strip_env_vars:
+        child_env.pop(var, None)
     popen_kwargs: dict[str, Any] = {
         "cwd": str(root),
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "shell": False,
-        "env": process_git.git_environment(),
+        "env": child_env,
     }
     if os.name != "nt":
         popen_kwargs["start_new_session"] = True
@@ -700,7 +803,7 @@ def _run_dispatch_action(root: Path, sub_argv: list[str], timeout: float) -> tup
         out_b, err_b = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         try:
-            if os.name != "nt":
+            if os.name != "nt" and proc.pid > 0:
                 os.killpg(proc.pid, signal.SIGTERM)
                 try:
                     proc.wait(timeout=2.0)
@@ -714,14 +817,16 @@ def _run_dispatch_action(root: Path, sub_argv: list[str], timeout: float) -> tup
             out_b, err_b = proc.communicate(timeout=2.0)
         except Exception:
             out_b, err_b = b"", b""
+        msg = f"action timed out after {int(timeout)}s"
         return 504, {
             "ok": False,
             "timeout": True,
+            "error": msg,
             "returncode": -1,
             "command": display_cmd,
             "stdout": _head_utf8(out_b.decode("utf-8", errors="replace"), MAX_ACTION_OUTPUT_BYTES),
             "stderr": _head_utf8(
-                (err_b.decode("utf-8", errors="replace") + f"\ntower_ui: timed out after {int(timeout)}s").strip(),
+                (err_b.decode("utf-8", errors="replace") + f"\ntower_ui: {msg}").strip(),
                 MAX_ACTION_OUTPUT_BYTES,
             ),
         }
@@ -862,7 +967,7 @@ _HTML_PAGE = """<!DOCTYPE html>
 
     <section class="sec">
       <div class="sec-head">
-        <h2 id="items-heading">In Arbeit</h2>
+        <h2 id="items-heading">Active</h2>
         <span id="wip-line" class="xs mono muted"></span>
       </div>
       <div id="items-box" class="box"><div class="empty">Loading…</div></div>
@@ -886,10 +991,12 @@ _HTML_PAGE = """<!DOCTYPE html>
     (() => {
       let token = "";
       let unlocked = false;
+      let tokenUiState = "";
       let latest = null;
       let expandedKey = null;
       const openLogs = new Set();
       const logCache = new Map();
+      const sayDrafts = new Map();
       let statusLine = "";
 
       const el = (tag, cls, text) => {
@@ -920,24 +1027,28 @@ _HTML_PAGE = """<!DOCTYPE html>
       };
 
       async function verifyToken(candidate) {
-        const res = await fetch("/api/auth/check", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": "Bearer " + candidate
-          },
-          body: "{}"
-        });
-        if (res.ok) {
-          token = candidate;
-          unlocked = true;
-          setEcho("Token verified");
-          await fetchState(false);
-        } else {
-          token = "";
-          unlocked = false;
-          setEcho(res.status === 429 ? "Too many auth failures — wait" : "Invalid token (" + res.status + ")");
-          renderTokenControls();
+        try {
+          const res = await fetch("/api/auth/check", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Authorization": "Bearer " + candidate
+            },
+            body: "{}"
+          });
+          if (res.ok) {
+            token = candidate;
+            unlocked = true;
+            setEcho("Token verified");
+            await fetchState(false);
+          } else {
+            token = "";
+            unlocked = false;
+            setEcho(res.status === 429 ? "Too many auth failures — wait" : "Invalid token (" + res.status + ")");
+            renderTokenControls(true);
+          }
+        } catch (_e) {
+          setEcho("Auth request failed");
         }
       }
 
@@ -1002,21 +1113,27 @@ _HTML_PAGE = """<!DOCTYPE html>
         }
       }
 
-      function renderTokenControls() {
+      function renderTokenControls(forceRebuild) {
+        const nextKey = !latest ? "none" : (!latest.needs_token ? "ro" : (unlocked ? "unlocked" : "locked"));
+        if (!forceRebuild && nextKey === tokenUiState) return;
+        tokenUiState = nextKey;
         const box = document.getElementById("token-controls");
         box.textContent = "";
-        if (!latest || !latest.needs_token) {
+        if (nextKey === "ro" || nextKey === "none") {
           box.appendChild(el("span", "xs mono muted", "read-only"));
           return;
         }
-        if (unlocked) {
+        if (nextKey === "unlocked") {
           const b = el("button", "btn mono", "Token active (lock)");
           b.style.color = "var(--ok)";
           b.onclick = () => {
             token = "";
             unlocked = false;
+            logCache.clear();
+            openLogs.clear();
             setEcho("Locked (read-only)");
-            render();
+            renderTokenControls(true);
+            fetchState(false);
           };
           box.appendChild(b);
           return;
@@ -1038,26 +1155,40 @@ _HTML_PAGE = """<!DOCTYPE html>
 
       function render() {
         if (!latest) return;
+        // Capture focused say input and open log scroll positions before DOM update
+        const activeEl = document.activeElement;
+        const focusedSayBranch = (activeEl && activeEl.dataset && activeEl.dataset.sayBranch) || null;
+        const focusedSelStart = focusedSayBranch ? activeEl.selectionStart : null;
+        const focusedSelEnd = focusedSayBranch ? activeEl.selectionEnd : null;
+        const logScrolls = new Map();
+        document.querySelectorAll("pre.log[data-log-branch]").forEach(n => {
+          logScrolls.set(n.dataset.logBranch, n.scrollTop);
+        });
+
         document.getElementById("repo-name").textContent = latest.repo || "tower";
         const meta = [latest.integration_ref || "no-integration", latest.generated || ""].filter(Boolean).join(" · ");
         document.getElementById("meta-line").textContent = meta;
 
-        renderTokenControls();
+        renderTokenControls(false);
         const canWrite = !latest.read_only && unlocked;
         document.getElementById("btn-drain").disabled = !canWrite;
         document.getElementById("btn-autopilot").disabled = !canWrite;
 
         // WIP line
-        const wip = (latest.wip || []).map(w => (w.track || "?") + " " + (w.in_progress ?? w.count ?? 0) + "/" + (w.limit ?? "?")).join(" · ");
+        const wip = (latest.wip || []).map(w => {
+          const cnt = Array.isArray(w.in_progress) ? w.in_progress.length : (w.in_progress ?? w.count ?? 0);
+          const lim = (w.limit !== null && w.limit !== undefined) ? "/" + w.limit : "";
+          return (w.track || "?") + " " + cnt + lim;
+        }).join(" · ");
         document.getElementById("wip-line").textContent = wip ? "WIP: " + wip : "";
 
         // Items
         const items = latest.items || [];
-        document.getElementById("items-heading").textContent = "In Arbeit (" + items.length + ")";
+        document.getElementById("items-heading").textContent = "Active (" + items.length + ")";
         const itemsBox = document.getElementById("items-box");
         itemsBox.textContent = "";
         if (!items.length) {
-          itemsBox.appendChild(el("div", "empty", "Keine aktiven Worktrees oder Sessions."));
+          itemsBox.appendChild(el("div", "empty", "No active worktrees or sessions."));
         } else {
           for (const it of items) {
             const row = el("div", "item-row");
@@ -1074,11 +1205,12 @@ _HTML_PAGE = """<!DOCTYPE html>
             const st = el("span", "xs mono st-" + it.status, it.status);
             st.style.minWidth = "78px";
             left.appendChild(st);
-            if (it.issue) left.appendChild(el("span", "xs mono muted", "#" + it.issue));
+            if (it.issue !== null && it.issue !== undefined) left.appendChild(el("span", "xs mono muted", "#" + it.issue));
             left.appendChild(el("span", "trunc", it.branch));
 
             const right = el("div", "right xs mono muted");
-            const pt = [it.phase, it.tier ? "T" + it.tier : ""].filter(Boolean).join(" · ");
+            const tierStr = (it.tier !== null && it.tier !== undefined) ? "T" + it.tier : "";
+            const pt = [it.phase, tierStr].filter(Boolean).join(" · ");
             if (pt) right.appendChild(el("span", "", pt));
             if (it.model) right.appendChild(el("span", "", it.model));
             if (it.tasks_total > 0) right.appendChild(el("span", "", it.tasks_done + "/" + it.tasks_total));
@@ -1096,7 +1228,7 @@ _HTML_PAGE = """<!DOCTYPE html>
               const top = el("div", "sec-head");
               top.appendChild(el("span", "mono muted", (it.plan_paths || []).join(", ") || it.branch));
               if (it.has_record && !it.detached) {
-                const lb = el("button", "link-btn", openLogs.has(it.branch) ? "Log ausblenden" : "Log anzeigen");
+                const lb = el("button", "link-btn", openLogs.has(it.branch) ? "Hide log" : "Show log");
                 lb.onclick = () => {
                   if (openLogs.has(it.branch)) {
                     openLogs.delete(it.branch);
@@ -1126,7 +1258,10 @@ _HTML_PAGE = """<!DOCTYPE html>
               }
 
               if (openLogs.has(it.branch)) {
-                det.appendChild(el("pre", "log mono xs", logCache.get(it.branch) || "Loading log…"));
+                const pre = el("pre", "log mono xs", logCache.get(it.branch) || "Loading log…");
+                pre.dataset.logBranch = it.branch;
+                det.appendChild(pre);
+                if (logScrolls.has(it.branch)) pre.scrollTop = logScrolls.get(it.branch);
               }
 
               if (it.has_record && !it.detached && !latest.read_only) {
@@ -1136,12 +1271,16 @@ _HTML_PAGE = """<!DOCTYPE html>
                   sayInp.type = "text";
                   sayInp.placeholder = "dispatch.py say…";
                   sayInp.style.flex = "1 1 180px";
+                  sayInp.dataset.sayBranch = it.branch;
+                  sayInp.value = sayDrafts.get(it.branch) || "";
                   sayInp.disabled = !canWrite;
-                  const sayBtn = el("button", "btn", "Senden");
+                  sayInp.oninput = () => { sayDrafts.set(it.branch, sayInp.value); };
+                  const sayBtn = el("button", "btn", "Send");
                   sayBtn.disabled = !canWrite;
                   const doSay = () => {
                     const msg = sayInp.value.trim();
                     if (!msg) return;
+                    sayDrafts.delete(it.branch);
                     sayInp.value = "";
                     runAction({ action: "say", branch: it.branch, text: msg });
                   };
@@ -1149,6 +1288,14 @@ _HTML_PAGE = """<!DOCTYPE html>
                   sayInp.onkeydown = (ev) => { if (ev.key === "Enter") doSay(); };
                   act.appendChild(sayInp);
                   act.appendChild(sayBtn);
+                  if (focusedSayBranch === it.branch && !sayInp.disabled) {
+                    setTimeout(() => {
+                      sayInp.focus();
+                      if (focusedSelStart !== null && focusedSelEnd !== null) {
+                        sayInp.setSelectionRange(focusedSelStart, focusedSelEnd);
+                      }
+                    }, 0);
+                  }
                 }
                 if (it.can_handoff) {
                   const hb = el("button", "btn", "Handoff");
@@ -1160,7 +1307,7 @@ _HTML_PAGE = """<!DOCTYPE html>
                   const sb = el("button", "btn btn-danger", "Stop");
                   sb.disabled = !canWrite;
                   sb.onclick = () => {
-                    if (window.confirm("Worker " + it.branch + " stoppen? (Ohne --force; uncommittete Arbeit bleibt geschützt.)")) {
+                    if (window.confirm("Stop worker " + it.branch + "? (Runs without --force; uncommitted work is protected.)")) {
                       runAction({ action: "stop", branch: it.branch });
                     }
                   };
@@ -1181,7 +1328,7 @@ _HTML_PAGE = """<!DOCTYPE html>
         const qBox = document.getElementById("queue-box");
         qBox.textContent = "";
         if (!queue.length) {
-          qBox.appendChild(el("div", "empty", "Queue ist leer."));
+          qBox.appendChild(el("div", "empty", "Queue is empty."));
         } else {
           queue.forEach((q, idx) => {
             const row = el("div", "q-row xs");
@@ -1193,7 +1340,7 @@ _HTML_PAGE = """<!DOCTYPE html>
               q.plan_review ? "--plan-review" : "",
               q.warm ? "--warm" : "",
               q.fix ? "--fix" : "",
-              q.tier ? "T" + q.tier : "",
+              (q.tier !== null && q.tier !== undefined) ? "T" + q.tier : "",
               q.track || ""
             ].filter(Boolean).join(" ");
             left.appendChild(el("span", "mono muted", flags));
@@ -1251,7 +1398,9 @@ _HTML_PAGE = """<!DOCTYPE html>
 
       fetchState(false);
       setInterval(() => {
-        if (document.visibilityState === "visible") fetchState(false);
+        if (document.visibilityState !== "visible") return;
+        if (latest && latest.auth_all && !unlocked) return;
+        fetchState(false);
       }, 5000);
     })();
   </script>
@@ -1277,6 +1426,7 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
         read_only: bool = False,
         auth_all: bool = False,
         token: str | None = None,
+        token_env: str = "TOWER_UI_TOKEN",
         cache_seconds: float = DEFAULT_CACHE_SECONDS,
         allowed_extra_hosts: tuple[str, ...] = (),
     ) -> None:
@@ -1290,15 +1440,16 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
         self.read_only = read_only
         self.auth_all = auth_all
         self.token = token
+        self.token_env = token_env
         self.needs_token = (not read_only) or auth_all or (not is_loopback)
         self.cache_seconds = cache_seconds
         self._state_lock = threading.Lock()
-        self._state_cache: dict[str, Any] | None = None
-        self._state_at: float = 0.0
+        self._state_cache: dict[bool, tuple[dict[str, Any], float]] = {}
         self._remote_at: float = 0.0
+        self._remote_preserve: dict[str, Any] = {}
         self._action_lock = threading.Lock()
         self._auth_lock = threading.Lock()
-        self._auth_failures: list[float] = []
+        self._auth_failures_by_ip: dict[str, list[float]] = {}
         self._req_sem = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
         super().__init__(server_address, _Handler)
         self.bound_port = int(self.server_address[1])
@@ -1308,25 +1459,26 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
 
     def invalidate_cache(self) -> None:
         with self._state_lock:
-            self._state_cache = None
-            self._state_at = 0.0
+            self._state_cache.clear()
 
-    def get_state(self, *, force_refresh: bool = False, authed: bool = False) -> dict[str, Any]:
+    def get_state(self, *, force_refresh: bool = False, redact_screen: bool = False) -> dict[str, Any]:
         with self._state_lock:
             now = time.monotonic()
-            age = now - self._state_at
-            if self._state_cache is not None:
+            cached = self._state_cache.get(redact_screen)
+            min_refresh = min(MIN_LOCAL_REFRESH_SECONDS, self.cache_seconds)
+            if cached is not None:
+                snap_cached, built_at = cached
+                age = now - built_at
                 if not force_refresh and age < self.cache_seconds:
-                    return self._state_cache
-                if force_refresh and age < MIN_LOCAL_REFRESH_SECONDS:
-                    return self._state_cache
+                    return snap_cached
+                if force_refresh and age < min_refresh:
+                    return snap_cached
             do_remote = False
             if self.remote:
                 remote_age = now - self._remote_at
                 if self._remote_at == 0.0 or remote_age >= MIN_REMOTE_COOLDOWN_SECONDS:
                     do_remote = True
-                elif force_refresh and authed and remote_age >= MIN_REMOTE_COOLDOWN_SECONDS:
-                    do_remote = True
+            remote_out: dict[str, Any] | None = {} if do_remote else None
             snap = build_ui_state(
                 self.root,
                 remote=do_remote,
@@ -1334,28 +1486,50 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
                 auth_all=self.auth_all,
                 needs_token=self.needs_token,
                 is_loopback=self.is_loopback,
+                redact_screen=redact_screen,
+                preserved_remote=self._remote_preserve if (self.remote and not do_remote) else None,
+                remote_out=remote_out,
             )
-            self._state_cache = snap
-            self._state_at = time.monotonic()
-            if do_remote:
-                self._remote_at = self._state_at
+            now_done = time.monotonic()
+            self._state_cache[redact_screen] = (snap, now_done)
+            if do_remote and remote_out is not None:
+                self._remote_preserve = remote_out
+                self._remote_at = now_done
             return snap
 
-    def check_bearer(self, auth_header: str | None) -> tuple[bool, int]:
-        """Validate Authorization: Bearer <token>; return (ok, status_code_if_failed)."""
+    def is_valid_bearer(self, auth_header: str | None) -> bool:
+        """Pure side-effect-free check (never modifies failure counters)."""
+        if not self.needs_token or not self.token or not auth_header:
+            return False
+        scheme, _, supplied = auth_header.partition(" ")
+        return scheme.lower() == "bearer" and bool(supplied) and hmac.compare_digest(supplied, self.token)
+
+    def check_bearer(self, auth_header: str | None, client_ip: str) -> tuple[bool, int]:
+        """Validate Authorization: Bearer <token>; per-client throttling on bad credentials only."""
         if not self.needs_token or not self.token:
             return False, 403
+        if not auth_header or not auth_header.strip():
+            # Headerless requests return 401 without consuming the client's brute-force budget
+            return False, 401
         now = time.monotonic()
         with self._auth_lock:
-            self._auth_failures = [t for t in self._auth_failures if now - t < AUTH_WINDOW_SECONDS]
-            if len(self._auth_failures) >= AUTH_MAX_FAILURES:
+            recent = [t for t in self._auth_failures_by_ip.get(client_ip, []) if now - t < AUTH_WINDOW_SECONDS]
+            if len(recent) >= AUTH_MAX_FAILURES:
+                self._auth_failures_by_ip[client_ip] = recent
                 return False, 429
-        scheme, _, supplied = (auth_header or "").partition(" ")
-        if scheme.lower() == "bearer" and supplied and hmac.compare_digest(supplied, self.token):
-            return True, 200
-        with self._auth_lock:
-            self._auth_failures.append(now)
-        return False, 401
+            scheme, _, supplied = auth_header.partition(" ")
+            if scheme.lower() == "bearer" and supplied and hmac.compare_digest(supplied, self.token):
+                self._auth_failures_by_ip.pop(client_ip, None)
+                return True, 200
+            recent.append(now)
+            self._auth_failures_by_ip[client_ip] = recent
+            if len(self._auth_failures_by_ip) > AUTH_MAX_TRACKED_CLIENTS:
+                oldest_ip = min(
+                    self._auth_failures_by_ip,
+                    key=lambda ip: self._auth_failures_by_ip[ip][-1] if self._auth_failures_by_ip[ip] else 0.0,
+                )
+                self._auth_failures_by_ip.pop(oldest_ip, None)
+            return False, 401
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -1365,6 +1539,36 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return  # stay quiet; never log tokens or noisy polling lines
+
+    def handle(self) -> None:
+        if not self.server._req_sem.acquire(blocking=False):
+            try:
+                body = _json_bytes({"ok": False, "error": "server busy"})
+                resp = (
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"X-Content-Type-Options: nosniff\r\n"
+                    b"X-Frame-Options: DENY\r\n"
+                    b"Referrer-Policy: no-referrer\r\n"
+                    b"Cache-Control: no-store\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + body
+                )
+                self.connection.sendall(resp)
+            except OSError:
+                pass
+            return
+        try:
+            super().handle()
+        finally:
+            self.server._req_sem.release()
+
+    def _is_head(self) -> bool:
+        return getattr(self, "command", "") == "HEAD"
+
+    def _client_ip(self) -> str:
+        addr = getattr(self, "client_address", None)
+        return str(addr[0]) if addr else "unknown"
 
     def _sec_headers(self, *, is_html: bool = False) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -1376,7 +1580,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def _send_bytes(self, code: int, body: bytes, content_type: str, *,
                     is_html: bool = False, extra_headers: dict[str, str] | None = None,
-                    head_only: bool = False) -> None:
+                    head_only: bool | None = None) -> None:
+        omit_body = self._is_head() if head_only is None else head_only
+        self.close_connection = True
         self.send_response(code)
         self._sec_headers(is_html=is_html)
         self.send_header("Content-Type", content_type)
@@ -1386,12 +1592,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        if not head_only:
+        if not omit_body:
             self.wfile.write(body)
 
     def _send_json(self, code: int, payload: Any, *,
                    extra_headers: dict[str, str] | None = None,
-                   head_only: bool = False) -> None:
+                   head_only: bool | None = None) -> None:
         self._send_bytes(
             code,
             _json_bytes(payload),
@@ -1401,7 +1607,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         )
 
     def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
-        self._send_json(code, {"ok": False, "error": message or f"HTTP {code}"})
+        self._send_json(code, {"ok": False, "error": message or f"HTTP {code}"}, head_only=self._is_head())
 
     def _check_host(self) -> tuple[str, int] | None:
         hosts = self.headers.get_all("Host") or []
@@ -1418,8 +1624,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         return hp
 
     def _check_post_csrf(self, host_port: tuple[str, int]) -> bool:
-        sfs = self.headers.get("Sec-Fetch-Site")
-        if sfs is not None and sfs.strip().lower() != "same-origin":
+        sfs_all = self.headers.get_all("Sec-Fetch-Site") or []
+        if len(sfs_all) > 1:
+            self._send_json(403, {"ok": False, "error": "multiple Sec-Fetch-Site headers rejected"})
+            return False
+        if sfs_all and sfs_all[0].strip().lower() != "same-origin":
             self._send_json(403, {"ok": False, "error": "cross-site request rejected"})
             return False
         origins = self.headers.get_all("Origin") or []
@@ -1445,7 +1654,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "duplicate Content-Length"})
             return None, False
         raw_cl = cl_values[0].strip()
-        if not raw_cl.isdigit():
+        if not _is_ascii_digits(raw_cl):
             self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
             return None, False
         length = int(raw_cl)
@@ -1468,9 +1677,6 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         return body, True
 
     def _dispatch_request(self, method: str) -> None:
-        if not self.server._req_sem.acquire(blocking=False):
-            self._send_json(503, {"ok": False, "error": "server busy"})
-            return
         try:
             host_port = self._check_host()
             if host_port is None:
@@ -1478,64 +1684,59 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            client_ip = self._client_ip()
 
             if method in ("GET", "HEAD"):
-                head_only = method == "HEAD"
                 if path == "/":
                     self._send_bytes(
                         200,
                         _HTML_PAGE.encode("utf-8"),
                         "text/html; charset=utf-8",
                         is_html=True,
-                        head_only=head_only,
                     )
                     return
                 if path == "/api/state":
                     authed = False
                     if self.server.auth_all:
-                        ok, code = self.server.check_bearer(self.headers.get("Authorization"))
+                        ok, code = self.server.check_bearer(self.headers.get("Authorization"), client_ip)
                         if not ok:
                             extra = {"Retry-After": str(int(AUTH_WINDOW_SECONDS))} if code == 429 else None
                             self._send_json(code, {"ok": False, "error": "authentication required"},
-                                            extra_headers=extra, head_only=head_only)
+                                            extra_headers=extra)
                             return
                         authed = True
-                    elif self.server.needs_token and self.headers.get("Authorization"):
-                        ok, _code = self.server.check_bearer(self.headers.get("Authorization"))
-                        authed = ok
+                    else:
+                        authed = self.server.is_valid_bearer(self.headers.get("Authorization"))
+                    redact_screen = (not self.server.is_loopback) and (not authed)
                     force = query.get("refresh", ["0"])[0] == "1"
-                    snap = self.server.get_state(force_refresh=force, authed=authed)
-                    self._send_json(200, snap, head_only=head_only)
+                    snap = self.server.get_state(force_refresh=force, redact_screen=redact_screen)
+                    self._send_json(200, snap)
                     return
                 if path == "/api/log":
                     if (not self.server.is_loopback) or self.server.auth_all:
-                        ok, code = self.server.check_bearer(self.headers.get("Authorization"))
+                        ok, code = self.server.check_bearer(self.headers.get("Authorization"), client_ip)
                         if not ok:
                             extra = {"Retry-After": str(int(AUTH_WINDOW_SECONDS))} if code == 429 else None
                             self._send_json(code, {"ok": False, "error": "authentication required for logs"},
-                                            extra_headers=extra, head_only=head_only)
+                                            extra_headers=extra)
                             return
                     branch_vals = query.get("branch", [])
                     branch = _valid_branch_syntax(branch_vals[0]) if len(branch_vals) == 1 else None
                     if branch is None:
-                        self._send_json(400, {"ok": False, "error": "missing or invalid branch"},
-                                        head_only=head_only)
+                        self._send_json(400, {"ok": False, "error": "missing or invalid branch"})
                         return
                     lines_vals = query.get("lines", ["40"])
-                    if len(lines_vals) != 1 or not lines_vals[0].isdigit():
-                        self._send_json(400, {"ok": False, "error": "invalid lines parameter"},
-                                        head_only=head_only)
+                    if len(lines_vals) != 1 or not _is_ascii_digits(lines_vals[0]):
+                        self._send_json(400, {"ok": False, "error": "invalid lines parameter"})
                         return
                     lines = int(lines_vals[0])
                     if lines < 1 or lines > 200:
-                        self._send_json(400, {"ok": False, "error": "lines must be 1..200"},
-                                        head_only=head_only)
+                        self._send_json(400, {"ok": False, "error": "lines must be 1..200"})
                         return
                     rec = next((r for r in _dispatch.records(self.server.root)
                                 if r.get("branch") == branch), None)
                     if rec is None:
-                        self._send_json(404, {"ok": False, "error": "no dispatched record for branch"},
-                                        head_only=head_only)
+                        self._send_json(404, {"ok": False, "error": "no dispatched record for branch"})
                         return
                     text, mins = _dispatch.last_output(rec, lines)
                     self._send_json(200, {
@@ -1546,9 +1747,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                         "model": rec.get("model"),
                         "minutes_ago": mins,
                         "text": _tail_utf8(text or "", MAX_LOG_BYTES),
-                    }, head_only=head_only)
+                    })
                     return
-                self._send_json(404, {"ok": False, "error": "not found"}, head_only=head_only)
+                self._send_json(404, {"ok": False, "error": "not found"})
                 return
 
             if method == "POST":
@@ -1570,7 +1771,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                         if not isinstance(parsed_body, dict):
                             self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
                             return
-                    ok_auth, code = self.server.check_bearer(self.headers.get("Authorization"))
+                    ok_auth, code = self.server.check_bearer(self.headers.get("Authorization"), client_ip)
                     if not ok_auth:
                         extra = {"Retry-After": str(int(AUTH_WINDOW_SECONDS))} if code == 429 else None
                         self._send_json(code, {"ok": False, "error": "invalid token"}, extra_headers=extra)
@@ -1582,7 +1783,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     if self.server.read_only:
                         self._send_json(403, {"ok": False, "error": "server is in read-only mode"})
                         return
-                    ok_auth, code = self.server.check_bearer(self.headers.get("Authorization"))
+                    ok_auth, code = self.server.check_bearer(self.headers.get("Authorization"), client_ip)
                     if not ok_auth:
                         extra = {"Retry-After": str(int(AUTH_WINDOW_SECONDS))} if code == 429 else None
                         self._send_json(code, {"ok": False, "error": "authentication required"},
@@ -1604,7 +1805,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                         self._send_json(409, {"ok": False, "error": "another action is already running"})
                         return
                     try:
-                        status_code, result = _run_dispatch_action(self.server.root, sub_argv, timeout)
+                        strip_vars = tuple({self.server.token_env, "TOWER_UI_TOKEN"})
+                        status_code, result = _run_dispatch_action(
+                            self.server.root, sub_argv, timeout, strip_env_vars=strip_vars
+                        )
                     finally:
                         self.server.invalidate_cache()
                         self.server._action_lock.release()
@@ -1621,29 +1825,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self._send_json(500, {"ok": False, "error": "internal server error"})
             except OSError:
                 pass
-        finally:
-            self.server._req_sem.release()
 
-    def do_GET(self) -> None:
-        self._dispatch_request("GET")
-
-    def do_HEAD(self) -> None:
-        self._dispatch_request("HEAD")
-
-    def do_POST(self) -> None:
-        self._dispatch_request("POST")
-
-    def do_PUT(self) -> None:
-        self._dispatch_request("PUT")
-
-    def do_DELETE(self) -> None:
-        self._dispatch_request("DELETE")
-
-    def do_PATCH(self) -> None:
-        self._dispatch_request("PATCH")
-
-    def do_OPTIONS(self) -> None:
-        self._dispatch_request("OPTIONS")
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("do_"):
+            method = name[3:]
+            return lambda: self._dispatch_request(method)
+        raise AttributeError(name)
 
 
 def _resolve_git_root(raw_root: str) -> Path | None:
@@ -1670,6 +1857,7 @@ def create_server(
     read_only: bool = False,
     auth_all: bool = False,
     token: str | None = None,
+    token_env: str = "TOWER_UI_TOKEN",
     allowed_extra_hosts: tuple[str, ...] = (),
 ) -> tuple[TowerUIServer, str | None]:
     norm_host, is_loopback, is_ipv6, is_wildcard = _parse_bind_host(host)
@@ -1697,6 +1885,7 @@ def create_server(
         read_only=read_only,
         auth_all=auth_all,
         token=active_token,
+        token_env=token_env,
         cache_seconds=cache_seconds,
         allowed_extra_hosts=allowed_extra_hosts,
     )
@@ -1735,15 +1924,16 @@ def main(argv: list[str] | None = None) -> int:
             read_only=a.read_only,
             auth_all=a.auth_all,
             token=env_token,
+            token_env=a.token_env,
             allowed_extra_hosts=tuple(a.allowed_hosts),
         )
     except (ValueError, OSError) as exc:
         print(f"tower_ui: failed to start — {exc}", file=sys.stderr)
         return 2
 
-    url = _format_url(srv.bind_host, srv.bound_port, srv.is_ipv6)
+    urls = _startup_urls(srv.bind_host, srv.bound_port, srv.is_ipv6, srv.is_wildcard)
     mode = "read-only" if srv.read_only else "read-only until unlocked"
-    print(f"tower_ui: serving {root.name} on {url} ({mode})", flush=True)
+    print(f"tower_ui: serving {root.name} on {', '.join(urls)} ({mode})", flush=True)
     if not srv.is_loopback:
         print("tower_ui: note — HTTP has no TLS; expose only on a trusted private LAN or SSH/WireGuard tunnel",
               file=sys.stderr, flush=True)

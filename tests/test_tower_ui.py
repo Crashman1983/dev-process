@@ -413,3 +413,187 @@ def test_tower_ui_actions_auth_throttle_and_readonly_lan(render, tmp_path):
                     headers={"Authorization": f"Bearer {gen_lan}"})[0] == 404
     finally:
         _stop_server(srv_lan, th_lan)
+
+
+def test_tower_ui_regressions_review_and_refutation(render, tmp_path, monkeypatch):
+    """Regression suite covering symlink containment, worker-keyed reports/holds + note,
+    stale-worker status, Windows backslash Spec Kit paths, non-ASCII digits, duplicate
+    Sec-Fetch-Site, HEAD error bodies, TRACE 405, 127.0.0.2 loopback bind, --auth-all
+    headerless polling non-lockout, LAN screen redaction, cache/remote preserve, live
+    drain, 409 contention, 504 timeout JSON, and TOKEN env stripping."""
+    out = render(tmp_path / "repo", {"project_name": "reg", "modules": {}})
+    _repo(out)
+    wt = tmp_path / "wt-77"
+    _git(out, "worktree", "add", "-q", "-b", "feat/77", str(wt), "main")
+
+    # Symlink escape in .process-work/plans must be ignored by tower.plans/questions & /api/state
+    secret_file = tmp_path / "outside_secret.md"
+    secret_file.write_text(
+        "# Secret\n- **Tier:** 2\n- **Issue:** #99\n"
+        "DECISION NEEDED 2026-11-29 alice: Should we leak SUPERSECRET_TOKEN_XYZ?\n",
+        encoding="utf-8",
+    )
+    pdir = wt / ".process-work/plans"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "2026-11-29-escape.md").symlink_to(secret_file)
+
+    # Steward-written report via real report.py (branch=main, worker=feat/77, note=...) must bind to feat/77, not main
+    rep_run = subprocess.run(
+        [sys.executable, str(out / "scripts/process/report.py"), "blocked",
+         "--worker", "feat/77", "--note", "REAL_REPORT_NOTE_77"],
+        cwd=out, capture_output=True, text=True, check=True,
+    )
+    assert rep_run.returncode == 0
+
+    mod = _load_ui(out, "tower_ui_regressions")
+
+    # Unit checks: Windows backslash Spec Kit path normalization, stale-worker, dead-worker, non-ASCII digits
+    sdir = wt / "specs/002-win"
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "plan.md").write_text("# Win Spec\n- **Tier:** 2\n- **Issue:** #77\n", encoding="utf-8")
+    (sdir / "tasks.md").write_text("- [x] Win done\n- [ ] Win open\n", encoding="utf-8")
+    monkeypatch.setattr(mod._tower, "plans", lambda _w: [{"path": r"specs\002-win\plan.md", "tier": 2, "issue": "#77"}])
+    plans_norm, tasks_norm = mod._worktree_plans_and_tasks(wt)
+    assert plans_norm[0]["path"] == "specs/002-win/plan.md"
+    assert [t["text"] for t in tasks_norm] == ["Win done", "Win open"]
+    monkeypatch.undo()
+
+    assert mod._issue_int("²") is None
+    assert mod._parse_origin("http://127.0.0.1:8765?") is None
+    assert mod._parse_origin("http://127.0.0.1:8765#frag") is None
+    assert mod._derive_status(None, None, [{"kind": "stale-worker", "because": "idle 90m"}], None) == ("stale", "idle 90m")
+    assert mod._derive_status(None, None, [{"kind": "dead-worker", "because": "pid gone"}], None) == ("failed", "pid gone")
+    assert mod._derive_status({"alive": True, "last_output": "SECRET_LINE"}, None, [], None, redact_screen=True)[1] != "SECRET_LINE"
+    assert mod._derive_status({"prompt": "Allow rm -rf?"}, None, [], None, redact_screen=True)[1] != "Allow rm -rf?"
+    assert mod._finding_matches_branch({"kind": "overlap", "what": "a and feat/77 both carry x"}, "feat/77")
+    assert mod._finding_matches_branch({"kind": "question", "what": "plan [feat/77]"}, "feat/77")
+
+    # Non-127.0.0.1 loopback bind (127.0.0.2) accepts its own Host header
+    srv2, _tok2, th2 = _start_server(mod, out, host="127.0.0.2", read_only=True)
+    try:
+        st2, _, _ = _raw_http(
+            "127.0.0.2", srv2.bound_port,
+            f"GET /api/state HTTP/1.1\r\nHost: 127.0.0.2:{srv2.bound_port}\r\nConnection: close\r\n\r\n".encode(),
+        )
+        assert st2 == 200
+    finally:
+        _stop_server(srv2, th2)
+
+    # Server checks on 127.0.0.1
+    token = "regression_valid_token_99"
+    srv, _gen, th = _start_server(mod, out, host="127.0.0.1", token=token, cache_seconds=30.0)
+    port = srv.bound_port
+    try:
+        # Symlink secret is never leaked; report binds to feat/77 with REAL_REPORT_NOTE_77, not main
+        code, _, body = _req(port, "GET", "/api/state")
+        assert code == 200
+        raw = body.decode("utf-8")
+        assert "SUPERSECRET_TOKEN_XYZ" not in raw
+        st = json.loads(raw)
+        assert not any(i["branch"] == "main" for i in st["items"])
+        it77 = next(i for i in st["items"] if i["branch"] == "feat/77")
+        assert it77["status"] == "blocked" and "REAL_REPORT_NOTE_77" in it77["note"]
+
+        # Cache hit: second call does not invoke build_ui_state again
+        calls = []
+        orig_build = mod.build_ui_state
+        monkeypatch.setattr(mod, "build_ui_state", lambda *a, **k: (calls.append(1), orig_build(*a, **k))[1])
+        assert _req(port, "GET", "/api/state")[0] == 200
+        assert calls == []
+        monkeypatch.undo()
+
+        # Non-ASCII superscript ² returns 400 (never 500)
+        assert _req(port, "GET", "/api/log?branch=feat/77&lines=%C2%B2")[0] == 400
+        st_cl2, _, _ = _raw_http(
+            "127.0.0.1", port,
+            (f"POST /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+             f"Authorization: Bearer {token}\r\nContent-Length: \xb2\r\nConnection: close\r\n\r\n").encode("latin-1"),
+        )
+        assert st_cl2 == 400
+
+        # Duplicate Sec-Fetch-Site rejected (403)
+        st_sfs, _, _ = _raw_http(
+            "127.0.0.1", port,
+            (f"POST /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+             f"Authorization: Bearer {token}\r\nSec-Fetch-Site: same-origin\r\n"
+             f"Sec-Fetch-Site: cross-site\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").encode(),
+        )
+        assert st_sfs == 403
+
+        # HEAD error returns empty body; TRACE returns 405 with Allow
+        st_hd, _, body_hd = _raw_http(
+            "127.0.0.1", port,
+            f"HEAD /api/state HTTP/1.1\r\nHost: evil.test:{port}\r\nConnection: close\r\n\r\n".encode(),
+        )
+        assert st_hd == 403 and body_hd == b""
+        st_tr, hdr_tr, _ = _raw_http(
+            "127.0.0.1", port,
+            f"TRACE / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode(),
+        )
+        assert st_tr == 405 and "GET" in hdr_tr.get("allow", "")
+
+        # Live authenticated drain succeeds (200 ok=True) and strips TOWER_UI_TOKEN from child env
+        monkeypatch.setenv("TOWER_UI_TOKEN", token)
+        seen_envs: list[dict[str, str]] = []
+        orig_popen = mod.subprocess.Popen
+
+        def spy_popen(*a, **k):
+            seen_envs.append(dict(k.get("env") or {}))
+            return orig_popen(*a, **k)
+
+        monkeypatch.setattr(mod.subprocess, "Popen", spy_popen)
+        auth_h = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        c_dr, _, b_dr = _req(port, "POST", "/api/action", body=b'{"action":"drain"}', headers=auth_h)
+        assert c_dr == 200 and json.loads(b_dr)["ok"] is True
+        assert seen_envs and "TOWER_UI_TOKEN" not in seen_envs[0]
+        monkeypatch.setattr(mod.subprocess, "Popen", orig_popen)
+
+        # Remote cooldown preservation keeps previously fetched elsewhere & remote reports
+        tbl = {"elsewhere": [], "remote_fetched": None, "reports": [], "questions": []}
+        mod._apply_remote_preserve(tbl, {
+            "remote_fetched": True,
+            "elsewhere": [{"branch": "other/b"}],
+            "remote_reports": [{"worker": "other/b", "state": "pushed", "host": "h2"}],
+            "remote_questions": [{"plan": "p.md", "date": "2026-11-29", "question": "q", "remote": True}],
+        })
+        assert tbl["remote_fetched"] is True and tbl["elsewhere"] == [{"branch": "other/b"}]
+        assert len(tbl["reports"]) == 1 and len(tbl["questions"]) == 1
+
+        # 409 conflict when action lock is held
+        assert srv._action_lock.acquire(blocking=False)
+        try:
+            c_409, _, _ = _req(port, "POST", "/api/action", body=b'{"action":"drain"}', headers=auth_h)
+            assert c_409 == 409
+        finally:
+            srv._action_lock.release()
+
+        # 504 timeout JSON includes "error" and terminates process group
+        killed_pgs: list[int] = []
+        monkeypatch.setattr(mod, "LONG_ACTION_TIMEOUT", 0.01)
+        if hasattr(mod.os, "killpg"):
+            monkeypatch.setattr(mod.os, "killpg", lambda pid, sig: killed_pgs.append(pid))
+        monkeypatch.setattr(mod.subprocess, "Popen", lambda *a, **k: type("P", (), {
+            "pid": 424242,
+            "communicate": lambda self, timeout=None: (_ for _ in ()).throw(subprocess.TimeoutExpired("x", 0.01)),
+            "kill": lambda self: None,
+            "wait": lambda self, timeout=None: 0,
+        })())
+        c_504, _, b_504 = _req(port, "POST", "/api/action", body=b'{"action":"drain"}', headers=auth_h)
+        assert c_504 == 504 and "timed out" in json.loads(b_504)["error"]
+        if hasattr(mod.os, "killpg"):
+            assert 424242 in killed_pgs
+        monkeypatch.undo()
+    finally:
+        _stop_server(srv, th)
+
+    # Headerless polling under --auth-all never causes 429 lockout for valid token
+    srv_aa, gen_aa, th_aa = _start_server(mod, out, host="127.0.0.1", auth_all=True)
+    try:
+        assert gen_aa is not None
+        for _ in range(mod.AUTH_MAX_FAILURES + 4):
+            assert _req(srv_aa.bound_port, "GET", "/api/state")[0] == 401
+        assert _req(srv_aa.bound_port, "POST", "/api/auth/check", body=b"{}",
+                    headers={"Authorization": f"Bearer {gen_aa}", "Content-Type": "application/json"})[0] == 200
+    finally:
+        _stop_server(srv_aa, th_aa)
+

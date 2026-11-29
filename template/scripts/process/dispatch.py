@@ -3859,19 +3859,21 @@ class _FileLock:
         try:
             self.fh = open(self.path, "a+b")
             if os.name == "nt":
+                import errno
                 import msvcrt
-                self.fh.seek(0)
-                if self.fh.tell() == 0:
-                    self.fh.seek(0, os.SEEK_END)
-                    if self.fh.tell() == 0:
-                        self.fh.write(b"\0")
-                        self.fh.flush()
+                while True:
                     self.fh.seek(0)
-                msvcrt.locking(self.fh.fileno(), msvcrt.LK_LOCK, 1)
+                    try:
+                        msvcrt.locking(self.fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EACCES, errno.EDEADLK):
+                            raise
+                        time.sleep(0.05)
             else:
                 import fcntl
                 fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
-        except Exception:
+        except BaseException:
             if self.fh is not None:
                 try:
                     self.fh.close()
@@ -3912,7 +3914,11 @@ class _QueueLock(_FileLock):
 
     def __enter__(self):
         super().__enter__()
-        _migrate_queue(self.root)
+        try:
+            _migrate_queue(self.root)
+        except BaseException:
+            super().__exit__(None, None, None)
+            raise
         return self
 
 
@@ -3933,7 +3939,7 @@ def _valid_entry(e: object, root: Path | None = None) -> dict | None:
             return None
         if isinstance(v, int):
             return v
-        return int(v) if isinstance(v, str) and v.isdigit() else None
+        return int(v) if isinstance(v, str) and v.isascii() and v.isdigit() else None
     issue = as_int(e.get("issue"))
     tier = None if e.get("tier") is None else as_int(e.get("tier"))
     if issue is None or (e.get("tier") is not None and tier is None):
@@ -4033,6 +4039,8 @@ def _select_queue_index(entries: list[dict], *, index: int | None = None, issue:
     if index is not None:
         if phase is not None or plan_review or warm or fix:
             return None, "--index cannot be combined with --phase, --plan-review, --warm, or --fix"
+        if not entries:
+            return None, "queue is empty"
         if not _is_strict_int(index) or index < 1 or index > len(entries):
             return None, f"queue index {index} out of range (1..{len(entries)})"
         return index - 1, None

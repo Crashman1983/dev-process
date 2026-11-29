@@ -4031,4 +4031,27 @@ def test_v2108_queue_drop_move_and_read_only_load(render, tmp_path):
     data = json.loads(_dispatch(out, "queue", "list", "--json").stdout)
     assert all(e["issue"] != 12 for e in data)
 
+    # Python API: reject bool args, handle empty queue, non-ASCII digits, and hand-edited duplicates
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("dispatch_q_v2108", out / "scripts/process/dispatch.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.queue_drop(out, index=True) == 2
+    assert mod.queue_move(out, issue=True, delta=1) == 2
+    assert mod.queue_move(out, index=1, delta=True) == 2
+
+    qfile.write_text(json.dumps([
+        {"issue": "²", "phase": "plan"},
+        {"issue": 50, "phase": "plan", "tier": 2, "branch": None},
+        {"issue": 50, "phase": "plan", "tier": 2, "branch": None},
+    ]), encoding="utf-8")
+    loaded = mod.queue_load(out, read_only=True)
+    assert len(loaded) == 2
+    assert mod.queue_drop(out, issue=50, phase="plan") == 2  # duplicate canonical lines refused
+    assert mod.queue_drop(out, index=1) == 0
+    assert mod.queue_drop(out, index=1) == 0
+    assert mod.queue_drop(out, index=1) == 2  # empty queue
+
+
 
