@@ -32,6 +32,9 @@ jobs:
         with:
           fetch-depth: 0
       - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: "scripts/process/gate_runner.py"
       - run: uv run scripts/process/gate_runner.py
 # Note: a red check blocks a merge only if this job is set as a REQUIRED status
 # check in branch protection — see docs/process/start-here.md. CI cannot set that.

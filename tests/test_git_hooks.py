@@ -59,9 +59,14 @@ def _hook_run(out, entry, env):
     # the framework runs `entry` from the repository root with no file names
     # (pass_filenames: false); the push target arrives as PRE_COMMIT_REMOTE_BRANCH
     argv = shlex.split(entry)
-    assert argv[:2] == ["uv", "run"]
+    if argv[:2] == ["uv", "run"]:
+        rest = argv[2:]
+    elif argv[:1] in (["python"], ["python3"]):
+        rest = argv[1:]
+    else:
+        raise AssertionError(f"unexpected hook entry launcher: {argv!r}")
     clean = {k: v for k, v in os.environ.items() if not k.startswith(("PROCESS_", "PRE_COMMIT_", "SKIP"))}
-    return subprocess.run([sys.executable, *argv[2:]], cwd=out, capture_output=True, text=True,
+    return subprocess.run([sys.executable, *rest], cwd=out, capture_output=True, text=True,
                           env={**clean, **env})
 
 

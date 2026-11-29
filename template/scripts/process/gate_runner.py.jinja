@@ -11,14 +11,22 @@ hard failure, never an empty gate list — otherwise enforcement can disappear
 silently while reporting green."""
 from __future__ import annotations
 
+import concurrent.futures
+import hashlib
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 GATE_TIMEOUT_S = 600  # a wedged gate (e.g. pathological regex) must fail, not hang CI
+STAMP_STORE = "process-gates-ok"
+STAMP_TTL_S = 1800
+STAMP_MAX = 64
 
 try:
     import yaml
@@ -43,6 +51,7 @@ except Exception:  # noqa: BLE001
 from gate_invoke import child_argv, hook_wiring_findings, uv_launch_failure  # noqa: E402
 from process_git import (  # noqa: E402
     GitUnavailable,
+    git_environment,
     path_matches,
     pushed_commit_problem,
     repo_probe,
@@ -464,8 +473,234 @@ def _emit(output: str, known: set[str], seen: set[str], show_all: bool) -> int:
     return suppressed
 
 
+def _git_run(root: Path, *args: str) -> str | None:
+    try:
+        proc = subprocess.run(["git", "-C", str(root), *args],
+                              capture_output=True, text=True, timeout=30,
+                              env=git_environment())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip()
+
+
+def _git_dir(root: Path) -> Path | None:
+    raw = _git_run(root, "rev-parse", "--git-dir")
+    if not raw:
+        return None
+    gitdir = Path(raw)
+    return gitdir if gitdir.is_absolute() else root / gitdir
+
+
+def _git_common_dir(root: Path) -> Path | None:
+    raw = _git_run(root, "rev-parse", "--git-common-dir")
+    if not raw:
+        return None
+    common = Path(raw)
+    return common if common.is_absolute() else root / common
+
+
+def _parse_jobs(argv: list[str]) -> tuple[int, str | None]:
+    default = min(4, os.cpu_count() or 2)
+    i = 1
+    jobs = default
+    while i < len(argv):
+        arg = argv[i]
+        raw: str | None = None
+        if arg == "--jobs":
+            if i + 1 >= len(argv):
+                return 0, "--jobs requires a positive integer"
+            raw = argv[i + 1]
+            i += 2
+        elif arg.startswith("--jobs="):
+            raw = arg.split("=", 1)[1]
+            i += 1
+        else:
+            i += 1
+            continue
+        try:
+            parsed = int(raw)
+        except ValueError:
+            return 0, f"--jobs={raw!r} is not a positive integer"
+        if parsed < 1:
+            return 0, f"--jobs={raw!r} must be >= 1"
+        jobs = parsed
+    return jobs, None
+
+
+def _head_and_branch(root: Path) -> tuple[str, str] | None:
+    head = _git_run(root, "rev-parse", "--verify", "HEAD")
+    if not head:
+        return None
+    branch = _git_run(root, "symbolic-ref", "--short", "-q", "HEAD")
+    return head, (branch if branch is not None else "<detached>")
+
+
+def _local_config_hashes(root: Path) -> list[tuple[str, str]] | None:
+    """Hash `.copier-answers.yml` plus every `docs/process/**/*.local.*` file
+    (including gitignored/excluded local configs — v2.105 P3.2 B2)."""
+    paths: list[Path] = []
+    answers = root / ".copier-answers.yml"
+    if answers.is_file():
+        paths.append(answers)
+    proc_dir = root / "docs/process"
+    if proc_dir.is_dir():
+        try:
+            for p in proc_dir.rglob("*.local.*"):
+                if p.is_file():
+                    paths.append(p)
+        except OSError:
+            return None
+    out: list[tuple[str, str]] = []
+    for p in sorted(set(paths), key=lambda x: x.relative_to(root).as_posix()):
+        try:
+            digest = hashlib.sha256(p.read_bytes()).hexdigest()
+        except OSError:
+            return None
+        out.append((p.relative_to(root).as_posix(), digest))
+    return out
+
+
+def _modes_cacheable(active: list[str], modes: dict[str, dict]) -> bool:
+    """Allow caching for normal blocking gates and standard `OBSERVE_FIRST`
+    (`shadow --observe`) defaults; never cache other weakened modes (v2.105 B3)."""
+    for name in active:
+        node = modes.get(name, {})
+        mode = node.get("mode", "block")
+        if mode == "block":
+            continue
+        if mode == "shadow" and node.get("observe"):
+            continue
+        return False
+    return True
+
+
+def _stamp_context(root: Path, active: list[str], gates: dict, local: dict,
+                   modes: dict[str, dict], env: dict[str, str],
+                   base_name: str | None) -> tuple[Path, str, str, str, str] | None:
+    """Compute `(store, key, head, branch, mode_label)` for the clean-HEAD gate
+    stamp, or None whenever the run is ineligible for caching (fail-closed)."""
+    if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+        return None
+    if env.get("SKIP_SBOM") == "1":
+        return None
+    if not _modes_cacheable(active, modes):
+        return None
+    try:
+        import certificate  # noqa: PLC0415
+        import check_review  # noqa: PLC0415
+        import testing_config  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        return None
+    if certificate.clean_tree_problem(root) is not None:
+        return None
+    try:
+        cfg = testing_config.load(root)
+    except Exception:  # noqa: BLE001
+        return None
+    cert_env = cfg.get("certificate_env", ()) if cfg else ()
+    if certificate.env_problem(cert_env) is not None:
+        return None
+    hb = _head_and_branch(root)
+    if hb is None:
+        return None
+    head, branch = hb
+    common = _git_common_dir(root)
+    if common is None:
+        return None
+    local_hashes = _local_config_hashes(root)
+    if local_hashes is None:
+        return None
+    is_integration, _ = check_review.integration_push(env, root)
+    targets = sorted(check_review.push_targets(env))
+    ref_names = set(check_review.integration_refs(root))
+    if base_name:
+        ref_names.add(base_name)
+    refs = {r: (_git_run(root, "rev-parse", "--verify", "--quiet", f"{r}^{{commit}}") or "")
+            for r in sorted(ref_names)}
+    shallow_path = common / "shallow"
+    shallow = None
+    if shallow_path.is_file():
+        try:
+            st = shallow_path.stat()
+            shallow = [st.st_mtime_ns, st.st_size]
+        except OSError:
+            return None
+    arch_bins = None
+    if "arch-onboarding" in active:
+        arch_bins = {b: shutil.which(b) or "" for b in ("lint-imports", "depcruise")}
+    payload = {
+        "v": 1,
+        "head": head,
+        "branch": branch,
+        "integration_push": bool(is_integration),
+        "push_targets": targets,
+        "refs": refs,
+        "shallow": shallow,
+        "local_configs": local_hashes,
+        "active": [(n, gates[n][1], local.get(n)) for n in active],
+        "modes": {n: modes.get(n, {}) for n in active},
+        "anchor_budget": env.get("ANCHOR_LINE_BUDGET", ""),
+        "arch_bins": arch_bins,
+    }
+    key = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    mode_label = "merge" if is_integration else "branch"
+    return common / STAMP_STORE, key, head, branch, mode_label
+
+
+def _stamp_hit(store: Path, key: str) -> bool:
+    path = store / key
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    return (time.time() - st.st_mtime) <= STAMP_TTL_S
+
+
+def _stamp_write(store: Path, key: str, head: str, branch: str, mode_label: str) -> None:
+    try:
+        store.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".stamp-", dir=str(store))
+        try:
+            os.write(fd, f"{head} {branch} {mode_label}\n".encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(tmp, store / key)
+        entries = sorted(
+            (p for p in store.iterdir() if p.is_file() and not p.name.startswith(".")),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for old in entries[STAMP_MAX:]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _run_gate_process(argv: list[str], root: Path,
+                      env: dict[str, str]) -> tuple[str, object, float, float]:
+    """Run one gate subprocess in a worker thread; reads module-global
+    `GATE_TIMEOUT_S` dynamically and captures exact start/end monotonic times."""
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(argv, cwd=root, env=env,
+                              timeout=GATE_TIMEOUT_S, capture_output=True,
+                              text=True, encoding="utf-8", errors="replace")
+        return "ok", proc, started, time.monotonic()
+    except subprocess.TimeoutExpired as exc:
+        return "timeout", exc, started, time.monotonic()
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[2]
+    jobs, jobs_err = _parse_jobs(sys.argv)
+    if jobs_err:
+        print(f"gate-runner: {jobs_err}", file=sys.stderr)
+        return 2
     if not (root / ".copier-answers.yml").is_file():
         print(
             f"gate-runner: no .copier-answers.yml found at rendered repo root {root}; "
@@ -505,9 +740,12 @@ def main() -> int:
         return 1
     warn = "--warn" in sys.argv
     show_all = "--all-notes" in sys.argv
+    no_cache = "--no-cache" in sys.argv
     failed = []
     reasons: dict[str, str] = {}  # why a gate failed, where this run knows
-    ledger = _ledger_path(root)
+    gitdir = _git_dir(root)
+    ledger = gitdir / LEDGER_NAME if gitdir is not None else None
+    red_path = gitdir / RED_LEDGER_NAME if gitdir is not None else None
     known = _read_ledger(ledger)
     seen: set[str] = set()
     suppressed = 0
@@ -545,98 +783,182 @@ def main() -> int:
         events, context = None, {}
     # a gate's mode comes from the change record alone; core gates always block,
     # and anything unreadable leaves every gate blocking (gate_modes.py)
+    gm_base: str | None = None
+    gm_protected: set[str] | None = None
     try:
         if gate_modes is None:
             raise RuntimeError(_GATE_MODES_ERROR)
+        gm_base = gate_modes.base_ref(root)
+        gm_protected = gate_modes.protected_gates(root, gm_base)
         modes, mode_problems = gate_modes.effective(
-            root, {n for n, (key, _cmd) in GATES.items() if key is None})
+            root, {n for n, (key, _cmd) in GATES.items() if key is None},
+            base=gm_base, protected=gm_protected)
     except Exception as exc:  # noqa: BLE001
         modes, mode_problems = {}, [f"gate modes unreadable ({exc}) — every gate blocks"]
     suppressed += _emit("".join(f"gate-runner: note: {p}\n" for p in mode_problems), known, seen, show_all)
     try:  # a dropped local gate never hands its name to an observing template gate silently
-        handover = gate_modes.handover_problems(root) if gate_modes is not None else []
+        handover = (gate_modes.handover_problems(root, base=gm_base, protected=gm_protected)
+                    if gate_modes is not None else [])
     except Exception as exc:  # noqa: BLE001
         handover = [f"the gate handover cannot be judged ({exc})"]
     for problem in handover:
         print(f"gate-runner: gate-handover: {problem}", file=sys.stderr)
     if handover:
         failed.append("gate-handover")
+
     weakened: list[str] = []
+    for name in active:
+        node_mode = modes.get(name, {}).get("mode", "block")
+        if node_mode != "block":
+            weakened.append(f"{name} {node_mode}")
+
+    # P3.2: fail-closed clean-HEAD gate stamp — checked only after all pre-checks
+    # pass cleanly, never under CI/--warn/--all-notes/--no-cache
+    stamp_ctx = (None if (warn or show_all or no_cache or failed)
+                 else _stamp_context(root, active, gates, local, modes, env, gm_base))
+    if stamp_ctx is not None and _stamp_hit(stamp_ctx[0], stamp_ctx[1]):
+        _store, _key, s_head, _s_branch, s_mode = stamp_ctx
+        if _read_red(red_path):
+            _write_red(red_path, {}, {})
+        print(f"gate-runner: {s_head[:10]} passed gates on this clean tree ({s_mode}) "
+              f"— cached (--no-cache reruns)")
+        if weakened:
+            print(f"gate-runner: {len(weakened)} gate(s) not blocking by record: {', '.join(weakened)}",
+                  file=sys.stderr)
+        return 0
+
     skipped: list[str] = []
     shadow_failed: list[str] = []
     not_run: list[str] = []  # off, or not sampled this commit
+
+    # P3.1: perform all pre-checks and shared-state mutations (`in_flight`) on the
+    # main thread in `active` order, then run eligible gate subprocesses in parallel
+    # and emit output + gate_events serially in `active` order.
+    plan: list[tuple] = []
+    runnable_indices: list[int] = []
     for name in active:
         _key, cmd = gates[name]
         spec = local.get(name, {})
         node = modes.get(name, {})
         node_mode = node.get("mode", "block")
         mode = node_mode if node_mode != "block" else ("warn" if warn else "block")
-        if node_mode != "block":
-            weakened.append(f"{name} {node_mode}")
-        # stderr: pre-commit shows a passing hook's stdout to nobody
         if node_mode == "off":
-            not_run.append(name)
-            print(f"== {name}: off ({node.get('record')}) — not run ==", file=sys.stderr)
-            _record_event(events, context, name, mode=mode, outcome="off", rc=None, duration_s=0.0)
+            plan.append(("off", name, node, mode))
             continue
         if node_mode == "sampled" and not gate_modes.sampled_in(name, context.get("head"), node["rate"]):
-            not_run.append(name)
-            print(f"== {name}: sampled at {node['rate']:.0%} — not this commit ==", file=sys.stderr)
-            _record_event(events, context, name, mode=mode, outcome="unsampled", rc=None, duration_s=0.0)
+            plan.append(("unsampled", name, node, mode))
             continue
         if spec.get("paths") or spec.get("areas"):
             globs = list(spec.get("paths") or [])
             area_globs, area_problem = (_area_globs(root, spec["areas"], in_flight)
                                         if spec.get("areas") else ([], None))
             if area_problem:
-                # the gate cannot be scoped: it fails with the cause, the run goes on
-                print(f"gate-runner: {name}: {area_problem} — fix it; an unscopable gate "
-                      f"is red, never skipped", file=sys.stderr)
-                failed.append(name)
-                reasons[name] = "its areas cannot be resolved"
-                _record_event(events, context, name, mode=mode, outcome="missing", rc=None,
-                              duration_s=0.0, reason=area_problem)
+                plan.append(("area_problem", name, node, mode, area_problem))
                 continue
             fresh = in_flight.get("fresh", {}).get(tuple(spec.get("areas") or ()))
-            if fresh:
-                print(f"gate-runner: note: {name}: area(s) {', '.join(fresh)} not on the "
-                      f"integration branch yet, or unreadable here — the gate runs")
             scope = ", ".join([*(f"areas {a}" for a in spec.get("areas") or []), *globs])
             if area_globs is not None and _untouched(root, globs + area_globs, in_flight):
-                print(f"== {name}: no path in flight matches {scope} — not run ==")
-                _record_event(events, context, name, mode=mode, outcome="skipped", rc=None,
-                              duration_s=0.0, reason=f"no path in flight matches {scope}")
-                skipped.append(name)
+                plan.append(("skipped", name, node, mode, fresh, scope))
                 continue
+        else:
+            fresh = None
         # an `exec` argv runs as given: the project owns what it names
         script = None if spec.get("exec") else root / cmd[1]
         if script is not None and name in local and not script.is_file():
-            print(f"gate-runner: {name} is named in {LOCAL_GATES} but {cmd[1]} is missing",
+            plan.append(("missing_local", name, node, mode, cmd[1], fresh))
+            continue
+        if script is not None and not script.is_file():
+            plan.append(("missing_module", name, node, mode, cmd[1], fresh))
+            continue
+        argv = cmd if spec.get("exec") else child_argv(root, cmd)
+        runnable_indices.append(len(plan))
+        plan.append(("run", name, node, mode, argv, fresh))
+
+    results: dict[int, tuple[str, object, float, float]] = {}
+    if jobs > 1 and len(runnable_indices) > 1:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(jobs, len(runnable_indices))
+        ) as pool:
+            futs = {
+                idx: pool.submit(_run_gate_process, plan[idx][4], root, env)
+                for idx in runnable_indices
+            }
+            for idx in runnable_indices:
+                results[idx] = futs[idx].result()
+    else:
+        for idx in runnable_indices:
+            results[idx] = _run_gate_process(plan[idx][4], root, env)
+
+    for idx, entry in enumerate(plan):
+        kind = entry[0]
+        if kind == "off":
+            _, name, node, mode = entry
+            not_run.append(name)
+            # stderr: pre-commit shows a passing hook's stdout to nobody
+            print(f"== {name}: off ({node.get('record')}) — not run ==", file=sys.stderr)
+            _record_event(events, context, name, mode=mode, outcome="off", rc=None, duration_s=0.0)
+            continue
+        if kind == "unsampled":
+            _, name, node, mode = entry
+            not_run.append(name)
+            print(f"== {name}: sampled at {node['rate']:.0%} — not this commit ==", file=sys.stderr)
+            _record_event(events, context, name, mode=mode, outcome="unsampled", rc=None, duration_s=0.0)
+            continue
+        if kind == "area_problem":
+            _, name, _node, mode, area_problem = entry
+            # the gate cannot be scoped: it fails with the cause, the run goes on
+            print(f"gate-runner: {name}: {area_problem} — fix it; an unscopable gate "
+                  f"is red, never skipped", file=sys.stderr)
+            failed.append(name)
+            reasons[name] = "its areas cannot be resolved"
+            _record_event(events, context, name, mode=mode, outcome="missing", rc=None,
+                          duration_s=0.0, reason=area_problem)
+            continue
+        if kind == "skipped":
+            _, name, _node, mode, fresh, scope = entry
+            if fresh:
+                print(f"gate-runner: note: {name}: area(s) {', '.join(fresh)} not on the "
+                      f"integration branch yet, or unreadable here — the gate runs")
+            print(f"== {name}: no path in flight matches {scope} — not run ==")
+            _record_event(events, context, name, mode=mode, outcome="skipped", rc=None,
+                          duration_s=0.0, reason=f"no path in flight matches {scope}")
+            skipped.append(name)
+            continue
+        if kind == "missing_local":
+            _, name, _node, mode, rel_script, fresh = entry
+            if fresh:
+                print(f"gate-runner: note: {name}: area(s) {', '.join(fresh)} not on the "
+                      f"integration branch yet, or unreadable here — the gate runs")
+            print(f"gate-runner: {name} is named in {LOCAL_GATES} but {rel_script} is missing",
                   file=sys.stderr)
             failed.append(name)
             _record_event(events, context, name, mode=mode, outcome="missing", rc=None, duration_s=0.0)
             continue
-        if script is not None and not script.is_file():
+        if kind == "missing_module":
+            _, name, _node, mode, rel_script, fresh = entry
+            if fresh:
+                print(f"gate-runner: note: {name}: area(s) {', '.join(fresh)} not on the "
+                      f"integration branch yet, or unreadable here — the gate runs")
             # a module enabled in the manifest whose gate script is missing is
             # almost always a hand-edited .copier-answers.yml (copier then never
             # renders the module) — name the cause, not just the missing file
             print(f"gate-runner: {name} is enabled in the manifest but "
-                  f"{cmd[1]} is missing — if .copier-answers.yml was edited by "
+                  f"{rel_script} is missing — if .copier-answers.yml was edited by "
                   f"hand, revert it and enable the module via `copier update "
                   f"--data` instead (see BOOTSTRAP 'Later')", file=sys.stderr)
             failed.append(name)
             _record_event(events, context, name, mode=mode, outcome="missing", rc=None, duration_s=0.0)
             continue
+
+        _, name, node, mode, argv, fresh = entry
+        node_mode = node.get("mode", "block")
+        if fresh:
+            print(f"gate-runner: note: {name}: area(s) {', '.join(fresh)} not on the "
+                  f"integration branch yet, or unreadable here — the gate runs")
         print(f"== running {name} ==")
-        started = time.monotonic()
-        try:
-            # a child that declares its own dependencies (PEP 723) runs through
-            # the launcher that resolves them, not this runner's interpreter.
-            # Output is captured so known notes can be held back (ledger).
-            argv = cmd if spec.get("exec") else child_argv(root, cmd)
-            proc = subprocess.run(argv, cwd=root, env=env,
-                                  timeout=GATE_TIMEOUT_S, capture_output=True,
-                                  text=True, encoding="utf-8", errors="replace")
+        status, payload, started, finished = results[idx]
+        if status == "ok":
+            proc = payload
             rc = proc.returncode
             suppressed += _emit(proc.stdout, known, seen, show_all)
             # phase marks are for a timeout (`timeout_reason`), not for the reader
@@ -649,8 +971,11 @@ def main() -> int:
                 # in the gate's own section: the summary alone said only "FAILED"
                 print(f"gate-runner: {name}: {launch}")
                 reasons[name] = "likely a launch problem (see its section)"
-        except subprocess.TimeoutExpired as exc:
-            killed_at = time.monotonic()
+            _record_event(events, context, name, mode=mode, outcome="pass" if rc == 0 else "fail",
+                          rc=rc, duration_s=finished - started)
+        else:
+            exc = payload
+            killed_at = finished
             print(f"gate-runner: {name} exceeded {GATE_TIMEOUT_S}s and was killed "
                   f"— a hanging gate is a failure, not a wait", file=sys.stderr)
             why = timeout_reason(exc.stderr, killed_at)
@@ -660,9 +985,6 @@ def main() -> int:
             rc = 1
             _record_event(events, context, name, mode=mode, outcome="timeout", rc=None,
                           duration_s=killed_at - started, reason=reasons.get(name))
-        else:
-            _record_event(events, context, name, mode=mode, outcome="pass" if rc == 0 else "fail",
-                          rc=rc, duration_s=time.monotonic() - started)
         if rc != 0 and node_mode in ("shadow", "sampled"):
             shadow_failed.append(name)
             arm = (f"observing a new gate — `gate_modes.py restore {name}` arms it" if node.get("observe")
@@ -677,7 +999,6 @@ def main() -> int:
               f"run — not repeated (--all-notes shows them)")
     import datetime as _dt
     today = _dt.date.today().isoformat()
-    red_path = _red_ledger_path(root)
     red = _read_red(red_path)
     for name in list(red):
         if name not in failed:
@@ -697,6 +1018,17 @@ def main() -> int:
                   "and the finding behind it stops being true or false. Fix it, or "
                   "waive it with a named owner, today.")
         return 1
+    # Write clean-HEAD stamp only after verifying the worktree and HEAD stayed
+    # unchanged throughout the run and no shadow gate failed.
+    if stamp_ctx is not None and not shadow_failed:
+        try:
+            import certificate  # noqa: PLC0415
+            store, key, s_head, s_branch, s_mode = stamp_ctx
+            if (certificate.clean_tree_problem(root) is None
+                    and _head_and_branch(root) == (s_head, s_branch)):
+                _stamp_write(store, key, s_head, s_branch, s_mode)
+        except Exception:  # noqa: BLE001
+            pass
     # never claim a check that did not run, or did not pass, as passed
     if skipped or shadow_failed or not_run:
         passed = len(active) - len(skipped) - len(shadow_failed) - len(not_run)

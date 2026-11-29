@@ -232,13 +232,26 @@ def _python_ok(requires: str | None) -> bool:
     return _meets(tuple(sys.version_info[:3]), requires)
 
 
+def _meta_dependencies(meta: dict) -> list[str]:
+    deps = meta.get("dependencies", [])
+    return [d for d in deps if isinstance(d, str) and d.strip()] if isinstance(deps, list) else []
+
+
+def _meta_python(meta: dict) -> str | None:
+    value = meta.get("requires-python")
+    return value if isinstance(value, str) else None
+
+
+def _provides_meta(meta: dict) -> bool:
+    if meta.get(INVALID):
+        return False
+    return _python_ok(_meta_python(meta)) and all(_satisfied(d) for d in _meta_dependencies(meta))
+
+
 def provides(script: Path) -> bool:
     """This interpreter provably carries the script's PEP-723 declaration:
     requires-python and every requirement (`_satisfied`)."""
-    if _pep723(script).get(INVALID):
-        return False
-    return _python_ok(declared_python(script)) and all(
-        _satisfied(d) for d in declared_dependencies(script))
+    return _provides_meta(_pep723(script))
 
 
 def child_argv(root: Path, cmd: list[str]) -> list[str]:
@@ -259,12 +272,13 @@ def child_argv(root: Path, cmd: list[str]) -> list[str]:
         return cmd
     script = root / cmd[1]
     # any PEP-723 block counts: one that names only requires-python is a
-    # declaration too, and uv honours it
-    if not _pep723(script) or not shutil.which("uv"):
+    # declaration too, and uv honours it; parse once per call (v2.105 P3.1)
+    meta = _pep723(script)
+    if not meta or not shutil.which("uv"):
         return cmd
     # compared as given, not resolved: a venv's python is a symlink to the base
     # interpreter but carries other packages
-    if cmd[0] == sys.executable and provides(script):
+    if cmd[0] == sys.executable and _provides_meta(meta):
         return cmd
     return ["uv", "run", "--script", str(script), *cmd[2:]]
 
@@ -288,9 +302,10 @@ def uv_launch_failure(argv: list[str], rc: int, stdout: str, stderr: str) -> str
     if rc == 0 or stdout.strip():
         return None
     script = next((Path(a) for a in argv[1:] if a.endswith(".py")), None)
-    if script is None or not _pep723(script):  # no declaration: no launch to blame
+    meta = _pep723(script) if script is not None else {}
+    if not meta:  # no declaration: no launch to blame
         return None
-    declared = declared_dependencies(script)
+    declared = _meta_dependencies(meta)
     deps = ", ".join(declared) or "its declared Python"
     plain = _ANSI.sub("", stderr)
     if argv[:2] == ["uv", "run"] and _UV_ERROR.search(plain):
@@ -303,7 +318,7 @@ def uv_launch_failure(argv: list[str], rc: int, stdout: str, stderr: str) -> str
     module = (failed.group("missing") or failed.group("source") or "").split(".")[0] if failed else ""
     owned = set().union(*(_modules_of(_REQUIREMENT.match(d).group("name"))
                           for d in declared if _REQUIREMENT.match(d)))
-    if argv[:1] == [sys.executable] and module in owned and provides(script):
+    if argv[:1] == [sys.executable] and module in owned and _provides_meta(meta):
         return (f"started with this interpreter, whose metadata lists {deps}, but "
                 f"an import failed (above) and there is no output: possibly an "
                 f"installation in part — check the traceback; if it names a "

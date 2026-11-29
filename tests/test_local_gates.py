@@ -311,3 +311,108 @@ def test_an_unreadable_branch_config_runs_a_gate_whose_area_it_may_have_widened(
     _change(out, "web/page.tsx")
     r = _run(out)
     assert "== running ui-lint ==" in r.stdout and "cannot be read" in r.stdout, r.stdout + r.stderr
+
+
+def test_p31_parallel_gates_preserve_active_order_and_validate_jobs_flag(render, tmp_path):
+    """P3.1: parallel gate execution emits output in exact `active` order even when the first
+    gate sleeps longer than the second, and rejects invalid `--jobs` values with exit 2."""
+    out = _project(render, tmp_path, {
+        "slow-first": {"module": None, "command": ["scripts/slow_first.py"]},
+        "fast-second": {"module": None, "command": ["scripts/fast_second.py"]},
+    })
+    (out / "scripts").mkdir(exist_ok=True)
+    (out / "scripts/slow_first.py").write_text(
+        "import time\ntime.sleep(0.15)\nprint('slow-first: OK')\n", encoding="utf-8")
+    (out / "scripts/fast_second.py").write_text(
+        "print('fast-second: OK')\n", encoding="utf-8")
+    r = _run(out, "--jobs", "2", "--no-cache")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.index("== running slow-first ==") < r.stdout.index("== running fast-second ==")
+    bad = _run(out, "--jobs", "0")
+    assert bad.returncode == 2 and "--jobs" in bad.stderr
+
+
+def test_p32_clean_head_stamp_caches_default_repo_and_rejects_fail_open_vectors(render, tmp_path):
+    """P3.2: clean-HEAD stamp hits on a default clean repo (with `ui-check shadow --observe`),
+    clears stale per-worktree red ledger on hit, and refuses every fail-open vector:
+    branch change (`train/x` vs `feature` on same HEAD), merge target, moved `main`,
+    untracked file, edited gitignored `docs/process/*.local.*`, `SKIP_SBOM=1`, `CI=1`,
+    `--no-cache`, and `--all-notes`."""
+    import os
+    marker = tmp_path / "gate_hits.log"
+    out = _project(render, tmp_path / "repo", {
+        "probe": {"module": None, "command": ["scripts/probe.py"]},
+    })
+    (out / "scripts").mkdir(exist_ok=True)
+    (out / "scripts/probe.py").write_text(
+        f"from pathlib import Path\n"
+        f"p = Path({str(marker)!r})\n"
+        f"p.write_text((p.read_text() if p.exists() else '') + 'hit\\n')\n"
+        f"print('probe: OK')\n",
+        encoding="utf-8",
+    )
+    for cmd in (["init", "-q", "-b", "main"], ["config", "user.email", "t@t"],
+                ["config", "user.name", "t"], ["add", "-A"], ["commit", "-qm", "base"],
+                ["checkout", "-q", "-b", "train/20261129-0100"]):
+        subprocess.run(["git", *cmd], cwd=out, check=True, capture_output=True)
+
+    def run_env(*args, extra=None):
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("CI", "GITHUB_ACTIONS", "SKIP_SBOM", "PROCESS_PUSH_TARGETS",
+                            "PRE_COMMIT_REMOTE_BRANCH", "PRE_COMMIT_TO_REF")}
+        if extra:
+            env.update(extra)
+        return subprocess.run([sys.executable, str(out / "scripts/process/gate_runner.py"), *args],
+                              cwd=out, capture_output=True, text=True, env=env)
+
+    # First run executes gates and writes stamp (default repo has ui-check shadow --observe)
+    r1 = run_env()
+    assert r1.returncode == 0, r1.stdout + r1.stderr
+    assert marker.read_text().count("hit") == 1
+
+    # Seed a stale per-worktree red ledger entry; cache hit must clear it and not re-run probe
+    red_path = out / ".git/process-red-ledger"
+    red_path.write_text("probe 2026-01-01 old\n", encoding="utf-8")
+    r2 = run_env()
+    assert r2.returncode == 0 and "— cached" in r2.stdout, r2.stdout + r2.stderr
+    assert marker.read_text().count("hit") == 1
+    assert red_path.read_text(encoding="utf-8").strip() == ""
+
+    # B1: switching branch name on identical HEAD (`train/*` -> `feature`) MUST miss cache
+    subprocess.run(["git", "checkout", "-q", "-b", "feature"], cwd=out, check=True, capture_output=True)
+    r3 = run_env()
+    assert r3.returncode == 0 and "— cached" not in r3.stdout, r3.stdout + r3.stderr
+    assert marker.read_text().count("hit") == 2
+
+    # Merge-mode push target MUST miss branch-mode stamp
+    r4 = run_env(extra={"PROCESS_PUSH_TARGETS": "refs/heads/main"})
+    assert r4.returncode == 0 and "— cached" not in r4.stdout, r4.stdout + r4.stderr
+    assert marker.read_text().count("hit") == 3
+
+    # Untracked file MUST miss cache
+    untracked = out / "scratch_untracked.txt"
+    untracked.write_text("dirty\n", encoding="utf-8")
+    r5 = run_env()
+    assert r5.returncode == 0 and "— cached" not in r5.stdout, r5.stdout + r5.stderr
+    assert marker.read_text().count("hit") == 4
+    untracked.unlink()
+
+    # B2: edited gitignored docs/process/*.local.* MUST miss cache
+    (out / ".git/info/exclude").write_text("docs/process/plan-structure.local.json\n", encoding="utf-8")
+    (out / "docs/process/plan-structure.local.json").write_text("{}\n", encoding="utf-8")
+    r6 = run_env()
+    assert r6.returncode == 0 and "— cached" not in r6.stdout, r6.stdout + r6.stderr
+    assert marker.read_text().count("hit") == 5
+
+    # CI=1, SKIP_SBOM=1, --no-cache, --all-notes MUST all bypass cache
+    for extra, args in (
+        ({"CI": "true"}, ()),
+        ({"SKIP_SBOM": "1"}, ()),
+        ({}, ("--no-cache",)),
+        ({}, ("--all-notes",)),
+    ):
+        before = marker.read_text().count("hit")
+        rx = run_env(*args, extra=extra)
+        assert rx.returncode == 0 and "— cached" not in rx.stdout, rx.stdout + rx.stderr
+        assert marker.read_text().count("hit") == before + 1
+

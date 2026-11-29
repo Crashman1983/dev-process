@@ -373,7 +373,7 @@ def merge_certificate_evidence(root: Path, cfg: dict) -> str | None:
 
 
 def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
-        owed: list[str] | None = None) -> int:
+        owed: list[str] | None = None, tree: str | None = None) -> int:
     """`owed`, when given, receives the stacks this branch push left to the gate host."""
     import lane  # noqa: PLC0415 — fcntl only where tests run
 
@@ -391,14 +391,14 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
     if wanted:  # an unknown scope names no evidence: no hit is possible
         evidence["merge"] = wanted
     kinds = ("merge",) if klass == "merge" else ("push", "merge")
-    hit = certificate.find(root, kinds, evidence)
+    hit = certificate.find(root, kinds, evidence, tree=tree)
     if hit:
         print(f"test_select: {certificate.describe(hit)} — no tests run")
         return 0
     before = None
     if certify:
         problem = certificate.clean_tree_problem(root) or certificate.env_problem(cfg["certificate_env"])
-        before = certificate.evidence_tree(root) if not problem else None
+        before = (tree or certificate.evidence_tree(root)) if not problem else None
         if problem:
             print(f"test_select: no certificate will be written — {problem}")
     # a stack's own host check runs before its selection: its selector may not run here
