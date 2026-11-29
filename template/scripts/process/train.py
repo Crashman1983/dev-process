@@ -866,9 +866,9 @@ def _covers(root: Path, passes: list[dict], ids: set[str], tier: int, tip: str,
 
 def _journal_passes_branch(root: Path, base: str, branch: str) -> list[dict]:
     """Read journal `.md` blobs touched by `base...branch` in one `cat-file --batch`
-    call via `--raw --full-index --no-renames -z --diff-filter=d` (preserves three-dot
-    fork semantics so old `main` shards never count as branch passes — P4.2)."""
-    raw = _git_bytes(root, "diff", "--raw", "--full-index", "--no-renames", "-z",
+    call via `--raw --no-abbrev --no-renames -z --diff-filter=d` (preserves three-dot
+    fork semantics and full OIDs even with short `core.abbrev` — P4.2 / refute BUG 1)."""
+    raw = _git_bytes(root, "diff", "--raw", "--no-abbrev", "--no-renames", "-z",
                      "--diff-filter=d", f"{base}...{branch}", "--", JOURNAL)
     if raw is None:
         return []
@@ -2764,6 +2764,12 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
     if dry_run:
         print("train: dry run — no merge, no suite")
         return 0
+    phases: dict[str, float] = {"plan": planned}
+    outcome: dict = {}
+    stages: dict[str, dict] = {}
+    measure: dict = {}  # the red path's rounds (v2.88): filled by _run_batch, ended here too
+    rc = 1
+    result = "red"
     # P4.3 (v2.105 M4): exclusive run lock prevents concurrent `train run` races on
     # `<root>-train` — never held on read-only `plan` or `--dry-run`, exits 75 without
     # touching worktrees or writing a phase history row.
@@ -2774,17 +2780,11 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
         print(f"train: {busy} — another train run is active; exiting 75 without touching worktrees",
               file=sys.stderr)
         return 75
-    # the deliberate exception stays on the run's record, beside what it ran; and who
-    # stays behind, and why (#399), before the first build
-    if record := ([suite_note] if suite_note else []) + swapped + behind:
-        _append_log(logfile, *record)
-    phases: dict[str, float] = {"plan": planned}
-    outcome: dict = {}
-    stages: dict[str, dict] = {}
-    measure: dict = {}  # the red path's rounds (v2.88): filled by _run_batch, ended here too
-    rc = 1
-    result = "red"
     try:
+        # the deliberate exception stays on the run's record, beside what it ran; and who
+        # stays behind, and why (#399), before the first build
+        if record := ([suite_note] if suite_note else []) + swapped + behind:
+            _append_log(logfile, *record)
         rc = _run_batch(root, local, p, aboard, stamp, logfile, suite=suite, deploy=deploy, push=push,
                         keep_branches=keep_branches, retry=retry, preflight=preflight, phases=phases,
                         certificate_env=certificate_env or [], preflight_timeout=preflight_timeout,
@@ -3652,8 +3652,12 @@ def _parse_push_porcelain(stdout: str) -> dict[str, tuple[str, str]]:
 
 
 def _is_lease_reject(flag: str, summary: str) -> bool:
+    if flag != "!":
+        return False
     low = summary.lower()
-    return flag == "!" and ("stale info" in low or "rejected" in low or "remote ref" in low)
+    if "[remote rejected]" in low:
+        return "stale info" in low or "does not exist" in low
+    return "stale info" in low or "[rejected]" in low or "remote ref" in low
 
 
 def _delete_remote_branches(root: Path, items: list[tuple[str, str | None, str | None]], log,

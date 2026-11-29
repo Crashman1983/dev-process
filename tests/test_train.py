@@ -6003,6 +6003,23 @@ def test_p42_journal_passes_branch_ignores_main_shard_modified_after_fork(render
     assert train._journal_passes_branch(out, "main", "alpha") == []
     # Tree read on main DOES see it
     assert any(r["work"] == "alpha" for r in train._journal_passes_tree(out, "main"))
+    # Refute BUG 1: --raw requires --no-abbrev so short core.abbrev=4 still passes full 40-char OIDs
+    _git(out, "config", "core.abbrev", "4")
+    _branch(out, "beta", {"src/b.py": "b\n"}, reviewed=True)
+    seen_shas: list[str] = []
+    real_blob_texts = train._review._blob_texts
+
+    def spy_blob_texts(root, shas, **kw):
+        seen_shas.extend(shas)
+        return real_blob_texts(root, shas, **kw)
+
+    train._review._blob_texts = spy_blob_texts
+    try:
+        passes = train._journal_passes_branch(out, "main", "beta")
+    finally:
+        train._review._blob_texts = real_blob_texts
+    assert any(r["work"] == "beta" for r in passes)
+    assert seen_shas and all(len(s) == 40 for s in seen_shas), seen_shas
 
 
 def test_p43_build_train_reuses_train_worktree_cleans_ignored_and_protects_detached(
@@ -6122,6 +6139,19 @@ def test_p44_batched_remote_delete_handles_mixed_batch_and_non_lease_error(rende
     assert "moved" in remote_branches
     assert "origin's moved kept — it moved since boarding" in err, err
     assert "origin's ok-del" not in err and "origin's absent" not in err and "origin's lagging" not in err
+
+    # Non-lease error (server-side [remote rejected] hook failure): must say "not deleted", NEVER "moved"
+    assert not train._is_lease_reject("!", "[remote rejected] (pre-receive hook declined)")
+    assert train._is_lease_reject("!", "[rejected] (stale info)")
+    hook = bare / "hooks/pre-receive"
+    hook.write_text("#!/bin/sh\necho 'protected branch' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    capsys.readouterr()
+    mv_now = _git(bare, "rev-parse", "moved").stdout.strip()
+    train._delete_remote_branches(out, [("moved", mv_now, None)], logs.append)
+    hook.unlink()
+    err_hook = capsys.readouterr().err
+    assert "origin's moved not deleted" in err_hook and "moved since boarding" not in err_hook, err_hook
 
     # Non-lease error (unreachable origin): must say "not deleted", NEVER "moved"
     _git(out, "remote", "set-url", "origin", str(tmp_path / "nonexistent.git"))

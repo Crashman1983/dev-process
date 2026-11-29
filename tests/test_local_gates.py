@@ -416,3 +416,21 @@ def test_p32_clean_head_stamp_caches_default_repo_and_rejects_fail_open_vectors(
         assert rx.returncode == 0 and "— cached" not in rx.stdout, rx.stdout + rx.stderr
         assert marker.read_text().count("hit") == before + 1
 
+    # Refute BUG 2: mutating a gitignored local gate script MUST invalidate the stamp
+    (out / ".git/info/exclude").write_text(
+        "docs/process/plan-structure.local.json\nscripts/gitignored_gate.py\n", encoding="utf-8")
+    gscript = out / "scripts/gitignored_gate.py"
+    gscript.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+    gfile = out / "docs/process/gates.local.json"
+    gates_cfg = json.loads(gfile.read_text(encoding="utf-8"))
+    gates_cfg["ignored-local"] = {"module": None, "command": ["scripts/gitignored_gate.py"]}
+    gfile.write_text(json.dumps(gates_cfg), encoding="utf-8")
+    subprocess.run(["git", "add", "docs/process/gates.local.json"], cwd=out, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add gitignored local gate"], cwd=out, check=True, capture_output=True)
+    assert run_env().returncode == 0
+    assert "— cached" in run_env().stdout  # warm hit while script unchanged
+    gscript.write_text("import sys; sys.exit(1)\n", encoding="utf-8")
+    r_fail = run_env()
+    assert r_fail.returncode == 1 and "— cached" not in r_fail.stdout, r_fail.stdout + r_fail.stderr
+
+
