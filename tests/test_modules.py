@@ -186,8 +186,8 @@ def test_fenced_paths_ignored_and_relative_links_resolved(render, tmp_path):
                                 encoding="utf-8")
     (out / "docs/process/sub/guide.md").write_text(
         "# Guide\n\n"
-        "See [sibling](sibling.md), `mod.py::MAX_ITEMS`, `mod.py::TYPED`, and "
-        "`mod.py::test_calc[param1]`.\n\n"
+        "See [sibling](sibling.md), [local](../testing.local.json), `mod.py::MAX_ITEMS`, "
+        "`mod.py::TYPED`, and `mod.py::test_calc[param1]`.\n\n"
         "```bash\n"
         "See `does/not/exist.py` and [fake](nope/missing.md).\n"
         "```\n\n"
@@ -196,6 +196,19 @@ def test_fenced_paths_ignored_and_relative_links_resolved(render, tmp_path):
     )
     r = subprocess.run([sys.executable, str(script), str(out)], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
+
+    # Broken bare sibling link must fail (non-vacuous check)
+    (out / "docs/process/sub/broken_sibling.md").write_text("Bad: [x](nonexistent.md)\n", encoding="utf-8")
+    r_sib = subprocess.run([sys.executable, str(script), str(out)], capture_output=True, text=True)
+    assert r_sib.returncode == 1 and "missing 'nonexistent.md'" in r_sib.stdout, r_sib.stdout
+    (out / "docs/process/sub/broken_sibling.md").unlink()
+
+    # Absent in-repo ../ link reports missing, NOT escapes repo root
+    (out / "docs/process/sub/missing_up.md").write_text("Bad: [x](../nonexistent.md)\n", encoding="utf-8")
+    r_up = subprocess.run([sys.executable, str(script), str(out)], capture_output=True, text=True)
+    assert r_up.returncode == 1 and "missing '../nonexistent.md'" in r_up.stdout
+    assert "escapes repo root" not in r_up.stdout, r_up.stdout
+    (out / "docs/process/sub/missing_up.md").unlink()
 
     # Path escaping the repo root must be rejected
     (out / "docs/process/sub/escape.md").write_text("Bad: [out](../../../../etc/hosts)\n",

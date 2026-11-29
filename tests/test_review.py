@@ -2158,3 +2158,64 @@ def test_post_review_tasks_and_news_do_not_stale_review(render, tmp_path):
     assert r_stale.returncode == 1, r_stale.stdout
 
 
+def test_canonical_diff_digest_blocks_cr_smuggling_and_ignores_host_diff_config(render, tmp_path):
+    """Refuter BLOCKER-1 & Review MAJOR #7: canonical_diff_digest splits strictly on LF
+    (so bare CR + `@@ -1,1 +1,1 @@ payload` cannot collide), preserves hunk function
+    context (relocating an edit between functions changes the digest), and is invariant
+    to host git diff settings like diff.mnemonicPrefix."""
+    import importlib.util
+    out = render(tmp_path, {"project_name": "demo"})
+    _git(out, "init", "-q", "-b", "main")
+    _git(out, "config", "user.email", "t@example.com")
+    _git(out, "config", "user.name", "Test")
+    base_src = (
+        "def is_public():\n"
+        "    a = 1\n    b = 2\n    c = 3\n    ok = False\n    d = 4\n    e = 5\n    return ok\n\n"
+        "def is_admin():\n"
+        "    a = 1\n    b = 2\n    c = 3\n    ok = False\n    d = 4\n    e = 5\n    return ok\n"
+    )
+    (out / "app.py").write_text(base_src)
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "base")
+    base = _git(out, "rev-parse", "HEAD").stdout.strip()
+
+    spec = importlib.util.spec_from_file_location("cr_mod", out / "scripts/process/check_review.py")
+    cr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cr)
+
+    # 1. Bare CR smuggling probe must produce distinct digests
+    (out / "app.py").write_bytes(b'msg = "hi\r@@ -1,1 +1,1 @@ "\n')
+    _git(out, "commit", "-qam", "cr clean")
+    h1 = _git(out, "rev-parse", "HEAD").stdout.strip()
+    d1 = cr.canonical_diff_digest(out, base, h1)
+
+    _git(out, "reset", "-q", "--hard", base)
+    (out / "app.py").write_bytes(b'msg = "hi\r@@ -1,1 +1,1 @@ "; __import__("os").system("pwn")\n')
+    _git(out, "commit", "-qam", "cr smuggle")
+    h2 = _git(out, "rev-parse", "HEAD").stdout.strip()
+    d2 = cr.canonical_diff_digest(out, base, h2)
+    assert d1 and d2 and d1 != d2, (d1, d2)
+
+    # 2. Relocating an identical edit from is_public() to is_admin() must produce distinct digests
+    _git(out, "reset", "-q", "--hard", base)
+    (out / "app.py").write_text(base_src.replace("ok = False", "ok = True", 1))
+    _git(out, "commit", "-qam", "edit public")
+    hp = _git(out, "rev-parse", "HEAD").stdout.strip()
+    dp = cr.canonical_diff_digest(out, base, hp)
+
+    _git(out, "reset", "-q", "--hard", base)
+    parts = base_src.split("def is_admin():")
+    (out / "app.py").write_text(parts[0] + "def is_admin():" + parts[1].replace("ok = False", "ok = True", 1))
+    _git(out, "commit", "-qam", "edit admin")
+    ha = _git(out, "rev-parse", "HEAD").stdout.strip()
+    da = cr.canonical_diff_digest(out, base, ha)
+    assert dp and da and dp != da, (dp, da)
+
+    # 3. Host git config (diff.mnemonicPrefix / diff.noprefix) must not alter the digest
+    _git(out, "config", "diff.mnemonicPrefix", "true")
+    _git(out, "config", "diff.noprefix", "true")
+    da_cfg = cr.canonical_diff_digest(out, base, ha)
+    assert da_cfg == da, (da, da_cfg)
+
+
+

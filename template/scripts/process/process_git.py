@@ -5,6 +5,7 @@ import re
 import shutil
 import signal
 import subprocess
+import time
 from pathlib import Path
 from typing import NamedTuple
 
@@ -392,34 +393,55 @@ def path_matches(pattern: str, path: str) -> bool:
 
 def kill_process_group(proc: subprocess.Popen, *, grace_s: float = 2.0) -> None:
     """Terminate `proc` and, on Unix when started with `start_new_session=True`,
-    its entire process group (`proc.pid == pgid`). Safe to call repeatedly."""
-    if proc.poll() is not None:
-        return
+    its entire process group (`proc.pid == pgid`), including grandchildren that
+    survive an early leader exit or ignore SIGTERM. Safe to call repeatedly."""
     if os.name != "nt" and hasattr(os, "killpg"):
+        pg_alive = True
         try:
             os.killpg(proc.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError, OSError):
+        except ProcessLookupError:
+            pg_alive = False
+        except (PermissionError, OSError):
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        if proc.poll() is None:
             try:
-                proc.terminate()
-            except OSError:
+                proc.wait(timeout=grace_s)
+            except subprocess.TimeoutExpired:
                 pass
-        try:
-            proc.wait(timeout=grace_s)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
+        elif pg_alive:
+            # Leader already exited; give grandchildren a brief grace window to exit on SIGTERM
+            deadline = time.monotonic() + min(grace_s, 0.3)
+            while time.monotonic() < deadline:
+                try:
+                    os.killpg(proc.pid, 0)
+                except ProcessLookupError:
+                    pg_alive = False
+                    break
+                except (PermissionError, OSError):
+                    break
+                time.sleep(0.05)
+        if pg_alive:
             try:
-                proc.kill()
-            except OSError:
+                os.killpg(proc.pid, 0)
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
                 pass
-        try:
-            proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            pass
     else:
+        if proc.poll() is not None:
+            return
         try:
             proc.terminate()
             proc.wait(timeout=grace_s)

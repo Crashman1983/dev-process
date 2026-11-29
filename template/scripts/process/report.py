@@ -184,11 +184,13 @@ def _trim_reports(path: Path) -> None:
         size = path.stat().st_size
     except OSError:
         return
-    if size <= MAX_REPORT_BYTES:
+    if size == 0:
         return
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
+        return
+    if len(lines) <= MAX_REPORT_LINES and size <= MAX_REPORT_BYTES:
         return
     kept = lines[-MAX_REPORT_LINES:]
     while len(kept) > 1 and sum(len(ln.encode("utf-8")) + 1 for ln in kept) > MAX_REPORT_BYTES:

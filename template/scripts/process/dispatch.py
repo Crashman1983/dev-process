@@ -973,8 +973,8 @@ EMPTY_WORKTREE_GRACE_ENV = "PROCESS_EMPTY_WORKTREE_GRACE_S"
 
 def extra_disposable_ignored(root: Path, base: str | None = None) -> tuple[str, ...]:
     """Project-specific disposable ignored patterns from `testing.local.json`
-    (`worktree_disposable_ignored`), read at the integration ref when available
-    (fail-closed to empty on unreadable/malformed config)."""
+    (`worktree_disposable_ignored`), read strictly at the integration ref
+    (fail-closed to empty when no integration ref exists or config is unreadable)."""
     try:
         import testing_config  # noqa: PLC0415
         ref = base
@@ -983,6 +983,8 @@ def extra_disposable_ignored(root: Path, base: str | None = None) -> tuple[str, 
                 ref = _review.integration_ref(root)
             except Exception:  # noqa: BLE001
                 ref = None
+        if not ref:
+            return ()
         cfg = testing_config.config_at(root, ref)
         if cfg is None:
             return ()
@@ -1007,9 +1009,12 @@ def _empty_worktree_grace_s() -> float:
         return float(EMPTY_WORKTREE_GRACE_S)
 
 
+_REFLOG_UNIX_TS = re.compile(r"@\{(\d+)\}")
+
+
 def _empty_worktree_age_s(root: Path, wt: dict, recs: list[dict]) -> float | None:
     """Seconds since the latest observed activity on an empty (no-own-commits) worktree:
-    max(worktree mtime, gitdir index mtime, branch reflog latest ts, latest dispatch record ts).
+    max(worktree mtime, gitdir index mtime, branch reflog entry ts, latest dispatch record ts).
     None if nothing can be measured (fail-closed: keep)."""
     stamps: list[float] = []
     path, branch = wt["path"], wt["branch"]
@@ -1028,9 +1033,18 @@ def _empty_worktree_age_s(root: Path, wt: dict, recs: list[dict]) -> float | Non
                 except OSError:
                     pass
     if branch:
-        rl = _git(root, "reflog", "show", "-1", "--format=%ct", f"refs/heads/{branch}", "--")
-        if rl.returncode == 0 and rl.stdout.strip().isdigit():
-            stamps.append(float(int(rl.stdout.strip())))
+        # Reflog entry creation timestamp (NOT `%ct`, which is the base commit's old committer date)
+        rl = _git(root, "reflog", "show", "-1", "--date=unix", "--format=%gd", f"refs/heads/{branch}", "--")
+        if rl.returncode == 0:
+            m_ts = _REFLOG_UNIX_TS.search(rl.stdout.strip())
+            if m_ts:
+                stamps.append(float(int(m_ts.group(1))))
+        try:
+            reflog_file = common_dir(root) / "logs" / "refs" / "heads" / branch
+            if reflog_file.is_file():
+                stamps.append(reflog_file.stat().st_mtime)
+        except OSError:
+            pass
         for rec in recs:
             same = rec.get("branch") == branch or (
                 rec.get("worktree") and path.exists() and Path(rec["worktree"]).resolve() == path.resolve()
@@ -1347,7 +1361,8 @@ def auto_reap_worktrees(root: Path, *, exclude_branch: str | None = None) -> lis
         if remove_worktree(root, wt["path"], base) is None:
             removed.append(b)
             forget_branch(root, b)
-            _git(root, "branch", "-d", b)
+            if _git(root, "merge-base", "--is-ancestor", f"refs/heads/{b}", base).returncode == 0:
+                _git(root, "branch", "-D", b)
     if removed:
         print(f"dispatch: auto-reaped {len(removed)} merged worktree(s): {', '.join(removed)}",
               file=sys.stderr)

@@ -110,14 +110,15 @@ def ensure_slot_device(slot: int, *, device: str = DEFAULT_DEVICE,
     """Return `(udid, name, runtime_id)` for `slot`, reusing an existing available
     `dp-pool-*` simulator or creating it once."""
     target_name = pool_device_name(device, slot)
+    wanted_rt = _resolve_runtime(runtime) if runtime else None
     all_devs = list_devices()
     for rt_id, devs in all_devs.items():
-        if runtime and runtime not in rt_id:
+        if wanted_rt is not None and rt_id != wanted_rt:
             continue
         for dev in devs:
             if dev.get("name") == target_name and dev.get("isAvailable", True):
                 return str(dev["udid"]), target_name, rt_id
-    rt_id = _resolve_runtime(runtime)
+    rt_id = wanted_rt if wanted_rt is not None else _resolve_runtime(runtime)
     dt_id = _resolve_devicetype(device)
     r = _simctl("create", target_name, dt_id, rt_id)
     if r.returncode != 0 or not r.stdout.strip():
@@ -190,11 +191,25 @@ def cmd_run(args) -> int:
     if not cmd:
         print("sim_pool: nothing to run (give the command after --)", file=sys.stderr)
         return 2
-    settings = pool_settings(slots=args.slots, wait=args.wait)
-    budget = settings["lanes"][POOL_LANE]["wait"]
+    try:
+        settings = pool_settings(slots=args.slots, wait=args.wait)
+    except ValueError as exc:
+        print(f"sim_pool: {exc}", file=sys.stderr)
+        return 2
+    lane_spec = settings["lanes"][POOL_LANE]
+    budget = lane_spec["wait"]
+    multi = lane_spec.get("slots", 1) > 1 or bool(lane_spec.get("resources"))
     try:
         with lane.hold(POOL_LANE, wait=budget, label=args.label or " ".join(cmd)[:80], settings=settings):
-            slot = int(os.environ.get(lane.SLOT_ENV, "0"))
+            if multi:
+                raw_slot = os.environ.get(lane.SLOT_ENV, "0").strip()
+                try:
+                    slot = int(raw_slot)
+                except ValueError:
+                    print(f"sim_pool: invalid {lane.SLOT_ENV}={raw_slot!r}", file=sys.stderr)
+                    return 2
+            else:
+                slot = 0
             udid, name, _rt = ensure_slot_device(slot, device=args.device, runtime=args.runtime)
             reset_device(udid, args.reset, args.bundle_id)
             env = {

@@ -456,10 +456,13 @@ def bound_set(root: Path, ref: str, rels: list[str]) -> set[str]:
     Falls back to `_bound` on any git read error (fail closed)."""
     if not rels:
         return set()
-    listed = subprocess.run(
-        ["git", "-C", str(root), "ls-tree", "-r", "-z", ref, "--", PLANS_ACTIVE, SPECS_DIR],
-        capture_output=True, env=git_environment(),
-    )
+    try:
+        listed = subprocess.run(
+            ["git", "-C", str(root), "ls-tree", "-r", "-z", ref, "--", PLANS_ACTIVE, SPECS_DIR],
+            capture_output=True, env=git_environment(), timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {rel for rel in rels if _bound(root, ref, rel)}
     if listed.returncode != 0:
         return {rel for rel in rels if _bound(root, ref, rel)}
     ref_blobs: dict[str, str] = {}
@@ -487,8 +490,11 @@ def bound_set(root: Path, ref: str, rels: list[str]) -> set[str]:
         else:
             if spec_home and spec_home in ref_blobs:
                 needed_shas.add(ref_blobs[spec_home])
-    from check_review import _blob_texts  # noqa: PLC0415
-    texts = _blob_texts(root, sorted(needed_shas)) if needed_shas else {}
+    from check_review import GitReadError, _blob_texts  # noqa: PLC0415
+    try:
+        texts = _blob_texts(root, sorted(needed_shas)) if needed_shas else {}
+    except (GitReadError, OSError, subprocess.TimeoutExpired):
+        return {rel for rel in rels if _bound(root, ref, rel)}
     out: set[str] = set()
     for rel in rels:
         homes, spec_home = plan_homes[rel]

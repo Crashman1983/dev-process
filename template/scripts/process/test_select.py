@@ -208,6 +208,14 @@ def plan(root: Path, cfg: dict, changed: set[str], klass: str,
         need_test_dirs = bool(mine and (stack["map"] or not stack.get("include_docs")))
         test_files = {p for p in tracked if _is_test(stack, p)} if need_test_dirs else set()
         test_dirs = _dir_ancestors(test_files) if test_files else set()
+        stack_roots = {
+            g.split("*", 1)[0].rstrip("/")
+            for g in stack["paths"]
+            if g.split("*", 1)[0].rstrip("/")
+        }
+        # Direct parent dirs of tracked tests (excluding stack roots like `frontend` so
+        # `frontend/README.md` or `frontend/docs/guide.md` is not treated as a test fixture)
+        prose_test_dirs = {p.rsplit("/", 1)[0] for p in test_files if "/" in p} - stack_roots
         targets: list[str] = []
         fallbacks: list[str] = []
         unmapped: list[str] = []
@@ -240,7 +248,7 @@ def plan(root: Path, cfg: dict, changed: set[str], klass: str,
                 # living inside a test/fixture directory.
                 parent_dir = path.rsplit("/", 1)[0] if "/" in path else ""
                 in_test_dir = bool(parent_dir) and any(
-                    parent_dir == d or parent_dir.startswith(d + "/") for d in test_dirs
+                    parent_dir == d or parent_dir.startswith(d + "/") for d in prose_test_dirs
                 )
                 if _is_prose_doc(path) and not stack.get("include_docs") and not in_test_dir:
                     continue
