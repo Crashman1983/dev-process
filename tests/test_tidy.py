@@ -772,3 +772,32 @@ def test_p24_state_cleanup_protects_unmerged_slug_collisions_and_uses_git_rm(ren
     assert "LOCAL EDIT" in (sdir / "feat-dirty.md").read_text()
     assert (sdir / "main.md").is_file()
 
+
+def test_p44_nested_repository_finds_scoped_npm_and_venv_src_without_deep_site_packages_walk(render, tmp_path):
+    """P4.4 (M5): `_nested_repository` finds `node_modules/@scope/pkg/.git` and `.venv/src/pkg/.git`
+    without descending into `.venv/lib/site-packages`."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    d = _dispatch_of(out)
+    wt1 = tmp_path / "wt-scoped"
+    scoped = wt1 / "node_modules/@org/forked"
+    (scoped / ".git").mkdir(parents=True)
+    assert d._nested_repository(wt1) == scoped
+
+    wt2 = tmp_path / "wt-venv-src"
+    vsrc = wt2 / ".venv/src/editable-pkg"
+    (vsrc / ".git").mkdir(parents=True)
+    assert d._nested_repository(wt2) == vsrc
+
+    # Deep site-packages inside .venv is intentionally not walked
+    wt3 = tmp_path / "wt-venv-deep"
+    deep = wt3 / ".venv/lib/python3.12/site-packages/pkg"
+    (deep / ".git").mkdir(parents=True)
+    assert d._nested_repository(wt3) is None
+
+    # Regular tracked/project subdirs are still walked fully
+    wt4 = tmp_path / "wt-tracked"
+    nested = wt4 / "packages/sub/vendor"
+    (nested / ".git").mkdir(parents=True)
+    assert d._nested_repository(wt4) == nested
+
+

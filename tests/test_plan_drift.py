@@ -172,3 +172,19 @@ def test_the_callers_tip_wins_over_a_stale_local_branch(render, tmp_path):
     _git(out, "checkout", "-q", "main")
     assert mod.measure(out, 7, "7-login")["outcome"] == "fail"
     assert mod.measure(out, 7, "7-login", tip=fresh)["outcome"] == "pass"
+
+
+def test_p45_named_paths_filters_escape_and_explicit_missing_tip_is_unknown(render, tmp_path):
+    """P4.5 (N1): `named_paths` drops absolute/parent-traversal paths, `cat-file --batch-check`
+    counts only real blobs, and an explicit unresolvable `tip` fails closed as `unknown`."""
+    out = _project(render, tmp_path)
+    mod = _load(out)
+    got = mod.named_paths("Touch `src/a.py`, `/etc/passwd`, `../escape.py`, `src/dir/../b.py`, `src/`.")
+    assert "src/a.py" in got
+    assert "/etc/passwd" not in got
+    assert "../escape.py" not in got
+    assert "src/dir/../b.py" not in got
+
+    missing = mod.measure(out, 7, "7-login", tip="0" * 40)
+    assert missing["outcome"] == "unknown" and "not present" in missing["reason"], missing
+

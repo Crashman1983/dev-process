@@ -56,7 +56,8 @@ _MAX_NAMED = 200
 def _git(root: Path, *args: str) -> str | None:
     try:
         proc = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=60)
+                              encoding="utf-8", errors="replace", timeout=60,
+                              env=_review.git_environment())
     except (OSError, subprocess.TimeoutExpired):
         return None
     return proc.stdout if proc.returncode == 0 else None
@@ -113,6 +114,8 @@ def named_paths(text: str) -> list[str]:
     for m in _NAMED.finditer(text):
         tok = m.group(1)
         tok = (tok[2:] if tok.startswith("./") else tok).rstrip("/")
+        if not tok or tok.startswith("/") or ".." in tok.split("/"):
+            continue
         if ("/" in tok or "." in tok) and "://" not in tok and tok not in seen:
             seen.append(tok)
         if len(seen) >= _MAX_NAMED:
@@ -120,10 +123,39 @@ def named_paths(text: str) -> list[str]:
     return seen
 
 
-def _tree(root: Path, ref: str) -> set[str] | None:
-    """The files at `ref`."""
-    out = _git(root, "ls-tree", "-r", "-z", "--name-only", ref)
-    return None if out is None else {f for f in out.split("\0") if f}
+def _batch_blobs(root: Path, refs: list[str], candidates: list[str]) -> dict[str, set[str]] | None:
+    """Resolve which `candidates` exist as blobs in each `ref` via ONE
+    `git cat-file --batch-check=%(objecttype)` call (v2.105 P4.5). Verifies
+    every `<ref>^{tree}` is a tree; returns None (fail-closed) on any error."""
+    uniq_refs = list(dict.fromkeys(refs))
+    queries = [f"{r}^{{tree}}" for r in uniq_refs]
+    for r in uniq_refs:
+        for p in candidates:
+            queries.append(f"{r}:{p}")
+    payload = ("\n".join(queries) + "\n").encode("utf-8", "surrogateescape")
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "cat-file", "--batch-check=%(objecttype)"],
+            input=payload, capture_output=True, timeout=60, env=_review.git_environment(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    lines = proc.stdout.decode("utf-8", "replace").splitlines()
+    if len(lines) != len(queries):
+        return None
+    for i in range(len(uniq_refs)):
+        if lines[i].strip() != "tree":
+            return None
+    out: dict[str, set[str]] = {r: set() for r in uniq_refs}
+    pos = len(uniq_refs)
+    for r in uniq_refs:
+        for p in candidates:
+            if lines[pos].strip() == "blob":
+                out[r].add(p)
+            pos += 1
+    return out
 
 
 def plans_for(root: Path, issue: int, ref: str) -> list[tuple[str, str]] | None:
@@ -138,54 +170,64 @@ def measure(root: Path, issue: int, branch: str | None = None, tip: str | None =
     """One verdict for the issue: {"outcome": pass|fail|skipped|unknown,
     "reason", "plans": [...], "base", "tip"}. Limits come from the mandate.
     `tip` is the branch commit the caller resolved (dispatch: origin's for a
-    remote phase); without it, or where it is not here, the local answer."""
+    remote phase); an explicitly given `tip` that is absent locally stays
+    `unknown` rather than falling back to a stale local ref."""
     conf, problems = settings(root)
     base = base_ref(root)
     base_sha = _commit(root, base) if base else None
-    tip = (_commit(root, tip) if tip else None) or tip_of(root, branch) or base_sha
-    result: dict = {"outcome": "unknown", "reason": None, "plans": [], "base": base_sha, "tip": tip,
+    explicit_tip = bool(tip)
+    resolved_tip = _commit(root, tip) if tip else (tip_of(root, branch) or base_sha)
+    result: dict = {"outcome": "unknown", "reason": None, "plans": [], "base": base_sha, "tip": resolved_tip,
                     "mode": conf["mode"], "limits": {k: conf[k] for k in ("max_touching", "max_behind")},
                     "problems": problems}
-    if not base_sha or not tip:
+    if explicit_tip and not resolved_tip:
+        result["reason"] = f"tip {tip[:12]} is not present in this clone"
+        return result
+    if not base_sha or not resolved_tip:
         result["reason"] = "no integration branch on a remote — drift cannot be told"
         return result
-    plans = plans_for(root, issue, tip)
+    plans = plans_for(root, issue, resolved_tip)
     if plans is None:
-        result["reason"] = f"plans at {tip[:12]} unreadable"
+        result["reason"] = f"plans at {resolved_tip[:12]} unreadable"
         return result
     if not plans:
         result.update(outcome="skipped", reason=f"no active plan declares #{issue}")
         return result
-    base_tree = _tree(root, base_sha)
-    if base_tree is None:
-        result["reason"] = "base tree unreadable"
-        return result
     stale: list[str] = []
     for rel, text in plans:
-        log = _git(root, "log", "-1", "--format=%H %cI", tip, "--", rel)
+        log = _git(root, "log", "-1", "--format=%H %cI", resolved_tip, "--", rel)
         if not log or not log.strip():
             result["reason"] = f"{rel}: no commit found"
             return result
         commit, _, when = log.strip().partition(" ")
-        plan_tree = _tree(root, commit)
-        if plan_tree is None:
-            result["reason"] = f"{rel}: tree at {commit[:12]} unreadable"
+        candidates = named_paths(text)
+        if commit == base_sha:
+            fork_sha = base_sha
+        else:
+            fork_out = _git(root, "merge-base", commit, base_sha)
+            fork_sha = fork_out.split()[0] if fork_out and fork_out.strip() else None
+            if not fork_sha:
+                result["reason"] = f"{rel}: no common history with the base"
+                return result
+        trees = _batch_blobs(root, [base_sha, commit, fork_sha], candidates)
+        if trees is None:
+            result["reason"] = f"{rel}: tree unreadable"
             return result
-        fork_out = _git(root, "merge-base", commit, base_sha)
-        fork_tree = _tree(root, fork_out.split()[0]) if fork_out and fork_out.strip() else None
-        if fork_tree is None:
-            result["reason"] = f"{rel}: no common history with the base"
-            return result
-        named = [p for p in named_paths(text) if p in base_tree or p in plan_tree or p in fork_tree]
+        base_tree, plan_tree, fork_tree = trees[base_sha], trees[commit], trees[fork_sha]
+        named = [p for p in candidates if p in base_tree or p in plan_tree or p in fork_tree]
         # gone from the base since the fork — never a file the branch made itself
         vanished = [p for p in named if p in fork_tree and p not in base_tree]
-        behind_out = _git(root, "rev-list", "--count", f"{commit}..{base_sha}")
-        touching_out = (_git(root, "rev-list", "--count", f"{commit}..{base_sha}", "--", *named)
-                        if named else "0")
-        if behind_out is None or touching_out is None:
-            result["reason"] = f"{rel}: history unreadable"
-            return result
-        behind, touching = int(behind_out.strip() or 0), int(touching_out.strip() or 0)
+        if commit == base_sha:
+            behind, touching = 0, 0
+        else:
+            behind_out = _git(root, "rev-list", "--count", f"{commit}..{base_sha}")
+            touching_out = (_git(root, "--literal-pathspecs", "rev-list", "--count",
+                                 f"{commit}..{base_sha}", "--", *named)
+                            if named else "0")
+            if behind_out is None or touching_out is None:
+                result["reason"] = f"{rel}: history unreadable"
+                return result
+            behind, touching = int(behind_out.strip() or 0), int(touching_out.strip() or 0)
         result["plans"].append({"path": rel, "commit": commit, "written": when, "behind": behind,
                                 "touching": touching, "named": len(named), "vanished": vanished[:20]})
         if touching > conf["max_touching"] or behind > conf["max_behind"]:

@@ -109,7 +109,22 @@ def _is_test(stack: dict, path: str) -> bool:
     return any(path_matches(t, path) for t in stack["tests"])
 
 
-def _holds_test(stack: dict, target: str, tracked: set[str]) -> bool:
+def _dir_ancestors(paths: set[str]) -> set[str]:
+    """Every non-empty directory ancestor of `paths` (never `""` or `"."`)."""
+    dirs: set[str] = set()
+    for p in paths:
+        cur = p.rsplit("/", 1)[0] if "/" in p else ""
+        while cur and cur not in dirs:
+            dirs.add(cur)
+            cur = cur.rsplit("/", 1)[0] if "/" in cur else ""
+    return dirs
+
+
+def _holds_test(stack: dict, target: str, tracked: set[str], *,
+                test_files: set[str] | None = None,
+                test_dirs: set[str] | None = None) -> bool:
+    if test_files is not None and test_dirs is not None:
+        return target in test_files or target.rstrip("/") in test_dirs
     if target in tracked:
         return _is_test(stack, target)
     prefix = target.rstrip("/") + "/"
@@ -156,19 +171,28 @@ def _local_select(root: Path, stack: dict, paths: list[str]) -> list[str]:
 
 
 def plan(root: Path, cfg: dict, changed: set[str], klass: str,
-         owed: frozenset[str] = frozenset()) -> list[dict]:
+         owed: frozenset[str] = frozenset(), *,
+         tracked: set[str] | None = None) -> list[dict]:
     """Per stack: {name, action (run/skip/full/none/owed), targets, fallbacks, unmapped, pins}.
     An `owed` stack is not selected at all — its own selector may not run on this host."""
-    tracked = _tracked(root)
+    tracked = _tracked(root) if tracked is None else tracked
+    tracked_dirs = _dir_ancestors(tracked)
     stacks = cfg["stacks"]
     pins = _pinned(stacks, changed)
+    by_stack: dict[str, list[str]] = {}
+    for p in sorted(changed):
+        owner = _stack_of(stacks, p)
+        if owner is not None:
+            by_stack.setdefault(owner["name"], []).append(p)
     result = []
     for stack in stacks:
         if stack["name"] in owed:
             result.append({"name": stack["name"], "action": "owed", "targets": [], "fallbacks": [],
                            "unmapped": [], "pins": [], "missing_pins": []})
             continue
-        mine = sorted(p for p in changed if _stack_of(stacks, p) is stack)
+        mine = by_stack.get(stack["name"], [])
+        test_files = {p for p in tracked if _is_test(stack, p)} if (mine and stack["map"]) else set()
+        test_dirs = _dir_ancestors(test_files) if test_files else set()
         targets: list[str] = []
         fallbacks: list[str] = []
         unmapped: list[str] = []
@@ -185,7 +209,8 @@ def plan(root: Path, cfg: dict, changed: set[str], klass: str,
                 if caps is None:
                     continue
                 chain = [_fill(t, caps) for t in entry["to"]]
-                found = next((t for t in chain if _holds_test(stack, t, tracked)), None)
+                found = next((t for t in chain if _holds_test(
+                    stack, t, tracked, test_files=test_files, test_dirs=test_dirs)), None)
                 if found:
                     targets.append(found)
                     if found != chain[0]:
@@ -193,16 +218,18 @@ def plan(root: Path, cfg: dict, changed: set[str], klass: str,
                     break
             else:
                 unmapped.append(path)
-        if stack["select"] and mine:
-            targets += _local_select(root, stack, mine)
+        selected = _local_select(root, stack, mine) if (stack["select"] and mine) else []
+        targets += selected
         pinned = sorted(pins.get(stack["name"], set()))
-        targets = _dedupe([*targets, *(t for t in pinned if t in tracked or
-                                       any(p.startswith(t.rstrip("/") + "/") for p in tracked))])
+        targets = _dedupe([*targets, *(t for t in pinned
+                                       if t in tracked or t.rstrip("/") in tracked_dirs)])
         missing_pins = [t for t in pinned if t not in targets and not any(
             t.startswith(d.rstrip("/") + "/") for d in targets)]
         if klass == "merge":
             action = "full"
-        elif unmapped and stack["unmapped"] == "full":
+        elif unmapped and not selected and stack["unmapped"] == "full":
+            # P4.1 (v2.105 B5): a selector returning targets runs them instead of escalating
+            # to `full`, while an empty selector result stays fail-closed under `unmapped="full"`.
             action = "full"
         elif targets:
             action = "run"
@@ -335,17 +362,22 @@ def merge_environment_problem(root: Path, cfg: dict) -> str | None:
     return None
 
 
-def _stacks_with_work(root: Path, cfg: dict, changed: set[str]) -> list[dict]:
+def _stacks_with_work(root: Path, cfg: dict, changed: set[str], *,
+                      tracked: set[str] | None = None) -> tuple[list[dict], list[dict], frozenset[str]]:
     """The stacks this change gives work — their host check runs only then (v2.65 D3).
     A stack with its own selector counts when the change touches it: the selector
-    itself may need the host, so it never runs before the check."""
+    itself may need the host, so it never runs before the check. Also returns the
+    preview plan and `with_select` so `run()` avoids recomputing `plan()` when nothing
+    was deferred or skipped for a selector."""
     with_select = frozenset(s["name"] for s in cfg["stacks"] if s["select"])
-    preview = {st["name"]: st["action"] for st in plan(root, cfg, changed, "branch", with_select)}
+    preview_steps = plan(root, cfg, changed, "branch", with_select, tracked=tracked)
+    preview = {st["name"]: st["action"] for st in preview_steps}
     pins = _pinned(cfg["stacks"], changed)
-    return [s for s in cfg["stacks"]
-            if (s["name"] in with_select and (s["name"] in pins or any(
-                _stack_of(cfg["stacks"], p) is s for p in changed)))
-            or preview.get(s["name"]) in ("run", "full")]
+    checked = [s for s in cfg["stacks"]
+               if (s["name"] in with_select and (s["name"] in pins or any(
+                   _stack_of(cfg["stacks"], p) is s for p in changed)))
+               or preview.get(s["name"]) in ("run", "full")]
+    return checked, preview_steps, with_select
 
 
 def _report(steps: list[dict]) -> None:
@@ -377,8 +409,26 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
     """`owed`, when given, receives the stacks this branch push left to the gate host."""
     import lane  # noqa: PLC0415 — fcntl only where tests run
 
+    # P4.1 (v2.105 M3): check local certificate before running stack preflights — a merge
+    # certificate is only written locally by `train.py`/`finish.py` after every stack's
+    # preflight passed (`merge_environment_problem`), so #373 holds without duplicating
+    # stack preflights on `train --push`. On `branch`, check the `push` cert lazily before
+    # invoking `merge_scope` for a fallback `merge` certificate.
+    hit = None
     if klass == "merge":
-        # before any certificate: a merge runs every stack, here or not at all (#373)
+        wanted = merge_certificate_evidence(root, cfg) if cfg["merge_suite"] else None
+        if wanted:
+            hit = certificate.find(root, ("merge",), {"merge": wanted}, tree=tree)
+    else:
+        hit = certificate.find(root, ("push",), {"push": push_evidence(cfg)}, tree=tree)
+        if hit is None and cfg["merge_suite"]:
+            wanted = merge_certificate_evidence(root, cfg)
+            if wanted:
+                hit = certificate.find(root, ("merge",), {"merge": wanted}, tree=tree)
+    if hit:
+        print(f"test_select: {certificate.describe(hit)} — no tests run")
+        return 0
+    if klass == "merge":
         for stack in (s for s in cfg["stacks"] if s.get("preflight")):
             rc = _stack_preflight(root, cfg, stack)
             if rc:
@@ -386,15 +436,6 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
                 print(f"test_select: environment — {why}; a merge runs every stack, so this host "
                       f"cannot merge (fix it, or merge on the gate host)", file=sys.stderr)
                 return EX_CANNOT_JUDGE
-    evidence = {"push": push_evidence(cfg)}
-    wanted = merge_certificate_evidence(root, cfg) if cfg["merge_suite"] else None
-    if wanted:  # an unknown scope names no evidence: no hit is possible
-        evidence["merge"] = wanted
-    kinds = ("merge",) if klass == "merge" else ("push", "merge")
-    hit = certificate.find(root, kinds, evidence, tree=tree)
-    if hit:
-        print(f"test_select: {certificate.describe(hit)} — no tests run")
-        return 0
     before = None
     if certify:
         problem = certificate.clean_tree_problem(root) or certificate.env_problem(cfg["certificate_env"])
@@ -403,7 +444,14 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
             print(f"test_select: no certificate will be written — {problem}")
     # a stack's own host check runs before its selection: its selector may not run here
     deferred: list[str] = []
-    checked = [] if klass == "merge" else _stacks_with_work(root, cfg, changed)
+    tracked: set[str] | None = None
+    preview_steps: list[dict] | None = None
+    with_select: frozenset[str] = frozenset()
+    if klass != "merge" and any(s.get("preflight") for s in cfg["stacks"]):
+        tracked = _tracked(root)
+        checked, preview_steps, with_select = _stacks_with_work(root, cfg, changed, tracked=tracked)
+    else:
+        checked = []
     for stack in (s for s in checked if s.get("preflight")):
         rc = _stack_preflight(root, cfg, stack)
         if rc == 0:
@@ -421,7 +469,12 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
     if owed is not None:
         owed[:] = deferred
     # a merge push runs its whole suite: no selection, no local selector
-    steps = [] if klass == "merge" else plan(root, cfg, changed, klass, frozenset(deferred))
+    if klass == "merge":
+        steps = []
+    elif preview_steps is not None and not deferred and not with_select:
+        steps = preview_steps
+    else:
+        steps = plan(root, cfg, changed, klass, frozenset(deferred), tracked=tracked)
     _report(steps)
     work: list[tuple[list[str], str, float, str]] = []
     if klass == "merge":

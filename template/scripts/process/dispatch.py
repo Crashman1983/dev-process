@@ -106,6 +106,7 @@ The dispatcher decides nothing about the work. Stdlib only."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as _dt
 import fnmatch
 import glob
@@ -347,6 +348,41 @@ def phase_base(root: Path, branch: str) -> str:
     return _remote_head(root, branch)
 
 
+_REMOTE_HEAD_CACHE: dict[tuple[str, str], str | None] | None = None
+
+
+@contextlib.contextmanager
+def _remote_heads_scope(root: Path, branches: list[str] | tuple[str, ...] = ()):
+    """Memoize `_remote_head_or_none()` strictly within one `start()` or `chain()`
+    invocation (never a global cache across calls — v2.105 P4.5). When `branches`
+    is non-empty, prefetches all of them in a single `git ls-remote` round-trip."""
+    global _REMOTE_HEAD_CACHE
+    outer = _REMOTE_HEAD_CACHE
+    cache: dict[tuple[str, str], str | None] = {} if outer is None else outer
+    _REMOTE_HEAD_CACHE = cache
+    try:
+        uniq = sorted({b for b in branches if b})
+        if uniq and outer is None:
+            rkey = str(root.resolve())
+            refs = [f"refs/heads/{b}" for b in uniq]
+            r = _git(root, "ls-remote", "origin", *refs)
+            if r.returncode == 0:
+                found: dict[str, str] = {}
+                for line in r.stdout.splitlines():
+                    sha, _, ref = line.partition("\t")
+                    if ref.strip().startswith("refs/heads/"):
+                        found[ref.strip()] = sha.strip()
+                for b in uniq:
+                    cache[(rkey, b)] = found.get(f"refs/heads/{b}", "")
+            else:
+                val = "" if _git(root, "remote", "get-url", "origin").returncode != 0 else None
+                for b in uniq:
+                    cache[(rkey, b)] = val
+        yield cache
+    finally:
+        _REMOTE_HEAD_CACHE = outer
+
+
 def _remote_head(root: Path, branch: str) -> str:
     """origin's commit of exactly this branch ('' if none, or origin cannot be
     asked) — `ls-remote --heads origin x` also lists `feat/x`."""
@@ -355,17 +391,24 @@ def _remote_head(root: Path, branch: str) -> str:
 
 def _remote_head_or_none(root: Path, branch: str) -> str | None:
     """`_remote_head`, but None when origin cannot be asked: an unreachable
-    origin is no "origin lacks the branch" (#207)."""
-    if _git(root, "remote", "get-url", "origin").returncode != 0:
-        return ""  # no origin at all: nothing there to hold the branch
+    origin is no "origin lacks the branch" (#207). Calls `ls-remote` first and
+    only checks `remote get-url origin` on failure (halving subprocesses)."""
+    key = (str(root.resolve()), branch)
+    if _REMOTE_HEAD_CACHE is not None and key in _REMOTE_HEAD_CACHE:
+        return _REMOTE_HEAD_CACHE[key]
     r = _git(root, "ls-remote", "origin", f"refs/heads/{branch}")
     if r.returncode != 0:
-        return None
-    for line in r.stdout.splitlines():
-        sha, _, ref = line.partition("\t")
-        if ref.strip() == f"refs/heads/{branch}":
-            return sha.strip()
-    return ""
+        val: str | None = "" if _git(root, "remote", "get-url", "origin").returncode != 0 else None
+    else:
+        val = ""
+        for line in r.stdout.splitlines():
+            sha, _, ref = line.partition("\t")
+            if ref.strip() == f"refs/heads/{branch}":
+                val = sha.strip()
+                break
+    if _REMOTE_HEAD_CACHE is not None:
+        _REMOTE_HEAD_CACHE[key] = val
+    return val
 
 
 def phase_policy(policy: dict, phase: str) -> dict:
@@ -940,22 +983,101 @@ def _has_own_commits(root: Path, branch: str) -> bool:
                                   for ln in entries)
 
 
+_SHALLOW_CACHES = frozenset({
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".hypothesis",
+    ".tox", ".nox", "htmlcov", ".next", ".turbo", ".parcel-cache",
+})
+
+
 def _nested_repository(top: Path) -> Path | None:
     """The first `.git` (directory or file) under the worktree `top` other than its
     own top-level `.git` file — a clone inside node_modules or build/_deps that git
-    status reports only as one ignored directory. Symlinks are not followed."""
+    status reports only as one ignored directory. Symlinks are not followed.
+    Avoids deep recursive walks inside disposable caches, `node_modules` (checks
+    depth 1 `<pkg>/.git` and depth 2 `@<scope>/<pkg>/.git`), and `.venv`/`venv`
+    (checks `<venv>/.git` and `<venv>/src/<pkg>/.git` — v2.105 P4.4)."""
+    def has_git(d: Path) -> Path | None:
+        g = d / ".git"
+        try:
+            if g.exists() or g.is_symlink():
+                return d
+        except OSError:
+            pass
+        return None
+
+    def scan_node_modules(nm: Path) -> Path | None:
+        if found := has_git(nm):
+            return found
+        try:
+            with os.scandir(nm) as it:
+                for e in it:
+                    try:
+                        if not e.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    ep = Path(e.path)
+                    if e.name.startswith("@"):
+                        try:
+                            with os.scandir(ep) as sit:
+                                for se in sit:
+                                    try:
+                                        if se.is_dir(follow_symlinks=False):
+                                            if found := has_git(Path(se.path)):
+                                                return found
+                                    except OSError:
+                                        continue
+                        except OSError:
+                            continue
+                    elif found := has_git(ep):
+                        return found
+        except OSError:
+            pass
+        return None
+
+    def scan_venv(venv: Path) -> Path | None:
+        if found := has_git(venv):
+            return found
+        src = venv / "src"
+        try:
+            if src.is_dir() and not src.is_symlink():
+                with os.scandir(src) as it:
+                    for e in it:
+                        try:
+                            if e.is_dir(follow_symlinks=False):
+                                if found := has_git(Path(e.path)):
+                                    return found
+                        except OSError:
+                            continue
+        except OSError:
+            pass
+        return None
+
     stack = [top]
     while stack:
+        cur = stack.pop()
         try:
-            with os.scandir(stack.pop()) as it:
+            with os.scandir(cur) as it:
                 for e in it:
                     if e.name == ".git" and Path(e.path) != top / ".git":
                         return Path(e.path).parent
                     try:
-                        if e.is_dir(follow_symlinks=False):
-                            stack.append(Path(e.path))
+                        if not e.is_dir(follow_symlinks=False):
+                            continue
                     except OSError:
                         continue
+                    ep = Path(e.path)
+                    if e.name == "node_modules":
+                        if found := scan_node_modules(ep):
+                            return found
+                    elif e.name in (".venv", "venv"):
+                        if found := scan_venv(ep):
+                            return found
+                    elif e.name in _SHALLOW_CACHES or e.name.endswith(".egg-info"):
+                        if found := has_git(ep):
+                            return found
+                    else:
+                        stack.append(ep)
         except OSError:
             continue
     return None
@@ -2379,11 +2501,12 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
           "owner_approved": owner_approved, "plan_review": plan_review, "stale_plan_ok": stale_plan_ok,
           "harness": harness, "cls": cls, "track": track, "over_wip": over_wip, "settings": settings}
     import optimize  # noqa: PLC0415
-    if not optimize.holds_wip(settings) or history_starts(issue_history(root, issue)):
-        return _start(root, **kw, net=None)
-    net = net if net is not None else report_network(root, dry_run=dry_run)
-    with _FileLock(_records_dir(root) / START_LOCK):
-        return _start(root, **kw, net=net)
+    with _remote_heads_scope(root):
+        if not optimize.holds_wip(settings) or history_starts(issue_history(root, issue)):
+            return _start(root, **kw, net=None)
+        net = net if net is not None else report_network(root, dry_run=dry_run)
+        with _FileLock(_records_dir(root) / START_LOCK):
+            return _start(root, **kw, net=net)
 
 
 def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str | None, title: str | None,
@@ -3792,7 +3915,10 @@ def chain(root: Path, *, dry_run: bool = False) -> int:
     """One chain run at a time (two overlapping runs judged stale snapshots
     and stopped a fresh session — refutation)."""
     with _ChainLock(root):
-        return _chain(root, dry_run=dry_run)
+        branches = [r["branch"] for r in records(root)
+                    if not r.get("remote") and r.get("state") != "unknown" and r.get("branch")]
+        with _remote_heads_scope(root, branches=branches):
+            return _chain(root, dry_run=dry_run)
 
 
 def _chain(root: Path, *, dry_run: bool = False) -> int:

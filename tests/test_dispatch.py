@@ -3337,3 +3337,49 @@ def test_a_grown_issue_gets_a_split_or_finish_note_on_plan_and_execute_never_a_r
     _steering(out, growth_max_days=10)
     assert mod.start(out, issue=7, phase="execute", tier=2, branch="7-grow", title=None, dry_run=True) == 0
     assert "split or finish" in seen[-1] and "20 days" in seen[-1]
+
+
+def test_p45_remote_heads_scope_caches_within_scope_and_skips_empty_batch(render, tmp_path, monkeypatch):
+    """P4.5 (N1): `_remote_heads_scope` caches `ls-remote` results only within the scope,
+    clears on exit, and never runs `ls-remote` when `branches` is empty."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    bare = tmp_path / "origin.git"
+    _git(tmp_path, "init", "-q", "--bare", str(bare))
+    _git(out, "remote", "add", "origin", str(bare))
+    _git(out, "push", "-q", "origin", "main")
+    _git(out, "checkout", "-q", "-b", "feat/one")
+    (out / "f1.txt").write_text("1\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: one")
+    sha = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _git(out, "push", "-q", "origin", "feat/one")
+    _git(out, "checkout", "-q", "main")
+
+    mod = _load_dispatch(out)
+    calls: list[tuple[str, ...]] = []
+    real_run = mod.subprocess.run
+
+    def counting_run(cmd, *a, **kw):
+        if isinstance(cmd, list) and "ls-remote" in cmd:
+            calls.append(tuple(cmd))
+        return real_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(mod.subprocess, "run", counting_run)
+
+    # Empty branches list: zero ls-remote calls
+    with mod._remote_heads_scope(out, branches=[]):
+        pass
+    assert calls == []
+
+    # Prefetched batch: 1 ls-remote for multiple lookups (present + absent)
+    with mod._remote_heads_scope(out, branches=["feat/one", "feat/missing"]):
+        assert mod._remote_head(out, "feat/one") == sha
+        assert mod._remote_head(out, "feat/one") == sha
+        assert mod._remote_head(out, "feat/missing") == ""
+    assert len(calls) == 1
+
+    # Outside scope: fresh lookup again (no global stale cache)
+    assert mod._remote_head(out, "feat/one") == sha
+    assert len(calls) == 2
+
