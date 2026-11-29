@@ -99,12 +99,44 @@ def _inline_overlays(root: Path, docs: tuple[str, ...]) -> list[str]:
             for doc, ov in _overlay_pairs(root) if doc in docs]
 
 
-def render(root: Path) -> str:
-    out = ["# Rehydrated process context (SessionStart hook — the compaction dropped this; it binds every turn)",
-           "", kernel_block(root), "", "## Mandatory rules (full text)", "", _read(root / RULES).strip(), ""]
-    inline = _inline_overlays(root, (RULES,))  # the kernel takes no overlay (check_overlays.UNOVERLAYABLE)
-    out += [*inline, ""] if inline else []
-    pairs = _overlay_pairs(root)
+def _slice_decisions(decisions: list[str], limit: int = MAX_DECISIONS) -> tuple[list[str], list[str], int]:
+    """(head+pinned decisions, tail decisions, omitted count) within `limit` slots.
+    When `len(decisions) > limit`, preserves up to 4 middle `[pinned]` decisions, early
+    architectural decisions at the start (at least 2, up to 4 - len(pinned)), and the
+    most recent decisions at the end — deduplicated in original order."""
+    n = len(decisions)
+    if n <= limit:
+        return list(decisions), [], 0
+    mid_pinned = [i for i in range(2, max(2, n - 6)) if "[pinned]" in decisions[i].lower()][:4]
+    head_count = max(2, 4 - len(mid_pinned))
+    head_idx = list(range(min(head_count, n)))
+    mid_pinned = [i for i in mid_pinned if i >= len(head_idx)]
+    tail_budget = max(0, limit - len(head_idx) - len(mid_pinned))
+    tail_start = max(len(head_idx), n - tail_budget)
+    tail_idx = list(range(tail_start, n))
+    mid_pinned = [i for i in mid_pinned if i < (tail_idx[0] if tail_idx else n)]
+    # top up tail if pinned overlapped tail_start so total stays == limit
+    while len(head_idx) + len(mid_pinned) + len(tail_idx) < limit and tail_idx and tail_idx[0] > len(head_idx):
+        prev = tail_idx[0] - 1
+        if prev not in mid_pinned:
+            tail_idx.insert(0, prev)
+        else:
+            break
+    top = [decisions[i] for i in sorted(set(head_idx) | set(mid_pinned))]
+    bottom = [decisions[i] for i in tail_idx]
+    omitted = n - len(top) - len(bottom)
+    return top, bottom, omitted
+
+
+def render(root: Path, *, include_rules: bool = True,
+           skip_overlays: set[str] | frozenset[str] = frozenset()) -> str:
+    out: list[str] = []
+    if include_rules:
+        out += ["# Rehydrated process context (SessionStart hook — the compaction dropped this; it binds every turn)",
+                "", kernel_block(root), "", "## Mandatory rules (full text)", "", _read(root / RULES).strip(), ""]
+        inline = _inline_overlays(root, (RULES,))  # the kernel takes no overlay (check_overlays.UNOVERLAYABLE)
+        out += [*inline, ""] if inline else []
+    pairs = [(doc, ov) for doc, ov in _overlay_pairs(root) if ov not in skip_overlays]
     if pairs:
         out += ["## Project overlays — read each with its template file (docs/process/overlays.md)", "",
                 *(f"- `{doc}` → `{ov}`" for doc, ov in pairs), ""]
@@ -114,10 +146,13 @@ def render(root: Path) -> str:
         for p in ctx.get("active_plans", []):
             out.append(f"- plan `{p['file']}` tier {p.get('tier')} issue {p.get('issue')}")
             decisions = p.get("decisions", [])
-            if len(decisions) > MAX_DECISIONS:  # a plan with 113 decisions is a log; every compaction pays
-                out.append(f"  - ({len(decisions) - MAX_DECISIONS} earlier decisions in the plan — read it "
+            top, bottom, omitted = _slice_decisions(decisions, MAX_DECISIONS)
+            for d in top:
+                out.append(f"  - DECISION {d}")
+            if omitted > 0:  # a plan with 113 decisions is a log; every compaction pays
+                out.append(f"  - ({omitted} earlier/middle decisions in the plan — read it "
                            "before touching what they decided)")
-            for d in decisions[-MAX_DECISIONS:]:
+            for d in bottom:
                 out.append(f"  - DECISION {d}")
             for q in p.get("open_questions", []):
                 out.append(f"  - OPEN QUESTION (do not decide it yourself): DECISION NEEDED {q}")
@@ -125,17 +160,24 @@ def render(root: Path) -> str:
             nxt = f.get("next_task")
             out.append(f"- spec `{f['dir']}`: {f.get('tasks_done')} done, {f.get('tasks_open')} open"
                        + (f" — next: {nxt}" if nxt else ""))
+
         def ref(n: int | None) -> str:
             return f"#{n}" if n is not None else "no issue"
-        others = [f"`{p['file']}` {ref(p['issue'])}" for p in ctx.get("other_plans", [])] + [
+
+        other_plans = ctx.get("other_plans", [])
+        other_specs = ctx.get("other_specs", [])
+        others = [f"`{p['file']}` {ref(p['issue'])}" for p in other_plans] + [
             f"`{s['dir']}` {ref(s['issue'])}" + (" done" if s.get("done") else "")
-            for s in ctx.get("other_specs", [])]
+            for s in other_specs]
         if others:
             head = ("not this branch's work" if ctx.get("scope", {}).get("source") != "none"
                     else "no issue in scope")
-            more = f" … +{len(others) - MAX_INDEX} more" if len(others) > MAX_INDEX else ""
+            total_others = (ctx.get("other_plans_total", len(other_plans))
+                            + ctx.get("other_specs_total", len(other_specs)))
+            shown = others[:MAX_INDEX]
+            more = f" … +{total_others - len(shown)} more" if total_others > len(shown) else ""
             out.append(f"- other plans/specs ({head}; `process_context.py --issue N` for one): "
-                       + ", ".join(others[:MAX_INDEX]) + more)
+                       + ", ".join(shown) + more)
         for key in ("state_file", "latest_journal"):
             if ctx.get(key):
                 out.append(f"- {key.replace('_', ' ')}: `{ctx[key]}` (read it before the next tool call)")
@@ -221,15 +263,18 @@ def codex_sources(root: Path) -> list[str]:
 def codex_output(root: Path) -> dict:
     """The whole context, or a visible stop — never part of it."""
     try:
+        sources = codex_sources(root)
         sections = []
-        for source in codex_sources(root):
+        for source in sources:
             content = (root / source).read_text(encoding="utf-8")
             if not content.strip():
                 raise ValueError(f"{source} is empty")
             if source.endswith(".json") and not isinstance(json.loads(content), dict):
                 raise ValueError(f"{source} must be a JSON object")
             sections.append(f"## Source: {source}\n\n{content}")
-        sections.append(render(root))
+        working = render(root, include_rules=False, skip_overlays=set(sources)).strip()
+        if working:
+            sections.append(working)
         text = "# Codex session context\n\n" + "\n\n".join(sections)
         if len(text.encode("utf-8")) > CODEX_CONTEXT_MAX_BYTES:
             raise ValueError(f"the context exceeds {CODEX_CONTEXT_MAX_BYTES} bytes")

@@ -116,8 +116,12 @@ def _read(p: Path) -> str:
         return ""
 
 
-def _plan_info(p: Path) -> dict:
-    text = _read(p)
+MAX_INDEX = 15  # cap other_plans / other_specs in scoped mode; --all stays full
+
+
+def _plan_info(p: Path, text: str | None = None) -> dict:
+    if text is None:
+        text = _read(p)
     tier = plan_tier(text)
     issue = ISSUE.search(text)
     return {"file": str(p), "tier": tier,
@@ -170,15 +174,25 @@ def main(argv: list[str] | None = None) -> int:
     state = root / STATE / f"{slug}.md"
     out["state_file"] = str(state.relative_to(root)) if state.is_file() else None
 
-    journal_shard = root / ".process-work/journal" / slug
-    shard_files = sorted(journal_shard.glob("*.md")) if journal_shard.is_dir() else []
-    flat = sorted((root / ".process-work/journal").glob("*.md")) \
-        if (root / ".process-work/journal").is_dir() else []
-    latest = (shard_files or flat)
+    sdir = root / SPECS
+    spec_dirs = sorted(d for d in sdir.iterdir() if d.is_dir()) if sdir.is_dir() else []
+    spec_issues: dict[str, int | None] = {fdir.name: spec_dir_issue(fdir) for fdir in spec_dirs}
+    # resolve scope first (for journal/issue-<N>/ lookup even under --all; out["scope"] stays scoped-only)
+    scope, spec_dir = _scope(args.issue, branch, spec_issues)
+    scope_issue = scope["issue"]
+
+    jroot = root / ".process-work/journal"
+    issue_shard = jroot / f"issue-{scope_issue}" if scope_issue is not None else None
+    issue_files = sorted(issue_shard.glob("*.md")) if issue_shard and issue_shard.is_dir() else []
+    branch_shard = jroot / slug if slug else None
+    branch_files = sorted(branch_shard.glob("*.md")) if branch_shard and branch_shard.is_dir() else []
+    flat = sorted(jroot.glob("*.md")) if jroot.is_dir() else []
+    latest = issue_files or branch_files or flat
     out["latest_journal"] = str(latest[-1].relative_to(root)) if latest else None
 
-    # collect everything first: --cost measures the whole set, the scope only
-    # decides what is printed in full
+    # collect everything first when --all/--cost/--trend need the full set; in plain scoped
+    # mode, out-of-scope spec dirs only read plan.md + tasks.md for the one-line index
+    full_scan = bool(args.all or args.cost or args.trend)
     policy = _policy(root)
     pdir = root / PLANS
     plans = []  # (detail, declared issue numbers, open checkboxes)
@@ -186,21 +200,22 @@ def main(argv: list[str] | None = None) -> int:
         if p.name.startswith("design-"):
             continue
         text = _read(p)
-        info = _plan_info(p)
+        info = _plan_info(p, text)
         plans.append(({**info, "file": str(p.relative_to(root)),
                        **_next_task(text, info["tier"], policy)},
                       declared_issue_numbers(text), len(UNCHECKED.findall(text))))
     out["active_plans"] = [d for d, _nums, _open in plans]
 
     features = []
-    spec_issues: dict[str, int | None] = {}
-    sdir = root / SPECS
-    if sdir.is_dir():
-        for fdir in sorted(d for d in sdir.iterdir() if d.is_dir()):
-            tasks = _read(fdir / "tasks.md")
-            unchecked = UNCHECKED.findall(tasks)
-            plan = ({k: v for k, v in _plan_info(fdir / "plan.md").items()
-                     if k != "file"} if (fdir / "plan.md").is_file() else {})
+    for fdir in spec_dirs:
+        in_scope = full_scan or fdir.name == spec_dir or (
+            scope_issue is not None and spec_issues[fdir.name] == scope_issue)
+        tasks = _read(fdir / "tasks.md")
+        unchecked = UNCHECKED.findall(tasks)
+        plan_path = fdir / "plan.md"
+        if in_scope:
+            plan = ({k: v for k, v in _plan_info(plan_path).items()
+                     if k != "file"} if plan_path.is_file() else {})
             info = {
                 "dir": str(fdir.relative_to(root)),
                 **plan,
@@ -210,8 +225,14 @@ def main(argv: list[str] | None = None) -> int:
                 "unresolved_markers": sum(
                     len(MARKER.findall(_read(f))) for f in fdir.glob("*.md")),
             }
-            features.append(info)
-            spec_issues[fdir.name] = spec_dir_issue(fdir)
+        else:
+            info = {
+                "dir": str(fdir.relative_to(root)),
+                "tier": plan_tier(_read(plan_path)) if plan_path.is_file() else None,
+                "tasks_done": len(CHECKED.findall(tasks)),
+                "tasks_open": len(unchecked),
+            }
+        features.append(info)
     out["spec_features"] = features
 
     inbox = root / INBOX
@@ -223,21 +244,25 @@ def main(argv: list[str] | None = None) -> int:
         out["context_cost"] = context_cost(root, out, trend=args.trend)
 
     if not args.all:
-        out["scope"], spec_dir = _scope(args.issue, branch, spec_issues)
-        n = out["scope"]["issue"]
+        out["scope"] = scope
+        n = scope_issue
         mine = [n is not None and n in nums for _d, nums, _open in plans]
         out["active_plans"] = [d for (d, _nums, _open), m in zip(plans, mine) if m]
-        out["other_plans"] = [{"file": d["file"], "issue": nums[0] if nums else None,
-                               "tier": d["tier"], "tasks_open": opened}
-                              for (d, nums, opened), m in zip(plans, mine) if not m]
+        all_other_plans = [{"file": d["file"], "issue": nums[0] if nums else None,
+                            "tier": d["tier"], "tasks_open": opened}
+                           for (d, nums, opened), m in zip(plans, mine) if not m]
+        out["other_plans_total"] = len(all_other_plans)
+        out["other_plans"] = all_other_plans[:MAX_INDEX]
         names = [Path(f["dir"]).name for f in features]
         mine = [name == spec_dir or (n is not None and spec_issues[name] == n) for name in names]
         out["spec_features"] = [f for f, m in zip(features, mine) if m]
         # a finished spec dir nobody pruned stays visible, marked
-        out["other_specs"] = [{"dir": f["dir"], "issue": spec_issues[name], "tier": f.get("tier"),
-                               "tasks_open": f["tasks_open"],
-                               **({"done": True} if f["tasks_done"] and not f["tasks_open"] else {})}
-                              for f, name, m in zip(features, names, mine) if not m]
+        all_other_specs = [{"dir": f["dir"], "issue": spec_issues[name], "tier": f.get("tier"),
+                            "tasks_open": f["tasks_open"],
+                            **({"done": True} if f["tasks_done"] and not f["tasks_open"] else {})}
+                           for f, name, m in zip(features, names, mine) if not m]
+        out["other_specs_total"] = len(all_other_specs)
+        out["other_specs"] = all_other_specs[:MAX_INDEX]
         if n is None and spec_dir is None:
             out["hint"] = ("no current work in scope (main or an issue-less branch) — "
                            "pass --issue N for one item's detail, --all for every item")
