@@ -3074,3 +3074,16 @@ def test_423_a_loop_title_proves_its_criterion_end_to_end(repo):
     _git(repo, "commit", "-q", "-m", "test: themes")
     r = _attest(repo, "--with", _report(repo, "- AC-1: tests/theme.spec.ts::`Titel (dark)`\n"))
     assert r.returncode == 0, r.stderr
+
+
+def test_p18_js_skip_in_string_literal_allowed_while_real_skip_and_rust_lifetime_refused(mod):
+    """P1.8: `_other_status` applies `_code_only()` to JS/TS only, so a string literal naming
+    `it.skip` does not false-positive, a real JS `it.skip` still refuses, and a Rust test
+    with lifetime `'a` followed by `todo!()` stays fail-closed."""
+    js_string = 'it("detects skip marker", () => {\n  expect(sample).toContain("it.skip");\n});\n'
+    js_real = 'it.skip("skipped test", () => {\n  expect(1).toBe(1);\n});\n'
+    rust_lifetime = "#[test]\nfn parses_ref() {\n    let _s: &'a str = x;\n    todo!();\n}\n"
+    assert mod._other_status(js_string, "web/a.test.ts", "detects skip marker", mod.DEFAULTS) is None
+    assert mod._other_status(js_real, "web/a.test.ts", "skipped test", mod.DEFAULTS) is not None
+    assert mod._other_status(rust_lifetime, "src/lib.rs", "parses_ref", mod.DEFAULTS) is not None
+

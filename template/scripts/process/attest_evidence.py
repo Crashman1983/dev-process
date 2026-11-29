@@ -76,10 +76,12 @@ from check_review import (  # noqa: E402  (sibling import; the guard above keeps
     integration_refs,
     is_gate_path,
     merge_base,
+    parse_review_lines,
     plan_stem,
     readable,
     record_files,
     record_kind,
+    record_texts,
     records_only,
     root_cause_parts,
     work_key,
@@ -1886,19 +1888,24 @@ def _other_status(text: str, file: str, name: str, rules: dict) -> str | None:
                 f"`it \"{name}\" do`, `it.each(…)(\"<template>\"`, `func test…`, or an "
                 f"`@Test`/`#[test]` function)")
 
+    is_js = file.lower().endswith(_JS)
+    skip_lines = _code_only(text).splitlines() if is_js else lines
+
     def span(i: int) -> list[str]:
         # the attribute lines right above, the declaring line (an `.each` opener's line, so
-        # `it.skip.each` reads as skipped), the body up to the next declaration
+        # `it.skip.each` reads as skipped), the body up to the next declaration; for JS/TS
+        # scan string-/comment-blanked lines so a skip word inside a string literal does not
+        # false-positive while non-JS (e.g. Rust lifetimes `'a`) stays fail-closed on raw lines
         top = i
         while top - 1 >= 0 and _ATTRIBUTE.match(lines[top - 1]):
             top -= 1
         nxt = next((d for d in decls if d > i), len(lines))
-        return [ln for j, ln in enumerate(lines[top:nxt], top) if j == i or not _COMMENT.match(ln)]
+        return [skip_lines[j] for j in range(top, nxt) if j == i or not _COMMENT.match(lines[j])]
 
     # a setup of the file (setUp*, beforeEach/All, TestMain) that skips runs before each test
     if any(_OTHER_SKIP.search(ln) for d in decls if _SETUP.search(lines[d]) for ln in span(d)):
         return f"{file}: a setup (setUp/beforeEach/TestMain) skips at head"
-    suites = _skipped_suites(text) if file.lower().endswith(_JS) else []
+    suites = _skipped_suites(text) if is_js else []
     starts = [0]
     for ln in text.splitlines(keepends=True):
         starts.append(starts[-1] + len(ln))
@@ -2168,7 +2175,7 @@ _UNKNOWN = {"gate_code": ("git could not list the reviewed diff — whether it t
                                "fork point, which is the unknown)")}
 
 
-def _owed_records(ev: Evidence) -> list[str]:
+def _owed_records(ev: Evidence, *, kinds: set[str] | None = None) -> list[str]:
     """The records the table says this work owes and does not carry (#282). A fact git
     cannot tell (the diff, the fix streak, the fork point) is no exemption: every row it
     leaves undecided is refused as unknown — any fact, not a listed few (v2.77: a row on a
@@ -2185,7 +2192,8 @@ def _owed_records(ev: Evidence) -> list[str]:
                                  ("replan", rounds_known and not ev.replan_open),
                                  ("class-test", rounds_known and not ev.class_test_open),
                                  ("owner-decision", ev.owner_decision)) if have}
-    owed, undecided = required_records.owed(list(ev.records), facts, present, set(ev.skips))
+    rows = [r for r in ev.records if kinds is None or r["kind"] in kinds]
+    owed, undecided = required_records.owed(rows, facts, present, set(ev.skips))
     out: list[str] = []
     for u in undecided:
         why = [_UNKNOWN.get(k, f"the fact {k} is unknown") for k, v in facts.items()
@@ -2263,6 +2271,36 @@ def decide(ev: Evidence) -> list[str]:
     plan = _plan_problem(ev)
     rest = _decide_plan_review(ev) if ev.plan_review else _decide_code(ev)
     return ([plan] if plan else []) + rest
+
+
+def fix_round_record_problems(root: Path, *, work: str, ids: set[str], tier: int,
+                              base: str | None, head: str | None,
+                              blocks: list[tuple[int, str]] | None = None) -> list[str]:
+    """(P1.7 D1) Early warning for `make_review_bundle.py --since` on Tier 2+ code
+    fix rounds: delegates directly to `gather()` and `_owed_records()` restricted to
+    fix-round duties (`replan`, `class-test`), so skips (`skipped replan|class-test`)
+    and `sites: none` are honored by the one owner, and an unreadable fork point
+    surfaces as an explicit warning rather than silent OK."""
+    if tier < 2 or not head:
+        return []
+    if blocks is None:
+        shards = record_texts(root, ("journal",), ref=head)
+        if shards is not None:
+            mine = {work_key(i) for i in ids}
+            blocks = []
+            for _rel, text in shards:
+                lines = text.splitlines()
+                blocks += [(int(f["round"]), lines[ln - 1])
+                           for ln, f in parse_review_lines(text)[0]
+                           if work_key(f["work"]) in mine and f["verdict"] == "block"]
+    ev = gather(root, work=work, ids=ids, tier=tier, verdict="pass",
+                independence="fresh", base=base, head=head, plan_review=False,
+                model="", reports=[], blocks=blocks)
+    if not ev.head_ok:
+        return [HEAD_MSG]
+    if ev.policy_problem:
+        return [ev.policy_problem]
+    return _owed_records(ev, kinds={"replan", "class-test"})
 
 
 def evidence_problems(root: Path, *, work: str, ids: set[str], tier: int, verdict: str,

@@ -185,8 +185,14 @@ Round economy — a failed round must not re-pay the whole chain:
   A wrong number or list in the plan that the work acts on (the count a test
   will check, the files a task changes) is `minor` with `action=fix` — never
   blocking, unless it hides an undecided behaviour. An all-minor verdict is a
-  pass with residuals. After the third blocking round the
-  owner decides once for the rest of the work
+  pass with residuals. A plan for a static or structural guard (AST pin,
+  import ban, writer inventory) names the bypass classes it closes as a closed
+  list: a finding outside that list without a reachable production path in the
+  diff, or a failure scenario resting only on a hypothetical future edit ("a
+  future writer could …"), is a residual (`minor`), never a block. After the
+  third blocking round the owner decides once for the rest of the work and
+  records `DECISION <YYYY-MM-DD> owner: round-cap work=<id> …` in the plan or
+  journal before a further round is attested
   (`docs/process/verification-independence.md`, "What blocks, and when the
   rounds stop").
 - **Size.** The bundle warns above 30 files / 1,500 lines

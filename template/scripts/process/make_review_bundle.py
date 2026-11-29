@@ -536,6 +536,154 @@ def _scoped_checklist(text: str, paths: list[str] | None, cfg: dict | None) -> t
     return "".join(kept), note
 
 
+_PLAN_FULL_SECTIONS = (
+    "Does the declared tier hold?",
+    "Decisions",
+    "Product frame",
+    "Specification quality",
+)
+_PLAN_BULLET_START = ("- In a plan review:", "- A plan that ")
+
+
+def _plan_review_checklist(text: str) -> tuple[str, str]:
+    """(plan-review subset of `review-checklist.md`, note naming omitted sections).
+    Keeps (1) the intro before the first `## `, (2) full plan-review sections
+    (`Does the declared tier hold?`, `Decisions`, `Product frame`, `Specification quality`),
+    and (3) from every other section its `**Plan decides:**` paragraphs and
+    `- In a plan review:` / `- A plan that ` bullets. Fail closed: if no
+    `**Plan decides:**` block exists in `text`, returns the full checklist unchanged."""
+    parts = re.split(r"(?m)^(?=## )", text)
+    if len(parts) <= 1 or "**Plan decides:**" not in text:
+        return text, ""
+    kept, omitted = [parts[0]], []
+    for part in parts[1:]:
+        lines = part.splitlines()
+        head_line = lines[0]
+        head = head_line[3:].strip()
+        if any(head.startswith(prefix) for prefix in _PLAN_FULL_SECTIONS):
+            kept.append(part)
+            continue
+        blocks: list[str] = []
+        i = 1
+        while i < len(lines):
+            ln = lines[i]
+            if ln.startswith("**Plan decides:**"):
+                chunk = [ln]
+                i += 1
+                while i < len(lines) and lines[i].strip():
+                    chunk.append(lines[i])
+                    i += 1
+                blocks.append("\n".join(chunk))
+            elif ln.startswith(_PLAN_BULLET_START):
+                chunk = [ln]
+                i += 1
+                while i < len(lines) and lines[i].strip() and not lines[i].startswith("- "):
+                    chunk.append(lines[i])
+                    i += 1
+                blocks.append("\n".join(chunk))
+            else:
+                i += 1
+        if blocks:
+            kept.append(head_line + "\n\n" + "\n\n".join(blocks) + "\n\n")
+        else:
+            omitted.append(head)
+    note = (f"*(plan-review checklist: kept `Plan decides` criteria, plan-review rules and full "
+            f"plan sections; omitted code-only sections: {'; '.join(omitted)})*\n") if omitted else ""
+    return "".join(kept), note
+
+
+def _strip_added_bundled_hunks(diff: str, omit_paths: set[str]) -> str:
+    """Drop unified diff chunks strictly for newly added (`--- /dev/null`) files whose
+    path is in `omit_paths` (bundled verbatim above and byte-identical to HEAD:<path>).
+    Modified (`M`) files and quoted/unrecognized paths stay untouched (fail closed)."""
+    if not omit_paths:
+        return diff
+    chunks = re.split(r"(?m)^(?=diff --git )", diff)
+    kept: list[str] = []
+    for chunk in chunks:
+        if not chunk:
+            continue
+        if not chunk.startswith("diff --git "):
+            kept.append(chunk)
+            continue
+        b_path = None
+        is_new = False
+        for ln in chunk.splitlines()[:12]:
+            if ln == "--- /dev/null":
+                is_new = True
+            elif ln.startswith("+++ b/"):
+                b_path = ln[6:]
+                break
+        if is_new and b_path and b_path in omit_paths:
+            continue
+        kept.append(chunk)
+    return "".join(kept)
+
+
+def _round_cap_warning(root: Path, work: set[str], plan_review: bool) -> str | None:
+    """(#449 P1.4) Warn in the bundle header when a work has reached `ROUND_CAP` (3)
+    distinct blocking rounds without a cap-bound owner decision."""
+    if not work:
+        return None
+    journal_texts = _review_gate.record_texts(root, ("journal",)) or []
+    if not journal_texts:
+        return None
+    all_texts = [t for _rel, t in (_review_gate.record_texts(root) or [])]
+    seen_groups: set[frozenset] = set()
+    for w in sorted(work):
+        effective = f"{w}-plan" if plan_review else w
+        if plan_review:
+            round_keys = {_review_gate.work_key(effective)}
+            cap_ids = {effective} | _review_gate.expand_work(root, {w})[0]
+        else:
+            exp = _review_gate.expand_work(root, {w})[0]
+            round_keys = {_review_gate.work_key(i) for i in exp}
+            cap_ids = exp
+        group = frozenset(round_keys)
+        if group in seen_groups:
+            continue
+        seen_groups.add(group)
+        blocks = sorted({int(f["round"]) for _rel, t in journal_texts
+                         for _ln, f in _review_gate.parse_review_lines(t)[0]
+                         if f["verdict"] == "block" and _review_gate.work_key(f["work"]) in round_keys})
+        if len(blocks) >= _review_gate.ROUND_CAP and not _review_gate.has_cap_owner_decision(all_texts, cap_ids):
+            return (f"**ROUND-CAP WARNING:** work `{effective}` has {len(blocks)} blocking "
+                    f"round(s) ({', '.join(map(str, blocks))}, cap={_review_gate.ROUND_CAP}) "
+                    f"without a cap-bound owner decision — `attest.py` will refuse the next "
+                    f"round until `DECISION <YYYY-MM-DD> owner: round-cap work={effective} …` "
+                    f"is recorded in the plan or journal (or attested with `--exception`).\n")
+    return None
+
+
+def _fix_round_record_warning(root: Path, resolved: str | None, work: set[str],
+                              tier: int | None) -> str | None:
+    """(P1.7 D1) Early warning on Tier 2+ `--since` code bundles: delegates to
+    `attest_evidence.fix_round_record_problems` (one owner for `replan`/`class-test`
+    and their `skipped` lines)."""
+    if tier is None or tier < 2 or not work:
+        return None
+    import attest_evidence  # noqa: PLC0415
+    fork = _fork(root, resolved) if resolved else None
+    head = (_git(root, "rev-parse", "HEAD") or "").strip() or None
+    problems: list[str] = []
+    seen_groups: set[frozenset] = set()
+    for w in sorted(work):
+        exp = _review_gate.expand_work(root, {w}, ref=head)[0]
+        group = frozenset(_review_gate.work_key(i) for i in exp)
+        if group in seen_groups:
+            continue
+        seen_groups.add(group)
+        for p in attest_evidence.fix_round_record_problems(
+                root, work=w, ids=exp, tier=tier, base=fork, head=head):
+            if p not in problems:
+                problems.append(p)
+    if not problems:
+        return None
+    bullets = "\n".join(f"- {p}" for p in problems)
+    return (f"**MISSING RECORD WARNING:** fix-round evidence owed before attesting pass "
+            f"(pass `--strict-records` to fail the bundle build on these):\n{bullets}\n")
+
+
 def _refute_rows(root: Path, ref: str | None) -> tuple[list[dict], str]:
     """(the required-records table's refute rows, problem) — read at the base attest
     reads (#282), so the warning names the duty attest enforces, not a second copy of
@@ -584,7 +732,12 @@ BLOCK_RULE = ("Block only for a defect someone would hit — a user, a caller, t
               "What a linter, type checker or the test suite catches never blocks. Before a block "
               "is attested, a fresh process scores each blocking finding; below 80 of 100 it is a "
               "residual (`verification-independence.md`, \"What blocks\"). A measured old/new "
-              "difference scores 100: the scorer may refute the measurement, never lower the score.")
+              "difference scores 100: the scorer may refute the measurement, never lower the score. "
+              "A plan for a static or structural guard (AST pin, import ban, writer inventory) "
+              "names the bypass classes it closes as a closed list: a finding outside that list "
+              "without a reachable production path in the diff, or a failure scenario that rests "
+              "only on a hypothetical future edit (\"a future writer could …\"), is a residual "
+              "(`minor`), never a block.")
 DELTA_ROUND_RULE = ("Judge the fix diff and the open findings, and re-check the fixed failure "
                     "class everywhere it can recur, not only at the fixed spot. If the fix "
                     "changed a contract, the architecture or the risk scope, say so and ask "
@@ -910,50 +1063,60 @@ def build(root: Path, base: str | None, plan_filter: str | None = None,
                 "lock files and changelogs left out (the round's `SIZE` journal line).\n" if size else
                 "*(review size unavailable: git could not count the branch's changed lines)*\n")
 
-    # read where attest reads it: at the fork point the REVIEW_ARTIFACT names, not main's tip
-    refute_rows, rows_problem = _refute_rows(root, _fork(root, resolved) if resolved else None)
-    if rows_problem:
-        add(f"*(required-records table not read ({rows_problem}) — the template's refute rule "
-            f"applies here)*\n")
-    # a fix round owes a refute again only where a row names gate code: outside it, regression
-    # tests and the delta review (downstream, a refute after every fix round turned each Tier 3
-    # round into two)
-    gate_rows = [r for r in refute_rows if "gate_code" in r["when"]]
+    bundled = _bundled_work(root, plan_filter, plan_texts)
+    cap_warn = _round_cap_warning(root, bundled, plan_review)
+    if cap_warn:
+        add(cap_warn)
+    if since and not plan_review:
+        rec_warn = _fix_round_record_warning(root, resolved, bundled, tier)
+        if rec_warn:
+            add(rec_warn)
 
-    if resolved is None and not since and plan_texts:
-        # no base, so no gate-code check — the tier needs no git (refutation:
-        # the tier warning vanished silently without a base)
-        missing = _unrefuted(root, plan_texts)
-        owes = {label: _refute_owed(refute_rows, tiers.get(label), None) for label in missing}
-        by_tier = [label for label in missing if owes[label]]
-        if by_tier:
-            add(_tier_warning(by_tier, tiers))
-        elif any(v is None for v in owes.values()):
-            add("*(REFUTE check unavailable: no base ref, so gate code cannot be detected — "
-                "if this change touches gate code, it needs a `REFUTE` line)*\n")
-    if resolved is not None or since:
-        # a delta re-review: the fix round's own gate code, refuted anew
-        gate_files = _gate_files(root, since or resolved)
-        before = _plans_at(root, since) if since else None
-        if since and before is None:
-            gate_files = None
-        missing = _unrefuted(root, plan_texts, before) if plan_texts else ["(no plan under review)"]
-        gate_code = None if gate_files is None else bool(gate_files)
-        by_gate = [label for label in missing if gate_code and _refute_owed(gate_rows, tiers.get(label), True)]
-        by_tier = [] if since else [label for label in missing if label not in by_gate
-                                    and _refute_owed(refute_rows, tiers.get(label), gate_code)]
-        if gate_files is None:
-            add("*(REFUTE check unavailable: git could not list the branch's files — a shallow clone "
-                "or no merge base; check by hand whether gate code changed)*\n")
-        elif by_gate:
-            add(f"**REFUTE WARNING:** this {'delta' if since else 'diff'} changes gate code "
-                f"({', '.join(gate_files[:3])}{', …' if len(gate_files) > 3 else ''}) and "
-                f"{', '.join(by_gate[:3])}{' …' if len(by_gate) > 3 else ''} carries no "
-                f"{'new ' if since else ''}`REFUTE work=<its id> round=<r>: …` line — gate code is "
-                "attacked by a fresh agent before its first review round, and a fix round's gate "
-                "code again (`docs/process/refute.md`). Say in the verdict that it was not.\n")
-        if by_tier:
-            add(_tier_warning(by_tier, tiers))
+    if not plan_review:
+        # read where attest reads it: at the fork point the REVIEW_ARTIFACT names, not main's tip
+        refute_rows, rows_problem = _refute_rows(root, _fork(root, resolved) if resolved else None)
+        if rows_problem:
+            add(f"*(required-records table not read ({rows_problem}) — the template's refute rule "
+                f"applies here)*\n")
+        # a fix round owes a refute again only where a row names gate code: outside it, regression
+        # tests and the delta review (downstream, a refute after every fix round turned each Tier 3
+        # round into two)
+        gate_rows = [r for r in refute_rows if "gate_code" in r["when"]]
+
+        if resolved is None and not since and plan_texts:
+            # no base, so no gate-code check — the tier needs no git (refutation:
+            # the tier warning vanished silently without a base)
+            missing = _unrefuted(root, plan_texts)
+            owes = {label: _refute_owed(refute_rows, tiers.get(label), None) for label in missing}
+            by_tier = [label for label in missing if owes[label]]
+            if by_tier:
+                add(_tier_warning(by_tier, tiers))
+            elif any(v is None for v in owes.values()):
+                add("*(REFUTE check unavailable: no base ref, so gate code cannot be detected — "
+                    "if this change touches gate code, it needs a `REFUTE` line)*\n")
+        if resolved is not None or since:
+            # a delta re-review: the fix round's own gate code, refuted anew
+            gate_files = _gate_files(root, since or resolved)
+            before = _plans_at(root, since) if since else None
+            if since and before is None:
+                gate_files = None
+            missing = _unrefuted(root, plan_texts, before) if plan_texts else ["(no plan under review)"]
+            gate_code = None if gate_files is None else bool(gate_files)
+            by_gate = [label for label in missing if gate_code and _refute_owed(gate_rows, tiers.get(label), True)]
+            by_tier = [] if since else [label for label in missing if label not in by_gate
+                                        and _refute_owed(refute_rows, tiers.get(label), gate_code)]
+            if gate_files is None:
+                add("*(REFUTE check unavailable: git could not list the branch's files — a shallow clone "
+                    "or no merge base; check by hand whether gate code changed)*\n")
+            elif by_gate:
+                add(f"**REFUTE WARNING:** this {'delta' if since else 'diff'} changes gate code "
+                    f"({', '.join(gate_files[:3])}{', …' if len(gate_files) > 3 else ''}) and "
+                    f"{', '.join(by_gate[:3])}{' …' if len(by_gate) > 3 else ''} carries no "
+                    f"{'new ' if since else ''}`REFUTE work=<its id> round=<r>: …` line — gate code is "
+                    "attacked by a fresh agent before its first review round, and a fix round's gate "
+                    "code again (`docs/process/refute.md`). Say in the verdict that it was not.\n")
+            if by_tier:
+                add(_tier_warning(by_tier, tiers))
 
     streak = _fix_streak(root)
     if streak:
@@ -966,14 +1129,18 @@ def build(root: Path, base: str | None, plan_filter: str | None = None,
     checklist = _read(root, CHECKLIST)
     add("## What a review checks\n")
     if checklist:
-        cfg, problem = _section_map(root, resolved)
-        if problem:
-            add(f"*(every section kept: {problem})*\n")
-        # the whole branch's paths: the verdict binds the branch, a delta round too
-        paths = _review_gate._names(_review_gate._git_bytes(
-            root, "diff", "--name-only", "--no-renames", "-z", f"{resolved}...HEAD")) if resolved else None
-        checklist, note = _scoped_checklist(checklist, paths, cfg)
-        add(checklist + "\n" + note)
+        if plan_review:
+            checklist, note = _plan_review_checklist(checklist)
+            add(checklist + "\n" + note)
+        else:
+            cfg, problem = _section_map(root, resolved)
+            if problem:
+                add(f"*(every section kept: {problem})*\n")
+            # the whole branch's paths: the verdict binds the branch, a delta round too
+            paths = _review_gate._names(_review_gate._git_bytes(
+                root, "diff", "--name-only", "--no-renames", "-z", f"{resolved}...HEAD")) if resolved else None
+            checklist, note = _scoped_checklist(checklist, paths, cfg)
+            add(checklist + "\n" + note)
     else:
         add("*(unavailable: docs/process/review-checklist.md missing)*\n")
     local = _read(root, LOCAL_CHECKLIST)
@@ -991,6 +1158,7 @@ def build(root: Path, base: str | None, plan_filter: str | None = None,
         add(f"## Stack anchor `{rel}` (the diff touches `{rel.split('/', 1)[0]}/`)\n")
         add(text + "\n")
 
+    bundled_specs: dict[str, str | None] = {}
     add("## Plan(s) under review\n")
     if plans:
         vocabulary = _transition_vocabulary(local)
@@ -1003,6 +1171,15 @@ def build(root: Path, base: str | None, plan_filter: str | None = None,
                     and not _review_gate.review_waived(text) else None)
             if note:
                 add(note)
+            # P1.2: embed companion specs/<dir>/spec.md without adding it to plans/plan_texts
+            if _review_gate.record_kind(_rel(root, p)) == "spec-plan":
+                spec_path = p.with_name("spec.md")
+                if spec_path.is_file():
+                    spec_rel = _rel(root, spec_path)
+                    spec_text = _read(root, spec_rel)
+                    bundled_specs[spec_rel] = spec_text
+                    add(f"### {_shown(spec_rel)}\n")
+                    add((spec_text if spec_text is not None else "*(unreadable)*") + "\n")
     else:
         why = ("the branch touches no plan" if resolved is not None else
                "without a base ref the plans the branch touches cannot be listed")
@@ -1016,7 +1193,6 @@ def build(root: Path, base: str | None, plan_filter: str | None = None,
         # the gate's rule: the report as committed, never one the fix brought
         sha = (_git(root, "rev-parse", "--verify", "--quiet", f"{since}^{{commit}}") or "").strip()
         head = (_git(root, "rev-parse", "HEAD") or "").strip()
-        bundled = _bundled_work(root, plan_filter, plan_texts)
         slugs, issues = _review_gate.expand_work(root, bundled, ref=head or None)[1]
         # #345: another plan of the same issue (a stacked phase) lends its slug to
         # expand_work's work, but its reports are not this plan's previous round
@@ -1084,19 +1260,44 @@ def build(root: Path, base: str | None, plan_filter: str | None = None,
                 if entries is None:
                     raise SystemExit(f"make_review_bundle: git cannot list the files of "
                                      f"{artifact.range_spec} — repair the clone and build again")
+                # P1.3: omit diff hunks strictly for newly added (`A`) bundled plans/specs
+                # whose worktree bytes equal HEAD:<rel>, never under --since and never for `M`
+                omit_paths: set[str] = set()
+                if not since and entries:
+                    bundled_rels = {_rel(root, p): p for p in plans if plan_texts[p] is not None}
+                    for srel, stext in bundled_specs.items():
+                        if stext is not None:
+                            bundled_rels[srel] = root / srel
+                    for letter, _source, path in entries:
+                        if letter == "A" and path in bundled_rels:
+                            head_bytes = _review_gate._git_bytes(root, "show", f"{artifact.head}:{path}")
+                            try:
+                                wt_bytes = bundled_rels[path].read_bytes()
+                            except OSError:
+                                wt_bytes = None
+                            if head_bytes is not None and wt_bytes == head_bytes:
+                                omit_paths.add(path)
                 if entries:
                     add(f"Files in this diff ({len(entries)}):\n" + _fenced(
-                        "\n".join(f"{letter}\t{_shown(path)}" for letter, _source, path in entries)))
+                        "\n".join(
+                            f"{letter}\t{_shown(path)}"
+                            + (" (bundled above — new file, diff hunks omitted)" if path in omit_paths else "")
+                            for letter, _source, path in entries)))
                 if artifact.binaries:
                     # a binary reads as `Binary files … differ`, without a size:
                     # the stat block names path and bytes, so the gap is not
-                    # mistaken for completeness.
-                    stat = ("\n".join(artifact.text.splitlines()) if since
-                            else _git(root, "diff", "--stat=200", "--no-renames", artifact.range_spec))
+                    # mistaken for completeness (P1.1: delta uses --stat=200 via check_review).
+                    if since:
+                        raw_stat = _review_gate.delta_diff(root, artifact.since, artifact.head, stat=True)
+                        stat = None if raw_stat is None else raw_stat.decode("utf-8", errors="replace")
+                    else:
+                        stat = _git(root, "diff", "--stat=200", "--no-renames", artifact.range_spec)
                     add("*(binary files carry no content in this bundle — their encoded payload "
                         "is unreadable to you. Judge them by path, status and size:)*\n")
                     if stat and stat.strip():
                         add(_fenced(stat.rstrip()))
+                    else:
+                        add("*(binary stat unavailable)*\n")
                 if lines > 4000:
                     truncated = "no text was truncated" if artifact.binaries else "nothing was truncated"
                     add(f"*(large diff — consider a per-area pass; {truncated})*\n")
@@ -1104,13 +1305,19 @@ def build(root: Path, base: str | None, plan_filter: str | None = None,
                 if status and status.strip():
                     add("*(working tree dirty — uncommitted changes are NOT in this "
                         "diff; only committed work is under review)*\n")
-                add(_fenced(diff, "diff"))
+                rendered_diff = _strip_added_bundled_hunks(diff, omit_paths) if omit_paths else diff
+                if omit_paths and not rendered_diff.strip():
+                    add("*(all newly added plan/spec file(s) in this diff are bundled verbatim "
+                        "above — diff hunks omitted)*\n")
+                else:
+                    add(_fenced(rendered_diff, "diff"))
 
-    add("## UI evidence (open the files — a bundle cannot carry pixels)\n")
-    add(_ui_evidence(root, resolved, plans) + "\n")
+    if not plan_review:
+        add("## UI evidence (open the files — a bundle cannot carry pixels)\n")
+        add(_ui_evidence(root, resolved, plans) + "\n")
 
     add("## Required output grammar\n")
-    review_round, lens = _review_round(root, _bundled_work(root, plan_filter, plan_texts), plan_review,
+    review_round, lens = _review_round(root, bundled, plan_review,
                                        head=artifact.head if artifact else None)
     add(_grammar_section(plan_review=plan_review, review_round=review_round, lens=lens) + "\n")
     return "\n".join(out)
@@ -1251,7 +1458,8 @@ def _design_contracts(root: Path, plans: list[Path]) -> list[str]:
 
 
 USAGE = ("usage: make_review_bundle.py [--skip-preflight] [--base REF] [--plan SLUG] "
-         "[--plan-review] [--tier N] [--since REF] [-o FILE] — --plan-review runs no preflight")
+         "[--plan-review] [--tier N] [--since REF] [--strict-records] [-o FILE] — "
+         "--plan-review runs no preflight")
 
 
 def _opt(argv: list[str], flag: str) -> str | None:
@@ -1304,6 +1512,8 @@ def main(argv: list[str]) -> int:
     declared_tier = int(tier_opt) if tier_opt is not None else None
     plan_review = "--plan-review" in argv
     argv = [a for a in argv if a != "--plan-review"]
+    strict_records = "--strict-records" in argv
+    argv = [a for a in argv if a != "--strict-records"]
     # an unknown flag must be a hard error, not silently ignored — a typo'd
     # --base would hand the reviewer a bundle diffed against the wrong ref
     known = {"--base", "-o", "--plan", "--since", "--tier"}
@@ -1335,8 +1545,13 @@ def main(argv: list[str]) -> int:
         head, sep, rest = text.partition("\n")
         text = f"{head}{sep}\n**MERGE WARNING:** {merge_note}\n{sep}{rest}"
     for warn in (ln for ln in text.splitlines() if ln.startswith(("**SIZE WARNING:**", "**REFUTE WARNING:**",
-                                                                 "**FIX-PASS WARNING:**", "DELTA_TOUCHES "))):
+                                                                 "**FIX-PASS WARNING:**", "**ROUND-CAP WARNING:**",
+                                                                 "**MISSING RECORD WARNING:**", "DELTA_TOUCHES "))):
         print("make_review_bundle: " + warn.replace("**", ""), file=sys.stderr)
+    if strict_records and "**MISSING RECORD WARNING:**" in text:
+        print("make_review_bundle: blocked by --strict-records — commit the missing fix-round "
+              "records before building the bundle", file=sys.stderr)
+        return 1
     # an over-wide bundle was invisible until a reviewer read it (downstream:
     # 14,103 lines, mostly other work's plans) — say size and plans at build time
     summary = (f"{text.count(chr(10)) + 1} lines; plans included: "

@@ -669,3 +669,29 @@ def test_folding_an_issue_folder_carries_no_block_main_already_holds(tmp_path, h
     _git(root, "commit", "-q", "-m", "chore: fold old journal")
     tip = _git(root, "rev-parse", "HEAD")
     assert mod.standing_block_findings(root, tip, remote_sha=remote_sha) == []
+
+
+def test_p18_canonical_latest_verdicts_normalizes_issue_forms_and_preserves_tuples(tmp_path):
+    """P1.8: `#42` and `42` merge under `canonical=True` (and in `standing_block_findings`),
+    while pre-normalized tuple keys (used by `tidy.py`) pass through without crashing."""
+    records = [
+        {"work": "#42", "round": "1", "verdict": "block"},
+        {"work": "42", "round": "2", "verdict": "pass"},
+        {"work": "my-slug", "round": "1", "verdict": "block"},
+    ]
+    canon = mod.latest_verdicts(records, canonical=True)
+    assert canon["#42"]["verdict"] == "pass" and canon["#42"]["round"] == "2"
+    assert canon["slug:my-slug"]["verdict"] == "block"
+    assert sorted(canon.keys()) == ["#42", "slug:my-slug"]
+
+    # tuple keys (tidy.py) pass through untouched
+    tuple_recs = [{"work": ("#", 42), "round": "1", "verdict": "block"}]
+    assert mod.latest_verdicts(tuple_recs, canonical=True)[("#", 42)]["verdict"] == "block"
+
+    # standing_block_findings catches `#42` blocked when commit claims `(#42)` -> carried `42`
+    root = _repo(tmp_path)
+    _write(root, SHARD, _line("#42", "block", 1) + "\n")
+    _commit(root, "fix: work on issue (#42)")
+    findings = mod.standing_block_findings(root)
+    assert any("work #42:" in f for f in findings), findings
+

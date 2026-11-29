@@ -219,7 +219,9 @@ released and reverted (migration compatibility, rollback without a data fix).
 ## Design — one owner per behavior
 
 **Plan decides:** the owner of each behavior the change adds or alters —
-the existing one extended, or a new one with its reason.
+the existing one extended, or a new one with its reason; for a static or
+structural guard (AST pin, import ban, writer inventory), the closed list of
+bypass classes it closes.
 
 - Does this change **duplicate** an existing behavior instead of changing its
   owner? A second function, flag, wrapper, or fallback that overlaps something
@@ -227,6 +229,11 @@ the existing one extended, or a new one with its reason.
   (mandatory rule 4). A second owner proven by a differential test (an input
   on which both judge differently, `refute.md`) blocks at every tier unless
   the plan's `DECISION` names why the rule has two owners.
+- For a **static or structural guard** (AST pin, import ban, writer
+  inventory): judge it against the plan's closed list of bypass classes — a
+  finding outside that list without a reachable production path in the diff,
+  or a failure scenario resting only on a hypothetical future edit ("a future
+  writer could …"), is a residual (`minor`), never a block.
 - Is the code **readable** — intention-revealing names, small single-purpose
   units, no magic values (mandatory rule 9, `code-craft.md`)?
 

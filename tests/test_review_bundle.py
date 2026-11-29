@@ -2315,3 +2315,131 @@ def test_a_parent_that_already_resolved_the_conflict_is_not_told_to_rebase(rende
     assert r.returncode == 1 and "widget.py" in r.stderr, r.stderr
     assert "feat already resolves them" in r.stderr and "rebase this branch onto feat" in r.stderr, r.stderr
     assert "rebase feat onto main" not in r.stderr, r.stderr
+
+
+# --- v2.104 P1: binary delta stat, spec.md, slim plan-review, round-cap, --since records ---
+
+def test_since_with_binary_uses_stat_instead_of_doubling_the_diff(render, tmp_path):
+    """P1.1: `--since` with a binary file emits `--stat=200` once, not a second copy of the diff."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _seed_repo(out)
+    r1 = _git(out, "rev-parse", "HEAD").stdout.strip()
+    (out / "img.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00\x01" * 20)
+    (out / "widget.py").write_text("def widget():\n    return 99  # UNIQUE_DELTA_MARKER\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "fix: add binary and change widget")
+    text = _bundle(out, "--base", "main", "--since", r1).stdout
+    assert text.count("UNIQUE_DELTA_MARKER") == 1, "delta diff was printed twice"
+    assert "img.png" in text and "Bin " in text
+
+
+def test_spec_md_is_embedded_for_spec_plan_without_polluting_plan_metadata(render, tmp_path):
+    """P1.2: companion `specs/<dir>/spec.md` is embedded under Plan(s) under review,
+    while `_bundled_work` / `_declared_tier` / `plans included:` stay plan.md-only."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _git(out, "init", "-q", "-b", "main")
+    _git(out, "config", "user.email", "t@t")
+    _git(out, "config", "user.name", "t")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "base")
+    _git(out, "checkout", "-q", "-b", "007-alpha")
+    sdir = out / "specs/007-alpha"
+    sdir.mkdir(parents=True)
+    (sdir / "spec.md").write_text("# Spec\n\ntier: 3\nissue: #999\n\n- AC-1: must work\n")
+    (sdir / "plan.md").write_text("# Plan\n\ntier: 2\nissue: #7\n\nImplement alpha.\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "docs: add spec and plan")
+    r = _bundle(out, "--base", "main")
+    assert "### specs/007-alpha/spec.md" in r.stdout
+    assert "- AC-1: must work" in r.stdout
+    assert "plans included: specs/007-alpha/plan.md" in r.stderr
+    assert "spec.md" not in r.stderr.split("plans included:", 1)[1]
+    assert "REFUTE WARNING" not in r.stdout  # tier stayed 2 from plan.md, not 3 from spec.md
+
+
+def test_plan_review_bundle_slims_checklist_drops_code_warnings_and_omits_added_plan_hunks(render, tmp_path):
+    """P1.3: `--plan-review` keeps REVIEW_ARTIFACT + all plan-review checklist obligations,
+    skips code-only REFUTE WARNING / UI evidence, omits diff hunks ONLY for newly added `A`
+    plans byte-identical to HEAD, and keeps hunks for modified `M` plans and `--since`."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _git(out, "init", "-q", "-b", "main")
+    _git(out, "config", "user.email", "t@t")
+    _git(out, "config", "user.name", "t")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "base")
+    _git(out, "checkout", "-q", "-b", "plan-branch")
+    plans = out / ".process-work/plans"
+    plans.mkdir(parents=True, exist_ok=True)
+    plan = plans / "2026-11-28-myplan.md"
+    plan.write_text("# Plan\n\ntier: 3\nissue: #55\n\nUNIQUE_PLAN_LINE\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "docs: add tier-3 plan")
+
+    text = _bundle(out, "--base", "main", "--plan-review").stdout
+    assert "REVIEW_ARTIFACT base=" in text
+    assert "**REFUTE WARNING:**" not in text
+    assert "## UI evidence" not in text
+    for heading in ("## Does the declared tier hold?", "## Decisions",
+                    "## Product frame", "## Specification quality"):
+        assert heading in text, heading
+    assert "**Plan decides:**" in text and "- In a plan review:" in text
+    assert "## Definition of Done" not in text.split("## Product frame", 1)[0]
+    assert "(bundled above — new file, diff hunks omitted)" in text
+    assert text.count("UNIQUE_PLAN_LINE") == 1  # bundled once, not duplicated as `+` diff
+
+    # dirty worktree on the plan keeps diff hunks
+    plan.write_text(plan.read_text() + "\nUNCOMMITTED_EDIT\n")
+    dirty_text = _bundle(out, "--base", "main", "--plan-review").stdout
+    assert "(bundled above — new file, diff hunks omitted)" not in dirty_text
+    assert "+UNIQUE_PLAN_LINE" in dirty_text
+    plan.write_text("# Plan\n\ntier: 3\nissue: #55\n\nUNIQUE_PLAN_LINE\n")
+
+    # --since delta always shows plan diff hunks
+    r1 = _git(out, "rev-parse", "HEAD").stdout.strip()
+    plan.write_text(plan.read_text() + "\nROUND2_FIX_LINE\n")
+    _git(out, "commit", "-qam", "docs: fix plan r2")
+    delta_text = _bundle(out, "--base", "main", "--plan-review", "--since", r1).stdout
+    assert "+ROUND2_FIX_LINE" in delta_text
+
+
+def test_round_cap_warning_appears_after_three_blocks(render, tmp_path):
+    """P1.4: bundle warns once a work reaches 3 distinct blocking rounds without a cap decision."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _seed_repo(out)
+    journal = out / ".process-work/journal"
+    journal.mkdir(parents=True, exist_ok=True)
+    (journal / "2026-11-28.md").write_text(_block("9", 1) + _block("9", 2) + _block("9", 3))
+    r = _bundle(out, "--base", "main")
+    assert "**ROUND-CAP WARNING:**" in r.stdout and "ROUND-CAP WARNING:" in r.stderr
+    plan = out / ".process-work/plans/2026-07-09-widget.md"
+    plan.write_text(plan.read_text() + "\nDECISION 2026-11-28 owner: round-cap work=9 continue\n")
+    r2 = _bundle(out, "--base", "main")
+    assert "**ROUND-CAP WARNING:**" not in r2.stdout
+
+
+def test_since_warns_on_missing_fix_round_records_and_strict_records_blocks(render, tmp_path):
+    """P1.7 (D1): `--since` on Tier 2+ code bundles warns via attest_evidence when a blocked
+    round lacks ROOT-CAUSE/class-test, and `--strict-records` fails with exit 1."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _seed_repo(out)
+    r1 = _git(out, "rev-parse", "HEAD").stdout.strip()
+    journal = out / ".process-work/journal"
+    journal.mkdir(parents=True, exist_ok=True)
+    (journal / "2026-11-28.md").write_text(_block("9", 1))
+    (out / "widget.py").write_text("def widget():\n    return 43\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "fix: round 1 without root-cause")
+
+    r = _run(out, "--skip-preflight", "--base", "main", "--since", r1)
+    assert r.returncode == 0
+    assert "**MISSING RECORD WARNING:**" in r.stdout and "MISSING RECORD WARNING:" in r.stderr
+    r_strict = _run(out, "--skip-preflight", "--base", "main", "--since", r1, "--strict-records")
+    assert r_strict.returncode == 1 and "strict-records" in r_strict.stderr
+
+    # skipping class-test clears the warning via the single owner (attest_evidence)
+    plan = out / ".process-work/plans/2026-07-09-widget.md"
+    plan.write_text(plan.read_text() + "\nskipped class-test work=9: test-only scenario\n")
+    _git(out, "commit", "-qam", "docs: skip class-test")
+    r_ok = _run(out, "--skip-preflight", "--base", "main", "--since", r1, "--strict-records")
+    assert r_ok.returncode == 0 and "**MISSING RECORD WARNING:**" not in r_ok.stdout
+
