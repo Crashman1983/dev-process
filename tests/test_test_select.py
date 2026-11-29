@@ -570,3 +570,36 @@ def test_p41_merge_certificate_skips_merge_stack_preflights(repo, tmp_path):
     assert "no tests run" in (r.stdout + r.stderr), r.stdout + r.stderr
     assert not marker.exists(), "merge stack preflight should not run when merge cert already matches"
 
+
+def test_timeout_kills_process_group(tmp_path):
+    """P6.3: run_isolated kills the entire process group on timeout so grandchildren
+    cannot survive or wedge communicate() by holding stdout open."""
+    if os.name == "nt":
+        pytest.skip("Unix process groups only")
+    import importlib.util
+    import time as _t
+    spec = importlib.util.spec_from_file_location("process_git", PROC / "process_git.py")
+    pg = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pg)
+    pid_file = tmp_path / "grandchild.pid"
+    script = (
+        f"import pathlib, subprocess, sys, time; "
+        f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid)); "
+        f"time.sleep(60)"
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        pg.run_isolated([sys.executable, "-c", script], timeout=0.6, capture_output=True)
+    # Grandchild must be dead promptly
+    if pid_file.exists():
+        gpid = int(pid_file.read_text().strip())
+        for _ in range(20):
+            try:
+                os.kill(gpid, 0)
+            except ProcessLookupError:
+                break
+            _t.sleep(0.1)
+        else:
+            pytest.fail(f"grandchild pid {gpid} survived run_isolated timeout")
+
+

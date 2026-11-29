@@ -360,7 +360,7 @@ def stop_owned(rec: dict, same_process) -> bool:
     if os.getpgid(pid) != pid:
         return False
     os.kill(pid, signal.SIGTERM)
-    deadline = time.monotonic() + 8
+    deadline = time.monotonic() + 12
     while same_process(rec) and time.monotonic() < deadline:
         outcome(rec, True)  # reap a supervisor this process owns
         time.sleep(0.05)

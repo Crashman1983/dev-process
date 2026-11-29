@@ -1718,32 +1718,34 @@ def _sh(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeout_state
             disk_watch.start()
         proc = subprocess.Popen(["sh", "-c", cmd], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, errors="replace", env=git_environment(child),
-                                start_new_session=timeout is not None)
+                                start_new_session=(os.name != "nt"))
         assert proc.stdout is not None
         expired = threading.Event()
 
         def _expire() -> None:
             # the group: a child of `sh` holding stdout open would outlive `sh` alone
             expired.set()
-            with contextlib.suppress(OSError):
-                if hasattr(os, "killpg"):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                else:
-                    proc.kill()
+            process_git.kill_process_group(proc, grace_s=1.0)
 
         timer = threading.Timer(timeout, _expire) if timeout is not None else None
         if timer:
+            timer.daemon = True
             timer.start()
-        for line in proc.stdout:
-            _echo(line, end="")
-            line = line.rstrip("\n")
-            if _RED_LINE.search(line):
-                red[line] = None
-            elif _FACT_LINE.search(line):
-                kept = (kept + [line])[-400:]
-        rc = proc.wait()
-        if timer:
-            timer.cancel()
+        try:
+            for line in proc.stdout:
+                _echo(line, end="")
+                line = line.rstrip("\n")
+                if _RED_LINE.search(line):
+                    red[line] = None
+                elif _FACT_LINE.search(line):
+                    kept = (kept + [line])[-400:]
+            rc = proc.wait()
+        except BaseException:
+            process_git.kill_process_group(proc, grace_s=1.0)
+            raise
+        finally:
+            if timer:
+                timer.cancel()
         if expired.is_set():
             log(f"$ {cmd} → killed after {timeout:g} s ({timeout_state})")
             _echo(f"train: `{cmd}` did not finish in {timeout:g} s — killed")
@@ -2716,13 +2718,31 @@ def _stay(root: Path, said: str, behind: list[str]) -> None:
         pass
 
 
+DEFAULT_SUITE_TIMEOUT = 3600.0
+DEFAULT_DEPLOY_TIMEOUT = 1800.0
+SUITE_TIMEOUT_ENV = "PROCESS_TRAIN_SUITE_TIMEOUT"
+DEPLOY_TIMEOUT_ENV = "PROCESS_TRAIN_DEPLOY_TIMEOUT"
+
+
+def _timeout_from_env(env_name: str, default: float) -> float:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
 def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_candidates: int,
         max_wait_hours: float, force: bool, keep_branches: bool, dry_run: bool,
         retry: str | None = None, preflight: str | None = None,
         certificate_env: list[str] | None = None, preflight_timeout: float | None = None,
         merge_scope: list[str] | None = None, suite_note: str | None = None,
         red_ids: list[dict] | None = None, preboard: str | None = None,
-        preboard_timeout: float | None = None) -> int:
+        preboard_timeout: float | None = None,
+        suite_timeout: float | None = None, deploy_timeout: float | None = None) -> int:
     local = local_integration(root)
     if local is None:
         print("train: no local main/master branch", file=sys.stderr)
@@ -2770,6 +2790,8 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
     measure: dict = {}  # the red path's rounds (v2.88): filled by _run_batch, ended here too
     rc = 1
     result = "red"
+    eff_suite_timeout = _timeout_from_env(SUITE_TIMEOUT_ENV, suite_timeout if suite_timeout is not None else DEFAULT_SUITE_TIMEOUT)
+    eff_deploy_timeout = _timeout_from_env(DEPLOY_TIMEOUT_ENV, deploy_timeout if deploy_timeout is not None else DEFAULT_DEPLOY_TIMEOUT)
     # P4.3 (v2.105 M4): exclusive run lock prevents concurrent `train run` races on
     # `<root>-train` — never held on read-only `plan` or `--dry-run`, exits 75 without
     # touching worktrees or writing a phase history row.
@@ -2780,6 +2802,15 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
         print(f"train: {busy} — another train run is active; exiting 75 without touching worktrees",
               file=sys.stderr)
         return 75
+    prev_sigterm = None
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    if in_main_thread and hasattr(signal, "SIGTERM"):
+        def _on_sigterm(_signum, _frame):
+            raise SystemExit(143)
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+        except (ValueError, OSError):
+            prev_sigterm = None
     try:
         # the deliberate exception stays on the run's record, beside what it ran; and who
         # stays behind, and why (#399), before the first build
@@ -2789,7 +2820,8 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
                         keep_branches=keep_branches, retry=retry, preflight=preflight, phases=phases,
                         certificate_env=certificate_env or [], preflight_timeout=preflight_timeout,
                         outcome=outcome, stages=stages, merge_scope=merge_scope, measure=measure,
-                        red_ids=red_ids, preboard=preboard, preboard_timeout=preboard_timeout)
+                        red_ids=red_ids, preboard=preboard, preboard_timeout=preboard_timeout,
+                        suite_timeout=eff_suite_timeout, deploy_timeout=eff_deploy_timeout)
         # a result the batch names itself (preboard: nobody left to build) stands
         result = outcome.get("result") or ("green" if rc == 0 else "red")
         return rc
@@ -2837,6 +2869,9 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
                   file=sys.stderr)
         raise
     finally:
+        if prev_sigterm is not None:
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(signal.SIGTERM, prev_sigterm)
         try:
             _clear_aborts(root, stamp)
             _record_phases(root, stamp, phases, result, aboard, lambda line: _append_log(logfile, line),
@@ -2852,7 +2887,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                preflight_timeout: float | None = None, outcome: dict | None = None,
                stages: dict | None = None, merge_scope: list[str] | None = None,
                measure: dict | None = None, red_ids: list[dict] | None = None,
-               preboard: str | None = None, preboard_timeout: float | None = None) -> int:
+               preboard: str | None = None, preboard_timeout: float | None = None,
+               suite_timeout: float | None = None, deploy_timeout: float | None = None) -> int:
     def log(line: str) -> None:
         _append_log(logfile, line)
 
@@ -2906,7 +2942,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         """The lower layer (v2.95): one suite run with its own abort marker. It only
         reports — "aborted" decides nothing here; `run_judged` applies the rule."""
         nonlocal last_abort
-        state, reason = _marked_sh(root, stamp, wt, cmd, log)
+        state, reason = _marked_sh(root, stamp, wt, cmd, log, timeout=suite_timeout)
         if state == "aborted":
             last_abort = reason
             log(f"{kind}: the suite run aborted ({reason}) — not measured, nothing judged on it")
@@ -3589,7 +3625,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
     _cleanup(root, stamp)
     _report_dropped()
     if deploy:
-        deployed = timed("deploy", _sh, root, deploy, log) == "green"
+        deployed = timed("deploy", lambda: _sh(root, deploy, log, timeout=deploy_timeout)) == "green"
         if outcome is not None:
             outcome["deployed"] = deployed
         if not deployed:
@@ -3946,7 +3982,9 @@ def main(argv: list[str]) -> int:
                red_ids=cfg["red_ids"] if cfg else None,
                preflight_timeout=cfg["preflight_timeout"] if cfg else testing_config.DEFAULT_PREFLIGHT_TIMEOUT,
                preboard=preboard if preboard.strip() else None,
-               preboard_timeout=cfg["preboard_timeout"] if cfg else testing_config.DEFAULT_PREBOARD_TIMEOUT)
+               preboard_timeout=cfg["preboard_timeout"] if cfg else testing_config.DEFAULT_PREBOARD_TIMEOUT,
+               suite_timeout=cfg.get("merge_suite_timeout") if cfg else None,
+               deploy_timeout=cfg.get("deploy_timeout") if cfg else None)
 
 
 if __name__ == "__main__":

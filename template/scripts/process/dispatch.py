@@ -692,6 +692,22 @@ def max_workers(policy: dict) -> int:
     return n if n > 0 else 4
 
 
+def max_worktrees(policy: dict) -> int | None:
+    """Optional hard cap on active non-main worktrees (`max_worktrees` in policy); None = unbounded."""
+    raw = policy.get("max_worktrees")
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise SystemExit(f"dispatch: max_worktrees must be a positive integer, got {raw!r}")
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        raise SystemExit(f"dispatch: max_worktrees must be a positive integer, got {raw!r}")
+    if n < 1:
+        raise SystemExit(f"dispatch: max_worktrees must be >= 1, got {raw!r}")
+    return n
+
+
 _EFFORT_VALUE = re.compile(r"(?:[A-Za-z_][\w.]*=)?\{effort\}")
 
 
@@ -882,6 +898,8 @@ def forget_branch(root: Path, branch: str) -> None:
             continue
         own = rec["branch"] == branch
         if own or (rec.get("state") != "remote" and _record_issue(rec) in done):
+            if rec.get("tmux_window"):
+                _tmux("kill-window", "-t", rec["tmux_window"])
             try:
                 _record_path(root, rec["branch"]).unlink()
             except OSError:
@@ -945,12 +963,86 @@ DISPOSABLE_IGNORED = (
     ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
     ".hypothesis", ".tox", ".nox", ".coverage", ".coverage.*", "htmlcov", "*.egg-info",
     ".next", ".turbo", ".parcel-cache", "*.pyc", "*.pyo", ".DS_Store",
+    ".vite", ".svelte-kit", ".nuxt", "coverage", "playwright-report", "test-results",
+    ".playwright", ".eslintcache", "*.tsbuildinfo", "DerivedData", ".swiftpm",
+    ".gradle", ".dart_tool", ".expo",
 )
+EMPTY_WORKTREE_GRACE_S = 86400
+EMPTY_WORKTREE_GRACE_ENV = "PROCESS_EMPTY_WORKTREE_GRACE_S"
 
 
-def _disposable(entry: str) -> bool:
+def extra_disposable_ignored(root: Path, base: str | None = None) -> tuple[str, ...]:
+    """Project-specific disposable ignored patterns from `testing.local.json`
+    (`worktree_disposable_ignored`), read at the integration ref when available
+    (fail-closed to empty on unreadable/malformed config)."""
+    try:
+        import testing_config  # noqa: PLC0415
+        ref = base
+        if ref is None:
+            try:
+                ref = _review.integration_ref(root)
+            except Exception:  # noqa: BLE001
+                ref = None
+        cfg = testing_config.config_at(root, ref)
+        if cfg is None:
+            return ()
+        return tuple(cfg.get("worktree_disposable_ignored") or ())
+    except Exception:  # noqa: BLE001
+        return ()
+
+
+def _disposable(entry: str, extra: tuple[str, ...] = ()) -> bool:
     name = entry.rstrip("/").rsplit("/", 1)[-1]
-    return any(fnmatch.fnmatchcase(name, pat) for pat in DISPOSABLE_IGNORED)
+    return any(fnmatch.fnmatchcase(name, pat) for pat in (*DISPOSABLE_IGNORED, *extra))
+
+
+def _empty_worktree_grace_s() -> float:
+    raw = os.environ.get(EMPTY_WORKTREE_GRACE_ENV, "").strip()
+    if not raw:
+        return float(EMPTY_WORKTREE_GRACE_S)
+    try:
+        v = float(raw)
+        return v if v >= 0 else float(EMPTY_WORKTREE_GRACE_S)
+    except ValueError:
+        return float(EMPTY_WORKTREE_GRACE_S)
+
+
+def _empty_worktree_age_s(root: Path, wt: dict, recs: list[dict]) -> float | None:
+    """Seconds since the latest observed activity on an empty (no-own-commits) worktree:
+    max(worktree mtime, gitdir index mtime, branch reflog latest ts, latest dispatch record ts).
+    None if nothing can be measured (fail-closed: keep)."""
+    stamps: list[float] = []
+    path, branch = wt["path"], wt["branch"]
+    try:
+        if path.exists():
+            stamps.append(path.stat().st_mtime)
+    except OSError:
+        pass
+    if path.is_dir():
+        gd = _out(path, "rev-parse", "--absolute-git-dir")
+        if gd:
+            for probe in (Path(gd) / "index", Path(gd) / "HEAD"):
+                try:
+                    if probe.exists():
+                        stamps.append(probe.stat().st_mtime)
+                except OSError:
+                    pass
+    if branch:
+        rl = _git(root, "reflog", "show", "-1", "--format=%ct", f"refs/heads/{branch}", "--")
+        if rl.returncode == 0 and rl.stdout.strip().isdigit():
+            stamps.append(float(int(rl.stdout.strip())))
+        for rec in recs:
+            same = rec.get("branch") == branch or (
+                rec.get("worktree") and path.exists() and Path(rec["worktree"]).resolve() == path.resolve()
+            )
+            if same:
+                for key in ("started", "updated", "finished"):
+                    val = rec.get(key)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        stamps.append(float(val))
+    if not stamps:
+        return None
+    return max(0.0, time.time() - max(stamps))
 
 
 _CREATED = "branch: Created from "
@@ -986,6 +1078,8 @@ def _has_own_commits(root: Path, branch: str) -> bool:
 _SHALLOW_CACHES = frozenset({
     "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".hypothesis",
     ".tox", ".nox", "htmlcov", ".next", ".turbo", ".parcel-cache",
+    ".vite", ".svelte-kit", ".nuxt", "coverage", "playwright-report", "test-results",
+    ".playwright", "DerivedData", ".swiftpm", ".gradle", ".dart_tool", ".expo",
 })
 
 
@@ -1084,19 +1178,20 @@ def _nested_repository(top: Path) -> Path | None:
 
 
 def worktree_keep_reason(root: Path, wt: dict, base: str, recs: list[dict],
-                         others: list[Path] | None = None) -> str | None:
+                         others: list[Path] | None = None,
+                         extra_disposable: tuple[str, ...] | None = None) -> str | None:
     """None when the worktree `wt` (a `worktree_entries` item) may be removed;
     otherwise why it stays. What may go is named, not inferred: a branch's
     worktree (not the main one, not the one we run in, not detached, not
     locked) holding no other registered worktree (`others`, default: all git
-    lists), its branch contained in `base` AND with commits of its own (its
-    reflog shows more than its creation, or has expired — see
-    `_has_own_commits`), no live dispatch session on it, no uncommitted
-    change, no untracked file git does not ignore (an uncommitted journal
-    shard is work), every ignored entry a regenerable environment or cache
-    (`DISPOSABLE_IGNORED`; `.env` or a note excluded by .git/info/exclude is not),
-    and nothing git status cannot see: no assume-unchanged/skip-worktree entry,
-    no submodule, no nested repository (a clone inside node_modules)."""
+    lists), its branch contained in `base` AND with commits of its own (or an
+    abandoned empty worktree older than `EMPTY_WORKTREE_GRACE_S` with no live
+    session), no live dispatch session on it, no uncommitted change, no
+    untracked file git does not ignore (an uncommitted journal shard is work),
+    every ignored entry a regenerable environment or cache (`DISPOSABLE_IGNORED`
+    plus validated `worktree_disposable_ignored`), and nothing git status cannot
+    see: no assume-unchanged/skip-worktree entry, no submodule, no nested
+    repository (a clone inside node_modules)."""
     path, branch = wt["path"], wt["branch"]
     if wt["main"]:
         return "the main worktree"
@@ -1117,7 +1212,10 @@ def worktree_keep_reason(root: Path, wt: dict, base: str, recs: list[dict],
     if _git(root, "merge-base", "--is-ancestor", f"refs/heads/{branch}", base).returncode != 0:
         return f"{branch} is not contained in {base}"
     if not _has_own_commits(root, branch):
-        return f"no commits of its own — {branch} was only created, never worked on"
+        age = _empty_worktree_age_s(root, wt, recs)
+        grace = _empty_worktree_grace_s()
+        if age is None or age < grace:
+            return f"no commits of its own — {branch} was only created, never worked on"
     for rec in recs:
         same = rec["branch"] == branch or (rec.get("worktree") and Path(rec["worktree"]).resolve() == path.resolve())
         if same and (rec.get("alive") or rec.get("state") == "unknown"):
@@ -1138,7 +1236,8 @@ def worktree_keep_reason(root: Path, wt: dict, base: str, recs: list[dict],
     untracked = [e[3:] for e in entries if e.startswith("?? ")]
     if untracked:
         return f"untracked files not ignored ({', '.join(untracked[:3])}{', …' if len(untracked) > 3 else ''})"
-    kept = [e[3:] for e in entries if e.startswith("!! ") and not _disposable(e[3:])]
+    extra = extra_disposable_ignored(root, base) if extra_disposable is None else extra_disposable
+    kept = [e[3:] for e in entries if e.startswith("!! ") and not _disposable(e[3:], extra)]
     if kept:
         return f"ignored files that are not a regenerable environment or cache ({kept[0]}" \
                f"{f', +{len(kept) - 1} more' if len(kept) > 1 else ''})"
@@ -1190,6 +1289,7 @@ def merged_worktrees(root: Path, base: str, branches: list[str] | None = None) -
     recs = records(root)
     entries = worktree_entries(root)
     others = [e["path"] for e in entries]
+    extra = extra_disposable_ignored(root, base)
     out = []
     for wt in entries:
         if wt["main"] or not wt["branch"]:
@@ -1199,7 +1299,7 @@ def merged_worktrees(root: Path, base: str, branches: list[str] | None = None) -
                 continue
         elif _git(root, "merge-base", "--is-ancestor", f"refs/heads/{wt['branch']}", base).returncode != 0:
             continue
-        out.append((wt, worktree_keep_reason(root, wt, base, recs, others)))
+        out.append((wt, worktree_keep_reason(root, wt, base, recs, others, extra_disposable=extra)))
     return out
 
 
@@ -1223,6 +1323,35 @@ def remove_worktree(root: Path, path: Path, base: str) -> str | None:
     if r is not None and r.returncode != 0:
         return r.stderr.strip() or f"git worktree remove exited {r.returncode}"
     return None
+
+
+def auto_reap_worktrees(root: Path, *, exclude_branch: str | None = None) -> list[str]:
+    """Safely remove merged (or expired-empty) worktrees and their merged local branches
+    before starting new work. Never touches `exclude_branch`. Returns removed branch names."""
+    try:
+        base = _review.integration_ref(root)
+    except Exception:  # noqa: BLE001
+        base = None
+    if not base:
+        for cand in ("origin/main", "origin/master", "main", "master"):
+            if _git(root, "rev-parse", "--verify", "--quiet", cand).returncode == 0:
+                base = cand
+                break
+    if not base:
+        return []
+    removed: list[str] = []
+    for wt, why in merged_worktrees(root, base):
+        b = wt.get("branch")
+        if why is not None or not b or b == exclude_branch:
+            continue
+        if remove_worktree(root, wt["path"], base) is None:
+            removed.append(b)
+            forget_branch(root, b)
+            _git(root, "branch", "-d", b)
+    if removed:
+        print(f"dispatch: auto-reaped {len(removed)} merged worktree(s): {', '.join(removed)}",
+              file=sys.stderr)
+    return removed
 
 
 def disk_refusal(path: Path) -> str | None:
@@ -2720,6 +2849,18 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if refusal:
         print(f"dispatch: lane rule refused — {refusal}", file=sys.stderr)
         return 3
+    if not remote and not dry_run:
+        auto_reap_worktrees(root, exclude_branch=branch)
+    wt_cap = None if remote else max_worktrees(policy)
+    if wt_cap is not None:
+        other_wts = [e for e in worktree_entries(root) if not e["main"] and e.get("branch") != branch]
+        if len(other_wts) >= wt_cap:
+            names = ", ".join(e.get("branch") or str(e["path"]) for e in other_wts[:6])
+            more = f" (+{len(other_wts) - 6} more)" if len(other_wts) > 6 else ""
+            print(f"dispatch: {len(other_wts)} active worktrees, policy max_worktrees={wt_cap} "
+                  f"({names}{more}) — clean up with `{CLEANUP_CMD}` before starting more",
+                  file=sys.stderr)
+            return 3
     full = None if remote else disk_refusal(root.parent)  # where ensure_worktree puts the worktree
     if full:
         print(f"dispatch: not starting — {full}", file=sys.stderr)
@@ -2976,6 +3117,9 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                 return 1
         rec.update({"pid": proc.pid, "pid_start": _proc_start(proc.pid)})
         where = f"pid {proc.pid}"
+    prior = next((r for r in all_records if r.get("branch") == branch and not r.get("alive")), None)
+    if prior and prior.get("tmux_window") and prior.get("tmux_window") != rec.get("tmux_window"):
+        _tmux("kill-window", "-t", prior["tmux_window"])
     _write_record(root, branch, rec)
     _remember_issue(root, issue, branch)
     if first and not dry_run:
@@ -3345,6 +3489,8 @@ def stop(root: Path, branch: str, *, force: bool, keep_report: bool = False) -> 
         print(f"dispatch: stopped {branch}; the run's receipts stay in {rec['evidence']}")
         return 0
     if rec["state"] == "remote":
+        if rec.get("tmux_window"):
+            _tmux("kill-window", "-t", rec["tmux_window"])
         print(f"dispatch: {branch} runs on another host — stop it there; record removed here")
         p.unlink()
         return 0
@@ -3361,6 +3507,8 @@ def stop(root: Path, branch: str, *, force: bool, keep_report: bool = False) -> 
               "not stopped, record kept", file=sys.stderr)
         return 3
     if rec["state"] != "live":
+        if rec.get("tmux_window"):
+            _tmux("kill-window", "-t", rec["tmux_window"])
         print(f"dispatch: {branch} is {rec['state']} — record removed")
         p.unlink()
         return 0
@@ -3375,18 +3523,29 @@ def stop(root: Path, branch: str, *, force: bool, keep_report: bool = False) -> 
         _tmux("kill-window", "-t", rec["tmux_window"])
     else:
         pid = int(rec.get("pid") or 0)
-        try:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
+        pgid = None
+        if os.name != "nt" and hasattr(os, "killpg"):
+            try:
+                pgid = os.getpgid(pid)
+                os.killpg(pgid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        else:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
         for _ in range(50):
             if not _same_process(rec):
                 break
             time.sleep(0.2)
         else:
             try:
-                os.kill(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
+                if pgid is not None and hasattr(os, "killpg"):
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
                 pass
     if not keep_report and not _phase_over_by_report(root, rec):
         try:
@@ -4045,8 +4204,8 @@ def plan_gates(wt: Path) -> str | None:
     if argv is None:
         return f"the gates cannot run: {not_runnable_reason(wt)}"
     try:
-        r = subprocess.run(argv, cwd=wt, capture_output=True, text=True, timeout=PLAN_GATES_TIMEOUT,
-                           env=git_environment())
+        r = process_git.run_isolated(argv, cwd=wt, capture_output=True, text=True, timeout=PLAN_GATES_TIMEOUT,
+                                     env=git_environment())
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"the gate runner did not finish ({exc})"
     if r.returncode == 0:
@@ -4054,20 +4213,55 @@ def plan_gates(wt: Path) -> str | None:
     failed = [ln.strip() for ln in (r.stdout + r.stderr).splitlines() if ln.startswith("FAILED gates:")]
     return failed[-1] if failed else f"the gate runner exited {r.returncode}"
 
+
+class _ChainBusy(RuntimeError):
+    """Another `dispatch.py chain` already holds the exclusive non-blocking lock."""
+
+
 class _ChainLock(_QueueLock):
     def __init__(self, root: Path):
         super().__init__(root)
         self.path = _queue_dir(root) / "chain.lock"
 
+    def __enter__(self):
+        if os.name == "nt":
+            return self
+        import fcntl
+        self.fh = open(self.path, "a+")
+        try:
+            fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            self.fh.close()
+            self.fh = None
+            raise _ChainBusy("another `dispatch.py chain` run is already in progress") from exc
+        return self
+
+    def __exit__(self, *_exc):
+        if self.fh is None:
+            return
+        import fcntl
+        try:
+            fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            self.fh.close()
+            self.fh = None
+
 
 def chain(root: Path, *, dry_run: bool = False) -> int:
     """One chain run at a time (two overlapping runs judged stale snapshots
-    and stopped a fresh session — refutation)."""
-    with _ChainLock(root):
-        branches = [r["branch"] for r in records(root)
-                    if not r.get("remote") and r.get("state") != "unknown" and r.get("branch")]
-        with _remote_heads_scope(root, branches=branches):
-            return _chain(root, dry_run=dry_run)
+    and stopped a fresh session — refutation). Non-blocking: returns exit 75
+    immediately when another chain already holds the lock."""
+    try:
+        with _ChainLock(root):
+            if not dry_run:
+                auto_reap_worktrees(root)
+            branches = [r["branch"] for r in records(root)
+                        if not r.get("remote") and r.get("state") != "unknown" and r.get("branch")]
+            with _remote_heads_scope(root, branches=branches):
+                return _chain(root, dry_run=dry_run)
+    except _ChainBusy as exc:
+        print(f"dispatch: {exc} — not stacking", file=sys.stderr)
+        return 75
 
 
 def _chain(root: Path, *, dry_run: bool = False) -> int:
