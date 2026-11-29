@@ -1051,7 +1051,7 @@ def test_no_dialog_a_short_wait_or_a_detached_run_is_no_permission_prompt(render
     assert _prompt_kinds(tower, out) == [] and tower.sessions(out)[0]["prompt"] is None
     _tmux_session(d, monkeypatch, idle, 45)
     assert _prompt_kinds(tower, out) == [("question-unrouted", "high")]  # unchanged without a dialog
-    _tmux_session(d, monkeypatch, PROMPT_SCREEN, 9)
+    _tmux_session(d, monkeypatch, PROMPT_SCREEN, 2)
     assert _prompt_kinds(tower, out) == []  # below PROMPT_MINUTES
     # a detached `claude -p` run never shows a prompt, whatever its log says
     _tmux_session(d, monkeypatch, PROMPT_SCREEN, 11, tmux=False)
@@ -1076,7 +1076,7 @@ def test_wait_wakes_on_a_permission_prompt_once(render, tmp_path, monkeypatch, c
     _tmux_session(d, monkeypatch, PROMPT_SCREEN.replace("proceed", "continue"), 11)
     assert tower.main(["--wait", "--timeout", "3", "--states", "pushed", str(out)]) == 3
     # below the threshold: no wake
-    _tmux_session(d, monkeypatch, PROMPT_SCREEN.replace("proceed", "go on"), 9)
+    _tmux_session(d, monkeypatch, PROMPT_SCREEN.replace("proceed", "go on"), 2)
     assert tower.main(["--wait", "--timeout", "3", "--states", "prompt", str(out)]) == 3
 
 
@@ -1085,9 +1085,9 @@ def test_prompt_minutes_resolve_like_the_stale_budget(render, tmp_path, monkeypa
     _repo(out)
     tower = _load_tower(out)
     monkeypatch.delenv("PROCESS_PROMPT_MINUTES", raising=False)
-    assert tower.resolve_prompt_minutes(out) == tower.PROMPT_MINUTES == 10
-    (out / "docs/process/model-policy.local.json").write_text(json.dumps({"prompt_minutes": 3}))
-    assert tower.resolve_prompt_minutes(out) == 3
+    assert tower.resolve_prompt_minutes(out) == tower.PROMPT_MINUTES == 3
+    (out / "docs/process/model-policy.local.json").write_text(json.dumps({"prompt_minutes": 5}))
+    assert tower.resolve_prompt_minutes(out) == 5
     monkeypatch.setenv("PROCESS_PROMPT_MINUTES", "7")
     assert tower.resolve_prompt_minutes(out) == 7
     assert tower.resolve_prompt_minutes(out, 5) == 5
@@ -1433,4 +1433,86 @@ def test_reports_are_published_only_under_a_steering_block(render, tmp_path, mon
         assert rep.publish_if_steered(out) is False
     finally:
         sys.path.remove(str(out / "scripts/process"))
+
+
+# --- v2.104 P2.3: done-report filter, in_flight cap, lazy --section, 2-pass codex_findings ---
+
+def test_p23_done_report_filter_and_all_reports_flag(render, tmp_path, monkeypatch):
+    """P2.3: `done` reports older than 7 days are hidden from `table["reports"]` and counted
+    in `historical_done_count`, while active worktrees, recent `done`, non-`done` reports and
+    `--all-reports` stay visible; `latest_reports()` itself stays unfiltered."""
+    import time as _time
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    tower = _load_tower(out)
+    now = _time.time()
+    old = now - 10 * 24 * 3600
+    recent = now - 2 * 24 * 3600
+    sample = [
+        {"worker": "old-done", "branch": "old-done", "state": "done", "epoch": old},
+        {"worker": "recent-done", "branch": "recent-done", "state": "done", "epoch": recent},
+        {"worker": "old-blocked", "branch": "old-blocked", "state": "blocked", "epoch": old},
+        {"worker": "main", "branch": "main", "state": "done", "epoch": old},  # active worktree
+    ]
+    monkeypatch.setattr(tower._report, "read_reports", lambda _root, remote=False: sample)
+    assert len(tower.latest_reports(out)) == 4  # layer untouched
+
+    t = tower.build(out)
+    workers = {r["worker"] for r in t["reports"]}
+    assert workers == {"recent-done", "old-blocked", "main"}
+    assert t["historical_done_count"] == 1
+
+    t_all = tower.build(out, all_reports=True)
+    assert len(t_all["reports"]) == 4 and t_all["historical_done_count"] == 0
+
+
+def test_p23_in_flight_cap_preserves_overlaps_and_render_count(render, tmp_path, monkeypatch):
+    """P2.3: `in_flight` is capped to 20 paths after `overlaps()` and `findings()`, so an
+    overlap on file #25 is still caught, `in_flight_count` & `render()` report 25, and
+    `full_paths=True` returns all 25 paths."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    tower = _load_tower(out)
+    files_a = [f"src/f{i:02d}.py" for i in range(25)]
+    files_b = ["src/f24.py"]  # overlaps only past index 20!
+    fake_wts = [
+        {"path": str(out), "branch": "feat-a", "head": "aaa", "ahead": 1, "behind": 0,
+         "in_flight": list(files_a), "dirty": 0, "minutes_since_commit": 5},
+        {"path": str(out), "branch": "feat-b", "head": "bbb", "ahead": 1, "behind": 0,
+         "in_flight": list(files_b), "dirty": 0, "minutes_since_commit": 5},
+    ]
+    monkeypatch.setattr(tower, "worktrees", lambda _root: [{"i": 0}, {"i": 1}])
+    monkeypatch.setattr(tower, "describe_worktree", lambda w, _ref: dict(fake_wts[w["i"]],
+                                                                         in_flight=list(fake_wts[w["i"]]["in_flight"])))
+    t = tower.build(out)
+    assert t["overlaps"] and any("src/f24.py" in o.get("paths", []) for o in t["overlaps"]), t["overlaps"]
+    wt_a = next(w for w in t["worktrees"] if w["branch"] == "feat-a")
+    assert len(wt_a["in_flight"]) == 20 and wt_a["in_flight_count"] == 25
+    assert "25 file(s) in flight" in tower.render(t)
+    t_full = tower.build(out, full_paths=True)
+    wt_a_full = next(w for w in t_full["worktrees"] if w["branch"] == "feat-a")
+    assert len(wt_a_full["in_flight"]) == 25 and wt_a_full["in_flight_count"] == 25
+
+
+def test_p23_lazy_section_equivalence_and_skips_unrelated_sections(render, tmp_path, monkeypatch, capsys):
+    """P2.3: `build(sections=["findings"])["findings"] == build()["findings"]` while skipping
+    `lanes`, `reviews_today`, `wip`; `--section wip` does not KeyError on findings filter."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    tower = _load_tower(out)
+    full = tower.build(out)
+
+    called = []
+    for fn in ("lanes", "reviews_today", "wip"):
+        monkeypatch.setattr(tower, fn, lambda *a, _n=fn, **kw: called.append(_n) or [])
+    sliced = tower.build(out, sections=["findings"])
+    assert list(sliced) == ["findings"]
+    assert sliced["findings"] == full["findings"]
+    assert called == [], f"unused sections ran: {called}"
+
+    # CLI --json --section wip must not KeyError on findings filtering
+    assert tower.main(["--json", "--section", "wip", str(out)]) == 0
+    got = json.loads(capsys.readouterr().out)
+    assert list(got) == ["wip"]
+
 

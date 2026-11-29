@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import hashlib
 import json
 import os
 import re
@@ -80,8 +81,10 @@ PARKED = ("review-pass", "done", "idle", "failed")
 # a live tmux worker whose screen shows a dialog this long waits on a human,
 # not on the steward (#377) — unless --prompt-minutes, PROCESS_PROMPT_MINUTES
 # or the policy's `prompt_minutes` say otherwise
-PROMPT_MINUTES = 10
+PROMPT_MINUTES = 3
 PROMPT_LINES = 15  # the screen tail a dialog is looked for in: it spans several lines
+DONE_REPORT_DAYS = 7  # hide historical `done` reports older than this (unless --all-reports)
+MAX_IN_FLIGHT_PATHS = 20  # cap per-worktree `in_flight` paths in JSON output (unless --full-paths)
 # `prompt` and `stale` are synthetic: never a report line, written by --wait for a
 # live session at a permission prompt or a silent one
 WAIT_STATES = tuple(s for s in _report.STATES if s != "started") + ("prompt", "stale")  # a claim wakes nobody
@@ -163,7 +166,8 @@ INTEGRATION_NAMES = _review.INTEGRATION_NAMES
 
 def _in_flight_count(wt: dict) -> str:
     """"3 file(s)", or "files unknown" when git could not list them."""
-    return "files unknown" if wt.get("in_flight_unknown") else f"{len(wt.get('in_flight', []))} file(s)"
+    count = wt.get("in_flight_count", len(wt.get("in_flight", [])))
+    return "files unknown" if wt.get("in_flight_unknown") else f"{count} file(s)"
 
 
 def overlaps(wts: list[dict], integration_names: tuple[str, ...] = INTEGRATION_NAMES) -> list[dict]:
@@ -878,7 +882,7 @@ def resolve_stale_minutes(root: Path, given: int | None = None) -> int:
 
 def resolve_prompt_minutes(root: Path, given: int | None = None) -> int:
     """How long a permission prompt may stand: `--prompt-minutes`, else
-    PROCESS_PROMPT_MINUTES, else the policy's `prompt_minutes`, else 10."""
+    PROCESS_PROMPT_MINUTES, else the policy's `prompt_minutes`, else 3."""
     return _resolve_minutes(root, given, "PROCESS_PROMPT_MINUTES", "prompt_minutes", PROMPT_MINUTES)
 
 
@@ -1212,7 +1216,11 @@ def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUT
 def codex_findings(root: Path, wts: list[dict]) -> list[dict]:
     """Two traces of the Codex way out (`tower.md`, "Codex workers"): a `codex
     unavailable <row-id>` skip in an active plan whose row this host never recorded,
-    and a block by one model family passed on the same head by another family."""
+    and a block by one model family passed on the same head by another family.
+    Two-pass over worktrees: Pass 1 gathers all active plan work ids and skips;
+    Pass 2 scans journals once per unique `(rel_path, sha256(bytes))`, skipping
+    `journal/archive/` and foreign `journal/issue-<N>/` folders while keeping flat
+    `journal/*.md` shards (no age cutoff)."""
     import _dispatch_codex as codex_run  # noqa: PLC0415
     from attest_evidence import review_policy  # noqa: PLC0415
     import dispatch as _dispatch  # noqa: PLC0415
@@ -1223,23 +1231,50 @@ def codex_findings(root: Path, wts: list[dict]) -> list[dict]:
     seen_skips: set[tuple[str, str]] = set()
     lines: dict[tuple[str, str], list[tuple[str, str]]] = {}
     active: set[str] = set()  # work ids of active plans: a block answered and merged is history
-    for wt in wts or [{"path": str(root)}]:
-        wroot = Path(wt["path"])
-        if wt.get("missing") or not wroot.is_dir():
-            continue
+    valid_roots = [Path(wt["path"]) for wt in (wts or [{"path": str(root)}])
+                   if not wt.get("missing") and Path(wt["path"]).is_dir()]
+    # Pass 1: collect active plan ids and skips across all worktrees
+    for wroot in valid_roots:
         for rel, text in _review.record_texts(wroot, _review.PLAN_KINDS) or []:
             active |= {str(w) for w in _review._plan_work_ids(_review.plan_stem(rel), text, include_dedated=True)}
             for m in _review.SKIP_LINE.finditer(text):
                 reason = m.group("reason").split()
                 if reason[:2] == ["codex", "unavailable"] and len(reason) > 2 and reason[2] not in known:
                     seen_skips.add((rel, reason[2]))
-        for f in (wroot / _review.JOURNAL_DIR).glob("**/*.md"):
-            for _ln, r in _review.parse_review_lines(f.read_text(encoding="utf-8", errors="replace"))[0]:
-                if r.get("head") and r.get("verdict") in ("pass", "block"):
-                    entry = (r.get("model") or "", r["verdict"])
-                    bucket = lines.setdefault((r["work"], r["head"]), [])
-                    if entry not in bucket:
-                        bucket.append(entry)
+    active_issues = {w for w in active if w.isascii() and w.isdigit()}
+    # Pass 2: read journal shards deduplicated by (rel_path, sha256(bytes))
+    seen_blobs: set[tuple[str, str]] = set()
+    if active:
+        for wroot in valid_roots:
+            jroot = wroot / _review.JOURNAL_DIR
+            if not jroot.is_dir():
+                continue
+            for f in jroot.rglob("*.md"):
+                if not f.is_file():
+                    continue
+                rel = f.relative_to(jroot).as_posix()
+                if rel.startswith("archive/"):
+                    continue
+                if rel.startswith("issue-"):
+                    top = rel.split("/", 1)[0]
+                    num = top[len("issue-"):]
+                    if num.isdigit() and num not in active_issues:
+                        continue
+                try:
+                    raw = f.read_bytes()
+                except OSError:
+                    continue
+                blob_key = (rel, hashlib.sha256(raw).hexdigest())
+                if blob_key in seen_blobs:
+                    continue
+                seen_blobs.add(blob_key)
+                text = raw.decode("utf-8", errors="replace")
+                for _ln, r in _review.parse_review_lines(text)[0]:
+                    if r.get("head") and r.get("verdict") in ("pass", "block"):
+                        entry = (r.get("model") or "", r["verdict"])
+                        bucket = lines.setdefault((r["work"], r["head"]), [])
+                        if entry not in bucket:
+                            bucket.append(entry)
     for rel, row in sorted(seen_skips):
         out.append({"kind": "codex-skip-unmatched", "severity": "low",
                     "what": f"{rel}: `codex unavailable {row}` names no attempt recorded on this host",
@@ -1300,49 +1335,142 @@ def local_findings(root: Path) -> list[dict]:
 
 # --- assembly -------------------------------------------------------------------------
 
+SECTIONS = (
+    "generated", "root", "host", "integration_ref",
+    "worktrees", "elsewhere", "elsewhere_residue",
+    "overlaps", "plans", "questions", "sessions", "reviews",
+    "gates", "lanes", "balance", "reports", "historical_done_count",
+    "holds", "wip", "remote_fetched", "findings",
+)
+_SECTION_DEPS: dict[str, tuple[str, ...]] = {
+    "elsewhere": ("worktrees",),
+    "elsewhere_residue": ("elsewhere",),
+    "overlaps": ("worktrees", "elsewhere"),
+    "plans": ("worktrees",),
+    "questions": ("worktrees", "elsewhere"),
+    "historical_done_count": ("reports", "worktrees"),
+    "findings": ("worktrees", "elsewhere", "elsewhere_residue", "overlaps",
+                 "plans", "questions", "sessions", "gates", "reports",
+                 "holds", "balance"),
+}
+
+
+def _expand_sections(sections: list[str] | tuple[str, ...] | None) -> set[str]:
+    """Transitive closure of sections needed to compute `sections` (or all when None)."""
+    if not sections:
+        return set(SECTIONS)
+    need: set[str] = set()
+    stack = list(sections)
+    while stack:
+        key = stack.pop()
+        if key in need:
+            continue
+        need.add(key)
+        stack.extend(_SECTION_DEPS.get(key, ()))
+    return need
+
+
+def _filter_done_reports(reports: list[dict], wts: list[dict]) -> tuple[list[dict], int]:
+    """Filter out `done` reports older than `DONE_REPORT_DAYS` (unless their branch or
+    worker still has an active worktree). Returns (kept, historical_done_count)."""
+    active_branches = {w.get("branch") for w in wts if not w.get("missing") and w.get("branch")}
+    active_names = {Path(w["path"]).name for w in wts if not w.get("missing") and w.get("path")}
+    active_ids = active_branches | active_names
+    max_minutes = DONE_REPORT_DAYS * 24 * 60
+    kept = [r for r in reports
+            if r.get("state") != "done"
+            or r.get("minutes_ago", 0) <= max_minutes
+            or r.get("branch") in active_branches
+            or r.get("worker") in active_ids]
+    return kept, len(reports) - len(kept)
+
+
+def _cap_in_flight(items: list[dict], *, full_paths: bool) -> None:
+    """Attach `in_flight_count` to every worktree/remote entry and cap `in_flight` to
+    `MAX_IN_FLIGHT_PATHS` unless `full_paths` is set (applied AFTER overlaps & findings)."""
+    for wt in items:
+        if "in_flight" in wt:
+            wt["in_flight_count"] = len(wt["in_flight"])
+            if not full_paths and len(wt["in_flight"]) > MAX_IN_FLIGHT_PATHS:
+                wt["in_flight"] = wt["in_flight"][:MAX_IN_FLIGHT_PATHS]
+
+
 def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
-          prompt_minutes: int = PROMPT_MINUTES) -> dict:
+          prompt_minutes: int = PROMPT_MINUTES, all_reports: bool = False,
+          full_paths: bool = False, sections: list[str] | tuple[str, ...] | None = None) -> dict:
+    need = _expand_sections(sections)
     fetch_ok = True
     if remote:
         fetch_ok = _git(root, "fetch", "--quiet", "origin") is not None and _report.fetch_reports(root)
     ref = integration_ref(root)
-    wts = [describe_worktree(w, ref) for w in worktrees(root)]
-    elsewhere, old_remote = remote_branches(root, ref, {w["branch"] for w in wts}) if remote else ([], 0)
-    table = {
+    wts = [describe_worktree(w, ref) for w in worktrees(root)] if "worktrees" in need else []
+    elsewhere, old_remote = (
+        remote_branches(root, ref, {w["branch"] for w in wts})
+        if remote and ("elsewhere" in need or "elsewhere_residue" in need)
+        else ([], 0)
+    )
+    table: dict = {
         "generated": _dt.datetime.now().isoformat(timespec="seconds"),
         "root": str(root),
         "host": _report.host_name(),
         "integration_ref": ref,
-        "worktrees": wts,
-        "elsewhere": elsewhere,
-        "elsewhere_residue": old_remote,
-        "overlaps": overlaps(wts + elsewhere, tuple(t.removeprefix("refs/heads/")
-                                                    for t in _review.integration_targets(root))),
-        "plans": plans_everywhere(root, wts),
-        "questions": questions(root, wts, elsewhere),
-        "sessions": sessions(root),
-        "reviews": reviews_today(root),
-        "gates": red_gates(root),
-        "lanes": lanes(root),
-        "balance": balance(root, ref),
-        "reports": latest_reports(root, remote=remote),
-        "holds": live_holds(root, ref),
-        "wip": wip(root),
         "remote_fetched": fetch_ok if remote else None,
     }
-    table["findings"] = (findings(table, stale_minutes, prompt_minutes, share_max=process_share_limit(root)[0])
-                         + local_findings(root))
-    try:
-        table["findings"] += codex_findings(root, wts)
-    except Exception as exc:  # noqa: BLE001 — a trace that cannot be read costs a finding, never the table
-        table["findings"].append({"kind": "local-findings-error", "severity": "low", "what": "codex traces",
-                                  "because": str(exc)})
-    if remote and not fetch_ok:
-        table["findings"].insert(0, {"kind": "remote-unreachable", "severity": "high",
-                                     "what": "fetch from origin failed or timed out — `elsewhere` and "
-                                             "other hosts' reports may be stale",
-                                     "because": "a table built on an old fetch is confidently wrong; "
-                                                "check the network or credentials before acting on it"})
+    if "worktrees" in need:
+        table["worktrees"] = wts
+    if "elsewhere" in need:
+        table["elsewhere"] = elsewhere
+    if "elsewhere_residue" in need:
+        table["elsewhere_residue"] = old_remote
+    if "overlaps" in need:
+        table["overlaps"] = overlaps(wts + elsewhere, tuple(t.removeprefix("refs/heads/")
+                                                            for t in _review.integration_targets(root)))
+    if "plans" in need:
+        table["plans"] = plans_everywhere(root, wts)
+    if "questions" in need:
+        table["questions"] = questions(root, wts, elsewhere)
+    if "sessions" in need:
+        table["sessions"] = sessions(root)
+    if "reviews" in need:
+        table["reviews"] = reviews_today(root)
+    if "gates" in need:
+        table["gates"] = red_gates(root)
+    if "lanes" in need:
+        table["lanes"] = lanes(root)
+    if "balance" in need:
+        table["balance"] = balance(root, ref)
+    if "reports" in need:
+        table["reports"] = latest_reports(root, remote=remote)
+    if "holds" in need:
+        table["holds"] = live_holds(root, ref)
+    if "wip" in need:
+        table["wip"] = wip(root)
+    if "findings" in need:
+        table["findings"] = (findings(table, stale_minutes, prompt_minutes, share_max=process_share_limit(root)[0])
+                             + local_findings(root))
+        try:
+            table["findings"] += codex_findings(root, wts)
+        except Exception as exc:  # noqa: BLE001 — a trace that cannot be read costs a finding, never the table
+            table["findings"].append({"kind": "local-findings-error", "severity": "low", "what": "codex traces",
+                                      "because": str(exc)})
+        if remote and not fetch_ok:
+            table["findings"].insert(0, {"kind": "remote-unreachable", "severity": "high",
+                                         "what": "fetch from origin failed or timed out — `elsewhere` and "
+                                                 "other hosts' reports may be stale",
+                                         "because": "a table built on an old fetch is confidently wrong; "
+                                                    "check the network or credentials before acting on it"})
+    # Layer-clean presentation caps (applied AFTER overlaps() and findings() read the full sets)
+    if "reports" in table:
+        if all_reports:
+            table["historical_done_count"] = 0
+        else:
+            table["reports"], table["historical_done_count"] = _filter_done_reports(table["reports"], wts)
+    if "worktrees" in table:
+        _cap_in_flight(table["worktrees"], full_paths=full_paths)
+    if "elsewhere" in table:
+        _cap_in_flight(table["elsewhere"], full_paths=full_paths)
+    if sections:
+        return {k: table[k] for k in sections if k in table}
     return table
 
 
@@ -1477,11 +1605,15 @@ def main(argv: list[str]) -> int:
                         "`stale_minutes`, else 60)")
     p.add_argument("--prompt-minutes", type=int, default=None,
                    help="how long a tmux worker may sit at a permission prompt (default: "
-                        "PROCESS_PROMPT_MINUTES, else the policy's `prompt_minutes`, else 10)")
+                        "PROCESS_PROMPT_MINUTES, else the policy's `prompt_minutes`, else 3)")
     p.add_argument("--min-severity", choices=("high", "medium", "low"), default="low",
                    help="drop findings below this severity")
     p.add_argument("--remote", action="store_true", default=os.environ.get("PROCESS_TOWER_REMOTE") == "1",
                    help="fetch origin: branches and reports of other hosts join the table")
+    p.add_argument("--all-reports", action="store_true",
+                   help="include historical `done` reports older than 7 days")
+    p.add_argument("--full-paths", action="store_true",
+                   help="include all `in_flight` paths without the 20-path JSON cap")
     p.add_argument("--section", action="append", default=[], metavar="NAME",
                    help="with --json: print only these top-level keys (repeatable)")
     p.add_argument("--wait", action="store_true",
@@ -1498,6 +1630,10 @@ def main(argv: list[str]) -> int:
         p.error("--section needs --json")
     if a.wait and (a.json or a.section):
         p.error("--wait prints report lines, never the table: drop --json/--section")
+    if a.section:
+        unknown = [k for k in a.section if k not in SECTIONS]
+        if unknown:
+            p.error(f"unknown section(s) {', '.join(unknown)}; known: {', '.join(SECTIONS)}")
     root = Path(a.root).resolve()
     top = _git(root, "rev-parse", "--show-toplevel")
     if top:
@@ -1506,14 +1642,12 @@ def main(argv: list[str]) -> int:
     prompt_minutes = resolve_prompt_minutes(root, a.prompt_minutes)
     if a.wait:
         return wait(root, a.timeout, a.states, stale_minutes, prompt_minutes)
-    table = build(root, stale_minutes, remote=a.remote, prompt_minutes=prompt_minutes)
+    table = build(root, stale_minutes, remote=a.remote, prompt_minutes=prompt_minutes,
+                  all_reports=a.all_reports, full_paths=a.full_paths,
+                  sections=a.section or None)
     keep = {"high": ("high",), "medium": ("high", "medium"), "low": ("high", "medium", "low")}[a.min_severity]
-    table["findings"] = [f for f in table["findings"] if f["severity"] in keep]
-    if a.section:
-        unknown = [k for k in a.section if k not in table]
-        if unknown:
-            p.error(f"unknown section(s) {', '.join(unknown)}; known: {', '.join(table)}")
-        table = {k: table[k] for k in a.section}
+    if "findings" in table:
+        table["findings"] = [f for f in table["findings"] if f["severity"] in keep]
     print(json.dumps(table, indent=2, ensure_ascii=False) if a.json else render(table))
     return 0
 

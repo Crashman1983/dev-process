@@ -35,7 +35,7 @@ exit is the wake — a report line the moment it is written (exit 0, the
 record on stdout), a `stale` record for a live session that neither
 reported nor committed for the policy's `stale_minutes` (default 60; once
 per silence), a `prompt` record for a tmux session at a permission prompt
-for `prompt_minutes` (default 10; approve it in the session or allowlist
+for `prompt_minutes` (default 3; approve it in the session or allowlist
 that one simple command), or thirty quiet minutes (exit 3). Re-arm it on every
 wake. On `stale`: read the record (last report, last commit, last printed
 line), then `dispatch.py log <branch>` — then nudge it with one line
@@ -48,7 +48,9 @@ re-armed). Neither replaces the other: a
 `DECISION NEEDED` without a `blocked` report is seen only by the tick's
 tower run. Owner messages are a third wake. On each wake:
 
-1. `uv run scripts/process/tower.py --json` — the situation table. Read
+1. `uv run scripts/process/tower.py --json --section findings --section questions --section sessions --section wip` —
+   the routine situation slice (run `uv run scripts/process/tower.py --json` without
+   `--section` when you need the full table). Read
    it, not the sessions. `docs/process/tower.md` explains every field.
    `sessions` shows every dispatched worker with its last printed line;
    `dispatch.py log <branch>` shows more when the owner asks "what is
