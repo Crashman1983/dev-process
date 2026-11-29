@@ -2190,15 +2190,29 @@ def _is_post_review_bookkeeping(rel: str) -> bool:
 
 
 _DIFF_INDEX_LINE = re.compile(rb"^index [0-9a-f]+\.\.[0-9a-f]+(?P<mode> [0-7]+)?(?P<eol>\r?\n)?$")
-_DIFF_HUNK_LINE = re.compile(rb"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?: .*)?(?P<eol>\r?\n)?$")
+_DIFF_HUNK_LINE = re.compile(rb"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?P<ctx> .*)?(?P<eol>\r?\n)?$")
+
+
+def _split_lf_lines(data: bytes) -> list[bytes]:
+    """Split raw git diff bytes strictly on LF (`\\n`), NEVER bare CR (`\\r`), so a
+    source line containing `\\r@@ -1,1 +1,1 @@ payload` cannot masquerade as a diff
+    hunk header."""
+    if not data:
+        return []
+    parts = data.split(b"\n")
+    out = [p + b"\n" for p in parts[:-1]]
+    if parts[-1]:
+        out.append(parts[-1])
+    return out
 
 
 def canonical_diff_digest(root: Path, base: str, tip: str) -> str | None:
     """Strict 32-hex SHA-256 digest of the non-bookkeeping diff `base..tip` that survives
-    clean rebases without losing precision: preserves exact whitespace/indentation, file
-    modes, symlinks, new/delete headers and binary hunks, normalizing ONLY header blob-hash
-    pairs (`index <old>..<new>`) while keeping the mode suffix and hunk line-number headers
-    (`@@ -a,b +c,d @@`). Returns None if git cannot read the range."""
+    clean rebases without losing precision: pins canonical git diff settings across hosts,
+    splits strictly on LF (no CR smuggling), preserves exact whitespace/indentation, file
+    modes, symlinks, new/delete headers, hunk function context and binary hunks, normalizing
+    ONLY header blob-hash pairs (`index <old>..<new>`) while keeping the mode suffix and
+    hunk line numbers (`@@ -a,b +c,d @@`). Returns None if git cannot read the range."""
     base_id = _commit_id(root, base)
     tip_id = _commit_id(root, tip)
     if not base_id or not tip_id:
@@ -2211,15 +2225,23 @@ def canonical_diff_digest(root: Path, base: str, tip: str) -> str | None:
     paths = sorted(p for p in changed if not _is_post_review_bookkeeping(p))
     if not paths:
         return hashlib.sha256(b"").hexdigest()[:32]
-    diff = _git_pure(root, (base_id, tip_id), "diff", "--binary", "--no-renames",
-                     "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
-                     "-U3", base_id, tip_id, "--", *(f":(literal){p}" for p in paths))
+    diff = _git_pure(
+        root, (base_id, tip_id),
+        "-c", "diff.algorithm=myers",
+        "-c", "diff.mnemonicPrefix=false",
+        "-c", "diff.noprefix=false",
+        "-c", "diff.renames=false",
+        "-c", "core.quotePath=true",
+        "diff", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv",
+        "--ignore-submodules=none", "-U3", base_id, tip_id, "--",
+        *(f":(literal){p}" for p in paths),
+    )
     if diff is None:
         return None
     h = hashlib.sha256()
     in_header = False
     in_binary = False
-    for line in diff.splitlines(keepends=True):
+    for line in _split_lf_lines(diff):
         if line.startswith(b"diff --git "):
             in_header = True
             in_binary = False
@@ -2238,14 +2260,14 @@ def canonical_diff_digest(root: Path, base: str, tip: str) -> str | None:
             m_hunk = _DIFF_HUNK_LINE.match(line)
             if m_hunk:
                 in_header = False
-                h.update(b"@@" + (m_hunk.group("eol") or b"\n"))
+                h.update(b"@@" + (m_hunk.group("ctx") or b"") + (m_hunk.group("eol") or b"\n"))
                 continue
             h.update(line)
             continue
         if not in_binary:
             m_hunk = _DIFF_HUNK_LINE.match(line)
             if m_hunk:
-                h.update(b"@@" + (m_hunk.group("eol") or b"\n"))
+                h.update(b"@@" + (m_hunk.group("ctx") or b"") + (m_hunk.group("eol") or b"\n"))
                 continue
         h.update(line)
     return h.hexdigest()[:32]
@@ -3292,9 +3314,9 @@ def issues_on_integration(root: Path, limit: int = 2000) -> set[int]:
 
 
 def passed_issues_on_integration(root: Path) -> set[int]:
-    """Issue numbers that already carry a `verdict=pass` REVIEW record in the
-    journal at the integration ref (fail-closed empty set when unreadable).
-    Distinguishes phased-issue follow-ups from unreviewed merges."""
+    """Issue numbers whose standing verdict (`latest_verdicts`) in the journal at the
+    integration ref is `verdict=pass` with `tier >= 2` (fail-closed empty set when
+    unreadable). Distinguishes phased-issue follow-ups from unreviewed or blocked merges."""
     try:
         ref = integration_ref(root)
     except GitReadError:
@@ -3304,13 +3326,14 @@ def passed_issues_on_integration(root: Path) -> set[int]:
     texts = record_texts(root, ("journal",), ref=ref)
     if texts is None:
         return set()
+    base_records = [f for _rel, text in texts for _ln, f in parse_review_lines(text)[0]]
+    standing = latest_verdicts(base_records, canonical=True)
     out: set[int] = set()
-    for _rel, text in texts:
-        for _ln, f in parse_review_lines(text)[0]:
-            if f.get("verdict") == "pass":
-                k = work_key(f["work"])
-                if isinstance(k, tuple):
-                    out.add(k[1])
+    for f in standing.values():
+        if f.get("verdict") == "pass" and int(f["tier"]) >= 2:
+            k = work_key(f["work"])
+            if isinstance(k, tuple):
+                out.add(k[1])
     return out
 
 
@@ -3959,10 +3982,15 @@ def check(root: Path) -> tuple[list[str], list[str]]:
             # its issue already sit on the integration branch was merged past
             # the process (a bypassed hook, a platform merge button) — hard,
             # whatever this push carries: nothing else would ever see it.
-            # P10.1: if the integration branch already holds a `verdict=pass`
-            # REVIEW for that issue, earlier commits were a completed phase,
-            # not an unreviewed merge — let normal presence/stale checks run.
-            unreviewed_merged = (_plan_issue_numbers(text) & merged_issues) - merged_pass_issues
+            # P10.1: if the integration branch already holds a standing tier>=2
+            # `verdict=pass` REVIEW for that issue AND this plan is new on the
+            # branch (not already sitting unreviewed on the integration ref),
+            # earlier commits were a completed phase — let normal presence/stale
+            # checks run.
+            integ_ref = integration_ref(root)
+            plan_on_integ = bool(integ_ref and _show(root, integ_ref, rel) is not None)
+            exempt = set() if plan_on_integ else merged_pass_issues
+            unreviewed_merged = (_plan_issue_numbers(text) & merged_issues) - exempt
             if tier >= 3 and not _cleared(passes, ids, tier) and unreviewed_merged:
                 hard.append(f"{rel}: tier {tier} work already merged — commits on the "
                             f"integration branch claim #{sorted(unreviewed_merged)[0]}"

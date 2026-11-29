@@ -148,15 +148,22 @@ def test_sim_pool_reuses_fixed_slots(tmp_path, monkeypatch):
     monkeypatch.setenv("PROCESS_LANE_DIR", str(tmp_path / "lanes"))
     monkeypatch.delenv("PROCESS_LANE_HELD", raising=False)
 
-    # First run creates slot 0 simulator; second run reuses the exact same UDID
+    # First run creates slot 0 simulator; second run reuses the exact same UDID (also with --runtime '18.0')
     out1 = tmp_path / "u1"
     out2 = tmp_path / "u2"
+    out3 = tmp_path / "u3"
     code = "import os, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(os.environ['PROCESS_SIM_UDID'])"
-    rc1 = sp.main(["run", "--slots", "3", "--reset", "none", "--", sys.executable, "-c", code, str(out1)])
-    rc2 = sp.main(["run", "--slots", "3", "--reset", "none", "--", sys.executable, "-c", code, str(out2)])
+    rc1 = sp.main(["run", "--slots", "3", "--runtime", "18.0", "--reset", "none", "--", sys.executable, "-c", code, str(out1)])
+    rc2 = sp.main(["run", "--slots", "3", "--runtime", "iOS 18.0", "--reset", "none", "--", sys.executable, "-c", code, str(out2)])
     assert rc1 == 0 and rc2 == 0
     assert out1.read_text() == out2.read_text() == "POOL-UUID-0"
-    assert len(created) == 1  # created once, reused!
+    assert len(created) == 1  # created once, reused across version & name runtime specs!
+
+    # --slots 1 must use slot 0 even when PROCESS_LANE_SLOT=2 is inherited from an outer env
+    monkeypatch.setenv("PROCESS_LANE_SLOT", "2")
+    rc3 = sp.main(["run", "--slots", "1", "--runtime", "18.0", "--reset", "none", "--", sys.executable, "-c", code, str(out3)])
+    assert rc3 == 0 and out3.read_text() == "POOL-UUID-0" and len(created) == 1
+    assert sp.main(["run", "--slots", "0", "--", sys.executable, "-c", "pass"]) == 2
 
     # Prune deletes unavailable and excess dp-pool-*-5, NEVER user-owned simulator
     rc_p = sp.main(["prune", "--slots", "3", "--apply"])

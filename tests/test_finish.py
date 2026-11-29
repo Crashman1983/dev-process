@@ -1601,4 +1601,16 @@ def test_finish_tests_honours_quiet_and_merge_cert(render, tmp_path):
     assert r_q.returncode == 0 and "range is quiet" in r_q.stdout, r_q.stdout + r_q.stderr
     assert not marker.exists()
 
+    # 3. Custom `--tests <other>` command must NOT be skipped even on a quiet range
+    custom_marker = tmp_path / "custom-ran"
+    custom_cmd = f"{sys.executable} -c \"import pathlib; pathlib.Path({str(custom_marker)!r}).write_text('custom')\""
+    _git(out, "checkout", "-q", "-b", "docs/readme2", "main")
+    (out / "README.md").write_text("# Updated 2\n", encoding="utf-8")
+    _git(out, "add", "README.md")
+    _git(out, "commit", "-q", "-m", "docs: update readme 2")
+    r_c = _run_args(out, "--apply", "--tests", custom_cmd)
+    assert r_c.returncode == 0, r_c.stdout + r_c.stderr
+    assert custom_marker.exists()
+
+
 

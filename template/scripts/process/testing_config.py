@@ -198,20 +198,27 @@ def _areas(raw) -> dict[str, list[str]]:
 
 
 _FORBIDDEN_DISPOSABLE = frozenset({"*", "**", ".*", ".env", ".env*"})
+_DISPOSABLE_CANARIES = (".env", ".env.local", ".env.production", ".git", "secrets.json", "notes.txt")
 
 
 def _worktree_disposable(raw) -> list[str]:
     """Single basename patterns for project-specific disposable ignored dirs/files
-    in worktrees (no path separators, no `..`, no catch-all or `.env*` wildcards)."""
+    in worktrees (no path separators, no `..`, no character classes, no catch-all or
+    `.env`/secret-matching wildcards)."""
+    import fnmatch  # noqa: PLC0415
     items = _strings(raw, "worktree_disposable_ignored")
+    cleaned: list[str] = []
     for item in items:
         s = item.strip()
-        if not s or "/" in s or "\\" in s or ".." in s:
+        if not s or "/" in s or "\\" in s or ".." in s or "[" in s or "]" in s:
             raise ConfigError(f"worktree_disposable_ignored: {item!r} must be a single basename pattern")
         low = s.lower()
-        if low in _FORBIDDEN_DISPOSABLE or low.startswith(".env") or s.strip("*?") == "":
+        if (low in _FORBIDDEN_DISPOSABLE or low.startswith(".env") or s.strip("*?") == ""
+                or any(fnmatch.fnmatchcase(probe, s) or fnmatch.fnmatchcase(probe, low)
+                       for probe in _DISPOSABLE_CANARIES)):
             raise ConfigError(f"worktree_disposable_ignored: {item!r} is too broad or secret-bearing")
-    return items
+        cleaned.append(s)
+    return cleaned
 
 
 def _parcels(raw) -> dict[str, list[str]]:

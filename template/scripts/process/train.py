@@ -2863,11 +2863,9 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
         return rc
     except BaseException:
         _end_round(measure, "aborted")
-        wt = _train_worktree(root)
-        if wt.exists():
-            _git(root, "worktree", "remove", "--force", str(wt))
-            print(f"train: aborted — staging worktree removed, branch train/{stamp} kept; log: {logfile}",
-                  file=sys.stderr)
+        _cleanup(root, stamp)
+        print(f"train: aborted — staging worktree and branch train/{stamp} cleaned up; log: {logfile}",
+              file=sys.stderr)
         raise
     finally:
         if prev_sigterm is not None:

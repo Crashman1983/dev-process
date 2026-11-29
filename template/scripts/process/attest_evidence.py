@@ -225,7 +225,7 @@ def _changed(root: Path, base: str, head: str) -> list[str] | None:
     return [p for p in r.stdout.split("\0") if p] if r.returncode == 0 else None
 
 
-_CLAUSE_BREAK = re.compile(r"(?:[,;.:—–(]|\b(?:but|however|except|whereas)\b)", re.IGNORECASE)
+_CLAUSE_BREAK = re.compile(r"(?:[,;:—–(]|\.(?=\s|$)|\b(?:but|however|except|whereas)\b)", re.IGNORECASE)
 _NEGATED_GATE_MENTION = re.compile(
     r"\b(?:does\s+not\s+(?:touch|edit|modify|change|alter)|"
     r"doesn't\s+(?:touch|edit|modify|change|alter)|"
@@ -233,7 +233,12 @@ _NEGATED_GATE_MENTION = re.compile(
     r"no\s+(?:changes?|edits?|modifications?)\s+(?:to|in)|"
     r"without\s+(?:touching|editing|modifying|changing)|"
     r"not\s+(?:touching|editing|modifying|changing|in)|"
-    r"touching\s+no|leaves?\s+|outside(?:\s+of)?)\s+(?:the\s+)?(?:[\w`./-]+\s+(?:or|and)\s+)*[`'\"]?$",
+    r"touching\s+no|outside(?:\s+of)?)\s+(?:the\s+)?(?:[\w`./-]+\s+(?:or|and)\s+)*[`'\"]?$",
+    re.IGNORECASE,
+)
+_LEAVES_BEFORE = re.compile(r"\bleaves?\s+(?:the\s+)?(?:[\w`./-]+\s+(?:or|and)\s+)*[`'\"]?$", re.IGNORECASE)
+_UNCHANGED_AFTER = re.compile(
+    r"^[`'\"]?(?:\s+(?:or|and)\s+[\w`./-]+)*\s+(?:untouched|unchanged|intact|alone|as[- ]is)\b",
     re.IGNORECASE,
 )
 
@@ -241,9 +246,9 @@ _NEGATED_GATE_MENTION = re.compile(
 def plan_names_gate_code(text: str) -> bool:
     """Does plan prose name a gate path it may change? A token cited as `path:line`,
     run as a command, or explicitly negated in the same clause (`does not touch Makefile`,
-    `no changes to Makefile`, `outside Makefile`) does not count; spellings (`./`, `/abs/…`,
-    backslashes) are normalized here, for plan text only — a diff's paths go to
-    `is_gate_path` as is."""
+    `no changes to Makefile`, `outside Makefile`, `leaves Makefile untouched`) does not count;
+    spellings (`./`, `/abs/…`, backslashes) are normalized here, for plan text only — a
+    diff's paths go to `is_gate_path` as is."""
     for line in text.splitlines():
         for m in _PATH_TOKEN.finditer(line):
             prefix = line[:m.start()]
@@ -251,6 +256,8 @@ def plan_names_gate_code(text: str) -> bool:
                 continue
             clause = _CLAUSE_BREAK.split(prefix)[-1]
             if _NEGATED_GATE_MENTION.search(clause):
+                continue
+            if _LEAVES_BEFORE.search(clause) and _UNCHANGED_AFTER.search(line[m.end():]):
                 continue
             norm = re.sub(r"^(?:\./|/)+", "", m.group("path").replace("\\", "/"))
             parts = norm.split("/")

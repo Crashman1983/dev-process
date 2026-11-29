@@ -332,6 +332,9 @@ def hold(lane: str, *, wait: float | None = None, label: str = "", quiet: bool =
                         break
                     except BlockingIOError:
                         cand.close()
+                    except BaseException:
+                        cand.close()
+                        raise
                 if fh is not None:
                     break
                 now = time.monotonic()

@@ -62,7 +62,10 @@ def _candidates(text: str):
         yield "pointer", m.group(1) + "::" + m.group(2)
 
 
-def _is_local_path(ref: str, *, pointer: bool = False) -> bool:
+_BARE_FILE_LINK = re.compile(r"^[^/\s]+\.[A-Za-z0-9]{1,8}$")
+
+
+def _is_local_path(ref: str, *, kind: str = "backtick", pointer: bool = False) -> bool:
     if ref.startswith(("http://", "https://", "#", "mailto:")):
         return False
     if " " in ref:          # a command or prose fragment, not a path
@@ -71,6 +74,8 @@ def _is_local_path(ref: str, *, pointer: bool = False) -> bool:
         return False
     if ".process-work/" in ref:  # runtime working memory, created at runtime, never shipped
         return False
+    if kind == "link" and _BARE_FILE_LINK.match(ref):
+        return True
     return "/" in ref or pointer
 
 
@@ -80,13 +85,15 @@ def _contained(root_resolved: Path, target: Path) -> bool:
 
 def _resolve_target(root_resolved: Path, doc: Path, kind: str, ref_clean: str) -> tuple[Path | None, bool]:
     """Return (resolved_target_or_None, escaped_root).
-    Markdown links resolve doc.parent-first then root; backticks/pointers resolve
-    doc.parent-first for explicit ./ or ../ and root-first otherwise."""
+    Explicit `./` or `../` paths resolve ONLY against `doc.parent` (never fall back to
+    `root_resolved`, which would turn an absent in-repo `../` link into a false escape).
+    Bare Markdown links resolve `doc.parent`-first then `root`; bare backticks/pointers
+    resolve against `root`."""
     if ref_clean.startswith("/"):
         return None, True
-    if kind == "link":
-        bases = [doc.parent, root_resolved]
-    elif ref_clean.startswith(("./", "../")):
+    if ref_clean.startswith(("./", "../")):
+        bases = [doc.parent]
+    elif kind == "link":
         bases = [doc.parent, root_resolved]
     else:
         bases = [root_resolved]
@@ -155,7 +162,7 @@ def find_drift(root: Path) -> list[str]:
         text = readable(raw)
         for kind, ref in _candidates(text):
             ref_clean, _, symbol = ref.split("#", 1)[0].strip().partition("::")
-            if not _is_local_path(ref_clean, pointer=bool(symbol)):
+            if not _is_local_path(ref_clean, kind=kind, pointer=bool(symbol)):
                 continue
             target, escaped = _resolve_target(root_resolved, doc, kind, ref_clean)
             if escaped and target is None:

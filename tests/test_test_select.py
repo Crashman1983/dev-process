@@ -604,8 +604,11 @@ def test_timeout_kills_process_group(tmp_path):
 
 
 def test_in_stack_prose_does_not_escalate_to_full(repo):
-    """P8.1 (AC-8): prose docs (`frontend/README.md`, `backend/docs/api.md`) inside a stack
-    with `unmapped='full'` do not escalate to `full`, while `scope` lists only touched stacks."""
+    """P8.1 (AC-8): prose docs (`frontend/README.md`, `frontend/docs/guide.md`) inside a stack
+    with `unmapped='full'` do not escalate to `full` even when tracked tests exist under the
+    stack root, while a fixture doc inside a test directory still triggers, and `scope` lists
+    only touched stacks."""
+    _write(repo, "frontend/tests/app.test.ts", "test('ok', () => {})\n")
     _write(repo, "docs/process/testing.local.json", json.dumps({
         "areas": {"inert": "default"},
         "stacks": {
@@ -620,18 +623,27 @@ def test_in_stack_prose_does_not_escalate_to_full(repo):
             },
         },
     }))
-    _git(repo, "commit", "-qam", "config two stacks")
-    # Prose inside stack does NOT escalate to full
-    _change(repo, "frontend/README.md", "frontend/storybook/foo.ts")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "config two stacks with tracked frontend test")
+    _git(repo, "branch", "-f", "main", "HEAD")
+    # Prose inside stack (root and docs subdir) + excluded storybook do NOT escalate to full
+    _change(repo, "frontend/README.md", "frontend/docs/guide.md", "frontend/storybook/foo.ts")
     p = _plan(repo)
     assert p["frontend"]["action"] == "none" and p["backend"]["action"] == "none", p
     sc = _sel(repo, "scope")
     assert sc.returncode == 0 and sc.stdout.strip() == "", sc.stdout + sc.stderr
 
+    # A doc living inside the test directory (fixture) still escalates
+    _change(repo, "frontend/tests/fixtures/sample.md")
+    p_fix = _plan(repo)
+    assert p_fix["frontend"]["action"] == "full", p_fix
+
     # Real code inside backend -> scope reports only backend
+    _git(repo, "reset", "-q", "--hard", "HEAD~2")
     _change(repo, "backend/src/app/api/orders.py")
     sc2 = _sel(repo, "scope")
     assert sc2.returncode == 0 and sc2.stdout.strip() == "backend", sc2.stdout + sc2.stderr
+
 
 
 

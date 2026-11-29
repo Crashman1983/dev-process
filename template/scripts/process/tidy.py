@@ -589,7 +589,7 @@ def old_process_logs(root: Path, days: int) -> list[Path]:
                     if rec.get(k):
                         live_paths.add(Path(rec[k]).resolve())
     except Exception:  # noqa: BLE001
-        pass
+        return []
     out: list[Path] = []
     for sub in ("process-dispatch", "process-train"):
         d = common / sub
@@ -691,7 +691,8 @@ def simctl_residue() -> dict | None:
         return None
     try:
         import sim_pool as _sim_pool  # noqa: PLC0415
-        return _sim_pool.summary()
+        cfg_slots = _sim_pool.pool_settings()["lanes"][_sim_pool.POOL_LANE].get("slots", _sim_pool.DEFAULT_SLOTS)
+        return _sim_pool.summary(slots=int(cfg_slots))
     except Exception:  # noqa: BLE001
         return None
 
@@ -916,9 +917,17 @@ def apply(root: Path, items: dict, days: int, *, purge_caches: bool = False) -> 
             if failed:
                 print(f"tidy: could not remove {path}: {failed}")
                 rc = 1
+    base_ref = worktree_base(root)
     for name in items.get("local_branches", []):
-        print(f"tidy: $ git branch -d {name}")
-        r = subprocess.run(["git", "-C", str(root), "branch", "-d", name], capture_output=True, text=True)
+        chk = subprocess.run(
+            ["git", "-C", str(root), "merge-base", "--is-ancestor", f"refs/heads/{name}", base_ref],
+            capture_output=True, text=True,
+        )
+        if chk.returncode != 0:
+            print(f"tidy: kept local branch {name}: not contained in {base_ref}")
+            continue
+        print(f"tidy: $ git branch -D {name}")
+        r = subprocess.run(["git", "-C", str(root), "branch", "-D", name], capture_output=True, text=True)
         if r.returncode != 0:
             print(f"tidy: kept local branch {name}: {r.stderr.strip()}")
     for name in items.get("train_branches", []):
