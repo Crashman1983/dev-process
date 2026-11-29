@@ -517,3 +517,56 @@ def test_a_malformed_preboard_is_a_broken_configuration(bad, says):
     tc = _testing_config()
     with pytest.raises(tc.ConfigError, match=says):
         tc.parse(bad)
+
+
+# --- v2.105 P4.1: select + default unmapped=full bugfix & cert before merge preflight ---
+
+def test_p41_select_with_default_unmapped_full_runs_selected_and_fails_closed_when_empty(repo):
+    """P4.1 (r1 B5): a stack with `select` and default `unmapped='full'` runs the selector's
+    targets (`action='run'`) when non-empty and still escalates fail-closed to `full` when
+    the selector returns nothing."""
+    _write(repo, "sel.py", "print('backend/tests/api')\n")
+    _config(repo, select=[sys.executable, "sel.py"], map=[], unmapped="full")
+    _change(repo, "backend/src/app/core/db.py")
+    s = _plan(repo)["backend"]
+    assert s["action"] == "run" and s["targets"] == ["backend/tests/api"], s
+    assert s["unmapped"] == ["backend/src/app/core/db.py"]
+    r = _sel(repo, "run")
+    assert r.returncode == 0, r.stderr
+    assert "the stack's select command chose its targets" in (r.stdout + r.stderr)
+
+    # Empty selector output MUST still escalate fail-closed to `full`
+    _write(repo, "sel.py", "pass\n")
+    _git(repo, "commit", "-qam", "empty selector")
+    s_empty = _plan(repo)["backend"]
+    assert s_empty["action"] == "full" and s_empty["targets"] == [], s_empty
+
+
+def test_p41_merge_certificate_skips_merge_stack_preflights(repo, tmp_path):
+    """P4.1 (r1 M3): on a merge push with a valid local merge certificate, `test_select.run()`
+    accepts the certificate before running merge-stack preflights."""
+    marker = tmp_path / "preflight-ran"
+    preflight_cmd = [sys.executable, "-c",
+                     f"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran')"]
+    merge_suite = f"{sys.executable} -c pass"
+    _write(repo, "docs/process/testing.local.json", json.dumps({
+        "merge_suite": merge_suite,
+        "stacks": {"backend": {**BACKEND, "preflight": preflight_cmd}},
+    }))
+    _git(repo, "commit", "-qam", "config merge_suite + preflight")
+    _change(repo, "backend/src/app/api/util.py")
+    # Write a valid local merge certificate for the current HEAD tree
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("certificate", PROC / "certificate.py")
+    cert = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cert)
+    tree = cert.evidence_tree(repo)
+    ev = cert.merge_evidence(repo, merge_suite, None)
+    ok, _ = cert.write(repo, "merge", ev, before_tree=tree, writer="train")
+    assert ok
+
+    r = _sel(repo, "run", "--class", "merge")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "no tests run" in (r.stdout + r.stderr), r.stdout + r.stderr
+    assert not marker.exists(), "merge stack preflight should not run when merge cert already matches"
+

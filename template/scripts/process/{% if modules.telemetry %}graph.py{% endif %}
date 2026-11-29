@@ -146,10 +146,14 @@ def test_edges(root: Path, at: str, paths: set[str]) -> tuple[list[dict], str | 
     if cfg is None:
         return [], None
     cfg = {**cfg, "stacks": [{**s, "select": None} for s in cfg["stacks"]]}
+    try:
+        tracked = test_select._tracked(root)
+    except Exception as exc:  # noqa: BLE001 — a recommendation, never a crash
+        return [], f"test map: {exc}"
     edges = []
     for path in sorted(paths):
         try:
-            steps = test_select.plan(root, cfg, {path}, "branch")
+            steps = test_select.plan(root, cfg, {path}, "branch", tracked=tracked)
         except Exception as exc:  # noqa: BLE001 — a recommendation, never a crash
             return edges, f"test map: {exc}"
         for step in steps:

@@ -803,9 +803,35 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None) 
 
 
 def _journal_passes_tree(root: Path, ref: str) -> list[dict]:
-    return _review.review_passes(root, (
-        _show(root, ref, rel) for rel in _paths(root, "ls-tree", "-r", "-z", "--name-only", ref,
-                                                 "--", JOURNAL) or () if rel.endswith(".md")), ref)
+    """Read all journal `.md` blobs at `ref` in one `git cat-file --batch` call
+    via `check_review._blob_texts()` (fail-closed on unreadable/non-plain modes — P4.2)."""
+    raw = _git_bytes(root, "ls-tree", "-r", "-z", ref, "--", JOURNAL)
+    if raw is None:
+        return []
+    shas: list[str] = []
+    for entry in raw.split(b"\0"):
+        if not entry:
+            continue
+        meta, sep, path_b = entry.partition(b"\t")
+        if not sep:
+            return []
+        parts = meta.split(b" ")
+        if len(parts) != 3:
+            return []
+        mode, typ, sha_b = parts
+        rel = path_b.decode("utf-8", "surrogateescape")
+        if not rel.endswith(".md"):
+            continue
+        if mode not in (b"100644", b"100755") or typ != b"blob":
+            return []
+        shas.append(sha_b.decode("ascii", "replace"))
+    if not shas:
+        return []
+    try:
+        texts = _review._blob_texts(root, shas)
+    except _review.GitReadError:
+        return []
+    return _review.review_passes(root, [texts[s] for s in shas], ref)
 
 
 def _covers(root: Path, passes: list[dict], ids: set[str], tier: int, tip: str,
@@ -839,10 +865,40 @@ def _covers(root: Path, passes: list[dict], ids: set[str], tier: int, tip: str,
 
 
 def _journal_passes_branch(root: Path, base: str, branch: str) -> list[dict]:
-    return _review.review_passes(root, (
-        _show(root, branch, rel) for rel in _paths(root, "diff", "--name-only", "-z",
-                                                    f"{base}...{branch}", "--", JOURNAL) or ()
-        if rel.endswith(".md")), branch)
+    """Read journal `.md` blobs touched by `base...branch` in one `cat-file --batch`
+    call via `--raw --full-index --no-renames -z --diff-filter=d` (preserves three-dot
+    fork semantics so old `main` shards never count as branch passes — P4.2)."""
+    raw = _git_bytes(root, "diff", "--raw", "--full-index", "--no-renames", "-z",
+                     "--diff-filter=d", f"{base}...{branch}", "--", JOURNAL)
+    if raw is None:
+        return []
+    tokens = raw.split(b"\0")
+    shas: list[str] = []
+    i = 0
+    while i + 1 < len(tokens):
+        header, path_b = tokens[i], tokens[i + 1]
+        i += 2
+        if not header:
+            continue
+        if not header.startswith(b":"):
+            return []
+        parts = header[1:].split(b" ")
+        if len(parts) < 5:
+            return []
+        _oldmode, newmode, _oldsha, newsha, _status = parts[:5]
+        rel = path_b.decode("utf-8", "surrogateescape")
+        if not rel.endswith(".md"):
+            continue
+        if newmode not in (b"100644", b"100755"):
+            return []
+        shas.append(newsha.decode("ascii", "replace"))
+    if not shas:
+        return []
+    try:
+        texts = _review._blob_texts(root, shas)
+    except _review.GitReadError:
+        return []
+    return _review.review_passes(root, [texts[s] for s in shas], branch)
 
 
 def departure(cands: list[dict], root: Path, *, min_candidates: int, max_wait_hours: float) -> tuple[bool, str]:
@@ -1800,9 +1856,93 @@ def _train_worktree(root: Path) -> Path:
     return root.parent / f"{root.name}-train"
 
 
+class _TrainBusy(Exception):
+    """Another `train run` already holds `train.lock` (v2.105 P4.3 M4)."""
+
+
+TRAIN_LOCK = "train.lock"
+
+
+class _TrainLock:
+    """Exclusive non-blocking flock on `<git-common-dir>/process-train/train.lock`
+    around writing `train run` invocations (exit 75 on contention, no history row,
+    worktrees untouched; degrades gracefully on platforms without `fcntl`)."""
+    def __init__(self, root: Path):
+        self._path = _train_dir(root) / TRAIN_LOCK
+        self._fh = None
+
+    def __enter__(self):
+        try:
+            import fcntl  # noqa: PLC0415
+        except ImportError:
+            return self
+        self._fh = self._path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self._fh.close()
+            self._fh = None
+            raise _TrainBusy(f"another train run holds {self._path}") from None
+        return self
+
+    def __exit__(self, *_exc):
+        if self._fh is not None:
+            try:
+                import fcntl  # noqa: PLC0415
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+            self._fh = None
+
+
+def _has_submodules(root: Path, wt: Path, base: str) -> bool:
+    """True if either `wt` or target `base` contains submodules/gitlinks (`.gitmodules`
+    or mode `160000`), in which case in-place checkout falls back to full recreate."""
+    if (wt / ".gitmodules").exists():
+        return True
+    for repo, ref in ((wt, "HEAD"), (root, base)):
+        raw = _git_bytes(repo, "ls-tree", "-r", "-z", ref)
+        if raw is None:
+            return True  # unreadable tree: fall back safely
+        for entry in raw.split(b"\0"):
+            if entry.startswith(b"160000 "):
+                return True
+    return False
+
+
+def _try_reuse_worktree(root: Path, wt: Path, branch: str, base: str, log) -> bool:
+    """Attempt safe in-place reset of an existing train worktree (`owner.startswith(
+    'refs/heads/train/')` ONLY — never detached `""` or foreign branches, v2.105 B4).
+    Returns True if `wt` is cleanly reset to `branch` at `base`, else False."""
+    if not (wt.is_dir() and (wt / ".git").is_file()):
+        return False
+    owner = _worktree_branch(root, wt)
+    if owner is None or not owner.startswith("refs/heads/train/"):
+        return False
+    if _has_submodules(root, wt, base):
+        return False
+    _git(wt, "merge", "--abort")
+    _halt_if_disk_full(wt, log)
+    if _git(wt, "checkout", "--force", "-B", branch, base).returncode != 0:
+        _halt_if_disk_full(wt, log)
+        return False
+    if _git(wt, "clean", "-ffdx").returncode != 0:
+        _halt_if_disk_full(wt, log)
+        return False
+    certificate.clear_run(wt)
+    if owner != f"refs/heads/{branch}":
+        _git(root, "branch", "-D", owner.removeprefix("refs/heads/"))
+    return True
+
+
 def build_train(root: Path, base: str, aboard: list[str], stamp: str, log, *,
                 worktree: Path | None = None,
-                shas: dict[str, str] | None = None) -> tuple[Path, str, list[str], list[str]]:
+                shas: dict[str, str] | None = None,
+                fresh_tree: bool = False) -> tuple[Path, str, list[str], list[str]]:
     """Merge candidates onto a fresh staging branch in its own worktree
     (`worktree`, default the staging worktree `<root>-train`; the preboard
     check builds its probe trees here too — one owner of the merge, #386).
@@ -1811,19 +1951,27 @@ def build_train(root: Path, base: str, aboard: list[str], stamp: str, log, *,
     changes no run; without one, its name. Names stay the identity (messages,
     issues, the merged list). Returns (worktree, branch, merged,
     dropped_for_conflict).
+    Reuses an existing `refs/heads/train/*` worktree in place via `checkout --force -B`
+    + `clean -ffdx` unless `fresh_tree=True` or reuse fails (v2.105 P4.3 B4).
     A full disk (v2.98 B1) is checked once the old tree is gone, before `worktree add`
     and the merges, and again where git fails: `DiskFull`, never a conflict or a crash."""
     wt = worktree if worktree is not None else _train_worktree(root)
     branch = f"train/{stamp}"
-    if wt.exists():
-        _git(root, "worktree", "remove", "--force", str(wt))
-        shutil.rmtree(wt, ignore_errors=True)
-    _git(root, "branch", "-D", branch)
-    _halt_if_disk_full(wt, log)
-    r = _git(root, "worktree", "add", "-q", "-b", branch, str(wt), base)
-    if r.returncode != 0:
+    reused = (not fresh_tree) and _try_reuse_worktree(root, wt, branch, base, log)
+    if not reused:
+        if wt.exists():
+            owner = _worktree_branch(root, wt)
+            if owner is not None and not owner.startswith("refs/heads/train/"):
+                raise SystemExit(
+                    f"train: refusing to remove non-train worktree {wt} ({owner or 'detached'})")
+            _git(root, "worktree", "remove", "--force", str(wt))
+            shutil.rmtree(wt, ignore_errors=True)
+        _git(root, "branch", "-D", branch)
         _halt_if_disk_full(wt, log)
-        raise SystemExit(f"train: git worktree add -q -b {branch} {wt} {base} failed:\n{r.stderr.strip()}")
+        r = _git(root, "worktree", "add", "-q", "-b", branch, str(wt), base)
+        if r.returncode != 0:
+            _halt_if_disk_full(wt, log)
+            raise SystemExit(f"train: git worktree add -q -b {branch} {wt} {base} failed:\n{r.stderr.strip()}")
     merged: list[str] = []
     dropped: list[str] = []
     for b in aboard:
@@ -2479,13 +2627,13 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
         if old_branch.endswith(PREBOARD_SUFFIX):
             _git(root, "branch", "-D", old_branch)
 
-    def probe(subset: list[str]) -> str:
+    def probe(subset: list[str], *, fresh_tree: bool = False) -> str:
         """green, red, undefined — or "conflict", "not built", "aborted": not judged. A
         probe that aborted (its marker, v2.95) is not repeated: it boards unchecked."""
-        _clear_worktree(root, wt)  # a fresh tree per check: no residue of the run before counts
         try:
-            built, _br, merged, _dropped = build_train(root, base, subset, probe_stamp, log, worktree=wt,
-                                                       shas=shas)
+            built, _br, merged, _dropped = build_train(
+                root, base, subset, probe_stamp, log, worktree=wt, shas=shas,
+                **({"fresh_tree": True} if fresh_tree else {}))
         except DiskFull:
             raise  # the host's disk, not this probe: the train halts before boarding (v2.98 B1)
         except (Exception, SystemExit) as exc:  # noqa: BLE001 — `_git(check=True)` exits
@@ -2511,7 +2659,7 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
             state = probe([b])
             if state == "red":
                 log(f"preboard red with {b} — once more on a rebuilt tree")
-                state = probe([b])
+                state = probe([b], fresh_tree=True)
             if state == "red":
                 checks["dropped"].append(b)
                 log(f"preboard red twice with {b} — held back, reported once base and host are confirmed")
@@ -2616,6 +2764,16 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
     if dry_run:
         print("train: dry run — no merge, no suite")
         return 0
+    # P4.3 (v2.105 M4): exclusive run lock prevents concurrent `train run` races on
+    # `<root>-train` — never held on read-only `plan` or `--dry-run`, exits 75 without
+    # touching worktrees or writing a phase history row.
+    train_lock = _TrainLock(root)
+    try:
+        train_lock.__enter__()
+    except _TrainBusy as busy:
+        print(f"train: {busy} — another train run is active; exiting 75 without touching worktrees",
+              file=sys.stderr)
+        return 75
     # the deliberate exception stays on the run's record, beside what it ran; and who
     # stays behind, and why (#399), before the first build
     if record := ([suite_note] if suite_note else []) + swapped + behind:
@@ -2679,9 +2837,12 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
                   file=sys.stderr)
         raise
     finally:
-        _clear_aborts(root, stamp)
-        _record_phases(root, stamp, phases, result, aboard, lambda line: _append_log(logfile, line),
-                       outcome, stages, measure)
+        try:
+            _clear_aborts(root, stamp)
+            _record_phases(root, stamp, phases, result, aboard, lambda line: _append_log(logfile, line),
+                           outcome, stages, measure)
+        finally:
+            train_lock.__exit__(None, None, None)
 
 
 def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, logfile: Path, *,
@@ -2876,12 +3037,14 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         return full_suite(wt, key, kind)
 
     def attempt(subset: list[str], *, memo: bool = True, fresh: bool = False,
-                kind: str) -> tuple[str, list[str], str]:
+                kind: str, fresh_tree: bool = False) -> tuple[str, list[str], str]:
         """One build and judge of `subset` — the state as `judge` reads it, "aborted"
         included. Callers that evaluate a run use `run_judged`."""
         nonlocal last_wt
         with counted(kind):
-            wt, br, merged, dropped = build_train(root, base, subset, stamp, log, shas=shas)
+            wt, br, merged, dropped = build_train(
+                root, base, subset, stamp, log, shas=shas,
+                **({"fresh_tree": True} if fresh_tree else {}))
             last_wt = wt
             for d in dropped:
                 if d not in conflicted:
@@ -2906,7 +3069,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         come back green from this train's memory, nor the guard from the memo). `entry`:
         the aborted run's `aborts` entry when it is noted already — its wait is filled in."""
         reason = last_abort if entry is None else entry["reason"]
-        if process_git.is_disk_full_line(reason):
+        disk_abort = process_git.is_disk_full_line(reason)
+        if disk_abort:
             # waiting empties no disk (v2.98 B1): the rebuild frees the tree's residue, and the
             # check before the repeat tells a passenger's disk from the host's
             log(f"a suite run aborted ({reason}) — no wait for the load: rebuilding at once")
@@ -2920,7 +3084,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         else:
             entry.update(wait_s=round(waited, 1), ended=ended)
         log(f"waited {waited:.0f} s for the load ({ended}) — repeating the run")
-        return attempt(subset, kind="retry_abort", memo=memo, fresh=fresh)
+        return attempt(subset, kind="retry_abort", memo=memo, fresh=fresh, fresh_tree=disk_abort)
 
     def abort_rule(subset: list[str], state: str, merged: list[str], br: str, *, kind: str,
                    memo: bool = True, fresh: bool = False) -> tuple[str, list[str], str]:
@@ -3368,6 +3532,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
     except Exception as exc:  # noqa: BLE001 — cleanup after the merge: say so, never abort a landed train
         print(f"train: merged worktrees not checked — {exc}", file=sys.stderr)
         worktrees = {}
+    remote_deletes: list[tuple[str, str | None, str | None]] = []
     for b in aboard:
         tip = shas.get(b) or b
         if b in shas and b not in moved and moved_since(b):
@@ -3413,9 +3578,11 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                     failed = str(exc)
                 print(f"train: worktree {wt['path']} of {b} " + (f"not removed — {failed}" if failed else "removed"))
                 log(f"worktree {wt['path']} of {b}: {failed or 'removed'}")
-        if not keep_branches:
-            _delete_branch(root, b, shas.get(b), push=push, log=log, local_sha=at.get(b),
-                           origin_sha=origin_at.get(b))
+        if not keep_branches and _delete_local_branch(root, b, shas.get(b), local_sha=at.get(b)):
+            if push:
+                remote_deletes.append((b, shas.get(b), origin_at.get(b)))
+    if remote_deletes:
+        _delete_remote_branches(root, remote_deletes, log)
     if _report.publish_if_steered(root) is False:
         # the other host counts these issues in progress until a sync carries the `done`
         print("train: the `done` reports are written but not published", file=sys.stderr)
@@ -3452,18 +3619,9 @@ def _origin_moved(root: Path, b: str, sha: str, expected: set[str]) -> tuple[str
             f"(merged at {sha[:12]}, origin now {theirs[:12] if theirs else 'without it'})"), None
 
 
-def _delete_branch(root: Path, b: str, sha: str | None, *, push: bool, log,
-                   local_sha: str | None = None, origin_sha: str | None = None) -> None:
-    """A merged passenger's branch goes — only as it boarded (#391): locally
-    `update-ref -d` with the value the caller's moved check read (`local_sha`;
-    without one, the merged SHA) — a commit in the meantime keeps it —, on origin
-    a delete under `--force-with-lease` of the merged SHA `sha` (a worker's push
-    from elsewhere keeps the copy). A branch that boarded at origin's tip (#445)
-    goes locally at its older head and on origin at that tip. `origin_sha`: origin's copy as
-    the caller just read it (`_origin_moved`) — a local rebase that boarded leaves a
-    pre-rebase copy whose patches all merged, and the lease is on it. Without a SHA,
-    `branch -d` as before. A branch checked out in a worktree stays, and so does
-    its origin copy."""
+def _delete_local_branch(root: Path, b: str, sha: str | None, *,
+                         local_sha: str | None = None) -> bool:
+    """Delete local branch `b` only as boarded (#391); returns True if deleted."""
     if sha is None:
         d = _git(root, "branch", "-d", b)
     elif _checked_out(root, b):
@@ -3473,26 +3631,110 @@ def _delete_branch(root: Path, b: str, sha: str | None, *, push: bool, log,
     if d.returncode != 0:
         print(f"train: local branch {b} kept — {d.stderr.strip().splitlines()[-1] if d.stderr.strip() else 'delete refused'} "
               "(checked out in a worktree, or moved?); origin copy kept too", file=sys.stderr)
+        return False
+    return True
+
+
+def _parse_push_porcelain(stdout: str) -> dict[str, tuple[str, str]]:
+    """Map destination ref (`refs/heads/...`) -> `(flag, summary)` from `git push --porcelain`."""
+    out: dict[str, tuple[str, str]] = {}
+    for line in stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        flag = parts[0].strip()
+        refspec = parts[1].strip()
+        summary = parts[2].strip() if len(parts) >= 3 else ""
+        if ":" in refspec:
+            _, to_ref = refspec.split(":", 1)
+            out[to_ref] = (flag, summary)
+    return out
+
+
+def _is_lease_reject(flag: str, summary: str) -> bool:
+    low = summary.lower()
+    return flag == "!" and ("stale info" in low or "rejected" in low or "remote ref" in low)
+
+
+def _delete_remote_branches(root: Path, items: list[tuple[str, str | None, str | None]], log,
+                            *, chunk_size: int = 50) -> None:
+    """Delete merged passenger branches on origin in non-atomic `--porcelain` batches
+    (v2.105 P4.4 M5). Never uses `--atomic`; parses per-ref porcelain status so only
+    lease/rejected refs enter the batched `ls-remote` / ancestor-retry / moved path."""
+    plain = [b for b, sha, _ in items if sha is None]
+    for i in range(0, len(plain), chunk_size):
+        _git(root, "push", "origin", "--delete", *plain[i:i + chunk_size])
+
+    leased = [(b, sha, osha) for b, sha, osha in items if sha is not None]
+    for i in range(0, len(leased), chunk_size):
+        batch = leased[i:i + chunk_size]
+        leases = [f"--force-with-lease=refs/heads/{b}:{osha or sha}" for b, sha, osha in batch]
+        specs = [f":refs/heads/{b}" for b, _, _ in batch]
+        r = _git(root, "push", "--porcelain", *leases, "origin", *specs)
+        status = _parse_push_porcelain(r.stdout)
+        lease_failed: list[tuple[str, str]] = []
+        for b, sha, _osha in batch:
+            flag, summary = status.get(f"refs/heads/{b}", ("", ""))
+            if flag == "-":
+                continue
+            if _is_lease_reject(flag, summary):
+                lease_failed.append((b, sha))
+            else:
+                why = summary or (r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f"exit {r.returncode}")
+                print(f"train: origin's {b} not deleted ({why})", file=sys.stderr)
+                log(f"origin's {b} not deleted ({why})")
+        if not lease_failed:
+            continue
+        # Single batched ls-remote to classify lease-failed refs: absent vs lagging vs moved
+        ls = _git(root, "ls-remote", "origin", *(f"refs/heads/{b}" for b, _ in lease_failed))
+        if ls.returncode != 0:
+            why = ls.stderr.strip().splitlines()[-1] if ls.stderr.strip() else f"exit {ls.returncode}"
+            for b, _ in lease_failed:
+                print(f"train: origin's {b} kept — could not read origin ({why})", file=sys.stderr)
+                log(f"origin's {b} kept — ls-remote failed ({why})")
+            continue
+        remote_shas: dict[str, str] = {}
+        for line in ls.stdout.splitlines():
+            rsha, _, rref = line.partition("\t")
+            if rref.strip():
+                remote_shas[rref.strip()] = rsha.strip()
+        retry: list[tuple[str, str, str]] = []
+        for b, sha in lease_failed:
+            theirs = remote_shas.get(f"refs/heads/{b}")
+            if not theirs:
+                continue  # origin never had it or already gone
+            if _git(root, "merge-base", "--is-ancestor", theirs, sha).returncode == 0:
+                retry.append((b, sha, theirs))
+            else:
+                print(f"train: origin's {b} kept — it moved since boarding (a push from elsewhere); "
+                      f"its new commits need their own review and train", file=sys.stderr)
+                log(f"origin's {b} kept — moved since boarding")
+        if retry:
+            r2 = _git(root, "push", "--porcelain",
+                      *(f"--force-with-lease=refs/heads/{b}:{theirs}" for b, _, theirs in retry),
+                      "origin", *(f":refs/heads/{b}" for b, _, _ in retry))
+            status2 = _parse_push_porcelain(r2.stdout)
+            for b, _sha, _theirs in retry:
+                flag, summary = status2.get(f"refs/heads/{b}", ("", ""))
+                if flag == "-":
+                    continue
+                if _is_lease_reject(flag, summary):
+                    print(f"train: origin's {b} kept — it moved since boarding (a push from elsewhere); "
+                          f"its new commits need their own review and train", file=sys.stderr)
+                    log(f"origin's {b} kept — moved since boarding")
+                else:
+                    why = summary or (r2.stderr.strip().splitlines()[-1] if r2.stderr.strip() else f"exit {r2.returncode}")
+                    print(f"train: origin's {b} not deleted ({why})", file=sys.stderr)
+                    log(f"origin's {b} not deleted ({why})")
+
+
+def _delete_branch(root: Path, b: str, sha: str | None, *, push: bool, log,
+                   local_sha: str | None = None, origin_sha: str | None = None) -> None:
+    """Single-branch wrapper over `_delete_local_branch` + `_delete_remote_branches`."""
+    if not _delete_local_branch(root, b, sha, local_sha=local_sha):
         return
-    if not push:
-        return
-    if sha is None:
-        _git(root, "push", "origin", "--delete", b)
-        return
-    r = _git(root, "push", f"--force-with-lease=refs/heads/{b}:{origin_sha or sha}", "origin", f":refs/heads/{b}")
-    if r.returncode != 0 and ("stale info" in r.stderr or "rejected" in r.stderr):
-        # origin's copy may only lag: the worker never pushed its last commits — an
-        # ancestor of what merged loses nothing (refute v2.90)
-        theirs = (_out(root, "ls-remote", "origin", f"refs/heads/{b}") or "").split()
-        if not theirs:
-            return  # origin never had it, or it is gone already: nothing moved, nothing to delete
-        older = _git(root, "merge-base", "--is-ancestor", theirs[0], sha).returncode == 0
-        if older:
-            r = _git(root, "push", f"--force-with-lease=refs/heads/{b}:{theirs[0]}", "origin", f":refs/heads/{b}")
-    if r.returncode != 0 and ("stale info" in r.stderr or "rejected" in r.stderr):
-        print(f"train: origin's {b} kept — it moved since boarding (a push from elsewhere); "
-              f"its new commits need their own review and train", file=sys.stderr)
-        log(f"origin's {b} kept — moved since boarding")
+    if push:
+        _delete_remote_branches(root, [(b, sha, origin_sha)], log)
 
 
 def _checked_out(root: Path, b: str) -> bool:

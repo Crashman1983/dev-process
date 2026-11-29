@@ -5981,3 +5981,152 @@ def test_a_give_up_in_a_worktree_child_with_a_relative_lane_dir_counts(render, t
     finally:
         holder.kill()
         holder.wait()
+
+
+# --- v2.105 P4.2 / P4.3 / P4.4: batched journal, reuse + lock, batched remote deletes ---
+
+def test_p42_journal_passes_branch_ignores_main_shard_modified_after_fork(render, tmp_path):
+    """P4.2: `_journal_passes_branch` uses `diff --raw ... base...branch` + `_blob_texts()`
+    so a journal shard added on `main` after the branch forked never counts as the branch's pass."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    _branch(out, "alpha", {"src/a.py": "a\n"}, reviewed=False)
+    # After alpha forks, main gets a journal shard carrying a headless REVIEW pass for alpha
+    j = out / ".process-work/journal"
+    j.mkdir(parents=True, exist_ok=True)
+    (j / "2026-09-21-main.md").write_text(
+        "REVIEW work=alpha tier=2 reviewer=fresh model=cross "
+        "independence=bundle,non-implementing verdict=pass round=1\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "docs: main shard after fork")
+    train = _load_train(out)
+    assert train._journal_passes_branch(out, "main", "alpha") == []
+    # Tree read on main DOES see it
+    assert any(r["work"] == "alpha" for r in train._journal_passes_tree(out, "main"))
+
+
+def test_p43_build_train_reuses_train_worktree_cleans_ignored_and_protects_detached(
+        render, tmp_path, monkeypatch):
+    """P4.3 (r1 B4): `build_train()` reuses an existing `refs/heads/train/*` worktree in place,
+    wipes untracked and gitignored files (`clean -ffdx`), removes the previous train branch, and
+    refuses to touch a detached worktree."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    (out / ".gitignore").write_text(".pytest_cache/\n*.tmp\n")
+    _repo(out)
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    train = _load_train(out)
+    wt = tmp_path / "staging"
+    logs: list[str] = []
+
+    # First build creates the worktree on train/s1
+    got_wt, br1, merged1, _ = train.build_train(out, "main", ["alpha"], "s1", logs.append, worktree=wt)
+    assert got_wt == wt and br1 == "train/s1" and merged1 == ["alpha"]
+    # Plant untracked AND gitignored residue inside the staging worktree
+    (wt / ".pytest_cache").mkdir()
+    (wt / ".pytest_cache/lastfailed").write_text('{"x": true}\n')
+    (wt / "stray.tmp").write_text("junk\n")
+    (wt / "untracked.txt").write_text("leftover\n")
+
+    # Second build MUST reuse in place (no `worktree add`) and wipe all residue
+    git_calls: list[tuple[str, ...]] = []
+    real_git = train._git
+
+    def spy_git(repo, *args, **kw):
+        git_calls.append(args)
+        return real_git(repo, *args, **kw)
+
+    monkeypatch.setattr(train, "_git", spy_git)
+    got_wt2, br2, merged2, _ = train.build_train(out, "main", ["alpha"], "s2", logs.append, worktree=wt)
+    assert got_wt2 == wt and br2 == "train/s2" and merged2 == ["alpha"]
+    assert not any(a[:2] == ("worktree", "add") for a in git_calls), git_calls
+    assert not (wt / ".pytest_cache").exists()
+    assert not (wt / "stray.tmp").exists()
+    assert not (wt / "untracked.txt").exists()
+    # Old train/s1 branch was cleaned up
+    assert "train/s1" not in _git(out, "branch", "--list", "--format=%(refname:short)").stdout.split()
+
+    # Detached worktree MUST NEVER be reused or removed (r1 B4)
+    monkeypatch.setattr(train, "_git", real_git)
+    detached_wt = tmp_path / "detached"
+    _git(out, "worktree", "add", "-q", "--detach", str(detached_wt), "main")
+    with pytest.raises(SystemExit, match="refusing to remove non-train worktree"):
+        train.build_train(out, "main", ["alpha"], "s3", logs.append, worktree=detached_wt)
+    assert detached_wt.is_dir()
+
+
+def test_p43_train_lock_exits_75_without_history_when_busy(render, tmp_path):
+    """P4.3 (r1 M4): when `<git-common-dir>/process-train/train.lock` is held, a concurrent
+    `train run` exits 75 immediately without writing a history entry."""
+    fcntl = pytest.importorskip("fcntl")
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    train = _load_train(out)
+    tdir = train._train_dir(out)
+    lock_path = tdir / train.TRAIN_LOCK
+    hist_before = (tdir / "history.jsonl").read_text() if (tdir / "history.jsonl").exists() else ""
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            r = _train(out, "run", "--min", "1", "--max-wait-hours", "0")
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    assert r.returncode == 75, (r.returncode, r.stdout, r.stderr)
+    assert "another train run holds" in r.stderr, r.stderr
+    hist_after = (tdir / "history.jsonl").read_text() if (tdir / "history.jsonl").exists() else ""
+    assert hist_after == hist_before
+
+
+def test_p44_batched_remote_delete_handles_mixed_batch_and_non_lease_error(render, tmp_path, capsys):
+    """P4.4 (r1 M5): `_delete_remote_branches` deletes eligible branches in one non-atomic
+    `--porcelain` batch, handles absent + lagging (ancestor retry) + moved branches cleanly,
+    and reports non-lease push failures honestly instead of as 'moved'."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    bare = _with_origin(out, tmp_path)
+
+    # 1. ok-del: origin == merged sha -> deleted in first batch
+    _branch(out, "ok-del", {"src/ok.py": "1\n"})
+    _git(out, "push", "-q", "origin", "ok-del")
+    ok_sha = _git(out, "rev-parse", "ok-del").stdout.strip()
+
+    # 2. absent: never pushed to origin -> lease fails, ls-remote finds absent -> silently done
+    _branch(out, "absent", {"src/abs.py": "1\n"})
+    abs_sha = _git(out, "rev-parse", "absent").stdout.strip()
+
+    # 3. lagging: origin is ancestor of merged sha -> retry deletes it
+    _branch(out, "lagging", {"src/lag.py": "1\n"})
+    _git(out, "push", "-q", "origin", "lagging")
+    lag_merged = _move(out, "lagging", files={"src/lag2.py": "2\n"}, msg="feat: lag2")
+
+    # 4. moved: origin advanced past merged sha -> kept & reported as moved
+    _branch(out, "moved", {"src/mv.py": "1\n"})
+    mv_boarded = _git(out, "rev-parse", "moved").stdout.strip()
+    _git(out, "push", "-q", "origin", "moved")
+    _move(out, "moved", files={"src/mv2.py": "2\n"}, msg="feat: mv2")
+    _git(out, "push", "-q", "origin", "moved")
+
+    train = _load_train(out)
+    logs: list[str] = []
+    capsys.readouterr()
+    train._delete_remote_branches(
+        out,
+        [("ok-del", ok_sha, None), ("absent", abs_sha, None),
+         ("lagging", lag_merged, None), ("moved", mv_boarded, None)],
+        logs.append,
+    )
+    err = capsys.readouterr().err
+    remote_branches = set(_git(bare, "branch", "--list", "--format=%(refname:short)").stdout.split())
+    assert "ok-del" not in remote_branches
+    assert "lagging" not in remote_branches
+    assert "moved" in remote_branches
+    assert "origin's moved kept — it moved since boarding" in err, err
+    assert "origin's ok-del" not in err and "origin's absent" not in err and "origin's lagging" not in err
+
+    # Non-lease error (unreachable origin): must say "not deleted", NEVER "moved"
+    _git(out, "remote", "set-url", "origin", str(tmp_path / "nonexistent.git"))
+    capsys.readouterr()
+    train._delete_remote_branches(out, [("moved", mv_boarded, None)], logs.append)
+    err2 = capsys.readouterr().err
+    assert "origin's moved not deleted" in err2 and "moved since boarding" not in err2, err2
+
