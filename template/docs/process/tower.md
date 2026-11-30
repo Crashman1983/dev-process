@@ -164,6 +164,15 @@ in `<records>/codex/unavailable.jsonl` so you can fall back to
 `--harness claude` with `skipped cross-model work=<id>: codex unavailable <row-id> — <reason>`
 (tower flags `codex-skip-unmatched` and `codex-block-overridden`).
 
+**Antigravity workers (`--harness antigravity`).** Uses the installed, logged-in
+Antigravity CLI (`agy`) with `docs/process/model-policy.antigravity.json`
+(+ `model-policy.antigravity.local.json`) and Gemini 4 defaults (`gemini-4-hydrogen`,
+`gemini-4-neon`, `gemini-4-carbon`; `gemini-3.5-flash-lite` for `[mechanical]`),
+running over the regular `detached` or `tmux` worker runner without a separate
+supervisor. Repositories rendered with `harness: antigravity` or `claude+antigravity`
+also install `AGENTS.md` and native `.agents/skills/<name>/SKILL.md` commands so an
+Antigravity CLI session can run `/steward`, `/plan`, `/execute`, or `/review` directly.
+
 **Model by task class.** A task line may carry a class as a bracket token
 after its id, beside `[P]` and `[US1]`: `[mechanical]` (zero-context, exact
 paths), `[design]` (an interface, a data shape, a trade-off), or another

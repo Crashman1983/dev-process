@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.114.0 — Antigravity CLI (`agy`) harness & Gemini 4 worker/review support
+
+Antigravity CLI (`agy`) is now a first-class harness alongside Claude Code and Codex: choose `harness: antigravity` (or `claude+antigravity` to run both side by side in the same repo) to render `AGENTS.md` and all 11 native `.agents/skills/<name>/SKILL.md` slash commands, dispatch Gemini 4 workers (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`) via `dispatch.py --harness antigravity` and `docs/process/model-policy.antigravity.json`, and run cross-model reviews with Gemini out of the box.
+
 ## v2.113.1 — Operational guardrails restored in lean agent commands
 
 Follow-up polish to `v2.111.0`'s command diet: restores a handful of compact, high-value operational reminders directly inside `/steward`, `/plan`, `/review`, and `/execute` (~12 net lines total) — including the `ui-check:` syntax block, untracked-draft worktree rule, `AskUserQuestion` batching, `FINDING` blocker fields, skip/refute placement, and subagent escalation criteria — keeping the commands concise without losing day-to-day safeguards.

@@ -7,6 +7,10 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.114.0 — Antigravity-CLI-Harness (`agy`) & Gemini-4-Worker-/Review-Unterstützung
+
+Die Antigravity CLI (`agy`) ist jetzt ein vollwertiges Harness neben Claude Code und Codex: Mit `harness: antigravity` (oder `claude+antigravity` für den Parallelbetrieb im selben Repo) werden `AGENTS.md` und alle 11 nativen `.agents/skills/<name>/SKILL.md`-Slash-Commands gerendert; `dispatch.py --harness antigravity` startet Gemini-4-Worker (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`) über `docs/process/model-policy.antigravity.json`, und Gemini-Modelle zählen direkt als Cross-Model-Review-Familie.
+
 ## v2.113.1 — Operative Stolperfallen in den schlanken Agent-Commands nachgeschärft
 
 Feinschliff zur Command-Diät aus `v2.111.0`: ergänzt rund 12 Netto-Zeilen gezielter Alltagshinweise direkt in `/steward`, `/plan`, `/review` und `/execute` — darunter der `ui-check:`-Formatblock, der Worktree-Hinweis für ungetrackte Drafts, `AskUserQuestion`-Bündelung, `FINDING`-Blocker-Felder, Skip-/Refute-Platzierung und Subagent-Eskalationsregeln — damit die Commands schlank bleiben, ohne operative Leitplanken einzubüßen.

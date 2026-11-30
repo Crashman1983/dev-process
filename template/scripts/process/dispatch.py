@@ -140,6 +140,8 @@ POLICY = "docs/process/model-policy.json"
 LOCAL_POLICY = "docs/process/model-policy.local.json"
 CODEX_POLICY = "docs/process/model-policy.codex.json"  # the Codex variant (`--harness codex`)
 CODEX_LOCAL_POLICY = "docs/process/model-policy.codex.local.json"  # the project's values laid over it
+ANTIGRAVITY_POLICY = "docs/process/model-policy.antigravity.json"  # the Antigravity CLI (`agy`) variant (`--harness antigravity`)
+ANTIGRAVITY_LOCAL_POLICY = "docs/process/model-policy.antigravity.local.json"  # the project's values laid over it
 DISPATCH_DIR = "process-dispatch"
 ISSUES_FILE = "issues.json"
 QUEUE_FILE = "queue.json"
@@ -149,7 +151,7 @@ PHASES = ("brainstorm", "plan", "execute", "review")
 OPTIONAL_CELLS = ("build", "fix")
 POLICY_CELLS = (*PHASES, *OPTIONAL_CELLS)
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")  # the reasoning-effort levels a cell may name
-STRIP_ENV_PREFIXES = ("CLAUDECODE", "CLAUDE_CODE_")  # a nested session must not inherit the steward's identity
+STRIP_ENV_PREFIXES = ("CLAUDECODE", "CLAUDE_CODE_", "ANTIGRAVITY_")  # a nested session must not inherit the steward's identity
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\x1b[=>]|\r")
 
 
@@ -176,16 +178,20 @@ def common_dir(root: Path) -> Path:
 
 # --- policy -------------------------------------------------------------------------
 
-HARNESSES = ("claude", "codex")
+HARNESSES = ("claude", "codex", "antigravity")
+_POLICY_FILES = {
+    "codex": (CODEX_POLICY, CODEX_LOCAL_POLICY),
+    "antigravity": (ANTIGRAVITY_POLICY, ANTIGRAVITY_LOCAL_POLICY),
+}
 
 
 def load_policy(root: Path, harness: str | None = None) -> dict:
     """The policy, the project's local file laid over it. `harness="codex"` reads the
-    Codex variant and its own local file instead — never the Claude overlay, whose
-    cells and env belong to another CLI (`docs/process/tower.md`, "Codex workers")."""
+    Codex variant and `harness="antigravity"` reads the Antigravity CLI (`agy`) variant
+    with its own local overlay — never the default overlay of another CLI."""
     if harness not in (None, *HARNESSES):
         raise SystemExit(f"dispatch: unknown harness {harness!r} (known: {', '.join(HARNESSES)})")
-    name, local_name = (CODEX_POLICY, CODEX_LOCAL_POLICY) if harness == "codex" else (POLICY, LOCAL_POLICY)
+    name, local_name = _POLICY_FILES.get(harness or "", (POLICY, LOCAL_POLICY))
     p = root / name
     if not p.is_file():
         raise SystemExit(f"dispatch: {name} missing — the policy is the one place that names models")
@@ -2528,7 +2534,7 @@ def load_pricing(root: Path) -> dict[str, dict[str, float]]:
     """Optional USD-per-1M-tokens pricing map merged from `model-policy*.local.json`
     (and base policy files if ever present). Invalid entries are skipped safely."""
     out: dict[str, dict[str, float]] = {}
-    for rel in (POLICY, CODEX_POLICY, CODEX_LOCAL_POLICY, LOCAL_POLICY):
+    for rel in (POLICY, CODEX_POLICY, CODEX_LOCAL_POLICY, ANTIGRAVITY_POLICY, ANTIGRAVITY_LOCAL_POLICY, LOCAL_POLICY):
         p = root / rel
         if not p.is_file():
             continue
@@ -3185,9 +3191,15 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if grown:
         prompt += "\n\n" + grown
     # every cell of the Claude policy, whatever its command's first word
-    # (`npx claude …`, `env X=1 claude …`) — except a `codex` cell (the
-    # cross-model `codex exec … --sandbox read-only`): a Codex run has its own sandbox
-    block = "" if codex or cell_word == "codex" else shell_form(policy)
+    # (`npx claude …`, `env X=1 claude …`) — except a `codex`/`agy` cell or the
+    # `codex`/`antigravity` harness variants (each has its own CLI permission model)
+    antigravity = harness == "antigravity"
+    if codex or cell_word == "codex":
+        block = ""
+    elif antigravity or cell_word == "agy":
+        block = policy.get("worker_shell_form", "")
+    else:
+        block = shell_form(policy)
     if block:
         prompt += "\n\n" + block
     argv = build_argv(policy, model, prompt, branch, issue, phase, effort, cell.command)
@@ -3226,7 +3238,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if not remote:
         why = runnable(argv)
         if why and not dry_run:
-            print(f"dispatch: cannot start: {why} — fix `command` in {CODEX_POLICY if codex else POLICY}",
+            policy_file = _POLICY_FILES.get(harness or "", (POLICY,))[0]
+            print(f"dispatch: cannot start: {why} — fix `command` in {policy_file}",
                   file=sys.stderr)
             return 1
         if not codex:  # the supervisor owns a Codex run's process group
@@ -3253,6 +3266,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         rec = {"branch": branch, "issue": issue, "phase": phase, "tier": tier, "model": model, "effort": effort, "remote": True,
                "started": int(time.time()), "ts": _dt.datetime.now().isoformat(timespec="seconds"),
                "runner": runner, "handover_id": pp["handover_id"], "plan_review": plan_review,
+               **({"harness": harness} if harness else {}),
                **({"quick": True} if quick else {}), **({"warm": True} if warm else {}),
                **({"fix_round": True} if fix_round else {}), **({"cls": cls} if cls else {}),
                **({"track": track} if track else {})}
@@ -3313,6 +3327,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     rec = {"branch": branch, "issue": issue, "phase": phase, "tier": tier, "model": model, "effort": effort,
            "worktree": str(wt), "log": str(log), "started": int(time.time()),
            "ts": _dt.datetime.now().isoformat(timespec="seconds"), "runner": runner, "plan_review": plan_review,
+           **({"harness": harness} if harness else {}),
            **({"quick": True} if quick else {}), **({"warm": True} if warm else {}),
            **({"fix_round": True} if fix_round else {}), **({"cls": cls} if cls else {}),
            **({"track": track} if track else {}),
@@ -5175,7 +5190,7 @@ def main(argv: list[str]) -> int:
     s.add_argument("--branch")
     s.add_argument("--title", help="slug source for a new branch name")
     s.add_argument("--harness", choices=HARNESSES,
-                   help="codex: the Codex variant (model-policy.codex.json) under the supervisor")
+                   help="codex (model-policy.codex.json) or antigravity (model-policy.antigravity.json)")
     s.add_argument("--class", dest="cls", metavar="CLASS",
                    help="task class (mechanical, design, …): its cell wins over the tier's, as for `policy`")
     s.add_argument("--warm", action="store_true",

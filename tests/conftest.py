@@ -26,7 +26,7 @@ sys.dont_write_bytecode = True
 REPO = Path(__file__).resolve().parent.parent  # holds copier.yml + template/
 
 _BASE_DEFAULTS = {
-    "harnesses": {"claude": True, "copilot": False, "agents_md": False},
+    "harnesses": {"claude": True, "antigravity": False, "copilot": False, "agents_md": False},
     "modules": {
         "speckit": False, "doc_drift_gate": False, "arch_onboarding": False,
         "feature_registry": False, "github_issues": False, "contracts": False,

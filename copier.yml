@@ -10,10 +10,12 @@ harness:
   type: str
   help: >-
     The AI harness whose command adapters render (the methodology and gates
-    are harness-neutral either way; the Spec Kit integration covers further
-    agents).
+    are harness-neutral either way; `claude+antigravity` renders both Claude
+    Code and Antigravity/Codex adapters side by side).
   choices:
     - claude
+    - antigravity
+    - claude+antigravity
     - copilot
     - agents_md
   default: claude
@@ -35,7 +37,7 @@ artifact_language:
 harnesses:
   type: yaml
   when: false
-  default: "{claude: {{ harness == 'claude' }}, copilot: {{ harness == 'copilot' }}, agents_md: {{ harness == 'agents_md' }}}"
+  default: "{claude: {{ harness in ['claude', 'claude+antigravity'] }}, antigravity: {{ harness in ['antigravity', 'claude+antigravity'] }}, copilot: {{ harness == 'copilot' }}, agents_md: {{ harness == 'agents_md' }}}"
 
 # The standard setup is fixed (lean pass): one opinionated module set, on by
 # default, instead of toggles.

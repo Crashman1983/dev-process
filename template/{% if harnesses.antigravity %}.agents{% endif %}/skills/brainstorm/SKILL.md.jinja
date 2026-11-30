@@ -1,0 +1,15 @@
+---
+name: brainstorm
+description: Turn a rough idea into a clarification-free design or spec before planning.
+---
+# /brainstorm
+
+Overlay: read `docs/process/commands/brainstorm.local.md` first if present (`docs/process/overlays.md`).
+
+Turn a rough idea into an approved design (`docs/process/workflow.md`, Brainstorm; `docs/process/risk-tiers.md`). Ask clarifying questions first; never jump to code.
+{% if modules.speckit %}
+- **Spec Kit:** write the feature spec under `specs/<feature>/spec.md` (`/speckit-specify`, `docs/process/modules/speckit.md`), leaving zero unresolved `[NEEDS CLARIFICATION]` markers (`clarification` gate).
+{% else %}- Write a clarification-free design note (no unresolved `[NEEDS CLARIFICATION]` markers; `clarification` gate).
+{% endif %}- Check `PRODUCT.md` alignment, name the risk tier (`docs/process/risk-tiers.md`), record key trade-offs, and get explicit owner approval before planning.
+
+Next: `/plan`.

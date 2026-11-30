@@ -1,0 +1,59 @@
+{
+  "_comment": "Antigravity CLI (`agy`) harness variant (`dispatch.py --harness antigravity`, docs/process/tower.md \"Antigravity workers\"); lay project overrides (models, runner, flags, pricing) in docs/process/model-policy.antigravity.local.json.",
+  "runner": "detached",
+  "tmux_session": "workers",
+  "command": "agy -p {prompt} --model {model} --effort {effort} --mode accept-edits",
+  "max_workers": 4,
+  "default": {
+    "brainstorm": "gemini-4-neon",
+    "plan": "gemini-4-neon",
+    "execute": "gemini-4-hydrogen",
+    "fix": "gemini-4-neon",
+    "review": "gemini-4-neon"
+  },
+  "tiers": {
+    "0": {
+      "brainstorm": "gemini-4-hydrogen",
+      "plan": "gemini-4-hydrogen",
+      "execute": "gemini-4-hydrogen",
+      "fix": "gemini-4-hydrogen",
+      "review": "gemini-4-hydrogen"
+    },
+    "1": {
+      "brainstorm": "gemini-4-hydrogen",
+      "plan": "gemini-4-hydrogen",
+      "execute": "gemini-4-hydrogen",
+      "fix": "gemini-4-hydrogen",
+      "review": "gemini-4-hydrogen"
+    },
+    "2": {
+      "brainstorm": "gemini-4-neon",
+      "plan": "gemini-4-neon",
+      "execute": "gemini-4-hydrogen",
+      "fix": "gemini-4-neon",
+      "review": "gemini-4-neon"
+    },
+    "3": {
+      "brainstorm": {"model": "gemini-4-carbon", "effort": "high"},
+      "plan": {"model": "gemini-4-carbon", "effort": "high"},
+      "execute": "gemini-4-neon",
+      "fix": {"model": "gemini-4-carbon", "effort": "high"},
+      "review": {"model": "gemini-4-carbon", "effort": "high"}
+    }
+  },
+  "classes": {
+    "mechanical": {
+      "execute": "gemini-3.5-flash-lite"
+    },
+    "design": {
+      "execute": "gemini-4-neon"
+    }
+  },
+  "pricing": {
+    "gemini-3.5-flash-lite": {"input": 0.30, "cache_read": 0.03, "output": 2.50},
+    "gemini-4-hydrogen": {"input": 1.50, "cache_read": 0.15, "output": 7.50},
+    "gemini-4-neon": {"input": 3.00, "cache_read": 0.15, "output": 15.00},
+    "gemini-4-carbon": {"input": 4.00, "cache_read": 0.40, "output": 20.00},
+    "gemini-4-argon": {"input": 4.00, "cache_read": 0.40, "output": 20.00}
+  }
+}

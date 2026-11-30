@@ -9,6 +9,21 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.114.0 — Antigravity-CLI-Harness (`agy`) & Gemini-4-Worker-/Review-Unterstützung · 2026-11-30
+
+**Warum.** Teams, die `dev-process` neben Claude Code und Codex auch mit der Google Antigravity CLI (`agy`) nutzen, brauchten Antigravity als vollwertiges Harness — sowohl für interaktive Steward-/Worker-Sitzungen mit `AGENTS.md` + nativen `.agents/skills/*/SKILL.md`-Slash-Commands als auch für dispatched Worker und Cross-Model-Reviews auf Gemini-4-Modellen (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`).
+
+**Was sich ändert.**
+- [optional] **Antigravity- & Multi-Harness-Adapter (`copier.yml`, `AGENTS.md`, `.agents/skills/*/SKILL.md`):** ergänzt `antigravity` und `claude+antigravity` als `harness`-Auswahl. `antigravity` rendert `AGENTS.md` (durch `check_kernel.py` geprüft), alle 11 nativen Antigravity-/Codex-Skills unter `.agents/skills/<name>/SKILL.md` (durch `check_doc_drift.py` gescannt und in `check_review.py` freigegeben) sowie Gemini-4-Defaults in `docs/process/model-policy.json`; `claude+antigravity` rendert Claude Code und Antigravity parallel im selben Repository.
+- [recommended] **Antigravity-Worker-Dispatch & Gemini-4-Preise (`scripts/process/dispatch.py`, `docs/process/model-policy.antigravity.json`, `docs/process/tower.md`):** erweitert `HARNESSES` um `antigravity` (`dispatch.py start/policy/queue add --harness antigravity`), liefert `docs/process/model-policy.antigravity.json` (+ `.local.json`-Overlay) mit `agy -p {prompt} --model {model} --effort {effort} --mode accept-edits`, Gemini-4-Defaults (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-3.5-flash-lite`) und USD-Tarifen für `dispatch.load_pricing()`, überspringt Claude-`SHELL_FORM` bei `agy` und entfernt `ANTIGRAVITY_*`-Umgebungsvariablen bei verschachtelten Starts.
+- [recommended] **Gemini als Cross-Model-Familie (`docs/process/model-policy.json`, `scripts/process/attest_evidence.py`, `scripts/process/check_review.py`):** ergänzt `"gemini-"` in `review_evidence.families`, sodass Gemini-4-Modelle sofort als eigenständige Cross-Model-Review-Familie gegen Claude und Codex anerkannt werden, und nimmt `docs/process/model-policy.antigravity*.json` in `GATE_FILES` auf.
+
+**Geänderte Abschnitte.**
+- `tower.md` (Dispatch and the model policy)
+
+**Update.**
+- Reines Update (`migration: false`). Bestehende Claude-/Codex-Projekte erhalten sofort `docs/process/model-policy.antigravity.json`, `dispatch.py --harness antigravity` und `"gemini-"` für Cross-Model-Reviews; wer zusätzlich `AGENTS.md` und `.agents/skills/` parallel zu `.claude/` möchte, stellt `harness` auf `claude+antigravity` (oder `antigravity`) um.
+
 ## v2.113.1 — Operative Stolperfallen in den schlanken Agent-Commands nachgeschärft · 2026-11-30
 
 **Warum.** Ein Zeile-für-Zeile-Abgleich der in `v2.111.0` stark verschlankten Commands `/plan`, `/execute`, `/review` und `/steward` zeigte, dass alle Regeln zwar weiter in `docs/process/` stehen, aber einige im Alltag fehleranfällige Details nicht mehr direkt im Command-Prompt sichtbar waren (ungetrackte UI-Drafts in Worker-Worktrees, `AskUserQuestion`-Bündelung, tmux-`prompt`/`stale`-Umgang, `ui-check:`-Formatblock, Platzierung von Skip-/Refute-Zeilen, `FINDING`-Felder und Subagent-Eskalationskriterien).
