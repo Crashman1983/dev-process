@@ -7,6 +7,10 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.113.1 — Operative Stolperfallen in den schlanken Agent-Commands nachgeschärft
+
+Feinschliff zur Command-Diät aus `v2.111.0`: ergänzt rund 12 Netto-Zeilen gezielter Alltagshinweise direkt in `/steward`, `/plan`, `/review` und `/execute` — darunter der `ui-check:`-Formatblock, der Worktree-Hinweis für ungetrackte Drafts, `AskUserQuestion`-Bündelung, `FINDING`-Blocker-Felder, Skip-/Refute-Platzierung und Subagent-Eskalationsregeln — damit die Commands schlank bleiben, ohne operative Leitplanken einzubüßen.
+
 ## v2.113.0 — Schlankere Attestierung, einfacherer Train-Parser & optionale Spezial-Module
 
 Vierte und letzte Welle der `dev-process`-Entschlackung: ersetzt ~900 Zeilen handgebautes `index.lock`/`commit-tree`-Git-Plumbing und Multi-Language-Skip-Lexer in `attest.py` und `attest_evidence.py` durch natives `git commit --only` und einen kompakten Test-Existenz-Check (inkl. −1.330 Zeilen überholter Seam-/Lexer-Tests), vereinfacht den Shell-Parser in `train.py`, lagert den kompakten Mandats-Reader `mandate.py` aus und zieht vier spezialisierte Toolsets (`sim_pool`, `tower_ui`, `optimization`, `inventories`) hinter optionale `copier.yml`-Module, sodass Standard-Installationen rund 4.300 Zeilen weniger ungenutzte Skripte mitbringen — bei vollem Erhalt aller Kern-Gates, Reviews und `process_kpis.py`.

@@ -10,6 +10,22 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.113.1 — Operational guardrails restored in lean agent commands · 2026-11-30
+
+**Why.** After trimming `/plan`, `/execute`, `/review`, and `/steward` in `v2.111.0`, a line-by-line review showed that while all rules remained in `docs/process/`, a few high-friction operational edge cases were no longer visible directly inside the command prompts (untracked UI drafts in worker worktrees, `AskUserQuestion` batching, tmux `prompt`/`stale` handling, the `ui-check:` syntax block, skip/refute line placement, `FINDING` blocker fields, and subagent escalation criteria).
+
+**What changes.**
+- [recommended] **Sharpened lean commands (`.claude/commands/steward.md`, `plan.md`, `review.md`, `execute.md`):** restores ~12 net lines of high-leverage operational reminders directly inside the four trimmed commands — untracked-draft worktree rule, `AskUserQuestion` batching, `prompt`/`stale` triage, and `merge_suite` constraint in `/steward`; the compact 9-axis `ui-check:` syntax block (including `inherited` and no-`n/a`-with-design-contract) and skip-line placement in `/plan`; `FINDING` `class=`/`at=<path>:<line>` fields, `REFUTE` placement, and delta-to-full-bundle escalation in `/review`; and subagent input checklist + named-judgment escalation rule in `/execute`.
+
+**Changed sections.**
+- `.claude/commands/execute.md` (/execute)
+- `.claude/commands/plan.md` (/plan)
+- `.claude/commands/review.md` (/review)
+- `.claude/commands/steward.md` (/steward; Partner & ideation; Loop)
+
+**Update.**
+- Plain update (`migration: false`).
+
 ## v2.113.0 — Leaner attestation, simplified train shell parser & opt-in specialized modules · 2026-11-30
 
 **Why.** Three subsystems carried disproportionate technical complexity relative to their core duty: `attest_evidence.py` and `attest.py` combined a 600-line multi-language AST/comment/string/JSX skip lexer with ~350 lines of custom `index.lock`/`dir_fd`/`commit-tree`/manual-hook git plumbing (and >1,300 lines of seam-injection and lexer micro-tests), `train.py` maintained a ~185-line hand-rolled POSIX shell substitution and Perl/Ruby/Node flag-cluster parser solely to classify exit-2/127 suite failures, and every default project render unconditionally shipped ~4,300 lines of specialized tools (`tower_ui.py`, `sim_pool.py`, `optimize.py`, `due_measurements.py`, `inventory*.py`) that most repositories never use.
