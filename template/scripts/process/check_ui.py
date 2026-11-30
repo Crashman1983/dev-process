@@ -62,7 +62,7 @@ from check_review import (  # noqa: E402
     name_status,
     plan_tier,
 )
-from process_git import git_environment, path_matches  # noqa: E402
+from process_git import GitUnavailable, fork_point, git_environment, path_matches  # noqa: E402
 
 import testing_config  # noqa: E402
 
@@ -391,14 +391,12 @@ _MAX_FINDINGS_PER_FILE = 5
 _MAX_CONSUMER_FILES = 5000
 _MAX_CONSUMER_BYTES = 256 * 1024
 
-_INLINE_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/")
-_INLINE_HTML_COMMENT_RE = re.compile(r"<!--.*?-->")
-_TRAILING_LINE_COMMENT_RE = re.compile(r"(?<![:'\"\\])//.*$")
+_LEADING_CLOSER_RE = re.compile(r"^[ \t]*(?:\*/|-->)[ \t]*")
 _URL_FRAGMENT_RE = re.compile(r"https?://[^\s'\"`<>)]+")
 _CSS_URL_HASH_RE = re.compile(r"url\s*\(\s*['\"]?#[^)]*\)", re.IGNORECASE)
 _HREF_HASH_RE = re.compile(r"\bhref\s*=\s*['\"]#[^'\"]*['\"]", re.IGNORECASE)
 _HTML_ENTITY_RE = re.compile(r"&#(?:x[0-9a-fA-F]+|[0-9]+);")
-_COLOR_FUNC_RE = re.compile(r"(?<![\w-])(?:rgba?|hsla?)\s*\(\s*[0-9.%]", re.IGNORECASE)
+_COLOR_FUNC_RE = re.compile(r"(?<![\w-])(?:rgba?|hsla?)\s*\(\s*-?[0-9.%]+", re.IGNORECASE)
 _HEX_6_8_RE = re.compile(r"(?<![\w&/-])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6})(?![\w-])")
 _HEX_3_4_STYLE_RE = re.compile(r"(?<![\w&/-])#(?:[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![\w-])")
 _HEX_3_4_CODE_RE = re.compile(r"(?:['\"`\[=:]\s*)(#(?:[0-9a-fA-F]{4}|[0-9a-fA-F]{3}))(?![\w-])")
@@ -406,15 +404,19 @@ _RAW_SINK_RE = re.compile(
     r"\bdangerouslySetInnerHTML\b|\.\s*(?:innerHTML|outerHTML)\b|"
     r"\.\s*insertAdjacentHTML\s*\(|\bv-html\b|\{@html\b"
 )
-_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_GIT_TIMEOUT = 60
 
 
 def _run_git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", "-C", str(root), *args],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        env=git_environment(), check=False,
-    )
+    try:
+        return subprocess.run(
+            ["git", "-C", str(root), *args],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=git_environment(), timeout=_GIT_TIMEOUT, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(args, 127, "", str(exc))
 
 
 def _is_test_or_story_path(rel: str) -> bool:
@@ -495,19 +497,21 @@ def _parse_hygiene_json(raw: str, where: str, root: Path) -> tuple[dict | None, 
     else:
         s = catalog.strip()
         p = Path(s)
-        if "\\" in s or s.startswith(("/", "~", "-")) or p.is_absolute() or ".." in p.parts:
+        if ("\\" in s or s.startswith(("/", "~", "-")) or p.is_absolute()
+                or ".." in p.parts or p == Path(".")):
             errors.append(f"{where}: `component_catalog` ({s!r}) must be a clean repository-relative path")
         else:
             top = root.resolve()
             try:
                 (root / p).resolve().relative_to(top)
-            except (OSError, ValueError):
+            except (OSError, ValueError, RuntimeError):
                 errors.append(f"{where}: `component_catalog` ({s!r}) resolves outside the repository root")
             else:
                 parsed["component_catalog"] = p.as_posix()
     if errors:
         return None, errors
     parsed["color_token_owners"] = list(parsed["token_owners"])
+    parsed["color_includes_ui"] = not bool(parsed["token_paths"])
     return parsed, []
 
 
@@ -523,7 +527,7 @@ def _load_hygiene_config(root: Path, ref: str | None) -> tuple[dict | None, list
         try:
             resolved = wt_path.resolve()
             resolved.relative_to(top)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             errors.append(f"{HYGIENE_CONFIG}: resolves outside the repository root")
         else:
             if not resolved.is_file():
@@ -560,6 +564,9 @@ def _load_hygiene_config(root: Path, ref: str | None) -> tuple[dict | None, list
         # Color-literal exemptions stay pinned to `ref` so a branch cannot exempt its own feature files
         "color_token_owners": list(ref_cfg["token_owners"]),
         "token_paths": sorted(set(ref_cfg["token_paths"]) | set(wt_cfg["token_paths"])),
+        # If `ref` leaves `token_paths` empty (scanning all UI), a branch setting `token_paths`
+        # cannot narrow color checks away from `ui_set`.
+        "color_includes_ui": ref_cfg["color_includes_ui"] or wt_cfg["color_includes_ui"],
         "token_allowlist": list(ref_cfg["token_allowlist"]),
         "component_dirs": sorted(set(ref_cfg["component_dirs"]) | set(wt_cfg["component_dirs"])),
         "component_catalog": ref_cfg["component_catalog"] or wt_cfg["component_catalog"],
@@ -569,9 +576,12 @@ def _load_hygiene_config(root: Path, ref: str | None) -> tuple[dict | None, list
     }, []
 
 
-def _fork_base(root: Path, ref: str) -> str | None:
-    r = _run_git(root, "--no-optional-locks", "merge-base", ref, "HEAD")
-    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+def _resolve_fork_point(root: Path, ref: str) -> tuple[str | None, str | None]:
+    """Single owner (`process_git.fork_point`): fails closed on criss-cross merges or git failure."""
+    try:
+        return fork_point(root, ref, "HEAD"), None
+    except (ValueError, GitUnavailable) as exc:
+        return None, f"ui-hygiene: cannot determine fork point against {ref} ({exc})"
 
 
 def _hygiene_diff_entries(root: Path, base: str) -> list[tuple[str, str | None, str]] | None:
@@ -583,9 +593,54 @@ def _hygiene_diff_entries(root: Path, base: str) -> list[tuple[str, str | None, 
     return name_status(raw)
 
 
+def _unescape_git_cquote(text: str) -> str:
+    """Decode git's C-quoted path (`"b/..."`) preserving UTF-8 octal bytes and escapes."""
+    buf = bytearray()
+    i = 0
+    n = len(text)
+    escapes = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt in escapes:
+                buf.append(escapes[nxt])
+                i += 2
+                continue
+            if i + 3 < n and all(c in "01234567" for c in text[i + 1:i + 4]):
+                buf.append(int(text[i + 1:i + 4], 8))
+                i += 4
+                continue
+        buf.extend(ch.encode("utf-8", errors="surrogateescape"))
+        i += 1
+    return buf.decode("utf-8", errors="surrogateescape")
+
+
+def _parse_diff_plus_path(raw_line: str, scan_set: set[str]) -> str | None:
+    """Parse `+++ b/<path>` or `+++ "b/<c-quoted>"` (handling git's trailing `\\t` on paths
+    with spaces) and match cleanly against `scan_set`."""
+    if raw_line.startswith("+++ /dev/null"):
+        return None
+    if raw_line.startswith("+++ b/"):
+        cand = raw_line[6:]
+        if cand in scan_set:
+            return cand
+        if cand.endswith("\t") and cand[:-1] in scan_set:
+            return cand[:-1]
+        return cand.rstrip("\t")
+    if raw_line.startswith('+++ "'):
+        body = raw_line[4:].rstrip("\t")
+        if len(body) >= 2 and body[0] == '"' and body[-1] == '"':
+            decoded = _unescape_git_cquote(body[1:-1])
+            if decoded.startswith("b/"):
+                return decoded[2:]
+    return None
+
+
 def _added_lines_by_file(root: Path, base: str, files: list[str]) -> tuple[dict[str, list[tuple[int, str]]] | None, str | None]:
     if not files:
         return {}, None
+    scan_set = set(files)
     added: dict[str, list[tuple[int, str]]] = {}
     chunk_size = 200
     for i in range(0, len(files), chunk_size):
@@ -593,38 +648,91 @@ def _added_lines_by_file(root: Path, base: str, files: list[str]) -> tuple[dict[
         r = _run_git(
             root, "--literal-pathspecs", "-c", "core.quotepath=false",
             "--no-optional-locks", "diff", "--no-ext-diff", "--no-textconv",
-            "--no-color", "--no-renames", "-U0", base, "HEAD", "--", *chunk,
+            "--no-color", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/",
+            "-U0", base, "HEAD", "--", *chunk,
         )
         if r.returncode != 0:
             err = r.stderr.strip() or f"git diff exit {r.returncode}"
             return None, f"ui-hygiene: cannot inspect diff ({err})"
         current: str | None = None
         lineno = 0
+        add_rem = 0
         for raw_line in r.stdout.splitlines():
-            if raw_line.startswith("+++ b/"):
-                current = raw_line[6:]
+            if add_rem > 0:
+                if raw_line.startswith("+"):
+                    if current is not None:
+                        added.setdefault(current, []).append((lineno, raw_line[1:]))
+                    lineno += 1
+                    add_rem -= 1
+                    continue
+                if raw_line.startswith(("-", "\\")):
+                    continue
+                if raw_line.startswith(" "):
+                    lineno += 1
+                    add_rem -= 1
+                    continue
+                # Unexpected non-hunk header resets hunk state cleanly
+                add_rem = 0
+            if raw_line.startswith("+++ "):
+                current = _parse_diff_plus_path(raw_line, scan_set)
                 lineno = 0
-            elif raw_line.startswith("+++ /dev/null"):
-                current = None
             elif raw_line.startswith("@@ "):
                 m = _HUNK_HEADER_RE.match(raw_line)
                 if m:
                     lineno = int(m.group(1))
-            elif raw_line.startswith("+") and not raw_line.startswith("+++ ") and current is not None:
-                added.setdefault(current, []).append((lineno, raw_line[1:]))
-                lineno += 1
+                    add_rem = int(m.group(2)) if m.group(2) is not None else 1
     return added, None
 
 
 def _strip_comments(line: str) -> str:
-    cleaned = _INLINE_BLOCK_COMMENT_RE.sub(" ", line)
-    cleaned = _INLINE_HTML_COMMENT_RE.sub(" ", cleaned)
-    stripped = cleaned.strip()
-    if (not stripped or stripped.startswith(("//", "/*", "<!--", "*/", "-->"))
-            or stripped == "*" or stripped.startswith("* ")):
+    """Single-pass quote-aware comment stripper. Strips leading closing comment tokens
+    (`*/`, `-->`) without discarding code that follows, and strips unquoted `/* ... */`,
+    `<!-- ... -->`, and `//...` while preserving `//`, `/*`, `<!--` inside strings."""
+    text = _LEADING_CLOSER_RE.sub("", line)
+    buf: list[str] = []
+    quote: str | None = None
+    escape = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            buf.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if text[i:i + 2] == "//":
+            break
+        if text[i:i + 2] == "/*":
+            end = text.find("*/", i + 2)
+            if end == -1:
+                break
+            buf.append(" ")
+            i = end + 2
+            continue
+        if text[i:i + 4] == "<!--":
+            end = text.find("-->", i + 4)
+            if end == -1:
+                break
+            buf.append(" ")
+            i = end + 3
+            continue
+        buf.append(ch)
+        i += 1
+    cleaned = "".join(buf).strip()
+    if not cleaned or cleaned == "*":
         return ""
-    cleaned = _TRAILING_LINE_COMMENT_RE.sub("", cleaned)
-    return cleaned.strip()
+    return cleaned
 
 
 def _find_color_literal(line: str, *, is_style: bool) -> str | None:
@@ -646,7 +754,8 @@ def _find_color_literal(line: str, *, is_style: bool) -> str | None:
 
 
 def hygiene_findings(root: Path, ref: str, plans: dict[str, str], regs: list[dict], *,
-                     cfg: dict | None = None) -> tuple[list[str], list[str]]:
+                     cfg: dict | None = None, base: str | None = None,
+                     entries: list[tuple[str, str | None, str]] | None = None) -> tuple[list[str], list[str]]:
     """Evaluate opt-in `docs/process/ui-hygiene.local.json` rules against the branch diff.
     Runs even when `plans` is empty (Tier 1 branches); returns `([], [])` when unconfigured."""
     hard: list[str] = []
@@ -658,18 +767,20 @@ def hygiene_findings(root: Path, ref: str, plans: dict[str, str], regs: list[dic
         if cfg is None:
             return hard, soft
 
-    base = _fork_base(root, ref)
-    if not base:
-        return [f"ui-hygiene: cannot determine fork point against {ref}"], soft
-    entries = _hygiene_diff_entries(root, base)
+    if base is None:
+        base, fork_err = _resolve_fork_point(root, ref)
+        if fork_err or not base:
+            return [fork_err or f"ui-hygiene: cannot determine fork point against {ref}"], soft
     if entries is None:
-        return [f"ui-hygiene: cannot list changed files against {ref}"], soft
+        entries = _hygiene_diff_entries(root, base)
+        if entries is None:
+            return [f"ui-hygiene: cannot list changed files against {ref}"], soft
     if not entries:
         return hard, soft
 
     globs, _declared = ui_globs(root, ref, regs)
     ui_set = set(globs) | set(cfg["component_dirs"])
-    color_globs = sorted(cfg["token_paths"]) if cfg["token_paths"] else sorted(ui_set)
+    color_globs = sorted(set(cfg["token_paths"]) | (ui_set if cfg["color_includes_ui"] else set()))
     sink_globs = sorted(ui_set | set(cfg["token_paths"]))
 
     if cfg["check_color_literals"] and not color_globs:
@@ -709,7 +820,7 @@ def hygiene_findings(root: Path, ref: str, plans: dict[str, str], regs: list[dic
                 cat_res = cat_path.resolve()
                 cat_res.relative_to(top)
                 cat_text = cat_res.read_text(encoding="utf-8") if cat_res.is_file() else None
-            except (OSError, UnicodeDecodeError, ValueError):
+            except (OSError, UnicodeDecodeError, ValueError, RuntimeError):
                 cat_text = None
             if cat_text is None:
                 hard.append(f"ui-hygiene: configured `component_catalog` `{cat_rel}` is missing or unreadable")
@@ -778,14 +889,15 @@ def hygiene_findings(root: Path, ref: str, plans: dict[str, str], regs: list[dic
     return hard, soft
 
 
-def _find_consumers(root: Path, targets: list[str]) -> dict[str, list[str]]:
+def _find_consumers(root: Path, targets: list[str]) -> dict[str, list[str]] | None:
     """Static consumer lookup across tracked UI/code files (stdlib-only, bounded,
-    symlink-confined, excluding test/story files and each target itself)."""
+    symlink-confined, excluding test/story files and each target itself).
+    Returns `None` if `git ls-files` fails."""
     if not targets:
         return {}
     raw = _git_bytes(root, "--no-optional-locks", "ls-files", "-z")
     if raw is None:
-        return {t: [] for t in targets}
+        return None
     candidates = [
         p for p in raw.decode("utf-8", errors="surrogateescape").split("\0")
         if p and _is_hygiene_code_path(p)
@@ -800,14 +912,17 @@ def _find_consumers(root: Path, targets: list[str]) -> dict[str, list[str]]:
         pats: list[re.Pattern[str]] = []
         if stem:
             name_alt = f"(?:{re.escape(name)}|{re.escape(stem)})" if name != stem else re.escape(stem)
+            path_tail = r"""(?:[^'"()\s]*/|\./)?""" + name_alt + r"""(?:\.[a-z0-9]+)?(?:\?[^'"()\s]*)?"""
             pats.append(re.compile(
-                r"""(?:from\s+|import\s*\(\s*|import\s+|@import\s+(?:url\(\s*)?)"""
-                r"""['"](?:[^'"]*/|\./)""" + name_alt + r"""(?:\.[a-z0-9]+)?['"]""",
+                r"""(?:(?:from\s+|import\s*\(\s*|require\s*\(\s*|import\s+|@import\s+(?:url\(\s*)?)"""
+                r"""['"]""" + path_tail + r"""['"]"""
+                r"""|@import\s+url\(\s*""" + path_tail + r"""\s*\))""",
                 re.IGNORECASE,
             ))
             if not is_style and len(stem) >= 2 and stem[0].isupper():
                 pats.append(re.compile(
-                    r"\bimport\s+(?:type\s+)?\{[^}]*\b" + re.escape(stem) + r"\b[^}]*\}\s*from\b",
+                    r"\bimport\s+(?:type\s+)?(?:[A-Za-z_$][\w$]*\s*,\s*)?\{[^}]*\b"
+                    + re.escape(stem) + r"\b[^}]*\}\s*from\b",
                     re.DOTALL,
                 ))
         patterns[target] = pats
@@ -821,7 +936,7 @@ def _find_consumers(root: Path, targets: list[str]) -> dict[str, list[str]]:
             if not cpath.is_file() or cpath.stat().st_size > _MAX_CONSUMER_BYTES:
                 continue
             text = cpath.read_text(encoding="utf-8", errors="replace")
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             continue
         for target, pats in patterns.items():
             if cand == target:
@@ -839,9 +954,9 @@ def hygiene_bundle_lines(root: Path, base_ref: str | None) -> list[str]:
         return [f"- {e}" for e in errs]
     if cfg is None or not base_ref:
         return []
-    base = _fork_base(root, base_ref)
-    if not base:
-        return [f"- ui-hygiene: cannot determine fork point against {base_ref}"]
+    base, fork_err = _resolve_fork_point(root, base_ref)
+    if fork_err or not base:
+        return [f"- {fork_err or f'ui-hygiene: cannot determine fork point against {base_ref}'}"]
     entries = _hygiene_diff_entries(root, base)
     if entries is None:
         return [f"- ui-hygiene: cannot list changed files against {base_ref}"]
@@ -866,20 +981,24 @@ def hygiene_bundle_lines(root: Path, base_ref: str | None) -> list[str]:
     })
     if modified_shared:
         consumers = _find_consumers(root, modified_shared)
-        for target in modified_shared:
-            c_list = consumers.get(target, [])
-            if not c_list:
-                out.append(f"- Blast radius `{target}`: 0 static consumers found")
-            else:
-                top5 = ", ".join(f"`{c}`" for c in c_list[:5])
-                more = f", … (+{len(c_list) - 5} more)" if len(c_list) > 5 else ""
-                out.append(f"- Blast radius `{target}`: {len(c_list)} consumer(s) — {top5}{more}")
+        if consumers is None:
+            out.append("- Blast radius unavailable (`git ls-files` failed)")
+        else:
+            for target in modified_shared:
+                c_list = consumers.get(target, [])
+                if not c_list:
+                    out.append(f"- Blast radius `{target}`: 0 static consumers found")
+                else:
+                    top5 = ", ".join(f"`{c}`" for c in c_list[:5])
+                    more = f", … (+{len(c_list) - 5} more)" if len(c_list) > 5 else ""
+                    out.append(f"- Blast radius `{target}`: {len(c_list)} consumer(s) — {top5}{more}")
 
     try:
         plans = bound_plans(root, base_ref)
     except Exception:  # noqa: BLE001 — bundle should still report hygiene
         plans = {}
-    h_hard, h_soft = hygiene_findings(root, base_ref, plans, registries(root), cfg=cfg)
+    h_hard, h_soft = hygiene_findings(root, base_ref, plans, registries(root),
+                                      cfg=cfg, base=base, entries=entries)
     for item in h_hard[:10]:
         out.append(f"- **Hygiene finding:** {item}")
     if len(h_hard) > 10:

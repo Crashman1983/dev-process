@@ -250,14 +250,17 @@ def load_policy(root: Path, harness: str | None = None) -> dict:
     if track_refs is not None:
         if not isinstance(track_refs, dict):
             raise SystemExit(f"dispatch: {name} `track_refs` must be an object mapping track names to path lists")
+        clean_track_refs: dict[str, list[str]] = {}
         for tname, paths in track_refs.items():
             if not isinstance(tname, str) or not tname or tname != tname.strip():
                 raise SystemExit(f"dispatch: {name} `track_refs` track keys must be trimmed non-empty strings, got {tname!r}")
             if not isinstance(paths, list):
                 raise SystemExit(f"dispatch: {name} `track_refs.{tname}` must be a list of repository-relative paths")
-            _cleaned, why = _validate_refs(paths, "execute", root)
+            cleaned, why = _validate_refs(paths, "execute", root)
             if why:
                 raise SystemExit(f"dispatch: {name} `track_refs.{tname}` invalid — {why}")
+            clean_track_refs[tname] = cleaned
+        data["track_refs"] = clean_track_refs
     return data
 
 
@@ -1563,7 +1566,7 @@ def _validate_refs(refs: object, phase: str, root: Path | None = None) -> tuple[
             try:
                 resolved = candidate.resolve()
                 resolved.relative_to(root_res)
-            except (OSError, ValueError):
+            except (OSError, ValueError, RuntimeError):
                 return [], f"--ref {raw!r} resolves outside the repository root"
         if s not in out:
             out.append(s)
@@ -1580,7 +1583,8 @@ def _merge_track_refs(policy: dict, track: str | None, cli_refs: list[str],
     track_refs = (policy.get("track_refs") or {}).get(track)
     if not track_refs:
         return list(cli_refs), None
-    merged = list(dict.fromkeys([*track_refs, *cli_refs]))
+    merged = list(dict.fromkeys([*(r.strip() if isinstance(r, str) else r for r in track_refs),
+                                 *(r.strip() if isinstance(r, str) else r for r in cli_refs)]))
     return _validate_refs(merged, phase, root)
 
 
@@ -4586,6 +4590,14 @@ def _diff_touches_gate(root: Path, head: str) -> bool:
     return any(_review.is_gate_path(p) for p in paths)
 
 
+def _plan_verdict_key(work: str, _review) -> str:
+    """Canonical key for `-plan` REVIEW work IDs so `71-plan`, `#71-plan`, and
+    `owner/repo#71-plan` all collapse to `#71-plan`."""
+    if isinstance(work, str) and work.endswith("-plan"):
+        return f"{_review._verdict_key(work[:-5])}-plan"
+    return _review._verdict_key(work)
+
+
 def _has_tier2_light_plan_skip(tier: int, plan_text: str, ids: set[str], *,
                                diff_has_gate: bool, standing_blocks: set[str]) -> bool:
     """True iff a Tier 2 (never Tier 3+) non-gate-code, non-rebuild plan without a
@@ -4601,7 +4613,7 @@ def _has_tier2_light_plan_skip(tier: int, plan_text: str, ids: set[str], *,
     if _ae.plan_names_gate_code(readable_plan):
         return False
     plan_works = {f"{i}-plan" for i in ids}
-    if {_review._verdict_key(w) for w in plan_works} & standing_blocks:
+    if {_plan_verdict_key(w, _review) for w in plan_works} & standing_blocks:
         return False
     for m in _review.SKIP_LINE.finditer(readable_plan):
         if m.group("kind") != "plan-review":
@@ -4632,8 +4644,9 @@ def _plan_states(root: Path, head: str, branch: str = "") -> list[tuple[int, str
     if not plans:
         return []
     journal = _review.JOURNAL_DIR
-    names = [n for n in _out(root, "ls-tree", "-r", "--name-only", head, "--", journal).splitlines()
-             if n.endswith(".md")]
+    raw_names = _review._names(_review._git_bytes(
+        root, "--no-optional-locks", "ls-tree", "-r", "-z", "--name-only", head, "--", journal))
+    names = sorted(n for n in (raw_names or ()) if n.endswith(".md"))
     journal_texts = [_out(root, "show", f"{head}:{n}") for n in names]
     passes = _review.review_passes(root, journal_texts, head)
 
@@ -4685,11 +4698,15 @@ def _plan_states(root: Path, head: str, branch: str = "") -> list[tuple[int, str
             if diff_has_gate is None:
                 diff_has_gate = _diff_touches_gate(root, head)
             if standing_blocks is None:
-                all_records: list[dict] = []
+                block_records: list[dict] = []
                 for jtext in journal_texts:
                     recs, _errs = _review.parse_review_lines(_review.readable(jtext))
-                    all_records.extend(f for _ln, f in recs)
-                latest = _review.latest_verdicts(all_records, canonical=True)
+                    block_records.extend(f for _ln, f in recs if f.get("verdict") == "block")
+                # Only validated passes (never unvalidated/self passes) can supersede a block,
+                # keyed canonically so `#71-plan`, `71-plan`, and `owner/repo#71-plan` match.
+                normalized = [{**f, "work": _plan_verdict_key(f["work"], _review)}
+                              for f in (*block_records, *passes)]
+                latest = _review.latest_verdicts(normalized, canonical=False)
                 standing_blocks = {k for k, f in latest.items() if f.get("verdict") == "block"}
             ok = _has_tier2_light_plan_skip(t, text, ids, diff_has_gate=diff_has_gate,
                                             standing_blocks=standing_blocks)

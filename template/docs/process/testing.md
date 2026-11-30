@@ -477,8 +477,9 @@ once your baseline is clean:
 
 Compact **React + Playwright** starter configuration:
 
+**`docs/process/testing.local.json`**
+
 ```json
-// docs/process/testing.local.json
 {
   "areas": {"ui": ["src/components/**", "src/pages/**", "src/styles/**"]},
   "parcels": {
@@ -488,8 +489,9 @@ Compact **React + Playwright** starter configuration:
 }
 ```
 
+**`docs/process/ui-hygiene.local.json`**
+
 ```json
-// docs/process/ui-hygiene.local.json
 {
   "token_owners": ["src/styles/tokens.css", "src/theme/**"],
   "component_dirs": ["src/components/ui/**"],
@@ -500,8 +502,9 @@ Compact **React + Playwright** starter configuration:
 }
 ```
 
+**`docs/process/model-policy.local.json`** (excerpt)
+
 ```json
-// docs/process/model-policy.local.json (excerpt)
 {
   "track_refs": {
     "ui": ["docs/design/components.md", "docs/design/tokens.md"]
