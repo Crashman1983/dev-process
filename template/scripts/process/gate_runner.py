@@ -88,11 +88,11 @@ GATES = {
 # modules without a gate of their own: git_hooks installs hooks, telemetry
 # ships the read-only KPI cockpit (its GRADE gate is retired)
 KNOWN_MODULES = ({key for key, _command in GATES.values() if key not in (None, ALWAYS)}
-                 | {"git_hooks", "telemetry"})
+                 | {"git_hooks", "telemetry", "sim_pool", "tower_ui", "optimization", "inventories"})
 # modules the template no longer ships (v2.27.0 KISS pass): an older manifest
 # may still name them — accepted, never run
 RETIRED_MODULES = {"contracts", "security_floor", "arch_docs", "github_master"}
-KNOWN_HARNESSES = {"claude", "copilot", "agents_md"}
+KNOWN_HARNESSES = {"claude", "antigravity", "copilot", "agents_md"}
 # a project's own gates, without owning this runner: {name: {"module": key or null,
 # "command": ["path/in/repo.py", args...]} or "exec": [argv as given, e.g. "make",
 # "lint"], optional "paths": [globs], optional "areas": [names]}} — added to GATES,

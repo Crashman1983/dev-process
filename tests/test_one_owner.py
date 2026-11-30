@@ -92,4 +92,16 @@ def test_copier_answers_records_every_harness_and_module():
     got_m = set(re.findall(r"modules\.([a-z_]+)", m_line))
     assert got_h == expected_h, f"harnesses mismatch: missing {sorted(expected_h - got_h)}"
     assert got_m == expected_m, f"modules mismatch: missing {sorted(expected_m - got_m)}"
+    import importlib.util
+    import sys
+    scripts_dir = str(ROOT / "template/scripts/process")
+    sys.path.insert(0, scripts_dir)
+    try:
+        spec = importlib.util.spec_from_file_location("_gr_parity", ROOT / "template/scripts/process/gate_runner.py")
+        gr = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gr)
+    finally:
+        sys.path.remove(scripts_dir)
+    assert gr.KNOWN_HARNESSES == expected_h, f"gate_runner.KNOWN_HARNESSES mismatch: {sorted(expected_h - gr.KNOWN_HARNESSES)}"
+    assert gr.KNOWN_MODULES == expected_m, f"gate_runner.KNOWN_MODULES mismatch: {sorted(expected_m - gr.KNOWN_MODULES)}"
 

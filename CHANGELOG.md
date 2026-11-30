@@ -15,7 +15,7 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 **Why.** `template/.copier-answers.yml.jinja` still listed only the pre-`v2.113.0` harness and module keys, so `harnesses.antigravity` and the four opt-in modules (`sim_pool`, `tower_ui`, `optimization`, `inventories`) were silently dropped when writing `.copier-answers.yml` — causing subsequent `copier update` / `template_update.py` runs to delete those opted-in files even when explicitly enabled.
 
 **What changes.**
-- [required] **Persist all harness & module keys in `.copier-answers.yml` (`template/.copier-answers.yml.jinja`, `tests/test_one_owner.py`):** writes `harnesses.antigravity` and `modules.{sim_pool, tower_ui, optimization, inventories}` back to `.copier-answers.yml`, and adds a one-owner parity test comparing `copier.yml` against `template/.copier-answers.yml.jinja`.
+- [required] **Persist & recognize all harness & module keys (`template/.copier-answers.yml.jinja`, `scripts/process/gate_runner.py`, `tests/test_one_owner.py`):** writes `harnesses.antigravity` and `modules.{sim_pool, tower_ui, optimization, inventories}` back to `.copier-answers.yml`, registers them in `gate_runner.KNOWN_HARNESSES` / `KNOWN_MODULES`, and adds a one-owner parity test comparing `copier.yml` against both.
 
 **Update.**
 - Plain update (`migration: false`). Projects using `tower_ui`, `optimization`, `inventories`, or `sim_pool` can now pass `--data modules='{..., tower_ui: true, optimization: true, inventories: true}'` once and have those keys retained across future `template_update.py` runs.
