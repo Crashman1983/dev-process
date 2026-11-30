@@ -10,6 +10,29 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.28.2:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.109.0 — Component-based UI hygiene, `track_refs`, consumer blast radius & Tier-2-Light alignment · 2026-11-29
+
+**Why.** Teams building component-based frontends (single-owner UI primitives and design tokens, e.g. React + Playwright) had to repeat `--ref` design docs on every UI track start, lacked lightweight opt-in diff checks for raw colors, raw HTML sinks, unlisted shared components and shared-primitive blast radius (especially on Tier 1 `/quick` branches), and hit two process rough edges: `dispatch.py chain` stalled on Tier-2-Light plans using `skipped plan-review` while `risk-tiers.md` used `work=<id>:` instead of `work=<id>-plan:`, and Tier 0 overlapped with Tier 1 on single-function behavior changes.
+
+**What changes.**
+- [optional] **Opt-in component-based UI hygiene & consumer blast radius (`scripts/process/check_ui.py`, `scripts/process/make_review_bundle.py`, `scripts/process/check_review.py`):** adding `docs/process/ui-hygiene.local.json` (protected in `check_review.GATE_FILES`; zero output when absent) enables deterministic diff checks on both Tier 1 (planless) and Tier 2+ branches using the integration branch's copy as a non-weakening floor (`color_includes_ui`, `color_token_owners`, `token_allowlist`, `component_catalog`, symlink/loop containment, single-owner `process_git.fork_point`, hunk-aware `--literal-pathspecs`/`--no-renames`/`--src-prefix=a/ --dst-prefix=b/` diff parser, quote-aware comment stripper): flags newly added raw hex/`rgb()`/`hsl()` literals outside `token_owners`/`token_allowlist`, flags raw HTML sinks (`dangerouslySetInnerHTML`, `.innerHTML`, `.outerHTML`, `.insertAdjacentHTML(`, `v-html`, `{@html`) without a bound Tier 2+ plan, enforces `component_catalog` registration for newly added or moved-in components under `component_dirs`, and optionally requires a Tier 2+ plan on shared primitive/token changes (`require_plan_for_shared`). `make_review_bundle.py` surfaces newly added shared components, static consumer import counts (direct, side-effect CSS, `require()`, `@import`, and named/type barrel imports) for modified primitives/tokens, and hygiene findings in the UI evidence section while preserving the DoD D8 screenshot hint. `testing.md` adds a copy-pasteable React + Playwright starter configuration and `gate_modes.py restore ui-check` guidance.
+- [optional] **Track-scoped default refs (`track_refs` in `model-policy*.json` / `model-policy*.local.json`, `scripts/process/dispatch.py`):** optional `"track_refs": {"<track>": ["<repo-relative-path>", ...]}` mapping validated fail-closed in `load_policy()` (trimmed keys, strict `list`, `_validate_refs` + symlink-loop protection) and automatically merged & deduplicated ahead of CLI `--ref` for non-review starts on that track (including tracks inherited via history, `wip_check`, or `tower.issue_facts`; capped at `MAX_REFS = 10` and strictly never injected on `review`).
+- [recommended] **Tier-2-Light `skipped plan-review` fix & Tier 0/1 sharpening (`scripts/process/dispatch.py`, `risk-tiers.md`, `tower.md`, `plan.md`):** unifies Tier-2-Light skip notation to `skipped plan-review work=<id>-plan: tier-2-light, 1 parcel, <=200 LOC, no risk triggers` across `risk-tiers.md`, `tower.md`, `plan.md`, and Tier 2 warm build prompts, and recognizes it in `dispatch.py:_plan_states()` strictly for Tier 2 plans from the plan's own readable text — never Tier 3+, never from historical journal shards, never bypassing `REPLAN … rebuild`, gate code (in plan prose or committed git diff), or a standing `-plan` block (canonically normalized across `71-plan` / `#71-plan` / `owner/repo#71-plan` over `-z` journal shards and validated passes only). Sharpens `risk-tiers.md` Tier 0 vs Tier 1 so any observable behavior change belongs in Tier 1 (Quick flow + a test) while preserving Tier 2/3 rows, the four tier questions, and the intact-guard exception verbatim.
+
+**Effect.**
+- Component-based frontend teams keep design tokens and single-owner primitives clean even on fast Tier 1 branches, give workers automatic design-doc context per track without repeating `--ref`, give reviewers instant consumer blast-radius counts, and run Tier-2-Light parcels through `dispatch.py chain` without deadlocks or weakened Tier 3/gate-code guards.
+
+**Changed sections.**
+- `risk-tiers.md` (Risk Tiers; Parceling, UI changes and Tier-2-Light)
+- `testing.md` (Areas — gates by what a change contains)
+- `tower.md` (Dispatch and the model policy)
+
+**Update.**
+- Pure update (`migration: false`).
+- Optional for frontend projects: add `docs/process/ui-hygiene.local.json` and `"track_refs"` in `docs/process/model-policy.local.json` (see React + Playwright starter snippet in `docs/process/testing.md`), then arm blocking mode with `uv run scripts/process/gate_modes.py restore ui-check --reason "ui hygiene baseline clean"`.
+
+Details: [Plan](docs/analysis/2026-11-29-v2.109.md)
+
 ## v2.108.0 — Minimalist LAN frontend (`tower_ui.py`) and race-safe queue operations · 2026-11-29
 
 **Why.** Operators running parallel workers and the zero-LLM autopilot wanted a quiet, zero-dependency web view reachable from another device on their trusted LAN showing active items, plan progress, the queue, red gates and overlaps, plus rudimentary safe controls without duplicating `dispatch.py` or `tower.py` logic.
