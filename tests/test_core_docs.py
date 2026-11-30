@@ -1513,3 +1513,23 @@ def test_v2108_tower_ui_rendered_and_documented(render, tmp_path):
     assert "TOWER_UI_TOKEN" in tower and "--read-only" in tower and "no TLS" in tower
 
 
+def test_v2109_tier2_light_notation_track_refs_and_ui_hygiene_docs(render, tmp_path):
+    """v2.109: Tier-2-Light skip notation uses canonical `work=<id>-plan: tier-2-light`
+    across risk-tiers.md, tower.md, and plan.md; tower.md documents `track_refs`;
+    testing.md documents opt-in `ui-hygiene.local.json` and arming `ui-check`."""
+    out = render(tmp_path, {"project_name": "demo", "harnesses": {"claude": True}})
+    rt = (out / "docs/process/risk-tiers.md").read_text()
+    tower = (out / "docs/process/tower.md").read_text()
+    plan_cmd = (out / ".claude/commands/plan.md").read_text()
+    testing = (out / "docs/process/testing.md").read_text()
+
+    canon = "skipped plan-review work=<id>-plan: tier-2-light"
+    assert canon in rt and "skipped plan-review work=<id>:" not in rt
+    assert canon in tower
+    assert canon in plan_cmd
+    assert "track_refs" in tower
+    assert "docs/process/ui-hygiene.local.json" in testing
+    assert "gate_modes.py restore ui-check" in testing
+
+
+

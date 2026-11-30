@@ -445,6 +445,70 @@ and run on every push; areas are for the project's checks of its product. One
 template gate reads an area: `ui-check` (`check_ui.py`) takes `areas.ui` as
 what counts as UI, beside the design-contract registries' `paths`.
 
+### Component-based UI hygiene & blast radius (opt-in)
+
+Component-based frontends (single-owner UI primitives and design tokens) can
+opt into deterministic diff hygiene by adding `docs/process/ui-hygiene.local.json`
+(gate configuration; zero output when absent). When configured, `check_ui.py`
+also checks Tier 1 (`/quick`) branches — not only branches with a bound Tier 2+
+plan — with the integration branch's copy as the non-weakening floor:
+
+- **Token discipline (`check_color_literals: true`):** added raw hex/`rgb()`/`hsl()`
+  literals outside `token_owners` and `token_allowlist` (allowing CSS variable
+  calls like `rgb(var(--color-brand))`, comments, URL fragments, HTML entities,
+  and tests/stories).
+- **Raw HTML sinks (`check_raw_sinks: true`):** added `dangerouslySetInnerHTML`,
+  `.innerHTML`, `.outerHTML`, `.insertAdjacentHTML(`, `v-html`, or `{@html` on a
+  branch without a bound Tier 2+ plan (`risk-tiers.md`).
+- **Single-owner component catalog (`component_dirs` + `component_catalog`):**
+  every newly added (or moved-in) component implementation file under
+  `component_dirs` must be referenced in `component_catalog` (note: barrel files
+  like `<Component>/index.tsx` are skipped — name component files explicitly, e.g.
+  `Dialog.tsx`).
+- **Shared-primitive Tier 2 guard (`require_plan_for_shared: true`):** changes
+  under `component_dirs` or `token_owners` require a bound Tier 2+ plan.
+- **Consumer blast radius in review bundles:** `make_review_bundle.py` surfaces
+  newly added shared components, static consumer import counts for modified
+  primitives/tokens, and hygiene findings directly in the UI evidence section.
+
+Because `ui-check` starts in observing (`shadow`) mode, arm blocking enforcement
+once your baseline is clean:
+`uv run scripts/process/gate_modes.py restore ui-check --reason "ui hygiene baseline clean"`.
+
+Compact **React + Playwright** starter configuration:
+
+```json
+// docs/process/testing.local.json
+{
+  "areas": {"ui": ["src/components/**", "src/pages/**", "src/styles/**"]},
+  "parcels": {
+    "design-system": ["src/components/ui/**", "src/styles/tokens.css"],
+    "checkout": ["src/pages/checkout/**", "e2e/checkout.spec.ts"]
+  }
+}
+```
+
+```json
+// docs/process/ui-hygiene.local.json
+{
+  "token_owners": ["src/styles/tokens.css", "src/theme/**"],
+  "component_dirs": ["src/components/ui/**"],
+  "component_catalog": "docs/design/components.md",
+  "require_plan_for_shared": true,
+  "check_color_literals": true,
+  "check_raw_sinks": true
+}
+```
+
+```json
+// docs/process/model-policy.local.json (excerpt)
+{
+  "track_refs": {
+    "ui": ["docs/design/components.md", "docs/design/tokens.md"]
+  }
+}
+```
+
 ## Inert changes — images and notes without the software chain
 
 An image, a recording, a PDF or a note changes no tested code. The area
