@@ -15,12 +15,24 @@ Turn an approved specification into an executable, testable Tier 2+ plan (`docs/
 - **Inventories & transitions:**
   - Rename/removal/move or shared constant/format/env change → add `## Consumers` (grep command + `path:line` hits) and fold every caller/test/doc into tasks, with `duty: <what> → <new owner>, pinned by <test>` for moved rules (`docs/process/review-checklist.md`). Run `uv run scripts/process/inventory.py for-plan <plan>` where inventories exist (`docs/process/inventories.md`).
   - When a change touches concurrency, a lifecycle, a state machine, a guard or a parser → add `## Transitions` (state × event → result + `Test` column; rows of one equivalence class may name the same test), naming the invariant, its one owner, and every writer and reader of the state (`Invariant: <statement> — owner: <owner> — <path>::<test>`, `docs/process/design-template.md`, enforced by `plan-structure`).
-  - UI changes → answer the 9-axis `ui-check:` block (`board`, `viewports`, `themes`, `states`, `navigation`, `interaction`, `content extremes`, `accessibility`, `rules`) or `ui-check: n/a — <reason>` (`scripts/process/check_ui.py`).
+  - UI changes → answer the 9-axis `ui-check:` block (each axis: coverage, pointer, `n/a — <reason>`, or `inherited`; `rules` names UI rule files + reuse/deviations) or `ui-check: n/a — <reason>` if UI is only carried along (never `n/a` when declaring a design contract; `scripts/process/check_ui.py`):
+    ```
+    ui-check:
+    - board: see Design Contract Trace
+    - viewports: 320, 768, 1440
+    - themes: light, dark
+    - states: loading, empty, error, unknown
+    - navigation: in from list, back with selection kept
+    - interaction: keyboard, touch; no hover-only action
+    - content extremes: 80-char label, 500 rows
+    - accessibility: names, focus order, 200% text
+    - rules: `docs/design/<ui-rules>.md` — reused; no deviation
+    ```
   - Migrations or gate/hook/lane deletions → add `## Fresh-worktree dry run` (`docs/process/design-template.md`).
   - User-visible changes → include a task for `uv run scripts/process/news.py new --type new|improved|fixed --slug <slug> "<summary>"` (`docs/process/news.md`).
 - **Plan review before `planned` (Tier 2+):**
   - Record `plan-session model: <concrete model id>` in the plan, commit, and run `uv run scripts/process/gate_runner.py`.
-  - **Tier 2:** build `uv run scripts/process/make_review_bundle.py --plan <slug> --plan-review -o .process-work/reviews/<slug>-plan.bundle.md` and hand it to a fresh reviewer (same or higher model class per `model-policy.json`; cross-model when touching gate code) with `docs/process/refute.md` ("Refuting a plan"). Attest the pass with `attest.py --plan-review … --commit`. Qualifying single-parcel Tier-2-Light plans without gate code, `REPLAN … rebuild`, or a standing plan block may carry `skipped plan-review work=<id>-plan: tier-2-light, 1 parcel, <=200 LOC, no risk triggers` in the plan (`docs/process/risk-tiers.md`).
+  - **Tier 2:** build `uv run scripts/process/make_review_bundle.py --plan <slug> --plan-review -o .process-work/reviews/<slug>-plan.bundle.md` and hand it to a fresh reviewer (same or higher model class per `model-policy.json`; cross-model when touching gate code) with `docs/process/refute.md` ("Refuting a plan"). Attest the pass with `attest.py --plan-review … --commit`. Qualifying single-parcel Tier-2-Light plans without gate code, `REPLAN … rebuild`, or a standing plan block may carry `skipped plan-review work=<id>-plan: tier-2-light, 1 parcel, <=200 LOC, no risk triggers` in the plan (`docs/process/risk-tiers.md`). Any `skipped plan-review` or `skipped cross-model` line must live in the plan — committed before the bundle, or appended after the plan's last line and attested with `--with <plan>` (else `attest.py` ignores it).
   - **Tier 3:** report `planned` without attesting — dispatch queues a cross-model plan-review session first.
   - Keep `gate_runner.py` green on every plan commit, then run `uv run scripts/process/report.py planned --issue N` (`/report`).
 

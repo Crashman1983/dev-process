@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.113.1 — Operational guardrails restored in lean agent commands
+
+Follow-up polish to `v2.111.0`'s command diet: restores a handful of compact, high-value operational reminders directly inside `/steward`, `/plan`, `/review`, and `/execute` (~12 net lines total) — including the `ui-check:` syntax block, untracked-draft worktree rule, `AskUserQuestion` batching, `FINDING` blocker fields, skip/refute placement, and subagent escalation criteria — keeping the commands concise without losing day-to-day safeguards.
+
 ## v2.113.0 — Leaner attestation, simplified train shell parser & opt-in specialized modules
 
 Fourth and final wave of the `dev-process` simplification pass: replaces ~900 lines of custom `index.lock`/`commit-tree` git plumbing and multi-language AST/JSX skip lexers in `attest.py` and `attest_evidence.py` with native `git commit --only` and a concise test-existence check (also trimming ~1,330 lines of obsolete seam/lexer micro-tests), simplifies `train.py`'s shell-command parser, extracts a tiny `mandate.py` core reader, and moves four specialized toolsets (`sim_pool`, `tower_ui`, `optimization`, `inventories`) behind opt-in `copier.yml` modules so default installs ship ~4,300 fewer lines of unused scripts while keeping all core gates, reviews, and `process_kpis.py` intact.

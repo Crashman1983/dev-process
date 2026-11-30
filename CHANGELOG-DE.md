@@ -9,6 +9,22 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.113.1 — Operative Stolperfallen in den schlanken Agent-Commands nachgeschärft · 2026-11-30
+
+**Warum.** Ein Zeile-für-Zeile-Abgleich der in `v2.111.0` stark verschlankten Commands `/plan`, `/execute`, `/review` und `/steward` zeigte, dass alle Regeln zwar weiter in `docs/process/` stehen, aber einige im Alltag fehleranfällige Details nicht mehr direkt im Command-Prompt sichtbar waren (ungetrackte UI-Drafts in Worker-Worktrees, `AskUserQuestion`-Bündelung, tmux-`prompt`/`stale`-Umgang, `ui-check:`-Formatblock, Platzierung von Skip-/Refute-Zeilen, `FINDING`-Felder und Subagent-Eskalationskriterien).
+
+**Was sich ändert.**
+- [recommended] **Nachgeschärfte schlanke Commands (`.claude/commands/steward.md`, `plan.md`, `review.md`, `execute.md`):** ergänzt insgesamt ~12 Netto-Zeilen gezielter operativer Hinweise direkt in den vier Commands — Worktree-Hinweis für ungetrackte Drafts, `AskUserQuestion`-Bündelung, `prompt`/`stale`-Reihenfolge und `merge_suite`-Regel in `/steward`; kompakter 9-Achsen-`ui-check:`-Block (inkl. `inherited` und kein `n/a` bei Design Contract) sowie Skip-Zeilen-Platzierung in `/plan`; `FINDING`-Felder (`class=`, `at=<path>:<line>`), `REFUTE`-Platzierung und Delta-zu-Vollbundle-Eskalation in `/review`; Subagent-Checkliste und benannte Judgment-Pflicht bei Modell-Eskalation in `/execute`.
+
+**Geänderte Abschnitte.**
+- `.claude/commands/execute.md` (/execute)
+- `.claude/commands/plan.md` (/plan)
+- `.claude/commands/review.md` (/review)
+- `.claude/commands/steward.md` (/steward; Partner & ideation; Loop)
+
+**Update.**
+- Reines Update (`migration: false`).
+
 ## v2.113.0 — Schlankere Attestierung, einfacherer Train-Parser & optionale Spezial-Module · 2026-11-30
 
 **Warum.** Drei Subsysteme trugen unverhältnismäßig hohe technische Komplexität gegenüber ihrer Kernaufgabe: `attest_evidence.py` und `attest.py` kombinierten einen 600-Zeilen-Skip-Lexer für acht Sprachen mit ~350 Zeilen handgebautem `index.lock`/`dir_fd`/`commit-tree`/Hook-Git-Plumbing (samt >1.300 Zeilen Seam-Injection- und Lexer-Mikrotests), `train.py` pflegte einen ~185-Zeilen-POSIX-Shell- und Perl/Ruby/Node-Flag-Parser allein zur Klassifikation von Exit-2/127-Suite-Abbrüchen, und jedes Standard-Projekt erhielt pauschal ~4.300 Zeilen Spezial-Skripte (`tower_ui.py`, `sim_pool.py`, `optimize.py`, `due_measurements.py`, `inventory*.py`), die die meisten Repositories nie nutzen.
