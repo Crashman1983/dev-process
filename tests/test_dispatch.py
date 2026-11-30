@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from _helpers import init_repo
+
 
 def _git(root: Path, *args: str):
     return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=True)
@@ -20,11 +22,7 @@ def _dispatch(out: Path, *args: str, env=None):
 
 
 def _repo(out: Path) -> None:
-    _git(out, "init", "-q", "-b", "main")
-    _git(out, "config", "user.email", "t@t")
-    _git(out, "config", "user.name", "t")
-    _git(out, "add", "-A")
-    _git(out, "commit", "-q", "-m", "base")
+    init_repo(out)
 
 
 def _fake_command(out: Path, script: str) -> None:
@@ -67,11 +65,15 @@ LANE_TABLE = [
 ]
 
 
+@pytest.fixture(scope="module")
+def _dispatch_mod(render_ro):
+    return _load_dispatch(render_ro({"project_name": "d", "modules": {}}))
+
+
 @pytest.mark.parametrize("held,allowed", LANE_TABLE)
 @pytest.mark.parametrize("phase", ["plan", "execute", "review", "brainstorm"])
-def test_lane_rule_by_lane_and_phase(render, tmp_path, held, allowed, phase):
-    d = _load_dispatch(render(tmp_path, {"project_name": "d", "modules": {}}))
-    verdict = d.lane_verdict(held, phase)
+def test_lane_rule_by_lane_and_phase(_dispatch_mod, held, allowed, phase):
+    verdict = _dispatch_mod.lane_verdict(held, phase)
     assert (verdict is None) == allowed.get(phase, allowed["plan"]), verdict
     if verdict:
         assert phase in verdict and any(name in verdict for name in held)
@@ -1892,12 +1894,11 @@ def test_the_tower_reports_model_drift_only_with_transcripts(render, tmp_path):
         "nbsp-opener", "bom-in-opener", "four-dash-close", "close-with-text", "close-inline",
         "inherit-continued", "empty-model", "block-list", "model-list", "duplicate", "bom-plain",
         "bom-crlf-model"])
-def test_only_a_real_frontmatter_override_counts(render, tmp_path, text, keys):
+def test_only_a_real_frontmatter_override_counts(_dispatch_mod, text, keys):
     """`inherit` defers to the dispatched model, and a `---` rule in a body
     is no header — refusing those would block a correct start; a header the
     strict reader cannot decide that mentions model/effort is None (refused)."""
-    d = _load_dispatch(render(tmp_path, {"project_name": "d", "modules": {}}))
-    assert d.frontmatter_overrides(text) == keys
+    assert _dispatch_mod.frontmatter_overrides(text) == keys
 
 
 def test_the_override_check_reads_the_workers_branch_and_harness(render, tmp_path):

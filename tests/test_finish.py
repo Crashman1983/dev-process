@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from _helpers import init_repo
+
 JOURNAL = ".process-work/journal"
 PLANS = ".process-work/plans"
 
@@ -25,11 +27,7 @@ def _git(root: Path, *args: str):
 
 def _repo_on_feature(render, tmp_path):
     out = render(tmp_path, {"project_name": "demo"})
-    _git(out, "init", "-q", "-b", "main")
-    _git(out, "config", "user.email", "t@example.com")
-    _git(out, "config", "user.name", "Test")
-    _git(out, "add", "-A")
-    _git(out, "commit", "-q", "-m", "base")
+    init_repo(out)
     _git(out, "checkout", "-q", "-b", "feature")
     return out
 

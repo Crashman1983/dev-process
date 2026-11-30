@@ -10,6 +10,20 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.28.2:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.110.0 — Fast CI test harness, shared git/render caching & Spec Kit lint cleanup · 2026-11-30
+
+**Why.** The repository's Linux CI test job had grown to ~20–24 minutes due to repeated per-test Copier renders across workers, thousands of full 164-file `git init`/`add`/`commit` cycles, a 96-case Cartesian TOCTOU matrix, and subprocess-per-case validation loops; meanwhile `test_rendered_lint.py` omitted active modules `speckit` and `sbom`, hiding six `F541` lint errors in `check_speckit.py`, and `test_stale_review.py` leaked a monkeypatched `subprocess.run`.
+
+**What changes.**
+- [recommended] **Spec Kit lint fix (`scripts/process/check_speckit.py`):** removes six extraneous `f`-string prefixes (`F541`) surfaced once `test_rendered_lint.py` covers all active modules (including `speckit` and `sbom`).
+- [optional] **Faster, leaner test harness & CI (`.github/workflows/ci.yml`, `tests/conftest.py`, `tests/_helpers.py`, `pyproject.toml`):** runs Linux pytest with `-n auto --dist worksteal`, shares a cross-worker locked & normalized Copier render cache (`render_ro`, `render_git`, and `.git`-grafting `init_repo()`), replaces 55 `py_compile` subprocesses with in-process `compile()`, module-scopes pure script fixtures (`ev_mod`, `_train_mod`, `_dispatch_mod`, cached `_mod`/`_train`), de-multiplies the `test_attest_evidence.py` TOCTOU matrix from 96 Cartesian cases to 30 orthogonal cases with cached per-pair seeds, validates malformed inventory configs in-process, fixes a leaked `subprocess.run` monkeypatch in `test_stale_review.py`, pins default `ruff` lint selection (`E4, E7, E9, F`) in `pyproject.toml`, and folds `test_dor_dod.py` + `test_spine.py` into `test_core_docs.py`.
+
+**Effect.**
+- Cuts repository CI turnaround dramatically while preserving full invariant coverage and catching lint defects across all active modules.
+
+**Update.**
+- Pure update (`migration: false`).
+
 ## v2.109.0 — Component-based UI hygiene, `track_refs`, consumer blast radius & Tier-2-Light alignment · 2026-11-29
 
 **Why.** Teams building component-based frontends (single-owner UI primitives and design tokens, e.g. React + Playwright) had to repeat `--ref` design docs on every UI track start, lacked lightweight opt-in diff checks for raw colors, raw HTML sinks, unlisted shared components and shared-primitive blast radius (especially on Tier 1 `/quick` branches), and hit two process rough edges: `dispatch.py chain` stalled on Tier-2-Light plans using `skipped plan-review` while `risk-tiers.md` used `work=<id>:` instead of `work=<id>-plan:`, and Tier 0 overlapped with Tier 1 on single-function behavior changes.

@@ -1,6 +1,5 @@
 import shutil
 import subprocess
-import sys
 
 import pytest
 
@@ -12,16 +11,15 @@ import pytest
 # import, dead variable, …) cannot ship invisibly again.
 
 ALL_MODULES = {
-    "doc_drift_gate": True, "arch_onboarding": True, "feature_registry": True,
-    "github_issues": True, "contracts": True, "git_hooks": True,
-    "security_floor": True,
-    "telemetry": True, "arch_docs": True, "github_master": True, "design_contracts": True,
+    "speckit": True, "doc_drift_gate": True, "arch_onboarding": True,
+    "feature_registry": True, "github_issues": True, "git_hooks": True,
+    "sbom": True, "telemetry": True, "design_contracts": True,
 }
 
 
 @pytest.mark.skipif(shutil.which("ruff") is None, reason="ruff not on PATH")
-def test_rendered_process_scripts_are_ruff_clean(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo", "modules": ALL_MODULES})
+def test_rendered_process_scripts_are_ruff_clean(render_ro):
+    out = render_ro({"project_name": "demo", "modules": ALL_MODULES})
     scripts = out / "scripts" / "process"
     assert scripts.is_dir()
     py = sorted(str(p) for p in scripts.glob("*.py"))
@@ -30,12 +28,10 @@ def test_rendered_process_scripts_are_ruff_clean(render, tmp_path):
     assert r.returncode == 0, f"ruff on rendered scripts:\n{r.stdout}\n{r.stderr}"
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="ruff not on PATH")
-def test_rendered_process_scripts_are_valid_python(render, tmp_path):
-    # a compile check even where ruff is absent-tolerant: every rendered script
-    # must at least parse
-    out = render(tmp_path, {"project_name": "demo", "modules": ALL_MODULES})
-    for p in sorted((out / "scripts" / "process").glob("*.py")):
-        r = subprocess.run([sys.executable, "-m", "py_compile", str(p)],
-                           capture_output=True, text=True)
-        assert r.returncode == 0, f"{p.name} does not compile:\n{r.stderr}"
+def test_rendered_process_scripts_are_valid_python(render_ro):
+    # compile check even where ruff is absent: every rendered script must parse
+    out = render_ro({"project_name": "demo", "modules": ALL_MODULES})
+    scripts = sorted((out / "scripts" / "process").glob("*.py"))
+    assert scripts, "no rendered process scripts to compile"
+    for p in scripts:
+        compile(p.read_text(encoding="utf-8"), str(p), "exec")

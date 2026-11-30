@@ -25,8 +25,8 @@ CORE = [
 KENNI = ["KenniNext", "Kenni", "user_id=1", "Seb", "Signal", "SvelteKit"]
 
 
-def test_core_docs_present_and_clean(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_core_docs_present_and_clean(render_ro):
+    out = render_ro( {"project_name": "demo"})
     for rel in CORE:
         p = out / "docs/process" / rel
         assert p.is_file(), rel
@@ -36,16 +36,16 @@ def test_core_docs_present_and_clean(render, tmp_path):
             assert k not in text, f"kenni-specific '{k}' leaked in {rel}"
 
 
-def test_start_here_names_anchor_discriminator(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_start_here_names_anchor_discriminator(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/start-here.md").read_text()
     assert "## Anchors" in text
     assert "drift" in text and "refactor" in text  # the discriminator, reword-robust
     assert "per subtree" in text or "per-area anchors" in text  # scaling note
 
 
-def test_review_checklist_covers_security_sink(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_review_checklist_covers_security_sink(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/review-checklist.md").read_text()
     assert "## Security" in text
     assert "redirect" in text and "sink" in text  # the untrusted-input-to-sink class
@@ -54,18 +54,18 @@ def test_review_checklist_covers_security_sink(render, tmp_path):
     assert "## Observability" in text and "fail fast" in text  # ops dimension
 
 
-def test_risk_tiers_recognition_questions(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_risk_tiers_recognition_questions(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/risk-tiers.md").read_text()
     assert "Recognizing your tier" in text
     assert "persistence" in text and "untrusted" in text
 
 
-def test_verification_independence_names_enforcement_gate(render, tmp_path):
+def test_verification_independence_names_enforcement_gate(render_ro):
     # SP19: the attestation is gated, not just prose. The doc must name the gate,
     # the arithmetic, and the presence check — and stay honest that identity is
     # attested, not machine-verified.
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/verification-independence.md").read_text()
     assert "## Enforcement" in text
     assert "check_review.py" in text
@@ -74,15 +74,15 @@ def test_verification_independence_names_enforcement_gate(render, tmp_path):
     assert "attested" in text  # identity truthfulness stays attested
 
 
-def test_mandatory_rules_rule7_names_gated_attestation(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_mandatory_rules_rule7_names_gated_attestation(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/mandatory-rules.md").read_text()
     assert "REVIEW" in text and "attestation" in text
     assert "review-waived" in text
 
 
-def test_journal_state_plans_documents_tier_field_and_review_record(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_journal_state_plans_documents_tier_field_and_review_record(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/journal-state-plans.md").read_text()
     assert "tier: N" in text  # machine-readable plan tier field
     assert "## Review attestations" in text
@@ -90,27 +90,27 @@ def test_journal_state_plans_documents_tier_field_and_review_record(render, tmp_
     assert "independence" in text
 
 
-def test_journal_state_plans_has_discovered_work_inbox(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_journal_state_plans_has_discovered_work_inbox(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/journal-state-plans.md").read_text()
     assert "## Discovered work (inbox)" in text
     assert ".process-work/inbox.md" in text
     assert "not scope-crept" in text or "captured" in text
 
 
-def test_journal_state_plans_documents_plan_issue_field(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_journal_state_plans_documents_plan_issue_field(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/journal-state-plans.md").read_text()
     assert "issue: <ref>" in text  # optional plan issue link
     assert "issue-before-code" in text
     assert "issue-waived" in text
 
 
-def test_mandatory_rules_names_decision_records_and_patch_count(render, tmp_path):
+def test_mandatory_rules_names_decision_records_and_patch_count(render_ro):
     # rule 4 must anchor the decision-record duty and the increment-vs-rewrite
     # call, otherwise significant non-feature decisions have no home and the
     # third-patch trap stays unguarded.
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/mandatory-rules.md").read_text()
     assert "Decision Record" in text
     assert "product" in text and "process" in text  # decisions are typed, not just architecture
@@ -126,19 +126,19 @@ def test_mandatory_rules_names_decision_records_and_patch_count(render, tmp_path
     assert "counted per file" in flat
 
 
-def test_start_here_reads_decision_records_before_planning(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_start_here_reads_decision_records_before_planning(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/start-here.md").read_text()
     assert "Decision Records" in text
     assert "before planning" in text
     assert "the code that assumes it" in text  # new decision recorded before its code
 
 
-def test_workflow_phases_wire_decision_records(render, tmp_path):
+def test_workflow_phases_wire_decision_records(render_ro):
     # SP30 audit finding: workflow.md is the phase SSOT every command points at,
     # yet it never mentioned decision records — an agent following /plan never
     # met the rule-4 duty. Each cycle phase must now carry its decision hook.
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/workflow.md").read_text()
     brainstorm = text.split("## Brainstorm")[1].split("## Plan")[0]
     plan = text.split("## Plan")[1].split("## Execute")[0]
@@ -154,11 +154,11 @@ def test_workflow_phases_wire_decision_records(render, tmp_path):
     assert "design, decisions, product frame, tests" in review
 
 
-def test_review_checklist_has_decisions_section(render, tmp_path):
+def test_review_checklist_has_decisions_section(render_ro):
     # the gate can only check records that exist; the review is the one point
     # a MISSING or contradicted or silently-obsoleted record can be caught —
     # so the checklist must ask.
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/review-checklist.md").read_text()
     assert "## Decisions" in text
     # scope to the section — the same words elsewhere in the file must not
@@ -170,10 +170,10 @@ def test_review_checklist_has_decisions_section(render, tmp_path):
     assert "supersede it in the same change" in section
 
 
-def test_workflow_phases_wire_product_frame(render, tmp_path):
+def test_workflow_phases_wire_product_frame(render_ro):
     # SP31: the frame only gives direction if the phases read it — brainstorm
     # as constraint, plan names the goal served, review's category list carries it
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/workflow.md").read_text()
     brainstorm = text.split("## Brainstorm")[1].split("## Plan")[0]
     plan = text.split("## Plan")[1].split("## Execute")[0]
@@ -184,8 +184,8 @@ def test_workflow_phases_wire_product_frame(render, tmp_path):
     assert "design, decisions, product frame, tests" in review
 
 
-def test_review_checklist_has_product_frame_section(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_review_checklist_has_product_frame_section(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/review-checklist.md").read_text()
     assert "## Product frame" in text
     section = text.split("## Product frame")[1].split("## Tests")[0]
@@ -194,8 +194,8 @@ def test_review_checklist_has_product_frame_section(render, tmp_path):
     assert "silent drift" in section
 
 
-def test_anchors_and_prime_point_at_product_frame(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo",
+def test_anchors_and_prime_point_at_product_frame(render_ro):
+    out = render_ro( {"project_name": "demo",
                             "harnesses": {"claude": True, "agents_md": True,
                                           "copilot": True}})
     for rel in ["CLAUDE.md", "AGENTS.md", ".github/copilot-instructions.md",
@@ -203,19 +203,19 @@ def test_anchors_and_prime_point_at_product_frame(render, tmp_path):
         assert "PRODUCT.md" in (out / rel).read_text(), f"{rel} misses the frame pointer"
 
 
-def test_start_here_creates_frame_in_init_dialogue(render, tmp_path):
+def test_start_here_creates_frame_in_init_dialogue(render_ro):
     # user requirement: initial creation happens in the init/brainstorm dialogue
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/start-here.md").read_text()
     assert "primary artifact is the product frame" in text
     assert "status:` to `onboarded" in text
     assert "not as a separate chore" in text
 
 
-def test_plan_format_names_decision_context(render, tmp_path):
+def test_plan_format_names_decision_context(render_ro):
     # a Tier 2+ plan names the records it read and any record it entails —
     # a prose duty judged at review, honestly labeled as ungated.
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/journal-state-plans.md").read_text()
     assert "decision context" in text
     assert "new or superseded record" in text
@@ -223,10 +223,10 @@ def test_plan_format_names_decision_context(render, tmp_path):
     assert "deliberately not gated fields" in " ".join(text.split())
 
 
-def test_decision_record_template_has_type_axis_and_intent_atomicity(render, tmp_path):
+def test_decision_record_template_has_type_axis_and_intent_atomicity(render_ro):
     # the generalized decision record must carry the Type axis and state that
     # Intent is exactly one value per record (the atomicity forcing function).
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/adr/template.md").read_text()
     assert "## Type" in text
     for t in ["architecture", "product", "process"]:
@@ -235,16 +235,16 @@ def test_decision_record_template_has_type_axis_and_intent_atomicity(render, tmp
     assert "split it" in text
 
 
-def test_decision_records_readme_generalized_and_token_kept(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_decision_records_readme_generalized_and_token_kept(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/adr/README.md").read_text()
     assert "Decision Records" in text
     assert "product" in text and "process" in text  # not architecture-only
     assert "ADR-NNNN" in text or "adr-NNNN" in text  # reference token preserved
 
 
-def test_mandatory_rules_required_headings(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_mandatory_rules_required_headings(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/mandatory-rules.md").read_text()
     for h in [
         "Verification before assertion",
@@ -257,16 +257,16 @@ def test_mandatory_rules_required_headings(render, tmp_path):
         assert h in text, h
 
 
-def test_risk_tiers_matrix(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_risk_tiers_matrix(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/risk-tiers.md").read_text()
     for t in ["Tier 0", "Tier 1", "Tier 2", "Tier 3"]:
         assert t in text, t
     assert "Tier 4" not in text, "scale collapsed to 0–3; Tier 4 must be gone"
 
 
-def test_start_here_guides_greenfield_and_brownfield(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_start_here_guides_greenfield_and_brownfield(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/start-here.md").read_text()
     for required in [
         "## First run",
@@ -284,12 +284,12 @@ def test_start_here_guides_greenfield_and_brownfield(render, tmp_path):
         assert required in text, required
 
 
-def test_start_here_stack_compass_covers_layers_and_proposal_mode(render, tmp_path):
+def test_start_here_stack_compass_covers_layers_and_proposal_mode(render_ro):
     # the tech dialogue must decompose the stack into the concrete layers and
     # instruct the LLM to propose confirmed options where the user has no
     # preference — otherwise proposals depend on the model's temperament, not
     # on the process.
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/start-here.md").read_text()
     for required in [
         # the stack layers
@@ -304,22 +304,22 @@ def test_start_here_stack_compass_covers_layers_and_proposal_mode(render, tmp_pa
         assert required in text, required
 
 
-def test_journal_state_plans_shards_journal_and_names_parallel_efforts(render, tmp_path):
+def test_journal_state_plans_shards_journal_and_names_parallel_efforts(render_ro):
     # the journal must be shardable per branch (the one shared-per-day working-memory
     # file otherwise conflicts under parallel efforts), and the serialized-integration
     # trade-off must be named so the rebase-and-re-gate cost is understood, not a surprise.
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/journal-state-plans.md").read_text()
     assert ".process-work/journal/<branch-slug>/YYYY-MM-DD.md" in text  # per-branch shard
     assert "## Parallel efforts" in text
     assert "serialized" in text.lower()  # integration is serialized by design
 
 
-def test_commits_doc_names_isolation_invariant_and_both_merge_routes(render, tmp_path):
+def test_commits_doc_names_isolation_invariant_and_both_merge_routes(render_ro):
     # branches are the default and hosted PR/MR merging is a first-class route;
     # a worktree is one isolation option, not a mandate — otherwise the doc is
     # unfollowable in environments with protected branches or fresh clones.
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     text = " ".join((out / "docs/process/commits.md").read_text().split())
     assert "feature branch" in text.lower()
     assert "worktree" in text.lower()             # still named as an option...
@@ -330,18 +330,18 @@ def test_commits_doc_names_isolation_invariant_and_both_merge_routes(render, tmp
     assert "one logical change per PR" in text    # squash-merge adaptation
 
 
-def test_adr_template_has_intent_axis(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_adr_template_has_intent_axis(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/adr/template.md").read_text()
     assert "## Intent" in text
     for v in ["keep", "change-planned", "tolerated"]:
         assert v in text, v
 
 
-def test_kernel_file_always_rendered(render, tmp_path):
+def test_kernel_file_always_rendered(render_ro):
     # SP34: the neutral kernel source must render even with no harness adapters,
     # so a brownfield skip-CLAUDE.md install can still obtain the kernel
-    out = render(tmp_path, {"project_name": "demo",
+    out = render_ro( {"project_name": "demo",
                             "harnesses": {"copilot": False, "agents_md": False}})
     k = out / "docs/process/kernel.md"
     assert k.is_file()
@@ -350,19 +350,19 @@ def test_kernel_file_always_rendered(render, tmp_path):
     assert "Mandatory rules" in text and "Tier routing" in text
 
 
-def test_verification_independence_tier1_is_self_check(render, tmp_path):
+def test_verification_independence_tier1_is_self_check(render_ro):
     # SP34: Tier 0-1 is the self-check band; Tier 2 is the first independent tier
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/verification-independence.md").read_text()
     assert "Tier 0–1" in text and "self-check" in text
     assert "Tier 2" in text and "read-only bundle" in text
 
 
-def test_anchor_lists_active_module_docs(render, tmp_path):
+def test_anchor_lists_active_module_docs(render_ro):
     # SP35: 8 of 12 module docs had no pointer anywhere — an agent discovered
     # binding rules only via CI failure. The anchor now lists exactly the active
     # modules' docs (render-time, zero-drift).
-    out = render(tmp_path, {"project_name": "demo",
+    out = render_ro( {"project_name": "demo",
                             "modules": {"feature_registry": True, "github_issues": True,
                                         "telemetry": True}})
     text = (out / "CLAUDE.md").read_text()
@@ -373,41 +373,41 @@ def test_anchor_lists_active_module_docs(render, tmp_path):
     assert "docs/process/modules/sbom.md" not in text
 
 
-def test_anchor_no_module_list_when_none_active(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_anchor_no_module_list_when_none_active(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "CLAUDE.md").read_text()
     assert "docs/process/modules/" not in text  # no empty list header
 
 
-def test_start_here_has_artifact_routing_table(render, tmp_path):
+def test_start_here_has_artifact_routing_table(render_ro):
     # SP35 / cold-start #12: a single which-artifact-when router
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/start-here.md").read_text()
     assert "## Which artifact when" in text
     for home in ["adr-NNNN", "PRODUCT.md", "STORY-NNNN", "inbox.md", "reviews/"]:
         assert home in text
 
 
-def test_start_here_names_mid_size_trap(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_start_here_names_mid_size_trap(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/start-here.md").read_text()
     assert "mid-size" in text
     assert "decision-records" in text and "product-frame" in text  # the 3 core gates
 
 
-def test_parallel_efforts_names_ssot_collisions(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_parallel_efforts_names_ssot_collisions(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/journal-state-plans.md").read_text()
     assert "Story-ID space" in text and "duplicate-id check fails" in text
     assert "PRODUCT.md" in text and "auto-merges" in text
     assert "Campaign parent" in text
 
 
-def test_tier_banding_consistent_across_docs(render, tmp_path):
+def test_tier_banding_consistent_across_docs(render_ro):
     # SP34-review F1: risk-tiers.md's "Verification scales too" paragraph
     # contradicted verification-independence.md and the gate by still banding
     # Tier 1 with a fresh bundle review. Pin the SSOT-wide consistency.
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     rt = (out / "docs/process/risk-tiers.md").read_text()
     vi = (out / "docs/process/verification-independence.md").read_text()
     assert "Tier 1–2 a fresh process" not in rt
@@ -418,8 +418,8 @@ def test_tier_banding_consistent_across_docs(render, tmp_path):
 # --- SP51: state-of-the-art gap docs -----------------------------------------
 
 
-def test_testing_doc_carries_the_methodology(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_testing_doc_carries_the_methodology(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/testing.md").read_text()
     # shape, beyond-happy-path patterns, and the coverage honesty
     assert "Unit" in text and "Integration" in text and "end-to-end" in text.lower()
@@ -435,8 +435,8 @@ def test_testing_doc_carries_the_methodology(render, tmp_path):
     assert "testing.md" in checklist
 
 
-def test_e2e_evidence_is_risk_based_not_a_per_feature_count(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_e2e_evidence_is_risk_based_not_a_per_feature_count(render_ro):
+    out = render_ro( {"project_name": "demo"})
     testing = " ".join((out / "docs/process/testing.md").read_text().split())
     checklist = " ".join((out / "docs/process/review-checklist.md").read_text().split())
     # the rigid count is gone everywhere it was repeated
@@ -454,8 +454,8 @@ def test_e2e_evidence_is_risk_based_not_a_per_feature_count(render, tmp_path):
     assert "a contract already covered needs no duplicate E2E test" in checklist
 
 
-def test_bound_review_and_fresh_checkout_contracts_render(render, tmp_path):
-    out = render(tmp_path, {"project_name": "d", "modules": {"git_hooks": True}})
+def test_bound_review_and_fresh_checkout_contracts_render(render_ro):
+    out = render_ro( {"project_name": "d", "modules": {"git_hooks": True}})
     verification = (out / "docs/process/verification-independence.md").read_text()
     journal = (out / "docs/process/journal-state-plans.md").read_text()
     workflow = (out / "docs/process/workflow.md").read_text()
@@ -492,8 +492,8 @@ def test_bound_review_and_fresh_checkout_contracts_render(render, tmp_path):
     assert "governance-only" not in active_routing
 
 
-def test_releases_doc_carries_the_ritual(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_releases_doc_carries_the_ritual(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/releases.md").read_text()
     assert "MAJOR" in text and "MINOR" in text and "PATCH" in text
     assert "CHANGELOG.md" in text
@@ -516,9 +516,9 @@ def test_releases_doc_carries_the_ritual(render, tmp_path):
     assert "docs/process/releases.md" in commits
 
 
-def test_the_weekly_pass_weighs_the_process_share_against_its_limit(render, tmp_path):
+def test_the_weekly_pass_weighs_the_process_share_against_its_limit(render_ro):
     # v2.97 B5 (#416): the mandate's limit reaches the one action of the week
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     weekly = (out / "docs/process/improvement-weekly.md").read_text()
     inputs = " ".join(weekly.split("## Inputs", 1)[1].split("## Steps", 1)[0].split())
     assert "process_kpis.py share" in inputs and "process_kpis.py intake" in inputs
@@ -529,9 +529,9 @@ def test_the_weekly_pass_weighs_the_process_share_against_its_limit(render, tmp_
     assert "share" in seen and "weeks" in seen, seen
 
 
-def test_template_updates_go_by_the_cadence_and_required_at_once(render, tmp_path):
+def test_template_updates_go_by_the_cadence_and_required_at_once(render_ro):
     # v2.97 B6 (#415 AC-3/4): batch by the mandate's cadence, a [required] change at once
-    out = render(tmp_path, {"project_name": "demo", "harnesses": {"claude": True}})
+    out = render_ro( {"project_name": "demo", "harnesses": {"claude": True}})
     releases = " ".join((out / "docs/process/releases.md").read_text().split())
     when = releases.split("**When to update.**", 1)[1].split("**", 1)[0]
     assert "steering.kit_update_cadence_days" in when and "--dry-run" in when, when
@@ -542,8 +542,8 @@ def test_template_updates_go_by_the_cadence_and_required_at_once(render, tmp_pat
     assert "`[required]` change at once" in housekeeping, housekeeping
 
 
-def test_threat_question_at_tier3(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_threat_question_at_tier3(render_ro):
+    out = render_ro( {"project_name": "demo"})
     checklist = (out / "docs/process/review-checklist.md").read_text()
     assert "what could an attacker do" in checklist.lower()
     assert "trust boundary" in checklist
@@ -551,11 +551,11 @@ def test_threat_question_at_tier3(render, tmp_path):
     assert "what could an attacker do" in workflow.lower()
 
 
-def test_design_asks_the_failure_question_before_the_review_does(render, tmp_path):
+def test_design_asks_the_failure_question_before_the_review_does(render_ro):
     """Downstream blockers came from the draft more than from fixes (6 of 10), clustered on
     fail-open defaults, missing expiry and forbidden transitions — the design answers them
     where the risk calls for it, in sections that other work omits (no new form)."""
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     design = (out / "docs/process/design-template.md").read_text()
     assert "## Threat question (Tier 3)" not in design
     question = design.split("## Threat and failure question", 1)[1].split("\n## ", 1)[0]
@@ -580,12 +580,12 @@ def test_design_asks_the_failure_question_before_the_review_does(render, tmp_pat
     assert "Make illegal states unrepresentable" in craft
 
 
-def test_what_each_round_judges_has_one_owner_the_bundle_carries(render, tmp_path):
+def test_what_each_round_judges_has_one_owner_the_bundle_carries(render_ro):
     """Tier-3 work ran 3-7 rounds downstream, and blockers held back in round 1 or
     re-introduced by a fix each cost one — the rule lives once in
     verification-independence.md; /review points there and the bundle preamble
     carries the same words to the reviewer."""
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     vi = (out / "docs/process/verification-independence.md").read_text()
     rule = " ".join(vi.split("**What each round judges.**", 1)[1].split("\n\n", 1)[0].split())
     for phrase in ("Round 1 names every blocker, not the first — a blocker held back is a round",
@@ -605,10 +605,10 @@ def test_what_each_round_judges_has_one_owner_the_bundle_carries(render, tmp_pat
     assert "A `block` verdict always\nhas findings, so it always writes the report" in review
 
 
-def test_a_delta_is_a_reading_aid_at_every_tier(render, tmp_path):
+def test_a_delta_is_a_reading_aid_at_every_tier(render_ro):
     """v2.53: a Tier 3 delta needed an anchoring full round and a containment check of
     its files; both are gone — the verdict binds the whole branch either way."""
-    out = render(tmp_path, {"project_name": "demo", "modules": {"speckit": True}})
+    out = render_ro( {"project_name": "demo", "modules": {"speckit": True}})
     vi = (out / "docs/process/verification-independence.md").read_text()
     rule = " ".join(vi.split("**What each round judges.**", 1)[1].split("\n\n", 1)[0].split())
     assert "`DELTA_TOUCHES`" in rule and "ask" in rule and "full bundle" in rule
@@ -628,14 +628,14 @@ def test_a_delta_is_a_reading_aid_at_every_tier(render, tmp_path):
     assert "split along contracts into stacked plans (*phase-of*)" in plan
 
 
-def test_branch_lifetime_guidance(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_branch_lifetime_guidance(render_ro):
+    out = render_ro( {"project_name": "demo"})
     commits = (out / "docs/process/commits.md").read_text()
     assert "days, not weeks" in commits
 
 
-def test_platform_hygiene_in_onboarding_dor(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_platform_hygiene_in_onboarding_dor(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/start-here.md").read_text()
     assert "secret scanning" in text and "push protection" in text
     assert "Dependabot" in text
@@ -643,10 +643,10 @@ def test_platform_hygiene_in_onboarding_dor(render, tmp_path):
     assert "not hermetic gates" in text
 
 
-def test_workflow_carries_spike_path(render, tmp_path):
+def test_workflow_carries_spike_path(render_ro):
     # SP53: open-ended work has a named path — timeboxed, knowledge out,
     # never product code, follow-up re-enters the normal cycle
-    out = render(tmp_path, {"project_name": "d"})
+    out = render_ro( {"project_name": "d"})
     text = (out / "docs/process/workflow.md").read_text()
     assert "## Spike" in text
     assert "timebox" in text
@@ -654,8 +654,8 @@ def test_workflow_carries_spike_path(render, tmp_path):
     assert "re-enters through the normal cycle" in text
 
 
-def test_refute_scales_with_the_tier_and_checks_owner_first(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_refute_scales_with_the_tier_and_checks_owner_first(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/refute.md").read_text()
     # the scale: one row per tier, gate code at any tier
     for row in ("| 0 | none |", "| 1 | optional", "| 2 | no separate run: the review itself works "
@@ -680,11 +680,11 @@ def test_refute_scales_with_the_tier_and_checks_owner_first(render, tmp_path):
     assert "blocks at every tier" in text and "DECISION" in text
 
 
-def test_failure_catalog_is_the_one_home_of_the_edge_cases(render, tmp_path):
+def test_failure_catalog_is_the_one_home_of_the_edge_cases(render_ro):
     """Review clusters downstream (a second reader of a fact, fail-open defaults, missing
     expiry, replay parity) recurred because the classes lived only in the refuter's brief —
     one catalog that design, build, refute and review all point to, rendered in every profile."""
-    out = render(tmp_path, {"project_name": "demo", "modules": {"doc_drift_gate": True}})
+    out = render_ro( {"project_name": "demo", "modules": {"doc_drift_gate": True}})
     catalog = (out / "docs/process/failure-catalog.md").read_text()
     for cls in ("**Names:**", "**Git refs and deletion:**", "**Empty, missing, equal:**",
                 "**Rename, move, mode:**", "**Conflicts without markers:**", "**Filesystem:**",
@@ -706,12 +706,12 @@ def test_failure_catalog_is_the_one_home_of_the_edge_cases(render, tmp_path):
     r = subprocess.run([sys.executable, str(out / "scripts/process/check_doc_drift.py"), str(out)],
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
-    minimal = render(tmp_path / "min", {"project_name": "demo", "harnesses": {"claude": False}})
+    minimal = render_ro( {"project_name": "demo", "harnesses": {"claude": False}})
     assert (minimal / "docs/process/failure-catalog.md").is_file()
 
 
-def test_review_command_and_checklist_name_the_second_owner_block(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_review_command_and_checklist_name_the_second_owner_block(render_ro):
+    out = render_ro( {"project_name": "demo"})
     review = (out / ".claude/commands/review.md").read_text()
     assert "Attack before or within round 1, by tier" in review and "A second owner blocks" in review
     checklist = (out / "docs/process/review-checklist.md").read_text()
@@ -728,8 +728,8 @@ def test_review_command_and_checklist_name_the_second_owner_block(render, tmp_pa
     assert "where configured, a second-opinion review" in vi
 
 
-def test_execute_names_its_duties_before_pushed_and_testing_owns_the_own_conditions_rule(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_execute_names_its_duties_before_pushed_and_testing_owns_the_own_conditions_rule(render_ro):
+    out = render_ro( {"project_name": "demo"})
     execute = (out / ".claude/commands/execute.md").read_text()
     duties = execute.split("**Before you report `pushed`:**", 1)[1].split("\n\n", 1)[0]
     for duty in ("A contradiction is a question, not a note", "matches its planned inventory",
@@ -752,8 +752,8 @@ def test_execute_names_its_duties_before_pushed_and_testing_owns_the_own_conditi
     assert "question-unrouted" in tower and "decision_channel" in tower
 
 
-def test_round_economy_shows_an_exception_and_merge_residue_names_stacked_prs(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_round_economy_shows_an_exception_and_merge_residue_names_stacked_prs(render_ro):
+    out = render_ro( {"project_name": "demo"})
     review = (out / ".claude/commands/review.md").read_text()
     economy = review.split("Round economy", 1)[1]
     assert ('--exception "second lens attested after the fix landed"' in economy
@@ -763,9 +763,9 @@ def test_round_economy_shows_an_exception_and_merge_residue_names_stacked_prs(re
     assert "Retarget a PR stacked on the branch before deleting it" in merge
 
 
-def test_execute_exercises_named_host_preconditions_before_review(render, tmp_path):
+def test_execute_exercises_named_host_preconditions_before_review(render_ro):
     """Review rounds failed on credentials and fixtures nobody ran first; extended, no new duty item."""
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     execute = (out / ".claude/commands/execute.md").read_text()
     duties = execute.split("**Before you report `pushed`:**", 1)[1].split("\n\n", 1)[0]
     item3 = duties.split("\n3. ", 1)[1].split("\n4. ", 1)[0]
@@ -775,11 +775,11 @@ def test_execute_exercises_named_host_preconditions_before_review(render, tmp_pa
     assert "\n5. " not in duties
 
 
-def test_execute_reads_the_owner_and_callers_not_only_the_task_files(render, tmp_path):
+def test_execute_reads_the_owner_and_callers_not_only_the_task_files(render_ro):
     # the absolute "load only tasks.md plus the files that task names" hid the
     # existing owner (mandatory rule 4) — replaced by a targeted owner/caller
     # search that still forbids a full repository read and recursive specs/
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     execute = (out / ".claude/commands/execute.md").read_text()
     workflow = (out / "docs/process/workflow.md").read_text()
     assert "load only `tasks.md` plus the files that task names" not in execute
@@ -794,12 +794,12 @@ def test_execute_reads_the_owner_and_callers_not_only_the_task_files(render, tmp
         assert "Do not load `specs/` recursively." in flat
 
 
-def test_rename_remove_move_inventory_lives_in_plan_and_execute_only_compares(render, tmp_path):
+def test_rename_remove_move_inventory_lives_in_plan_and_execute_only_compares(render_ro):
     # the inventory moved from execute's "before pushed" into planning: the
     # affected duties are captured before code (worked move example) and
     # execute only compares the diff against them — no second inventory
     for speckit in (True, False):
-        out = render(tmp_path / str(speckit), {"project_name": "demo", "modules": {"speckit": speckit}})
+        out = render_ro( {"project_name": "demo", "modules": {"speckit": speckit}})
         plan = (out / ".claude/commands/plan.md").read_text()
         assert "A rename, removal or move is inventoried here, before any code" in plan
         for sink in ("callers", "rules", "IDs", "baselines", "docs", "registries"):
@@ -818,10 +818,10 @@ def test_rename_remove_move_inventory_lives_in_plan_and_execute_only_compares(re
         assert "A rename, removal or move is inventoried here, before code" in workflow
 
 
-def test_a_block_is_verified_before_it_counts(render, tmp_path):
+def test_a_block_is_verified_before_it_counts(render_ro):
     """v2.56: a third of downstream reviews blocked, some on paperwork; a block
     names its failure scenario and survives an independent scored check."""
-    out = render(tmp_path, {"project_name": "demo", "harnesses": {"claude": True}})
+    out = render_ro( {"project_name": "demo", "harnesses": {"claude": True}})
     vi = " ".join((out / "docs/process/verification-independence.md").read_text().split())
     assert "A block is verified before it counts" in vi and "Below 80" in vi
     assert "never runs through the change is pre-existing" in vi
@@ -832,16 +832,16 @@ def test_a_block_is_verified_before_it_counts(render, tmp_path):
     assert "names its failure scenario" in bundle and "below 80 of 100" in bundle
 
 
-def test_review_checklist_walks_silent_failures(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_review_checklist_walks_silent_failures(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/review-checklist.md").read_text()
     assert "## Silent failures" in text
     for probe in ("Catch blocks", "Fail open vs. closed", "Cleanup on the error path"):
         assert probe in text, probe
 
 
-def test_debug_and_brainstorm_methods_have_one_owner(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo", "harnesses": {"claude": True}})
+def test_debug_and_brainstorm_methods_have_one_owner(render_ro):
+    out = render_ro( {"project_name": "demo", "harnesses": {"claude": True}})
     workflow = " ".join((out / "docs/process/workflow.md").read_text().split())
     assert "A loop that goes red on this bug, before any theory." in workflow
     assert "ask them in rounds, not one at a time" in workflow
@@ -850,16 +850,16 @@ def test_debug_and_brainstorm_methods_have_one_owner(render, tmp_path):
     assert "Three to five" not in debug  # the method lives in workflow.md only
 
 
-def test_testing_names_tests_that_prove_nothing(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_testing_names_tests_that_prove_nothing(render_ro):
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/testing.md").read_text()
     assert "**Tautological:**" in text and "Mock only at the system's boundary" in text
 
 
-def test_testing_pins_the_lane_contract(render, tmp_path):
+def test_testing_pins_the_lane_contract(render_ro):
     # #184 → #206: the four project rules are shipped code now; the doc names
     # each piece and keeps what the data must get right
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     text = (out / "docs/process/testing.md").read_text()
     for piece in ("**One test path", "`docs/process/testing.local.json`", "`scripts/process/test_select.py",
                   "`scripts/process/pre_push.py`", "`scripts/process/lane.py`",
@@ -870,10 +870,10 @@ def test_testing_pins_the_lane_contract(render, tmp_path):
         assert (out / "scripts/process" / script).is_file(), script
 
 
-def test_the_tier_is_rechecked_and_value_changes_are_inventoried(render, tmp_path):
+def test_the_tier_is_rechecked_and_value_changes_are_inventoried(render_ro):
     # downstream: an under-tiered plan rewrote the only SSRF guard; an image tag
     # pinned in Makefile, tests and docs changed without a search for its readers
-    out = render(tmp_path, {"project_name": "demo", "modules": {}, "harnesses": {"claude": True}})
+    out = render_ro( {"project_name": "demo", "modules": {}, "harnesses": {"claude": True}})
     checklist = (out / "docs/process/review-checklist.md").read_text()
     assert "## Does the declared tier hold?" in checklist and "only place a boundary is" in checklist
     assert "run the search for the\n  old value yourself" in checklist
@@ -886,9 +886,9 @@ def test_the_tier_is_rechecked_and_value_changes_are_inventoried(render, tmp_pat
     assert "0. TIER" in (out / "docs/process/refute.md").read_text()
 
 
-def test_the_kenni_backport_lessons_are_pinned(render, tmp_path):
+def test_the_kenni_backport_lessons_are_pinned(render_ro):
     # v2.72 (#221, #226, #235): what a downstream project learned stays in the docs
-    out = render(tmp_path, {"project_name": "demo", "harnesses": {"claude": True}})
+    out = render_ro( {"project_name": "demo", "harnesses": {"claude": True}})
     docs = out / "docs/process"
     testing = (docs / "testing.md").read_text()
     for piece in ("Test lanes are a shared resource", "**Stages", "(`addopts`)", "PYTEST_XDIST_WORKER",
@@ -906,18 +906,18 @@ def test_the_kenni_backport_lessons_are_pinned(render, tmp_path):
     assert "--commit --with" in (commands / "review.md").read_text()
 
 
-def test_the_gates_workflow_cancels_superseded_runs_never_on_main(render, tmp_path):
+def test_the_gates_workflow_cancels_superseded_runs_never_on_main(render_ro):
     import yaml
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     wf = yaml.safe_load((out / ".github/workflows/process-gates.yml").read_text())
     assert wf["concurrency"] == {"group": "${{ github.workflow }}-${{ github.ref }}",
                                  "cancel-in-progress": "${{ github.ref != 'refs/heads/main' }}"}
 
 
-def test_each_packet_says_who_executes_it(render, tmp_path):
+def test_each_packet_says_who_executes_it(render_ro):
     # Kenni backport II (E2): the plan decides delegate | retain-context per packet,
     # /execute follows it and reports the mode; the tower keeps handoff apart from the model
-    out = render(tmp_path, {"project_name": "demo", "harnesses": {"claude": True}})
+    out = render_ro( {"project_name": "demo", "harnesses": {"claude": True}})
     commands = out / ".claude/commands"
     assert "`Execution: delegate | retain-context`" in (commands / "plan.md").read_text()
     execute = (commands / "execute.md").read_text()
@@ -930,7 +930,7 @@ def test_each_packet_says_who_executes_it(render, tmp_path):
                  "the narrow command that proves them", "red before its change and green after it",
                  "neither the parent plan's tier nor an infrastructure failure is one"):
         assert part in flat, part
-    prompt = " ".join(render(tmp_path / "copilot", {"project_name": "demo", "harnesses": {"copilot": True}})
+    prompt = " ".join(render_ro( {"project_name": "demo", "harnesses": {"copilot": True}})
                       .joinpath(".github/prompts/execute.prompt.md").read_text().split())
     assert "the paths it must not touch" in prompt and "red before and green after" in prompt
     assert "infrastructure failure is one" in " ".join((out / "docs/process/tower.md").read_text().split())
@@ -938,11 +938,11 @@ def test_each_packet_says_who_executes_it(render, tmp_path):
     assert "Execution: delegate | retain-context" in (out / "docs/process/workflow.md").read_text()
 
 
-def test_codex_workers_name_their_prerequisite_and_the_way_out(render, tmp_path):
+def test_codex_workers_name_their_prerequisite_and_the_way_out(render_ro):
     # Kenni backport II (E1, owner 2026-10-15): an installed, logged-in Codex CLI on the
     # host is a prerequisite; a Codex review attests through handoff; without Codex the
     # recorded way out holds
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     tower = (out / "docs/process/tower.md").read_text()
     assert "**Codex workers (`--harness codex`).** Prerequisite: an installed, logged-in" in tower
     assert "`dispatch.py handoff <branch>`" in tower and "**Without Codex.**" in tower
@@ -970,10 +970,10 @@ def _flat(path) -> str:
     return " ".join(path.read_text().split())
 
 
-def test_the_plan_brief_attacks_the_state_space_and_calibrates_severity(render, tmp_path):
+def test_the_plan_brief_attacks_the_state_space_and_calibrates_severity(render_ro):
     """#293: 39 % of the blocking findings downstream were plan gaps — states, windows and
     an open grammar handled by enumeration that the plan review never asked about."""
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     refute = (out / "docs/process/refute.md").read_text()
     brief = " ".join(refute.split("## Refuting a plan", 1)[1].split("\n## ", 1)[0].split())
     step = brief.split("STATE SPACE", 1)[1].split("Report each finding", 1)[0]
@@ -987,10 +987,10 @@ FIX_ROUND = ("sites: none — <reason>", "differential test", "300 production li
              "REPLAN work=<id> round=<r>: increment|rebuild — <reason>", "new plan review")
 
 
-def test_fixing_a_review_round_is_one_paragraph_in_every_execute_entry(render, tmp_path):
+def test_fixing_a_review_round_is_one_paragraph_in_every_execute_entry(render_ro):
     """#297 AC-1/2/3: a fix names its sibling sites and a class test, a shared function gets a
     differential test, a large pass goes in steps by failure class, a second block replans."""
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     workflow = _flat(out / "docs/process/workflow.md")
     execute = _flat(out / ".claude/commands/execute.md")
     for text in (workflow, execute):
@@ -1014,8 +1014,8 @@ def test_fixing_a_review_round_is_one_paragraph_in_every_execute_entry(render, t
         assert phrase in prompt, phrase
 
 
-def test_rule_4_names_replan_from_the_second_block_and_a_plan_review_after_a_rebuild(render, tmp_path):
-    out = render(tmp_path, {"project_name": "demo"})
+def test_rule_4_names_replan_from_the_second_block_and_a_plan_review_after_a_rebuild(render_ro):
+    out = render_ro( {"project_name": "demo"})
     line = "REPLAN work=<id> round=<r>: increment|rebuild — <reason>"
     rules = _flat(out / "docs/process/mandatory-rules.md")
     assert line in rules and "second blocked review round of a work" in rules
@@ -1028,10 +1028,10 @@ def test_rule_4_names_replan_from_the_second_block_and_a_plan_review_after_a_reb
         assert "REPLAN" in text and "rebuild" in text and "plan review" in text, rel
 
 
-def test_the_review_section_caps_the_loop_with_the_replan_of_execute(render, tmp_path):
+def test_the_review_section_caps_the_loop_with_the_replan_of_execute(render_ro):
     """Refute v2.77 F: the Review section named the old trigger ("the second block on one
     element") beside Execute's REPLAN from the work's second blocked round."""
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     workflow = _flat(out / "docs/process/workflow.md")
     review = workflow.split("## Review", 1)[1].split("\n## ", 1)[0]
     assert "second block on one element" not in review
@@ -1039,20 +1039,20 @@ def test_the_review_section_caps_the_loop_with_the_replan_of_execute(render, tmp
             "`REPLAN work=<id> round=<r>: increment|rebuild — <reason>` in the plan") in review
 
 
-def test_the_record_lists_that_ride_the_attestation_name_replan(render, tmp_path):
+def test_the_record_lists_that_ride_the_attestation_name_replan(render_ro):
     """Refute v2.77 F: `check_review.records_only` takes a REPLAN line as a record, so the
     lists of what may ride the attestation name it too."""
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     vi = _flat(out / "docs/process/verification-independence.md")
     assert "REFUTE, ROOT-CAUSE, REPLAN, REVIEW and dated DECISION lines" in vi
     assert "plan lines (REFUTE, ROOT-CAUSE, REPLAN, DECISION, skips)" in vi
 
 
-def test_the_fix_pass_rate_is_stated_as_measured(render, tmp_path):
+def test_the_fix_pass_rate_is_stated_as_measured(render_ro):
     """Refute v2.77 F: downstream, fix passes above 300 production lines drew a fix-induced
     blocker in 67–100 % of next rounds (n=13), six to nine findings in 46 %, ten or more in
     86 % — not "about half" tied to the 300 lines."""
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     rate = "in two of three next rounds or more"
     workflow = _flat(out / "docs/process/workflow.md")
     para = workflow.split("**Fixing a review round.**", 1)[1].split("## Review", 1)[0]
@@ -1063,9 +1063,9 @@ def test_the_fix_pass_rate_is_stated_as_measured(render, tmp_path):
         assert "about half the rounds" not in text
 
 
-def test_a_measured_regression_scores_100_and_gate_deltas_get_a_reviewer_with_tools(render, tmp_path):
+def test_a_measured_regression_scores_100_and_gate_deltas_get_a_reviewer_with_tools(render_ro):
     """#297 AC-4: a measured old/new difference is evidence, not a claim to score down."""
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     sentence = ("A measured old/new difference scores 100: the scorer may refute the measurement, "
                 "never lower the score.")
     vi = _flat(out / "docs/process/verification-independence.md")
@@ -1081,11 +1081,11 @@ TALLY = ("A wrong number or list in the plan that the work acts on (the count a 
          "an undecided behaviour.")
 
 
-def test_a_tally_the_work_acts_on_is_minor_in_every_carrier(render, tmp_path):
+def test_a_tally_the_work_acts_on_is_minor_in_every_carrier(render_ro):
     """#329: plan rounds blocked on counting errors. "What blocks" owns the rule, `/review` and
     the bundle preamble carry it word for word; a tally nothing acts on stays a `nit` — one
     class, one severity."""
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     vi = _flat(out / "docs/process/verification-independence.md")
     blocks = vi.split("**What blocks, and when the rounds stop.**", 1)[1].split("**A block is verified", 1)[0]
     review = _flat(out / ".claude/commands/review.md")
@@ -1110,9 +1110,9 @@ def test_a_tally_the_work_acts_on_is_minor_in_every_carrier(render, tmp_path):
         assert "`minor` with `action=fix`" not in text  # a reference, no second wording
 
 
-def test_the_catalog_names_a_decision_after_an_await_on_a_stale_snapshot(render, tmp_path):
+def test_the_catalog_names_a_decision_after_an_await_on_a_stale_snapshot(render_ro):
     """#293 AC-3: windows and races were the largest group of fix-induced blockers (15)."""
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     catalog = (out / "docs/process/failure-catalog.md").read_text()
     facts = catalog.split("## Facts and state", 1)[1].split("\n## ", 1)[0]
     entry = facts.split("**Decision after an await on a stale snapshot:**", 1)[1].split("\n- **", 1)[0]
@@ -1123,10 +1123,10 @@ def test_the_catalog_names_a_decision_after_an_await_on_a_stale_snapshot(render,
     assert "to_thread" in flat and "stale closure" in flat and "reentran" in flat
 
 
-def test_the_monthly_review_reads_the_baseline_before_tidy(render, tmp_path):
+def test_the_monthly_review_reads_the_baseline_before_tidy(render_ro):
     """tidy deletes older reports of closed works and compact_journal drops skip lines —
     the baseline runs first and its numbers go into the report."""
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     monthly = _flat(out / "docs/process/improvement-monthly.md")
     assert "process_kpis.py baseline" in monthly
     assert monthly.index("process_kpis.py baseline") < monthly.index("tidy.py --apply")
@@ -1135,13 +1135,13 @@ def test_the_monthly_review_reads_the_baseline_before_tidy(render, tmp_path):
 
 # --- v2.80 R: relief rules in the docs, advice only, no gate --------------------------
 
-def test_the_plan_advises_a_cut_by_size_and_at_the_stack_boundary(render, tmp_path):
+def test_the_plan_advises_a_cut_by_size_and_at_the_stack_boundary(render_ro):
     """R1/R2: downstream, works above 1,500 product lines needed three or more rounds in
     53 % (under 200: 10 %), work across stacks in 44 % (one stack: 18 %) — the plan checks
     the cut as advice; `size` measures whether it pays, where telemetry ships."""
-    full = render(tmp_path / "full", {"project_name": "demo",
+    full = render_ro( {"project_name": "demo",
                                       "modules": {"speckit": True, "telemetry": True}})
-    bare = render(tmp_path / "bare", {"project_name": "demo", "modules": {}})
+    bare = render_ro( {"project_name": "demo", "modules": {}})
     for out in (full, bare):
         plan = _flat(out / ".claude/commands/plan.md")
         assert "split along contracts into stacked plans (*phase-of*)" in plan
@@ -1156,11 +1156,11 @@ def test_the_plan_advises_a_cut_by_size_and_at_the_stack_boundary(render, tmp_pa
     assert "size`" not in _flat(bare / ".claude/commands/plan.md")  # no telemetry, no report
 
 
-def test_a_plan_cites_the_facts_it_builds_on_and_peer_statements_stay_assumptions(render, tmp_path):
+def test_a_plan_cites_the_facts_it_builds_on_and_peer_statements_stay_assumptions(render_ro):
     """#351: downstream, a plan was written before the contract was read and took a peer
     session's message as fact — three endpoints it planned were already in the contract.
     Rule 1 covered sub-agent summaries only, and `/plan` asked evidence of consumers only."""
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     rules = _flat(out / "docs/process/mandatory-rules.md")
     assert ("A statement from another agent session — a peer message, an agent-written issue "
             "comment, a hand-over — is `[assumption]` too, until checked against the artifact") in rules
@@ -1176,7 +1176,7 @@ def test_a_plan_cites_the_facts_it_builds_on_and_peer_statements_stay_assumption
             "contract contradicts it; otherwise a minor finding") in checklist
     assert "an unverified fact that holds is never a block" in checklist
     assert '(`workflow.md`, Plan, "Facts the plan builds on")' in checklist
-    bare = render(tmp_path / "bare", {"project_name": "demo", "harnesses": {"claude": False, "copilot": True}})
+    bare = render_ro( {"project_name": "demo", "harnesses": {"claude": False, "copilot": True}})
     for out_ in (out, bare):
         workflow = _flat(out_ / "docs/process/workflow.md")
         assert "**Facts the plan builds on carry their source.**" in workflow
@@ -1186,12 +1186,12 @@ def test_a_plan_cites_the_facts_it_builds_on_and_peer_statements_stay_assumption
         assert "The executor writes and runs the new red/green test." in workflow
 
 
-def test_an_open_approach_is_a_spike_first_in_plan_and_brainstorm(render, tmp_path):
+def test_an_open_approach_is_a_spike_first_in_plan_and_brainstorm(render_ro):
     """R5: churn on files that no longer exist was a quarter of the product churn downstream —
     the spike path existed (workflow.md) but nothing pointed to it when the approach was open."""
-    full = render(tmp_path / "full", {"project_name": "demo",
+    full = render_ro( {"project_name": "demo",
                                       "modules": {"speckit": True, "telemetry": True}})
-    bare = render(tmp_path / "bare", {"project_name": "demo", "modules": {}})
+    bare = render_ro( {"project_name": "demo", "modules": {}})
     for out in (full, bare):
         assert "Spike code is throwaway" in _flat(out / "docs/process/workflow.md")
         for command in ("plan.md", "brainstorm.md"):
@@ -1200,11 +1200,11 @@ def test_an_open_approach_is_a_spike_first_in_plan_and_brainstorm(render, tmp_pa
             assert "no review, no merge" in text, command
 
 
-def test_the_rule_budget_asks_for_yield_and_eight_covered_weeks(render, tmp_path):
+def test_the_rule_budget_asks_for_yield_and_eight_covered_weeks(render_ro):
     """R4: every rule costs in every work; removal is argued from eight covered, triaged
     weeks of events — a thin log answers "unknown", never "candidate"."""
     from pathlib import Path
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     opt = _flat(out / "docs/process/optimization.md")
     budget = opt.split("**The rule budget.**", 1)[1].split(" - **", 1)[0]
     for phrase in ("Every rule costs in every work", "names its expected yield",
@@ -1221,10 +1221,10 @@ def test_the_rule_budget_asks_for_yield_and_eight_covered_weeks(render, tmp_path
         assert phrase in rule, phrase
 
 
-def test_the_plan_runs_the_gates_before_its_review_bundle(render, tmp_path):
+def test_the_plan_runs_the_gates_before_its_review_bundle(render_ro):
     """v2.94 C3: the plan-review bundle runs no preflight; the gates run after the plan
     commit and before the bundle, so a red plan-structure costs no second plan round."""
-    out = render(tmp_path, {"project_name": "demo", "harnesses": {"claude": True, "copilot": True}})
+    out = render_ro( {"project_name": "demo", "harnesses": {"claude": True, "copilot": True}})
     plan = _flat(out / ".claude/commands/plan.md")
     review = plan.split("**A plan is reviewed before `planned` (Tier 2+).**", 1)[1]
     assert review.index("gate_runner.py") < review.index("make_review_bundle.py --plan"), review[:400]
@@ -1264,11 +1264,11 @@ def test_every_template_change_is_reviewed_with_a_regression_lens():
 
 # --- v2.99 G6/G7: a pre-existing finding below the threshold; the steward's start (#421, #420)
 
-def test_refute_owns_when_a_pre_existing_finding_becomes_an_issue(render, tmp_path):
+def test_refute_owns_when_a_pre_existing_finding_becomes_an_issue(render_ro):
     """#421: "every pre-existing finding is an issue" filed defects nobody would hit.
     refute.md owns the threshold; below it the finding is a named residual in the REFUTE
     line's summary, and the two places that repeated the old rule point here."""
-    out = render(tmp_path, {"project_name": "demo", "modules": {"github_issues": True}})
+    out = render_ro( {"project_name": "demo", "modules": {"github_issues": True}})
     findings = " ".join((out / "docs/process/refute.md").read_text()
                         .split("## What happens with the findings", 1)[1].split("\n## ", 1)[0].split())
     assert ("A PRE-EXISTING finding becomes an issue when it (a) breaks an acceptance criterion "
@@ -1300,12 +1300,12 @@ def test_refute_owns_when_a_pre_existing_finding_becomes_an_issue(render, tmp_pa
 _START = re.compile(r"`([^`]*dispatch\.py start --issue[^`]*)`")
 
 
-def test_every_start_example_names_the_track(render, tmp_path):
+def test_every_start_example_names_the_track(render_ro):
     """#420: with `steering.tracks` set, a first start without `--track` is refused, and the
     steward's one runnable example had none. Every `dispatch.py start --issue` in the template's
     commands and docs names it — a synopsis (`--phase a|b`) lists `[--track <name>]`, an example
     names `--track`, and an optional one says when it is required. Wrapped lines are joined."""
-    out = render(tmp_path, {"project_name": "demo",
+    out = render_ro( {"project_name": "demo",
                             "harnesses": {"claude": True, "copilot": True, "agents_md": True}})
     docs = [p for p in out.rglob("*.md")
             if p.relative_to(out).parts[0] in ("docs", ".claude", ".github") or p.name == "AGENTS.md"]
@@ -1347,11 +1347,11 @@ _TIER_QUESTIONS = (
 )
 
 
-def test_the_hardening_exception_is_one_paragraph_with_its_limits(render, tmp_path):
+def test_the_hardening_exception_is_one_paragraph_with_its_limits(render_ro):
     """#434: a consolidation behind intact guards sat two days at Tier 3 downstream. One
     exception lets it be Tier 2 — security surface only, three conditions, the exclusions
     (the only enforcement point, gate code) and a floor at Tier 2; nothing else moves."""
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     raw = (out / "docs/process/risk-tiers.md").read_text()
     for kept in _TIER_TABLE + _TIER_QUESTIONS:  # table and the four questions unchanged
         assert kept in raw, kept
@@ -1398,11 +1398,11 @@ def test_the_hardening_exception_is_one_paragraph_with_its_limits(render, tmp_pa
 _FRAME = "\"The report frames the findings\""
 
 
-def test_the_report_states_the_contract_and_keeps_process_ideas_apart(render, tmp_path):
+def test_the_report_states_the_contract_and_keeps_process_ideas_apart(render_ro):
     """#436: a review judged findings without the promise they break, and applied its own
     process ideas after the verification. The checklist (bundled, so a dispatched reviewer
     reads it too) owns both rules — in its opening, which no section map leaves out."""
-    out = render(tmp_path, {"project_name": "demo",
+    out = render_ro( {"project_name": "demo",
                             "harnesses": {"claude": True, "copilot": True}})
     raw = (out / "docs/process/review-checklist.md").read_text()
     opening = " ".join(raw.split("\n## ", 1)[0].split())  # the part every bundle keeps
@@ -1418,10 +1418,10 @@ def test_the_report_states_the_contract_and_keeps_process_ideas_apart(render, tm
         assert "feature contract" in text and "process ideas" in text, adapter
 
 
-def test_every_carried_field_reaches_a_named_terminal_state(render, tmp_path):
+def test_every_carried_field_reaches_a_named_terminal_state(render_ro):
     """#436: the terminal-state question had no vocabulary and no table, so a field that
     stopped half-way passed. The existing bullet keeps its scope and gains both."""
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     completeness = _flat(out / "docs/process/review-checklist.md").split("## Completeness", 1)[1]
     bullet = completeness.split("Does every new field, value, or side-effect reach its **terminal state**", 1)[1]
     bullet = bullet.split(" - ", 1)[0]
@@ -1434,10 +1434,10 @@ def test_every_carried_field_reaches_a_named_terminal_state(render, tmp_path):
     assert "deliberately dropped" not in bullet  # the old open list is gone
 
 
-def test_follow_up_issues_are_grouped_by_cause_in_one_owner(render, tmp_path):
+def test_follow_up_issues_are_grouped_by_cause_in_one_owner(render_ro):
     """#436: one issue per finding split one cause over several issues. refute.md owns the
     grouping; the github-issues module only points there."""
-    out = render(tmp_path, {"project_name": "demo", "modules": {"github_issues": True}})
+    out = render_ro( {"project_name": "demo", "modules": {"github_issues": True}})
     findings = " ".join((out / "docs/process/refute.md").read_text()
                         .split("## What happens with the findings", 1)[1].split("\n## ", 1)[0].split())
     assert "Follow-up issues are grouped by cause: one issue per cause, which it names once" in findings
@@ -1450,11 +1450,11 @@ def test_follow_up_issues_are_grouped_by_cause_in_one_owner(render, tmp_path):
     assert "not one issue per finding" not in module  # a pointer, not a copy
 
 
-def test_p15_static_guard_closed_bypass_list_is_synced_across_docs_and_bundle(render, tmp_path):
+def test_p15_static_guard_closed_bypass_list_is_synced_across_docs_and_bundle(render_ro):
     """P1.5 (#449 AC-2, AC-3): static/structural guard closed bypass list and no hypothetical
     future-edit blockers stay synchronized across verification-independence.md, review-checklist.md,
     .claude/commands/review.md and make_review_bundle.py:BLOCK_RULE."""
-    out = render(tmp_path, {"project_name": "demo"})
+    out = render_ro( {"project_name": "demo"})
     vi = _flat(out / "docs/process/verification-independence.md")
     checklist = _flat(out / "docs/process/review-checklist.md")
     review = _flat(out / ".claude/commands/review.md")
@@ -1467,11 +1467,11 @@ def test_p15_static_guard_closed_bypass_list_is_synced_across_docs_and_bundle(re
         assert "never a block" in text, name
 
 
-def test_p25_model_policy_comments_stay_lean_and_review_model_docs_match_bundle(render, tmp_path):
+def test_p25_model_policy_comments_stay_lean_and_review_model_docs_match_bundle(render_ro):
     """P2.5: model-policy*.json comments stay compact (>70% smaller than the 11.5 KB bloat)
     while keeping Claude Code transcript guidance, and REVIEW `model=` docs consistently
     ask for the concrete model id."""
-    out = render(tmp_path, {"project_name": "demo",
+    out = render_ro( {"project_name": "demo",
                             "harnesses": {"claude": True, "copilot": True}})
     mp = out / "docs/process/model-policy.json"
     mp_codex = out / "docs/process/model-policy.codex.json"
@@ -1485,11 +1485,11 @@ def test_p25_model_policy_comments_stay_lean_and_review_model_docs_match_bundle(
         assert "model=same" not in text, rel
 
 
-def test_v2107_partner_steward_profile_and_autopilot_docs(render, tmp_path):
+def test_v2107_partner_steward_profile_and_autopilot_docs(render_ro):
     """v2.107: Partner-Steward profile preserves the non-implementing boundary while
     documenting ideation/draft subagents, exception watch with `failed`, autopilot,
     warm builds, fix cells, and REPLAN rebuild enforcement."""
-    out = render(tmp_path, {"project_name": "demo", "harnesses": {"claude": True}})
+    out = render_ro( {"project_name": "demo", "harnesses": {"claude": True}})
     steward = (out / ".claude/commands/steward.md").read_text()
     assert "## Partner & ideation" in steward
     assert "never implement product code" in " ".join(steward.split()).lower()
@@ -1502,9 +1502,9 @@ def test_v2107_partner_steward_profile_and_autopilot_docs(render, tmp_path):
     assert "--phase build" in tower and "fix" in tower and "REPLAN" in tower
 
 
-def test_v2108_tower_ui_rendered_and_documented(render, tmp_path):
+def test_v2108_tower_ui_rendered_and_documented(render_ro):
     """v2.108: minimalist LAN tower_ui.py renders alongside tower.py and is documented in tower.md."""
-    out = render(tmp_path, {"project_name": "demo", "harnesses": {"claude": True}})
+    out = render_ro( {"project_name": "demo", "harnesses": {"claude": True}})
     ui_script = out / "scripts/process/tower_ui.py"
     assert ui_script.is_file()
     tower = (out / "docs/process/tower.md").read_text()
@@ -1513,11 +1513,11 @@ def test_v2108_tower_ui_rendered_and_documented(render, tmp_path):
     assert "TOWER_UI_TOKEN" in tower and "--read-only" in tower and "no TLS" in tower
 
 
-def test_v2109_tier2_light_notation_track_refs_and_ui_hygiene_docs(render, tmp_path):
+def test_v2109_tier2_light_notation_track_refs_and_ui_hygiene_docs(render_ro):
     """v2.109: Tier-2-Light skip notation uses canonical `work=<id>-plan: tier-2-light`
     across risk-tiers.md, tower.md, and plan.md; tower.md documents `track_refs`;
     testing.md documents opt-in `ui-hygiene.local.json` and arming `ui-check`."""
-    out = render(tmp_path, {"project_name": "demo", "harnesses": {"claude": True}})
+    out = render_ro( {"project_name": "demo", "harnesses": {"claude": True}})
     rt = (out / "docs/process/risk-tiers.md").read_text()
     tower = (out / "docs/process/tower.md").read_text()
     plan_cmd = (out / ".claude/commands/plan.md").read_text()
@@ -1532,4 +1532,36 @@ def test_v2109_tier2_light_notation_track_refs_and_ui_hygiene_docs(render, tmp_p
     assert "gate_modes.py restore ui-check" in testing
 
 
+def test_dor_dod_doc_and_ears_catalog(render_ro):
+    out = render_ro({"project_name": "d", "modules": {}})
+    dod = out / "docs/process/definition-of-ready-and-done.md"
+    assert dod.is_file()
+    text = dod.read_text(encoding="utf-8")
+    assert "Definition of Ready" in text and "Definition of Done" in text
+    assert "always evaluated" in text and "documented, justified deviation" in text
+    assert "Amending these checklists" in text
+    assert "project-onboarding" in text.replace("project onboarding", "project-onboarding")
+    for pat in ("Ubiquitous", "Event-driven", "State-driven",
+                "Unwanted behaviour", "Optional feature"):
+        assert pat in text, pat
+    assert "While <state>" in text and "If <undesired condition>" in text
+    ref = "definition-of-ready-and-done.md"
+    for rel in ("workflow.md", "mandatory-rules.md", "review-checklist.md", "start-here.md"):
+        assert ref in (out / "docs/process" / rel).read_text(encoding="utf-8"), rel
+    assert "Definition of ready (project onboarding)" in (out / "docs/process/start-here.md").read_text(encoding="utf-8")
 
+
+def test_template_spine_answers_and_process_work(render_ro):
+    out = render_ro({"project_name": "demo"})
+    answers = (out / ".copier-answers.yml").read_text()
+    assert "_src_path" in answers and "harnesses" in answers
+    for excluded in ("copier.yml", "tests", "docs/design"):
+        assert not (out / excluded).exists(), excluded
+    for rel in (
+        "docs/process/mandatory-rules.md",
+        ".process-work/README.md",
+        ".process-work/journal/.gitkeep",
+        ".process-work/plans/.gitkeep",
+        ".process-work/state/.gitkeep",
+    ):
+        assert (out / rel).is_file(), rel

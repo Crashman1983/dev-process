@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.110.0 — Fast CI test harness, shared git/render caching & Spec Kit lint cleanup
+
+First wave of the `dev-process` simplification pass: fixes six `F541` lint defects in `scripts/process/check_speckit.py` (now covered together with `sbom` in rendered-script linting) and overhauls the template repository's test harness with a cross-worker shared Copier/git cache, in-process validation and `worksteal` parallelism so subsequent cleanup waves verify in minutes instead of ~20–24 minutes.
+
 ## v2.109.0 — Component-based UI hygiene, `track_refs`, consumer blast radius & Tier-2-Light alignment
 
 Frontend teams building single-owner component libraries and design-token systems can now opt into lightweight, deterministic diff checks via `docs/process/ui-hygiene.local.json` (zero output when absent): even on fast Tier 1 branches, `ui-check` flags newly added raw color literals outside token files, blocks unreviewed raw HTML sinks (`dangerouslySetInnerHTML`, `.innerHTML`, etc.), requires new shared primitives to be registered in your component catalog, and can require a Tier 2+ plan when shared primitives or tokens change, while `make_review_bundle.py` automatically reports static consumer blast-radius counts for modified primitives. Projects can also attach default design references per track via `track_refs` in `model-policy.local.json` (auto-merged for non-review workers, never for reviewers), Tier-2-Light plans using `skipped plan-review work=<id>-plan: tier-2-light, ...` now flow cleanly through `dispatch.py chain` without weakening Tier 3, `REPLAN … rebuild`, or gate-code guards, and Tier 0 vs Tier 1 is sharpened so any observable behavior change gets a test.

@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 import sys
 
+from _helpers import init_repo
+
 sys.dont_write_bytecode = True
 
 
@@ -18,11 +20,7 @@ def _git(root, *args, **kw):
 
 def _repo(render, tmp_path, modules=None):
     out = render(tmp_path, {"project_name": "d", **({"modules": modules} if modules else {})})
-    _git(out, "init", "-q", "-b", "main")
-    _git(out, "config", "user.email", "t@t")
-    _git(out, "config", "user.name", "t")
-    _git(out, "add", "-A")
-    _git(out, "commit", "-q", "-m", "base")
+    init_repo(out)
     _git(out, "checkout", "-q", "-b", "feature")
     (out / ".process-work/plans").mkdir(parents=True, exist_ok=True)
     (out / ".process-work/plans/2026-09-10-widget.md").write_text(PLAN)

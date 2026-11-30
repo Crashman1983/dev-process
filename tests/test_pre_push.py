@@ -59,11 +59,8 @@ def project(render, tmp_path):
     _write(out, "app/code.py", "x = 1\n")
     _write(out, "app_tests/test_code.py", "def test_x(): pass\n")
     git = lambda *a, **k: _git(out, tmp_path, *a, **k)  # noqa: E731
-    git("init", "-q", "-b", "main")
-    git("config", "user.email", "t@t")
-    git("config", "user.name", "t")
-    git("add", "-A")
-    git("commit", "-q", "-m", "base")
+    from _helpers import init_repo
+    init_repo(out)
     git("remote", "add", "origin", str(bare))
     git("push", "-q", "--no-verify", "origin", "main")
     git("checkout", "-q", "-b", "feature")

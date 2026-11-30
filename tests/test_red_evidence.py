@@ -14,13 +14,10 @@ def _git(root: Path, *args: str) -> str:
 
 def _repo(render, tmp_path) -> tuple[Path, str]:
     """A repo with a bug committed (the ref before the fix), then the fix and its test."""
+    from _helpers import init_repo
     out = render(tmp_path, {"project_name": "d", "modules": {}})
-    _git(out, "init", "-q", "-b", "main")
-    _git(out, "config", "user.email", "t@t")
-    _git(out, "config", "user.name", "t")
     (out / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
-    _git(out, "add", "-A")
-    _git(out, "commit", "-q", "-m", "base")
+    init_repo(out)
     before = _git(out, "rev-parse", "HEAD")
     _git(out, "checkout", "-q", "-b", "7-fix")
     (out / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")

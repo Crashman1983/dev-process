@@ -1,10 +1,20 @@
+import contextlib
+import hashlib
 import json
+import os
 import shutil
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import copier
 import pytest
+
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+import _helpers  # noqa: E402
 
 # a test that loads a gate straight from template/ (test_review._cr) triggers lazy imports
 # later, outside its own guard — a __pycache__ there rides along into every render
@@ -12,71 +22,204 @@ sys.dont_write_bytecode = True
 
 REPO = Path(__file__).resolve().parent.parent  # holds copier.yml + template/
 
+_BASE_DEFAULTS = {
+    "harnesses": {"claude": True, "copilot": False, "agents_md": False},
+    "modules": {
+        "speckit": False, "doc_drift_gate": False, "arch_onboarding": False,
+        "feature_registry": False, "github_issues": False, "contracts": False,
+        "git_hooks": False, "security_floor": False, "sbom": False,
+        "telemetry": False, "arch_docs": False, "github_master": False,
+        "design_contracts": False,
+    },
+    "ci": {"github": True},
+}
+
+
+def _merge_data(data: dict) -> dict:
+    # merge partial harnesses/modules/ci dicts over the defaults — a test passing
+    # {"copilot": True} keeps claude on, matching the old `| default(true)`
+    # semantics that lived in the (Windows-hostile) template path names
+    full = {k: dict(v) for k, v in _BASE_DEFAULTS.items()}
+    rest = dict(data)
+    for key in ("harnesses", "modules", "ci"):
+        if key in rest:
+            full[key] = {**full[key], **rest.pop(key)}
+    full.update(rest)
+    return full
+
+
+def _copy(src: Path, dst: Path, data: dict, **kwargs) -> Path:
+    copier.run_copy(str(src), str(dst), data=_merge_data(data),
+                    defaults=True, unsafe=True, quiet=True, **kwargs)
+    return dst
+
+
+@contextlib.contextmanager
+def _dir_lock(lock_path: Path):
+    """Cross-platform atomic directory lock (POSIX + Windows) for cross-worker caching."""
+    deadline = time.monotonic() + 180.0
+    while True:
+        try:
+            lock_path.mkdir()
+            break
+        except FileExistsError:
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"timed out waiting for render cache lock {lock_path}")
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        try:
+            lock_path.rmdir()
+        except OSError:
+            pass
+
+
+def _shared_cache_root(tmp_path_factory) -> Path:
+    base = tmp_path_factory.getbasetemp()
+    # Under pytest-xdist each worker gets `<basetemp>/popen-gwN`; share `<basetemp>` across workers.
+    root = base.parent if os.environ.get("PYTEST_XDIST_WORKER") else base
+    cache = root / "_render_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    return cache
+
 
 @pytest.fixture(scope="session")
-def _template_src(tmp_path_factory):
+def _cache_root(tmp_path_factory) -> Path:
+    return _shared_cache_root(tmp_path_factory)
+
+
+@pytest.fixture(scope="session")
+def _template_src(_cache_root: Path) -> Path:
     # Render from a git-free snapshot of the template so copier copies the
     # working tree directly: deterministic and inclusive of files added since
     # the last release tag. Rendering straight from the git repo would pin to
     # that tag, hiding any template file committed (or still uncommitted)
     # after it — which would make every new module untestable.
-    snap = tmp_path_factory.mktemp("template-src")
-    shutil.copy2(REPO / "copier.yml", snap / "copier.yml")
-    shutil.copytree(REPO / "template", snap / "template")
+    snap = _cache_root / "template-src"
+    ready = _cache_root / "template-src.ready"
+    if ready.exists():
+        return snap
+    with _dir_lock(_cache_root / "template-src.lock"):
+        if not ready.exists():
+            staging = _cache_root / f".tmp-src-{os.getpid()}"
+            shutil.rmtree(staging, ignore_errors=True)
+            staging.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO / "copier.yml", staging / "copier.yml")
+            shutil.copytree(REPO / "template", staging / "template")
+            shutil.rmtree(snap, ignore_errors=True)
+            staging.rename(snap)
+            ready.write_text("1", encoding="utf-8")
     return snap
 
 
-def _copy(src: Path, dst: Path, data: dict, **kwargs) -> Path:
-    full = {
-        "harnesses": {"claude": True, "copilot": False, "agents_md": False},
-        "modules": {"speckit": False, "doc_drift_gate": False, "arch_onboarding": False, "feature_registry": False, "github_issues": False, "contracts": False, "git_hooks": False, "security_floor": False, "sbom": False, "telemetry": False, "arch_docs": False, "github_master": False, "design_contracts": False},
-        "ci": {"github": True},
-    }
-    # merge partial harnesses/modules dicts over the defaults — a test passing
-    # {"copilot": True} keeps claude on, matching the old `| default(true)`
-    # semantics that lived in the (Windows-hostile) template path names
-    data = dict(data)
-    for key in ("harnesses", "modules", "ci"):
-        if key in data:
-            full[key] = {**full[key], **data.pop(key)}
-    full.update(data)
-    copier.run_copy(str(src), str(dst), data=full, defaults=True, unsafe=True, quiet=True, **kwargs)
-    return dst
-
-
 @pytest.fixture(scope="session")
-def _rendered(_template_src, tmp_path_factory):
-    """Render each distinct answer set once per session and hand out copies.
+def _rendered(_template_src: Path, _cache_root: Path):
+    """Render each distinct normalized answer set once across all workers and hand out copies.
 
     A render costs ~1.5s of fixed copier startup (parse copier.yml, build the
     Jinja environment, walk the template) no matter how small the result is,
-    and the suite asks for one per test. Copying an already-rendered tree is
-    ~13x cheaper, so the answers — not the test — decide when work happens.
-    Every caller still gets its own writable tree; the cached one is never
-    handed out.
+    and the suite asks for one per test. Normalizing defaults before hashing and
+    sharing the cache across xdist workers avoids redundant renders completely.
     """
-    root = tmp_path_factory.mktemp("rendered")
     store: dict[str, Path] = {}
 
     def _get(raw: bool, data: dict, kwargs: dict) -> Path:
-        key = json.dumps([raw, data, kwargs], sort_keys=True, default=repr)
-        if key not in store:
-            src = root / f"r{len(store)}"
-            if raw:
-                copier.run_copy(str(_template_src), str(src), data=data,
-                                defaults=True, unsafe=True, quiet=True, **kwargs)
-            else:
-                _copy(_template_src, src, data, **kwargs)
-            store[key] = src
-        return store[key]
+        norm = data if raw else _merge_data(data)
+        key = json.dumps([raw, norm, kwargs], sort_keys=True, default=repr)
+        cached = store.get(key)
+        if cached is not None:
+            return cached
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+        target = _cache_root / f"r-{digest}"
+        ready = _cache_root / f"r-{digest}.ready"
+        if not ready.exists():
+            with _dir_lock(_cache_root / f"r-{digest}.lock"):
+                if not ready.exists():
+                    staging = _cache_root / f".tmp-r-{digest}-{os.getpid()}"
+                    shutil.rmtree(staging, ignore_errors=True)
+                    copier.run_copy(str(_template_src), str(staging), data=norm,
+                                    defaults=True, unsafe=True, quiet=True, **kwargs)
+                    shutil.rmtree(target, ignore_errors=True)
+                    staging.rename(target)
+                    ready.write_text("1", encoding="utf-8")
+        store[key] = target
+        return target
 
     return _get
+
+
+@pytest.fixture(scope="session")
+def _rendered_git(_rendered, _cache_root: Path):
+    """Cache a pre-initialized git repo (branch + initial commit) per answer set."""
+    store: dict[str, Path] = {}
+
+    def _get(raw: bool, data: dict, kwargs: dict, branch: str = "main", message: str = "base") -> Path:
+        norm = data if raw else _merge_data(data)
+        key = json.dumps([raw, norm, kwargs, branch, message], sort_keys=True, default=repr)
+        cached = store.get(key)
+        if cached is not None:
+            return cached
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+        target = _cache_root / f"g-{digest}"
+        ready = _cache_root / f"g-{digest}.ready"
+        if not ready.exists():
+            src = _rendered(raw, data, kwargs)
+            with _dir_lock(_cache_root / f"g-{digest}.lock"):
+                if not ready.exists():
+                    staging = _cache_root / f".tmp-g-{digest}-{os.getpid()}"
+                    shutil.rmtree(staging, ignore_errors=True)
+                    shutil.copytree(src, staging, symlinks=True)
+                    for cmd in (
+                        ("init", "-q", "-b", branch),
+                        ("config", "user.email", "t@t"),
+                        ("config", "user.name", "t"),
+                        ("add", "-A"),
+                        ("commit", "-q", "-m", message),
+                    ):
+                        subprocess.run(["git", *cmd], cwd=staging, check=True,
+                                       capture_output=True, text=True)
+                    shutil.rmtree(target, ignore_errors=True)
+                    staging.rename(target)
+                    ready.write_text("1", encoding="utf-8")
+        store[key] = target
+        return target
+
+    return _get
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _bind_git_cache(_rendered_git):
+    _helpers._GIT_CACHE_FN = _rendered_git
+
+
+@pytest.fixture(scope="session")
+def render_ro(_rendered):
+    """Return the cached read-only rendered tree directly (zero copytree).
+    Callers MUST NOT mutate anything inside the returned path."""
+    def _f(data: dict, *, raw: bool = False, **kwargs) -> Path:
+        return _rendered(raw, data, kwargs)
+
+    return _f
 
 
 @pytest.fixture
 def render(_rendered):
     def _f(dst: Path, data: dict, **kwargs) -> Path:
         shutil.copytree(_rendered(False, data, kwargs), dst, dirs_exist_ok=True)
+        _helpers._RENDER_ORIGINS[dst.resolve()] = (False, data, kwargs)
+        return dst
+
+    return _f
+
+
+@pytest.fixture
+def render_git(_rendered_git):
+    """Copy a cached pre-initialized git repo (with initial commit) into `dst`."""
+    def _f(dst: Path, data: dict, *, raw: bool = False, branch: str = "main",
+           message: str = "base", **kwargs) -> Path:
+        src = _rendered_git(raw, data, kwargs, branch=branch, message=message)
+        shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
         return dst
 
     return _f
@@ -89,6 +232,7 @@ def render_raw(_rendered):
 
     def _f(dst: Path, data: dict, **kwargs) -> Path:
         shutil.copytree(_rendered(True, data, kwargs), dst, dirs_exist_ok=True)
+        _helpers._RENDER_ORIGINS[dst.resolve()] = (True, data, kwargs)
         return dst
 
     return _f

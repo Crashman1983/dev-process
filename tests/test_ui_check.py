@@ -56,11 +56,8 @@ def project(render, tmp_path):
     _write(out, "docs/process/testing.local.json", json.dumps({"areas": {"ui": ["app/ui/**"]}}))
     _write(out, "docs/design/rules.md", "# rules\n")
     _write(out, "server/api.py")
-    _git(out, "init", "-q", "-b", "main")
-    _git(out, "config", "user.email", "t@t")
-    _git(out, "config", "user.name", "t")
-    _git(out, "add", "-A")
-    _git(out, "commit", "-qm", "base")
+    from _helpers import init_repo
+    init_repo(out)
     subprocess.run(["git", "init", "-q", "--bare", str(tmp_path / "origin.git")], check=True)
     _git(out, "remote", "add", "origin", str(tmp_path / "origin.git"))
     _git(out, "push", "-q", "-u", "origin", "main")
