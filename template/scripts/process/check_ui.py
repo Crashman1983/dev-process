@@ -650,19 +650,27 @@ def _added_lines_by_file(root: Path, base: str, files: list[str]) -> tuple[dict[
     chunk_size = 200
     for i in range(0, len(files), chunk_size):
         chunk = files[i:i + chunk_size]
-        r = _run_git(
-            root, "--literal-pathspecs", "-c", "core.quotepath=false",
-            "--no-optional-locks", "diff", "--no-ext-diff", "--no-textconv",
-            "--no-color", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/",
-            "-U0", base, "HEAD", "--", *chunk,
-        )
+        # bytes, split at "\n" alone: a lone "\r", U+2028 or a form feed inside an added
+        # line is no line break of git's, and counting it as one skews the hunk count
+        try:
+            r = subprocess.run(
+                ["git", "-C", str(root), "--literal-pathspecs", "-c", "core.quotepath=false",
+                 "--no-optional-locks", "diff", "--no-ext-diff", "--no-textconv",
+                 "--no-color", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/",
+                 "-U0", base, "HEAD", "--", *chunk],
+                capture_output=True, env=git_environment(), timeout=_GIT_TIMEOUT, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return None, f"ui-hygiene: cannot inspect diff ({exc})"
         if r.returncode != 0:
-            err = r.stderr.strip() or f"git diff exit {r.returncode}"
+            err = r.stderr.decode("utf-8", "replace").strip() or f"git diff exit {r.returncode}"
             return None, f"ui-hygiene: cannot inspect diff ({err})"
         current: str | None = None
         lineno = 0
         add_rem = 0
-        for raw_line in r.stdout.splitlines():
+        out_text = r.stdout.decode("utf-8", "replace")
+        for raw_line in out_text.split("\n"):
+            raw_line = raw_line.removesuffix("\r")
             if add_rem > 0:
                 if raw_line.startswith("+"):
                     if current is not None:
@@ -689,10 +697,14 @@ def _added_lines_by_file(root: Path, base: str, files: list[str]) -> tuple[dict[
     return added, None
 
 
-def _strip_comments(line: str) -> str:
+def _strip_comments(line: str, *, line_comments: bool = True) -> str:
     """Single-pass quote-aware comment stripper. Strips leading closing comment tokens
     (`*/`, `-->`) without discarding code that follows, and strips unquoted `/* ... */`,
-    `<!-- ... -->`, and `//...` while preserving `//`, `/*`, `<!--` inside strings."""
+    `<!-- ... -->`, and `//...` while preserving `//`, `/*`, `<!--` inside strings.
+    `//` opens a comment only at the line's start or after a space or `;{},)` — after `:`,
+    `(`, `=` or a slash it is a URL (`http://`, `url(//cdn…)`, `href=//x`) or part of a
+    regex (`/\\/\\//g`) — and a language without line comments (plain CSS:
+    `line_comments=False`) has none."""
     text = _LEADING_CLOSER_RE.sub("", line)
     buf: list[str] = []
     quote: str | None = None
@@ -716,7 +728,8 @@ def _strip_comments(line: str) -> str:
             buf.append(ch)
             i += 1
             continue
-        if text[i:i + 2] == "//":
+        if text[i:i + 2] == "//" and line_comments and (i == 0 or text[i - 1].isspace()
+                                                         or text[i - 1] in ";{},)"):
             break
         if text[i:i + 2] == "/*":
             end = text.find("*/", i + 2)
@@ -865,7 +878,8 @@ def hygiene_findings(root: Path, ref: str, plans: dict[str, str], regs: list[dic
             color_hits: list[tuple[int, str]] = []
             sink_hits: list[tuple[int, str]] = []
             for lineno, raw_line in added_by_file.get(path, ()):
-                code_line = _strip_comments(raw_line)
+                code_line = _strip_comments(raw_line,
+                                            line_comments=Path(path).suffix.lower() != ".css")
                 if not code_line:
                     continue
                 if path in color_targets:

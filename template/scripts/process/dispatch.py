@@ -4588,8 +4588,10 @@ def _plan_states(root: Path, head: str, branch: str = "") -> list[tuple[int, str
         blobs = sorted(_review._journal_blobs(root, head, strict=False))
         texts_by_sha = _review._blob_texts(root, [sha for _, sha in blobs])
         journal_texts = [texts_by_sha[sha] for _, sha in blobs]
+        journal_read = True
     except _review.GitReadError:
-        journal_texts = []
+        # no pass counts — and no Tier-2-Light skip either: whether a block stands is unknown
+        journal_texts, journal_read = [], False
     passes = _review.review_passes(root, journal_texts, head)
 
     def reviewed(at: str, rel: str, now: str) -> bool:
@@ -4636,7 +4638,7 @@ def _plan_states(root: Path, head: str, branch: str = "") -> list[tuple[int, str
     # tier still names the model of the next phase
     for t, rel, text, ids, waived in plans:
         ok = waived or cleared(t, rel, ids)
-        if not ok and t == 2:
+        if not ok and t == 2 and journal_read:
             if diff_has_gate is None:
                 diff_has_gate = _diff_touches_gate(root, head)
             if standing_blocks is None:

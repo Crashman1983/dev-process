@@ -1051,10 +1051,35 @@ def decide(f: SuiteFacts) -> tuple[str, str]:
     return "red", f"exit {f.rc}"
 
 
+def _strip_substitutions(cmd: str) -> str:
+    """`cmd` with each `$(...)`, `$((...))` and backtick substitution replaced by one
+    word — nested parentheses included (`make -j$((N+1)) test` keeps its target)."""
+    out: list[str] = []
+    i = 0
+    while i < len(cmd):
+        if cmd.startswith("$(", i):
+            depth, j = 0, i + 1
+            while j < len(cmd):
+                depth += {"(": 1, ")": -1}.get(cmd[j], 0)
+                if depth == 0:
+                    break
+                j += 1
+            out.append("0")
+            i = j + 1
+        elif cmd[i] == "`":
+            j = cmd.find("`", i + 1)
+            out.append("0")
+            i = len(cmd) if j < 0 else j + 1
+        else:
+            out.append(cmd[i])
+            i += 1
+    return "".join(out)
+
+
 def _simple_commands(cmd: str) -> list[tuple[str, list[str]]]:
     """Split `cmd` into simple commands `(preceding_op, words)` via `shlex`,
     stripping `$(...)` / backtick substitutions and redirection targets."""
-    cleaned = re.sub(r"\$\([^)]*\)|`[^`]*`", "0", cmd)
+    cleaned = _strip_substitutions(cmd)
     try:
         lex = shlex.shlex(cleaned, posix=True, punctuation_chars=True)
         lex.whitespace_split = True
@@ -1115,6 +1140,54 @@ _WRAPPER_VALUED = {
 }
 _UV_VALUED = {"--with", "--python", "-p", "--project", "--directory", "--package",
               "--extra", "--group", "--env-file", "--with-requirements"}
+# per interpreter: the letters of a short option that take the next word (or the rest
+# of their cluster: `-Ilib`), the letters that take only the rest of their cluster
+# (`-MTest::More`, `-W:no-deprecated`, `-i.bak`; `-l`/`-0` take digits only), the letters whose value is program text or a
+# module (no entry file), and the long options that take the next word
+_INTERPRETER_OPTS = {
+    "shell": ("oO", "", "c", {"--rcfile", "--init-file"}),
+    "python": ("WX", "", "cm", {"--check-hash-based-pycs"}),
+    "node": ("rC", "", "ep", {"--require", "--import", "--loader", "--experimental-loader",
+                              "--conditions", "--env-file", "--test-reporter",
+                              "--test-reporter-destination", "--test-name-pattern",
+                              "--test-skip-pattern", "--test-concurrency", "--input-type",
+                              "--stack-size", "--max-old-space-size", "--inspect-port"}),
+    "ruby": ("IrCE", "WTKxFi", "e", {"--encoding"}),
+    "perl": ("I", "MmdDixFCV", "eE", set()),
+}
+
+
+def _interpreter_entry(name: str, words: list[str], j: int) -> list[str]:
+    """The entry file of an interpreter call whose options start at `words[j]`."""
+    family = ("shell" if name in ("sh", "bash", "dash", "zsh", "ksh")
+              else "python" if name.startswith("python") else name)
+    valued, attached, text, long_valued = _INTERPRETER_OPTS[family]
+    chdir = ""  # `ruby -C dir x.rb` runs dir/x.rb
+    while j < len(words) and words[j][:1] in "-+" and words[j] not in ("-", "--", "+"):
+        opt = words[j]
+        if opt.startswith("--"):
+            if opt in ("--command", "--eval", "--print"):
+                return []
+            j += 2 if opt in long_valued else 1
+            continue
+        if opt[0] == "+" and family != "shell":
+            break
+        step = 1
+        for k, letter in enumerate(opt[1:], start=1):
+            if letter in attached:
+                break
+            if letter in text:
+                return []
+            if letter in valued:
+                step = 2 if k == len(opt) - 1 else 1  # the value is the next word or the rest
+                if family == "ruby" and letter == "C":
+                    value = opt[k + 1:] if k < len(opt) - 1 else (words[j + 1] if j + 1 < len(words) else "")
+                    chdir = posixpath.join(chdir, value)
+                break
+        j += step
+    if j < len(words) and words[j] == "--":
+        j += 1
+    return [posixpath.join(chdir, w) for w in words[j:j + 1]]
 
 
 def _entry_files(words: list[str]) -> list[str]:
@@ -1161,16 +1234,7 @@ def _entry_files(words: list[str]) -> list[str]:
                     j += 1
             return files
         elif _INTERPRETERS.match(name):
-            is_shell = name in ("sh", "bash", "dash", "zsh", "ksh")
-            text_letters = "c" if is_shell else "cm" if name.startswith("python") else "ep"
-            long_text = {"--command"} if is_shell else {"--eval", "--print"}
-            j = i + 1
-            while j < len(words) and words[j].startswith("-") and words[j] not in ("-", "--"):
-                opt = words[j]
-                if opt in long_text or (not opt.startswith("--") and any(c in opt[1:] for c in text_letters)):
-                    return []
-                j += 2 if opt in ("-o", "-O", "-r", "-I", "-W", "-X", "--rcfile", "--require", "--import") else 1
-            return words[j:j + 1]
+            return _interpreter_entry(name, words, i + 1)
         else:
             return [w] if "/" in w else []
     return []

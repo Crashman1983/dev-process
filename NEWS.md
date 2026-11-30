@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.114.3 — Review of v2.108–v2.114: updates keep what a project has
+
+An independent review of the last ten releases found defects the tests no longer covered. Updating a project no longer deletes or freezes modules and adapters it already has, including a registered inventory gate — also with a plain `copier update`, which until now deleted the files of every optional module on each update. The review gate again checks that a named test exists, instead of accepting a helper call or a log line, and records only what it checked. The merge train tells a red suite from a missing one again for common shell and Python options, and several gates and the tower web view now refuse instead of letting things through when they cannot read their input.
+
 ## v2.114.2 — Preserve opt-in modules and `harnesses.antigravity` in `.copier-answers.yml`
 
 Fixes a bug in `template/.copier-answers.yml.jinja` where `harnesses.antigravity` and the four opt-in modules introduced in `v2.113.0` (`sim_pool`, `tower_ui`, `optimization`, `inventories`) were omitted when writing `.copier-answers.yml`, causing `copier update` / `template_update.py` to drop opted-in files on updates; locked with a `copier.yml` parity test.

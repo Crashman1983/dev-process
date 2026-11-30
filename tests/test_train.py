@@ -1389,9 +1389,34 @@ def test_interpreter_options_are_not_taken_for_the_suite_file(render, tmp_path):
     cases = {"bash -e scripts/t.sh": ["scripts/t.sh"], "bash -O extglob s.sh": ["s.sh"],
              "bash --rcfile x s.sh": ["s.sh"], "node -r ts-node/register x.js": ["x.js"],
              "node -e 'x'": [], "python3 -m pytest": [], "python3 tests/run.py": ["tests/run.py"],
-             "sh -c 'make test'": []}
+             "sh -c 'make test'": [],
+             # flag clusters and per-interpreter flags (review of v2.113.0's shlex parser)
+             "bash -eo pipefail scripts/t.sh": ["scripts/t.sh"], "bash -ec 'x'": [],
+             "bash +o posix s.sh": ["s.sh"], "python3 -I -m pytest": [], "python -Im pytest": [],
+             "python -I scripts/run.py": ["scripts/run.py"], "python -O -B t.py": ["t.py"],
+             "python -W error t.py": ["t.py"], "python -IW error t.py": ["t.py"],
+             "ruby -I lib t.rb": ["t.rb"], "perl -Ilib t.pl": ["t.pl"], "bash -- s.sh": ["s.sh"]}
     for cmd, files in cases.items():
         assert train._entry_files(shlex.split(cmd)) == files, cmd
+
+
+def test_suite_verdicts_read_flag_clusters_and_nested_substitutions(render, tmp_path):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    train = _load_train(out)
+    on_tree = lambda p: p == "scripts/test.sh"  # noqa: E731
+    cases = [("bash -eo pipefail scripts/test.sh", 1, ["FAIL"], on_tree, "red"),
+             ("python3 -I -m pytest", 1, ["FAILED"], on_tree, "red"),
+             ("uv run python -I scripts/run_tests.py", 2, ["can't open file"], on_tree, "undefined"),
+             ("make -j$((N+1)) test", 2, ["make: *** No rule to make target 'test'.  Stop."],
+              lambda p: True, "undefined"),
+             ("ruby -C spec run.rb", 1, ["1 failure"], lambda p: p == "spec/run.rb", "red"),
+             ("ruby -Cspec run.rb", 1, ["1 failure"], lambda p: p == "spec/run.rb", "red"),
+             ("node --test --test-reporter spec test/a.mjs", 1, ["not ok 1"], lambda p: p == "test/a.mjs", "red"),
+             ("node --env-file .env test/a.mjs", 1, ["not ok 1"], lambda p: p == "test/a.mjs", "red"),
+             ("perl -MTest::More t/a.t", 1, ["not ok 1"], lambda p: p == "t/a.t", "red"),
+             ("ruby -W:no-deprecated t/a.rb", 1, ["1 failure"], lambda p: p == "t/a.rb", "red")]
+    for cmd, rc, lines, exists, verdict in cases:
+        assert train.decide(train.read_facts(cmd, rc, lines, exists=exists))[0] == verdict, cmd
 
 
 def test_another_repositorys_issue_is_not_closed_and_a_paired_new_plan_is_own(render, tmp_path):

@@ -35,7 +35,7 @@ Host-local residue runs via `dispatch.py autopilot --tidy`. Once daily run `uv r
 
 ## Improvement loop — the process gets measurably better
 
-Follow `docs/process/optimization.md` within `docs/process/optimization.local.json` (with optional `modules.optimization: true`). Daily: run `optimize.py status`, `optimize.py check`, and `gate_modes.py sentinel` (commit/merge any relock immediately). Weekly: run `improvement-weekly.md` (ends with `NEWS.md` via `docs/process/news.md`); monthly: fresh session runs `improvement-monthly.md`. Use `process_kpis.py` (`flow`, `losses`, `nodes`, `outcomes`, `rounds`, `clusters`) and `.process-work/gate-triage.jsonl` to open records (`optimize.py new`), coordinate piloted trials, track spend, and adopt/roll back within `steward_may` (never lower floors or widen mandates yourself).
+Daily: run `gate_modes.py sentinel` (commit/merge any relock immediately). Only where the optimization module is installed (`modules.optimization`): follow `docs/process/optimization.md` within `docs/process/optimization.local.json` — daily `optimize.py status` and `optimize.py check`; weekly: run `improvement-weekly.md` (ends with `NEWS.md` via `docs/process/news.md`); monthly: fresh session runs `improvement-monthly.md`. Use `process_kpis.py` (`flow`, `losses`, `nodes`, `outcomes`, `rounds`, `clusters`) and `.process-work/gate-triage.jsonl` to open records (`optimize.py new`), coordinate piloted trials, track spend, and adopt/roll back within `steward_may` (never lower floors or widen mandates yourself).
 
 ## Hosts
 

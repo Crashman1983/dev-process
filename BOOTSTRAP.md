@@ -90,7 +90,7 @@ line instead:
     uvx copier copy --defaults \
       --data project_name="<project name>" \
       --data harness=claude \
-      --data 'modules={"speckit": true, "doc_drift_gate": true, "arch_onboarding": false, "feature_registry": true, "github_issues": true, "git_hooks": true, "sbom": true, "telemetry": true, "design_contracts": false}' \
+      --data 'modules={"speckit": true, "doc_drift_gate": true, "arch_onboarding": false, "feature_registry": true, "github_issues": true, "git_hooks": true, "sbom": true, "telemetry": true, "design_contracts": false, "sim_pool": false, "tower_ui": false, "optimization": false, "inventories": false}' \
       --data 'ci={"github": true}' \
       --skip 'CLAUDE.md' --skip 'AGENTS.md' \
       gh:Crashman1983/dev-process .
@@ -99,7 +99,10 @@ line instead:
   may remain.
 - When you pass a dictionary (`modules`, `ci`), pass it **complete**, not
   just the changed keys — a passed `modules` overrides the standard set
-  entirely; omit it to get the standard setup.
+  entirely; omit it to get the standard setup. List the opt-in modules
+  (`sim_pool`, `tower_ui`, `optimization`, `inventories`) too: a key missing
+  from `modules` counts as installed, so that a project from before they
+  became opt-in keeps them.
 - `--skip 'CLAUDE.md' --skip 'AGENTS.md'` protects brownfield repos: without a
   TTY, a content conflict otherwise aborts mid-render and leaves a
   half-installed state, while `--skip` keeps the existing file untouched and
@@ -234,13 +237,16 @@ After any update, re-run
 `python3 scripts/process/install_hooks.py` (the merge guard; the
 `git-hooks` module is part of the standard set), then the gate runner.
 
-**Plain copier, if you must.** `modules` is a derived answer (`when: false`):
-copier recomputes it from the template default on every update, so a module
-you switched off comes back unless you pass the **complete** dictionary on
-every update. The standard set is:
+**Plain copier, if you must.** `uvx copier update --defaults` keeps the
+module set `.copier-answers.yml` records (since v2.114.3; an older release
+recomputed `modules` from the template default on every update, so a module
+switched off came back and an opt-in module's files were deleted). To switch
+a module on or off, pass the **complete** dictionary once, opt-in modules
+included (a missing key counts as installed). The standard set, opt-in
+modules off, is:
 
     uvx copier update --defaults \
-      --data 'modules={"speckit": true, "doc_drift_gate": true, "arch_onboarding": true, "feature_registry": true, "github_issues": true, "git_hooks": true, "sbom": true, "telemetry": true, "design_contracts": true}'
+      --data 'modules={"speckit": true, "doc_drift_gate": true, "arch_onboarding": true, "feature_registry": true, "github_issues": true, "git_hooks": true, "sbom": true, "telemetry": true, "design_contracts": true, "sim_pool": false, "tower_ui": false, "optimization": false, "inventories": false}'
 
 Setting a module to `false` makes `copier update` **remove** its rendered
 files (gate script, module doc), and the gate stops running — check the diff

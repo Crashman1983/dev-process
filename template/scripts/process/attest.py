@@ -65,20 +65,15 @@ What counts is read once, as git objects (#308): the snapshot fixes `old` (HEAD)
 bytes of today's shard and every `--with` record through checked descriptors, and two
 trees — `E` (the reviewed head plus them: the evidence) and `T0` (`old` plus them: the
 round counter). The worktree and the index are read after it only to refuse. The write
-phase is a compare-and-swap against the snapshot: attest holds the index's own
-`index.lock`, appends today's shard through a descriptor checked for identity and
-content, runs git commit's hooks (pre-commit, prepare-commit-msg, commit-msg) on the
-commit's own index, and moves HEAD by `update-ref HEAD new old`; a refusal drops the lock
-and leaves HEAD and the index as they were. A hook that refuses stops the commit as a
-failed `update-ref` does: the line written and staged, HEAD unmoved. There is no
-`--no-verify`.
-- R-1: without `--commit` the staging is the product — `--with` stages the blobs of `T1`
-  under the lock, no flags only appends the line (no index).
-- R-6: where the platform has no `dir_fd`/`O_NOFOLLOW` (Windows) the descriptor's
-  identity check stands in for the link-free walk.
-- R-7: a split index (`core.splitIndex`, or an index whose link extension git reports by
-  `rev-parse --shared-index-path`) is refused; attest writes only a whole index. A
-  `sharedindex.*` left beside a whole index is not a split.
+phase (v2.113.0: native git) refuses before its first write when HEAD moved, a path's
+index entry changed, a `--with` record's bytes changed since the snapshot, git's
+`index.lock` is held or a path is ignored by git (`git add` would skip it); it then appends today's shard, stages the paths with `git add` and
+commits them with `git commit --only -- <paths>` (git's own commit hooks run; there is no
+`--no-verify`). A failed `git add` takes the appended line back out. Right before the
+commit the worktree must still hold the checked bytes, and the commit must record them;
+a hook that refuses leaves the line written and staged, HEAD unmoved.
+- R-1: without `--commit` the staging is the product — `--with` stages its records,
+  no flags only appends the line (no index).
 - The archive: attest moves no plan. After the attestation, `git mv <plan> <archive>` and
   `git commit` — a commit of its own, which the round counter walks through.
 """
@@ -714,6 +709,44 @@ def _write_phase(root: Path, snap, target_rel: str, target_bytes: bytes, message
         return False
 
 
+def _index_entries(root: Path, rels: list[str]) -> dict[str, str]:
+    """path -> the oid its index entry holds now (no entry: absent)."""
+    out = _git_run(root, "--literal-pathspecs", "ls-files", "-s", "-z", "--", *rels).stdout
+    entries: dict[str, str] = {}
+    for raw in out.decode("utf-8", "surrogateescape").split("\0"):
+        meta, _tab, path = raw.partition("\t")
+        if path and len(meta.split()) == 3:
+            entries[path] = meta.split()[1]
+    return entries
+
+
+def _changed_since_snapshot(root: Path, files, target_rel: str, target_bytes: bytes) -> str | None:
+    """The first path whose worktree bytes are not what the attestation checked (the
+    `--with` records) and writes (today's shard), or None."""
+    for f in files:
+        want = target_bytes if f.rel == target_rel else f.data
+        if want is None:
+            continue
+        try:
+            if (root / f.rel).read_bytes() != want:
+                return f.rel
+        except OSError:
+            return f.rel
+    return None
+
+
+def _take_back(path: Path, before: bytes | None) -> None:
+    """Undo the append: the shard as the snapshot held it (none: removed)."""
+    try:
+        if before is None:
+            path.unlink()
+        else:
+            with path.open("r+b") as fh:
+                fh.truncate(len(before))
+    except OSError:
+        pass
+
+
 def _write_phase_steps(root: Path, snap, target_rel: str, target_bytes: bytes, message: str,
                        commit: bool, index_too: bool) -> bool:
     root_p = Path(os.path.realpath(root))
@@ -722,10 +755,29 @@ def _write_phase_steps(root: Path, snap, target_rel: str, target_bytes: bytes, m
             raise _Refused("no HEAD to attest onto — nothing written")
         if _rev(root_p, "HEAD^{commit}") != snap.old:
             raise _Refused("HEAD moved since the snapshot (another commit) — nothing written; rerun attest")
+        lock = _git_run(root_p, "rev-parse", "--git-path", "index.lock").stdout.decode().strip()
+        if lock and (root_p / lock).exists():
+            raise _Refused(f"git's index is locked ({lock}: another git process) — nothing written; "
+                           f"rerun attest when it is done")
+        # `git add` refuses an ignored path yet stages the others: refuse before the first write
+        ignored = _git_run(root_p, "check-ignore", "--",  # takes paths, not pathspecs
+                           *[f.rel for f in snap.files if f.blob or f.rel == target_rel])
+        if ignored.returncode == 0:
+            first = ignored.stdout.decode(errors="replace").splitlines()[0]
+            raise _Refused(f"{first} is ignored by git (.gitignore) — `git add` would not stage it; "
+                           f"nothing written")
+        now = _index_entries(root_p, [f.rel for f in snap.files])
+        for f in snap.files:
+            if now.get(f.rel) != f.index:
+                raise _Refused(f"{f.rel} was staged anew after the snapshot — foreign work in the index; "
+                               f"nothing written")
     for f in snap.files:
         why = _link_problem(root_p, f.rel)
         if why:
             raise _Refused(f"{why} — nothing written")
+        if f.rel != target_rel and f.data is not None and (
+                not (root_p / f.rel).is_file() or (root_p / f.rel).read_bytes() != f.data):
+            raise _Refused(f"{f.rel} changed after the snapshot — nothing written; rerun attest")
     target = next(f for f in snap.files if f.rel == target_rel)
     target_path = root_p / target_rel
     if target.data is None:
@@ -741,14 +793,26 @@ def _write_phase_steps(root: Path, snap, target_rel: str, target_bytes: bytes, m
     if not index_too:
         return True
     staged_rels = [f.rel for f in snap.files if f.blob or f.rel == target_rel]
-    add = _git_run(root_p, "add", "--", *staged_rels)
+    # `:(literal)` per path: a record named `r[1].md` must not stage `r1.md` beside it
+    # (the global --literal-pathspecs would reach the commit hooks through the environment)
+    literal = [f":(literal){rel}" for rel in staged_rels]
+    add = _git_run(root_p, "add", "--", *literal)
     if add.returncode:
         why = add.stderr.decode(errors="replace").strip() or f"exit {add.returncode}"
-        print(f"attest: git add failed ({why}) — line written to {target_rel}", file=sys.stderr)
+        _take_back(target_path, target.data)
+        print(f"attest: REFUSED — git add failed ({why}); the line is taken back out of "
+              f"{target_rel} — git may have staged some paths before it failed: check "
+              f"`git status`, then rerun attest", file=sys.stderr)
         return False
     if not commit:
         return True
-    res = _git_run(root_p, "commit", "--only", "-m", message, "--", *staged_rels)
+    # `git commit --only` records the worktree's bytes: they must be the checked ones
+    moved = _changed_since_snapshot(root_p, snap.files, target_rel, target_bytes)
+    if moved:
+        print(f"attest: REFUSED — {moved} changed while attest wrote; the attestation is staged, "
+              f"nothing committed — check {moved} and rerun attest", file=sys.stderr)
+        return False
+    res = _git_run(root_p, "commit", "--only", "-m", message, "--", *literal)
     if res.returncode:
         said = (res.stdout + res.stderr).decode(errors="replace").strip()
         if said:

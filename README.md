@@ -84,8 +84,9 @@ development process from Crashman1983/dev-process, follow its
 **Updating:** run `uv run scripts/process/template_update.py` in the target
 repository. It re-asserts every recorded answer and leaves files the project
 lists as its own in `.process-owned` untouched. With plain copier it is
-`uvx copier update --defaults --data 'modules={…}'` with the complete module
-dictionary (recipe in [`BOOTSTRAP.md`](BOOTSTRAP.md)). Do not hand-edit
+`uvx copier update --defaults`; switching a module on or off is
+`uvx copier update --defaults --data 'modules={…}'` once, with the complete
+module dictionary (recipe in [`BOOTSTRAP.md`](BOOTSTRAP.md)). Do not hand-edit
 `.copier-answers.yml`.
 
 **When it does not pay off:** for throwaway prototypes, one-off scripts and

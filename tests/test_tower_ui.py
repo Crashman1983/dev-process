@@ -624,3 +624,83 @@ def test_embedded_javascript_parses_cleanly(render, tmp_path):
             assert r.returncode == 0, f"embedded JS syntax error:\n{r.stderr}"
 
 
+
+
+def test_tower_ui_review_findings_v2108_to_v2114(render, tmp_path, monkeypatch):
+    """Review of v2.108–v2.114: a worker's free-text note names no other branch, the
+    remote slices survive the fetch cooldown, a non-ASCII bearer is a wrong token (not a
+    500), a client cannot hold every slot, and a request that never finishes its headers
+    loses its connection."""
+    out = render(tmp_path / "repo", {"project_name": "rv", "modules": {"tower_ui": True}})
+    _repo(out)
+    mod = _load_ui(out, "tower_ui_review")
+
+    failed = {"kind": "failed", "what": "feat-a failed 3 min ago: rebase conflict on feat-b"}
+    assert mod._finding_matches_branch(failed, "feat-a")
+    assert not mod._finding_matches_branch(failed, "feat-b")
+    assert mod._finding_matches_branch(
+        {"kind": "plan-without-issue", "what": "plans/x.md on feat-b has no issue"}, "feat-b")
+
+    fetched = {"host": "me", "elsewhere": [{"branch": "far"}], "questions": [],
+               "reports": [{"host": "other", "worker": "w-far", "state": "failed"}],
+               "overlaps": [{"a": "near", "b": "far", "kind": "file", "paths": ["x"]}],
+               "findings": [{"kind": "overlap", "what": "near and far both carry file(s): x"},
+                            {"kind": "stale-worker", "what": "far (another host): no commit for 90 min"},
+                            {"kind": "far-behind", "what": "near is 9 commits behind"},
+                            {"kind": "far-behind", "what": "far is 40 commits behind the integration branch"},
+                            {"kind": "question", "what": "w asks on p.md [far, another host]: which?"},
+                            {"kind": "failed", "what": "w-far failed 3 min ago: oom"}]}
+    kept = mod._extract_remote_preserve(fetched)
+    local = {"host": "me", "elsewhere": [], "reports": [], "questions": [], "overlaps": [],
+             "findings": [{"kind": "far-behind", "what": "near is 9 commits behind"}]}
+    mod._apply_remote_preserve(local, kept)
+    assert local["overlaps"] == fetched["overlaps"]
+    assert sorted(f["kind"] for f in local["findings"]) == [
+        "failed", "far-behind", "far-behind", "overlap", "question", "stale-worker"]
+    # a remote `blocked` a build without fetch reads as a train hold stands once; a local
+    # worker's note that says "(another host)" stays a local finding
+    fetched = {"host": "me", "elsewhere": [], "questions": [], "overlaps": [],
+               "reports": [{"host": "other", "worker": "w-b", "state": "blocked"}],
+               "findings": [{"kind": "blocked", "what": "w-b blocked for 5 min: waits"},
+                            {"kind": "failed", "what": "w-l failed 2 min ago: copy (another host) broke"}]}
+    kept = mod._extract_remote_preserve(fetched)
+    assert [f["kind"] for f in kept["remote_findings"]] == ["blocked"]
+    local = {"host": "me", "elsewhere": [], "reports": [], "questions": [], "overlaps": [],
+             "findings": [{"kind": "train-hold", "what": "w-b: the train holds it — `blocked` 5 min ago "
+                                                         "on other (waits); latest report here: none"}]}
+    mod._apply_remote_preserve(local, kept)
+    assert [f["kind"] for f in local["findings"]] == ["train-hold"]
+
+    monkeypatch.setattr(mod, "REQUEST_READ_DEADLINE_SECONDS", 1.0)
+    monkeypatch.setattr(mod, "MAX_CONNECTIONS_PER_CLIENT", 2)
+    srv, tok, th = _start_server(mod, out, host="127.0.0.1", auth_all=True)
+    try:
+        assert srv.check_bearer("Bearer äbc", "127.0.0.1") == (False, 401)
+        assert srv.is_valid_bearer("Bearer äbc") is False
+        slow = [socket.create_connection(("127.0.0.1", srv.bound_port), timeout=5.0) for _ in range(2)]
+        try:
+            for s in slow:
+                s.sendall(b"GET / HTTP/1.1\r\n")
+            time.sleep(0.3)
+            code, _h, _b = _req(srv.bound_port, "GET", "/")
+            assert code == 503  # this client holds its two slots
+            time.sleep(1.5)     # the read deadline drops the unfinished requests
+            for s in slow:
+                assert s.recv(1024) == b""
+        finally:
+            for s in slow:
+                s.close()
+        time.sleep(0.2)
+        code, _h, _b = _req(srv.bound_port, "GET", "/")
+        assert code == 200
+        # the body has a deadline of its own: a trickle after the headers is dropped too
+        drip = socket.create_connection(("127.0.0.1", srv.bound_port), timeout=5.0)
+        try:
+            drip.sendall(f"POST /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{srv.bound_port}\r\n"
+                         f"Content-Type: application/json\r\nContent-Length: 64\r\n\r\n{{".encode())
+            time.sleep(1.6)
+            assert drip.recv(1024) == b""
+        finally:
+            drip.close()
+    finally:
+        _stop_server(srv, th)

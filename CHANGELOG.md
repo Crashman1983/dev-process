@@ -10,6 +10,27 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.114.3 — Review of v2.108–v2.114: updates keep what a project has; attestation, merge train and gates read correctly again · 2026-11-30
+
+**Why.** A review of the last ten releases found defects the green suite did not show, because `v2.113.0` deleted the tests that covered them: an update could delete a project's opt-in modules (and turn a registered inventory gate red) or freeze an Antigravity project's adapters; the attestation accepted a called helper or a log line as the named test; the merge train misread `bash -eo pipefail …` and `python3 -I -m pytest`; and several gates failed open or misread their input.
+
+**What changes.**
+- [required] **Updates keep the modules and harness a project has:** `modules` is a real answer once one is recorded (no longer hidden), so copier's comparison render of an update reads it as recorded — before, every update since `v2.113.0` deleted the files of an opt-in module switched on, and a plain `copier update` brought a core module switched off back. A module whose key an older answers file does not record counts as installed (it was standard before `v2.113.0`), a recorded `false` beside the module's own file counts as the lost record it is (also where `template_update.py` runs without PyYAML), and the Antigravity adapters follow the `harness` answer.
+- [required] **The attestation checks the named test again:** a called helper (also in an arrow, lambda or expression body, after `try`), a log line or a Playwright `test.describe`/`test.step` title no longer passes for a test, while attributes, modifiers and qualifiers still name a declared one (`@Test(.tags(.critical)) func …`, `void TestFoo::addsTwo()`, `[Theory, InlineData(1)]`, a title literal on its own line or after a `.each` table). A Python test method resolves along the base classes in Python's order, a base's skip mark reaches it, a name the class sets to `None` hides it, and a class pytest does not collect (an `__init__` of its own or inherited, a `@dataclass`, with no base from elsewhere) is refused. `attest.py` refuses before its first write when git's index is locked, a record was staged anew or a `--with` path is ignored by git, stages and commits each path literally (`r[1].md` is not a pattern), takes the line back out when `git add` fails, and commits only the bytes it checked.
+- [required] **Gates no longer fail open:** an unreadable journal no longer lets a Tier-2-Light skip clear a plan; the UI hygiene scan reads URLs, unquoted `href=//…`, regex literals and plain CSS (`//` is a comment only at a line's start or after a space or `;{},)`) and lines holding a lone CR or U+2028.
+- [recommended] **Merge train reads options per interpreter** (`bash -eo pipefail`, `python -I`, `python -Im`, `ruby -Ilib`, `ruby -C dir`, `ruby -W:…`, `perl -MTest::More`, `node --test-reporter …`, `node --env-file …`) and nested `$((…))`, so a red suite is red and a missing suite file is undefined.
+- [recommended] **Antigravity review classes:** a policy that names `claude-` a family reads Claude models as another family, not as a smaller Gemini class.
+- [recommended] **tower UI:** a client holds at most eight connections and must send its headers, and then its body, within 15 s each; a worker's note no longer marks another branch failed; remote overlaps and findings (questions, far-behind branches, failed or blocked remote workers) stay between fetches, a remote `blocked` once; a stale token stops polling while a rate limit keeps a right one; a non-ASCII token is a 401, not a 500. Steward instructions name `optimize.py` only where the optimization module is installed.
+
+**Changed sections.**
+- `.claude/commands/steward.md` (Improvement loop — the process gets measurably better)
+- `AGENTS.md` (Steward channel)
+- `.github/copilot-instructions.md` (Steward channel)
+
+**Update.**
+- Plain update (`migration: false`). A project installed with `v2.113.0`–`v2.114.1` that never chose the four opt-in modules gets their files on this update (its answers do not say it declined them); to keep them off, run once `copier update --trust --defaults --data 'modules={<all thirteen keys>, sim_pool: false, tower_ui: false, optimization: false, inventories: false}'` — a partial mapping or `modules.<key>=…` does not work; the plain-copier recipes in `BOOTSTRAP.md` list all thirteen keys. From then on a plain `copier update --defaults` keeps the recorded set.
+- An Antigravity project installed with `v2.114.0` or `v2.114.1` may get a conflict in `AGENTS.md` (section "Steward channel"): its answers file did not record the harness, so copier sees the file as the project's own. Take the incoming side.
+
 ## v2.114.2 — Preserve opt-in modules and `harnesses.antigravity` in `.copier-answers.yml` · 2026-11-30
 
 **Why.** `template/.copier-answers.yml.jinja` still listed only the pre-`v2.113.0` harness and module keys, so `harnesses.antigravity` and the four opt-in modules (`sim_pool`, `tower_ui`, `optimization`, `inventories`) were silently dropped when writing `.copier-answers.yml` — causing subsequent `copier update` / `template_update.py` runs to delete those opted-in files even when explicitly enabled.

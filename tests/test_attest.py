@@ -1311,3 +1311,97 @@ def test_phased_issue_resets_round_cap_monotonically(render, tmp_path):
     assert gate2.returncode == 1 and "verdict=block (round 5" in gate2.stdout, gate2.stdout
 
 
+
+
+# --- the write phase refuses before its first write (review of v2.113.0) --------------
+
+def _write_phase_repo(tmp_path):
+    root = tmp_path / "w"
+    (root / "docs").mkdir(parents=True)
+    (root / ".process-work/journal").mkdir(parents=True)
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, "config", "user.email", "t@t")
+    _git(root, "config", "user.name", "t")
+    (root / "docs/report.md").write_text("plan v1\n")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "base")
+    scripts = str(Path(__file__).resolve().parent.parent / "template/scripts/process")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    import attest
+    import attest_evidence as ev
+    target = root / ".process-work/journal/2026-11-30.md"
+    snap = ev.snapshot(root, target, [root / "docs/report.md"], root / ".process-work/journal")
+    assert not snap.problems
+    return root, attest, snap, target
+
+
+def test_a_held_index_lock_refuses_before_the_line_is_written(tmp_path):
+    root, attest, snap, target = _write_phase_repo(tmp_path)
+    (root / ".git/index.lock").write_text("")
+    ok = attest._write_phase(root, snap, ".process-work/journal/2026-11-30.md",
+                             b"REVIEW work=a round=1\n", "docs: attest", commit=True)
+    assert ok is False and not target.exists()
+
+
+def test_a_with_record_changed_after_the_check_is_never_committed(tmp_path):
+    root, attest, snap, target = _write_phase_repo(tmp_path)
+    (root / "docs/report.md").write_text("plan v2 UNCHECKED\n")
+    ok = attest._write_phase(root, snap, ".process-work/journal/2026-11-30.md",
+                             b"REVIEW work=a round=1\n", "docs: attest", commit=True)
+    assert ok is False and not target.exists()
+    assert _git(root, "show", "HEAD:docs/report.md").stdout == "plan v1\n"
+
+
+def test_a_record_staged_anew_after_the_snapshot_is_not_overwritten(tmp_path):
+    root, attest, snap, target = _write_phase_repo(tmp_path)
+    (root / "docs/report.md").write_text("someone else's\n")
+    _git(root, "add", "docs/report.md")
+    (root / "docs/report.md").write_text("plan v1\n")
+    ok = attest._write_phase(root, snap, ".process-work/journal/2026-11-30.md",
+                             b"REVIEW work=a round=1\n", "docs: attest", commit=True)
+    assert ok is False and not target.exists()
+    assert _git(root, "show", ":docs/report.md").stdout == "someone else's\n"
+
+
+def test_the_checked_records_are_what_the_attestation_commits(tmp_path):
+    root, attest, snap, target = _write_phase_repo(tmp_path)
+    ok = attest._write_phase(root, snap, ".process-work/journal/2026-11-30.md",
+                             b"REVIEW work=a round=1\n", "docs: attest", commit=True)
+    assert ok is True
+    assert _git(root, "show", "HEAD:.process-work/journal/2026-11-30.md").stdout == "REVIEW work=a round=1\n"
+    assert _git(root, "show", "HEAD:docs/report.md").stdout == "plan v1\n"
+
+
+def test_an_ignored_with_record_refuses_before_anything_is_written_or_staged(tmp_path):
+    # `git add` refuses an ignored path but stages the others (exit 1): the shard
+    # would sit in the index with the line the worktree no longer holds
+    root, attest, _snap, target = _write_phase_repo(tmp_path)
+    (root / ".gitignore").write_text("*.bundle.md\n")
+    _git(root, "add", ".gitignore")
+    _git(root, "commit", "-q", "-m", "ignore bundles")
+    bundle = root / ".process-work/reviews/a.bundle.md"
+    bundle.parent.mkdir(parents=True)
+    bundle.write_text("bundle\n")
+    import attest_evidence as ev
+    snap = ev.snapshot(root, target, [root / "docs/report.md", bundle], root / ".process-work/journal")
+    assert not snap.problems
+    ok = attest._write_phase(root, snap, ".process-work/journal/2026-11-30.md",
+                             b"REVIEW work=a round=1\n", "docs: attest", commit=True)
+    assert ok is False and not target.exists()
+    assert _git(root, "diff", "--cached", "--name-only").stdout == ""
+
+
+def test_a_record_with_glob_characters_stages_only_itself(tmp_path):
+    root, attest, _snap, target = _write_phase_repo(tmp_path)
+    (root / "docs/r[1].md").write_text("checked\n")
+    (root / "docs/r1.md").write_text("never checked\n")
+    import attest_evidence as ev
+    snap = ev.snapshot(root, target, [root / "docs/report.md", root / "docs/r[1].md"],
+                       root / ".process-work/journal")
+    assert not snap.problems
+    ok = attest._write_phase(root, snap, ".process-work/journal/2026-11-30.md",
+                             b"REVIEW work=a round=1\n", "docs: attest", commit=True)
+    assert ok is True
+    shown = _git(root, "show", "--name-only", "--format=", "HEAD").stdout.split()
+    assert "docs/r[1].md" in shown and "docs/r1.md" not in shown

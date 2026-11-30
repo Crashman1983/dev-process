@@ -1,4 +1,4 @@
-{% if harnesses.antigravity and not harnesses.claude -%}
+{% if (harnesses.antigravity or 'antigravity' in harness) and not harnesses.claude -%}
 {
   "_comment": "Model and runner policy per tier/phase (docs/process/tower.md); lay project overrides in docs/process/model-policy.local.json. Defaults to Antigravity CLI (`agy`) with Gemini 4 models.",
   "runner": "detached",

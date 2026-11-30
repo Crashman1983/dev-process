@@ -63,31 +63,54 @@ def is_owned(rel: str, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatch(rel, pat) or rel == pat for pat in patterns)
 
 
-def _migrate(loaded: dict) -> None:
+# v2.113.0 made these modules opt-in; each one's file says the project has it
+_OPT_IN_MARKERS = {
+    "sim_pool": "scripts/process/sim_pool.py",
+    "tower_ui": "scripts/process/tower_ui.py",
+    "optimization": "scripts/process/optimize.py",
+    "inventories": "scripts/process/inventory.py",
+}
+
+
+def _migrate(loaded: dict, root: Path | None = None) -> None:
     """Carry an older manifest across template changes that re-asserting it
     verbatim would undo.
 
     v2.27.0 retired the `regulated` question; `sbom` joined the standard set.
     Before, `sbom` was derived from `regulated` — `sbom: false` next to
     `regulated: false` was the default, not an opt-out, and re-asserting it
-    would keep a standard install one gate short."""
+    would keep a standard install one gate short.
+
+    v2.113.0 made four modules opt-in, but its answers file did not record
+    them, and the next release wrote `false` for every one it found unrecorded — also
+    for a project that has the module's files. A module whose file the project
+    has stays on: an opt-out removes the file (copier does, on the update that
+    switches it off), so a recorded `false` beside the file is that lost record,
+    never a choice. An unrecorded one is what the project has: on with its file
+    (installed before v2.113.0, when the module was standard), off without."""
+    mods = loaded.get("modules")
     if "regulated" in loaded:
         regulated = loaded.pop("regulated")
-        mods = loaded.get("modules")
         if isinstance(mods, dict) and regulated is False and mods.get("sbom") is False:
             mods["sbom"] = True
+    if isinstance(mods, dict) and root is not None:
+        for key, marker in _OPT_IN_MARKERS.items():
+            has_file = (root / marker).is_file()
+            if key not in mods or (mods[key] is False and has_file):
+                mods[key] = has_file
 
 
 def answers(root: Path, *, migrate: bool = True) -> tuple[str | None, str | None, dict[str, str]]:
     """(src_path, commit, {answer: yaml-flow-value}) — the recorded answers,
-    re-asserted on every copier call. Copier recomputes `when: false`
-    questions (the template's derived `modules`/`harnesses` mappings) from
-    their default expression on update and ignores what the answers file
-    recorded; only `--data` overrides that. So a project that switched a
-    module off would get it back on every plain `copier update` (observed on
-    the reference project: the disabled git-hooks module returned, with a
-    conflicting anchor). Re-asserting the recorded answers as --data is what
-    makes the recorded state actually win."""
+    re-asserted on every copier call. Copier recomputes a `when: false`
+    question (the derived `harnesses`, and `modules` in older releases) from its
+    default expression on update and ignores what the answers file recorded;
+    only `--data` overrides that. So a project that switched a module off got
+    it back on every plain `copier update` (observed on the reference project:
+    the disabled git-hooks module returned, with a conflicting anchor).
+    Re-asserting the recorded answers as --data is what makes the recorded
+    state win against an older template too; the template now makes `modules` a
+    real answer once recorded, which copier's own comparison render needs."""
     text = (root / ANSWERS).read_text(encoding="utf-8")
     src = commit = None
     data: dict[str, str] = {}
@@ -95,7 +118,7 @@ def answers(root: Path, *, migrate: bool = True) -> tuple[str | None, str | None
         import yaml  # copier's own dependency; present wherever copier runs
         loaded = yaml.safe_load(text) or {}
         if migrate:
-            _migrate(loaded)
+            _migrate(loaded, root)
         for key, value in loaded.items():
             if key == "_src_path":
                 src = str(value)
@@ -128,7 +151,18 @@ def answers(root: Path, *, migrate: bool = True) -> tuple[str | None, str | None
                     value = value[1:-1]  # a quoted scalar: pass its content, not the quotes
                 if value or line.rstrip().endswith(("''", '""')):
                     data[key.strip()] = value
+        # the answers file writes `modules` as one flow mapping of booleans: carry
+        # it across template changes here too (`uv run` of a project has no PyYAML)
+        flow = _FLOW_BOOLS.fullmatch(data.get("modules", ""))
+        if migrate and flow:
+            mods = {k: v == "true" for k, v in _FLOW_PAIR.findall(flow.group(1))}
+            _migrate({"modules": mods}, root)
+            data["modules"] = "{" + ", ".join(f"{k}: {str(v).lower()}" for k, v in mods.items()) + "}"
     return src, commit, data
+
+
+_FLOW_PAIR = re.compile(r"(\w+):\s*(true|false)")
+_FLOW_BOOLS = re.compile(r"\{\s*((?:\w+:\s*(?:true|false)\s*,\s*)*\w+:\s*(?:true|false))\s*\}")
 
 
 # The template sources a render or clone may name. `_src_path` is read from

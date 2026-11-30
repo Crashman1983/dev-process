@@ -7,6 +7,10 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.114.3 — Review von v2.108–v2.114: Updates behalten, was ein Projekt hat
+
+Ein unabhängiges Review der letzten zehn Releases fand Fehler, die die Tests nicht mehr abdeckten. Ein Update löscht oder friert keine Module und Adapter mehr ein, die ein Projekt schon hat, auch kein eingetragenes Inventar-Gate — auch nicht mit reinem `copier update`, das bisher bei jedem Update die Dateien aller optionalen Module löschte. Das Review-Gate prüft wieder, ob ein benannter Test existiert, statt einen Helper-Aufruf oder eine Logzeile gelten zu lassen, und hält nur fest, was es geprüft hat. Der Merge-Train unterscheidet bei gängigen Shell- und Python-Optionen wieder eine rote von einer fehlenden Suite, und mehrere Gates sowie die Tower-Webansicht lehnen jetzt ab, statt durchzulassen, wenn sie ihre Eingabe nicht lesen können.
+
 ## v2.114.2 — Opt-in-Module und `harnesses.antigravity` in `.copier-answers.yml` erhalten
 
 Behebt einen Fehler in `template/.copier-answers.yml.jinja`, durch den `harnesses.antigravity` sowie die vier ab `v2.113.0` optionalen Module (`sim_pool`, `tower_ui`, `optimization`, `inventories`) nicht nach `.copier-answers.yml` zurückgeschrieben wurden und bei `copier update` / `template_update.py` wieder verloren gingen; abgesichert durch einen Paritätstest gegen `copier.yml`.

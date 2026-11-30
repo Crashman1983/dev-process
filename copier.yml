@@ -42,10 +42,17 @@ harnesses:
 # The standard setup is fixed (lean pass): one opinionated module set, on by
 # default, instead of toggles.
 # The mapping stays overridable via `copier ... --data modules=...` for the
-# rare expert opt-out; it is not asked interactively.
+# rare expert opt-out; a first copy does not ask it. Once an answer exists
+# (`--data`, or the answers file on update) it is a real answer, not a hidden
+# one: copier renders the comparison copy of an update only from answers it
+# does not hide, so a hidden `modules` fell back to this default there, and
+# every update deleted the files of a module switched on beyond it.
 modules:
   type: yaml
-  when: false
+  help: >-
+    The process modules, as a mapping (the answers file records it; keep it
+    as it is unless you switch a module on or off).
+  when: "{{ modules is defined }}"
   default: "{speckit: true, doc_drift_gate: true, arch_onboarding: true, feature_registry: true, github_issues: true, git_hooks: true, sbom: true, telemetry: true, design_contracts: true, sim_pool: false, tower_ui: false, optimization: false, inventories: false}"
 
 ci:
