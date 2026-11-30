@@ -238,9 +238,9 @@ After any update, re-run
 `git-hooks` module is part of the standard set), then the gate runner.
 
 **Plain copier, if you must.** `uvx copier update --defaults` keeps the
-module set `.copier-answers.yml` records (since v2.114.3; an older release
-recomputed `modules` from the template default on every update, so a module
-switched off came back and an opt-in module's files were deleted). To switch
+module set `.copier-answers.yml` records (older releases recomputed `modules`
+from the template default on every update, so a module switched off came
+back and an opt-in module's files were deleted). To switch
 a module on or off, pass the **complete** dictionary once, opt-in modules
 included (a missing key counts as installed). The standard set, opt-in
 modules off, is:
