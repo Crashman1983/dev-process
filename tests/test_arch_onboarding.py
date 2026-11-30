@@ -344,3 +344,23 @@ def test_scalar_code_roots_fails_clean(render, tmp_path):
     assert r.returncode == 1
     assert "'code_roots' must be a list" in r.stdout
     assert "code_root missing: s" not in r.stdout  # not the char-wise nonsense
+
+
+def test_unclosed_arch_fence_is_hard_fail(render, tmp_path):
+    # audit: an unclosed ```arch fence used to read as "not onboarded" — green
+    out = _render(render, tmp_path)
+    arch = out / "ARCHITECTURE.md"
+    arch.write_text(arch.read_text() + "\n```arch\ncode_roots: [does-not-exist]\n")
+    r = _run(out)
+    assert r.returncode == 1
+    assert "unclosed" in r.stdout
+
+
+def test_arch_non_string_paths_fail_cleanly(render, tmp_path):
+    # audit: an int layer path crashed with a TypeError traceback
+    out = _render(render, tmp_path)
+    (out / "ARCHITECTURE.md").write_text("# a\n```arch\nlayers:\n  api:\n    path: 123\n```\n")
+    r = _run(out)
+    assert r.returncode == 1
+    assert "Traceback" not in r.stderr
+    assert "path missing" in r.stdout

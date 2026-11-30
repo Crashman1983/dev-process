@@ -48,8 +48,7 @@ def render(source: Path, work: Path) -> Path:
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     project = work / "project"
     modules = dict.fromkeys(("speckit", "doc_drift_gate", "arch_onboarding", "feature_registry",
-                             "github_issues", "contracts", "git_hooks", "security_floor", "sbom",
-                             "telemetry", "arch_docs", "github_master", "design_contracts"), False)
+                             "github_issues", "git_hooks", "sbom", "telemetry", "design_contracts"), False)
     data = {"project_name": "d", "harnesses": {"claude": True, "copilot": False, "agents_md": False},
             "modules": modules, "ci": {"github": True}}
     copier.run_copy(str(snap), str(project), data=data, defaults=True, unsafe=True, quiet=True)

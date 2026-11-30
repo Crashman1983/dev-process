@@ -59,6 +59,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling imports
 import check_review as _review  # noqa: E402
 import report as _report  # noqa: E402
 
+import process_git  # noqa: E402
 from process_git import git_environment  # noqa: E402
 
 INTEGRATION = _review.INTEGRATION_REFS
@@ -112,24 +113,18 @@ def integration_ref(root: Path) -> str | None:
 # --- worktrees -----------------------------------------------------------------
 
 def worktrees(root: Path) -> list[dict]:
-    out = _git(root, "worktree", "list", "--porcelain") or ""
     items: list[dict] = []
-    cur: dict = {}
-    for line in out.splitlines() + [""]:
-        if not line:
-            if cur:
-                items.append(cur)
-            cur = {}
-            continue
-        key, _, val = line.partition(" ")
-        if key == "worktree":
-            cur["path"] = val
-        elif key == "branch":
-            cur["branch"] = val.replace("refs/heads/", "")
-        elif key == "HEAD":
-            cur["head"] = val
-        elif key in ("bare", "detached"):
-            cur[key] = True
+    for e in process_git.worktree_list(root):
+        d: dict = {"path": str(e["path"])}
+        if e["branch"]:
+            d["branch"] = e["branch"]
+        if e["head"]:
+            d["head"] = e["head"]
+        if e["bare"]:
+            d["bare"] = True
+        if e["detached"]:
+            d["detached"] = True
+        items.append(d)
     return items
 
 
@@ -1058,12 +1053,10 @@ def _announce(seen_path: Path, what: str, collect) -> list[dict]:
         return []
     now_seen = {r["worker"]: r["episode"] for r in stale}
     if now_seen != seen:
-        staging = seen_path.with_name(f"{seen_path.name}.{os.getpid()}.tmp")
         try:
-            staging.write_text(json.dumps(now_seen), encoding="utf-8")
-            os.replace(staging, seen_path)
+            process_git.atomic_write_json(seen_path, now_seen, indent=None, trailing_newline=False)
         except OSError:
-            staging.unlink(missing_ok=True)
+            pass
     return [r for r in stale if seen.get(r["worker"]) != r["episode"]]
 
 

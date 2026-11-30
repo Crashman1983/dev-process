@@ -1812,13 +1812,7 @@ def _remember_green_suite(root: Path, key: str) -> None:
     try:
         lines = f.read_text(encoding="utf-8").splitlines() if f.is_file() else []
         lines = [ln for ln in lines if ln != key][-(GREEN_SUITES_KEPT - 1):] + [key]
-        tmp = f.with_name(f"{f.name}.{os.getpid()}.tmp")
-        try:
-            tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            os.replace(tmp, f)
-        except OSError:
-            tmp.unlink(missing_ok=True)  # a full disk leaves no orphan per run
-            raise
+        process_git.atomic_write_text(f, "\n".join(lines) + "\n")
     except OSError:
         pass  # a memo that cannot be written only costs a later run
 
@@ -1866,40 +1860,13 @@ class _TrainBusy(Exception):
 TRAIN_LOCK = "train.lock"
 
 
-class _TrainLock:
-    """Exclusive non-blocking flock on `<git-common-dir>/process-train/train.lock`
+class _TrainLock(process_git.FileLock):
+    """Exclusive non-blocking lock on `<git-common-dir>/process-train/train.lock`
     around writing `train run` invocations (exit 75 on contention, no history row,
-    worktrees untouched; degrades gracefully on platforms without `fcntl`)."""
+    worktrees untouched)."""
     def __init__(self, root: Path):
-        self._path = _train_dir(root) / TRAIN_LOCK
-        self._fh = None
-
-    def __enter__(self):
-        try:
-            import fcntl  # noqa: PLC0415
-        except ImportError:
-            return self
-        self._fh = self._path.open("a+", encoding="utf-8")
-        try:
-            fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            self._fh.close()
-            self._fh = None
-            raise _TrainBusy(f"another train run holds {self._path}") from None
-        return self
-
-    def __exit__(self, *_exc):
-        if self._fh is not None:
-            try:
-                import fcntl  # noqa: PLC0415
-                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
-            try:
-                self._fh.close()
-            except OSError:
-                pass
-            self._fh = None
+        super().__init__(_train_dir(root) / TRAIN_LOCK, nonblocking=True,
+                         busy_exc=lambda _msg: _TrainBusy(f"another train run holds {_train_dir(root) / TRAIN_LOCK}"))
 
 
 def _has_submodules(root: Path, wt: Path, base: str) -> bool:
@@ -3796,15 +3763,6 @@ def _delete_remote_branches(root: Path, items: list[tuple[str, str | None, str |
                     why = summary or (r2.stderr.strip().splitlines()[-1] if r2.stderr.strip() else f"exit {r2.returncode}")
                     print(f"train: origin's {b} not deleted ({why})", file=sys.stderr)
                     log(f"origin's {b} not deleted ({why})")
-
-
-def _delete_branch(root: Path, b: str, sha: str | None, *, push: bool, log,
-                   local_sha: str | None = None, origin_sha: str | None = None) -> None:
-    """Single-branch wrapper over `_delete_local_branch` + `_delete_remote_branches`."""
-    if not _delete_local_branch(root, b, sha, local_sha=local_sha):
-        return
-    if push:
-        _delete_remote_branches(root, [(b, sha, origin_sha)], log)
 
 
 def _checked_out(root: Path, b: str) -> bool:

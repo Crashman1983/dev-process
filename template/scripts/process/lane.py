@@ -246,9 +246,7 @@ def _write_status(where: Path, lane: str, label: str, *,
         record["slot"] = slot
     if resource is not None:
         record["resource"] = resource
-    tmp = status.with_name(f"{status.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(record), encoding="utf-8")
-    os.replace(tmp, status)
+    process_git.atomic_write_json(status, record, indent=None, trailing_newline=False)
 
 
 @contextlib.contextmanager

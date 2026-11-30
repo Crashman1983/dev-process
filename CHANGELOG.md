@@ -10,6 +10,21 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.112.0 — Shared process primitives, batched journal reads & technical-debt cleanup · 2026-11-30
+
+**Why.** Cross-platform locking, atomic JSON/text writes, and `git worktree list --porcelain` parsing were duplicated across `dispatch.py`, `train.py`, `tidy.py`, `tower.py`, `lane.py`, and `_dispatch_codex.py` — leaving `_ChainLock` and `_TrainLock` unprotected on Windows and `_ChainLock` without thread-level serialization — while `dispatch._plan_states()` spawned one `git show` subprocess per journal shard, four static gate scripts still carried `.jinja` suffixes despite having zero Jinja tags, dead helpers (`live_children`, `_delete_branch`) and the retired `v2.77` `attest --archive` shim lingered, and two historical regression-dump test files (`test_audit_hardening.py`, `test_residuals_243.py`) fragmented ownership across seven suites.
+
+**What changes.**
+- [recommended] **Single-owner cross-platform primitives (`scripts/process/process_git.py`, `dispatch.py`, `train.py`, `tidy.py`, `tower.py`, `lane.py`, `_dispatch_codex.py`):** centralizes `FileLock`, `try_file_lock`, `atomic_write_text`, `atomic_write_json`, `is_inside`, `worktree_list`, `git_run`, `git_out`, and `git_bytes` in `process_git.py`; wires `_FileLock`, `_ChainLock`, `_TrainLock`, `_try_train_lock`, worktree enumeration (`dispatch.worktree_entries`, `tower.worktrees`, `tidy.merged_local_branches`), and atomic state writes onto those single owners, closing the Windows and in-process thread-locking gaps on `_ChainLock` and `_TrainLock`.
+- [recommended] **Batched journal reads in `dispatch._plan_states()` (`scripts/process/dispatch.py`):** replaces N per-shard `git show` subprocesses with `check_review._journal_blobs` + cached `cat-file --batch` (`_blob_texts`), matching the merge train and review gate.
+- [optional] **Static scripts, dead-code removal & test consolidation (`gate_runner.py`, `check_architecture.py`, `check_doc_drift.py`, `check_issues.py`, `attest.py`, `tools/bench_train_plan.py`, `tests/`):** drops zero-tag `.jinja` suffixes from four static scripts, removes unused `dispatch.live_children` and `train._delete_branch`, removes the retired `v2.77` `attest --archive` refusal shim and four retired `v2.27` module flags in `tools/bench_train_plan.py`, and folds `tests/test_audit_hardening.py` + `tests/test_residuals_243.py` into their owning test files.
+
+**Effect.**
+- Eliminates cross-script duplication and Windows/thread lock gaps, removes O(N) `git show` overhead in `dispatch.py chain` on mature repos, and trims unnecessary Jinja rendering and fragmented test files.
+
+**Update.**
+- Pure update (`migration: false`).
+
 ## v2.111.0 — Lean agent commands, trimmed process docs & repository housekeeping · 2026-11-30
 
 **Why.** Process commands (`/plan`, `/execute`, `/review`, `/steward`) had grown to 120–300 lines each by duplicating rules already owned by `docs/process/*.md`, several core docs carried low-level script/IPC internals and pre-`v2.53` history, `tests/test_core_docs.py` repeated ~1,568 lines of prose-wording checks, and the template repository kept 104 closed analysis plans, stale `v2.69` overview documents/PDF, and over 60 old changelog entries directly on `main`.

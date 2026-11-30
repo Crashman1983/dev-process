@@ -570,3 +570,22 @@ def test_a_pre_commit_gate_skip_on_a_branch_is_logged_under_its_own_name(project
     assert r.returncode == 0, r.stderr
     ledger = (out / ".git/process-owner-overrides.log").read_text()
     assert "SKIP=process-gates: owner: ci down" in ledger, ledger
+
+
+def test_a_bookkeeping_only_stamp_does_not_clear_the_same_sha_when_code_is_in_scope(project, tmp_path):
+    """Downstream Kenni #2221: a gates-only stamp let the same SHA skip its tests once code was in scope."""
+    out, bare, git = project
+    code = git("rev-parse", "HEAD").stdout.strip()
+    base = git("rev-parse", "main").stdout.strip()
+    _write(out, ".process-work/journal/2026-10-10.md", "note\n")
+    git("add", "-A")
+    git("commit", "-qm", "journal")
+    git("update-ref", "refs/remotes/origin/main", code)
+    r = _push(git, "origin", "feature")
+    assert r.returncode == 0 and "passed this push before" not in r.stderr, r.stderr
+    assert _probe(tmp_path) == ["g"]
+    git("update-ref", "refs/remotes/origin/main", base)
+    r = _push(git, "origin", "feature:refs/heads/copy")
+    assert r.returncode == 0, r.stderr
+    assert "passed this push before" not in r.stderr, r.stderr
+    assert _probe(tmp_path) == ["g", "t app_tests"]

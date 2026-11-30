@@ -1857,3 +1857,13 @@ def test_the_doc_states_the_anchor_form(render, tmp_path):
     out = _render(render, tmp_path)
     doc = (out / "docs/process/modules/feature-registry.md").read_text(encoding="utf-8")
     assert "`<round>/<view>#<state>`" in doc and "Accepted, not yet checked" not in doc
+
+
+def test_registry_reports_non_utf8_story_cleanly(render, tmp_path):
+    out = _render(render, tmp_path)
+    reg = out / "docs/process/feature-registry"
+    (reg / "STORY-0001.json").write_bytes(b'{"id": "\xff\xfe"}')
+    r = _gate(out)
+    assert r.returncode == 1
+    assert "Traceback" not in r.stderr
+    assert "invalid JSON" in r.stdout

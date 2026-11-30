@@ -942,19 +942,8 @@ def forget_branch(root: Path, branch: str) -> None:
 def worktree_entries(root: Path) -> list[dict]:
     """Every worktree git knows, in its order: path, branch (None when detached),
     locked, main (git lists the main worktree first)."""
-    out: list[dict] = []
-    cur: dict | None = None
-    for line in _out(root, "worktree", "list", "--porcelain").splitlines():
-        if line.startswith("worktree "):
-            cur = {"path": Path(line[len("worktree "):]), "branch": None, "locked": False, "main": not out}
-            out.append(cur)
-        elif cur is None:
-            continue
-        elif line.startswith("branch refs/heads/"):
-            cur["branch"] = line[len("branch refs/heads/"):]
-        elif line == "locked" or line.startswith("locked "):
-            cur["locked"] = True
-    return out
+    return [{"path": e["path"], "branch": e["branch"], "locked": e["locked"], "main": e["main"]}
+            for e in process_git.worktree_list(root)]
 
 
 def _worktrees(root: Path) -> dict[str, Path]:
@@ -1743,13 +1732,7 @@ def _write_record(root: Path, branch: str, rec: dict) -> None:
     while a dispatch may still be writing, and a half-written file must never be what it
     sees. The temp name does not end in `.json`, so no reader lists it."""
     path = _record_path(root, branch)
-    staging = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    try:
-        staging.write_text(json.dumps(rec, indent=2), encoding="utf-8")
-        os.replace(staging, path)
-    except OSError:
-        staging.unlink(missing_ok=True)
-        raise
+    process_git.atomic_write_json(path, rec, trailing_newline=False)
     if rec.get("issue") is not None and rec.get("phase") in PHASES:
         _note_phase(path.parent / "phases", int(rec["issue"]), branch, rec)
 
@@ -1774,9 +1757,7 @@ def _load_json_dict(path: Path) -> dict:
 
 
 def _save_json(path: Path, data: dict) -> None:
-    pending = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
-    pending.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    os.replace(pending, path)
+    process_git.atomic_write_json(path, data, trailing_newline=False)
 
 
 def _is_window(w: object) -> bool:
@@ -2724,10 +2705,6 @@ def records(root: Path) -> list[dict]:
         rec["alive"] = rec["state"] == "live"
         out.append(rec)
     return out
-
-
-def live_children(root: Path) -> list[dict]:
-    return [r for r in records(root) if r["alive"]]
 
 
 _URL = re.compile(r"https?://[^\s'\"<>)\]]+")
@@ -3891,78 +3868,7 @@ def _queue_file_read_only(root: Path) -> Path | None:
     return old if old.is_file() else None
 
 
-_THREAD_LOCKS_GUARD = threading.Lock()
-_THREAD_LOCKS: dict[str, threading.Lock] = {}
-
-
-def _path_thread_lock(path: Path) -> threading.Lock:
-    key = str(path.resolve())
-    with _THREAD_LOCKS_GUARD:
-        lock = _THREAD_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _THREAD_LOCKS[key] = lock
-        return lock
-
-
-class _FileLock:
-    """One writer at a time for whatever `path` guards (thread lock + OS file lock)."""
-
-    def __init__(self, path: Path):
-        self.path = path
-        self.fh = None
-        self._tlock: threading.Lock | None = None
-
-    def __enter__(self):
-        tlock = _path_thread_lock(self.path)
-        tlock.acquire()
-        self._tlock = tlock
-        try:
-            self.fh = open(self.path, "a+b")
-            if os.name == "nt":
-                import errno
-                import msvcrt
-                while True:
-                    self.fh.seek(0)
-                    try:
-                        msvcrt.locking(self.fh.fileno(), msvcrt.LK_NBLCK, 1)
-                        break
-                    except OSError as exc:
-                        if exc.errno not in (errno.EACCES, errno.EDEADLK):
-                            raise
-                        time.sleep(0.05)
-            else:
-                import fcntl
-                fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
-        except BaseException:
-            if self.fh is not None:
-                try:
-                    self.fh.close()
-                finally:
-                    self.fh = None
-            tlock.release()
-            self._tlock = None
-            raise
-        return self
-
-    def __exit__(self, *_exc):
-        try:
-            if self.fh is not None:
-                try:
-                    if os.name == "nt":
-                        import msvcrt
-                        self.fh.seek(0)
-                        msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
-                finally:
-                    self.fh.close()
-                    self.fh = None
-        finally:
-            if self._tlock is not None:
-                self._tlock.release()
-                self._tlock = None
+_FileLock = process_git.FileLock
 
 
 class _QueueLock(_FileLock):
@@ -4663,11 +4569,12 @@ def _plan_states(root: Path, head: str, branch: str = "") -> list[tuple[int, str
                           _review.review_waived(text)))
     if not plans:
         return []
-    journal = _review.JOURNAL_DIR
-    raw_names = _review._names(_review._git_bytes(
-        root, "--no-optional-locks", "ls-tree", "-r", "-z", "--name-only", head, "--", journal))
-    names = sorted(n for n in (raw_names or ()) if n.endswith(".md"))
-    journal_texts = [_out(root, "show", f"{head}:{n}") for n in names]
+    try:
+        blobs = sorted(_review._journal_blobs(root, head, strict=False))
+        texts_by_sha = _review._blob_texts(root, [sha for _, sha in blobs])
+        journal_texts = [texts_by_sha[sha] for _, sha in blobs]
+    except _review.GitReadError:
+        journal_texts = []
     passes = _review.review_passes(root, journal_texts, head)
 
     def reviewed(at: str, rel: str, now: str) -> bool:
@@ -4931,33 +4838,10 @@ class _ChainBusy(RuntimeError):
     """Another `dispatch.py chain` already holds the exclusive non-blocking lock."""
 
 
-class _ChainLock(_QueueLock):
+class _ChainLock(process_git.FileLock):
     def __init__(self, root: Path):
-        super().__init__(root)
-        self.path = _queue_dir(root) / "chain.lock"
-
-    def __enter__(self):
-        if os.name == "nt":
-            return self
-        import fcntl
-        self.fh = open(self.path, "a+")
-        try:
-            fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            self.fh.close()
-            self.fh = None
-            raise _ChainBusy("another `dispatch.py chain` run is already in progress") from exc
-        return self
-
-    def __exit__(self, *_exc):
-        if self.fh is None:
-            return
-        import fcntl
-        try:
-            fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
-        finally:
-            self.fh.close()
-            self.fh = None
+        super().__init__(_queue_dir(root) / "chain.lock", nonblocking=True,
+                         busy_exc=lambda _msg: _ChainBusy("another `dispatch.py chain` run is already in progress"))
 
 
 def _run_chain_unlocked(root: Path, *, dry_run: bool = False) -> int:

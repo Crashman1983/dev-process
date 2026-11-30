@@ -6185,3 +6185,36 @@ def test_train_skips_suite_on_quiet_batch(render, tmp_path, capsys):
     assert not marker.exists(), "merge_suite must not run on a quiet docs-only train batch"
 
 
+
+
+_STAGE_SUITE = ('d=$(git rev-parse --absolute-git-dir)/merge-suite; mkdir -p "$d"; '
+                'echo a > "$d/stages"; echo "1000 1010 0" > "$d/a.time"')
+
+
+def test_the_train_logs_the_stage_times_its_merge_suite_left(render, tmp_path):
+    """Downstream Kenni #2600: the train never collected the stage markers its merge suite wrote."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    r = _train(out, "run", "--force", "--suite", _STAGE_SUITE)
+    assert r.returncode == 0, r.stdout + r.stderr
+    logs = sorted((out / ".git/process-train").glob("*.log"))
+    text = logs[-1].read_text()
+    assert "stage a: green 10 s" in text, text
+
+
+def test_a_retry_logs_the_stage_times_of_its_own_run(render, tmp_path, monkeypatch):
+    """Downstream Kenni #2600: the stages a --retry run wrote are collected after the retry too."""
+    suite_dir = tmp_path / "repo/.git/merge-suite"
+
+    def sh(cmd, n):
+        if n == 1:
+            return "red"
+        suite_dir.mkdir(parents=True, exist_ok=True)
+        (suite_dir / "stages").write_text("a\n")
+        (suite_dir / "a.time").write_text("1000 1010 0\n")
+        return "green"
+
+    _builds, runs, log = _retry_batch(render, tmp_path, monkeypatch, retry="make retry", sh=sh)
+    assert runs[:2] == ["suite", "make retry"], runs
+    assert "stage a: green 10 s" in log, log
