@@ -9,6 +9,16 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.114.2 — Opt-in-Module und `harnesses.antigravity` in `.copier-answers.yml` erhalten · 2026-11-30
+
+**Warum.** `template/.copier-answers.yml.jinja` enthielt noch nur die Harness- und Modul-Keys vor `v2.113.0`, sodass `harnesses.antigravity` und die vier Opt-in-Module (`sim_pool`, `tower_ui`, `optimization`, `inventories`) beim Schreiben von `.copier-answers.yml` still abgeschnitten wurden — spätere `copier update`-/`template_update.py`-Läufe löschten diese Dateien dadurch trotz expliziter Aktivierung.
+
+**Was sich ändert.**
+- [required] **Alle Harness- & Modul-Keys in `.copier-answers.yml` sichern (`template/.copier-answers.yml.jinja`, `tests/test_one_owner.py`):** schreibt `harnesses.antigravity` sowie `modules.{sim_pool, tower_ui, optimization, inventories}` vollständig nach `.copier-answers.yml` zurück und sichert die Parität zwischen `copier.yml` und `template/.copier-answers.yml.jinja` per One-Owner-Test ab.
+
+**Update.**
+- Reines Update (`migration: false`). Projekte mit `tower_ui`, `optimization`, `inventories` oder `sim_pool` können die Keys nun einmalig über `--data modules=...` setzen und behalten sie bei allen weiteren `template_update.py`-Läufen dauerhaft.
+
 ## v2.114.1 — JavaScript-Syntaxfehler in der `tower_ui.py`-HTML-Seite behoben · 2026-11-30
 
 **Warum.** `_HTML_PAGE` in `scripts/process/tower_ui.py` (eingeführt in `v2.108.0`) war ein normaler Python-Multiline-String statt eines Raw-Strings (`r"""..."""`), wodurch `split("\n")` im eingebetteten `<script>` zu einem echten Zeilenumbruch wurde — ein Browser-`SyntaxError`, der trotz HTTP 200 verhinderte, dass die Seite Daten lädt.

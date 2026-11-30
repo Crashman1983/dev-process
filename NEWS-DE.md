@@ -7,6 +7,10 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.114.2 — Opt-in-Module und `harnesses.antigravity` in `.copier-answers.yml` erhalten
+
+Behebt einen Fehler in `template/.copier-answers.yml.jinja`, durch den `harnesses.antigravity` sowie die vier ab `v2.113.0` optionalen Module (`sim_pool`, `tower_ui`, `optimization`, `inventories`) nicht nach `.copier-answers.yml` zurückgeschrieben wurden und bei `copier update` / `template_update.py` wieder verloren gingen; abgesichert durch einen Paritätstest gegen `copier.yml`.
+
 ## v2.114.1 — JavaScript-Syntaxfehler in `tower_ui.py` behoben
 
 Behebt einen Fehler in `scripts/process/tower_ui.py`, bei dem `split("\n")` im eingebetteten JavaScript durch einen fehlenden Raw-String zu einem echten Zeilenumbruch wurde und der Browser die Seite mit einem `SyntaxError` leer ließ; abgesichert durch einen automatischen `node --check`-Regressionstest.
