@@ -68,8 +68,8 @@ def settings(root: Path) -> tuple[dict, list[str]]:
     missing; a malformed value is a problem and falls back to its default."""
     problems: list[str] = []
     try:
-        import optimize  # noqa: PLC0415 — the mandate's one reader
-        mandate, problem = optimize.load_mandate(root)
+        import mandate as _mandate  # noqa: PLC0415 — the mandate's one reader
+        mandate, problem = _mandate.load_mandate(root)
     except Exception as exc:  # noqa: BLE001
         mandate, problem = None, f"mandate unreadable ({exc})"
     if problem:

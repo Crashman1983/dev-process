@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.113.0 — Leaner attestation, simplified train shell parser & opt-in specialized modules
+
+Fourth and final wave of the `dev-process` simplification pass: replaces ~900 lines of custom `index.lock`/`commit-tree` git plumbing and multi-language AST/JSX skip lexers in `attest.py` and `attest_evidence.py` with native `git commit --only` and a concise test-existence check (also trimming ~1,330 lines of obsolete seam/lexer micro-tests), simplifies `train.py`'s shell-command parser, extracts a tiny `mandate.py` core reader, and moves four specialized toolsets (`sim_pool`, `tower_ui`, `optimization`, `inventories`) behind opt-in `copier.yml` modules so default installs ship ~4,300 fewer lines of unused scripts while keeping all core gates, reviews, and `process_kpis.py` intact.
+
 ## v2.112.0 — Shared process primitives, batched journal reads & technical-debt cleanup
 
 Third wave of the `dev-process` simplification pass: consolidates cross-platform file locking, atomic JSON/text writes, and git worktree parsing into single owners in `scripts/process/process_git.py` (fixing Windows and thread-safety gaps in `_ChainLock` and `_TrainLock`), switches `dispatch._plan_states()` from N per-shard `git show` calls to a single cached `cat-file --batch`, drops unneeded `.jinja` suffixes from four static gate scripts, removes dead code and the retired `v2.77` `attest --archive` shim, and folds two fragmented test files into their owning suites.

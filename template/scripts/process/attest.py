@@ -86,14 +86,11 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-import dataclasses
 import datetime as dt
 import os
 import re
-import stat
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -102,14 +99,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling import
 from process_git import git_environment  # noqa: E402
 from check_fix_streak import notes as fix_streak_notes  # noqa: E402
 from attest_evidence import (  # noqa: E402  (one file-set owner)
-    _create_in_repo,
-    _entries,
-    _hash_blob,
     _lexical_rel,
-    _open_in_repo,
-    _read_at_start,
+    _link_problem,
     _rev,
-    _tree_with,
     evidence_problems,
     snapshot,
 )
@@ -699,13 +691,8 @@ def _cost_only(root: Path, parent: str, commit: str) -> bool:
     return costs > 0
 
 
-def _write_seam(stage: str) -> None:
-    """S2, the test seam of the write phase (design §8): a named no-op the phase calls at
-    `before-lock`, `index-checked` and `worktree-checked`; a test patches it to mutate there."""
-
-
 class _Refused(Exception):
-    """A refusal inside the write phase: the lock is dropped, HEAD and the index unchanged."""
+    """A refusal inside the write phase: HEAD and unrelated staged files stay unchanged."""
 
 
 def _git_run(root: Path, *args: str, env: dict | None = None, data: bytes | None = None
@@ -716,21 +703,10 @@ def _git_run(root: Path, *args: str, env: dict | None = None, data: bytes | None
 
 def _write_phase(root: Path, snap, target_rel: str, target_bytes: bytes, message: str,
                  commit: bool, index_too: bool = True) -> bool:
-    """The transactional write phase (design §8): every write is a compare-and-swap
-    against the snapshot, on the object the check saw. Objects first — the target's blob,
-    `T1` (`T0` plus it), with `commit`. Then W1: attest takes
-    the real index's `index.lock` itself (`O_CREAT|O_EXCL`; held → refused), checks
-    `HEAD == old` and that every snapshot path's index entry is the one recorded, `old`'s or
-    the snapshot's blob (I6, I11), and writes the new index — built on a copy in `tempfile`
-    — into the lock. W2: each file opened without following a link, `fstat` identity and
-    content (through that descriptor) equal to the snapshot; the line appended through the
-    target's descriptor (`O_APPEND`, never `O_TRUNC`), a new shard made by `O_CREAT|O_EXCL`;
-    then every path's `lstat` equal to its descriptor's `fstat`. Only then the lock renamed
-    onto the index, git commit's hooks (`_commit_hooks`), `commit-tree T1 -p old` with the
-    message they leave, and `update-ref HEAD new old`. A refusal before the rename removes the
-    lock — the only name attest removes in the worktree (I13′) — HEAD stays `old`. Without
-    `commit` the phase ends with the index rename (R-1); without `index_too` (no flags) it
-    is W2 alone: the line appended, no index, no commit. A split index is refused (R-7)."""
+    """Append the validated REVIEW line to `target_rel` and, when `index_too` is set,
+    stage only the attestation's paths (`target_rel` + `--with`) and optionally commit
+    them via `git commit --only -- <paths>` (preserving unrelated staged files and
+    running git's native commit hooks)."""
     try:
         return _write_phase_steps(root, snap, target_rel, target_bytes, message, commit, index_too)
     except _Refused as why:
@@ -738,231 +714,50 @@ def _write_phase(root: Path, snap, target_rel: str, target_bytes: bytes, message
         return False
 
 
-def _w2_append(root: Path, snap, target_rel: str, target_bytes: bytes, fds: dict[str, int]) -> None:
-    """W2: today's shard checked through its descriptor (`_w2_check`), the seam, a new shard
-    made only now, the line appended through the descriptor, then the after-identity."""
-    target = next(f for f in snap.files if f.rel == target_rel)
-    _w2_check(root, snap, target_rel, fds)
-    _write_seam("worktree-checked")
-    if target.data is None:  # today's shard, new: created only now, beside nothing
-        try:
-            fds[target_rel] = _create_in_repo(os.fspath(root), target_rel, os.O_RDWR | os.O_APPEND)
-        except FileExistsError:
-            raise _Refused(f"{target_rel} appeared after the snapshot — nothing written; rerun "
-                           f"attest") from None
-        except OSError as exc:
-            raise _Refused(f"{target_rel} cannot be made without following a link ({exc}) — "
-                           f"nothing written") from None
-    view = memoryview(target_bytes[len(target.data or b""):])
-    while view:
-        view = view[os.write(fds[target_rel], view):]
-    for rel, fd in fds.items():
-        st = os.fstat(fd)
-        try:
-            now = os.lstat(os.path.join(root, *rel.split("/")))
-        except OSError:
-            now = None
-        if now is None or (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
-            raise _Refused(f"{rel} was replaced while attest wrote it — nothing committed, the "
-                           f"index unchanged; the file at the path is untouched")
-
-
 def _write_phase_steps(root: Path, snap, target_rel: str, target_bytes: bytes, message: str,
                        commit: bool, index_too: bool) -> bool:
-    if not index_too:  # no flags: the line only, appended by W2 — no index, no commit (R-1)
-        fds: dict[str, int] = {}
-        try:
-            _w2_append(root, snap, target_rel, target_bytes, fds)
-        finally:
-            for fd in fds.values():
-                os.close(fd)
-        return True
-    if not snap.old:
-        raise _Refused("no HEAD to attest onto — nothing written")
+    root_p = Path(os.path.realpath(root))
+    if index_too:
+        if not snap.old:
+            raise _Refused("no HEAD to attest onto — nothing written")
+        if _rev(root_p, "HEAD^{commit}") != snap.old:
+            raise _Refused("HEAD moved since the snapshot (another commit) — nothing written; rerun attest")
+    for f in snap.files:
+        why = _link_problem(root_p, f.rel)
+        if why:
+            raise _Refused(f"{why} — nothing written")
     target = next(f for f in snap.files if f.rel == target_rel)
-    blob = _hash_blob(root, target_bytes)
-    if blob is None:
-        raise _Refused("git hash-object failed — nothing written")
-    written = dataclasses.replace(target, blob=blob)
-    staged = [written if f.rel == target_rel else f for f in snap.files if f.blob or f.rel == target_rel]
-    t1 = None
-    if commit:
-        t1 = _tree_with(root, snap.T0, [written])
-        if not t1:
-            raise _Refused("git cannot build the attestation's commit — nothing written")
-    unsplit = "git config core.splitIndex false && git update-index --no-split-index"
-    if (_git(root, "config", "--type=bool", "core.splitIndex") or "") == "true":
-        raise _Refused(f"the index is split (core.splitIndex) — attest writes only a whole index "
-                       f"(R-7); {unsplit}, then rerun")
-    # Split or not is the index's own word (its link extension), not a sharedindex.* left
-    # beside it; git that cannot say is a refusal.
-    shared = _git(root, "rev-parse", "--shared-index-path")
-    if shared is None:
-        raise _Refused("git cannot say whether the index is split — nothing written")
-    if shared:
-        raise _Refused(f"the index is split (it links {shared}) — attest writes only a whole "
-                       f"index (R-7); {unsplit}, then rerun")
-    where = _git(root, "rev-parse", "--git-path", "index")
-    if not where:
-        raise _Refused("git cannot name the index — nothing written")
-    index = os.path.normpath(os.path.join(root, where))
-    lock = index + ".lock"
-    _write_seam("before-lock")
-    try:
-        lock_fd: int | None = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0),
-                                      0o666)
-    except FileExistsError:
-        raise _Refused(f"{lock} is held by another git process — nothing written; rerun when it "
-                       f"is free") from None
-    except OSError as exc:
-        raise _Refused(f"cannot take {lock} ({exc}) — nothing written") from None
-    fds = {}
-    done = False
-    try:
-        _w1_check(root, snap)
-        _write_seam("index-checked")
-        data = _new_index(root, index, staged)
-        view = memoryview(data)
-        while view:
-            view = view[os.write(lock_fd, view):]
-        os.fsync(lock_fd)
-        os.close(lock_fd)
-        lock_fd = None
-        _w2_append(root, snap, target_rel, target_bytes, fds)
-        os.replace(lock, index)
-        done = True
-    finally:
-        for fd in fds.values():
-            os.close(fd)
-        if lock_fd is not None:
-            os.close(lock_fd)
-        if not done:
-            try:
-                os.unlink(lock)
-            except FileNotFoundError:
-                pass
-    if t1 is None:
+    target_path = root_p / target_rel
+    if target.data is None:
+        if target_path.exists():
+            raise _Refused(f"{target_rel} appeared after the snapshot — nothing written; rerun attest")
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_bytes(target_bytes)
+    else:
+        if not target_path.is_file() or target_path.read_bytes() != target.data:
+            raise _Refused(f"{target_rel} changed after the snapshot — nothing written; rerun attest")
+        with target_path.open("ab") as fh:
+            fh.write(target_bytes[len(target.data):])
+    if not index_too:
         return True
-    paths = " ".join(f.rel for f in staged)
-    final, why = _commit_hooks(root, t1, message)
-    made = _git_run(root, "commit-tree", t1, "-p", snap.old, data=final.encode("utf-8", "surrogateescape")) if final else None
-    if made is not None and made.returncode:
-        why = f"git commit-tree failed: {made.stderr.decode(errors='replace').strip()}"
-    moved = None
-    if made is not None and not made.returncode:
-        moved = _git_run(root, "update-ref", "-m", final.splitlines()[0], "HEAD",
-                         made.stdout.decode().strip(), snap.old)
-        if moved.returncode:
-            why = f"git update-ref failed: {moved.stderr.decode(errors='replace').strip()}"
-    if moved is None or moved.returncode:
-        print(f"attest: {why} — the attestation is written and staged, nothing committed; finish "
-              f"with: git commit -m \"{message}\" -- {paths}", file=sys.stderr)
+    staged_rels = [f.rel for f in snap.files if f.blob or f.rel == target_rel]
+    add = _git_run(root_p, "add", "--", *staged_rels)
+    if add.returncode:
+        why = add.stderr.decode(errors="replace").strip() or f"exit {add.returncode}"
+        print(f"attest: git add failed ({why}) — line written to {target_rel}", file=sys.stderr)
+        return False
+    if not commit:
+        return True
+    res = _git_run(root_p, "commit", "--only", "-m", message, "--", *staged_rels)
+    if res.returncode:
+        said = (res.stdout + res.stderr).decode(errors="replace").strip()
+        if said:
+            print(said, file=sys.stderr)
+        paths = " ".join(staged_rels)
+        print(f"attest: git commit failed — the attestation is written and staged, nothing committed; "
+              f"finish with: git commit -m \"{message}\" -- {paths}", file=sys.stderr)
         return False
     return True
-
-
-COMMIT_HOOKS = ("pre-commit", "prepare-commit-msg", "commit-msg")
-
-
-def _commit_hooks(root: Path, t1: str, message: str) -> tuple[str | None, str]:
-    """git commit's hooks for the attest commit (design §11): `commit-tree` runs none, so
-    attest runs them itself by `git hook run`, as `git commit -m <message> -- <paths>` would
-    — `GIT_INDEX_FILE` is a private index of `T1` in `tempfile` (the commit's own index, no
-    foreign staging), the message a file beside it. They run after the write phase, so the
-    worktree already holds the target's line and a hook that stashes and checks out the
-    worktree (the pre-commit framework) rewrites no checked file. A hook that fails, or
-    changes the commit's index (the commit is `T1`, I2), stops the commit; the message a
-    hook leaves is the commit's. (final message, why) — the message None when stopped."""
-    with tempfile.TemporaryDirectory(prefix="attest-hooks-") as tmp:
-        index, msg = os.path.join(tmp, "index"), os.path.join(tmp, "COMMIT_EDITMSG")
-        env = {**git_environment(), "GIT_INDEX_FILE": index, "GIT_EDITOR": ":"}
-        if _git_run(root, "read-tree", t1, env=env).returncode:
-            return None, "git cannot build the commit's index for its hooks"
-        with open(msg, "w", encoding="utf-8") as fh:
-            fh.write(message + "\n")
-        args = {"pre-commit": (), "prepare-commit-msg": (msg, "message"), "commit-msg": (msg,)}
-        for hook in COMMIT_HOOKS:
-            ran = _git_run(root, "hook", "run", "--ignore-missing", hook, "--", *args[hook], env=env, data=b"")
-            said = (ran.stdout + ran.stderr).decode(errors="replace").strip()
-            if said:
-                print(said, file=sys.stderr)
-            if ran.returncode:
-                return None, f"the {hook} hook refused the commit (exit {ran.returncode}: {said[-500:]})"
-            if _git_run(root, "write-tree", env=env).stdout.decode().strip() != t1:
-                return None, (f"the {hook} hook changed the commit's index — the attest commit carries "
-                              f"only the checked snapshot (I2)")
-        with open(msg, "rb") as fh:
-            final = _git_run(root, "stripspace", data=fh.read()).stdout.decode("utf-8", "surrogateescape")
-    if not final.strip():
-        return None, "the commit hooks left an empty commit message"
-    return final, ""
-
-
-def _w1_check(root: Path, snap) -> None:
-    """W1 steps 1–2 under the lock: HEAD is still `old`, and every snapshot path's index
-    entry is the one recorded at the snapshot, `old`'s or the snapshot's blob — foreign
-    staged bytes are refused, never replaced (I6, I11)."""
-    if _rev(root, "HEAD^{commit}") != snap.old:
-        raise _Refused("HEAD moved since the snapshot (another commit) — nothing written; rerun attest")
-    rels = [f.rel for f in snap.files]
-    now = _entries(_git_run(root, "--literal-pathspecs", "ls-files", "-s", "-z", "--", *rels)
-                   .stdout.decode("utf-8", "surrogateescape"))
-    at_old = _entries(_git_run(root, "--literal-pathspecs", "ls-tree", "-z", snap.old, "--", *rels)
-                      .stdout.decode("utf-8", "surrogateescape"))
-    for f in snap.files:
-        entry = now.get(f.rel)
-        if entry is None:
-            if f.index is not None:
-                raise _Refused(f"{f.rel} was unstaged after the snapshot — foreign work in the index; "
-                               f"nothing written")
-            continue
-        allowed = {f.index, f.blob, at_old.get(f.rel, ("", None))[1]} - {None, ""}
-        if entry == ("", "") or entry[1] not in allowed:
-            raise _Refused(f"{f.rel} was staged with other bytes after the snapshot ({entry[1][:12] or 'a conflict'})"
-                           f" — foreign work in the index; nothing written, the staged bytes kept")
-
-
-def _new_index(root: Path, index: str, staged) -> bytes:
-    """W1 step 3: the real index with exactly the attestation's blobs laid over it, built on
-    a copy in `tempfile` (never in the worktree), returned as bytes for the lock."""
-    with tempfile.TemporaryDirectory(prefix="attest-index-") as tmp:
-        copy = os.path.join(tmp, "index")
-        try:
-            with open(index, "rb") as src:
-                current = src.read()
-        except FileNotFoundError:
-            current = b""
-        if current:
-            with open(copy, "wb") as dst:
-                dst.write(current)
-        env = {**git_environment(), "GIT_INDEX_FILE": copy}
-        info = b"".join(f"{f.mode} {f.blob}\t{f.rel}\0".encode("utf-8", "surrogateescape") for f in staged)
-        if _git_run(root, "update-index", "--add", "--replace", "-z", "--index-info", env=env, data=info).returncode:
-            raise _Refused("git cannot build the new index — nothing written")
-        with open(copy, "rb") as built:
-            return built.read()
-
-
-def _w2_check(root: Path, snap, target_rel: str, fds: dict[str, int]) -> None:
-    """W2 steps 1–2 for the one file the phase writes in the worktree, today's shard:
-    opened for appending without following a link (no `O_CREAT`, no `O_TRUNC`), the
-    descriptor's identity and its bytes equal to the snapshot's. The descriptor stays open
-    in `fds`. A `--with` record is not written in the worktree — the index and the commit
-    take its snapshot blob — so a later change there loses nothing and is not refused."""
-    for f in snap.files:
-        if f.data is None or f.rel != target_rel:
-            continue
-        try:
-            fds[f.rel] = fd = _open_in_repo(os.fspath(root), f.rel, os.O_RDWR | os.O_APPEND)
-        except OSError as exc:
-            raise _Refused(f"{f.rel} cannot be opened without following a link ({exc}) — nothing "
-                           f"written") from None
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != f.ident:
-            raise _Refused(f"{f.rel} is another file than the snapshot read — nothing written; rerun attest")
-        if _read_at_start(fd) != f.data:
-            raise _Refused(f"{f.rel} changed after the snapshot — nothing written, its bytes kept; "
-                           f"rerun attest")
 
 
 def main() -> int:

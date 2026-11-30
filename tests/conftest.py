@@ -32,7 +32,8 @@ _BASE_DEFAULTS = {
         "feature_registry": False, "github_issues": False, "contracts": False,
         "git_hooks": False, "security_floor": False, "sbom": False,
         "telemetry": False, "arch_docs": False, "github_master": False,
-        "design_contracts": False,
+        "design_contracts": False, "sim_pool": False, "tower_ui": False,
+        "optimization": False, "inventories": False,
     },
     "ci": {"github": True},
 }

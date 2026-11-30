@@ -9,6 +9,21 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.113.0 — Schlankere Attestierung, einfacherer Train-Parser & optionale Spezial-Module · 2026-11-30
+
+**Warum.** Drei Subsysteme trugen unverhältnismäßig hohe technische Komplexität gegenüber ihrer Kernaufgabe: `attest_evidence.py` und `attest.py` kombinierten einen 600-Zeilen-Skip-Lexer für acht Sprachen mit ~350 Zeilen handgebautem `index.lock`/`dir_fd`/`commit-tree`/Hook-Git-Plumbing (samt >1.300 Zeilen Seam-Injection- und Lexer-Mikrotests), `train.py` pflegte einen ~185-Zeilen-POSIX-Shell- und Perl/Ruby/Node-Flag-Parser allein zur Klassifikation von Exit-2/127-Suite-Abbrüchen, und jedes Standard-Projekt erhielt pauschal ~4.300 Zeilen Spezial-Skripte (`tower_ui.py`, `sim_pool.py`, `optimize.py`, `due_measurements.py`, `inventory*.py`), die die meisten Repositories nie nutzen.
+
+**Was sich ändert.**
+- [recommended] **Vereinfachte Attestierung & Test-Nachweisprüfung (`scripts/process/attest.py`, `scripts/process/attest_evidence.py`, `tests/test_attest_evidence.py`):** Ersetzt das handgebaute `index.lock`/`O_NOFOLLOW`/`dir_fd`/`commit-tree`/Hook-CAS-Plumbing durch natives `git add` + `git commit --only -- <paths>` (fremde gestagte Dateien bleiben unberührt, Split-Index und native Commit-Hooks funktionieren direkt; Symlink- und `HEAD`-Bewegungs-Guards bleiben aktiv), verschlankt die Test-Existenz- und Skip-Prüfung auf ~100 Zeilen Python-AST + Multi-Language-Check (Laufzeitnachweis über `red_evidence.py`) und kürzt `tests/test_attest_evidence.py` um ~1.330 Zeilen veralteter Seam- und Lexer-Mikrotests.
+- [recommended] **Vereinfachter Merge-Train-Shell-Parser (`scripts/process/train.py`, `tests/test_train.py`):** Ersetzt den handgebauten Substitutions- und Interpreter-Flag-Cluster-Parser durch kompakte `shlex`-Helfer bei vollständig grüner `read_facts`/`decide`-Verdict-Matrix.
+- [optional] **Core-Diät mit vier opt-in Spezial-Modulen (`copier.yml`, `scripts/process/mandate.py`, `sim_pool.py`, `tower_ui.py`, `optimize.py`, `due_measurements.py`, `inventory*.py`):** Extrahiert den 115-Zeilen-Kern-Reader `mandate.py` (`load_mandate`, `steering`, `holds_wip`) für `dispatch.py`, `tower.py`, `plan_drift.py`, `report.py`, `template_update.py` und `process_kpis.py` und zieht `sim_pool` (`sim_pool.py`), `tower_ui` (`tower_ui.py`), `optimization` (`optimize.py`, `due_measurements.py`, `improvement-weekly.md`, `improvement-monthly.md`) sowie `inventories` (`inventory.py`, `check_inventory.py`, `inventory_config.py`) hinter optionale `copier.yml`-Modulflags (Default `false`; `telemetry` und `process_kpis.py` bleiben vollständig im Standard-Set erhalten).
+
+**Wirkung.**
+- Spart ~2.100 Netto-Zeilen in Attestierung, Train und Tests, befreit Standard-Projekte von ~4.300 Zeilen ungenutzter Spezial-Skripte und erhält alle Kern-Gates, Reviews und KPIs.
+
+**Update.**
+- Reines Update (`migration: false`). Projekte, die `tower_ui.py`, `sim_pool.py`, `optimize.py`/`due_measurements.py` oder `inventory.py` nutzen, können sie per `--data` (`modules.tower_ui`, `modules.sim_pool`, `modules.optimization`, `modules.inventories`) zuschalten.
+
 ## v2.112.0 — Gemeinsame Prozess-Primitive, gebündelte Journal-Reads & Schuldenabbau · 2026-11-30
 
 **Warum.** Plattformübergreifendes Locking, atomares Schreiben von JSON/Text und das Parsen von `git worktree list --porcelain` waren über `dispatch.py`, `train.py`, `tidy.py`, `tower.py`, `lane.py` und `_dispatch_codex.py` verstreut — wodurch `_ChainLock` und `_TrainLock` unter Windows schutzlos blieben und `_ChainLock` keinen Thread-Lock besaß — während `dispatch._plan_states()` pro Journal-Shard einen eigenen `git show`-Subprozess startete, vier statische Gate-Skripte ohne Jinja-Tags weiter `.jinja` hießen, tote Hilfsfunktionen (`live_children`, `_delete_branch`) und der pensionierte `v2.77`-Shim `attest --archive` weiterlebten und zwei Sammel-Testdateien (`test_audit_hardening.py`, `test_residuals_243.py`) Tests über sieben Suites zersplitterten.

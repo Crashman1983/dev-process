@@ -297,7 +297,7 @@ code. A project supplies data; the template owns the sequence:
   A lane may declare `"slots": N` (or `"resources": [...]`) in
   `testing.local.json` to cap parallel holders at `N` and export
   `PROCESS_LANE_SLOT` / `PROCESS_LANE_RESOURCE` to the child.
-- **`scripts/process/sim_pool.py`** (macOS) — reuses a bounded pool of
+- **`sim_pool.py`** (macOS, optional `modules.sim_pool: true`) — reuses a bounded pool of
   named `dp-pool-*` iOS simulators (default 3 slots on lane `ios-sim`)
   instead of running `xcrun simctl create` per issue or worktree. Agents
   must never create one-off simulators per issue; run simulator tests via

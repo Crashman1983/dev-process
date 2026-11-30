@@ -14,6 +14,7 @@ ALL_MODULES = {
     "speckit": True, "doc_drift_gate": True, "arch_onboarding": True,
     "feature_registry": True, "github_issues": True, "git_hooks": True,
     "sbom": True, "telemetry": True, "design_contracts": True,
+    "sim_pool": True, "tower_ui": True, "optimization": True, "inventories": True,
 }
 
 

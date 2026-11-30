@@ -1051,45 +1051,12 @@ def decide(f: SuiteFacts) -> tuple[str, str]:
     return "red", f"exit {f.rc}"
 
 
-def _without_substitutions(cmd: str) -> str:
-    """`$(…)`, `$((…))` and backticks become the word `0`: their parentheses
-    do not split the command (`make -j$(nproc) test` is one make call)."""
-    out: list[str] = []
-    i, single, double = 0, False, False
-    while i < len(cmd):
-        c = cmd[i]
-        if single:
-            single = c != "'"
-        elif c == "\\":
-            out.append(cmd[i:i + 2])
-            i += 2
-            continue
-        elif c == "'" and not double:
-            single = True
-        elif c == '"':
-            double = not double
-        elif cmd.startswith("$(", i) or c == "`":
-            j, depth = i + (2 if c == "$" else 1), 1
-            while j < len(cmd) and depth:
-                if c == "`":
-                    depth = 0 if cmd[j] == "`" else 1
-                else:
-                    depth += {"(": 1, ")": -1}.get(cmd[j], 0)
-                j += 1
-            out.append("0")
-            i = j
-            continue
-        out.append(c)
-        i += 1
-    return "".join(out)
-
-
 def _simple_commands(cmd: str) -> list[tuple[str, list[str]]]:
-    """The command's simple commands as (operator before it, words) —
-    `(cd x && make t) > log` is `[("", ["cd", "x"]), ("&&", ["make", "t"])]`;
-    a redirection's target is no word. Empty when the words cannot be read."""
+    """Split `cmd` into simple commands `(preceding_op, words)` via `shlex`,
+    stripping `$(...)` / backtick substitutions and redirection targets."""
+    cleaned = re.sub(r"\$\([^)]*\)|`[^`]*`", "0", cmd)
     try:
-        lex = shlex.shlex(_without_substitutions(cmd), posix=True, punctuation_chars=True)
+        lex = shlex.shlex(cleaned, posix=True, punctuation_chars=True)
         lex.whitespace_split = True
         tokens = list(lex)
     except ValueError:
@@ -1099,13 +1066,13 @@ def _simple_commands(cmd: str) -> list[tuple[str, list[str]]]:
     sep = pending = ""
     redirect = False
     for w in tokens:
-        if set(w) <= _SHELL_PUNCT:  # an operator, a subshell, a redirection
+        if set(w) <= _SHELL_PUNCT:
             op = w.replace("(", "").replace(")", "")
-            is_redirect = "<" in op or ">" in op
-            if cur and ((op and not is_redirect) or op != w):
+            is_redir = "<" in op or ">" in op
+            if cur and ((op and not is_redir) or op != w):
                 out.append((sep, cur))
                 cur = []
-            if is_redirect:
+            if is_redir:
                 redirect = True
             elif op:
                 pending = op
@@ -1122,9 +1089,7 @@ def _simple_commands(cmd: str) -> list[tuple[str, list[str]]]:
 
 
 def _make_targets(words: list[str]) -> set[str]:
-    """The targets one simple command asks make for — `make test`, `make -C x
-    a b`, `uv run make test`, `gmake …`. Empty when it is no make call (`sh -c
-    'make test'` is one word to sh: no make call the train can read)."""
+    """Targets a simple `make`/`gmake` invocation asks for (empty if not a make call)."""
     targets: set[str] = set()
     in_make = skip = False
     for w in words:
@@ -1137,91 +1102,74 @@ def _make_targets(words: list[str]) -> set[str]:
         if w in _MAKE_VALUE_OPTS:
             skip = True
             continue
-        if w.startswith("-") or "=" in w or w.replace(".", "").isdigit():  # options, variables, `-j 4`, `2>&1`
+        if w.startswith("-") or "=" in w or w.replace(".", "").isdigit():
             continue
         targets.add(w)
     return targets
 
 
+_WRAPPER_VALUED = {
+    "timeout": {"-s", "-k", "--signal", "--kill-after"},
+    "nice": {"-n", "--adjustment"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+}
+_UV_VALUED = {"--with", "--python", "-p", "--project", "--directory", "--package",
+              "--extra", "--group", "--env-file", "--with-requirements"}
+
+
 def _entry_files(words: list[str]) -> list[str]:
-    """The files one command starts from, as written: the script
-    (`./scripts/x.sh`, `sh scripts/x.sh`, `python3 x.py`, `uv run x.py`, behind
-    `timeout 600`, `nice`, `env`, `exec`, `command`, `time`, `nohup`), or
-    make's `-C dir` and `-f file`. Empty for a bare command (`pytest`)."""
+    """Repo-relative entry files a simple command starts from (`./scripts/x.sh`,
+    `python3 x.py`, `bash x.sh`, or `make -C dir -f file`). Empty for bare commands."""
     i = 0
     while i < len(words) and _ASSIGNMENT.match(words[i]):
         i += 1
 
-    def skip_options(i: int, valued: set[str]) -> int:
-        while i < len(words) and words[i].startswith("-") and words[i] != "-":
-            i += 2 if words[i] in valued else 1
-        return i
+    def skip_opts(idx: int, valued: set[str]) -> int:
+        while idx < len(words) and words[idx].startswith("-") and words[idx] != "-":
+            idx += 2 if words[idx] in valued else 1
+        return idx
 
     while i < len(words):
         w, name = words[i], Path(words[i]).name
-        if name == "timeout":
-            i = skip_options(i + 1, {"-s", "-k", "--signal", "--kill-after"}) + 1  # and the duration
-        elif name == "nice":
-            i = skip_options(i + 1, {"-n", "--adjustment"})
-        elif name == "env":
-            i = skip_options(i + 1, {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
-            while i < len(words) and _ASSIGNMENT.match(words[i]):
+        if name in _WRAPPER_VALUED:
+            i = skip_opts(i + 1, _WRAPPER_VALUED[name]) + (1 if name == "timeout" else 0)
+            while name == "env" and i < len(words) and _ASSIGNMENT.match(words[i]):
                 i += 1
         elif name in ("exec", "command", "time", "nohup"):
-            i = skip_options(i + 1, set())
+            i = skip_opts(i + 1, set())
         elif name == "uv" and words[i + 1:i + 2] == ["run"]:
-            i = skip_options(i + 2, {"--with", "--python", "-p", "--project", "--directory", "--package",
-                                     "--extra", "--group", "--env-file", "--with-requirements"})
+            i = skip_opts(i + 2, _UV_VALUED)
         elif name in ("make", "gmake"):
             files, d, j = [], "", i + 1
             while j < len(words):
-                opt = words[j]
-                val = words[j + 1] if j + 1 < len(words) else ""
+                opt, nxt = words[j], (words[j + 1] if j + 1 < len(words) else "")
                 if opt in ("-C", "--directory"):
-                    d = posixpath.join(d, val)
+                    d = posixpath.join(d, nxt)
                     files.append(d)
+                    j += 2
                 elif opt in ("-f", "--file", "--makefile"):
-                    files.append(posixpath.join(d, val))
+                    files.append(posixpath.join(d, nxt))
+                    j += 2
                 elif opt.startswith("-C") and len(opt) > 2:
                     d = posixpath.join(d, opt[2:])
                     files.append(d)
-                    val = None
+                    j += 1
                 elif opt.startswith("-f") and len(opt) > 2 and not opt.startswith("--"):
                     files.append(posixpath.join(d, opt[2:]))
-                    val = None
+                    j += 1
                 else:
-                    val = None
-                j += 1 if val is None else 2
+                    j += 1
             return files
         elif _INTERPRETERS.match(name):
-            shell = name in ("sh", "bash", "dash", "zsh", "ksh")
-            kind = "sh" if shell else "python" if name.startswith("python") else name
-            # letters that run program text, letters that take a value (attached,
-            # or the next word when last in the cluster), long options with a value
-            text_flags = {"sh": "c", "python": "cm", "node": "ep"}.get(kind, "eE")
-            valued = {"sh": "oO", "python": "WX", "node": "r", "perl": "IMmx", "ruby": "Irx"}.get(kind, "")
-            long_valued = {"--require", "--import", "--loader", "--experimental-loader", "--rcfile",
-                           "--init-file", "-o", "+o", "-O", "+O"}
-            long_text = {"--eval", "--print", "--command"}
-            j, program = i + 1, False
-            while j < len(words) and words[j][:1] in "-+" and words[j] not in ("-", "+", "--"):
-                o = words[j]
-                j += 1
-                if o.startswith("--") or o in long_valued:
-                    program = program or o in long_text
-                    if o in long_valued or (o.startswith("--") and "=" not in o and o in long_valued):
-                        j += 1
-                    continue
-                for k, letter in enumerate(o[1:], start=1):
-                    if letter in text_flags:
-                        program = True
-                        break
-                    if letter in valued:
-                        if k == len(o) - 1:
-                            j += 1  # its value is the next word
-                        break  # the rest of the cluster is the value
-            if program:
-                return []  # a program text or a module: no file to ask the tree for
+            is_shell = name in ("sh", "bash", "dash", "zsh", "ksh")
+            text_letters = "c" if is_shell else "cm" if name.startswith("python") else "ep"
+            long_text = {"--command"} if is_shell else {"--eval", "--print"}
+            j = i + 1
+            while j < len(words) and words[j].startswith("-") and words[j] not in ("-", "--"):
+                opt = words[j]
+                if opt in long_text or (not opt.startswith("--") and any(c in opt[1:] for c in text_letters)):
+                    return []
+                j += 2 if opt in ("-o", "-O", "-r", "-I", "-W", "-X", "--rcfile", "--require", "--import") else 1
             return words[j:j + 1]
         else:
             return [w] if "/" in w else []

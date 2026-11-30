@@ -33,8 +33,13 @@ def _module():
     """The script, loaded from a copy of the template's scripts: importing from the
     template tree itself would write a __pycache__ there that every render then
     carries, and leave its siblings in sys.modules for other tests."""
+    import re
     copy = Path(tempfile.mkdtemp(prefix="due-measurements-")) / "process"
     shutil.copytree(SCRIPT.parent, copy, ignore=shutil.ignore_patterns("__pycache__", "*.jinja"))
+    for p in list(copy.iterdir()):
+        m = re.fullmatch(r"\{%.*?%\}(.+)\{% endif %\}", p.name)
+        if m:
+            p.rename(copy / m.group(1))
     before, keep = set(sys.modules), sys.dont_write_bytecode
     sys.path.insert(0, str(copy))  # the sibling `optimize` import
     sys.dont_write_bytecode = True
@@ -79,7 +84,7 @@ def _run(root: Path, *args: str, script: Path | None = None) -> subprocess.Compl
 
 @pytest.fixture
 def project(render, tmp_path):
-    return render(tmp_path / "p", {"project_name": "d"})
+    return render(tmp_path / "p", {"project_name": "d", "modules": {"optimization": True}})
 
 
 # --- the pure due table ---------------------------------------------------
@@ -257,7 +262,7 @@ def _due_ids(stdout: str) -> list[str]:
 @pytest.mark.parametrize("broken", ["directory", "dangling-link"])
 def test_a_milestone_file_that_is_no_file_is_broken_not_absent(render, tmp_path, broken):
     """Refute v2.74: a directory or a dangling link read as "nothing due"."""
-    root = render(tmp_path, {"project_name": "d"})
+    root = render(tmp_path, {"project_name": "d", "modules": {"optimization": True}})
     path = root / "docs" / "process" / "milestones.local.json"
     if broken == "directory":
         path.mkdir(parents=True)
@@ -268,7 +273,7 @@ def test_a_milestone_file_that_is_no_file_is_broken_not_absent(render, tmp_path,
 
 
 def test_a_record_that_is_not_utf8_is_still_read(render, tmp_path):
-    root = render(tmp_path, {"project_name": "d"})
+    root = render(tmp_path, {"project_name": "d", "modules": {"optimization": True}})
     _write_milestones(root, MILESTONES)
     path = root / ".process-work" / "improvement" / "2026-10-28.md"
     path.parent.mkdir(parents=True, exist_ok=True)

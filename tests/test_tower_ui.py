@@ -92,7 +92,7 @@ def _req(port: int, method: str, path: str, *, body: bytes | None = None,
 
 def test_tower_ui_html_security_headers_and_no_cdn(render, tmp_path):
     """GET / serves self-contained offline HTML with strict CSP, no CDN, and headers on errors."""
-    out = render(tmp_path / "repo", {"project_name": "ui", "modules": {}})
+    out = render(tmp_path / "repo", {"project_name": "ui", "modules": {"tower_ui": True}})
     _repo(out)
     mod = _load_ui(out, "tower_ui_html")
     srv, tok, th = _start_server(mod, out, host="127.0.0.1")
@@ -121,7 +121,7 @@ def test_tower_ui_html_security_headers_and_no_cdn(render, tmp_path):
 
 def test_tower_ui_host_csrf_framing_and_ipv6_parsers(render, tmp_path):
     """DNS rebinding Host rejection, IPv6 bracket matching, Origin: null, Sec-Fetch-Site, and body framing."""
-    out = render(tmp_path / "repo", {"project_name": "sec", "modules": {}})
+    out = render(tmp_path / "repo", {"project_name": "sec", "modules": {"tower_ui": True}})
     _repo(out)
     mod = _load_ui(out, "tower_ui_sec")
 
@@ -215,7 +215,7 @@ def test_tower_ui_host_csrf_framing_and_ipv6_parsers(render, tmp_path):
 def test_tower_ui_state_speckit_tasks_no_paths_and_log_bounds(render, tmp_path):
     """GET /api/state merges worktrees + Spec Kit tasks.md + unfenced checkboxes, strips local paths,
     never mutates corrupt queue.json, sanitizes surrogates, and bounds GET /api/log."""
-    out = render(tmp_path / "repo", {"project_name": "stateui", "modules": {}})
+    out = render(tmp_path / "repo", {"project_name": "stateui", "modules": {"tower_ui": True}})
     _repo(out)
 
     # Create a feature worktree with both .process-work/plans and specs/*/tasks.md
@@ -293,7 +293,7 @@ def test_tower_ui_state_speckit_tasks_no_paths_and_log_bounds(render, tmp_path):
 def test_tower_ui_actions_auth_throttle_and_readonly_lan(render, tmp_path):
     """Live write actions (queue_move, queue_drop, autopilot --dry-run, stop), say control-char
     rejection, auth throttling (429), --read-only (403), --auth-all (401), and LAN /api/log gate."""
-    out = render(tmp_path / "repo", {"project_name": "act", "modules": {}})
+    out = render(tmp_path / "repo", {"project_name": "act", "modules": {"tower_ui": True}})
     _repo(out)
     # Seed queue entries
     disp = [sys.executable, str(out / "scripts/process/dispatch.py"), "--root", str(out)]
@@ -421,7 +421,7 @@ def test_tower_ui_regressions_review_and_refutation(render, tmp_path, monkeypatc
     Sec-Fetch-Site, HEAD error bodies, TRACE 405, 127.0.0.2 loopback bind, --auth-all
     headerless polling non-lockout, LAN screen redaction, cache/remote preserve, live
     drain, 409 contention, 504 timeout JSON, and TOKEN env stripping."""
-    out = render(tmp_path / "repo", {"project_name": "reg", "modules": {}})
+    out = render(tmp_path / "repo", {"project_name": "reg", "modules": {"tower_ui": True}})
     _repo(out)
     wt = tmp_path / "wt-77"
     _git(out, "worktree", "add", "-q", "-b", "feat/77", str(wt), "main")

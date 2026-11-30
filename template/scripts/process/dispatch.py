@@ -2795,14 +2795,14 @@ WIP_GATE = "wip"  # its gate_events rows: no gate with a run time (`process_kpis
 
 
 def _holds_wip(settings: dict) -> bool:
-    import optimize  # noqa: PLC0415
+    import mandate as optimize  # noqa: PLC0415
     return optimize.holds_wip(settings)
 
 
 def steering_settings(root: Path) -> dict:
     """The mandate's `steering` block (`optimize.steering`, its one reader); its problems are
     named, and a wrong value sets no limit."""
-    import optimize  # noqa: PLC0415
+    import mandate as optimize  # noqa: PLC0415
     settings, problems = optimize.steering(root)
     for problem in problems:
         print(f"dispatch: note: {problem}", file=sys.stderr)
@@ -2811,7 +2811,7 @@ def steering_settings(root: Path) -> dict:
 
 def track_refusal(settings: dict, track: str | None) -> str | None:
     """Why `track` is no track of the mandate — None when it is one, or when no `tracks` are set."""
-    import optimize  # noqa: PLC0415
+    import mandate as optimize  # noqa: PLC0415
     tracks = settings.get("tracks")
     if track is None or not tracks or track == optimize.PROCESS_TRACK or track in tracks:
         return None
@@ -2858,7 +2858,7 @@ def wip_check(root: Path, *, issue: int, branch: str, track: str | None, over_wi
     one keeps its track. A first start needs a track once `steering.tracks` is set; at its track's
     limit (`process_issues_in_progress` for `process`, else `wip_per_track`) it is refused unless
     `over_wip` gives a reason; both are logged as `gate_events` rows (`gate="wip"`, not on a dry run)."""
-    import optimize  # noqa: PLC0415
+    import mandate as optimize  # noqa: PLC0415
     import tower  # noqa: PLC0415
     work = tower.in_progress(root, fetch=False)
     mine = [e for e in work["in_progress"] if e["issue"] == issue]
@@ -2939,7 +2939,7 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
           "owner_approved": owner_approved, "plan_review": plan_review, "stale_plan_ok": stale_plan_ok,
           "harness": harness, "cls": cls, "track": track, "over_wip": over_wip,
           "warm": warm, "fix": fix, "brief": brief, "refs": refs, "settings": settings}
-    import optimize  # noqa: PLC0415
+    import mandate as optimize  # noqa: PLC0415
     with _remote_heads_scope(root):
         if not optimize.holds_wip(settings) or history_starts(issue_history(root, issue)):
             return _start(root, **kw, net=None)
