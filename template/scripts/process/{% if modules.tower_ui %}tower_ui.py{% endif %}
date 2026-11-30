@@ -348,27 +348,37 @@ def _extract_tasks_from_file(wroot_resolved: Path, rel: str) -> list[dict[str, A
 
 def _worktree_plans_and_tasks(
     wt_path: Path, branch: str | None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int | None]:
     if not branch or branch in ("detached", "?") or not wt_path.is_dir():
-        return [], []
+        return [], [], None
     wroot_resolved = wt_path.resolve()
     spec_issues: dict[str, int | None] = {}
     specs = wt_path / _tower.SPECS_DIR
-    for fdir in sorted(specs.iterdir()) if specs.is_dir() else []:
+    try:
+        spec_dirs = sorted(specs.iterdir())
+    except OSError:
+        spec_dirs = []
+    for fdir in spec_dirs:
         if not fdir.is_dir():
             continue
         try:
             # Keep spec metadata inside the same containment boundary as plan tasks.
             fdir.resolve().relative_to(wroot_resolved)
-            for name in ("spec.md", "plan.md"):
-                (fdir / name).resolve().relative_to(wroot_resolved)
-            spec_issues[fdir.name] = _review.spec_dir_issue(fdir)
         except (OSError, ValueError):
             continue
+        spec_issues[fdir.name] = None
+        # Match spec_dir_issue: the first declaration decides, even if invalid.
+        for name in ("spec.md", "plan.md"):
+            text = _tower._read_contained_plan(fdir / name, wroot_resolved)
+            match = _review.ISSUE_DECL.search(text) if text is not None else None
+            if match:
+                numbers = _review.declared_issue_numbers(match.group(0))
+                spec_issues[fdir.name] = numbers[0] if numbers else None
+                break
     scope, spec_leaf = _scope(None, branch, spec_issues)
     scope_issue = scope["issue"]
     if scope_issue is None and spec_leaf is None:
-        return [], []
+        return [], [], None
     plans = []
     for p in _tower.plans(wt_path):
         rel = Path(str(p.get("path") or "").replace("\\", "/"))
@@ -404,7 +414,7 @@ def _worktree_plans_and_tasks(
                 break
         if len(tasks) >= MAX_TASKS_PER_ITEM:
             break
-    return plans, tasks
+    return plans, tasks, scope_issue
 
 
 def _issue_int(value: object) -> int | None:
@@ -621,9 +631,9 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
         raw_rec = None if is_detached else raw_records.get(branch)
 
         wt_path = Path(wt["path"]) if wt.get("path") and not wt.get("missing") else None
-        wt_plans, tasks = (
+        wt_plans, tasks, scope_issue = (
             _worktree_plans_and_tasks(wt_path, None if is_detached else branch)
-            if wt_path else ([], [])
+            if wt_path else ([], [], None)
         )
 
         # Omit the integration branch unless it actively holds a session, plan, or non-done report
@@ -635,7 +645,10 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
         b_findings = [] if is_detached else [f for f in all_findings if _finding_matches_branch(f, branch)]
         status, note = _derive_status(sess, rep, b_findings, hold, redact_screen=redact_screen)
         first_plan = wt_plans[0] if wt_plans else {}
-        issue = _issue_int((sess or {}).get("issue")) or _issue_int(first_plan.get("issue")) or _issue_int((rep or {}).get("issue"))
+        issue = (_issue_int((sess or {}).get("issue"))
+                 or (scope_issue if wt_plans else None)
+                 or _issue_int(first_plan.get("issue"))
+                 or _issue_int((rep or {}).get("issue")))
         tier = first_plan.get("tier")
         phase = (sess or {}).get("phase") or (rep or {}).get("phase") or ""
         model = (sess or {}).get("model") or ""

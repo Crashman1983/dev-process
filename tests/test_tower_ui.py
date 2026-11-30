@@ -453,7 +453,8 @@ def test_tower_ui_regressions_review_and_refutation(render, tmp_path, monkeypatc
     (sdir / "plan.md").write_text("# Win Spec\ntier: 2\nissue: #77\n", encoding="utf-8")
     (sdir / "tasks.md").write_text("- [x] Win done\n- [ ] Win open\n", encoding="utf-8")
     monkeypatch.setattr(mod._tower, "plans", lambda _w: [{"path": r"specs\002-win\plan.md", "tier": 2, "issue": "#77"}])
-    plans_norm, tasks_norm = mod._worktree_plans_and_tasks(wt, "feat/77")
+    plans_norm, tasks_norm, scope_issue = mod._worktree_plans_and_tasks(wt, "feat/77")
+    assert scope_issue == 77
     assert plans_norm[0]["path"] == "specs/002-win/plan.md"
     assert [t["text"] for t in tasks_norm] == ["Win done", "Win open"]
     monkeypatch.undo()
@@ -650,7 +651,7 @@ def test_attribution_foreign_plans(attribution_state):
     assert (item["issue"], item["tier"], item["tasks_total"], item["plan_paths"]) == (None, None, 0, [])
 
 
-@pytest.mark.parametrize("declaration, first_issue", [("7", 7), ("1\nissue: #7", 1)])
+@pytest.mark.parametrize("declaration, first_issue", [("7", 7), ("1\nissue: #7", 7)])
 def test_attribution_own_active_plan(attribution_state, declaration, first_issue):
     out, mod, table = attribution_state
     table["worktrees"][0]["branch"] = "feat/7-y"
@@ -681,6 +682,56 @@ def test_attribution_spec_leaf_before_branch_number(attribution_state):
     assert item["issue"] == 42 and item["tier"] == 2
     assert item["plan_paths"] == [own, "specs/003-chat/plan.md", "specs/004-related/plan.md"]
     assert [t["text"] for t in item["tasks"]] == ["Active own", "Task 003-chat", "Task 004-related"]
+
+
+def test_attribution_spec_symlink_outside_worktree(attribution_state, tmp_path):
+    out, mod, table = attribution_state
+    table["worktrees"][0]["branch"] = "feat/77-z"
+    outside = tmp_path / "outside-spec.md"
+    outside.write_text("issue: #77\n", encoding="utf-8")
+    spec = out / "specs/x"
+    spec.mkdir(parents=True)
+    (spec / "spec.md").symlink_to(outside)
+    (spec / "plan.md").write_text("tier: 2\n", encoding="utf-8")
+    (spec / "tasks.md").write_text("- [ ] Unowned task\n", encoding="utf-8")
+    item, = mod.build_ui_state(out)["items"]
+    assert (item["issue"], item["plan_paths"], item["tasks"]) == (None, [], [])
+
+
+@pytest.mark.parametrize("error", [PermissionError, FileNotFoundError])
+def test_attribution_specs_iteration_error(attribution_state, monkeypatch, error):
+    out, mod, _table = attribution_state
+    specs = out / "specs"
+    specs.mkdir(exist_ok=True)
+    own = _attribution_plan(out, "2026-11-30-own.md", 9)
+    original = Path.iterdir
+
+    def iterdir(path):
+        if path == specs:
+            raise error("specs unavailable")
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    item, = mod.build_ui_state(out)["items"]
+    assert (item["issue"], item["plan_paths"]) == (9, [own])
+
+
+@pytest.mark.parametrize("spec_text, plan_issue, owned", [
+    ("issue: none\nissue: #9\n", 9, False),
+    ("issue: GH-9\n", 9, False),
+    ("# No declaration\n", 9, True),
+    ("issue: #9\nissue: #1\n", 1, True),
+    (" " * (256 * 1024) + "\nissue: #9\n", None, False),
+], ids=["none-first", "invalid-first", "plan-fallback", "spec-first", "bounded"])
+def test_attribution_spec_metadata_rules(attribution_state, spec_text, plan_issue, owned):
+    out, mod, _table = attribution_state
+    spec = out / "specs/x"
+    spec.mkdir(parents=True)
+    (spec / "spec.md").write_text(spec_text, encoding="utf-8")
+    (spec / "plan.md").write_text(
+        "tier: 2\n" + (f"issue: #{plan_issue}\n" if plan_issue else ""), encoding="utf-8")
+    item, = mod.build_ui_state(out)["items"]
+    assert item["plan_paths"] == (["specs/x/plan.md"] if owned else [])
 
 
 @pytest.mark.parametrize("branch", ["", "detached", "?", "feature/no-issue"])
