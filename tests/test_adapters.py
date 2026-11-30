@@ -73,3 +73,32 @@ def test_doc_drift_scans_copilot_instructions_file(render, tmp_path):
         capture_output=True, text=True)
     assert r.returncode == 1, r.stdout
     assert "nonexistent-file.md" in r.stdout
+
+
+def test_antigravity_and_multi_harness_adapters(render_raw, tmp_path):
+    import json
+    off = render_raw(tmp_path / "claude", {"project_name": "d", "harness": "claude"})
+    assert not (off / ".agents").exists()
+    assert (off / "docs/process/model-policy.antigravity.json").is_file()
+    claude_pol = json.loads((off / "docs/process/model-policy.json").read_text())
+    assert "gemini-" in claude_pol["review_evidence"]["families"]
+
+    ag = render_raw(tmp_path / "ag", {"project_name": "d", "harness": "antigravity"})
+    assert not (ag / "CLAUDE.md").exists()
+    assert not (ag / ".claude").exists()
+    assert (ag / "AGENTS.md").is_file()
+    assert ".agents/skills/" in (ag / "AGENTS.md").read_text()
+    ag_pol = json.loads((ag / "docs/process/model-policy.json").read_text())
+    assert ag_pol["command"].startswith("agy -p ")
+    assert ag_pol["default"]["plan"] == "gemini-4-neon"
+    assert ag_pol["default"]["execute"] == "gemini-4-hydrogen"
+    assert ag_pol["tiers"]["3"]["review"]["model"] == "gemini-4-carbon"
+    assert "gemini-4-neon" in ag_pol["review_evidence"]["ranks"]
+    assert "claude-" in ag_pol["review_evidence"]["families"]
+
+    both = render_raw(tmp_path / "both", {"project_name": "d", "harness": "claude+antigravity"})
+    assert (both / "CLAUDE.md").is_file() and (both / "AGENTS.md").is_file()
+    assert (both / ".claude/commands/steward.md").is_file()
+    assert (both / ".agents/skills/steward/SKILL.md").is_file()
+    assert _kernel((both / "CLAUDE.md").read_text()) == _kernel((both / "AGENTS.md").read_text())
+

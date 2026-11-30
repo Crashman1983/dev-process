@@ -128,12 +128,35 @@ def test_each_command_surface_ref_is_enforced(render, tmp_path):
 def test_commands_are_neutral(render, tmp_path):
     out = render(
         tmp_path,
-        {"project_name": "d", "harnesses": {"copilot": True, "agents_md": True}},
+        {"project_name": "d", "harnesses": {"copilot": True, "agents_md": True, "antigravity": True}},
     )
     files = list((out / ".claude/commands").glob("*.md"))
+    files += list((out / ".agents/skills").glob("*/SKILL.md"))
     files += list((out / ".github/prompts").glob("*.prompt.md"))
     files.append(out / "AGENTS.md")
     for f in files:
         text = f.read_text()
         for term in KENNI + KENNI_STRUCTURAL:
             assert term not in text, f"{f.name}: leaked {term!r}"
+
+
+def test_doc_drift_scans_antigravity_skills_and_all_skills_ship(render, tmp_path):
+    out = render(
+        tmp_path,
+        {"project_name": "d", "modules": {"doc_drift_gate": True}, "harnesses": {"antigravity": True}},
+    )
+    claude_names = {p.stem for p in (out / ".claude/commands").glob("*.md")}
+    skill_dirs = {p.parent.name for p in (out / ".agents/skills").glob("*/SKILL.md")}
+    assert skill_dirs == claude_names
+    for name in sorted(skill_dirs):
+        text = (out / ".agents/skills" / name / "SKILL.md").read_text()
+        assert f"name: {name}\n" in text and "description:" in text
+        assert "{{" not in text and "{%" not in text
+    assert _run_gate(out).returncode == 0
+    broken = out / ".agents/skills/broken/SKILL.md"
+    broken.parent.mkdir(parents=True, exist_ok=True)
+    broken.write_text("---\nname: broken\ndescription: x\n---\nSee `docs/process/does-not-exist.md`.\n")
+    r = _run_gate(out)
+    assert r.returncode == 1
+    assert "does-not-exist.md" in (r.stdout + r.stderr)
+

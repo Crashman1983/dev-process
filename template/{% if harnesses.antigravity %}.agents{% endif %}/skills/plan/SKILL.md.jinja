@@ -1,0 +1,21 @@
+---
+name: plan
+description: Turn an approved spec into an executable, testable Tier 2+ task plan.
+---
+# /plan
+
+Overlay: read `docs/process/commands/plan.local.md` first if present (`docs/process/overlays.md`).
+
+Turn an approved specification into an executable, testable Tier 2+ plan (`docs/process/workflow.md`, Plan; `docs/process/journal-state-plans.md`). Input specs must be free of `[NEEDS CLARIFICATION]` markers (`clarification` gate).
+
+{% if modules.speckit %}- **Spec Kit:** run `/speckit-plan`, then `/speckit-tasks`; add `tier: N` and `issue: <ref>` to `specs/<feature>/plan.md` (`docs/process/modules/speckit.md`).
+{% endif %}- **Task grain & `[P]`:** One task = one behaviour, test AND implementation (TDD lives inside the task). Mark `[P]` only for disjoint files (incl. exports/manifests/CSS) and a fixed shared contract with no shared resource. Tag `[mechanical]` or `[design]` when clear (`docs/process/tower.md`, "Model by task class").
+- **Parceling, facts & decisions:** split plans above ~500 product lines or across stack boundaries into stacked `phase-of` parcels (`docs/process/risk-tiers.md`). Cite every code/contract fact (`file:line` or `[assumption]`), anchor tasks with narrow red/green test commands and `Execution: delegate | retain-context`, answer every touched **Plan decides:** line (`docs/process/review-checklist.md`), and open `## Decisions` (`DECISION <date> <who>: <what> — because <why>`).
+- **Inventories, transitions & UI:**
+  - Rename/removal/move or shared constant/format/env change → add `## Consumers` (grep + hits) and `duty: <what> → <new owner>, pinned by <test>` for moved rules.
+  - Concurrency, lifecycle, state machine, guard, or parser → add `## Transitions` (`Invariant: <statement> — owner: <owner> — <path>::<test>`, `docs/process/design-template.md`).
+  - UI changes → answer the 9-axis `ui-check:` block (`board`, `viewports`, `themes`, `states`, `navigation`, `interaction`, `content extremes`, `accessibility`, `rules`; values: coverage, pointer, `n/a — <reason>`, or `inherited`; never `ui-check: n/a` when declaring a design contract; `scripts/process/check_ui.py`).
+  - Migrations or gate/hook/lane deletions → add `## Fresh-worktree dry run` (`docs/process/design-template.md`). User-visible changes → include a `scripts/process/news.py new` task (`docs/process/news.md`).
+- **Plan review before `planned` (Tier 2+):** record `plan-session model: <concrete model id>`, commit, and keep `uv run scripts/process/gate_runner.py` green. Tier 2: build `make_review_bundle.py --plan <slug> --plan-review`, review with a fresh same-or-higher-class model (`docs/process/refute.md`), and attest via `attest.py --plan-review … --commit` (or record a qualifying Tier-2-Light `skipped plan-review` line in the plan, committed before the bundle or attested with `--with <plan>`; `docs/process/risk-tiers.md`). Tier 3: report `planned` so dispatch queues a cross-model plan review. Finish with `uv run scripts/process/report.py planned --issue N`.
+
+Next: `/execute`.

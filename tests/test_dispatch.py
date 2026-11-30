@@ -129,7 +129,8 @@ def test_start_list_stop_lifecycle(render, tmp_path):
     assert r.returncode == 0, r.stderr
     assert "started plan for #7 on 7-login-flow with claude-opus-5" in r.stdout
     deadline = time.time() + 10
-    while time.time() < deadline and not marker.exists():
+    while time.time() < deadline and (
+            not marker.exists() or "\n" not in marker.read_text() or not marker.with_suffix(".prompt").exists()):
         time.sleep(0.1)
     seen = marker.read_text()
     assert "--model claude-opus-5" in seen and "phase=plan" in seen and "worker=7-login-flow" in seen
@@ -4344,3 +4345,36 @@ def test_stop_removes_a_gone_workers_record_although_its_worktree_is_dirty(rende
     assert not path.exists()
     assert (wt / "draft.md").read_text() == "plan in progress\n"
     assert not [a for a in tmux if a[0] == "kill-window"]
+
+
+def test_antigravity_harness_policy_pricing_and_dry_run(render, tmp_path, capsys):
+    """`dispatch.py --harness antigravity` loads model-policy.antigravity.json (+ .local.json),
+    exposes Gemini 4 pricing to load_pricing(), omits Claude's SHELL_FORM block, and builds
+    the `agy` CLI argv cleanly."""
+    out = render(tmp_path, {"project_name": "d"})
+    _repo(out)
+    mod = _load_dispatch(out)
+    pol = mod.load_policy(out, harness="antigravity")
+    assert mod.cell_for(pol, 1, "execute").model == "gemini-4-hydrogen"
+    assert mod.cell_for(pol, 2, "plan").model == "gemini-4-neon"
+    assert mod.cell_for(pol, 2, "execute").model == "gemini-4-hydrogen"
+    c3 = mod.cell_for(pol, 3, "review")
+    assert c3.model == "gemini-4-carbon" and c3.effort == "high"
+    assert mod.cell_for(pol, 2, "execute", "mechanical").model == "gemini-3.5-flash-lite"
+
+    (out / "docs/process/model-policy.antigravity.local.json").write_text(
+        json.dumps({"default": {"plan": "gemini-4-argon"}}), encoding="utf-8"
+    )
+    assert mod.cell_for(mod.load_policy(out, harness="antigravity"), None, "plan").model == "gemini-4-argon"
+
+    pricing = mod.load_pricing(out)
+    assert pricing["gemini-4-neon"]["input"] == 3.0
+    assert pricing["gemini-4-hydrogen"]["output"] == 7.5
+    assert pricing["gemini-4-carbon"]["input"] == 4.0
+
+    rc = mod.start(out, issue=9, phase="plan", tier=2, branch="9-ag", title=None,
+                   dry_run=True, harness="antigravity")
+    said = capsys.readouterr()
+    assert rc == 0, said.err + said.out
+    assert "'agy'" in said.out and "'gemini-4-neon'" in said.out and "'accept-edits'" in said.out
+

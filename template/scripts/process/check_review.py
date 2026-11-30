@@ -740,6 +740,7 @@ GATE_PATHS = ("scripts/process/", ".githooks/", ".github/workflows/")
 GATE_FILES = ("Makefile", ".pre-commit-config.yaml",
               "docs/process/gates.local.json", "docs/process/model-policy.local.json",
               "docs/process/model-policy.codex.json", "docs/process/model-policy.codex.local.json",
+              "docs/process/model-policy.antigravity.json", "docs/process/model-policy.antigravity.local.json",
               "docs/process/feature-registry.json", "docs/process/feature-registry.local.json",
               "docs/process/ui-hygiene.local.json")
 REVIEW_REPORTS = ".process-work/reviews"
@@ -4141,7 +4142,7 @@ def check(root: Path) -> tuple[list[str], list[str]]:
 _UNHOMED_PRUNE = {".git", "node_modules", ".venv", "venv", "archive",
                   "__pycache__"}
 _UNHOMED_SANCTIONED = (".process-work", "specs", "docs/process", ".github",
-                       ".specify", ".claude")
+                       ".specify", ".claude", ".agents")
 
 
 def _declared_anywhere(root: Path) -> set[int]:

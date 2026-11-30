@@ -1,0 +1,147 @@
+{% if harnesses.antigravity and not harnesses.claude -%}
+{
+  "_comment": "Model and runner policy per tier/phase (docs/process/tower.md); lay project overrides in docs/process/model-policy.local.json. Defaults to Antigravity CLI (`agy`) with Gemini 4 models.",
+  "runner": "detached",
+  "tmux_session": "workers",
+  "command": "agy -p {prompt} --model {model} --effort {effort} --mode accept-edits",
+  "max_workers": 4,
+  "default": {
+    "plan": "gemini-4-neon",
+    "execute": "gemini-4-hydrogen",
+    "fix": "gemini-4-neon",
+    "review": "gemini-4-neon",
+    "brainstorm": "gemini-4-neon"
+  },
+  "tiers": {
+    "0": {
+      "plan": "gemini-4-hydrogen",
+      "execute": "gemini-4-hydrogen",
+      "fix": "gemini-4-hydrogen",
+      "review": "gemini-4-hydrogen",
+      "brainstorm": "gemini-4-hydrogen"
+    },
+    "1": {
+      "plan": "gemini-4-hydrogen",
+      "execute": "gemini-4-hydrogen",
+      "fix": "gemini-4-hydrogen",
+      "review": "gemini-4-hydrogen",
+      "brainstorm": "gemini-4-hydrogen"
+    },
+    "2": {
+      "plan": "gemini-4-neon",
+      "execute": "gemini-4-hydrogen",
+      "fix": "gemini-4-neon",
+      "review": "gemini-4-neon",
+      "brainstorm": "gemini-4-neon"
+    },
+    "3": {
+      "plan": {"model": "gemini-4-carbon", "effort": "high"},
+      "execute": "gemini-4-neon",
+      "fix": {"model": "gemini-4-carbon", "effort": "high"},
+      "review": {"model": "gemini-4-carbon", "effort": "high"},
+      "brainstorm": {"model": "gemini-4-carbon", "effort": "high"}
+    }
+  },
+  "classes": {
+    "mechanical": {
+      "execute": "gemini-3.5-flash-lite"
+    },
+    "design": {
+      "execute": "gemini-4-neon"
+    }
+  },
+  "review_evidence": {
+    "_comment": "Tier 2+ pass evidence thresholds read at the reviewed base by scripts/process/attest_evidence.py (docs/process/verification-independence.md); lay project overrides in docs/process/model-policy.local.json.",
+    "cross_model_from_tier": 3,
+    "own_family_from_tier": 4,
+    "ranks": {"gemini-3.5-flash-lite": 0, "gemini-4-hydrogen": 1, "gemini-4-neon": 2, "gemini-4-carbon": 3, "gemini-4-argon": 3},
+    "families": ["claude-", "gpt-", "deepseek-"],
+    "python_files": ["test_*.py", "*_test.py"],
+    "python_classes": ["Test"],
+    "test_files": ["*tests/*", "*Tests/*", "*__tests__/*", "spec/*", "*/spec/*", "*Test.*", "*Tests.*",
+                   "*Spec.*", "*.test.*", "*.spec.*", "*.vitest.*", "*_test.*", "*_spec.*", "*/test_*",
+                   "test_*"],
+    "required_records": [
+      {"kind": "refute", "when": {"gate_code": true}},
+      {"kind": "refute", "when": {"tier_from": 3}},
+      {"kind": "root-cause", "when": {"fix_streak": 3}},
+      {"kind": "replan", "when": {"blocked_rounds": 2}},
+      {"kind": "class-test", "when": {"blocked_rounds": 1}},
+      {"kind": "owner-decision", "when": {"waived": true}}
+    ]
+  }
+}
+{% else -%}
+{
+  "_comment": "Model and runner policy per tier/phase (docs/process/tower.md); lay project overrides in docs/process/model-policy.local.json. Set `transcripts` to `~/.claude/projects/{worktree_slug}/**/*.jsonl` for Claude Code cost tracking (`CLAUDE_CONFIG_DIR` moves `projects/` under that dir).",
+  "runner": "detached",
+  "tmux_session": "workers",
+  "command": "claude -p --model {model} --effort={effort} --permission-mode acceptEdits {prompt}",
+  "max_workers": 4,
+  "default": {
+    "plan": "claude-opus-5",
+    "execute": "claude-sonnet-5",
+    "fix": "claude-opus-5",
+    "review": "claude-opus-5",
+    "brainstorm": "claude-opus-5"
+  },
+  "tiers": {
+    "0": {
+      "plan": "claude-sonnet-5",
+      "execute": "claude-sonnet-5",
+      "fix": "claude-sonnet-5",
+      "review": "claude-sonnet-5",
+      "brainstorm": "claude-sonnet-5"
+    },
+    "1": {
+      "plan": "claude-sonnet-5",
+      "execute": "claude-sonnet-5",
+      "fix": "claude-sonnet-5",
+      "review": "claude-sonnet-5",
+      "brainstorm": "claude-sonnet-5"
+    },
+    "2": {
+      "plan": "claude-opus-5",
+      "execute": "claude-sonnet-5",
+      "fix": "claude-opus-5",
+      "review": "claude-opus-5",
+      "brainstorm": "claude-opus-5"
+    },
+    "3": {
+      "plan": "claude-opus-5",
+      "execute": "claude-opus-5",
+      "fix": "claude-opus-5",
+      "review": {"model": "claude-opus-5", "effort": "xhigh"},
+      "brainstorm": "claude-opus-5"
+    }
+  },
+  "classes": {
+    "mechanical": {
+      "execute": "claude-haiku-5"
+    },
+    "design": {
+      "execute": "claude-opus-5"
+    }
+  },
+  "review_evidence": {
+    "_comment": "Tier 2+ pass evidence thresholds read at the reviewed base by scripts/process/attest_evidence.py (docs/process/verification-independence.md); lay project overrides in docs/process/model-policy.local.json.",
+    "cross_model_from_tier": 3,
+    "own_family_from_tier": 4,
+    "ranks": {"claude-haiku": 0, "claude-sonnet": 1, "claude-opus": 2, "claude-fable": 3},
+    "families": ["gpt-", "gemini-", "deepseek-"],
+    "python_files": ["test_*.py", "*_test.py"],
+    "python_classes": ["Test"],
+    "test_files": ["*tests/*", "*Tests/*", "*__tests__/*", "spec/*", "*/spec/*", "*Test.*", "*Tests.*",
+                   "*Spec.*", "*.test.*", "*.spec.*", "*.vitest.*", "*_test.*", "*_spec.*", "*/test_*",
+                   "test_*"],
+    "required_records": [
+      {"kind": "refute", "when": {"gate_code": true}},
+      {"kind": "refute", "when": {"tier_from": 3}},
+      {"kind": "root-cause", "when": {"fix_streak": 3}},
+      {"kind": "replan", "when": {"blocked_rounds": 2}},
+      {"kind": "class-test", "when": {"blocked_rounds": 1}},
+      {"kind": "owner-decision", "when": {"waived": true}}
+    ]
+  }
+}
+{% endif -%}

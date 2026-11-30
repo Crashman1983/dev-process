@@ -36,8 +36,12 @@ conversation language.
 
 ## Process commands
 
+{% if harnesses.antigravity -%}
+Each command is installed as a native skill under `.agents/skills/<name>/SKILL.md` (invocable as `/<name>` in Antigravity CLI and Codex), and follows the single-owner rules in `docs/process/`.
+{%- else -%}
 Harnesses without a native command menu invoke a phase by reading the named
 process file.
+{%- endif %}
 
 - **brainstorm** — idea -> approved design (`docs/process/workflow.md`)
 - **plan** — design -> task plan (`docs/process/workflow.md`)

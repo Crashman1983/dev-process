@@ -51,7 +51,7 @@ def test_adapters_list_every_module_doc():
         ROOT
         / "template/{% if harnesses.claude %}CLAUDE.md{% endif %}.jinja",
         ROOT / "template/.github/{% if harnesses.copilot %}copilot-instructions.md{% endif %}.jinja",
-        ROOT / "template/{% if harnesses.agents_md %}AGENTS.md{% endif %}.jinja",
+        ROOT / "template/{% if harnesses.agents_md or harnesses.antigravity %}AGENTS.md{% endif %}.jinja",
     ]
     for p in adapters:
         src = p.read_text(encoding="utf-8")

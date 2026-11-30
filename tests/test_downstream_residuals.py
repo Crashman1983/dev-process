@@ -398,7 +398,9 @@ def test_brainstorm_history_requires_explicit_plan_approval_even_after_stop(repo
     dispatch = load('dispatch')
     policy = repo / dispatch.POLICY
     policy.parent.mkdir(parents=True, exist_ok=True)
-    policy.write_text((SCRIPTS.parents[1] / dispatch.POLICY).read_text())
+    import jinja2
+    tpl = (SCRIPTS.parents[1] / (dispatch.POLICY + '.jinja')).read_text()
+    policy.write_text(jinja2.Template(tpl).render(harnesses={'claude': True, 'antigravity': False}))
     history = dispatch._records_dir(repo) / 'phases' / '42.json'
     history.parent.mkdir(parents=True, exist_ok=True)
     history.write_text(json.dumps({'phase': 'brainstorm'}))
