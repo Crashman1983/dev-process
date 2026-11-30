@@ -46,13 +46,4 @@ Active optional modules — read the module doc for the area you touch:
 
 ## Steward channel
 
-When acting as steward, read the resolved `decision_channel` using
-`uv run scripts/process/dispatch.py policy`. Send instructions and receive
-worker events there; the tower and reports remain the source of truth.
-On start or restart, notify each live, remote or unknown worker once that
-the steward is back and events go there. Without a channel, use reports only.
-The protocol is in `docs/process/tower.md`.
-The steward also steers the process's improvement trials (daily:
-`uv run scripts/process/optimize.py status`); the contract is in
-`docs/process/optimization.md`. With `steering` in the mandate it starts no
-work in a full track (`dispatch.py start --track`).
+When acting as steward, follow `docs/process/tower.md` (`decision_channel` via `uv run scripts/process/dispatch.py policy`, announce once on start/restart, handle worker reports, respect WIP tracks via `dispatch.py start --track`) and `docs/process/optimization.md` (daily `optimize.py status`).

@@ -58,37 +58,15 @@ record, not an accident.
    `[required]` changes (from v2.97 every change is marked `[required]`,
    `[recommended]` or `[optional]`) and the overlays whose anchored sections
    the template changed; it changes nothing.
-3. Run `uv run --script scripts/process/template_verify.py --base <baseline-sha>`.
-   Include its computed file listing and `release_notes` in the update PR.
-   The two pinned renders identify template provenance; no saved report
-   can exempt a file from review. Verification needs Copier (on `PATH`, or
-   `uvx` from uv to fetch it), PyYAML (`template_verify.py` declares it as
-   script metadata; the review gate and `finish.py` import it only once a
-   template update is in the range, and without it they fail with "PyYAML
-   required" naming the command above) and network access to the recorded
-   template source; the GitHub workflow's `setup-uv` step provides all three.
-   Without Copier or uvx the gate says so; unavailable provenance fails closed.
-   Offline or unreachable, it names the source and release and fails. Within
-   one process, tag lookups and release notes share one clone and an
-   unchanged tree is not re-verified; nothing is cached across runs.
-   Automatic verification skips template tasks and uses isolated empty Copier
-   settings, without `--trust`; templates requiring Jinja extensions fail
-   closed. The explicit update in step 2 retains its operator-approved task
-   and extension contract.
-4. Commit the update, then read those behavior notes and acknowledge them
-   with the same command plus `--ack <owner-or-steward>`. Commit the
-   generated acknowledgment under `.process-work/`. It records the baseline,
-   the resolved release SHA and a fingerprint of the committed update (old
-   release, identical and project-delta paths, migration). When main moves on
-   and the branch takes it in, the acknowledgment carries as long as main's
-   new commits touch none of the update's paths and the fingerprint still
-   matches; otherwise the gate names why (`main changed <path>`,
-   `fingerprint differs`) and you acknowledge again. A rebase carries the
-   acknowledgment and the review where it applies cleanly (the review gate
-   compares content, `verification-independence.md`); a conflict resolution,
-   or a main that touches the update's paths, needs a new round; the
-   reviewed head must be reachable in the clone. A new release, or an acknowledgment without
-   fingerprint (written before v2.75), holds only at its own baseline.
+3. Run `uv run --script scripts/process/template_verify.py --base <baseline-sha>`
+   (requires Copier/`uvx`, PyYAML, and network access to the template source;
+   fails closed offline or if Copier is missing). Include its file listing and
+   `release_notes` in the update PR.
+4. Commit the update, read the behavior notes, and acknowledge them with the
+   same command plus `--ack <owner-or-steward>`, committing the generated
+   acknowledgment under `.process-work/`. It records the baseline, release SHA,
+   and update fingerprint — clean rebases/merges of main keep it unless main
+   touched an update path or the fingerprint changed.
 5. Apply the template-update tier rules in `risk-tiers.md`: pure updates need
    gates and project tests — released gate code included — project deltas need
    one Tier 2 review, the project's own changes to gate code retain Tier 3.

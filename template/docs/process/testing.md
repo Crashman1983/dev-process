@@ -315,101 +315,32 @@ code. A project supplies data; the template owns the sequence:
   claim, writes nothing and is refused while `merge_suite` is set. A branch push accepts either; a merge push only
   `merge` — without one it runs `merge_suite`, else every stack's `full`,
   else it is refused.
-- **A host that cannot run a stack.** A stack may carry its own `preflight`
-  (an argv, run from the root; the command itself must exit 3 — `make`
-  folds exit codes to 2). Exit 3 means "this host cannot run this stack",
-  any other non-zero "the host is broken". On a **branch push** a 3 leaves
-  the stack **owed on the gate host**: its own selector does not run, the
-  other stacks do, the output names it, and nothing counts as passed — no
-  push certificate, no stamp. Only a host check the integration branch
-  already has may say so: the stack's `preflight` must stand there as it
-  does here, its argv must name at least one repository file as its own
-  argument, and every such file must be byte-identical to the integration
-  branch's, no symlink — a branch never declares its own stack unsuited.
-  Name the check's file (`python3 scripts/host_check.py`), not a module
-  (`-m`) and not inside `sh -c`: those cannot be compared and never defer.
-  Keep the file self-contained: what it imports is not compared. A stack's check runs only when the change gives it work. Otherwise a 3 refuses like any
-  other red preflight. **A merge never defers:** the merge push (before any
-  certificate counts), the train and `finish --tests` run every stack's
-  preflight, and any non-zero exit, 3 included, is the host's — the train stops as
-  "environment" and blames nobody. A host that cannot run a stack cannot
-  merge; the merge suite on the gate host runs it.
-- **Skipping** is the owner's: `PROCESS_SKIP=gates` is the guard's logged
-  bypass, `PROCESS_SKIP=tests` keeps the standing block; both are refused
-  from a dispatched session and write no stamp and no certificate. Every
-  skip — these two, pre-commit's `SKIP=process-gates` and a hook's
-  `--bypass NAME` — carries the owner's sentence in
-  `PROCESS_SKIP_REASON="<why>"`; without it the push is refused, with it the
-  ledger line keeps it.
+- **A host that cannot run a stack.** A stack may set `preflight` (an argv
+  naming a repo file identical to the integration branch — not `-m` or
+  `sh -c`, no symlink). Exit `3` means "this host cannot run this stack" (any
+  other non-zero means broken host): on a branch push the stack is left owed on
+  the gate host (no push certificate/stamp); on a merge push, train, or
+  `finish --tests`, any non-zero exit stops as `environment` (a host that
+  cannot run a stack cannot merge).
+- **Skipping** is the owner's: `PROCESS_SKIP=gates` / `PROCESS_SKIP=tests` (and
+  `SKIP=process-gates` / `--bypass NAME`) are refused from dispatched sessions,
+  require `PROCESS_SKIP_REASON="<why>"`, write no stamp/certificate, and append
+  to the override ledger.
 
-What the data must get right, from downstream measurements: map to the
-**closest test package** (a top-level mapping selected 61 % of all test
-files for a one-file change); let the runner run **parallel, bounded**
-(pytest-xdist `-n`, the runner's own pool — set in the stack's `runner` argv,
-never in the runner's shared config (`addopts`), where it reaches the merge
-suite and collides with a CI run's `-p no:xdist`); give each parallel worker
-its own port range and temp directory (the runner names the worker:
-`PYTEST_XDIST_WORKER`); and **measure** — lane hold
-time per push, and the train's phases (`process_kpis.py train-phases`) —
-before and after changing a selection. Limits: a server-side PR merge
-passes no push hook; a clone without any integration ref (single-branch)
-bounds a branch push by the remote's side of the update, so code that
-reached the remote branch past the hook is not selected again; whether `merge_suite` covers every stack is the
-project's duty; a file git ignores is invisible to the clean-tree check.
+Keep stack maps pointing to the closest test package, run parallel tests with
+bounded workers in the stack's `runner` argv (never in shared `addopts`, using
+`PYTEST_XDIST_WORKER` for isolated ports/temp dirs), and measure lane hold time
+and `process_kpis.py train-phases` when tuning.
 
-**Stages.** A merge suite that runs in stages (a backend and a frontend
-stage, say) and may select them leaves two things in the git directory of
-the checkout it ran in — `git rev-parse --absolute-git-dir` from the suite's
-working directory, the worktree's own, never the common directory —
-`<git-dir>/merge-suite/`: `stages`, the names of the stages this run chose
-(space-separated), and per stage that ran `<stage>.time` with `<start> <end>
-<exit code>` (epoch seconds). Each run deletes `stages` and every `*.time`
-before it selects, then writes `stages` before its first stage, so a file
-left by an earlier run never names this one. `merge_scope` must give the same
-answer for one tree wherever it runs (the train's worktree, the merge push):
-a selector that answers differently makes every certificate miss — safe, but
-the suite runs twice. The train
-folds the times into `phases.jsonl` (`stages`: seconds, runs, green, red or
-skipped; `process_kpis.py train-phases` shows them per stage), and with
-`merge_scope` configured the merge certificate names the stages: the
-certificate's evidence is the suite plus `scope=<stages>`, so a run that
-skipped a stage never satisfies a merge push whose selector wants it, and a
-run whose `stages` file is missing or empty certifies nothing — the scope is
-read from the run, never recomputed after it (`certificate.run_evidence`). A
-suite without stages writes neither file; nothing changes for it.
-
-**Red tests.** To measure whether re-running only the red tests could
-shorten the train's red path (`train.md`, "The red path, measured"), a
-project names its pytest stages' own record in `testing.local.json`:
-
-    "red_ids": [{"stage": "backend", "rootdir": "backend",
-                 "lastfailed": "backend/.pytest_cache/v/cache/lastfailed"}]
-
-- `rootdir` is pytest's rootdir, relative to the repository; node ids are
-  relative to it.
-- `stage` names the stage of `<stage>.time`. A suite without stages counts
-  as one stage, `suite`.
-- Paths are relative, without `..`. One `lastfailed` file for two entries
-  is refused: two pytest stages with one rootdir each need their own
-  `cache_dir`, or one stage's file names the other's tests.
-
-The merge suite must not switch the cache off (`-p no:cacheprovider`) and
-must keep `cache_dir` where the entry points. The train only reads the file
-and never changes what runs. A stage without an entry — a non-pytest
-runner — leaves its red rounds undetermined; an entry must cover everything
-its stage runs, or a red round reads fit on part of its red tests.
-
-**The net under a selection.** A `merge_scope` that skips a stage trades a
-run for a guess about who reads a path; nothing in the merge path notices
-the wrong guess. A project that configures one also schedules a full run of
-every stage — each stack's `full`, never through the selector — on the
-freshly fetched integration branch, at least daily, that alerts a named
-owner when it goes red (a script's `--alert`, a systemd `OnFailure=` unit, a
-CI schedule's notification). It keeps the three rules of an unattended run
-(`improvement-weekly.md`: a lock, a deadline, only its own branches). A red
-run is a finding on the selection: the commit that broke it merged on a
-narrowed scope, and the fix adds the missed reader to what the selector
-reads, not only the code fix.
+**Stages & `red_ids`.** A staged `merge_suite` writes chosen stage names to
+`<git-dir>/merge-suite/stages` (worktree git dir, cleaned before selection) and
+per-stage `<start> <end> <exit>` timings to `<stage>.time`. With `merge_scope`
+configured, the merge certificate records `scope=<stages>` from that run (and
+any project skipping stages via `merge_scope` must also run an unattended
+daily full suite across all stacks on the integration branch). Optional
+`"red_ids": [{"stage": "…", "rootdir": "…", "lastfailed": "…"}]` lets
+`train-phases` classify red rounds from pytest's `lastfailed` cache without
+changing what runs.
 
 ## Areas — gates by what a change contains
 
@@ -522,112 +453,36 @@ An image, a recording, a PDF or a note changes no tested code. The area
 ```
 
 A range whose every path is bookkeeping (`.process-work/`) or inert is
-**quiet**: the push runs the gates and no suite — on the merge push too — and
-`finish.py --apply` merges it without `--tests`, says so, and writes no merge
-certificate (no run, no certificate, #255). The certificate itself is
-untouched: it stays on the whole tree, so the next code push tests again.
-`scripts/process/quiet.py` is the one owner; it prints each path's class, and
-exits 0 only for a quiet range — a project whose own pre-push hook decides
-about the suite calls it there (`quiet.py [BASE..HEAD]`). A
-`testing.local.json` with nothing but `areas` is valid for that.
-
-A path is inert only when all of these hold — every doubt is code:
-
-- **Its file type is media or prose**: images (`png jpg jpeg gif webp avif
-  svg ico bmp tif tiff heic`), audio and video (`mp3 wav ogg m4a mp4 mov
-  webm`), `pdf`, and `md rst adoc` — not `txt`, which `requirements.txt` and
-  `CMakeLists.txt` share with notes. A build file, a script, a
-  configuration (`json yaml toml ini`), a lockfile or code is never inert,
-  whatever `inert` names. A list of excluded names stayed incomplete through
-  three review rounds; a list of allowed types does not. A small setting is
-  therefore code and takes the normal route.
-- **The integration branch names it.** `inert` is read as the integration
-  branch has the file — a branch never declares itself inert. No integration
-  branch, or a file there that cannot be read: nothing is inert. (Areas for
-  gates are the union of both sides because they may only widen; an
-  exception may only come from what is already merged.)
-- **It is not protected**: gate code (`scripts/process/`, hooks, CI, make,
-  pre-commit), everything under `docs/process/` (overlays, registries, the
-  local configurations), `.claude/`, `.github/`, `.specify/`,
-  `.copier-answers.yml`.
-- **It is no test input**: no glob of a stack (`paths`, `tests`, pin
-  subjects, map sources and targets) matches it, and it lies under no pin
-  target and no fixed directory of a `tests` glob or map target, in this
-  checkout's configuration or the integration branch's. A symlinked
-  directory is not followed: what it points at is the project's to cover.
-  This is the project's duty in return: **every file a test reads matches a
-  stack glob or lies under a pin target** — a snapshot read from `assets/`
-  outside every stack could otherwise become inert.
-
-Renames count on both sides: moving code into `assets/` is code.
+**quiet**: pushes run gates without suites and `finish.py --apply` merges
+without `--tests` (writing no merge certificate). `scripts/process/quiet.py`
+is the single owner (`quiet.py [BASE..HEAD]`, exits 0 only on quiet ranges).
+A path counts as inert only when all hold (every doubt is code): media/prose
+extension only (images, audio/video, `pdf`, `md`/`rst`/`adoc` — never `txt`,
+config, scripts, or code), listed in the integration branch's `inert` area
+(branches cannot declare themselves inert), not a protected process path
+(`scripts/process/`, `docs/process/`, `.claude/`, `.github/`, `.specify/`,
+`.copier-answers.yml`), and not matched by any stack's `paths`/`tests`/pin
+target (renames check both sides).
 
 ## Ratchets — a threshold that only ever tightens
 
-Some qualities cannot be gated with one universal number on day one because
-the existing tree already violates them a hundred times (a token-reuse rule,
-a layout budget, a lint category adopted late). The pattern that works is a
-**ratchet**: the current findings are pinned as a *baseline* (a tracked
-file, exact identities not a count), and the gate fails on any finding
-**not in the baseline** and on any baseline entry that **no longer occurs**
-(a stale exception is debt that has been paid and must be struck, or the
-baseline silently becomes an allowlist). Legacy is tolerated, new debt is
-not, and the baseline can only shrink. A ratchet is a gate, not a score: it
-needs no target and cannot be gamed by adding volume.
-
-A shipped instance: `scripts/process/check_baseline_duplicates.py` — byte-
-identical screenshots under different names inside the baseline directories
-are a finding (at most one of them is evidence of what its name claims;
-observed: desktop renders minted under mobile names, an error state
-identical to a partially-loaded one). `--write-baseline` pins the groups a
-tree already carries; from then on a new group fails and a stale pin fails,
-so the file only ever shrinks.
+For legacy debt you cannot gate from day one, pin existing findings by exact
+identity in a tracked baseline file: fail on any **new** finding and on any
+**stale** baseline entry that no longer occurs so the baseline only shrinks
+(e.g., `scripts/process/check_baseline_duplicates.py --write-baseline` for
+duplicate screenshots).
 
 ## Unmeasurable is not red
 
-A measurement gate (performance budget, timing-sensitive E2E, resource
-limits) can only speak when its precondition holds — a quiet host, a warm
-cache, the fixture service up. When it does not, the gate **refuses to
-measure** and says so with its own exit code (a temporary-failure code such
-as `75`, `EX_TEMPFAIL`, distinct from a failing assertion), and the caller
-reports "not measured" rather than "failed". A refusal is a launch problem
-with a different owner than a regression; conflating them sends people
-hunting for a defect in the branch that lives in the machine. The same rule
-covers the process gates: `finish.py` and the review bundle name a runner
-that cannot start apart from a runner that ran red.
-
-The merge train reads it the same way (v2.95, `train.md`, "Red, undefined,
-aborted"): a suite command that exits 75 itself is an **aborted** run, not a
-red one. Under make a recipe's 75 becomes make's own exit 2, so a tool deep
-inside the suite says it explicitly: it appends one line to the file named
-in `PROCESS_SUITE_ABORT` (append only, never creating it). For a lane the
-line is `lane-busy <lane> dir=<lane directory> <holder>` — the directory
-resolved and percent-encoded, so a space cannot split the line; the first
-two words name the series (`train.md`). Only who really gives up writes it,
-through `lane.give_up(lane, holder, settings=…)` (or `where=` the
-directory): `lane.py run` and `wait` on their own wait running out (not when
-their command exits 75), `test_select.py run` and `finish --tests`.
-`lane.hold` raises `LaneBusy` and writes nothing, so a caller that catches
-it and takes another lane gave nothing up (#448: a test that tried lanes in
-order made every red train `aborted`). A library caller that stops after
-`LaneBusy` — a lane claim that found no free lane — calls `give_up` before it
-exits. A relative `lane_dir` is anchored at the project root. An aborted run
-is repeated after the load falls; it never blames a passenger by itself.
-Nested runs, and tests that provoke an abort on purpose, run without that
-variable: **a project's test harness removes `PROCESS_SUITE_ABORT`, and the
-run's other variables its tests must not inherit (`PROCESS_WORKER`,
-`PROCESS_TRACK`, …), from its tests' environment**, for example with an autouse
-fixture that calls `monkeypatch.delenv` for each (the template's own suite does so),
-and gives them a lane directory of their own (`PROCESS_LANE_DIR`); a test
-about the marker sets it itself.
-
-A full disk is unmeasurable too (v2.98, `train.md`, "A full disk"): the
-train halts `disk-full` before a build, a judge or a suite run on a disk
-with less than `PROCESS_DISK_FLOOR_GB` (2 GiB) free, and a red run whose
-disk was under it after the run or at its lowest during it is an abort,
-repeated at once, not a finding; over `PROCESS_DISK_LIMIT_PCT` with room it
-only warns. A `dispatch.py start` refused inside the suite appends
-`disk-full <path> <use>% <free> GiB free` to the marker, so a test that
-starts a session reads as unmeasured, not red.
+When a measurement gate's precondition fails (host load, busy lane, missing
+service), exit with a temporary-failure code (`75` / `EX_TEMPFAIL`) rather
+than failing as a code regression. Under the merge train (`train.md`, "Red,
+undefined, aborted"), `lane.give_up` and tools stopping for environment
+reasons append one line to `PROCESS_SUITE_ABORT`, and a disk below
+`PROCESS_DISK_FLOOR_GB` halts cleanly as `disk-full` without blaming a
+passenger. Project test harnesses must unset `PROCESS_SUITE_ABORT`,
+`PROCESS_WORKER`, `PROCESS_TRACK`, and isolate `PROCESS_LANE_DIR` for child
+tests so tests that provoke aborts never abort the outer train.
 
 ## Suite discipline
 

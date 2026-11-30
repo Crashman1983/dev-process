@@ -23,7 +23,7 @@ are not read; setext headings are not read (`check_plan_structure._heading_level
 reads them where a section ends); a closer four or five columns under an opener one
 to three columns in closes for both fence readings but not for CommonMark.
 Readers outside the gates keep their own patterns on purpose: `human_digest.py`,
-`changelog.py`, `tools/release_notes.py`, `tools/build_overview_pdf.py`, `optimize.py`.
+`changelog.py`, `tools/release_notes.py`, `optimize.py`.
 
 Pure stdlib; imports no other gate.
 """

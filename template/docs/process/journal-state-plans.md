@@ -273,100 +273,48 @@ REVIEW work=42 tier=2 reviewer=fresh-agent model=claude-opus-5 independence=bund
 | `round` | the highest blocked round already recorded for this `work` + 1, gaps included (#397) (further reviewers of the round that just blocked attest that round) — counted by `attest.py`, not claimed: a re-check after a pass or a rebase keeps the round; plan reviews count apart as `work=<id>-plan` |
 | `base` | the head's fork point from the integration branch (with `head`; optional only on older, headless records) |
 | `head` | the reviewed branch head — code after it is unreviewed |
-| `diff`, `mode` | legacy, written until v2.53: a digest of `base...head` and `full`/`delta` — read and ignored |
 
-The journal only grows, and `.process-work/journal/.gitattributes` says so to git (`*.md merge=union`): two branches that append to the same file merge by keeping both sides' lines — no conflict in the merge train. It is scoped to the journal directory; a project's own root `.gitattributes` is untouched.
+The journal only grows, and `.process-work/journal/.gitattributes` sets
+`*.md merge=union` so concurrent branch appends merge without conflicts.
 
-Companion lines. `ROOT-CAUSE work=<id> round=<r>: <cause> — sites: <sibling sites> — <path>::<test>` (journal or plan): each blocking round's fix names its cause, the other places the same defect can live, and the class test that went red before the fix — or `ROOT-CAUSE work=<id> round=<r>: <cause> — sites: none — <reason>` for a round without a code defect (a refuted block, bookkeeping). Everything after the `sites:` segment is the test list, read as a report's `AC-<id>:` line is (a title may hold ` — ` itself); the older form `<cause> — <the test>` still names a cause. `attest.py` notes a missing cause before the next round (the fixing session checks it with `--dry-run`); the required-records table makes it a refusal of a Tier 2+ pass: after three fix commits on one file in the reviewed range a `ROOT-CAUSE` line of the work (`root-cause`, #282), and for every blocked code round the branch adds one in the `sites:` form whose test stands at head in a declared test file — named exactly or by the unique end of a tracked path, so a pytest id relative to `backend/` counts (`class-test`, v2.77). `red_evidence.py --cause … --sites …` writes that line from a measured run — the test names and exit codes come from the run, cause and sites are the only free text; pytest is measured directly, any other runner (vitest, jest, XCTest) through the JUnit XML it writes (`--junit PATH`, a test case's `file` attribute naming the file where the runner writes one). `REPLAN work=<id> round=<r>: increment|rebuild — <why>` (the plan only): from the second blocked code round on, each one records mandatory rule 4's call before its fix (`replan`, v2.77); a `rebuild` takes a new plan review. A blocked round counts when its `REVIEW … verdict=block` line, in the worktree as the round counter reads it, is absent from the record files at the fork point — compared by line content, wherever the line went; a `ROOT-CAUSE` or skip line in the journal counts the same way, only when the branch adds it. Either duty takes a reasoned `skipped replan|class-test work=<id>: <reason>` instead, in the plan or the journal. `REVIEW-EXCEPTION work=<id> round=<n>: <reason> …`: written by `attest.py --exception` when the owner overrides a rule — countable, never silent.
+**Companion lines:**
+- `ROOT-CAUSE work=<id> round=<r>: <cause> — sites: <sibling sites> — <path>::<test>`
+  (or `sites: none — <reason>` for non-code blocks), journal or plan: required
+  for blocked code rounds and after 3 fix commits on one file; prefer generating
+  via `scripts/process/red_evidence.py` (supports pytest directly or `--junit`
+  for other runners).
+- `REPLAN work=<id> round=<r>: increment|rebuild — <why>` (plan only): required
+  from the second blocked code round on (`rebuild` requires a fresh plan review).
+- Either duty accepts `skipped replan|class-test work=<id>: <reason>` in the
+  plan or journal.
+- `REVIEW-EXCEPTION work=<id> round=<n>: <reason> …`: written by
+  `attest.py --exception` on owner overrides.
 
-A `REVIEW` inside a ```-fenced block is a quotation and is ignored (quote
-literal examples only there). A fence opens on a line that starts, after any
-indentation, with ` ``` ` or `~~~`, and closes on the next line that starts
-with a run of its character at least as long. Where CommonMark's rule — a
-closing fence carries nothing else on its line, so ` ```python ` inside a
-` ```md ` example closes nothing — would read any line of a journal shard, a
-plan or a spec document differently, that is a hard finding: make each fence
-close on a line of its own, and nest with a longer outer fence. A fence still
-open at the end of a journal shard or an active plan that swallows a `tier:`,
-`issue:`, `review-waived:`, `REVIEW` or `DECISION NEEDED` line is a hard
-finding too (a note in the archive). Grammar and the independence arithmetic the gate
-enforces on a `pass` are in `verification-independence.md`.
-
-A record carries none of `base`/`head`/`diff`, or all three; partial
-artifact metadata is malformed.
+Quote literal examples inside clean fenced blocks (` ``` ` / `~~~` closed on
+their own line; nest with a longer outer fence) — ambiguous or unclosed fences
+that swallow `tier:`, `issue:`, `review-waived:`, `REVIEW`, or `DECISION NEEDED`
+are hard findings. Partial artifact metadata (`base`/`head`) is malformed.
 
 ## Parallel efforts
 
-The process runs several efforts at once cleanly, and the split between what is
-parallel and what is serialized is deliberate:
+- **Execution is parallel and contention-free:** one branch/worktree per effort,
+  with branch-sharded state/plans/journal so concurrent runs never collide.
+- **Integration is serialized:** fast-forward-only (fetch -> rebase -> gate ->
+  merge -> push) so every merge passes gates against latest main.
+- **Never two efforts on one owner:** declare *phase-of* or *supersede*
+  (mandatory rule 4) instead of racing on the same behavior.
 
-- **Execution is parallel and contention-free.** One feature branch or worktree per
-  effort (the isolation invariant in `commits.md`), and all working memory is sharded
-  per effort — state per branch, plans per feature, journal per branch. Two efforts in
-  flight never write the same file, so nothing conflicts *while they run*.
-- **Integration is serialized, by design.** Merging is fast-forward-only
-  (fetch → rebase → gate → merge → push), one branch at a time. When another effort
-  merges first, rebase onto the moved main and re-run the gates before merging. That
-  rebase-and-re-gate is the friction — and it is the price of a linear history in which
-  **every merge passed the gates against the actual latest main, not merely in
-  isolation**. It is not a defect to remove; it is the guarantee.
-- **Never two efforts on one owner.** Two efforts on the same behavior must declare
-  *phase-of* or *supersede* (mandatory rule 4), never race — that is the one kind of
-  parallelism the process forbids, because it produces conflicting accretion no merge
-  can reconcile.
-
-**What is *not* gate-protected across parallel efforts — know these.** The
-sharding above prevents file conflicts; it does not prevent semantic collisions
-on shared single-source-of-truth artifacts. These serialize only through
-ordinary git merge + the ff-only re-gate, and a gate catches each only *after*
-both efforts land:
-- **Story-ID space.** Two efforts can both claim `STORY-0042` off the same base;
-  the duplicate-id check fails at the *second* merge, forcing a manual renumber.
-  Reserve ids up front, or let the second effort renumber on rebase.
-- **`PRODUCT.md` coherence.** Git auto-merges edits to different lines, so one
-  effort adding a Goal and another adding a contradicting Non-goal merge clean
-  with no gate noticing the incoherence — only the review's product-frame
-  questions can. Coordinate frame edits, or review the merged frame.
-- **Campaign parent issues.** Two agents publishing a report near-simultaneously
-  both see "no parent yet" and each create one (`publish_review.sh` is
-  best-effort, network, not race-safe); the offline gate flags the split only
-  after both reports coexist. Create the campaign parent first, then publish.
+Not gate-protected across parallel efforts until merge: duplicate Story IDs
+(renumber on rebase), conflicting `PRODUCT.md` goals (caught in review), and
+simultaneous campaign parent issue creation (`publish_review.sh`).
 
 ## Retention — growth is unbounded by design
 
-Nothing here expires automatically: journals, archived plans, review reports
-and branch state files accumulate, and the gates stay fast well past a
-thousand files — history is cheap, and `git log` is the reader. When the
-volume itself starts to bother you (searching, cloning), prune by age as an
-ordinary change: delete or move journal shards and archived plans older than
-what you still reference, in a commit that says so. `scripts/process/compact_journal.py`
-does the routine form of it: shards older than N weeks (default 8) are folded
-into a monthly `journal/archive/YYYY-MM.md` that keeps exactly the machine-read
-records (`REVIEW`, `SIZE`, `COST`, `GRADE`) verbatim — the gates glob the archive
-like any shard — and drops the prose, which git still holds. Dry run by
-default, `--apply` writes. Decision records are never pruned (they are not
-working memory at all). Review reports (the audit trail the review gate's
-waivers point at) go only by one rule, owned by `tidy.py`
-(`old_review_reports`), failing closed: a top-level report whose header
-names exactly one work (`work:`, else `review:` — a file name never
-decides), of closed work (latest journal `REVIEW` verdict pass, and no
-active plan, `specs/*/plan.md` or spec.md references or mentions it —
-issues by number, whatever repository), whose file name no open work
-reaches, not that work's newest report, older than the
-window, without a `campaign:` header, named by no plan, archived plan or
-journal shard, and tracked with its working bytes equal to HEAD's blob
-(`git rm`, never a plain delete). A headerless report is kept. Evidence directories
-(`reviews/<slug>/`) stay. Deletion by commit shrinks the checkout and what
-each gate run reads; history keeps the rest.
-
-Residue accrues where removal depends on remembering, so the pruning has
-one owner: `scripts/process/tidy.py` reports every kind of residue with the
-command that removes it — merged remote branches, finished spec
-directories, old archived plans, old journal shards (folded, records kept),
-superseded review reports of closed work (the rule above), a leftover template-delta directory, worktrees of merged branches (kept,
-with the reason, while they hold uncommitted, untracked or ignored-but-not-
-regenerable files, a nested worktree, a live session or a lock) — and
-`--apply` executes the safe part.
-Active plans past the window and quiet open issues are only listed: they
-are the owner's call. The weekly digest carries the same report, so the
-numbers are seen before they are felt.
+Journals, archived plans, and review reports accumulate; history is cheap.
+Prune routine residue via `scripts/process/tidy.py` (report; `--apply` executes
+safe cleanup: merged remote branches, finished spec dirs, old archived plans,
+old journal shards folded by `scripts/process/compact_journal.py` into monthly
+`journal/archive/YYYY-MM.md` keeping `REVIEW`/`SIZE`/`COST`/`GRADE` records,
+superseded reports of closed work, template-delta leftovers, and clean merged
+worktrees). Decision records are never pruned; stale active plans and quiet
+open issues are listed for the owner.

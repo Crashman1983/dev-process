@@ -15,18 +15,16 @@ Repositories. Er ändert nicht die Agenten, sondern ihre Arbeitsbedingungen:
 Regeln prüft ein Programm, der Aufwand folgt dem Risiko, niemand nimmt die
 eigene Arbeit ab, und das Gedächtnis liegt in Dateien statt im Kontext.
 
-> **Status:** `v2.110.0` — Sub-Projekte SP1–SP75. Historie: [`CHANGELOG-DE.md`](CHANGELOG-DE.md); Releases entstehen mit `tools/release.py` (`--check` nennt, was nicht auf der Version steht).
+> **Status:** `v2.111.0` — Sub-Projekte SP1–SP75. Historie: [`CHANGELOG-DE.md`](CHANGELOG-DE.md); Releases entstehen mit `tools/release.py` (`--check` nennt, was nicht auf der Version steht).
 
 ## Einstieg
 
 | Wofür | Dokument |
 |---|---|
 | Was ist neu, in wenigen Sätzen je Version | **[`NEWS-DE.md`](NEWS-DE.md)** |
-| Was der Prozess ist, warum er so ist, was offen ist | **[Überblick](docs/UEBERBLICK.md)** · [Overview (English)](docs/OVERVIEW.md) · [PDF](docs/Entwicklungsprozess-mit-KI-Agenten.pdf) |
 | Einrichten, headless oder im Dialog, und aktualisieren | [`BOOTSTRAP.md`](BOOTSTRAP.md) |
 | Was auf dem Rechner und in CI gebraucht wird | [`docs/SYSTEM-REQUIREMENTS.md`](docs/SYSTEM-REQUIREMENTS.md) |
 | Abhängigkeiten dieses Repositorys (erzeugt, auch als CycloneDX) | [`docs/SBOM.md`](docs/SBOM.md) · [`docs/sbom.cdx.json`](docs/sbom.cdx.json) |
-| Warum dieser Standard-Stack (Spec-Kit-Vergleich und Entwurf) | [`docs/analysis/`](docs/analysis/) |
 | Pflege dieses Repositorys: Rolle des Prozess-Maintainers, Generik-Nachweis | [`MAINTAINING.md`](MAINTAINING.md) |
 
 ## Das Wichtigste

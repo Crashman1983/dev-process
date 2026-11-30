@@ -2,8 +2,7 @@
 
 **Deutsch:** Diese Datei ist die eigenstaendige Setup-Anleitung fuer LLM-Agenten
 und Menschen. Artefakte und Prozessdoku sind englisch; der Dialog mit dir laeuft
-in deiner Sprache. Was der Prozess ist und warum, erklaert der Ueberblick
-[`docs/UEBERBLICK.md`](docs/UEBERBLICK.md).
+in deiner Sprache. Einen kurzen Einstieg liefert [`README-DE.md`](README-DE.md).
 
 This file is self-contained. Any LLM or coding agent, in any harness, can
 follow it; no pre-installed adapter is required.

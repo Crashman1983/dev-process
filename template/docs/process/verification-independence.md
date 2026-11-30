@@ -242,70 +242,21 @@ the head's fork point from the integration branch and the head:
 
     REVIEW_ARTIFACT base=<git-sha> head=<git-sha>
 
-`attest.py --bundle` writes both onto the `REVIEW` line — never typed, never
-invented. Two commit SHAs name the reviewed change exactly; no digest is
-needed (one was recorded until v2.53 — `diff=<sha256>`, a function of base
-and head — and older records keep it; it is read and ignored). A full
-round's base is the head's one fork point: the bundle does not build, and
-`attest.py` does not write, a round against any other base (a slice
-recorded as the whole branch) or against a fork point that is ambiguous or
-cannot be resolved.
+`attest.py --bundle` writes both onto the `REVIEW` line — never typed by hand.
+A full round's `base` must be the head's unique fork point from the integration
+branch.
 
-**What counts as reviewed is content, not history.** The gate compares
-every file of the pushed tip with one state: git's own merge of the
-integration branch (where the tip last met it) with the reviewed head and
-with every other clearing review's head the tip carries. A file that equals
-it is reviewed, whatever commits led there; a file that conflicted in that
-merge never is. So a rebase or a merge of main that applies cleanly keeps
-the review, and several reviewed works that git merges cleanly are reviewed
-together. A review counts whole where the tip carries its head, where its
-base is the fork point, or where its base is itself reviewed content (what
-the whole reviews below it merge to, bookkeeping aside); a head that a
-rebase replaced needs such a base, and any other review vouches only for
-the files its own range changed.
-A Spec Kit plan (`specs/<dir>/plan.md`) is no bookkeeping, but two shapes of
-what the attestation commit adds to it are (`attest --with`;
-`check_review.records_only`): REFUTE, ROOT-CAUSE, REPLAN, REVIEW and dated
-DECISION lines appended after the plan's last line as a paragraph of their
-own (a blank line before them), and an open
-`DECISION NEEDED` answered in place — the same line, same prefix and list
-marker, now a dated DECISION without inline HTML, a table cell or an open
-code span; also its move to the archive with no more than that (a
-`git mv` commit after the attestation — `attest` itself moves no plan). Anything
-else is plan content: prose, an edited, deleted or moved line, a decision or
-a record inserted inside the plan, a record a reader does not see as one
-(inside an unclosed fence or comment, indented as code). Four refute rounds
-showed that a record inserted in the middle can regroup the Markdown around
-it and hide reviewed text; after the end nothing follows that it could
-regroup.
-Everything else is unreviewed: code committed after the reviewed head — also
-a commit that sets a reviewed file back to main's version — any conflict
-resolution, whichever side it takes, and a merge that adds code of its own.
-Any git failure is stale: the gate never falls back to a weaker comparison.
-The comparison needs git 2.38 or later (`merge-tree --write-tree`).
-
-The gate reads existing records by the same rule. A full round whose head
-the push carries unmerged (in the pushed tip's history, in no integration
-ref) and whose base is not that head's one fork point is a malformed
-`REVIEW` line: it clears no plan, lifts no block and boards no train. Once
-a valid full round of the same work follows it — its head descending from
-the old one, its round higher, or the same with verdict pass (attest counts
-the highest blocking round + 1, so the round after a pass keeps its number) — the
-line is a note, no longer a refusal:
-that round reviewed everything from the fork point on (downstream, a delta
-line from before v2.53 refused every push of two branches after their merge
-of main, whatever round came after). It still clears nothing. A
-merged record stands as main judged it; a record whose head is missing or
-lies on another branch is not this push's, and those off their fork point
-are counted in one note. The range is bounded by the remote-tracking
-integration refs that do not contain the tip (local names only when no
-remote-tracking one exists): a local main fast-forwarded to the branch hides
-nothing, and a tip every remote ref already contains is integrated — a stale
-local main reopens nothing. Without any integration ref nothing is judged,
-and the gate says so once.
-
-(Lean pass: the former `review-binding: artifact-v1` mode — tree-empty
-certificate commits and CI candidate binding — is retired.)
+**What counts as reviewed is content, not history.** Using git 2.38+
+(`merge-tree --write-tree`), the gate merges the integration branch with every
+clearing review's head carried by the tip: files matching that merge stay
+reviewed across clean rebases/merges of main; code committed after the reviewed
+head, conflict resolutions, or any git failure marks the review stale. For a
+plan file (`attest --with`, `check_review.records_only`), only process records
+(`REFUTE`, `ROOT-CAUSE`, `REPLAN`, `REVIEW`, dated `DECISION`) appended as a
+trailing paragraph, an in-place answered `DECISION NEEDED`, or a clean `git mv`
+into `plans/archive/` stay bookkeeping-only; any other edit invalidates the
+review. Unmerged records whose `base` is not their head's fork point clear
+nothing (and become a note once superseded by a valid full round).
 
 ## Independence is attested, not assumed
 

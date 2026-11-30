@@ -7,6 +7,10 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.111.0 — Schlanke Agent-Commands, gestraffte Prozess-Doku & Repo-Hausputz
+
+Zweite Welle der `dev-process`-Entschlackung: kürzt `/plan`, `/execute`, `/review` und `/steward` um rund 75 % auf prägnante Checklisten mit klaren Single-Owner-Verweisen auf `docs/process/`, strafft zentrale Prozessdokumente um ~650 Zeilen ohne Verlust von Verträgen oder Abschnitten, verschlankt `tests/test_core_docs.py`, archiviert Changelogs vor `v2.90` und räumt 104 abgeschlossene Analyse-Dateien sowie veraltete `v2.69`-Übersichten aus dem Template-Repo.
+
 ## v2.110.0 — Schnellerer CI-Testunterbau, geteilter Render-/Git-Cache & Spec-Kit-Lint-Bereinigung
 
 Erste Welle der `dev-process`-Entschlackung: behebt sechs `F541`-Lint-Fehler in `scripts/process/check_speckit.py` (jetzt zusammen mit `sbom` im gerenderten Lint-Test abgedeckt) und rüstet den Test-Unterbau des Template-Repos auf einen worker-übergreifenden Copier-/Git-Cache, In-Process-Prüfungen und `worksteal`-Parallelität um, damit die folgenden Aufräum-Wellen in wenigen Minuten statt 20–24 Minuten verifizieren.

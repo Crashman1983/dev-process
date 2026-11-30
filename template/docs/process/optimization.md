@@ -246,29 +246,11 @@ stays due: fail-loud, not silently done.
 - `adopted`: Result and Decision filled; by the owner, or by the steward
   where the mandate allows it; never by the implementer.
 
-`check` and `active` re-derive every one of these rules from the record —
-who started it, who reviewed which terms before the freeze, the start not
-dated ahead, the mandate's limits measured from the `FROZEN` date — so a
-state, a log line or a freeze written by hand gains nothing. A
-`REVIEWED … block` on the frozen terms is not outvoted by a pass. The
-`FROZEN` line carries the mandate as it was (`max_pilot_days`,
-`steward_may`): a finished trial is judged by it, a running one also by the
-mandate as it is now, so a narrowed mandate binds what runs and leaves what
-was decided alone.
-
-**An experiment does not ease its own criteria.** The freeze is
-byte-exact: everything above the line `## Result` — header, Observation
-to Rollback — stays as it was, except `state`, `spent-tokens`,
-`spent-hours` and `superseded-by`. No reading of Markdown decides what is
-frozen; the mutable fields hold only their values. With git history,
-`optimize.py check` also indexes every committed version of every record by
-its number: every committed Log is a prefix of today's (append-only — a
-moved block, an edited `FROZEN` line, a record un-run or replaced is seen),
-each version that ran carries today's terms, and a record that ran must not
-vanish — across renames, renumberings and merges. Rewritten history (amend, rebase,
-force-push) and a shallow clone are beyond what a file check sees; names
-are self-declared, and the owner's sample is the control for that.
-New criteria mean a new record that `supersedes` this one.
+`optimize.py check` and `active` re-derive state, review, mandate, and freeze
+integrity directly from the record and git history (so hand-edited states,
+altered frozen terms above `## Result`, or removed Log entries fail closed;
+only `state`, `spent-tokens`, `spent-hours`, and `superseded-by` may change
+after `FROZEN`). An experiment does not ease its own criteria; new criteria require a new record that `supersedes` this one.
 
 ### Bounded use and rollback
 
