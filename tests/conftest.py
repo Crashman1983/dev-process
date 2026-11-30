@@ -177,6 +177,8 @@ def _rendered_git(_rendered, _cache_root: Path):
                         ("init", "-q", "-b", branch),
                         ("config", "user.email", "t@t"),
                         ("config", "user.name", "t"),
+                        ("config", "gc.auto", "0"),
+                        ("config", "maintenance.auto", "false"),
                         ("add", "-A"),
                         ("commit", "-q", "-m", message),
                     ):
