@@ -86,7 +86,8 @@ Entwicklungsprozess aus Crashman1983/dev-process ein, folge dessen
 **Aktualisieren:** `uv run scripts/process/template_update.py` im Zielrepo.
 Das Skript übernimmt alle gespeicherten Antworten und lässt Dateien, die das
 Projekt in `.process-owned` als eigene führt, unberührt. Mit reinem copier
-geht es als `uvx copier update --defaults --data 'modules={…}'` mit dem
+geht es als `uvx copier update --defaults`; ein Modul ein- oder abschalten geht
+einmal mit `uvx copier update --defaults --data 'modules={…}'` und dem
 vollständigen Modul-Dictionary (Rezept in [`BOOTSTRAP.md`](BOOTSTRAP.md)).
 Die Antwortdatei `.copier-answers.yml` nicht von Hand editieren.
 

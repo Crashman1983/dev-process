@@ -279,6 +279,32 @@ PY_CASES = [
      "no class pytest collects"),
     ("TestCase of any name", "import unittest\nclass Widget(unittest.TestCase):\n    def test_a(self):\n"
      "        pass\n", "Widget::test_a", None),
+    ("inherited test", "class TestBase:\n    def test_x(self):\n        assert True\n"
+     "class TestB(TestBase):\n    pass\n", "TestB::test_x", None),
+    ("inherited from a skipped base", "import pytest\n@pytest.mark.skip\nclass TestBase:\n"
+     "    def test_x(self):\n        assert True\nclass TestB(TestBase):\n    pass\n",
+     "TestB::test_x", "skip"),
+    ("class with __init__", "class TestA:\n    def __init__(self):\n        pass\n"
+     "    def test_x(self):\n        assert True\n", "TestA::test_x", "no class pytest collects"),
+    ("a TestCase by another name with __init__", "import unittest\nclass TestA(unittest.IsolatedAsyncioTestCase):\n"
+     "    def __init__(self, *a):\n        super().__init__(*a)\n    async def test_x(self):\n        pass\n",
+     "TestA::test_x", None),
+    ("resolved in python's order", "import pytest\nclass Base1:\n    @pytest.mark.skip\n    def test_x(self):\n"
+     "        pass\nclass A(Base1):\n    pass\nclass B:\n    def test_x(self):\n        pass\n"
+     "class TestC(A, B):\n    pass\n", "TestC::test_x", "skip"),
+    ("a diamond takes the later override", "class Base:\n    def test_x(self):\n        pass\n"
+     "class A(Base):\n    pass\nclass B(Base):\n    @__import__('pytest').mark.skip\n    def test_x(self):\n"
+     "        pass\nclass TestC(A, B):\n    pass\n", "TestC::test_x", "skip"),
+    ("an inherited __init__", "class TestBase:\n    def __init__(self):\n        pass\n"
+     "class TestB(TestBase):\n    def test_x(self):\n        pass\n", "TestB::test_x", "no class pytest collects"),
+    ("a local mixin with __init__", "class Mixin:\n    pass\nclass TestA(Mixin):\n    def __init__(self):\n"
+     "        pass\n    def test_x(self):\n        pass\n", "TestA::test_x", "no class pytest collects"),
+    ("a dataclass", "from dataclasses import dataclass\n@dataclass\nclass TestA:\n    n: int = 1\n"
+     "    def test_x(self):\n        pass\n", "TestA::test_x", "no class pytest collects"),
+    ("an inherited test switched off", "class TestBase:\n    def test_x(self):\n        pass\n"
+     "class TestB(TestBase):\n    test_x = None\n", "TestB::test_x", "has no test"),
+    ("a skipped enclosing class", "import pytest\n@pytest.mark.skip\nclass TestOuter:\n    class TestInner:\n"
+     "        def test_x(self):\n            pass\n", "TestOuter::TestInner::test_x", "skip"),
 ]
 
 
@@ -312,6 +338,54 @@ OTHER_CASES = [
     ("go t.Skip in body", "pkg/x_test.go", 'func TestX(t *testing.T) {\n\tt.Skip("later")\n}\n', "TestX", "skip"),
     ("kotlin @Test", "app/src/test/kotlin/WidgetTest.kt", "@Test\nfun answers() {}\n", "answers", None),
     ("rspec it do", "spec/login_spec.rb", 'it "logs in" do\n  expect(1).to eq 1\nend\n', "logs in", None),
+    ("a called helper is no test", "web/a.test.ts", "it('other', async () => { await loginWorks(); });\n",
+     "loginWorks", "declares no test"),
+    ("an assigned call is no test", "app/src/test/java/LoginTest.java",
+     "@Test\nvoid other() { var r = loginWorks(); }\n", "loginWorks", "declares no test"),
+    ("a template literal outside a title", "web/a.test.ts",
+     "it('saves', () => {\n  console.log(`user ${id} saved`);\n});\n", "user 42 saved", "declares no test"),
+    ("a template title", "web/a.test.ts", "it(`user ${id} saved`, () => {});\n", "user 42 saved", None),
+    ("go receiver", "pkg/x_test.go", "func (s *Suite) TestX() {\n\tx := 1\n}\n", "TestX", None),
+    ("c# async Task", "tests/LoginTests.cs", "[Fact]\npublic async Task LoginWorks()\n{\n}\n",
+     "LoginWorks", None),
+    ("swift test with traits", "KenniTests/MathTests.swift", "@Test(.tags(.critical)) func addsTwo() {}\n",
+     "addsTwo", None),
+    ("qt test definition", "tests/tst_foo.cpp", "void TestFoo::addsTwo()\n{\n}\n", "addsTwo", None),
+    ("a template title on its own line", "web/a.test.ts", "it(\n  `adds ${a}`,\n  () => {},\n);\n",
+     "adds 2", None),
+    ("a qualified annotation", "app/src/test/java/MathTest.java",
+     "@org.junit.jupiter.api.Test void addsTwo() {}\n", "addsTwo", None),
+    ("a display name with brackets", "app/src/test/java/MathTest.java",
+     '@DisplayName("a (b)") @Test void addsTwo() {}\n', "addsTwo", None),
+    ("c# theory with data", "tests/MathTests.cs", "[Theory, InlineData(1)] public void AddsTwo(int n) {}\n",
+     "AddsTwo", None),
+    ("rust tokio test", "tests/net.rs", "#[tokio::test] async fn connects() {}\n", "connects", None),
+    ("a generic return type", "app/src/test/java/MathTest.java",
+     "@Test\npublic List<String> addsTwo() { return null; }\n", "addsTwo", None),
+    ("a returned call is no test", "tests/net.rs", "#[test]\nfn other() { return connects(); }\n",
+     "connects", "declares no test"),
+    ("a call in a condition is no test", "pkg/x_test.go",
+     "func TestY(t *testing.T) {\n\tif ok := helperX(t); ok {}\n}\n", "helperX", "declares no test"),
+    ("an arrow body is no test", "web/a.test.ts", "it('other', async () => loginWorks());\n",
+     "loginWorks", "declares no test"),
+    ("an expression body is no test", "tests/MathTests.cs", "[Fact] public void Sums() => CheckSum(1, 2);\n",
+     "CheckSum", "declares no test"),
+    ("a lambda body is no test", "app/src/test/java/MathTest.java",
+     "@Test\nvoid sums() { assertAll(() -> checkSum(1)); }\n", "checkSum", "declares no test"),
+    ("a try call is no test", "KenniTests/MathTests.swift", "@Test func sums() throws {\n  try addsTwo()\n}\n",
+     "addsTwo", "declares no test"),
+    ("a ruby variable is no annotation", "spec/calc_spec.rb", "@calc = Calc.new\nadds_two(@calc)\n",
+     "adds_two", "declares no test"),
+    ("a comment before the template title", "web/a.test.ts", "it(\n  // why\n  `adds ${n}`,\n  () => {},\n);\n",
+     "adds 2", None),
+    ("an each title", "web/a.test.ts", "test.each(cases)(`adds ${b}`, () => {});\n", "adds 2", None),
+    ("a multi-line each table", "web/a.test.ts", "it.each([\n  [1],\n  [2],\n])(`adds ${n}`, () => {});\n",
+     "adds 2", None),
+    ("a focused test", "web/a.test.ts", "fit(`adds ${n}`, () => {});\n", "adds 2", None),
+    ("a describe block is no test", "web/a.spec.ts", "test.describe('checkout', () => {});\n",
+     "checkout", "declares no test"),
+    ("a step is no test", "web/a.spec.ts", "await test.step(`pay ${n}`, async () => {});\n",
+     "pay 2", "declares no test"),
 ]
 
 
@@ -1805,3 +1879,25 @@ def test_plan_names_gate_code_ignores_explicit_negations(ev_mod):
     assert names("Edit the Makefile target.")
 
 
+
+
+def test_an_antigravity_policy_reads_claude_as_another_family(ev_mod, render, tmp_path):
+    """The Antigravity policy names `claude-` a family; the built-in Claude ranks must not
+    make Claude the own family there (review of v2.114.0: a Claude review of a Gemini plan
+    was refused as the smaller class)."""
+    ev, _out = ev_mod
+    ranked = {}
+    for harness, flags in (("antigravity", {"claude": False, "antigravity": True}),
+                           ("claude", {"claude": True, "antigravity": False})):
+        out = render(tmp_path / harness, {"project_name": "d", "harness": harness, "harnesses": flags})
+        for args in (("init", "-q", "-b", "main"), ("add", "-A"),
+                     ("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "base")):
+            subprocess.run(["git", *args], cwd=out, check=True, capture_output=True)
+        rules, problem = ev.review_policy(out, "HEAD")
+        assert not problem, problem
+        ranked[harness] = {m: ev.model_class(m, rules["ranks"], rules["families"])
+                           for m in ("claude-opus-5", "gemini-4-carbon")}
+    assert ranked["antigravity"] == {"claude-opus-5": ("claude-", None),
+                                     "gemini-4-carbon": ("gemini-4-carbon", 3)}
+    assert ranked["claude"] == {"claude-opus-5": ("claude-opus", 2),
+                                "gemini-4-carbon": ("gemini-", None)}

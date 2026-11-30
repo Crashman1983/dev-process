@@ -851,3 +851,29 @@ def test_v2109_ui_hygiene_r1_refutation_hardening(project, tmp_path):
 
 
 
+
+
+def test_ui_hygiene_reads_urls_plain_css_and_odd_line_breaks(project):
+    """A URL's `//` is no comment, plain CSS has no `//` comments, and a lone CR or U+2028
+    inside an added line does not skew the hunk count (review of v2.109's scanner)."""
+    out = project
+    _commit_main(
+        out,
+        ("docs/process/testing.local.json", json.dumps({"areas": {"ui": ["src/**"]}})),
+        ("docs/process/ui-hygiene.local.json", json.dumps(
+            {"token_owners": ["src/styles/tokens.css"], "check_color_literals": True,
+             "check_raw_sinks": True})),
+    )
+    _write(out, "src/pages/a.css", ".a{background:url(//cdn.x/y.png) no-repeat #ff0000}\n")
+    _write(out, "src/pages/V.vue", '<template><div>see http://x</div><div v-html="raw"></div></template>\n')
+    _write(out, "src/pages/c.js", 'path = s.replace(/\\/\\//g, "/"); el.innerHTML = raw;\n')
+    _write(out, "src/pages/W.vue", '<template><a href=//x.org>x</a><div v-html="raw"></div></template>\n')
+    _write(out, "src/pages/b.css", "/* note   */\n.c{content:'a\rb'}\n.d{color:#00ff00}\n")
+    _commit(out)
+    r = _check(out)
+    assert r.returncode == 1, r.stdout
+    assert "src/pages/a.css" in r.stdout and "#ff0000" in r.stdout
+    assert "src/pages/V.vue" in r.stdout and "v-html" in r.stdout
+    assert "src/pages/b.css:3" in r.stdout and "#00ff00" in r.stdout
+    assert "src/pages/c.js" in r.stdout and "innerHTML" in r.stdout    # a regex's `//`
+    assert "src/pages/W.vue" in r.stdout                                # an unquoted `href=//`

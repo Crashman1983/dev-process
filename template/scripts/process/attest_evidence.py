@@ -322,6 +322,11 @@ def review_policy(root: Path, ref: str) -> tuple[dict, str]:
         return {}, f"{POLICY_KEY}.ranks must map model-id prefixes to integer ranks"
     if not (isinstance(fams, list) and all(isinstance(f, str) and f for f in fams)):
         return {}, f"{POLICY_KEY}.families must be a list of model-id prefixes"
+    # a family the policy names is another family: a built-in rank under its prefix (the
+    # Claude ranks of DEFAULTS in an Antigravity policy) would make it the own family
+    got["ranks"] = {k: v for k, v in ranks.items()
+                    if not any(k.startswith(f) for f in fams)
+                    or (isinstance(rules.get("ranks"), dict) and k in rules["ranks"])}
     for key in ("python_files", "python_classes", "test_files"):
         if not (isinstance(got.get(key), list) and all(isinstance(g, str) and g for g in got[key])):
             return {}, f"{POLICY_KEY}.{key} must be a list of patterns"
@@ -1310,8 +1315,11 @@ def _claims(texts: list[str]) -> dict[str, list[str]]:
 
 
 # --- does the named test exist and run? -------------------------------------------
-# Lightweight check: declared test file, named test present at head, and not directly
-# marked skipped (`red_evidence.py` provides actual execution proof).
+# Lightweight check (v2.113.0): declared test file, named test present at head, and not
+# directly marked skipped — a skip marker on the test itself or a skip call in its own
+# body. A skip that reaches the test from elsewhere (a module `pytestmark`, `__test__ =
+# False`, an autouse fixture, an enclosing `describe.skip`) is not detected: nothing at
+# attest runs the test, and `red_evidence.py` proves a run only for a class test.
 
 _PYTEST_OFF = {"skip", "skipif", "xfail"}
 _PYTEST_CALLS = {"skip", "xfail", "importorskip"}
@@ -1345,6 +1353,54 @@ def _body_skips(fn: ast.AST) -> bool:
     return False
 
 
+def _class_line(scope: list[ast.stmt], cls: ast.ClassDef) -> tuple[list[ast.ClassDef], bool]:
+    """`cls` and its base classes from `scope` in method-resolution order (depth first,
+    left to right, a class shared by two bases after the later one — Python's order
+    for any hierarchy it accepts), and whether a base lies outside `scope`."""
+    classes = {n.name: n for n in scope if isinstance(n, ast.ClassDef)}
+    order: list[ast.ClassDef] = []
+    opaque = False
+
+    def walk(c: ast.ClassDef, path: frozenset[str]) -> None:
+        nonlocal opaque
+        order.append(c)
+        for b in c.bases:
+            base = classes.get(b.id) if isinstance(b, ast.Name) else None
+            if base is None or base is c or base.name in path:
+                opaque = opaque or _attr_tail(b) != "object"
+                continue
+            walk(base, path | {c.name})
+
+    walk(cls, frozenset())
+    line = [c for i, c in enumerate(order) if all(c is not later for later in order[i + 1:])]
+    return line, opaque
+
+
+def _builds_itself(c: ast.ClassDef) -> bool:
+    """The class has a constructor of its own: `__init__`, or one `@dataclass` writes."""
+    return (any(isinstance(n, ast.FunctionDef) and n.name == "__init__" for n in c.body)
+            or any(_attr_tail(d) == "dataclass" for d in c.decorator_list))
+
+
+def _method_on_line(line: list[ast.ClassDef], fn_name: str
+                    ) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef | None, list[ast.expr]]:
+    """The method `fn_name` resolves to along the class line, and the decorators of the
+    classes up to the one that defines it (a skip mark on a base reaches what it passes
+    on). A name the class assigns (`test_x = None`) hides the base's method."""
+    decorators: list[ast.expr] = []
+    for c in line:
+        decorators.extend(c.decorator_list)
+        for n in reversed(c.body):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == fn_name:
+                return n, decorators
+            if (isinstance(n, ast.Assign) and any(isinstance(tg, ast.Name) and tg.id == fn_name
+                                                  for tg in n.targets)) or (
+                    isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name)
+                    and n.target.id == fn_name):
+                return None, decorators
+    return None, decorators
+
+
 def _python_status(text: str, file: str, name: str, rules: dict) -> str | None:
     base = file.rsplit("/", 1)[-1]
     if not any(fnmatch.fnmatchcase(base, g) for g in rules["python_files"]):
@@ -1357,20 +1413,31 @@ def _python_status(text: str, file: str, name: str, rules: dict) -> str | None:
     parts = name.split("::")
     scope: list[ast.stmt] = tree.body
     decorators: list[ast.expr] = []
+    line: list[ast.ClassDef] = []
     for cls in parts[:-1]:
+        if line:  # an enclosing class's skip mark reaches its nested classes
+            decorators.extend(line[0].decorator_list)
         hit = next((n for n in reversed(scope) if isinstance(n, ast.ClassDef) and n.name == cls), None)
         if hit is None:
             return f"{file} has no class {cls} at head"
-        is_tc = any(_attr_tail(b) == "TestCase" for b in hit.bases)
+        line, opaque = _class_line(scope, hit)
+        is_tc = any(_attr_tail(b) == "TestCase" for c in line for b in c.bases)
         if not is_tc and not any(cls.startswith(g) or fnmatch.fnmatchcase(cls, g) for g in rules["python_classes"]):
             return f"{file}::{cls} is no class pytest collects (python_classes)"
-        decorators.extend(hit.decorator_list)
+        # a base from elsewhere may be a unittest.TestCase by another name
+        # (IsolatedAsyncioTestCase, Django's SimpleTestCase): only a line read whole is sure
+        if not is_tc and not opaque and any(_builds_itself(c) for c in line):
+            return f"{file}::{cls} is no class pytest collects (it has an __init__)"
         scope = hit.body
     fn_name = parts[-1]
     if not fn_name.startswith("test"):
         return f"{file}::{name} is no test function (a helper proves no criterion)"
-    target = next((n for n in reversed(scope)
-                   if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == fn_name), None)
+    if line:
+        target, passed = _method_on_line(line, fn_name)
+        decorators.extend(passed)
+    else:
+        target = next((n for n in reversed(scope)
+                       if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == fn_name), None)
     if target is None:
         return f"{file} has no test {name} at head"
     if any(_is_skip_decorator(d) for d in decorators + target.decorator_list):
@@ -1383,13 +1450,34 @@ def _python_status(text: str, file: str, name: str, rules: dict) -> str | None:
 _NOT_CODE = (".md", ".markdown", ".txt", ".rst", ".json", ".yaml", ".yml", ".toml", ".xml", ".html")
 _COMMENT = re.compile(r"^[ \t]*(?://|#(?!\[)|/\*|\*)")
 _DECLARES = re.compile(r"(?<!\w)(?:func|fn|def|void|fun|public|private|internal|async|override|static|@Test|#\[test\]|\[Fact\]|\[Theory\]|\[Test\]|TEST(?:_[FP])?)\b")
-_ATTRIBUTE = re.compile(r"^[ \t]*(?:@|#\[|\[[A-Za-z_])")
+# an annotation is capitalised (`@Test`, `@org.junit.jupiter.api.Test`) — `@calc = …` is a Ruby variable
+_ATTRIBUTE = re.compile(r"^[ \t]*(?:@(?:[a-z_]\w*\.)*[A-Z]|#\[|\[[A-Za-z_])")
 _OTHER_SKIP = re.compile(
     r"(?<!\w)(?:(?:test|it|describe|context|suite|specify|scenario)\.(?:skip|todo|fixme)\b"
     r"|x(?:it|test|describe|context)\s*\("
     r"|#\[\s*ignore\b|@(?:Ignore|Disabled)\b|\bt\.Skip(?:f|Now)?\s*\(|\bXCTSkip(?:If|Unless)?\b)"
 )
 _TEMPLATE_LIT = re.compile(r"`([^`]*\$\{[^}]+\}[^`]*)`")
+# a runner's test call — `test.describe`/`test.step` (Playwright) and hooks name no test
+_TEST_CALL = (r"(?<!\w)(?:(?:it|test|specify|scenario)"
+              r"(?:\.(?!(?:describe|step|before\w*|after\w*|use|extend)\b)\w+)*|x(?:it|test)|fit)")
+# a template literal names a test only as the title of such a call (`it(`, `test.each(rows)(`)
+_TITLE_CALL_END = re.compile(_TEST_CALL + r"(?:\s*\([^()]*\))?\s*\(\s*$")
+_EACH_OPEN = re.compile(_TEST_CALL + r"\s*\(")
+# a declared test function's name follows a modifier, a type, an attribute or a
+# qualifier (`void TestFoo::addsTwo(`) — a call site follows an operator, a dot, an
+# opening bracket or a keyword like `await`/`return` (`x = name(`, `.name(`, `f(name(`)
+_CALL_BEFORE = re.compile(r"(?:[.=(,!?+\-/%|^~{;]|=>|->|<<|&&|(?<!\w)[*&]\s+|(?<!:):)\s*$")
+_NOT_DECL = re.compile(r"(?<!\w)(?:await|return|yield|new|throw|if|else|case|do|go|defer|assert|try|in|of"
+                       r"|and|or|not)\s*$")
+
+
+def _declares_here(ln: str, start: int) -> bool:
+    """The name starting at `start` is declared on this line, not called."""
+    prefix = ln[:start]
+    return not _CALL_BEFORE.search(prefix) and not _NOT_DECL.search(prefix)
+
+
 _TPL_PLACEHOLDER = re.compile(r"\$\{[^}]+\}")
 _EACH_PLACEHOLDER = re.compile(r"%%|%[sdifjop#]|\$\{[^}]+\}|\$[A-Za-z_][\w.]*")
 
@@ -1403,6 +1491,22 @@ def _template_matches(tpl: str, name: str, *, each: bool = False) -> bool:
     return bool(re.match(pat, name))
 
 
+def _titles_a_test(lines: list[str], i: int, col: int) -> bool:
+    """The template literal at line `i`, column `col` is the title of a test call — the
+    call may close the line before it (`it(\n  // why\n  `adds ${a}`, …`), or a
+    multi-line `.each([…])(` table may."""
+    j, before = i, lines[i][:col]
+    while not before.strip() and j > 0:
+        j -= 1
+        if lines[j].strip() and not _COMMENT.match(lines[j]):
+            before = lines[j].rstrip()
+    if _TITLE_CALL_END.search(before):
+        return True
+    if not re.search(r"[)\]]\s*\)\s*\(\s*$", before):
+        return False
+    return any(".each" in lines[k] and _EACH_OPEN.search(lines[k]) for k in range(j, max(-1, j - 40), -1))
+
+
 def _other_status(text: str, file: str, name: str, rules: dict) -> str | None:
     """Lightweight non-Python check: declared test file, named test present in code
     (quoted title, template/.each literal, or declared test function), and not directly marked skipped."""
@@ -1413,19 +1517,19 @@ def _other_status(text: str, file: str, name: str, rules: dict) -> str | None:
     code_idx = [i for i, ln in enumerate(lines) if ln.strip() and not _COMMENT.match(ln)]
     escaped = re.escape(name)
     fn_call = re.compile(rf"(?<!\w){escaped}\s*\(")
-    title_pat = re.compile(
-        rf"""(?<!\w)(?:(?:it|test|specify|scenario)(?:\.\w+)*|x(?:it|test))\s*(?:\(\s*|[ \t]+)['"`]{escaped}['"`]"""
-    )
+    title_pat = re.compile(_TEST_CALL + rf"""\s*(?:\(\s*|[ \t]+)['"`]{escaped}['"`]""")
     hits: list[int] = []
     for i in code_idx:
         ln = lines[i]
         if title_pat.search(ln):
             hits.append(i)
-        elif fn_call.search(ln) and (_DECLARES.search(ln) or (i > 0 and _ATTRIBUTE.match(lines[i - 1]))):
+        elif ((m := fn_call.search(ln)) and _declares_here(ln, m.start())
+              and (_DECLARES.search(ln) or (i > 0 and _ATTRIBUTE.match(lines[i - 1])))):
             hits.append(i)
         elif "." in name and re.search(rf"(?<!\w)TEST(?:_[FP])?\s*\(\s*{re.escape(name.rsplit('.', 1)[0])}\s*,\s*{re.escape(name.rsplit('.', 1)[1])}\s*\)", ln):
             hits.append(i)
-        elif any(_template_matches(m.group(1), name) for m in _TEMPLATE_LIT.finditer(ln)):
+        elif any(_titles_a_test(lines, i, m.start()) and _template_matches(m.group(1), name)
+                 for m in _TEMPLATE_LIT.finditer(ln)):
             hits.append(i)
         elif ".each" in ln and any(_template_matches(m.group(2), name, each=True)
                                    for m in re.finditer(r"""(['"`])((?:\\.|(?!\1).)+)\1""", ln)):

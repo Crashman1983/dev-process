@@ -4378,3 +4378,27 @@ def test_antigravity_harness_policy_pricing_and_dry_run(render, tmp_path, capsys
     assert rc == 0, said.err + said.out
     assert "'agy'" in said.out and "'gemini-4-neon'" in said.out and "'accept-edits'" in said.out
 
+
+
+def test_an_unreadable_journal_never_clears_a_tier2_light_skip(render, tmp_path, monkeypatch):
+    """Whether a `-plan` block stands is unknown when git cannot read the journal: the
+    Tier-2-Light skip clears nothing then (review of v2.112's batched journal read)."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    mod = _load_dispatch(out)
+    _git(out, "checkout", "-q", "-B", "71-light", "main")
+    plan = out / ".process-work/plans/2026-11-29-71-light.md"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text("# Plan 71\n\ntier: 2\nissue: #71\n\n- [ ] task 1\n\n"
+                    "skipped plan-review work=71-plan: tier-2-light, 1 parcel, <=200 LOC, "
+                    "no risk triggers\n", encoding="utf-8")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "plan: 71")
+    tip = _git(out, "rev-parse", "HEAD").stdout.strip()
+    assert mod.plan_review_state_at(out, tip, "71-light") == (2, True)
+    review = sys.modules["check_review"]
+
+    def unreadable(*_a, **_k):
+        raise review.GitReadError("journal unreadable")
+    monkeypatch.setattr(review, "_journal_blobs", unreadable)
+    assert mod.plan_review_state_at(out, tip, "71-light") == (2, False)

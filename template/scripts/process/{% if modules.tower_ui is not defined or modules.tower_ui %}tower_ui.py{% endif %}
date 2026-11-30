@@ -57,6 +57,11 @@ MAX_TASK_TEXT_CHARS = 200
 MAX_SAY_CHARS = 1000
 MAX_CONCURRENT_REQUESTS = 32
 SOCKET_TIMEOUT_SECONDS = 10.0
+# a request line and its headers arrive within this, or the connection is closed: the
+# socket timeout counts per read, so a byte every few seconds held a slot for ever
+REQUEST_READ_DEADLINE_SECONDS = 15.0
+# one client cannot hold every slot (a browser opens about six)
+MAX_CONNECTIONS_PER_CLIENT = 8
 AUTH_WINDOW_SECONDS = 60.0
 AUTH_MAX_FAILURES = 10
 AUTH_MAX_TRACKED_CLIENTS = 256
@@ -393,9 +398,12 @@ def _finding_matches_branch(finding: dict[str, Any], branch: str) -> bool:
         return True
     if what.startswith(branch + " ") or what.startswith(branch + ":"):
         return True
+    if finding.get("kind") in ("failed", "blocked"):
+        return False  # the rest of the line is the worker's own note — free text
     if f"({branch})" in what or f"[{branch}]" in what:
         return True
-    if what.endswith(f" on {branch}") or f" on {branch} " in what:
+    if finding.get("kind") == "plan-without-issue" and (
+            what.endswith(f" on {branch}") or f" on {branch} " in what):
         return True
     if finding.get("kind") == "overlap":
         if what.startswith(f"{branch} and ") or f" and {branch} " in what or what.endswith(f" and {branch}"):
@@ -512,15 +520,50 @@ def _apply_remote_preserve(table: dict[str, Any], preserved: dict[str, Any] | No
             local_qs.append(q)
             seen_q.add(qk)
     table["questions"] = local_qs
+    # overlaps and findings with a remote branch are computed only on a fetching build
+    local_ovs = list(table.get("overlaps") or [])
+    seen_o = {(o.get("a"), o.get("b"), o.get("kind")) for o in local_ovs}
+    for o in preserved.get("remote_overlaps") or []:
+        if (o.get("a"), o.get("b"), o.get("kind")) not in seen_o:
+            local_ovs.append(o)
+    table["overlaps"] = local_ovs
+    local_fs = list(table.get("findings") or [])
+    seen_f = {(f.get("kind"), f.get("what")) for f in local_fs}
+    # a build without fetch reads a remote `blocked` as a train hold already
+    held = {str(f.get("what") or "").split(": the train holds it", 1)[0]
+            for f in local_fs if f.get("kind") == "train-hold"}
+    for f in preserved.get("remote_findings") or []:
+        if f.get("kind") == "blocked" and str(f.get("what") or "").split(" blocked for ", 1)[0] in held:
+            continue
+        if (f.get("kind"), f.get("what")) not in seen_f:
+            local_fs.append(f)
+    table["findings"] = local_fs
+
+
+def _remote_finding(f: dict[str, Any], remote_branches: set[str], remote_workers: set[str]) -> bool:
+    """A finding only a fetching build computes: about another host's branch or report."""
+    what, kind = str(f.get("what") or ""), f.get("kind")
+    if kind in ("failed", "blocked"):  # the note is free text: only the worker tells
+        return any(what.startswith(f"{w} ") for w in remote_workers)
+    if (kind == "remote-residue" or "(another host)" in what or ", another host]" in what
+            or what.startswith("fetch from origin")):
+        return True
+    return any(what.startswith(f"{b} ") or f" and {b} both " in what for b in remote_branches)
 
 
 def _extract_remote_preserve(table: dict[str, Any]) -> dict[str, Any]:
     host = table.get("host")
+    remote_branches = {str(b.get("branch")) for b in (table.get("elsewhere") or []) if b.get("branch")}
+    remote_reports = [r for r in (table.get("reports") or []) if r.get("host") and r.get("host") != host]
+    remote_workers = {str(r.get("worker")) for r in remote_reports if r.get("worker")}
     return {
         "remote_fetched": table.get("remote_fetched"),
         "elsewhere": list(table.get("elsewhere") or []),
-        "remote_reports": [r for r in (table.get("reports") or []) if r.get("host") and r.get("host") != host],
+        "remote_reports": remote_reports,
         "remote_questions": [q for q in (table.get("questions") or []) if q.get("remote")],
+        "remote_overlaps": [o for o in (table.get("overlaps") or [])
+                            if o.get("a") in remote_branches or o.get("b") in remote_branches],
+        "remote_findings": [f for f in (table.get("findings") or []) if _remote_finding(f, remote_branches, remote_workers)],
     }
 
 
@@ -1056,9 +1099,20 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         const url = force ? "/api/state?refresh=1" : "/api/state";
         try {
           const res = await fetch(url, { headers: authHeaders(false) });
+          if (res.status === 429) {
+            // the address is over its auth budget (another tab, another process): a
+            // right token stays, and polling resumes once the window has passed
+            setEcho("Too many auth failures — wait");
+            return;
+          }
           if (res.status === 401) {
+            // a stale token (server restarted) must not keep polling: each try counts
+            // against this address's auth budget until even the right token gets 429
+            token = "";
+            unlocked = false;
             latest = { read_only: false, auth_all: true, needs_token: true, items: [], queue: [], gates: [], overlaps: [], wip: [] };
             setEcho("Token required to view state");
+            renderTokenControls(true);
             render();
             return;
           }
@@ -1451,6 +1505,8 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
         self._auth_lock = threading.Lock()
         self._auth_failures_by_ip: dict[str, list[float]] = {}
         self._req_sem = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
+        self._conn_lock = threading.Lock()
+        self._conns_by_ip: dict[str, int] = {}
         super().__init__(server_address, _Handler)
         self.bound_port = int(self.server_address[1])
         self.allowed_hosts = _build_allowed_hosts(
@@ -1502,7 +1558,7 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
         if not self.needs_token or not self.token or not auth_header:
             return False
         scheme, _, supplied = auth_header.partition(" ")
-        return scheme.lower() == "bearer" and bool(supplied) and hmac.compare_digest(supplied, self.token)
+        return scheme.lower() == "bearer" and bool(supplied) and _same_token(supplied, self.token)
 
     def check_bearer(self, auth_header: str | None, client_ip: str) -> tuple[bool, int]:
         """Validate Authorization: Bearer <token>; per-client throttling on bad credentials only."""
@@ -1518,7 +1574,7 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
                 self._auth_failures_by_ip[client_ip] = recent
                 return False, 429
             scheme, _, supplied = auth_header.partition(" ")
-            if scheme.lower() == "bearer" and supplied and hmac.compare_digest(supplied, self.token):
+            if scheme.lower() == "bearer" and supplied and _same_token(supplied, self.token):
                 self._auth_failures_by_ip.pop(client_ip, None)
                 return True, 200
             recent.append(now)
@@ -1532,6 +1588,13 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
             return False, 401
 
 
+def _same_token(supplied: str, token: str) -> bool:
+    """Constant-time compare on bytes: a header holds Latin-1, and `compare_digest` on
+    `str` refuses any non-ASCII character with a TypeError (an HTTP 500)."""
+    return hmac.compare_digest(supplied.encode("utf-8", "surrogateescape"),
+                               token.encode("utf-8", "surrogateescape"))
+
+
 class _Handler(http.server.BaseHTTPRequestHandler):
     server: TowerUIServer
     protocol_version = "HTTP/1.1"
@@ -1540,28 +1603,80 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return  # stay quiet; never log tokens or noisy polling lines
 
+    def _claim_client_slot(self) -> bool:
+        ip = self._client_ip()
+        with self.server._conn_lock:
+            held = self.server._conns_by_ip.get(ip, 0)
+            if held >= MAX_CONNECTIONS_PER_CLIENT:
+                return False
+            self.server._conns_by_ip[ip] = held + 1
+            return True
+
+    def _release_client_slot(self) -> None:
+        ip = self._client_ip()
+        with self.server._conn_lock:
+            held = self.server._conns_by_ip.get(ip, 0) - 1
+            if held > 0:
+                self.server._conns_by_ip[ip] = held
+            else:
+                self.server._conns_by_ip.pop(ip, None)
+
+    def _drop_connection(self) -> None:
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def handle_one_request(self) -> None:
+        self._read_deadline = threading.Timer(REQUEST_READ_DEADLINE_SECONDS, self._drop_connection)
+        self._read_deadline.daemon = True
+        self._read_deadline.start()
+        try:
+            super().handle_one_request()
+        finally:
+            self._read_deadline.cancel()
+
+    def parse_request(self) -> bool:
+        ok = super().parse_request()
+        deadline = getattr(self, "_read_deadline", None)
+        if deadline is not None:
+            deadline.cancel()  # headers are in; a slow action may take its time
+        return ok
+
     def handle(self) -> None:
+        if not self._claim_client_slot():
+            self._send_busy()
+            return
+        try:
+            self._handle_with_slot()
+        finally:
+            self._release_client_slot()
+
+    def _handle_with_slot(self) -> None:
         if not self.server._req_sem.acquire(blocking=False):
-            try:
-                body = _json_bytes({"ok": False, "error": "server busy"})
-                resp = (
-                    b"HTTP/1.1 503 Service Unavailable\r\n"
-                    b"X-Content-Type-Options: nosniff\r\n"
-                    b"X-Frame-Options: DENY\r\n"
-                    b"Referrer-Policy: no-referrer\r\n"
-                    b"Cache-Control: no-store\r\n"
-                    b"Content-Type: application/json; charset=utf-8\r\n"
-                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
-                    + body
-                )
-                self.connection.sendall(resp)
-            except OSError:
-                pass
+            self._send_busy()
             return
         try:
             super().handle()
         finally:
             self.server._req_sem.release()
+
+    def _send_busy(self) -> None:
+        try:
+            body = _json_bytes({"ok": False, "error": "server busy"})
+            resp = (
+                b"HTTP/1.1 503 Service Unavailable\r\n"
+                b"X-Content-Type-Options: nosniff\r\n"
+                b"X-Frame-Options: DENY\r\n"
+                b"Referrer-Policy: no-referrer\r\n"
+                b"Cache-Control: no-store\r\n"
+                b"Content-Type: application/json; charset=utf-8\r\n"
+                + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + body
+            )
+            self.connection.sendall(resp)
+        except OSError:
+            pass
 
     def _is_head(self) -> bool:
         return getattr(self, "command", "") == "HEAD"
@@ -1670,7 +1785,26 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if ct != "application/json":
             self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
             return None, False
-        body = self.rfile.read(length)
+        # the header deadline ends with the headers: a body trickled a byte at a time
+        # must not hold the slot either
+        dropped = threading.Event()
+
+        def drop() -> None:
+            dropped.set()
+            self._drop_connection()
+
+        timer = threading.Timer(REQUEST_READ_DEADLINE_SECONDS, drop)
+        timer.daemon = True
+        timer.start()
+        try:
+            body = self.rfile.read(length)
+        except OSError:
+            body = b""
+        finally:
+            timer.cancel()
+        if dropped.is_set():
+            self.close_connection = True
+            return None, False
         if len(body) != length:
             self._send_json(400, {"ok": False, "error": "incomplete request body"})
             return None, False
