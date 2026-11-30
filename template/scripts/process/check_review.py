@@ -740,7 +740,8 @@ GATE_PATHS = ("scripts/process/", ".githooks/", ".github/workflows/")
 GATE_FILES = ("Makefile", ".pre-commit-config.yaml",
               "docs/process/gates.local.json", "docs/process/model-policy.local.json",
               "docs/process/model-policy.codex.json", "docs/process/model-policy.codex.local.json",
-              "docs/process/feature-registry.json", "docs/process/feature-registry.local.json")
+              "docs/process/feature-registry.json", "docs/process/feature-registry.local.json",
+              "docs/process/ui-hygiene.local.json")
 REVIEW_REPORTS = ".process-work/reviews"
 _REPORT_KEY = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*(review|audit|work|phase|round)[*_]*\s*:\s*(\S+)", re.IGNORECASE)
 

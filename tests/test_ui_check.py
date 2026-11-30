@@ -543,3 +543,208 @@ def test_docs_no_ui_trigger_and_no_cross_surface_extra_axes(project):
     r2 = _check(out)
     assert r2.returncode == 0 and "dynamic-type" not in r2.stdout, r2.stdout
 
+
+# --- v2.109: opt-in UI hygiene (`ui-hygiene.local.json`) & consumer blast-radius ---
+
+def _commit_main(out: Path, *paths: tuple[str, str]) -> None:
+    _git(out, "checkout", "-q", "main")
+    for rel, content in paths:
+        _write(out, rel, content)
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "main update")
+    _git(out, "push", "-q", "origin", "main")
+    _git(out, "checkout", "-q", "-B", "feature", "main")
+
+
+def test_v2109_ui_hygiene_absent_is_zero_noise_on_tier1(project):
+    """Without `docs/process/ui-hygiene.local.json`, Tier 1 branches produce zero findings."""
+    out = project
+    _write(out, "app/ui/page.tsx",
+           'export const P = () => <div style={{color: "#ff0000"}} dangerouslySetInnerHTML={{__html: "x"}} />;\n')
+    _commit(out)
+    r = _check(out)
+    assert r.returncode == 0 and "ui-hygiene" not in r.stdout, r.stdout
+
+
+def test_v2109_ui_hygiene_tier1_color_literals_sinks_catalog_and_shared_guard(project):
+    """Opt-in `ui-hygiene.local.json` enforces raw colors, raw HTML sinks, single-owner
+    component catalog, and `require_plan_for_shared` even on Tier 1 (planless) branches."""
+    out = project
+    hygiene = {
+        "token_owners": ["src/styles/tokens.css"],
+        "token_allowlist": ["src/legacy/**"],
+        "component_dirs": ["src/components/ui/**"],
+        "component_catalog": "docs/design/components.md",
+        "require_plan_for_shared": True,
+        "check_color_literals": True,
+        "check_raw_sinks": True,
+    }
+    _commit_main(
+        out,
+        ("docs/process/testing.local.json", json.dumps({"areas": {"ui": ["src/**"]}})),
+        ("docs/process/ui-hygiene.local.json", json.dumps(hygiene)),
+        ("docs/design/components.md", "# Components\n\n- Button (`src/components/ui/Button.tsx`)\n"),
+        ("src/styles/tokens.css", ":root { --brand: #112233; }\n"),
+        ("src/components/ui/Button.tsx", "export const Button = () => <button />;\n"),
+    )
+
+    # Allowed patterns on Tier 1: token_owners exempt from colors (only hits shared guard if touched),
+    # token_allowlist, rgb(var(--...)), URLs, href="#abc", HTML entities, pure comments, tests/stories
+    _write(out, "src/legacy/old.tsx", 'export const Old = () => <div style={{color: "#ff0000"}} />;\n')
+    _write(out, "src/pages/Clean.tsx",
+           "// #ff0000 in comment\n"
+           "/* #abcdef */\n"
+           "export const Clean = () => (\n"
+           '  <a href="#abc" data-url="https://example.com/#fff" title="Issue #123 &#123;">\n'
+           '    <span style={{ color: "rgb(var(--brand))" }}>ok</span>\n'
+           "  </a>\n"
+           ");\n")
+    _write(out, "src/pages/Clean.test.tsx", 'const c = "#ff0000"; const x = el.innerHTML;\n')
+    _commit(out)
+    r_ok = _check(out)
+    assert r_ok.returncode == 0, r_ok.stdout
+
+    # Dynamic Next.js route `[id]` with Tailwind raw color + inline comment bypass attempt + raw HTML sink
+    _write(out, "src/app/users/[id]/page.tsx",
+           'export const Page = () => (\n'
+           '  /* ok */ <div className="bg-[#ff0000]" dangerouslySetInnerHTML={{ __html: "x" }} />\n'
+           ");\n")
+    # Unlisted new shared component + shared primitive edit on Tier 1
+    _write(out, "src/components/ui/Dialog.tsx", "export const Dialog = () => <dialog />;\n")
+    _write(out, "src/components/ui/Dialog.test.tsx", "export const t = 1;\n")
+    _write(out, "src/components/ui/index.ts", "export * from './Dialog';\n")
+    _commit(out)
+    r_bad = _check(out)
+    assert r_bad.returncode == 1, r_bad.stdout
+    assert "src/app/users/[id]/page.tsx" in r_bad.stdout
+    assert "raw color literal `#ff0000`" in r_bad.stdout
+    assert "raw HTML sink `dangerouslySetInnerHTML`" in r_bad.stdout
+    assert "src/components/ui/Dialog.tsx: new shared component is not listed" in r_bad.stdout
+    assert "Dialog.test.tsx" not in r_bad.stdout
+    assert "index.ts: new shared component" not in r_bad.stdout
+    assert "without a bound Tier 2+ plan" in r_bad.stdout
+
+    # Moving a page file INTO component_dirs is also caught as a new shared component (--no-renames)
+    _commit_main(
+        out,
+        ("src/pages/Widget.tsx", "export const Widget = () => <div />;\n"),
+    )
+    _git(out, "mv", "src/pages/Widget.tsx", "src/components/ui/Widget.tsx")
+    _git(out, "commit", "-qm", "refactor: move Widget into shared ui")
+    r_mv = _check(out)
+    assert r_mv.returncode == 1 and "src/components/ui/Widget.tsx: new shared component is not listed" in r_mv.stdout
+
+    # Once a bound Tier 2 plan + catalog entry exist (and no raw colors), sink + shared edit pass!
+    _write(out, "docs/design/components.md",
+           "# Components\n\n- Button\n- Widget (`src/components/ui/Widget.tsx`)\n")
+    _write(out, "src/pages/Rich.tsx",
+           'export const Rich = () => <div dangerouslySetInnerHTML={{ __html: "safe" }} />;\n')
+    _plan(out, BLOCK.replace("`docs/design/rules.md`", "`docs/design/components.md`"))
+    _commit(out)
+    r_t2 = _check(out)
+    assert r_t2.returncode == 0, r_t2.stdout
+
+
+def test_v2109_ui_hygiene_ref_floor_trust_boundary_and_fail_closed_config(project, tmp_path):
+    """Deleting or weakening `ui-hygiene.local.json` on a branch never bypasses main's floor;
+    `token_paths` never disables `check_raw_sinks` on `component_dirs`; bad/escaping config fails closed."""
+    out = project
+    hygiene = {
+        "token_owners": ["src/styles/tokens.css"],
+        "token_paths": ["src/styles/**"],
+        "component_dirs": ["src/components/ui/**"],
+        "require_plan_for_shared": True,
+        "check_color_literals": True,
+        "check_raw_sinks": True,
+    }
+    _commit_main(
+        out,
+        ("docs/process/testing.local.json", json.dumps({"areas": {"ui": ["src/**"]}})),
+        ("docs/process/ui-hygiene.local.json", json.dumps(hygiene)),
+        ("src/components/ui/Button.tsx", "export const Button = () => <button />;\n"),
+    )
+
+    # 1. `check_raw_sinks` still fires on `component_dirs` even when `token_paths` is scoped to `src/styles/**`
+    # AND deleting `ui-hygiene.local.json` on the branch does NOT disable main's floor!
+    (out / "docs/process/ui-hygiene.local.json").unlink()
+    _write(out, "src/components/ui/Button.tsx",
+           'export const Button = () => <button dangerouslySetInnerHTML={{__html: "x"}} />;\n')
+    _commit(out)
+    r_del = _check(out)
+    assert r_del.returncode == 1
+    assert "raw HTML sink `dangerouslySetInnerHTML`" in r_del.stdout
+    assert "without a bound Tier 2+ plan" in r_del.stdout
+
+    # 2. Weakening booleans or adding feature files to token_owners / token_allowlist on branch fails
+    _write(out, "docs/process/ui-hygiene.local.json", json.dumps({
+        "token_owners": ["src/styles/tokens.css", "src/styles/hack.css"],
+        "token_allowlist": ["**"],
+        "component_dirs": [],
+        "require_plan_for_shared": False,
+        "check_color_literals": False,
+        "check_raw_sinks": False,
+    }))
+    _write(out, "src/styles/hack.css", ".x { color: #123456; }\n")
+    _commit(out)
+    r_weak = _check(out)
+    assert r_weak.returncode == 1
+    assert "raw color literal `#123456`" in r_weak.stdout
+    assert "raw HTML sink `dangerouslySetInnerHTML`" in r_weak.stdout
+    assert "without a bound Tier 2+ plan" in r_weak.stdout
+
+    # 3. GATE_FILES includes docs/process/ui-hygiene.local.json
+    code = ("import sys; sys.path.insert(0, 'scripts/process'); import check_review; "
+            "assert check_review.is_gate_path('docs/process/ui-hygiene.local.json')")
+    assert subprocess.run([sys.executable, "-c", code], cwd=out, env=_env()).returncode == 0
+
+    # 4. Malformed config & symlink escape fail closed
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"check_color_literals": false}\n', encoding="utf-8")
+    for bad_setup in (
+        lambda: _write(out, "docs/process/ui-hygiene.local.json", "{not json"),
+        lambda: _write(out, "docs/process/ui-hygiene.local.json", '{"unknown_key": true}'),
+        lambda: _write(out, "docs/process/ui-hygiene.local.json", '{"component_catalog": "../outside.json"}'),
+        lambda: ((out / "docs/process/ui-hygiene.local.json").unlink(),
+                 (out / "docs/process/ui-hygiene.local.json").symlink_to(outside)),
+    ):
+        bad_setup()
+        r_err = _check(out)
+        assert r_err.returncode == 1, r_err.stdout
+
+
+def test_v2109_consumer_blast_radius_counts_direct_barrel_and_css_imports(project):
+    """`hygiene_bundle_lines` counts direct, side-effect CSS, and multi-line named/type
+    barrel imports while ignoring self and test/story files."""
+    out = project
+    _commit_main(
+        out,
+        ("docs/process/ui-hygiene.local.json", json.dumps({
+            "token_owners": ["src/styles/tokens.css"],
+            "component_dirs": ["src/components/ui/**"],
+        })),
+        ("src/styles/tokens.css", ":root { --brand: #112233; }\n"),
+        ("src/components/ui/Dialog.tsx", "export const Dialog = () => <dialog />;\n"),
+        ("src/components/ui/Dialog.test.tsx", "import { Dialog } from './Dialog';\n"),
+        ("src/pages/Home.tsx", "import { Dialog } from '../components/ui/Dialog';\nimport '../styles/tokens.css';\n"),
+        ("src/pages/Settings.tsx", "import type {\n  Dialog,\n} from '@/components/ui';\n"),
+    )
+    _write(out, "src/components/ui/Dialog.tsx", "export const Dialog = () => <dialog open />;\n")
+    _write(out, "src/styles/tokens.css", ":root { --brand: #223344; }\n")
+    _write(out, "src/components/ui/Toast.tsx", "export const Toast = () => <div />;\n")
+    _commit(out)
+
+    code = (
+        "import json, sys; from pathlib import Path; sys.path.insert(0, 'scripts/process'); "
+        "import check_ui; print(json.dumps(check_ui.hygiene_bundle_lines(Path('.'), 'main')))"
+    )
+    r = subprocess.run([sys.executable, "-c", code], cwd=out, capture_output=True, text=True, env=_env())
+    assert r.returncode == 0, r.stderr
+    lines = json.loads(r.stdout)
+    joined = "\n".join(lines)
+    assert "New shared component(s): `src/components/ui/Toast.tsx`" in joined
+    assert "Blast radius `src/components/ui/Dialog.tsx`: 2 consumer(s)" in joined
+    assert "`src/pages/Home.tsx`" in joined and "`src/pages/Settings.tsx`" in joined
+    assert "Dialog.test.tsx" not in joined
+    assert "Blast radius `src/styles/tokens.css`: 1 consumer(s) — `src/pages/Home.tsx`" in joined
+
+

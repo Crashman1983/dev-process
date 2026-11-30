@@ -4054,4 +4054,213 @@ def test_v2108_queue_drop_move_and_read_only_load(render, tmp_path):
     assert mod.queue_drop(out, index=1) == 2  # empty queue
 
 
+def test_v2109_track_refs_merge_validation_and_review_isolation(render, tmp_path, monkeypatch, capsys):
+    """v2.109 T1: model-policy `track_refs` auto-merges into non-review starts (including
+    tracks resolved via history or `tower.issue_facts`), enforces MAX_REFS and fail-closed
+    validation, and is strictly NEVER injected on `review`."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    mod = _load_dispatch(out)
+    seen = _started_prompts(mod, monkeypatch)
+
+    for rel in ("docs/design/components.md", "docs/design/tokens.md", "docs/design/extra.md"):
+        p = out / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("# ref\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "docs: design refs")
+
+    local_policy = out / "docs/process/model-policy.local.json"
+    # Fail-closed validation: non-dict, null value, untrimmed track key, traversal, symlink escape
+    outside = tmp_path / "outside.md"
+    outside.write_text("secret\n")
+    (out / "escape_ref.md").symlink_to(outside)
+    for bad in (
+        {"track_refs": ["docs/design/tokens.md"]},
+        {"track_refs": {"ui": None}},
+        {"track_refs": {" ui ": ["docs/design/tokens.md"]}},
+        {"track_refs": {"": ["docs/design/tokens.md"]}},
+        {"track_refs": {"ui": ["../outside.md"]}},
+        {"track_refs": {"ui": ["escape_ref.md"]}},
+        {"track_refs": {"ui": [f"docs/r{i}.md" for i in range(11)]}},
+    ):
+        local_policy.write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(SystemExit):
+            mod.load_policy(out)
+
+    # Valid track_refs in model-policy.local.json
+    local_policy.write_text(json.dumps({
+        "track_refs": {
+            "ui": ["docs/design/components.md", "docs/design/tokens.md"],
+        }
+    }), encoding="utf-8")
+
+    # Merges & deduplicates ahead of CLI --ref on plan/build/execute
+    assert mod.start(out, issue=61, phase="plan", tier=2, branch="61-ui", title=None,
+                     dry_run=True, track="ui",
+                     refs=["docs/design/tokens.md", "docs/design/extra.md"]) == 0
+    prompt = seen[-1]
+    assert "`docs/design/components.md`, `docs/design/tokens.md`, `docs/design/extra.md`" in prompt
+
+    # Warm build also receives track_refs
+    assert mod.start(out, issue=61, phase="build", tier=2, branch="61-ui", title=None,
+                     dry_run=True, track="ui") == 0
+    assert "`docs/design/components.md`, `docs/design/tokens.md`" in seen[-1]
+    assert "tier-2-light" in seen[-1]
+
+    # Combined track_refs + CLI --ref exceeding MAX_REFS fails closed (exit 3)
+    extra9 = [f"docs/design/e{i}.md" for i in range(9)]
+    assert mod.start(out, issue=61, phase="plan", tier=2, branch="61-ui", title=None,
+                     dry_run=True, track="ui", refs=extra9) == 3
+    assert "at most 10" in capsys.readouterr().err
+
+    # Review phase on the same track succeeds and NEVER injects track_refs
+    assert mod.start(out, issue=61, phase="review", tier=2, branch="61-ui", title=None,
+                     dry_run=True, track="ui") == 0
+    assert "Reference artifacts" not in seen[-1]
+    assert "docs/design/components.md" not in seen[-1]
+
+    # Cross-host / pre-history track resolved via wip_check -> tower.issue_facts gets track_refs
+    import tower as _tower
+    monkeypatch.setattr(mod, "steering_settings", lambda _root: {"tracks": {"ui": "Frontend", "api": "Backend"}})
+    monkeypatch.setattr(mod, "begun_elsewhere", lambda _root, _issue: True)
+    monkeypatch.setattr(_tower, "issue_facts", lambda _root, _issue: ("ui", None))
+    assert mod.start(out, issue=62, phase="plan", tier=2, branch="62-inherited", title=None,
+                     dry_run=True, track=None) == 0
+    assert "`docs/design/components.md`, `docs/design/tokens.md`" in seen[-1]
+
+
+def test_v2109_tier2_light_plan_skip_and_security_guards(render, tmp_path, monkeypatch, capsys):
+    """v2.109 T1: Tier-2-Light `skipped plan-review work=<id>-plan: tier-2-light, ...` in
+    the plan clears `_plan_states` and `chain` strictly for Tier 2, refusing Tier 3, bare
+    work IDs, non-tier-2-light reasons, journal-only skips, fenced/commented skips,
+    standing `-plan` blocks, `REPLAN … rebuild`, and gate code in prose or git diff."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    mod = _load_dispatch(out)
+    base = _git(out, "rev-parse", "HEAD").stdout.strip()
+
+    def _make_branch(name: str, plan_body: str, *, extra_files: dict[str, str] | None = None,
+                     journal_body: str | None = None) -> str:
+        _git(out, "checkout", "-q", "-B", name, "main")
+        plan = out / f".process-work/plans/2026-11-29-{name}.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_body, encoding="utf-8")
+        if extra_files:
+            for rel, content in extra_files.items():
+                p = out / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+        if journal_body is not None:
+            j = out / f".process-work/journal/issue-{name}/review.md"
+            j.parent.mkdir(parents=True, exist_ok=True)
+            j.write_text(journal_body, encoding="utf-8")
+        _git(out, "add", "-A")
+        _git(out, "commit", "-q", "-m", f"plan: {name}")
+        return _git(out, "rev-parse", "HEAD").stdout.strip()
+
+    # 1. Valid Tier-2-Light skip in plan clears `_plan_states`
+    tip_ok = _make_branch(
+        "71-light",
+        "# Plan 71\n\ntier: 2\nissue: #71\n\n- [ ] task 1\n\n"
+        "skipped plan-review work=71-plan: tier-2-light, 1 parcel, <=200 LOC, no risk triggers\n",
+    )
+    assert mod.plan_review_state_at(out, tip_ok, "71-light") == (2, True)
+
+    # 2. Tier 3 NEVER clears via Tier-2-Light
+    tip_t3 = _make_branch(
+        "72-t3",
+        "# Plan 72\n\ntier: 3\nissue: #72\n\n- [ ] task 1\n\n"
+        "skipped plan-review work=72-plan: tier-2-light, 1 parcel, <=200 LOC, no risk triggers\n",
+    )
+    assert mod.plan_review_state_at(out, tip_t3, "72-t3") == (3, False)
+
+    # 3. Bare work=<id> (missing -plan) does NOT clear
+    tip_bare = _make_branch(
+        "73-bare",
+        "# Plan 73\n\ntier: 2\nissue: #73\n\n- [ ] task 1\n\n"
+        "skipped plan-review work=73: tier-2-light, 1 parcel, <=200 LOC, no risk triggers\n",
+    )
+    assert mod.plan_review_state_at(out, tip_bare, "73-bare") == (2, False)
+
+    # 4. Non-tier-2-light skip reason (e.g. model-class override) does NOT clear
+    tip_other_reason = _make_branch(
+        "74-reason",
+        "# Plan 74\n\ntier: 2\nissue: #74\n\n- [ ] task 1\n\n"
+        "skipped plan-review work=74-plan: sonnet session wrote it\n",
+    )
+    assert mod.plan_review_state_at(out, tip_other_reason, "74-reason") == (2, False)
+
+    # 5. Fenced or HTML-commented skip line does NOT clear
+    tip_fenced = _make_branch(
+        "75-fenced",
+        "# Plan 75\n\ntier: 2\nissue: #75\n\n```text\n"
+        "skipped plan-review work=75-plan: tier-2-light, example\n```\n",
+    )
+    assert mod.plan_review_state_at(out, tip_fenced, "75-fenced") == (2, False)
+
+    # 6. Historical journal-only skip NEVER clears a plan
+    tip_journal_only = _make_branch(
+        "76-journal",
+        "# Plan 76\n\ntier: 2\nissue: #76\n\n- [ ] task 1\n",
+        journal_body="skipped plan-review work=76-plan: tier-2-light, old work\n",
+    )
+    assert mod.plan_review_state_at(out, tip_journal_only, "76-journal") == (2, False)
+
+    # 7. Standing `REVIEW work=<id>-plan verdict=block` prevents Tier-2-Light bypass
+    tip_blocked = _make_branch(
+        "77-blocked",
+        "# Plan 77\n\ntier: 2\nissue: #77\n\n- [ ] task 1\n\n"
+        "skipped plan-review work=77-plan: tier-2-light, 1 parcel, <=200 LOC, no risk triggers\n",
+        journal_body=(
+            f"REVIEW work=77-plan tier=2 reviewer=fresh model=claude-opus-5 "
+            f"independence=bundle,non-implementing verdict=block round=1 "
+            f"base={base} head={base} diff={'0' * 64}\n"
+        ),
+    )
+    assert mod.plan_review_state_at(out, tip_blocked, "77-blocked") == (2, False)
+
+    # 8. `REPLAN … rebuild` prevents Tier-2-Light bypass
+    tip_rebuild = _make_branch(
+        "78-rebuild",
+        "# Plan 78\n\ntier: 2\nissue: #78\n\n- [ ] task 1\n\n"
+        "REPLAN work=78 round=2: rebuild — design changed\n"
+        "skipped plan-review work=78-plan: tier-2-light, 1 parcel, <=200 LOC, no risk triggers\n",
+    )
+    assert mod.plan_review_state_at(out, tip_rebuild, "78-rebuild") == (2, False)
+
+    # 9. Gate code named in plan OR modified in git diff prevents Tier-2-Light bypass
+    tip_gate_prose = _make_branch(
+        "79-gate-prose",
+        "# Plan 79\n\ntier: 2\nissue: #79\n\nUpdate scripts/process/check_ui.py.\n\n"
+        "skipped plan-review work=79-plan: tier-2-light, 1 parcel, <=200 LOC, no risk triggers\n",
+    )
+    assert mod.plan_review_state_at(out, tip_gate_prose, "79-gate-prose") == (2, False)
+
+    tip_gate_diff = _make_branch(
+        "80-gate-diff",
+        "# Plan 80\n\ntier: 2\nissue: #80\n\nSmall UI tweak.\n\n"
+        "skipped plan-review work=80-plan: tier-2-light, 1 parcel, <=200 LOC, no risk triggers\n",
+        extra_files={"docs/process/ui-hygiene.local.json": '{"check_raw_sinks": false}\n'},
+    )
+    assert mod.plan_review_state_at(out, tip_gate_diff, "80-gate-diff") == (2, False)
+
+    # 10. Real `chain()` queues `execute` for the valid Tier-2-Light branch (no stall!)
+    _git(out, "checkout", "-q", "71-light")
+    queued: list[tuple[int, str, bool]] = []
+    monkeypatch.setattr(mod, "stop", lambda *a, **k: 0)
+    monkeypatch.setattr(mod, "drain", lambda *a, **k: 0)
+    monkeypatch.setattr(mod, "plan_gates", lambda _wt: None)
+    monkeypatch.setattr(mod, "queue_add", lambda r, *, issue, phase, plan_review=False, **k:
+                        queued.append((issue, phase, plan_review)))
+    mod._write_record(out, "71-light", {"branch": "71-light", "issue": 71, "phase": "plan",
+                                        "tier": 2, "started": 1, "pid": 999999, "pid_start": "1",
+                                        "worktree": str(out)})
+    mod._report.write_report(out, "planned", issue=71, note="plan ready", worker="71-light",
+                             model="claude-sonnet-5")
+    assert mod.chain(out) == 0
+    assert queued == [(71, "execute", False)], capsys.readouterr().err
+
+
+
 

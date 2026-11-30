@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -55,17 +56,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from check_review import (  # noqa: E402
     GitReadError,
+    _git_bytes,
     fenced_lines,
     integration_ref,
+    name_status,
     plan_tier,
 )
-from process_git import path_matches  # noqa: E402
+from process_git import git_environment, path_matches  # noqa: E402
 
 import testing_config  # noqa: E402
 
 PLANS_ACTIVE = ".process-work/plans"
 SPECS_DIR = "specs"
 REGISTRY_DIR = "docs/process/design-contracts"
+HYGIENE_CONFIG = "docs/process/ui-hygiene.local.json"
 AXES = ("board", "viewports", "themes", "states", "navigation", "interaction",
         "content extremes", "accessibility", "rules")
 _HEADER = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?[*_]*ui-check(?:[ \t]+`?(?P<surface>[\w.-]+)`?)?[*_]*"
@@ -357,6 +361,534 @@ def block_findings(root: Path, rel: str, header: int, entries: list[tuple[int, s
     return out
 
 
+# --- opt-in UI hygiene (`docs/process/ui-hygiene.local.json`) & consumer blast-radius ---
+
+_HYGIENE_KEYS = frozenset({
+    "token_owners", "token_paths", "token_allowlist",
+    "component_dirs", "component_catalog",
+    "require_plan_for_shared", "check_color_literals", "check_raw_sinks",
+    "_comment",
+})
+_HYGIENE_LIST_KEYS = ("token_owners", "token_paths", "token_allowlist", "component_dirs")
+_HYGIENE_BOOL_DEFAULTS = {
+    "require_plan_for_shared": False,
+    "check_color_literals": True,
+    "check_raw_sinks": True,
+}
+_HYGIENE_CODE_EXTS = frozenset({
+    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".css", ".scss", ".sass", ".less",
+    ".vue", ".svelte", ".html", ".htm", ".swift", ".kt", ".dart",
+})
+_STYLE_EXTS = frozenset({".css", ".scss", ".sass", ".less"})
+_NON_IMPL_COMPONENT_EXTS = frozenset({".css", ".scss", ".sass", ".less", ".json", ".md", ".svg"})
+_BARREL_NAMES = frozenset({"index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs", "index.cjs"})
+_TEST_STORY_RE = re.compile(
+    r"(?:^|/)(?:__tests__|__mocks__)/|\.(?:test|spec|stories|story)\.[^./]+$",
+    re.IGNORECASE,
+)
+_MAX_FINDINGS_PER_FILE = 5
+_MAX_CONSUMER_FILES = 5000
+_MAX_CONSUMER_BYTES = 256 * 1024
+
+_INLINE_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/")
+_INLINE_HTML_COMMENT_RE = re.compile(r"<!--.*?-->")
+_TRAILING_LINE_COMMENT_RE = re.compile(r"(?<![:'\"\\])//.*$")
+_URL_FRAGMENT_RE = re.compile(r"https?://[^\s'\"`<>)]+")
+_CSS_URL_HASH_RE = re.compile(r"url\s*\(\s*['\"]?#[^)]*\)", re.IGNORECASE)
+_HREF_HASH_RE = re.compile(r"\bhref\s*=\s*['\"]#[^'\"]*['\"]", re.IGNORECASE)
+_HTML_ENTITY_RE = re.compile(r"&#(?:x[0-9a-fA-F]+|[0-9]+);")
+_COLOR_FUNC_RE = re.compile(r"(?<![\w-])(?:rgba?|hsla?)\s*\(\s*[0-9.%]", re.IGNORECASE)
+_HEX_6_8_RE = re.compile(r"(?<![\w&/-])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6})(?![\w-])")
+_HEX_3_4_STYLE_RE = re.compile(r"(?<![\w&/-])#(?:[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![\w-])")
+_HEX_3_4_CODE_RE = re.compile(r"(?:['\"`\[=:]\s*)(#(?:[0-9a-fA-F]{4}|[0-9a-fA-F]{3}))(?![\w-])")
+_RAW_SINK_RE = re.compile(
+    r"\bdangerouslySetInnerHTML\b|\.\s*(?:innerHTML|outerHTML)\b|"
+    r"\.\s*insertAdjacentHTML\s*\(|\bv-html\b|\{@html\b"
+)
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def _run_git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(root), *args],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=git_environment(), check=False,
+    )
+
+
+def _is_test_or_story_path(rel: str) -> bool:
+    return bool(_TEST_STORY_RE.search(rel))
+
+
+def _is_component_impl_path(rel: str) -> bool:
+    if _is_non_ui_path(rel) or _is_test_or_story_path(rel):
+        return False
+    name = rel.rsplit("/", 1)[-1]
+    low = name.lower()
+    if low in _BARREL_NAMES or low.endswith(".d.ts"):
+        return False
+    suffix = Path(name).suffix.lower()
+    return suffix not in _NON_IMPL_COMPONENT_EXTS and suffix in _HYGIENE_CODE_EXTS
+
+
+def _is_hygiene_code_path(rel: str) -> bool:
+    if _is_non_ui_path(rel) or _is_test_or_story_path(rel):
+        return False
+    return Path(rel).suffix.lower() in _HYGIENE_CODE_EXTS
+
+
+def _matches_any(globs: list[str], rel: str) -> bool:
+    return any(path_matches(g, rel) for g in globs)
+
+
+def _hygiene_blob_at_ref(root: Path, ref: str) -> tuple[str | None, str | None]:
+    """Read `HYGIENE_CONFIG` at `ref` via `ls-tree` + `show` so absence is never
+    confused with a git failure or a symlink blob (`120000`)."""
+    listed = _run_git(root, "--no-optional-locks", "ls-tree", ref, "--", HYGIENE_CONFIG)
+    if listed.returncode != 0:
+        err = listed.stderr.strip() or f"git ls-tree exit {listed.returncode}"
+        return None, f"{HYGIENE_CONFIG}: cannot read at {ref} ({err})"
+    line = listed.stdout.strip()
+    if not line:
+        return None, None
+    mode = line.split(None, 1)[0]
+    if mode == "120000":
+        return None, f"{HYGIENE_CONFIG}: symlink at {ref} is not allowed"
+    shown = _run_git(root, "--no-optional-locks", "show", f"{ref}:{HYGIENE_CONFIG}")
+    if shown.returncode != 0:
+        err = shown.stderr.strip() or f"git show exit {shown.returncode}"
+        return None, f"{HYGIENE_CONFIG}: cannot read at {ref} ({err})"
+    return shown.stdout, None
+
+
+def _parse_hygiene_json(raw: str, where: str, root: Path) -> tuple[dict | None, list[str]]:
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        return None, [f"{where}: invalid JSON ({exc})"]
+    if not isinstance(data, dict):
+        return None, [f"{where}: must be a JSON object"]
+    unknown = sorted(k for k in data if k not in _HYGIENE_KEYS)
+    if unknown:
+        return None, [f"{where}: unknown key(s) {', '.join(unknown)} "
+                      f"(allowed: {', '.join(sorted(_HYGIENE_KEYS))})"]
+    errors: list[str] = []
+    parsed: dict = {}
+    for key in _HYGIENE_LIST_KEYS:
+        val = data.get(key, [])
+        if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
+            errors.append(f"{where}: `{key}` must be a list of non-empty glob strings")
+        else:
+            parsed[key] = [x.strip() for x in val]
+    for key, default in _HYGIENE_BOOL_DEFAULTS.items():
+        val = data.get(key, default)
+        if not isinstance(val, bool):
+            errors.append(f"{where}: `{key}` must be a boolean")
+        else:
+            parsed[key] = val
+    catalog = data.get("component_catalog")
+    if catalog is None or catalog == "":
+        parsed["component_catalog"] = ""
+    elif not isinstance(catalog, str) or not catalog.strip():
+        errors.append(f"{where}: `component_catalog` must be a repository-relative file path")
+    else:
+        s = catalog.strip()
+        p = Path(s)
+        if "\\" in s or s.startswith(("/", "~", "-")) or p.is_absolute() or ".." in p.parts:
+            errors.append(f"{where}: `component_catalog` ({s!r}) must be a clean repository-relative path")
+        else:
+            top = root.resolve()
+            try:
+                (root / p).resolve().relative_to(top)
+            except (OSError, ValueError):
+                errors.append(f"{where}: `component_catalog` ({s!r}) resolves outside the repository root")
+            else:
+                parsed["component_catalog"] = p.as_posix()
+    if errors:
+        return None, errors
+    parsed["color_token_owners"] = list(parsed["token_owners"])
+    return parsed, []
+
+
+def _load_hygiene_config(root: Path, ref: str | None) -> tuple[dict | None, list[str]]:
+    """Load opt-in `docs/process/ui-hygiene.local.json` with `ref` as the
+    authoritative floor when present there (a branch cannot delete or weaken
+    enforcement). Returns `(None, [])` when absent in both `ref` and working tree."""
+    errors: list[str] = []
+    wt_cfg: dict | None = None
+    wt_path = root / HYGIENE_CONFIG
+    if wt_path.is_symlink() or wt_path.exists():
+        top = root.resolve()
+        try:
+            resolved = wt_path.resolve()
+            resolved.relative_to(top)
+        except (OSError, ValueError):
+            errors.append(f"{HYGIENE_CONFIG}: resolves outside the repository root")
+        else:
+            if not resolved.is_file():
+                errors.append(f"{HYGIENE_CONFIG}: must be a regular file")
+            else:
+                try:
+                    raw_wt = resolved.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError) as exc:
+                    errors.append(f"{HYGIENE_CONFIG}: unreadable ({exc})")
+                else:
+                    wt_cfg, wt_errs = _parse_hygiene_json(raw_wt, HYGIENE_CONFIG, root)
+                    errors.extend(wt_errs)
+
+    ref_cfg: dict | None = None
+    if ref:
+        raw_ref, ref_err = _hygiene_blob_at_ref(root, ref)
+        if ref_err:
+            errors.append(ref_err)
+        elif raw_ref is not None:
+            ref_cfg, ref_errs = _parse_hygiene_json(raw_ref, f"{ref}:{HYGIENE_CONFIG}", root)
+            errors.extend(ref_errs)
+
+    if errors:
+        return None, errors
+    if ref_cfg is None and wt_cfg is None:
+        return None, []
+    if ref_cfg is None:
+        return wt_cfg, []
+    if wt_cfg is None:
+        return ref_cfg, []
+
+    return {
+        "token_owners": sorted(set(ref_cfg["token_owners"]) | set(wt_cfg["token_owners"])),
+        # Color-literal exemptions stay pinned to `ref` so a branch cannot exempt its own feature files
+        "color_token_owners": list(ref_cfg["token_owners"]),
+        "token_paths": sorted(set(ref_cfg["token_paths"]) | set(wt_cfg["token_paths"])),
+        "token_allowlist": list(ref_cfg["token_allowlist"]),
+        "component_dirs": sorted(set(ref_cfg["component_dirs"]) | set(wt_cfg["component_dirs"])),
+        "component_catalog": ref_cfg["component_catalog"] or wt_cfg["component_catalog"],
+        "require_plan_for_shared": ref_cfg["require_plan_for_shared"] or wt_cfg["require_plan_for_shared"],
+        "check_color_literals": ref_cfg["check_color_literals"] or wt_cfg["check_color_literals"],
+        "check_raw_sinks": ref_cfg["check_raw_sinks"] or wt_cfg["check_raw_sinks"],
+    }, []
+
+
+def _fork_base(root: Path, ref: str) -> str | None:
+    r = _run_git(root, "--no-optional-locks", "merge-base", ref, "HEAD")
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+
+def _hygiene_diff_entries(root: Path, base: str) -> list[tuple[str, str | None, str]] | None:
+    raw = _git_bytes(
+        root, "--literal-pathspecs", "-c", "core.quotepath=false",
+        "--no-optional-locks", "diff", "--no-ext-diff", "--no-textconv",
+        "--no-color", "--no-renames", "--name-status", "-z", base, "HEAD",
+    )
+    return name_status(raw)
+
+
+def _added_lines_by_file(root: Path, base: str, files: list[str]) -> tuple[dict[str, list[tuple[int, str]]] | None, str | None]:
+    if not files:
+        return {}, None
+    added: dict[str, list[tuple[int, str]]] = {}
+    chunk_size = 200
+    for i in range(0, len(files), chunk_size):
+        chunk = files[i:i + chunk_size]
+        r = _run_git(
+            root, "--literal-pathspecs", "-c", "core.quotepath=false",
+            "--no-optional-locks", "diff", "--no-ext-diff", "--no-textconv",
+            "--no-color", "--no-renames", "-U0", base, "HEAD", "--", *chunk,
+        )
+        if r.returncode != 0:
+            err = r.stderr.strip() or f"git diff exit {r.returncode}"
+            return None, f"ui-hygiene: cannot inspect diff ({err})"
+        current: str | None = None
+        lineno = 0
+        for raw_line in r.stdout.splitlines():
+            if raw_line.startswith("+++ b/"):
+                current = raw_line[6:]
+                lineno = 0
+            elif raw_line.startswith("+++ /dev/null"):
+                current = None
+            elif raw_line.startswith("@@ "):
+                m = _HUNK_HEADER_RE.match(raw_line)
+                if m:
+                    lineno = int(m.group(1))
+            elif raw_line.startswith("+") and not raw_line.startswith("+++ ") and current is not None:
+                added.setdefault(current, []).append((lineno, raw_line[1:]))
+                lineno += 1
+    return added, None
+
+
+def _strip_comments(line: str) -> str:
+    cleaned = _INLINE_BLOCK_COMMENT_RE.sub(" ", line)
+    cleaned = _INLINE_HTML_COMMENT_RE.sub(" ", cleaned)
+    stripped = cleaned.strip()
+    if (not stripped or stripped.startswith(("//", "/*", "<!--", "*/", "-->"))
+            or stripped == "*" or stripped.startswith("* ")):
+        return ""
+    cleaned = _TRAILING_LINE_COMMENT_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+def _find_color_literal(line: str, *, is_style: bool) -> str | None:
+    scan = _URL_FRAGMENT_RE.sub(" ", line)
+    scan = _CSS_URL_HASH_RE.sub(" ", scan)
+    scan = _HREF_HASH_RE.sub(" ", scan)
+    scan = _HTML_ENTITY_RE.sub(" ", scan)
+    m = _COLOR_FUNC_RE.search(scan)
+    if m:
+        return m.group(0).strip()
+    m = _HEX_6_8_RE.search(scan)
+    if m:
+        return m.group(0)
+    if is_style:
+        m = _HEX_3_4_STYLE_RE.search(scan)
+        return m.group(0) if m else None
+    m = _HEX_3_4_CODE_RE.search(scan)
+    return m.group(1) if m else None
+
+
+def hygiene_findings(root: Path, ref: str, plans: dict[str, str], regs: list[dict], *,
+                     cfg: dict | None = None) -> tuple[list[str], list[str]]:
+    """Evaluate opt-in `docs/process/ui-hygiene.local.json` rules against the branch diff.
+    Runs even when `plans` is empty (Tier 1 branches); returns `([], [])` when unconfigured."""
+    hard: list[str] = []
+    soft: list[str] = []
+    if cfg is None:
+        cfg, errs = _load_hygiene_config(root, ref)
+        if errs:
+            return errs, soft
+        if cfg is None:
+            return hard, soft
+
+    base = _fork_base(root, ref)
+    if not base:
+        return [f"ui-hygiene: cannot determine fork point against {ref}"], soft
+    entries = _hygiene_diff_entries(root, base)
+    if entries is None:
+        return [f"ui-hygiene: cannot list changed files against {ref}"], soft
+    if not entries:
+        return hard, soft
+
+    globs, _declared = ui_globs(root, ref, regs)
+    ui_set = set(globs) | set(cfg["component_dirs"])
+    color_globs = sorted(cfg["token_paths"]) if cfg["token_paths"] else sorted(ui_set)
+    sink_globs = sorted(ui_set | set(cfg["token_paths"]))
+
+    if cfg["check_color_literals"] and not color_globs:
+        soft.append("ui-hygiene: `check_color_literals` is enabled, but no UI globs are configured "
+                    "(`token_paths`, `component_dirs`, `areas.ui`, or design-contract `paths`)")
+    if cfg["check_raw_sinks"] and not sink_globs:
+        soft.append("ui-hygiene: `check_raw_sinks` is enabled, but no UI globs are configured "
+                    "(`token_paths`, `component_dirs`, `areas.ui`, or design-contract `paths`)")
+
+    # Rule 4: shared primitives / design tokens require a bound Tier 2+ plan when enabled
+    if cfg["require_plan_for_shared"] and not plans:
+        shared_globs = cfg["component_dirs"] + cfg["token_owners"]
+        touched_shared = sorted({
+            path for _st, _old, path in entries
+            if shared_globs and _matches_any(shared_globs, path)
+            and not _is_non_ui_path(path) and not _is_test_or_story_path(path)
+        })
+        if touched_shared:
+            shown = ", ".join(touched_shared[:5])
+            more = f" (+{len(touched_shared) - 5} more)" if len(touched_shared) > 5 else ""
+            hard.append(
+                f"ui-hygiene: branch touches shared UI primitives/tokens ({shown}{more}) without a "
+                f"bound Tier 2+ plan — shared primitives and design tokens are Tier 2 (risk-tiers.md)"
+            )
+
+    # Rule 3: new shared components under `component_dirs` must appear in `component_catalog`
+    if cfg["component_dirs"] and cfg["component_catalog"]:
+        added_components = sorted({
+            path for st, _old, path in entries
+            if st == "A" and _matches_any(cfg["component_dirs"], path) and _is_component_impl_path(path)
+        })
+        if added_components:
+            cat_rel = cfg["component_catalog"]
+            cat_path = root / cat_rel
+            top = root.resolve()
+            try:
+                cat_res = cat_path.resolve()
+                cat_res.relative_to(top)
+                cat_text = cat_res.read_text(encoding="utf-8") if cat_res.is_file() else None
+            except (OSError, UnicodeDecodeError, ValueError):
+                cat_text = None
+            if cat_text is None:
+                hard.append(f"ui-hygiene: configured `component_catalog` `{cat_rel}` is missing or unreadable")
+            else:
+                for rel in added_components:
+                    name = Path(rel).name
+                    stem = Path(rel).stem
+                    present = (rel in cat_text or name in cat_text
+                               or bool(re.search(rf"\b{re.escape(stem)}\b", cat_text)))
+                    if not present:
+                        hard.append(
+                            f"{rel}: new shared component is not listed in `{cat_rel}` — register "
+                            f"it in the single-owner component catalog or reuse an existing primitive"
+                        )
+
+    # Rules 1 & 2: inspect added lines of non-deleted UI code/style files
+    color_targets: set[str] = set()
+    sink_targets: set[str] = set()
+    for st, _old, path in entries:
+        if st == "D" or not _is_hygiene_code_path(path):
+            continue
+        if (cfg["check_color_literals"] and color_globs and _matches_any(color_globs, path)
+                and not _matches_any(cfg["color_token_owners"], path)
+                and not _matches_any(cfg["token_allowlist"], path)):
+            color_targets.add(path)
+        if cfg["check_raw_sinks"] and not plans and sink_globs and _matches_any(sink_globs, path):
+            sink_targets.add(path)
+
+    scan_files = sorted(color_targets | sink_targets)
+    if scan_files:
+        added_by_file, diff_err = _added_lines_by_file(root, base, scan_files)
+        if diff_err or added_by_file is None:
+            hard.append(diff_err or "ui-hygiene: cannot inspect diff")
+            return hard, soft
+        for path in scan_files:
+            is_style = Path(path).suffix.lower() in _STYLE_EXTS
+            color_hits: list[tuple[int, str]] = []
+            sink_hits: list[tuple[int, str]] = []
+            for lineno, raw_line in added_by_file.get(path, ()):
+                code_line = _strip_comments(raw_line)
+                if not code_line:
+                    continue
+                if path in color_targets:
+                    lit = _find_color_literal(code_line, is_style=is_style)
+                    if lit:
+                        color_hits.append((lineno, lit))
+                if path in sink_targets:
+                    m = _RAW_SINK_RE.search(code_line)
+                    if m:
+                        sink_hits.append((lineno, m.group(0).strip()))
+            for lineno, lit in color_hits[:_MAX_FINDINGS_PER_FILE]:
+                hard.append(
+                    f"{path}:{lineno}: raw color literal `{lit}` outside token owners — "
+                    f"use a design token/CSS variable"
+                )
+            if len(color_hits) > _MAX_FINDINGS_PER_FILE:
+                hard.append(f"{path}: … (+{len(color_hits) - _MAX_FINDINGS_PER_FILE} more raw color literals)")
+            for lineno, sink in sink_hits[:_MAX_FINDINGS_PER_FILE]:
+                hard.append(
+                    f"{path}:{lineno}: raw HTML sink `{sink}` added without a bound Tier 2+ plan "
+                    f"(risk-tiers.md: raw HTML sinks require a Tier 2+ plan and independent review)"
+                )
+            if len(sink_hits) > _MAX_FINDINGS_PER_FILE:
+                hard.append(f"{path}: … (+{len(sink_hits) - _MAX_FINDINGS_PER_FILE} more raw HTML sinks)")
+
+    return hard, soft
+
+
+def _find_consumers(root: Path, targets: list[str]) -> dict[str, list[str]]:
+    """Static consumer lookup across tracked UI/code files (stdlib-only, bounded,
+    symlink-confined, excluding test/story files and each target itself)."""
+    if not targets:
+        return {}
+    raw = _git_bytes(root, "--no-optional-locks", "ls-files", "-z")
+    if raw is None:
+        return {t: [] for t in targets}
+    candidates = [
+        p for p in raw.decode("utf-8", errors="surrogateescape").split("\0")
+        if p and _is_hygiene_code_path(p)
+    ][:_MAX_CONSUMER_FILES]
+
+    patterns: dict[str, list[re.Pattern[str]]] = {}
+    for target in targets:
+        p = Path(target)
+        stem = p.stem
+        name = p.name
+        is_style = p.suffix.lower() in _STYLE_EXTS
+        pats: list[re.Pattern[str]] = []
+        if stem:
+            name_alt = f"(?:{re.escape(name)}|{re.escape(stem)})" if name != stem else re.escape(stem)
+            pats.append(re.compile(
+                r"""(?:from\s+|import\s*\(\s*|import\s+|@import\s+(?:url\(\s*)?)"""
+                r"""['"](?:[^'"]*/|\./)""" + name_alt + r"""(?:\.[a-z0-9]+)?['"]""",
+                re.IGNORECASE,
+            ))
+            if not is_style and len(stem) >= 2 and stem[0].isupper():
+                pats.append(re.compile(
+                    r"\bimport\s+(?:type\s+)?\{[^}]*\b" + re.escape(stem) + r"\b[^}]*\}\s*from\b",
+                    re.DOTALL,
+                ))
+        patterns[target] = pats
+
+    top = root.resolve()
+    hits: dict[str, list[str]] = {t: [] for t in targets}
+    for cand in candidates:
+        try:
+            cpath = (root / cand).resolve()
+            cpath.relative_to(top)
+            if not cpath.is_file() or cpath.stat().st_size > _MAX_CONSUMER_BYTES:
+                continue
+            text = cpath.read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            continue
+        for target, pats in patterns.items():
+            if cand == target:
+                continue
+            if any(rx.search(text) for rx in pats):
+                hits[target].append(cand)
+    return {t: sorted(v) for t, v in hits.items()}
+
+
+def hygiene_bundle_lines(root: Path, base_ref: str | None) -> list[str]:
+    """For the review bundle: shared-primitive consumer blast-radius, newly added
+    shared components, and any UI hygiene findings. Returns `[]` when unconfigured."""
+    cfg, errs = _load_hygiene_config(root, base_ref)
+    if errs:
+        return [f"- {e}" for e in errs]
+    if cfg is None or not base_ref:
+        return []
+    base = _fork_base(root, base_ref)
+    if not base:
+        return [f"- ui-hygiene: cannot determine fork point against {base_ref}"]
+    entries = _hygiene_diff_entries(root, base)
+    if entries is None:
+        return [f"- ui-hygiene: cannot list changed files against {base_ref}"]
+
+    out: list[str] = []
+    added_shared = sorted({
+        path for st, _old, path in entries
+        if st == "A" and cfg["component_dirs"] and _matches_any(cfg["component_dirs"], path)
+        and _is_component_impl_path(path)
+    })
+    if added_shared:
+        shown = ", ".join(f"`{p}`" for p in added_shared[:10])
+        more = f" (+{len(added_shared) - 10} more)" if len(added_shared) > 10 else ""
+        out.append(f"- New shared component(s): {shown}{more}")
+
+    shared_globs = cfg["component_dirs"] + cfg["token_owners"]
+    modified_shared = sorted({
+        path for st, _old, path in entries
+        if st in ("M", "D") and shared_globs and _matches_any(shared_globs, path)
+        and not _is_non_ui_path(path) and not _is_test_or_story_path(path)
+        and Path(path).name.lower() not in _BARREL_NAMES
+    })
+    if modified_shared:
+        consumers = _find_consumers(root, modified_shared)
+        for target in modified_shared:
+            c_list = consumers.get(target, [])
+            if not c_list:
+                out.append(f"- Blast radius `{target}`: 0 static consumers found")
+            else:
+                top5 = ", ".join(f"`{c}`" for c in c_list[:5])
+                more = f", … (+{len(c_list) - 5} more)" if len(c_list) > 5 else ""
+                out.append(f"- Blast radius `{target}`: {len(c_list)} consumer(s) — {top5}{more}")
+
+    try:
+        plans = bound_plans(root, base_ref)
+    except Exception:  # noqa: BLE001 — bundle should still report hygiene
+        plans = {}
+    h_hard, h_soft = hygiene_findings(root, base_ref, plans, registries(root), cfg=cfg)
+    for item in h_hard[:10]:
+        out.append(f"- **Hygiene finding:** {item}")
+    if len(h_hard) > 10:
+        out.append(f"- … (+{len(h_hard) - 10} more hygiene findings)")
+    for note in h_soft:
+        out.append(f"- Hygiene note: {note}")
+    return out
+
+
 # --- the gate -----------------------------------------------------------------------
 
 def _branch_paths(root: Path) -> set[str] | None:
@@ -371,13 +903,19 @@ def _branch_paths(root: Path) -> set[str] | None:
 def check(root: Path) -> tuple[list[str], list[str]]:
     hard: list[str] = []
     soft: list[str] = []
+    wt_hygiene = root / HYGIENE_CONFIG
+    has_wt_hygiene = wt_hygiene.is_symlink() or wt_hygiene.exists()
     try:
         ref = integration_ref(root)
     except GitReadError as exc:
         return [f"cannot read the integration ref: {exc}"], soft
-    if ref is None and not ((root / PLANS_ACTIVE).is_dir() or (root / SPECS_DIR).is_dir()):
-        return hard, soft  # no plan anywhere: nothing a fork point could decide
     if ref is None:
+        if has_wt_hygiene:
+            _cfg, h_errs = _load_hygiene_config(root, None)
+            if h_errs:
+                return h_errs, soft
+        if not ((root / PLANS_ACTIVE).is_dir() or (root / SPECS_DIR).is_dir() or has_wt_hygiene):
+            return hard, soft  # no plan or hygiene config anywhere: nothing a fork point could decide
         from check_review import forkless_refs, is_shallow  # noqa: PLC0415
 
         try:
@@ -390,8 +928,15 @@ def check(root: Path) -> tuple[list[str], list[str]]:
             return [f"no fork point with {', '.join(forkless)} in this history — which plans this "
                     f"branch adds is unknown, so none is checked; {remedy}"], soft
         return hard, ["no branch range against an integration ref — no plan is checked"]
+
+    hygiene_cfg, hygiene_errs = _load_hygiene_config(root, ref)
+    hard.extend(hygiene_errs)
     plans = bound_plans(root, ref)
     if not plans:
+        if hygiene_cfg is not None:
+            h_hard, h_soft = hygiene_findings(root, ref, plans, registries(root), cfg=hygiene_cfg)
+            hard.extend(h_hard)
+            soft.extend(h_soft)
         return hard, soft
     regs = registries(root)
     globs, declared = ui_globs(root, ref, regs)
@@ -433,6 +978,10 @@ def check(root: Path) -> tuple[list[str], list[str]]:
         for surface, (header, entries) in blocks.items():
             reg = by_surface.get(surface) or (by_surface.get(contracts[0]) if len(contracts) == 1 else None)
             hard += block_findings(root, rel, header, entries, reg, regs)
+    if hygiene_cfg is not None:
+        h_hard, h_soft = hygiene_findings(root, ref, plans, regs, cfg=hygiene_cfg)
+        hard.extend(h_hard)
+        soft.extend(h_soft)
     return hard, soft
 
 

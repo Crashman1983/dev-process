@@ -2498,3 +2498,43 @@ def test_bundle_reports_touched_parcels_and_split_hint(render, tmp_path):
     assert "**PARCEL SPLIT ADVISORY:**" in t3
 
 
+def test_v2109_bundle_shows_ui_hygiene_and_blast_radius_when_configured_only(render, tmp_path):
+    """v2.109 T2: make_review_bundle surfaces consumer blast-radius and UI hygiene when
+    `docs/process/ui-hygiene.local.json` exists (preserving the D8 hint) and emits nothing
+    when the config is absent."""
+    import json
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _seed_repo(out)
+    # Without ui-hygiene.local.json: zero UI hygiene text in bundle
+    t0 = _bundle(out, "--base", "main").stdout
+    assert "UI hygiene & shared-component blast radius" not in t0
+
+    # Configure ui-hygiene.local.json + shared primitive + consumer on main, then edit primitive on feat
+    _git(out, "checkout", "-q", "main")
+    cfg = out / "docs/process/ui-hygiene.local.json"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(json.dumps({
+        "token_owners": ["src/styles/tokens.css"],
+        "component_dirs": ["src/components/ui/**"],
+        "component_catalog": "docs/design/components.md",
+    }), encoding="utf-8")
+    (out / "docs/design").mkdir(parents=True, exist_ok=True)
+    (out / "docs/design/components.md").write_text("# Components\n- Button\n")
+    (out / "src/components/ui").mkdir(parents=True, exist_ok=True)
+    (out / "src/components/ui/Button.tsx").write_text("export const Button = () => <button />;\n")
+    (out / "src/pages").mkdir(parents=True, exist_ok=True)
+    (out / "src/pages/Login.tsx").write_text("import { Button } from '../components/ui/Button';\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "chore: ui hygiene baseline")
+    _git(out, "checkout", "-q", "-B", "feat", "main")
+    (out / "src/components/ui/Button.tsx").write_text("export const Button = () => <button>Go</button>;\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: update shared Button")
+
+    t1 = _bundle(out, "--base", "main").stdout
+    assert "no screenshots:" in t1  # DoD D8 hint preserved
+    assert "UI hygiene & shared-component blast radius" in t1
+    assert "Blast radius `src/components/ui/Button.tsx`: 1 consumer(s) — `src/pages/Login.tsx`" in t1
+
+
+

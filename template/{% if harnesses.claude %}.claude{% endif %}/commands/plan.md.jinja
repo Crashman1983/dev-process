@@ -251,7 +251,10 @@ it, and it is due again. **Tier 3:** report `planned` without it — dispatch
 queues a plan-review session on a second model family, and execute only
 after its pass. Where the review phase runs on another host, push the branch
 first; the steward then queues execute after the pass. Dispatch queues no
-execute for a Tier 2+ plan without a clearing plan pass.
+execute for a Tier 2+ plan without a clearing plan pass (or, for a qualifying
+Tier-2-Light single-parcel Tier 2 plan without gate code, `REPLAN … rebuild`, or
+a standing plan block, the `skipped plan-review work=<id>-plan: tier-2-light, ...`
+line in the plan, `risk-tiers.md`).
 
 Keep the gates green on every plan commit (`uv run scripts/process/gate_runner.py`), the fixes after the review included — a plan declaration a gate misses turns every execute push red, and dispatch queues no execute while they are red. Then `uv run scripts/process/report.py planned --issue N` (`/report`) — one line to the tower. An open question for the owner goes into the plan as `DECISION NEEDED <date> <you>: <question> — options: …; recommendation: …` plus `report.py blocked`; the steward relays it and writes the answer back as a `DECISION` line. Whoever answers marks the question too — `(answered <date>)` before its colon, or the `DECISION` line in its place: an answer below an unmarked question leaves it open, and the train refuses the branch.
 

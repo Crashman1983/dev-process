@@ -246,6 +246,18 @@ def load_policy(root: Path, harness: str | None = None) -> dict:
         for ph, cell in (row.items() if isinstance(row, dict) else ()):
             if ph in POLICY_CELLS:
                 _cell(cell, f"{where}.{ph}")
+    track_refs = data.get("track_refs")
+    if track_refs is not None:
+        if not isinstance(track_refs, dict):
+            raise SystemExit(f"dispatch: {name} `track_refs` must be an object mapping track names to path lists")
+        for tname, paths in track_refs.items():
+            if not isinstance(tname, str) or not tname or tname != tname.strip():
+                raise SystemExit(f"dispatch: {name} `track_refs` track keys must be trimmed non-empty strings, got {tname!r}")
+            if not isinstance(paths, list):
+                raise SystemExit(f"dispatch: {name} `track_refs.{tname}` must be a list of repository-relative paths")
+            _cleaned, why = _validate_refs(paths, "execute", root)
+            if why:
+                raise SystemExit(f"dispatch: {name} `track_refs.{tname}` invalid — {why}")
     return data
 
 
@@ -1558,6 +1570,20 @@ def _validate_refs(refs: object, phase: str, root: Path | None = None) -> tuple[
     return out, None
 
 
+def _merge_track_refs(policy: dict, track: str | None, cli_refs: list[str],
+                      phase: str, root: Path) -> tuple[list[str], str | None]:
+    """Merge policy `track_refs[track]` ahead of CLI `--ref` paths for non-review
+    phases, deduplicating and enforcing `MAX_REFS`. Strictly returns `cli_refs`
+    unchanged on `review` so reviewers stay independent."""
+    if phase == "review" or not track:
+        return list(cli_refs), None
+    track_refs = (policy.get("track_refs") or {}).get(track)
+    if not track_refs:
+        return list(cli_refs), None
+    merged = list(dict.fromkeys([*track_refs, *cli_refs]))
+    return _validate_refs(merged, phase, root)
+
+
 def _warm_refusal(phase: str, tier: int | None, warm: bool) -> str | None:
     """Validate `--warm` / `--phase build` rules (fail-closed to explicit Tier 1 or 2)."""
     if not warm:
@@ -1632,9 +1658,11 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
                 + tail + context_extra)
     if phase == "execute" and warm:
         plan_check = (
-            " Before writing product code, run one independent plan check on the committed plan with a fresh "
-            "subagent (`make_review_bundle.py --plan <slug> --plan-review`, docs/process/refute.md \"Refuting "
-            "a plan\") and attest it with `attest.py --plan-review`."
+            " Before writing product code, either run one independent plan check on the committed plan with "
+            "a fresh subagent (`make_review_bundle.py --plan <slug> --plan-review`, docs/process/refute.md "
+            "\"Refuting a plan\") and attest it with `attest.py --plan-review`, or — if the change qualifies "
+            "as Tier-2-Light (1 parcel, <=200 LOC, no risk triggers, docs/process/risk-tiers.md) — record "
+            "`skipped plan-review work=<id>-plan: tier-2-light, 1 parcel, <=200 LOC, no risk triggers` in the plan."
             if tier == 2 else ""
         )
         return (f"/plan then /execute issue #{issue} warm in this session (Tier {tier}, parcel-sized): "
@@ -2967,6 +2995,11 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     track = track or history_track(previous if isinstance(previous, dict) else {})
     codex = harness == "codex"
     policy = load_policy(root, harness=harness)
+    if track:
+        _, why = _merge_track_refs(policy, track, clean_refs, phase, root)
+        if why:
+            print(f"dispatch: not starting — {why}", file=sys.stderr)
+            return 3
     branch = branch or find_branch(root, issue) or default_branch(issue, title)
     pp = phase_policy(policy, phase)
     runner, remote = pp["runner"], pp["remote"]
@@ -3086,6 +3119,10 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     elif settings and not track:
         import tower  # noqa: PLC0415
         track = tower.issue_facts(root, issue)[0]  # begun on another host or before the update
+    clean_refs, why = _merge_track_refs(policy, track, clean_refs, phase, root)
+    if why:
+        print(f"dispatch: not starting — {why}", file=sys.stderr)
+        return 3
     channel = policy.get("decision_channel")
     channel = channel if isinstance(channel, str) and channel.strip() else None
     # the live channel and attest.py are Claude Code's: a local cell on another
@@ -4531,6 +4568,52 @@ def quick_start(root: Path, branch: str, *, remote: bool = False, fetch: bool = 
     return True, None
 
 
+_TIER2_LIGHT_RE = re.compile(r"\btier-2-light\b", re.IGNORECASE)
+
+
+def _diff_touches_gate(root: Path, head: str) -> bool:
+    """True when the branch diff `base..head` touches any gate file/path or cannot
+    be verified (fail-closed)."""
+    import check_review as _review  # noqa: PLC0415
+    base = _integration_base(root, head)
+    if not base:
+        return True
+    paths = _review._names(_review._git_bytes(
+        root, "--no-optional-locks", "diff", "--no-ext-diff", "--no-textconv",
+        "--no-color", "--name-only", "-z", "--no-renames", base, head))
+    if paths is None:
+        return True
+    return any(_review.is_gate_path(p) for p in paths)
+
+
+def _has_tier2_light_plan_skip(tier: int, plan_text: str, ids: set[str], *,
+                               diff_has_gate: bool, standing_blocks: set[str]) -> bool:
+    """True iff a Tier 2 (never Tier 3+) non-gate-code, non-rebuild plan without a
+    standing `-plan` block explicitly records a readable Tier-2-Light skip line
+    (`skipped plan-review work=<id>-plan: tier-2-light, ...`) in the plan itself."""
+    if tier != 2 or diff_has_gate or not ids:
+        return False
+    if _rebuild_lines(plan_text):
+        return False
+    import attest_evidence as _ae  # noqa: PLC0415
+    import check_review as _review  # noqa: PLC0415
+    readable_plan = _review.readable(plan_text)
+    if _ae.plan_names_gate_code(readable_plan):
+        return False
+    plan_works = {f"{i}-plan" for i in ids}
+    if {_review._verdict_key(w) for w in plan_works} & standing_blocks:
+        return False
+    for m in _review.SKIP_LINE.finditer(readable_plan):
+        if m.group("kind") != "plan-review":
+            continue
+        work = m.group("work")
+        if "/" in work or work not in plan_works:
+            continue
+        if _TIER2_LIGHT_RE.search(m.group("reason")):
+            return True
+    return False
+
+
 def _plan_states(root: Path, head: str, branch: str = "") -> list[tuple[int, str, bool]]:
     """(tier, path, cleared) of each own plan with a tier at `head`."""
     import check_review as _review  # noqa: PLC0415
@@ -4543,14 +4626,16 @@ def _plan_states(root: Path, head: str, branch: str = "") -> list[tuple[int, str
         text = _out(root, "show", f"{head}:{rel}")
         tier = _review.plan_tier(text)
         if tier is not None:
-            plans.append((tier, rel, _review._plan_work_ids(_review.plan_stem(rel), text, include_dedated=True),
+            plans.append((tier, rel, text,
+                          _review._plan_work_ids(_review.plan_stem(rel), text, include_dedated=True),
                           _review.review_waived(text)))
     if not plans:
         return []
     journal = _review.JOURNAL_DIR
     names = [n for n in _out(root, "ls-tree", "-r", "--name-only", head, "--", journal).splitlines()
              if n.endswith(".md")]
-    passes = _review.review_passes(root, (_out(root, "show", f"{head}:{n}") for n in names), head)
+    journal_texts = [_out(root, "show", f"{head}:{n}") for n in names]
+    passes = _review.review_passes(root, journal_texts, head)
 
     def reviewed(at: str, rel: str, now: str) -> bool:
         """The plan at `at` is the plan now, or the plan now is it plus records
@@ -4588,9 +4673,28 @@ def _plan_states(root: Path, head: str, branch: str = "") -> list[tuple[int, str
             r.get("work") in {f"{i}-plan" for i in ids} and str(r.get("tier", "")).isdigit()
             and int(r["tier"]) >= tier and r.get("head")
             and reviewed(r["head"], rel, now) for r in passes)
+
+    diff_has_gate: bool | None = None
+    standing_blocks: set[str] | None = None
+    out: list[tuple[int, str, bool]] = []
     # a waived plan owes no plan review — the review gate's rule (#207); its
     # tier still names the model of the next phase
-    return [(t, rel, waived or cleared(t, rel, ids)) for t, rel, ids, waived in plans]
+    for t, rel, text, ids, waived in plans:
+        ok = waived or cleared(t, rel, ids)
+        if not ok and t == 2:
+            if diff_has_gate is None:
+                diff_has_gate = _diff_touches_gate(root, head)
+            if standing_blocks is None:
+                all_records: list[dict] = []
+                for jtext in journal_texts:
+                    recs, _errs = _review.parse_review_lines(_review.readable(jtext))
+                    all_records.extend(f for _ln, f in recs)
+                latest = _review.latest_verdicts(all_records, canonical=True)
+                standing_blocks = {k for k, f in latest.items() if f.get("verdict") == "block"}
+            ok = _has_tier2_light_plan_skip(t, text, ids, diff_has_gate=diff_has_gate,
+                                            standing_blocks=standing_blocks)
+        out.append((t, rel, ok))
+    return out
 
 
 def _rebuild_lines(text: str) -> Counter[str]:
@@ -5090,7 +5194,9 @@ def _chain(root: Path, *, dry_run: bool = False) -> int:
             if uncleared and tier_of_plan < 3:
                 print(f"dispatch: {branch} reported planned without a plan review — its Tier 2 plan "
                       "session reviews the plan with a fresh subagent (refute.md, \"Refuting a plan\") "
-                      "and attests `attest.py --plan-review`; no execute queued", file=sys.stderr)
+                      "and attests `attest.py --plan-review` (or records `skipped plan-review "
+                      "work=<id>-plan: tier-2-light, ...` for a qualifying Tier-2-Light parcel, "
+                      "risk-tiers.md); no execute queued", file=sys.stderr)
                 continue
             if head and rec.get("plan_gates_red") == head:
                 # judged red on this commit: say it again, do not re-run; a new plan commit is judged again

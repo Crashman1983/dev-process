@@ -1449,13 +1449,19 @@ def _ui_evidence(root: Path, base_ref: str | None, plans: list[Path]) -> str:
     checks_text = ("How the plans considered the UI (`ui-check`; the gate checks that each "
                    "axis is answered, not the answers — judge them, and question every `n/a`):\n"
                    + "\n".join(checks)) if checks else ""
+    hygiene = _ui_hygiene(root, base_ref)
+    hygiene_text = ("UI hygiene & shared-component blast radius (`docs/process/ui-hygiene.local.json`):\n"
+                    + "\n".join(hygiene)) if hygiene else ""
+    extra = "\n\n".join(part for part in (checks_text, hygiene_text) if part)
     if not lines and not contracts:
         # the D8 hint stands whatever the plans say about their UI
         return ("*(no screenshots: no evidence directory for the plan and no image "
                 "in the diff — for a change with a UI surface this is a finding, "
-                "not a pass; DoD D8)*") + (f"\n\n{checks_text}" if checks_text else "")
+                "not a pass; DoD D8)*") + (f"\n\n{extra}" if extra else "")
     if checks_text:
         lines.append(checks_text)
+    if hygiene_text:
+        lines.append(hygiene_text)
     if contracts:
         lines.append("Design contracts governing this change (judge the AFTER picture "
                      "against the sealed reference board of each cited ID; a plan "
@@ -1478,6 +1484,16 @@ def _ui_checks(root: Path, plans: list[Path]) -> list[str]:
         return check_ui.summary(root, texts)
     except Exception as exc:  # noqa: BLE001 — the bundle must not die on it
         return [f"- (ui-check unreadable: {exc})"]
+
+
+def _ui_hygiene(root: Path, base_ref: str | None) -> list[str]:
+    """Opt-in UI hygiene findings and shared-component consumer blast-radius
+    (check_ui.hygiene_bundle_lines); empty when unconfigured."""
+    try:
+        import check_ui  # noqa: PLC0415 — sibling; sys.path set at import
+        return check_ui.hygiene_bundle_lines(root, base_ref)
+    except Exception as exc:  # noqa: BLE001 — the bundle must not die on it
+        return [f"- (ui-hygiene unreadable: {exc})"]
 
 
 def _design_contracts(root: Path, plans: list[Path]) -> list[str]:
