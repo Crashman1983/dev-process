@@ -76,3 +76,20 @@ def test_no_brace_pair_in_python_templates_renders_away():
             if re.search(r"\{\{[^ {]", line):
                 offenders.append(f"{p.relative_to(ROOT)}:{n}: {line.strip()}")
     assert not offenders, offenders
+
+
+def test_copier_answers_records_every_harness_and_module():
+    """Every harness and module key declared in copier.yml must be written back by
+    template/.copier-answers.yml.jinja, or `copier update` silently drops it."""
+    import yaml
+    copier = yaml.safe_load((ROOT / "copier.yml").read_text(encoding="utf-8"))
+    expected_h = set(re.findall(r"([a-z_]+):", copier["harnesses"]["default"]))
+    expected_m = set(re.findall(r"([a-z_]+):", copier["modules"]["default"]))
+    answers = (ROOT / "template/.copier-answers.yml.jinja").read_text(encoding="utf-8")
+    h_line = next(ln for ln in answers.splitlines() if ln.startswith("harnesses:"))
+    m_line = next(ln for ln in answers.splitlines() if ln.startswith("modules:"))
+    got_h = set(re.findall(r"harnesses\.([a-z_]+)", h_line))
+    got_m = set(re.findall(r"modules\.([a-z_]+)", m_line))
+    assert got_h == expected_h, f"harnesses mismatch: missing {sorted(expected_h - got_h)}"
+    assert got_m == expected_m, f"modules mismatch: missing {sorted(expected_m - got_m)}"
+
