@@ -844,7 +844,7 @@ def _run_dispatch_action(root: Path, sub_argv: list[str], timeout: float,
     }
 
 
-_HTML_PAGE = """<!DOCTYPE html>
+_HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />

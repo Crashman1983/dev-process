@@ -10,6 +10,16 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.114.1 — Fix JavaScript syntax error in `tower_ui.py` HTML page · 2026-11-30
+
+**Why.** `_HTML_PAGE` in `scripts/process/tower_ui.py` (introduced in `v2.108.0`) was a regular triple-quoted Python string rather than a raw string (`r"""..."""`), so `split("\n")` inside the embedded `<script>` expanded into a literal newline — causing a browser `SyntaxError` that prevented the page from loading any data even though HTTP 200 was returned.
+
+**What changes.**
+- [recommended] **Raw string for `_HTML_PAGE` & JS syntax regression test (`scripts/process/tower_ui.py`, `tests/test_tower_ui.py`):** changes `_HTML_PAGE` to a raw string (`r"""<!DOCTYPE html>`) so all JavaScript escape sequences stay intact, and adds a regression test that checks literal escape preservation and runs `node --check` over the embedded `<script>` block.
+
+**Update.**
+- Plain update (`migration: false`).
+
 ## v2.114.0 — Antigravity CLI (`agy`) harness & Gemini 4 worker/review support · 2026-11-30
 
 **Why.** Teams running `dev-process` across Claude Code, Codex, and Google Antigravity CLI (`agy`) needed Antigravity as a first-class harness — both as an interactive steward/worker session reading `AGENTS.md` + native `.agents/skills/*/SKILL.md` slash commands and as a dispatched worker/reviewer running Gemini 4 models (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`).

@@ -9,6 +9,16 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.114.1 — JavaScript-Syntaxfehler in der `tower_ui.py`-HTML-Seite behoben · 2026-11-30
+
+**Warum.** `_HTML_PAGE` in `scripts/process/tower_ui.py` (eingeführt in `v2.108.0`) war ein normaler Python-Multiline-String statt eines Raw-Strings (`r"""..."""`), wodurch `split("\n")` im eingebetteten `<script>` zu einem echten Zeilenumbruch wurde — ein Browser-`SyntaxError`, der trotz HTTP 200 verhinderte, dass die Seite Daten lädt.
+
+**Was sich ändert.**
+- [recommended] **Raw-String für `_HTML_PAGE` & JS-Syntax-Regressionstest (`scripts/process/tower_ui.py`, `tests/test_tower_ui.py`):** stellt `_HTML_PAGE` auf einen Raw-String (`r"""<!DOCTYPE html>`) um, damit alle JavaScript-Escapes erhalten bleiben, und ergänzt einen Regressionstest, der das Escape prüft und den eingebetteten `<script>`-Block per `node --check` validiert.
+
+**Update.**
+- Reines Update (`migration: false`).
+
 ## v2.114.0 — Antigravity-CLI-Harness (`agy`) & Gemini-4-Worker-/Review-Unterstützung · 2026-11-30
 
 **Warum.** Teams, die `dev-process` neben Claude Code und Codex auch mit der Google Antigravity CLI (`agy`) nutzen, brauchten Antigravity als vollwertiges Harness — sowohl für interaktive Steward-/Worker-Sitzungen mit `AGENTS.md` + nativen `.agents/skills/*/SKILL.md`-Slash-Commands als auch für dispatched Worker und Cross-Model-Reviews auf Gemini-4-Modellen (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`).
