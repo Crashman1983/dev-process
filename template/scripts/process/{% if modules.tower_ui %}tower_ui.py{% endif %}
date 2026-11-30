@@ -42,6 +42,7 @@ import check_review as _review  # noqa: E402
 import dispatch as _dispatch  # noqa: E402
 import process_git  # noqa: E402
 import tower as _tower  # noqa: E402
+from process_context import _scope  # noqa: E402
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -345,11 +346,43 @@ def _extract_tasks_from_file(wroot_resolved: Path, rel: str) -> list[dict[str, A
     return tasks
 
 
-def _worktree_plans_and_tasks(wt_path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    if not wt_path.is_dir():
+def _worktree_plans_and_tasks(
+    wt_path: Path, branch: str | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if not branch or branch in ("detached", "?") or not wt_path.is_dir():
         return [], []
     wroot_resolved = wt_path.resolve()
-    plans = _tower.plans(wt_path)
+    spec_issues: dict[str, int | None] = {}
+    specs = wt_path / _tower.SPECS_DIR
+    for fdir in sorted(specs.iterdir()) if specs.is_dir() else []:
+        if not fdir.is_dir():
+            continue
+        try:
+            # Keep spec metadata inside the same containment boundary as plan tasks.
+            fdir.resolve().relative_to(wroot_resolved)
+            for name in ("spec.md", "plan.md"):
+                (fdir / name).resolve().relative_to(wroot_resolved)
+            spec_issues[fdir.name] = _review.spec_dir_issue(fdir)
+        except (OSError, ValueError):
+            continue
+    scope, spec_leaf = _scope(None, branch, spec_issues)
+    scope_issue = scope["issue"]
+    if scope_issue is None and spec_leaf is None:
+        return [], []
+    plans = []
+    for p in _tower.plans(wt_path):
+        rel = Path(str(p.get("path") or "").replace("\\", "/"))
+        if rel.parts[:1] == (_tower.SPECS_DIR,) and len(rel.parts) == 3:
+            owned = rel.parts[1] == spec_leaf or (
+                scope_issue is not None and spec_issues.get(rel.parts[1]) == scope_issue)
+        elif rel.parent.as_posix() == _tower.PLANS_ACTIVE and not rel.name.startswith("design-"):
+            text = _tower._read_contained_plan(wt_path / rel, wroot_resolved)
+            owned = (scope_issue is not None and text is not None
+                     and scope_issue in _review.declared_issue_numbers(text))
+        else:
+            owned = False
+        if owned:
+            plans.append(p)
     tasks: list[dict[str, Any]] = []
     seen_files: set[str] = set()
     for p in plans:
@@ -588,7 +621,10 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
         raw_rec = None if is_detached else raw_records.get(branch)
 
         wt_path = Path(wt["path"]) if wt.get("path") and not wt.get("missing") else None
-        wt_plans, tasks = _worktree_plans_and_tasks(wt_path) if wt_path else ([], [])
+        wt_plans, tasks = (
+            _worktree_plans_and_tasks(wt_path, None if is_detached else branch)
+            if wt_path else ([], [])
+        )
 
         # Omit the integration branch unless it actively holds a session, plan, or non-done report
         if (not is_detached and integration_branch and branch == integration_branch
@@ -609,6 +645,9 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
 
         items.append({
             "key": key,
+            "group": "worker" if (sess is not None or raw_rec is not None or status in {
+                "prompt", "failed", "blocked", "review-pass", "running", "stale"
+            }) else "worktree",
             "branch": branch,
             "detached": is_detached,
             "issue": issue,
@@ -647,6 +686,7 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
         status, note = _derive_status(sess, rep, b_findings, hold, redact_screen=redact_screen)
         items.append({
             "key": branch,
+            "group": "worker",
             "branch": branch,
             "detached": False,
             "issue": _issue_int(sess.get("issue")) or _issue_int((rep or {}).get("issue")),
@@ -967,10 +1007,17 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 
     <section class="sec">
       <div class="sec-head">
-        <h2 id="items-heading">Active</h2>
+        <h2 id="items-heading">Workers</h2>
         <span id="wip-line" class="xs mono muted"></span>
       </div>
       <div id="items-box" class="box"><div class="empty">Loading…</div></div>
+    </section>
+
+    <section class="sec">
+      <div class="sec-head">
+        <h2 id="worktrees-heading">Worktrees</h2>
+      </div>
+      <div id="worktrees-box" class="box"><div class="empty">Loading…</div></div>
     </section>
 
     <section class="sec">
@@ -1184,13 +1231,18 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 
         // Items
         const items = latest.items || [];
-        document.getElementById("items-heading").textContent = "Active (" + items.length + ")";
-        const itemsBox = document.getElementById("items-box");
-        itemsBox.textContent = "";
-        if (!items.length) {
-          itemsBox.appendChild(el("div", "empty", "No active worktrees or sessions."));
-        } else {
-          for (const it of items) {
+        for (const [group, label, headingId, boxId] of [
+          ["worker", "Workers (", "items-heading", "items-box"],
+          ["worktree", "Worktrees (", "worktrees-heading", "worktrees-box"]
+        ]) {
+          const grouped = items.filter(it => it.group === group);
+          document.getElementById(headingId).textContent = label + grouped.length + ")";
+          const itemsBox = document.getElementById(boxId);
+          itemsBox.textContent = "";
+          if (!grouped.length) {
+            itemsBox.appendChild(el("div", "empty", "None."));
+          }
+          for (const it of grouped) {
             const row = el("div", "item-row");
             const btn = el("button", "item-btn");
             btn.onclick = () => {

@@ -39,17 +39,17 @@ Dazu kommt die Überschrift „Active (N)“. Sie steht über allen Worktrees, a
 
 ## Tasks
 
-- [ ] **T1 — Plan-Zuordnung je Worktree** (`template/scripts/process/{% if modules.tower_ui %}tower_ui.py{% endif %}`)
+- [x] **T1 — Plan-Zuordnung je Worktree** (`template/scripts/process/{% if modules.tower_ui %}tower_ui.py{% endif %}`)
   - `_worktree_plans_and_tasks(wt_path, branch)` filtert `_tower.plans(wt_path)` vor der Task-Extraktion nach der Regel aus der ersten DECISION.
   - Detached oder ohne auflösbaren Branch: `([], [])`.
   - `issue` und `tier` kommen aus dem ersten eigenen Plan. Bleibt die Vorrangfolge Session → Plan → Report, wie sie ist.
   - `plan_paths` enthält nur eigene Pläne.
-- [ ] **T2 — Gruppierung und Überschriften**
+- [x] **T2 — Gruppierung und Überschriften**
   - `group` in jedem Item (Worktree-Schleife und Sessions ohne Worktree).
   - Das JS rendert zwei Abschnitte mit Zähler. Ein leerer Abschnitt zeigt eine neutrale Leerzeile.
   - Die Texte „Active“ und „No active worktrees or sessions.“ verschwinden.
   - Nur `textContent`, wie bisher kein `innerHTML`.
-- [ ] **T3 — Tests** (`tests/test_tower_ui.py`). Sie müssen gegen v2.114.2 fehlschlagen.
+- [x] **T3 — Tests** (`tests/test_tower_ui.py`). Sie müssen gegen v2.114.2 fehlschlagen.
   - **Fremde Pläne:** ein Worktree auf Branch `feat/9-x` ohne eigenen Plan neben 50 fremden aktiven Plänen (Issues 1…50, mit Tasks). Erwartet: `issue is None`, `tier is None`, `tasks_total == 0`, `plan_paths == []`.
   - **Eigener aktiver Plan:** ein Worktree auf `feat/7-y` mit eigenem Plan `issue: #7` neben fremden Plänen. Erwartet: nur dessen Issue, Tier, Tasks und Pfad.
   - **Spec-Branch:** ein Spec-Branch, dessen Leaf einem `specs/<leaf>/` entspricht. Erwartet: Tasks aus dessen `tasks.md`.
