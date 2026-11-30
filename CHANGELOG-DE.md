@@ -14,7 +14,7 @@ English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 **Warum.** `template/.copier-answers.yml.jinja` enthielt noch nur die Harness- und Modul-Keys vor `v2.113.0`, sodass `harnesses.antigravity` und die vier Opt-in-Module (`sim_pool`, `tower_ui`, `optimization`, `inventories`) beim Schreiben von `.copier-answers.yml` still abgeschnitten wurden — spätere `copier update`-/`template_update.py`-Läufe löschten diese Dateien dadurch trotz expliziter Aktivierung.
 
 **Was sich ändert.**
-- [required] **Alle Harness- & Modul-Keys in `.copier-answers.yml` sichern (`template/.copier-answers.yml.jinja`, `tests/test_one_owner.py`):** schreibt `harnesses.antigravity` sowie `modules.{sim_pool, tower_ui, optimization, inventories}` vollständig nach `.copier-answers.yml` zurück und sichert die Parität zwischen `copier.yml` und `template/.copier-answers.yml.jinja` per One-Owner-Test ab.
+- [required] **Alle Harness- & Modul-Keys sichern & anerkennen (`template/.copier-answers.yml.jinja`, `scripts/process/gate_runner.py`, `tests/test_one_owner.py`):** schreibt `harnesses.antigravity` sowie `modules.{sim_pool, tower_ui, optimization, inventories}` vollständig nach `.copier-answers.yml` zurück, registriert sie in `gate_runner.KNOWN_HARNESSES` / `KNOWN_MODULES` und sichert die Parität gegen `copier.yml` per One-Owner-Test ab.
 
 **Update.**
 - Reines Update (`migration: false`). Projekte mit `tower_ui`, `optimization`, `inventories` oder `sim_pool` können die Keys nun einmalig über `--data modules=...` setzen und behalten sie bei allen weiteren `template_update.py`-Läufen dauerhaft.
