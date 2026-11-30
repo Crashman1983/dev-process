@@ -14,7 +14,10 @@ import pytest
 _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
-import _helpers  # noqa: E402
+try:
+    import _helpers  # noqa: E402
+except ModuleNotFoundError:
+    _helpers = None
 
 # a test that loads a gate straight from template/ (test_review._cr) triggers lazy imports
 # later, outside its own guard — a __pycache__ there rides along into every render
@@ -188,11 +191,6 @@ def _rendered_git(_rendered, _cache_root: Path):
     return _get
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _bind_git_cache(_rendered_git):
-    _helpers._GIT_CACHE_FN = _rendered_git
-
-
 @pytest.fixture(scope="session")
 def render_ro(_rendered):
     """Return the cached read-only rendered tree directly (zero copytree).
@@ -204,10 +202,14 @@ def render_ro(_rendered):
 
 
 @pytest.fixture
-def render(_rendered):
+def render(_rendered, _rendered_git):
+    if _helpers is not None:
+        _helpers._GIT_CACHE_FN = _rendered_git
+
     def _f(dst: Path, data: dict, **kwargs) -> Path:
         shutil.copytree(_rendered(False, data, kwargs), dst, dirs_exist_ok=True)
-        _helpers._RENDER_ORIGINS[dst.resolve()] = (False, data, kwargs)
+        if _helpers is not None:
+            _helpers._RENDER_ORIGINS[dst.resolve()] = (False, data, kwargs)
         return dst
 
     return _f
@@ -226,13 +228,16 @@ def render_git(_rendered_git):
 
 
 @pytest.fixture
-def render_raw(_rendered):
+def render_raw(_rendered, _rendered_git):
     """Render passing ONLY the given answers — unlike `render`, no full modules
     dict is injected, so profile-derived module defaults actually apply."""
+    if _helpers is not None:
+        _helpers._GIT_CACHE_FN = _rendered_git
 
     def _f(dst: Path, data: dict, **kwargs) -> Path:
         shutil.copytree(_rendered(True, data, kwargs), dst, dirs_exist_ok=True)
-        _helpers._RENDER_ORIGINS[dst.resolve()] = (True, data, kwargs)
+        if _helpers is not None:
+            _helpers._RENDER_ORIGINS[dst.resolve()] = (True, data, kwargs)
         return dst
 
     return _f
