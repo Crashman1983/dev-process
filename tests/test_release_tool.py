@@ -30,7 +30,7 @@ def test_every_place_the_repository_names_its_version_is_a_location():
     not a release location: bumped by the release, it would claim a check nobody did."""
     out = subprocess.run(["git", "grep", "-n", "-F", CURRENT, "--", ".",
                           ":!CHANGELOG.md", ":!CHANGELOG-DE.md", ":!docs/changelog-archive.md", ":!docs/changelog-archive-DE.md", ":!docs/sbom.cdx.json", ":!docs/SBOM.md", ":!tests/",
-                          ":!docs/OVERVIEW.md", ":!docs/UEBERBLICK.md", ":!NEWS.md", ":!NEWS-DE.md", ":!docs/analysis/"],
+                          ":!NEWS.md", ":!NEWS-DE.md"],
                          cwd=REPO, capture_output=True, text=True).stdout
     files = {line.split(":", 1)[0] for line in out.splitlines()}
     assert files == {path for path, _ in rel.LOCATIONS}, files

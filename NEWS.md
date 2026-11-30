@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.111.0 — Lean agent commands, trimmed process docs & repository housekeeping
+
+Second wave of the `dev-process` simplification pass: trims `/plan`, `/execute`, `/review`, and `/steward` by ~75 % into concise checklists that point to single-owner rules in `docs/process/`, tightens core process docs by ~650 lines without removing any contracts or section headings, consolidates `tests/test_core_docs.py`, archives pre-`v2.90` changelogs, and cleans 104 closed analysis files and stale `v2.69` overviews out of the template repository.
+
 ## v2.110.0 — Fast CI test harness, shared git/render caching & Spec Kit lint cleanup
 
 First wave of the `dev-process` simplification pass: fixes six `F541` lint defects in `scripts/process/check_speckit.py` (now covered together with `sbom` in rendered-script linting) and overhauls the template repository's test harness with a cross-worker shared Copier/git cache, in-process validation and `worksteal` parallelism so subsequent cleanup waves verify in minutes instead of ~20–24 minutes.

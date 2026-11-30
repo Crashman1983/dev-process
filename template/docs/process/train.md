@@ -257,275 +257,56 @@ planning section as one JSON line on stderr.
    A run that left anything git sees in the worktree (a snapshot baseline
    it generated, a rewritten lockfile) gets the rebuilt tree instead: the
    retry would pass on that residue — keep the suite's own output
-   gitignored. Downstream a deterministic red paid a second 24-minute suite
-   before the drop. Red
-   twice: the base itself is checked once (a red main blames nobody and
-   aborts; its gates always run, its suite only when no earlier train saw
-   it green on that very tree, `green-suites` in the train's directory —
-   and before the first passenger would be blamed it runs anyway: main can
-   turn red outside the tree),
-   then a bisection over boarding-order prefixes names the first
-   offender; it is dropped, gets a `blocked` report (its worker's word to
-   fix it; the train's own `blocked` holds nothing), and the rest is
-   rebuilt. A suite that does not exist on a tree — a passenger introduces
-   it — makes that tree *not comparable*, never red: the base is not called
-   red, a prefix is not blamed. A combined tree that reads undefined has the
-   base checked: a base that HAS the suite makes it a passenger's removal
-   (a deleted make target, a broken script) — red, and the search blames
-   whoever loses it; a base without it aborts ("fix the suite command":
-   `merge_suite`, or `--suite` where none is configured). One rule
-   decides (`decide()` in `train.py`, one table row per case), first row
-   that applies: exit 0 is green; any make call of the suite failing on a
-   defined target (`*** [file:N: target] Error n`, also run into output
-   without a final newline, or make's "Waiting for unfinished jobs") is
-   red, even when a later call finds no rule; a missing prerequisite
-   (`…, needed by …`) or a missing include is red; the suite's own entry
-   file missing from the tree is undefined — the script it starts with
-   (run by its path, or by `sh`, `bash`, `python3`, `uv run`, also
-   behind `timeout`, `nice`, `env`, `exec`, `command`), make's `-C dir` or
-   `-f file`, or a `cd dir &&` in front — when the command is one `&&`
-   chain; every `No rule to make target` stop naming a target the suite
-   command itself names (exit 2) is undefined; exit 127 is undefined only
-   when the train's shell did not find a command of the suite's own `&&`
-   chain that is no file in the tree (a script that is there but broken —
-   CRLF line ends, a missing interpreter — is red); a tool missing inside
-   the suite is red; anything else is red. Only the suite's own make level
-   counts (`make:` run bare, `make[1]:` under `make train`). Read red on
-   purpose: a translated make (run the train with `LC_ALL=C`), output
-   redirected away from the train (`make test > log`), a target spelled
-   through the shell (`make test-${X}`), a missing file behind `;` or `||`
-   (an earlier failure may hide there), `python -m pytest tests/new` (the
-   path is the tool's argument, not the suite's file). `make nope test`
-   stops before `test` runs and reads undefined; a pipe hides the exit
-   code (`make test | tee log` is green when `tee` is). Every red verdict logs the load average — a timeout under
-   load 10 on 6 CPUs is a different finding from a broken test. A run that
-   marked itself aborted is neither red nor undefined (see "Red, undefined,
-   aborted" below). A
-   candidate dropped for a merge conflict is reported `blocked` too, with
-   "rebase" as the reason; like the offender's, that report holds nothing.
-4. Green: a suite run that left the worktree as it found it writes the
-   `merge` certificate of that tree (`certificate.py`), so the push to main
-   runs no suite again; a run that wrote into the tree certifies nothing.
-   With `--push` the train is pushed as the integration branch
-   *first* (a rejected push — branch protection, a race, the local
-   pre-push hook — leaves local main untouched and keeps the train branch;
-   the message says which of them refused and quotes its reasons); then local main
-   fast-forwards. Local main carrying commits that are not on origin
-   refuses to depart. The worktree of each merged branch is removed
-   (each carries its own venv/node_modules; downstream, 111 left behind
-   filled the disk) unless it holds an uncommitted change, an untracked
-   file git does not ignore (an uncommitted journal shard), an ignored
-   file that is no regenerable environment or cache (`.env`, a note in
-   `.git/info/exclude`), another worktree nested inside it, a live
-   dispatch session or a lock, or its branch has no commits of its own —
-   the train names each one it kept and why,
-   and a failed removal is a note, never a failed train; `dispatch.py`
-   owns that verdict, `tidy.py` asks the same. Immediately before removal,
-   dispatch rechecks the full keep policy against the caller's integration
-   base, with fresh worktree and session records. External writes during
-   Git's deletion remain a non-atomic boundary; stop external writers before
-   cleanup when that matters. Merged branches are deleted (`--keep-branches`
-   keeps them; a branch checked out elsewhere is kept, locally and on
-   origin, and said so); every merged worker gets a `done` report;
-   `--deploy` runs once. A failed deploy leaves the merge standing and
-   says so.
+   gitignored. Red twice: the base is checked once (a red main blames nobody
+   and aborts; its suite runs fresh before blaming a passenger), then bisection
+   over boarding-order prefixes drops the first offender (with a `blocked`
+   report) and rebuilds the rest. A suite that does not exist on a tree reads
+   *undefined* (not comparable; if present on base, a passenger broke it ->
+   red); exit 0 is green; `train.py:decide()` classifies red vs. undefined vs.
+   aborted (run with `LC_ALL=C` for GNU make; every red logs load average).
+   Conflicting candidates are dropped with a `blocked` (`rebase`) report.
+4. Green: a clean worktree run writes the `merge` certificate
+   (`certificate.py`) so the push skips re-running the suite. With `--push`,
+   the train pushes to the integration branch first, then fast-forwards local
+   main (refusing if local main has unpushed commits). Merged worktrees are
+   removed via `dispatch.py` unless protected by uncommitted/untracked/kept
+   ignored files (e.g. `.env`), nested worktrees, live sessions, or locks;
+   merged branches are deleted (`--keep-branches` keeps them), workers get
+   `done` reports, and `--deploy` runs once.
 
-Run from the root worktree on the integration branch with a clean tree.
-The log lives in the clone's git common dir (`process-train/<stamp>.log`).
-Each run ends with its phase times — plan, preboard, preflight, gates, suite,
-retry, bisect, push, deploy, abort_wait — in the log and as one line of
-`<git-common-dir>/process-train/phases.jsonl`; `process_kpis.py train-phases` reads the
-median and maximum per phase, so a slow merge names its slow phase. A run
-that holds or has nothing to do writes no line; it prints its planning time.
-
-**The red path, measured (#378).** The line also carries `rounds`, one entry
-per round: the first, and one more after each drop. Each entry has:
-- `red_path`, how the round ended: `green`, `flaky`, `gate-flaky`,
-  `base-red`, `undefined`, `dropped:<branch>`, `none-survived`, `conflicts`,
-  `environment`, `suite-aborted` (a suite run aborted and nobody could be
-  blamed), `lane-held` (the train could not take lane `full`; nothing ran,
-  nobody blamed), `disk-full` (a disk the train writes to had less than its
-  floor free; nobody blamed — the round's `disk_full` names it, see "A full disk"),
-  `push-rejected` or `aborted` (the train itself crashed or was interrupted).
-- `runs`, every run of the round by kind (`first`, `retry_gates`,
-  `retry_failed`, `retry_full`, `base`, `probe`, `retry_abort`), each with
-  its count, its build-and-gates seconds and its suite seconds kept apart.
-- `aborts`, only where a suite run aborted: one entry per aborted run (see
-  "Red, undefined, aborted").
-
-With `red_ids` configured (`testing.md`, "Red tests"), the entry also holds
-`red_tests`, read from pytest's own `lastfailed` after a suite-red first
-run, before anything else runs. It lists the red stages and, per red test,
-whether it already existed on the base. `true` means the test file is
-unchanged between the base and the board and defines the test itself. `false` means the file, or the
-test function, is new. `unknown` covers the rest.
-
-`train-phases` sorts the rounds into three classes, flake rounds apart from
-offender rounds:
-- **capable:** every red stage named red tests, and all of them existed on
-  the base;
-- **not capable:** a red test is new;
-- **undetermined:** anything else.
-
-Only an offender round can be capable of a subset base and bisect. A flake
-round needs no more than readable ids. The suite time saved this way is an
-upper bound, because the cost of a subset run (start, collection) is not
-measured yet. Reading the decision needs more than the default window
-(`--runs`).
-
-The train decides nothing from these fields. They are the data the subset
-run waits for: four plan rounds of dev-process #378 left its saving unproven.
+Run from the root worktree on the integration branch with a clean tree. Logs
+live in `<git-common-dir>/process-train/<stamp>.log` with per-phase timings
+appended to `phases.jsonl` (`process_kpis.py train-phases`, including per-round
+`red_path`, `runs`, `aborts`, and optional `red_ids` from pytest `lastfailed`).
 
 ## Red, undefined, aborted
 
-A suite run says one of four things (v2.95):
-- **green** — exit 0, always, a marker line included;
-- **red** — a finding about the tree: the search may blame a passenger;
-- **undefined** — the suite does not exist on that tree (above): not
-  comparable; against a base that has the suite, a passenger removed it —
-  red;
-- **aborted** — the run measured nothing (a load timeout, a lane that stayed
-  held). It is no verdict: the train never merges, blames, remembers or
-  certifies on it.
+A suite run returns one of four outcomes: **green** (exit 0), **red** (tree
+defect; may blame a passenger), **undefined** (suite missing on tree), or
+**aborted** (unmeasured environment failure — never merges, blames, or
+certifies).
 
-Downstream, a nested run's 10-second budget ran out under load 8.2 on a
-green base, and the search for its "offender" took almost three hours.
+**Abort contract (`PROCESS_SUITE_ABORT`):** before each suite run, the train
+creates a fresh empty marker file in `PROCESS_SUITE_ABORT`. Tools stopping for
+external reasons (load watchdog, `lane.give_up`, nested timeout, full disk)
+append one `<kind> <subject> <details>` line (append-only, no create) and exit
+non-zero; top-level exit `75` (`EX_TEMPFAIL`) also signals an abort. Nested
+test runs and tests that intentionally provoke aborts must unset
+`PROCESS_SUITE_ABORT` in their test environment.
 
-**The marker, a contract for project tools.** Before every suite run —
-first run, retries, base, probes, `--retry`, preboard probes — the train
-makes a fresh, empty file and names it in `PROCESS_SUITE_ABORT`:
-`<git-common-dir>/process-train/suite-abort/<stamp>-<pid>.<n>`, one per run,
-removed after it (a killed train's markers go with the next train's cleanup
-once they are a day old). A tool that stops the run for a reason outside the
-tree appends one line:
-- `<kind> <subject> <details>`, e.g. `lane-busy <lane> dir=<lane directory>
-  <holder>` (what `lane.give_up` writes for a caller that stops after its
-  wait ran out — `testing.md`, "Unmeasurable is not red"), `watchdog
-  <nodeid> <timeout> <load>`, `nested-timeout <nodeid> <budget>`;
-- in one write, opened append-only **without** creating the file and
-  without blocking (`O_APPEND`, no `O_CREAT`, `O_NONBLOCK`): a writer that
-  outlives its run marks nothing;
-- the run still exits non-zero.
+**Retry rule:** an aborted run waits until host load drops below CPU count (or
+600 s) and retries once (`abort_wait`). If it aborts again, the train runs a
+fresh base check: green base -> one final retry (a third abort counts red);
+red base -> `base-red`; aborted base -> `suite-aborted` (`environment`).
 
-The train reads only that path, without following a link, at most 64 KiB
-and 50 lines; a line is cut at 500 characters and its control characters
-become spaces; the first line is the reason. A `lane-busy` line counts only
-when its `dir=` names the train's own lane directory (`PROCESS_LANE_DIR`
-of the run, which the train sets absolute while it holds `full`, else the
-lane configuration of the train's checkout, never the staging worktree's)
-or when it has none (an older template, a project's own script): a test
-that gives up a lane in a directory of its own says nothing about the
-host's load (#448). `disk-full` lines always count. Without a marker, exit 75
-(`EX_TEMPFAIL`) of the suite command itself is an abort too. Under make a
-recipe's 75 becomes make's 2, and only the marker tells. The variable
-reaches suite runs only: gates, preflight, deploy, git and the push never
-see it, even when the train's parent carries it. **Nested runs, and tests
-that cause an abort on purpose, run without the variable.** A nested pytest
-would otherwise write its own watchdog into the outer marker. A test that
-provokes a busy lane with the variable passed on aborts every train it runs
-in: each red then costs about three times as much, and a red main ends
-`suite-aborted` instead of `base-red`.
-
-**The rule.** An aborted run is repeated once (`ABORT_RETRIES`), after the
-host's one-minute load fell below its CPUs or 600 s passed (`ABORT_WAIT_S`;
-without a load average or a CPU count nothing waits, and the log says so).
-The repeat (`retry_abort`) has the aborted run's features: a fresh base
-stays fresh, the real base before the first blame stays without the memo.
-A green or red repeat replaces the unmeasured run and counts as it would —
-a first run red on its repeat still gets the retry plan above, once. If the
-repeat aborts too:
-- the aborted run was the base, or the base has no suite (a passenger
-  brings it): the run stops `suite-aborted` — nothing tells a hang from
-  the load;
-- otherwise the base runs **fresh** (neither this train's greens nor the
-  memo), repeated the same way once:
-  - green: the aborted run runs **once more**, after the wait. Green or red,
-    that run stands as the run of this place — a load or a held lane that
-    ended between the repeat and the base blames nobody. Only if it aborts
-    again it counts **red** — a passenger's test hangs every time, and the
-    search goes on. At the first run the repeat was then the flake run: no
-    second retry, and `--retry` never runs on the base's tree;
-  - red: main is red — `base-red`, nobody blamed;
-  - aborted: `suite-aborted`.
-
-`suite-aborted` ends the run as `environment`: nobody blamed, nothing
-merged. Passengers dropped for a real red in earlier rounds of the same
-train are reported, as on every environment stop and a red base; one that
-only conflicted is not. A repeat after `gates`
-or `--retry` rebuilds the tree and runs the whole suite; a green there after
-red gates is still a gate flake. A preboard probe that aborts is not
-repeated: it boards, not pre-checked, and is never dropped. One place costs
-at most a repeat, a fresh base and its repeat, the run once more, and three
-times the wait.
-
-The wait is the phase `abort_wait`. Each round's `aborts` lists every aborted
-run: `reason` (the marker's first line), `wait_s` (the wait before its
-repeat) and `ended` (`load`, `budget`, `unread`, `disk-full` when nothing
-waited because the disk was full, or null when nothing was repeated after
-it); a round that ends green keeps them. `train-phases` counts
-`suite-aborted`, `lane-held` and `disk-full` apart from the preflight and names the line the
-latest one stopped on, with the number of trains in a row that ended on
-the same kind and subject (its first two words: `lane-busy full`,
-`watchdog <nodeid>`, `disk-full <path>`; pids, times, loads and percentages
-vary) — a test, a lane or a disk that stops every train shows there.
-
-**A full disk (v2.98, v2.103).** The train checks the disks it writes to — the one
-holding its worktrees, measured at the nearest directory that exists (before
-the first train there is no `<root>-train`), and the temp dir's (`TMPDIR`,
-`TEMP`, `TMP`, else `/tmp`: read as the suite's children read it, never
-test-written, so a full one is not swapped for another) — against two
-bounds: the floor `PROCESS_DISK_FLOOR_GB` (2 GiB free by default, GiB =
-2^30 bytes, as `df -h` counts; 0 turns it off) and the limit
-`PROCESS_DISK_LIMIT_PCT` (90 % used by default). `dispatch.py start` refuses
-below the same floor and warns at the same limit:
-- before every build, once the old tree is gone and before `worktree add`
-  and the merges, and again where git fails in them;
-- before every judge, ahead of the preflight and the gates;
-- before every suite run: the first run, the repeats, the base, the probes,
-  the `--retry` run and the gates retry in the same tree, the preboard
-  probes and the preflight that confirms the preboard's base;
-- before the push and the final `merge --ff-only`, on the root's disk.
-
-A disk at or over the limit with room is a warning, nothing more (#446): once
-per disk and run, on stderr and in the train's log, it names the disk, its
-use and free GiB, which of the tree and the temp dir are on it and what to
-clear there; the train goes on. A disk under the floor there was not filled
-by anyone of this run: the train halts, `result="environment"`,
-`red_path="disk-full"`, the line `disk-full <path> <use>% <free> GiB free`
-in the round's `disk_full`. Nobody is blamed, nothing merged; passengers
-dropped for a real red in an earlier round are reported. A full disk never
-reads as a merge conflict, a crash (`aborted`) or a red main.
-
-While a suite run lasts, a thread samples the free space of both disks every
-10 s and keeps the lowest reading; it stops nothing, and it ends with the
-run, a killed one too. A suite run that ends red (or undefined) and whose
-disk was under the floor after it or at its lowest during it measured
-nothing: an abort, its reason `disk-full <path> <use>% <free> GiB free`,
-read by the train itself (on a full disk no marker file can be written).
-The output is never searched for `No space left on device`: a suite prints
-its tests' source lines, and a red run that only quotes the error stays
-red. A refused `dispatch.py start` inside a suite run appends the same line
-to the marker.
-Its repeat waits for no load (a full disk is not emptied by waiting) and
-rebuilds at once; the check before it decides. Still full: `disk-full`. Free:
-the run goes, and a rebuilt tree that fills the disk again counts **red**
-without a fresh base — no base fills a disk, it carries no passenger — and
-the search finds the passenger whose tests fill it, also where the base has
-no suite. Only a run and its repeat that both end `disk-full` count so; one
-`disk-full` beside a load abort asks the fresh base, as v2.95. The base itself aborting
-that way twice stays `suite-aborted`. A suite that fills the disk and cleans
-up between two samples stays red: nothing was measured under the floor.
-
-The price, chosen: a passenger that leaves files outside its tree (in
-`/tmp`) is not blamed. The train halts `disk-full` and names the disk, which
-of its tree and the temp dir are on it, and what to clear there: old test
-basetemps under the temp dir (`pytest-of-*` and other runs' leftovers —
-`tidy.py` does not touch them) and the merged worktrees with their
-environments (`tidy.py --apply`); `train-phases` shows a series. A limit
-that is no percentage in (0, 100], or a floor that is no number >= 0, is a
-note in the log and on stderr, once per run, and the train checks against
-the default (90 %, 2 GiB; `dispatch.py start` refuses on it). A project's
-`--preflight` may still check the disk.
+**Full disk guard:** the train and `dispatch.py start` check worktree and temp
+disks against `PROCESS_DISK_FLOOR_GB` (default `2` GiB free; `0` disables) and
+`PROCESS_DISK_LIMIT_PCT` (default `90%` used). Over the percentage limit with
+free room logs a warning; below the floor halts cleanly as `environment` /
+`disk-full` (nobody blamed). While a suite runs, a background sampler tracks
+minimum free space so a run that fails on a full disk counts as `disk-full`
+abort, immediately rebuilds once without load wait, and blames a passenger only
+if the rebuilt tree fills the disk again.
 
 ## Who pushes to main — the merge route
 

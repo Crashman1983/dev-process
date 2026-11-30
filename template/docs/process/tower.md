@@ -127,139 +127,42 @@ the template splits into; the prompt is one argv element, and it begins
 with the phase's slash command so the command file owns the steps).
 Between phases the artifacts carry the state: the plan and its
 `## Decisions` ledger from plan to execute, the bundle from execute to
-review. Two runners: `detached` starts the argv headless (output to a
-log); `tmux` starts it as a window of one tmux session (`tmux_session`)
-a human can open — interactive, visible, stoppable. The tmux window runs
-a non-interactive `sh` that `exec`s the argv with exact POSIX quoting (no
-aliases, no rc files), keeps the last screen when the worker exits, and
-pipes the output to the log; liveness is the pane's own state, never a
-shell pid. `dispatch.py list` shows state and each worker's last line
-(the live screen for a tmux worker — a TUI's log is escape codes),
-`dispatch.py log <branch>` more of it, `dispatch.py say <branch> "…"`
-types a line into a tmux worker (the owner's answer to a question, a
-redirect) and checks that it left the input line — a busy worker leaves
-typed text sitting there, so `say` presses Enter again and exits non-zero,
-naming the branch, when the text still has not gone; an input line it
-cannot read after Enter (no `say_prompt` match) is no success either —
-exit 6. `say` types only into an input line it can read and
-that is empty: one screen before typing answers both — a dialog is exit 5,
-an unreadable line exit 6 (nothing typed; set `say_prompt`), a line that
-already holds text exit 7 (nothing typed). Before Enter it reads the line
-once more; unreadable there, it clears what it typed (`C-u`) and exits 6
-without Enter. Without `say_prompt` the input line is a `>` prompt, maybe
-boxed, or the Claude Code TUI's `❯` — never a dialog's numbered `❯ 1. Yes`.
-`dispatch.py stop <branch>` stops only what dispatch started,
-only when the recorded process is still the recorded one (pid and start
-time), and refuses while the worktree has uncommitted or untracked work
-(a plan not committed dies with the process). It reports the stopped
-session `idle` — unless the session's own final report already ended its
-phase (`review-pass`, `planned`, `done` …): that report stays, so a
-stopped finished review still boards the train. `max_workers` caps live
-sessions per host (one whose phase is over by its own final report — a
-plan's `planned`, a review's verdict — holds no slot; one that cannot be
-told does); a held `full` or `scoped` lane blocks no start (a session's own test runs queue on the lane, the session does not), an unknown held lane counts as no free CPU and blocks every phase, and a remote phase sees neither cap nor lane. A local start
-also refuses while the filesystem holding the worktrees has less than
-2 GiB free (`PROCESS_DISK_FLOOR_GB`), naming the free space and
-`python3 scripts/process/tidy.py --apply` — each worktree carries its own
-environments, and merged ones are removed by the train and by tidy; at or
-above 90% use (`PROCESS_DISK_LIMIT_PCT`) with room it starts and warns. The
-train halts below the same floor, blaming nobody, and warns at the same
-limit (`train.md`, "A full disk"). Both runners strip
-the steward's own `CLAUDECODE`/`CLAUDE_CODE_*` variables from the
-worker's environment: a worker is a session of its own. Local workers
-start under `nice` (policy `worker_nice`, default 10, 0 = off): the merge
-train's suite keeps its CPU while workers test, instead of a pause for
-every worker.
+review. Two runners: `detached` starts headless (output to log); `tmux` starts
+a visible window under `tmux_session` (`dispatch.py list` shows state and last
+line, `dispatch.py log <branch>` shows more, `dispatch.py say <branch> "…"`
+types into an idle prompt and exits non-zero if blocked or unreadable,
+`dispatch.py stop <branch>` stops only verified dispatch-owned processes and
+refuses dirty worktrees). `max_workers` caps live sessions per host (sessions
+that already reported their final phase hold no slot); held `full`/`scoped`
+test lanes do not block starts (unknown held lanes do). Local starts refuse
+below `PROCESS_DISK_FLOOR_GB` (2 GiB free) and warn at `PROCESS_DISK_LIMIT_PCT`
+(90% used; see `train.md`), strip `CLAUDECODE`/`CLAUDE_CODE_*`, and run under
+`worker_nice` (default 10).
 
 **Effort per cell.** A policy cell is a model id or `{"model": …,
-"effort": "minimal|low|medium|high|xhigh|max", "command": …}` — the
-template runs the Tier 3 review on Opus at `xhigh`. `{effort}` in `command` is substituted like
-`{model}`; for a cell without an effort the argv element carrying it is
-dropped and the harness default applies. A cell whose effort its command
-cannot carry (no `{effort}`) refuses the start and is flagged by
-`dispatch.py policy`: an effort is never silently ignored. Workers get
-`PROCESS_EFFORT`, reports record it, and `process_kpis.py models` keeps
-`model (effort)` as a cell of its own. A cell's own `command` (with
-`{model}` and `{prompt}`) wins over `phases.<phase>.command` and
-`command`; runner and host stay the phase's. Another family for the Tier 3
-review is a local cell, e.g. `{"model": "<codex model>", "effort": "xhigh",
-"command": "codex exec --model {model} -c model_reasoning_effort={effort}
---sandbox read-only {prompt}"}` (a cell is an argv, no shell: dispatch's
-detached runner closes the worker's stdin itself; a tmux cell that starts
-`codex exec` needs a wrapper script that redirects stdin from `/dev/null`,
-or Codex waits for input — downstream, two hours) — the review attestation is then
-`cross-model`; the default Opus review is `single-family`
-(`verification-independence.md`). The model has one owner: `start`
-refuses while the phase's command file declares `model:` or `effort:` in
-its frontmatter — read as the worker sees it (an existing worktree's
-working copy, else the branch, else the integration ref), and refused too
-when that copy is unreadable, its frontmatter's end is ambiguous (Claude
-Code ends it at the first `---`, which must be a `---` line), or it
-carries model/effort in any form but a plain top-level `key: value` line
-(`model: inherit` is fine) — and where the policy names `transcripts` the tower
-reports `model-drift` when a dispatched session's own assistant messages
-show another model than the dispatched one.
+"effort": "minimal|low|medium|high|xhigh|max", "command": …}` (`{effort}`
+must appear in `command` when set; dropped otherwise). Workers receive
+`PROCESS_EFFORT`, and `process_kpis.py models` tracks `model (effort)`. The
+model has one owner: `start` refuses if the phase's command file declares
+`model:` or `effort:` in frontmatter (`model: inherit` is allowed), and the
+tower flags `model-drift` when transcripts show a different model.
 
-A local cell whose command is not `claude` (a Codex cell in this policy) has
-no live channel and no attest step: `start` omits `decision_channel` from its
-prompt and says so, and a review prompt asks for the verdict and findings as
-report text in the output — no attest.py, no git; the steward attests with
-`--model <cell model>` from that output (`dispatch.py log`). Such a cell runs
-on the plain runner, unsupervised; for a Codex review that attests end to
-end, use the Codex variant below.
+**Codex workers (`--harness codex`).** Requires an installed, logged-in Codex
+CLI (`codex exec` + `codex app-server --stdio`) and uses
+`docs/process/model-policy.codex.json` (+ `model-policy.codex.local.json`).
+`--harness codex` propagates through `queue` and `chain` except across review
+boundaries (so reviewer and implementer stay on separate families). A supervisor
+(`scripts/process/_dispatch_codex.py`) enforces timeouts (`review_timeout_minutes`
+15, `timeout_minutes` 120), schema validation (one retry), and receipts;
+reviews run read-only on a fresh bundle.
 
-**Codex workers (`--harness codex`).** Prerequisite: an installed, logged-in
-Codex CLI on the host (the template's system requirements: `codex exec`
-with `--output-schema` and `-o`, `codex app-server --stdio`, the OpenAI
-provider without profile or own endpoint). `start`, `queue add` and
-`policy` take `--harness codex`; the choice travels through the queue and
-the chain — never across a review: the phase on the other side of a review
-(the fix round after a Codex review, the review of a Codex execute) takes
-the default harness, so reviewer and implementer stay apart. Queue it with
-`--harness codex` by hand where both sides should be Codex. The variant is `docs/process/model-policy.codex.json`, the
-project's values (model ids, time limits, `context_sources`) are
-`model-policy.codex.local.json` laid over it — never the Claude overlay. It
-is complete (every phase at every tier), detached, without channel or
-`CLAUDE*` environment, and every model in it needs a class in
-`review_evidence`. Before every start the CLI's model catalog is asked
-(login, provider, model, effort); a model it does not list is refused with
-the ones it does — never substituted. `--dry-run` is an unverified preview.
-
-A run belongs to a supervisor (`scripts/process/_dispatch_codex.py`): stdin
-closed, its own process group, a deadline (`review_timeout_minutes`, default
-15; `timeout_minutes`, default 120) that interrupts and reaps it, and
-receipts in the dispatch records — `list` shows running, completed, failed,
-interrupted or unknown (gone without a receipt); an ended run holds no
-slot; `stop` signals only the verified supervisor and keeps the receipts.
-A review gets a fresh bundle (a plan review: the due plan by name; more
-than one due plan is refused — one run per plan), a JSON schema (verdict,
-findings in the FINDING grammar, a line per acceptance criterion, and —
-where the diff touches gate code — the refute attempts) and runs read-only.
-An empty or off-schema result runs once more, then the run failed.
-
-`dispatch.py handoff <branch>` then does in one step what a Claude reviewer
-does itself: it checks the receipts, the schema and the digests against the
-bundle and the worktree's HEAD, derives the independence (`cross-model` only
-when the implementer's measured model is of another family, else
-`single-family`; `--implementer <model>` names it when no report does),
-writes the review report, runs `attest.py --dry-run` and then the attest
-commit — attest.py from this checkout, with the worktree as its root — and
-pushes the branch through the pre-push hook. At Tier 2 the reviewer's refute
-rides its report; at Tier 3 gate code needs a separate run's REFUTE line in
-the plan first (`refute.md`). A refused dry run leaves the worktree as it
-was, reports `blocked` with attest's reasons and stays re-runnable: append
-what attest asked for to the plan (uncommitted) and hand off again — the
-plan then rides the attest. An attested run is never attested twice.
-
-**Without Codex.** When the catalog check refuses, or a run fails or
-returns no valid result, dispatch records a line with an id in
-`<records>/codex/unavailable.jsonl` and prints the way out: start the
-review with `--harness claude` on the tier's review cell, commit `skipped
-cross-model work=<id>: codex unavailable <row-id> — <reason>` (a plan
-review: `work=<id>-plan`), and attest that pass `single-family`. The tower
-reports `codex-skip-unmatched` for such a skip whose row this host never
-recorded, and `codex-block-overridden` when one family's block on a head is
-followed by another family's pass on the same head.
+`dispatch.py handoff <branch>` verifies receipts/digests, derives independence
+(`cross-model` vs. `single-family`; `--implementer <model>` when no report
+exists), writes the review report, runs `attest.py --dry-run` + `--commit`,
+and pushes the branch. If Codex is unavailable or fails, dispatch logs a row
+in `<records>/codex/unavailable.jsonl` so you can fall back to
+`--harness claude` with `skipped cross-model work=<id>: codex unavailable <row-id> — <reason>`
+(tower flags `codex-skip-unmatched` and `codex-block-overridden`).
 
 **Model by task class.** A task line may carry a class as a bracket token
 after its id, beside `[P]` and `[US1]`: `[mechanical]` (zero-context, exact

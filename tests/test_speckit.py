@@ -120,7 +120,7 @@ def test_tasks_template_teaches_one_task_per_behaviour(render, tmp_path):
             in tasks_ovr)
     assert "One atomic commit per task" not in tasks_ovr  # test + impl may be two commits (/plan)
     plan = (out / ".claude/commands/plan.md").read_text()
-    assert "one task = one behaviour, test AND implementation" in plan  # same rule, one source
+    assert "one task = one behaviour, test and implementation" in plan.lower()  # same rule, one source
 
 
 

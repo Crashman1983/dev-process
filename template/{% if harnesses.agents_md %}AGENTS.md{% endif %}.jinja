@@ -61,25 +61,4 @@ Active optional modules — read the module doc for the area you touch:
 
 ## Steward channel
 
-When acting as steward, read the resolved `decision_channel` using
-`uv run scripts/process/dispatch.py policy`. Send instructions and receive
-worker events there; the tower and reports remain the source of truth.
-On start or restart, notify each live, remote or unknown worker once that
-the steward is back and events go there. Without a channel, use reports only.
-Watch with `uv run scripts/process/tower.py --wait --states
-planned,pushed,blocked,review-pass,done,stale,prompt` in the background; a `stale`
-record is a live worker silent past the policy's `stale_minutes` — read
-`dispatch.py log <branch>`, then nudge it or stop it; a `prompt` record is a
-tmux worker at a permission prompt — approve it there or allowlist the command.
-The protocol is in `docs/process/tower.md`.
-The steward also steers the process's improvement trials (daily:
-`uv run scripts/process/optimize.py status`, then
-`uv run scripts/process/gate_modes.py sentinel` — commit and merge any
-restore it writes at once), runs `docs/process/improvement-weekly.md` once
-a week (it ends with rendering `NEWS.md`, `docs/process/news.md`) and has a
-fresh session run `docs/process/improvement-monthly.md` once a month; the
-contract is in `docs/process/optimization.md`. With `steering` in the mandate
-it starts no work in a full track (`dispatch.py start --track`).
-Before an execute phase, `dispatch.py start` measures the plan's drift
-against the base (`plan_drift.py`); a stale plan is refreshed by a plan
-phase first, `--stale-plan-ok` only after checking the drift misses the work.
+When acting as steward, follow `docs/process/tower.md` (check `decision_channel` via `uv run scripts/process/dispatch.py policy`, announce once on start/restart, watch via `tower.py --wait` and handle worker reports, respect WIP tracks via `dispatch.py start --track` and `plan_drift.py`) and `docs/process/optimization.md` (daily `optimize.py status` + `gate_modes.py sentinel`, weekly `improvement-weekly.md`, monthly `improvement-monthly.md`).

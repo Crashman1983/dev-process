@@ -16,18 +16,16 @@ work under: a program checks the rules, the effort follows the risk, nobody
 signs off their own work, and memory lives in files instead of the context
 window.
 
-> **Status:** `v2.110.0` — sub-projects SP1–SP75. History: [`CHANGELOG.md`](CHANGELOG.md) (German: [`CHANGELOG-DE.md`](CHANGELOG-DE.md)); releases are cut with `tools/release.py` (`--check` lists what is not at the version).
+> **Status:** `v2.111.0` — sub-projects SP1–SP75. History: [`CHANGELOG.md`](CHANGELOG.md) (German: [`CHANGELOG-DE.md`](CHANGELOG-DE.md)); releases are cut with `tools/release.py` (`--check` lists what is not at the version).
 
 ## Where to start
 
 | For | Document |
 |---|---|
 | What is new, a few plain sentences per release | **[`NEWS.md`](NEWS.md)** |
-| What the process is, why it works this way, what is still open | **[Overview](docs/OVERVIEW.md)** · [Überblick (German)](docs/UEBERBLICK.md) · [PDF (German)](docs/Entwicklungsprozess-mit-KI-Agenten.pdf) |
 | Setting it up, headless or in a dialogue, and updating it | [`BOOTSTRAP.md`](BOOTSTRAP.md) |
 | What the machine and CI need (German) | [`docs/SYSTEM-REQUIREMENTS.md`](docs/SYSTEM-REQUIREMENTS.md) |
 | This repository's dependencies (generated, also as CycloneDX) | [`docs/SBOM.md`](docs/SBOM.md) · [`docs/sbom.cdx.json`](docs/sbom.cdx.json) |
-| Why the standard stack (Spec Kit comparison and design, German) | [`docs/analysis/`](docs/analysis/) |
 | Maintaining this repository: the process maintainer's role, generality proof (German) | [`MAINTAINING.md`](MAINTAINING.md) |
 
 ## The essentials
