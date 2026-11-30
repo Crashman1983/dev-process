@@ -748,3 +748,109 @@ def test_v2109_consumer_blast_radius_counts_direct_barrel_and_css_imports(projec
     assert "Blast radius `src/styles/tokens.css`: 1 consumer(s) — `src/pages/Home.tsx`" in joined
 
 
+def test_v2109_ui_hygiene_r1_refutation_hardening(project, tmp_path):
+    """Covers all R1 code-review & refutation breaks:
+    - branch setting `token_paths` cannot narrow main's default `ui_set` color scope
+    - paths with spaces (`src/My Screen.tsx`) are inspected
+    - hunk-aware diff parser resists `++ /dev/null`, `++ b/fake.tsx`, `++ c;`, and `diff.noprefix=true`
+    - quote-aware comment stripper catches sinks/colors after `"a // b"`, `*/`, `-->`, `"/*"`, `* 2;`
+    - criss-cross merge fails closed via `process_git.fork_point`
+    - symlink loop does not crash `check_ui` or `_find_consumers`
+    - malformed `ui-hygiene.local.json` fails closed even when `ref is None`."""
+    out = project
+    _commit_main(
+        out,
+        ("docs/process/testing.local.json", json.dumps({"areas": {"ui": ["src/**"]}})),
+        ("docs/process/ui-hygiene.local.json", json.dumps({
+            "token_owners": ["src/styles/tokens.css"],
+            "component_dirs": ["src/components/ui/**"],
+            "check_color_literals": True,
+            "check_raw_sinks": True,
+        })),
+        ("src/components/ui/Button.tsx", "export const Button = () => <button />;\n"),
+    )
+
+    # 1. Branch narrows token_paths to nonexistent/** -> main's ui_set color floor STILL holds!
+    _write(out, "docs/process/ui-hygiene.local.json", json.dumps({
+        "token_owners": ["src/styles/tokens.css"],
+        "token_paths": ["nonexistent/**"],
+        "component_dirs": ["src/components/ui/**"],
+        "check_color_literals": True,
+        "check_raw_sinks": True,
+    }))
+    # 2. Space in filename + negative hsl hue
+    _write(out, "src/My Screen.tsx",
+           'export const S = () => <div style={{ color: "hsl(-120, 50%, 50%)" }} />;\n')
+    # 3. Diff header spoofing (`++ /dev/null`, `++ b/fake.tsx`, `++ c;`) + quote-aware comment bypasses
+    _write(out, "src/Spoof.tsx",
+           "export const s = `\n"
+           "++ /dev/null\n"
+           "++ b/fake.tsx\n"
+           "`;\n"
+           '++ c; const col1 = "#112233";\n'
+           'const s2 = "a // b"; el.innerHTML = raw;\n'
+           '*/ const col2 = "#445566";\n'
+           '--> <div v-html="x" />\n'
+           'const a = "/*"; el.outerHTML = raw; /* end */\n'
+           "* 2; el.insertAdjacentHTML('beforeend', raw);\n")
+    _commit(out)
+
+    # 4. Also enable `diff.noprefix=true` in local git config
+    _git(out, "config", "diff.noprefix", "true")
+    r = _check(out)
+    _git(out, "config", "--unset", "diff.noprefix")
+    assert r.returncode == 1, r.stdout
+    assert "src/My Screen.tsx:1: raw color literal `hsl(-120`" in r.stdout
+    assert "src/Spoof.tsx:5: raw color literal `#112233`" in r.stdout
+    assert "src/Spoof.tsx:6: raw HTML sink `.innerHTML`" in r.stdout
+    assert "src/Spoof.tsx:7: raw color literal `#445566`" in r.stdout
+    assert "src/Spoof.tsx:8: raw HTML sink `v-html`" in r.stdout
+    assert "src/Spoof.tsx:9: raw HTML sink `.outerHTML`" in r.stdout
+    assert "src/Spoof.tsx:10: raw HTML sink `.insertAdjacentHTML(`" in r.stdout
+
+    # 5. Symlink loop in tracked files does not crash `_find_consumers` or `check_ui`
+    _git(out, "checkout", "-q", "-B", "feature", "main")
+    (out / "src/loop_a.tsx").symlink_to("loop_b.tsx")
+    (out / "src/loop_b.tsx").symlink_to("loop_a.tsx")
+    _write(out, "src/components/ui/Button.tsx", "export const Button = () => <button>ok</button>;\n")
+    _commit(out)
+    code = (
+        "import sys; from pathlib import Path; sys.path.insert(0, 'scripts/process'); "
+        "import check_ui; lines = check_ui.hygiene_bundle_lines(Path('.'), 'main'); "
+        "assert any('Blast radius `src/components/ui/Button.tsx`' in ln for ln in lines), lines"
+    )
+    assert subprocess.run([sys.executable, "-c", code], cwd=out, capture_output=True, text=True,
+                          env=_env()).returncode == 0
+
+    # 6. Criss-cross merge fails closed (via process_git.fork_point)
+    _git(out, "checkout", "-q", "-B", "feature", "main")
+    _write(out, "src/a.tsx", "export const a = 1;\n")
+    _commit(out)
+    feat_sha = _git(out, "rev-parse", "HEAD").strip()
+    _git(out, "checkout", "-q", "main")
+    _write(out, "src/b.tsx", "export const b = 1;\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "main b")
+    main_sha = _git(out, "rev-parse", "HEAD").strip()
+    _git(out, "merge", "-q", "--no-ff", "-m", "main takes feat", feat_sha)
+    _git(out, "push", "-q", "origin", "main")
+    _git(out, "checkout", "-q", "feature")
+    _git(out, "merge", "-q", "--no-ff", "-m", "feat takes main", main_sha)
+    r_cc = _check(out)
+    assert r_cc.returncode == 1 and "merge bases" in r_cc.stdout, r_cc.stdout
+
+    # 7. Malformed ui-hygiene.local.json fails closed even when `ref is None` (repo without remote/main)
+    solo = tmp_path / "solo"
+    solo.mkdir()
+    _git(solo, "init", "-q", "-b", "work")
+    _git(solo, "config", "user.email", "t@t")
+    _git(solo, "config", "user.name", "t")
+    _write(solo, "docs/process/ui-hygiene.local.json", "{bad json")
+    _git(solo, "add", "-A")
+    _git(solo, "commit", "-qm", "init")
+    r_solo = subprocess.run([sys.executable, str(out / "scripts/process/check_ui.py"), "."],
+                            cwd=solo, capture_output=True, text=True, env=_env())
+    assert r_solo.returncode == 1 and "invalid JSON" in r_solo.stdout, r_solo.stdout
+
+
+

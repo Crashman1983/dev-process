@@ -4261,6 +4261,40 @@ def test_v2109_tier2_light_plan_skip_and_security_guards(render, tmp_path, monke
     assert mod.chain(out) == 0
     assert queued == [(71, "execute", False)], capsys.readouterr().err
 
+    # 11. Standing block using `#81-plan` still blocks a bare `issue: 81` Tier-2-Light plan,
+    # even when a fake `reviewer=self` pass or non-ASCII journal shard (`über.md`) is present!
+    tip_hash_block = _make_branch(
+        "81-hash-block",
+        "# Plan 81\n\ntier: 2\nissue: 81\n\n- [ ] task 1\n\n"
+        "skipped plan-review work=81-plan: tier-2-light, 1 parcel, <=200 LOC, no risk triggers\n",
+        extra_files={
+            ".process-work/journal/2026-11-über.md": (
+                f"REVIEW work=#81-plan tier=2 reviewer=codex model=gpt-5 "
+                f"independence=bundle,non-implementing verdict=block round=1 "
+                f"base={base} head={base} diff={'0' * 64}\n"
+                f"REVIEW work=81-plan tier=2 reviewer=self model=claude-sonnet-5 "
+                f"independence=self verdict=pass round=2 "
+                f"base={base} head={base} diff={'0' * 64}\n"
+            ),
+        },
+    )
+    assert mod.plan_review_state_at(out, tip_hash_block, "81-hash-block") == (2, False)
+
+    # 12. Padded `track_refs` deduplicates cleanly against CLI `--ref` without false MAX_REFS error,
+    # and a symlink loop fails closed instead of raising unhandled RuntimeError
+    local_policy = out / "docs/process/model-policy.local.json"
+    local_policy.write_text(json.dumps({
+        "track_refs": {"ui": [f" docs/r{i}.md " for i in range(10)]},
+    }), encoding="utf-8")
+    pol = mod.load_policy(out)
+    merged, why = mod._merge_track_refs(pol, "ui", ["docs/r0.md"], "execute", out)
+    assert why is None and len(merged) == 10 and merged[0] == "docs/r0.md"
+    (out / "loop_a.md").symlink_to("loop_b.md")
+    (out / "loop_b.md").symlink_to("loop_a.md")
+    _refs, why_loop = mod._validate_refs(["loop_a.md"], "execute", out)
+    assert why_loop is not None
+
+
 
 
 
