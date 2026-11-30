@@ -1,10 +1,16 @@
 """Environment for git readers: judge the objects the push actually carries."""
+from collections.abc import Callable
+from contextlib import contextmanager
+import errno
+import json
 import math
 import os
 import re
 import shutil
 import signal
 import subprocess
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -494,4 +500,255 @@ def run_isolated(argv: list[str], *, cwd=None, env=None, timeout: float | None =
         kill_process_group(proc)
         raise
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
+# --- shared process primitives (v2.112): one owner for git wrappers, locks, atomic writes, worktrees ---
+
+def git_run(root: Path, *args: str, env: dict | None = None, input=None,
+            text: bool = True, timeout: float | None = None) -> subprocess.CompletedProcess:
+    """Run `git -C root *args` under `git_environment` with capture_output=True."""
+    kw: dict = {"capture_output": True, "env": git_environment(env), "check": False}
+    if text:
+        kw.update(text=True, encoding="utf-8", errors="replace")
+    if input is not None:
+        kw["input"] = input
+    if timeout is not None:
+        kw["timeout"] = timeout
+    return subprocess.run(["git", "-C", str(root), *args], **kw)
+
+
+def git_out(root: Path, *args: str, timeout: float | None = None) -> str | None:
+    """Stripped stdout of `git -C root *args`, or None on non-zero exit / OSError / timeout."""
+    try:
+        r = git_run(root, *args, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def git_bytes(root: Path, *args: str, timeout: float | None = None) -> bytes | None:
+    """Raw stdout bytes of `git -C root *args`, or None on non-zero exit / OSError / timeout."""
+    try:
+        r = git_run(root, *args, text=False, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def is_inside(child: Path, parent: Path) -> bool:
+    """True when `child` resolves to `parent` or a path inside `parent`."""
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def atomic_write_text(path: Path, text: str, *, encoding: str = "utf-8") -> None:
+    """Write `text` atomically into `path` via a sibling temp file + `os.replace`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_json(path: Path, data: object, *, indent: int | None = 2,
+                      sort_keys: bool = False, trailing_newline: bool = True) -> None:
+    """Serialize `data` as UTF-8 JSON and replace `path` atomically."""
+    body = json.dumps(data, indent=indent, sort_keys=sort_keys)
+    if trailing_newline:
+        body += "\n"
+    atomic_write_text(path, body)
+
+
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
+_THREAD_LOCKS_GUARD = threading.Lock()
+
+
+def _path_thread_lock(path: Path) -> threading.Lock:
+    key = os.path.abspath(str(path))
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_LOCKS[key] = lock
+        return lock
+
+
+class FileLock:
+    """Cross-platform process + thread lock on `path` (`fcntl.flock` on Unix,
+    `msvcrt.locking` on Windows). With `nonblocking=True`, raises `busy_exc`
+    (default `BlockingIOError`) immediately when held by another thread or process."""
+
+    def __init__(self, path: Path, *, nonblocking: bool = False,
+                 busy_exc: Callable[[str], Exception] | None = None):
+        self.path = path
+        self.nonblocking = nonblocking
+        self.busy_exc = busy_exc
+        self.fh = None
+        self._tlock: threading.Lock | None = None
+
+    def _busy(self) -> Exception:
+        msg = f"{self.path} is held by another process"
+        return self.busy_exc(msg) if self.busy_exc is not None else BlockingIOError(msg)
+
+    def __enter__(self):
+        tlock = _path_thread_lock(self.path)
+        if not tlock.acquire(blocking=not self.nonblocking):
+            raise self._busy()
+        self._tlock = tlock
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.fh = open(self.path, "a+b")
+            if os.name == "nt":
+                import msvcrt  # noqa: PLC0415
+                while True:
+                    self.fh.seek(0)
+                    try:
+                        msvcrt.locking(self.fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as exc:
+                        if self.nonblocking:
+                            raise self._busy() from exc
+                        if exc.errno not in (errno.EACCES, errno.EDEADLK):
+                            raise
+                        time.sleep(0.05)
+            else:
+                import fcntl  # noqa: PLC0415
+                mode = fcntl.LOCK_EX | (fcntl.LOCK_NB if self.nonblocking else 0)
+                try:
+                    fcntl.flock(self.fh.fileno(), mode)
+                except OSError as exc:
+                    if self.nonblocking:
+                        raise self._busy() from exc
+                    raise
+        except BaseException:
+            if self.fh is not None:
+                try:
+                    self.fh.close()
+                finally:
+                    self.fh = None
+            tlock.release()
+            self._tlock = None
+            raise
+        return self
+
+    def __exit__(self, *_exc):
+        try:
+            if self.fh is not None:
+                try:
+                    if os.name == "nt":
+                        import msvcrt  # noqa: PLC0415
+                        self.fh.seek(0)
+                        msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl  # noqa: PLC0415
+                        fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        self.fh.close()
+                    finally:
+                        self.fh = None
+        finally:
+            if self._tlock is not None:
+                self._tlock.release()
+                self._tlock = None
+
+
+@contextmanager
+def try_file_lock(path: Path, *, exclusive: bool = True):
+    """Non-creating non-blocking probe/guard on `path`. Yields True when `path` does
+    not exist or the lock was acquired for the `with` block; yields False on contention
+    or unreadable lock file (fail closed)."""
+    if not path.exists():
+        yield True
+        return
+    tlock = _path_thread_lock(path)
+    if not tlock.acquire(blocking=False):
+        yield False
+        return
+    fd: int | None = None
+    locked = False
+    try:
+        flags = os.O_RDWR if os.name == "nt" else os.O_RDONLY
+        fd = os.open(str(path), flags)
+        if os.name == "nt":
+            import msvcrt  # noqa: PLC0415
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                locked = True
+            except OSError:
+                yield False
+                return
+        else:
+            import fcntl  # noqa: PLC0415
+            mode = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB
+            try:
+                fcntl.flock(fd, mode)
+                locked = True
+            except OSError:
+                yield False
+                return
+        yield True
+    except FileNotFoundError:
+        yield True
+    except OSError:
+        yield False
+    finally:
+        if fd is not None:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt  # noqa: PLC0415
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl  # noqa: PLC0415
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tlock.release()
+
+
+def worktree_list(root: Path) -> list[dict]:
+    """Single owner of `git worktree list --porcelain` parsing across dispatch, tower,
+    train, and tidy. Returns dicts with `path` (Path), `branch` (str | None), `head` (str),
+    `locked` (bool), `bare` (bool), `detached` (bool), and `main` (bool)."""
+    out = git_out(root, "worktree", "list", "--porcelain")
+    if not out:
+        return []
+    items: list[dict] = []
+    cur: dict | None = None
+    for line in out.splitlines():
+        if line.startswith("worktree "):
+            cur = {"path": Path(line[len("worktree "):]), "branch": None, "head": "",
+                   "locked": False, "bare": False, "detached": False, "main": not items}
+            items.append(cur)
+        elif cur is None or not line:
+            continue
+        elif line.startswith("branch refs/heads/"):
+            cur["branch"] = line[len("branch refs/heads/"):]
+        elif line.startswith("HEAD "):
+            cur["head"] = line[len("HEAD "):]
+        elif line == "locked" or line.startswith("locked "):
+            cur["locked"] = True
+        elif line == "bare":
+            cur["bare"] = True
+        elif line == "detached":
+            cur["detached"] = True
+    return items
+
 

@@ -1612,3 +1612,58 @@ def test_finish_tests_honours_quiet_and_merge_cert(render, tmp_path):
 
 
 
+
+
+def _rev(root, ref):
+    return _git(root, "rev-parse", ref).stdout.strip()
+
+
+def _with_main_elsewhere(render, tmp_path):
+    out, bare = _repo_with_origin(render, tmp_path)
+    other = tmp_path / "main-wt"
+    _git(out, "worktree", "add", "-q", str(other), "main")
+    return out, bare, other
+
+
+def test_finish_pushes_head_to_main_and_fast_forwards_a_clean_checkout_elsewhere(render, tmp_path):
+    """Downstream Kenni #2329: finish from a branch checkout must not check out main another worktree holds."""
+    out, bare, other = _with_main_elsewhere(render, tmp_path)
+    r = _run_args(out, "--apply", "--tests-passed")
+    assert r.returncode == 0, r.stdout + r.stderr
+    tip = _rev(out, "HEAD")
+    assert _rev(bare, "main") == tip
+    assert _rev(other, "HEAD") == tip
+    assert _git(other, "status", "--porcelain").stdout == ""
+    assert _git(out, "symbolic-ref", "--short", "HEAD").stdout.strip() == "feature"
+
+
+def test_finish_keeps_a_dirty_checkout_of_main_elsewhere_unchanged(render, tmp_path):
+    """Downstream Kenni #2329: a dirty checkout of main elsewhere is never moved under the owner's work."""
+    out, bare, other = _with_main_elsewhere(render, tmp_path)
+    before = _rev(other, "HEAD")
+    (other / "owner-note.txt").write_text("local owner work\n")
+    r = _run_args(out, "--apply", "--tests-passed")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "kept unchanged" in r.stdout, r.stdout
+    assert _rev(bare, "main") == _rev(out, "HEAD")
+    assert _rev(other, "HEAD") == before
+    assert (other / "owner-note.txt").read_text() == "local owner work\n"
+
+
+def test_finish_refuses_when_origin_main_moved_past_head_after_the_rebase(render, tmp_path):
+    """Downstream Kenni #2329: with main elsewhere, a push over a moved origin/main is refused by name."""
+    out, bare, other = _with_main_elsewhere(render, tmp_path)
+    racer = tmp_path / "racer"
+    script = tmp_path / "race.sh"
+    script.write_text(
+        "set -e\n"
+        f"git clone -q -b main '{bare}' '{racer}'\n"
+        f"git -C '{racer}' -c user.email=t@t -c user.name=t commit -q --allow-empty -m race\n"
+        f"git -C '{racer}' push -q origin main\n"
+        "git fetch -q origin main\n")
+    head_main = _rev(other, "HEAD")
+    r = _run_args(out, "--apply", "--tests", f"sh {script}")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "is not an ancestor of HEAD — rebase" in r.stderr, r.stdout + r.stderr
+    assert _rev(bare, "main") == _rev(racer, "HEAD") != _rev(out, "HEAD")
+    assert _rev(other, "HEAD") == head_main

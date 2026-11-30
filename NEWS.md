@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.112.0 — Shared process primitives, batched journal reads & technical-debt cleanup
+
+Third wave of the `dev-process` simplification pass: consolidates cross-platform file locking, atomic JSON/text writes, and git worktree parsing into single owners in `scripts/process/process_git.py` (fixing Windows and thread-safety gaps in `_ChainLock` and `_TrainLock`), switches `dispatch._plan_states()` from N per-shard `git show` calls to a single cached `cat-file --batch`, drops unneeded `.jinja` suffixes from four static gate scripts, removes dead code and the retired `v2.77` `attest --archive` shim, and folds two fragmented test files into their owning suites.
+
 ## v2.111.0 — Lean agent commands, trimmed process docs & repository housekeeping
 
 Second wave of the `dev-process` simplification pass: trims `/plan`, `/execute`, `/review`, and `/steward` by ~75 % into concise checklists that point to single-owner rules in `docs/process/`, tightens core process docs by ~650 lines without removing any contracts or section headings, consolidates `tests/test_core_docs.py`, archives pre-`v2.90` changelogs, and cleans 104 closed analysis files and stale `v2.69` overviews out of the template repository.

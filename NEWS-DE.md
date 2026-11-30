@@ -7,6 +7,10 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.112.0 — Gemeinsame Prozess-Primitive, gebündelte Journal-Reads & Schuldenabbau
+
+Dritte Welle der `dev-process`-Entschlackung: bündelt plattformübergreifendes File-Locking, atomare JSON-/Text-Writes und Worktree-Parsing in `scripts/process/process_git.py` (und schließt dabei Windows- und Thread-Lücken in `_ChainLock` und `_TrainLock`), stellt `dispatch._plan_states()` von N einzelnen `git show`-Aufrufen auf ein gecachtes `cat-file --batch` um, entfernt überflüssige `.jinja`-Endungen von vier statischen Gate-Skripten, räumt toten Code sowie den pensionierten `v2.77`-Shim `attest --archive` auf und faltet zwei Sammel-Testdateien in ihre Besitzer-Suites ein.
+
 ## v2.111.0 — Schlanke Agent-Commands, gestraffte Prozess-Doku & Repo-Hausputz
 
 Zweite Welle der `dev-process`-Entschlackung: kürzt `/plan`, `/execute`, `/review` und `/steward` um rund 75 % auf prägnante Checklisten mit klaren Single-Owner-Verweisen auf `docs/process/`, strafft zentrale Prozessdokumente um ~650 Zeilen ohne Verlust von Verträgen oder Abschnitten, verschlankt `tests/test_core_docs.py`, archiviert Changelogs vor `v2.90` und räumt 104 abgeschlossene Analyse-Dateien sowie veraltete `v2.69`-Übersichten aus dem Template-Repo.

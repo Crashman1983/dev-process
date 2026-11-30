@@ -56,6 +56,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling imports
 
+import process_git  # noqa: E402
 from process_git import LOCAL_ENV_VARS, git_environment  # noqa: E402
 
 PLANS_ACTIVE = ".process-work/plans"
@@ -528,14 +529,10 @@ def merged_local_branches(root: Path, keep: tuple[str, ...],
     head = (_git(root, "rev-parse", "--abbrev-ref", "HEAD") or "").strip()
     removing = {p.resolve() for p in (removing_worktrees or ())}
     checked_out: set[str] = {head} if head and head != "HEAD" else set()
-    try:
-        import dispatch as _dispatch  # noqa: PLC0415
-        for wt in _dispatch.worktree_entries(root):
-            b = wt.get("branch")
-            if b and wt["path"].resolve() not in removing:
-                checked_out.add(b)
-    except ImportError:
-        pass
+    for wt in process_git.worktree_list(root):
+        b = wt.get("branch")
+        if b and wt["path"].resolve() not in removing:
+            checked_out.add(b)
     names: list[str] = []
     for line in out.splitlines():
         name = line.strip()
@@ -557,53 +554,8 @@ def _try_train_lock(root: Path, *, exclusive: bool = True):
     if common is None:
         yield False
         return
-    lock_path = common / "process-train" / "train.lock"
-    if not lock_path.exists():
-        yield True
-        return
-    fd: int | None = None
-    locked = False
-    try:
-        flags = os.O_RDWR if os.name == "nt" else os.O_RDONLY
-        fd = os.open(str(lock_path), flags)
-        if os.name == "nt":
-            import msvcrt  # noqa: PLC0415
-            try:
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                locked = True
-            except OSError:
-                yield False
-                return
-        else:
-            import fcntl  # noqa: PLC0415
-            mode = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB
-            try:
-                fcntl.flock(fd, mode)
-                locked = True
-            except OSError:
-                yield False
-                return
-        yield True
-    except FileNotFoundError:
-        yield True
-    except OSError:
-        yield False
-    finally:
-        if fd is not None:
-            if locked:
-                try:
-                    if os.name == "nt":
-                        import msvcrt  # noqa: PLC0415
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl  # noqa: PLC0415
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+    with process_git.try_file_lock(common / "process-train" / "train.lock", exclusive=exclusive) as ok:
+        yield ok
 
 
 def _train_lock_held(root: Path) -> bool:

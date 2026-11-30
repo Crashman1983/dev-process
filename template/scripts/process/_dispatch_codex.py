@@ -31,6 +31,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import process_git  # noqa: E402
 from process_git import git_environment  # noqa: E402
 
 DISCOVERY_SECONDS = 20
@@ -226,9 +227,7 @@ def digest(path: Path) -> str:
 
 
 def atomic_json(path: Path, value: dict) -> None:
-    pending = path.with_suffix(f".{os.getpid()}.tmp")
-    pending.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(pending, path)
+    process_git.atomic_write_text(path, json.dumps(value, ensure_ascii=False, indent=2))
 
 
 def _git(cwd: Path, *args: str) -> bytes:

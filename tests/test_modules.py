@@ -216,3 +216,13 @@ def test_fenced_paths_ignored_and_relative_links_resolved(render, tmp_path):
     r_esc = subprocess.run([sys.executable, str(script), str(out)], capture_output=True, text=True)
     assert r_esc.returncode == 1 and "escapes repo root" in r_esc.stdout, r_esc.stdout + r_esc.stderr
 
+
+
+def test_doc_drift_reports_non_utf8_instead_of_crashing(render, tmp_path):
+    out = render(tmp_path, {"project_name": "d", "modules": {"doc_drift_gate": True}})
+    (out / "docs/process/latin1.md").write_bytes("gr\xfc\xdfe".encode("latin-1"))
+    r = subprocess.run([sys.executable, str(out / "scripts/process/check_doc_drift.py"), "."],
+                       cwd=out, capture_output=True, text=True)
+    assert r.returncode == 1
+    assert "Traceback" not in r.stderr
+    assert "not valid UTF-8" in r.stdout

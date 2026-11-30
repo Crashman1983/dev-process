@@ -832,33 +832,6 @@ def test_the_archive_is_a_commit_of_its_own_after_the_pass(render, tmp_path):
     assert _gate(out).returncode == 0, _gate(out).stdout
 
 
-@pytest.mark.parametrize("case", ["block", "missing", "taken", "untracked", "PRODUCT.md", "other plan"])
-def test_archive_refuses_every_variant_before_writing_anything(render, tmp_path, case):
-    """Every former `--archive` precondition (a block, a missing, taken or untracked plan,
-    a file that is no plan, another work's plan) is now one refusal before any read: no
-    line is written, nothing moves, and the way is named."""
-    out, base, head = _repo(render, tmp_path)
-    plan = {"missing": ".process-work/plans/nope.md", "untracked": ".process-work/plans/2026-09-11-widget.md",
-            "PRODUCT.md": "PRODUCT.md", "other plan": ".process-work/plans/2026-09-10-other.md"}.get(
-                case, ".process-work/plans/2026-09-10-widget.md")
-    if case == "taken":
-        (out / ".process-work/plans/archive").mkdir(parents=True, exist_ok=True)
-        (out / ".process-work/plans/archive/2026-09-10-widget.md").write_text("# other\n")
-    elif case in ("untracked", "other plan"):
-        (out / plan).write_text("# Plan\n\ntier: 2\n")
-    if case == "other plan":
-        _git(out, "add", "-A")
-        _git(out, "commit", "-q", "-m", "other plan")
-    before = _git(out, "rev-parse", "HEAD").stdout, _git(out, "ls-files", "-s").stdout
-
-    r = _attest(out, "--base", base, "--head", head, "--archive", plan,
-                *(("--verdict", "block") if case == "block" else ()))
-
-    assert r.returncode == 1 and "REFUSED" in r.stderr and f"git mv {plan} " in r.stderr, r.stderr
-    assert not (out / ".process-work/journal").exists() or not list((out / ".process-work/journal").rglob("*.md"))
-    assert (_git(out, "rev-parse", "HEAD").stdout, _git(out, "ls-files", "-s").stdout) == before
-
-
 def test_without_archive_or_commit_nothing_is_staged(render, tmp_path):
     out, base, head = _repo(render, tmp_path)
 
@@ -967,33 +940,6 @@ def test_a_hook_that_changes_the_commits_index_is_refused(render, tmp_path):
 
 # --- #308 fix round 6: the archive is no step of attest (design §10) ---
 # RED: red against the product code of 032f2cb (log `.process-work/tmp/red-308-r6.log`)
-RED = pytest.mark.xfail(strict=True, reason="#308 fix round 6: red before the change")
-
-
-@pytest.mark.parametrize("kind", ["active", "spec-kit"])
-def test_archive_is_refused_and_names_the_way(render, tmp_path, kind):
-    """Every archive variant opened a loss window in the worktree; `attest` moves no plan.
-    `--archive` refuses before any read and names the way: attest, then a `git mv` commit."""
-    out, base, head = _repo(render, tmp_path)
-    plan, dest = ".process-work/plans/2026-09-10-widget.md", ".process-work/plans/archive/2026-09-10-widget.md"
-    if kind == "spec-kit":
-        plan, dest = "specs/003-login/plan.md", ".process-work/plans/archive/003-login.md"
-        (out / plan).parent.mkdir(parents=True)
-        (out / plan).write_text("# Plan\n\ntier: 2\n\nAC-1: still 42.\n")
-        _git(out, "add", "-A")
-        _git(out, "commit", "-q", "-m", "spec")
-        head = _git(out, "rev-parse", "HEAD").stdout.strip()
-    before = _git(out, "rev-parse", "HEAD").stdout, _git(out, "ls-files", "-s").stdout
-
-    r = _attest(out, "--base", base, "--head", head, "--archive", plan, "--commit")
-
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert f"git mv {plan} {dest}" in r.stderr, r.stderr
-    assert not (out / ".process-work/journal").exists() or not list((out / ".process-work/journal").rglob("*.md"))
-    assert (_git(out, "rev-parse", "HEAD").stdout, _git(out, "ls-files", "-s").stdout) == before
-    assert (out / plan).is_file() and not (out / dest).exists()
-
-
 def test_blocked_round_at_walks_through_a_pure_archive_commit(render, tmp_path):
     """A lens built after the plan's own archive commit still sees the round another lens
     blocked: a commit that only moves plans (`D rel` + `A archive_rel(rel)`, the same blob)

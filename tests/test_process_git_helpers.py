@@ -200,6 +200,50 @@ def test_git_ignored_reads_with_the_process_git_environment(tmp_path, monkeypatc
 def test_the_ignore_readers_ask_the_one_owner():
     # check_speckit asks another question (which pattern ignores a path, `-v --no-index`)
     for name in ("check_review.py", "make_review_bundle.py",
-                 "{% if modules.github_issues %}check_issues.py{% endif %}.jinja"):
+                 "{% if modules.github_issues %}check_issues.py{% endif %}"):
         src = (PROC / name).read_text(encoding="utf-8")
         assert "check-ignore" not in src and "git_ignored(" in src, name
+
+
+def test_shared_file_lock_atomic_writes_is_inside_and_worktree_list(tmp_path):
+    """v2.112: single-owner cross-platform FileLock, try_file_lock, atomic writes,
+    is_inside, and worktree_list live in process_git."""
+    import subprocess
+    pg = _pg()
+
+    # atomic_write_text / atomic_write_json
+    target = tmp_path / "sub/state.json"
+    pg.atomic_write_json(target, {"ok": True})
+    assert target.read_text(encoding="utf-8") == '{\n  "ok": true\n}\n'
+    assert not list(target.parent.glob("*.tmp"))
+
+    # is_inside
+    assert pg.is_inside(target, tmp_path)
+    assert not pg.is_inside(tmp_path.parent, tmp_path)
+
+    # FileLock nonblocking contention + try_file_lock
+    lock_path = tmp_path / "locks/job.lock"
+    with pg.try_file_lock(lock_path) as ok:
+        assert ok  # non-existent lock file is free without creating it
+    assert not lock_path.exists()
+
+    class _Busy(RuntimeError):
+        pass
+
+    with pg.FileLock(lock_path, nonblocking=True, busy_exc=_Busy):
+        with pytest.raises(_Busy):
+            with pg.FileLock(lock_path, nonblocking=True, busy_exc=_Busy):
+                pass
+        with pg.try_file_lock(lock_path) as ok:
+            assert not ok
+    with pg.try_file_lock(lock_path) as ok:
+        assert ok
+
+    # worktree_list on a real repo
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    wts = pg.worktree_list(repo)
+    assert len(wts) == 1 and wts[0]["branch"] == "main" and wts[0]["main"] is True

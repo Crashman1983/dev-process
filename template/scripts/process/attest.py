@@ -47,7 +47,7 @@ Usage:
             --verdict pass|block [--round N] [--plan-review]
             [--bundle FILE | --base SHA --head SHA] [--note TEXT]
             [--exception TEXT] [--journal-dir DIR] [--dry-run]
-            [--archive PLAN] [--commit] [--with PATH ...]
+            [--commit] [--with PATH ...]
 
 A Tier 2+ pass shows its evidence first (`attest_evidence.py`, #225): its
 review report with one test per acceptance criterion, a refute for gate code,
@@ -56,9 +56,7 @@ reviewer of no lower class than the plan session. Plan lines (REFUTE,
 ROOT-CAUSE, DECISION, skips) are committed before the bundle is built, or
 appended after the plan's last line and ridden here with `--with` the plan.
 
-`--archive PLAN` is refused before anything is read: attest moves no plan (#308); the
-archive is a commit of its own after the attestation, `git mv <plan> <archive>`, whose
-target the refusal names. `--with PATH` adds the round's other records — its review report, plan lines —
+`--with PATH` adds the round's other records — its review report, plan lines —
 so the round is one commit and one push (each bookkeeping push paid the
 push-time gates downstream; half the commits of two weeks were bookkeeping);
 `--commit` makes that one commit. Every refusal comes before the first write.
@@ -248,21 +246,6 @@ def archive_rel(rel: str) -> str:
 
 def _shown(root: Path, p: Path) -> str:
     return str(p.relative_to(root)) if p.is_relative_to(root) else str(p)
-
-
-def archive_refusal(args, root: Path) -> str:
-    """Why `--archive` is refused, or "" without it. attest moves no plan (#308, design
-    §10): every way it had to move one opened a window in which the worktree could lose
-    bytes. The archive is a commit of its own after the attestation, named here with its
-    target; the gate and a second lens read the moved plan by its content. Checked before
-    anything is read, from the strings alone."""
-    if not args.archive:
-        return ""
-    rel, _why = _lexical_rel(root, Path(args.archive))
-    plan = rel or args.archive
-    return (f"--archive: attest no longer archives the plan — attest without --archive, then "
-            f"archive the plan in a commit of its own: git mv {plan} {archive_rel(plan)} && "
-            f"git commit -m \"docs: archive the plan\"")
 
 
 def with_problems(args, root: Path, snap) -> list[str]:
@@ -1001,8 +984,6 @@ def main() -> int:
     ap.add_argument("--base")
     ap.add_argument("--head")
     ap.add_argument("--note", help="prose paragraph written above the line")
-    ap.add_argument("--archive", help="refused: attest archives no plan; it names the archive "
-                                      "commit to make after the attestation")
     ap.add_argument("--commit", action="store_true",
                     help="one commit of the line and the --with records; without it they are "
                          "staged, the commit named")
@@ -1014,10 +995,6 @@ def main() -> int:
     ap.add_argument("root", nargs="?", default=str(ROOT))
     args = ap.parse_args()
     root = Path(args.root).resolve()
-    refused = archive_refusal(args, root)
-    if refused:  # before anything is read: attest moves no plan (design §10)
-        print(f"attest: REFUSED — nothing written:\n  - {refused}", file=sys.stderr)
-        return 1
     journal_dir = Path(args.journal_dir) if args.journal_dir else Path(JOURNAL_DIR)
     if not journal_dir.is_absolute():
         journal_dir = root / journal_dir

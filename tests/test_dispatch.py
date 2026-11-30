@@ -4299,3 +4299,48 @@ def test_v2109_tier2_light_plan_skip_and_security_guards(render, tmp_path, monke
 
 
 
+
+
+def _gone_worker(render, tmp_path, monkeypatch, **extra):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    mod = _load_dispatch(out)
+    rec = {"branch": "7-work", "issue": 7, "phase": "plan", "tier": 2,
+           "tmux_window": "@9", "started": 1, **extra}
+    mod._write_record(out, "7-work", rec)
+    tmux = []
+    monkeypatch.setattr(mod, "_pane_state", lambda w: "gone")
+    monkeypatch.setattr(mod, "_tmux", lambda *a: tmux.append(a) or subprocess.CompletedProcess(a, 1, "", "gone"))
+    return out, mod, out / ".git/process-dispatch/7-work.json", tmux
+
+
+def test_start_replaces_the_record_of_a_worker_whose_window_is_gone(render, tmp_path, monkeypatch):
+    """Downstream Kenni #2248: a worker whose tmux window is gone blocked its branch until a manual stop."""
+    import signal
+    out, mod, path, _tmux = _gone_worker(render, tmp_path, monkeypatch)
+    _fake_command(out, "sleep 30\n")
+    rc = mod.start(out, issue=7, phase="plan", tier=2, branch="7-work", title=None, dry_run=False)
+    rec = json.loads(path.read_text()) if path.is_file() else {}
+    try:
+        assert rc == 0
+        assert "tmux_window" not in rec and rec.get("pid"), rec
+    finally:
+        if rec.get("pid"):
+            try:
+                os.killpg(os.getpgid(rec["pid"]), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+
+def test_stop_removes_a_gone_workers_record_although_its_worktree_is_dirty(render, tmp_path, monkeypatch, capsys):
+    """Downstream Kenni #2248: stop refused a gone worker over its dirty worktree — nothing left to stop."""
+    wt = tmp_path / "wt"
+    out, mod, path, tmux = _gone_worker(render, tmp_path, monkeypatch, worktree=str(wt))
+    _git(out, "worktree", "add", "-q", "-b", "7-work", str(wt))
+    (wt / "draft.md").write_text("plan in progress\n")
+    assert mod.stop(out, "7-work", force=False) == 0
+    said = capsys.readouterr()
+    assert "7-work is gone — record removed" in said.out, said.out + said.err
+    assert not path.exists()
+    assert (wt / "draft.md").read_text() == "plan in progress\n"
+    assert not [a for a in tmux if a[0] == "kill-window"]
