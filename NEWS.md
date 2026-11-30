@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.114.1 — Fix JavaScript syntax error in `tower_ui.py`
+
+Fixes a bug where `_HTML_PAGE` in `scripts/process/tower_ui.py` expanded `split("\n")` into a literal newline inside the embedded JavaScript, causing browsers to abort script execution with a `SyntaxError` and render a blank page; locked with an automated `node --check` regression test.
+
 ## v2.114.0 — Antigravity CLI (`agy`) harness & Gemini 4 worker/review support
 
 Antigravity CLI (`agy`) is now a first-class harness alongside Claude Code and Codex: choose `harness: antigravity` (or `claude+antigravity` to run both side by side in the same repo) to render `AGENTS.md` and all 11 native `.agents/skills/<name>/SKILL.md` slash commands, dispatch Gemini 4 workers (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`) via `dispatch.py --harness antigravity` and `docs/process/model-policy.antigravity.json`, and run cross-model reviews with Gemini out of the box.

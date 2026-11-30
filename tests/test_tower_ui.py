@@ -604,3 +604,23 @@ def test_tower_ui_regressions_review_and_refutation(render, tmp_path, monkeypatc
     finally:
         _stop_server(srv_aa, th_aa)
 
+
+def test_embedded_javascript_parses_cleanly(render, tmp_path):
+    """Regression: `_HTML_PAGE` must be a raw string so JS escapes like `split("\\n")`
+    stay escaped instead of turning into literal newlines that break the page in browsers."""
+    import re
+    import shutil
+    out = render(tmp_path, {"project_name": "d", "modules": {"tower_ui": True}})
+    mod = _load_ui(out)
+    scripts = re.findall(r"<script[^>]*>(.*?)</script>", mod._HTML_PAGE, re.S)
+    assert scripts, "expected embedded <script> block in _HTML_PAGE"
+    assert r'split("\n")' in scripts[0]
+    node = shutil.which("node")
+    if node:
+        for idx, script in enumerate(scripts):
+            js = tmp_path / f"tower_ui_{idx}.js"
+            js.write_text(script, encoding="utf-8")
+            r = subprocess.run([node, "--check", str(js)], capture_output=True, text=True)
+            assert r.returncode == 0, f"embedded JS syntax error:\n{r.stderr}"
+
+
