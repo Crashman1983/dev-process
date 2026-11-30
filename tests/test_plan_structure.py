@@ -26,11 +26,10 @@ def _run(root, *, merge=False):
 def _repo(out, data=None):
     """main with the render (and the project data, read at main), a feature branch with
     one commit: the range plans are new in."""
+    from _helpers import init_repo
     if data is not None:
         (out / "docs/process/plan-structure.local.json").write_text(json.dumps(data))
-    _git(out, "init", "-q", "-b", "main")
-    _git(out, "add", "-A")
-    _git(out, "commit", "-qm", "base")
+    init_repo(out)
     _git(out, "checkout", "-qb", "feature")
     _git(out, "commit", "-q", "--allow-empty", "-m", "start")
     return out

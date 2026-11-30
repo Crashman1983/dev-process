@@ -137,6 +137,11 @@ def test_a_valid_configuration_gets_its_defaults(render, tmp_path):
     assert cfg.parse({"inventories": {"a": {"command": ["x"], "timeout": 539}}})["a"]["timeout"] == 539
 
 
+@pytest.fixture(scope="module")
+def _inv_cfg_mod(render_ro):
+    return _load(render_ro({"project_name": "d", "modules": {"telemetry": True}}), "inventory_config")
+
+
 @pytest.mark.parametrize(("raw", "where"), [
     ("{not json", "inventories.local.json"),
     ("[]", "JSON object"),
@@ -164,18 +169,20 @@ def test_a_valid_configuration_gets_its_defaults(render, tmp_path):
         "underscore-name", "spec-list", "unknown-key", "no-command", "command-string", "command-empty",
         "command-blank-arg", "timeout-zero", "timeout-bool", "timeout-string", "timeout-inf",
         "allow-empty-string", "budget-exact", "budget-defaults"])
-def test_a_malformed_configuration_is_an_error_with_its_place(render, tmp_path, raw, where):
-    out = _project(render, tmp_path)
-    (out / "docs/process/inventories.local.json").write_text(raw, encoding="utf-8")
-    cfg = _load(out, "inventory_config")
-
-    with pytest.raises(cfg.ConfigError) as exc:
-        cfg.load(out)
+def test_a_malformed_configuration_is_an_error_with_its_place(_inv_cfg_mod, tmp_path, raw, where):
+    _write(tmp_path, "docs/process/inventories.local.json", raw)
+    with pytest.raises(_inv_cfg_mod.ConfigError) as exc:
+        _inv_cfg_mod.load(tmp_path)
     assert "docs/process/inventories.local.json" in str(exc.value) and where in str(exc.value)
+
+
+def test_malformed_configuration_fails_cli_and_gate(render, tmp_path):
+    out = _project(render, tmp_path)
+    (out / "docs/process/inventories.local.json").write_text("{not json", encoding="utf-8")
     r = _inv(out, "check")
-    assert r.returncode == 1 and where in r.stderr, r.stdout + r.stderr
+    assert r.returncode == 1 and "inventories.local.json" in r.stderr, r.stdout + r.stderr
     g = _gate_entry(out)
-    assert g.returncode == 1 and where in g.stdout, g.stdout
+    assert g.returncode == 1 and "inventories.local.json" in g.stdout, g.stdout
 
 
 # ------------------------------------------------------------------ update / check
@@ -332,9 +339,9 @@ def test_a_broken_extractor_is_red_and_never_half_a_result(render, tmp_path, out
     assert f"{REFRESH} raw" in c.stderr
     assert u.returncode == 1 and expect in u.stderr, u.stdout + u.stderr
     assert _md(out, "raw") == before  # a failing extractor leaves the list as it was
-    g = _gate_entry(out)
-    assert g.returncode == 1 and expect in g.stdout, g.stdout
-    if script == _EXIT:  # stderr is shown, shortened to its end
+    if script == _EXIT:  # representative gate wiring + stderr tail shortening
+        g = _gate_entry(out)
+        assert g.returncode == 1 and expect in g.stdout, g.stdout
         assert "tail-of-stderr" in c.stderr and "…" in c.stderr and len(c.stderr) < 3500
 
 

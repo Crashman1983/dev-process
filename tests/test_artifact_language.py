@@ -24,11 +24,11 @@ CONVERSATION = ("**Language:** converse with the user in the user's language. Wr
 @pytest.mark.parametrize("answer,rule,other", [(None, ENGLISH, CONVERSATION),
                                                ("english", ENGLISH, CONVERSATION),
                                                ("conversation", CONVERSATION, ENGLISH)])
-def test_the_kernel_and_every_anchor_carry_the_chosen_language_rule(render, tmp_path, answer, rule, other):
+def test_the_kernel_and_every_anchor_carry_the_chosen_language_rule(render_ro, answer, rule, other):
     data = {"project_name": "d", "harnesses": ALL}
     if answer:
         data["artifact_language"] = answer
-    out = render(tmp_path, data)
+    out = render_ro(data)
     for rel in ANCHORS:
         text = (out / rel).read_text(encoding="utf-8")
         assert rule in text and other not in text, rel

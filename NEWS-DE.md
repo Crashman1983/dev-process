@@ -7,6 +7,10 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.110.0 — Schnellerer CI-Testunterbau, geteilter Render-/Git-Cache & Spec-Kit-Lint-Bereinigung
+
+Erste Welle der `dev-process`-Entschlackung: behebt sechs `F541`-Lint-Fehler in `scripts/process/check_speckit.py` (jetzt zusammen mit `sbom` im gerenderten Lint-Test abgedeckt) und rüstet den Test-Unterbau des Template-Repos auf einen worker-übergreifenden Copier-/Git-Cache, In-Process-Prüfungen und `worksteal`-Parallelität um, damit die folgenden Aufräum-Wellen in wenigen Minuten statt 20–24 Minuten verifizieren.
+
 ## v2.109.0 — Komponenten-UI-Hygiene, `track_refs`, Consumer-Blast-Radius & Tier-2-Light-Abgleich
 
 Frontend-Teams mit Single-Owner-Komponentenbibliotheken und Design-Tokens können über `docs/process/ui-hygiene.local.json` jetzt schlanke, deterministische Diff-Prüfungen hinzuschalten (ohne Datei völlig geräuschlos): selbst auf schnellen Tier-1-Branches meldet `ui-check` neue rohe Farbwerte außerhalb der Token-Dateien, stoppt ungeplante Raw-HTML-Sinks (`dangerouslySetInnerHTML`, `.innerHTML` usw.), prüft die Eintragung neuer Shared-Primitives im Komponentenkatalog und kann für Änderungen an Shared-Primitives/Tokens einen Tier-2+-Plan verlangen — gleichzeitig listet `make_review_bundle.py` automatisch den statischen Consumer-Blast-Radius geänderter Basis-Komponenten. Über `track_refs` in `model-policy.local.json` erhalten Nicht-Review-Worker pro Track automatisch ihre Design-Referenzen (niemals Reviewer), Tier-2-Light-Pläne mit `skipped plan-review work=<id>-plan: tier-2-light, ...` laufen endlich ohne Deadlock durch `dispatch.py chain` (bei unverändert strengen Schutzgrenzen für Tier 3, `REPLAN … rebuild` und Gate-Code), und die Abgrenzung Tier 0 vs. Tier 1 stellt klar, dass jede beobachtbare Verhaltensänderung einen Test bekommt.

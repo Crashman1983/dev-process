@@ -23,12 +23,9 @@ def _git(root: Path, *args: str) -> str:
 
 
 def _repo(render, tmp_path: Path) -> Path:
+    from _helpers import init_repo
     out = render(tmp_path / "p", {"project_name": "d", "modules": {}})
-    _git(out, "init", "-q", "-b", "main")
-    _git(out, "config", "user.email", "t@t")
-    _git(out, "config", "user.name", "t")
-    _git(out, "add", "-A")
-    _git(out, "commit", "-q", "-m", "base")
+    init_repo(out)
     _git(out, "checkout", "-q", "-b", BRANCH)
     return out
 

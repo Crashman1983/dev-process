@@ -20,9 +20,9 @@ import pytest
 sys.dont_write_bytecode = True
 
 
-@pytest.fixture
-def ev_mod(render, tmp_path):
-    out = render(tmp_path / "t", {"project_name": "d"})
+@pytest.fixture(scope="module")
+def ev_mod(render_ro):
+    out = render_ro({"project_name": "d"})
     sys.path.insert(0, str(out / "scripts/process"))
     try:
         for name in ("attest_evidence", "check_review", "dispatch", "report", "process_git", "required_records"):
@@ -525,14 +525,10 @@ PLAN = "# Plan\n\nissue: #7\ntier: 2\nplan-session model: claude-opus-5\n\n## Ac
 TEST = "from widget import widget\n\ndef test_widget():\n    assert widget() == 42\n"
 
 
-@pytest.fixture
-def repo(render, tmp_path):
-    out = render(tmp_path / "r", {"project_name": "d"})
-    _git(out, "init", "-q", "-b", "main")
-    _git(out, "config", "user.email", "t@t")
-    _git(out, "config", "user.name", "t")
-    _git(out, "add", "-A")
-    _git(out, "commit", "-q", "-m", "base")
+@pytest.fixture(scope="module")
+def _repo_seed(_rendered_git, tmp_path_factory):
+    out = tmp_path_factory.mktemp("attest-repo-seed") / "r"
+    shutil.copytree(_rendered_git(False, {"project_name": "d"}, {}), out, symlinks=True)
     _git(out, "checkout", "-q", "-b", "7-widget")
     (out / ".process-work/plans").mkdir(parents=True, exist_ok=True)
     (out / ".process-work/plans/2026-10-14-widget.md").write_text(PLAN)
@@ -541,6 +537,13 @@ def repo(render, tmp_path):
     (out / "tests/test_widget.py").write_text(TEST)
     _git(out, "add", "-A")
     _git(out, "commit", "-q", "-m", "feat: widget")
+    return out
+
+
+@pytest.fixture
+def repo(_repo_seed, tmp_path):
+    out = tmp_path / "r"
+    shutil.copytree(_repo_seed, out, symlinks=True)
     return out
 
 
@@ -1977,9 +1980,7 @@ def test_a_fork_line_with_list_marker_and_trailing_blanks_is_the_same_line(repo)
 # existed, `attest.attestation_files`), S2 is `attest._write_seam(stage)`. Each test asserts its
 # seam fired (`SEAM-FIRED <stage>`), so a missing seam is red, never a silent pass.
 #
-# RED: red against the product code of 032f2cb (log `.process-work/tmp/red-308-r6.log`); each
-# later task of the plan drops the marker of the tests it turns green.
-RED = pytest.mark.xfail(strict=True, reason="#308 fix round 6: red before the change")
+# All #308 fix-round-6 cases are green; keep the invariant checks active.
 
 _SEAM_RUNNER = r'''
 import json, os, shutil, subprocess, sys
@@ -2530,9 +2531,17 @@ MUTATION_RECORDS = {
 }
 MUTATIONS = ["line added", "line removed", "file replaced", "file deleted", "file new",
              "parent replaced by a symlink"]
-# red at 032f2cb: a second plan of the issue after the snapshot dropped the alias `7`;
-# green since the counter reads T0 (fix round 6, task 6.3)
-MUTATIONS_RED: set = set()
+# Orthogonal coverage: every record home x both outcomes + every mutation x both outcomes
+# on representative journal and plan homes (30 cases instead of 96x Cartesian product).
+MUTATION_CASES = sorted({
+    *((outcome, record, "file replaced")
+      for outcome in ("passes", "refused") for record in MUTATION_RECORDS),
+    *((outcome, "journal today", mutation)
+      for outcome in ("passes", "refused") for mutation in MUTATIONS),
+    *((outcome, "active plan", mutation)
+      for outcome in ("passes", "refused")
+      for mutation in ("line added", "line removed", "parent replaced by a symlink")),
+})
 
 
 def _matrix_setup(repo, record, outcome):
@@ -2574,26 +2583,38 @@ def _mutation(rel, mutation):
             "parent replaced by a symlink": [["dir-symlink", rel.rsplit("/", 1)[0]]]}[mutation]
 
 
+@pytest.fixture(scope="module")
+def _ref_trees():
+    return {}
+
+
 @pytest.mark.skipif(not hasattr(os, "symlink"), reason="needs symlinks")
-@pytest.mark.parametrize("mutation", MUTATIONS)
-@pytest.mark.parametrize("record", list(MUTATION_RECORDS))
-@pytest.mark.parametrize("outcome", ["passes", "refused"])
-def test_a_worktree_mutation_after_the_snapshot_changes_nothing_or_refuses(repo, tmp_path, request,
+@pytest.mark.parametrize("outcome,record,mutation", MUTATION_CASES,
+                         ids=[f"{o}-{r}-{m}" for o, r, m in MUTATION_CASES])
+def test_a_worktree_mutation_after_the_snapshot_changes_nothing_or_refuses(_repo_seed, tmp_path,
+                                                                          tmp_path_factory, _ref_trees,
                                                                           outcome, record, mutation):
     """I7 (class test): a record changed after the snapshot — a line added or removed, the
     file replaced, deleted or new beside it, its directory swapped for a symlink — yields
     the tree of the run without the change, or exit 1 with HEAD unchanged. A run refused
     without the change stays refused."""
-    if (outcome, record, mutation) in MUTATIONS_RED:
-        request.applymarker(RED)
     rel, extra = MUTATION_RECORDS[record]
-    _matrix_setup(repo, record, outcome)
+    ref_key = (outcome, record)
+    if ref_key not in _ref_trees:
+        seed = tmp_path_factory.mktemp("matrix-seed") / "r"
+        shutil.copytree(_repo_seed, seed, symlinks=True)
+        _matrix_setup(seed, record, outcome)
+        reference = tmp_path / "reference"
+        shutil.copytree(seed, reference, symlinks=True)
+        args_ref = ("--with", _report(reference), *extra, "--commit")
+        r = _seam(reference, tmp_path, {"seam": "S1"}, *args_ref)
+        assert r.returncode == (0 if outcome == "passes" else 1), r.stdout + r.stderr
+        tree = _git(reference, "rev-parse", "HEAD^{tree}") if outcome == "passes" else None
+        _ref_trees[ref_key] = (seed, tree)
+    seed, tree = _ref_trees[ref_key]
+    repo = tmp_path / "r"
+    shutil.copytree(seed, repo, symlinks=True)
     args = ("--with", _report(repo), *extra, "--commit")
-    reference = tmp_path / "reference"
-    shutil.copytree(repo, reference, symlinks=True)
-    r = _seam(reference, tmp_path, {"seam": "S1"}, *args)
-    assert r.returncode == (0 if outcome == "passes" else 1), r.stdout + r.stderr
-    tree = _git(reference, "rev-parse", "HEAD^{tree}") if outcome == "passes" else None
     old = _head(repo)
     r = _seam(repo, tmp_path, {"seam": "S1", "actions": _mutation(rel, mutation)}, *args)
     _fired(r, "S1")

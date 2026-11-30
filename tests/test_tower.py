@@ -4,6 +4,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from _helpers import init_repo
+
 
 def _git(root: Path, *args: str):
     return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=True)
@@ -20,11 +22,7 @@ def _report(out: Path, *args: str):
 
 
 def _repo(out: Path) -> None:
-    _git(out, "init", "-q", "-b", "main")
-    _git(out, "config", "user.email", "t@t")
-    _git(out, "config", "user.name", "t")
-    _git(out, "add", "-A")
-    _git(out, "commit", "-q", "-m", "base")
+    init_repo(out)
 
 
 def _worktree(out: Path, name: str, files: dict[str, str], plan: str | None = None) -> Path:

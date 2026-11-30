@@ -9,6 +9,8 @@ import time
 import pytest
 from pathlib import Path
 
+from _helpers import init_repo
+
 
 def _git(root: Path, *args: str):
     return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=True)
@@ -20,11 +22,7 @@ def _train(out: Path, *args: str):
 
 
 def _repo(out: Path) -> None:
-    _git(out, "init", "-q", "-b", "main")
-    _git(out, "config", "user.email", "t@t")
-    _git(out, "config", "user.name", "t")
-    _git(out, "add", "-A")
-    _git(out, "commit", "-q", "-m", "base")
+    init_repo(out)
 
 
 def _branch(out: Path, name: str, files: dict[str, str], *, tier: int = 2, reviewed: bool = True,
@@ -811,24 +809,24 @@ _SUITE_TABLE = [
 _SUITE_TABLE = [(*r, *(None, ())[len(r) - 7:]) for r in _SUITE_TABLE]
 
 
+@pytest.fixture(scope="module")
+def _train_mod(render_ro):
+    return _load_train(render_ro({"project_name": "d", "modules": {}}))
+
+
 @pytest.mark.parametrize("case,cmd,rc,output,level,state,words,present,abort", _SUITE_TABLE,
                          ids=[r[0] for r in _SUITE_TABLE])
-def test_suite_decide_table(render, tmp_path, case, cmd, rc, output, level, state, words, present, abort):
-    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
-    train = _load_train(out)
+def test_suite_decide_table(_train_mod, case, cmd, rc, output, level, state, words, present, abort):
     exists = None if present is None else present.__contains__
-    got, reason = train.decide(train.read_facts(cmd, rc, output, level, exists, abort=abort))
+    got, reason = _train_mod.decide(_train_mod.read_facts(cmd, rc, output, level, exists, abort=abort))
     assert (got, words in reason) == (state, True), (case, got, reason)
 
 
-def test_every_row_of_decide_has_a_table_case(render, tmp_path):
+def test_every_row_of_decide_has_a_table_case(_train_mod):
     # a row added to decide() without a case in the table fails here
     import inspect
-    import re
-    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
-    train = _load_train(out)
-    reasons = re.findall(r'return "\w+", f?"([^"{]+)', inspect.getsource(train.decide))
-    reached = {train.decide(train.read_facts(c, rc, o, lv, None if p is None else p.__contains__, abort=a))[1]
+    reasons = re.findall(r'return "\w+", f?"([^"{]+)', inspect.getsource(_train_mod.decide))
+    reached = {_train_mod.decide(_train_mod.read_facts(c, rc, o, lv, None if p is None else p.__contains__, abort=a))[1]
                for _n, c, rc, o, lv, _s, _w, p, a in _SUITE_TABLE}
     assert any(r.startswith("a run aborted") for r in reasons), reasons  # v2.95: the rows exist
     for r in reasons:

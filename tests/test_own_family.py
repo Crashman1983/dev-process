@@ -25,11 +25,10 @@ class Repo:
     def __init__(self, render, tmp_path: Path, *, own_from: int | None = 3, tier: int = 3,
                  claim: str = " (#77)") -> None:
         self.root = out = render(tmp_path / "r", {"project_name": "demo"})
-        _git(out, "init", "-q", "-b", "main")
         if own_from is not None:
             self.policy({"review_evidence": {"own_family_from_tier": own_from}})
-        _git(out, "add", "-A")
-        _git(out, "commit", "-q", "-m", "base")
+        from _helpers import init_repo
+        init_repo(out)
         self.base = _git(out, "rev-parse", "HEAD")
         _git(out, "checkout", "-q", "-b", "feature")
         (out / ".process-work/plans").mkdir(parents=True, exist_ok=True)

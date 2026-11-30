@@ -3,6 +3,7 @@
 Each scenario is one way unreviewed code reached a push while the review
 still counted — or one way a fellow merge-train passenger must NOT count.
 """
+import functools
 import importlib.util
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import pytest
 _SCRIPT = Path(__file__).resolve().parents[1] / "template/scripts/process/check_review.py"
 
 
+@functools.lru_cache(maxsize=1)
 def _mod():
     # loaded straight from the template tree: no __pycache__ may land there,
     # it would be rendered into every project
@@ -27,6 +29,7 @@ def _mod():
     return mod
 
 
+@functools.lru_cache(maxsize=1)
 def _train():
     before = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
@@ -946,9 +949,12 @@ def _counted(root, heads, plans=1):
         return real(cmd, *a, **k)
 
     mod.subprocess.run = run
-    for _ in range(plans):
-        why = mod.stale_review(root, [{"work": "w", "tier": "2", "head": h} for h in heads], {"w"}, 2, set())
-        assert why and "late.py" in why, why
+    try:
+        for _ in range(plans):
+            why = mod.stale_review(root, [{"work": "w", "tier": "2", "head": h} for h in heads], {"w"}, 2, set())
+            assert why and "late.py" in why, why
+    finally:
+        mod.subprocess.run = real
     return calls[0]
 
 

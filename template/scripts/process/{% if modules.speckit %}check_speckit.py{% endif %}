@@ -295,9 +295,9 @@ def _skill_notes(root: Path) -> list[str]:
     tracked = _tracked(root, sorted(dirs)) if dirs else {}
     committed = _committed(root, sorted(dirs)) if dirs else set()
     if tracked is None or committed is None:
-        notes.append(f"git cannot list the tracked files here — whether the "
-                     f"/speckit-* skills are committed is unverified; a fresh "
-                     f"clone gets only committed ones (Spec Kit setup)")
+        notes.append("git cannot list the tracked files here — whether the "
+                     "/speckit-* skills are committed is unverified; a fresh "
+                     "clone gets only committed ones (Spec Kit setup)")
         gone = [p for p in kept if not (root / p).is_file()]
         if gone:
             notes.append(f"{len(gone)} /speckit-* skill file(s) missing from "
@@ -353,9 +353,9 @@ def check(root: Path) -> tuple[list[str], list[str]]:
 
     spec_dir = root / ".specify"
     if not spec_dir.is_dir():
-        return [], [f"no .specify/ yet — run the pinned `specify init` step "
-                    f"(BOOTSTRAP, Spec Kit setup); the speckit gate has nothing "
-                    f"to verify until then"]
+        return [], ["no .specify/ yet — run the pinned `specify init` step "
+                    "(BOOTSTRAP, Spec Kit setup); the speckit gate has nothing "
+                    "to verify until then"]
 
     cf = root / CONSTITUTION
     if not cf.is_file():

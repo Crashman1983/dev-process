@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from _helpers import init_repo
+
 JOURNAL = ".process-work/journal"
 ARCHIVE = ".process-work/plans/archive"
 
@@ -50,11 +52,7 @@ def _git(root: Path, *args: str, text: bool = True):
 
 def _init_git_repo(root: Path, *, work: str = "bound") -> tuple[str, str, str]:
     """A repo with one reviewed feature commit; returns (base, head, digest)."""
-    _git(root, "init", "-q", "-b", "main")
-    _git(root, "config", "user.email", "t@example.com")
-    _git(root, "config", "user.name", "Test")
-    _git(root, "add", "-A")
-    _git(root, "commit", "-q", "-m", "base")
+    init_repo(root)
     _git(root, "checkout", "-q", "-b", "feature")
     _archived_plan(root, f"2026-07-19-{work}.md", "# Plan\n\ntier: 2\n")
     (root / "payload.txt").write_text("reviewed\n", encoding="utf-8")

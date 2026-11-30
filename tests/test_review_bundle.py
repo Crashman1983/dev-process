@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from _helpers import init_repo
+
 
 def _run(out: Path, *args):
     return subprocess.run(
@@ -34,11 +36,7 @@ def _artifact(text: str) -> dict[str, str]:
 
 def _seed_repo(out: Path):
     """main with a base commit, a feature branch with a change and a plan."""
-    _git(out, "init", "-q", "-b", "main")
-    _git(out, "config", "user.email", "t@t")
-    _git(out, "config", "user.name", "t")
-    _git(out, "add", "-A")
-    _git(out, "commit", "-q", "-m", "base")
+    init_repo(out)
     _git(out, "checkout", "-q", "-b", "feat")
     plans = out / ".process-work/plans"
     plans.mkdir(parents=True, exist_ok=True)

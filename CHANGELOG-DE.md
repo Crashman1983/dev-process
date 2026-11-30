@@ -9,6 +9,20 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.28.2:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.110.0 — Schnellerer CI-Testunterbau, geteilter Render-/Git-Cache & Spec-Kit-Lint-Bereinigung · 2026-11-30
+
+**Warum.** Der Linux-CI-Testlauf des Template-Repos war durch mehrfache Copier-Renders pro Worker, tausende komplette 164-Datei-`git init`/`add`/`commit`-Zyklen, eine 96-fache kartesische TOCTOU-Matrix und Subprozess-Schleifen auf ~20–24 Minuten angewachsen; gleichzeitig sparte `test_rendered_lint.py` die aktiven Module `speckit` und `sbom` aus und übersah sechs `F541`-Lint-Fehler in `check_speckit.py`, und `test_stale_review.py` stellte einen gepatchten `subprocess.run` nicht wieder her.
+
+**Was sich ändert.**
+- [recommended] **Spec-Kit-Lint-Fix (`scripts/process/check_speckit.py`):** Entfernt sechs überflüssige `f`-String-Präfixe (`F541`), die durch die Abdeckung aller aktiven Module (`speckit`, `sbom`) in `test_rendered_lint.py` sichtbar wurden.
+- [optional] **Schlankerer, schnellerer Test-Unterbau & CI (`.github/workflows/ci.yml`, `tests/conftest.py`, `tests/_helpers.py`, `pyproject.toml`):** Nutzt `-n auto --dist worksteal`, teilt einen worker-übergreifenden, normalisierten Copier-Render-Cache (`render_ro`, `render_git` und `.git`-Grafting via `init_repo()`), ersetzt 55 `py_compile`-Subprozesse durch In-Process-`compile()`, setzt reine Modul-Fixtures (`ev_mod`, `_train_mod`, `_dispatch_mod`, gecachtes `_mod`/`_train`) auf Modul-Scope, reduziert die kartesische 96×-TOCTOU-Matrix in `test_attest_evidence.py` auf 30 orthogonale Fälle mit gecachten Paar-Seeds, prüft fehlerhafte Inventar-Configs in-process, schließt das `subprocess.run`-Patch-Leak in `test_stale_review.py`, pinnt die `ruff`-Regelauswahl (`E4, E7, E9, F`) in `pyproject.toml` und führt `test_dor_dod.py` + `test_spine.py` in `test_core_docs.py` zusammen.
+
+**Wirkung.**
+- Drastisch kürzere CI-Laufzeiten bei voller Invarianten-Abdeckung und lückenloser Lint-Prüfung aller aktiven Module.
+
+**Update.**
+- Reines Update (`migration: false`).
+
 ## v2.109.0 — Komponenten-UI-Hygiene, `track_refs`, Consumer-Blast-Radius & Tier-2-Light-Abgleich · 2026-11-29
 
 **Warum.** Teams mit komponentenbasierten Frontends (Single-Owner-UI-Primitives und Design-Tokens, z. B. React + Playwright) mussten Design-Referenzen per `--ref` bei jedem UI-Track-Start wiederholen, hatten keine schlanken Opt-in-Diff-Prüfungen für rohe Farbwerte, Raw-HTML-Sinks, unregistrierte Shared-Komponenten oder den Consumer-Blast-Radius (insbesondere auf Tier-1-`/quick`-Branches) und stießen auf zwei Prozess-Reibungen: `dispatch.py chain` blockierte bei Tier-2-Light-Plänen mit `skipped plan-review` dauerhaft (während `risk-tiers.md` `work=<id>:` statt `work=<id>-plan:` nannte), und Tier 0 überlappte bei kleinen Einzelfunktions-Änderungen mit Tier 1.
