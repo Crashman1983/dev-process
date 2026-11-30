@@ -1564,7 +1564,10 @@ def _validate_refs(refs: object, phase: str, root: Path | None = None) -> tuple[
         if root_res is not None:
             candidate = root / p
             try:
-                resolved = candidate.resolve()
+                try:
+                    resolved = candidate.resolve(strict=True)
+                except FileNotFoundError:
+                    resolved = candidate.resolve()
                 resolved.relative_to(root_res)
             except (OSError, ValueError, RuntimeError):
                 return [], f"--ref {raw!r} resolves outside the repository root"

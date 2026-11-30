@@ -31,7 +31,7 @@ jobs:
           if report.is_file():
               for case in ET.parse(report).iter("testcase"):
                   for failure in [*case.findall("failure"), *case.findall("error")]:
-                      text = (failure.text or failure.get("message", ""))[:12000]
+                      text = (failure.text or failure.get("message", ""))[-3500:]
                       text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
                       print(f"::error::{case.get('classname')}.{case.get('name')}: {text}")
           PYREPORT
@@ -60,7 +60,7 @@ jobs:
           if report.is_file():
               for case in ET.parse(report).iter("testcase"):
                   for failure in [*case.findall("failure"), *case.findall("error")]:
-                      text = (failure.text or failure.get("message", ""))[:12000]
+                      text = (failure.text or failure.get("message", ""))[-3500:]
                       text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
                       print(f"::error::{case.get('name')}: {text}")
           PYREPORT

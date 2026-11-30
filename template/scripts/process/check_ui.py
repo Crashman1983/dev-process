@@ -502,8 +502,13 @@ def _parse_hygiene_json(raw: str, where: str, root: Path) -> tuple[dict | None, 
             errors.append(f"{where}: `component_catalog` ({s!r}) must be a clean repository-relative path")
         else:
             top = root.resolve()
+            cat_candidate = root / p
             try:
-                (root / p).resolve().relative_to(top)
+                try:
+                    cat_res = cat_candidate.resolve(strict=True)
+                except FileNotFoundError:
+                    cat_res = cat_candidate.resolve()
+                cat_res.relative_to(top)
             except (OSError, ValueError, RuntimeError):
                 errors.append(f"{where}: `component_catalog` ({s!r}) resolves outside the repository root")
             else:
@@ -525,10 +530,10 @@ def _load_hygiene_config(root: Path, ref: str | None) -> tuple[dict | None, list
     if wt_path.is_symlink() or wt_path.exists():
         top = root.resolve()
         try:
-            resolved = wt_path.resolve()
+            resolved = wt_path.resolve(strict=True)
             resolved.relative_to(top)
         except (OSError, ValueError, RuntimeError):
-            errors.append(f"{HYGIENE_CONFIG}: resolves outside the repository root")
+            errors.append(f"{HYGIENE_CONFIG}: resolves outside the repository root or cannot be resolved")
         else:
             if not resolved.is_file():
                 errors.append(f"{HYGIENE_CONFIG}: must be a regular file")
@@ -817,7 +822,7 @@ def hygiene_findings(root: Path, ref: str, plans: dict[str, str], regs: list[dic
             cat_path = root / cat_rel
             top = root.resolve()
             try:
-                cat_res = cat_path.resolve()
+                cat_res = cat_path.resolve(strict=True)
                 cat_res.relative_to(top)
                 cat_text = cat_res.read_text(encoding="utf-8") if cat_res.is_file() else None
             except (OSError, UnicodeDecodeError, ValueError, RuntimeError):
@@ -931,7 +936,7 @@ def _find_consumers(root: Path, targets: list[str]) -> dict[str, list[str]] | No
     hits: dict[str, list[str]] = {t: [] for t in targets}
     for cand in candidates:
         try:
-            cpath = (root / cand).resolve()
+            cpath = (root / cand).resolve(strict=True)
             cpath.relative_to(top)
             if not cpath.is_file() or cpath.stat().st_size > _MAX_CONSUMER_BYTES:
                 continue
