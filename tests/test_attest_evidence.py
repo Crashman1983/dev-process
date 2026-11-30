@@ -2602,10 +2602,10 @@ def test_a_worktree_mutation_after_the_snapshot_changes_nothing_or_refuses(_repo
     ref_key = (outcome, record)
     if ref_key not in _ref_trees:
         seed = tmp_path_factory.mktemp("matrix-seed") / "r"
-        shutil.copytree(_repo_seed, seed, symlinks=True)
+        shutil.copytree(_repo_seed, seed, symlinks=True, ignore=shutil.ignore_patterns("*.lock"))
         _matrix_setup(seed, record, outcome)
         reference = tmp_path / "reference"
-        shutil.copytree(seed, reference, symlinks=True)
+        shutil.copytree(seed, reference, symlinks=True, ignore=shutil.ignore_patterns("*.lock"))
         args_ref = ("--with", _report(reference), *extra, "--commit")
         r = _seam(reference, tmp_path, {"seam": "S1"}, *args_ref)
         assert r.returncode == (0 if outcome == "passes" else 1), r.stdout + r.stderr
@@ -2613,7 +2613,7 @@ def test_a_worktree_mutation_after_the_snapshot_changes_nothing_or_refuses(_repo
         _ref_trees[ref_key] = (seed, tree)
     seed, tree = _ref_trees[ref_key]
     repo = tmp_path / "r"
-    shutil.copytree(seed, repo, symlinks=True)
+    shutil.copytree(seed, repo, symlinks=True, ignore=shutil.ignore_patterns("*.lock"))
     args = ("--with", _report(repo), *extra, "--commit")
     old = _head(repo)
     r = _seam(repo, tmp_path, {"seam": "S1", "actions": _mutation(rel, mutation)}, *args)
