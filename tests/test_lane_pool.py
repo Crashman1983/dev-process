@@ -1,6 +1,7 @@
 """v2.106 P7: multi-slot lanes and macOS iOS Simulator pool."""
 from __future__ import annotations
 
+import importlib.machinery
 import importlib.util
 import json
 import os
@@ -17,7 +18,13 @@ PROC = Path(__file__).resolve().parents[1] / "template/scripts/process"
 def _load(name: str):
     if str(PROC) not in sys.path:
         sys.path.insert(0, str(PROC))
-    spec = importlib.util.spec_from_file_location(f"_p7_{name}", PROC / f"{name}.py")
+    path = PROC / f"{name}.py"
+    if not path.is_file():
+        matches = list(PROC.glob(f"*{name}.py*"))
+        assert matches, f"missing template script for {name}"
+        path = matches[0]
+    loader = importlib.machinery.SourceFileLoader(f"_p7_{name}", str(path))
+    spec = importlib.util.spec_from_file_location(f"_p7_{name}", path, loader=loader)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod

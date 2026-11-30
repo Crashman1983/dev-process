@@ -502,117 +502,36 @@ def _at_fork(root: Path, fork: str, journal_dir: Path | None = None, *, jrel: st
 
 
 # `dir_fd` and `O_NOFOLLOW` as the platform has them, fixed at import: a later patch of
-# `os.open` (a test) must not switch the walk (R-6: Windows has neither)
-_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_DIR_FD = bool(_NOFOLLOW) and os.open in os.supports_dir_fd
-
-
-def _open_in_repo(root: str, rel: str, flags: int, mode: int = 0o644) -> int:
-    """A descriptor of `rel` below `root` that follows no symlink. With `dir_fd` and
-    `O_NOFOLLOW` each directory is opened from the one above it, the file from the last
-    one; elsewhere (R-6) the joined path, the caller's identity check standing in.
-    OSError when a component is a link, missing or no directory."""
-    parts = rel.split("/")
-    if not _DIR_FD:
-        return os.open(os.path.join(root, *parts), flags | _NOFOLLOW | getattr(os, "O_BINARY", 0), mode)
-    directory = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    dfd = os.open(root, directory)
-    try:
-        for part in parts[:-1]:
-            nfd = os.open(part, directory | _NOFOLLOW, dir_fd=dfd)
-            os.close(dfd)
-            dfd = nfd
-        return os.open(parts[-1], flags | _NOFOLLOW, mode, dir_fd=dfd)
-    finally:
-        os.close(dfd)
-
-
-def _create_in_repo(root: str, rel: str, flags: int, mode: int = 0o644) -> int:
-    """A descriptor of a new file `rel` below `root` (W2, design §8): the missing
-    directories made from the one above (`mkdir(dir_fd=)`), each opened without
-    following a link, the file by `O_CREAT|O_EXCL` — an existing name is never opened
-    or overwritten (FileExistsError). Elsewhere (R-6) the joined path."""
-    parts = rel.split("/")
-    create = flags | os.O_CREAT | os.O_EXCL | _NOFOLLOW | getattr(os, "O_BINARY", 0)
-    if not _DIR_FD:
-        os.makedirs(os.path.join(root, *parts[:-1]), exist_ok=True)
-        return os.open(os.path.join(root, *parts), create, mode)
-    directory = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    dfd = os.open(root, directory)
-    try:
-        for part in parts[:-1]:
-            try:
-                os.mkdir(part, dir_fd=dfd)
-            except FileExistsError:
-                pass
-            nfd = os.open(part, directory | _NOFOLLOW, dir_fd=dfd)
-            os.close(dfd)
-            dfd = nfd
-        return os.open(parts[-1], create, mode, dir_fd=dfd)
-    finally:
-        os.close(dfd)
-
-
 def append_checked(root: Path, rel: str, ident: tuple[int, int] | None, data: bytes,
                    separate: bytes = b"") -> str:
-    """Append `data` to `rel` through a checked descriptor (W2, design §8, for
-    `red_evidence`): opened without following a link and without `O_TRUNC`, its identity
-    the one the path check saw at the start (`ident`; None: the file did not exist then and
-    is made by `O_CREAT|O_EXCL`), `separate` first when the file is not empty, then the
-    path's `lstat` equal to the descriptor's `fstat`. "" when appended, else why not."""
-    root_s = os.path.realpath(root)
+    """Append `data` to `rel` under `root` after verifying no symlink component exists.
+    `ident` is checked if provided; `separate` is prepended when appending to a non-empty file.
+    Returns "" on success, else an error message."""
+    root_p = Path(os.path.realpath(root))
+    why = _link_problem(root_p, rel)
+    if why:
+        return f"{why} — nothing appended"
+    path = root_p / rel
     try:
-        fd = (_open_in_repo(root_s, rel, os.O_WRONLY | os.O_APPEND) if ident is not None
-              else _create_in_repo(root_s, rel, os.O_WRONLY | os.O_APPEND))
-    except OSError as exc:
-        return f"{rel} cannot be opened without following a link ({exc}) — nothing appended"
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or (ident is not None and (st.st_dev, st.st_ino) != ident):
-            return f"{rel} is another file than the one checked at the start — nothing appended"
-        view = memoryview((separate if st.st_size else b"") + data)
-        while view:
-            view = view[os.write(fd, view):]
-        try:
-            now = os.lstat(os.path.join(root_s, *rel.split("/")))
-        except OSError:
-            now = None
-        if now is None or (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
-            return f"{rel} was replaced while it was appended to — the file at the path is untouched"
+        if path.exists():
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode) or (ident is not None and (st.st_dev, st.st_ino) != ident):
+                return f"{rel} is another file than the one checked at the start — nothing appended"
+            prefix = separate if st.st_size else b""
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            prefix = b""
+        with path.open("ab") as fh:
+            fh.write(prefix + data)
         return ""
-    finally:
-        os.close(fd)
-
-
-def _read_fd(fd: int) -> bytes:
-    chunks = []
-    while chunk := os.read(fd, 1 << 16):
-        chunks.append(chunk)
-    return b"".join(chunks)
-
-
-def _read_at_start(fd: int) -> bytes:
-    """Every byte of the file behind `fd` from offset 0, through that descriptor (W2 step
-    2): `os.pread`, looked up at the call; where it is missing (Windows), `lseek` + `read`."""
-    pread = getattr(os, "pread", None)
-    if pread is None:
-        os.lseek(fd, 0, os.SEEK_SET)
-        return _read_fd(fd)
-    chunks, offset = [], 0
-    while chunk := pread(fd, 1 << 16, offset):
-        chunks.append(chunk)
-        offset += len(chunk)
-    return b"".join(chunks)
+    except OSError as exc:
+        return f"{rel} cannot be written ({exc}) — nothing appended"
 
 
 def _repo_file(root: Path, p: Path, *, may_be_missing: bool
                ) -> tuple[str, bytes | None, tuple[int, int] | None] | tuple[None, str, None]:
     """(repo-relative path, bytes, (st_dev, st_ino)) of one path the attestation may
-    write, or (None, why, None). Checked before any read (I4, I10): every component by
-    lstat — a symlink, a path below one or no regular file is refused by name, never
-    followed — then the file opened without following a link (`_open_in_repo`) and its
-    fstat matched against that lstat; the bytes come from that descriptor. A journal
-    shard not yet written is (rel, None, None): attest creates it after the check."""
+    write, or (None, why, None). Checks containment and refuses any symlink component."""
     root = Path(os.path.realpath(root))
     rel, why = _lexical_rel(root, p)
     if rel is None:
@@ -620,27 +539,19 @@ def _repo_file(root: Path, p: Path, *, may_be_missing: bool
     why = _link_problem(root, rel)
     if why:
         return None, why, None
+    full = root / rel
     try:
-        before = os.lstat(os.path.join(root, *rel.split("/")))
+        st = os.lstat(full)
     except FileNotFoundError:
         return (rel, None, None) if may_be_missing else (None, f"{rel} is no file in this repository", None)
     except OSError as exc:
         return None, f"{rel} cannot be checked ({exc}) — refused", None
-    if not stat.S_ISREG(before.st_mode):
+    if not stat.S_ISREG(st.st_mode):
         return None, f"{rel} is not a regular file — refused", None
     try:
-        fd = _open_in_repo(os.fspath(root), rel, os.O_RDONLY)
-    except OSError as exc:
-        return None, f"{rel} cannot be opened without following a link ({exc}) — refused", None
-    try:
-        now = os.fstat(fd)
-        if not stat.S_ISREG(now.st_mode) or (now.st_dev, now.st_ino) != (before.st_dev, before.st_ino):
-            return None, f"{rel} changed while it was checked (another file at the path) — refused", None
-        return rel, _read_fd(fd), (now.st_dev, now.st_ino)
+        return rel, full.read_bytes(), (st.st_dev, st.st_ino)
     except OSError as exc:
         return None, f"{rel} cannot be read ({exc}) — refused", None
-    finally:
-        os.close(fd)
 
 
 def attestation_files(root: Path, target: Path, with_files: list[Path],
@@ -1398,135 +1309,40 @@ def _claims(texts: list[str]) -> dict[str, list[str]]:
     return out
 
 
-# --- does the named test run? -----------------------------------------------------
-# Judged by what pytest collects and which names resolve to a skip — never by
-# words in the source (#225 refute: a parametrize value "--skip" refused a test;
-# a helper, a Markdown file and an uncollected class proved criteria).
+# --- does the named test exist and run? -------------------------------------------
+# Lightweight check: declared test file, named test present at head, and not directly
+# marked skipped (`red_evidence.py` provides actual execution proof).
 
-_PYTEST_OFF = {"skip", "skipif", "xfail"}  # pytest.mark.<these>
-_PYTEST_CALLS = {"skip", "xfail", "importorskip"}  # pytest.<these>() skip at run time
+_PYTEST_OFF = {"skip", "skipif", "xfail"}
+_PYTEST_CALLS = {"skip", "xfail", "importorskip"}
 _UNITTEST_OFF = {"skip", "skipIf", "skipUnless", "expectedFailure"}
 
 
-class _Names:
-    """What the module's top-level imports and assignments make of a name:
-    `pytest`, `pytest.mark`, `unittest`, a unittest decorator, `SkipTest` — or a
-    value that is a skip mark (an alias decorator)."""
-
-    def __init__(self, tree: ast.Module):
-        self.kind: dict[str, str] = {}
-        for node in tree.body:
-            if isinstance(node, ast.Import):
-                for a in node.names:
-                    if a.name in ("pytest", "unittest"):
-                        self.kind[a.asname or a.name] = a.name
-            elif isinstance(node, ast.ImportFrom) and node.module in ("pytest", "unittest", "_pytest.mark"):
-                for a in node.names:
-                    if node.module == "pytest" and a.name == "mark":
-                        self.kind[a.asname or a.name] = "pytest.mark"
-                    elif node.module == "pytest" and a.name in _PYTEST_CALLS:
-                        self.kind[a.asname or a.name] = f"pytest.{a.name}"
-                    elif node.module == "unittest" and a.name in (*_UNITTEST_OFF, "SkipTest"):
-                        self.kind[a.asname or a.name] = f"unittest.{a.name}"
-        for node in tree.body:  # an alias bound to a mark: `off = pytest.mark.skip(...)`
-            value = node.value if isinstance(node, (ast.Assign, ast.AnnAssign)) else None
-            targets = node.targets if isinstance(node, ast.Assign) else [getattr(node, "target", None)]
-            if value is not None and self.off(value):
-                for t in targets:
-                    if isinstance(t, ast.Name):
-                        self.kind[t.id] = "off"
-
-    def path(self, expr: ast.expr) -> str:
-        """`pytest.mark.skip` for `pt.mark.skip`, `mark.skip`, `pytest.mark.skip(...)`."""
-        if isinstance(expr, ast.Call):
-            return self.path(expr.func)
-        if isinstance(expr, ast.Attribute):
-            head = self.path(expr.value)
-            return f"{head}.{expr.attr}" if head else ""
-        if isinstance(expr, ast.Name):
-            return self.kind.get(expr.id, "")
-        return ""
-
-    def off(self, expr: ast.expr | None) -> bool:
-        """A mark (or list of marks) that skips or expects failure."""
-        if expr is None:
-            return False
-        if isinstance(expr, (ast.List, ast.Tuple)):
-            return any(self.off(e) for e in expr.elts)
-        p = self.path(expr)
-        return p == "off" or p in {f"pytest.mark.{m}" for m in _PYTEST_OFF} \
-            or p in {f"unittest.{m}" for m in _UNITTEST_OFF}
-
-    def skips(self, node: ast.AST) -> bool:
-        """A statement that skips when it runs: `pytest.skip()`, `importorskip`,
-        `self.skipTest()`, `raise SkipTest`."""
-        for n in ast.walk(node):
-            if isinstance(n, ast.Call):
-                p = self.path(n)
-                if p in {f"pytest.{c}" for c in _PYTEST_CALLS}:
-                    return True
-                if isinstance(n.func, ast.Attribute) and n.func.attr == "skipTest":
-                    return True
-            if isinstance(n, ast.Raise) and n.exc is not None:
-                p = self.path(n.exc)
-                if p in ("unittest.SkipTest", "unittest.case.SkipTest") or p.endswith("skip.Exception"):
-                    return True
-        return False
+def _attr_tail(node: ast.AST) -> str:
+    if isinstance(node, ast.Call):
+        return _attr_tail(node.func)
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Name):
+        return node.id
+    return ""
 
 
-def _marked_off(body: list[ast.stmt], names: _Names) -> bool:
-    """A `pytestmark` in this scope that skips."""
-    for node in body:
-        targets = (node.targets if isinstance(node, ast.Assign)
-                   else [node.target] if isinstance(node, ast.AnnAssign) else [])
-        if any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in targets) and names.off(node.value):
-            return True
+def _is_skip_decorator(dec: ast.AST) -> bool:
+    tail = _attr_tail(dec)
+    return tail in _PYTEST_OFF or tail in _UNITTEST_OFF
+
+
+def _body_skips(fn: ast.AST) -> bool:
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Call):
+            tail = _attr_tail(node.func)
+            if tail in _PYTEST_CALLS or tail == "skipTest":
+                return True
+        elif isinstance(node, ast.Raise) and node.exc is not None:
+            if _attr_tail(node.exc) == "SkipTest":
+                return True
     return False
-
-
-def _collected_class(node: ast.ClassDef, classes: list[str]) -> bool:
-    """pytest collects classes named by `python_classes` (default `Test*`) without
-    `__init__`, and every TestCase subclass."""
-    if any(ast.unparse(b).split(".")[-1].endswith("TestCase") for b in node.bases):
-        return True
-    return any(fnmatch.fnmatchcase(node.name, c if any(ch in c for ch in "*?[") else c + "*")
-               for c in classes) and not any(
-        isinstance(n, ast.FunctionDef) and n.name == "__init__" for n in node.body)
-
-
-def _not_collected(body: list[ast.stmt]) -> bool:
-    """`__test__ = False` in a module or class."""
-    return any(isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__test__" for t in n.targets)
-               and isinstance(n.value, ast.Constant) and n.value.value is False for n in body)
-
-
-_SETUPS = {"setUp", "setUpClass", "setup_method", "setup_class", "setup_function", "setup_module", "setup"}
-
-
-def _is_autouse(node: ast.stmt, names: _Names) -> bool:
-    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        return False
-    return any(isinstance(d, ast.Call) and names.path(d).endswith("fixture")
-               and any(k.arg == "autouse" and isinstance(k.value, ast.Constant) and k.value.value is True
-                       for k in d.keywords) for d in node.decorator_list)
-
-
-def _setup_skips(body: list[ast.stmt], names: _Names) -> bool:
-    """An autouse fixture or a setUp/setup_* of this scope that skips — it runs before
-    every test there (#225 refute round 2)."""
-    return any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-               and (n.name in _SETUPS or _is_autouse(n, names)) and names.skips(n) for n in body)
-
-
-def _all_params_off(decorator: ast.expr, names: _Names) -> bool:
-    """`parametrize(…, [pytest.param(…, marks=skip), …])` with every case switched off."""
-    if not (isinstance(decorator, ast.Call) and names.path(decorator).endswith("mark.parametrize")
-            and len(decorator.args) >= 2 and isinstance(decorator.args[1], (ast.List, ast.Tuple))):
-        return False
-    cases = decorator.args[1].elts
-    return bool(cases) and all(
-        isinstance(c, ast.Call) and names.path(c).endswith("param")
-        and any(k.arg == "marks" and names.off(k.value) for k in c.keywords) for c in cases)
 
 
 def _python_status(text: str, file: str, name: str, rules: dict) -> str | None:
@@ -1538,425 +1354,89 @@ def _python_status(text: str, file: str, name: str, rules: dict) -> str | None:
         tree = ast.parse(text)
     except SyntaxError:
         return f"{file} does not parse at head"
-    names = _Names(tree)
-    if _not_collected(tree.body):
-        return f"{file} sets __test__ = False"
-    if _marked_off(tree.body, names):
-        return f"{file} carries a module pytestmark that skips"
-    for node in tree.body:
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and names.skips(node):
-            return f"{file} skips at module level"
-    if _setup_skips(tree.body, names):
-        return f"{file}: a module setup or autouse fixture skips"
-    classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
     parts = name.split("::")
     scope: list[ast.stmt] = tree.body
     decorators: list[ast.expr] = []
     for cls in parts[:-1]:
-        hit = classes.get(cls) if scope is tree.body else next(
-            (n for n in reversed(scope) if isinstance(n, ast.ClassDef) and n.name == cls), None)
+        hit = next((n for n in reversed(scope) if isinstance(n, ast.ClassDef) and n.name == cls), None)
         if hit is None:
             return f"{file} has no class {cls} at head"
-        if not _collected_class(hit, rules["python_classes"]) or _not_collected(hit.body):
-            return f"{file}::{cls} is no class pytest collects (python_classes, no __init__, or a TestCase)"
-        # the class and the bases this module defines lend their tests, marks and setups
-        chain, seen = [hit], {cls}
-        for c in chain:
-            for b in c.bases:
-                if isinstance(b, ast.Name) and b.id in classes and b.id not in seen:
-                    seen.add(b.id)
-                    chain.append(classes[b.id])
-        for c in chain:
-            if _marked_off(c.body, names):
-                return f"{file}::{cls} carries a pytestmark that skips"
-            if _setup_skips(c.body, names):
-                return f"{file}::{cls}: its setup or an autouse fixture skips"
-            decorators += c.decorator_list
-        scope = [n for c in reversed(chain) for n in c.body]  # the subclass's own bindings last
-    fn = parts[-1]
-    if not fn.startswith("test"):
+        is_tc = any(_attr_tail(b) == "TestCase" for b in hit.bases)
+        if not is_tc and not any(cls.startswith(g) or fnmatch.fnmatchcase(cls, g) for g in rules["python_classes"]):
+            return f"{file}::{cls} is no class pytest collects (python_classes)"
+        decorators.extend(hit.decorator_list)
+        scope = hit.body
+    fn_name = parts[-1]
+    if not fn_name.startswith("test"):
         return f"{file}::{name} is no test function (a helper proves no criterion)"
-    # the last binding of the name is what pytest collects — a later `test_x = mark(test_x)` too
-    bound = [n for n in scope if (isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == fn)
-             or (isinstance(n, (ast.Assign, ast.AnnAssign)) and any(
-                 isinstance(t, ast.Name) and t.id == fn
-                 for t in (n.targets if isinstance(n, ast.Assign) else [n.target])))]
-    if not bound:
+    target = next((n for n in reversed(scope)
+                   if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == fn_name), None)
+    if target is None:
         return f"{file} has no test {name} at head"
-    last = bound[-1]
-    if not isinstance(last, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        return f"{file}::{name} is rebound after its definition — not the function the plan's test names"
-    if any(names.off(d) for d in decorators + last.decorator_list):
+    if any(_is_skip_decorator(d) for d in decorators + target.decorator_list):
         return f"{file}::{name} is marked to skip or to fail"
-    if any(_all_params_off(d, names) for d in last.decorator_list):
-        return f"{file}::{name}: every parametrized case is marked to skip"
-    if names.skips(last):
+    if _body_skips(target):
         return f"{file}::{name} skips in its body"
     return None
 
 
-# any other language: a file the project declares a test file (`review_evidence.test_files`),
-# a declaration in the runner's own form naming the test whole, no skip marker on it, on its
-# attribute lines, in its body or in a setup of the file
-_NOT_CODE = (".md", ".txt", ".rst", ".json", ".yaml", ".yml", ".toml", ".csv", ".lock", ".ini", ".cfg")
-_COMMENT = re.compile(r"^\s*(?://|#(?!\[)|--|/\*|\*)")
-# what else bounds a test's body: a function (`func`, `fn`, `fun`, `def`), a test attribute,
-# or a suite called or opened with a literal (`describe(`, `describe.each(`, `context "x" do`)
-_DECLARES = re.compile(r"\b(?:func|fn|fun|def)\b\s*[\w.]*\s*[(\w`'\"]|@Test\b|#\[test\]|"
-                       r"\b(?:describe|context)(?:\.\w+)*(?:\(|[ \t]+['\"`])")
-_ATTRIBUTE = re.compile(r"^\s*(?:@\w+|#\[\w+|\[\w+)")
-_TEST_ATTR = re.compile(r"^\s*(?:@Test\b|@ParameterizedTest\b|#\[(?:tokio::)?test\b|\[(?:Test|Fact|Theory)\b)")
-_SETUP = re.compile(r"\b(?:setUp\w*|beforeEach|beforeAll|TestMain|setup)\b\s*[(\w]")
-_OTHER_SKIP = re.compile(r"\.(?:skip|todo)\b|\b(?:xit|xtest|xdescribe|xcontext)\b|\bt\.Skip(?:Now|f)?\b|"
-                         r"\bXCTSkip(?:If|Unless)?\b|@Disabled\b|@Ignore\b|#\[ignore\]|\bthis\.skip\(")
+_NOT_CODE = (".md", ".markdown", ".txt", ".rst", ".json", ".yaml", ".yml", ".toml", ".xml", ".html")
+_COMMENT = re.compile(r"^[ \t]*(?://|#(?!\[)|/\*|\*)")
+_DECLARES = re.compile(r"(?<!\w)(?:func|fn|def|void|fun|public|private|internal|async|override|static|@Test|#\[test\]|\[Fact\]|\[Theory\]|\[Test\]|TEST(?:_[FP])?)\b")
+_ATTRIBUTE = re.compile(r"^[ \t]*(?:@|#\[|\[[A-Za-z_])")
+_OTHER_SKIP = re.compile(
+    r"(?<!\w)(?:(?:test|it|describe|context|suite|specify|scenario)\.(?:skip|todo|fixme)\b"
+    r"|x(?:it|test|describe|context)\s*\("
+    r"|#\[\s*ignore\b|@(?:Ignore|Disabled)\b|\bt\.Skip(?:f|Now)?\s*\(|\bXCTSkip(?:If|Unless)?\b)"
+)
+_TEMPLATE_LIT = re.compile(r"`([^`]*\$\{[^}]+\}[^`]*)`")
+_TPL_PLACEHOLDER = re.compile(r"\$\{[^}]+\}")
+_EACH_PLACEHOLDER = re.compile(r"%%|%[sdifjop#]|\$\{[^}]+\}|\$[A-Za-z_][\w.]*")
 
 
-# the keyword a JS/Ruby/Elixir-style runner declares a test with, and its modifiers: `.only`,
-# `.concurrent`, `.skipIf(c)`, `.runIf(c)`, `.if(c)` — never `.each` (its title is `_EACH_TITLE`'s)
-_KEYWORD = r"\b(?:it|test|specify|should)(?:\.(?!each\b)\w+(?:\((?:[^()]|\([^()]*\))*\))?)*"
-_LITERAL = r"""(?P<q>['"`])(?P<title>(?:\\.|(?!(?P=q))[^\\])*)(?P=q)"""
-# a title is the literal directly after the keyword, in call form (`it("x"`, `test.only('x'`,
-# `it("x", fn).timeout(1000)`) or space form (RSpec `it "x" do`, Rails/ExUnit `test "x" do`):
-# a table cell `["should log in"],` declares nothing, its literal follows `[`
-_TITLE = re.compile(_KEYWORD + r"(?:[ \t]*\(\s*|[ \t]+)" + _LITERAL)
-# a split call: `it(` ending a line, its title literal starting the next code line
-_OPEN_CALL = re.compile(_KEYWORD + r"[ \t]*\(\s*$")
-_LEADING = re.compile(r"^\s*" + _LITERAL)
-# a line that declares a test in that form, whatever its title (`it(name, fn)` too)
-_DECLARING = re.compile(_KEYWORD + r"(?:[ \t]*\(|[ \t]+['\"`])")
-# `it.each(table)("title", …)` / ``test.only.each`table`("title", …)`` — the opener; its title
-# follows `)(`/`` `( `` on the opener line or a later one, or a `(` opening a later line
-# (`it.each(cases)` then `("title", …)`), or starts the line after one that ends so. `describe.each` names a suite, not a test: the tests in it declare their own `it`
-_EACH = re.compile(r"\b(?:it|test)(?:\.\w+)*\.each\b")
-_EACH_TITLE = re.compile(r"(?:[)`][ \t]*|^[ \t]*)\(\s*" + _LITERAL)
-_EACH_OPEN = re.compile(r"[)`]\(\s*$")
-
-
-def _titles(lines: list[str], code: list[int]) -> dict[int, list[tuple[str, str]]]:
-    """Code line -> the titles it declares (`_TITLE`), each as (quote, title). A split call
-    declares at the line of its keyword, so `it.skip(` reads as skipped."""
-    out: dict[int, list[tuple[str, str]]] = {}
-    for k, i in enumerate(code):
-        found = [(m.group("q"), m.group("title")) for m in _TITLE.finditer(lines[i])]
-        if _OPEN_CALL.search(lines[i]) and k + 1 < len(code) and (m := _LEADING.match(lines[code[k + 1]])):
-            found.append((m.group("q"), m.group("title")))
-        if found:
-            out[i] = found
-    return out
-
-
-_TEMPLATE_PART = re.compile(r"\$\{[^}]*\}")
-
-
-def _title_matches(quote: str, title: str, name: str) -> bool:
-    """The title literal yields `name` whole: a quoted string as it stands; a template
-    literal (`` `Titel (${theme})` ``, a test declared in a loop — #423) with each `${…}`
-    covering a non-empty piece, like an `.each` title. Only `${…}` is a placeholder here:
-    `%d`/`%s` stand for nothing outside `.each`."""
-    if quote != "`" or not _TEMPLATE_PART.search(title):
-        return title == name
-    parts = _TEMPLATE_PART.split(title)
-    return re.fullmatch(".+".join(re.escape(p) for p in parts), name) is not None
-
-
-def _each_titles(lines: list[str], code: list[int], decls: list[int]) -> dict[int, list[str]]:
-    """Line of each `.each` opener -> the title template it declares: the first literal
-    directly after `)(`/`` `( `` from the opener line up to the next declaration, or the
-    literal starting the line after one that ends in `)(`/`` `( ``. No bracket matching."""
-    out: dict[int, list[str]] = {}
-    stops = set(decls)
-    for k, i in enumerate(code):
-        if not _EACH.search(lines[i]):
-            continue
-        for at in range(k, len(code)):
-            j = code[at]
-            if at > k and j in stops:
-                break
-            m = _EACH_TITLE.search(lines[j])
-            if not m and _EACH_OPEN.search(lines[j]) and at + 1 < len(code):
-                m = _LEADING.match(lines[code[at + 1]])
-            if m:
-                out[i] = [m.group("title")]
-                break
-    return out
-
-
-# what a placeholder of an `.each` title covers: vitest/jest's printf forms, vitest's `%$`
-# (the 1-based row index), `$name`/`$a.b` of an object or tagged-template row, and a
-# template literal's `${…}`
-_EACH_PART = re.compile(r"%%|%\$|%[dif#sjoOpc]|\$\{[^}]*\}|\$[A-Za-z_]\w*(?:\.\w+)*")
-_EACH_COVERS = {"%d": r"-?\d+", "%i": r"-?\d+", "%#": r"\d+", "%$": r"\d+",
-                "%f": r"(?:-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|NaN|-?Infinity)", "%%": "%"}
-
-
-def _each_title_matches(template: str, name: str) -> bool:
-    """The `.each` title `template` yields `name` whole: `%d`/`%i` cover an integer, `%f` a
-    number, `%#`/`%$` a row index, `%%` a `%`; `%s %j %o %O %p %c`, `$name` and `${…}` a
-    non-empty piece. No substring hit. Whether a row of the table yields exactly this name is
-    not read (that is evaluating JavaScript — a named residual; `red_evidence.py --junit`
-    measures the name that ran)."""
-    pattern, at = "", 0
-    for m in _EACH_PART.finditer(template):
-        pattern += re.escape(template[at:m.start()]) + _EACH_COVERS.get(m.group(0), ".+")
-        at = m.end()
-    return re.fullmatch(pattern + re.escape(template[at:]), name) is not None
-
-
-def _declares_test(lines: list[str], i: int, name: str, titles: dict[int, list[tuple[str, str]]],
-                   each: dict[int, list[str]]) -> bool:
-    """Line `i` declares the test `name` the way its runner collects tests: a title literal
-    directly after `it`/`test`/`specify`/`should` (`titles`: `_titles`; a template
-    literal's `${…}` as in `_title_matches`), an
-    `it.each`/`test.each` whose title template yields the name (`each`: `_each_titles`),
-    `func test…`/`func Test…` (XCTest, Go), `fun`/`fn`/`def test…`, a Kotlin-style
-    ``fun `name`(`` named `test…`, or any of these functions an `@Test`/`#[test]` attribute
-    marks (on the line or right above)."""
-    ln = lines[i]
-    if any(_title_matches(q, t, name) for q, t in titles.get(i, ())) or any(
-            _each_title_matches(t, name) for t in each.get(i, ())):
-        return True
-    above = [lines[j] for j in range(i - 1, -1, -1) if lines[j].strip()][:3]
-    marked = any(_TEST_ATTR.match(a) for a in (ln, *above))
-    if re.search(rf"\b(?:fun|func)\s+`{re.escape(name)}`\s*\(", ln):
-        # only the attribute lines above it mark it, across blank and comment lines; a line
-        # that declares a function itself (`@Test fun `a`() = …`) ends the walk, so an
-        # `@Test` of the function before does not reach a helper below it (review rounds 2, 3)
-        attrs, j = [ln], i - 1
-        while j >= 0:
-            above_ln = lines[j]
-            if not above_ln.strip() or _COMMENT.match(above_ln):
-                j -= 1
-                continue
-            if not _ATTRIBUTE.match(above_ln) or re.search(r"\b(?:fun|func)\b", above_ln):
-                break
-            attrs.append(above_ln)
-            j -= 1
-        return any(_TEST_ATTR.match(a) for a in attrs) or re.match(r"(?i)test", name) is not None
-    if not (name.isidentifier() and re.search(rf"(?<![\w$]){re.escape(name)}(?![\w$])", ln)):
+def _template_matches(tpl: str, name: str, *, each: bool = False) -> bool:
+    splitter = _EACH_PLACEHOLDER if each else _TPL_PLACEHOLDER
+    parts = splitter.split(tpl)
+    if not "".join(parts).strip():
         return False
-    if re.search(rf"\b(?:func|fun|fn|def|void)\s+{re.escape(name)}\b", ln) and re.match(r"(?i)test", name):
-        return True
-    return marked
-
-
-# #338: a JS/TS suite switched off — `describe.skip(`, `describe.skip.each(…)(`, `describe.todo(`,
-# `context.skip(`, `suite.skip(`, `xdescribe(`, `xcontext(` — skips every test inside its call
-_JS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
-# Playwright's `test.describe.skip(` / `.fixme(` too (refute v2.86)
-_SKIPPED_SUITE = re.compile(r"(?<![\w$.])(?:test\.)?(?:x(?:describe|context)|(?:describe|context|suite)(?:\.\w+)*\."
-                            r"(?:skip|todo|fixme))"
-                            r"(?![\w$])(?:\.\w+)*")
-_REGEX_AFTER = set("(,=:[!&|?{};+-*%<>~^") | {"", "return", "typeof", "case", "in", "of", "void", "delete",
-                                              "throw", "new", "yield", "await"}
-_WORD = re.compile(r"[\w$]+")
-
-
-_LINE_BREAKS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
-
-
-def _code_only(text: str, *, keep_interpolations: bool = False) -> str:
-    """`text` with the insides of strings, template literals, regex literals and comments
-    blanked (all line-break characters kept so `splitlines()` indices match 1-to-1, a
-    template's backticks kept), so a bracket there is no bracket. Simple rules: a regex
-    literal starts after an operator or keyword and ends on its line; a `${…}` counts
-    braces only. With `keep_interpolations=True`, executable `${…}` expressions inside
-    template literals stay unblanked so runtime skips inside them remain visible."""
-    out, n, i, prev = list(text), len(text), 0, ""
-
-    def blank(a: int, b: int) -> None:
-        for k in range(a, min(b, n)):
-            if out[k] not in _LINE_BREAKS:
-                out[k] = " "
-
-    while i < n:
-        c = text[i]
-        if text.startswith("//", i):
-            j = text.find("\n", i)
-            j = n if j < 0 else j
-            blank(i, j)
-            i = j
-        elif text.startswith("/*", i):
-            j = text.find("*/", i + 2)
-            j = n if j < 0 else j + 2
-            blank(i, j)
-            i = j
-        elif c in "'\"":
-            j = i + 1
-            while j < n and text[j] not in (c, "\n"):
-                j += 2 if text[j] == "\\" else 1
-            blank(i, j + 1 if j < n and text[j] == c else j)
-            i, prev = j + 1 if j < n and text[j] == c else j, "a"
-        elif c == "`":
-            j, depth, seg = i + 1, 0, i + 1
-            while j < n and (depth or text[j] != "`"):
-                if not depth and text[j] == "\\":
-                    j += 1
-                elif not depth and text.startswith("${", j):
-                    if keep_interpolations:
-                        blank(seg, j)
-                    depth, j = 1, j + 1
-                elif depth and text[j] in "{}":
-                    depth += 1 if text[j] == "{" else -1
-                    if keep_interpolations and depth == 0:
-                        seg = j + 1
-                j += 1
-            if not (keep_interpolations and depth):
-                blank(seg if keep_interpolations else i + 1, j)
-            i, prev = j + 1, "a"
-        elif c == "/" and prev in _REGEX_AFTER and prev != "<" and not text.startswith("/>", i):
-            # `</tag>` and `<X />` are JSX, never a regex literal (refute v2.86)
-            j, cls = i + 1, False
-            while j < n and text[j] != "\n" and (cls or text[j] != "/"):
-                cls = (cls or text[j] == "[") and text[j] != "]"
-                j += 2 if text[j] == "\\" else 1
-            if j < n and text[j] == "/":
-                blank(i + 1, j)
-                i, prev = j + 1, "a"
-            else:  # no regex closes on this line: a division
-                i, prev = i + 1, c
-        elif c.isalnum() or c in "_$":
-            m = _WORD.match(text, i)
-            i, prev = m.end(), m.group(0) if not c.isdigit() else "a"
-        else:
-            i, prev = i + 1, (prev if c.isspace() else c)
-    return "".join(out)
-
-
-_PAIRS = {")": "(", "]": "[", "}": "{"}
-
-
-def _call_end(code: str, at: int) -> int | None:
-    """The index after the call whose `(` is at `at`, by nesting of `([{` with each closer
-    matching its opener; None when it never closes or a closer mismatches (unreadable)."""
-    stack: list[str] = []
-    for k in range(at, len(code)):
-        ch = code[k]
-        if ch in "([{":
-            stack.append(ch)
-        elif ch in _PAIRS:
-            if not stack or stack.pop() != _PAIRS[ch]:
-                return None
-            if not stack:
-                return k + 1
-    return None
-
-
-def _skipped_suites(text: str) -> list[tuple[int, int]]:
-    """(start, end) offsets of each skipped JS/TS suite: from its keyword to the close of its
-    last chained call (`describe.skip.each(rows)("t", fn)`, ``describe.skip.each`…`("t", fn)``).
-    A call that does not close readably runs to the end of the file (fail-closed)."""
-    code, out = _code_only(text), []
-    for m in _SKIPPED_SUITE.finditer(code):
-        at, calls = m.end(), 0
-        while True:
-            while at < len(code) and code[at].isspace():
-                at += 1
-            if at < len(code) and code[at] == "`":  # a tagged-template table: its body is blanked
-                close = code.find("`", at + 1)
-                at = len(code) if close < 0 else close + 1
-            elif at < len(code) and code[at] == "(":
-                end, calls = _call_end(code, at), calls + 1
-                if end is None:
-                    at = len(code)
-                    break
-                at = end
-            else:
-                break
-        if calls:  # a bare reference (`const off = xdescribe`) opens no suite
-            # the bracket walk can misread JSX text (an apostrophe, a stray slash); the
-            # formatted layout is a second reading: the first closing line back at the
-            # opener's indentation. The later end wins — a test inside never escapes —
-            # and a clean layout end replaces an unreadable walk (refute v2.86)
-            layout = _layout_end(text, m.start())
-            unreadable = at >= len(code)
-            if layout is not None:
-                at = layout if unreadable else max(at, layout)
-            out.append((m.start(), at))
-    return out
-
-
-def _layout_end(text: str, start: int) -> int | None:
-    """The offset after the first line below the suite opener at `start` that sits at the
-    opener's indentation or less and closes it (starts with `}` or `)`); None without one."""
-    line_start = text.rfind("\n", 0, start) + 1
-    opener = text[line_start:start]
-    indent = len(opener) - len(opener.lstrip(" \t"))
-    pos = text.find("\n", start)
-    while pos != -1:
-        nxt = text.find("\n", pos + 1)
-        line = text[pos + 1: nxt if nxt != -1 else len(text)]
-        stripped = line.lstrip(" \t")
-        if stripped and len(line) - len(stripped) <= indent:
-            return (nxt if nxt != -1 else len(text)) if stripped[0] in "})" else None
-        pos = nxt
-    return None
-
-
-def _decl_col(ln: str, name: str) -> int:
-    """Where on its line the test `name` is declared: its title's keyword, else the line's
-    first test keyword."""
-    hit = next((m for m in _TITLE.finditer(ln) if _title_matches(m.group("q"), m.group("title"), name)), None)
-    hit = hit or _EACH.search(ln) or _DECLARING.search(ln) or _OPEN_CALL.search(ln)
-    return hit.start() if hit else 0
+    pat = "^" + ".+".join(re.escape(p) for p in parts) + "$"
+    return bool(re.match(pat, name))
 
 
 def _other_status(text: str, file: str, name: str, rules: dict) -> str | None:
-    """None: `file` declares the test `name` (`_declares_test`) and no skip marker stands on
-    its attribute lines, its declaring line, its body up to the next declaration, or a setup
-    of the file, nor (JS/TS) does it sit inside a skipped suite (`_skipped_suites`); else why
-    not. Raw lines for non-JS languages; JS/TS blanks strings/comments via `_code_only`
-    (keeping executable `${…}` interpolations). Named residuals: a string whose text is a
-    whole test call (`"it('x')"`) declares `x`; a test inside a block comment whose lines
-    start with neither `*` nor `//` still counts; for non-JS languages a skip word inside a
-    string counts as a skip (fail-closed); whether an `.each` row yields the exact name is
-    not checked (`_each_title_matches`)."""
+    """Lightweight non-Python check: declared test file, named test present in code
+    (quoted title, template/.each literal, or declared test function), and not directly marked skipped."""
     if file.lower().endswith(_NOT_CODE) or not any(fnmatch.fnmatchcase(file, g) for g in rules["test_files"]):
         return (f"{file} is no test file this project declares (test_files: review_evidence in "
                 f"model-policy.json)")
     lines = text.splitlines()
-    code = [i for i, ln in enumerate(lines) if ln.strip() and not _COMMENT.match(ln)]
-    decls = [i for i in code if _DECLARING.search(lines[i]) or _EACH.search(lines[i])
-             or _DECLARES.search(lines[i]) or _SETUP.search(lines[i])]
-    titles = _titles(lines, code)
-    each = _each_titles(lines, code, decls)
-    mine = [i for i in code if _declares_test(lines, i, name, titles, each)]
-    if not mine:
-        return (f"{file} declares no test {name!r} at head (a runner's test form: `it(\"{name}\"`, "
-                f"`it \"{name}\" do`, `it.each(…)(\"<template>\"`, `func test…`, or an "
-                f"`@Test`/`#[test]` function)")
-
-    is_js = file.lower().endswith(_JS)
-    skip_lines = _code_only(text, keep_interpolations=True).splitlines() if is_js else lines
-    if len(skip_lines) != len(lines):
-        skip_lines = lines  # fail closed if line splitting ever disagrees
-
-    def span(i: int) -> list[str]:
-        # the attribute lines right above, the declaring line (an `.each` opener's line, so
-        # `it.skip.each` reads as skipped), the body up to the next declaration; for JS/TS
-        # scan string-/comment-blanked lines so a skip word inside a string literal does not
-        # false-positive while non-JS (e.g. Rust lifetimes `'a`) stays fail-closed on raw lines
-        top = i
-        while top - 1 >= 0 and _ATTRIBUTE.match(lines[top - 1]):
-            top -= 1
-        nxt = next((d for d in decls if d > i), len(lines))
-        return [skip_lines[j] for j in range(top, nxt) if j == i or not _COMMENT.match(lines[j])]
-
-    # a setup of the file (setUp*, beforeEach/All, TestMain) that skips runs before each test
-    if any(_OTHER_SKIP.search(ln) for d in decls if _SETUP.search(lines[d]) for ln in span(d)):
-        return f"{file}: a setup (setUp/beforeEach/TestMain) skips at head"
-    suites = _skipped_suites(text) if is_js else []
-    starts = [0]
-    for ln in text.splitlines(keepends=True):
-        starts.append(starts[-1] + len(ln))
-
-    def in_suite(i: int) -> bool:
-        at = starts[i] + _decl_col(lines[i], name)
-        return any(a < at < b for a, b in suites)
-
-    if all(any(_OTHER_SKIP.search(ln) for ln in span(i)) or in_suite(i) for i in mine):
-        where = " (inside a skipped describe/context)" if any(in_suite(i) for i in mine) else ""
-        return f"{file}: {name!r} is marked or made to skip at head{where}"
-    return None
+    code_idx = [i for i, ln in enumerate(lines) if ln.strip() and not _COMMENT.match(ln)]
+    escaped = re.escape(name)
+    fn_call = re.compile(rf"(?<!\w){escaped}\s*\(")
+    title_pat = re.compile(
+        rf"""(?<!\w)(?:(?:it|test|specify|scenario)(?:\.\w+)*|x(?:it|test))\s*(?:\(\s*|[ \t]+)['"`]{escaped}['"`]"""
+    )
+    hits: list[int] = []
+    for i in code_idx:
+        ln = lines[i]
+        if title_pat.search(ln):
+            hits.append(i)
+        elif fn_call.search(ln) and (_DECLARES.search(ln) or (i > 0 and _ATTRIBUTE.match(lines[i - 1]))):
+            hits.append(i)
+        elif "." in name and re.search(rf"(?<!\w)TEST(?:_[FP])?\s*\(\s*{re.escape(name.rsplit('.', 1)[0])}\s*,\s*{re.escape(name.rsplit('.', 1)[1])}\s*\)", ln):
+            hits.append(i)
+        elif any(_template_matches(m.group(1), name) for m in _TEMPLATE_LIT.finditer(ln)):
+            hits.append(i)
+        elif ".each" in ln and any(_template_matches(m.group(2), name, each=True)
+                                   for m in re.finditer(r"""(['"`])((?:\\.|(?!\1).)+)\1""", ln)):
+            hits.append(i)
+    if not hits:
+        return f"{file} declares no test {name!r} at head"
+    for i in hits:
+        window = lines[max(0, i - 2):min(len(lines), i + 2)]
+        if not any(_OTHER_SKIP.search(ln) for ln in window if not _COMMENT.match(ln)):
+            return None
+    return f"{file}: {name!r} is marked or made to skip at head"
 
 
 # a named test anywhere in a line — what is left is the line's own words (`unproven`)

@@ -44,7 +44,7 @@ harnesses:
 modules:
   type: yaml
   when: false
-  default: "{speckit: true, doc_drift_gate: true, arch_onboarding: true, feature_registry: true, github_issues: true, git_hooks: true, sbom: true, telemetry: true, design_contracts: true}"
+  default: "{speckit: true, doc_drift_gate: true, arch_onboarding: true, feature_registry: true, github_issues: true, git_hooks: true, sbom: true, telemetry: true, design_contracts: true, sim_pool: false, tower_ui: false, optimization: false, inventories: false}"
 
 ci:
   type: yaml

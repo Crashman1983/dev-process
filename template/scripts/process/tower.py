@@ -440,7 +440,7 @@ def process_share_limit(root: Path) -> tuple[float, int]:
     and `steering.process_share_window_weeks` from the mandate, each falling back on its
     own to PROCESS_HEAVY_SHARE and PROCESS_SHARE_WEEKS. A wrong type is ignored, never
     guessed. The one owner of the limit: the tower's finding takes the max, `share` both."""
-    from optimize import steering  # noqa: PLC0415 — the block's one reader
+    from mandate import steering  # noqa: PLC0415 — the block's one reader
     conf, _problems = steering(root)
     return conf.get("process_share_max", PROCESS_HEAVY_SHARE), conf.get("process_share_window_weeks", PROCESS_SHARE_WEEKS)
 
@@ -705,7 +705,7 @@ def wip(root: Path) -> list[dict]:
     """One row per track of the mandate's `steering` block — its limit, the issues in progress on it
     (`in_progress`, as last fetched) and the WIP overrides of the last 7 days — plus `untracked`
     when work carries no track. [] without the block. The tower decides nothing: dispatch refuses."""
-    import optimize  # noqa: PLC0415 — the steering block's one reader
+    import mandate as optimize  # noqa: PLC0415 — the steering block's one reader
     settings, _problems = optimize.steering(root)
     if not optimize.holds_wip(settings):  # no WIP limit: nothing is published, nothing to count
         return []

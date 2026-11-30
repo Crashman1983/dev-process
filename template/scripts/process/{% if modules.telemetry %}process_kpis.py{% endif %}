@@ -3193,7 +3193,7 @@ def flow_items(root: Path, *, issue: int | None = None, branch: str | None = Non
     # a project whose mandate says it has no deploy step ends at the merge by
     # design, also where no train row exists (merged with finish.py)
     try:
-        import optimize  # noqa: PLC0415 — the mandate's one reader
+        import mandate as optimize  # noqa: PLC0415 — the mandate's one reader
         no_deploy = (optimize.load_mandate(root)[0] or {}).get("deploy") is False
     except Exception:  # noqa: BLE001
         no_deploy = False
@@ -4194,7 +4194,7 @@ def _outcome_config(root: Path) -> tuple[dict, list[str]]:
     wrong type falls back to its default and is named — a string where a
     list belongs would otherwise match single letters."""
     try:
-        import optimize  # noqa: PLC0415 — the mandate's one reader
+        import mandate as optimize  # noqa: PLC0415 — the mandate's one reader
         mandate, why = optimize.load_mandate(root)
     except Exception as exc:  # noqa: BLE001 — a broken mandate falls back to the defaults, named
         mandate, why = None, f"mandate unreadable ({exc})"

@@ -26,11 +26,22 @@ RETIRED = [
 ]
 
 
+OPTIONAL_OFF = [
+    "scripts/process/sim_pool.py",
+    "scripts/process/tower_ui.py",
+    "scripts/process/optimize.py",
+    "scripts/process/due_measurements.py",
+    "scripts/process/inventory.py",
+    "scripts/process/check_inventory.py",
+    "scripts/process/inventory_config.py",
+]
+
+
 def test_default_render_is_the_standard_set(render_raw, tmp_path):
     out = render_raw(tmp_path, {"project_name": "d"})
     for rel in STANDARD_ON:
         assert (out / rel).is_file(), rel
-    for rel in RETIRED:
+    for rel in (*RETIRED, *OPTIONAL_OFF):
         assert not (out / rel).exists(), rel
     answers = (out / ".copier-answers.yml").read_text()
     assert "doc_drift_gate: true" in answers  # manifest stays load-bearing

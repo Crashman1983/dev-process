@@ -10,6 +10,21 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.113.0 — Leaner attestation, simplified train shell parser & opt-in specialized modules · 2026-11-30
+
+**Why.** Three subsystems carried disproportionate technical complexity relative to their core duty: `attest_evidence.py` and `attest.py` combined a 600-line multi-language AST/comment/string/JSX skip lexer with ~350 lines of custom `index.lock`/`dir_fd`/`commit-tree`/manual-hook git plumbing (and >1,300 lines of seam-injection and lexer micro-tests), `train.py` maintained a ~185-line hand-rolled POSIX shell substitution and Perl/Ruby/Node flag-cluster parser solely to classify exit-2/127 suite failures, and every default project render unconditionally shipped ~4,300 lines of specialized tools (`tower_ui.py`, `sim_pool.py`, `optimize.py`, `due_measurements.py`, `inventory*.py`) that most repositories never use.
+
+**What changes.**
+- [recommended] **Simplified attestation write phase & test-evidence check (`scripts/process/attest.py`, `scripts/process/attest_evidence.py`, `tests/test_attest_evidence.py`):** replaces the custom `index.lock`/`O_NOFOLLOW`/`dir_fd`/`commit-tree`/manual-hook CAS plumbing with native `git add` + `git commit --only -- <paths>` (preserving unrelated staged files, split-index compatibility, and native commit hooks while keeping symlink and `HEAD`-moved guards), simplifies test-existence and direct-skip verification to a concise ~100-line Python AST + multi-language check (relying on `red_evidence.py` for runtime proof), and slims `tests/test_attest_evidence.py` by ~1,330 lines of obsolete seam-injection and lexer micro-cases.
+- [recommended] **Simplified merge-train shell parser (`scripts/process/train.py`, `tests/test_train.py`):** replaces the hand-rolled shell substitution and interpreter flag-cluster parser with concise `shlex`-based command/target/entry-file helpers while keeping the full `read_facts`/`decide` suite-verdict matrix green.
+- [optional] **Core diet with four opt-in specialized modules (`copier.yml`, `scripts/process/mandate.py`, `sim_pool.py`, `tower_ui.py`, `optimize.py`, `due_measurements.py`, `inventory*.py`):** extracts the 115-line core `mandate.py` reader (`load_mandate`, `steering`, `holds_wip`) so `dispatch.py`, `tower.py`, `plan_drift.py`, `report.py`, `template_update.py`, and `process_kpis.py` stay decoupled, and gates `sim_pool` (`sim_pool.py`), `tower_ui` (`tower_ui.py`), `optimization` (`optimize.py`, `due_measurements.py`, `improvement-weekly.md`, `improvement-monthly.md`), and `inventories` (`inventory.py`, `check_inventory.py`, `inventory_config.py`) behind opt-in `copier.yml` module flags (default `false`; `telemetry` and `process_kpis.py` stay intact in the standard set).
+
+**Effect.**
+- Cuts ~2,100 net lines from attestation, train, and tests, removes ~4,300 lines of unused specialized scripts from default rendered projects, and keeps every core gate, review, and KPI contract intact.
+
+**Update.**
+- Pure update (`migration: false`). Projects using `tower_ui.py`, `sim_pool.py`, `optimize.py`/`due_measurements.py`, or `inventory.py` can opt back in via `--data` (`modules.tower_ui`, `modules.sim_pool`, `modules.optimization`, `modules.inventories`).
+
 ## v2.112.0 — Shared process primitives, batched journal reads & technical-debt cleanup · 2026-11-30
 
 **Why.** Cross-platform locking, atomic JSON/text writes, and `git worktree list --porcelain` parsing were duplicated across `dispatch.py`, `train.py`, `tidy.py`, `tower.py`, `lane.py`, and `_dispatch_codex.py` — leaving `_ChainLock` and `_TrainLock` unprotected on Windows and `_ChainLock` without thread-level serialization — while `dispatch._plan_states()` spawned one `git show` subprocess per journal shard, four static gate scripts still carried `.jinja` suffixes despite having zero Jinja tags, dead helpers (`live_children`, `_delete_branch`) and the retired `v2.77` `attest --archive` shim lingered, and two historical regression-dump test files (`test_audit_hardening.py`, `test_residuals_243.py`) fragmented ownership across seven suites.

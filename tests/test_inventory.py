@@ -59,7 +59,7 @@ def _raw_spec(**extra) -> dict:
 
 
 def _project(render, tmp_path: Path, inventories: dict | None = None, *, remote: bool = False) -> Path:
-    out = render(tmp_path / "p", {"project_name": "d", "modules": {"telemetry": True}})
+    out = render(tmp_path / "p", {"project_name": "d", "modules": {"telemetry": True, "inventories": True}})
     _git(out, "init", "-q", "-b", "main")
     _git(out, "config", "user.email", "t@t")
     _git(out, "config", "user.name", "t")
@@ -139,7 +139,7 @@ def test_a_valid_configuration_gets_its_defaults(render, tmp_path):
 
 @pytest.fixture(scope="module")
 def _inv_cfg_mod(render_ro):
-    return _load(render_ro({"project_name": "d", "modules": {"telemetry": True}}), "inventory_config")
+    return _load(render_ro({"project_name": "d", "modules": {"telemetry": True, "inventories": True}}), "inventory_config")
 
 
 @pytest.mark.parametrize(("raw", "where"), [

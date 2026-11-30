@@ -70,7 +70,7 @@ def _mandate(out: Path, data=MANDATE) -> None:
 
 @pytest.fixture
 def opt(render, tmp_path):
-    out = render(tmp_path, {"project_name": "d"})
+    out = render(tmp_path, {"project_name": "d", "modules": {"optimization": True}})
     return out, _load(out)
 
 
@@ -83,7 +83,7 @@ def _designed(out, m):
 
 
 def test_core_ships_contract_tool_and_example(render, tmp_path):
-    out = render(tmp_path, {"project_name": "d"})
+    out = render(tmp_path, {"project_name": "d", "modules": {"optimization": True}})
     assert (out / "scripts/process/optimize.py").is_file()
     doc = (out / "docs/process/optimization.md").read_text()
     assert "does not ease its own criteria" in doc
@@ -777,7 +777,7 @@ def test_a_steering_block_that_is_no_mapping_or_a_broken_mandate_is_a_problem(op
 
 
 def test_the_example_mandate_shows_the_steering_block_and_names_its_readers(render, tmp_path):
-    out = render(tmp_path, {"project_name": "d"})
+    out = render(tmp_path, {"project_name": "d", "modules": {"optimization": True}})
     example = json.loads((out / "docs/process/optimization.example.json").read_text(encoding="utf-8"))
     assert set(KENNI_STEERING) <= set(example["steering"])
     assert {"growth_max_commits", "growth_max_days"} <= set(example["steering"])

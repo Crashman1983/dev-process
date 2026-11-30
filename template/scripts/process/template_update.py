@@ -408,7 +408,7 @@ def update_cadence(root: Path) -> tuple[int | None, str | None]:
     """(days, problem): `steering.kit_update_cadence_days` from the mandate; no key, no
     cadence. A wrong type is named and ignored, never guessed."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from optimize import steering  # noqa: PLC0415 — the block's one reader
+    from mandate import steering  # noqa: PLC0415 — the block's one reader
     conf, problems = steering(root)
     if "kit_update_cadence_days" in conf:
         return conf["kit_update_cadence_days"], None
