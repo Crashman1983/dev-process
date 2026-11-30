@@ -9,6 +9,29 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.28.2:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.109.0 — Komponenten-UI-Hygiene, `track_refs`, Consumer-Blast-Radius & Tier-2-Light-Abgleich · 2026-11-29
+
+**Warum.** Teams mit komponentenbasierten Frontends (Single-Owner-UI-Primitives und Design-Tokens, z. B. React + Playwright) mussten Design-Referenzen per `--ref` bei jedem UI-Track-Start wiederholen, hatten keine schlanken Opt-in-Diff-Prüfungen für rohe Farbwerte, Raw-HTML-Sinks, unregistrierte Shared-Komponenten oder den Consumer-Blast-Radius (insbesondere auf Tier-1-`/quick`-Branches) und stießen auf zwei Prozess-Reibungen: `dispatch.py chain` blockierte bei Tier-2-Light-Plänen mit `skipped plan-review` dauerhaft (während `risk-tiers.md` `work=<id>:` statt `work=<id>-plan:` nannte), und Tier 0 überlappte bei kleinen Einzelfunktions-Änderungen mit Tier 1.
+
+**Was sich ändert.**
+- [optional] **Opt-in-UI-Hygiene & Consumer-Blast-Radius (`scripts/process/check_ui.py`, `scripts/process/make_review_bundle.py`, `scripts/process/check_review.py`):** Mit `docs/process/ui-hygiene.local.json` (in `check_review.GATE_FILES` geschützt; ohne Datei keinerlei Ausgabe) prüft `check_ui.py` auch Tier-1-Branches ohne Plan deterministisch gegen den Integrations-Branch als nicht abschwächbaren Floor (`color_includes_ui`, `color_token_owners`, `token_allowlist`, `component_catalog`, Symlink-/Loop-Eindämmung, Single-Owner `process_git.fork_point`, Hunk-aware Diff-Parser mit `--literal-pathspecs`/`--no-renames`/`--src-prefix=a/ --dst-prefix=b/`, quote-aware Kommentar-Filter): meldet neue rohe Hex-/`rgb()`-/`hsl()`-Literale außerhalb von `token_owners`/`token_allowlist`, blockiert Raw-HTML-Sinks (`dangerouslySetInnerHTML`, `.innerHTML`, `.outerHTML`, `.insertAdjacentHTML(`, `v-html`, `{@html`) ohne gebundenen Tier-2+-Plan, verlangt Katalog-Einträge in `component_catalog` für neue oder verschobene Komponenten unter `component_dirs` und erzwingt optional Tier-2+-Pläne für Änderungen an Shared-Primitives/Tokens (`require_plan_for_shared`). `make_review_bundle.py` zeigt neue Shared-Komponenten, statische Consumer-Import-Zahlen (direkte, Side-Effect-CSS-, `require()`-, `@import`- und benannte/Type-Barrel-Imports) sowie Hygiene-Findings im UI-Nachweis-Abschnitt (unter Erhalt des DoD-D8-Screenshot-Hinweises). `testing.md` ergänzt ein direkt kopierbares React+Playwright-Starter-Setup und den Hinweis auf `gate_modes.py restore ui-check`.
+- [optional] **Track-gebundene Standard-Referenzen (`track_refs` in `model-policy*.json` / `model-policy*.local.json`, `scripts/process/dispatch.py`):** Optionales Mapping `"track_refs": {"<track>": ["<repo-relativer-Pfad>", ...]}` wird in `load_policy()` fail-closed validiert (getrimmte Keys, strikte Liste, `_validate_refs` + Symlink-Loop-Schutz) und bei Nicht-Review-Starts automatisch vor CLI-`--ref` gemergt und dedupliziert (inkl. über History, `wip_check` oder `tower.issue_facts` geerbter Tracks; limitiert auf `MAX_REFS = 10` und strikt niemals in `review` injiziert).
+- [recommended] **Tier-2-Light-`skipped plan-review`-Fix & Tier-0/1-Schärfung (`scripts/process/dispatch.py`, `risk-tiers.md`, `tower.md`, `plan.md`):** Vereinheitlicht die Tier-2-Light-Notation auf `skipped plan-review work=<id>-plan: tier-2-light, 1 parcel, <=200 LOC, no risk triggers` in `risk-tiers.md`, `tower.md`, `plan.md` und Tier-2-Warm-Build-Prompts und erkennt sie in `dispatch.py:_plan_states()` strikt nur für Tier-2-Pläne aus dem lesbaren Plantext selbst — niemals für Tier 3+, niemals aus historischen Journal-Shards, niemals bei `REPLAN … rebuild`, Gate-Code (in Plan-Prosa oder Git-Diff) oder einem stehenden `-plan`-Block (kanonisch normalisiert über `71-plan` / `#71-plan` / `owner/repo#71-plan`, `-z`-Journal-Shards und nur validierte Passes). Schärft in `risk-tiers.md` die Abgrenzung Tier 0 vs. Tier 1 (jede beobachtbare Verhaltensänderung gehört zu Tier 1 mit Quick-Flow + Test), bei unveränderter Tier-2/3-Tabelle, den vier Tier-Fragen und der Intact-Guard-Ausnahme.
+
+**Wirkung.**
+- Komponentenbasierte Frontend-Teams halten Design-Tokens und Single-Owner-Primitives auch auf schnellen Tier-1-Branches sauber, geben Workern pro Track automatisch die richtigen Design-Referenzen mit, liefern Reviewern sofort den Consumer-Blast-Radius und bringen Tier-2-Light-Parzellen ohne Deadlock durch `dispatch.py chain`.
+
+**Geänderte Abschnitte.**
+- `risk-tiers.md` (Risk Tiers; Parceling, UI changes and Tier-2-Light)
+- `testing.md` (Areas — gates by what a change contains)
+- `tower.md` (Dispatch and the model policy)
+
+**Update.**
+- Reines Update (`migration: false`).
+- Optional für Frontend-Projekte: `docs/process/ui-hygiene.local.json` und `"track_refs"` in `docs/process/model-policy.local.json` anlegen (React+Playwright-Starter in `docs/process/testing.md`) und den blockierenden Modus mit `uv run scripts/process/gate_modes.py restore ui-check --reason "ui hygiene baseline clean"` scharfschalten.
+
+Details: [Plan](docs/analysis/2026-11-29-v2.109.md)
+
 ## v2.108.0 — Minimalistisches LAN-Frontend (`tower_ui.py`) und race-sichere Queue-Operationen · 2026-11-29
 
 **Warum.** Im Betrieb mit parallelen Workern und dem Zero-LLM-Autopilot fehlte eine ruhige, abhängigkeitsfreie Web-Ansicht für andere Geräte im eigenen LAN, die laufende Items, Plan-Fortschritt, Queue, rote Gates und Overlaps zeigt sowie rudimentäre sichere Eingriffe erlaubt, ohne Logik aus `dispatch.py` oder `tower.py` zu duplizieren.

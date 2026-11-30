@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.109.0 — Component-based UI hygiene, `track_refs`, consumer blast radius & Tier-2-Light alignment
+
+Frontend teams building single-owner component libraries and design-token systems can now opt into lightweight, deterministic diff checks via `docs/process/ui-hygiene.local.json` (zero output when absent): even on fast Tier 1 branches, `ui-check` flags newly added raw color literals outside token files, blocks unreviewed raw HTML sinks (`dangerouslySetInnerHTML`, `.innerHTML`, etc.), requires new shared primitives to be registered in your component catalog, and can require a Tier 2+ plan when shared primitives or tokens change, while `make_review_bundle.py` automatically reports static consumer blast-radius counts for modified primitives. Projects can also attach default design references per track via `track_refs` in `model-policy.local.json` (auto-merged for non-review workers, never for reviewers), Tier-2-Light plans using `skipped plan-review work=<id>-plan: tier-2-light, ...` now flow cleanly through `dispatch.py chain` without weakening Tier 3, `REPLAN … rebuild`, or gate-code guards, and Tier 0 vs Tier 1 is sharpened so any observable behavior change gets a test.
+
 ## v2.108.0 — Minimalist LAN frontend (`tower_ui.py`) and race-safe queue operations
 
 You can now inspect a repository's active worktrees, worker progress (including inline plan and Spec Kit task checklists and on-demand log tails), `queue.json`, red gates and overlaps from a single minimalist web page reachable over your trusted private LAN via `uv run scripts/process/tower_ui.py` — pure Python stdlib with zero external dependencies and no CDN. It binds to loopback by default, stays read-only until unlocked with a startup or environment Bearer token (`$TOWER_UI_TOKEN`), protects LAN logs and live terminal snippets, and exposes only safe allowlisted `dispatch.py` operations (`drain`, `autopilot`, `say`, Codex `handoff`, non-`--force` `stop`, and the new race-safe `queue move` / `queue drop`).
