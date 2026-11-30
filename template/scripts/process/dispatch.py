@@ -2609,16 +2609,27 @@ def _tmux_ensure_session(name: str) -> None:
 
 
 def _tmux_start(session: str, window: str, cwd: Path, argv: list[str], extra: dict[str, str],
-                log: Path) -> tuple[str | None, str]:
+                log: Path, *, exit_file: Path | None = None) -> tuple[str | None, str]:
     """Start argv in a new window of tmux `session` (a real terminal); returns
     (window_id, "") or (None, why). The pane keeps its process until it exits
-    (remain-on-exit), and its output is piped to `log`."""
+    (remain-on-exit), and its output is piped to `log`. When `exit_file` is set
+    (remote hand-over), the wrapper records the child's exit code there so a
+    tmux 3.4 `pane_dead=1` / empty `pane_dead_status` race never masks a failed
+    hand-over."""
     _tmux_ensure_session(session)
     # a non-interactive sh: exact quoting, no aliases/rc/history; the sleep
     # lets the log pipe attach before the first line; exec keeps the pane
     # process = the worker, so pane_dead is the truth about liveness
     unset = [f"-u {shlex.quote(k)}" for k in os.environ if k.startswith(STRIP_ENV_PREFIXES) and k not in extra]
-    inner = "sleep 1; exec env " + " ".join(unset) + " \"$@\""
+    if exit_file is not None:
+        try:
+            exit_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        inner = (f"sleep 1; env {' '.join(unset)} \"$@\"; rc=$?; "
+                 f"printf '%s\\n' \"$rc\" > {shlex.quote(str(exit_file))}; exit \"$rc\"")
+    else:
+        inner = "sleep 1; exec env " + " ".join(unset) + " \"$@\""
     shell_cmd = shlex.join(["sh", "-c", inner, "_", *argv])
     env_args = [x for k, v in extra.items() for x in ("-e", f"{k}={v}")]
     r = _tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", session, "-n", window, "-c", str(cwd),
@@ -3272,12 +3283,13 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             session = str(policy.get("tmux_session") or "workers")
             window = ("remote-" + branch.replace("/", "-").replace(".", "-"))[:40]
             log = _records_dir(root) / f"{branch.replace('/', '__')}-{phase}-{_dt.datetime.now():%Y%m%d-%H%M%S}.log"
-            window_id, why = _tmux_start(session, window, root, argv, extra, log)
+            exit_file = log.with_suffix(".exit")
+            window_id, why = _tmux_start(session, window, root, argv, extra, log, exit_file=exit_file)
             if window_id is None:
                 print(f"dispatch: remote start failed: {why}", file=sys.stderr)
                 return 1
             rec.update({"tmux_window": window_id, "tmux_session": session, "tmux_name": window,
-                        "log": str(log)})
+                        "log": str(log), "exit_file": str(exit_file)})
             _write_record(root, branch, rec)
             _remember_issue(root, issue, branch)
             if first and not dry_run:
@@ -3505,6 +3517,11 @@ def list_sessions(root: Path) -> int:
             # the hand-over ran in a terminal: a dead window with a non-zero exit
             # means the other host never got the work — say so, never "remote"
             pane, code = _pane_state(r["tmux_window"]), _pane_exit(r["tmux_window"])
+            if pane == "dead" and not code and r.get("exit_file"):
+                try:
+                    code = Path(r["exit_file"]).read_text(encoding="utf-8").strip()
+                except OSError:
+                    code = ""
             failed = pane == "dead" and code not in ("", "0")
             print(f"- {r['branch']}: {r['phase']} #{r.get('issue')} {r.get('model')} another host, hand-over in "
                   f"{r.get('tmux_session')}:{r.get('tmux_name')} "
