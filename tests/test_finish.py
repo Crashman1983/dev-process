@@ -1701,62 +1701,70 @@ def test_finish_refuses_when_origin_main_moved_past_head_after_the_rebase(render
 # --- v2.117 (#490): one retry rule for `finish --tests` ---------------------------------
 
 _HEAL_SUITE = '''
-import json, os, subprocess, sys, time
+import os, subprocess, sys, time
 from pathlib import Path
-plan = json.loads(Path(os.environ["SUITE_PLAN"]).read_text())
-count = Path(os.environ["SUITE_PLAN"] + ".n")
-n = int(count.read_text()) if count.exists() else 0
-count.write_text(str(n + 1))
-step = plan[min(n, len(plan) - 1)]
+if os.environ.get("SUITE_EXIT"):
+    sys.exit(int(os.environ["SUITE_EXIT"]))
 gitdir = Path(subprocess.run(["git", "rev-parse", "--absolute-git-dir"], capture_output=True, text=True).stdout.strip())
-(gitdir / "merge-suite").mkdir(exist_ok=True)
-if n == 0:
-    (gitdir / "merge-suite/stages").write_text("unit\\n")
-cases = step.get("cases", [])
-Path("reports").mkdir(exist_ok=True)
-rows = "".join(f"<testcase classname='t' name='{k}'>" + ("" if o == "pass" else f"<{o}/>") + "</testcase>"
-               for k, o in cases)
-Path("reports/unit.xml").write_text(f"<testsuite errors='0'>{rows}</testsuite>")
-(gitdir / "merge-suite/unit.time").write_text(f"{time.time()} {time.time()} {step['rc']}\\n")
-sys.exit(step["rc"])
+folder = gitdir / "merge-suite"
+folder.mkdir(exist_ok=True)
+(folder / "stages").write_text("unit\\n")
+start = time.time()
+rc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tu/test_u.py"]).returncode
+(folder / "unit.time").write_text(f"{int(start)} {int(time.time())} {rc}\\n")
+sys.exit(rc)
+'''
+_HEAL_TESTS = '''
+import os
+from pathlib import Path
+def test_a(): pass
+def test_b():
+    p = Path(os.environ["STATE"]) / "FLAKE"
+    if p.exists():
+        p.unlink()
+        raise AssertionError("flaky")
 '''
 
 
-def _heal_repo(render, tmp_path, steps, *, red_ids=True):
+def _heal_repo(render, tmp_path, *, red_ids=True, flake=True, extra=None):
     import json
     out, _bare = _repo_with_origin(render, tmp_path)
     (out / "suite.py").write_text(_HEAL_SUITE)
-    with (out / ".gitignore").open("a") as fh:
-        fh.write("\nreports/\n")
+    (out / "tu").mkdir()
+    (out / "tu/test_u.py").write_text(_HEAL_TESTS)
     cfg = {"merge_suite": f"{sys.executable} suite.py"}
     if red_ids:
-        cfg["red_ids"] = [{"stage": "unit", "junit": "reports/unit.xml", "retry": [sys.executable, "suite.py"]}]
+        cfg["red_ids"] = [{"stage": "unit", "narrow": True}]
     (out / "docs/process/testing.local.json").write_text(json.dumps(cfg))
     _git(out, "add", "-A")
     _git(out, "commit", "-q", "-m", "heal suite")
-    plan = tmp_path / "plan.json"
-    plan.write_text(json.dumps(steps))
-    env = {**os.environ, "SUITE_PLAN": str(plan)}
+    state = tmp_path / "state"
+    state.mkdir()
+    if flake:
+        (state / "FLAKE").write_text("x")
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTEST_ADDOPTS", "PYTEST_XDIST_WORKER", "PYTHONPATH")}
+    env.update({"STATE": str(state), "PYTHONDONTWRITEBYTECODE": "1", **(extra or {})})
     r = subprocess.run([sys.executable, str(out / "scripts/process/finish.py"), "--tests", "--apply"],
                        cwd=out, capture_output=True, text=True, env=env)
     return out, cfg["merge_suite"], r
 
 
-def test_finish_heals_a_flaky_stage_and_certifies_with_retried(render, tmp_path):
-    out, suite, r = _heal_repo(render, tmp_path, [{"rc": 1, "cases": [["a", "pass"], ["b", "failure"]]},
-                                                  {"rc": 0, "cases": [["a", "pass"], ["b", "pass"]]}])
+def test_finish_heals_a_flaky_stage_by_the_narrowed_rerun_and_certifies_with_retried(render, tmp_path):
+    out, suite, r = _heal_repo(render, tmp_path)
     assert r.returncode == 0 and "merge certificate written" in r.stdout, r.stdout + r.stderr
     hit = _merge_certificate(out, suite)
-    assert hit["retried"] == ["t::b"] and hit["first_log"], hit
+    assert hit["retried"] == ["tu/test_u.py::test_b"] and hit["first_log"], hit
     assert "flaky — a defect" in r.stdout
+    gitdir = Path(_git(out, "rev-parse", "--absolute-git-dir").stdout.strip()) / "merge-suite"
+    (heal,) = gitdir.glob("heal-*")  # the E interface: <git-dir>/merge-suite/heal-<attempt>/
+    assert {p.name for p in heal.iterdir()} >= {"first", "rerun", "ids.json"}
 
 
-def test_finish_without_a_healable_entry_stays_red(render, tmp_path):
-    _out, _suite, r = _heal_repo(render, tmp_path, [{"rc": 1, "cases": [["b", "failure"]]},
-                                                    {"rc": 0, "cases": [["b", "pass"]]}], red_ids=False)
+def test_finish_without_a_narrow_entry_stays_red(render, tmp_path):
+    _out, _suite, r = _heal_repo(render, tmp_path, red_ids=False)
     assert r.returncode == 1 and "full suite red" in r.stdout, r.stdout + r.stderr
 
 
 def test_finish_exits_75_when_memory_kills_the_suite_twice(render, tmp_path):
-    _out, _suite, r = _heal_repo(render, tmp_path, [{"rc": 137}, {"rc": 137}])
+    _out, _suite, r = _heal_repo(render, tmp_path, extra={"SUITE_EXIT": "137"})
     assert r.returncode == 75 and "killed (memory)" in r.stderr, r.stdout + r.stderr
