@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -90,8 +91,67 @@ def _lanes(raw) -> dict[str, dict]:
                 raise ConfigError(f"lanes.{name}.slots ({slots_raw}) must equal len(resources) ({len(res)})")
             entry["slots"] = len(res)
             entry["resources"] = res
+        entry.update(_remote_lane(name, spec))
         lanes[name] = entry
     return lanes
+
+
+# a remote lane (v2.117, #488, `lane.py`): `lane.py run` on it runs on `host` over ssh
+REMOTE_KEYS = ("host", "remote_root", "require", "tools", "match_local", "setup", "env",
+               "artifacts", "busy_window")
+_HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]*\Z")
+_REMOTE_ROOT = re.compile(r"/[A-Za-z0-9._/-]+\Z")
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_HHMM = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]\Z")
+# set by the wrapper itself, or local only: never sent from the caller's environment
+RESERVED_ENV = ("PROCESS_LANE_HERE", "PROCESS_LANE_DIR", "PROCESS_LANE_POLICY", "PROCESS_SUITE_ABORT",
+                "PROCESS_LANE_HELD", "MAKEFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "MFLAGS")
+
+
+def _remote_lane(name: str, spec: dict) -> dict:
+    """The remote keys of lane `name`, validated; {} for a local lane. Every remote
+    command is built from these with `shlex.quote`, but the host and the root are
+    checked here too: a leading `-` would be an ssh option (`-oProxyCommand=…`)."""
+    given = [k for k in REMOTE_KEYS if k in spec]
+    if not given:
+        return {}
+    where = f"lanes.{name}"
+    if "host" not in spec:
+        raise ConfigError(f"{where}: {', '.join(given)} need a `host` (a remote lane)")
+    host, root = spec.get("host"), spec.get("remote_root")
+    if not (isinstance(host, str) and _HOST.match(host)):
+        raise ConfigError(f"{where}.host must be an ssh host or alias (letters, digits, . _ @ -; "
+                          f"no leading -)")
+    if not (isinstance(root, str) and _REMOTE_ROOT.match(root) and ".." not in root.split("/")):
+        raise ConfigError(f"{where}.remote_root must be an absolute path on the host "
+                          f"(letters, digits, . _ / -; no ..)")
+    out: dict = {"host": host, "remote_root": root.rstrip("/") or "/"}
+    for key in ("require", "tools", "match_local"):
+        if key in spec:
+            out[key] = _strings(spec[key], f"{where}.{key}")
+    if "setup" in spec:
+        out["setup"] = _argv(spec["setup"], f"{where}.setup")
+    if "env" in spec:
+        names = _strings(spec["env"], f"{where}.env")
+        for n in names:
+            if not _ENV_NAME.match(n) or n in RESERVED_ENV:
+                raise ConfigError(f"{where}.env: {n!r} is no variable name the lane may send "
+                                  f"(reserved: {', '.join(RESERVED_ENV)})")
+        out["env"] = names
+    if "artifacts" in spec:
+        raw = spec["artifacts"]
+        if not isinstance(raw, list):
+            raise ConfigError(f"{where}.artifacts must be a list of paths inside the repository")
+        out["artifacts"] = [_inside(p, f"{where}.artifacts[{i}]") for i, p in enumerate(raw)]
+    if "busy_window" in spec:
+        bw = spec["busy_window"]
+        if not (isinstance(bw, dict) and set(bw) <= {"from", "to", "policy"}
+                and all(isinstance(bw.get(k), str) and _HHMM.match(bw[k]) for k in ("from", "to"))
+                and bw.get("policy", "warn") in ("warn", "defer")):
+            raise ConfigError(f"{where}.busy_window must be {{from: HH:MM, to: HH:MM, "
+                              f"policy: warn|defer}}")
+        out["busy_window"] = {"from": bw["from"], "to": bw["to"], "policy": bw.get("policy", "warn")}
+    return out
 
 
 def _map(raw, where: str) -> list[dict]:
