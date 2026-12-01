@@ -18,6 +18,6 @@ Run the independent merge review (`docs/process/workflow.md`, Review; `docs/proc
   python scripts/process/attest.py --work <id> --tier <n> --reviewer <id> \
     --model <model-id> --independence bundle,non-implementing[,cross-model] \
     --verdict pass|block --bundle .process-work/reviews/<slug>.bundle.md \
-    --commit --with .process-work/reviews/<report>.md   # [--plan-review] [--exception "<why>"]
+    --commit --with .process-work/reviews/<report>.md   # [--plan-review: appends -plan, pass the plain id] [--exception "<why>"]
   ```
   Every Tier 2+ review commits its `.process-work/reviews/` report (`FINDING sev=… action=… issue=…`, with `class=` and `at=<path>:<line>` on every blocker and major) together with the `REVIEW` line. Push only your own branch, never main (`merge_route.py` blocks pushes to `main` from review sessions). On a clearing pass, run `uv run scripts/process/report.py review-pass --issue N` (`docs/process/train.md`).

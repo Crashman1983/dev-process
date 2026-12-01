@@ -1452,3 +1452,59 @@ def test_code_round_still_gets_root_cause_note(render, tmp_path):
     head = _git(out, "rev-parse", "HEAD").stdout.strip()
     r = _attest(out, "--base", base, "--head", head, "--round", "2", "--dry-run")
     assert "no root cause for the fix of blocking round(s) 1" in r.stderr, r.stderr
+
+
+# --- v2.117 T2 (#487): `--plan-review --work X-plan` read once, against the T0 plans ---
+
+def _plan_attest(out, work, base, head, *extra):
+    return subprocess.run([sys.executable, str(out / "scripts/process/attest.py"), "--work", work, "--tier", "2",
+                           "--reviewer", "fresh", "--model", "claude-opus-5",
+                           "--independence", "bundle,non-implementing,cross-model", "--verdict", "pass",
+                           "--plan-review", "--base", base, "--head", head, *extra, "."],
+                          cwd=out, capture_output=True, text=True)
+
+
+def test_plan_review_with_suffixed_work_writes_one_suffix(render, tmp_path):
+    out, base, head = _repo(render, tmp_path)
+    r = _plan_attest(out, "widget-plan", base, head, "--commit")
+    assert r.returncode == 0, r.stderr
+    assert "work=widget-plan " in r.stdout and "widget-plan-plan" not in r.stdout, r.stdout
+    assert "pass the plain id" in r.stderr
+    # the plan review clears no code: the code gate still asks widget's review
+    _git(out, "checkout", "-q", "main")
+    _git(out, "merge", "-q", "--no-ff", "--no-edit", "feature")
+    gate = _main_push_gate(out)
+    assert "tier 2 plan has no clearing REVIEW" in gate.stdout, gate.stdout
+
+
+def test_genuine_plan_slug_ending_in_plan(render, tmp_path):
+    out, base, _head = _repo(render, tmp_path)
+    (out / ".process-work/plans/2026-09-10-widget.md").rename(out / ".process-work/plans/2026-09-10-deploy-plan.md")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "rename")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    r = _plan_attest(out, "deploy-plan", base, head, "--dry-run")
+    assert "work=deploy-plan-plan" in r.stdout, r.stdout + r.stderr
+
+
+def test_both_candidates_resolve_is_refused(render, tmp_path):
+    out, base, _head = _repo(render, tmp_path)
+    (out / ".process-work/plans/2026-09-11-widget-plan.md").write_text(PLAN)
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "a second plan named widget-plan")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    r = _plan_attest(out, "widget-plan", base, head, "--dry-run")
+    assert r.returncode == 1 and "names two plans" in r.stderr, r.stderr
+
+
+def test_ambiguous_candidate_does_not_strip_suffix(render, tmp_path):
+    """R2-8: `X` matching several plans is no absent `X` — the suffix is not stripped."""
+    out, base, _head = _repo(render, tmp_path)
+    plans = out / ".process-work/plans"
+    (plans / "2026-09-10-widget.md").write_text(PLAN.replace("tier: 2\n", "tier: 2\nissue: #5\n"))
+    (plans / "2026-09-11-gizmo.md").write_text(PLAN.replace("tier: 2\n", "tier: 2\nissue: #5\n"))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "two plans of #5")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    r = _plan_attest(out, "5-plan", base, head, "--dry-run")
+    assert "work=5-plan-plan" in r.stdout + r.stderr, r.stdout + r.stderr

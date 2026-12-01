@@ -185,6 +185,9 @@ class Evidence:
     plan_state: str = "ok"  # ok | missing | ambiguous | differs | unreadable
     plan_rel: str = ""
     plan_gate_code: bool = False
+    plan_gate_mentions: tuple = ()  # (line, token) the refusal names (#485)
+    # the owed REFUTE's wording when the range's gate code is release-identical (Frage 2a)
+    refute_provenance: str = ""
     plan_acs: frozenset = frozenset()
     plan_struck: frozenset = frozenset()  # struck with a reason: the report confirms each
     plan_foreign: frozenset = frozenset()  # named only beside another issue: not required (#287)
@@ -257,7 +260,17 @@ def plan_names_gate_code(text: str) -> bool:
     `no changes to Makefile`, `outside Makefile`, `leaves Makefile untouched`) does not count;
     spellings (`./`, `/abs/…`, backslashes) are normalized here, for plan text only — a
     diff's paths go to `is_gate_path` as is."""
-    for line in text.splitlines():
+    return bool(gate_code_mentions(text))
+
+
+def gate_code_mentions(text: str) -> list[tuple[int, str]]:
+    """(1-based line in `text`, token) of every gate path the plan prose names as one it
+    may change — `plan_names_gate_code`'s reading, with the line a refusal can name
+    (#485). Lines as rendered (`markdown_read.visible_lines`), so the numbers stay true
+    past fenced blocks and HTML comments."""
+    from markdown_read import visible_lines  # noqa: PLC0415
+    out: list[tuple[int, str]] = []
+    for lineno, line in visible_lines(text):
         for m in _PATH_TOKEN.finditer(line):
             prefix = line[:m.start()]
             if _RUN_BEFORE.search(prefix):
@@ -271,8 +284,8 @@ def plan_names_gate_code(text: str) -> bool:
             parts = norm.split("/")
             # an absolute or nested spelling of a repository path: try each suffix
             if any(is_gate_path("/".join(parts[i:])) for i in range(len(parts))):
-                return True
-    return False
+                out.append((lineno, m.group("path")))
+    return out
 
 
 # --- policy ----------------------------------------------------------------------
@@ -1843,6 +1856,7 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         class_test_open=_class_tests_open(root, head, rounds, mine, plan_ids, policy) if rounds else (),
         records=tuple(required_records.table(policy)),
         plan_state=state, plan_rel=rel, plan_gate_code=plan_names_gate_code(plan_read),
+        plan_gate_mentions=tuple(gate_code_mentions(plan_text)),
         plan_acs=crit[0], plan_struck=crit[1], plan_foreign=crit[2],
         plan_unqualified=tuple(
             (u.key, rel if u.where == "plan" else spec_rel,
@@ -1920,7 +1934,10 @@ def _decide_plan_review(ev: Evidence) -> list[str]:
                        f"{ev.plan_session} ({ev.plan_session_source}) — review with a model of at "
                        f"least its class, or commit {_skip('plan-review', ev)}")
     if ev.plan_gate_code:
-        out += _cross_model(ev, "a plan naming gate code, reviewed")
+        named = ", ".join(f"{tok} line {n}" for n, tok in ev.plan_gate_mentions[:5]) \
+            + (", …" if len(ev.plan_gate_mentions) > 5 else "")
+        what = f"a plan naming gate code ({ev.plan_rel}: {named})" if named else "a plan naming gate code"
+        out += _cross_model(ev, f"{what}, reviewed")
     return out
 
 
@@ -1981,7 +1998,8 @@ def _owed_records(ev: Evidence, *, kinds: set[str] | None = None) -> list[str]:
             w=ev.work, kind=o.kind, replan=", ".join(map(str, ev.replan_open)),
             class_test=", ".join(ev.class_test_open))
         skip = f", or commit {_skip(o.kind, ev)}" if o.skippable else ""
-        out.append(f"{ask}{skip} (owed: {o.why})")
+        why = f"; {ev.refute_provenance}" if o.kind == "refute" and ev.refute_provenance else ""
+        out.append(f"{ask}{skip} (owed: {o.why}{why})")
     return out
 
 
@@ -2082,6 +2100,50 @@ def decide(ev: Evidence) -> list[str]:
     return ([plan] if plan else []) + _family_problem(ev) + rest
 
 
+TEMPLATE_UPDATE = re.compile(r"^template-update:\s*true\s*$", re.MULTILINE)
+PROVENANCE_DEADLINE_S = 60  # one total deadline, below the 300 s attest handoff budget (R2-9)
+
+
+def _provenance_wanted(ev: Evidence) -> bool:
+    """Only a template update's pass that owes a REFUTE and has none asks the
+    diagnostic (Frage 2a, R1-9): an ordinary or already-satisfied attest runs no render."""
+    if ev.plan_review or not ev.head_ok or ev.policy_problem or not ev.gate_code:
+        return False
+    if not TEMPLATE_UPDATE.search(_unfenced(ev.plan_text or "")):
+        return False
+    return any("REFUTE" in p for p in _owed_records(ev, kinds={"refute"}))
+
+
+def release_identical(gate_paths: list[str], report: dict) -> bool:
+    """Every gate path of the reviewed diff exactly as released, by a verification
+    without errors; anything less (mixed, an error, no gate path) is not."""
+    if not gate_paths or report.get("errors") or not report.get("update"):
+        return False
+    return set(gate_paths) <= set(report.get("identical") or ())
+
+
+def release_provenance(root: Path, base: str | None, gate_paths: list[str], *,
+                       runner=subprocess.run) -> str:
+    """The owed REFUTE's added wording when the range's gate code is release-identical,
+    else "" — the old text stands. `template_verify.py` runs once, under one total
+    deadline (`PROVENANCE_DEADLINE_S`); missing PyYAML, a timeout, an error, a mixed
+    result or anything unreadable keeps the old text (R1-9, R2-9)."""
+    if not base or not gate_paths:
+        return ""
+    script = Path(__file__).resolve().parent / "template_verify.py"
+    try:
+        done = runner([sys.executable, str(script), "--base", base, str(root)], capture_output=True,
+                      text=True, timeout=PROVENANCE_DEADLINE_S, env=git_environment())
+        report = json.loads(done.stdout) if done.returncode == 0 else {}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return ""
+    if not isinstance(report, dict) or not release_identical(gate_paths, report):
+        return ""
+    return ("the gate code of this range is exactly as released (template_verify: identical) — the "
+            "refute duty stays for template updates: refute what the release changes for this project "
+            "(refute.md), or skip it with the reason")
+
+
 def fix_round_record_problems(root: Path, *, work: str, ids: set[str], tier: int,
                               base: str | None, head: str | None,
                               blocks: list[tuple[int, str]] | None = None) -> list[str]:
@@ -2134,6 +2196,10 @@ def evidence_problems(root: Path, *, work: str, ids: set[str], tier: int, verdic
         print(f"attest: note — {note}", file=sys.stderr)
     if ev.plan_state == "ok" and ev.plan_rel and _plan_differs(root, ev.plan_rel, ev.plan_text):
         ev = replace(ev, plan_state="differs")
+    if _provenance_wanted(ev):
+        changed = _changed(root, base, head) or []
+        ev = replace(ev, refute_provenance=release_provenance(
+            root, base, [p for p in changed if is_gate_path(p)]))
     if ev.head_ok and not ev.policy_problem and not plan_review and ev.blocked_rounds is not None:
         ev = replace(ev, evidence_problems=tuple(_foreign_shard_problems(
             root, head, journal_dir, ev.plan_ids, ev.skip_ids, ev.journal_keys)))

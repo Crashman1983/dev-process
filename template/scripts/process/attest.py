@@ -333,6 +333,14 @@ def round_ids(args, root: Path, records: list | None = None) -> set[str]:
     work = args.work
     if work.endswith("-plan"):  # plan reviews count apart, literally
         return {work}
+    cands = plan_candidates(work, root, records)
+    return {work} | cands[0][1] if len(cands) == 1 else {work}
+
+
+def plan_candidates(work: str, root: Path, records: list | None = None) -> list[tuple[str, set]]:
+    """(plan path, its ids) of the plans `work` names — `round_ids`' resolver, apart so
+    a caller can tell none (`[]`) from several (more than one) — R2-8: an ambiguous id
+    is no absent one. Active plans first; several narrowed to the branch's slug."""
     key = work_key(work)
     plans = [(rel, _plan_work_ids(plan_stem(rel), _unfenced(text), include_dedated=True))
              for rel, text in _plan_records(root, PLAN_KINDS + ("plan-archive",), records)]
@@ -341,9 +349,31 @@ def round_ids(args, root: Path, records: list | None = None) -> set[str]:
     cands = active if (isinstance(key, tuple) or active) else hits
     if len(cands) > 1:
         leaf = (_git(root, "symbolic-ref", "--short", "HEAD") or "").rsplit("/", 1)[-1]
-        cands = [(rel, ids) for rel, ids in cands
-                 if _slug_in_name(DATE_PREFIX.sub("", plan_stem(rel)), leaf)]
-    return {work} | cands[0][1] if len(cands) == 1 else {work}
+        narrowed = [(rel, ids) for rel, ids in cands
+                    if _slug_in_name(DATE_PREFIX.sub("", plan_stem(rel)), leaf)]
+        cands = narrowed if len(narrowed) == 1 else cands
+    return cands
+
+
+def plan_review_work(work: str, root: Path, records: list | None) -> tuple[str, str, str]:
+    """(the work id a plan review writes, a note, a refusal) — #487: `--plan-review
+    --work X-plan` read once. `--plan-review` appends `-plan`; a given `X-plan` is read as
+    `X` only when `X` names exactly one plan and `X-plan` none (the T0 plans). A slug that
+    itself ends in `-plan` keeps `X-plan-plan` (e1e49d5f: its plan review must not clear
+    its code); both resolving is refused; an ambiguous `X` never strips the suffix."""
+    if not work.endswith("-plan"):
+        return work + "-plan", "", ""
+    plain = work.removesuffix("-plan")
+    as_plain, as_given = plan_candidates(plain, root, records), plan_candidates(work, root, records)
+    if as_plain and as_given:
+        return work + "-plan", "", (
+            f"--work {work} names two plans: {', '.join(r for r, _ in as_plain)} (as {plain}) and "
+            f"{', '.join(r for r, _ in as_given)} (as {work}) — pass the plan slug itself; "
+            f"--plan-review appends -plan")
+    if len(as_plain) == 1 and not as_given:
+        return work, (f"--work {work} read as the plan review of {plain} (written work={work}); "
+                      f"--plan-review appends -plan — pass the plain id"), ""
+    return work + "-plan", "", ""
 
 
 def _block_lines(texts: list[str], mine: set) -> list[tuple[int, str]]:
@@ -876,10 +906,6 @@ def main() -> int:
     # lexical on purpose: `snapshot` checks every component before any read, so a
     # symlink in `--journal-dir` (or the default) cannot be hidden by dereferencing
     target = _journal_target(root, journal_dir)
-    if args.plan_review:
-        # always: a plan whose own id ends in `-plan` would otherwise have its
-        # plan review clear its code (refutation)
-        args.work += "-plan"
     # D-6: the range (an input), then the one snapshot this attestation fixes — `old`
     # first, the file set read through checked descriptors, E and T0 (design §4) — and
     # only then the count, the line, the evidence and the refusals, all from it
@@ -897,9 +923,17 @@ def main() -> int:
                   "the tree); replace it by the file or directory itself"]:
             print(f"  - {p}", file=sys.stderr)
         return 1
+    suffix_refusal = ""
+    if args.plan_review:
+        # after the snapshot, against its plans (T2, #487): `-plan` appended once; a plan
+        # whose own id ends in `-plan` keeps its review apart from its code (refutation)
+        args.work, suffix_note, suffix_refusal = plan_review_work(args.work, root, records)
+        if suffix_note:
+            print(f"attest: note — {suffix_note}", file=sys.stderr)
     counted, round_notes, round_issues = round_problems(
         args, root, journal_dir, records, snapshot=snap)
     round_issues += work_problems(args, root, records)  # an owner exception overrides it too
+    round_issues += [suffix_refusal] if suffix_refusal else []
     args.round_ = counted
     line, problems = build_line(args, root, journal_dir, rng)
     # the evidence a Tier 2+ pass must show (attest_evidence.py), read at the

@@ -2118,3 +2118,73 @@ def test_old_base_keeps_tier3_floor_and_local_override_at_base_wins(repo, rel):
     _git(repo, "merge", "-q", "--no-edit", "main")
     r = _attest(repo, "--with", _report(repo), independence="bundle,non-implementing,single-family")
     assert r.returncode == 0, r.stderr
+
+
+# --- v2.117 T5 (#485): the gate-code match is named; provenance only when owed ------
+
+def test_gate_code_refusal_names_token_and_line(ev_mod):
+    """3095 shape: the token sits past a fenced block and a multi-line HTML comment — the
+    line number the refusal names is the file's own."""
+    mod, _out = ev_mod
+    text = ("# Plan\n\n```\nMakefile\n```\n\n<!--\nscripts/process/check_review.py\n-->\n\n"
+            "We change the Makefile target.\n")
+    assert mod.gate_code_mentions(text) == [(11, "Makefile")]
+    assert mod.plan_names_gate_code(text) is True
+    assert mod.plan_names_gate_code("We leave the Makefile untouched.\n") is False
+    got = mod.decide(mod.Evidence(**{**OK_PLAN, "plan_gate_code": True,
+                                     "plan_gate_mentions": ((11, "Makefile"),)}))
+    assert any("p.md: Makefile line 11" in g and "skipped cross-model work=7-plan" in g for g in got), got
+
+
+@pytest.mark.parametrize("paths,report,want", [
+    (["scripts/process/a.py"], {"update": True, "errors": [], "identical": ["scripts/process/a.py"]}, True),
+    (["scripts/process/a.py", "Makefile"], {"update": True, "errors": [], "identical": ["scripts/process/a.py"]},
+     False),
+    (["scripts/process/a.py"], {"update": True, "errors": ["x"], "identical": ["scripts/process/a.py"]}, False),
+    (["scripts/process/a.py"], {"update": False, "errors": [], "identical": ["scripts/process/a.py"]}, False),
+    ([], {"update": True, "errors": [], "identical": []}, False)])
+def test_release_identical_message_needs_all_gate_paths_identical(ev_mod, paths, report, want):
+    assert ev_mod[0].release_identical(paths, report) is want
+
+
+@pytest.mark.parametrize("outcome", ["no-yaml", "timeout", "error", "mixed", "garbage"])
+def test_provenance_failure_keeps_old_refute_text(ev_mod, tmp_path, outcome):
+    mod, _out = ev_mod
+    seen = {}
+
+    def runner(argv, **kw):
+        seen["timeout"] = kw.get("timeout")
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+        body = {"no-yaml": ("", 1), "error": (json.dumps({"update": True, "errors": ["e"], "identical": []}), 1),
+                "mixed": (json.dumps({"update": True, "errors": [], "identical": ["scripts/process/a.py"]}), 0),
+                "garbage": ("{not json", 0)}[outcome]
+        return subprocess.CompletedProcess(argv, body[1], body[0], "")
+
+    got = mod.release_provenance(tmp_path, "a" * 40, ["scripts/process/a.py", "Makefile"], runner=runner)
+    assert got == "" and seen["timeout"] <= mod.PROVENANCE_DEADLINE_S < 300
+
+
+def test_provenance_deadline_keeps_old_text(ev_mod, tmp_path):
+    mod, _out = ev_mod
+
+    def runner(argv, **kw):
+        assert kw["timeout"] == mod.PROVENANCE_DEADLINE_S
+        raise subprocess.TimeoutExpired(argv, kw["timeout"])
+    assert mod.release_provenance(tmp_path, "a" * 40, ["scripts/process/a.py"], runner=runner) == ""
+    ok = mod.release_provenance(tmp_path, "a" * 40, ["scripts/process/a.py"], runner=lambda argv, **kw:
+                                subprocess.CompletedProcess(argv, 0, json.dumps(
+                                    {"update": True, "errors": [], "identical": ["scripts/process/a.py"]}), ""))
+    assert "exactly as released" in ok
+    got = mod._owed_records(mod.Evidence(**{**OK_CODE, "gate_code": True, "refute_provenance": ok}))
+    assert any("exactly as released" in g for g in got), got
+
+
+@pytest.mark.parametrize("plan_extra,refute", [("", False), ("template-update: true\n", True)])
+def test_no_render_when_refute_present_or_not_owed(ev_mod, plan_extra, refute):
+    mod, _out = ev_mod
+    base = {**OK_CODE, "gate_code": True, "plan_text": "# Plan\n" + plan_extra, "refute": refute}
+    assert mod._provenance_wanted(mod.Evidence(**base)) is False
+    # owed, missing, a template update: asked
+    assert mod._provenance_wanted(mod.Evidence(**{**base, "plan_text": "# P\ntemplate-update: true\n",
+                                                  "refute": False})) is True
