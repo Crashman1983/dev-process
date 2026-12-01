@@ -545,7 +545,11 @@ def _derive_status(session: dict[str, Any] | None, report: dict[str, Any] | None
         # latest report when it is not older than the run
         cur = sess.get("report_state")
         cur_note = str(sess.get("report_note") or "")
-        if not cur and report is not None and newer(report):
+        # a branch report newer than the session's own word supersedes it: a remote
+        # host's `failed` after the local `started` (code review R1 #4)
+        cur_epoch, rep_epoch = _epoch_of(sess, "report_epoch"), _epoch_of(report)
+        if report is not None and rep_state and newer(report) and (
+                not cur or cur_epoch is None or rep_epoch is None or rep_epoch > cur_epoch):
             cur, cur_note = rep_state, rep_msg
         history = ""
         if report is not None and rep_state and not newer(report):
@@ -693,6 +697,10 @@ def _sanitize_tower_table(table: dict[str, Any], *, redact_screen: bool = False)
             item["age_seconds"] = int(f["age_seconds"])
         if isinstance(f.get("paths"), list):
             item["paths"] = [str(p)[:300] for p in f["paths"][:20]]
+        for key, typ in (("bytes", int), ("ram", bool), ("test_id", str), ("complete", bool)):
+            val = f.get(key)
+            if isinstance(val, typ) and (typ is bool or not isinstance(val, bool)):
+                item[key] = val[:300] if isinstance(val, str) else val
         findings.append(item)
     questions = [
         {"plan": q.get("plan"), "branch": q.get("branch"), "issue": q.get("issue"),
@@ -965,8 +973,16 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
     sanitized = _sanitize_tower_table({**table, "findings": all_findings}, redact_screen=redact_screen)
     for f in sanitized["findings"]:
         f["what"] = _scrub(str(f.get("what") or ""), wt_paths)
+        f["because"] = _scrub(str(f.get("because") or ""), wt_paths)
         if "paths" in f:
             f["paths"] = [_scrub(p, wt_paths) for p in f["paths"]]
+    for q in sanitized["questions"]:
+        q["question"] = _scrub(str(q.get("question") or ""), wt_paths)
+    for it in items:
+        for f in it["findings"]:
+            f["because"] = _scrub(str(f.get("because") or ""), wt_paths)
+        for q in it["questions"]:
+            q["question"] = _scrub(str(q.get("question") or ""), wt_paths)
     attention = [f for i, f in enumerate(sanitized["findings"]) if i not in matched]
     clean_queue = []
     for idx, e in enumerate(queue, 1):
@@ -2042,13 +2058,18 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
                 self._slow_running = True
         if due:
             def run(base: dict[str, Any] = dict(table)) -> None:
+                got = None
                 try:
                     got = _tower.slow_sections(self.root, base)
                 except Exception as exc:  # noqa: BLE001 — a slow section costs a finding, never the view
+                    why = _scrub(f"{type(exc).__name__}: {exc}", [str(self.root)])[:300]
                     got = {"lanes": [], "findings": [{"kind": "local-findings-error", "severity": "low",
-                                                      "what": "slow sections", "because": str(exc)[:300]}]}
-                with self._cond:
-                    self._slow, self._slow_at, self._slow_running = got, time.monotonic(), False
+                                                      "what": "slow sections", "because": why}]}
+                finally:
+                    with self._cond:
+                        if got is not None:
+                            self._slow, self._slow_at = got, time.monotonic()
+                        self._slow_running = False
             threading.Thread(target=run, name="tower-ui-slow", daemon=True).start()
         if slow is not None:
             table["lanes"] = list(slow.get("lanes") or [])
@@ -2103,7 +2124,9 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
                     else:
                         self._build_error = {"error": error, "at": int(time.time())}
                         self._failed_gen = gen
-                    if self._closing or not (self._rebuild or (views is not None and self._gen > gen)):
+                    # a newer generation is built even after a failed build: a state request
+                    # waits for it (code review R1 #3); the next pass reads the new gen, no loop
+                    if self._closing or not (self._rebuild or self._gen > gen):
                         self._building = False
                         self._cond.notify_all()
                         return
@@ -2129,7 +2152,7 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
             if self._snap_gen < want:
                 self._schedule_locked()
                 self._cond.wait_for(lambda: self._snap_gen >= want or self._failed_gen >= want
-                                    or self._closing, timeout=wait_seconds)
+                                    or self._closing or not self._building, timeout=wait_seconds)
             else:
                 age = now - self._built_mono
                 min_refresh = min(MIN_LOCAL_REFRESH_SECONDS, self.cache_seconds)

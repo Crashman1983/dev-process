@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from test_tower_ui import _load_ui, _req_once, _start_server, _stop_server
+from test_tower_ui import _load_ui, _repo, _req_once, _start_server, _stop_server
 
 T0 = 1_764_590_000  # the current session's start
 
@@ -101,6 +101,17 @@ def test_hold_beside_blocked_report_keeps_badge(ui):
     table["findings"] = []  # tower.findings() drops the train-hold finding here (#336)
     item, = mod.build_ui_state(out)["items"]
     assert (item["status"], item["train"], item["waits_on"]) == ("blocked", True, "steward")
+
+
+@pytest.mark.parametrize("state", ["failed", "blocked"])
+def test_remote_report_newer_than_the_local_started_wins(ui, state):
+    """Code review R1 #4: sessions() reads local reports only; a remote host's
+    newer word must still supersede the local `started`."""
+    _out, mod, _t = ui
+    sess = {**_live(), "alive": False, "state": "remote", "where": "another host",
+            "report_state": "started", "report_epoch": T0, "report_note": ""}
+    assert _status(mod, sess, _rep(state, T0 + 300, "remote word")) == (state, "remote word")
+    assert _status(mod, sess, _rep("started", T0, ""))[0] == "running"
 
 
 def test_session_defect_beside_live_session_is_failed(ui):
@@ -341,9 +352,44 @@ def test_locked_view_has_no_screen_text_anywhere(ui):
 def test_state_keeps_absolute_paths_out(ui):
     out, mod, table = ui
     table["findings"] = [{"kind": "leftover-tmp", "severity": "low", "what": f"{out}/tmp/x is large",
-                          "because": "b", "paths": [f"{out}/tmp/x"]}]
+                          "because": f"stderr: {out}/x failed", "paths": [f"{out}/tmp/x"]},
+                         {"kind": "session-defect", "severity": "high", "branch": "feat/9-x", "what": "feat/9-x",
+                          "because": f"anchor {out}/.git missing"}]
+    plan = out / ".process-work/plans/2026-12-01-own.md"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text("# Plan\nissue: #9\n", encoding="utf-8")
+    table["questions"] = [{"plan": plan.relative_to(out).as_posix(), "branch": "feat/9-x",
+                           "question": f"delete {out}/build?"}]
     raw = json.dumps(mod.build_ui_state(out))
-    assert str(out) not in raw
+    assert str(out) not in raw  # because, questions too (code review R1 #6)
+
+
+def test_optional_hook_fields_reach_the_state(ui):
+    """Code review R1 #12: the documented optional fields are forwarded."""
+    out, mod, table = ui
+    table["findings"] = [{"kind": "flaky", "severity": "low", "what": "t", "because": "b",
+                          "bytes": 5, "ram": True, "test_id": "t::x", "complete": False}]
+    f, = mod.build_ui_state(out)["attention"]
+    assert (f["bytes"], f["ram"], f["test_id"], f["complete"]) == (5, True, "t::x", False)
+
+
+def test_dirty_main_plan_end_to_end(render, tmp_path):
+    """Code review R1 #1/#9: through the real tower.build, a dirty main that
+    changes a plan gets a row with that plan."""
+    import subprocess
+    out = render(tmp_path / "repo", {"project_name": "e2e", "modules": {"tower_ui": True}})
+    _repo(out)
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(out), str(bare)], check=True)
+    subprocess.run(["git", "-C", str(out), "remote", "add", "origin", str(bare)], check=True)
+    subprocess.run(["git", "-C", str(out), "fetch", "-q", "origin"], check=True)
+    mod = _load_ui(out, "tower_ui_e2e")
+    assert not any(i["branch"] == "main" for i in mod.build_ui_state(out)["items"])
+    plan = out / ".process-work/plans/2026-12-01-steward.md"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text("# S\nissue: #5\ntier: 3\n- [ ] steward task\n", encoding="utf-8")
+    item = next(i for i in mod.build_ui_state(out)["items"] if i["branch"] == "main")
+    assert item["plan_paths"] == [".process-work/plans/2026-12-01-steward.md"]
 
 
 # --- the server: background build, generations, reserve slot, log lookup ---
@@ -484,6 +530,27 @@ def test_action_is_followed_by_a_later_generation(srv_ui):
     assert got["s"]["generated"] == 3 and calls["n"] == 3
 
 
+def test_action_during_a_failing_build_is_built_at_once(srv_ui):
+    """Code review R1 #3: the build after the action runs even though the one
+    before it failed; the post-action state does not wait 30 s."""
+    _out, _mod, srv, calls, gate, fail = srv_ui
+    assert _wait(lambda: srv.get_state() is not None)
+    gate.clear()
+    time.sleep(1.1)
+    srv.get_state(force_refresh=True)
+    assert _wait(lambda: calls["n"] == 2)
+    fail["next"] = True  # the build in flight fails ...
+    srv.invalidate_cache()  # ... after an action ended during it
+    got = {}
+    t = threading.Thread(target=lambda: got.setdefault("s", srv.get_state()))
+    t0 = time.monotonic()
+    t.start()
+    gate.set()
+    t.join(10)
+    assert time.monotonic() - t0 < 5
+    assert got["s"]["generated"] == 3 and got["s"]["build_error"] is None
+
+
 def test_one_build_serves_both_views(srv_ui):
     _out, _mod, srv, calls, _gate, _fail = srv_ui
     assert _wait(lambda: srv.get_state() is not None)
@@ -521,6 +588,34 @@ def test_log_lookup_loads_only_the_requested_record(srv_ui, monkeypatch):
     code, _h, body = _req_once(srv.bound_port, "GET", "/api/log?branch=feat/x&lines=2")
     assert code == 200 and json.loads(body)["text"] == "two\nthree"
     assert seen == ["feat/x"]
+
+
+def test_log_record_removed_during_the_read_is_404(srv_ui, monkeypatch):
+    _out, mod, srv, _calls, _gate, _fail = srv_ui
+
+    def vanish(root, branch):
+        raise FileNotFoundError("removed during the read")
+    monkeypatch.setattr(mod._dispatch, "_load_record", vanish)
+    code, _h, _b = _req_once(srv.bound_port, "GET", "/api/log?branch=feat/x&lines=5")
+    assert code == 404
+
+
+@pytest.mark.parametrize("rec, tmux", [
+    ({"branch": "feat/x", "tmux_window": "s:1", "state": "live"}, True),
+    ({"branch": "feat/x", "harness": "codex", "state": "gone"}, False),
+], ids=["tmux", "codex"])
+def test_log_loads_only_the_requested_tmux_or_codex_record(srv_ui, monkeypatch, rec, tmux):
+    out, mod, srv, _calls, _gate, _fail = srv_ui
+    log = out / "c.log"
+    log.write_text("a\nb\n", encoding="utf-8")
+    rec = {**rec, "log": str(log)}
+    seen, screens = [], []
+    monkeypatch.setattr(mod._dispatch, "_load_record", lambda r, b: (seen.append(b), (Path("x"), dict(rec)))[1])
+    monkeypatch.setattr(mod._dispatch, "records", lambda _r: pytest.fail("records() read for one log"))
+    monkeypatch.setattr(mod._dispatch, "last_output", lambda r, n=1: (screens.append(n), ("screen", 0))[1])
+    code, _h, body = _req_once(srv.bound_port, "GET", "/api/log?branch=feat/x&lines=7")
+    assert code == 200 and seen == ["feat/x"]
+    assert (json.loads(body)["text"], screens) == (("screen", [7]) if tmux else ("a\nb", []))
 
 
 def test_log_tail_reads_bounded_bytes(ui, monkeypatch, tmp_path):

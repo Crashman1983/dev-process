@@ -865,11 +865,16 @@ def test_attribution_integration_branch_omitted(attribution_state):
     assert (item["branch"], item["issue"], item["plan_paths"]) == ("main", 42, ["specs/main/plan.md"])
 
 
-@pytest.mark.parametrize("kind", ["alive", "remote", "dead", "record", "idle",
+@pytest.mark.parametrize("kind", ["alive", "remote", "dead", "record", "idle", "leftover", "ended",
                                  "prompt", "failed", "blocked", "review-pass", "running", "stale"])
 def test_attribution_groups(attribution_state, monkeypatch, kind):
     out, mod, table = attribution_state
     branch = table["worktrees"][0]["branch"]
+    if kind == "leftover":  # v2.117: idle, no session, quiet 7 h
+        table["worktrees"][0]["minutes_since_commit"] = 7 * 60
+        item, = mod.build_ui_state(out)["items"]
+        assert item["group"] == "leftover"
+        return
     if kind in {"alive", "remote", "dead"}:
         table["sessions"] = [{"branch": branch, "alive": kind == "alive",
                               "state": "remote" if kind == "remote" else "local"}]
