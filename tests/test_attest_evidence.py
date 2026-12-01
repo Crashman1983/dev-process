@@ -448,7 +448,7 @@ def _report(out, body="- AC-1: `tests/test_widget.py::test_widget`\n"):
     return ".process-work/reviews/widget.md"
 
 
-def _attest(out, *extra, tier="2", independence="bundle,non-implementing", plan_review=False,
+def _attest(out, *extra, tier="2", independence="bundle,non-implementing,cross-model", plan_review=False,
             work="widget", model="claude-opus-5"):
     base, head = _range(out)
     cmd = [sys.executable, str(out / "scripts/process/attest.py"), "--work", work, "--tier", tier,
@@ -1499,7 +1499,7 @@ def test_a_plan_review_pass_asks_no_code_rounds_records(repo):
 def test_a_journal_skip_lifts_only_the_round_duties(repo, kind):
     """Eine Skip-Zeile im Journal hebt nur `replan` und `class-test` auf — jede andere Art
     zählt wie vor v2.77 nur aus dem Plan (im Journal auch kommittiert nicht)."""
-    tier, independence, report = "2", "bundle,non-implementing", _report(repo)
+    tier, independence, report = "2", "bundle,non-implementing,cross-model", _report(repo)
     if kind == "ac-trace":
         report = _report(repo, body="nothing\n")
     elif kind == "cross-model":
@@ -1901,3 +1901,220 @@ def test_an_antigravity_policy_reads_claude_as_another_family(ev_mod, render, tm
                                      "gemini-4-carbon": ("gemini-4-carbon", 3)}
     assert ranked["claude"] == {"claude-opus-5": ("claude-opus", 2),
                                 "gemini-4-carbon": ("gemini-", None)}
+
+
+# --- v2.117 T7/T8 (#478): the measured author against a declared cross-model -------
+
+def _row(repo, model, *, state="pushed", issue="7", epoch=None, branch=None, host=None):
+    """One report row of this host (or, with `host`, published under another host's ref)."""
+    env = {k: v for k, v in os.environ.items() if k != "PROCESS_MODEL"}
+    argv = [sys.executable, "scripts/process/report.py", state, "--issue", issue,
+            *(["--force"] if state == "pushed" else [])]
+    if model:
+        argv += ["--model", model]
+    subprocess.run(argv, cwd=repo, capture_output=True, text=True, check=True, env=env)
+    path = Path(_git(repo, "rev-parse", "--git-common-dir"))
+    path = (path if path.is_absolute() else repo / path) / "process-tower/reports.jsonl"
+    lines = path.read_text().splitlines()
+    rec = json.loads(lines[-1])
+    if epoch is not None:
+        rec["epoch"] = epoch
+    if branch is not None:
+        rec["branch"] = branch
+    if host is None:
+        path.write_text("\n".join([*lines[:-1], json.dumps(rec)]) + "\n")
+        return
+    path.write_text("\n".join(lines[:-1]) + ("\n" if lines[:-1] else ""))
+    rec["host"] = host
+    blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=repo, input=json.dumps(rec) + "\n",
+                          capture_output=True, text=True, check=True).stdout.strip()
+    _git(repo, "update-ref", f"refs/process/reports/{host}", blob)
+
+
+def _shard(repo):
+    return "\n".join(f.read_text() for f in sorted((repo / ".process-work/journal").rglob("*.md")))
+
+
+def test_declared_cross_model_with_same_family_author_is_refused(repo):
+    _row(repo, "claude-opus-5")
+    r = _attest(repo, "--with", _report(repo))
+    assert r.returncode == 1 and "attest the cross-model lens of this head first" in r.stderr, r.stderr
+
+
+def test_same_family_lens_first_is_refused_naming_the_order(repo):
+    _row(repo, "claude-fable-5-1")
+    r = _attest(repo, "--with", _report(repo), model="claude-sonnet-5")
+    assert r.returncode == 1 and "reviewer's family (own)" in r.stderr, r.stderr
+    assert "attest the cross-model lens of this head first" in r.stderr, r.stderr
+
+
+def test_contradiction_checked_below_project_floor(repo):
+    _git(repo, "checkout", "-q", "main")
+    (repo / "docs/process/model-policy.local.json").write_text(
+        json.dumps({"review_evidence": {"cross_model_from_tier": 4}}))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "floor 4")
+    _git(repo, "checkout", "-q", "7-widget")
+    _git(repo, "merge", "-q", "--no-edit", "main")
+    _row(repo, "claude-opus-5")
+    r = _attest(repo, "--with", _report(repo))
+    assert r.returncode == 1 and "attest the cross-model lens" in r.stderr, r.stderr
+
+
+def test_contradiction_checked_on_non_gate_plan_review(repo):
+    _row(repo, "claude-opus-5", state="planned")
+    r = _attest(repo, plan_review=True)
+    assert r.returncode == 1 and "attest the cross-model lens" in r.stderr, r.stderr
+
+
+def test_sibling_plan_author_is_not_borrowed(repo):
+    _row(repo, "claude-opus-5", issue="8")
+    r = _attest(repo, "--with", _report(repo))
+    assert r.returncode == 0 and "is not measured" in r.stderr, r.stderr
+
+
+def test_earlier_phase_author_is_not_borrowed(repo):
+    _row(repo, "claude-opus-5", epoch=1)
+    r = _attest(repo, "--with", _report(repo))
+    assert r.returncode == 0 and "is not measured" in r.stderr, r.stderr
+
+
+def test_blank_branch_legacy_row_is_unmeasured(repo):
+    _row(repo, "claude-opus-5", branch="")
+    r = _attest(repo, "--with", _report(repo))
+    assert r.returncode == 0 and "is not measured" in r.stderr, r.stderr
+
+
+def test_remote_author_row_counts(repo):
+    _row(repo, "claude-opus-5", host="other-host")
+    r = _attest(repo, "--with", _report(repo))
+    assert r.returncode == 1 and "attest the cross-model lens" in r.stderr, r.stderr
+
+
+def test_mixed_known_and_unknown_authors_note(repo):
+    _row(repo, "gpt-6.1-sol")
+    _row(repo, "")
+    r = _attest(repo, "--with", _report(repo), "--commit")
+    assert r.returncode == 0 and "is not measured" in r.stderr, r.stderr
+    assert "author=gpt,unknown reviewer=own relation=unknown" in _shard(repo)
+
+
+def test_unmeasured_author_is_noted(repo):
+    r = _attest(repo, "--with", _report(repo), "--commit")
+    assert r.returncode == 0 and "is not measured" in r.stderr, r.stderr
+    assert "author=unknown reviewer=own relation=unknown" in _shard(repo)
+
+
+def test_family_line_written_by_attest_after_review_and_size(repo):
+    _row(repo, "claude-opus-5")
+    r = _attest(repo, "--with", _report(repo), "--commit", model="gpt-6.1-sol")
+    assert r.returncode == 0, r.stderr
+    lines = [ln for ln in _shard(repo).splitlines() if ln.strip()]
+    i = next(n for n, ln in enumerate(lines) if ln.startswith("REVIEW work=widget"))
+    after = lines[i + 1:i + 3]
+    fam = next(ln for ln in after if ln.startswith("FAMILY "))
+    assert after[0].startswith(("SIZE ", "FAMILY ")), after
+    assert "author=own reviewer=gpt relation=cross" in fam and "tier=2" in fam, fam
+    tree = _git(repo, "rev-parse", "HEAD~1^{tree}")  # the reviewed head's tree has no journal yet
+    assert "tree=" in fam and len(fam.split("tree=")[1].split()[0]) == len(tree)
+
+
+def _cross_lens(repo):
+    _row(repo, "claude-opus-5")
+    r = _attest(repo, "--with", _report(repo), "--commit", model="gpt-6.1-sol")
+    assert r.returncode == 0, r.stderr
+
+
+def test_attest_only_commit_between_lenses_keeps_the_pair(repo):
+    """R2-2 (lead): the second lens reviews HEAD after the first lens's attest commit; the
+    evidence tree, not the head SHA, binds the pair."""
+    _cross_lens(repo)
+    r = _attest(repo, "--with", _report(repo), "--commit")
+    assert r.returncode == 0, r.stderr
+    assert "written as single-family" in r.stderr, r.stderr
+    claude = [ln for ln in _shard(repo).splitlines() if ln.startswith("REVIEW work=widget")][-1]
+    assert "model=claude-opus-5" in claude and "single-family" in claude and "cross-model" not in claude
+
+
+def test_single_family_lens_beside_cross_lens_needs_no_skip(repo):
+    _cross_lens(repo)
+    r = _attest(repo, "--with", _report(repo), independence="bundle,non-implementing,single-family")
+    assert r.returncode == 0, r.stderr
+
+
+def test_content_change_between_lenses_breaks_the_pair(repo):
+    _cross_lens(repo)
+    (repo / "widget.py").write_text("def widget():\n    return 42  # changed\n")
+    _git(repo, "commit", "-qam", "fix: widget")
+    r = _attest(repo, "--with", _report(repo))
+    assert r.returncode == 1 and "attest the cross-model lens of this head first" in r.stderr, r.stderr
+    r = _attest(repo, "--with", _report(repo), independence="bundle,non-implementing,single-family")
+    assert r.returncode == 1 and "without a reason" in r.stderr, r.stderr
+
+
+B40, H40, T40 = "b" * 40, "c" * 40, "d" * 40
+REV = ("REVIEW work=widget tier=2 reviewer=fresh-agent model=gpt-6.1-sol "
+       "independence=bundle,non-implementing,cross-model verdict=pass round=1 base={b} head={h}")
+FAM = ("FAMILY work=widget round=1 tier={t} base={b} head={h} tree={tree} author=own reviewer=gpt "
+       "relation={rel}")
+
+
+@pytest.mark.parametrize("name,text,ok", [
+    ("plain", REV + "\n" + FAM, True),
+    ("after SIZE", REV + "\nSIZE work=widget round=1 lines=3 files=1\n" + FAM, True),
+    ("clean pass after an overridden attempt",
+     "REVIEW-EXCEPTION work=widget round=1: owner (overrides: x)\n\n"
+     "REVIEW work=widget tier=2 reviewer=fresh-agent model=gpt-6.1-sol independence=bundle verdict=pass "
+     "round=1 base={b} head={h}\n\n" + REV + "\n" + FAM, True),
+    ("legacy: no FAMILY line", REV, False),
+    ("unmeasured", REV + "\n" + FAM.replace("{rel}", "unknown"), False),
+    ("same family", REV + "\n" + FAM.replace("{rel}", "same"), False),
+    ("wrong tier", REV + "\n" + FAM.replace("tier={t}", "tier=3"), False),
+    ("wrong tree", REV + "\n" + FAM.replace("{tree}", "e" * 40), False),
+    ("wrong base", REV + "\n" + FAM.replace("base={b}", "base=" + "f" * 40), False),
+    ("wrong round", REV + "\n" + FAM.replace("round=1 tier", "round=2 tier"), False),
+    ("not in a block", REV + "\nsome prose\n" + FAM, False),
+    ("block verdict", REV.replace("verdict=pass", "verdict=block") + "\n" + FAM, False),
+    ("fenced", "```\n" + REV + "\n" + FAM + "\n```", False),
+], ids=lambda v: v if isinstance(v, str) and len(v) < 40 else None)
+def test_family_record_legacy_unknown_exception_wrong_tier_wrong_head_do_not_qualify(ev_mod, name, text, ok):
+    mod, _out = ev_mod
+    body = text.replace("{t}", "2").replace("{rel}", "cross").replace("{b}", B40).replace(
+        "{h}", H40).replace("{tree}", T40)
+    got = mod.panel_lens([("j.md", body)], {"widget"}, 1, 2, B40, T40)
+    assert got is ok, name
+
+
+def test_review_readers_ignore_family_line(ev_mod):
+    mod, _out = ev_mod
+    body = (REV + "\n" + FAM).replace("{t}", "2").replace("{rel}", "cross").replace("{b}", B40).replace(
+        "{h}", H40).replace("{tree}", T40)
+    recs, errors = mod.parse_review_lines(body)
+    assert len(recs) == 1 and errors == []
+
+
+@pytest.mark.parametrize("reviewer,authors,want", [
+    ("own", ["own"], "same"), ("gpt", ["own"], "cross"), ("own", [], "unknown"),
+    ("own", ["gpt", None], "unknown"), ("own", ["gpt", "own", None], "same"), (None, ["own"], "unknown")])
+def test_relation_table(ev_mod, reviewer, authors, want):
+    assert ev_mod[0].relation(reviewer, authors) == want
+
+
+def test_tier2_single_family_pass_needs_skip_on_new_base(repo):
+    r = _attest(repo, "--with", _report(repo), independence="bundle,non-implementing,single-family")
+    assert r.returncode == 1 and "without a reason" in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("rel", ["docs/process/model-policy.json", "docs/process/model-policy.local.json"])
+def test_old_base_keeps_tier3_floor_and_local_override_at_base_wins(repo, rel):
+    _git(repo, "checkout", "-q", "main")
+    p = repo / rel
+    data = json.loads(p.read_text()) if p.is_file() else {}
+    data.setdefault("review_evidence", {})["cross_model_from_tier"] = 3
+    p.write_text(json.dumps(data))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "floor 3")
+    _git(repo, "checkout", "-q", "7-widget")
+    _git(repo, "merge", "-q", "--no-edit", "main")
+    r = _attest(repo, "--with", _report(repo), independence="bundle,non-implementing,single-family")
+    assert r.returncode == 0, r.stderr

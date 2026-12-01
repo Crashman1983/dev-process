@@ -307,10 +307,15 @@ enforces what a language-agnostic gate honestly can, and no more:
   head; each rule has a committed way out, `skipped <kind> work=<id>:
   <reason>`, countable by grep:
   - from `review_evidence.cross_model_from_tier` (`model-policy.json`,
-    default 3; a project may lower it; a base older than these rules takes
-    the checkout's stricter floor) a code-review pass carries
-    `cross-model`, or `single-family` plus `skipped cross-model` — the
-    declaration names why the second family did not run;
+    default 2 since v2.117, before 3; a project may set its own value in
+    `model-policy.local.json`; a base older than these rules takes the
+    checkout's stricter floor) a code-review pass carries `cross-model`, or
+    `single-family` plus `skipped cross-model` — the declaration names why
+    the second family did not run. The value is read at the reviewed
+    **base**: a branch based on a policy that still says 3 keeps 3 until it
+    rebases, and a base without the key takes the default. The push gate's
+    tier arithmetic (`independence_problems`) still asks this from Tier 3
+    only; a REVIEW line typed by hand bypasses attest (named residual);
   - from `review_evidence.own_family_from_tier` (default 4, never) only a
     pass by the project's own family — a model `ranks` places, or the bare
     family name `/review` records (`claude`) — clears a plan and proves its code current (`check_review`, `finish.py`, the

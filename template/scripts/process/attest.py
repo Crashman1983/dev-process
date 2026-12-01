@@ -98,6 +98,7 @@ from attest_evidence import (  # noqa: E402  (one file-set owner)
     _link_problem,
     _rev,
     evidence_problems,
+    family_line,
     snapshot,
 )
 from check_review import (  # noqa: E402  (one owner for grammar, digest, record homes)
@@ -398,6 +399,12 @@ def _report_claimed_rounds(snap) -> list[int]:
     return out
 
 
+def _accepted_ids(ids: set[str]) -> list[str]:
+    """The ids a round-cap owner line may name: slugs first, longest (the full slug)
+    first, then issue forms."""
+    return sorted(ids, key=lambda i: (work_key(i) != i, -len(i), i))
+
+
 def round_problems(args, root: Path, journal_dir: Path, records: list | None = None,
                    *, snapshot=None) -> tuple[int, list[str], list[str]]:
     """(the round to write, notes, refusals). A claim above the count and a
@@ -478,15 +485,20 @@ def round_problems(args, root: Path, journal_dir: Path, records: list | None = N
         else:
             cap_ids = set(rids)
         if not has_cap_owner_decision(texts, cap_ids):
+            # every id the owner line may name, the full slug first (#487: a shortened
+            # slug matched none, and the message named one id)
+            accepted = _accepted_ids(cap_ids)
             refusals.append(
                 f"work={args.work} has {len(prior_blocks)} prior blocking round(s) "
                 f"({', '.join(map(str, prior_blocks))}) — reached the {ROUND_CAP}-round cap; "
-                f"record `DECISION <YYYY-MM-DD> owner: round-cap work={args.work} …` in the "
-                f"plan or journal before starting round {written} (or override with --exception)")
+                f"record `DECISION <YYYY-MM-DD> owner: round-cap work={accepted[0]} …` in the "
+                f"plan or journal before starting round {written} (or override with --exception); "
+                f"accepted work ids: {', '.join(accepted)}")
     # a cause is read as rendered: a quoted example or a commented line is no cause
     causes = {int(m.group("round")) for t in texts for m in ROOT_CAUSE.finditer(readable(t))
               if work_key(m.group("work")) in mine}
-    missing = [r for r in blocks if merged_pass < r < written and r not in causes]
+    # the duty is per code round: a plan review owes no ROOT-CAUSE (#487)
+    missing = [] if is_plan_review else [r for r in blocks if merged_pass < r < written and r not in causes]
     if missing:
         notes.append(
             "no root cause for the fix of blocking round(s) " + ", ".join(map(str, missing))
@@ -895,6 +907,7 @@ def main() -> int:
     record = next((f for _ln, f in parse_review_lines(line)[0]), {})
     plain = args.work.removesuffix("-plan") if args.plan_review else args.work
     carried, carried_problems = snap.carried, list(snap.problems)
+    family: dict = {}
     evidence = evidence_problems(
         root, work=args.work, ids=round_ids(argparse.Namespace(work=plain), root, records),
         tier=int(args.tier) if args.tier.isascii() and args.tier.isdigit() else 0,
@@ -903,7 +916,14 @@ def main() -> int:
         reports=[],  # the snapshot's files under the reports' home (gather, lexical)
         # a plan review asks no code round's records
         blocks=None if args.plan_review else block_lines(args, root, journal_dir, records),
-        journal_dir=journal_dir, snapshot=snap)
+        journal_dir=journal_dir, snapshot=snap, round_=counted, family=family)
+    if family.get("rewrite") and not args.exception:
+        # T7: a same-family lens beside a recorded cross-model lens of this tree — attest
+        # writes what was measured, not what was declared; no skip line is owed
+        args.independence = ",".join("single-family" if t == "cross-model" else t
+                                     for t in args.independence.split(","))
+        line, problems = build_line(args, root, journal_dir, rng)
+        record = next((f for _ln, f in parse_review_lines(line)[0]), {})
     round_issues += uncommitted_blocks(args, root, journal_dir, records)
     exception_note = ""
     if args.exception:
@@ -947,6 +967,9 @@ def main() -> int:
     size = size_line(root, record, plan_review=args.plan_review)
     if size:
         appended += size + "\n"
+    fam = _family_record(args, record, family)
+    if fam:
+        appended += fam + "\n"
     target_bytes = (target_old or b"") + appended.encode("utf-8")
     message = f"docs: attest {args.work} round {args.round_}"
     # one write phase (design §8): only the attestation's own paths — anything else staged
@@ -964,6 +987,21 @@ def main() -> int:
     elif staged:
         print(f'attest: staged — commit with: git commit -m "{message}"')
     return 0
+
+
+def _family_record(args, record: dict, family: dict) -> str | None:
+    """The FAMILY line after a Tier 2+ pass (T7, #478): the measured families, bound to
+    work, round, tier, base and the head's evidence tree — computed, never a flag. None
+    under an owner's exception (its pass is no measured lens), for a block, or where the
+    range or the tree is unknown."""
+    if args.exception or record.get("verdict") != "pass" or not record.get("tier", "").isdigit() \
+            or int(record["tier"]) < 2 or not (record.get("base") and record.get("head")) \
+            or not family.get("tree"):
+        return None
+    return family_line(work=record["work"], round_=record["round"], tier=record["tier"],
+                       base=record["base"], head=record["head"], tree=family["tree"],
+                       authors=family.get("authors") or (), reviewer=family.get("reviewer"),
+                       rel=family.get("relation", "unknown"))
 
 
 def _block_notes(args, *, written: bool, total_blocks: int = 0) -> None:

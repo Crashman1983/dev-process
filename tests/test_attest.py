@@ -75,7 +75,7 @@ def _attest(root, *extra):
     return subprocess.run([sys.executable, str(root / "scripts/process/attest.py"),
                            "--work", "widget", "--tier", "2", "--reviewer", "fresh",
                            "--model", "claude-opus-5" if plan_review else "cross",
-                           "--independence", "bundle,non-implementing",
+                           "--independence", "bundle,non-implementing,cross-model",
                            "--verdict", "pass", "--round", "1", *report, *extra, "."],
                           cwd=root, capture_output=True, text=True)
 
@@ -368,7 +368,7 @@ def test_the_round_is_counted_from_recorded_blocks_not_claimed(render, tmp_path)
                     "— test_widget_per_tenant failed before the fix\n")
     _commit_path(out, plan)  # the counter reads T0: a cause it counts is committed or carried (#308)
     r = _attest(out, *ab, "--round", "2")
-    assert r.returncode == 0 and "note —" not in r.stderr, r.stderr
+    assert r.returncode == 0 and "no root cause" not in r.stderr, r.stderr
     assert "verdict=pass round=2" in _journal(out)
     # a re-check after the pass (a rebase, a short look) keeps the round
     r = _attest(out, *ab, "--round", "3")
@@ -439,7 +439,7 @@ def test_a_root_cause_in_a_spec_kit_plan_counts(render, tmp_path):
                                   "cache key ignored the tenant — test_widget_per_tenant failed before\n")
     _commit_path(out, spec / "plan.md")
     r = _attest(out, *ab, "--round", "2", "--dry-run")
-    assert r.returncode == 0 and "note —" not in r.stderr, r.stderr
+    assert r.returncode == 0 and "no root cause" not in r.stderr, r.stderr
     r = _attest(out, *ab, "--round", "3", "--dry-run")
     assert r.returncode == 0 and "written as round 2" in r.stderr
 
@@ -535,7 +535,7 @@ def test_several_lenses_blocking_one_round_count_once(render, tmp_path):
     plan.write_text(plan.read_text() + "\nROOT-CAUSE work=widget round=1: x — test_x\n")
     _commit_path(out, plan)
     r = _attest(out, *ab, "--round", "2")
-    assert r.returncode == 0 and "note —" not in r.stderr, r.stderr
+    assert r.returncode == 0 and "no root cause" not in r.stderr, r.stderr
 
 
 
@@ -679,7 +679,7 @@ def test_later_reviewed_work_is_not_blamed_on_a_merged_plan(render, tmp_path):
     later_base = _git(out, "merge-base", "main", "HEAD").stdout.strip()
     later_head = _git(out, "rev-parse", "HEAD").stdout.strip()
     r = subprocess.run([sys.executable, str(out / "scripts/process/attest.py"), "--work", "later", "--tier", "2",
-                        "--reviewer", "fresh", "--model", "cross", "--independence", "bundle,non-implementing",
+                        "--reviewer", "fresh", "--model", "cross", "--independence", "bundle,non-implementing,cross-model",
                         "--verdict", "pass", "--round", "1", "--base", later_base, "--head", later_head,
                         "--with", ".process-work/reviews/later.md", "."],
                        cwd=out, capture_output=True, text=True)
@@ -702,7 +702,7 @@ def test_unreviewed_follow_up_under_a_merged_plan_is_still_refused(render, tmp_p
 def test_a_plan_review_of_a_plan_named_plan_does_not_clear_its_code(render, tmp_path):
     out, base, head = _repo(render, tmp_path)
     r = subprocess.run([sys.executable, str(out / "scripts/process/attest.py"), "--work", "deploy-plan", "--tier", "2",
-                        "--reviewer", "fresh", "--model", "cross", "--independence", "bundle,non-implementing",
+                        "--reviewer", "fresh", "--model", "cross", "--independence", "bundle,non-implementing,cross-model",
                         "--verdict", "pass", "--round", "1", "--plan-review", "--base", base, "--head", head,
                         "--dry-run", "."], cwd=out, capture_output=True, text=True)
     assert "work=deploy-plan-plan" in r.stdout + r.stderr, r.stdout + r.stderr
@@ -1405,3 +1405,50 @@ def test_a_record_with_glob_characters_stages_only_itself(tmp_path):
     assert ok is True
     shown = _git(root, "show", "--name-only", "--format=", "HEAD").stdout.split()
     assert "docs/r[1].md" in shown and "docs/r1.md" not in shown
+
+
+# --- v2.117 T3 (#487): the cap names every accepted id; no root-cause note on plan reviews ---
+
+def _three_blocks(out, base, *, plan_review=False):
+    extra = ("--plan-review",) if plan_review else ()
+    for r in ("1", "2", "3"):
+        head = _git(out, "rev-parse", "HEAD").stdout.strip()
+        got = _attest(out, "--base", base, "--head", head, "--verdict", "block", "--round", r, "--commit", *extra)
+        assert got.returncode == 0, got.stderr
+    return _git(out, "rev-parse", "HEAD").stdout.strip()
+
+
+def test_round_cap_refusal_names_every_accepted_id(render, tmp_path):
+    """2327 shape: the owner wrote a shortened slug (`work=widg`), which matches no id; the
+    refusal now lists every id the line may name, the full slug first."""
+    out, base, _head = _repo(render, tmp_path)
+    plan = out / ".process-work/plans/2026-09-10-widget.md"
+    plan.write_text(plan.read_text().replace("tier: 2\n", "tier: 2\nissue: #42\n"))
+    _commit_path(out, plan)
+    head = _three_blocks(out, base)
+    plan.write_text(plan.read_text() + "\nDECISION 2026-09-11 owner: round-cap work=widg continue\n")
+    r = _attest(out, "--base", base, "--head", head, "--verdict", "block", "--round", "4",
+                "--with", str(plan.relative_to(out)), "--dry-run")
+    assert r.returncode == 1 and "accepted work ids: " in r.stderr, r.stderr
+    listed = r.stderr.split("accepted work ids: ")[1].splitlines()[0]
+    assert listed.split(", ") == ["2026-09-10-widget", "widget", "#42", "42"], listed
+    assert "round-cap work=2026-09-10-widget" in r.stderr
+
+
+def test_plan_review_gets_no_root_cause_note(render, tmp_path):
+    out, base, head = _repo(render, tmp_path)
+    assert _attest(out, "--base", base, "--head", head, "--verdict", "block", "--round", "1",
+                   "--plan-review", "--commit").returncode == 0
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    r = _attest(out, "--base", base, "--head", head, "--round", "2", "--plan-review",
+                "--independence", "bundle,non-implementing,cross-model", "--dry-run")
+    assert "no root cause" not in r.stderr, r.stderr
+
+
+def test_code_round_still_gets_root_cause_note(render, tmp_path):
+    out, base, head = _repo(render, tmp_path)
+    assert _attest(out, "--base", base, "--head", head, "--verdict", "block", "--round", "1",
+                   "--commit").returncode == 0
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    r = _attest(out, "--base", base, "--head", head, "--round", "2", "--dry-run")
+    assert "no root cause for the fix of blocking round(s) 1" in r.stderr, r.stderr
