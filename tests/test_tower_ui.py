@@ -224,13 +224,13 @@ def test_tower_ui_state_speckit_tasks_no_paths_and_log_bounds(render, tmp_path):
     pdir = wt / ".process-work/plans"
     pdir.mkdir(parents=True, exist_ok=True)
     (pdir / "2026-11-29-feature.md").write_text(
-        "# Plan\n- **Tier:** 2\n- **Issue:** #42\n\n"
+        "# Plan\ntier: 2\nissue: #42\n\n"
         "- [x] Done task\n- [ ] Open task\n```md\n- [ ] Fenced fake task\n```\n",
         encoding="utf-8",
     )
     sdir = wt / "specs/001-demo"
     sdir.mkdir(parents=True, exist_ok=True)
-    (sdir / "plan.md").write_text("# Spec Plan\n- **Tier:** 2\n- **Issue:** #42\n", encoding="utf-8")
+    (sdir / "plan.md").write_text("# Spec Plan\ntier: 2\nissue: #42\n", encoding="utf-8")
     (sdir / "tasks.md").write_text("- [x] Spec task done\n- [ ] Spec task open\n", encoding="utf-8")
 
     # Add a dispatched record with >20 KiB log to test tail truncation + branch allowlist
@@ -429,7 +429,7 @@ def test_tower_ui_regressions_review_and_refutation(render, tmp_path, monkeypatc
     # Symlink escape in .process-work/plans must be ignored by tower.plans/questions & /api/state
     secret_file = tmp_path / "outside_secret.md"
     secret_file.write_text(
-        "# Secret\n- **Tier:** 2\n- **Issue:** #99\n"
+        "# Secret\ntier: 2\nissue: #77\n"
         "DECISION NEEDED 2026-11-29 alice: Should we leak SUPERSECRET_TOKEN_XYZ?\n",
         encoding="utf-8",
     )
@@ -450,10 +450,11 @@ def test_tower_ui_regressions_review_and_refutation(render, tmp_path, monkeypatc
     # Unit checks: Windows backslash Spec Kit path normalization, stale-worker, dead-worker, non-ASCII digits
     sdir = wt / "specs/002-win"
     sdir.mkdir(parents=True, exist_ok=True)
-    (sdir / "plan.md").write_text("# Win Spec\n- **Tier:** 2\n- **Issue:** #77\n", encoding="utf-8")
+    (sdir / "plan.md").write_text("# Win Spec\ntier: 2\nissue: #77\n", encoding="utf-8")
     (sdir / "tasks.md").write_text("- [x] Win done\n- [ ] Win open\n", encoding="utf-8")
     monkeypatch.setattr(mod._tower, "plans", lambda _w: [{"path": r"specs\002-win\plan.md", "tier": 2, "issue": "#77"}])
-    plans_norm, tasks_norm = mod._worktree_plans_and_tasks(wt)
+    plans_norm, tasks_norm, scope_issue = mod._worktree_plans_and_tasks(wt, "feat/77")
+    assert scope_issue == 77
     assert plans_norm[0]["path"] == "specs/002-win/plan.md"
     assert [t["text"] for t in tasks_norm] == ["Win done", "Win open"]
     monkeypatch.undo()
@@ -624,6 +625,15 @@ def test_embedded_javascript_parses_cleanly(render, tmp_path):
             assert r.returncode == 0, f"embedded JS syntax error:\n{r.stderr}"
 
 
+@pytest.fixture
+def attribution_state(render, tmp_path, monkeypatch):
+    out = render(tmp_path / "repo", {"project_name": "attribution", "modules": {"tower_ui": True}})
+    mod = _load_ui(out, "tower_ui_attribution")
+    table = {"worktrees": [{"path": str(out), "branch": "feat/9-x"}]}
+    monkeypatch.setattr(mod._tower, "build", lambda *a, **k: table)
+    monkeypatch.setattr(mod._dispatch, "records", lambda _r: [])
+    monkeypatch.setattr(mod._dispatch, "queue_load", lambda *a, **k: [])
+    return out, mod, table
 
 
 def test_tower_ui_review_findings_v2108_to_v2114(render, tmp_path, monkeypatch):
@@ -704,3 +714,162 @@ def test_tower_ui_review_findings_v2108_to_v2114(render, tmp_path, monkeypatch):
             drip.close()
     finally:
         _stop_server(srv, th)
+
+
+def _attribution_plan(out, name, issue, *, tier=3, tasks="- [ ] Foreign task\n"):
+    path = out / ".process-work/plans" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"# Plan\nissue: #{issue}\ntier: {tier}\n{tasks}", encoding="utf-8")
+    return path.relative_to(out).as_posix()
+
+
+def test_attribution_foreign_plans(attribution_state):
+    out, mod, _table = attribution_state
+    # Fifty foreign plans in the 1..50 range, replacing this branch's #9 with #51.
+    for issue in [*range(1, 9), *range(10, 52)]:
+        _attribution_plan(out, f"2026-11-01-{issue:02}.md", issue)
+    item, = mod.build_ui_state(out)["items"]
+    assert (item["issue"], item["tier"], item["tasks_total"], item["plan_paths"]) == (None, None, 0, [])
+
+
+@pytest.mark.parametrize("declaration, first_issue", [("7", 7), ("1\nissue: #7", 7)])
+def test_attribution_own_active_plan(attribution_state, declaration, first_issue):
+    out, mod, table = attribution_state
+    table["worktrees"][0]["branch"] = "feat/7-y"
+    _attribution_plan(out, "2026-11-01-foreign.md", 1)
+    own = _attribution_plan(out, "2026-11-30-own.md", declaration, tier=2,
+                            tasks="- [x] Own done\n- [ ] Own open\n")
+    _attribution_plan(out, "design-own.md", 7)
+    item, = mod.build_ui_state(out)["items"]
+    assert (item["issue"], item["tier"], item["plan_paths"]) == (first_issue, 2, [own])
+    assert item["tasks"] == [{"text": "Own done", "done": True}, {"text": "Own open", "done": False}]
+    assert (item["tasks_done"], item["tasks_total"]) == (1, 2)
+
+
+def test_attribution_spec_leaf_before_branch_number(attribution_state):
+    out, mod, table = attribution_state
+    table["worktrees"][0]["branch"] = "feat/003-chat"
+    _attribution_plan(out, "2026-11-01-foreign.md", 3)
+    own = _attribution_plan(out, "2026-11-30-own.md", 42, tier=2,
+                            tasks="- [ ] Active own\n")
+    for leaf in ("003-chat", "004-related", "005-foreign"):
+        spec = out / "specs" / leaf
+        spec.mkdir(parents=True)
+        issue = 42 if leaf != "005-foreign" else 3
+        (spec / "spec.md").write_text(f"issue: #{issue}\n", encoding="utf-8")
+        (spec / "plan.md").write_text(f"issue: #{issue}\ntier: 2\n", encoding="utf-8")
+        (spec / "tasks.md").write_text(f"- [ ] Task {leaf}\n", encoding="utf-8")
+    item, = mod.build_ui_state(out)["items"]
+    assert item["issue"] == 42 and item["tier"] == 2
+    assert item["plan_paths"] == [own, "specs/003-chat/plan.md", "specs/004-related/plan.md"]
+    assert [t["text"] for t in item["tasks"]] == ["Active own", "Task 003-chat", "Task 004-related"]
+
+
+def test_attribution_spec_symlink_outside_worktree(attribution_state, tmp_path):
+    out, mod, table = attribution_state
+    table["worktrees"][0]["branch"] = "feat/77-z"
+    outside = tmp_path / "outside-spec.md"
+    outside.write_text("issue: #77\n", encoding="utf-8")
+    spec = out / "specs/x"
+    spec.mkdir(parents=True)
+    (spec / "spec.md").symlink_to(outside)
+    (spec / "plan.md").write_text("tier: 2\n", encoding="utf-8")
+    (spec / "tasks.md").write_text("- [ ] Unowned task\n", encoding="utf-8")
+    item, = mod.build_ui_state(out)["items"]
+    assert (item["issue"], item["plan_paths"], item["tasks"]) == (None, [], [])
+
+
+@pytest.mark.parametrize("error", [PermissionError, FileNotFoundError])
+def test_attribution_specs_iteration_error(attribution_state, monkeypatch, error):
+    out, mod, _table = attribution_state
+    specs = out / "specs"
+    specs.mkdir(exist_ok=True)
+    own = _attribution_plan(out, "2026-11-30-own.md", 9)
+    original = Path.iterdir
+
+    def iterdir(path):
+        if path == specs:
+            raise error("specs unavailable")
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    item, = mod.build_ui_state(out)["items"]
+    assert (item["issue"], item["plan_paths"]) == (9, [own])
+
+
+@pytest.mark.parametrize("spec_text, plan_issue, owned", [
+    ("issue: none\nissue: #9\n", 9, False),
+    ("issue: GH-9\n", 9, False),
+    ("# No declaration\n", 9, True),
+    ("issue: #9\nissue: #1\n", 1, True),
+    (" " * (256 * 1024) + "\nissue: #9\n", None, False),
+], ids=["none-first", "invalid-first", "plan-fallback", "spec-first", "bounded"])
+def test_attribution_spec_metadata_rules(attribution_state, spec_text, plan_issue, owned):
+    out, mod, _table = attribution_state
+    spec = out / "specs/x"
+    spec.mkdir(parents=True)
+    (spec / "spec.md").write_text(spec_text, encoding="utf-8")
+    (spec / "plan.md").write_text(
+        "tier: 2\n" + (f"issue: #{plan_issue}\n" if plan_issue else ""), encoding="utf-8")
+    item, = mod.build_ui_state(out)["items"]
+    assert item["plan_paths"] == (["specs/x/plan.md"] if owned else [])
+
+
+@pytest.mark.parametrize("branch", ["", "detached", "?", "feature/no-issue"])
+def test_attribution_unresolvable_branch(attribution_state, branch):
+    out, mod, table = attribution_state
+    table["worktrees"][0]["branch"] = branch
+    _attribution_plan(out, "2026-11-01-foreign.md", 1)
+    item, = mod.build_ui_state(out)["items"]
+    assert (item["issue"], item["tier"], item["tasks_total"], item["plan_paths"]) == (None, None, 0, [])
+
+
+def test_attribution_integration_branch_omitted(attribution_state):
+    out, mod, table = attribution_state
+    table["integration_ref"] = "origin/main"
+    table["worktrees"][0]["branch"] = "main"
+    _attribution_plan(out, "2026-11-01-foreign.md", 1)
+    assert mod.build_ui_state(out)["items"] == []
+    # A spec named like the branch can still give main its own plan.
+    spec = out / "specs/main"
+    spec.mkdir(parents=True)
+    (spec / "plan.md").write_text("issue: #42\ntier: 2\n- [ ] Own main\n", encoding="utf-8")
+    item, = mod.build_ui_state(out)["items"]
+    assert (item["branch"], item["issue"], item["plan_paths"]) == ("main", 42, ["specs/main/plan.md"])
+
+
+@pytest.mark.parametrize("kind", ["alive", "remote", "dead", "record", "idle",
+                                 "prompt", "failed", "blocked", "review-pass", "running", "stale"])
+def test_attribution_groups(attribution_state, monkeypatch, kind):
+    out, mod, table = attribution_state
+    branch = table["worktrees"][0]["branch"]
+    if kind in {"alive", "remote", "dead"}:
+        table["sessions"] = [{"branch": branch, "alive": kind == "alive",
+                              "state": "remote" if kind == "remote" else "local"}]
+    elif kind == "record":
+        monkeypatch.setattr(mod._dispatch, "records", lambda _r: [{"branch": branch, "pid": 999999}])
+    elif kind != "idle":
+        monkeypatch.setattr(mod, "_derive_status", lambda *a, **k: (kind, ""))
+    item, = mod.build_ui_state(out)["items"]
+    assert item["group"] == ("worktree" if kind == "idle" else "worker")
+
+
+@pytest.mark.parametrize("session", [{"alive": True}, {"state": "remote"}, {"alive": False}])
+def test_attribution_sessions_without_worktrees(attribution_state, session):
+    out, mod, table = attribution_state
+    table["worktrees"] = []
+    table["sessions"] = [{"branch": "feat/7-y", **session}]
+    item, = mod.build_ui_state(out)["items"]
+    assert item["group"] == "worker"
+
+
+def test_attribution_html_sections(attribution_state):
+    import re
+
+    _out, mod, _table = attribution_state
+    html = mod._HTML_PAGE
+    assert not re.search(r'<h2[^>]*id="items-heading"[^>]*>Active', html)
+    assert '"Active ("' not in html
+    assert '"Workers ("' in html and '"Worktrees ("' in html
+    assert "No active worktrees or sessions." not in html
+    assert "innerHTML" not in html
