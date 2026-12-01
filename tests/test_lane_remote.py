@@ -1284,7 +1284,7 @@ folder.mkdir(exist_ok=True)
 rc = 0
 for name, tests, remote in STAGES:  # each stage: one pytest session, remote through the lane or here
     start = time.time()
-    pytest = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", tests]
+    pytest = [PY if remote else sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", tests]
     argv = [sys.executable, "scripts/process/lane.py", "run", "--lane", "full", "--", *pytest] if remote else pytest
     code = subprocess.run(argv, env={**os.environ, "PROCESS_HEAL_STAGE": name}).returncode
     (folder / f"{name}.time").write_text(f"{start} {time.time()} {code}\\n")
@@ -1326,7 +1326,17 @@ def _flaky_tests(flakes: list[Path]) -> str:
     return out
 
 
-def _narrow_rig(tmp_path, stages=(("unit", "tu", True, 1),)):
+def _venv(proj: Path) -> None:
+    """A venv inside the checkout, the way a project keeps `backend/.venv` (its python
+    a symlink out of it), so the run clone's interpreter path lies inside the clone."""
+    real = Path(sys.prefix)
+    (proj / "venv/bin").mkdir(parents=True)
+    shutil.copyfile(real / "pyvenv.cfg", proj / "venv/pyvenv.cfg")
+    (proj / "venv/bin/python").symlink_to(os.path.realpath(sys.executable))
+    (proj / "venv/lib").symlink_to(real / "lib")
+
+
+def _narrow_rig(tmp_path, stages=(("unit", "tu", True, 1),), venv=False):
     """A merge suite of `stages` (name, test dir, remote, flaky tests in it), each opted
     into the narrowed re-run; one flaky test fails once (a marker file the clone sees)."""
     toolver, flip = tmp_path / "toolver", tmp_path / "flip"
@@ -1339,7 +1349,11 @@ def _narrow_rig(tmp_path, stages=(("unit", "tu", True, 1),)):
     shutil.copytree(PROC / "heal_plugin", rig.proj / "scripts/process/heal_plugin",
                     ignore=shutil.ignore_patterns("__pycache__"))
     plan = [[name, d, remote] for name, d, remote, _n in stages]
+    if venv:
+        _venv(rig.proj)
+    py = "venv/bin/python" if venv else sys.executable
     (rig.proj / "suite.py").write_text(f"FLIP = {str(flip)!r}\nTOOLVER = {str(toolver)!r}\nSTAGES = {plan!r}\n"
+                                       f"PY = {py!r}\n"
                                        + HEAL_SUITE)
     for name, d, _remote, n in stages:
         (rig.proj / d).mkdir()
@@ -1423,3 +1437,13 @@ def test_installing_a_heal_sidecar_never_overwrites_one(tmp_path):
     (got / "gitdir/merge-suite/heal-1-1/first/0000.json").write_text("theirs")
     problem = mod._install(rig.proj, {}, None, got, "merge-suite/heal-1-1/first")
     assert problem and "overwrite" in problem and (home / "0000.json").read_text() == "mine"
+
+
+def test_narrowed_heal_over_a_remote_lane_with_a_venv_inside_the_clone(tmp_path):
+    """Neon 3: the interpreter is the clone's own venv (Kenni: `backend/.venv/bin/python`),
+    another absolute path in each run's clone — the key names it relative to the clone."""
+    if not (Path(sys.prefix) / "pyvenv.cfg").is_file():
+        pytest.skip("the tests do not run from a venv")
+    rig, _ = _narrow_rig(tmp_path, venv=True)
+    out, err = _certify(rig)
+    assert out["state"] == "green" and out["retried"] == ["tu/test_tu.py::test_flaky_0"], (out, err[-3000:])

@@ -69,19 +69,51 @@ def _claim(folder):
             n += 1
 
 
-def _key(config):
-    p = config.invocation_params
+def _base():
+    """The run clone a remote lane names, or None: only an absolute folder that is no
+    file-system root (a relative or `/` base would make every path "inside" it)."""
     base = os.environ.get(BASE_ENV)
-    base = os.path.realpath(base) if base else None
+    if not base or not os.path.isabs(base):
+        return None
+    base = os.path.realpath(base)
+    return None if os.path.dirname(base) == base else base
 
-    def rel(path):
+
+def _key(config):
+    """rootdir, args, cwd, interpreter. Under a run clone (`PROCESS_HEAL_BASE`) a path
+    inside it — also the value of a `--flag=value` arg, also the interpreter (a venv in
+    the clone: its folder resolved, its name kept, a venv's python is a symlink out) —
+    is the tagged pair ["clone", "<prefix>", "<path relative to the clone>"], which no
+    literal arg can equal."""
+    p = config.invocation_params
+    base = _base()
+
+    def inside(path):
+        real = os.path.realpath(path)
+        if real == base or real.startswith(base.rstrip(os.sep) + os.sep):
+            return os.path.relpath(real, base).replace(os.sep, "/")
+        return None
+
+    def rel(path, flag=True):
         path = str(path)
-        if base:
-            real = os.path.realpath(path) if os.path.isabs(path) else None
-            if real == base or (real and real.startswith(base.rstrip(os.sep) + os.sep)):
-                return "<clone>/" + os.path.relpath(real, base).replace(os.sep, "/")
+        if base is None:
+            return path
+        prefix, value = "", path
+        if flag and path.startswith("-") and "=" in path:
+            prefix, value = path.split("=", 1)
+            prefix += "="
+        if os.path.isabs(value):
+            r = inside(value)
+            if r is not None:
+                return ["clone", prefix, r]
         return path
-    return [rel(config.rootpath), [rel(a) for a in p.args], rel(p.dir), sys.executable]
+
+    exe = sys.executable
+    if base is not None and exe and os.path.isabs(exe):
+        r = inside(os.path.dirname(exe))
+        if r is not None:
+            exe = ["clone", "", r + "/" + os.path.basename(exe)]
+    return [rel(config.rootpath, False), [rel(a) for a in p.args], rel(p.dir, False), exe]
 
 
 def _state(config):

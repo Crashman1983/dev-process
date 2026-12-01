@@ -2,6 +2,7 @@
 remote lane binding (A6/A7), the ledger."""
 import contextlib
 import importlib
+import importlib.util
 import json
 import os
 import subprocess
@@ -770,3 +771,41 @@ def test_the_stage_binding_is_a_heal_variable_never_inherited():
     f = _flakes()
     assert "PROCESS_HEAL_STAGE" in f.HEAL_ENV
     assert f.clean_env({"PROCESS_HEAL_STAGE": "x", "A": "1"}) == {"A": "1"}
+
+
+def _heal_key(monkeypatch, base, args, rootpath, cwd, exe=None):
+    from types import SimpleNamespace
+    spec = importlib.util.spec_from_file_location("pytest_heal_k", PROC / "heal_plugin/pytest_heal.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    if base is None:
+        monkeypatch.delenv(mod.BASE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(mod.BASE_ENV, str(base))
+    if exe:
+        monkeypatch.setattr(sys, "executable", str(exe))
+    config = SimpleNamespace(rootpath=rootpath, invocation_params=SimpleNamespace(args=args, dir=cwd))
+    return mod._key(config)
+
+
+@pytest.mark.parametrize("base", ["/", "clone", ""])
+def test_the_heal_key_ignores_a_root_or_relative_base(monkeypatch, tmp_path, base):
+    # Neon 2: an inherited `/` or relative base would rewrite every absolute path
+    key = _heal_key(monkeypatch, base, ["/etc/x", str(tmp_path)], tmp_path, tmp_path)
+    assert key[:3] == [str(tmp_path), ["/etc/x", str(tmp_path)], str(tmp_path)]
+
+
+def test_the_heal_key_names_clone_paths_relative_to_it(monkeypatch, tmp_path):
+    # Neon 3: also a `--flag=<clone path>` value and the clone's venv interpreter;
+    # Neon 6: a tagged pair, which no literal arg equals
+    a, b = tmp_path / "run-1", tmp_path / "run-2"
+    keys = []
+    for clone in (a, b):
+        (clone / "venv/bin").mkdir(parents=True)
+        (clone / "venv/bin/python").symlink_to(sys.executable)
+        keys.append(_heal_key(monkeypatch, clone, ["tu", f"--rootdir={clone}", str(clone / "tu"), "<clone>/tu"],
+                              clone, clone, exe=clone / "venv/bin/python"))
+    assert keys[0] == keys[1]
+    assert keys[0] == [["clone", "", "."],
+                       ["tu", ["clone", "--rootdir=", "."], ["clone", "", "tu"], "<clone>/tu"],
+                       ["clone", "", "."], ["clone", "", "venv/bin/python"]]
