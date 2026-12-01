@@ -507,7 +507,7 @@ def test_tmux_runner_starts_a_window_with_log_and_stops_it(render, tmp_path):
         text = ""
         while time.time() < deadline and "prompt-has-issue" not in text:
             time.sleep(0.2)
-            text = _dispatch(out, "log", "w11").stdout
+            text = _dispatch(out, "log", "w11", "--lines", "200").stdout  # the prompt wraps over many lines
         assert "hello from w11 phase=execute" in text and "issue #11" in text and "LIVE" not in text
         assert "— live" in text
         t = json.loads(subprocess.run([sys.executable, str(out / "scripts/process/tower.py"), "--json"],
@@ -4359,7 +4359,7 @@ def test_antigravity_harness_policy_pricing_and_dry_run(render, tmp_path, capsys
     assert mod.cell_for(pol, 2, "plan").model == "gemini-4-neon"
     assert mod.cell_for(pol, 2, "execute").model == "gemini-4-hydrogen"
     c3 = mod.cell_for(pol, 3, "review")
-    assert c3.model == "gemini-4-carbon" and c3.effort == "high"
+    assert c3.model == "gemini-4-neon" and c3.effort is None  # v2.117: neon, medium from effort_defaults
     assert mod.cell_for(pol, 2, "execute", "mechanical").model == "gemini-3.5-flash-lite"
 
     (out / "docs/process/model-policy.antigravity.local.json").write_text(

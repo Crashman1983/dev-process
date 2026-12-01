@@ -92,7 +92,8 @@ def test_antigravity_and_multi_harness_adapters(render_raw, tmp_path):
     assert ag_pol["command"].startswith("agy -p ")
     assert ag_pol["default"]["plan"] == "gemini-4-neon"
     assert ag_pol["default"]["execute"] == "gemini-4-hydrogen"
-    assert ag_pol["tiers"]["3"]["review"]["model"] == "gemini-4-carbon"
+    assert ag_pol["tiers"]["3"]["review"] == "gemini-4-neon"  # v2.117: neon, medium effort default
+    assert ag_pol["phases"]["plan"]["command"].startswith("agy --settings {settings} -i ")
     assert "gemini-4-neon" in ag_pol["review_evidence"]["ranks"]
     assert "claude-" in ag_pol["review_evidence"]["families"]
 

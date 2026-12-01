@@ -151,7 +151,15 @@ tower flags `model-drift` when transcripts show a different model.
 CLI (`codex exec` + `codex app-server --stdio`) and uses
 `docs/process/model-policy.codex.json` (+ `model-policy.codex.local.json`).
 `--harness codex` propagates through `queue` and `chain` except across review
-boundaries (so reviewer and implementer stay on separate families). A supervisor
+boundaries (so reviewer and implementer stay on separate families) — only a
+harness the steward chose with `--harness` travels; a cell's or the route's is
+chosen again for the next phase. Its commands pass the effort as
+`-c model_reasoning_effort={effort}`; a cell without an effort takes the
+policy's `effort_defaults` (review and plan review: `medium`), dropped with a
+note when a project's own command has no `{effort}`. A local overlay replaces
+`effort_defaults` whole — `"effort_defaults": {}` clears every default. Cells
+name model ids (`gpt-6-sol`, `gemini-4-neon`), never the display names a CLI
+prints. A supervisor
 (`scripts/process/_dispatch_codex.py`) enforces timeouts (`review_timeout_minutes`
 15, `timeout_minutes` 120), schema validation (one retry), and receipts;
 reviews run read-only on a fresh bundle.
@@ -167,11 +175,51 @@ in `<records>/codex/unavailable.jsonl` so you can fall back to
 **Antigravity workers (`--harness antigravity`).** Uses the installed, logged-in
 Antigravity CLI (`agy`) with `docs/process/model-policy.antigravity.json`
 (+ `model-policy.antigravity.local.json`) and Gemini 4 defaults (`gemini-4-hydrogen`,
-`gemini-4-neon`, `gemini-4-carbon`; `gemini-3.5-flash-lite` for `[mechanical]`),
-running over the regular `detached` or `tmux` worker runner without a separate
-supervisor. Repositories rendered with `harness: antigravity` or `claude+antigravity`
+`gemini-4-neon`, `gemini-4-carbon`; `gemini-3.5-flash-lite` for `[mechanical]`).
+Brainstorm, plan and execute (fix, build) run interactively in `tmux` (`agy -i`):
+only there does agy enforce grants. Each run gets its own session settings
+file (`--settings`, under the git common dir, removed with the run) that
+trusts its worktree only and grants what its phase's prompt and skill name —
+read in the worktree, the read-only git and text commands, the phase's process
+scripts in every spelling the text uses; a writing phase also writes its
+worktree, commits and pushes its own branch to origin. Not a security
+boundary: a test runner runs any code, a prefix bounds no trailing argument,
+and a granted commit can pass `--no-verify` — only server-side branch protection
+holds `main`.
+More grants go into `allow_extra.<phase>` (no wildcards, paths inside the
+worktree, a push only to the run's branch). A grant dialog agy still shows is
+recorded as the record's `pending_prompt` (`dispatch.py watch-prompts`, run by
+`autopilot` — run it at least once a minute, or the grace is measured late);
+one that stood `grant_grace_minutes` (2) from first sight, and still shows the
+same target when read again, stops the run with a `failed` report
+`needs grant <target>` (`needs grant trust <worktree>` for the trust dialog) —
+the record stays when the stop cannot be confirmed. An agy review runs under the Codex supervisor in
+print mode with the output schema (`--output-format json --json-schema`,
+`review_timeout_minutes` 30), inside a bubblewrap sandbox: the host read-only,
+its own pid/ipc/session namespace, the steward's tmux, the session bus,
+agents and container sockets hidden, one private scratch folder as `TMPDIR`.
+The network stays (the provider needs it) and abstract sockets are a
+residual; without `bwrap` an agy review is not routed. Repositories rendered with `harness: antigravity` or `claude+antigravity`
 also install `AGENTS.md` and native `.agents/skills/<name>/SKILL.md` commands so an
 Antigravity CLI session can run `/tower` (the steward), `/plan`, `/execute`, or `/review` directly.
+
+**Review routing.** A local review started without `--harness` runs on the
+first harness of the base policy's `review_routing.review` (a plan review:
+`.plan_review`) that is set up on this host (policy file and CLI; agy also
+needs `bwrap`), can take the review with its effective cell and command, and
+is of another family than every author model the reports measured. Each
+skipped candidate is named in the record's `route` (`absent`, `ineligible`,
+`class`, `multi-plan`, `unclassed`, `author-family`, `unavailable` after a
+refused launch, which routes once more without it); with no candidate the
+base harness runs it as `none-other`, a residual the attest evidence judges.
+`--harness` always wins (`reason: steward`). From `plan_review_also.from_tier`
+(3) a passed plan review from another harness queues a second lens on
+`plan_review_also.harness`, bound to the plans' blob ids: a plan changed in
+between replaces the lens with a new plan review in the same queue save; an
+`also` harness not set up here lets execute proceed (residual), one set up
+that fails blocks like any review. A supervised review's handoff writes
+`intent.json` before its attest commit (only an announced commit is ever
+finished after a crash) and records `reviewed_head` in its receipt.
 
 **Model by task class.** A task line may carry a class as a bracket token
 after its id, beside `[P]` and `[US1]`: `[mechanical]` (zero-context, exact
@@ -258,8 +306,10 @@ line per issue and phase.
 **Zero-LLM autopilot (`dispatch.py autopilot`).** Routine transitions need no
 LLM session: `dispatch.py autopilot [--dry-run] [--tidy] [--tidy-hours N]
 [--purge-caches]` acquires the chain lock non-blockingly (exit 75 if already
-running), hands off completed local Codex review runs (with bounded one-shot
+running), hands off ended local supervised (Codex, agy) review runs — a failed
+or timed-out one is reported `blocked` once (with bounded one-shot
 push retry and failure markers so broken runs never spam `blocked` reports),
+records open worker dialogs (`watch-prompts`),
 runs `chain` and `drain` under a fresh remote-head cache, and with `--tidy`
 runs interval-gated host-only hygiene (`tidy.apply_host()` — merged worktrees,
 merged local branches, stale `train/*` branches when no train holds its lock,

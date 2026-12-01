@@ -6,6 +6,7 @@ import argparse
 import importlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -1120,3 +1121,143 @@ def test_a_handoff_reads_the_families_at_the_base(review_repo):
     assert d.handoff(out, "7-widget") == 0
     journal = "\n".join(p.read_text() for p in (out / ".process-work/journal").glob("**/*.md"))
     assert "single-family" in journal and "cross-model" not in journal
+
+
+# --- v2.117 plan C: the handoff's announced commit and the reviewed head (#478) ------------
+
+def test_a_planted_attest_commit_without_intent_is_refused(review_repo):
+    """Round 2, finding 4: only a commit this handoff announced (`intent.json`, written
+    before it commits) finishes a stopped handoff — a planted one never does."""
+    out, d, codex = review_repo(PASS)
+    rec = _run_review(out, d, codex)
+    assert d.handoff(out, "7-widget") == 0
+    ev = Path(rec["evidence"])
+    intent = json.loads((ev / codex.INTENT).read_text())
+    assert intent["state"] == "committing" and intent["reviewed_head"] == rec["binding"]["head"]
+    (ev / codex.HANDOFF).unlink()
+    (ev / codex.INTENT).unlink()  # as if the commit had come from elsewhere
+    assert codex._committed_attest(out, rec, rec["work"], False) is None
+
+
+def test_second_lens_starts_after_the_first_attest_commit_and_names_the_reviewed_head(review_repo):
+    """The first lens's receipt names the head it reviewed; its attest commit moves HEAD, and
+    a second lens started then binds that new head (evidence matches them by tree, plan D)."""
+    out, d, codex = review_repo(PASS)
+    first = _run_review(out, d, codex)
+    assert d.handoff(out, "7-widget") == 0
+    done = json.loads((Path(first["evidence"]) / codex.HANDOFF).read_text())
+    assert done["reviewed_head"] == first["binding"]["head"] != done["attest_commit"]
+    assert _git(out, "rev-parse", "HEAD^") == first["binding"]["head"]
+    d.stop(out, "7-widget", force=True)
+    second = _run_review(out, d, codex)
+    assert second["binding"]["head"] == done["attest_commit"]
+
+
+def test_a_routed_review_whose_provider_refuses_routes_on(review_repo, tmp_path):
+    """#478: the route picked Codex, its catalog refused the model — one row is recorded and
+    the route runs once more without Codex (here: the base harness, a fake session)."""
+    out, d, codex = review_repo(PASS)
+    _variant(out, fake_codex(tmp_path / "bin2", result=PASS, models=("gpt-other",)))
+    fake = tmp_path / "session.sh"
+    fake.write_text("#!/bin/sh\nsleep 30\n")
+    fake.chmod(0o755)
+    (out / "docs/process/model-policy.local.json").write_text(json.dumps({"command": f"{fake} {{model}} {{prompt}}"}))
+    assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=False) == 0
+    rec = d._load_record(out, "7-widget")[1]
+    try:
+        assert rec["harness_source"] == "route" and "harness" not in rec
+        rows = (d._records_dir(out) / "codex" / codex.UNAVAILABLE).read_text().splitlines()
+        assert len(rows) == 1 and f"unavailable:codex#{json.loads(rows[0])['id']}" in rec["route"]["skips"]
+        assert rec["route"]["skips"].count(f"unavailable:codex#{json.loads(rows[0])['id']}") == 1
+    finally:
+        d.stop(out, "7-widget", force=True)
+
+
+def _journal(out):
+    return "\n".join(p.read_text() for p in (out / ".process-work/journal").glob("**/*.md"))
+
+
+@pytest.mark.parametrize("planted", [{"invocation": "someone-else"}, {}])
+def test_cr1_a_planted_attested_receipt_is_refused(review_repo, planted):
+    """CR1 Neon 1: a receipt the run never wrote — another invocation, or this one with no
+    announced attest commit — is tampering, never a passed review."""
+    out, d, codex = review_repo(PASS)
+    rec = _run_review(out, d, codex)
+    receipt = {"invocation": rec["invocation"], "state": "attested", "verdict": "pass", "pushed": True,
+               "report": "(forged)", **planted}
+    (Path(rec["evidence"]) / codex.HANDOFF).write_text(json.dumps(receipt))
+    assert d.handoff(out, "7-widget") == 3
+    assert "REVIEW work=7" not in _journal(out)
+    assert not [r for r in d._report.read_reports(out) if r.get("state") == "review-pass"]
+
+
+def test_cr1_the_first_handoff_needs_a_clean_worktree(review_repo):
+    """CR1 Neon 2: a record appended to the plan before the first handoff (by the reviewer,
+    or anyone) would ride the attest commit unasked; only a refusal opens that door."""
+    out, d, codex = review_repo(PASS)
+    _run_review(out, d, codex)
+    plan = out / ".process-work/plans/2026-10-15-widget.md"
+    committed = plan.read_text()
+    plan.write_text(committed + "\nskipped ac-trace work=7: the criterion is checked by hand\n")
+    assert d.handoff(out, "7-widget") == 3
+    assert "REVIEW work=7" not in _journal(out)
+    plan.write_text(committed)
+    assert d.handoff(out, "7-widget") == 0
+
+
+def test_cr1_the_exit_receipt_names_head_and_files_and_a_moved_head_is_refused(review_repo):
+    """CR1 Neon 2: the supervisor records HEAD and changed files at the reviewer's exit;
+    a reviewer that committed or edited is never attested."""
+    out, d, codex = review_repo(PASS)
+    rec = _run_review(out, d, codex)
+    path = Path(rec["evidence"]) / "terminal.json"
+    row = json.loads(path.read_text())
+    assert row["head_at_exit"] == rec["binding"]["head"] and row["dirty_at_exit"] == []
+    path.write_text(json.dumps({**row, "head_at_exit": "0" * 40}))
+    assert d.handoff(out, "7-widget") == 3
+    assert "REVIEW work=7" not in _journal(out)
+
+
+def _bwrap_works() -> bool:
+    if not shutil.which("bwrap"):
+        return False
+    return subprocess.run(["bwrap", "--ro-bind", "/", "/", "--unshare-pid", "--", "true"],
+                          capture_output=True).returncode == 0
+
+
+@pytest.mark.skipif(not _bwrap_works(), reason="no usable bubblewrap on this host")
+def test_cr1_an_agy_review_attests_through_the_handoff(review_repo, tmp_path, monkeypatch):
+    """CR1 Neon 15: an agy review end to end — the shipped review command, the sandboxed
+    supervisor, the envelope's `structured_output`, and the handoff attesting it as agy's."""
+    out, d, codex = review_repo(PASS)
+    agy = tmp_path / "agybin" / "agy"
+    agy.parent.mkdir()
+    envelope = json.dumps({"type": "result", "structured_output": PASS})
+    agy.write_text(f"#!/bin/sh\nprintf '%s' '{envelope}'\n")
+    agy.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{agy.parent}{os.pathsep}{os.environ['PATH']}")
+    assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=False,
+                   harness="antigravity") == 0
+    rec = d._load_record(out, "7-widget")[1]
+    _wait(codex, d, rec, "completed")
+    assert d.handoff(out, "7-widget") == 0
+    journal = _journal(out)
+    assert "REVIEW work=7" in journal and "reviewer=antigravity" in journal and "verdict=pass" in journal
+    assert [r for r in d._report.read_reports(out) if r.get("state") == "review-pass"]
+
+
+@pytest.mark.parametrize(("route", "fallback"), [
+    ({"preferred": "antigravity", "chosen": "base", "skips": [], "reason": "first"}, False),
+    ({"preferred": "codex", "chosen": "codex", "skips": [], "reason": "first"}, False),
+    ({"preferred": "antigravity", "chosen": "codex", "skips": ["unavailable:antigravity#ab"],
+      "reason": "first"}, True),
+    ({"preferred": None, "chosen": "codex", "skips": [], "reason": "steward"}, True),
+])
+def test_cr2_only_a_real_fallback_is_named_fallback(review_repo, route, fallback):
+    """CR2 N2: a first choice that is the base harness (an agy-only render) is no fallback."""
+    out, d, codex = review_repo(PASS)
+    _run_review(out, d, codex)
+    d._write_record(out, "7-widget", {**d._load_record(out, "7-widget")[1], "route": route})
+    assert d.handoff(out, "7-widget") == 0
+    note = [r for r in d._report.read_reports(out) if r.get("state") == "review-pass"][-1]["note"]
+    assert ("route: fallback" in note) is fallback, note

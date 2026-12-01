@@ -266,6 +266,31 @@ def _own_lanes(monkeypatch, tmp_path_factory):
     monkeypatch.setenv("PROCESS_LANE_DIR", str(tmp_path_factory.mktemp("lanes")))
 
 
+@pytest.fixture(scope="session")
+def _path_without_review_clis(tmp_path_factory) -> str | None:
+    # a review without --harness routes to another CLI set up on this host (v2.117, #478): a
+    # host with `agy` or `codex` installed would route the suite's reviews there. Each PATH
+    # folder holding one is replaced by a folder of links to everything else in it.
+    dirs = os.environ.get("PATH", "").split(os.pathsep)
+    out = []
+    for d in dirs:
+        if d and any(shutil.which(c, path=d) for c in ("agy", "codex")):
+            shadow = tmp_path_factory.mktemp("path")
+            for entry in Path(d).iterdir():
+                if entry.name not in ("agy", "codex"):
+                    (shadow / entry.name).symlink_to(entry)
+            d = str(shadow)
+        out.append(d)
+    return None if out == dirs else os.pathsep.join(out)
+
+
+@pytest.fixture(autouse=True)
+def _no_host_review_clis(monkeypatch, _path_without_review_clis):
+    # a routing test puts its own fake CLIs on PATH
+    if _path_without_review_clis:
+        monkeypatch.setenv("PATH", _path_without_review_clis)
+
+
 @pytest.fixture(autouse=True)
 def _outside_ci(monkeypatch):
     # the tests exercise local behaviour (hook wiring, notes); the CI runner's
