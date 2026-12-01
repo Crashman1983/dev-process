@@ -1244,3 +1244,20 @@ def test_cr1_an_agy_review_attests_through_the_handoff(review_repo, tmp_path, mo
     journal = _journal(out)
     assert "REVIEW work=7" in journal and "reviewer=antigravity" in journal and "verdict=pass" in journal
     assert [r for r in d._report.read_reports(out) if r.get("state") == "review-pass"]
+
+
+@pytest.mark.parametrize(("route", "fallback"), [
+    ({"preferred": "antigravity", "chosen": "base", "skips": [], "reason": "first"}, False),
+    ({"preferred": "codex", "chosen": "codex", "skips": [], "reason": "first"}, False),
+    ({"preferred": "antigravity", "chosen": "codex", "skips": ["unavailable:antigravity#ab"],
+      "reason": "first"}, True),
+    ({"preferred": None, "chosen": "codex", "skips": [], "reason": "steward"}, True),
+])
+def test_cr2_only_a_real_fallback_is_named_fallback(review_repo, route, fallback):
+    """CR2 N2: a first choice that is the base harness (an agy-only render) is no fallback."""
+    out, d, codex = review_repo(PASS)
+    _run_review(out, d, codex)
+    d._write_record(out, "7-widget", {**d._load_record(out, "7-widget")[1], "route": route})
+    assert d.handoff(out, "7-widget") == 0
+    note = [r for r in d._report.read_reports(out) if r.get("state") == "review-pass"][-1]["note"]
+    assert ("route: fallback" in note) is fallback, note

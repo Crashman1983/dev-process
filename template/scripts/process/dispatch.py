@@ -699,21 +699,29 @@ NO_EXECUTE = "execute not queued"
 
 
 def lens_passed(wt: Path, rec: dict) -> str | None:
-    """Why the second lens's pass does not stand, None when it does: a `-plan` pass REVIEW
-    line of this lens's model at HEAD whose reviewed head carries the bound plan blobs
-    (records appended to a plan ride along) — a `review-pass` report alone proves nothing."""
+    """Why the second lens's pass does not stand, None when it does: the lens's own pass —
+    a `REVIEW work=<the bound work>-plan verdict=pass` line at HEAD by this lens's model and
+    harness, on a head at or after the tip the lens was queued on — whose reviewed head
+    carries the bound plan blobs (records appended to a plan ride along). A `review-pass`
+    report alone proves nothing, and neither does another plan's pass."""
     from check_review import parse_review_lines, records_only  # noqa: PLC0415
     lens = rec.get("lens") or {}
     blobs = lens.get("plan_blobs") or {}
+    work, tip, h = lens.get("work"), lens.get("tip"), lens.get("harness")
+    if not blobs or not work or not tip:
+        return "the lens names no bound plan, work or tip"
     names = _out(wt, "ls-tree", "-r", "--name-only", "HEAD", "--", JOURNAL).splitlines()
     heads = []
     for rel in names:
         for _ln, r in parse_review_lines(_out(wt, "show", f"HEAD:{rel}"))[0]:
-            if str(r.get("work", "")).endswith("-plan") and r.get("verdict") == "pass" \
-                    and r.get("model") == rec.get("model") and r.get("head"):
+            who = str(r.get("reviewer", ""))
+            mine = who == h if h in SUPERVISED else who not in SUPERVISED
+            if r.get("work") == f"{work}-plan" and r.get("verdict") == "pass" and mine \
+                    and r.get("model") == rec.get("model") and r.get("head") \
+                    and _git(wt, "merge-base", "--is-ancestor", tip, r["head"]).returncode == 0:
                 heads.append(r["head"])
     if not heads:
-        return f"no `-plan` pass by {rec.get('model')} (the lens) on the branch"
+        return f"no `{work}-plan` pass by {rec.get('model')} (the lens) since it was queued"
     for head in heads:
         ok = True
         for path, blob in blobs.items():
@@ -730,7 +738,8 @@ def lens_passed(wt: Path, rec: dict) -> str | None:
     return "the lens passed another plan text than the one bound to it"
 
 
-def second_lens(root: Path, rec: dict, branch: str) -> tuple[dict | None, str | None]:
+def second_lens(root: Path, rec: dict, branch: str,
+                declared_tier: int | None = None) -> tuple[dict | None, str | None]:
     """(the lens to queue, a note) after a plan review passed: the base policy's
     `review_routing.plan_review_also` from its tier on, when the pass came from another
     harness and is not itself that lens. An `also` harness not set up here: no lens, the
@@ -738,8 +747,14 @@ def second_lens(root: Path, rec: dict, branch: str) -> tuple[dict | None, str | 
     blocks like any review."""
     base = load_policy(root)
     also = (base.get("review_routing") or {}).get("plan_review_also")
-    tier = rec.get("tier")
-    if not also or rec.get("lens") or tier is None or int(tier) < int(also["from_tier"]):
+    if not also or rec.get("lens"):
+        return None, None
+    # the plan's own tier counts: a plan review started without (or with a low) `--tier`
+    # never skips the lens; no tier at all binds nothing and queues no execute
+    tiers = [int(t) for t in (rec.get("tier"), declared_tier) if t is not None]
+    if not tiers:
+        return None, f"plan_review_also: the plan's tier cannot be told on {branch} — no lens bound; {NO_EXECUTE}"
+    if max(tiers) < int(also["from_tier"]):
         return None, None
     ran = rec.get("harness") or runtime_harness(base, "review")
     if ran == also["harness"]:
@@ -760,12 +775,27 @@ def second_lens(root: Path, rec: dict, branch: str) -> tuple[dict | None, str | 
     paths = list(rec.get("plan_paths") or [])
     if not paths:
         return None, "plan_review_also: the passed run names no plan paths — no second lens"
-    tip = _out(root, "rev-parse", "--verify", "-q", f"{branch}^{{commit}}") or _remote_head(root, branch)
+    tip = _lens_tip(root, branch, fetch=False)
     blobs = plan_blobs(root, tip, paths) if tip else {}
     if not blobs or not all(blobs.values()):
         # fail closed: no lens can be bound — no execute either; the steward decides
         return None, f"plan_review_also: the plans cannot be read on {branch} — no lens bound; {NO_EXECUTE}"
-    return {"harness": h, "plan_blobs": blobs}, f"plan_review_also: {h} lens queued"
+    work = rec.get("work") or (review_work(root, tip, branch, int(rec["issue"]), paths)
+                               if rec.get("issue") is not None else None)
+    if not work:
+        return None, f"plan_review_also: the passed run names no work — no lens bound; {NO_EXECUTE}"
+    return ({"harness": h, "plan_blobs": blobs, "work": str(work), "tip": tip},
+            f"plan_review_also: {h} lens queued")
+
+
+def _lens_tip(root: Path, branch: str, *, fetch: bool) -> str:
+    """The tip a lens binds and is checked against: the one its review session reads
+    (`reviewed_tip`, origin's where `sync_worktree` brings the worktree); the local ref
+    only when origin cannot be asked."""
+    tip = reviewed_tip(root, branch, fetch=fetch)
+    if tip is None:
+        tip = _out(root, "rev-parse", "--verify", "-q", f"{branch}^{{commit}}")
+    return tip or ""
 
 
 def review_route(root: Path, branch: str) -> dict | None:
@@ -784,9 +814,9 @@ def plan_blobs(root: Path, ref: str, plan_paths: list[str]) -> dict[str, str]:
     return {p: _out(root, "rev-parse", "--verify", "-q", f"{ref}:{p}") for p in plan_paths}
 
 
-def lens_changed(root: Path, branch: str, lens: dict) -> list[str]:
-    """The lens's plans whose blob differs on the branch now."""
-    tip = _out(root, "rev-parse", "--verify", "-q", f"{branch}^{{commit}}") or _remote_head(root, branch)
+def lens_changed(root: Path, branch: str, lens: dict, *, fetch: bool = True) -> list[str]:
+    """The lens's plans whose blob differs on the tip its session would read now."""
+    tip = _lens_tip(root, branch, fetch=fetch)
     blobs = lens.get("plan_blobs") or {}
     now = plan_blobs(root, tip, list(blobs)) if tip else {}
     return [p for p, b in blobs.items() if now.get(p) != b]
@@ -3525,7 +3555,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     elif plan_review and lens:
         # the second lens of a Tier 3 plan review: the plans the first lens passed, unchanged
         plan_paths = list(lens.get("plan_blobs") or {})
-        changed = lens_changed(root, branch, lens)
+        changed = lens_changed(root, branch, lens, fetch=not dry_run)
         if changed:
             print(f"dispatch: not starting — the plan(s) {', '.join(changed)} changed since the first lens "
                   f"passed them; they need a new routed plan review", file=sys.stderr)
@@ -3572,7 +3602,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         pp = phase_policy(policy, phase)
         runner, remote = pp["runner"], pp["remote"]
         cell = cell_for(policy, tier, cell_key, cls)
-    elif harness_source == "flag" and phase == "review" and not remote:
+    elif harness_source == "flag" and phase == "review" and not remote and not lens:
         route = {"preferred": None, "chosen": harness, "reason": "steward", "author_models": [],
                  "skips": []}
     codex = harness == "codex"
@@ -3839,6 +3869,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     wt = ensure_worktree(root, branch)
     # a plan review reads the plan on the worktree, which need not be pushed yet
     refusal = sync_worktree(root, wt, branch, "plan-review" if plan_review else phase)
+    if not refusal and lens and plan_blobs(wt, "HEAD", list(lens.get("plan_blobs") or {})) != lens.get("plan_blobs"):
+        refusal = "the worktree's plan text after the sync is not the one the lens binds — a new routed plan review"
     if refusal:
         print(f"dispatch: {refusal}", file=sys.stderr)
         return 3
@@ -4015,7 +4047,7 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
     note = (f"{who} {done.get('verdict')} attested ({done.get('report')})" if attested
             else f"{who} review not attested: {done.get('reasons', '')[-600:]}")
     route = rec.get("route") or {}
-    if route and (route.get("reason") == "steward" or route.get("chosen") != route.get("preferred")):
+    if route and (route.get("reason") in ("steward", "none-other") or route.get("skips")):
         note += f"; route: fallback ({route.get('reason')})"
     if done.get("attest_notes"):
         note += f"; attest: {done['attest_notes'][-400:]}"
@@ -4704,7 +4736,8 @@ def _valid_entry(e: object, root: Path | None = None) -> dict | None:
                 and all(isinstance(k, str) and k and isinstance(v, str) and v
                         for k, v in lens["plan_blobs"].items())):
             return None
-        entry["lens"] = {"harness": lens["harness"], "plan_blobs": dict(lens["plan_blobs"])}
+        entry["lens"] = {"harness": lens["harness"], "plan_blobs": dict(lens["plan_blobs"]),
+                         **{k: lens[k] for k in ("work", "tip") if isinstance(lens.get(k), str) and lens[k]}}
     return entry
 
 
@@ -4792,7 +4825,9 @@ def _select_queue_index(entries: list[dict], *, index: int | None = None, issue:
         return None, "--plan-review is only valid with `--phase review`"
     target = {"issue": issue, "phase": norm_phase, "plan_review": bool(plan_review),
               "warm": norm_warm, "fix": bool(fix)}
-    matches = [i for i, e in enumerate(entries) if _same_line(e, target)]
+    # a plan review matches a queued second lens too (`queue list` marks it)
+    matches = [i for i, e in enumerate(entries)
+               if _same_line(e, {**target, "lens": e.get("lens")} if plan_review else target)]
     if not matches:
         return None, f"no matching queued entry for #{issue} {norm_phase}"
     if len(matches) > 1:
@@ -5871,7 +5906,7 @@ def _chain(root: Path, *, dry_run: bool = False) -> int:
                     print(f"dispatch: {branch} — the second plan-review lens reported review-pass, but {why}; "
                           f"{NO_EXECUTE} (the steward decides)", file=sys.stderr)
                     continue
-            lens, why = second_lens(root, rec, branch)
+            lens, why = second_lens(root, rec, branch, plan_review_state(root, wt_rec, branch)[0])
             if why:
                 print(f"dispatch: {branch} — {why}")
                 if why.endswith(NO_EXECUTE):
@@ -6124,6 +6159,7 @@ def main(argv: list[str]) -> int:
         for e in entries:
             print(f"#{e['issue']} {e['phase']}"
                   + (" (plan-review)" if e.get("plan_review") else "")
+                  + (f" (lens {e['lens'].get('harness')})" if isinstance(e.get("lens"), dict) else "")
                   + (" (warm)" if e.get("warm") else "")
                   + (" (fix)" if e.get("fix") else "")
                   + (f" tier {e['tier']}" if e.get("tier") is not None else "")

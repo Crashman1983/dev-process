@@ -424,7 +424,7 @@ def _plan_repo(out: Path) -> str:
 def test_absent_also_proceeds_configured_failure_blocks(mods, monkeypatch):
     out, d, _codex = mods()
     rel = _plan_repo(out)
-    rec = {"tier": 3, "harness": "codex", "plan_review": True, "plan_paths": [rel]}
+    rec = {"issue": 7, "tier": 3, "harness": "codex", "plan_review": True, "plan_paths": [rel]}
     monkeypatch.setattr(d, "runnable", lambda argv: "not installed")
     lens, note = d.second_lens(out, rec, "7-w")
     assert lens is None and "not set up here" in note and "execute proceeds" in note
@@ -676,9 +676,10 @@ def test_cr1_the_second_lens_must_have_attested_the_bound_plan(mods):
     rel = _plan_repo(out)
     blob = subprocess.run(["git", "rev-parse", f"HEAD:{rel}"], cwd=out, capture_output=True,
                           text=True).stdout.strip()
-    rec = {"model": "claude-opus-5", "lens": {"harness": "claude", "plan_blobs": {rel: blob}}}
-    assert "no `-plan` pass" in d.lens_passed(out, rec)
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=out, capture_output=True, text=True).stdout.strip()
+    rec = {"model": "claude-opus-5",
+           "lens": {"harness": "claude", "plan_blobs": {rel: blob}, "work": "7", "tip": head}}
+    assert "no `7-plan` pass" in d.lens_passed(out, rec)
     journal = out / ".process-work/journal/2026/12/01.md"
     journal.parent.mkdir(parents=True, exist_ok=True)
     journal.write_text(f"REVIEW work=7-plan tier=3 round=1 reviewer=fresh-agent model=claude-opus-5 "
@@ -686,7 +687,7 @@ def test_cr1_the_second_lens_must_have_attested_the_bound_plan(mods):
     subprocess.run(["git", "add", "-A"], cwd=out, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "attest"], cwd=out, check=True)
     assert d.lens_passed(out, rec) is None
-    assert d.lens_passed(out, {**rec, "lens": {"harness": "claude", "plan_blobs": {rel: "0" * 40}}})
+    assert d.lens_passed(out, {**rec, "lens": {**rec["lens"], "plan_blobs": {rel: "0" * 40}}})
     assert d._valid_entry({"issue": 7, "phase": "review", "plan_review": True,
                            "lens": {"harness": "claude", "plan_blobs": {}}}) is None  # Neon 17
 
@@ -714,3 +715,85 @@ def test_cr1_a_replaced_record_takes_its_grant_file_along(mods, tmp_path):
     assert old.exists()  # the same file is this run's own
     d._write_record(out, "7-w", {"branch": "7-w", "state": "running"})
     assert not old.exists()
+
+
+def _git_out(cwd, *a):
+    return subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _attest_line(out, line):
+    journal = out / ".process-work/journal/2026/12/02.md"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text((journal.read_text() if journal.exists() else "") + line + "\n")
+    _git_out(out, "add", "-A")
+    _git_out(out, "commit", "-q", "-m", "attest")
+
+
+def test_cr2_the_lens_pass_is_the_lens_own_on_its_work(mods):
+    """CR2 R1: another plan's `-plan` pass by the same model, another harness's pass, or a
+    pass from before the lens was queued is no lens pass."""
+    out, d, _codex = mods()
+    rel = _plan_repo(out)
+    blob, tip = _git_out(out, "rev-parse", f"HEAD:{rel}"), _git_out(out, "rev-parse", "HEAD")
+    rec = {"model": "claude-opus-5",
+           "lens": {"harness": "claude", "plan_blobs": {rel: blob}, "work": "7", "tip": tip}}
+    line = ("REVIEW work={w} tier=3 round=1 reviewer={r} model=claude-opus-5 independence=bundle "
+            "verdict=pass base={h} head={h}")
+    _attest_line(out, line.format(w="99-plan", r="fresh-agent", h=tip))  # another plan's pass
+    assert d.lens_passed(out, rec)
+    _attest_line(out, line.format(w="7-plan", r="codex", h=tip))  # the first lens's harness
+    assert d.lens_passed(out, rec)
+    # a pass on the bound text, but from before the lens was queued (at the later tip)
+    later = {**rec, "lens": {**rec["lens"], "tip": _git_out(out, "rev-parse", "HEAD")}}
+    _attest_line(out, line.format(w="7-plan", r="fresh-agent", h=tip))
+    assert d.lens_passed(out, later)
+    assert d.lens_passed(out, rec) is None  # the same line stands for a lens queued at `tip`
+    assert "no bound plan, work or tip" in d.lens_passed(out, {**rec, "lens": {"harness": "claude",
+                                                                                "plan_blobs": {rel: blob}}})
+
+
+def test_cr2_a_plan_review_without_a_tier_takes_the_plan_tier(mods, monkeypatch):
+    """CR2 R2: no or a low `--tier` never skips the lens silently: the plan's declared tier
+    counts, and no tier at all queues no execute."""
+    out, d, _codex = mods()
+    rel = _plan_repo(out)
+    monkeypatch.setattr(d, "runnable", lambda argv: None)
+    rec = {"issue": 7, "tier": None, "harness": "codex", "plan_review": True, "plan_paths": [rel]}
+    lens, _note = d.second_lens(out, rec, "7-w", 3)
+    assert lens and lens["work"] == "7" and lens["tip"] == _git_out(out, "rev-parse", "HEAD")
+    assert d.second_lens(out, {**rec, "tier": 2}, "7-w", 3)[0]
+    lens, note = d.second_lens(out, rec, "7-w", None)
+    assert lens is None and note.endswith(d.NO_EXECUTE)
+
+
+def test_cr2_a_lens_reads_origin_not_the_stale_local_ref(mods, tmp_path):
+    """CR2 N1: the plan moved on origin while the lens sat queued; the local ref did not."""
+    out, d, _codex = mods()
+    rel = _plan_repo(out)
+    origin = tmp_path / "origin.git"
+    _git_out(tmp_path, "init", "-q", "--bare", str(origin))
+    _git_out(out, "remote", "add", "origin", str(origin))
+    _git_out(out, "push", "-q", "origin", "main", "7-w")
+    lens = {"harness": "claude", "plan_blobs": {rel: _git_out(out, "rev-parse", f"HEAD:{rel}")}}
+    assert d.lens_changed(out, "7-w", lens) == []
+    other = tmp_path / "other"
+    _git_out(tmp_path, "clone", "-q", "-b", "7-w", str(origin), str(other))
+    _git_out(other, "config", "user.email", "t@t")
+    _git_out(other, "config", "user.name", "t")
+    (other / rel).write_text("# Plan\n\ntier: 3\n\nChanged on another host.\n")
+    _git_out(other, "commit", "-qam", "plan: change")
+    _git_out(other, "push", "-q", "origin", "7-w")
+    assert d.lens_changed(out, "7-w", lens) == [rel]
+
+
+def test_cr2_a_queued_lens_is_listed_and_droppable(mods, capsys):
+    """CR2 N7: `queue drop --plan-review` finds a queued second lens; `queue list` shows it."""
+    out, d, _codex = mods()
+    rel = _plan_repo(out)
+    lens = {"harness": "claude", "plan_blobs": {rel: _git_out(out, "rev-parse", f"HEAD:{rel}")},
+            "work": "7", "tip": _git_out(out, "rev-parse", "HEAD")}
+    d.queue_add(out, issue=7, phase="review", tier=3, branch="7-w", plan_review=True, lens=lens)
+    assert d.queue_load(out)[0]["lens"] == lens  # work and tip survive the queue
+    assert d._select_queue_index(d.queue_load(out), issue=7, phase="review", plan_review=True) == (0, None)
+    assert d.main(["--root", str(out), "queue", "list"]) == 0
+    assert "(lens claude)" in capsys.readouterr().out
