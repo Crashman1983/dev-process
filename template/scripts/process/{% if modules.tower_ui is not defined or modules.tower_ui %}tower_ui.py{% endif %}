@@ -1398,6 +1398,11 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         stopFollow("");
         logCache.clear();
         openLogs.clear();
+        for (const [, , , boxId] of SECTIONS) {
+          const box = document.getElementById(boxId);
+          box.textContent = "";
+          box.appendChild(el("div", "empty", "Locked — loading…"));
+        }
         setEcho("Locked (read-only)");
         renderTokenControls(true);
         fetchState(false);
@@ -1459,7 +1464,9 @@ _HTML_PAGE = r"""<!DOCTYPE html>
           }
           if (res.status === 503) {
             retryUntil = Date.now() + retryAfter(res) * 1000;
-            setEcho("Building the state — retry in " + retryAfter(res) + " s");
+            const body = await res.json().catch(() => ({}));
+            setEcho(body && body.build_error ? "State build failed: " + body.build_error.error
+              : "Building the state — next try in " + Math.max(retryAfter(res), 5) + " s");
             return;
           }
           if (res.status === 401) {
@@ -1503,11 +1510,13 @@ _HTML_PAGE = r"""<!DOCTYPE html>
             headers: authHeaders(false)
           });
           if (epoch !== logEpoch || !openLogs.has(branch)) return;
-          if (res.status === 401) {
-            stopFollow("");
-            logCache.set(branch, "(unlock with token to view logs on LAN)");
-          } else if (res.status === 429 || res.status === 503) {
-            stopFollow("Log follow stopped — retry in " + retryAfter(res) + " s");
+          if (res.status === 401 || res.status === 429 || res.status === 503) {
+            const wasFollowing = followBranch !== null;
+            stopFollow(res.status === 401 || !wasFollowing ? "" : "Log follow stopped — retry in " + retryAfter(res) + " s");
+            logCache.set(branch, res.status === 401 ? "(unlock with token to view logs on LAN)"
+              : "(log busy — retry in " + retryAfter(res) + " s)");
+            render();
+            return;
           } else if (!res.ok) {
             logCache.set(branch, "(log unavailable: HTTP " + res.status + ")");
           } else {
@@ -2010,11 +2019,14 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
             self._gen += 1
             self._schedule_locked()
 
-    def _schedule_locked(self) -> None:
+    def _schedule_locked(self, *, force: bool = False) -> None:
+        """Start the builder unless it runs. A running build is followed by one
+        more only when forced (Refresh); an action's newer generation is seen
+        by the builder itself."""
         if self._closing:
             return
         if self._building:
-            self._rebuild = True
+            self._rebuild = self._rebuild or force
             return
         self._building = True
         threading.Thread(target=self._build_loop, name="tower-ui-build", daemon=True).start()
@@ -2067,7 +2079,8 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
 
     def _build_loop(self) -> None:
         """The one builder (single-flight): builds until no newer generation
-        and no forced rebuild is pending; released in `finally`."""
+        and no forced rebuild is pending; it releases the slot in the same
+        locked step that decides to stop, and on any error."""
         try:
             while True:
                 with self._cond:
@@ -2078,7 +2091,8 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
                     views, remote_out = self._build_once()
                     error = None
                 except Exception as exc:  # noqa: BLE001 — keep the last snapshot, say why
-                    views, remote_out, error = None, None, f"{type(exc).__name__}: {exc}"[:300]
+                    error = _scrub(f"{type(exc).__name__}: {exc}", [str(self.root)])[:300]
+                    views, remote_out = None, None
                 with self._cond:
                     if views is not None:
                         self._views, self._snap_gen = views, gen
@@ -2089,13 +2103,16 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
                     else:
                         self._build_error = {"error": error, "at": int(time.time())}
                         self._failed_gen = gen
-                    self._cond.notify_all()
                     if self._closing or not (self._rebuild or (views is not None and self._gen > gen)):
+                        self._building = False
+                        self._cond.notify_all()
                         return
-        finally:
+                    self._cond.notify_all()
+        except BaseException:
             with self._cond:
                 self._building = False
                 self._cond.notify_all()
+            raise
 
     def get_state(self, *, force_refresh: bool = False, redact_screen: bool = False,
                   wait_seconds: float = ACTION_WAIT_SECONDS) -> dict[str, Any] | None:
@@ -2117,13 +2134,18 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
                 age = now - self._built_mono
                 min_refresh = min(MIN_LOCAL_REFRESH_SECONDS, self.cache_seconds)
                 if age >= self.cache_seconds or (force_refresh and age >= min_refresh):
-                    self._schedule_locked()
+                    self._schedule_locked(force=force_refresh)
             views = self._views
             return {**views[redact_screen],
                     "built_at": int(self._built_wall),
                     "age_seconds": round(time.monotonic() - self._built_mono, 1),
                     "building": self._building,
                     "build_error": self._build_error}
+
+    def cold_error(self) -> dict[str, Any] | None:
+        """Why the first snapshot is missing, when its build failed."""
+        with self._cond:
+            return self._build_error
 
     def server_close(self) -> None:
         with self._cond:
@@ -2486,7 +2508,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     force = query.get("refresh", ["0"])[0] == "1"
                     snap = self.server.get_state(force_refresh=force, redact_screen=redact_screen)
                     if snap is None:  # cold: the build is scheduled; never hold the slot through it
-                        self._send_json(503, {"ok": False, "building": True, "error": "state is being built"},
+                        self._send_json(503, {"ok": False, "building": True, "error": "state is being built",
+                                              "build_error": self.server.cold_error()},
                                         extra_headers={"Retry-After": str(COLD_RETRY_AFTER_SECONDS)})
                         return
                     self._send_json(200, snap)

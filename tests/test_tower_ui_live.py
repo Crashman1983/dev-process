@@ -401,6 +401,20 @@ def test_cold_state_answers_at_once(srv_ui):
     assert code in (401, 403)  # answered by its handler while the build hangs, not 503
     gate.set()
     assert _wait(lambda: _req_once(srv.bound_port, "GET", "/api/state")[0] == 200)
+    assert _wait(lambda: not srv._building)
+    assert calls["n"] == 1  # the requests during the first build queued no second one
+
+
+def test_first_build_failure_is_shown_and_retried(srv_ui):
+    out, _mod, srv, calls, _gate, fail = srv_ui
+    fail["next"] = True
+    assert _req_once(srv.bound_port, "GET", "/api/state")[0] == 503
+    assert _wait(lambda: srv.cold_error() is not None)
+    code, _h, body = _req_once(srv.bound_port, "GET", "/api/state")
+    data = json.loads(body)
+    assert code == 503 and "build broke" in data["build_error"]["error"]
+    assert str(out) not in body.decode()
+    assert _wait(lambda: _req_once(srv.bound_port, "GET", "/api/state")[0] == 200)
 
 
 def test_auth_check_reachable_with_client_slots_full(ui, monkeypatch):
