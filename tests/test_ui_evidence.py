@@ -834,6 +834,8 @@ def test_legs_one_leg_unless_rooted_at_base(project):
         _git(project, "checkout", "-q", "-b", b, "origin/main")
         _commit(project, **{f: "x\n"})
     _git(project, "checkout", "-q", "-b", "staging", "origin/main")
+    _commit(project, "prep", **{"server/w.py": "w\n"})
+    prep = head()
     _git(project, "merge", "-q", "--no-ff", "-m", "train: merge feature", "feature", "side")
     octo = head()
     _commit(project, "fix", **{"server/u.py": "u\n"})
@@ -841,7 +843,7 @@ def test_legs_one_leg_unless_rooted_at_base(project):
     _git(project, "merge", "-q", "--no-ff", "-m", "train: merge side2", "side2")
     t2 = head()
     # rooted at base: one leg per train merge (an octopus too), runs between them
-    assert ue.legs(project, base) == [(base, octo, f"train merge {octo[:10]}"),
+    assert ue.legs(project, base) == [(base, prep, "this push"), (prep, octo, f"train merge {octo[:10]}"),
                                       (octo, fix, "this push"), (fix, t2, f"train merge {t2[:10]}")]
     # base not an ancestor of tip
     _git(project, "checkout", "-q", "-b", "other", "origin/main")
