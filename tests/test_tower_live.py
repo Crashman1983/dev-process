@@ -1,0 +1,391 @@
+"""v2.117 plan B (#492, #473): the tower's data for "what is working right now,
+what waits on whom" — plan cache, prompt resolver, worktree processes,
+own-plan candidates, finding hooks and the split of slow sections."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import types
+from pathlib import Path
+
+import pytest
+
+from _helpers import init_repo
+
+
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=True).stdout
+
+
+def _load_tower(out: Path):
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(out / "scripts/process"))
+    spec = importlib.util.spec_from_file_location("tower_live_under_test", out / "scripts/process/tower.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture
+def tower(render, tmp_path):
+    out = render(tmp_path / "repo", {"project_name": "live", "modules": {}})
+    mod = _load_tower(out)
+    mod._PLAN_FACTS.clear()
+    mod._QUESTIONS.clear()
+    mod._WORK_IDS.clear()
+    mod._SOURCE_STATE.clear()
+    return out, mod
+
+
+PLAN = "# Plan\ntier: 2\nissue: #{n}\n\n## Decisions\n\nDECISION NEEDED 2026-12-01 worker: A or B?\n"
+
+
+# --- #473: the plan cache ------------------------------------------------------------
+
+def test_plan_facts_parse_once_per_content_and_equal_a_fresh_parse(tower, monkeypatch):
+    """#473 AC-1: identical plan files in several worktrees are parsed once; the
+    result equals the uncached one; an edit at the same path parses again."""
+    out, t = tower
+    roots = []
+    for i in range(3):
+        r = out.parent / f"copy{i}"
+        for n in range(4):
+            p = r / ".process-work/plans" / f"2026-12-01-p{n}.md"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(PLAN.format(n=n + 1), encoding="utf-8")
+        roots.append(r)
+    calls = []
+    real = t._review.plan_tier
+    monkeypatch.setattr(t._review, "plan_tier", lambda text: calls.append(1) or real(text))
+    first = [t.plans(r) for r in roots]
+    assert len(calls) == 4  # four unique contents, three copies each
+    t._PLAN_FACTS.clear()
+    calls.clear()
+    fresh = t.plans(roots[0])
+    assert fresh == first[0] and first[0] == first[1] == first[2]
+    (roots[1] / ".process-work/plans/2026-12-01-p0.md").write_text(PLAN.format(n=9), encoding="utf-8")
+    calls.clear()
+    edited = t.plans(roots[1])
+    assert len(calls) == 1 and edited[0]["issue"] == "#9"
+
+
+def test_question_follows_every_worktree_that_carries_it(tower):
+    """R2 #8: the dedup key keeps the branch — a plan copy in the integration
+    checkout must not swallow the owning worker's question."""
+    out, t = tower
+    wts = []
+    for name in ("main", "feat/7-x"):
+        r = out.parent / name.replace("/", "-")
+        p = r / ".process-work/plans/2026-12-01-q.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(PLAN.format(n=7), encoding="utf-8")
+        wts.append({"path": str(r), "branch": name})
+    qs = t.questions(out, wts)
+    assert sorted(q["branch"] for q in qs) == ["feat/7-x", "main"]
+
+
+def test_codex_work_ids_cache_keys_on_stem_and_full_text(tower, monkeypatch):
+    out, t = tower
+    calls = []
+    real = t._review._plan_work_ids
+    monkeypatch.setattr(t._review, "_plan_work_ids",
+                        lambda stem, text, **k: calls.append(stem) or real(stem, text, **k))
+    big = "issue: #5\n" + "x" * (300 * 1024) + "\nissue: #6\n"
+    assert t._work_ids("2026-12-01-a", big) == t._work_ids("2026-12-01-a", big)
+    assert t._work_ids("2026-12-01-b", big) == {str(w) for w in real("2026-12-01-b", big, include_dedated=True)}
+    assert calls == ["2026-12-01-a", "2026-12-01-b"]  # one parse per (stem, full text)
+    assert {"5", "6"} <= t._work_ids("2026-12-01-a", big)  # the full text, not a 256 KiB cap
+
+
+# --- C hook: the prompt resolver --------------------------------------------------------
+
+NOW = 1_764_590_000
+
+
+def _rec(**kw):
+    return {"branch": "7-w", "alive": True, "state": "live", "started": NOW - 600, **kw}
+
+
+def test_prompt_resolver_rules(tower):
+    """R2 #3, R1 A2: one resolver for the record field and the screen fallback."""
+    out, t = tower
+    pp = {"target": "git -C /w status", "text": "Requesting permission for: git -C /w status",
+          "since": NOW - 300}
+    d = types.SimpleNamespace(grant_target=lambda lines: "read_file(/w/x)" if lines else None)
+    # the field
+    got = t._prompt_of(d, _rec(pending_prompt=pp), None, [], None, None, now=NOW)
+    assert got == {"text": pp["text"], "target": pp["target"], "since": pp["since"]}
+    # a dead, a remote, an older run's field: none (R1 A2)
+    assert t._prompt_of(d, _rec(pending_prompt=pp, alive=False, state="gone"), None, [], None, None, now=NOW) is None
+    assert t._prompt_of(d, _rec(pending_prompt=pp, remote=True), None, [], None, None, now=NOW) is None
+    assert t._prompt_of(d, _rec(pending_prompt={**pp, "since": NOW - 900}), None, [], None, None, now=NOW) is None
+    # a current-run `failed` newer than the prompt wins (both sources)
+    assert t._prompt_of(d, _rec(pending_prompt=pp), None, [], None, NOW - 10, now=NOW) is None
+    # a malformed field is ignored, the screen still speaks
+    got = t._prompt_of(d, _rec(pending_prompt={"target": 3}), "Allow?", ["Allow?"], 4, None, now=NOW)
+    assert got == {"text": "Allow?", "target": "read_file(/w/x)", "since": NOW - 240}
+    # the screen fallback: dialog and target from the same tail, since = now - quiet
+    assert t._prompt_of(d, _rec(), "Allow?", ["Allow?"], 2, NOW - 30, now=NOW) is None
+    no_hook = types.SimpleNamespace()
+    assert t._prompt_of(no_hook, _rec(), "Allow?", ["Allow?"], 2, None, now=NOW)["target"] is None
+    assert t._prompt_of(d, _rec(), None, [], 2, None, now=NOW) is None
+
+
+def test_sessions_project_the_current_run(tower, monkeypatch):
+    """R2 #7: started, outcome, the current run's report and its time; the field
+    prompt counts its minutes from `since`."""
+    out, t = tower
+    import dispatch as d
+    now = int(time.time())
+    rec = {"branch": "7-w", "phase": "execute", "issue": 7, "alive": True, "state": "live",
+           "started": now - 600, "pid": 1, "runner": "detached", "outcome": None,
+           "pending_prompt": {"target": "t", "text": "Allow?", "since": now - 300}}
+    monkeypatch.setattr(d, "records", lambda _r: [dict(rec)])
+    monkeypatch.setattr(d, "last_output", lambda _rec, lines=1: ("x", 0))
+    monkeypatch.setattr(d, "phase_over", lambda *a, **k: False)
+    monkeypatch.setattr(t._report, "read_reports", lambda _r: [
+        {"worker": "7-w", "state": "blocked", "epoch": now - 9000},
+        {"worker": "7-w", "state": "planned", "epoch": now - 100}])
+    s, = t.sessions(out)
+    assert s["started"] == now - 600 and s["report_state"] == "planned" and s["report_epoch"] == now - 100
+    assert (s["prompt"], s["prompt_target"], s["prompt_since"]) == ("Allow?", "t", now - 300)
+    assert s["prompt_minutes"] == 5 and "outcome" in s
+    kinds = [f for f in t.findings({**_empty(), "sessions": [s]}, 60, 3) if f["kind"] == "permission-prompt"]
+    assert kinds and kinds[0]["branch"] == "7-w"
+
+
+def _empty():
+    return {"questions": [], "overlaps": [], "plans": [], "gates": [], "worktrees": [], "elsewhere": [],
+            "reports": [], "sessions": [], "holds": []}
+
+
+def test_prompt_lines_cover_a_wrapped_agy_dialog(tower):
+    _out, t = tower
+    assert t.PROMPT_LINES == 30
+
+
+def test_prompt_sessions_announce_a_field_prompt_of_a_detached_run(tower, monkeypatch):
+    out, t = tower
+    import dispatch as d
+    now = int(time.time())
+    base = {"branch": "7-w", "phase": "execute", "alive": True, "state": "live", "started": now - 900,
+            "pid": 1, "runner": "detached"}
+    monkeypatch.setattr(d, "last_output", lambda _rec, lines=1: ("x", 0))
+    monkeypatch.setattr(d, "phase_over", lambda *a, **k: False)
+    monkeypatch.setattr(t._report, "read_reports", lambda _r: [])
+    fresh = {**base, "pending_prompt": {"target": "t", "text": "Allow?", "since": now - 60}}
+    old = {**base, "pending_prompt": {"target": "t", "text": "Allow?", "since": now - 600}}
+    monkeypatch.setattr(d, "records", lambda _r: [dict(fresh)])
+    assert t.prompt_sessions(out, 3) == []
+    monkeypatch.setattr(d, "records", lambda _r: [dict(old)])
+    got, = t.prompt_sessions(out, 3)
+    assert got["line"] == "Allow?" and got["minutes_quiet"] == 10
+    monkeypatch.setattr(d, "records", lambda _r: [{**old, "alive": False, "state": "gone"}])
+    assert t.prompt_sessions(out, 3) == []
+
+
+# --- #492: own plans of a branch, byte-aware status ----------------------------------------
+
+def _wt(out: Path, branch: str) -> Path:
+    init_repo(out) if not (out / ".git").exists() else None
+    wt = out.parent / ("wt-" + branch.replace("/", "-"))
+    _git(out, "worktree", "add", "-q", "-b", branch, str(wt), "main")
+    return wt
+
+
+def _commit(wt: Path, msg: str = "x") -> None:
+    _git(wt, "add", "-A")
+    _git(wt, "commit", "-q", "-m", msg)
+
+
+def test_plans_changed_reads_committed_dirty_renamed_and_non_ascii(tower):
+    out, t = tower
+    init_repo(out)
+    old = out / ".process-work/plans/2026-11-01-old.md"
+    old.parent.mkdir(parents=True, exist_ok=True)
+    old.write_text("issue: #1\n", encoding="utf-8")
+    _commit(out, "old plan")
+    wt = _wt(out, "plan/v2.117-x")
+    (wt / ".process-work/plans/2026-12-01-own.md").write_text("issue: #2\n", encoding="utf-8")
+    _commit(wt, "own plan")
+    (wt / ".process-work/plans/2026-12-01-ümlaut.md").write_text("tier: 1\n", encoding="utf-8")
+    (wt / "specs/x").mkdir(parents=True)
+    (wt / "specs/x/plan.md").write_text("tier: 2\n", encoding="utf-8")
+    (wt / "notes.md").write_text("not a plan\n", encoding="utf-8")
+    ref = t.integration_ref(out) or "main"
+    d = t.describe_worktree({"path": str(wt), "branch": "plan/v2.117-x"}, ref)
+    assert d["plans_changed"] == [".process-work/plans/2026-12-01-own.md",
+                                  ".process-work/plans/2026-12-01-ümlaut.md", "specs/x/plan.md"]
+    assert d["dirty"] == 3  # one per status entry
+    # a rename out of a plan path attributes nothing; a rename into one does
+    _commit(wt, "all")
+    _git(wt, "mv", ".process-work/plans/2026-11-01-old.md", "old-moved.md")
+    _git(wt, "mv", "notes.md", ".process-work/plans/2026-12-01-moved-in.md")
+    d = t.describe_worktree({"path": str(wt), "branch": "plan/v2.117-x"}, ref)
+    assert ".process-work/plans/2026-11-01-old.md" not in d["plans_changed"]
+    assert ".process-work/plans/2026-12-01-moved-in.md" in d["plans_changed"]
+    assert d["dirty"] == 2  # a rename entry counts once
+
+
+def test_plans_changed_empty_when_the_committed_range_is_unknown(tower, monkeypatch):
+    out, t = tower
+    init_repo(out)
+    wt = _wt(out, "feat/x")
+    (wt / ".process-work/plans").mkdir(parents=True, exist_ok=True)
+    (wt / ".process-work/plans/2026-12-01-a.md").write_text("tier: 1\n", encoding="utf-8")
+
+    def boom(*a, **k):
+        raise t._review.GitReadError("ambiguous")
+    monkeypatch.setattr(t._review, "paths_in_flight", boom)
+    d = t.describe_worktree({"path": str(wt), "branch": "feat/x"}, "main")
+    assert d["in_flight_unknown"] is True and d["plans_changed"] == []
+
+
+# --- #492 item 4: worktree processes ------------------------------------------------------
+
+def _proc(root: Path, pid: int, ppid: int, comm: str, cwd: Path, *, unit: str = "", start: int = 100) -> None:
+    d = root / str(pid)
+    d.mkdir(parents=True)
+    (d / "comm").write_text(comm + "\n")
+    (d / "stat").write_text(f"{pid} ({comm}) S {ppid} " + " ".join(["0"] * 17) + f" {start} 0 0\n")
+    (d / "cgroup").write_text(f"0::/system.slice/{unit}\n" if unit else "0::/user.slice/user-1000.slice/session-3.scope\n")
+    (d / "cmdline").write_bytes(b"secret-token\0--flag\0")
+    os.symlink(str(cwd), d / "cwd")
+
+
+def test_worktree_processes_label_busy_nested_and_exclusions(tower, tmp_path):
+    _out, t = tower
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    (proc / "stat").write_text("cpu 0\nbtime 1700000000\n")
+    a, nested, b = tmp_path / "a", tmp_path / "a" / "inner", tmp_path / "b"
+    for p in (a, nested, b):
+        p.mkdir(parents=True, exist_ok=True)
+    _proc(proc, 10, 1, "claude", a / "src")
+    _proc(proc, 11, 1, "bash", a)
+    _proc(proc, 12, 1, "python3", nested, unit="kenni-3068-pilot-auth.service")
+    _proc(proc, 20, 1, "tower_ui", b)          # self
+    _proc(proc, 21, 20, "git", b)              # the tower's own child
+    _proc(proc, 22, 1, "tmux: server", b)
+    got = t.worktree_processes([{"path": str(a)}, {"path": str(nested)}, {"path": str(b)}],
+                               proc=proc, self_pid=20)
+    by = {k: [(p["label"], p["busy"]) for p in v] for k, v in got.items()}
+    assert by[str(a)] == [("claude", True), ("bash", False)]
+    assert by[str(nested)] == [("kenni-3068-pilot-auth.service", True)]
+    assert str(b) not in by or by[str(b)] == [("tmux: server", False)]
+    assert "secret-token" not in json.dumps(got)
+    assert got[str(a)][0]["started"] == 1700000000 + 100 // os.sysconf("SC_CLK_TCK")
+    # no readable /proc: today's behaviour
+    assert t.worktree_processes([{"path": str(a)}], proc=tmp_path / "nope") == {}
+
+
+def test_stale_worker_names_busy_processes_and_keeps_its_severity(tower):
+    """R1 A1: a busy process does not narrow `stale-worker` (stays medium)."""
+    _out, t = tower
+    table = {**_empty(), "worktrees": [{"branch": "fix/3170-x", "ahead": 2, "minutes_since_commit": 180,
+                                        "processes": [{"label": "claude", "busy": True},
+                                                      {"label": "bash", "busy": False}]}]}
+    f, = [x for x in t.findings(table, 60) if x["kind"] == "stale-worker"]
+    assert f["severity"] == "medium" and f["branch"] == "fix/3170-x" and "busy: claude" in f["what"]
+
+
+def test_branch_findings_carry_the_branch_field(tower):
+    _out, t = tower
+    table = {**_empty(),
+             "reports": [{"worker": "a/1", "state": "failed", "minutes_ago": 3},
+                         {"worker": "b/2", "state": "blocked", "minutes_ago": 90}],
+             "holds": [{"worker": "c/3", "minutes_ago": 5}],
+             "sessions": [{"branch": "d/4", "state": "gone", "phase": "execute", "alive": False}],
+             "questions": [{"who": "w", "plan": "p.md", "branch": "e/5", "question": "q?"}]}
+    got = {f["kind"]: f.get("branch") for f in t.findings(table, 60)}
+    assert got == {"failed": "a/1", "blocked": "b/2", "train-hold": "c/3", "dead-worker": "d/4",
+                   "question": "e/5"}
+
+
+# --- A hook: FINDING_SOURCES --------------------------------------------------------------
+
+def _source(monkeypatch, t, name: str, fn) -> None:
+    mod = types.ModuleType(name)
+    mod.go = fn
+    monkeypatch.setitem(sys.modules, name, mod)
+
+
+def test_source_findings_contain_errors_and_reuse_results(tower, monkeypatch):
+    out, t = tower
+    calls = []
+    good = {"kind": "leftover-tmp", "severity": "high", "what": "/dev/shm/x 5 GB", "because": "b",
+            "paths": ["/dev/shm/x"], "ram": True}
+    _source(monkeypatch, t, "src_good", lambda root: calls.append(1) or [good])
+    _source(monkeypatch, t, "src_raise", lambda root: 1 / 0)
+    _source(monkeypatch, t, "src_junk", lambda root: [{"kind": "x"}])
+    monkeypatch.setattr(t, "FINDING_SOURCES", (("src_good", "go", 300, 1.0), ("src_raise", "go", 300, 1.0),
+                                               ("src_junk", "go", 300, 1.0), ("src_absent", "go", 300, 1.0)))
+    got = t.source_findings(out)
+    assert got[0] == {**good, "source": "src_good", "age_seconds": 0}
+    errs = [f for f in got if f["kind"] == "local-findings-error"]
+    assert [e["what"] for e in errs] == ["src_raise", "src_junk", "src_absent"]
+    assert all(e["severity"] == "low" for e in errs)
+    t.source_findings(out)
+    assert len(calls) == 1  # reused within its ttl
+
+
+def test_a_source_still_running_is_an_error_on_every_build(tower, monkeypatch):
+    """R1 A4: a hung source is never skipped silently."""
+    out, t = tower
+    gate = threading.Event()
+    _source(monkeypatch, t, "src_slow", lambda root: gate.wait(5) and [])
+    monkeypatch.setattr(t, "FINDING_SOURCES", (("src_slow", "go", 0, 0.2),))
+    try:
+        first = t.source_findings(out)
+        second = t.source_findings(out)
+    finally:
+        gate.set()
+    assert first[0]["kind"] == second[0]["kind"] == "local-findings-error"
+    assert "timed out" in first[0]["because"]
+    assert "still running since" in second[0]["because"] and "1 build(s) skipped" in second[0]["because"]
+
+
+def test_slow_sections_stay_out_of_the_core_build(tower, monkeypatch):
+    """R2 #10: build(slow=False) runs no local findings, codex traces, hook
+    sources or lane status; the CLI default still runs them all."""
+    out, t = tower
+    init_repo(out)
+    hit = []
+    monkeypatch.setattr(t, "local_findings", lambda root: hit.append("local") or [])
+    monkeypatch.setattr(t, "codex_findings", lambda root, wts: hit.append("codex") or [])
+    monkeypatch.setattr(t, "source_findings", lambda root: hit.append("sources") or [])
+    monkeypatch.setattr(t, "lanes", lambda root: hit.append("lanes") or [])
+    table = t.build(out, slow=False)
+    assert hit == [] and "findings" in table and "lanes" not in table
+    t.build(out)
+    assert sorted(hit) == ["codex", "lanes", "local", "sources"]
+    slow = t.slow_sections(out, table)
+    assert set(slow) == {"lanes", "findings"}
+
+
+def test_remote_plans_are_read_once_per_blob(tower, monkeypatch):
+    """#473: other hosts' plans come through one `cat-file --batch`; a blob two
+    refs share is read once; each branch keeps its question."""
+    out, t = tower
+    init_repo(out)
+    p = out / ".process-work/plans/2026-12-01-r.md"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(PLAN.format(n=4), encoding="utf-8")
+    _commit(out, "plan")
+    head = _git(out, "rev-parse", "HEAD").strip()
+    for b in ("a", "b"):
+        _git(out, "update-ref", f"refs/remotes/origin/{b}", head)
+    batches = []
+    real = t.subprocess.run
+    monkeypatch.setattr(t.subprocess, "run", lambda argv, **k: (
+        batches.append(k.get("input")) if argv[:2] == ["git", "cat-file"] else None) or real(argv, **k))
+    qs = t.questions(out, [], [{"branch": "a"}, {"branch": "b"}])
+    assert sorted(q["branch"] for q in qs) == ["a", "b"] and all(q["remote"] for q in qs)
+    assert len(batches) == 1 and batches[0].count(b"\n") == 1
+    t.questions(out, [], [{"branch": "a"}])
+    assert len(batches) == 1  # cached by oid
