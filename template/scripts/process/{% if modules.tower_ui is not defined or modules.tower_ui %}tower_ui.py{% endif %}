@@ -1354,6 +1354,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
       let followBranch = null;
       let followTimer = null;
       let logInFlight = false;
+      let needsToken = false;  // remembered across Lock, when `latest` is dropped
 
       const SECTIONS = [
         ["waiting", "Waiting (", "waiting-heading", "waiting-box"],
@@ -1398,6 +1399,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
       function stopFollow(msg) {
         followBranch = null;
         logEpoch += 1;
+        logInFlight = false;  // the old epoch's request no longer counts
         if (followTimer !== null) {
           clearInterval(followTimer);
           followTimer = null;
@@ -1414,7 +1416,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         stopFollow("");
         logCache.clear();
         openLogs.clear();
-        for (const [, , , boxId] of SECTIONS) {
+        for (const boxId of [...SECTIONS.map(s => s[3]), "attention-box", "queue-box"]) {
           const box = document.getElementById(boxId);
           box.textContent = "";
           box.appendChild(el("div", "empty", "Locked — loading…"));
@@ -1481,6 +1483,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
           if (res.status === 503) {
             retryUntil = Date.now() + retryAfter(res) * 1000;
             const body = await res.json().catch(() => ({}));
+            if (epoch !== stateEpoch) return;
             setEcho(body && body.build_error ? "State build failed: " + body.build_error.error
               : "Building the state — next try in " + Math.max(retryAfter(res), 5) + " s");
             return;
@@ -1504,6 +1507,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
           const data = await res.json();
           if (epoch !== stateEpoch) return;
           latest = data;
+          needsToken = !!data.needs_token;
           if (statusLine === "Token verified · loading…") setEcho("Token verified");
           render();
         } catch (_e) {
@@ -1526,6 +1530,12 @@ _HTML_PAGE = r"""<!DOCTYPE html>
             headers: authHeaders(false)
           });
           if (epoch !== logEpoch || !openLogs.has(branch)) return;
+          if (res.status === 401) {
+            // a stale token (server restarted) is cleared here too (v2.114.3 rule)
+            token = "";
+            unlocked = false;
+            renderTokenControls(true);
+          }
           if (res.status === 401 || res.status === 429 || res.status === 503) {
             const wasFollowing = followBranch !== null;
             stopFollow(res.status === 401 || !wasFollowing ? "" : "Log follow stopped — retry in " + retryAfter(res) + " s");
@@ -1543,7 +1553,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         } catch (_e) {
           if (epoch === logEpoch) logCache.set(branch, "(failed to fetch log)");
         } finally {
-          logInFlight = false;
+          if (epoch === logEpoch) logInFlight = false;
         }
         if (epoch === logEpoch) render();
       }
@@ -1587,7 +1597,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
       }
 
       function renderTokenControls(forceRebuild) {
-        const nextKey = checking ? "checking" : !latest ? (token ? "unlocked" : "none")
+        const nextKey = checking ? "checking" : !latest ? (token ? "unlocked" : needsToken ? "locked" : "none")
           : (!latest.needs_token ? "ro" : (unlocked ? "unlocked" : "locked"));
         if (!forceRebuild && nextKey === tokenUiState) return;
         tokenUiState = nextKey;
@@ -1947,6 +1957,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
       document.addEventListener("visibilitychange", () => {
         if (document.visibilityState !== "visible" && followBranch !== null) {
           stopFollow("Log follow stopped (page hidden)");
+          render();
         }
       });
 

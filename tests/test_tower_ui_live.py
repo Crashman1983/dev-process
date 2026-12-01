@@ -774,6 +774,91 @@ const SCENARIO = process.argv[2];
     take("/api/state").resolve(resp(401, {}));
     await flush();
     out.after401 = text("token-controls");
+  } else if (SCENARIO === "lock-clears-all") {
+    await unlock();
+    take("/api/state").resolve(resp(200, state({ items: [row()],
+      attention: [{ kind: "question-unrouted", severity: "high", what: "SCREEN_X" }] })));
+    await flush();
+    out.before = all().includes("SCREEN_X");
+    btn("token-controls", "Token active (lock)").onclick();
+    await flush();
+    out.controlsDuring = text("token-controls");
+    take("/api/state").resolve(resp(503, {}, { "Retry-After": "2" }));
+    await flush();
+    out.leak = all().includes("SCREEN_X");
+    out.controls = text("token-controls");
+  } else if (SCENARIO === "log-401") {
+    await unlock();
+    take("/api/state").resolve(resp(200, state({ items: [row()] })));
+    await flush();
+    find(document.getElementById("working-box"), n => n.className === "item-btn").onclick();
+    btn("working-box", "Show log").onclick();
+    take("/api/log").resolve(resp(401, {}));
+    await flush();
+    out.controls = text("token-controls");
+  } else if (SCENARIO === "follow-401" || SCENARIO === "follow-429") {
+    await unlock();
+    take("/api/state").resolve(resp(200, state({ items: [row()] })));
+    await flush();
+    find(document.getElementById("working-box"), n => n.className === "item-btn").onclick();
+    btn("working-box", "Show log").onclick();
+    take("/api/log").resolve(resp(200, { text: "x" }));
+    await flush();
+    btn("working-box", "Follow").onclick();
+    take("/api/log").resolve(resp(200, { text: "y" }));
+    await flush();
+    fire(2000);
+    take("/api/log").resolve(resp(SCENARIO === "follow-401" ? 401 : 429, {}, { "Retry-After": "9" }));
+    await flush();
+    out.stopped = ![...intervals.values()].some(v => v.ms === 2000);
+    out.echo = text("cmd-echo");
+  } else if (SCENARIO === "switch") {
+    await unlock();
+    take("/api/state").resolve(resp(200, state({ items: [row(), row({ key: "feat/b", branch: "feat/b" })] })));
+    await flush();
+    const rowBtn = (b) => find(document.getElementById("working-box"),
+      n => n.className === "item-btn" && n.textContent.includes(b));
+    rowBtn("feat/a").onclick();
+    btn("working-box", "Show log").onclick();
+    take("/api/log").resolve(resp(200, { text: "a1" }));
+    await flush();
+    btn("working-box", "Follow").onclick();
+    take("/api/log").resolve(resp(200, { text: "a2" }));
+    await flush();
+    fire(2000);
+    const oldA = take("/api/log");
+    rowBtn("feat/b").onclick();
+    btn("working-box", "Show log").onclick();
+    take("/api/log").resolve(resp(200, { text: "b1" }));
+    await flush();
+    btn("working-box", "Follow").onclick();
+    oldA.resolve(resp(200, { text: "OLD_A" }));
+    await flush();
+    fire(2000);
+    out.bPending = pending.filter(p => p.url.includes("feat%2Fb")).length;
+    take("/api/log").resolve(resp(200, { text: "b2" }));
+    await flush();
+    rowBtn("feat/a").onclick();
+    out.leak = all().includes("OLD_A");
+  } else if (SCENARIO === "unpin") {
+    await unlock();
+    take("/api/state").resolve(resp(200, state({ items: [row()] })));
+    await flush();
+    find(document.getElementById("working-box"), n => n.className === "item-btn").onclick();
+    btn("working-box", "Show log").onclick();
+    take("/api/log").resolve(resp(200, { text: "x" }));
+    await flush();
+    btn("working-box", "Follow").onclick();
+    take("/api/log").resolve(resp(200, { text: "y" }));
+    await flush();
+    const pre = find(document.getElementById("working-box"), n => n.tagName === "pre");
+    out.pinnedFirst = pre.scrollTop === 1000;
+    pre.scrollTop = 200;
+    pre.onscroll();
+    fire(2000);
+    take("/api/log").resolve(resp(200, { text: "z" }));
+    await flush();
+    out.pinnedAfter = find(document.getElementById("working-box"), n => n.tagName === "pre").scrollTop === 1000;
   } else if (SCENARIO === "sections") {
     take("/api/state").resolve(resp(200, state({
       items: [row({ key: "w", branch: "feat/w", status: "blocked", section: "waiting", waits_on: "steward",
@@ -857,3 +942,35 @@ def test_page_sections(page):
     assert got["waitingHead"] == "Waiting (2)"
     assert "holds nvim" in got["leftover"]
     assert "/dev/shm/x" in got["attention"]
+
+
+def test_page_lock_clears_every_box_and_offers_unlock(page):
+    """Code review R1 #5."""
+    got = page("lock-clears-all")
+    assert got["before"] and got["leak"] is False
+    assert "Unlock" in got["controlsDuring"] and "Unlock" in got["controls"]
+
+
+def test_page_log_401_clears_the_token(page):
+    """Code review R1 #5: a 401 from /api/log clears the token (v2.114.3 rule)."""
+    assert "Unlock" in page("log-401")["controls"]
+
+
+@pytest.mark.parametrize("scenario", ["follow-401", "follow-429"])
+def test_page_follow_stops_on_401_and_429(page, scenario):
+    got = page(scenario)
+    assert got["stopped"]
+    if scenario == "follow-429":
+        assert "9 s" in got["echo"]
+
+
+def test_page_target_switch_drops_the_old_response_and_keeps_one_poll(page):
+    """Code review R1 #8: the old target's late response neither shows nor frees
+    the in-flight guard of the new target."""
+    got = page("switch")
+    assert got["bPending"] == 1 and got["leak"] is False
+
+
+def test_page_scrolling_up_unpins_the_follow(page):
+    got = page("unpin")
+    assert got["pinnedFirst"] and got["pinnedAfter"] is False
