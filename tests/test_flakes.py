@@ -19,18 +19,6 @@ def _flakes():
     return importlib.import_module("flakes")
 
 
-def _junit(path, cases, errors=None):
-    rows = []
-    for key, outcome in cases:
-        cls, name = key.split("::")
-        inner = "" if outcome == "pass" else f"<{outcome} message='x'/>"
-        rows.append(f"<testcase classname='{cls}' name='{name}'>{inner}</testcase>")
-    errs = errors if errors is not None else sum(o == "error" for _k, o in cases)
-    path.write_text(f"<testsuites><testsuite name='s' tests='{len(cases)}' errors='{errs}'>"
-                    + "".join(rows) + "</testsuite></testsuites>")
-    return path
-
-
 @pytest.fixture
 def repo(tmp_path):
     root = tmp_path / "r"
@@ -49,68 +37,12 @@ def test_retry_plan_gains_unit_only_for_a_healable_suite_red():
     assert f.retry_plan("suite", None)[0] == "full"
 
 
-# --- JUnit, budget, positive evidence -------------------------------------------------
-
-def test_read_junit_names_each_testcase_and_its_outcome(tmp_path):
-    f = _flakes()
-    r = f.read_junit(_junit(tmp_path / "j.xml", [("a::t1", "pass"), ("a::t2", "failure"), ("b::t3", "error"),
-                                                 ("b::t4", "skipped")]))
-    assert r.failed == ["a::t2", "b::t3"] and not r.unmatched_errors and len(r.cases) == 4
-
-
-def test_a_collection_error_is_an_error_outside_any_testcase(tmp_path):
-    f = _flakes()
-    r = f.read_junit(_junit(tmp_path / "j.xml", [("a::t1", "failure")], errors=1))
-    assert r.unmatched_errors and "collection" in f.first_allows(r)
-
-
-@pytest.mark.parametrize("problem", ["entity", "symlink", "stale", "large", "broken"])
-def test_a_report_the_rule_cannot_trust_is_unread(tmp_path, problem, monkeypatch):
-    f = _flakes()
-    p = _junit(tmp_path / "j.xml", [("a::t", "failure")])
-    since = None
-    if problem == "entity":
-        p.write_text("<!DOCTYPE x [<!ENTITY e 'y'>]><testsuite><testcase classname='a' name='&e;'/></testsuite>")
-    elif problem == "symlink":
-        link = tmp_path / "l.xml"
-        link.symlink_to(p)
-        p = link
-    elif problem == "stale":
-        os.utime(p, (100, 100))
-        since = 200
-    elif problem == "large":
-        monkeypatch.setattr(f, "REPORT_BYTES", 10)
-    else:
-        p.write_text("<testsuite>")
-    with pytest.raises(f.Unread):
-        f.read_junit(p, since=since)
-
-
-def test_the_first_run_must_have_run_and_failed_named_tests(tmp_path):
-    f = _flakes()
-    assert f.first_allows(f.Report((), False)) == "the report holds no testcase"
-    assert f.first_allows(f.Report((("a::t", "pass"),), False)) == "the report names no failed test"
-    assert f.first_allows(f.Report((("a::t", "failure"),), False)) is None
-
+# --- budget, lastfailed ---------------------------------------------------------------
 
 def test_the_budget_is_k_failed_testcases_run_wide():
     f = _flakes()
     assert f.RETRY_MAX_IDS == 5
     assert f.within_budget(2 + 2) and not f.within_budget(3 + 3) and not f.within_budget(0)
-
-
-@pytest.mark.parametrize("again, ok", [
-    ([("a::t1", "pass"), ("a::t2", "pass")], True),
-    ([("a::t1", "pass")], False),                                  # fewer testcases
-    ([("a::t1", "pass"), ("a::t3", "pass")], False),               # the failed key is missing
-    ([("a::t1", "pass"), ("a::t2", "skipped")], False),            # skipped is no pass
-    ([("a::t1", "pass"), ("a::t2", "pass"), ("a::t2", "failure")], False),  # a duplicate key, one red
-])
-def test_the_rerun_is_positive_evidence_only_when_every_failed_key_passes(again, ok):
-    f = _flakes()
-    first = f.Report((("a::t1", "pass"), ("a::t2", "failure")), False)
-    why = f.rerun_proves(first, f.Report(tuple(again), False), first.failed)
-    assert (why is None) == ok, why
 
 
 def test_lastfailed_ids_moved_with_their_checks(tmp_path):
@@ -282,8 +214,7 @@ def suite(repo, tmp_path):
     plan = tmp_path / "plan.json"
     f = _flakes()
     import certificate
-    entry = {"stage": "unit", "junit": "reports/unit.xml", "retry": [sys.executable, "suite.py"],
-             "rootdir": ".", "lastfailed": None, "stack": None, "lane": None}
+    entry = {"stage": "unit", "rootdir": ".", "lastfailed": None, "stack": None, "lane": None}
     said = []
 
     def go(steps, *, red_ids=(entry,), heal=True, workers=None):
@@ -308,59 +239,9 @@ def test_a_green_first_run_is_green_without_retried(suite):
     assert r.state == "green" and r.retried == ()
 
 
-def test_a_red_stage_healed_by_its_own_rerun_is_green_with_retried_and_a_ledger_line(suite):
-    r = suite.go([{"cases": RED, "rc": 1}, {"cases": GREEN, "stages": False}])
-    assert r.state == "green" and r.retried == ("t::b",), r
-    assert r.first_log and "suite step 0" in Path(r.first_log).read_text()
-    (line,) = suite.f.ledger(suite.repo)
-    assert line["id"] == "t::b" and line["run"] == "finish" and line["event"] == "healed"
-    assert any(suite.f.FLAKY_SAYS in s for s in suite.said)
-
-
-def test_a_red_rerun_stays_red_and_records_nothing(suite):
-    r = suite.go([{"cases": RED, "rc": 1}, {"cases": RED, "rc": 1, "stages": False}])
-    assert r.state == "red" and suite.f.ledger(suite.repo) == []
-
-
-def test_over_the_budget_there_is_no_rerun(suite):
-    many = [(f"t::x{i}", "failure") for i in range(6)]
-    r = suite.go([{"cases": many, "rc": 1}, {"cases": GREEN}])
-    assert r.state == "red" and "over the budget" in r.reason
-    assert Path(str(suite.plan) + ".n").read_text() == "1"
-
-
-def test_a_retry_that_writes_no_fresh_marker_cannot_heal(suite):
-    suite.entry["retry"] = ["true"]
-    r = suite.go([{"cases": RED, "rc": 1}])
-    assert r.state == "red" and "marker" in r.reason
-
-
-@pytest.mark.parametrize("again", [[("t::a", "pass")], [("t::a", "pass"), ("t::b", "skipped")],
-                                   [("t::a", "pass"), ("t::b", "pass"), ("t::b", "error")]])
-def test_a_rerun_report_without_positive_evidence_stays_red(suite, again):
-    r = suite.go([{"cases": RED, "rc": 1}, {"cases": again, "stages": False}])
-    assert r.state == "red", r
-
-
-def test_a_stage_without_a_healable_entry_stays_red(suite):
-    r = suite.go([{"cases": RED, "rc": 1}, {"cases": GREEN}], red_ids=())
-    assert r.state == "red" and "not healable" in r.reason
-
-
 def test_a_custom_command_never_heals(suite):
     r = suite.go([{"cases": RED, "rc": 1}, {"cases": GREEN}], heal=False)
     assert r.state == "red"
-
-
-def test_a_dirtied_tree_takes_no_rerun(suite):
-    r = suite.go([{"cases": RED, "rc": 1, "dirty": True}, {"cases": GREEN}])
-    assert r.state == "red" and "tree changed" in r.reason
-
-
-def test_a_stale_marker_that_cannot_be_removed_blocks_the_heal(suite, monkeypatch):
-    monkeypatch.setattr(suite.cert, "clear_run", lambda root: False)
-    r = suite.go([{"cases": RED, "rc": 1}, {"cases": GREEN}])
-    assert r.state == "red" and not r.complete
 
 
 def test_an_abort_marker_is_an_environment_abort(suite):
@@ -381,54 +262,14 @@ def test_a_memory_kill_repeats_once_with_half_the_workers(suite):
     assert Path(str(suite.plan) + ".w").read_text().split() == ["-", "-"]  # no baseline: nothing exported
 
 
-def test_a_second_attempt_does_not_see_the_first_attempts_markers(suite):
-    # memory repeat: the second attempt starts clean; a stage only the first attempt marked
-    r = suite.go([{"rc": 137, "markers": {"unit": 0, "old": 0}, "names": ["unit", "old"]},
-                  {"cases": RED, "rc": 1}, {"cases": GREEN, "stages": False}])
-    assert r.state == "green", r
-    folder = Path(subprocess.run(["git", "-C", str(suite.repo), "rev-parse", "--absolute-git-dir"],
-                                 capture_output=True, text=True).stdout.strip()) / "merge-suite"
-    assert not (folder / "old.time").exists()
+# --- code review round 1: M2 (bounded reads), M3 (the marker, the timeout), refute 2 (a hang) ---
 
-
-# --- code review round 1: M2 (the report), M3 (the marker, the timeout), refute 2 (a hang) ---
-
-def test_html_in_a_failure_message_is_no_dtd(tmp_path):
+def test_a_fifo_in_place_of_a_sidecar_is_unread_without_blocking(tmp_path):
     f = _flakes()
-    p = tmp_path / "j.xml"
-    p.write_text("<testsuite errors='0'><testcase classname='a' name='t'>"
-                 "<failure message='bad page'>&lt;!DOCTYPE html&gt;&lt;html/&gt;</failure>"
-                 "<system-out><![CDATA[<!DOCTYPE html><!ENTITY x 'y'>]]></system-out>"
-                 "</testcase></testsuite>")
-    assert f.read_junit(p).failed == ["a::t"]
-
-
-def test_a_dtd_in_utf16_is_refused(tmp_path):
-    f = _flakes()
-    p = tmp_path / "j.xml"
-    text = ("<?xml version='1.0' encoding='UTF-16'?><!DOCTYPE x [<!ENTITY e 'y'>]>"
-            "<testsuite><testcase classname='a' name='&e;'/></testsuite>")
-    p.write_bytes(text.encode("utf-16"))
-    with pytest.raises(f.Unread, match="DTD"):
-        f.read_junit(p)
-
-
-def test_nested_testsuites_are_read_whole(tmp_path):
-    f = _flakes()
-    p = tmp_path / "j.xml"
-    p.write_text("<testsuite name='top' errors='1'>"
-                 "<testsuite name='inner' errors='1'><testcase classname='a' name='t'><error/></testcase>"
-                 "<testcase classname='a' name='u'/></testsuite></testsuite>")
-    r = f.read_junit(p)
-    assert r.failed == ["a::t"] and len(r.cases) == 2 and not r.unmatched_errors
-
-
-def test_a_fifo_in_place_of_the_report_is_unread_without_blocking(tmp_path):
-    f = _flakes()
-    p = tmp_path / "j.xml"
+    p = tmp_path / "0000.json"
     os.mkfifo(p)
     with pytest.raises(f.Unread, match="regular"):
-        f.read_junit(p)
+        f._read_bounded(p)
 
 
 def test_a_timed_out_run_is_red_not_a_memory_abort(repo):
@@ -484,3 +325,266 @@ def test_a_background_child_holding_the_output_does_not_hang_the_run(repo, monke
     r = f.run_once(repo, ["sh", "-c", "sleep 30 & echo ok; exit 1"], env=dict(os.environ),
                    out=lambda *a, **k: None)
     assert r.rc == 1 and "ok" in r.text and time.monotonic() - t0 < 10, r
+
+
+# --- the narrowed re-run (REPLAN v2): real pytest sessions under a fake merge suite ---------
+# The suite runs its stages one after another; each stage runs its commands (pytest, or a
+# plain command after "!") as an && chain and writes `<stage>.time`. A test fails once
+# while the file FLAKE exists (it removes it), always while RED exists.
+
+HEAL_SUITE = r'''
+import json, os, subprocess, sys, time
+from pathlib import Path
+plan = json.loads(Path(os.environ["SUITE_PLAN"]).read_text())
+gitdir = Path(subprocess.run(["git", "rev-parse", "--absolute-git-dir"], capture_output=True, text=True).stdout.strip())
+folder = gitdir / "merge-suite"
+folder.mkdir(exist_ok=True)
+(folder / "stages").write_text(" ".join(plan["stages"]) + "\n")
+with open(os.environ["SUITE_PLAN"] + ".log", "a") as fh:
+    fh.write(("narrow" if os.environ.get("PROCESS_HEAL_NARROW") == "1" else "full") + " "
+             + os.environ.get("PYTEST_PLUGINS", "-") + "\n")
+rc = 0
+for name in plan["stages"]:
+    start, code = time.time(), 0
+    for cmd in plan["steps"][name]:
+        argv = cmd[1:] if cmd[:1] == ["!"] else [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *cmd]
+        env = {**os.environ, **plan.get("env", {}).get(name, {})}
+        code = subprocess.run(argv, env=env).returncode
+        if code:
+            break
+    (folder / f"{name}.time").write_text(f"{start} {time.time()} {code}\n")
+    rc = rc or code
+for cmd in plan.get("after", []):
+    rc = rc or subprocess.run(cmd).returncode
+sys.exit(rc)
+'''
+
+HEAL_TESTS = '''
+import os
+from pathlib import Path
+def _once(name):
+    p = Path(os.environ["STATE"]) / name
+    if p.exists():
+        p.unlink()
+        return True
+    return False
+def test_ok(): pass
+def test_flaky(): assert not _once("FLAKE"), "flaky"
+def test_red(): assert not (Path(os.environ["STATE"]) / "RED").exists(), "real defect"
+'''
+FLAKY = "tu/test_u.py::test_flaky"
+RED_ID = "tu/test_u.py::test_red"
+
+
+@pytest.fixture
+def heal(repo, tmp_path):
+    from types import SimpleNamespace
+    for k, v in (("user.email", "t@t"), ("user.name", "t")):
+        subprocess.run(["git", "-C", str(repo), "config", k, v], check=True)
+    (repo / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n")
+    (repo / "suite.py").write_text(HEAL_SUITE)
+    (repo / "tu").mkdir()
+    (repo / "tu" / "test_u.py").write_text(HEAL_TESTS)
+    (repo / "tu" / "test_v.py").write_text("def test_v(): pass\n")
+    state = tmp_path / "state"
+    state.mkdir()
+    plan = tmp_path / "plan.json"
+    f = _flakes()
+    import certificate
+    said = []
+    entry = {"stage": "unit", "stack": None, "lane": None, "rootdir": ".", "lastfailed": None, "narrow": True}
+
+    def commit(files=None):
+        for name, text in (files or {}).items():
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).write_text(text)
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "s"], check=True)
+
+    def go(steps=None, *, stages=("unit",), env=None, after=(), red_ids=(entry,), flake=(), red=False,
+           base=None, files=None, bind=True):
+        commit(files)
+        steps = steps or {"unit": [["tu/test_u.py"], ["tu/test_v.py"]]}
+        stage_env = {s: ({"PROCESS_HEAL_STAGE": s} if bind else {}) for s in stages}
+        for s, e in (env or {}).items():
+            stage_env.setdefault(s, {}).update(e)
+        plan.write_text(json.dumps({"stages": list(stages), "steps": steps, "env": stage_env,
+                                    "after": [list(a) for a in after]}))
+        for name in flake:
+            (state / name).write_text("x")
+        if red:
+            (state / "RED").write_text("x")
+        with contextlib.suppress(FileNotFoundError):
+            Path(str(plan) + ".log").unlink()
+        run_env = {**os.environ, "SUITE_PLAN": str(plan), "STATE": str(state), "PYTHONDONTWRITEBYTECODE": "1",
+                   **(base or {})}
+        for k in ("PYTEST_ADDOPTS", "PYTEST_XDIST_WORKER", "PYTEST_PLUGINS", "PYTHONPATH"):
+            if not (base and k in base):
+                run_env.pop(k, None)
+        cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            return f.certifying_run(repo, [sys.executable, "suite.py"], env=run_env, red_ids=list(red_ids),
+                                    run="finish", before_tree=certificate.evidence_tree(repo),
+                                    out=lambda text, end="\n": said.append(text))
+        finally:
+            os.chdir(cwd)
+
+    def runs():
+        p = Path(str(plan) + ".log")
+        return p.read_text().splitlines() if p.exists() else []
+
+    def sidecars(phase):
+        (d,) = folder().glob("heal-*")
+        return [json.loads(p.read_text()) for p in sorted((d / phase).glob("*.json"))]
+
+    def folder():
+        return Path(subprocess.run(["git", "-C", str(repo), "rev-parse", "--absolute-git-dir"],
+                                   capture_output=True, text=True).stdout.strip()) / "merge-suite"
+    return SimpleNamespace(go=go, f=f, repo=repo, entry=entry, said=said, runs=runs, sidecars=sidecars,
+                           folder=folder, state=state, cert=certificate)
+
+
+def test_a_flaky_test_heals_by_the_whole_command_once_more_with_pytest_narrowed(heal):
+    r = heal.go(flake=["FLAKE"])
+    assert r.state == "green" and r.retried == (FLAKY,), (r, heal.said[-5:])
+    assert heal.runs() == ["full pytest_heal", "narrow pytest_heal"]  # PROCESS_HEAL_NARROW on the re-run only
+    again = heal.sidecars("rerun")
+    assert again[0]["select"] == [FLAKY] and again[0]["items"] == [FLAKY]
+    assert again[1]["select"] is None and again[1]["known"] is False  # the && chain never reached it: whole
+    (line,) = heal.f.ledger(heal.repo)
+    assert line["id"] == FLAKY and line["narrowed"] is True and line["unit"] == "unit"
+    assert heal.cert.healed_complete(heal.repo, 0)
+
+
+def test_the_stage_window_binds_a_session_without_process_heal_stage(heal):
+    r = heal.go(flake=["FLAKE"], bind=False)
+    assert r.state == "green", heal.said[-3:]
+
+
+def test_a_retried_test_failing_again_is_red_with_again_and_the_first_markers_back(heal):
+    r = heal.go(red=True)
+    assert r.state == "red" and r.again and "failed again" in r.reason
+    assert heal.runs() == ["full pytest_heal", "narrow pytest_heal"]
+    assert heal.f.ledger(heal.repo) == []
+    # Neon B2: a later --retry reads the first run, never the rejected one
+    assert heal.sidecars("first")[0]["failed"] == [RED_ID]
+    assert heal.cert.stage_markers(heal.repo)["unit"][2] != 0
+
+
+def test_a_rejected_rerun_that_was_not_a_repeat_failure_restores_the_first_markers(heal):
+    # the re-run is green for pytest but the step after the stage fails (refute 1, Neon B3)
+    r = heal.go(flake=["FLAKE"], after=[[sys.executable, "-c", "import sys; sys.exit(3)"]])
+    assert r.state == "red" and not r.again and "exit 3" in r.reason, r
+    marks = heal.cert.stage_markers(heal.repo)
+    assert marks["unit"][2] != 0  # the first run's red marker is back
+
+
+def test_a_stage_not_opted_in_takes_no_rerun(heal):
+    other = {**heal.entry, "stage": "other"}
+    r = heal.go(flake=["FLAKE"], red_ids=(other,))
+    assert r.state == "red" and "not opted in" in r.reason
+    assert heal.runs() == ["full pytest_heal"]
+
+
+def test_without_any_narrow_entry_the_plugin_is_not_even_loaded(heal):
+    legacy = {k: v for k, v in heal.entry.items() if k != "narrow"}
+    r = heal.go(flake=["FLAKE"], red_ids=(legacy,))
+    assert r.state == "red" and heal.runs() == ["full -"]
+
+
+@pytest.mark.parametrize("files, steps, why", [
+    ({"tu/conftest.py": "def pytest_sessionfinish(session, exitstatus):\n    pass\n"}, None, "hook may change"),
+    ({"tu/conftest.py": "import pytest, os\nfrom pathlib import Path\n@pytest.fixture(autouse=True)\n"
+                        "def f():\n    yield\n    p = Path(os.environ['STATE']) / 'TD'\n"
+                        "    if p.exists():\n        p.unlink()\n        raise RuntimeError('td')\n"},
+     None, "teardown"),
+    ({"tu/test_w.py": "import os, pytest\nfrom pathlib import Path\n"
+                      "def test_w():\n    if (Path(os.environ['STATE']) / 'FLAKE').exists():\n"
+                      "        pytest.exit('resource gone', returncode=1)\n"},
+     {"unit": [["tu/test_w.py", "tu/test_u.py"]]}, "stopped early"),
+    ({"tu/test_p.py": "import os, pytest\nfrom pathlib import Path\n@pytest.mark.parametrize('v', [object()])\n"
+                      "def test_p(v):\n    assert not (Path(os.environ['STATE']) / 'FLAKE').exists()\n"},
+     {"unit": [["tu/test_p.py"]]}, "not stable"),
+    ({}, {"unit": [["tu/test_u.py"]], "unit2": [["tu/test_u.py"]]}, "not unique"),
+    ({"tu/test_bad.py": "def broken(:\n"},
+     {"unit": [["--continue-on-collection-errors", "tu/test_u.py", "tu/test_bad.py"]]}, "collection error"),
+], ids=["foreign-hook", "teardown-error", "pytest-exit", "object-param", "duplicate-key", "collection-error"])
+def test_a_session_the_tool_cannot_prove_closes_the_heal(heal, files, steps, why):
+    stages = tuple(steps or ("unit",))
+    r = heal.go(steps, stages=stages, flake=["FLAKE", "TD"], files=files,
+                red_ids=[{**heal.entry, "stage": s} for s in stages])
+    assert r.state == "red" and why in r.reason, (r, heal.said[-4:])
+    assert heal.runs() == ["full pytest_heal"]
+
+
+def test_a_test_healed_within_the_last_days_is_not_narrowed_again(heal):
+    heal.f.record(heal.repo, [{"event": "healed", "id": FLAKY, "run": "finish"}])
+    r = heal.go(flake=["FLAKE"])
+    assert r.state == "red" and "healed within" in r.reason
+
+
+def test_over_the_budget_there_is_no_rerun(heal):
+    many = "".join(f"def test_m{i}(): assert not (Path(os.environ['STATE']) / 'FLAKE').exists()\n" for i in range(6))
+    r = heal.go({"unit": [["tu/test_m.py"]]}, flake=["FLAKE"],
+                files={"tu/test_m.py": "import os\nfrom pathlib import Path\n" + many})
+    assert r.state == "red" and "over the budget" in r.reason
+    assert heal.runs() == ["full pytest_heal"]
+
+
+def test_a_dirtied_tree_takes_no_rerun(heal):
+    r = heal.go(flake=["FLAKE"], after=[["touch", "dirt.txt"]])
+    assert r.state == "red" and "tree changed" in r.reason
+
+
+def test_a_rerun_that_dirties_the_tree_does_not_heal(heal):
+    # the chain stops at the red pytest in the first run; the re-run reaches the step that dirties
+    r = heal.go({"unit": [["tu/test_u.py"], ["!", "touch", "dirt.txt"]]}, flake=["FLAKE"])
+    assert r.state == "red" and "tree changed" in r.reason, r
+
+
+def test_a_stale_marker_that_cannot_be_removed_blocks_the_heal(heal, monkeypatch):
+    monkeypatch.setattr(heal.cert, "clear_run", lambda root, keep=None: False)
+    r = heal.go(flake=["FLAKE"])
+    assert r.state == "red" and not r.complete and "could not be removed" in r.reason
+
+
+def test_the_project_plugins_stay_and_the_heal_plugin_is_appended(heal):
+    r = heal.go(flake=["FLAKE"], base={"PYTEST_PLUGINS": "myplug"}, files={"myplug.py": "X = 1\n"})
+    assert r.state == "green", heal.said[-4:]
+    assert heal.runs() == ["full myplug,pytest_heal", "narrow myplug,pytest_heal"]
+
+
+def test_a_recipe_that_overrides_pythonpath_repeats_without_the_plugin_s1(heal):
+    r = heal.go(flake=["FLAKE"], env={"unit": {"PYTHONPATH": "src"}})
+    # pytest stopped before any test; the repeat without the plugin runs them: plainly red, never a crash
+    assert r.state == "red" and r.reason == "exit 1", r
+    assert heal.runs() == ["full pytest_heal", "full -"]
+    assert heal.f.unloadable(heal.repo)
+    assert any("cannot load" in s for s in heal.said)
+    heal.go(flake=["FLAKE"])  # within 30 days: not injected at all
+    assert heal.runs() == ["full -"]
+
+
+def test_an_in_process_pytester_session_is_not_a_top_session_s2(heal):
+    files = {"tu/conftest.py": "pytest_plugins = ['pytester']\n",
+             "tu/test_meta.py": "def test_inner(pytester):\n    pytester.makepyfile('def test_i(): assert 0')\n"
+                                "    pytester.runpytest().assert_outcomes(failed=1)\n"}
+    r = heal.go({"unit": [["tu/test_meta.py", "tu/test_u.py"]]}, flake=["FLAKE"], files=files)
+    assert r.state == "green", (r, heal.said[-4:])
+    assert len(heal.sidecars("first")) == 1
+
+
+def test_narrowing_works_under_xdist(heal):
+    pytest.importorskip("xdist")
+    r = heal.go({"unit": [["-n", "2", "tu/test_u.py"]]}, flake=["FLAKE"])
+    assert r.state == "green", (r, heal.said[-4:])
+    assert heal.sidecars("rerun")[0]["items"] == [FLAKY]
+
+
+def test_two_stages_each_narrowed_to_its_own_failures(heal):
+    steps = {"a": [["tu/test_u.py"]], "b": [["tu/test_v.py", "tu/test_u.py::test_ok"]]}
+    entries = ({**heal.entry, "stage": "a"}, {**heal.entry, "stage": "b"})
+    r = heal.go(steps, stages=("a", "b"), red_ids=entries, flake=["FLAKE"])
+    assert r.state == "green" and r.retried == (FLAKY,)
+    assert [s["select"] for s in heal.sidecars("rerun")] == [[FLAKY], []]
