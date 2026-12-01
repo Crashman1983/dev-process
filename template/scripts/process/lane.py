@@ -100,8 +100,8 @@ def config(root: Path | None = None) -> dict:
     ConfigError propagates — a malformed configuration queues nothing."""
     root = root if root is not None else _root()
     if os.environ.get(POLICY_ENV):
-        # on the host of a remote run: the caller's test policy, never the clone's file
-        # (an untracked or excluded `testing.local.json` is not in the pushed tree)
+        # the wrapper on the host of a remote run: the caller's test policy (it equals the
+        # clone's file — the caller refuses any other; the command's env lacks this variable)
         try:
             raw = json.loads(Path(os.environ[POLICY_ENV]).read_text(encoding="utf-8")).get("config") or {}
         except (OSError, ValueError, AttributeError) as exc:
@@ -552,15 +552,45 @@ def _ssh_argv() -> list[str]:
     return shlex.split(os.environ.get(SSH_ENV) or DEFAULT_SSH)
 
 
+# The one process a remote run's wrapper is waiting for (a check, a preflight, `setup`,
+# the command): its stdin watcher kills that process's group when the caller goes away,
+# and only then exits and frees the host's lock. `gone`: no new process starts after.
+_LIVE: dict = {"lock": threading.Lock(), "gone": False, "proc": None}
+
+
+def _spawn(argv: list[str], *, cwd: Path | None = None, timeout: float | None = None,
+           capture: bool = False, env: dict | None = None) -> tuple[int, str]:
+    """Run `argv` in its own session, registered in `_LIVE`; on a timeout its whole group
+    is killed (exit 124). Returns (exit, output) — output only when `capture`."""
+    kw = {"start_new_session": True} if os.name != "nt" else {}
+    pipe = subprocess.PIPE if capture else None
+    with _LIVE["lock"]:
+        if _LIVE["gone"]:
+            os._exit(EX_TEMPFAIL)  # the watcher is ending this process; start nothing
+        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=pipe,
+                                stderr=subprocess.STDOUT if capture else None, **kw)
+        _LIVE["proc"] = proc
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process_git.kill_process_group(proc, grace_s=1.0)
+        with contextlib.suppress(OSError, ValueError, subprocess.TimeoutExpired):
+            proc.communicate(timeout=5.0)
+        return 124, f"timed out after {timeout:g} s"
+    except BaseException:
+        process_git.kill_process_group(proc, grace_s=1.0)
+        raise
+    finally:
+        with _LIVE["lock"]:
+            _LIVE["proc"] = None
+    return proc.returncode, (out or b"").decode("utf-8", "replace").strip()
+
+
 def _sh(cmd: str, *, cwd: Path | None = None, timeout: float = CHECK_TIMEOUT_S) -> tuple[int, str]:
     try:
-        r = subprocess.run(["sh", "-c", cmd], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
-                           text=True, errors="replace", timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return 124, f"timed out after {timeout:g} s"
+        return _spawn(["sh", "-c", cmd], cwd=cwd, timeout=timeout, capture=True)
     except OSError as exc:
         return 127, str(exc)
-    return r.returncode, (r.stdout + r.stderr).strip()
 
 
 def _probe(cmd: str) -> str:
@@ -650,10 +680,11 @@ def _run_id(root: Path) -> str:
 
 
 def _extract(data: bytes, dest: Path) -> str | None:
-    """Unpack the fetched tar into `dest`: regular files and directories with plain
-    relative names only (a link or an escaping name refuses the whole archive)."""
+    """Unpack the fetched archive (gzip: its CRC and length trailer refuse a stream cut
+    short, even at a member boundary) into `dest`: regular files and directories with
+    plain relative names only (a link or an escaping name refuses the whole archive)."""
     try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tar:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
             members = tar.getmembers()
             for m in members:
                 name = m.name.removeprefix("./")
@@ -672,71 +703,249 @@ def _extract(data: bytes, dest: Path) -> str | None:
                 if src is None:
                     return f"cannot read {m.name!r}"
                 target.write_bytes(src.read())
-    except (tarfile.TarError, OSError) as exc:
+    except (tarfile.TarError, OSError, EOFError, ValueError) as exc:
         return f"the archive cannot be read ({exc})"
     return None
 
 
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _manifest(rdir: Path) -> dict[str, str]:
+    """{archive path: sha256} of every file the run brings back (`art/`, `gitdir/`)."""
+    out = {}
+    for top in ("art", "gitdir"):
+        base = rdir / top
+        if base.is_dir():
+            for p in sorted(base.rglob("*")):
+                if p.is_file() and not p.is_symlink():
+                    out[p.relative_to(rdir).as_posix()] = _sha256(p)
+    return out
+
+
+def _verify(work: Path, run_id: str) -> tuple[dict | None, str | None]:
+    """The fetched run, checked before anything is installed or cleaned up: this run's
+    report, and exactly the files its manifest names, byte for byte. (report, None),
+    or (None, why it is not measured)."""
+    try:
+        report = json.loads((work / "report.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        report = None
+    if not isinstance(report, dict):
+        return None, "lost at run: no report"
+    if report.get("id") != run_id:
+        return None, "not measured: the report is not this run's"
+    manifest = report.get("manifest", None if report.get("state") == "ran" else {})
+    if not (isinstance(manifest, dict) and all(isinstance(k, str) and isinstance(v, str)
+                                               for k, v in manifest.items())):
+        return None, "lost at fetch: the report has no manifest"
+    got = _manifest(work)
+    if got != manifest:
+        missing = sorted(set(manifest) - set(got))
+        extra = sorted(set(got) - set(manifest))
+        changed = sorted(k for k in set(got) & set(manifest) if got[k] != manifest[k])
+        what = "; ".join(f"{label} {', '.join(names[:3])}" for label, names in
+                         (("missing", missing), ("not in the manifest", extra), ("changed", changed)) if names)
+        return None, f"lost at fetch: the archive does not match the run's manifest ({what})"
+    return report, None
+
+
+def _git_rc(root: Path, *args: str) -> int:
+    try:
+        return subprocess.run(["git", "-C", str(root), *args], capture_output=True,
+                              timeout=CHECK_TIMEOUT_S).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return -1
+
+
+def _link_below(root: Path, dest: Path) -> Path | None:
+    """The first symlink among `dest` and its parents below `root` (lstat; `root` itself
+    may well be reached through a link), or None."""
+    cur = root
+    for part in dest.relative_to(root).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return cur
+    return None
+
+
 def _install(root: Path, spec: dict, cfg: dict | None, got: Path) -> str | None:
-    """Install what the run brought back — all or nothing: every file is checked first
-    (declared, untracked and git-ignored here; git-dir files only `merge-suite/stages`
-    and `merge-suite/*.time`), then moved; the stages file is a union, under a lock."""
+    """Install what the run brought back — all or nothing. Every file is checked first
+    (declared; untracked and git-ignored here; no symlink on its way; git-dir files
+    only `merge-suite/stages` and `merge-suite/*.time`), then staged next to its
+    destination, then put in place with `os.replace` — a failure there rolls back what
+    was replaced. The stages file is a union, under a lock. Any OSError: the problem."""
+    try:
+        return _install_all(root, spec, cfg, got)
+    except OSError as exc:
+        return f"install failed ({exc})"
+
+
+def _install_all(root: Path, spec: dict, cfg: dict | None, got: Path) -> str | None:
     declared = _declared(spec, cfg)
     art, gitdir = got / "art", got / "gitdir"
-    files = sorted(p for p in art.rglob("*") if p.is_file()) if art.is_dir() else []
+    files = sorted(p for p in art.rglob("*") if p.is_file() or p.is_symlink()) if art.is_dir() else []
+    plan: list[tuple[Path, Path]] = []
     for p in files:
         rel = p.relative_to(art).as_posix()
         if p.is_symlink() or not _covered(rel, declared):
             return f"{rel} is no declared artifact"
-        tracked = subprocess.run(["git", "-C", str(root), "ls-files", "--error-unmatch", "--", rel],
-                                 capture_output=True).returncode == 0
-        ignored = subprocess.run(["git", "-C", str(root), "check-ignore", "-q", "--no-index", "--", rel],
-                                 capture_output=True).returncode == 0
-        if tracked or not ignored:
-            return f"{rel} would land on a {'tracked' if tracked else 'not ignored'} path"
-    marks = sorted(p for p in gitdir.rglob("*") if p.is_file()) if gitdir.is_dir() else []
+        dest = root / rel
+        link = _link_below(root, dest)
+        if link is not None:
+            return f"{rel} would land behind the symlink {link.relative_to(root).as_posix()}"
+        tracked = _git_rc(root, "ls-files", "--error-unmatch", "--", rel)
+        ignored = _git_rc(root, "check-ignore", "-q", "--no-index", "--", rel)
+        if tracked not in (0, 1) or ignored not in (0, 1):
+            return f"git cannot tell whether {rel} is tracked and ignored here"
+        if tracked == 0 or ignored == 1:
+            return f"{rel} would land on a {'tracked' if tracked == 0 else 'not ignored'} path"
+        if dest.is_dir():
+            return f"{rel} would land on a directory"
+        plan.append((p, dest))
+    marks = sorted(p for p in gitdir.rglob("*") if p.is_file() or p.is_symlink()) if gitdir.is_dir() else []
     for p in marks:
         rel = p.relative_to(gitdir).as_posix()
-        if not (rel == "merge-suite/stages" or (rel.startswith("merge-suite/") and rel.endswith(".time")
-                                                and rel.count("/") == 1)):
+        if p.is_symlink() or not (rel == "merge-suite/stages" or (
+                rel.startswith("merge-suite/") and rel.endswith(".time") and rel.count("/") == 1)):
             return f"git-dir file {rel} is not allowed"
-    for p in files:
-        dest = root / p.relative_to(art)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(p), str(dest))
-        os.utime(dest)  # fresh by the host's clock, so fresh here (plan A's freshness check)
+    local = None
     if marks:
-        local = Path(_git(root, "rev-parse", "--absolute-git-dir")) / "merge-suite"
-        local.mkdir(parents=True, exist_ok=True)
-        fcntl = _fcntl()
-        with open(local / ".lane-lock", "a+") as lock:
+        git_dir = _git(root, "rev-parse", "--absolute-git-dir")
+        if not git_dir:
+            return "git cannot name this checkout's git dir"
+        local = Path(git_dir) / "merge-suite"
+        if local.is_symlink():
+            return f"{local} is a symlink"
+    if not plan and not marks:
+        return None
+    lock = None
+    tag = f".lane-{os.getpid()}-{threading.get_ident()}"
+    staged: list[tuple[Path, Path]] = []
+    try:
+        if local is not None:
+            local.mkdir(parents=True, exist_ok=True)
+            lock = open(local / ".lane-lock", "a+")  # noqa: SIM115 — held over the whole install
+            fcntl = _fcntl()
             if fcntl is not None:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            for p in marks:
-                dest = local / p.name
-                if p.name == "stages":
-                    old = dest.read_text(encoding="utf-8").split() if dest.exists() else []
-                    new = [s for s in p.read_text(encoding="utf-8").split() if s not in old]
-                    process_git.atomic_write_text(dest, "".join(f"{s}\n" for s in [*old, *new]))
-                else:
-                    shutil.move(str(p), str(dest))
-                    os.utime(dest)
+        for src, dest in plan:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.parent / f".{dest.name}{tag}.tmp"
+            staged.append((tmp, dest))
+            shutil.copyfile(src, tmp)  # a fresh mtime by this host's clock (plan A's freshness check)
+        for p in marks:
+            dest = local / p.name
+            tmp = local / f".{p.name}{tag}.tmp"
+            staged.append((tmp, dest))
+            if p.name == "stages":
+                old = dest.read_text(encoding="utf-8").split() if dest.exists() else []
+                new = [s for s in p.read_text(encoding="utf-8").split() if s not in old]
+                tmp.write_text("".join(f"{s}\n" for s in [*old, *new]), encoding="utf-8")
+            else:
+                shutil.copyfile(p, tmp)
+        done: list[tuple[Path, Path | None]] = []
+        try:
+            for tmp, dest in staged:
+                backup = None
+                if dest.exists():
+                    backup = dest.parent / f".{dest.name}{tag}.bak"
+                    os.replace(dest, backup)
+                try:
+                    os.replace(tmp, dest)
+                except OSError:
+                    if backup is not None:
+                        os.replace(backup, dest)
+                    raise
+                done.append((dest, backup))
+        except OSError:
+            for dest, backup in reversed(done):
+                with contextlib.suppress(OSError):
+                    if backup is not None:
+                        os.replace(backup, dest)
+                    else:
+                        dest.unlink()
+            raise
+        for _dest, backup in done:
+            if backup is not None:
+                with contextlib.suppress(OSError):
+                    backup.unlink()
+    finally:
+        for tmp, _dest in staged:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+        if lock is not None:
+            lock.close()
     return None
 
 
-def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: float) -> int:
+def _refuse_abs(root: Path, cmd: list[str]) -> str | None:
+    """A word of `cmd` (or the value of a `--flag=value`) that names this checkout by
+    absolute path, also through a symlink: the host has another checkout."""
+    roots = {str(root), os.path.realpath(root)}
+    for a in cmd:
+        for v in (a, a.split("=", 1)[1] if "=" in a else ""):
+            if not os.path.isabs(v):
+                continue
+            for cand in (v, os.path.realpath(v)):
+                if any(cand == r or cand.startswith(r.rstrip(os.sep) + os.sep) for r in roots):
+                    return a
+    return None
+
+
+def _policy_config(root: Path, lane: str, host: str, settings: dict) -> tuple[dict, dict | None] | int:
+    """The test configuration the host's checkout will read: refused (75) unless the
+    local `testing.local.json` is exactly HEAD's (CR1 refute 1: an untracked, excluded
+    or skip-worktree configuration is not what the host sees — every reader there but
+    `lane.py` would select from another policy). Fails closed on a read or parse error."""
+    path = root / testing_config.CONFIG
+    head = _git(root, "rev-parse", "--verify", "-q", f"HEAD:{testing_config.CONFIG}")
+    try:
+        data = path.read_bytes() if path.exists() else None
+    except OSError as exc:
+        return _remote_abort(lane, host, f"refused: cannot read {testing_config.CONFIG} ({exc})", settings)
+    hint = f"commit it, or run here with {HERE_ENV}=1"
+    if data is None and head:
+        return _remote_abort(lane, host, f"refused: {testing_config.CONFIG} is missing here but in HEAD — "
+                             f"{hint}", settings)
+    if data is not None:
+        if not head:
+            return _remote_abort(lane, host, f"refused: {testing_config.CONFIG} is not committed — the "
+                                 f"host's checkout would have no test configuration; {hint}", settings)
+        try:
+            here = subprocess.run(["git", "-C", str(root), "hash-object", f"--path={testing_config.CONFIG}",
+                                   "--stdin"], input=data, capture_output=True, timeout=CHECK_TIMEOUT_S)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return _remote_abort(lane, host, f"refused: git hash-object failed ({exc})", settings)
+        if here.returncode != 0 or here.stdout.decode().strip() != head:
+            return _remote_abort(lane, host, f"refused: {testing_config.CONFIG} differs from HEAD — "
+                                 f"the host would test another policy; {hint}", settings)
+    try:
+        raw = json.loads(data) if data is not None else {}
+        return raw, testing_config.parse(raw)
+    except (ValueError, testing_config.ConfigError) as exc:
+        return _remote_abort(lane, host, f"refused: {testing_config.CONFIG}: {exc}", settings)
+
+
+def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: float, wait: float) -> int:
     """The caller's side of a remote run, inside its local hold: push, one streaming ssh
-    session, fetch. Returns the command's exit when measured, else 75 (`_remote_abort`)."""
+    session, a verified fetch, then the host's cleanup. Returns the command's exit when
+    measured, else 75 (`_remote_abort`), or 128+N when a signal N cancelled it."""
     lane, host, rroot = args.lane, spec["host"], spec["remote_root"]
     root = _root()
     if root is None:
         print("lane: a remote lane runs from inside a git checkout", file=sys.stderr)
         return 2
-    for a in cmd:
-        if a == str(root) or a.startswith(str(root) + os.sep):
-            print(f"lane: {a} is a local absolute path — the host has another checkout; "
-                  f"pass it relative to the working directory", file=sys.stderr)
-            return 2
+    bad = _refuse_abs(root, cmd)
+    if bad is not None:
+        print(f"lane: {bad} is a local absolute path — the host has another checkout; "
+              f"pass it relative to the working directory", file=sys.stderr)
+        return 2
     try:
         rel = Path.cwd().resolve().relative_to(root.resolve()).as_posix()
     except ValueError:
@@ -750,38 +959,47 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
     tree = _git(root, "rev-parse", "--verify", "HEAD^{tree}")
     if not sha or not tree:
         return _remote_abort(lane, host, "refused: git cannot name HEAD", settings)
+    got_cfg = _policy_config(root, lane, host, settings)
+    if isinstance(got_cfg, int):
+        return got_cfg
+    raw_cfg, cfg = got_cfg
     base = _default_branch(root)
     if base is None:
         print("lane: no local origin/<default> — the host's run has none either", file=sys.stderr)
-    cfg_path = root / testing_config.CONFIG
-    try:
-        raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
-    except (OSError, ValueError):
-        raw_cfg = {}
-    try:
-        cfg = testing_config.parse(raw_cfg)
-    except testing_config.ConfigError:
-        cfg = None
+    probes = {p: _probe(p) for p in spec.get("match_local") or []}
+    for p, out in probes.items():
+        if not out.startswith("0:"):
+            return _remote_abort(lane, host, f"refused: match_local `{p}` fails here ({out[:200]!r}) — "
+                                 "a probe that fails proves no match", settings)
     run_id = _run_id(root)
     policy = {"v": 1, "id": run_id, "lane": lane, "sha": sha, "tree": tree, "config": raw_cfg,
-              "match_local": {p: _probe(p) for p in spec.get("match_local") or []},
+              "match_local": probes,
               "env": {n: os.environ[n] for n in spec.get("env") or [] if n in os.environ}}
     url = f"{host}:{rroot}/repo.git"
     refs = [f"{sha}:refs/lane/{run_id}/head"] + ([f"{base[1]}:refs/lane/{run_id}/base"] if base else [])
     push_env = {**os.environ, "GIT_SSH_COMMAND": os.environ.get(SSH_ENV) or DEFAULT_SSH}
+    push_timeout = PUSH_TIMEOUT_S
+    if wait > 0:  # one deadline (R2 #8); an explicit --wait 0 is try-once and keeps the fixed cap
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return _remote_abort(lane, host, "busy: the wait budget was spent queueing here", settings)
+        push_timeout = min(PUSH_TIMEOUT_S, rem)
     try:
         pushed = subprocess.run(["git", "-C", str(root), "push", "-q", "--no-verify", url, *refs],
                                 env=push_env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                errors="replace", timeout=PUSH_TIMEOUT_S)
+                                errors="replace", timeout=push_timeout)
         push_problem = None if pushed.returncode == 0 else (pushed.stderr.strip().splitlines() or ["?"])[-1]
     except (OSError, subprocess.TimeoutExpired) as exc:
         push_problem = str(exc)
     if push_problem:
         return _remote_abort(lane, host, f"lost at push: {push_problem}", settings)
+    remaining = max(0.0, deadline - time.monotonic())
+    if wait > 0 and remaining <= 0:
+        # the pushed refs go with the host's prune (they carry the run's time)
+        return _remote_abort(lane, host, "busy: the wait budget ran out during the push", settings)
     q = shlex.quote
     rdir, clone = f"{rroot}/runs/{run_id}.lane", f"{rroot}/runs/{run_id}"
     blob = base64.b64encode(json.dumps(policy).encode("utf-8")).decode("ascii")
-    remaining = max(0.0, deadline - time.monotonic())
     label = args.label or " ".join(cmd)[:80]
     script = "; ".join([
         "set -e", f"cd {q(rroot)}", f"mkdir -p {q(rdir)}/art {q(rdir)}/gitdir",
@@ -793,8 +1011,9 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
         f"cd {q(rel)}",
         "exec env -u PROCESS_SUITE_ABORT -u PROCESS_LANE_HELD "
         f"{HERE_ENV}=1 {DIR_ENV}={q(rroot + '/lanes')} {POLICY_ENV}={q(rdir + '/policy.json')} "
-        f"python3 {q(clone + '/scripts/process/lane.py')} run --remote-dir {q(rdir)} --lane {q(lane)} "
-        f"--wait {remaining:.3f} --label {q(label)} -- {' '.join(q(a) for a in cmd)}",
+        f"python3 {q(clone + '/scripts/process/lane.py')} run --remote-dir={q(rdir)} --lane={q(lane)} "
+        f"--wait={remaining:.3f} --label={q(label)}" + (" --no-nice" if args.no_nice else "")
+        + f" -- {' '.join(q(a) for a in cmd)}",
     ])
     proc = subprocess.Popen([*_ssh_argv(), host, script], stdin=subprocess.PIPE, start_new_session=True)
     stopped: list[int] = []
@@ -806,40 +1025,44 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
         with contextlib.suppress(OSError):
             os.killpg(proc.pid, signal.SIGTERM)
 
-    for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)):
-        if sig is not None:
-            signal.signal(sig, _stop)
+    sigs = [s for s in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)) if s is not None]
+    previous = {s: signal.signal(s, _stop) for s in sigs}
     try:
         proc.wait()
     finally:
         with contextlib.suppress(OSError):
             proc.stdin.close()
-    fetch = "; ".join([f"cd {q(rroot)}", f"tar -C {q(rdir)} -cf - report.json art gitdir 2>/dev/null || true",
-                       f"rm -rf {q(clone)} {q(rdir)} >/dev/null 2>&1 || true",
-                       *[f"git -C repo.git update-ref -d refs/lane/{run_id}/{r} >/dev/null 2>&1 || true"
-                         for r in ("head", "base")]])
+        for s, handler in previous.items():
+            signal.signal(s, handler)
+    if stopped:
+        # cancelled: no fetch — the host's wrapper is still stopping; its prune cleans up
+        return 128 + stopped[0]
+    fetch = (f"cd {q(rdir)} || exit 3; test -f report.json || exit 3; "
+             "exec tar -czf - report.json art gitdir")
     try:
         fetched = subprocess.run([*_ssh_argv(), host, fetch], stdin=subprocess.DEVNULL, capture_output=True,
                                  timeout=FETCH_TIMEOUT_S)
-        data = fetched.stdout
-    except (OSError, subprocess.TimeoutExpired):
-        data = b""
-    if stopped:
-        return 128 + stopped[0]
-    common = _common_dir(root) or root
-    work = Path(tempfile.mkdtemp(prefix=f"fetch-{run_id}-", dir=_ensure(common / "process-lanes")))
+        fetch_rc, data = fetched.returncode, fetched.stdout
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        fetch_rc, data = -1, str(exc).encode()
+    if fetch_rc == 3:
+        return _remote_abort(lane, host, "lost at run: no report", settings)
+    if fetch_rc != 0:
+        why = data.decode("utf-8", "replace")[-200:] if fetch_rc == -1 else f"exit {fetch_rc}"
+        return _remote_abort(lane, host, f"lost at fetch ({why}) — the host keeps the run", settings)
     try:
-        problem = _extract(data, work) if data else "nothing came back"
-        report = None
-        if problem is None:
-            try:
-                report = json.loads((work / "report.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                report = None
-        if not isinstance(report, dict):
-            return _remote_abort(lane, host, f"lost at run: no report ({problem or 'missing'})", settings)
-        if report.get("id") != run_id:
-            return _remote_abort(lane, host, "not measured: the report is not this run's", settings)
+        common = _common_dir(root) or root
+        work = Path(tempfile.mkdtemp(prefix=f"fetch-{run_id}-", dir=_ensure(common / "process-lanes")))
+    except OSError as exc:
+        return _remote_abort(lane, host, f"not measured: {exc}", settings)
+    try:
+        problem = _extract(data, work)
+        if problem:
+            return _remote_abort(lane, host, f"lost at fetch: {problem}", settings)
+        report, problem = _verify(work, run_id)
+        if problem:
+            return _remote_abort(lane, host, problem, settings)
+        _cleanup(host, rroot, run_id)  # verified: the host's copy is no longer needed
         state = report.get("state")
         if state == "busy":
             give_up(lane, f"{lane}: remote {host} {report.get('holder') or 'busy'}", settings=settings)
@@ -852,15 +1075,30 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
         if isinstance(fp, str) and fp:
             print(f"lane: remote {host} lane={lane} fp={fp} id={run_id} "
                   f"busy_window={1 if report.get('busy_window') else 0}", file=sys.stderr, flush=True)
-        if state != "ran" or not isinstance(report.get("exit"), int):
+        if state != "ran" or type(report.get("exit")) is not int or not (isinstance(fp, str) and fp):
             return _remote_abort(lane, host, f"not measured: {report.get('reason') or state}", settings)
         problem = _install(root, spec, cfg, work)
         if problem:
             return _remote_abort(lane, host, f"not measured: {problem}", settings)
         _write_cache(root, lane, spec, fp, report.get("tools") or [])
         return report["exit"]
+    except OSError as exc:
+        return _remote_abort(lane, host, f"not measured: {exc}", settings)
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def _cleanup(host: str, rroot: str, run_id: str) -> None:
+    """Remove a fetched run's clone, control files and refs on the host. Best effort: a
+    failure changes no outcome (the host's prune removes what is left after a day)."""
+    q = shlex.quote
+    script = "; ".join([f"cd {q(rroot)}",
+                        f"rm -rf {q(f'runs/{run_id}')} {q(f'runs/{run_id}.lane')} >/dev/null 2>&1 || true",
+                        *[f"git -C repo.git update-ref -d refs/lane/{run_id}/{r} >/dev/null 2>&1 || true"
+                          for r in ("head", "base")]])
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        subprocess.run([*_ssh_argv(), host, script], stdin=subprocess.DEVNULL, capture_output=True,
+                       timeout=CHECK_TIMEOUT_S)
 
 
 def _ensure(path: Path) -> Path:
@@ -893,6 +1131,32 @@ def _prune(runs: Path, own: str) -> None:
                 for r in ("head", "base"):
                     subprocess.run(["git", "-C", str(runs.parent / "repo.git"), "update-ref", "-d",
                                     f"refs/lane/{run_id}/{r}"], capture_output=True)
+    _prune_refs(runs, now)
+
+
+def _prune_refs(runs: Path, now: float) -> None:
+    """Refs of runs that never got a run directory (lost at or right after the push):
+    older than a day by the time in their id, and no `<id>.lane` beside them."""
+    repo = runs.parent / "repo.git"
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "for-each-ref", "--format=%(refname)", "refs/lane/"],
+                           capture_output=True, text=True, timeout=CHECK_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    for ref in r.stdout.split():
+        parts = ref.split("/")
+        if len(parts) != 4:
+            continue
+        run_id = parts[2]
+        try:
+            stamp = _dt.datetime.strptime(run_id.split("-")[1], "%Y%m%d%H%M%S").replace(tzinfo=_dt.timezone.utc)
+        except (IndexError, ValueError):
+            continue
+        if now - stamp.timestamp() < PRUNE_AGE_S or (runs / f"{run_id}.lane").exists():
+            continue
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(["git", "-C", str(repo), "update-ref", "-d", ref], capture_output=True,
+                           timeout=CHECK_TIMEOUT_S)
 
 
 def _host_checks(root: Path, spec: dict, cfg: dict | None, policy: dict) -> str | None:
@@ -909,9 +1173,11 @@ def _host_checks(root: Path, spec: dict, cfg: dict | None, policy: dict) -> str 
             return f"require `{check}` exited {rc}"
     expected = policy.get("match_local") or {}
     for probe in spec.get("match_local") or []:
-        got = _probe(probe)
-        if got != expected.get(probe):
-            return f"match_local `{probe}`: host {got!r} ≠ gate host {expected.get(probe)!r}"
+        got, want = _probe(probe), expected.get(probe)
+        if not (isinstance(want, str) and want.startswith("0:")) or not got.startswith("0:"):
+            return f"match_local `{probe}` failed (host {got[:200]!r}, gate host {str(want)[:200]!r})"
+        if got != want:
+            return f"match_local `{probe}`: host {got!r} ≠ gate host {want!r}"
     if cfg:
         pre = [(cfg.get("preflight"), "preflight")] + [(s.get("preflight"), f"preflight of {s['name']}")
                                                          for s in cfg.get("stacks") or []]
@@ -919,17 +1185,15 @@ def _host_checks(root: Path, spec: dict, cfg: dict | None, policy: dict) -> str 
             if not argv:
                 continue
             try:
-                rc = subprocess.run(argv, cwd=root, stdin=subprocess.DEVNULL,
-                                    timeout=cfg.get("preflight_timeout", 600.0)).returncode
-            except (OSError, subprocess.TimeoutExpired) as exc:
+                rc, _ = _spawn(argv, cwd=root, timeout=cfg.get("preflight_timeout", 600.0))
+            except OSError as exc:
                 return f"{what} {shlex.join(argv)} cannot run ({exc})"
             if rc:
                 return f"{what} {shlex.join(argv)} exited {rc}"
     if spec.get("setup"):
         try:
-            rc = subprocess.run(spec["setup"], cwd=root, stdin=subprocess.DEVNULL,
-                                timeout=SETUP_TIMEOUT_S).returncode
-        except (OSError, subprocess.TimeoutExpired) as exc:
+            rc, _ = _spawn(spec["setup"], cwd=root, timeout=SETUP_TIMEOUT_S)
+        except OSError as exc:
             return f"setup {shlex.join(spec['setup'])} cannot run ({exc})"
         if rc:
             return f"setup {shlex.join(spec['setup'])} exited {rc}"
@@ -941,27 +1205,61 @@ def _tools(spec: dict) -> tuple[str, list]:
     return fingerprint(profile(spec), outputs), outputs
 
 
-def _collect(root: Path, spec: dict, cfg: dict | None, rdir: Path, since: float) -> None:
-    """Copy what this run wrote (mtime at or after its start, by this host's clock):
-    the declared artifacts and the merge suite's stage records."""
+def _below(root: Path, rel: str) -> list[Path]:
+    """The regular files at or under `root/rel`, never through a symlink (none on the
+    way from `root`, none followed below it)."""
+    top = root / rel
+    if _link_below(root, top) is not None:
+        return []
+    if top.is_file():
+        return [top]
+    found = []
+    if top.is_dir():
+        for d, dirs, names in os.walk(top, followlinks=False):
+            dirs[:] = [n for n in dirs if not os.path.islink(os.path.join(d, n))]
+            found += [Path(d) / n for n in names if not os.path.islink(os.path.join(d, n))
+                      and os.path.isfile(os.path.join(d, n))]
+    return sorted(found)
+
+
+def _candidates(root: Path, spec: dict, cfg: dict | None) -> dict[Path, str]:
+    """{file: archive path} of everything a run may bring back: the declared
+    artifacts, and the merge suite's stage records in the git dir."""
+    out = {}
     for rel in _declared(spec, cfg):
-        src = root / rel
-        found = [src] if src.is_file() else (sorted(p for p in src.rglob("*") if p.is_file())
-                                             if src.is_dir() else [])
-        for p in found:
-            if p.is_symlink() or p.stat().st_mtime < since:
-                continue
-            dest = rdir / "art" / p.relative_to(root)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(p, dest)
+        for p in _below(root, rel):
+            out[p] = "art/" + p.relative_to(root).as_posix()
     gitdir = _git(root, "rev-parse", "--absolute-git-dir")
     suite = Path(gitdir) / "merge-suite" if gitdir else None
-    if suite and suite.is_dir():
+    if suite is not None and suite.is_dir() and not suite.is_symlink():
         for p in suite.iterdir():
-            if (p.name == "stages" or p.name.endswith(".time")) and p.is_file() and p.stat().st_mtime >= since:
-                dest = rdir / "gitdir" / "merge-suite" / p.name
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(p, dest)
+            if (p.name == "stages" or p.name.endswith(".time")) and p.is_file() and not p.is_symlink():
+                out[p] = f"gitdir/merge-suite/{p.name}"
+    return out
+
+
+def _stat_key(p: Path) -> tuple | None:
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns
+
+
+def _snapshot(root: Path, spec: dict, cfg: dict | None) -> dict[Path, tuple | None]:
+    """Right before the command starts: what is already there, by stat."""
+    return {p: _stat_key(p) for p in _candidates(root, spec, cfg)}
+
+
+def _collect(root: Path, spec: dict, cfg: dict | None, rdir: Path, before: dict) -> None:
+    """Copy what this run wrote — new, or changed since `before` (CR1 Neon 4: no clock
+    window that sweeps in the checkout's own files)."""
+    for p, name in _candidates(root, spec, cfg).items():
+        if p in before and before[p] == _stat_key(p):
+            continue
+        dest = rdir / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(p, dest)
 
 
 def _here_remote(args, settings: dict, cmd: list[str]) -> int:
@@ -970,19 +1268,21 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
     rdir = Path(args.remote_dir)
     policy = json.loads((rdir / "policy.json").read_text(encoding="utf-8"))
     run_id = policy["id"]
-    child: list[subprocess.Popen] = []
 
     def report(**fields) -> None:
         process_git.atomic_write_json(rdir / "report.json", {"id": run_id, **fields})
 
     def _watch():
-        with contextlib.suppress(OSError, ValueError):
-            while sys.stdin.buffer.read(65536):
+        with contextlib.suppress(OSError):
+            while os.read(0, 65536):
                 pass
-        # the caller is gone (cut off, killed, interrupted): stop, free the lock, report nothing
-        if child and child[0].poll() is None:
-            process_git.kill_process_group(child[0], grace_s=2.0)
-        os._exit(EX_TEMPFAIL)
+        # the caller is gone (cut off, killed, interrupted): kill whatever runs (a check,
+        # setup, the command) with its group, then exit — only then is the lock free
+        with _LIVE["lock"]:
+            _LIVE["gone"] = True
+            if _LIVE["proc"] is not None:
+                process_git.kill_process_group(_LIVE["proc"], grace_s=2.0)
+            os._exit(EX_TEMPFAIL)
 
     threading.Thread(target=_watch, daemon=True).start()
     fcntl = _fcntl()
@@ -1026,14 +1326,15 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
             if problem:
                 report(state="env", reason=f"the host's environment: {problem}")
                 return EX_TEMPFAIL
-            since = time.time() - 1.0  # mtime granularity: a file written in the first second counts
-            popen_kw = {"start_new_session": True} if os.name != "nt" else {}
-            child.append(subprocess.Popen(niced(settings, lane, cmd), stdin=subprocess.DEVNULL, **popen_kw))
+            before = _snapshot(root, spec, cfg)
+            # the command's own lane calls read their checkout's configuration (it equals the
+            # policy: the caller refuses any other), never this run's policy file
+            env = {k: v for k, v in os.environ.items() if k != POLICY_ENV}
             try:
-                rc = child[0].wait()
-            except BaseException:
-                process_git.kill_process_group(child[0], grace_s=1.0)
-                raise
+                rc, _ = _spawn(cmd if args.no_nice else niced(settings, lane, cmd), env=env)
+            except OSError as exc:
+                report(state="env", reason=f"cannot start {shlex.join(cmd)} ({exc})")
+                return EX_TEMPFAIL
             problem = _measure(root, policy["sha"], policy["tree"])
             fp_after, _ = _tools(spec)
             if not problem and fp_after != fp:
@@ -1041,8 +1342,8 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
             if problem:
                 report(state="notmeasured", reason=f"after the run: {problem}", fp=fp, busy_window=window)
                 return EX_TEMPFAIL
-            _collect(root, spec, cfg, rdir, since)
-            report(state="ran", exit=rc, fp=fp, tools=outputs, busy_window=window)
+            _collect(root, spec, cfg, rdir, before)
+            report(state="ran", exit=rc, fp=fp, tools=outputs, busy_window=window, manifest=_manifest(rdir))
             return rc
     except LaneBusy as busy:
         report(state="busy", holder=str(busy).removeprefix(f"{lane}: "))
@@ -1075,7 +1376,7 @@ def cmd_run(args, settings: dict) -> int:
         with hold(args.lane, wait=wait, label=args.label or " ".join(cmd)[:80], settings=settings):
             if spec is not None:
                 # remote even under a pass-through hold: the host's lock is the heavy run's queue
-                return _run_remote(args, settings, cmd, spec, deadline)
+                return _run_remote(args, settings, cmd, spec, deadline, wait)
             for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)):
                 if sig is not None:
                     signal.signal(sig, _forward)
@@ -1107,6 +1408,24 @@ def cmd_status(_args, settings: dict) -> int:
     for lane in settings["lanes"]:
         print(describe(settings["dir"], lane, settings))
     return 0
+
+
+def _retry_on_lane(retry: list[str], lane: str) -> bool:
+    """Whether a `red_ids` retry argv runs `lane.py run --lane <lane> …` — parsed, not
+    any argv that mentions lane.py."""
+    for i, word in enumerate(retry):
+        if Path(word).name != "lane.py" or retry[i + 1:i + 2] != ["run"]:
+            continue
+        rest = retry[i + 2:]
+        for j, opt in enumerate(rest):
+            if opt == "--":
+                break
+            if opt == "--lane":
+                return rest[j + 1:j + 2] == [lane]
+            if opt.startswith("--lane="):
+                return opt.removeprefix("--lane=") == lane
+        return False
+    return False
 
 
 _PEEK = ("import fcntl,os,sys\n"
@@ -1148,9 +1467,10 @@ def cmd_doctor(args, settings: dict) -> int:
     line(rc == 0, f"ssh {host}" + ("" if rc == 0 else f" — {out[-200:]}"))
     if rc:
         return 1
-    rc, _ = ssh(f"git -C {q(rroot + '/repo.git')} rev-parse --is-bare-repository")
-    line(rc == 0, f"bare repo {rroot}/repo.git" + ("" if rc == 0 else
-         f" — missing: on the host, `git init --bare {rroot}/repo.git`"))
+    rc, out = ssh(f"git -C {q(rroot + '/repo.git')} rev-parse --is-bare-repository")
+    bare = rc == 0 and out.strip() == "true"
+    line(bare, f"bare repo {rroot}/repo.git" + ("" if bare else
+         f" — missing or not bare: on the host, `git init --bare {rroot}/repo.git`"))
     for label, check in GENERIC_REQUIRE:
         rc, out = ssh(check)
         line(rc == 0, label + ("" if rc == 0 else f" — {out[-200:] or rc}"))
@@ -1161,14 +1481,21 @@ def cmd_doctor(args, settings: dict) -> int:
     for probe in (*IMPLICIT_TOOLS, *(spec.get("tools") or [])):
         rc, out = ssh(probe)
         outputs.append([probe, f"{rc}:{out}"])
-        print(f"· tool `{probe}`: {out.splitlines()[0] if out else rc}")
+        if rc == 255:  # ssh itself failed: no output of the host's tool, nothing to cache
+            line(False, f"tool `{probe}` — ssh failed: {out[-200:]}")
+        else:
+            print(f"· tool `{probe}`: {out.splitlines()[0] if out else rc}")
     for probe in spec.get("match_local") or []:
         rc, out = ssh(probe)
         here = _probe(probe)
-        line(f"{rc}:{out}" == here, f"match_local `{probe}`" + ("" if f"{rc}:{out}" == here
-             else f" — host {rc}:{out!r} ≠ gate host {here!r}"))
-    rc, out = ssh(f"python3 -c {q(_PEEK)} {q(rroot + '/lanes/test-lane-' + lane + '.lock')}")
-    line(rc == 0, f"host lock of {lane}: {out or rc}")
+        ok = rc == 0 and here.startswith("0:") and f"{rc}:{out}" == here
+        line(ok, f"match_local `{probe}`" + ("" if ok else f" — host {rc}:{out!r}, gate host {here!r} "
+                                             "(both must exit 0 with equal output)"))
+    slots, _ = _slot_spec(settings, lane)
+    for slot in [None] if slots == 1 else range(slots):
+        name = f"test-lane-{lane}.lock" if slot is None else f"test-lane-{lane}-slot-{slot}.lock"
+        rc, out = ssh(f"python3 -c {q(_PEEK)} {q(rroot + '/lanes/' + name)}")
+        line(rc == 0, f"host lock of {lane}{'' if slot is None else f' slot {slot}'}: {out or rc}")
     if spec.get("busy_window"):
         rc, now = ssh("date +%H:%M")
         bw = spec["busy_window"]
@@ -1184,10 +1511,10 @@ def cmd_doctor(args, settings: dict) -> int:
         except testing_config.ConfigError:
             cfg = None
         for rel in spec.get("artifacts") or []:
-            tracked = subprocess.run(["git", "-C", str(root), "ls-files", "--error-unmatch", "--", rel],
-                                     capture_output=True).returncode == 0
-            ignored = subprocess.run(["git", "-C", str(root), "check-ignore", "-q", "--no-index", "--", rel],
-                                     capture_output=True).returncode == 0
+            tracked = _git_rc(root, "ls-files", "--error-unmatch", "--", rel) != 1
+            # `out/` in .gitignore matches the directory only: a fresh checkout has none yet
+            ignored = any(_git_rc(root, "check-ignore", "-q", "--no-index", "--", r) == 0
+                          for r in (rel, rel.rstrip("/") + "/"))
             line(not tracked and ignored, f"artifact {rel}" + ("" if not tracked and ignored else
                  " — must be untracked and git-ignored here"))
         if cfg and cfg.get("merge_suite") and "lane.py run" not in cfg["merge_suite"]:
@@ -1195,8 +1522,8 @@ def cmd_doctor(args, settings: dict) -> int:
                   "through it go to the host")
         for entry in (cfg or {}).get("red_ids") or []:
             retry = entry.get("retry")
-            if retry and "lane.py" not in " ".join(retry):
-                print(f"· hint: red_ids retry {shlex.join(retry)} does not run through `lane.py run` — "
+            if retry and not _retry_on_lane(retry, lane):
+                print(f"· hint: red_ids retry {shlex.join(retry)} does not run through `lane.py run --lane {lane}` — "
                       f"a heal would run on another host than the first run")
         if "PROCESS_TEST_WORKERS" not in (spec.get("env") or []):
             print("· hint: PROCESS_TEST_WORKERS is not in `env` — a repeat's halved worker count stays here")

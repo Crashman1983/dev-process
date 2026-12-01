@@ -316,8 +316,12 @@ code. A project supplies data; the template owns the sequence:
   `certificate_env`) run there, before the command. Output streams back,
   the exit passes through, declared `artifacts` and `red_ids` reports come
   back (ignored, untracked paths only), the merge suite's stage records too.
-  Only committed state travels (a dirty worktree is refused), only the
-  variables in `env` travel. Anything that keeps a run from being a
+  Only committed state travels (a dirty worktree is refused, and so is a
+  `testing.local.json` that is not exactly HEAD's — untracked, excluded or
+  skip-worktree: the host would test another policy), only the variables
+  in `env` travel. Artifacts come back all or nothing, checked against the
+  run's manifest; a transfer cut short is "lost at fetch" and the host keeps
+  the run for a day. Anything that keeps a run from being a
   measurement — the host busy, unreachable, a dropped connection, a failed
   check, a checkout moved or dirty after the run, tools changed during it —
   is exit 75 with a `lane-busy … remote <host> <reason>` abort line: never

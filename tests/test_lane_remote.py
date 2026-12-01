@@ -247,9 +247,15 @@ def test_lane_here_ignores_host(tmp_path):
     assert r.returncode == 0 and str(rig.home) not in r.stdout and not rig.calls()
 
 
-def test_absolute_report_path_refused(tmp_path):
+@pytest.mark.parametrize("form", ["flag", "bare", "resolved"])
+def test_absolute_report_path_refused(tmp_path, form):
+    """CR1 Neon 9: `--flag=<abs>` alone, a bare `<abs>`, and the resolved checkout path."""
     rig = Rig(tmp_path)
-    r = rig.run("pytest", f"--junitxml={rig.proj}/out/j.xml", str(rig.proj / "out/j.xml"))
+    link = tmp_path / "via-link"
+    link.symlink_to(rig.proj)
+    arg = {"flag": f"--junitxml={rig.proj}/out/j.xml", "bare": str(rig.proj / "out/j.xml"),
+           "resolved": f"--junitxml={rig.proj.resolve()}/out/j.xml"}[form]
+    r = rig.run("pytest", arg, cwd=link if form == "resolved" else None)
     assert r.returncode == 2 and "local absolute path" in r.stderr and not rig.calls()
 
 
@@ -297,14 +303,43 @@ def test_remote_certificate_env_var_refused(tmp_path):
     assert r.returncode == 75 and "PYTEST_ADDOPTS is set" in r.stderr, r.stderr
 
 
-def test_excluded_config_policy_reaches_vm(tmp_path):
-    """R2 #4: an untracked, excluded `testing.local.json` still governs the host."""
-    rig = Rig(tmp_path, cfg={"certificate_env": ["PYTEST_ADDOPTS"]}, host_env={"PYTEST_ADDOPTS": "-x"})
+def test_excluded_config_is_refused(tmp_path):
+    """CR1 refute 1 (supersedes R2 #4): an untracked, excluded `testing.local.json` is not in
+    the pushed tree — every reader on the host would see no configuration and select
+    nothing. Refused before anything is pushed."""
+    rig = Rig(tmp_path)
     _git(rig.proj, "rm", "-q", "--cached", "docs/process/testing.local.json")
     (rig.proj / ".git/info/exclude").write_text("docs/process/testing.local.json\n")
     rig.commit("untrack")
     r = rig.run(*_py("print('ran')"))
-    assert r.returncode == 75 and "PYTEST_ADDOPTS is set" in r.stderr, r.stderr
+    assert r.returncode == 75 and "ran" not in r.stdout, r.stderr
+    assert "refused: docs/process/testing.local.json is not committed" in r.stderr, r.stderr
+    assert not rig.calls()
+
+
+def test_untracked_config_false_green_refused(tmp_path):
+    """CR1 refute 1, the reviewer's repro: `test_select` on the host would find no
+    configuration and exit 0 where the local run is red."""
+    cfg = {"stacks": {"py": {"paths": ["**"], "runner": ["sh", "-c", "exit 1", "x", "{paths}"],
+                             "full": ["sh", "-c", "exit 1"]}}}
+    rig = Rig(tmp_path, cfg=cfg, ignore="out/\n.pytest_cache/\ndocs/process/testing.local.json\n")
+    assert _git(rig.proj, "ls-files", "docs/process/testing.local.json").stdout == ""
+    r = rig.run("python3", "scripts/process/test_select.py", "run", "--class", "merge")
+    assert r.returncode == 75, r.stderr
+
+
+def test_skip_worktree_config_change_is_refused(tmp_path):
+    """CR1 refute 1: a tracked configuration changed under skip-worktree — status is
+    clean, but the host would read another policy than this checkout."""
+    rig = Rig(tmp_path)
+    _git(rig.proj, "update-index", "--skip-worktree", "docs/process/testing.local.json")
+    rig.cfg["lanes"]["full"]["wait"] = 31
+    rig.write_cfg()
+    assert _git(rig.proj, "status", "--porcelain").stdout == ""
+    r = rig.run(*_py("print('ran')"))
+    assert r.returncode == 75 and "refused: docs/process/testing.local.json differs from HEAD" in r.stderr, \
+        r.stderr
+    assert not rig.calls()
 
 
 def test_remote_runs_project_preflight_on_host(tmp_path):
@@ -370,7 +405,8 @@ def test_remote_busy_gives_up_locally(tmp_path):
     abort = tmp_path / "abort"
     abort.write_text("")
     try:
-        r = rig.run(*_py("print('ran')"), wait=0.5, PROCESS_SUITE_ABORT=str(abort))
+        # budget enough for the push under load (CR1 Neon 7: a push past it is busy here)
+        r = rig.run(*_py("print('ran')"), wait=4, PROCESS_SUITE_ABORT=str(abort))
     finally:
         holder.kill()
         holder.wait()
@@ -380,21 +416,58 @@ def test_remote_busy_gives_up_locally(tmp_path):
     assert "host holder" in line
 
 
+def _hold_local_lock(rig, seconds):
+    """A local holder of `full` (this machine's queue), for `seconds`."""
+    env = {**rig.env(), "PROCESS_LANE_HERE": "1"}
+    proc = subprocess.Popen([sys.executable, str(PROC / "lane.py"), "run", "--lane", "full", "--label",
+                             "local holder", "--", "sleep", str(seconds)], cwd=rig.proj, env=env)
+    for _ in range(200):
+        if (rig.local_lanes / "test-lane-full.status").exists():
+            return proc
+        time.sleep(0.05)
+    proc.kill()
+    raise AssertionError("no local holder")
+
+
 def test_local_wait_consumes_vm_budget(tmp_path):
-    """One deadline: the budget left after the local wait is what the host waits."""
+    """One deadline: the budget left after the local wait is what the host waits
+    (CR1 Neon 11: a real local holder, so the subtraction is what is tested)."""
     rig = Rig(tmp_path)
     holder = _hold_host_lock(rig)
+    local = _hold_local_lock(rig, 1.5)
     try:
-        started = time.monotonic()
-        r = rig.run(*_py("print('ran')"), wait=2)
-        took = time.monotonic() - started
+        r = rig.run(*_py("print('ran')"), wait=3)
     finally:
+        local.wait()
         holder.kill()
         holder.wait()
-    assert r.returncode == 75 and took < 20, (took, r.stderr)
+    assert r.returncode == 75, r.stderr
     script = [c["command"] for c in rig.calls() if "--remote-dir" in c["command"]][0]
-    waited = float(script.split("--wait ")[1].split()[0])
-    assert waited <= 2.0
+    waited = float(script.split("--wait")[1].split()[0].lstrip("="))
+    assert waited < 2.0, waited
+
+
+def test_deadline_spent_locally_runs_nothing_remote(tmp_path):
+    """CR1 Neon 7: the local wait used the whole budget — 75 before anything is pushed."""
+    rig = Rig(tmp_path)
+    local = _hold_local_lock(rig, 2.5)
+    try:
+        r = rig.run(*_py("print('ran')"), wait=1)
+    finally:
+        local.wait()
+    assert r.returncode == 75 and "ran" not in r.stdout, r.stderr
+    assert not [c for c in rig.calls() if "--remote-dir" in c["command"]]
+
+
+def test_slow_push_is_capped_by_the_deadline(tmp_path):
+    """CR1 Neon 7: the push's timeout is the remaining budget, not a fixed 300 s."""
+    rig = Rig(tmp_path)
+    started = time.monotonic()
+    r = rig.run(*_py("print('ran')"), wait=1.5, FAKESSH_PUSH_DELAY="20")
+    took = time.monotonic() - started
+    assert r.returncode == 75 and "lost at push" in r.stderr, r.stderr
+    assert took < 12, took
+    assert not [c for c in rig.calls() if "--remote-dir" in c["command"]]
 
 
 def test_dropped_connection_aborts(tmp_path):
@@ -518,23 +591,25 @@ def test_invalid_member_installs_nothing(tmp_path):
     assert not (rig.proj / "out").exists()
 
 
+_UNION = ("import sys; sys.path.insert(0, sys.argv[1]); import importlib.util, pathlib\n"
+          "spec = importlib.util.spec_from_file_location('l', sys.argv[1] + '/lane.py')\n"
+          "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+          "root, got = pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])\n"
+          "for i in range(20):\n"
+          "    g = got / str(i); (g / 'gitdir/merge-suite').mkdir(parents=True)\n"
+          "    (g / 'gitdir/merge-suite/stages').write_text(sys.argv[4] + str(i) + '\\n')\n"
+          "    assert m._install(root, {}, None, g) is None\n")
+
+
 def test_parallel_stage_invocations_union(tmp_path):
-    """Two invocations in one attempt: both stages survive, under the lock."""
-    mod = _lane_mod()
+    """Two invocations in one attempt, at the same time (CR1 Neon 11): every stage
+    either wrote survives — the union is taken under the lock."""
     rig = Rig(tmp_path)
-    spec = {"host": HOST, "remote_root": str(rig.rroot)}
-    for stage in ("unit", "e2e"):
-        got = tmp_path / f"got-{stage}"
-        (got / "gitdir/merge-suite").mkdir(parents=True)
-        (got / "gitdir/merge-suite/stages").write_text(f"{stage}\n")
-        (got / f"gitdir/merge-suite/{stage}.time").write_text("1")
-        cwd = os.getcwd()
-        os.chdir(rig.proj)
-        try:
-            assert mod._install(rig.proj, spec, None, got) is None
-        finally:
-            os.chdir(cwd)
-    assert (rig.proj / ".git/merge-suite/stages").read_text().split() == ["unit", "e2e"]
+    procs = [subprocess.Popen([sys.executable, "-c", _UNION, str(PROC), str(rig.proj), str(tmp_path / f"g-{s}"),
+                               s], cwd=rig.proj) for s in ("unit", "e2e")]
+    assert [p.wait(timeout=60) for p in procs] == [0, 0]
+    got = set((rig.proj / ".git/merge-suite/stages").read_text().split())
+    assert got == {f"{s}{i}" for s in ("unit", "e2e") for i in range(20)}
 
 
 def test_stale_red_ids_not_copied(tmp_path):
@@ -641,6 +716,12 @@ def test_evidence_suffix_follows_the_cache(tmp_path):
     assert rig.run("true").returncode == 0
     fp = rig.cache()["fp"]
     assert mod.evidence_suffix(rig.proj) == f"\nlanes=full@{HOST}:{fp}"
+    for key, value in (("host", "otherhost"), ("remote_root", "/srv/other")):
+        saved = rig.cfg["lanes"]["full"][key]
+        rig.cfg["lanes"]["full"][key] = value  # CR1 Neon 11: another host or root misses too
+        rig.write_cfg()
+        assert mod.evidence_suffix(rig.proj) is None, key
+        rig.cfg["lanes"]["full"][key] = saved
     rig.cfg["lanes"]["full"]["require"] = ["true"]  # another profile: the cache is not this lane's
     rig.write_cfg()
     assert mod.evidence_suffix(rig.proj) is None
@@ -750,3 +831,277 @@ def test_remote_rerun_with_changed_fp_is_visible(tmp_path):
     rerun = rig.run("python3", "flaky.py", "tests/test_x.py::test_flaky[a b]")
     assert first.returncode == 1 and rerun.returncode == 0
     assert _summary(first.stderr)[0].split()[4] != _summary(rerun.stderr)[0].split()[4]
+
+
+# ------------------------------------------------------------------ code review round 1
+
+def test_green_run_leaves_no_interpreter_noise(tmp_path):
+    """CR1 watcher nit: the stdin watcher reads with `os.read`, so the host's interpreter
+    shuts down cleanly (no "Fatal Python error" about a busy buffered stdin)."""
+    rig = Rig(tmp_path)
+    r = rig.run(*_py("print('ok')"))
+    assert r.returncode == 0 and "Fatal Python error" not in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("cut", ["200", "200:0"])
+def test_incomplete_transfer_installs_nothing(tmp_path, cut):
+    """CR1 refute 3 / Neon 1: a fetch cut short (ssh 255, or a clean exit with a short
+    stream) is "lost at fetch": 75, nothing installed, no fingerprint cached, and the
+    host keeps the run's files (cleanup only after a verified fetch)."""
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    r = rig.run("sh", "-c", "mkdir -p out && echo junit > out/junit.xml && exit 1", FAKESSH_CUT=cut)
+    assert r.returncode == 75 and "lost at fetch" in r.stderr, r.stderr
+    assert not (rig.proj / "out").exists() and rig.cache() is None
+    assert rig.runs_left() and rig.lane_refs()
+
+
+def test_lost_fetch_leaves_no_stamp_and_a_retry_measures(tmp_path):
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    assert rig.run("true", FAKESSH_CUT="200").returncode == 75
+    r = rig.run("sh", "-c", "mkdir -p out && echo junit > out/junit.xml")
+    assert r.returncode == 0, r.stderr
+    assert (rig.proj / "out/junit.xml").read_text() == "junit\n" and rig.cache() is not None
+
+
+def test_report_with_foreign_id_is_not_measured(tmp_path):
+    rig = Rig(tmp_path)
+    tamper = ("python3 -c \"import json, glob; p = glob.glob('" + str(rig.rroot) + "/runs/*.lane/report.json')[0];"
+              " d = json.load(open(p)); d['id'] = 'someone-else'; json.dump(d, open(p, 'w'))\"")
+    r = rig.run(*_py("print('ran')"), FAKESSH_AFTER=tamper)
+    assert r.returncode == 75 and "the report is not this run's" in r.stderr, r.stderr
+    assert rig.cache() is None
+
+
+def test_file_outside_the_manifest_installs_nothing(tmp_path):
+    """CR1 refute 3: the manifest names every file of the run; one more is refused."""
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    plant = f"mkdir -p {rig.rroot}/runs/x && for d in {rig.rroot}/runs/*.lane; do echo y > $d/art/out/extra; done"
+    r = rig.run("sh", "-c", "mkdir -p out && echo a > out/a", FAKESSH_AFTER=plant)
+    assert r.returncode == 75 and "manifest" in r.stderr, r.stderr
+    assert not (rig.proj / "out").exists()
+
+
+@pytest.mark.parametrize("report", [
+    {"state": "ran", "exit": True, "fp": "f" * 16},
+    {"state": "ran", "exit": 0, "fp": ""},
+    {"state": "ran", "exit": 0},
+    {"state": "done", "exit": 0, "fp": "f" * 16},
+])
+def test_malformed_report_is_not_measured(tmp_path, report):
+    """CR1 Neon 6: `exit` an int (not a bool), `fp` a non-empty string, state `ran`."""
+    rig = Rig(tmp_path)
+    tamper = ("python3 -c \"import json, glob; p = glob.glob('" + str(rig.rroot) + "/runs/*.lane/report.json')[0];"
+              f" d = json.load(open(p)); d.update({report!r}); [d.pop(k) for k in ('fp',) if k not in {report!r}];"
+              " json.dump(d, open(p, 'w'))\"")
+    r = rig.run("true", FAKESSH_AFTER=tamper)
+    assert r.returncode == 75, r.stderr
+    assert rig.cache() is None
+
+
+def test_artifact_path_escape_rejected(tmp_path):
+    """T6 / CR1 Neon 11: `_extract` refuses `..`, absolute names and links, and writes
+    nothing outside its destination."""
+    import io
+    import tarfile
+    mod = _lane_mod()
+
+    def archive(*members):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for name, kind in members:
+                info = tarfile.TarInfo(name)
+                if kind == "link":
+                    info.type, info.linkname = tarfile.SYMTYPE, "/etc/passwd"
+                    tar.addfile(info)
+                else:
+                    info.size = 1
+                    tar.addfile(info, io.BytesIO(b"x"))
+        return buf.getvalue()
+
+    for bad in (("../escape", "file"), ("/abs/escape", "file"), ("art/out/l", "link"),
+                ("art/../../escape", "file")):
+        dest = tmp_path / "dest"
+        dest.mkdir()
+        assert mod._extract(archive(("report.json", "file"), bad), dest) is not None, bad
+        assert not (tmp_path / "escape").exists() and not list(dest.rglob("l"))
+        shutil.rmtree(dest)
+
+
+def test_install_failure_is_75_and_installs_nothing(tmp_path):
+    """CR1 refute 2: one destination cannot be written — 75 "not measured", and the
+    other artifact is not installed either (all or nothing)."""
+    if os.geteuid() == 0:
+        pytest.skip("root writes anywhere")
+    rig = Rig(tmp_path, lane={"artifacts": ["out", "res"]}, ignore="out/\nres/\n")
+    (rig.proj / "res").mkdir()
+    os.chmod(rig.proj / "res", 0o555)
+    try:
+        r = rig.run("sh", "-c", "mkdir -p out res && echo a > out/a.txt && echo b > res/b.txt")
+    finally:
+        os.chmod(rig.proj / "res", 0o755)
+    assert r.returncode == 75 and "not measured" in r.stderr, r.stderr
+    assert not (rig.proj / "out/a.txt").exists() and not (rig.proj / "res/b.txt").exists()
+    assert rig.cache() is None
+
+
+def test_install_rolls_back_when_a_replace_fails(tmp_path, monkeypatch):
+    mod = _lane_mod()
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    (rig.proj / "out").mkdir()
+    (rig.proj / "out/a").write_text("old a\n")
+    got = tmp_path / "got"
+    (got / "art/out").mkdir(parents=True)
+    (got / "art/out/a").write_text("new a\n")
+    (got / "art/out/b").write_text("new b\n")
+    real, calls = os.replace, []
+
+    def flaky(src, dst):
+        calls.append(dst)
+        if str(dst).endswith("out/b"):
+            raise OSError("disk full")
+        return real(src, dst)
+
+    monkeypatch.setattr(mod.os, "replace", flaky)
+    problem = mod._install(rig.proj, rig.cfg["lanes"]["full"], None, got)
+    monkeypatch.undo()
+    assert problem and "disk full" in problem
+    assert (rig.proj / "out/a").read_text() == "old a\n" and not (rig.proj / "out/b").exists()
+    assert sorted(p.name for p in (rig.proj / "out").iterdir()) == ["a"]
+
+
+def test_install_refuses_symlinked_destination(tmp_path):
+    """CR1 Neon 3: an ignored local symlink must not carry an artifact out of the checkout."""
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]}, ignore="out\n")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (rig.proj / "out").symlink_to(elsewhere)
+    r = rig.run("sh", "-c", "rm -f out && mkdir -p out && echo a > out/a.txt")
+    assert r.returncode == 75 and "symlink" in r.stderr, r.stderr
+    assert not list(elsewhere.iterdir())
+
+
+def test_collect_does_not_follow_symlinks(tmp_path):
+    """CR1 Neon 3: a declared artifact that is a symlink on the host brings nothing back."""
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]}, ignore="out\n")
+    secret = tmp_path / "hostdir"
+    secret.mkdir()
+    (secret / "secret.txt").write_text("host only\n")
+    r = rig.run("ln", "-s", str(secret), "out")
+    assert r.returncode == 0, r.stderr
+    assert not (rig.proj / "out").exists()
+
+
+def test_tracked_placeholder_in_artifact_dir_not_collected(tmp_path):
+    """CR1 Neon 4: only what the run wrote comes back — not a tracked file the checkout
+    wrote a moment before."""
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]}, ignore="out/*\n!out/.gitkeep\n")
+    (rig.proj / "out").mkdir()
+    (rig.proj / "out/.gitkeep").write_text("")
+    rig.commit("keep out/")
+    r = rig.run("sh", "-c", "echo cov > out/cov.xml")
+    assert r.returncode == 0, r.stderr
+    assert (rig.proj / "out/cov.xml").read_text() == "cov\n"
+
+
+def test_match_local_failing_on_both_hosts_is_refused(tmp_path):
+    """CR1 Neon 10: an equal failure is no match — both probes must exit 0."""
+    rig = Rig(tmp_path, lane={"match_local": ["exit 3"]})
+    r = rig.run(*_py("print('ran')"))
+    assert r.returncode == 75 and "ran" not in r.stdout and "match_local" in r.stderr, r.stderr
+
+
+def _pid_dead(pid: int) -> bool:
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0]
+    except OSError:
+        return True
+    return state in ("Z", "X")
+
+
+def _wait_for(cond, seconds=15.0):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.1)
+    return cond()
+
+
+def test_cancel_during_setup_frees_lock(tmp_path):
+    """CR1 Neon 2 (R2 #8): the caller goes away while `setup` runs — setup is killed
+    with its group, and only then is the host's lock free."""
+    pidfile = tmp_path / "setup.pid"
+    setup = ["python3", "-c", f"import os, time; open({str(pidfile)!r}, 'w').write(str(os.getpid()));"
+             "print('setup-started', flush=True); time.sleep(60)"]
+    rig = Rig(tmp_path, lane={"setup": setup})
+    r = rig.run(*_py("print('ran')"), FAKESSH_DROP="setup-started")
+    assert r.returncode == 75 and "ran" not in r.stdout, r.stderr
+    pid = int(pidfile.read_text())
+    assert _wait_for(lambda: _host_lock_free(rig) is True)
+    assert _pid_dead(pid)
+
+
+def test_cancel_through_callers_process_group(tmp_path):
+    """T5: Ctrl-C reaches the caller's whole process group (e.g. `test_select.run`):
+    the caller exits by the signal without fetching, the host's command dies, the lock frees."""
+    pidfile = tmp_path / "cmd.pid"
+    rig = Rig(tmp_path)
+    code = f"import os, time; open({str(pidfile)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
+    proc = subprocess.Popen(rig.lane_argv("python3", "-c", code), cwd=rig.proj, env=rig.env(),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        assert _wait_for(pidfile.exists)
+        os.killpg(proc.pid, signal.SIGINT)
+        assert proc.wait(timeout=30) == 128 + signal.SIGINT
+    finally:
+        proc.kill()
+    pid = int(pidfile.read_text())
+    assert _wait_for(lambda: _host_lock_free(rig) is True)
+    assert _wait_for(lambda: _pid_dead(pid))
+    assert not [c for c in rig.calls() if "tar " in c["command"]]  # no fetch after a cancel
+
+
+def test_no_nice_and_dash_label_reach_the_host(tmp_path):
+    """CR1 Neon 13."""
+    rig = Rig(tmp_path)
+    argv = [sys.executable, str(rig.proj / "scripts/process/lane.py"), "run", "--lane", "full", "--no-nice",
+            "--label=-v2", "--", "python3", "-c", "import os; print('nice', os.nice(0))"]
+    r = subprocess.run(argv, cwd=rig.proj, env=rig.env(), capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    assert f"nice {os.nice(0)}" in r.stdout
+    script = [c["command"] for c in rig.calls() if "--remote-dir" in c["command"]][0]
+    assert "--no-nice" in script
+
+
+def test_policy_env_does_not_reach_the_command(tmp_path):
+    """CR1 Neon 14: the command's own lane calls read their checkout's configuration."""
+    rig = Rig(tmp_path)
+    r = rig.run(*_py("import os; print('policy=' + str(os.environ.get('PROCESS_LANE_POLICY')))"))
+    assert r.returncode == 0 and "policy=None" in r.stdout, r.stdout + r.stderr
+
+
+def test_doctor_accepts_dir_ignore_rule_for_missing_artifact_dir(tmp_path):
+    """CR1 Neon 5: `out/` in .gitignore, no `out` yet — that is ignored."""
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    r = rig.doctor()
+    assert r.returncode == 0 and "✓ artifact out" in r.stdout, r.stdout
+
+
+def test_doctor_refuses_non_bare_repo(tmp_path):
+    rig = Rig(tmp_path)
+    shutil.rmtree(rig.rroot / "repo.git")
+    _git(tmp_path, "init", "-q", str(rig.rroot / "repo.git"))
+    r = rig.doctor()
+    assert r.returncode == 1 and "✗ bare repo" in r.stdout, r.stdout
+
+
+def test_doctor_retry_check_names_lane():
+    """CR1 Neon 5/11: a retry runs through `lane.py run --lane <this lane>`, parsed —
+    not any argv that mentions lane.py."""
+    mod = _lane_mod()
+    ok = ["python3", "scripts/process/lane.py", "run", "--lane", "full", "--", "pytest", "{ids}"]
+    assert mod._retry_on_lane(ok, "full")
+    assert mod._retry_on_lane(["python3", "scripts/process/lane.py", "run", "--lane=full", "--", "x"], "full")
+    assert not mod._retry_on_lane(["pytest", "tests/test_lane.py"], "full")
+    assert not mod._retry_on_lane(["python3", "scripts/process/lane.py", "run", "--lane", "scoped", "--", "x"],
+                                  "full")
