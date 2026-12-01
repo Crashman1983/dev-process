@@ -54,7 +54,6 @@ CI. Stdlib only.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -71,6 +70,7 @@ from process_git import fork_point, git_environment, git_ignored, path_matches  
 import check_kernel as _kernel_gate  # noqa: E402
 import check_review as _review_gate  # noqa: E402
 import gate_invoke as _launch  # noqa: E402  (one owner for "how to start the runner")
+import ui_evidence as _ui  # noqa: E402  (one owner of UI evidence: pairs, void, visibility)
 
 CHECKLIST = "docs/process/review-checklist.md"
 # the project's own review dimensions (stack, domain) — owned by the project, carried here
@@ -1361,50 +1361,37 @@ def build(root: Path, base: str | None, plan_filter: str | None = None,
     return "\n".join(out)
 
 
-IMAGE_RE = re.compile(r"\.(png|jpe?g|webp|gif)$", re.IGNORECASE)
-EVIDENCE_DIR = ".process-work/reviews"
-# screenshots of states that are no evidence (a loading placeholder, an empty
-# shell): an evidence image byte-identical to one of them is void
-VOID_DIR = "docs/process/void-evidence"
-PAIR_SIDE = re.compile(r"^(before|after)-(.+)$")
+# Who judges the pixels of a visible pair (v2.118 T4, measured): "reviewer" — the
+# cross-model reviewer opens the images; "refute" — the Claude-family refuter does,
+# and the cross-model pass covers the code only (refute.md, When table).
+VISUAL_ROUTE = "refute"
 
 
-def _void_evidence(root: Path, imgs: list[Path]) -> list[str]:
-    """Evidence that proves nothing, named: a before/after pair whose two
-    images are byte-identical (nothing changed on screen — or both show the
-    same loading state), other images identical under different names (the
-    harness rendered the wrong thing), and images identical to a known void
-    state under `docs/process/void-evidence/`."""
-    def digest(f: Path) -> str:
-        return hashlib.sha256(f.read_bytes()).hexdigest()
-    void_dir = root / VOID_DIR
-    known = {digest(f): f.name for f in sorted(void_dir.glob("*")) if f.is_file() and IMAGE_RE.search(f.name)} \
-        if void_dir.is_dir() else {}
-    by_hash: dict[str, list[Path]] = {}
-    out: list[str] = []
-    for f in imgs:
-        h = digest(f)
-        by_hash.setdefault(h, []).append(f)
-        if h in known:
-            out.append(f"- VOID: `{f.relative_to(root)}` is the known void state `{known[h]}` ({VOID_DIR}/)")
-    for same in by_hash.values():
-        if len(same) < 2:
-            continue
+def _visual_block(root: Path, dirs: list[Path]) -> list[str]:
+    """One VISUAL line per pair whose pixels changed (ui_evidence.verdict), headed
+    by the route's owner. An invisible pair gets its INVISIBLE line elsewhere."""
+    rows: list[str] = []
+    for d in dirs:
         sides: dict[str, dict[str, Path]] = {}
-        for f in same:
-            m = PAIR_SIDE.match(f.stem)
-            if m:
-                sides.setdefault(m.group(2), {})[m.group(1)] = f
-        paired = {f for pair in sides.values() if len(pair) == 2 for f in pair.values()}
+        for f in sorted(d.iterdir()):
+            key = _ui.pair_key(f.name) if f.is_file() else None
+            if key:
+                sides.setdefault(key[1], {})[key[0]] = f
         for rest, pair in sorted(sides.items()):
-            if len(pair) == 2:
-                out.append(f"- VOID: pair `{rest}` — `{pair['before'].relative_to(root)}` and "
-                           f"`{pair['after'].relative_to(root)}` are byte-identical")
-        others = [f for f in same if f not in paired]
-        if len(others) > 1:
-            out.append("- VOID: byte-identical under different names: "
-                       + ", ".join(f"`{f.relative_to(root)}`" for f in others))
-    return out
+            b, a = pair.get("before"), pair.get("after")
+            v = _ui.verdict(b.read_bytes() if b else None, a.read_bytes() if a else None)
+            if not v["visible"]:
+                continue
+            shown = " and ".join(f"`{p.relative_to(root)}`" for p in (a, b) if p)
+            rows.append(f"- VISUAL: open {shown}, state in one sentence what the AFTER shows"
+                        + ("" if v["measured"] else f" (not measured: {v['reason']})"))
+    if not rows:
+        return []
+    head = ("VISUAL CHECK — for the Claude-family refuter; the cross-model pass covers the "
+            "code only (`refute.md`, When table: one `VISUAL <rest>: <what it shows>` line "
+            "per pair, at every tier from 2):") if VISUAL_ROUTE == "refute" else \
+        "VISUAL — open each pair and say what the AFTER shows; judge it against the plan:"
+    return [head, *rows]
 
 
 def _ui_evidence(root: Path, base_ref: str | None, plans: list[Path]) -> str:
@@ -1415,30 +1402,40 @@ def _ui_evidence(root: Path, base_ref: str | None, plans: list[Path]) -> str:
     picture beside the spec — listing the paths is what makes that judgment
     possible instead of skipped."""
     lines: list[str] = []
-    pairs = 0
-    for plan in plans:
-        stem = plan.parent.name if plan.name == "plan.md" else plan.stem
-        slug = re.sub(r"^\d{4}-\d{2}-\d{2}-", "", stem)
-        for cand in (root / EVIDENCE_DIR / slug, root / EVIDENCE_DIR / stem):
-            if cand.is_dir():
-                imgs = sorted(p for p in cand.rglob("*") if p.is_file() and IMAGE_RE.search(p.name))
-                if imgs:
-                    lines.append(f"Evidence for `{_shown(plan.name)}` in `{cand.relative_to(root)}/`:")
-                    lines += [f"- {p.relative_to(root)}" for p in imgs]
-                    pairs += len(imgs)
-                    void = _void_evidence(root, imgs)
-                    if void:
-                        lines.append("**Void evidence — these prove nothing; a UI story resting on "
-                                     "them is not done (DoD D8), a pass on them is a finding:**")
-                        lines += void
-                break
-    changed: list[str] = []
+    dirs: list[Path] = []
+    entries = []
     if base_ref:
         # -z through the owner: a quoted non-ASCII name sends the reviewer
         # to a path that does not exist
         entries = _review_gate.name_status(_review_gate._git_bytes(root, "diff", "--name-status", "-z",
                                                                    f"{base_ref}...HEAD")) or []
-        changed += [f"- {letter} {_shown(path)}" for letter, _source, path in entries if IMAGE_RE.search(path)]
+    found: list[tuple[str, Path]] = [(_shown(plan.name), cand) for plan in plans
+                                     for cand in _ui.evidence_dirs(root, plan)]
+    if not plans:
+        # a planless review: the pairs this range adds under reviews/<branch-leaf>/
+        added = {(root / path).parent for letter, _source, path in entries
+                 if letter[0] in "AMR" and path.startswith(_ui.EVIDENCE_DIR + "/")
+                 and _ui.IMAGE_RE.search(path)}
+        found = [("this change", d) for d in sorted(added) if d.is_dir()]
+    for label, cand in found:
+        imgs = sorted(p for p in cand.rglob("*") if p.is_file() and _ui.IMAGE_RE.search(p.name))
+        if not imgs:
+            continue
+        dirs.append(cand)
+        lines.append(f"Evidence for `{label}` in `{cand.relative_to(root)}/`:")
+        lines += [f"- {p.relative_to(root)}" for p in imgs]
+        found_lines = _ui.void_findings(root, imgs)
+        void = [v for v in found_lines if v.startswith("- VOID")]
+        invisible = [v for v in found_lines if v.startswith("- INVISIBLE")]
+        if void:
+            lines.append("**Void evidence — these prove nothing; a UI story resting on "
+                         "them is not done (DoD D8), a pass on them is a finding:**")
+            lines += void
+        if invisible:
+            lines.append("**No pixel changed — a finding when the plan promises a visible change:**")
+            lines += invisible
+    lines += _visual_block(root, dirs)
+    changed = [f"- {letter} {_shown(path)}" for letter, _source, path in entries if _ui.IMAGE_RE.search(path)]
     if changed:
         lines.append(f"Images added/modified/deleted by the diff ({len(changed)}):")
         lines += changed[:60]

@@ -481,7 +481,7 @@ def test_bundle_lists_evidence_pair_and_changed_images(render, tmp_path):
     assert "against the spec's intent" in r.stdout
 
 
-def test_bundle_names_identical_and_placeholder_evidence_as_void(render, tmp_path):
+def test_identical_pair_reads_invisible_not_void(render, tmp_path):
     # both images of a pair showed only the loading state
     out = render(tmp_path, {"project_name": "d", "modules": {}})
     _seed_repo(out)
@@ -500,10 +500,93 @@ def test_bundle_names_identical_and_placeholder_evidence_as_void(render, tmp_pat
     _git(out, "commit", "-q", "-m", "feat: panel with evidence")
     t = _run(out, "--base", "main").stdout
     assert "Void evidence" in t
-    assert ("VOID: pair `panel-375-light` — `.process-work/reviews/panel/before-panel-375-light.png` and "
+    # an identical pair is no void: it says "nothing visible changed", which the
+    # reviewer weighs against the plan (v2.118)
+    assert ("INVISIBLE: pair `panel-375-light` — `.process-work/reviews/panel/before-panel-375-light.png` and "
             "`.process-work/reviews/panel/after-panel-375-light.png` are byte-identical") in t
+    assert "VOID: pair" not in t
     assert "pair `panel-1280-dark`" not in t
     assert "`.process-work/reviews/panel/after-panel-1280-dark.png` is the known void state `loading.png`" in t
+
+
+def _route(out: Path, route: str) -> None:
+    p = out / "scripts/process/make_review_bundle.py"
+    p.write_text(re.sub(r'^VISUAL_ROUTE = "\w+"', f'VISUAL_ROUTE = "{route}"',
+                        p.read_text(), count=1, flags=re.M))
+
+
+def _visual_repo(render, tmp_path, tier=2):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _seed_repo(out)
+    (out / ".process-work/plans/2026-09-07-panel.md").write_text(f"# Plan\n\ntier: {tier}\n")
+    ev = out / ".process-work/reviews/panel"
+    ev.mkdir(parents=True)
+    (ev / "before-p-375-light.png").write_bytes(b"\x89PNG old")
+    (ev / "after-p-375-light.png").write_bytes(b"\x89PNG new")
+    (ev / "before-same-375-light.png").write_bytes(b"\x89PNG same")
+    (ev / "after-same-375-light.png").write_bytes(b"\x89PNG same")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: panel")
+    return out
+
+
+def test_visual_route_reviewer_block(render, tmp_path):
+    out = _visual_repo(render, tmp_path)
+    _route(out, "reviewer")
+    t = _run(out, "--base", "main").stdout
+    assert "VISUAL — open each pair" in t
+    assert ("- VISUAL: open `.process-work/reviews/panel/after-p-375-light.png` and "
+            "`.process-work/reviews/panel/before-p-375-light.png`, state in one sentence") in t
+    assert "VISUAL CHECK — for the Claude-family refuter" not in t
+    assert "VISUAL: open `.process-work/reviews/panel/after-same" not in t  # invisible: no duty
+
+
+def test_visual_route_refute_block(render, tmp_path):
+    out = _visual_repo(render, tmp_path)
+    _route(out, "refute")
+    t = _run(out, "--base", "main").stdout
+    assert "VISUAL CHECK — for the Claude-family refuter; the cross-model pass covers the code only" in t
+    assert "- VISUAL: open `.process-work/reviews/panel/after-p-375-light.png`" in t
+
+
+def test_visual_route_refute_tier2_block(render, tmp_path):
+    out = _visual_repo(render, tmp_path, tier=2)
+    _route(out, "refute")
+    assert "at every tier from 2" in _run(out, "--base", "main").stdout
+
+
+def test_bundle_uses_ui_evidence_owner(render, tmp_path):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    src = (out / "scripts/process/make_review_bundle.py").read_text()
+    assert "IMAGE_RE = re.compile" not in src and "def _void_evidence" not in src
+    assert "import ui_evidence" in src
+
+
+def test_bundle_both_candidates_and_planless(render, tmp_path):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _seed_repo(out)
+    (out / ".process-work/plans/2026-09-07-panel.md").write_text("# Plan\n\ntier: 2\n")
+    for d in ("panel", "2026-09-07-panel"):
+        ev = out / ".process-work/reviews" / d
+        ev.mkdir(parents=True)
+        (ev / f"after-{d}.png").write_bytes(b"\x89PNG " + d.encode())
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: both")
+    t = _run(out, "--base", "main").stdout
+    assert "reviews/panel/after-panel.png" in t and "reviews/2026-09-07-panel/after-2026-09-07-panel.png" in t
+    # planless: no plan in the range, the range's own reviews/<leaf>/ pair is listed
+    out2 = render(tmp_path / "b", {"project_name": "d", "modules": {}})
+    init_repo(out2)
+    _git(out2, "checkout", "-q", "-b", "fix/812-btn")
+    ev = out2 / ".process-work/reviews/812-btn"
+    ev.mkdir(parents=True)
+    (ev / "before-b.png").write_bytes(b"\x89PNG x")
+    (ev / "after-b.png").write_bytes(b"\x89PNG y")
+    _git(out2, "add", "-A")
+    _git(out2, "commit", "-q", "-m", "fix: btn")
+    t = _run(out2, "--base", "main").stdout
+    assert "Evidence for `this change` in `.process-work/reviews/812-btn/`" in t
+    assert "- VISUAL: open `.process-work/reviews/812-btn/after-b.png`" in t
 
 
 def test_bundle_lists_a_distinct_pair_without_void(render, tmp_path):
