@@ -58,7 +58,7 @@ def test_lane_host_rejects_option_injection(host):
 
 
 @pytest.mark.parametrize("root", ["srv/lane", "/srv/la ne", "/srv/$(x)", "/srv/../etc", "//", "//tmp/foo",
-                                  "/srv//lane", "/"])
+                                  "/srv//lane", "/", "/.", "/srv/./lane"])
 def test_lane_remote_root_must_be_a_plain_absolute_path(root):
     tc = _tc()
     with pytest.raises(tc.ConfigError, match="remote_root"):
@@ -90,7 +90,8 @@ def test_busy_window_defer_is_kept():
     assert cfg["lanes"]["full"]["busy_window"]["policy"] == "defer"
 
 
-@pytest.mark.parametrize("path", ["../x", "/abs", "", ".", "./"])
+@pytest.mark.parametrize("path", ["../x", "/abs", "", ".", "./", ".git", ".git/hooks", "sub/.git/x",
+                                  ".GIT/hooks"])
 def test_lane_artifact_path_rejects_dotdot_and_absolute(path):
     tc = _tc()
     with pytest.raises(tc.ConfigError, match="artifacts"):

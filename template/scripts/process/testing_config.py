@@ -124,9 +124,9 @@ def _remote_lane(name: str, spec: dict) -> dict:
         raise ConfigError(f"{where}.host must be an ssh host or alias (letters, digits, . _ @ -; "
                           f"no leading -)")
     if not (isinstance(root, str) and _REMOTE_ROOT.match(root) and ".." not in root.split("/")
-            and "//" not in root and root.rstrip("/")):
+            and "//" not in root and "." not in root.split("/") and root.rstrip("/")):
         raise ConfigError(f"{where}.remote_root must be an absolute path on the host below / "
-                          f"(letters, digits, . _ / -; no .., no //)")
+                          f"(letters, digits, . _ / -; no . or .. parts, no //)")
     out: dict = {"host": host, "remote_root": root.rstrip("/") or "/"}
     for key in ("require", "tools", "match_local"):
         if key in spec:
@@ -145,6 +145,9 @@ def _remote_lane(name: str, spec: dict) -> dict:
         if not isinstance(raw, list):
             raise ConfigError(f"{where}.artifacts must be a list of paths inside the repository")
         out["artifacts"] = [_inside(p, f"{where}.artifacts[{i}]") for i, p in enumerate(raw)]
+        for i, p in enumerate(out["artifacts"]):
+            if ".git" in (part.lower() for part in Path(p).parts):
+                raise ConfigError(f"{where}.artifacts[{i}]: nothing comes back into a `.git` directory")
         if "." in out["artifacts"]:
             raise ConfigError(f"{where}.artifacts: `.` is the whole checkout (git internals included) "
                               "— name the directories the run writes")

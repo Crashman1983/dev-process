@@ -1158,3 +1158,29 @@ def test_setup_leftover_does_not_hold_the_session(tmp_path):
     r = rig.run(*_py("print('ran')"), timeout_s=40)
     assert r.returncode == 0 and "ran" in r.stdout, r.stderr
     assert time.monotonic() - started < 30
+
+
+def test_ssh_that_cannot_start_is_75(tmp_path):
+    """CR2 N1: the run step's ssh cannot start (here: a policy past the kernel's 128 KiB
+    argument limit) — 75 "lost at run", no traceback, never red."""
+    rig = Rig(tmp_path, lane={"match_local": ["python3 -c \"print('x' * 200000)\""]})
+    r = rig.run(*_py("print('ran')"))
+    assert r.returncode == 75 and "lost at run" in r.stderr and "Traceback" not in r.stderr, r.stderr
+
+
+def test_install_refuses_git_dir_paths_and_bad_stages(tmp_path):
+    """CR2 N3, N8: an artifact under `.git` never installs (whatever the ignore rules
+    say); an undecodable stages file is a problem string, not a crash."""
+    mod = _lane_mod()
+    rig = Rig(tmp_path)
+    got = tmp_path / "got"
+    (got / "art/.git/hooks").mkdir(parents=True)
+    (got / "art/.git/hooks/pre-push").write_text("evil\n")
+    problem = mod._install(rig.proj, {"artifacts": ["."]}, None, got)
+    assert problem and ".git" in problem and not (rig.proj / ".git/hooks/pre-push").exists()
+    bad = tmp_path / "bad"
+    (bad / "gitdir/merge-suite").mkdir(parents=True)
+    (bad / "gitdir/merge-suite/stages").write_bytes(b"\xff\xfe\n")
+    (rig.proj / ".git/merge-suite").mkdir()
+    (rig.proj / ".git/merge-suite/stages").write_bytes(b"\xff\n")
+    assert mod._install(rig.proj, {}, None, bad)

@@ -822,7 +822,7 @@ def _install(root: Path, spec: dict, cfg: dict | None, got: Path) -> str | None:
     was replaced. The stages file is a union, under a lock. Any OSError: the problem."""
     try:
         return _install_all(root, spec, cfg, got)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:  # ValueError: a stages file that is no text (CR2 N8)
         return f"install failed ({exc})"
 
 
@@ -835,6 +835,8 @@ def _install_all(root: Path, spec: dict, cfg: dict | None, got: Path) -> str | N
         rel = p.relative_to(art).as_posix()
         if p.is_symlink() or not _covered(rel, declared):
             return f"{rel} is no declared artifact"
+        if ".git" in (part.lower() for part in Path(rel).parts):
+            return f"{rel} would land in a .git directory"
         dest = root / rel
         link = _link_below(root, dest)
         if link is not None:
@@ -1060,7 +1062,10 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
         f"--wait={remaining:.3f} --label={q(label)}" + (" --no-nice" if args.no_nice else "")
         + f" -- {' '.join(q(a) for a in cmd)}",
     ])
-    proc = subprocess.Popen([*_ssh_argv(), host, script], stdin=subprocess.PIPE, start_new_session=True)
+    try:
+        proc = subprocess.Popen([*_ssh_argv(), host, script], stdin=subprocess.PIPE, start_new_session=True)
+    except OSError as exc:  # e.g. E2BIG: the policy rides in one argument (128 KiB on Linux)
+        return _remote_abort(lane, host, f"lost at run: ssh cannot start ({exc})", settings)
     stopped: list[int] = []
 
     def _stop(signum, _frame):
