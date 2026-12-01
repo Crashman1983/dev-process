@@ -829,6 +829,18 @@ def test_the_heal_key_names_clone_paths_relative_to_it(monkeypatch, tmp_path):
                        ["clone", "", "."], ["clone", "", "venv/bin/python"]]
 
 
+def test_heal_key_maps_a_colon_subprefix_inside_the_clone(monkeypatch, tmp_path):
+    """v2.118 #497 B5: `--cov-report=json:$PROCESS_LANE_OUT/c.json` names the run's clone;
+    the key must not differ between the first run and the narrowed re-run."""
+    keys = []
+    for clone in (tmp_path / "run-1", tmp_path / "run-2"):
+        clone.mkdir()
+        keys.append(_heal_key(monkeypatch, clone, ["tu", f"--cov-report=json:{clone}/out/c.json",
+                                                   "--cov-report=json:/elsewhere/c.json"], clone, clone))
+    assert keys[0] == keys[1]
+    assert keys[0][1] == ["tu", ["clone", "--cov-report=json:", "out/c.json"], "--cov-report=json:/elsewhere/c.json"]
+
+
 _DB_TESTS = ("import os\n"
              "def test_db(): assert os.environ.get('DB') != 'sqlite', 'deterministic sqlite defect'\n"
              "def test_other(): pass\n")

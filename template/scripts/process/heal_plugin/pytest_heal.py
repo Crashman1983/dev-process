@@ -102,6 +102,10 @@ def _key(config):
         if flag and path.startswith("-") and "=" in path:
             prefix, value = path.split("=", 1)
             prefix += "="
+            word, colon, rest = value.partition(":")
+            # v2.118 #497 B5: `--cov-report=json:<clone>/c.json` — a `<word>:` sub-prefix
+            if colon and word.isidentifier() and os.path.isabs(rest) and inside(rest) is not None:
+                prefix, value = prefix + word + ":", rest
         if os.path.isabs(value):
             r = inside(value)
             if r is not None:
