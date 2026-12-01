@@ -1544,7 +1544,8 @@ _HTML_PAGE = r"""<!DOCTYPE html>
             const url = URL.createObjectURL(blob);
             blobUrls.set(key, url);
             imgQueued.delete(key);
-            for (const img of imgWaiters.get(key) || []) img.src = url;
+            // an image re-pointed meanwhile (the overlay toggled) keeps its new picture
+            for (const img of imgWaiters.get(key) || []) if (img.dataset.key === key) img.src = url;
             imgWaiters.delete(key);
             return;
           }
@@ -2473,7 +2474,8 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
                             allow[pair[side]] = pair["thumb"]
                             if pair["thumb"]:
                                 queue.append(pair[side])
-                self._screens, self._allow, self._screens_key = view, allow, key
+                # a surrogate-escaped file name must not break /api/state's JSON
+                self._screens, self._allow, self._screens_key = _sanitize(view), allow, key
             elif error is not None:
                 self._screens = {**self._screens, "error": error}
             self._screens_at = time.monotonic()

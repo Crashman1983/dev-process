@@ -689,3 +689,36 @@ def test_cache_corrupt_file_starts_empty(project):
     rows = ue.changes(project, "HEAD", 7)
     assert [r["story"] for r in rows] == ["btn"]
     assert json.loads(p.read_text())["verdicts"]  # rewritten whole
+
+
+def test_trailer_outside_pushed_range_ignored(project):
+    _commit(project, "chore: tidy\n\nui-check: n/a — an old reason", **{"server/api.py": "y\n"})
+    _git(project, "push", "-q", "origin", "feature:main")
+    _git(project, "fetch", "-q", "origin")
+    _commit(project, "fix: button", **{"app/ui/button.tsx": "new\n"})
+    assert _check(project).returncode == 1  # the n/a lives on main already: not this push's
+
+
+def test_unknown_range_d8_not_silent(project):
+    _git(project, "checkout", "-q", "--orphan", "stray")
+    _commit(project, "feat: orphan", **{"app/ui/button.tsx": "new\n"})
+    r = _check(project)
+    assert r.returncode == 1 and "the pushed range is unknown" in r.stdout, r.stdout
+
+
+def test_contract_plan_na_blocks(render, tmp_path):
+    out = render(tmp_path / "c", {"project_name": "d", "modules": {"design_contracts": True}})
+    _write(out, "docs/process/design-contracts/web.json", json.dumps(
+        {"surface": "web", "contract": "docs/design/web.md", "status": "draft", "pin": "x",
+         "id_prefixes": ["C"], "paths": ["web/**"]}))
+    _write(out, "web/page.tsx", "old\n")
+    from _helpers import init_repo
+    init_repo(out)
+    subprocess.run(["git", "init", "-q", "--bare", str(tmp_path / "c.git")], check=True)
+    _git(out, "remote", "add", "origin", str(tmp_path / "c.git"))
+    _git(out, "push", "-q", "-u", "origin", "main")
+    _git(out, "checkout", "-q", "-b", "feature")
+    _commit(out, **{"web/page.tsx": "new\n", ".process-work/plans/2026-12-01-web.md":
+                    PLAN.format(tier=2, body="design-contract: web\n\nui-check: n/a — no time")})
+    r = _check(out)
+    assert r.returncode == 1 and "2026-12-01-web.md" in r.stdout, r.stdout
