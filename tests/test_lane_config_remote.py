@@ -196,3 +196,30 @@ def test_suite_deadline_parser_rejects_malformed_values(value, want):
     environ = {} if value is None else {"PROCESS_SUITE_DEADLINE": value}
     assert tc.suite_deadline(environ) == want
     assert tc.suite_deadline_malformed(environ) is (value not in (None, "") and want is None)
+
+
+def test_nested_deadline_keeps_the_earlier():
+    tc = _tc()
+    assert tc.export_suite_deadline({}, None) == {}
+    assert tc.export_suite_deadline({}, 100, now=1000.0)["PROCESS_SUITE_DEADLINE"] == "1100.0"
+    assert tc.export_suite_deadline({"PROCESS_SUITE_DEADLINE": "1050.0"}, 100, now=1000.0)[
+        "PROCESS_SUITE_DEADLINE"] == "1050.0"
+    assert tc.export_suite_deadline({"PROCESS_SUITE_DEADLINE": "9999.0"}, 100, now=1000.0)[
+        "PROCESS_SUITE_DEADLINE"] == "1100.0"
+
+
+def test_no_remote_lane_profile_or_suffix_change(tmp_path, monkeypatch):
+    """A project without a remote lane: its lane keys parse as in v2.117 and the reuse
+    suffix stays "" (no fingerprint, no `lanes=`)."""
+    import json
+    import subprocess
+    tc, lane = _tc(), _lane_mod()
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "docs/process").mkdir(parents=True)
+    (tmp_path / "docs/process/testing.local.json").write_text(json.dumps({"lanes": {"scoped": {"wait": 30},
+                                                                                     "full": {"wait": 3600}}}))
+    monkeypatch.delenv("PROCESS_LANE_HERE", raising=False)
+    assert lane.evidence_suffix(tmp_path) == ""
+    parsed = tc.load(tmp_path)["lanes"]
+    assert not any(k in spec for spec in parsed.values() for k in ("host_env", "runner", "host_paths",
+                                                                    "run_timeout", "scratch"))
