@@ -4812,6 +4812,57 @@ def test_test_workers_is_exported_and_halved_after_a_memory_abort(render, tmp_pa
     assert seen.read_text().split() == ["5", "2"]
 
 
+_UNIT_STAGE = """
+import subprocess, sys, time
+from pathlib import Path
+red = sys.argv[1] == "red"
+gitdir = Path(subprocess.run(["git", "rev-parse", "--absolute-git-dir"], capture_output=True, text=True).stdout.strip())
+(gitdir / "merge-suite").mkdir(exist_ok=True)
+if len(sys.argv) < 3:
+    (gitdir / "merge-suite/stages").write_text("unit\\n")
+Path("reports").mkdir(exist_ok=True)
+Path("reports/unit.xml").write_text("<testsuite errors='0'><testcase classname='t' name='a'/>"
+                                    "<testcase classname='t' name='b'>" + ("<failure/>" if red else "")
+                                    + "</testcase></testsuite>")
+(gitdir / "merge-suite/unit.time").write_text(f"{time.time()} {time.time()} {1 if red else 0}\\n")
+sys.exit(1 if red else 0)
+"""
+
+
+def _unit_heal(render, tmp_path, monkeypatch, retry_arg):
+    script = tmp_path / "stage.py"
+    script.write_text(_UNIT_STAGE)
+    entry = {"stage": "unit", "junit": "reports/unit.xml", "retry": [sys.executable, str(script), retry_arg, "retry"],
+             "rootdir": ".", "lastfailed": None, "stack": None, "lane": None}
+
+    def exclude(_subset):
+        for out in tmp_path.glob("repo*"):
+            info = out / ".git/info"
+            if info.is_dir():
+                (info / "exclude").write_text("reports/\n")
+    return _aborting(render, tmp_path, monkeypatch, n=1, red_ids=[entry], on_build=exclude,
+                     sh=lambda sub, cmd, nth: f"{sys.executable} {script} red" if nth == 1 else "true")
+
+
+def test_a_red_stage_healed_by_its_unit_rerun_merges_as_flaky(render, tmp_path, monkeypatch):
+    """#490: how == "unit" — the red stage once more through its own retry target, green on
+    positive evidence: the round is flaky, the certificate carries retried, the ledger a line."""
+    r = _unit_heal(render, tmp_path, monkeypatch, "green")
+    assert r.raised is None, (r.raised, r.log)
+    assert _shape(r.measure)[0] == ("flaky", {"first": 1, "retry_unit": 1}), (r.measure, r.log)
+    common = r.out / ".git"
+    (line,) = (common / "process-flakes.jsonl").read_text().splitlines()
+    assert json.loads(line)["id"] == "t::b" and json.loads(line)["run"] == "train"
+    recs = [json.loads(p.read_text()) for p in (common / "process-certificates/merge").iterdir()]
+    assert [rec.get("retried") for rec in recs] == [["t::b"]], (recs, r.log)
+
+
+def test_a_red_unit_rerun_takes_todays_path(render, tmp_path, monkeypatch):
+    r = _unit_heal(render, tmp_path, monkeypatch, "red")
+    assert "unit re-run of unit: red" in r.log, r.log
+    assert not (r.out / ".git/process-flakes.jsonl").exists()
+
+
 def _subsets(r) -> list[tuple[str, ...]]:
     return [sub for sub, _cmd in r.calls]
 
