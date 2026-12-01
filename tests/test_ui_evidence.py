@@ -754,6 +754,109 @@ def test_backend_branch_merging_main_not_blocked(project):
     assert r.returncode == 0, r.stdout
 
 
+def _forged_merge(project, subject, *refs, **files):
+    """A merge commit with `subject` that also carries `files` (a forged train merge)."""
+    _git(project, "merge", "-q", "--no-ff", "--no-commit", *refs)
+    for rel, data in files.items():
+        _write(project, rel, data)
+    _git(project, "add", "-A")
+    _git(project, "commit", "-qm", subject)
+
+
+def test_forged_train_merge_first_after_main_moved_blocks(project):
+    _main_moves(project, **{"app/ui/other.tsx": "x\n", **_pair("main-story")})
+    _forged_merge(project, "train: merge main", "origin/main", **{"app/ui/evil.tsx": "evil\n"})
+    r = _check(project)
+    assert r.returncode == 1 and "evil.tsx" in r.stdout, r.stdout  # main's pair is not ours
+
+
+def test_forged_train_merge_first_after_main_moved_na_only_blocks(project):
+    _main_moves(project, **{"server/api.py": "v2\n"})  # only main's `ui-check: n/a` line
+    _forged_merge(project, "train: merge main", "origin/main", **{"app/ui/evil.tsx": "evil\n"})
+    r = _check(project)
+    assert r.returncode == 1 and "evil.tsx" in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("how", ["train-merges-main", "train-then-plain-merge"])
+def test_backend_branch_with_train_subject_then_merging_main_not_blocked(project, how):
+    _git(project, "checkout", "-q", "-b", "side", "origin/main")
+    _commit(project, **{"server/side.py": "x\n"})
+    _git(project, "checkout", "-q", "feature")
+    _commit(project, "feat: api", **{"server/api.py": "v2\n"})
+    if how == "train-then-plain-merge":
+        _git(project, "merge", "-q", "--no-ff", "-m", "train: merge side", "side")
+    _main_moves(project, "feat: ui on main", **{"app/ui/other.tsx": "x\n"})  # main's own debt
+    subject = "train: merge main" if how == "train-merges-main" else "merge main"
+    _git(project, "merge", "-q", "--no-ff", "-m", subject, "origin/main")
+    r = _check(project)
+    assert r.returncode == 0, r.stdout
+
+
+def test_train_then_plain_merge_of_main_still_blocks(project):
+    _git(project, "checkout", "-q", "-b", "side", "origin/main")
+    _commit(project, **{"server/side.py": "x\n"})
+    _git(project, "checkout", "-q", "feature")
+    _git(project, "merge", "-q", "--no-ff", "-m", "train: merge side", "side")
+    _main_moves(project, **{"app/ui/other.tsx": "x\n", **_pair("main-story")})
+    _forged_merge(project, "merge main", "origin/main", **{"app/ui/evil.tsx": "evil\n"})
+    r = _check(project)
+    assert r.returncode == 1 and "evil.tsx" in r.stdout, r.stdout
+
+
+def test_forged_octopus_train_merge_after_main_moved_blocks(project):
+    _git(project, "checkout", "-q", "-b", "side", "origin/main")
+    _commit(project, **{"server/side.py": "x\n"})
+    _git(project, "checkout", "-q", "feature")
+    _main_moves(project, **{"app/ui/other.tsx": "x\n", **_pair("main-story")})
+    _forged_merge(project, "train: merge main", "origin/main", "side",
+                  **{"app/ui/evil.tsx": "evil\n"})
+    assert len(_git(project, "rev-parse", "HEAD^@").split()) == 3
+    r = _check(project)
+    assert r.returncode == 1 and "evil.tsx" in r.stdout, r.stdout
+
+
+def test_train_merge_of_main_in_middle_judged_as_one_leg(project):
+    _commit(project, "feat: api", **{"server/api.py": "v2\n"})
+    _main_moves(project, "feat: ui on main", **{"app/ui/other.tsx": "x\n", **_pair("main-story")})
+    _forged_merge(project, "train: merge main", "origin/main", **{"app/ui/evil.tsx": "evil\n"})
+    _commit(project, "feat: api 2", **{"server/api.py": "v3\n"})
+    r = _check(project)
+    # one leg from base: the branch's own UI edit, never main's files seen as deleted
+    assert r.returncode == 1 and "evil.tsx" in r.stdout and "other.tsx" not in r.stdout, r.stdout
+
+
+def test_legs_one_leg_unless_rooted_at_base(project):
+    def head():
+        return _git(project, "rev-parse", "HEAD").strip()
+    base = _git(project, "rev-parse", "origin/main").strip()
+    _commit(project, **{"server/api.py": "v2\n"})
+    for b, f in (("side", "server/s.py"), ("side2", "server/t.py")):
+        _git(project, "checkout", "-q", "-b", b, "origin/main")
+        _commit(project, **{f: "x\n"})
+    _git(project, "checkout", "-q", "-b", "staging", "origin/main")
+    _git(project, "merge", "-q", "--no-ff", "-m", "train: merge feature", "feature", "side")
+    octo = head()
+    _commit(project, "fix", **{"server/u.py": "u\n"})
+    fix = head()
+    _git(project, "merge", "-q", "--no-ff", "-m", "train: merge side2", "side2")
+    t2 = head()
+    # rooted at base: one leg per train merge (an octopus too), runs between them
+    assert ue.legs(project, base) == [(base, octo, f"train merge {octo[:10]}"),
+                                      (octo, fix, "this push"), (fix, t2, f"train merge {t2[:10]}")]
+    # base not an ancestor of tip
+    _git(project, "checkout", "-q", "-b", "other", "origin/main")
+    _commit(project, **{"server/v.py": "v\n"})
+    other = head()
+    _git(project, "checkout", "-q", "staging")
+    assert ue.legs(project, other) == [(other, "HEAD", "this push")]
+    # a root commit on the chain (unrelated history)
+    _git(project, "checkout", "-q", "--orphan", "lone")
+    _git(project, "rm", "-rqf", ".")
+    _commit(project, "root", **{"app/ui/evil.tsx": "evil\n"})
+    _git(project, "merge", "-q", "--no-ff", "--allow-unrelated-histories", "-m", "train: merge side", "side")
+    assert ue.legs(project, base) == [(base, "HEAD", "this push")]
+
+
 def test_before_equal_to_other_storys_after_is_not_void(project):
     shared = img(block=(2, 2, 6, (0, 0, 255, 255)))
     _commit(project, **{"app/ui/button.tsx": "new\n",
@@ -783,6 +886,21 @@ def test_blobs_skips_non_blob_objects_in_step(project):
     blob = _git(project, "rev-parse", "HEAD:.process-work/reviews/btn/after-x-375-light.png").strip()
     got = ue.blobs(project, [commit, blob])
     assert commit not in got and got[blob].startswith(b"\x89PNG")
+
+
+def test_verdicts_not_cached_when_batch_read_fails(project, monkeypatch):
+    _commit(project, **_pair("btn"))
+    real = ue._git
+
+    def failing(root, *args, **kw):
+        return None if args[:2] == ("cat-file", "--batch") else real(root, *args, **kw)
+    monkeypatch.setattr(ue, "_git", failing)
+    rows = ue.changes(project, "HEAD", 7)
+    assert rows and rows[0]["verdict"]["visible"] and not rows[0]["verdict"]["measured"]
+    assert not ue.Cache(project).data["verdicts"]  # a failed read is not "too large" for good
+    monkeypatch.setattr(ue, "_git", real)
+    rows = ue.changes(project, "HEAD", 7)
+    assert rows[0]["verdict"]["measured"], rows[0]["verdict"]
 
 
 def test_verdicts_saved_while_decoding(project, monkeypatch):

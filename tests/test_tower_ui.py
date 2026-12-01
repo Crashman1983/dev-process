@@ -1026,6 +1026,13 @@ def test_ui_image_needs_token_with_auth_all(screens_repo):
         code, hdrs, body = _req(srv.bound_port, "GET", f"/api/ui-image?id={after}&size=full", headers=auth)
         assert code == 200 and body.startswith(b"\x89PNG")
         assert hdrs["cache-control"] == "no-store"  # a gated image stays out of every cache
+        for _ in range(200):  # the thumbnail is made on demand: 503 until it is ready
+            code, hdrs, body = _req(srv.bound_port, "GET", f"/api/ui-image?id={after}&size=thumb", headers=auth)
+            if code == 200:
+                break
+            time.sleep(0.05)
+        assert code == 200 and body.startswith(b"\x89PNG")
+        assert hdrs["cache-control"] == "no-store"
     finally:
         _stop_server(srv, th)
 

@@ -421,14 +421,18 @@ def tree_entries(root: Path, tree: str, prefix: str | None = EVIDENCE_DIR) -> li
     return rows
 
 
-def blobs(root: Path, shas: list[str], *, limit: int = 32 * 1024 * 1024) -> dict[str, bytes]:
-    """Blob bytes by SHA through one `git cat-file --batch` (a blob over `limit` is left out)."""
+def blobs(root: Path, shas: list[str], *, limit: int = 32 * 1024 * 1024,
+          strict: bool = False) -> dict[str, bytes]:
+    """Blob bytes by SHA through one `git cat-file --batch` (a blob over `limit` is left out).
+    A failed batch read gives {} or, with `strict`, raises GitFailed."""
     want = list(dict.fromkeys(shas))
     if not want:
         return {}
     out = _git(root, "cat-file", "--batch", input="".join(f"{s}\n" for s in want).encode())
     got: dict[str, bytes] = {}
     if out is None:
+        if strict:
+            raise GitFailed("git cat-file --batch")
         return got
     pos = 0
     for sha in want:
@@ -568,7 +572,16 @@ def _commit_dates(root: Path, ref: str) -> dict[str, str]:
 def _verdicts(root: Path, cache: Cache, pairs: list[dict]) -> None:
     """Fill each pair's `verdict`, decoding only what the cache does not know."""
     todo = [p for p in pairs if cache.verdict(p["before_blob"], p["after_blob"]) is None]
-    data = blobs(root, [s for p in todo for s in (p["before_blob"], p["after_blob"]) if s])
+    try:
+        data = blobs(root, [s for p in todo for s in (p["before_blob"], p["after_blob"]) if s],
+                     strict=True)
+    except GitFailed:
+        # a failed read says nothing about the images: shown, unmeasured, and not cached
+        for p in pairs:
+            p["verdict"] = cache.verdict(p["before_blob"], p["after_blob"]) or {
+                "visible": True, "measured": False, "changed_px": None, "w": None, "h": None,
+                "bbox": None, "reason": "could not read"}
+        return
     for n, p in enumerate(todo, 1):
         b = data.get(p["before_blob"]) if p["before_blob"] else None
         a = data.get(p["after_blob"]) if p["after_blob"] else None
@@ -747,11 +760,13 @@ def ui_globs_at(root: Path, trees: list[str]) -> tuple[list[str], bool]:
 
 
 def legs(root: Path, base: str, tip: str = "HEAD") -> list[tuple[str, str, str]]:
-    """[(from, to, label)] of the pushed range: each first-parent `train: merge` commit is
-    judged alone on its merge delta `M^1..M`; runs of other first-parent commits form one
-    leg each. The first plain leg starts at `base` itself, never behind it: after a
-    `git merge main` the first first-parent commit's parent is the old fork point, and
-    main's own pairs and `n/a` lines must not count for the branch."""
+    """[(from, to, label)] of the pushed range. Invariant: every leg starts at `base` or at
+    a commit that descends from it. So the range is split only when its first-parent chain
+    is rooted at `base` (the oldest commit's first parent is `base`, each later one's is the
+    commit before it), as on a `train.py` staging branch: each `train: merge` commit is then
+    judged alone on `M^1..M`, runs of other commits form one leg each. Otherwise (no train
+    merge, a branch that forked before main moved, `base` not an ancestor, a root commit)
+    the whole push is one leg `(base, tip)`, so main's pairs and `n/a` lines never count."""
     base = _must(_git(root, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}"),
                  "git rev-parse base").decode().strip()
     out = _must(_git(root, "log", "--first-parent", "--reverse", "--format=%H%x01%P%x01%s%x00",
@@ -765,9 +780,12 @@ def legs(root: Path, base: str, tip: str = "HEAD") -> list[tuple[str, str, str]]
         parents = parents_s.split()
         # only a real merge commit on the first-parent line, written by the train
         train = len(parents) >= 2 and bool(_TRAIN_MERGE.match(subject))
-        commits.append((sha, parents[0] if parents else base, train))
-    if not any(train for _s, _p, train in commits):
-        return [(base, tip, "this push")] if commits else []
+        commits.append((sha, parents[0] if parents else "", train))
+    if not commits:
+        return []
+    rooted = all(parent == (commits[i - 1][0] if i else base) for i, (_s, parent, _t) in enumerate(commits))
+    if not rooted or not any(train for _s, _p, train in commits):
+        return [(base, tip, "this push")]
     result: list[tuple[str, str, str]] = []
     run_from: str | None = None
     run_to: str | None = None
@@ -778,8 +796,7 @@ def legs(root: Path, base: str, tip: str = "HEAD") -> list[tuple[str, str, str]]
                 run_from = run_to = None
             result.append((parent, sha, f"train merge {sha[:10]}"))
         else:
-            # after a train leg the run starts at the commit before it; the first at base
-            run_from = run_from or (parent if result else base)
+            run_from = run_from or parent
             run_to = sha
     if run_to:
         result.append((run_from, run_to, "this push"))
