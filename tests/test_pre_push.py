@@ -664,3 +664,23 @@ def test_pre_push_stamp_not_written_when_fp_changed_by_run(project, tmp_path):
     r = _push(git, "origin", "feature")
     assert r.returncode == 0 and "no stamp — the remote lane's fingerprint changed during the run" in r.stderr, \
         r.stderr
+
+
+def test_invalid_remote_run_leaves_no_stamp(project, tmp_path):
+    """T9 / CR1 Neon 11, the pre-push half: a remote run that was not measured (75 — lost
+    at fetch, dirty after, …) leaves no stamp; the next push of the same tree tests again."""
+    out, bare, git = project
+    flag = tmp_path / "measured"
+    code = ("import os, sys; open(os.environ['PROBE'], 'a').write('t\\n'); "
+            f"sys.exit(0 if os.path.exists({str(flag)!r}) else 75)")
+    _write(out, "docs/process/testing.local.json", json.dumps(_remote_cfg(code)))
+    git("commit", "-qam", "remote lane")
+    _lane_cache(out, "a" * 16)
+    _probe(tmp_path)
+    first = _push(git, "origin", "feature")
+    assert first.returncode != 0 and "passed this push before" not in first.stderr, first.stderr
+    assert _probe(tmp_path)
+    flag.write_text("")
+    second = _push(git, "origin", "feature")
+    assert second.returncode == 0 and "passed this push before" not in second.stderr, second.stderr
+    assert _probe(tmp_path)
