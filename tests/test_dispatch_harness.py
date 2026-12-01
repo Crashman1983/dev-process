@@ -378,3 +378,81 @@ def test_writing_phase_prompts_carry_the_temp_space_rule(mods):
                       ("execute", {"quick": True})]:
         assert d.TEMP_SPACE in d.prompt_for(phase, 7, 2, "7-w", "m", **kw)
     assert d.TEMP_SPACE not in d.prompt_for("review", 7, 2, "7-w", "m")
+
+
+# --- the second plan-review lens (#478) --------------------------------------------------------
+
+def _plan_repo(out: Path) -> str:
+    def git(*a):
+        return subprocess.run(["git", *a], cwd=out, capture_output=True, text=True, check=True).stdout.strip()
+    git("init", "-q", "-b", "main")
+    git("config", "user.email", "t@t")
+    git("config", "user.name", "t")
+    git("add", "-A")
+    git("commit", "-q", "-m", "base")
+    git("checkout", "-q", "-b", "7-w")
+    plan = out / ".process-work/plans/2026-12-01-w.md"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text("# Plan\n\ntier: 3\n")
+    git("add", "-A")
+    git("commit", "-q", "-m", "plan")
+    return ".process-work/plans/2026-12-01-w.md"
+
+
+def test_absent_also_proceeds_configured_failure_blocks(mods, monkeypatch):
+    out, d, _codex = mods()
+    rel = _plan_repo(out)
+    rec = {"tier": 3, "harness": "codex", "plan_review": True, "plan_paths": [rel]}
+    monkeypatch.setattr(d, "runnable", lambda argv: "not installed")
+    lens, note = d.second_lens(out, rec, "7-w")
+    assert lens is None and "not set up here" in note and "execute proceeds" in note
+    monkeypatch.setattr(d, "runnable", lambda argv: None)
+    lens, _note = d.second_lens(out, rec, "7-w")
+    assert lens["harness"] == "claude" and set(lens["plan_blobs"]) == {rel}
+    assert d.second_lens(out, {**rec, "tier": 2}, "7-w") == (None, None)  # below from_tier
+    assert d.second_lens(out, {**rec, "lens": lens}, "7-w") == (None, None)  # the lens itself
+    assert d.second_lens(out, {**rec, "harness": None}, "7-w") == (None, None)  # claude passed it already
+    # a configured lens that cannot start stays queued: execute never starts around it
+    d.queue_add(out, issue=7, phase="review", tier=3, branch="7-w", plan_review=True, lens=lens)
+    monkeypatch.setattr(d, "start", lambda root, **k: 3)
+    d.drain(out)
+    assert [e.get("lens") for e in d.queue_load(out)] == [lens]
+
+
+def test_stale_lens_is_replaced_in_one_save(mods, monkeypatch):
+    out, d, _codex = mods()
+    rel = _plan_repo(out)
+    stale = {"harness": "claude", "plan_blobs": {rel: "0" * 40}}
+    d.queue_add(out, issue=7, phase="review", tier=3, branch="7-w", plan_review=True, lens=stale)
+    saves = []
+    real_save = d._queue_save
+    monkeypatch.setattr(d, "_queue_save", lambda root, entries: saves.append([dict(e) for e in entries])
+                        or real_save(root, entries))
+    started = []
+    monkeypatch.setattr(d, "start", lambda root, **k: started.append(k) or 3)
+    d.drain(out)
+    assert saves[0] == [{"issue": 7, "phase": "review", "tier": 3, "branch": "7-w", "plan_review": True}]
+    assert d.queue_load(out) == saves[0] and len(started) == 0  # no duplicate, no stranded lens
+    # a plain plan review already queued: the stale lens just goes
+    d.queue_add(out, issue=7, phase="review", tier=3, branch="7-w", plan_review=True, lens=stale)
+    assert len(d.queue_load(out)) == 2
+    d.drain(out)
+    assert d.queue_load(out) == saves[0]
+
+
+def test_a_local_overlay_without_the_new_placeholders_needs_no_project_step(mods):
+    """T8: a downstream local policy (Kenni's shape: plain string cells, its own commands
+    without {effort} or {settings}) keeps working on update — the default effort is dropped
+    with a note, never a refusal, and no grant file is forced into a command."""
+    out, d, _codex = mods()
+    (out / "docs/process/model-policy.codex.local.json").write_text(json.dumps({
+        "command": "codex exec --model {model} --sandbox workspace-write {prompt}",
+        "phases": {"review": {"command": "codex exec --model {model} --sandbox read-only {prompt}"}},
+        "tiers": {"2": {"review": "gpt-6-sol", "execute": "gpt-6-luna"}}}))
+    pol = d.load_policy(out, harness="codex")
+    for key in ("review", "plan_review", "execute"):
+        cell = d.cell_for(pol, 2, key)
+        assert d.effort_refusal(pol, key, cell) is None
+        effort, _note = d.effective_effort(pol, key, cell, d.command_of(pol, key, cell))
+        argv = d.build_argv(pol, cell.model, "P", "b", 1, d.base_phase(key), effort, cell.command)
+        assert effort is None and "model_reasoning_effort" not in " ".join(argv)

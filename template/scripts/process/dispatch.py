@@ -668,6 +668,38 @@ def route_review(root: Path, *, issue: int, branch: str, tier: int | None, cls: 
     return out
 
 
+def second_lens(root: Path, rec: dict, branch: str) -> tuple[dict | None, str | None]:
+    """(the lens to queue, a note) after a plan review passed: the base policy's
+    `review_routing.plan_review_also` from its tier on, when the pass came from another
+    harness and is not itself that lens. An `also` harness not set up here: no lens, the
+    note names the residual (execute proceeds); one set up is queued — its own failure
+    blocks like any review."""
+    base = load_policy(root)
+    also = (base.get("review_routing") or {}).get("plan_review_also")
+    tier = rec.get("tier")
+    if not also or rec.get("lens") or tier is None or int(tier) < int(also["from_tier"]):
+        return None, None
+    ran = rec.get("harness") or runtime_harness(base, "review")
+    if ran == also["harness"]:
+        return None, None
+    h = also["harness"]
+    name = _POLICY_FILES.get(h, (POLICY,))[0]
+    try:
+        pol = load_policy(root, harness=None if h == runtime_harness(base, "review") else h)
+        argv = build_argv(pol, "m", "P", branch, 0, "review", None, None)
+        present = (root / name).is_file() and runtime_harness(pol, "review") == h and not runnable(argv)
+    except (SystemExit, ValueError):
+        present = False
+    if not present:
+        return None, (f"plan_review_also: {h} is not set up here — no second lens; execute proceeds "
+                      f"(a residual the attest evidence judges)")
+    paths = list(rec.get("plan_paths") or [])
+    if not paths:
+        return None, "plan_review_also: the passed run names no plan paths — no second lens"
+    tip = _out(root, "rev-parse", "--verify", "-q", f"{branch}^{{commit}}") or _remote_head(root, branch)
+    return {"harness": h, "plan_blobs": plan_blobs(root, tip, paths)}, f"plan_review_also: {h} lens queued"
+
+
 def plan_blobs(root: Path, ref: str, plan_paths: list[str]) -> dict[str, str]:
     """Each plan's blob id at `ref` ('' when absent) — what a plan-review lens binds:
     an attest commit moves HEAD but not the plan (#478, lead decision 2026-12-01)."""
@@ -3404,7 +3436,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             plan_review, plan_paths = True, due[1]
     elif plan_review and lens:
         # the second lens of a Tier 3 plan review: the plans the first lens passed, unchanged
-        plan_paths = list(lens.get("plan_paths") or [])
+        plan_paths = list(lens.get("plan_blobs") or {})
         changed = lens_changed(root, branch, lens)
         if changed:
             print(f"dispatch: not starting — the plan(s) {', '.join(changed)} changed since the first lens "
@@ -3437,7 +3469,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     route: dict | None = None
     if not harness and cell.harness and cell.harness != runtime_harness(policy, phase):
         harness, harness_source = cell.harness, "cell"
-    elif not harness and phase == "review" and not remote:
+    elif not harness and phase == "review" and not remote and not lens:
         chosen = route_review(root, issue=issue, branch=branch, tier=tier, cls=cls, plan_review=plan_review,
                               plan_paths=plan_paths, exclude=route_exclude, skips=route_skips)
         if chosen is not None:
@@ -3737,7 +3769,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
            **({"track": track} if track else {}),
            **({"status_file": str(wt / status_file)} if status_file else {}),
            "harness_source": harness_source, **({"route": route} if route else {}),
-           **({"lens": lens} if lens else {}),
+           **({"lens": lens} if lens else {}), **({"plan_paths": plan_paths} if plan_review else {}),
            **({"grant_file": str(grant_path), "grants": grants_mode} if grant_path else {}),
            **({"grants": grants_mode} if grants_mode == "own-settings" else {})}
     rec["started"] = started_at
@@ -4530,6 +4562,13 @@ def _valid_entry(e: object, root: Path | None = None) -> dict | None:
             if not isinstance(e[key], str) or not e[key].strip():
                 return None
             entry[key] = e[key]
+    if e.get("lens") is not None:  # a second plan-review lens (#478): its harness and plan blobs
+        lens = e["lens"]
+        if not (entry.get("plan_review") and isinstance(lens, dict) and lens.get("harness") in HARNESSES
+                and isinstance(lens.get("plan_blobs"), dict)
+                and all(isinstance(k, str) and isinstance(v, str) for k, v in lens["plan_blobs"].items())):
+            return None
+        entry["lens"] = {"harness": lens["harness"], "plan_blobs": dict(lens["plan_blobs"])}
     return entry
 
 
@@ -4571,6 +4610,7 @@ def _queue_save(root: Path, entries: list[dict]) -> None:
 def _same_line(a: dict, b: dict) -> bool:
     return (a["issue"] == b["issue"] and a["phase"] == b["phase"]
             and bool(a.get("plan_review")) == bool(b.get("plan_review"))
+            and bool(a.get("lens")) == bool(b.get("lens"))
             and bool(a.get("warm")) == bool(b.get("warm"))
             and bool(a.get("fix")) == bool(b.get("fix")))
 
@@ -4699,7 +4739,7 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
               plan_review: bool = False, harness: str | None = None, cls: str | None = None,
               track: str | None = None, over_wip: str | None = None,
               warm: bool = False, fix: bool = False, brief: str | None = None,
-              refs: list[str] | tuple[str, ...] = ()) -> None:
+              refs: list[str] | tuple[str, ...] = (), lens: dict | None = None) -> None:
     phase, warm = _normalize_phase_warm(phase, warm)
     why = _warm_refusal(phase, tier, warm)
     if why:
@@ -4744,6 +4784,10 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
             entry["track"] = track
         if over_wip is not None:
             entry["over_wip"] = over_wip
+        if lens is not None:
+            entry["lens"] = lens
+            if _valid_entry(entry, root=root) is None:
+                raise SystemExit(f"dispatch: not queued — an invalid plan-review lens {lens!r}")
         if not any(_same_line(entry, e) for e in entries):  # one line per issue and phase
             entries.append(entry)
             _queue_save(root, entries)
@@ -4770,6 +4814,16 @@ def drain(root: Path) -> int:
         started = 0
         net = report_network(root, dry_run=False) if entries and _holds_wip(steering_settings(root)) else None
         for e in list(entries):
+            if e.get("lens") and e.get("branch") and lens_changed(root, e["branch"], e["lens"]):
+                # the plan moved since the first lens passed: this lens would read another plan —
+                # replaced, in this same save, by a plain plan review of the new text
+                fresh = {k: v for k, v in e.items() if k != "lens"}
+                at = entries.index(e)
+                entries[at:at + 1] = [] if any(_same_line(fresh, x) for x in entries) else [fresh]
+                _queue_save(root, entries)
+                print(f"dispatch: queued #{e['issue']} plan-review lens ({e['lens']['harness']}) is stale — "
+                      "the plan changed; replaced by a new plan review", file=sys.stderr)
+                continue
             said = io.StringIO()
             try:
                 with contextlib.redirect_stderr(said):
@@ -4778,7 +4832,8 @@ def drain(root: Path) -> int:
                                plan_review=bool(e.get("plan_review")), harness=e.get("harness"),
                                cls=e.get("cls"), track=e.get("track"), over_wip=e.get("over_wip"),
                                warm=bool(e.get("warm")), fix=bool(e.get("fix")),
-                               brief=e.get("brief"), refs=e.get("refs") or (), net=net)
+                               brief=e.get("brief"), refs=e.get("refs") or (), net=net,
+                               lens=e.get("lens"))
             except SystemExit as exc:
                 print(f"dispatch: queued #{e['issue']} {e['phase']} could not start: {exc}", file=said)
                 rc = 1
@@ -5615,6 +5670,8 @@ def autopilot(root: Path, *, dry_run: bool = False, tidy: bool = False,
 def _chain(root: Path, *, dry_run: bool = False) -> int:
     reports = _report.read_reports(root)
     for rec in records(root):
+        lens: dict | None = None  # a second plan-review lens due after this pass (#478)
+        plan_review_next = False
         if rec.get("remote") or rec.get("state") == "unknown":
             continue  # liveness lives elsewhere, or cannot be asked: act on nothing
         branch, phase = rec["branch"], rec.get("phase")
@@ -5672,7 +5729,11 @@ def _chain(root: Path, *, dry_run: bool = False) -> int:
                 print(f"dispatch: {branch} passed its plan review — waiting for the `-plan` pass on its "
                       f"worktree" + (f" for {', '.join(waiting)}" if waiting else ""))
                 continue
-            nxt = "execute"
+            lens, why = second_lens(root, rec, branch)
+            if why:
+                print(f"dispatch: {branch} — {why}")
+            nxt = "review" if lens else "execute"
+            plan_review_next = bool(lens)
         elif state == "review-pass" and phase == "review":
             if not attest_on_origin(root, branch):
                 print(f"dispatch: {branch} passed review — waiting for its attestation on origin")
@@ -5688,7 +5749,7 @@ def _chain(root: Path, *, dry_run: bool = False) -> int:
         if dry_run:
             print(f"dispatch: would stop {branch} ({phase})" + (f" and queue {nxt}" if nxt else ""))
             continue
-        plan_review = False
+        plan_review = plan_review_next
         if nxt == "execute" and wt is not None and wt.is_dir():
             # without one fork point its own plans cannot be told: no plan reads as no
             # plan review due (refute v2.75 r3, a criss-cross merge) — fail closed
@@ -5740,10 +5801,16 @@ def _chain(root: Path, *, dry_run: bool = False) -> int:
                 # a harness travels with the work, never across a review: a Codex review's fix
                 # round on Codex, or a Codex execute reviewed by Codex, leaves the review
                 # single-family — the other side of the review takes the default harness
-                carried = rec.get("harness") if "review" not in (rec.get("phase"), nxt) else None
+                # — and only a harness the steward chose (`--harness`, or a record from before v2.117):
+                # a cell's or the route's choice is made again for the next phase (#477, #478)
+                carried = (rec.get("harness") if "review" not in (rec.get("phase"), nxt)
+                           and rec.get("harness_source", "flag") == "flag" else None)
                 # the task class is the work's, so it travels to the next phase (#270)
                 queue_add(root, issue=issue, phase=nxt, tier=tier, branch=branch, plan_review=plan_review,
-                          harness=carried, cls=rec.get("cls"))
+                          harness=carried if lens is None else
+                          (None if lens["harness"] == runtime_harness(load_policy(root), "review")
+                           else lens["harness"]),
+                          cls=rec.get("cls"), lens=lens)
             except (OSError, SystemExit) as exc:  # a policy that lost the class refuses here
                 print(f"dispatch: {branch} stopped, but {nxt} could not be queued ({exc}) — queue it by hand: "
                       f"dispatch.py queue add --issue {issue} --phase {nxt}"
