@@ -2206,6 +2206,7 @@ def test_a_green_retry_certifies_the_tree_the_suite_started_from(render, tmp_pat
     monkeypatch.setattr(train_mod.certificate, "evidence_tree", lambda wt: "tree-before")
     monkeypatch.setattr(train_mod.certificate, "clean_tree_problem", lambda wt: None)
     monkeypatch.setattr(train_mod, "_every_stage_green", lambda wt: True)
+    monkeypatch.setattr(train_mod.certificate, "healed_complete", lambda wt, since: True)
     builds, runs, log = _retry_batch_with(train_mod, render, tmp_path, monkeypatch, retry="make retry",
                                           sh=lambda cmd, n: "red" if n == 1 else "green")
     assert runs[:2] == ["suite", "make retry"]
@@ -2225,6 +2226,52 @@ def test_a_retry_that_left_a_stage_unrun_certifies_nothing(render, tmp_path, mon
     builds, runs, log = _retry_batch_with(train_mod, render, tmp_path, monkeypatch, retry="make retry",
                                           sh=lambda cmd, n: "red" if n == 1 else "green")
     assert runs[:2] == ["suite", "make retry"] and calls == [] and "no merge certificate" in log, log
+
+
+def test_a_green_retry_after_an_unclean_clear_certifies_nothing(render, tmp_path, monkeypatch):
+    """Code review round 1, B3: an undeletable stale marker can make a stage look green."""
+    calls = []
+    monkeypatch.delenv("MAKEFLAGS", raising=False)
+    out = render(tmp_path / "probe", {"project_name": "d", "modules": {}})
+    train_mod = _load_train(out)
+    monkeypatch.setattr(train_mod, "_certify_merge", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(train_mod.certificate, "clean_tree_problem", lambda wt: None)
+    monkeypatch.setattr(train_mod.certificate, "clear_run", lambda wt: False)
+    monkeypatch.setattr(train_mod, "_every_stage_green", lambda wt: True)
+    monkeypatch.setattr(train_mod.certificate, "healed_complete", lambda wt, since: True)
+    builds, runs, log = _retry_batch_with(train_mod, render, tmp_path, monkeypatch, retry="make retry",
+                                          sh=lambda cmd, n: "red" if n == 1 else "green")
+    assert runs[:2] == ["suite", "make retry"] and calls == [] and "no merge certificate" in log, log
+
+
+def test_a_retry_whose_stage_markers_predate_the_run_certifies_nothing(render, tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.delenv("MAKEFLAGS", raising=False)
+    out = render(tmp_path / "probe", {"project_name": "d", "modules": {}})
+    train_mod = _load_train(out)
+    monkeypatch.setattr(train_mod, "_certify_merge", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(train_mod.certificate, "clean_tree_problem", lambda wt: None)
+    monkeypatch.setattr(train_mod, "_every_stage_green", lambda wt: True)
+    monkeypatch.setattr(train_mod.certificate, "healed_complete", lambda wt, since: False)
+    builds, runs, log = _retry_batch_with(train_mod, render, tmp_path, monkeypatch, retry="make retry",
+                                          sh=lambda cmd, n: "red" if n == 1 else "green")
+    assert calls == [] and "no merge certificate" in log, log
+
+
+def test_a_green_suite_after_an_unclean_clear_is_neither_memoized_nor_certified(render, tmp_path, monkeypatch):
+    """B3: the run decides green, but writes no certificate and no memo."""
+    calls, memo = [], []
+    monkeypatch.delenv("MAKEFLAGS", raising=False)
+    out = render(tmp_path / "probe", {"project_name": "d", "modules": {}})
+    train_mod = _load_train(out)
+    monkeypatch.setattr(train_mod, "_certify_merge", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(train_mod, "_remember_green_suite", lambda *a: memo.append(a))
+    monkeypatch.setattr(train_mod.certificate, "clean_tree_problem", lambda wt: None)
+    monkeypatch.setattr(train_mod.certificate, "clear_run", lambda wt: False)
+    builds, runs, log = _retry_batch_with(train_mod, render, tmp_path, monkeypatch, retry=None,
+                                          sh=lambda cmd, n: "green")
+    assert runs[:1] == ["suite"] and calls == [] and memo == [], log
+    assert "could not clear" in log, log
 
 
 def test_every_stage_green_reads_the_markers(render, tmp_path):

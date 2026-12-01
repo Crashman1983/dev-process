@@ -2972,6 +2972,9 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         # the `stages` file the certificate reads is this run's; a heal (#490) needs it whole
         cleared = certificate.clear_run(wt)
         suite_started[wt] = (time.time(), cleared)
+        if not cleared:
+            log("no merge certificate or memo for this run: the train could not clear the last run's "
+                "stage markers (an undeletable stale marker may look green)")
         state = timed("suite", _suite_run, wt, suite, kind)
         if state == "aborted":
             return state
@@ -2981,12 +2984,12 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             raise EnvironmentRed(f"the suite ran under an environment that runs no recipe ({noop})")
         # the memo names what ran: a run whose scope differs from the predicted one
         # (the key's) is no green of that key (plan review)
-        ran = certificate.run_evidence(wt, suite, merge_scope) if state == "green" else None
+        ran = certificate.run_evidence(wt, suite, merge_scope) if state == "green" and cleared else None
         if state == "green" and key and ran is not None \
                 and key.rsplit(" ", 1)[-1] == certificate.evidence_hash(ran):
             _remember_green_suite(root, key)
             green_here.add(key)
-        if state == "green":
+        if state == "green" and cleared:
             _certify_merge(wt, suite, before, certificate_env or [], log, merge_scope)
         return state
 
@@ -3517,7 +3520,9 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                         # the suite ran whole on this tree and the retry re-ran what failed, green:
                         # certified only when every stage of the scope has a green marker now — a
                         # stage the first run never reached is no pass the retry made (#265, refute)
-                        if _every_stage_green(last_wt):
+                        started, clean = suite_started.get(last_wt, (None, False))
+                        if clean and started is not None and _every_stage_green(last_wt) \
+                                and certificate.healed_complete(last_wt, started):
                             _certify_merge(last_wt, suite, suite_before.get(last_wt), certificate_env or [], log,
                                            merge_scope)
                         else:
