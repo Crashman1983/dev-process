@@ -49,6 +49,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from datetime import datetime
@@ -140,21 +141,26 @@ def describe_worktree(wt: dict, ref: str | None) -> dict:
         if counts:
             behind, ahead = (counts.split() + ["0", "0"])[:2]
             d["ahead"], d["behind"] = int(ahead), int(behind)
+    read_failed = False
     try:
         in_flight = _review.paths_in_flight(path)
     except _review.GitReadError:
         in_flight = None  # an ambiguous fork point: an overlap cannot be ruled out
+        read_failed = True
     d["in_flight"] = sorted(in_flight or ())
     if in_flight is None:
         d["in_flight_unknown"] = True  # git failed: an overlap here cannot be ruled out
     entries = _status_entries(path)
     d["dirty"] = len(entries)
     # the plans this branch itself carries (#492): committed range and working tree;
-    # read before the in-flight cap. An unknown committed range gives none.
-    candidates = set() if in_flight is None else set(in_flight)
+    # read before the in-flight cap. An unknown committed range gives none — but a
+    # branch 0 ahead (a dirty `main`, a branch before its first commit) has no
+    # committed range at all, and its uncommitted plans still count (code review R1 #1)
+    range_unknown = read_failed or (in_flight is None and d.get("ahead") != 0)
+    candidates = set(in_flight or ())
     for names in entries:
         candidates.update(names)
-    d["plans_changed"] = [] if in_flight is None else _own_plan_paths(path, candidates)
+    d["plans_changed"] = [] if range_unknown else _own_plan_paths(path, candidates)
     last = _git(path, "log", "-1", "--format=%ct")
     if last and last.strip().isdigit():
         d["minutes_since_commit"] = int((time.time() - int(last.strip())) // 60)
@@ -251,7 +257,7 @@ def worktree_processes(wts: list[dict], *, proc: Path = Path("/proc"),
         try:
             comm = (i["dir"] / "comm").read_text(errors="replace").strip()
         except OSError:
-            comm = "?"
+            continue  # it exited between the reads: no phantom busy process
         unit = ""
         try:
             last = (i["dir"] / "cgroup").read_text(errors="replace").strip().splitlines()[-1].rsplit("/", 1)[-1]
@@ -579,6 +585,9 @@ def sessions(root: Path) -> list[dict]:
     return out
 
 
+PROMPT_CLOCK_SLACK = 120  # seconds a prompt's `since` may lie ahead of this host's clock
+
+
 def _failed_epoch(rep: dict | None) -> int | None:
     """The time of the current run's `failed` report, None without one."""
     return int(rep.get("epoch") or 0) or None if rep and rep.get("state") == "failed" else None
@@ -599,16 +608,19 @@ def _prompt_of(_dispatch, rec: dict, dialog: str | None, tail: list[str], quiet:
     found = None
     field = rec.get("pending_prompt")
     started = int(rec.get("started") or 0)
-    if isinstance(field, dict) and isinstance(field.get("text"), str) and isinstance(field.get("since"), int) \
-            and not isinstance(field.get("since"), bool) and isinstance(field.get("target"), (str, type(None))):
-        if field["since"] < started:
-            return None  # left over from a run this record replaced
+    # a field counts only when well-formed, of this run (`since` not before its
+    # start) and not from the future (a clock ahead, milliseconds); otherwise it
+    # is treated as absent and the screen decides (code review R1: refute A1, A2)
+    if isinstance(field, dict) and isinstance(field.get("text"), str) and field["text"].strip() \
+            and isinstance(field.get("since"), int) and not isinstance(field.get("since"), bool) \
+            and isinstance(field.get("target"), (str, type(None))) \
+            and started <= field["since"] <= now + PROMPT_CLOCK_SLACK:
         found = {"text": field["text"][:400], "target": (field.get("target") or None) and field["target"][:400],
-                 "since": field["since"]}
+                 "since": field["since"], "source": "field"}
     elif dialog:
         target = _dispatch.grant_target(tail) if hasattr(_dispatch, "grant_target") else None
-        found = {"text": dialog, "target": target if isinstance(target, str) else None,
-                 "since": int(now - 60 * (quiet or 0))}
+        found = {"text": dialog, "target": target[:400] if isinstance(target, str) and target else None,
+                 "since": int(now - 60 * (quiet or 0)), "source": "screen"}
     if found and failed_at is not None and failed_at >= found["since"]:
         return None
     return found
@@ -1294,7 +1306,7 @@ def prompt_sessions(root: Path, prompt_minutes: int) -> list[dict]:
         if _dispatch.phase_over(root, rec, own, local=True) is True:
             continue  # done with its phase, waiting to be stopped
         log = Path(rec.get("log") or "")
-        quiet_since = (asked["since"] if isinstance(rec.get("pending_prompt"), dict)
+        quiet_since = (asked["since"] if asked.get("source") == "field"
                        else int(log.stat().st_mtime) if rec.get("log") and log.is_file() else "")
         out.append({
             "state": "prompt", "worker": rec["branch"], "issue": rec.get("issue"), "phase": rec.get("phase"),
@@ -1613,12 +1625,12 @@ def _valid_finding(f: object) -> bool:
 # costs a `local-findings-error` naming it — never the table, never silence.
 FINDING_SOURCES: tuple[tuple[str, str, int, float], ...] = ()
 
-_SOURCE_STATE: dict[str, dict] = {}  # name -> {"at", "result", "running_since", "skipped"}
+_SOURCE_STATE: dict[tuple[str, str, str], dict] = {}  # (root, module, function) -> {"at", "result", "running_since", "skipped"}
+_SOURCE_LOCK = threading.Lock()
 
 
 def source_findings(root: Path) -> list[dict]:
     import importlib  # noqa: PLC0415
-    import threading  # noqa: PLC0415
 
     def error(name: str, why: str) -> dict:
         return {"kind": "local-findings-error", "severity": "low", "what": name, "because": why}
@@ -1626,31 +1638,42 @@ def source_findings(root: Path) -> list[dict]:
     out: list[dict] = []
     now = time.time()
     for name, fn_name, ttl, timeout in FINDING_SOURCES:
-        st = _SOURCE_STATE.setdefault(name, {"at": None, "result": None, "running_since": None, "skipped": 0})
-        if st["running_since"] is not None:
-            st["skipped"] += 1
-            out.append(error(name, f"still running since {_epoch_iso(int(st['running_since']))}, "
-                                   f"{st['skipped']} build(s) skipped"))
+        key = (str(root), name, fn_name)
+        with _SOURCE_LOCK:  # the state a timed-out call's thread also writes
+            st = _SOURCE_STATE.setdefault(key, {"at": None, "result": None, "running_since": None, "skipped": 0})
+            since = st["running_since"]
+            if since is not None:
+                st["skipped"] += 1
+                skipped = st["skipped"]
+            else:
+                cached = (st["result"], st["at"]) if (
+                    st["at"] is not None and now - st["at"] < ttl and st["result"] is not None) else None
+                if cached is None:
+                    st["running_since"] = now
+        if since is not None:
+            out.append(error(name, f"still running since {_epoch_iso(int(since))}, {skipped} build(s) skipped"))
             continue
-        if st["at"] is not None and now - st["at"] < ttl and st["result"] is not None:
-            result, at = st["result"], st["at"]
+        if cached is not None:
+            result, at = cached
         else:
-            try:
-                fn = getattr(importlib.import_module(name), fn_name)
-            except (ImportError, AttributeError) as exc:
-                out.append(error(name, f"registered source cannot be loaded: {exc}"))
-                continue
             box: dict = {}
 
-            def run(fn=fn, box=box, st=st) -> None:
+            def run(box=box, st=st, name=name, fn_name=fn_name) -> None:
+                # the import runs here too: a module that fails or hangs on import
+                # is contained by the same timeout as the call (R1 refute A3)
                 try:
+                    try:
+                        fn = getattr(importlib.import_module(name), fn_name)
+                    except Exception as exc:  # noqa: BLE001 — SyntaxError, NameError … at import
+                        box["error"] = f"registered source cannot be loaded: {type(exc).__name__}: {exc}"
+                        return
                     box["result"] = fn(root)
                 except Exception as exc:  # noqa: BLE001 — a broken source costs a finding
                     box["error"] = f"{type(exc).__name__}: {exc}"
                 finally:
-                    st["running_since"] = None
-                    st["skipped"] = 0
-            st["running_since"] = now
+                    with _SOURCE_LOCK:
+                        st["running_since"] = None
+                        st["skipped"] = 0
             worker = threading.Thread(target=run, daemon=True, name=f"tower-source-{name}")
             worker.start()
             worker.join(timeout)
@@ -1664,11 +1687,13 @@ def source_findings(root: Path) -> list[dict]:
             if not isinstance(result, list) or not all(_valid_finding(f) for f in result):
                 out.append(error(name, "output must be a list of kind/severity/what/because findings"))
                 continue
-            st["result"], st["at"] = result, at
+            with _SOURCE_LOCK:
+                st["result"], st["at"] = result, at
         for f in result:
             age = f.get("age_seconds")
             out.append({**f, "source": name,
-                        "age_seconds": int(age) if isinstance(age, int) else int(now - at)})
+                        "age_seconds": int(age) if isinstance(age, int) and not isinstance(age, bool)
+                        else int(now - at)})
     return out
 
 

@@ -119,7 +119,7 @@ def test_prompt_resolver_rules(tower):
     d = types.SimpleNamespace(grant_target=lambda lines: "read_file(/w/x)" if lines else None)
     # the field
     got = t._prompt_of(d, _rec(pending_prompt=pp), None, [], None, None, now=NOW)
-    assert got == {"text": pp["text"], "target": pp["target"], "since": pp["since"]}
+    assert got == {"text": pp["text"], "target": pp["target"], "since": pp["since"], "source": "field"}
     # a dead, a remote, an older run's field: none (R1 A2)
     assert t._prompt_of(d, _rec(pending_prompt=pp, alive=False, state="gone"), None, [], None, None, now=NOW) is None
     assert t._prompt_of(d, _rec(pending_prompt=pp, remote=True), None, [], None, None, now=NOW) is None
@@ -128,7 +128,7 @@ def test_prompt_resolver_rules(tower):
     assert t._prompt_of(d, _rec(pending_prompt=pp), None, [], None, NOW - 10, now=NOW) is None
     # a malformed field is ignored, the screen still speaks
     got = t._prompt_of(d, _rec(pending_prompt={"target": 3}), "Allow?", ["Allow?"], 4, None, now=NOW)
-    assert got == {"text": "Allow?", "target": "read_file(/w/x)", "since": NOW - 240}
+    assert got == {"text": "Allow?", "target": "read_file(/w/x)", "since": NOW - 240, "source": "screen"}
     # the screen fallback: dialog and target from the same tail, since = now - quiet
     assert t._prompt_of(d, _rec(), "Allow?", ["Allow?"], 2, NOW - 30, now=NOW) is None
     no_hook = types.SimpleNamespace()
@@ -389,3 +389,111 @@ def test_remote_plans_are_read_once_per_blob(tower, monkeypatch):
     assert len(batches) == 1 and batches[0].count(b"\n") == 1
     t.questions(out, [], [{"branch": "a"}])
     assert len(batches) == 1  # cached by oid
+
+
+# --- code review round 1 -----------------------------------------------------------------
+
+def test_a_stale_or_future_field_leaves_the_screen_to_decide(tower):
+    """Code review R1, refute A1/A2 and Neon 7: a field from a replaced run, from
+    the future (milliseconds, a clock ahead) or with empty text is treated as
+    absent — a real dialog on the screen still counts, and nothing is negative."""
+    _out, t = tower
+    d = types.SimpleNamespace(grant_target=lambda lines: "x" * 900)
+    base = {"target": "git status", "text": "Requesting permission", "since": NOW - 300}
+    for field in ({**base, "since": NOW - 900}, {**base, "since": NOW * 1000}, {**base, "since": NOW + 3600},
+                  {**base, "text": "  "}):
+        got = t._prompt_of(d, _rec(pending_prompt=field), "Allow?", ["Allow?"], 4, None, now=NOW)
+        assert got == {"text": "Allow?", "target": "x" * 400, "since": NOW - 240, "source": "screen"}, field
+        assert t._prompt_of(d, _rec(pending_prompt=field), None, [], 4, None, now=NOW) is None
+
+
+def test_plans_changed_on_dirty_main_and_a_branch_before_its_first_commit(tower):
+    """Code review R1 #1: no committed range is not an unknown one."""
+    out, t = tower
+    init_repo(out)
+    plans = out / ".process-work/plans"
+    plans.mkdir(parents=True, exist_ok=True)
+    (plans / "2026-12-01-steward.md").write_text("issue: #5\n", encoding="utf-8")
+    d = t.describe_worktree({"path": str(out), "branch": "main"}, "main")
+    assert d["plans_changed"] == [".process-work/plans/2026-12-01-steward.md"]
+    wt = _wt(out, "plan/new")
+    (wt / ".process-work/plans").mkdir(parents=True, exist_ok=True)
+    (wt / ".process-work/plans/2026-12-01-new.md").write_text("tier: 1\n", encoding="utf-8")
+    d = t.describe_worktree({"path": str(wt), "branch": "plan/new"}, "main")
+    assert d.get("ahead") == 0 and d["plans_changed"] == [".process-work/plans/2026-12-01-new.md"]
+
+
+def _source_file(tmp_path: Path, monkeypatch, name: str, body: str) -> None:
+    d = tmp_path / "srcmods"
+    d.mkdir(exist_ok=True)
+    (d / f"{name}.py").write_text(body, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(d))
+    monkeypatch.delitem(sys.modules, name, raising=False)
+
+
+def test_a_source_that_breaks_or_hangs_on_import_is_contained(tower, monkeypatch, tmp_path):
+    """Code review R1, refute A3: the import runs under the same timeout."""
+    out, t = tower
+    _source_file(tmp_path, monkeypatch, "src_syntax_r1", "def go(root:\n")
+    _source_file(tmp_path, monkeypatch, "src_name_r1", "undefined_name\n")
+    _source_file(tmp_path, monkeypatch, "src_hang_r1", "import time\ntime.sleep(3)\ndef go(root):\n    return []\n")
+    monkeypatch.setattr(t, "FINDING_SOURCES", (("src_syntax_r1", "go", 0, 1.0), ("src_name_r1", "go", 0, 1.0),
+                                               ("src_hang_r1", "go", 0, 0.3)))
+    got = t.source_findings(out)
+    assert [(f["kind"], f["what"]) for f in got] == [("local-findings-error", "src_syntax_r1"),
+                                                      ("local-findings-error", "src_name_r1"),
+                                                      ("local-findings-error", "src_hang_r1")]
+    assert "SyntaxError" in got[0]["because"] and "NameError" in got[1]["because"]
+    assert "timed out" in got[2]["because"]
+
+
+def test_source_state_is_per_root_and_a_bool_age_is_no_age(tower, monkeypatch, tmp_path):
+    """Code review R1 #2: one source state per (root, module, function)."""
+    out, t = tower
+    gate = threading.Event()
+    seen = []
+    _source(monkeypatch, t, "src_roots_r1",
+            lambda root: (seen.append(root), gate.wait(5) if root == out else None,
+                          [{"kind": "k", "severity": "low", "what": "w", "because": "b", "age_seconds": True}])[2])
+    monkeypatch.setattr(t, "FINDING_SOURCES", (("src_roots_r1", "go", 300, 0.2),))
+    try:
+        assert "timed out" in t.source_findings(out)[0]["because"]
+        other = t.source_findings(tmp_path)  # another root is not "still running"
+    finally:
+        gate.set()
+    assert other[0]["kind"] == "k" and other[0]["age_seconds"] == 0
+
+
+def test_a_vanished_process_is_no_phantom_busy_one(tower, tmp_path):
+    """Code review R1 #10."""
+    _out, t = tower
+    proc, wt = tmp_path / "proc", tmp_path / "wt"
+    wt.mkdir()
+    proc.mkdir()
+    (proc / "stat").write_text("btime 1000\n")
+    _proc(proc, 50, 2, "gone", wt)
+    _proc(proc, 51, 2, "pytest", wt)
+    (proc / "50" / "comm").unlink()
+    got = t.worktree_processes([{"path": str(wt)}], proc=proc, self_pid=1)
+    assert [p["label"] for p in got[str(wt)]] == ["pytest"]
+
+
+def test_stale_sessions_still_wake_with_a_busy_process(tower, monkeypatch):
+    """(guard) #220: a live dispatched worker with a busy process in its worktree
+    and no commit for stale_minutes is still announced by --wait --states stale."""
+    out, t = tower
+    init_repo(out)
+    import dispatch as real  # noqa: PLC0415 — the rendered sibling tower imports
+    rec = {"branch": "feat/busy", "alive": True, "state": "live", "started": int(time.time()) - 7200,
+           "worktree": str(out), "phase": "execute"}
+    monkeypatch.setattr(real, "records", lambda root: [rec])
+    monkeypatch.setattr(real, "session_report", lambda r, reps: None)
+    monkeypatch.setattr(real, "phase_over", lambda *a, **k: None)
+    monkeypatch.setattr(real, "last_output", lambda r, *a: ("working…", 1))
+    monkeypatch.setattr(t, "worktree_processes", lambda wts, **k: {str(out): [
+        {"label": "claude", "unit": None, "busy": True, "pid": 9, "started": 1}]})
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2020-01-01T00:00:00")
+    _git(out, "commit", "-q", "--amend", "--no-edit", "--date=2020-01-01T00:00:00")
+    monkeypatch.delenv("GIT_COMMITTER_DATE")
+    got = t.stale_sessions(out, 60)
+    assert [g["worker"] for g in got] == ["feat/busy"]
