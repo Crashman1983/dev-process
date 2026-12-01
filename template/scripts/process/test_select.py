@@ -310,18 +310,6 @@ def push_evidence(cfg: dict, root: Path | None = None) -> str | None:
     return None if lanes is None else stacks + lanes
 
 
-def _run(root: Path, argv: list[str], cwd: str, timeout: float, label: str) -> int:
-    print(f"test_select: $ {shlex.join(argv)}   # {label}", flush=True)
-    try:
-        return run_isolated(argv, cwd=root / cwd, timeout=timeout).returncode
-    except subprocess.TimeoutExpired:
-        print(f"test_select: {label} exceeded {int(timeout)} s — red", file=sys.stderr)
-        return 1
-    except OSError as exc:
-        print(f"test_select: {label} cannot start ({exc}) — red", file=sys.stderr)
-        return 1
-
-
 def _preflight_problem(root: Path, cfg: dict) -> str | None:
     """Why the configured environment check failed, or None (green or none)."""
     argv, timeout = cfg["preflight"], cfg["preflight_timeout"]
@@ -520,27 +508,27 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
     else:
         steps = plan(root, cfg, changed, klass, frozenset(deferred), tracked=tracked)
     _report(steps)
-    work: list[tuple[list[str], str, float, str]] = []
+    work: list[tuple[list[str], str, float, str, str | None]] = []  # argv, cwd, timeout, label, stack
     if klass == "merge":
         if cfg["merge_suite"]:
             work.append((["sh", "-c", cfg["merge_suite"]], ".", max(s["timeout"] for s in cfg["stacks"])
-                         if cfg["stacks"] else 3600.0, "merge_suite"))
+                         if cfg["stacks"] else 3600.0, "merge_suite", None))
         else:
             for stack in cfg["stacks"]:
                 if stack["full"] is None:
                     print(f"test_select: stack {stack['name']} has no `full` command and there is no "
                           f"`merge_suite` — a merge push cannot be tested; configure one", file=sys.stderr)
                     return 2
-                work.append((stack["full"], stack["cwd"], stack["timeout"], f"{stack['name']} full"))
+                work.append((stack["full"], stack["cwd"], stack["timeout"], f"{stack['name']} full", stack["name"]))
     else:
         by_name = {s["name"]: s for s in cfg["stacks"]}
         for step in steps:
             stack = by_name[step["name"]]
             if step["action"] == "full":
-                work.append((stack["full"], stack["cwd"], stack["timeout"], f"{stack['name']} full"))
+                work.append((stack["full"], stack["cwd"], stack["timeout"], f"{stack['name']} full", stack["name"]))
             elif step["action"] == "run":
                 work.append((_argv(stack, step["targets"]), stack["cwd"], stack["timeout"],
-                             f"{stack['name']} selected"))
+                             f"{stack['name']} selected", stack["name"]))
     for name in deferred:
         # never a silent pass: named here, no certificate, no stamp (pre_push)
         print(f"test_select: owed on the gate host — {name} (this host cannot run it; the train runs it)")
@@ -558,6 +546,10 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
         return EX_CANNOT_JUDGE
     name = "full" if klass == "merge" else "scoped"
     started = time.monotonic()
+    # what the run starts from, read before any step (M1): the tree a heal must end on and
+    # the lane host a certificate must still name (A2)
+    start_tree = before or certificate.evidence_tree(root)
+    before_suffix = certificate.lane_suffix(root)
     try:
         settings = lane.config(root)
         hold = lane.hold(name, label=f"tests {klass}", settings=settings) \
@@ -568,7 +560,7 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
                 print(f"test_select: environment — {problem}; no test ran, nothing certified "
                       f"(fix the host, not the tests)", file=sys.stderr)
                 return EX_CANNOT_JUDGE
-            healed = _run_work(root, cfg, work, klass=klass, certify=certify, before=before)
+            healed = _run_work(root, cfg, work, klass=klass, certify=certify, before=start_tree)
             if isinstance(healed, int):
                 return healed
     except lane.LaneBusy as busy:
@@ -577,66 +569,47 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
         return EX_TEMPFAIL
     print(f"test_select: green in {int(time.monotonic() - started)} s"
           + (f" — owed on the gate host: {', '.join(deferred)}" if deferred else ""))
-    return _certify(root, cfg, certify and not deferred, before, klass=klass, healed=healed)
+    return _certify(root, cfg, certify and not deferred, before, klass=klass, healed=healed,
+                    before_suffix=before_suffix)
 
 
 def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
               before: str | None):
-    """The steps under one retry rule (#490, `flakes.py`): the `merge_suite` through
-    `flakes.certifying_run`; stack steps in order, where a red step whose stack has a
-    healable `red_ids` entry does not stop the run, then the red ones re-run once. A step
-    killed for memory repeats the whole work once, then exits 75. Returns an exit code
-    (stop) or the `RunResult` of a green run."""
+    """The steps under one retry rule (#490, `flakes.py`): every step — the
+    `merge_suite`, or each stack step in order — through `flakes.certifying_run`: its
+    own abort marker, `test_workers`, a memory kill repeated once (then 75), and for a
+    stack opted in with `red_ids` (`"narrow": true`) the narrowed re-run of that step,
+    the failed tests counted against one budget for the whole run. `before` is the tree
+    read before the first step. Returns an exit code (stop) or the combined `RunResult`
+    of a green run."""
     red_ids = cfg.get("red_ids") or []
     host_lanes = frozenset(certificate._remote_lanes(root) or ())
-    if klass == "merge" and cfg["merge_suite"]:
-        argv, _cwd, timeout, _label = work[0]
-        print(f"test_select: $ {shlex.join(argv)}   # merge_suite", flush=True)
-        result = flakes.certifying_run(root, argv, env=git_environment(), red_ids=red_ids, run="test_select",
-                                       before_tree=before or certificate.evidence_tree(root),
-                                       workers=cfg.get("test_workers"), certify=certify, host_lanes=host_lanes,
-                                       timeout=timeout)
+    retried: list[str] = []
+    first_log = first_log_error = None
+    complete = True
+    for argv, cwd, timeout, label, stack in work:
+        print(f"test_select: $ {shlex.join(argv)}   # {label}", flush=True)
+        try:
+            result = flakes.certifying_run(root, argv, env=git_environment(), red_ids=red_ids, run="test_select",
+                                           before_tree=before, workers=cfg.get("test_workers"), certify=certify,
+                                           host_lanes=host_lanes, timeout=timeout, cwd=root / cwd,
+                                           unit=("stack", stack) if stack else None,
+                                           budget=flakes.RETRY_MAX_IDS - len(retried))
+        except RuntimeError as exc:  # the command cannot start
+            print(f"test_select: {label} cannot start ({exc}) — red", file=sys.stderr)
+            return 1
         if result.state == "aborted":
             print(f"test_select: {result.reason} — nothing certified", file=sys.stderr)
             return EX_TEMPFAIL
         if result.state != "green":
-            print("test_select: red — merge_suite", file=sys.stderr)
+            print(f"test_select: red — {label}", file=sys.stderr)
             return 1
-        return result
-    entries = {e["stack"]: e for e in red_ids if e.get("stack") and e.get("junit")}
-    for attempt in (1, 2):
-        reds, memory = [], False
-        for argv, cwd, timeout, label in work:
-            start = time.time()
-            rc = _run(root, argv, cwd, timeout, label)
-            if rc == 0:
-                continue
-            if rc in (137, -9):
-                memory = True
-                break
-            entry = entries.get(label.split(" ")[0])
-            if entry is None:
-                print(f"test_select: red — {label}", file=sys.stderr)
-                return 1
-            reds.append((argv, cwd, timeout, label, entry, start))
-        if not memory:
-            break
-        if attempt == 2:
-            print(f"test_select: {flakes.MEMORY_ABORT}", file=sys.stderr)
-            return EX_TEMPFAIL
-        print("test_select: a step was killed for memory — the run once more")
-    if not reds:
-        return flakes.RunResult("green", "exit 0")
-    result = flakes.heal_steps(root, reds, before_tree=before or certificate.evidence_tree(root),
-                               runner=lambda a, c, t, lbl: _run(root, a, c, t, lbl), run="test_select",
-                               certify=certify, host_lanes=host_lanes)
-    if result.state == "aborted":
-        print(f"test_select: {result.reason} — nothing certified", file=sys.stderr)
-        return EX_TEMPFAIL
-    if result.state != "green":
-        print(f"test_select: red — {', '.join(r[3] for r in reds)}", file=sys.stderr)
-        return 1
-    return result
+        retried.extend(result.retried)
+        complete = complete and result.complete
+        if result.retried and first_log is None:
+            first_log, first_log_error = result.first_log, result.first_log_error
+    return flakes.RunResult("green", "healed" if retried else "exit 0", tuple(retried), first_log, first_log_error,
+                            complete=complete)
 
 
 class _no_hold:
@@ -651,11 +624,11 @@ class _no_hold:
 
 
 def _certify(root: Path, cfg: dict, certify: bool, before: str | None, *, klass: str = "branch",
-             healed=None) -> int:
-    extra = {}
+             healed=None, before_suffix=certificate._UNSET) -> int:
+    extra: dict = {} if before_suffix is certificate._UNSET else {"before_suffix": before_suffix}
     if healed is not None and healed.retried:
-        extra = {"retried": list(healed.retried), "first_log": healed.first_log,
-                 "first_log_error": healed.first_log_error}
+        extra.update({"retried": list(healed.retried), "first_log": healed.first_log,
+                      "first_log_error": healed.first_log_error})
     if healed is not None and not healed.complete:
         print("test_select: no certificate — a marker of an earlier run could not be removed")
         return 0
