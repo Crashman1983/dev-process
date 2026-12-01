@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -162,7 +163,7 @@ class Evidence:
     model: str
     head_ok: bool = True
     policy_problem: str = ""
-    cross_model_from: int = 3
+    cross_model_from: int = 2  # DEFAULTS["cross_model_from_tier"] (T8)
     ranks: dict = field(default_factory=dict)
     families: tuple = ()
     gate_code: bool | None = False  # None: git could not list base..head
@@ -214,6 +215,7 @@ class Evidence:
     author_families: tuple = ()
     relation: str = "unknown"  # cross | same | unknown
     panel: bool = False
+    tree: str | None = None  # the evidence tree of head, computed once (Neon 8)
 
 
 # --- git -------------------------------------------------------------------------
@@ -387,7 +389,7 @@ def _current_branch(root: Path) -> str:
 
 
 def _commit_time(root: Path, rev: str | None) -> int | None:
-    if not rev:
+    if not rev or rev.startswith("-"):
         return None
     r = _git(root, "show", "-s", "--format=%ct", rev)
     out = r.stdout.strip()
@@ -431,19 +433,39 @@ def relation(reviewer: str | None, authors: list[str | None] | tuple) -> str:
 def evidence_tree_at(root: Path, rev: str | None) -> str | None:
     """`rev`'s tree without the bookkeeping paths — `certificate.evidence_tree` for any
     commit: an attest-only commit leaves it unchanged, any content change does not.
-    None when git cannot tell."""
-    if not rev:
+    The id is hashed from one read-only `ls-tree -z`, never written (`--dry-run` leaves
+    `.git` alone; Neon 8). None when git cannot tell."""
+    if not rev or rev.startswith("-"):
         return None
-    top = BOOKKEEPING.rstrip("/")
+    top = BOOKKEEPING.rstrip("/").encode("utf-8")
     r = subprocess.run(["git", "-C", str(root), "ls-tree", "-z", rev], capture_output=True,
                        env=git_environment(), check=False)
-    if r.returncode != 0:
+    if r.returncode != 0 or "/" in BOOKKEEPING.rstrip("/") or not top:
         return None
-    kept = [rec for rec in r.stdout.split(b"\0") if rec and rec.partition(b"\t")[2] != top.encode()]
-    made = subprocess.run(["git", "-C", str(root), "mktree", "-z"], input=b"".join(k + b"\0" for k in kept),
-                          capture_output=True, env=git_environment(), check=False)
-    out = made.stdout.decode().strip()
-    return out if made.returncode == 0 and out else None
+    body, oid_len = bytearray(), 0
+    for rec in r.stdout.split(b"\0"):
+        if not rec:
+            continue
+        meta, sep, name = rec.partition(b"\t")
+        parts = meta.split(b" ")
+        if not sep or len(parts) != 3:
+            return None
+        mode, _typ, oid = parts
+        oid_len = oid_len or len(oid)
+        if name == top:
+            continue
+        try:
+            raw = bytes.fromhex(oid.decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            return None
+        body += mode.lstrip(b"0") + b" " + name + b"\0" + raw
+    if not oid_len:
+        full = _git(root, "rev-parse", "--verify", "-q", f"{rev}^{{commit}}").stdout.strip()
+        if not full:
+            return None
+        oid_len = len(full)
+    hasher = hashlib.sha256 if oid_len == 64 else hashlib.sha1
+    return hasher(f"tree {len(body)}\0".encode("ascii") + bytes(body)).hexdigest()
 
 
 # `FAMILY work=<id> round=<r> tier=<t> base=<sha> head=<sha> tree=<sha> author=<f,..|unknown>
@@ -2080,8 +2102,10 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         root, issues, _current_branch(root), plan_review, _commit_time(root, base))] \
         if verdict == "pass" and tier >= 2 else []
     lens_keys = {work_key(work)} | {work_key(f"{i}-plan" if plan_review else i) for i in ids}
+    mentions = tuple(gate_code_mentions(plan_text))  # read once (Neon 11)
+    tree = evidence_tree_at(root, head) if verdict == "pass" and tier >= 2 else None
     panel = verdict == "pass" and tier >= 2 and snapshot is not None and panel_lens(
-        snapshot.records_T0, lens_keys, round_, tier, base, evidence_tree_at(root, head))
+        snapshot.records_T0, lens_keys, round_, tier, base, tree)
     return Evidence(
         work=work, tier=tier, verdict=verdict, plan_review=plan_review, model=model,
         cross_model_from=policy["cross_model_from_tier"], ranks=dict(policy["ranks"]),
@@ -2098,8 +2122,7 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         replan_open=tuple(r for r in (rounds or [])[1:] if r not in replanned),
         class_test_open=_class_tests_open(root, head, rounds, mine, plan_ids, policy) if rounds else (),
         records=tuple(required_records.table(policy)),
-        plan_state=state, plan_rel=rel, plan_gate_code=plan_names_gate_code(plan_read),
-        plan_gate_mentions=tuple(gate_code_mentions(plan_text)),
+        plan_state=state, plan_rel=rel, plan_gate_code=bool(mentions), plan_gate_mentions=mentions,
         plan_acs=crit[0], plan_struck=crit[1], plan_foreign=crit[2],
         plan_unqualified=tuple(
             (u.key, rel if u.where == "plan" else spec_rel,
@@ -2108,7 +2131,7 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         has_reports=bool(reports), claims=claims, test_status=status,
         plan_text=plan_text, plan_ids=frozenset(plan_ids), skip_ids=frozenset(skip_ids),
         journal_keys=journal_keys, reviewer_family=reviewer, author_families=tuple(authors),
-        relation=relation(reviewer, authors), panel=panel, carry_problems=tuple(carry_problems))
+        relation=relation(reviewer, authors), panel=panel, tree=tree, carry_problems=tuple(carry_problems))
 
 
 # --- the decision table ----------------------------------------------------------
@@ -2325,6 +2348,9 @@ def family_notes(ev: Evidence) -> list[str]:
     if family_rewrite(ev):
         return [f"the author of work {ev.work} is of the reviewer's family; a cross-model lens of "
                 f"this tree is recorded — this lens is written as single-family"]
+    if ev.relation == "unknown" and ev.reviewer_family is None:
+        return [f"the reviewer's model {ev.model} is of no known family (model-policy.json) — "
+                f"'cross-model' stands as declared"]
     if ev.relation == "unknown":
         return [f"the author's family of work {ev.work} is not measured (no report of the work with "
                 f"a known model on this branch since the base) — 'cross-model' stands as declared"]
@@ -2367,13 +2393,15 @@ def release_identical(gate_paths: list[str], report: dict) -> bool:
 
 
 def release_provenance(root: Path, base: str | None, gate_paths: list[str], *,
-                       runner=subprocess.run) -> str:
+                       head: str | None = None, runner=subprocess.run) -> str:
     """The owed REFUTE's added wording when the range's gate code is release-identical,
     else "" — the old text stands. `template_verify.py` runs once, under one total
     deadline (`PROVENANCE_DEADLINE_S`); missing PyYAML, a timeout, an error, a mixed
     result or anything unreadable keeps the old text (R1-9, R2-9)."""
     if not base or not gate_paths:
         return ""
+    if head is not None and head != _rev(root, "HEAD^{commit}"):
+        return ""  # template_verify reads HEAD and the worktree, not this head (Neon 10)
     script = Path(__file__).resolve().parent / "template_verify.py"
     try:
         done = runner([sys.executable, str(script), "--base", base, str(root)], capture_output=True,
@@ -2422,7 +2450,8 @@ def evidence_problems(root: Path, *, work: str, ids: set[str], tier: int, verdic
                       independence: str, base: str | None, head: str | None, plan_review: bool,
                       model: str, reports: list[Path], blocks: list[tuple[int, str]] | None = None,
                       journal_dir: Path | None = None, snapshot: Snapshot | None = None,
-                      round_: int | None = None, family: dict | None = None) -> list[str]:
+                      round_: int | None = None, family: dict | None = None,
+                      exception: bool = False) -> list[str]:
     """attest.py's one entry: gather at E (objects only), then the refusal readers (I5) —
     a plan the worktree or index holds more of (`_plan_differs`), a journal line only in
     the worktree (`_foreign_shard_problems`) — then decide; only for a Tier 2+ pass."""
@@ -2435,15 +2464,17 @@ def evidence_problems(root: Path, *, work: str, ids: set[str], tier: int, verdic
         # what attest writes on the FAMILY line, and whether it writes single-family (T7)
         family.update(reviewer=ev.reviewer_family, authors=ev.author_families,
                       relation=ev.relation, rewrite=family_rewrite(ev),
-                      tree=evidence_tree_at(root, head))
-    for note in family_notes(ev) if ev.head_ok and not ev.policy_problem else []:
+                      tree=ev.tree)
+    # under an owner's exception attest writes the line as declared: no rewrite to name (Neon 7)
+    for note in family_notes(ev) if ev.head_ok and not ev.policy_problem and not (
+            exception and family_rewrite(ev)) else []:
         print(f"attest: note — {note}", file=sys.stderr)
     if ev.plan_state == "ok" and ev.plan_rel and _plan_differs(root, ev.plan_rel, ev.plan_text):
         ev = replace(ev, plan_state="differs")
     if _provenance_wanted(ev):
         changed = _changed(root, base, head) or []
         ev = replace(ev, refute_provenance=release_provenance(
-            root, base, [p for p in changed if is_gate_path(p)]))
+            root, base, [p for p in changed if is_gate_path(p)], head=head))
     if ev.head_ok and not ev.policy_problem and not plan_review and ev.blocked_rounds is not None:
         ev = replace(ev, evidence_problems=tuple(_foreign_shard_problems(
             root, head, journal_dir, ev.plan_ids, ev.skip_ids, ev.journal_keys)))

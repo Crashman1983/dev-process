@@ -110,6 +110,7 @@ from check_review import (  # noqa: E402  (one owner for grammar, digest, record
     ROUND_CAP,
     TELEMETRY_MODULE,
     GIT_SHA,
+    GitReadError,
     _integration_base,
     full_round_base_problem,
     has_cap_owner_decision,
@@ -556,6 +557,8 @@ def artifact_range(args) -> tuple[str | None, str | None, list[str]]:
                             f"head) — rebuild it: a REVIEW binds the whole branch")
         else:
             base, head = m.group("base"), m.group("head")
+    # the bundle's own range, kept for resolve_range: the bundle is read once (Neon 9)
+    args.bundle_range = (base, head) if base and head else None
     if args.base or args.head:
         if not (args.base and args.head):
             problems.append("--base and --head go together")
@@ -622,23 +625,25 @@ def resolve_range(root: Path, args, rng, snap) -> tuple[str | None, str | None, 
     problems, notes = list(problems), []
     ranges, header_problems = report_ranges(snap)
     problems += header_problems
-    bundle = None
-    if args.bundle and not rng[2]:
-        m = ARTIFACT_LINE.search(Path(args.bundle).read_text(encoding="utf-8", errors="replace"))
-        bundle = (m.group("base"), m.group("head")) if m else None
+    bundle = getattr(args, "bundle_range", None) if args.bundle and not rng[2] else None
     if len({(b, h) for _rel, b, h in ranges}) > 1:
         problems.append("the riding review reports name different ranges ("
                         + "; ".join(f"{rel}: {b[:12]}..{h[:12]}" for rel, b, h in ranges) + ") — one "
                         "attestation binds one reviewed range")
         return base, head, problems, notes
-    if base is None and head is None and not problems:
+    if base is None and head is None:
+        if problems:
+            return base, head, problems, notes  # the range's own problem, no `?..?` beside it
         if ranges:
             _rel, base, head = ranges[0]
             notes.append(f"range from {ranges[0][0]}'s artifact: base={base[:12]} head={head[:12]}")
         elif args.verdict == "pass" and args.tier.isascii() and args.tier.isdigit() and int(args.tier) >= 2:
             # where the evidence check needs a range (a block or Tier 0/1 line may go without)
             tip = _commit_id(root, "HEAD")
-            fork = _integration_base(root, tip) if tip else None
+            try:
+                fork = _integration_base(root, tip) if tip else None
+            except GitReadError:
+                fork = None  # an ambiguous fork point: the hint names its placeholder
             problems.append(
                 "no reviewed range — pass --bundle, --base/--head, or a review report with its "
                 "`artifact: base=… head=…` header; check that this is the reviewed range, then: "
@@ -1080,7 +1085,8 @@ def main() -> int:
         reports=[],  # the snapshot's files under the reports' home (gather, lexical)
         # a plan review asks no code round's records
         blocks=None if args.plan_review else block_lines(args, root, journal_dir, records),
-        journal_dir=journal_dir, snapshot=snap, round_=counted, family=family)
+        journal_dir=journal_dir, snapshot=snap, round_=counted, family=family,
+        exception=bool(args.exception))
     if family.get("rewrite") and not args.exception:
         # T7: a same-family lens beside a recorded cross-model lens of this tree — attest
         # writes what was measured, not what was declared; no skip line is owed

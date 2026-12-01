@@ -2045,6 +2045,46 @@ def test_attest_only_commit_between_lenses_keeps_the_pair(repo):
     assert "model=claude-opus-5" in claude and "single-family" in claude and "cross-model" not in claude
 
 
+def test_exception_lens_names_no_rewrite(repo):
+    """Neon 7: under `--exception` attest writes the line as declared — no rewrite note."""
+    _cross_lens(repo)
+    r = _attest(repo, "--with", _lens2(repo), "--exception", "owner: second lens as declared")
+    assert r.returncode == 0, r.stderr
+    assert "written as single-family" not in r.stderr, r.stderr
+
+
+def test_evidence_tree_writes_no_object(ev_mod, repo):
+    """Neon 8: the tree id is computed, not written (`--dry-run` leaves `.git` alone)."""
+    mod, _out = ev_mod
+    (repo / ".process-work/journal").mkdir(parents=True, exist_ok=True)
+    (repo / ".process-work/journal/x.md").write_text("x\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "journal")
+    tree = mod.evidence_tree_at(repo, "HEAD")
+    assert tree and len(tree) == len(_git(repo, "rev-parse", "HEAD^{tree}"))
+    assert subprocess.run(["git", "cat-file", "-e", tree], cwd=repo).returncode != 0
+    assert mod.evidence_tree_at(repo, "--output=/tmp/x") is None and mod._commit_time(repo, "--all") is None
+
+
+def test_provenance_not_asked_for_another_head(ev_mod, repo):
+    """Neon 10: template_verify reads HEAD and the worktree — for another head it is not asked."""
+    mod, _out = ev_mod
+    called = []
+    mod.release_provenance(repo, "a" * 40, ["scripts/process/a.py"], head=_git(repo, "rev-parse", "HEAD~1"),
+                           runner=lambda argv, **kw: called.append(argv))
+    assert not called
+
+
+def test_unknown_reviewer_note_names_the_reviewer(ev_mod):
+    """Neon 12: an unknown reviewer model is no unmeasured author."""
+    mod, _out = ev_mod
+    ev = mod.Evidence(**{**OK_CODE, "cross_model": True, "reviewer_family": None,
+                         "author_families": ("own",), "relation": "unknown"})
+    notes = mod.family_notes(ev)
+    assert notes and "reviewer" in notes[0] and "author's family" not in notes[0], notes
+    assert mod.Evidence("w", 2, "pass", False, "m").cross_model_from == 2
+
+
 def test_single_family_lens_beside_cross_lens_needs_no_skip(repo):
     _cross_lens(repo)
     r = _attest(repo, "--with", _lens2(repo), independence="bundle,non-implementing,single-family")

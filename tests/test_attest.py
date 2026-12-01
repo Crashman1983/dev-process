@@ -1574,6 +1574,57 @@ def test_range_from_checked_report_bytes(render, tmp_path):
     assert f"base={base} head={head}" in r.stdout and "range from" in r.stderr
 
 
+def test_bundle_without_artifact_beside_a_report_names_no_empty_range(render, tmp_path):
+    """Neon 9: a bundle with no REVIEW_ARTIFACT is refused for that, not as a `?..?` range."""
+    out, base, head = _repo(render, tmp_path)
+    bundle = out / "bundle.md"
+    bundle.write_text("# bundle without its artifact line\n")
+    r = _attest_raw(out, "--bundle", str(bundle), "--with", _artifact_report(out, base, head), "--dry-run")
+    assert r.returncode == 1 and "no REVIEW_ARTIFACT line" in r.stderr, r.stderr
+    assert "?..?" not in r.stderr, r.stderr
+
+
+def _attest_module(out):
+    import importlib
+    names = ("attest", "attest_evidence", "check_review", "check_fix_streak", "dispatch", "report",
+             "process_git", "required_records")
+    for name in names:
+        sys.modules.pop(name, None)
+    sys.path.insert(0, str(out / "scripts/process"))
+    try:
+        return importlib.import_module("attest")
+    finally:
+        sys.path.remove(str(out / "scripts/process"))
+
+
+def test_resolve_range_unreadable_fork_point_is_named(render, tmp_path, monkeypatch):
+    """Neon 9: an ambiguous fork point (`GitReadError`) is a refusal with `<fork point>`."""
+    import argparse
+    out, _base, _head = _repo(render, tmp_path)
+    attest = _attest_module(out)
+
+    def boom(*_a, **_k):
+        raise attest.GitReadError("criss-cross")
+    monkeypatch.setattr(attest, "_integration_base", boom)
+    ns = argparse.Namespace(bundle=None, base=None, head=None, verdict="pass", tier="2")
+    _b, _h, problems, _notes = attest.resolve_range(out, ns, (None, None, []), None)
+    assert any("<fork point>" in p for p in problems), problems
+
+
+def test_resolve_range_reads_the_bundle_once(render, tmp_path):
+    """Neon 9: the bundle's range is the one `artifact_range` read — no second read."""
+    import argparse
+    out, base, head = _repo(render, tmp_path)
+    attest = _attest_module(out)
+    bundle = out / "bundle.md"
+    bundle.write_text(f"REVIEW_ARTIFACT base={base} head={head}\n")
+    ns = argparse.Namespace(bundle=str(bundle), base=None, head=None, verdict="pass", tier="2")
+    rng = attest.artifact_range(ns)
+    bundle.unlink()
+    b, h, problems, _notes = attest.resolve_range(out, ns, rng, None)
+    assert (b, h, problems) == (base, head, []), problems
+
+
 def test_no_range_refusal_names_the_resolved_command(render, tmp_path):
     out, base, head = _repo(render, tmp_path)
     r = _attest_raw(out, "--dry-run")
