@@ -188,6 +188,14 @@ proof (observed: a slot file let concurrent worktrees invalidate each
 other's boundary runs). The same goes for any scratch file the run
 writes — per run (`mktemp`), never a fixed shared path.
 
+**A remote lane pays for this clone.** Certificates live in the clone's
+common dir and another clone pays its own — except through a remote lane: a
+`lane.py run` on a configured host pays for this clone, because it exits 0
+only when the host ran the pushed tree, clean before and after, under one tool
+profile. Every reuse key — certificate, the train's memo, a pre-push stamp —
+names that host's fingerprint, so a re-provisioned host is a new key. No
+store is shared or imported; the local writers write, recording the host.
+
 The transfer works downhill too: **stronger evidence supersedes weaker.**
 A push-time full-run trigger may memo-hit on a certificate that covers
 the same tree in a configuration that is a strict superset (a coverage
@@ -297,6 +305,38 @@ code. A project supplies data; the template owns the sequence:
   A lane may declare `"slots": N` (or `"resources": [...]`) in
   `testing.local.json` to cap parallel holders at `N` and export
   `PROCESS_LANE_SLOT` / `PROCESS_LANE_RESOURCE` to the child.
+- **Remote lanes** (`lane.py`, v2.117) — a lane with `host` and
+  `remote_root` runs `lane.py run --lane <name> -- …` on that host over ssh
+  (`PROCESS_LANE_SSH`, default `ssh -o BatchMode=yes …`): the exact HEAD
+  goes to `<remote_root>/repo.git` with your `origin/<default>`; a fresh run
+  clone, the host's own lock (its queue), the host profile — the template's
+  checks (git identity, a temp dir not in RAM), `require`, `match_local`
+  (outputs equal to this gate host's, e.g. the Python build and the kernel),
+  the project's preflights and `setup` — and the environment check (`make -n`,
+  `certificate_env`) run there, before the command. Output streams back,
+  the exit passes through, declared `artifacts` and `red_ids` reports come
+  back (ignored, untracked paths only), the merge suite's stage records too.
+  Only committed state travels (a dirty worktree is refused, and so is a
+  `testing.local.json` that is not exactly HEAD's — untracked, excluded or
+  skip-worktree: the host would test another policy), only the variables
+  in `env` travel. Artifacts come back all or nothing, checked against the
+  run's manifest; a transfer cut short is "lost at fetch" and the host keeps
+  the run for a day. A heal re-run (`PROCESS_HEAL_*`, `PYTEST_PLUGINS`) goes
+  to the same lane: its ids and sidecar folder map to the run clone's git
+  dir, and the sidecars come home with the stage records. A local absolute
+  path inside an `env` value or a glued option (`-I/abs/…`) is not checked —
+  keep `env` values free of checkout paths. Anything that keeps a run from being a
+  measurement — the host busy, unreachable, a dropped connection, a failed
+  check, a checkout moved or dirty after the run, tools changed during it —
+  is exit 75 with a `lane-busy … remote <host> <reason>` abort line: never
+  green, never red. Each run prints `lane: remote <host> lane=<name>
+  fp=<fingerprint> id=<id> busy_window=0|1`. `busy_window` (the host's
+  clock) warns by default, `policy: defer` gives up. Only `lane.py run`
+  goes remote — a suite whose heavy commands do not run through it stays
+  here. `lane.py doctor --lane <name>` checks the host read-only and caches
+  its fingerprint: **run it after every (re-)provisioning** — that is what
+  retires certificates of the old tools. `PROCESS_LANE_HERE=1` runs a remote
+  lane here (keyed as local).
 - **`sim_pool.py`** (macOS, optional `modules.sim_pool: true`) — reuses a bounded pool of
   named `dp-pool-*` iOS simulators (default 3 slots on lane `ios-sim`)
   instead of running `xcrun simctl create` per issue or worktree. Agents
