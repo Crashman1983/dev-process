@@ -49,6 +49,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from datetime import datetime
@@ -83,7 +84,7 @@ PARKED = ("review-pass", "done", "idle", "failed")
 # not on the steward (#377) — unless --prompt-minutes, PROCESS_PROMPT_MINUTES
 # or the policy's `prompt_minutes` say otherwise
 PROMPT_MINUTES = 3
-PROMPT_LINES = 15  # the screen tail a dialog is looked for in: it spans several lines
+PROMPT_LINES = 30  # the screen tail a dialog is looked for in: an agy dialog with a wrapped command spans many
 DONE_REPORT_DAYS = 7  # hide historical `done` reports older than this (unless --all-reports)
 MAX_IN_FLIGHT_PATHS = 20  # cap per-worktree `in_flight` paths in JSON output (unless --full-paths)
 # `prompt` and `stale` are synthetic: never a report line, written by --wait for a
@@ -140,19 +141,136 @@ def describe_worktree(wt: dict, ref: str | None) -> dict:
         if counts:
             behind, ahead = (counts.split() + ["0", "0"])[:2]
             d["ahead"], d["behind"] = int(ahead), int(behind)
+    read_failed = False
     try:
         in_flight = _review.paths_in_flight(path)
     except _review.GitReadError:
         in_flight = None  # an ambiguous fork point: an overlap cannot be ruled out
+        read_failed = True
+    if in_flight is None and not read_failed and d.get("ahead") == 0:
+        in_flight = set()  # 0 ahead: no commit to carry — the base refuses a ref holding the tip, not "unknown"
     d["in_flight"] = sorted(in_flight or ())
     if in_flight is None:
         d["in_flight_unknown"] = True  # git failed: an overlap here cannot be ruled out
-    status = _git(path, "status", "--porcelain")
-    d["dirty"] = len([ln for ln in (status or "").splitlines() if ln.strip()])
+    entries = _status_entries(path)
+    d["dirty"] = len(entries)
+    # the plans this branch itself carries (#492): committed range and working tree;
+    # read before the in-flight cap. An unknown committed range gives none — but a
+    # branch 0 ahead (a dirty `main`, a branch before its first commit) has no
+    # committed range at all, and its uncommitted plans still count (code review R1 #1)
+    range_unknown = read_failed or (in_flight is None and d.get("ahead") != 0)
+    candidates = set(in_flight or ())
+    for names in entries:
+        candidates.update(names)
+    d["plans_changed"] = [] if range_unknown else _own_plan_paths(path, candidates)
     last = _git(path, "log", "-1", "--format=%ct")
     if last and last.strip().isdigit():
         d["minutes_since_commit"] = int((time.time() - int(last.strip())) // 60)
     return d
+
+
+def _status_entries(path: Path) -> list[tuple[str, ...]]:
+    """`git status` entries as path tuples: NUL-separated and byte-aware (a
+    non-ASCII name arrives unquoted, a name that is not UTF-8 survives through
+    surrogateescape), untracked files one by one. A rename or copy entry holds
+    both paths, and counts once."""
+    raw = _review._git_bytes(path, "--no-optional-locks", "status", "--porcelain=v1", "-z",
+                             "--untracked-files=all")
+    fields = (raw or b"").decode(errors="surrogateescape").split("\0")
+    out: list[tuple[str, ...]] = []
+    i = 0
+    while i < len(fields):
+        f = fields[i]
+        i += 1
+        if len(f) < 4:
+            continue
+        xy, name = f[:2], f[3:]
+        if "R" in xy or "C" in xy:
+            out.append((name, fields[i] if i < len(fields) else ""))
+            i += 1
+        else:
+            out.append((name,))
+    return out
+
+
+def _own_plan_paths(path: Path, candidates: set[str]) -> list[str]:
+    """Candidates that name a plan by `plans()`'s rule and exist, contained, in
+    the worktree — a rename out of a plan path attributes nothing."""
+    root_resolved = path.resolve()
+    out = []
+    for rel in sorted(c for c in candidates if c):
+        p = Path(rel)
+        plan_named = ((p.parent.as_posix() == PLANS_ACTIVE and p.suffix == ".md" and PLAN_NAME.match(p.name))
+                      or (len(p.parts) == 3 and p.parts[0] == SPECS_DIR and p.name == "plan.md"))
+        if plan_named and _read_contained_plan(path / rel, root_resolved) is not None:
+            out.append(rel)
+    return out
+
+
+# --- processes in worktrees (#492 item 4) ----------------------------------------------
+
+SHELLS = frozenset({"bash", "sh", "zsh", "fish", "dash"})  # named, never "busy": an idle pane
+
+
+def worktree_processes(wts: list[dict], *, proc: Path = Path("/proc"),
+                       self_pid: int | None = None) -> dict[str, list[dict]]:
+    """Processes whose cwd lies in a worktree, by worktree path (the deepest
+    path wins, so a nested worktree counts apart): `{label, unit, busy, pid,
+    started}`. The label is the systemd unit (`*.service`) or `comm` — never
+    argv, which can carry secrets. The tower's own process tree is left out
+    (its git children run in worktrees). Shells and tmux are named, not busy.
+    Without a readable `/proc`: {} — today's behaviour (#473 AC-4)."""
+    self_pid = os.getpid() if self_pid is None else self_pid
+    try:
+        pids = [int(n) for n in os.listdir(proc) if n.isdigit()]
+        btime = next((int(ln.split()[1]) for ln in (proc / "stat").read_text().splitlines()
+                      if ln.startswith("btime ")), 0)
+    except (OSError, ValueError, IndexError):
+        return {}
+    tick = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+    roots = sorted({str(Path(w["path"])) for w in wts if w.get("path") and not w.get("missing")},
+                   key=len, reverse=True)
+    info: dict[int, dict] = {}
+    for pid in pids:
+        d = proc / str(pid)
+        try:
+            fields = (d / "stat").read_text(errors="replace").rsplit(")", 1)[-1].split()
+            ppid, start = int(fields[1]), int(fields[19])
+            cwd = os.readlink(d / "cwd")
+        except (OSError, ValueError, IndexError):
+            continue
+        info[pid] = {"ppid": ppid, "start": start, "cwd": cwd, "dir": d}
+    own = {self_pid}
+    grew = True
+    while grew:
+        grew = False
+        for pid, i in info.items():
+            if pid not in own and i["ppid"] in own:
+                own.add(pid)
+                grew = True
+    out: dict[str, list[dict]] = {}
+    for pid in sorted(info):
+        i = info[pid]
+        if pid in own:
+            continue
+        where = next((r for r in roots if i["cwd"] == r or i["cwd"].startswith(r.rstrip("/") + "/")), None)
+        if where is None:
+            continue
+        try:
+            comm = (i["dir"] / "comm").read_text(errors="replace").strip()
+        except OSError:
+            continue  # it exited between the reads: no phantom busy process
+        unit = ""
+        try:
+            last = (i["dir"] / "cgroup").read_text(errors="replace").strip().splitlines()[-1].rsplit("/", 1)[-1]
+            if last.endswith(".service") and not last.startswith("user@"):
+                unit = last
+        except (OSError, IndexError):
+            pass
+        busy = comm not in SHELLS and not comm.startswith("tmux")
+        out.setdefault(where, []).append({"label": unit or comm, "unit": unit or None, "busy": busy,
+                                          "pid": pid, "started": btime + i["start"] // tick})
+    return out
 
 
 BOOKKEEPING = (".process-work/",)  # every branch writes here; sharing it is not a collision
@@ -192,23 +310,107 @@ MAX_PLAN_BYTES = 256 * 1024
 
 def _read_contained_plan(path: Path, root_resolved: Path) -> str | None:
     """Read a plan file only if its resolved target is a regular file inside `root_resolved`."""
+    got = _read_contained(path, root_resolved)
+    return None if got is None else got[0]
+
+
+def _read_contained(path: Path, root_resolved: Path) -> tuple[str, float] | None:
+    """`_read_contained_plan` with the file's mtime. String paths, not pathlib:
+    the tower reads every plan of every worktree on each build, and
+    `Path.resolve`/`relative_to` were most of its time (#473, bench)."""
     import stat as _stat
     try:
-        resolved = path.resolve()
-        resolved.relative_to(root_resolved)
-        st = resolved.stat()
+        resolved = os.path.realpath(path)
+        base = str(root_resolved)
+        if resolved != base and not resolved.startswith(base.rstrip(os.sep) + os.sep):
+            return None
+        st = os.stat(resolved)
     except (OSError, ValueError):
         return None
     if not _stat.S_ISREG(st.st_mode):
         return None
     try:
-        with resolved.open("rb") as fh:
+        with open(resolved, "rb") as fh:
             raw = fh.read(MAX_PLAN_BYTES + 1)
     except OSError:
         return None
     if len(raw) > MAX_PLAN_BYTES:
         raw = raw[:MAX_PLAN_BYTES]
-    return raw.decode("utf-8", errors="replace")
+    return raw.decode("utf-8", errors="replace"), st.st_mtime
+
+
+# --- the content cache (#473) -----------------------------------------------------------
+# Plan facts are text-only facts: every function behind them reads the text and
+# nothing else (no path, no clock), so a hit equals a fresh parse. Keyed by the
+# SHA-256 of exactly the text the reader read — the bounded plan reader and the
+# full record reader keep separate caches, a capped read never answers for a
+# full one. A fact that starts to depend on more than the text breaks this rule:
+# the equality tests in tests/test_tower_live.py fail then.
+CACHE_ENTRIES = 4096
+
+
+class _LRU(dict):
+    """A dict with least-recently-used eviction; one lock, since finding sources
+    and the UI's builder threads may share the module (code review R1 #11)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+
+    def get_or(self, key, make):
+        with self._lock:
+            if key in self:
+                val = self.pop(key)
+                self[key] = val
+                return val
+        val = make()  # outside the lock: a parse may be slow; a double parse is harmless
+        self.put(key, val)
+        return val
+
+    def put(self, key, val) -> None:
+        with self._lock:
+            self.pop(key, None)
+            while len(self) >= CACHE_ENTRIES:
+                self.pop(next(iter(self)))
+            self[key] = val
+
+    def lookup(self, key):
+        with self._lock:
+            return self.get(key)
+
+
+_PLAN_FACTS: _LRU = _LRU()  # sha256(bounded plan text) -> facts
+_QUESTIONS: _LRU = _LRU()   # sha256(bounded plan text) -> open questions (date, who, question)
+_WORK_IDS: _LRU = _LRU()    # (stem, sha256(full record text)) -> work ids
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="surrogateescape")).hexdigest()
+
+
+def _plan_facts(raw: str) -> dict:
+    def make() -> dict:
+        text = _review._unfenced(raw)
+        issues = sorted(_review._plan_issue_numbers(text))
+        dc = DESIGN_CONTRACT.search(text)
+        return {"tier": _review.plan_tier(text),
+                "issue": f"#{issues[0]}" if issues else None,
+                "decisions": len(DECISION_LINE.findall(text)),
+                "has_decisions_section": bool(_review.DECISIONS_HEADING.search(raw)),
+                "design_contract": dc.group(1).strip("`'\"") if dc else None,
+                "waived": _review.review_waived(text)}
+    return dict(_PLAN_FACTS.get_or(_digest(raw), make))
+
+
+def _open_questions(text: str) -> list[tuple[str, str, str]]:
+    return list(_QUESTIONS.get_or(_digest(text), lambda: [
+        (m.group(1), (m.group(2) or "worker").strip(), m.group(3).strip()[:600])
+        for m in _review.open_questions(text)]))
+
+
+def _work_ids(stem: str, text: str) -> set[str]:
+    return set(_WORK_IDS.get_or((stem, _digest(text)), lambda: {
+        str(w) for w in _review._plan_work_ids(stem, text, include_dedated=True)}))
 
 
 def plans(root: Path) -> list[dict]:
@@ -220,27 +422,28 @@ def plans(root: Path) -> list[dict]:
     if s.is_dir():
         files += sorted(s.glob("*/plan.md"))
     root_resolved = root.resolve()
+    prefix = str(root).rstrip(os.sep) + os.sep
+    now = time.time()
     out: list[dict] = []
     for p in files:
         if p.name != "plan.md" and not PLAN_NAME.match(p.name):
             continue  # a README or a note in the plans folder is not a plan
-        raw = _read_contained_plan(p, root_resolved)
-        if raw is None:
+        got = _read_contained(p, root_resolved)
+        if got is None:
             continue
-        text = _review._unfenced(raw)
-        tier = _review.plan_tier(text)
-        issues = sorted(_review._plan_issue_numbers(text))
-        dc = DESIGN_CONTRACT.search(text)
+        raw, mtime = got
+        facts = _plan_facts(raw)
+        sp = str(p)
         out.append({
-            "path": str(p.relative_to(root)),
+            "path": sp[len(prefix):] if sp.startswith(prefix) else str(p.relative_to(root)),
             "kind": "design" if p.stem.startswith("design-") else "plan",
-            "tier": tier,
-            "issue": f"#{issues[0]}" if issues else None,
-            "decisions": len(DECISION_LINE.findall(text)),
-            "has_decisions_section": bool(_review.DECISIONS_HEADING.search(raw)),
-            "design_contract": dc.group(1).strip("`'\"") if dc else None,
-            "waived": _review.review_waived(text),
-            "age_days": int((time.time() - p.stat().st_mtime) // 86400),
+            "tier": facts["tier"],
+            "issue": facts["issue"],
+            "decisions": facts["decisions"],
+            "has_decisions_section": facts["has_decisions_section"],
+            "design_contract": facts["design_contract"],
+            "waived": facts["waived"],
+            "age_days": int((now - mtime) // 86400),
         })
     return out
 
@@ -267,11 +470,8 @@ def plans_everywhere(root: Path, wts: list[dict]) -> list[dict]:
 
 
 def _questions_in(text: str, plan: str, branch: str | None, issue: str | None) -> list[dict]:
-    out = []
-    for m in _review.open_questions(text):
-        out.append({"plan": plan, "branch": branch, "issue": issue, "date": m.group(1),
-                    "who": (m.group(2) or "worker").strip(), "question": m.group(3).strip()[:600]})
-    return out
+    return [{"plan": plan, "branch": branch, "issue": issue, "date": date, "who": who, "question": q}
+            for date, who, q in _open_questions(text)]
 
 
 def _plan_paths_in_ref(root: Path, ref: str) -> list[str]:
@@ -283,36 +483,124 @@ def _plan_paths_in_ref(root: Path, ref: str) -> list[str]:
             or (n.startswith(SPECS_DIR + "/") and Path(n).name == "plan.md")]
 
 
+_BLOBS: _LRU = _LRU()  # blob oid -> text: a blob is its content, never stale
+
+
+def _plan_blobs_in_ref(root: Path, ref: str) -> list[tuple[str, str]]:
+    """(path, blob oid) of the plans at `ref` — `_plan_paths_in_ref`'s rule, with
+    the oid that lets one `cat-file --batch` read each content once (#473)."""
+    raw = _review._git_bytes(root, "ls-tree", "-r", "-z", ref, "--", PLANS_ACTIVE, SPECS_DIR)
+    out: list[tuple[str, str]] = []
+    for entry in (raw or b"").split(b"\0"):
+        meta, _, name = entry.partition(b"\t")
+        parts = meta.split()
+        if len(parts) != 3 or parts[1] != b"blob":
+            continue
+        n = name.decode(errors="surrogateescape")
+        if (n.startswith(PLANS_ACTIVE + "/") and PLAN_NAME.match(Path(n).name)) \
+                or (n.startswith(SPECS_DIR + "/") and Path(n).name == "plan.md"):
+            out.append((n, parts[2].decode("ascii", "replace")))
+    return sorted(out)
+
+
+def _read_blobs(root: Path, oids: list[str]) -> dict[str, str]:
+    """Blob texts by oid, read in one `git cat-file --batch` for those not cached."""
+    found = {o: t for o in dict.fromkeys(oids) if (t := _BLOBS.lookup(o)) is not None}
+    missing = [o for o in dict.fromkeys(oids) if o not in found]
+    if missing:
+        try:
+            r = subprocess.run(["git", "cat-file", "--batch"], cwd=root, capture_output=True, timeout=60,
+                               input=("\n".join(missing) + "\n").encode(), env=git_environment())
+            data = r.stdout if r.returncode == 0 else b""
+        except (OSError, subprocess.TimeoutExpired):
+            data = b""
+        pos = 0
+        while pos < len(data):
+            nl = data.find(b"\n", pos)
+            if nl < 0:
+                break
+            head = data[pos:nl].split()
+            pos = nl + 1
+            if len(head) != 3 or head[1] != b"blob":
+                continue  # `<oid> missing`: no text
+            size = int(head[2])
+            # the bound `_read_contained_plan` puts on a local plan
+            text = data[pos:pos + min(size, MAX_PLAN_BYTES)].decode("utf-8", errors="replace")
+            found[head[0].decode()] = text
+            _BLOBS.put(head[0].decode(), text)
+            pos += size + 1
+    return {o: found[o] for o in oids if o in found}
+
+
 def questions(root: Path, wts: list[dict], elsewhere: list[dict] | None = None) -> list[dict]:
     """Open `DECISION NEEDED <date> <who>: <question — options … recommendation …>`
     lines in active plans — in every worktree of this clone (a worker's plan
     lives in ITS worktree, not the steward's) and in the branches other hosts
     pushed. Answered = the line was rewritten to DECISION or marked answered
     (`check_review.open_questions`). Uncommitted text
-    counts on this host: the question is asked the moment it is written."""
+    counts on this host: the question is asked the moment it is written.
+
+    A question belongs to the worktree whose branch changed the plan. A copy
+    with main's text (written, at HEAD or at the integration ref) or with the
+    text at the branch's fork point from main is inherited and asks nothing for
+    its branch — every branch forked from main carries main's tracked plans, and
+    one forked before main answered still carries the old line (code review R2
+    N1, R3 N1). Main's own copy still asks, on main."""
     out: list[dict] = []
     seen: set[tuple] = set()
-    for wt in wts:
+    root_resolved = root.resolve()
+    ref = integration_ref(root)
+    tips = list(dict.fromkeys((_git(root, "rev-parse", "HEAD", *([ref] if ref else [])) or "").split()))
+
+    def is_main(wt: dict) -> bool:
+        return Path(wt["path"]).resolve() == root_resolved
+
+    def fork_points(cwd: Path, tip: str) -> list[str]:
+        return list(dict.fromkeys(b.strip() for t in tips if (b := _git(cwd, "merge-base", tip, t)) and b.strip()))
+
+    local = [wt for wt in sorted(wts, key=lambda w: not is_main(w))  # main first: its written copies join the base
+             if not wt.get("missing") and Path(wt["path"]).is_dir()]
+    forks = {id(wt): [e for c in fork_points(Path(wt["path"]), "HEAD") for e in _plan_blobs_in_ref(root, c)]
+             for wt in local if not is_main(wt)}
+    listed = [(b, _plan_blobs_in_ref(root, f"origin/{b['branch']}")) for b in elsewhere or []]
+    remote_forks = [[e for c in fork_points(root, f"origin/{b['branch']}") for e in _plan_blobs_in_ref(root, c)]
+                    for b, _e in listed]
+    heads = [e for t in tips for e in _plan_blobs_in_ref(root, t)]
+    texts = _read_blobs(root, [oid for _rel, oid in heads] + [oid for es in forks.values() for _rel, oid in es]
+                        + [oid for _b, es in listed for _rel, oid in es] + [oid for es in remote_forks for _rel, oid in es])
+
+    def copies(entries: list[tuple[str, str]]) -> set[tuple[str, str]]:
+        return {(rel, _digest(texts.get(oid, ""))) for rel, oid in entries}
+    base = copies(heads)  # main's copies: inherited elsewhere
+    for wt in local:
         wroot = Path(wt["path"])
-        if wt.get("missing") or not wroot.is_dir():
-            continue
         wroot_resolved = wroot.resolve()
+        main_copy = is_main(wt)
+        inherited = base if main_copy else base | copies(forks[id(wt)])
         for p in plans(wroot):
             text = _read_contained_plan(wroot / p["path"], wroot_resolved)
             if text is None:
                 continue
+            if main_copy:
+                base.add((p["path"], _digest(text)))
+            elif (p["path"], _digest(text)) in inherited:
+                continue  # unchanged on this branch: main's copy asks
             for q in _questions_in(text, p["path"], wt.get("branch"), p.get("issue")):
-                key = (q["plan"], q["date"], q["question"])
+                # the branch is part of the key: a copy of the plan in the integration
+                # checkout must not take the owning worker's question away (R2 #8)
+                key = (q["plan"], q["date"], q["question"], q["branch"])
                 if key not in seen:
                     seen.add(key)
                     out.append(q)
-    for b in elsewhere or []:
-        ref = f"origin/{b['branch']}"
-        for rel in _plan_paths_in_ref(root, ref):
-            text = _git(root, "show", f"{ref}:{rel}") or ""
+    for (b, entries), fork in zip(listed, remote_forks):
+        inherited = base | copies(fork)
+        for rel, oid in entries:
+            text = texts.get(oid, "")
+            if (rel, _digest(text)) in inherited:
+                continue  # the same text as main's copy: inherited, not this branch's question
             issues = sorted(_review._plan_issue_numbers(_review._unfenced(text)))
             for q in _questions_in(text, rel, b["branch"], f"#{issues[0]}" if issues else None):
-                key = (q["plan"], q["date"], q["question"])
+                key = (q["plan"], q["date"], q["question"], q["branch"])
                 if key not in seen:
                     seen.add(key)
                     q["remote"] = True
@@ -332,9 +620,11 @@ def sessions(root: Path) -> list[dict]:
     # model drift is read only where the policy names the harness's transcripts
     pattern = _dispatch.transcripts_pattern(root) if hasattr(_dispatch, "model_drift") else None
     input_line = _dispatch.prompt_pattern(root) if hasattr(_dispatch, "prompt_pattern") else None
+    now = time.time()
     for rec in _dispatch.records(root):
-        last, since, prompt = screen(_dispatch, rec, input_line)
+        last, since, dialog, tail = _screen_tail(_dispatch, rec, input_line)
         rep = _dispatch.session_report(rec, reports) if hasattr(_dispatch, "session_report") else None
+        asked = _prompt_of(_dispatch, rec, dialog, tail, since, _failed_epoch(rep), now=now)
         sid = _dispatch.handover_session(rec) if hasattr(_dispatch, "handover_session") else ""
         where = (f"another host (reports via origin{', session ' + sid if sid else ''})" if rec.get("remote") else
                  f"tmux {rec.get('tmux_session')}:{rec.get('tmux_name')}" if rec.get("tmux_window")
@@ -345,16 +635,81 @@ def sessions(root: Path) -> list[dict]:
                     "model_alias": bool(pattern) and _dispatch.is_alias(str(rec.get("model") or "")),
                     "defect": rec.get("defect"), "alive": rec["alive"], "state": rec["state"], "where": where,
                     "minutes_since_start": int((time.time() - int(rec.get("started") or time.time())) // 60),
-                    "last_output": last[-200:], "minutes_since_output": since, "prompt": prompt,
+                    "started": int(rec.get("started") or 0) or None,
+                    # a Codex run's receipt outcome (`dispatch._codex_state`): `unknown` is
+                    # a run that vanished without one — ended, not idle (R2 #7)
+                    "outcome": rec.get("outcome"),
+                    "last_output": last[-200:], "minutes_since_output": since,
+                    "prompt": asked["text"] if asked else None,
+                    "prompt_target": asked["target"] if asked else None,
+                    "prompt_since": asked["since"] if asked else None,
+                    "prompt_minutes": int((now - asked["since"]) // 60) if asked else None,
                     # the session's own word and whether its phase is over — dispatch's
                     # answer, the one chain acts on; asked of a quiet live worker and
                     # of one that ended (a finished phase is no dead worker)
                     "report_state": (rep or {}).get("state"),
+                    "report_epoch": int((rep or {}).get("epoch") or 0) or None,
+                    "report_note": str((rep or {}).get("note") or "")[:400],
                     "status_minutes_ago": status_age(rec.get("status_file"), time.time()),
                     "phase_over": (_dispatch.phase_over(root, rec, rep, local=True)
                                    if (not rec["alive"] or (since is not None and since >= WAIT_MINUTES))
                                    and hasattr(_dispatch, "phase_over") else None)})
     return out
+
+
+PROMPT_CLOCK_SLACK = 120  # seconds a prompt's `since` may lie ahead of this host's clock
+
+
+def _failed_epoch(rep: dict | None) -> int | None:
+    """The time of the current run's `failed` report, None without one."""
+    return int(rep.get("epoch") or 0) or None if rep and rep.get("state") == "failed" else None
+
+
+def _prompt_of(_dispatch, rec: dict, dialog: str | None, tail: list[str], quiet: int | None,
+               failed_at: int | None, *, now: float) -> dict | None:
+    """The one prompt resolver (C hook, v2.117): `{text, target, since}` of a
+    permission prompt this run waits at, or None. Two sources, in this order:
+    the record field `pending_prompt` C's watcher writes, else a dialog on the
+    screen (`screen`) with its target read from the same captured tail
+    (`dispatch.grant_target`); its `since` is now − the screen's quiet. Both
+    hold only for a live, local run, and a `failed` report of the current run
+    written after the prompt ends it: a dead run's field must not hide its end
+    or C's fail-closed stop (R1 A2)."""
+    if not rec.get("alive") or rec.get("remote"):
+        return None
+    found = None
+    field = rec.get("pending_prompt")
+    started = int(rec.get("started") or 0)
+    # a field counts only when well-formed, of this run (`since` not before its
+    # start) and not from the future (a clock ahead, milliseconds); otherwise it
+    # is treated as absent and the screen decides (code review R1: refute A1, A2)
+    if isinstance(field, dict) and isinstance(field.get("text"), str) and field["text"].strip() \
+            and isinstance(field.get("since"), int) and not isinstance(field.get("since"), bool) \
+            and isinstance(field.get("target"), (str, type(None))) \
+            and 0 < field["since"] and started <= field["since"] <= now + PROMPT_CLOCK_SLACK:
+        # within the clock slack it is "now": no negative minutes (code review R2 N3)
+        found = {"text": field["text"][:400], "target": (field.get("target") or None) and field["target"][:400],
+                 "since": min(field["since"], int(now)), "source": "field"}
+    elif dialog:
+        target = _dispatch.grant_target(tail) if hasattr(_dispatch, "grant_target") else None
+        found = {"text": dialog, "target": target[:400] if isinstance(target, str) and target else None,
+                 "since": int(now - 60 * (quiet or 0)), "source": "screen"}
+    if found and failed_at is not None and failed_at >= found["since"]:
+        return None
+    return found
+
+
+def _screen_tail(_dispatch, rec: dict, pattern=None) -> tuple[str, int | None, str | None, list[str]]:
+    """`screen`, plus the captured tail the dialog was read from — the target of
+    a prompt is read from the same lines (`_prompt_of`)."""
+    if not (rec.get("tmux_window") and rec.get("alive") and rec.get("runner") != "detached"
+            and hasattr(_dispatch, "dialog_line")):
+        last, since = _dispatch.last_output(rec)
+        return last, since, None, []
+    tail, since = _dispatch.last_output(rec, PROMPT_LINES)
+    lines = tail.splitlines()
+    found = _dispatch.dialog_line(lines, pattern) if pattern is not None else _dispatch.dialog_line(lines)
+    return (lines[-1] if lines else ""), since, found, lines
 
 
 def screen(_dispatch, rec: dict, pattern=None) -> tuple[str, int | None, str | None]:
@@ -1012,13 +1367,20 @@ def prompt_sessions(root: Path, prompt_minutes: int) -> list[dict]:
     for rec in _dispatch.records(root):
         if not rec.get("alive") or rec.get("remote"):
             continue
-        _last, since, line = screen(_dispatch, rec, input_line)
-        if line is None or since is None or since < prompt_minutes:
+        _last, since, dialog, tail = _screen_tail(_dispatch, rec, input_line)
+        own = _dispatch.session_report(rec, reports)
+        asked = _prompt_of(_dispatch, rec, dialog, tail, since, _failed_epoch(own), now=now)
+        if asked is None:
             continue
-        if _dispatch.phase_over(root, rec, _dispatch.session_report(rec, reports), local=True) is True:
+        line = asked["text"]
+        since = int((now - asked["since"]) // 60)
+        if since < prompt_minutes:
+            continue
+        if _dispatch.phase_over(root, rec, own, local=True) is True:
             continue  # done with its phase, waiting to be stopped
         log = Path(rec.get("log") or "")
-        quiet_since = int(log.stat().st_mtime) if rec.get("log") and log.is_file() else ""
+        quiet_since = (asked["since"] if asked.get("source") == "field"
+                       else int(log.stat().st_mtime) if rec.get("log") and log.is_file() else "")
         out.append({
             "state": "prompt", "worker": rec["branch"], "issue": rec.get("issue"), "phase": rec.get("phase"),
             "host": _report.host_name(), "epoch": int(now), "minutes_quiet": since, "line": line[-200:],
@@ -1075,7 +1437,7 @@ def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUT
                                "(process_kpis.py rounds) and whether bookkeeping is batched one commit per "
                                "round (testing.md, bookkeeping-only push)"})
     for q in table.get("questions", []):
-        out.append({"kind": "question", "severity": "high",
+        out.append({"kind": "question", "severity": "high", "branch": q.get("branch"), "plan": q.get("plan"),
                     "what": f"{q['who']} asks on {q['plan']}"
                             f"{' [' + q['branch'] + (', another host' if q.get('remote') else '') + ']' if q.get('branch') else ''}"
                             f"{' (' + q['issue'] + ')' if q.get('issue') else ''}: {q['question']}",
@@ -1122,9 +1484,13 @@ def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUT
         if quiet_too_long(wt.get("minutes_since_commit", 0), None if rep is None else rep["minutes_ago"],
                           None if rep is None else rep["state"], stale_minutes, status.get(wt["branch"])) \
                 and (wt.get("ahead", 0) or wt.get("dirty", 0)):
-            out.append({"kind": "stale-worker", "severity": "medium",
+            busy = [p["label"] for p in wt.get("processes") or [] if p.get("busy")]
+            # a busy process does not narrow the finding (R1 refute A1): a working agent
+            # and one hung at its own screen look the same; it only names what runs there
+            out.append({"kind": "stale-worker", "severity": "medium", "branch": wt["branch"],
                         "what": f"{wt['branch']}{' (another host)' if wt.get('remote') else ''}: no commit for {wt.get('minutes_since_commit', '?')} min and "
-                                f"{'no report' if rep is None else 'last report ' + str(rep['minutes_ago']) + ' min ago (' + rep['state'] + ')'}",
+                                f"{'no report' if rep is None else 'last report ' + str(rep['minutes_ago']) + ' min ago (' + rep['state'] + ')'}"
+                                f"{'; busy: ' + ', '.join(dict.fromkeys(busy)) if busy else ''}",
                         "because": "a worker that neither commits nor reports is idle, waiting on a lane, "
                                    "or looping — ask, reassign, or stop it"})
         if wt.get("in_flight_unknown"):
@@ -1155,7 +1521,7 @@ def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUT
         # dead (#161); cannot be told (None) still reports
         if (s.get("state") in ("dead", "gone") and s.get("report_state") != "done"
                 and s.get("phase_over") is not True):
-            out.append({"kind": "dead-worker", "severity": "high",
+            out.append({"kind": "dead-worker", "severity": "high", "branch": s["branch"],
                         "what": f"{s['branch']} ({s.get('phase')}): session {s['state']}, work not done",
                         "because": "the worker cannot report or progress — inspect its work and resume or reassign it"})
         if s.get("model_drift"):
@@ -1171,10 +1537,12 @@ def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUT
                         "because": s["defect"]})
         quiet = s.get("minutes_since_output")
         if s.get("prompt") and s.get("alive") and s.get("phase_over") is not True:
+            if s.get("prompt_minutes") is not None:
+                quiet = s["prompt_minutes"]  # counted from the prompt, not from the screen
             # a permission dialog waits on a human at the screen, not on the
             # steward's answer: no question-unrouted beside it (#377)
             if quiet is not None and quiet >= prompt_minutes:
-                out.append({"kind": "permission-prompt", "severity": "high",
+                out.append({"kind": "permission-prompt", "severity": "high", "branch": s["branch"],
                             "what": f"{s['branch']} ({s.get('phase')}) sits at a permission prompt for "
                                     f"{quiet} min: {s['prompt'][:160]}",
                             "because": f"a tmux worker stops at a tool it may not use until someone answers — "
@@ -1189,13 +1557,14 @@ def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUT
         state = s.get("report_state")
         shown = f": {s['last_output'][-120:]}" if s.get("last_output") else ""
         if s["branch"] in asked or state == "blocked":
-            out.append({"kind": "waiting-for-input", "severity": "medium",
+            out.append({"kind": "waiting-for-input", "severity": "medium", "branch": s["branch"],
                         "what": f"{s['branch']} ({s.get('phase')}) waits for input for {quiet} min on its "
                                 f"{'open question' if s['branch'] in asked else 'blocked report'}",
                         "because": "the question is routed — the steward decides and writes the answer back as a "
                                    "DECISION line, or asks the owner in the owner's terms (tower.md)"})
         else:
             out.append({"kind": "question-unrouted", "severity": "medium" if unsure else "high",
+                        "branch": s["branch"],
                         "what": f"{s['branch']} ({s.get('phase')}) waits for input for {quiet} min, and its plan "
                                 f"carries no DECISION NEEDED"
                                 f"{' (whether its phase is over cannot be read)' if unsure else ''}{shown}",
@@ -1204,13 +1573,13 @@ def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUT
     for rep in table["reports"]:
         if rep["state"] == "failed":
             # a broken run waits for nobody's answer — every minute is lost (#270)
-            out.append({"kind": "failed", "severity": "high",
+            out.append({"kind": "failed", "severity": "high", "branch": rep["worker"],
                         "what": f"{rep['worker']} failed {rep['minutes_ago']} min ago: "
                                 f"{rep.get('note') or 'no reason given'}",
                         "because": "the run crashed, timed out or was killed — restart it or hand the work on; "
                                    "a failure is no question to answer"})
         if rep["state"] == "blocked" and rep["minutes_ago"] >= stale_minutes:
-            out.append({"kind": "blocked", "severity": "high",
+            out.append({"kind": "blocked", "severity": "high", "branch": rep["worker"],
                         "what": f"{rep['worker']} blocked for {rep['minutes_ago']} min: {rep.get('note') or 'no reason given'}",
                         "because": "a blocked worker burns nothing but delivers nothing — unblock or reassign"})
     # a hold the reports above hide (#336): an `idle` or `planned` after the `blocked`, or
@@ -1221,7 +1590,7 @@ def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUT
         latest = shown.get(rec["worker"])
         if latest == "blocked":
             continue
-        out.append({"kind": "train-hold", "severity": "medium",
+        out.append({"kind": "train-hold", "severity": "medium", "branch": rec["worker"],
                     "what": f"{rec['worker']}: the train holds it — `blocked` {rec['minutes_ago']} min ago"
                             f"{' on ' + rec['host'] if rec.get('host') else ''} "
                             f"({rec.get('note') or 'no reason given'}); latest report here: {latest or 'none'}",
@@ -1254,7 +1623,7 @@ def codex_findings(root: Path, wts: list[dict]) -> list[dict]:
     # Pass 1: collect active plan ids and skips across all worktrees
     for wroot in valid_roots:
         for rel, text in _review.record_texts(wroot, _review.PLAN_KINDS) or []:
-            active |= {str(w) for w in _review._plan_work_ids(_review.plan_stem(rel), text, include_dedated=True)}
+            active |= _work_ids(_review.plan_stem(rel), text)
             for m in _review.SKIP_LINE.finditer(text):
                 reason = m.group("reason").split()
                 if reason[:2] == ["codex", "unavailable"] and len(reason) > 2 and reason[2] not in known:
@@ -1314,6 +1683,93 @@ def codex_findings(root: Path, wts: list[dict]) -> list[dict]:
     return out
 
 
+def _valid_finding(f: object) -> bool:
+    """The one finding schema an outside producer must meet (`local_findings`,
+    `FINDING_SOURCES`): kind/what/because nonempty strings, a known severity."""
+    return (isinstance(f, dict) and f.get("severity") in ("high", "medium", "low")
+            and all(isinstance(f.get(key), str) and f[key].strip() for key in ("kind", "what", "because")))
+
+
+# --- findings other plans produce; the tower only shows them (v2.117) -------------------
+# One row per source: (module, function, ttl_seconds, timeout_seconds). The function is
+# `fn(root) -> list[dict]` in `_valid_finding`'s schema, optional fields `branch` (the
+# row it belongs to), `paths`, `bytes`, `ram`, `test_id`, `age_seconds`, `complete`.
+# A source that is registered but absent, raises, returns junk, or overruns its timeout
+# costs a `local-findings-error` naming it — never the table, never silence.
+FINDING_SOURCES: tuple[tuple[str, str, int, float], ...] = ()
+
+_SOURCE_STATE: dict[tuple[str, str, str], dict] = {}  # (root, module, function) -> {"at", "result", "running_since", "skipped"}
+_SOURCE_LOCK = threading.Lock()
+
+
+def source_findings(root: Path) -> list[dict]:
+    import importlib  # noqa: PLC0415
+
+    def error(name: str, why: str) -> dict:
+        return {"kind": "local-findings-error", "severity": "low", "what": name, "because": why}
+
+    out: list[dict] = []
+    now = time.time()
+    for name, fn_name, ttl, timeout in FINDING_SOURCES:
+        key = (str(root), name, fn_name)
+        with _SOURCE_LOCK:  # the state a timed-out call's thread also writes
+            st = _SOURCE_STATE.setdefault(key, {"at": None, "result": None, "running_since": None, "skipped": 0})
+            since = st["running_since"]
+            if since is not None:
+                st["skipped"] += 1
+                skipped = st["skipped"]
+            else:
+                cached = (st["result"], st["at"]) if (
+                    st["at"] is not None and now - st["at"] < ttl and st["result"] is not None) else None
+                if cached is None:
+                    st["running_since"] = now
+        if since is not None:
+            out.append(error(name, f"still running since {_epoch_iso(int(since))}, {skipped} build(s) skipped"))
+            continue
+        if cached is not None:
+            result, at = cached
+        else:
+            box: dict = {}
+
+            def run(box=box, st=st, name=name, fn_name=fn_name) -> None:
+                # the import runs here too: a module that fails or hangs on import
+                # is contained by the same timeout as the call (R1 refute A3)
+                try:
+                    try:
+                        fn = getattr(importlib.import_module(name), fn_name)
+                    except Exception as exc:  # noqa: BLE001 — SyntaxError, NameError … at import
+                        box["error"] = f"registered source cannot be loaded: {type(exc).__name__}: {exc}"
+                        return
+                    box["result"] = fn(root)
+                except Exception as exc:  # noqa: BLE001 — a broken source costs a finding
+                    box["error"] = f"{type(exc).__name__}: {exc}"
+                finally:
+                    with _SOURCE_LOCK:
+                        st["running_since"] = None
+                        st["skipped"] = 0
+            worker = threading.Thread(target=run, daemon=True, name=f"tower-source-{name}")
+            worker.start()
+            worker.join(timeout)
+            if worker.is_alive():
+                out.append(error(name, f"timed out after {timeout:g} s"))
+                continue
+            if "error" in box:
+                out.append(error(name, box["error"]))
+                continue
+            result, at = box.get("result"), now
+            if not isinstance(result, list) or not all(_valid_finding(f) for f in result):
+                out.append(error(name, "output must be a list of kind/severity/what/because findings"))
+                continue
+            with _SOURCE_LOCK:
+                st["result"], st["at"] = result, at
+        for f in result:
+            age = f.get("age_seconds")
+            out.append({**f, "source": name,
+                        "age_seconds": int(age) if isinstance(age, int) and not isinstance(age, bool)
+                        else int(now - at)})
+    return out
+
+
 def local_findings(root: Path) -> list[dict]:
     """Additive project checks. Like local gates, these commands are reviewed code."""
     path = root / "docs/process/tower.local.json"
@@ -1340,10 +1796,7 @@ def local_findings(root: Path) -> list[dict]:
             if result.returncode != 0:
                 raise ValueError(f"exit {result.returncode}: {result.stderr[-1000:]}")
             found = json.loads(result.stdout)
-            if not isinstance(found, list) or not all(
-                    isinstance(f, dict) and f.get("severity") in ("high", "medium", "low")
-                    and all(isinstance(f.get(key), str) and f[key].strip() for key in ("kind", "what", "because"))
-                    for f in found):
+            if not isinstance(found, list) or not all(_valid_finding(f) for f in found):
                 raise ValueError("output must be a JSON list of kind/severity/what/because findings")
             out.extend({**f, "source": name} for f in found)
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
@@ -1414,15 +1867,34 @@ def _cap_in_flight(items: list[dict], *, full_paths: bool) -> None:
                 wt["in_flight"] = wt["in_flight"][:MAX_IN_FLIGHT_PATHS]
 
 
+def slow_sections(root: Path, table: dict) -> dict:
+    """What `build(..., slow=False)` leaves out: the lane status and the findings
+    that run commands or scan widely (local findings, Codex traces, finding
+    sources) — the UI refreshes them on their own clock (#473, R2 #10)."""
+    found: list[dict] = list(local_findings(root))
+    try:
+        found += codex_findings(root, table.get("worktrees") or [])
+    except Exception as exc:  # noqa: BLE001 — a trace that cannot be read costs a finding, never the table
+        found.append({"kind": "local-findings-error", "severity": "low", "what": "codex traces",
+                      "because": str(exc)})
+    found += source_findings(root)
+    return {"lanes": lanes(root), "findings": found}
+
+
 def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
           prompt_minutes: int = PROMPT_MINUTES, all_reports: bool = False,
-          full_paths: bool = False, sections: list[str] | tuple[str, ...] | None = None) -> dict:
+          full_paths: bool = False, sections: list[str] | tuple[str, ...] | None = None,
+          slow: bool = True) -> dict:
     need = _expand_sections(sections)
     fetch_ok = True
     if remote:
         fetch_ok = _git(root, "fetch", "--quiet", "origin") is not None and _report.fetch_reports(root)
     ref = integration_ref(root)
     wts = [describe_worktree(w, ref) for w in worktrees(root)] if "worktrees" in need else []
+    if wts:
+        procs = worktree_processes(wts)
+        for w in wts:
+            w["processes"] = procs.get(str(Path(w["path"])), [])
     elsewhere, old_remote = (
         remote_branches(root, ref, {w["branch"] for w in wts})
         if remote and ("elsewhere" in need or "elsewhere_residue" in need)
@@ -1454,7 +1926,7 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
         table["reviews"] = reviews_today(root)
     if "gates" in need:
         table["gates"] = red_gates(root)
-    if "lanes" in need:
+    if "lanes" in need and slow:
         table["lanes"] = lanes(root)
     if "balance" in need:
         table["balance"] = balance(root, ref)
@@ -1465,13 +1937,16 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
     if "wip" in need:
         table["wip"] = wip(root)
     if "findings" in need:
-        table["findings"] = (findings(table, stale_minutes, prompt_minutes, share_max=process_share_limit(root)[0])
-                             + local_findings(root))
-        try:
-            table["findings"] += codex_findings(root, wts)
-        except Exception as exc:  # noqa: BLE001 — a trace that cannot be read costs a finding, never the table
-            table["findings"].append({"kind": "local-findings-error", "severity": "low", "what": "codex traces",
-                                      "because": str(exc)})
+        table["findings"] = findings(table, stale_minutes, prompt_minutes,
+                                     share_max=process_share_limit(root)[0])
+        if slow:
+            table["findings"] += local_findings(root)
+            try:
+                table["findings"] += codex_findings(root, wts)
+            except Exception as exc:  # noqa: BLE001 — a trace that cannot be read costs a finding, never the table
+                table["findings"].append({"kind": "local-findings-error", "severity": "low",
+                                          "what": "codex traces", "because": str(exc)})
+            table["findings"] += source_findings(root)
         if remote and not fetch_ok:
             table["findings"].insert(0, {"kind": "remote-unreachable", "severity": "high",
                                          "what": "fetch from origin failed or timed out — `elsewhere` and "
