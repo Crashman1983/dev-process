@@ -668,6 +668,15 @@ def route_review(root: Path, *, issue: int, branch: str, tier: int | None, cls: 
     return out
 
 
+def carried_harness(rec: dict, nxt: str) -> str | None:
+    """The harness the next phase inherits: never across a review, and only one the steward
+    chose (`--harness`; a record from before v2.117 has no `harness_source` and counts as
+    chosen) — a cell's or the route's is chosen again (#477, #478)."""
+    if "review" in (rec.get("phase"), nxt) or rec.get("harness_source", "flag") != "flag":
+        return None
+    return rec.get("harness")
+
+
 def second_lens(root: Path, rec: dict, branch: str) -> tuple[dict | None, str | None]:
     """(the lens to queue, a note) after a plan review passed: the base policy's
     `review_routing.plan_review_also` from its tier on, when the pass came from another
@@ -1082,7 +1091,7 @@ def agy_grants(wt: Path, branch: str, cell_key: str, extra: dict | None = None,
     out += [f"command({t})" for t in _TEXT_TOOLS]
     out += [f"command({form.format(script)})" for script in _PHASE_SCRIPTS[key] for form in _SCRIPT_FORMS]
     if key not in ("review", "plan_review"):
-        out.append(f"write_file({wt})")
+        out += [f"write_file({wt})", "command(mktemp -d)"]  # the prompt's Temp space rule
         for sub in ("add", "commit", f"push origin {branch}", f"push origin HEAD:refs/heads/{branch}"):
             out += _git_forms(wt, sub)
     for g in (extra or {}).get(key, []):
@@ -3653,7 +3662,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                 # the routed provider refused at launch: one more pass of the route without it
                 print(f"dispatch: {harness} refused ({exc}) — routing on")
                 return _start(root, **again, route_exclude=(*route_exclude, str(harness)),
-                              route_skips=(*(route or {}).get("skips", ()), f"unavailable:{harness}#{row}"))
+                              route_skips=(*route_skips, f"unavailable:{harness}#{row}"))
             work = review_work(root, head or "", branch, issue, plan_paths) if phase == "review" else None
             print(f"dispatch: not starting — {exc}\n"
                   + codex_run.fallback_hint(issue, phase, plan_review, row, tier, work), file=sys.stderr)
@@ -4161,7 +4170,11 @@ def watch_prompts(root: Path, *, dry_run: bool = False) -> int:
     except SystemExit:
         grace = 2
     for listed in records(root):
-        if listed.get("remote") or not listed.get("tmux_window") or listed.get("state") != "live":
+        if listed.get("remote") or not listed.get("tmux_window"):
+            continue
+        if listed.get("state") != "live":
+            if listed.get("pending_prompt") and listed.get("state") in ("dead", "gone") and not dry_run:
+                _drop_pending(root, listed["branch"], listed)  # the run ended: no prompt waits
             continue
         branch = listed["branch"]
         lines = _screen(listed["tmux_window"])
@@ -4817,7 +4830,7 @@ def drain(root: Path) -> int:
             if e.get("lens") and e.get("branch") and lens_changed(root, e["branch"], e["lens"]):
                 # the plan moved since the first lens passed: this lens would read another plan —
                 # replaced, in this same save, by a plain plan review of the new text
-                fresh = {k: v for k, v in e.items() if k != "lens"}
+                fresh = {k: v for k, v in e.items() if k not in ("lens", "harness")}  # routed anew
                 at = entries.index(e)
                 entries[at:at + 1] = [] if any(_same_line(fresh, x) for x in entries) else [fresh]
                 _queue_save(root, entries)
@@ -5803,8 +5816,7 @@ def _chain(root: Path, *, dry_run: bool = False) -> int:
                 # single-family — the other side of the review takes the default harness
                 # — and only a harness the steward chose (`--harness`, or a record from before v2.117):
                 # a cell's or the route's choice is made again for the next phase (#477, #478)
-                carried = (rec.get("harness") if "review" not in (rec.get("phase"), nxt)
-                           and rec.get("harness_source", "flag") == "flag" else None)
+                carried = carried_harness(rec, nxt)
                 # the task class is the work's, so it travels to the next phase (#270)
                 queue_add(root, issue=issue, phase=nxt, tier=tier, branch=branch, plan_review=plan_review,
                           harness=carried if lens is None else

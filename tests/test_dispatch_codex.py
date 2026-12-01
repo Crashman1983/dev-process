@@ -1150,3 +1150,23 @@ def test_second_lens_starts_after_the_first_attest_commit_and_names_the_reviewed
     d.stop(out, "7-widget", force=True)
     second = _run_review(out, d, codex)
     assert second["binding"]["head"] == done["attest_commit"]
+
+
+def test_a_routed_review_whose_provider_refuses_routes_on(review_repo, tmp_path):
+    """#478: the route picked Codex, its catalog refused the model — one row is recorded and
+    the route runs once more without Codex (here: the base harness, a fake session)."""
+    out, d, codex = review_repo(PASS)
+    _variant(out, fake_codex(tmp_path / "bin2", result=PASS, models=("gpt-other",)))
+    fake = tmp_path / "session.sh"
+    fake.write_text("#!/bin/sh\nsleep 30\n")
+    fake.chmod(0o755)
+    (out / "docs/process/model-policy.local.json").write_text(json.dumps({"command": f"{fake} {{model}} {{prompt}}"}))
+    assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=False) == 0
+    rec = d._load_record(out, "7-widget")[1]
+    try:
+        assert rec["harness_source"] == "route" and "harness" not in rec
+        rows = (d._records_dir(out) / "codex" / codex.UNAVAILABLE).read_text().splitlines()
+        assert len(rows) == 1 and f"unavailable:codex#{json.loads(rows[0])['id']}" in rec["route"]["skips"]
+        assert rec["route"]["skips"].count(f"unavailable:codex#{json.loads(rows[0])['id']}") == 1
+    finally:
+        d.stop(out, "7-widget", force=True)

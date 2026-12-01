@@ -63,6 +63,17 @@ def _named(text: str):
         yield m.group(1), script
 
 
+_TOOL = re.compile(r"(mktemp|git|gh|npm|rm) [^`<]*")
+
+
+def _tools(text: str):
+    """Other commands the text gives in backticks (`mktemp -d`, `git …`)."""
+    for span in re.findall(r"`([^`]+)`", text):
+        m = _TOOL.match(span.strip())
+        if m:
+            yield m.group(0).strip()
+
+
 def test_every_command_a_phase_names_is_granted(mods, tmp_path):
     """Round 2, finding 3: each process script a phase's prompt or agy skill tells the
     worker to run is granted to that phase — in the spelling the text uses."""
@@ -88,6 +99,9 @@ def test_every_command_a_phase_names_is_granted(mods, tmp_path):
                 want = f"{f} scripts/process/{script}"
                 assert any(want.startswith(c) for c in commands), f"{key}: `{want}` is not granted"
                 checked += 1
+        for tool in (x for t in chunks for x in _tools(t)):
+            assert any(tool.startswith(c) for c in commands), f"{key}: `{tool}` is not granted"
+            checked += 1
     assert checked > 15
 
 
@@ -328,6 +342,12 @@ def test_pending_prompt_contract(mods, monkeypatch):
     screen["lines"] = ["> "]
     d.watch_prompts(out)
     assert "pending_prompt" not in json.loads(d._record_path(out, "7-w").read_text())
+    # the run ended with a dialog open: removed too
+    screen["lines"] = COMMAND_DIALOG
+    d.watch_prompts(out)
+    monkeypatch.setattr(d, "_pane_state", lambda w: "dead")
+    d.watch_prompts(out)
+    assert "pending_prompt" not in json.loads(d._record_path(out, "7-w").read_text())
     # a print-mode run has no screen: never a pending prompt
     d._record_path(out, "7-w").unlink()
     d._write_record(out, "8-w", {"branch": "8-w", "issue": 8, "phase": "execute", "pid": os.getpid(),
@@ -456,3 +476,65 @@ def test_a_local_overlay_without_the_new_placeholders_needs_no_project_step(mods
         effort, _note = d.effective_effort(pol, key, cell, d.command_of(pol, key, cell))
         argv = d.build_argv(pol, cell.model, "P", "b", 1, d.base_phase(key), effort, cell.command)
         assert effort is None and "model_reasoning_effort" not in " ".join(argv)
+
+
+def test_start_writes_records_and_drops_the_grant_file(mods, tmp_path, monkeypatch):
+    """The production start of an agy phase: the settings file is in the argv, trusts the
+    worktree, is named in the record (with `harness_source`), and goes when the launch fails."""
+    out, d, _codex = mods(AGY_ONLY)
+    for args in (["init", "-q", "-b", "main"], ["config", "user.email", "t@t"], ["config", "user.name", "t"],
+                 ["add", "-A"], ["commit", "-q", "-m", "base"]):
+        subprocess.run(["git", *args], cwd=out, check=True, capture_output=True)
+    bin_dir = tmp_path / "bin"
+    _fake_bin(bin_dir, "agy")
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    monkeypatch.setattr(d, "ensure_worktree", lambda *a: wt)
+    monkeypatch.setattr(d, "sync_worktree", lambda *a: None)
+    monkeypatch.setattr(d, "held_lanes", lambda _: set())
+    monkeypatch.setattr(d, "disk_refusal", lambda _: None)
+    monkeypatch.setattr(d, "override_refusal", lambda *a: None)
+    launched = []
+
+    def tmux_start(session, window, cwd, argv, extra, log, **k):
+        launched.append(argv)
+        return (None, "tmux refused") if len(launched) == 1 else ("@5", None)
+    monkeypatch.setattr(d, "_tmux_start", tmux_start)
+    grants = d.common_dir(out) / d.GRANT_DIR
+
+    def go():
+        return d.start(out, issue=9, phase="brainstorm", tier=2, branch="9-ag", title=None, dry_run=False)
+    assert go() == 1
+    assert not list(grants.glob("*.json"))  # a failed launch leaves no grant file
+    assert go() == 0
+    rec = d._load_record(out, "9-ag")[1]
+    path = Path(rec["grant_file"])
+    assert rec["grants"] == "session" and rec["harness_source"] == "base"
+    assert launched[-1][launched[-1].index("--settings") + 1] == str(path)
+    assert json.loads(path.read_text())["trustedWorkspaces"] == [str(wt.resolve())]
+    assert "-i" in launched[-1]
+
+
+def test_only_a_chosen_harness_travels_to_the_next_phase(mods):
+    _out, d, _codex = mods()
+    legacy = {"phase": "plan", "harness": "codex"}  # before v2.117: no harness_source, counts as chosen
+    assert d.carried_harness(legacy, "execute") == "codex"
+    assert d.carried_harness({**legacy, "harness_source": "flag"}, "execute") == "codex"
+    assert d.carried_harness({**legacy, "harness_source": "cell"}, "execute") is None
+    assert d.carried_harness({**legacy, "harness_source": "route"}, "execute") is None
+    assert d.carried_harness(legacy, "review") is None and d.carried_harness({**legacy, "phase": "review"},
+                                                                              "execute") is None
+
+
+def test_a_cell_harness_runs_the_cell_on_that_harness(mods, capsys, monkeypatch):
+    out, d, _codex = mods()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=out, check=True)
+    pol = json.loads((out / "docs/process/model-policy.json").read_text())
+    (out / "docs/process/model-policy.local.json").write_text(json.dumps(
+        {"tiers": {"2": {**pol["tiers"]["2"], "brainstorm": {"model": "gpt-6-sol", "harness": "codex"}}}}))
+    assert d.cell_for(d.load_policy(out), 2, "brainstorm").harness == "codex"
+    rc = d.start(out, issue=9, phase="brainstorm", tier=2, branch="9-c", title=None, dry_run=True)
+    said = capsys.readouterr()
+    assert rc == 0, said.err
+    assert "'exec'" in said.out and "'gpt-6-sol'" in said.out
