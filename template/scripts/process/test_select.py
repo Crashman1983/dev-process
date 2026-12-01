@@ -297,10 +297,16 @@ def _argv(stack: dict, targets: list[str]) -> list[str]:
     return out
 
 
-def push_evidence(cfg: dict) -> str:
+def push_evidence(cfg: dict, root: Path | None = None) -> str | None:
     """What a `push` certificate certifies: the stack configuration, serialised
-    stably — a changed map or runner certifies nothing old."""
-    return json.dumps(cfg["stacks"], sort_keys=True)
+    stably — a changed map or runner certifies nothing old. With `root`, plus the
+    remote lane host (`certificate.lane_suffix`, #490 A1); None when that host is
+    unknown — then nothing is certified and nothing is found."""
+    stacks = json.dumps(cfg["stacks"], sort_keys=True)
+    if root is None:
+        return stacks
+    lanes = certificate.lane_suffix(root)
+    return None if lanes is None else stacks + lanes
 
 
 def _run(root: Path, argv: list[str], cwd: str, timeout: float, label: str) -> int:
@@ -456,7 +462,8 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
         if wanted:
             hit = certificate.find(root, ("merge",), {"merge": wanted}, tree=tree)
     else:
-        hit = certificate.find(root, ("push",), {"push": push_evidence(cfg)}, tree=tree)
+        pushed = push_evidence(cfg, root)
+        hit = certificate.find(root, ("push",), {"push": pushed}, tree=tree) if pushed else None
         if hit is None and cfg["merge_suite"]:
             wanted = merge_certificate_evidence(root, cfg)
             if wanted:
@@ -600,7 +607,11 @@ def _certify(root: Path, cfg: dict, certify: bool, before: str | None, *, klass:
                                         env_names=cfg["certificate_env"])
             print(f"test_select: {'merge certificate written' if ok else 'no merge certificate — ' + why}")
             return 0
-        ok, why = certificate.write(root, "push", push_evidence(cfg), before_tree=before,
+        pushed = push_evidence(cfg, root)
+        if pushed is None:
+            print("test_select: no certificate — the lane host is unknown")
+            return 0
+        ok, why = certificate.write(root, "push", pushed, before_tree=before,
                                     writer="test_select --certify", env_names=cfg["certificate_env"])
         print(f"test_select: {'push certificate written' if ok else 'no certificate — ' + why}")
     return 0

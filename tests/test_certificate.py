@@ -185,3 +185,177 @@ def test_p33_evidence_tree_matches_legacy_across_entry_types_and_empty_commit(tm
     subprocess.run(["git", "commit", "-qam", "docs: journal"], cwd=r, check=True, capture_output=True)
     assert c.evidence_tree(r) == oid
 
+
+
+# --- v2.117 (#490): retried certificates, their first-run log, the lane suffix ----------
+
+def test_retried_and_first_log_are_record_fields_not_evidence(repo):
+    c = _cert()
+    log, err = c.store_log(repo, "a1", "first run output\n")
+    assert log and err is None
+    ok, _ = _write(c, repo, kind="merge", evidence="make test-merge", retried=["t.py::test_x"], first_log=log)
+    assert ok
+    rec = c.find(repo, ("merge",), {"merge": "make test-merge"})  # the same evidence string finds it
+    assert rec["retried"] == ["t.py::test_x"] and rec["first_log"] == log
+    text = c.describe(rec)
+    assert "retried: t.py::test_x" in text and log in text
+
+
+def test_an_old_record_without_the_new_fields_is_still_found_and_described(repo):
+    c = _cert()
+    assert _write(c, repo)[0]
+    rec = c.find(repo, ("push",), {"push": "pytest -q"})
+    assert "retried" not in c.describe(rec)
+
+
+def test_a_log_that_cannot_be_written_still_certifies_and_says_so(repo, monkeypatch):
+    c = _cert()
+    monkeypatch.setattr(c, "_logs_dir", lambda root: None)
+    log, err = c.store_log(repo, "a1", "x")
+    assert log is None and err
+    ok, _ = _write(c, repo, retried=["t::x"], first_log=None, first_log_error=err)
+    assert ok
+    rec = c.find(repo, ("push",), {"push": "pytest -q"})
+    assert rec["first_log"] is None and "first run log unavailable" in c.describe(rec)
+
+
+def test_store_log_keeps_the_tail_and_one_file_per_attempt(repo, monkeypatch):
+    c = _cert()
+    monkeypatch.setattr(c, "LOG_BYTES", 10)
+    a, _ = c.store_log(repo, "a1", "0123456789abcdef")
+    b, _ = c.store_log(repo, "a2", "x")
+    assert a != b and Path(a).read_text() == "6789abcdef"
+
+
+def test_the_sweep_keeps_referenced_logs_and_removes_orphans(repo, monkeypatch):
+    c = _cert()
+    monkeypatch.setattr(c, "KEPT", 1)
+    old, _ = c.store_log(repo, "old", "x")
+    assert _write(c, repo, evidence="cmd 0", retried=["t"], first_log=old)[0]
+    os.utime(c._store(repo, "push") / f"{c.evidence_tree(repo)}-{c.evidence_hash('cmd 0')}", (1, 1))
+    new, _ = c.store_log(repo, "new", "y")
+    assert _write(c, repo, evidence="cmd 1", retried=["t"], first_log=new)[0]
+    assert Path(new).exists() and not Path(old).exists()  # cmd 0 rotated out: its log is swept
+
+
+def test_same_key_replacement_keeps_only_the_newest_log(repo):
+    c = _cert()
+    first, _ = c.store_log(repo, "a1", "x")
+    assert _write(c, repo, retried=["t"], first_log=first)[0]
+    second, _ = c.store_log(repo, "a2", "y")
+    assert _write(c, repo, retried=["t"], first_log=second)[0]
+    assert Path(second).exists() and not Path(first).exists()
+
+
+def test_a_log_stored_before_its_certificate_survives_a_sweep_in_between(repo):
+    # the sweep runs under the store lock and spares logs younger than the grace window:
+    # a writer that stored its log and has not published yet keeps it
+    c = _cert()
+    pending, _ = c.store_log(repo, "pending", "x")
+    assert _write(c, repo, evidence="other")[0]  # a write by someone else sweeps
+    assert Path(pending).exists()
+
+
+def test_concurrent_writes_to_different_keys_keep_both_logs(repo):
+    import threading
+    c = _cert()
+    out = {}
+
+    def one(name):
+        log, _ = c.store_log(repo, name, name)
+        out[name] = (log, _write(c, repo, evidence=f"cmd {name}", retried=["t"], first_log=log)[0])
+    ts = [threading.Thread(target=one, args=(n,)) for n in ("a", "b")]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert all(ok and Path(log).exists() for log, ok in out.values())
+
+
+def _cache(c, repo, lane, **kw):
+    import json as _json
+    common = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    p = common / "process-lanes/remote" / f"{lane}.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(_json.dumps(kw))
+
+
+def test_lane_suffix_is_empty_without_a_host_lane_and_with_here(repo, monkeypatch):
+    c = _cert()
+    assert c.lane_suffix(repo) == ""
+    monkeypatch.setattr(c, "_remote_lanes", lambda root: {"testlane": {"host": "vm", "remote_root": "/srv"}})
+    monkeypatch.setenv("PROCESS_LANE_HERE", "1")
+    assert c.lane_suffix(repo) == ""
+
+
+def test_lane_suffix_reads_a_matching_cache_and_refuses_a_mismatch(repo, monkeypatch):
+    c = _cert()
+    spec = {"host": "vm", "remote_root": "/srv", "tools": ["python3 --version"]}
+    monkeypatch.setattr(c, "_remote_lanes", lambda root: {"testlane": spec})
+    monkeypatch.delenv("PROCESS_LANE_HERE", raising=False)
+    assert c.lane_suffix(repo) is None  # no cache: unknown
+    _cache(c, repo, "testlane", host="vm", remote_root="/srv", profile=c.lane_profile(spec), fp="ab12")
+    assert c.lane_suffix(repo) == "\nlanes=testlane@vm:ab12"
+    _cache(c, repo, "testlane", host="other", remote_root="/srv", profile=c.lane_profile(spec), fp="ab12")
+    assert c.lane_suffix(repo) is None
+    _cache(c, repo, "testlane", host="vm", remote_root="/srv", profile="stale", fp="ab12")
+    assert c.lane_suffix(repo) is None
+
+
+def test_lane_suffix_joins_the_merge_evidence(repo, monkeypatch):
+    c = _cert()
+    monkeypatch.setattr(c, "lane_suffix", lambda root: "\nlanes=t@vm:1")
+    assert c.merge_evidence(repo, "make test", None) == "make test\nlanes=t@vm:1"
+    monkeypatch.setattr(c, "lane_suffix", lambda root: None)
+    assert c.merge_evidence(repo, "make test", None) is None
+
+
+def test_write_refuses_when_the_lane_host_changed_and_records_hosts(repo, monkeypatch):
+    c = _cert()
+    monkeypatch.setattr(c, "lane_suffix", lambda root: "\nlanes=t@vm:2")
+    ok, why = _write(c, repo, before_suffix="\nlanes=t@vm:1")
+    assert not ok and why == "the lane host changed during the run"
+    ok, why = _write(c, repo, before_suffix=None)
+    assert not ok and "unknown" in why
+    ok, _ = _write(c, repo, before_suffix="\nlanes=t@vm:2", hosts=["vm"])
+    assert ok
+    rec = c.find(repo, ("push",), {"push": "pytest -q"})
+    assert rec["hosts"] == ["vm"] and c.describe(rec).endswith(" on vm")
+
+
+def test_clear_run_reports_a_marker_it_could_not_remove(repo, monkeypatch):
+    c = _cert()
+    gitdir = Path(_git(repo, "rev-parse", "--absolute-git-dir"))
+    folder = gitdir / "merge-suite"
+    folder.mkdir()
+    (folder / "stages").write_text("unit\n")
+    (folder / "unit.time").write_text("1 2 0\n")
+    (folder / "unit.retry").write_text("a 0 3\n")
+    assert c.clear_run(repo) is True
+    assert not any(folder.iterdir())
+    (folder / "unit.time").write_text("1 2 0\n")
+    real = Path.unlink
+
+    def deny(self, *a, **kw):
+        if self.name == "unit.time":
+            raise PermissionError("denied")
+        return real(self, *a, **kw)
+    monkeypatch.setattr(Path, "unlink", deny)
+    assert c.clear_run(repo) is False
+
+
+def test_healed_complete_needs_every_stage_fresh_and_green(repo):
+    c = _cert()
+    gitdir = Path(_git(repo, "rev-parse", "--absolute-git-dir"))
+    folder = gitdir / "merge-suite"
+    folder.mkdir()
+    (folder / "stages").write_text("a b\n")
+    (folder / "a.time").write_text("1 2 0\n")
+    (folder / "b.time").write_text("1 2 0\n")
+    os.utime(folder / "a.time", (100, 100))
+    os.utime(folder / "b.time", (300, 300))
+    assert c.healed_complete(repo, since=50) is True
+    assert c.healed_complete(repo, since=200) is False  # a.time is older than the attempt: not run
+    (folder / "b.time").write_text("1 2 1\n")
+    os.utime(folder / "b.time", (300, 300))
+    assert c.healed_complete(repo, since=50) is False  # a red stage

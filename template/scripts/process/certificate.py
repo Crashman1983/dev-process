@@ -23,6 +23,13 @@ assignment overrides a Makefile's `:=` pins; the project lists its own in
 attacker — whoever can write the common dir can push code. Known limit: an
 ignored file (also via `.git/info/exclude`) is invisible to `git status`.
 Every hit is printed with who wrote the certificate, when, and for what.
+
+A run that healed (#490, `flakes.py`) certifies like any other — the evidence
+string is the same, so a retried certificate is found by the same lookup — and
+its record carries `retried` (the healed test ids) and `first_log` (the tail of
+the red first run, under `logs/`). With a remote test lane (`lane_suffix`) the
+evidence names the lane host and its fingerprint: a run on another host is
+other evidence, and a run whose host changed under it certifies nothing.
 """
 from __future__ import annotations
 
@@ -45,6 +52,11 @@ from process_git import git_environment  # noqa: E402
 KINDS = ("push", "merge")
 KEPT = 200
 STORE = "process-certificates"
+LOGS = "logs"  # in the store: the first-run logs of retried certificates
+LOG_BYTES = 1 << 20  # the tail of a first run that is kept
+LOG_GRACE_S = 3600  # an unreferenced log younger than this may still be on its way to a record
+LANE_CACHE = ("process-lanes", "remote")  # in the common dir: one `<lane>.json` per remote lane
+_UNSET = object()
 
 
 def _git(root: Path, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
@@ -72,18 +84,61 @@ def run_stages(root: Path) -> list[str] | None:
         return None
 
 
-def clear_run(root: Path) -> None:
-    """Removes what an earlier merge-suite run in `root` left — the `stages` file and
-    the `<stage>.time` markers — before a writer starts the suite, so the `stages` file
-    `run_evidence` trusts is this run's: a leftover wider one would otherwise certify a
-    narrower run (plan review). Nothing there: nothing to do."""
+def _run_folder(root: Path) -> Path | None:
     r = _git(root, "rev-parse", "--absolute-git-dir")
     if r.returncode != 0:
-        return
-    folder = Path(r.stdout.decode().strip()).joinpath(*RUN_STAGES[:-1])
-    for f in [folder / RUN_STAGES[-1], *folder.glob("*.time")]:
-        with contextlib.suppress(OSError):
+        return None
+    return Path(r.stdout.decode().strip()).joinpath(*RUN_STAGES[:-1])
+
+
+def clear_run(root: Path) -> bool:
+    """Removes what an earlier merge-suite run in `root` left — the `stages` file, the
+    `<stage>.time` markers and the `<stage>.retry` records — before a writer starts the
+    suite, so the `stages` file `run_evidence` trusts is this run's: a leftover wider one
+    would otherwise certify a narrower run (plan review). Called before every attempt
+    (#490): True when nothing of an earlier attempt is left, False when a file stayed —
+    the caller then certifies nothing, since a stale green marker could pass for fresh."""
+    folder = _run_folder(root)
+    if folder is None:
+        return False
+    complete = True
+    for f in [folder / RUN_STAGES[-1], *folder.glob("*.time"), *folder.glob("*.retry")]:
+        try:
             f.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            complete = False
+    return complete
+
+
+def stage_markers(root: Path) -> dict[str, tuple[float, float, int, float]] | None:
+    """The `<stage>.time` markers of the last merge-suite run: stage → (start, end,
+    exit, marker mtime). None when the `stages` file cannot be read; a stage without a
+    readable marker is missing from the map."""
+    folder = _run_folder(root)
+    stages = run_stages(root)
+    if folder is None or stages is None:
+        return None
+    out = {}
+    for stage in stages:
+        marker = folder / f"{stage}.time"
+        try:
+            start, end, code = marker.read_text(encoding="utf-8").split()[:3]
+            out[stage] = (float(start), float(end), int(code), marker.stat().st_mtime)
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def healed_complete(root: Path, since: float) -> bool:
+    """Every stage the run named has a marker written at or after `since` (this
+    attempt's start) with exit 0: the positive evidence a healed run certifies on."""
+    stages = run_stages(root)
+    marks = stage_markers(root)
+    if not stages or marks is None:
+        return False
+    return all(s in marks and marks[s][2] == 0 and marks[s][3] >= since for s in stages)
 
 
 def merge_evidence(root: Path, suite: str, scope_argv: list[str] | None, *,
@@ -97,8 +152,11 @@ def merge_evidence(root: Path, suite: str, scope_argv: list[str] | None, *,
     would choose now. None means "scope unknown" — no certificate is written and none
     is looked up, so two sides that both failed to find out can never agree on it."""
     suite = suite.strip()
+    lanes = lane_suffix(root)
+    if lanes is None:  # a remote lane whose host cannot be named: unknown evidence
+        return None
     if not scope_argv:
-        return suite
+        return suite + lanes
     if ran_stages is None:
         try:
             done = subprocess.run(scope_argv, cwd=str(root), capture_output=True, text=True,
@@ -109,7 +167,7 @@ def merge_evidence(root: Path, suite: str, scope_argv: list[str] | None, *,
             return None
         ran_stages = done.stdout.split()
     scope = " ".join(sorted(set(ran_stages)))
-    return f"{suite}\nscope={scope}" if scope else None
+    return f"{suite}\nscope={scope}{lanes}" if scope else None
 
 
 def run_evidence(root: Path, suite: str, scope_argv: list[str] | None) -> str | None:
@@ -286,15 +344,115 @@ def env_problem(names: list[str] | tuple[str, ...] = ()) -> str | None:
     return None
 
 
-def _store(root: Path, kind: str) -> Path | None:
-    if kind not in KINDS:
-        raise ValueError(f"no certificate kind {kind!r}")
+def _common(root: Path) -> Path | None:
     r = _git(root, "rev-parse", "--git-common-dir")
     if r.returncode != 0:
         return None
     common = Path(r.stdout.decode().strip())
-    common = common if common.is_absolute() else root / common
-    return common / STORE / kind
+    return common if common.is_absolute() else root / common
+
+
+def _store(root: Path, kind: str) -> Path | None:
+    if kind not in KINDS:
+        raise ValueError(f"no certificate kind {kind!r}")
+    common = _common(root)
+    return None if common is None else common / STORE / kind
+
+
+def _remote_lanes(root: Path) -> dict[str, dict]:
+    """The configured lanes that run on another host (`host` set)."""
+    try:
+        import testing_config
+        cfg = testing_config.load(root) or {}
+    except Exception:  # noqa: BLE001 — a broken config names no host; the hook reports it
+        return {}
+    return {name: spec for name, spec in (cfg.get("lanes") or {}).items()
+            if isinstance(spec, dict) and spec.get("host")}
+
+
+def lane_profile(spec: dict) -> str:
+    """What a remote lane's cached fingerprint was taken for: a changed requirement,
+    tool list or setup makes the cache stale."""
+    keys = {k: spec.get(k) for k in ("require", "tools", "match_local", "setup")}
+    return hashlib.sha256(json.dumps(keys, sort_keys=True).encode()).hexdigest()
+
+
+def lane_suffix(root: Path) -> str | None:
+    """The evidence part a remote test lane adds (A1): "" with no host lane or with
+    `PROCESS_LANE_HERE` set; else `\nlanes=` and the sorted `<lane>@<host>:<fp>` read
+    from the lane's cache (`<common>/process-lanes/remote/<lane>.json`), valid only when
+    its host, remote root and profile match the configuration. None when any is missing
+    or stale: the host is unknown, and unknown evidence certifies nothing."""
+    lanes = _remote_lanes(root)
+    if not lanes or os.environ.get("PROCESS_LANE_HERE"):
+        return ""
+    common = _common(root)
+    if common is None:
+        return None
+    parts = []
+    for name, spec in sorted(lanes.items()):
+        try:
+            cache = json.loads(common.joinpath(*LANE_CACHE, f"{name}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(cache, dict) or not cache.get("fp") or cache.get("host") != spec.get("host") \
+                or cache.get("remote_root") != spec.get("remote_root") or cache.get("profile") != lane_profile(spec):
+            return None
+        parts.append(f"{name}@{spec['host']}:{cache['fp']}")
+    return "\nlanes=" + " ".join(parts)
+
+
+@contextlib.contextmanager
+def _locked(root: Path):
+    """The store lock: log creation, publishing, rotation and the log sweep run under
+    it, so a sweep never removes a log a concurrent writer is about to reference.
+    Without `fcntl` (Windows) there is no lock — certificates are a Unix host's."""
+    common = _common(root)
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+    if common is None or fcntl is None:
+        yield
+        return
+    lock = common / STORE / ".lock"
+    try:
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        yield
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _logs_dir(root: Path) -> Path | None:
+    common = _common(root)
+    return None if common is None else common / STORE / LOGS
+
+
+def store_log(root: Path, attempt: str, text: str) -> tuple[str | None, str | None]:
+    """Keeps the last LOG_BYTES of a red first run as `logs/<attempt>.log`:
+    (path, None), or (None, why) when it cannot be written — the run still
+    certifies, its record then says the log is unavailable."""
+    logs = _logs_dir(root)
+    if logs is None:
+        return None, "git cannot name the common dir"
+    safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in attempt) or "attempt"
+    data = text.encode("utf-8", "replace")[-LOG_BYTES:]
+    path = logs / f"{safe}.log"
+    try:
+        with _locked(root):
+            logs.mkdir(parents=True, exist_ok=True)
+            tmp = logs / f".{path.name}.{os.getpid()}.tmp"
+            tmp.write_bytes(data)
+            os.replace(tmp, path)
+    except OSError as exc:
+        return None, f"cannot write the first-run log: {exc}"
+    return str(path), None
 
 
 def find(root: Path, kinds: tuple[str, ...], evidence: dict[str, str], tree: str | None = None) -> dict | None:
@@ -320,48 +478,122 @@ def find(root: Path, kinds: tuple[str, ...], evidence: dict[str, str], tree: str
 
 def describe(record: dict) -> str:
     when = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(record.get("time") or 0)))
-    return (f"{record.get('kind')} certificate of tree {str(record.get('tree'))[:12]} "
+    text = (f"{record.get('kind')} certificate of tree {str(record.get('tree'))[:12]} "
             f"(by {record.get('writer') or '?'}, {when}: {record.get('evidence') or '?'})")
+    retried = record.get("retried")
+    if retried:
+        ids = ", ".join(str(i) for i in retried)
+        log = record.get("first_log")
+        first = (f"first run: {log}" if log else
+                 f"first run log unavailable: {record.get('first_log_error') or 'not written'}")
+        text += f" — retried: {ids} ({first})"
+    hosts = record.get("hosts")
+    if hosts:
+        text += " on " + ", ".join(str(h) for h in hosts)
+    return text
 
 
 def write(root: Path, kind: str, evidence: str, *, before_tree: str | None, writer: str,
-          env_names: list[str] | tuple[str, ...] = ()) -> tuple[bool, str]:
+          env_names: list[str] | tuple[str, ...] = (), retried: list[str] | None = None,
+          first_log: str | None = None, first_log_error: str | None = None,
+          before_suffix=_UNSET, hosts: list[str] | None = None) -> tuple[bool, str]:
     """Certify the evidence tree for `evidence` when the run proved it:
     (True, path) or (False, why not). `before_tree` is the evidence tree the
-    caller saw before its run, with a clean worktree."""
+    caller saw before its run, with a clean worktree.
+
+    `retried` and `first_log` (#490) are record fields, never evidence: a healed run
+    names the ids it re-ran and where its first run's tail is kept. `before_suffix`
+    (A2) is the `lane_suffix` the caller saw before its run: None, or a different
+    suffix now, certifies nothing. `hosts` names where the run ran."""
     tree = evidence_tree(root)
     if not tree or not before_tree:
         return False, "git cannot name the tree"
     if tree != before_tree:
         return False, f"the tree changed during the run ({before_tree[:12]} → {tree[:12]})"
+    if before_suffix is not _UNSET:
+        now = lane_suffix(root)
+        if before_suffix is None or now is None:
+            return False, "the lane host is unknown — no certificate"
+        if now != before_suffix:
+            return False, "the lane host changed during the run"
     problem = clean_tree_problem(root) or env_problem(env_names)
     if problem:
         return False, problem
     store = _store(root, kind)
     if store is None:
         return False, "git cannot name the common dir"
+    record = {"tree": tree, "writer": writer, "time": time.time(), "evidence": evidence,
+              "head": _git(root, "rev-parse", "HEAD").stdout.decode().strip()}
+    if retried:
+        record["retried"] = list(retried)
+        record["first_log"] = first_log
+        if first_log is None:
+            record["first_log_error"] = first_log_error or "not written"
+    if hosts:
+        record["hosts"] = list(hosts)
     try:
-        store.mkdir(parents=True, exist_ok=True)
-        path = store / f"{tree}-{evidence_hash(evidence)}"
-        tmp = store / f".{path.name}.{os.getpid()}.tmp"
-        tmp.write_text(json.dumps({"tree": tree, "writer": writer, "time": time.time(),
-                                   "evidence": evidence, "head": _git(root, "rev-parse", "HEAD")
-                                   .stdout.decode().strip()}), encoding="utf-8")
-        os.replace(tmp, path)
-        _rotate(store)
+        with _locked(root):
+            store.mkdir(parents=True, exist_ok=True)
+            path = store / f"{tree}-{evidence_hash(evidence)}"
+            dropped = [_log_of(path)]  # a replaced record's log goes with it
+            tmp = store / f".{path.name}.{os.getpid()}.tmp"
+            tmp.write_text(json.dumps(record), encoding="utf-8")
+            os.replace(tmp, path)
+            dropped += _rotate(store)
+            _sweep_logs(root, dropped)
     except OSError as exc:
         return False, f"cannot write the certificate: {exc}"
     return True, str(path)
 
 
-def _rotate(store: Path) -> None:
-    """The newest KEPT stay; a concurrent rotation removing the same file is fine."""
+def _log_of(path: Path) -> str | None:
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return record.get("first_log") if isinstance(record, dict) else None
+
+
+def _sweep_logs(root: Path, dropped: list[str | None]) -> None:
+    """Under the store lock: removes the logs of records that were replaced or rotated
+    out, and orphans older than LOG_GRACE_S — never a log a remaining record names."""
+    logs = _logs_dir(root)
+    common = _common(root)
+    if logs is None or common is None or not logs.is_dir():
+        return
+    kept = set()
+    for kind in KINDS:
+        store = common / STORE / kind
+        if not store.is_dir():
+            continue
+        for p in store.iterdir():
+            if not p.name.startswith("."):
+                log = _log_of(p)
+                if log:
+                    kept.add(str(Path(log)))
+    gone = {str(Path(d)) for d in dropped if d}
+    now = time.time()
+    for p in logs.iterdir():
+        if str(p) in kept or p.name.startswith("."):
+            continue
+        with contextlib.suppress(OSError):
+            if str(p) in gone or now - p.stat().st_mtime > LOG_GRACE_S:
+                p.unlink()
+
+
+def _rotate(store: Path) -> list[str | None]:
+    """The newest KEPT stay; a concurrent rotation removing the same file is fine.
+    Returns the first-run logs the removed records named."""
     files = []
     for p in store.iterdir():
         if p.name.startswith("."):
             continue
         with contextlib.suppress(OSError):
             files.append((p.stat().st_mtime, p))
+    dropped = []
     for _mtime, p in sorted(files, reverse=True)[KEPT:]:
+        log = _log_of(p)
         with contextlib.suppress(OSError):
             p.unlink()
+            dropped.append(log)
+    return dropped

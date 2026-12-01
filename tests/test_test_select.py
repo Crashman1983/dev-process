@@ -708,3 +708,20 @@ def test_test_workers_is_an_optional_positive_integer():
     for bad in (0, -1, 1.5, True, "6"):
         with pytest.raises(tc.ConfigError, match="test_workers"):
             tc.parse({"test_workers": bad})
+
+
+def _sel_module():
+    import importlib
+    sys.path.insert(0, str(PROC))
+    return importlib.import_module("test_select")
+
+
+def test_push_evidence_carries_the_lane_suffix(tmp_path, monkeypatch):
+    # A1 (#490): a remote lane's host is part of the push evidence, writer and reader alike
+    s = _sel_module()
+    cfg = {"stacks": [{"name": "backend"}]}
+    assert s.push_evidence(cfg) == json.dumps(cfg["stacks"], sort_keys=True)  # no root: as before
+    monkeypatch.setattr(s.certificate, "lane_suffix", lambda root: "\nlanes=t@vm:1")
+    assert s.push_evidence(cfg, tmp_path).endswith("\nlanes=t@vm:1")
+    monkeypatch.setattr(s.certificate, "lane_suffix", lambda root: None)
+    assert s.push_evidence(cfg, tmp_path) is None
