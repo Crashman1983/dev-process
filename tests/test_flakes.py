@@ -128,6 +128,16 @@ def test_three_heals_in_fourteen_days_make_a_flaky_finding(repo):
     assert set(hit) >= {"kind", "severity", "what", "because"}
 
 
+def test_a_broken_byte_in_the_ledger_costs_its_line_only(repo):
+    # m3: one invalid UTF-8 byte never stops the ledger
+    f = _flakes()
+    f.record(repo, [{"event": "healed", "id": "a"}])
+    with open(f.ledger_path(repo), "ab") as fh:
+        fh.write(b'{"id": "\xff"}\n')
+    assert f.record(repo, [{"event": "healed", "id": "b"}])
+    assert [e["id"] for e in f.ledger(repo)][0::2] == ["a", "b"]
+
+
 def test_a_concurrent_append_loses_no_line(repo):
     f = _flakes()
     ts = [threading.Thread(target=f.record, args=(repo, [{"event": "healed", "id": f"t::{i}", "unit": "u"}]))
@@ -402,7 +412,7 @@ def heal(repo, tmp_path):
         subprocess.run(["git", "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "s"], check=True)
 
     def go(steps=None, *, stages=("unit",), env=None, after=(), red_ids=(entry,), flake=(), red=False,
-           base=None, files=None, bind=True, host_lanes=frozenset()):
+           base=None, files=None, bind=True, host_lanes=frozenset(), budget=None):
         commit(files)
         steps = steps or {"unit": [["tu/test_u.py"], ["tu/test_v.py"]]}
         stage_env = {s: ({"PROCESS_HEAL_STAGE": s} if bind else {}) for s in stages}
@@ -426,7 +436,8 @@ def heal(repo, tmp_path):
         try:
             return f.certifying_run(repo, [sys.executable, "suite.py"], env=run_env, red_ids=list(red_ids),
                                     run="finish", before_tree=certificate.evidence_tree(repo),
-                                    host_lanes=host_lanes, out=lambda text, end="\n": said.append(text))
+                                    host_lanes=host_lanes, out=lambda text, end="\n": said.append(text),
+                                    **({} if budget is None else {"budget": budget}))
         finally:
             os.chdir(cwd)
 
@@ -656,3 +667,10 @@ def test_a_sidecar_of_another_attempt_is_never_read(tmp_path):
     assert f.read_sidecars(folder, "mine-2", since=0) == ([{"n": 0, "attempt": "mine-2"}], None)
     (folder / "0002.claim").write_text("")  # a gap in the places
     assert "contiguous" in f.read_sidecars(folder, "mine-2", since=0)[1]
+
+
+def test_the_budget_left_by_earlier_steps_bounds_a_later_step(heal):
+    # M8: test_select passes RETRY_MAX_IDS minus the ids earlier steps healed — none left, no re-run
+    r = heal.go(flake=["FLAKE"], budget=0)
+    assert r.state == "red" and "over the budget of 0" in r.reason
+    assert heal.runs() == ["full pytest_heal"]

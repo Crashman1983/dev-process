@@ -1337,7 +1337,8 @@ def read_facts(cmd: str, rc: int, lines: list[str], makelevel: str = "0",
             r"(?m)^sh: (?:line )?\d+: (.+): (?:not found|command not found|No such file or directory)$", text)),
         absent=frozenset(absent),
         abort=tuple(abort),
-        killed=bool(re.search(mark + r"\[.+\] (?:Error 137|Killed)\s*$", text, re.MULTILINE)),
+        # any make level (m3): a sub-make's `make[2]: *** [...] Killed` is the same kill
+        killed=bool(flakes._KILLED.search(text)),
         oom_delta=oom_delta,
     )
 

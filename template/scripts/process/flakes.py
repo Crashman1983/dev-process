@@ -254,14 +254,18 @@ def record(root: Path, entries: list[dict]) -> bool:
         return False
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            old = path.read_text(encoding="utf-8").splitlines()
+        try:  # a broken byte costs its line, never the ledger (m3)
+            old = path.read_text(encoding="utf-8", errors="replace").splitlines()
         except FileNotFoundError:
             old = []
         lines = [ln for ln in old if ln.strip()] + new
         lines = lines[-LEDGER_LINES:]
-        while lines and sum(len(ln.encode()) + 1 for ln in lines) > LEDGER_BYTES:
-            lines.pop(0)
+        size = sum(len(ln.encode()) + 1 for ln in lines)
+        drop = 0
+        while drop < len(lines) and size > LEDGER_BYTES:
+            size -= len(lines[drop].encode()) + 1
+            drop += 1
+        lines = lines[drop:]
         tmp = path.with_name(f".{LEDGER}.{os.getpid()}.tmp")
         tmp.write_text("".join(ln + "\n" for ln in lines), encoding="utf-8")
         os.replace(tmp, path)
@@ -278,8 +282,8 @@ def ledger(root: Path) -> list[dict]:
         return []
     out = []
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return []
     for line in text.splitlines():
         with contextlib.suppress(ValueError):

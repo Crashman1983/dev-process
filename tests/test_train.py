@@ -812,6 +812,9 @@ _SUITE_TABLE = [
      "killed (memory)", None, ()),
     ("a make line Killed", "make test", 2, ["make: *** [Makefile:2: test] Killed"], "0", "aborted",
      "killed (memory)", None, ()),
+    ("a sub-make line Killed (m3)", "make test", 2, ["make[2]: *** [Makefile:5: unit] Killed",
+                                                     "make: *** [Makefile:2: test] Error 2"], "0", "aborted",
+     "killed (memory)", None, ()),
     ("a marker beats a memory kill", "make test", 137, [], "0", "aborted", "a run aborted: watchdog", None,
      ("watchdog t::x",)),
     ("rc 0 with a marker line stays green", "make test", 0, [], "0", "green", "exit 0", None, ("watchdog t::x",)),
@@ -2236,7 +2239,7 @@ def test_a_green_retry_after_an_unclean_clear_certifies_nothing(render, tmp_path
     train_mod = _load_train(out)
     monkeypatch.setattr(train_mod, "_certify_merge", lambda *a, **k: calls.append(a))
     monkeypatch.setattr(train_mod.certificate, "clean_tree_problem", lambda wt: None)
-    monkeypatch.setattr(train_mod.certificate, "clear_run", lambda wt: False)
+    monkeypatch.setattr(train_mod.certificate, "clear_run", lambda wt, keep=None: False)
     monkeypatch.setattr(train_mod, "_every_stage_green", lambda wt: True)
     monkeypatch.setattr(train_mod.certificate, "healed_complete", lambda wt, since: True)
     builds, runs, log = _retry_batch_with(train_mod, render, tmp_path, monkeypatch, retry="make retry",
@@ -2267,7 +2270,7 @@ def test_a_green_suite_after_an_unclean_clear_is_neither_memoized_nor_certified(
     monkeypatch.setattr(train_mod, "_certify_merge", lambda *a, **k: calls.append(a))
     monkeypatch.setattr(train_mod, "_remember_green_suite", lambda *a: memo.append(a))
     monkeypatch.setattr(train_mod.certificate, "clean_tree_problem", lambda wt: None)
-    monkeypatch.setattr(train_mod.certificate, "clear_run", lambda wt: False)
+    monkeypatch.setattr(train_mod.certificate, "clear_run", lambda wt, keep=None: False)
     builds, runs, log = _retry_batch_with(train_mod, render, tmp_path, monkeypatch, retry=None,
                                           sh=lambda cmd, n: "green")
     assert runs[:1] == ["suite"] and calls == [] and memo == [], log
