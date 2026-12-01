@@ -575,9 +575,10 @@ def test_an_in_process_pytester_session_is_not_a_top_session_s2(heal):
     assert len(heal.sidecars("first")) == 1
 
 
-def test_narrowing_works_under_xdist(heal):
+@pytest.mark.parametrize("args", [["-n", "2"], ["-n", "2", "--dist", "loadgroup"]], ids=["load", "loadgroup"])
+def test_narrowing_works_under_xdist(heal, args):
     pytest.importorskip("xdist")
-    r = heal.go({"unit": [["-n", "2", "tu/test_u.py"]]}, flake=["FLAKE"])
+    r = heal.go({"unit": [[*args, "tu/test_u.py"]]}, flake=["FLAKE"])
     assert r.state == "green", (r, heal.said[-4:])
     assert heal.sidecars("rerun")[0]["items"] == [FLAKY]
 
@@ -606,3 +607,52 @@ def test_a_remote_unit_heals_only_bound_to_its_first_runs_lane(heal, second, hea
     assert (r.state == "green") == healed, (r, heal.said[-3:])
     if not healed:
         assert heal.cert.stage_markers(heal.repo)["unit"][2] != 0 and heal.f.ledger(heal.repo) == []
+
+
+def test_narrowing_applies_after_k_and_m(heal):
+    # Neon M5: the plugin deselects trylast, after -k/-m and conftest; the re-run keeps the same args
+    r = heal.go({"unit": [["-k", "flaky or ok", "-m", "not slow", "tu/test_u.py"]]}, flake=["FLAKE"])
+    assert r.state == "green", (r, heal.said[-4:])
+    (first,), (again,) = heal.sidecars("first"), heal.sidecars("rerun")
+    assert sorted(first["items"]) == ["tu/test_u.py::test_flaky", "tu/test_u.py::test_ok"]
+    assert again["items"] == [FLAKY]
+
+
+@pytest.mark.parametrize("flake", [True, False])
+def test_the_sidecar_records_the_exit_pytest_returns(tmp_path, flake):
+    # Neon B7: written in pytest_unconfigure (trylast), after every sessionfinish wrapper — the
+    # exit in the sidecar is the process's; a known session asked for nothing exits 0, not 5
+    f = _flakes()
+    (tmp_path / "test_x.py").write_text(HEAL_TESTS)
+    state = tmp_path / "state"
+    state.mkdir()
+    if flake:
+        (state / "FLAKE").write_text("x")
+    base = {k: v for k, v in os.environ.items() if k not in f.HEAL_ENV and k not in ("PYTEST_ADDOPTS", "PYTHONPATH")}
+    base.update({"STATE": str(state), "PYTHONDONTWRITEBYTECODE": "1"})
+    argv = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_x.py"]
+    env = {**base, **f.heal_env(base, tmp_path / "h", "first", "a-1")}
+    rc = subprocess.run(argv, cwd=tmp_path, env=env, capture_output=True).returncode
+    (rec,) = [json.loads(p.read_text()) for p in (tmp_path / "h/first").glob("*.json")]
+    assert rec["exit"] == rc == (1 if flake else 0) and rec["attempt"] == "a-1"
+    (tmp_path / "h/ids.json").write_text(json.dumps({"sessions": [{"key": rec["key"], "ids": []}]}))
+    env = {**base, **f.heal_env(base, tmp_path / "h", "rerun", "a-1", ids=tmp_path / "h/ids.json")}
+    rc = subprocess.run(argv, cwd=tmp_path, env=env, capture_output=True).returncode
+    (again,) = [json.loads(p.read_text()) for p in (tmp_path / "h/rerun").glob("*.json")]
+    assert rc == 0 and again["exit"] == 0 and again["select"] == [] and again["known"] is True
+
+
+def test_a_sidecar_of_another_attempt_is_never_read(tmp_path):
+    # Neon M2: bound by the attempt id, not only by time
+    f = _flakes()
+    folder = tmp_path / "first"
+    folder.mkdir()
+    (folder / "0000.claim").write_text("")
+    (folder / "0000.json").write_text(json.dumps({"n": 0, "attempt": "other-1"}))
+    got, why = f.read_sidecars(folder, "mine-2", since=0)
+    assert got == [] and "another attempt" in why
+    (folder / "0001.json").write_text("{}")  # a place nobody claimed
+    (folder / "0000.json").write_text(json.dumps({"n": 0, "attempt": "mine-2"}))
+    assert f.read_sidecars(folder, "mine-2", since=0) == ([{"n": 0, "attempt": "mine-2"}], None)
+    (folder / "0002.claim").write_text("")  # a gap in the places
+    assert "contiguous" in f.read_sidecars(folder, "mine-2", since=0)[1]
