@@ -7,13 +7,9 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
-## v2.116.0 — The steward starts with `/tower`
+## v2.117.0 — Steward on `/tower`, plain owner questions, faster red runs, a current tower view, cross-model reviews and remote lanes
 
-Claude Code now has its own command named `/steward`, so ours no longer started. The steward role now starts with `/tower`. An update replaces the old command; a project with its own notes on the steward command moves one file, and running steward sessions are restarted with `/tower`.
-
-## v2.115.0 — Owner questions in the owner's language
-
-The steward no longer passes a worker's technical questions on to the owner. It decides how-questions itself and says in two plain sentences what it decided; the owner can still overrule it. What stays with the owner — goals, priorities, look and feel, costs and risks, and everything the checks accept only on the owner's word — now arrives as an understandable question: what it is about, where in the flow the work stands, what each choice means in time, cost and risk, and a visible draft whenever it is about a screen.
+This release bundles several improvements into one update. The steward role now starts with `/tower`, because Claude Code took the name `/steward` for its own command; a project with its own notes on the steward command moves one file, and running steward sessions are restarted with `/tower`. The steward settles technical questions from workers itself and asks the owner only about goals, look and feel, costs and risks, in plain language and with a visible draft whenever it is about a screen. A test that fails only sometimes no longer forces the whole test suite to run again: a project can let just the failed tests run once more, and the test stays recorded as a defect to fix. A run the machine stopped for lack of memory no longer counts against anyone, and a new tidy command clears leftover copies from temporary folders. The tower's overview now shows what is working and what waits on whom, seconds old instead of minutes. Reviews go to a different AI model family on their own, the review check wastes fewer rounds, and it now verifies that a second model family really read the work. A test run can move to a stronger computer, and its results still count.
 
 ## v2.114.3 — Review of v2.108–v2.114: updates keep what a project has
 

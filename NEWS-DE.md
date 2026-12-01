@@ -7,13 +7,9 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
-## v2.116.0 — Der Steward startet mit `/tower`
+## v2.117.0 — Steward auf `/tower`, verständliche Owner-Fragen, schnellere rote Läufe, eine aktuelle Tower-Ansicht, Cross-Model-Reviews und entfernte Lanes
 
-Claude Code hat jetzt einen eigenen Befehl namens `/steward`, deshalb startete unser eigener Befehl nicht mehr. Die Steward-Rolle startet jetzt mit `/tower`. Ein Update ersetzt den alten Befehl. Ein Projekt mit eigenen Ergänzungen zum Steward-Befehl verschiebt eine Datei, und laufende Steward-Sitzungen werden mit `/tower` neu gestartet.
-
-## v2.115.0 — Owner-Fragen in der Sprache des Owners
-
-Der Steward reicht technische Fragen der Worker nicht mehr an den Owner weiter. Wie-Fragen entscheidet er selbst und sagt in zwei einfachen Sätzen, was er entschieden hat; der Owner kann jederzeit widersprechen. Was beim Owner bleibt, also Ziele, Prioritäten, Aussehen und Bedienung, Kosten und Risiken sowie alles, was die Prüfungen nur auf sein Wort hin akzeptieren, kommt als verständliche Frage: worum es geht, wo im Ablauf die Arbeit steht, was jede Wahl an Zeit, Kosten und Risiko bedeutet, und bei Bildschirmen immer mit sichtbarem Entwurf.
+Dieses Release bündelt mehrere Verbesserungen in einem Update. Die Steward-Rolle startet jetzt mit `/tower`, weil Claude Code den Namen `/steward` für einen eigenen Befehl nutzt; ein Projekt mit eigenen Ergänzungen zum Steward-Befehl verschiebt eine Datei, und laufende Steward-Sitzungen werden mit `/tower` neu gestartet. Technische Fragen der Worker entscheidet der Steward selbst und fragt den Owner nur nach Zielen, Aussehen und Bedienung, Kosten und Risiken, in einfacher Sprache und bei Bildschirmen immer mit sichtbarem Entwurf. Ein Test, der nur manchmal scheitert, erzwingt keinen kompletten Testlauf mehr: Ein Projekt kann nur die gescheiterten Tests noch einmal laufen lassen, und der Test bleibt als zu behebender Fehler vermerkt. Ein Lauf, den die Maschine wegen Speichermangels abbricht, zählt gegen niemanden mehr, und ein neuer Aufräumbefehl entfernt liegengebliebene Kopien aus temporären Ordnern. Die Übersicht des Towers zeigt jetzt, was gerade arbeitet und wer auf wen wartet, Sekunden statt Minuten alt. Reviews gehen von selbst an eine andere KI-Modellfamilie, die Prüfung der Reviews verschwendet weniger Runden und stellt jetzt sicher, dass wirklich eine zweite Modellfamilie die Arbeit gelesen hat. Ein Testlauf kann auf einen stärkeren Rechner umziehen, und seine Ergebnisse zählen trotzdem.
 
 ## v2.114.3 — Review von v2.108–v2.114: Updates behalten, was ein Projekt hat
 
