@@ -1,0 +1,380 @@
+"""v2.117 plan C (harness): agy grants and trust per run (#491, #479), effort defaults
+(#477), the plan-review cell and review routing (#478), the supervised read-only agy
+review, and the prompt watcher's `pending_prompt` (plan B's tower reads it)."""
+import importlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+sys.dont_write_bytecode = True
+
+MODULES = ("dispatch", "_dispatch_codex", "attest", "attest_evidence", "check_review", "report", "process_git",
+           "tower", "lane", "gate_invoke", "merge_route", "check_fix_streak", "plan_drift")
+AGY_ONLY = {"project_name": "d", "harness": "antigravity", "harnesses": {"claude": False, "antigravity": True}}
+SKILLS = ".agents/skills"
+
+
+def _load(out: Path):
+    path = str(out / "scripts/process")
+    sys.path.insert(0, path)
+    for name in MODULES:
+        sys.modules.pop(name, None)
+    return importlib.import_module("dispatch"), importlib.import_module("_dispatch_codex")
+
+
+@pytest.fixture
+def mods(render, tmp_path):
+    loaded = {}
+
+    def build(data=None):
+        out = render(tmp_path / f"r{len(loaded)}", data or {"project_name": "d"})
+        loaded["out"] = out
+        return (out, *_load(out))
+    yield build
+    if "out" in loaded:
+        with_path = str(loaded["out"] / "scripts/process")
+        if with_path in sys.path:
+            sys.path.remove(with_path)
+    for name in MODULES:
+        sys.modules.pop(name, None)
+
+
+# --- grants (#491) -------------------------------------------------------------------------
+
+_SCRIPT = re.compile(r"(?:(python3|python|uv run) )?(?:scripts/process/)?([a-z_]+\.py)(?: (policy|new))?")
+_SKILL_KEY = {"brainstorm": "brainstorm", "plan": "plan", "execute": "execute", "quick": "execute",
+              "review": "review"}
+
+
+def _named(text: str):
+    """(form or None, script with its subcommand) for each process script the text gives as a
+    command — in backticks; a bare name in prose (`… belongs to finish.py`) is no command."""
+    for m in (m for span in re.findall(r"`([^`]+)`", text) for m in [_SCRIPT.match(span.strip())] if m):
+        script = m.group(2) + (f" {m.group(3)}" if m.group(3) else "")
+        if script.startswith("dispatch.py") and not m.group(3):
+            continue  # prose about dispatch.py itself, not a command the worker runs
+        yield m.group(1), script
+
+
+def test_every_command_a_phase_names_is_granted(mods, tmp_path):
+    """Round 2, finding 3: each process script a phase's prompt or agy skill tells the
+    worker to run is granted to that phase — in the spelling the text uses."""
+    out, d, _codex = mods(AGY_ONLY)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    texts: dict[str, list[str]] = {k: [] for k in d.GRANT_KEYS}
+    for phase, kw in [("brainstorm", {}), ("plan", {}), ("execute", {}), ("execute", {"warm": True}),
+                      ("execute", {"quick": True}), ("review", {}), ("review", {"plan_review": True})]:
+        for tier in (1, 2, 3):
+            key = d.PLAN_REVIEW_CELL if kw.get("plan_review") else phase
+            texts[key].append(d.prompt_for(phase, 7, tier, "7-w", "gemini-4-neon", **kw))
+    for skill, key in _SKILL_KEY.items():
+        for f in (out / SKILLS / skill).glob("SKILL.md*"):
+            texts[key].append(f.read_text(encoding="utf-8"))
+    checked = 0
+    for key, chunks in texts.items():
+        grants = d.agy_grants(wt, "7-w", key)
+        commands = [g[len("command("):-1] for g in grants if g.startswith("command(")]
+        for form, script in (x for t in chunks for x in _named(t)):
+            forms = [form] if form else ["python3"]
+            for f in forms:
+                want = f"{f} scripts/process/{script}"
+                assert any(want.startswith(c) for c in commands), f"{key}: `{want}` is not granted"
+                checked += 1
+    assert checked > 15
+
+
+def test_review_grants_never_write_and_extras_stay_in_the_worktree(mods, tmp_path):
+    _out, d, _codex = mods()
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    review = d.agy_grants(wt, "7-w", "review")
+    assert not any(g.startswith("write_file(") or " commit" in g or " push" in g for g in review)
+    execute = d.agy_grants(wt, "7-w", "fix")  # fix runs with the execute grants
+    assert f"write_file({wt.resolve()})" in execute
+    assert "command(git push origin 7-w)" in execute and f"command(git -C {wt.resolve()} status)" in execute
+    with pytest.raises(SystemExit, match="another branch"):
+        d.agy_grants(wt, "7-w", "execute", {"execute": ["command(git push origin main)"]})
+    with pytest.raises(SystemExit, match="outside the worktree"):
+        d.agy_grants(wt, "7-w", "execute", {"execute": ["write_file(../elsewhere)"]})
+    with pytest.raises(SystemExit, match="wildcards"):
+        d.check_allow_extra({"plan": ["command(rm *)"]}, "p")
+
+
+def test_an_agy_run_gets_its_own_grant_file_and_trust(mods, tmp_path, monkeypatch, capsys):
+    out, d, _codex = mods(AGY_ONLY)
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=out, check=True)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    path = d.write_grant_file(out, "7-w", 123, wt, d.agy_grants(wt, "7-w", "plan"))
+    data = json.loads(path.read_text())
+    assert data["trustedWorkspaces"] == [str(wt.resolve())]
+    assert path.resolve().is_relative_to((out / ".git").resolve())  # outside every worktree
+    d.drop_grant_file({"grant_file": str(path)})
+    assert not path.exists()
+    pol = d.load_policy(out)
+    argv = d.build_argv(pol, "gemini-4-neon", "P", "7-w", 7, "plan", "medium", None, settings=str(path))
+    assert argv[:3] == ["agy", "--settings", str(path)] and "-i" in argv
+    # a project's own agy command without {settings} still gets the file, in front
+    own = d.build_argv({**pol, "phases": {}, "command": "agy -p {prompt} --model {model}"}, "m", "P", "b", 1,
+                       "plan", None, None, settings="/g.json")
+    assert own[:3] == ["agy", "--settings", "/g.json"]
+    assert d.own_settings(["agy", "--settings=/x"]) and not d.own_settings(own[3:])
+
+
+# --- effort defaults (#477) and the plan-review cell (#478) ----------------------------------
+
+def test_effort_defaults_fill_an_empty_cell_and_a_local_value_replaces_them(mods):
+    out, d, _codex = mods()
+    pol = d.load_policy(out, harness="codex")
+    cell = d.cell_for(pol, 2, "review")
+    assert cell.effort is None
+    effort, note = d.effective_effort(pol, "review", cell, d.command_of(pol, "review", cell))
+    assert (effort, note) == ("medium", None)
+    argv = d.build_argv(pol, cell.model, "P", "b", 1, "review", effort, cell.command)
+    assert argv[-3:-1] == ["-c", "model_reasoning_effort=medium"]
+    # no {effort} in the command: dropped, with a note — never a silent pass-through
+    bare = {**pol, "phases": {"review": {"command": "codex exec --model {model} --sandbox read-only {prompt}"}}}
+    effort, note = d.effective_effort(bare, "review", cell, d.command_of(bare, "review", cell))
+    assert effort is None and "no {effort}" in note
+    (out / "docs/process/model-policy.codex.local.json").write_text(json.dumps({"effort_defaults": {"plan": "low"}}))
+    local = d.load_policy(out, harness="codex")
+    assert local["effort_defaults"] == {"plan": "low"}  # a local block replaces the template's whole
+
+
+def test_stock_tier3_plan_review_is_sol_and_local_review_cells_win_below(mods):
+    out, d, _codex = mods()
+    pol = d.load_policy(out, harness="codex")
+    assert d.cell_for(pol, 3, "plan_review").model == "gpt-6-sol"
+    assert d.cell_for(pol, 3, "review").model == "gpt-6-astra"
+    (out / "docs/process/model-policy.codex.local.json").write_text(
+        json.dumps({"tiers": {"2": {"review": "gpt-6-luna"}}}))
+    local = d.load_policy(out, harness="codex")
+    assert d.cell_for(local, 2, "plan_review").model == "gpt-6-luna"  # no plan_review cell: the review one
+    assert d.cell_for(local, 3, "plan_review").model == "gpt-6-sol"
+
+
+# --- review routing (#478) -------------------------------------------------------------------
+
+def _fake_bin(where: Path, name: str) -> None:
+    where.mkdir(parents=True, exist_ok=True)
+    f = where / name
+    f.write_text("#!/bin/sh\nexit 0\n")
+    f.chmod(0o755)
+
+
+def test_an_ineligible_preferred_command_is_skipped_without_a_row(mods, tmp_path, monkeypatch):
+    out, d, codex = mods()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=out, check=True)
+    bin_dir = tmp_path / "bin"
+    _fake_bin(bin_dir, "codex")
+    _fake_bin(bin_dir, "agy")
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(codex, "implementer_models", lambda *a: (["claude-opus-5"], 0))
+    (out / "docs/process/model-policy.codex.local.json").write_text(json.dumps(
+        {"phases": {"review": {"command": "codex exec --model {model} --sandbox read-only --yolo {prompt}"}}}))
+    route = d.route_review(out, issue=7, branch="7-w", tier=2, cls=None, plan_review=True, plan_paths=["p.md"])
+    assert route["skips"][0] == "ineligible:codex"
+    assert not (d._records_dir(out) / "codex" / codex.UNAVAILABLE).exists()  # a static refusal: no row
+    if shutil.which("bwrap"):
+        assert route["chosen"] == "antigravity" and route["reason"].startswith("fallback: ")
+
+
+def test_an_author_family_reviewer_is_skipped_and_none_other_is_residual(mods, tmp_path, monkeypatch):
+    out, d, codex = mods()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=out, check=True)
+    bin_dir = tmp_path / "bin"
+    _fake_bin(bin_dir, "codex")
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}/usr/bin:/bin")
+    monkeypatch.setattr(codex, "implementer_models", lambda *a: (["gpt-6-sol"], 0))
+    route = d.route_review(out, issue=7, branch="7-w", tier=2, cls=None, plan_review=False, plan_paths=[])
+    assert "author-family:codex" in route["skips"] and "absent:antigravity" in route["skips"]
+    assert route["chosen"] == "base"  # the base Claude policy: another family than the author
+    monkeypatch.setattr(codex, "implementer_models", lambda *a: (["claude-opus-5"], 0))
+    (out / "docs/process/model-policy.codex.local.json").unlink(missing_ok=True)
+    monkeypatch.setenv("PATH", "/nonexistent")
+    route = d.route_review(out, issue=7, branch="7-w", tier=2, cls=None, plan_review=False, plan_paths=[])
+    assert route["reason"] == "none-other" and route["chosen"] == "base"
+
+
+# --- the supervised agy review ---------------------------------------------------------------
+
+def test_agy_executable_pins_the_review_shape(mods):
+    _out, _d, codex = mods()
+    ok = ["agy", "-p", "PROMPT", "--model", "gemini-4-neon", "--effort", "medium"]
+    assert codex.agy_executable(ok, "gemini-4-neon", "medium", preview=True)
+    for bad in (ok + ["--mode", "accept-edits"], ["agy", "--settings", "x", *ok[1:]], ["sh", *ok[1:]]):
+        with pytest.raises(ValueError):
+            codex.agy_executable(bad, "gemini-4-neon", "medium", preview=True)
+
+
+def _bwrap_works() -> bool:
+    if not shutil.which("bwrap"):
+        return False
+    r = subprocess.run(["bwrap", "--ro-bind", "/", "/", "--unshare-pid", "--", "true"], capture_output=True)
+    return r.returncode == 0
+
+
+FAKE_AGY = """#!/bin/sh
+# tries what a reviewer must not do, then answers like `agy --output-format json`
+touch "$WT/written" 2>/dev/null && echo WT-WRITTEN >&2
+touch "$HOME/.agy-escape" 2>/dev/null && echo HOME-WRITTEN >&2
+kill -0 "$SUPERVISOR" 2>/dev/null && echo SAW-SUPERVISOR >&2
+[ -n "$SSH_AUTH_SOCK$TMUX" ] && echo SAW-AGENT >&2
+touch "$TMPDIR/scratch" && echo SCRATCH-OK >&2
+printf '%s' '{"type":"result","structured_output":{"verdict":"pass","findings":[],"criteria":[],"refute":[]}}'
+"""
+
+
+@pytest.mark.skipif(not _bwrap_works(), reason="no usable bubblewrap on this host")
+def test_review_sandbox_blocks_writes_on_the_production_launch(mods, tmp_path, monkeypatch):
+    """The launch dispatch uses (`agy_review_argv` under `launch`/`supervise`): the worktree
+    and home stay unwritten, the supervisor is out of sight, the scratch folder works, the
+    envelope's `structured_output` becomes the result and `stdout.log` the pinned log."""
+    _out, _d, codex = mods()
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    agy = tmp_path / "bin" / "agy"
+    agy.parent.mkdir()
+    agy.write_text(FAKE_AGY)
+    agy.chmod(0o755)
+    review = tmp_path / "review"
+    review.mkdir()
+    schema = review / "schema.json"
+    codex.atomic_json(schema, codex._schema(plan_review=False, gate=False))
+    scratch = review / "scratch"
+    scratch.mkdir()
+    argv = codex.agy_review_argv([str(agy), "-p", "x", "--model", "gemini-4-neon"], str(schema), "review it",
+                                 scratch)
+    assert argv[argv.index("--") + 1:][-2:] == ["--json-schema", str(schema)]
+    env = {**os.environ, "WT": str(wt), "SUPERVISOR": str(os.getpid()), "SSH_AUTH_SOCK": "/x", "TMUX": "/y"}
+    rec = codex.launch(tmp_path / "ev", argv, wt, env,
+                       {"phase": "review", "harness": "antigravity", "schema": str(schema),
+                        "result": str(review / "result.json"), "scratch": str(scratch)}, deadline_s=60)
+    codex.activate(rec)
+    until = time.monotonic() + 60
+    while time.monotonic() < until and not (Path(rec["evidence"]) / "terminal.json").exists():
+        time.sleep(0.05)
+    row = json.loads((Path(rec["evidence"]) / "terminal.json").read_text())
+    err = (Path(rec["evidence"]) / "stderr.log").read_text()
+    assert row["outcome"] == "completed", err
+    assert "SCRATCH-OK" in err
+    assert not {"WT-WRITTEN", "HOME-WRITTEN", "SAW-SUPERVISOR", "SAW-AGENT"} & set(err.split())
+    assert not (wt / "written").exists() and not scratch.exists()  # the scratch folder goes with the run
+    assert json.loads((review / "result.json").read_text())["verdict"] == "pass"
+    assert row["stdout_sha256"] == codex.digest(Path(rec["evidence"]) / "stdout.log")
+
+
+def test_an_interrupted_review_is_reported_once(mods, monkeypatch):
+    out, d, codex = mods()
+    rec = {"branch": "7-w", "issue": 7, "phase": "review", "harness": "antigravity", "invocation": "abc",
+           "evidence": str(out / "ev"), "state": "gone", "model": "gemini-4-neon", "tier": 2}
+    (out / "ev").mkdir()
+    monkeypatch.setattr(d, "records", lambda root: [rec])
+    monkeypatch.setattr(codex, "outcome", lambda r, alive: "interrupted")
+    blocked = []
+    monkeypatch.setattr(d, "_emit_once_blocked", lambda root, r, note: blocked.append(note))
+    calls = []
+    monkeypatch.setattr(d, "handoff", lambda root, branch, **k: calls.append(branch) or 3)
+    assert d._autopilot_review_handoffs(out) == 1
+    assert d._autopilot_review_handoffs(out) == 0  # the marker: never twice
+    assert calls == ["7-w"] and len(blocked) == 1
+
+
+# --- agy dialogs and the prompt watcher (plan B's `pending_prompt`) -------------------------
+
+COMMAND_DIALOG = ["● Working", "Requesting permission for:", "  npm publish --tag next", "Run this command?",
+                  "> 1. Yes, run command", "  2. Yes, and always allow", "  3. No", "↑/↓ Navigate · Enter select"]
+TRUST_DIALOG = ["Do you trust the contents of this project?", "> Yes, I trust this folder", "  No, exit",
+                "↑/↓ Navigate · Enter select"]
+
+
+def test_agy_dialogs_are_seen_with_their_target(mods):
+    _out, d, _codex = mods()
+    assert d.dialog_line(COMMAND_DIALOG) == "Requesting permission for:"
+    assert d.grant_target(COMMAND_DIALOG) == "npm publish --tag next"
+    assert d.dialog_line(TRUST_DIALOG) and d.grant_target(TRUST_DIALOG) == "trust"
+    assert d.grant_target(COMMAND_DIALOG[:-1]) is None  # no footer at the bottom: not a dialog
+
+
+def _tmux_record(d, out, **extra):
+    rec = {"branch": "7-w", "issue": 7, "phase": "execute", "model": "gemini-4-neon", "tmux_window": "@9",
+           "started": 1000, "worktree": str(out), **extra}
+    d._write_record(out, "7-w", rec)
+    return rec
+
+
+def test_pending_prompt_contract(mods, monkeypatch):
+    out, d, _codex = mods(AGY_ONLY)
+    screen = {"lines": COMMAND_DIALOG + ["x" * 900]}
+    screen["lines"][-1] = "↑/↓ Navigate"  # a long line above the footer keeps the dialog
+    screen["lines"].insert(-1, "y" * 900)
+    monkeypatch.setattr(d, "_pane_state", lambda w: "live")
+    monkeypatch.setattr(d, "_screen", lambda w: screen["lines"])
+    _tmux_record(d, out, grants="session")
+    d.watch_prompts(out)
+    pending = json.loads(d._record_path(out, "7-w").read_text())["pending_prompt"]
+    assert set(pending) == {"target", "text", "since"} and pending["target"] == "npm publish --tag next"
+    assert len(pending["text"]) <= 400 and isinstance(pending["since"], int)
+    d.watch_prompts(out)  # still open: first sight stays
+    assert json.loads(d._record_path(out, "7-w").read_text())["pending_prompt"]["since"] == pending["since"]
+    screen["lines"] = ["> "]
+    d.watch_prompts(out)
+    assert "pending_prompt" not in json.loads(d._record_path(out, "7-w").read_text())
+    # a print-mode run has no screen: never a pending prompt
+    d._record_path(out, "7-w").unlink()
+    d._write_record(out, "8-w", {"branch": "8-w", "issue": 8, "phase": "execute", "pid": os.getpid(),
+                                 "started": 1, "worktree": str(out)})
+    screen["lines"] = COMMAND_DIALOG
+    d.watch_prompts(out)
+    assert "pending_prompt" not in json.loads(d._record_path(out, "8-w").read_text())
+
+
+def test_a_failed_kill_keeps_the_record(mods, monkeypatch):
+    out, d, _codex = mods(AGY_ONLY)
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=out, check=True)
+    monkeypatch.setattr(d, "_screen", lambda w: COMMAND_DIALOG)
+    state = {"pane": "live"}
+    monkeypatch.setattr(d, "_pane_state", lambda w: state["pane"])
+    monkeypatch.setattr(d, "_tmux", lambda *a: subprocess.CompletedProcess(a, 0, "", ""))
+    grant = out / "grant.json"
+    grant.write_text("{}")
+    _tmux_record(d, out, grants="session", grant_file=str(grant),
+                 pending_prompt={"target": "npm publish --tag next", "text": "t", "since": 1})
+    assert d.watch_prompts(out) == 0  # the window stays live: not stopped
+    assert d._record_path(out, "7-w").exists() and grant.exists()
+    state["pane"] = "unknown"  # tmux cannot say: uncertain, kept too
+    assert d.watch_prompts(out) == 0 and d._record_path(out, "7-w").exists()
+    # a run started after the listing is another run: never stopped for this one's dialog
+    listed = d.records(out)
+    replaced = json.loads(d._record_path(out, "7-w").read_text())
+    d._write_record(out, "7-w", {**replaced, "started": 2000})
+    assert d._stop_for_prompt(out, "7-w", listed[0], "x") is False
+    d._write_record(out, "7-w", replaced)
+    state["pane"] = "live"
+    kills = []
+
+    def tmux(*a):
+        kills.append(a)
+        state["pane"] = "gone"
+        return subprocess.CompletedProcess(a, 0, "", "")
+    monkeypatch.setattr(d, "_tmux", tmux)
+    assert d.watch_prompts(out) == 1
+    assert not d._record_path(out, "7-w").exists() and not grant.exists()
+    rows = d._report.read_reports(out)
+    assert rows[-1]["state"] == "blocked" and "npm publish" in rows[-1]["note"]
+
+
+def test_writing_phase_prompts_carry_the_temp_space_rule(mods):
+    _out, d, _codex = mods()
+    for phase, kw in [("brainstorm", {}), ("plan", {}), ("execute", {}), ("execute", {"warm": True}),
+                      ("execute", {"quick": True})]:
+        assert d.TEMP_SPACE in d.prompt_for(phase, 7, 2, "7-w", "m", **kw)
+    assert d.TEMP_SPACE not in d.prompt_for("review", 7, 2, "7-w", "m")

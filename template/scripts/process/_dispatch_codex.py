@@ -77,6 +77,80 @@ def executable(argv: list[str], model: str, phase: str, effort: str | None, prev
     return str(Path(binary).resolve())
 
 
+def agy_executable(argv: list[str], model: str, effort: str | None, preview: bool = False) -> str:
+    """The resolved `agy` binary — only for the review shape
+    `agy -p <prompt> --model M [--effort E]`: no mode, settings or other flag (the
+    supervisor adds the output schema and the read-only sandbox, #478)."""
+    expected = ["--model", model, *(["--effort", effort] if effort else [])]
+    if len(argv) < 5 or Path(argv[0]).name != "agy" or argv[1] != "-p" or argv[3:] != expected:
+        raise ValueError("the agy review command must be `agy -p <prompt> --model <id> [--effort <e>]` "
+                         "— no --mode, --settings or other flags")
+    binary = shutil.which(argv[0])
+    if not binary and preview:
+        return argv[0]
+    if not binary:
+        raise ValueError("no agy binary on this host — install and log in to the Antigravity CLI")
+    return str(Path(binary).resolve())
+
+
+# the reviewer's process boundary (#478): the whole host read-only, its own pid, ipc and
+# session, dead with the supervisor; the one writable place is a private scratch folder
+SANDBOX_FLAGS = ("--unshare-pid", "--unshare-ipc", "--new-session", "--die-with-parent")
+
+
+def sandboxed(argv: list[str], scratch: Path) -> list[str]:
+    """`argv` under bubblewrap: every path read-only (the worktree and the bundle stay
+    readable where they are, a `/tmp` worktree included — no tmpfs over `/tmp`),
+    `scratch` the only writable folder and TMPDIR."""
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        raise ValueError("no bwrap on this host — an agy review runs only inside the read-only sandbox")
+    s = str(scratch.resolve())
+    return [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", *_hidden(), "--bind", s, s,
+            *SANDBOX_FLAGS, "--setenv", "TMPDIR", s, *(x for v in HIDDEN_ENV for x in ("--unsetenv", v)),
+            "--", *argv]
+
+
+# what could act for the reviewer outside the sandbox: the steward's tmux server, the
+# user's session bus and agents, a container daemon — hidden; the network stays (the
+# provider needs it), abstract sockets are a residual (docs/process/tower.md)
+HIDDEN_ENV = ("SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "TMUX", "TMUX_PANE", "GPG_AGENT_INFO")
+
+
+def _hidden() -> list[str]:
+    uid = os.getuid()
+    out: list[str] = []
+    for d in (f"/run/user/{uid}", f"/tmp/tmux-{uid}", os.environ.get("TMUX_TMPDIR") and
+              f"{os.environ['TMUX_TMPDIR']}/tmux-{uid}"):
+        if d and Path(d).is_dir():
+            out += ["--tmpfs", d]
+    for sock in ("/var/run/docker.sock", "/run/docker.sock", "/run/podman/podman.sock"):
+        if Path(sock).exists():
+            out += ["--ro-bind", "/dev/null", sock]
+    return out
+
+
+def agy_review_argv(argv: list[str], schema: str, prompt: str, scratch: Path) -> list[str]:
+    """The supervised agy review: the verified shape with the review prompt, JSON output
+    against the schema, inside the sandbox."""
+    return sandboxed([argv[0], "-p", prompt, *argv[3:], "--output-format", "json", "--json-schema", schema],
+                     scratch)
+
+
+def structured_result(stdout: bytes, result: Path) -> bool:
+    """agy's `--output-format json` envelope → its `structured_output` as the review
+    result; False when there is none."""
+    try:
+        envelope = json.loads(stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        return False
+    out = envelope.get("structured_output") if isinstance(envelope, dict) else None
+    if not isinstance(out, dict):
+        return False
+    atomic_json(result, out)
+    return True
+
+
 def probe(binary: str, cwd: Path, env: dict[str, str], model: str, effort: str | None = None,
           timeout: float = DISCOVERY_SECONDS) -> dict:
     """The local, authenticated model catalog over `codex app-server --stdio`,
@@ -416,7 +490,10 @@ def supervise(evidence: Path) -> int:
             time.sleep(0.02)
         deadline = time.monotonic() + int(config.get("deadline_s") or 7200)
         attempts = 2 if rec.get("phase") == "review" else 1
+        agy = rec.get("harness") == "antigravity"
         for attempt in range(attempts):
+            # `stdout.log` stays the one pinned log; an agy attempt's envelope is the bytes it appended
+            offset = (evidence / "stdout.log").stat().st_size if (evidence / "stdout.log").exists() else 0
             with (evidence / "stdout.log").open("ab") as stdout, (evidence / "stderr.log").open("ab") as stderr:
                 worker = subprocess.Popen(config["argv"], cwd=config["cwd"], env=os.environ.copy(),
                                           stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
@@ -431,6 +508,10 @@ def supervise(evidence: Path) -> int:
                 if interrupted:
                     terminate_group()
                 code = worker.wait()
+            if agy and rec.get("result") and not interrupted:
+                with (evidence / "stdout.log").open("rb") as fh:
+                    fh.seek(offset)
+                    structured_result(fh.read(), Path(rec["result"]))
             if interrupted or code != 0 or rec.get("phase") != "review" or _result_ok(rec):
                 break
         status = "interrupted" if interrupted or (code is not None and code < 0) else (
@@ -438,6 +519,8 @@ def supervise(evidence: Path) -> int:
         return 0
     finally:
         terminate_group()
+        if rec.get("scratch"):  # the sandboxed reviewer's one writable folder
+            shutil.rmtree(rec["scratch"], ignore_errors=True)
         stdout_path = evidence / "stdout.log"
         result_path = Path(rec["result"]) if rec.get("result") else None
         atomic_json(evidence / "terminal.json", {
@@ -615,15 +698,16 @@ def _report_text(rec: dict, result: dict, *, work: str, plan_review: bool, refut
     # the header block first: it is the run of lines up to the first blank one
     # (journal-state-plans.md) — a title above it left the report without `review:` (#286);
     # `round:` is the round attest writes on the REVIEW line (#293, findings per round)
-    lines = [f"review: codex {'plan ' if plan_review else ''}review of {rec['branch']}",
+    who = reviewer_of(rec)
+    lines = [f"review: {who} {'plan ' if plan_review else ''}review of {rec['branch']}",
              *(["phase: plan"] if plan_review else []),
              f"work: {work}",
              *([f"round: {review_round}"] if review_round is not None else []),
-             "publish-waived: a dispatched Codex review — its verdict is the REVIEW line beside this report",
+             f"publish-waived: a dispatched {who} review — its verdict is the REVIEW line beside this report",
              f"model: {rec['model']}", f"invocation: {rec['invocation']}",
              f"artifact: base={b['base']} head={b['head']} diff_sha256={b['diff_sha256']}",
-             f"codex-result: {rec['result_sha256']}", f"verdict: {result['verdict']}", "",
-             f"# Codex review — {'plan of ' if plan_review else ''}#{rec['issue']}", ""]
+             f"{who}-result: {rec['result_sha256']}", f"verdict: {result['verdict']}", "",
+             f"# {who.capitalize()} review — {'plan of ' if plan_review else ''}#{rec['issue']}", ""]
     for f in result["findings"]:
         cls = f" class={f['class']}" if f.get("class") else ""
         rule = f" rule={f['rule']}" if f.get("rule") not in (None, "", "-") else ""
@@ -635,7 +719,7 @@ def _report_text(rec: dict, result: dict, *, work: str, plan_review: bool, refut
         # a title whose first token reads like a field would be parsed as one (a duplicate `at=`)
         title = f["title"].strip()
         title = f"— {title}" if re.match(r"^\w+=", title) else title
-        lines.append(f"FINDING sev={f['sev']} action={f['action']} kind={f['kind']} issue={f['issue']} by=codex"
+        lines.append(f"FINDING sev={f['sev']} action={f['action']} kind={f['kind']} issue={f['issue']} by={who}"
                      f"{origin}{cls}{rule} at={at if _valid_at(at) else '-'} {title}")
         if at and not _valid_at(at):
             lines.append(f"at-invalid: {at}")
@@ -646,20 +730,38 @@ def _report_text(rec: dict, result: dict, *, work: str, plan_review: bool, refut
     return "\n".join(lines) + "\n"
 
 
+def reviewer_of(rec: dict) -> str:
+    """The supervised reviewer's name on its report and REVIEW line: its harness."""
+    return "antigravity" if rec.get("harness") == "antigravity" else "codex"
+
+
+INTENT = "intent.json"  # in a run's evidence folder: written before the attest commit
+
+
 def _committed_attest(wt: Path, rec: dict, work: str, plan_review: bool) -> dict | None:
     """This run's own attest commit, if it is HEAD: a commit straight on the reviewed
-    head that adds this run's report and a `reviewer=codex` REVIEW line of this work,
-    model and head. Only then does a handoff that stopped after its commit finish —
-    an uncommitted or foreign line finishes nothing."""
+    head that adds this run's report and a `reviewer=<harness>` REVIEW line of this work,
+    model and head — and that this handoff announced (`intent.json`, written before it
+    commits). Only then does a handoff that stopped after its commit finish — an
+    unannounced, uncommitted or foreign line finishes nothing."""
     from check_review import parse_review_lines  # noqa: PLC0415
     b = rec["binding"]
+    who = reviewer_of(rec)
+    try:
+        intent = json.loads((Path(rec["evidence"]) / INTENT).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(intent, dict) or intent.get("invocation") != rec["invocation"] \
+            or intent.get("state") != "committing" or intent.get("reviewed_head") != b["head"]:
+        return None
     try:
         if _git(wt, "rev-parse", "HEAD^").decode().strip() != b["head"]:
             return None
         added = _git(wt, "diff", "--name-only", "--diff-filter=AM", "HEAD^", "HEAD").decode().splitlines()
     except ValueError:
         return None
-    if not any(p.startswith(f"{REVIEWS}/") and p.endswith(f"-codex-{rec['invocation'][:8]}.md") for p in added):
+    if intent.get("report") not in added or not any(
+            p.startswith(f"{REVIEWS}/") and p.endswith(f"-{who}-{rec['invocation'][:8]}.md") for p in added):
         return None
     want = f"{work}-plan" if plan_review else work
     for rel in added:
@@ -671,7 +773,7 @@ def _committed_attest(wt: Path, rec: dict, work: str, plan_review: bool) -> dict
             continue
         for _ln, r in parse_review_lines(text)[0]:
             if (r.get("work") == want and r.get("model") == rec["model"] and r.get("head") == b["head"]
-                    and r.get("reviewer") == "codex"):
+                    and r.get("reviewer") == who):
                 return r
     return None
 
@@ -724,6 +826,7 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
         if line:
             # a handoff that stopped after its own attest commit: finish it, never attest again
             return _finish(rec, wt, done, {"invocation": rec["invocation"], "artifact": b, "state": "attested",
+                                           "reviewed_head": b["head"],
                                            "verdict": line.get("verdict"), "report": "(committed)",
                                            "note": "this run's attest commit is HEAD; it is pushed now"})
         if binding(wt, Path(b["bundle"])) != b:
@@ -759,7 +862,10 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
     else:
         implementers = measured
     token = independence(wt, b["base"], rec["model"], implementers)
-    record = {"invocation": rec["invocation"], "artifact": b, "result_sha256": rec["result_sha256"],
+    # `reviewed_head`: what this lens saw — a later lens starts on the attest commit
+    # above it, and the evidence matches the two by tree (#478)
+    record = {"invocation": rec["invocation"], "artifact": b, "reviewed_head": b["head"],
+              "result_sha256": rec["result_sha256"],
               "verdict": result["verdict"], "independence": token, "implementers": implementers}
     # Tier 2: the reviewer's own refute counts from its report (cross-model, tier < 3);
     # Tier 3 needs a separate run's REFUTE line in the plan — never this reviewer's (refute.md)
@@ -777,7 +883,8 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
     if rec.get("gate_code") and int(tier) < 3:
         refute_round = review_round if not plan_review else \
             attest.round_problems(argparse.Namespace(work=work, round_=None), wt, wt / JOURNAL_DIR)[0]
-    rel = f"{REVIEWS}/{_dt.date.today().isoformat()}-{work}{'-plan' if plan_review else ''}-codex-{rec['invocation'][:8]}.md"
+    who = reviewer_of(rec)
+    rel = f"{REVIEWS}/{_dt.date.today().isoformat()}-{work}{'-plan' if plan_review else ''}-{who}-{rec['invocation'][:8]}.md"
     report = wt / rel
     made = [d for d in (report.parent, *report.parent.parents) if d != wt and wt in d.parents and not d.exists()]
     report.parent.mkdir(parents=True, exist_ok=True)
@@ -786,12 +893,15 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
     plans = [p for p in dirty(wt) if _records_appended(wt, p)]  # records appended after a refusal ride the attest
     before = set(dirty(wt))
     cmd = [sys.executable, str(Path(attest.__file__).resolve()), "--work", work, "--tier", str(tier),
-           "--reviewer", "codex", "--model", rec["model"], "--independence", f"bundle,non-implementing,{token}",
+           "--reviewer", who, "--model", rec["model"], "--independence", f"bundle,non-implementing,{token}",
            "--verdict", result["verdict"], "--base", b["base"], "--head", b["head"], "--with", rel,
            *(x for p in plans for x in ("--with", p)), *(["--plan-review"] if plan_review else []),
            *(["--round", str(same_head)] if same_head is not None else [])]
     record.update(report=rel, plans=plans)
     for flag in ("--dry-run", "--commit"):
+        if flag == "--commit":  # announced first: only an announced commit is ever finished later
+            atomic_json(evidence / INTENT, {"invocation": rec["invocation"], "state": "committing",
+                                            "reviewed_head": b["head"], "report": rel})
         r = subprocess.run([*cmd, flag, str(wt)], cwd=wt, capture_output=True, text=True, env=git_environment(),
                            timeout=300, check=False)
         if r.returncode != 0:

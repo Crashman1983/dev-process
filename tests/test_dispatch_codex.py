@@ -1120,3 +1120,33 @@ def test_a_handoff_reads_the_families_at_the_base(review_repo):
     assert d.handoff(out, "7-widget") == 0
     journal = "\n".join(p.read_text() for p in (out / ".process-work/journal").glob("**/*.md"))
     assert "single-family" in journal and "cross-model" not in journal
+
+
+# --- v2.117 plan C: the handoff's announced commit and the reviewed head (#478) ------------
+
+def test_a_planted_attest_commit_without_intent_is_refused(review_repo):
+    """Round 2, finding 4: only a commit this handoff announced (`intent.json`, written
+    before it commits) finishes a stopped handoff — a planted one never does."""
+    out, d, codex = review_repo(PASS)
+    rec = _run_review(out, d, codex)
+    assert d.handoff(out, "7-widget") == 0
+    ev = Path(rec["evidence"])
+    intent = json.loads((ev / codex.INTENT).read_text())
+    assert intent["state"] == "committing" and intent["reviewed_head"] == rec["binding"]["head"]
+    (ev / codex.HANDOFF).unlink()
+    (ev / codex.INTENT).unlink()  # as if the commit had come from elsewhere
+    assert codex._committed_attest(out, rec, rec["work"], False) is None
+
+
+def test_second_lens_starts_after_the_first_attest_commit_and_names_the_reviewed_head(review_repo):
+    """The first lens's receipt names the head it reviewed; its attest commit moves HEAD, and
+    a second lens started then binds that new head (evidence matches them by tree, plan D)."""
+    out, d, codex = review_repo(PASS)
+    first = _run_review(out, d, codex)
+    assert d.handoff(out, "7-widget") == 0
+    done = json.loads((Path(first["evidence"]) / codex.HANDOFF).read_text())
+    assert done["reviewed_head"] == first["binding"]["head"] != done["attest_commit"]
+    assert _git(out, "rev-parse", "HEAD^") == first["binding"]["head"]
+    d.stop(out, "7-widget", force=True)
+    second = _run_review(out, d, codex)
+    assert second["binding"]["head"] == done["attest_commit"]

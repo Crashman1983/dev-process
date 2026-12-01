@@ -4359,7 +4359,7 @@ def test_antigravity_harness_policy_pricing_and_dry_run(render, tmp_path, capsys
     assert mod.cell_for(pol, 2, "plan").model == "gemini-4-neon"
     assert mod.cell_for(pol, 2, "execute").model == "gemini-4-hydrogen"
     c3 = mod.cell_for(pol, 3, "review")
-    assert c3.model == "gemini-4-carbon" and c3.effort == "high"
+    assert c3.model == "gemini-4-neon" and c3.effort is None  # v2.117: neon, medium from effort_defaults
     assert mod.cell_for(pol, 2, "execute", "mechanical").model == "gemini-3.5-flash-lite"
 
     (out / "docs/process/model-policy.antigravity.local.json").write_text(
