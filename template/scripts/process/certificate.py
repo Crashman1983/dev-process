@@ -350,7 +350,11 @@ def _common(root: Path) -> Path | None:
     if r.returncode != 0:
         return None
     common = Path(r.stdout.decode().strip())
-    return common if common.is_absolute() else root / common
+    common = common if common.is_absolute() else root / common
+    try:
+        return common.resolve()  # one spelling for every caller: logs are named by it
+    except (OSError, RuntimeError):
+        return common.absolute()
 
 
 def _store(root: Path, kind: str) -> Path | None:
@@ -439,13 +443,16 @@ def _logs_dir(root: Path) -> Path | None:
 
 
 def store_log(root: Path, attempt: str, text: str) -> tuple[str | None, str | None]:
-    """Keeps the last LOG_BYTES of a red first run as `logs/<attempt>.log`:
+    """Keeps the last LOG_BYTES of a red first run as `logs/<attempt>-<ns>-<pid>.log`:
     (path, None), or (None, why) when it cannot be written — the run still
     certifies, its record then says the log is unavailable."""
     logs = _logs_dir(root)
     if logs is None:
         return None, "git cannot name the common dir"
     safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in attempt) or "attempt"
+    # unique per call: a recycled pid or two heals under one train stamp must not
+    # overwrite a log an older certificate names
+    safe = f"{safe[:80]}-{time.time_ns()}-{os.getpid()}"
     data = text.encode("utf-8", "replace")[-LOG_BYTES:]
     path = logs / f"{safe}.log"
     try:
@@ -583,14 +590,16 @@ def _sweep_logs(root: Path, dropped: list[str | None]) -> None:
             if not p.name.startswith("."):
                 log = _log_of(p)
                 if log:
-                    kept.add(str(Path(log)))
-    gone = {str(Path(d)) for d in dropped if d}
+                    kept.add(Path(log).name)
+    # by file name: the folder holds only these logs, and a record written through
+    # another spelling of the root (relative, a symlink) names the same file
+    gone = {Path(d).name for d in dropped if d}
     now = time.time()
     for p in logs.iterdir():
-        if str(p) in kept or p.name.startswith("."):
+        if p.name in kept or p.name.startswith("."):
             continue
         with contextlib.suppress(OSError):
-            if str(p) in gone or now - p.stat().st_mtime > LOG_GRACE_S:
+            if p.name in gone or now - p.stat().st_mtime > LOG_GRACE_S:
                 p.unlink()
 
 

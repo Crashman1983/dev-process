@@ -256,6 +256,26 @@ def test_a_log_stored_before_its_certificate_survives_a_sweep_in_between(repo):
     assert Path(pending).exists()
 
 
+def test_the_same_attempt_name_twice_keeps_both_logs(repo):
+    """M6: a recycled pid, or two heals in one train stamp, must not overwrite a log
+    an older certificate still names."""
+    c = _cert()
+    a, _ = c.store_log(repo, "train-x", "first")
+    b, _ = c.store_log(repo, "train-x", "second")
+    assert a != b and Path(a).read_text() == "first" and Path(b).read_text() == "second"
+
+
+def test_a_log_named_through_a_relative_root_survives_a_sweep_from_an_absolute_one(repo, monkeypatch):
+    """M6: the reference is compared as the file, not as the path string."""
+    c = _cert()
+    monkeypatch.chdir(repo)
+    log, _ = c.store_log(Path("."), "rel", "x")
+    assert _write(c, Path("."), evidence="cmd rel", retried=["t"], first_log=log)[0]
+    os.utime(log, (1, 1))  # older than the grace window: only the reference keeps it
+    assert _write(c, repo, evidence="cmd abs")[0]  # an absolute-root write sweeps
+    assert Path(repo / ".git/process-certificates/logs" / Path(log).name).exists()
+
+
 def test_concurrent_writes_to_different_keys_keep_both_logs(repo):
     import threading
     c = _cert()
