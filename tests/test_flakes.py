@@ -1,5 +1,6 @@
 """flakes.py (#490): the one retry rule — ids, budget, positive evidence, the
 remote lane binding (A6/A7), the ledger."""
+import contextlib
 import importlib
 import json
 import os
@@ -227,3 +228,164 @@ def test_flaky_findings_on_a_full_ledger_stay_fast(repo):
     t0 = time.monotonic()
     assert len(f.flaky_findings(repo)) == 50
     assert time.monotonic() - t0 < 2.0
+
+
+# --- certifying_run: one attempt, one unit re-run, the verdict ---------------------------
+
+SUITE = r'''
+import json, os, subprocess, sys, time
+from pathlib import Path
+plan = json.loads(Path(os.environ["SUITE_PLAN"]).read_text())
+count = Path(os.environ["SUITE_PLAN"] + ".n")
+n = int(count.read_text()) if count.exists() else 0
+count.write_text(str(n + 1))
+with open(os.environ["SUITE_PLAN"] + ".w", "a") as fh:
+    fh.write(os.environ.get("PROCESS_TEST_WORKERS", "-") + "\n")
+step = plan[min(n, len(plan) - 1)]
+gitdir = Path(subprocess.run(["git", "rev-parse", "--absolute-git-dir"], capture_output=True, text=True).stdout.strip())
+folder = gitdir / "merge-suite"
+folder.mkdir(exist_ok=True)
+if step.get("stages", True):
+    (folder / "stages").write_text(" ".join(step.get("names", ["unit"])) + "\n")
+if step.get("print"):
+    print(step["print"])
+if step.get("abort"):
+    with open(os.environ["PROCESS_SUITE_ABORT"], "a") as fh:
+        fh.write(step["abort"] + "\n")
+if step.get("dirty"):
+    Path("dirty.txt").write_text("x")
+cases = step.get("cases")
+if cases is not None:
+    Path("reports").mkdir(exist_ok=True)
+    rows = "".join(f"<testcase classname='{k.split('::')[0]}' name='{k.split('::')[1]}'>"
+                   + ("" if o == "pass" else f"<{o}/>") + "</testcase>" for k, o in cases)
+    Path("reports/unit.xml").write_text(f"<testsuite errors='0'>{rows}</testsuite>")
+for name, code in step.get("markers", {"unit": step.get("rc", 0)}).items():
+    (folder / f"{name}.time").write_text(f"{time.time()} {time.time()} {code}\n")
+print("suite step", n, flush=True)
+sys.exit(step.get("rc", 0))
+'''
+
+RED = [("t::a", "pass"), ("t::b", "failure")]
+GREEN = [("t::a", "pass"), ("t::b", "pass")]
+
+
+@pytest.fixture
+def suite(repo, tmp_path):
+    from types import SimpleNamespace
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    (repo / ".gitignore").write_text("reports/\n")
+    (repo / "suite.py").write_text(SUITE)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "s"], check=True)
+    plan = tmp_path / "plan.json"
+    f = _flakes()
+    import certificate
+    entry = {"stage": "unit", "junit": "reports/unit.xml", "retry": [sys.executable, "suite.py"],
+             "rootdir": ".", "lastfailed": None, "stack": None, "lane": None}
+    said = []
+
+    def go(steps, *, red_ids=(entry,), heal=True, workers=None):
+        plan.write_text(json.dumps(steps))
+        for suffix in (".n", ".w"):
+            with contextlib.suppress(FileNotFoundError):
+                Path(str(plan) + suffix).unlink()
+        cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            return f.certifying_run(repo, [sys.executable, "suite.py"],
+                                    env={**os.environ, "SUITE_PLAN": str(plan)}, red_ids=list(red_ids),
+                                    run="finish", before_tree=certificate.evidence_tree(repo), heal=heal,
+                                    workers=workers, out=lambda text, end="\n": said.append(text))
+        finally:
+            os.chdir(cwd)
+    return SimpleNamespace(go=go, f=f, repo=repo, entry=entry, said=said, plan=plan, cert=certificate)
+
+
+def test_a_green_first_run_is_green_without_retried(suite):
+    r = suite.go([{"cases": GREEN}])
+    assert r.state == "green" and r.retried == ()
+
+
+def test_a_red_stage_healed_by_its_own_rerun_is_green_with_retried_and_a_ledger_line(suite):
+    r = suite.go([{"cases": RED, "rc": 1}, {"cases": GREEN, "stages": False}])
+    assert r.state == "green" and r.retried == ("t::b",), r
+    assert r.first_log and "suite step 0" in Path(r.first_log).read_text()
+    (line,) = suite.f.ledger(suite.repo)
+    assert line["id"] == "t::b" and line["run"] == "finish" and line["event"] == "healed"
+    assert any(suite.f.FLAKY_SAYS in s for s in suite.said)
+
+
+def test_a_red_rerun_stays_red_and_records_nothing(suite):
+    r = suite.go([{"cases": RED, "rc": 1}, {"cases": RED, "rc": 1, "stages": False}])
+    assert r.state == "red" and suite.f.ledger(suite.repo) == []
+
+
+def test_over_the_budget_there_is_no_rerun(suite):
+    many = [(f"t::x{i}", "failure") for i in range(6)]
+    r = suite.go([{"cases": many, "rc": 1}, {"cases": GREEN}])
+    assert r.state == "red" and "over the budget" in r.reason
+    assert Path(str(suite.plan) + ".n").read_text() == "1"
+
+
+def test_a_retry_that_writes_no_fresh_marker_cannot_heal(suite):
+    suite.entry["retry"] = ["true"]
+    r = suite.go([{"cases": RED, "rc": 1}])
+    assert r.state == "red" and "marker" in r.reason
+
+
+@pytest.mark.parametrize("again", [[("t::a", "pass")], [("t::a", "pass"), ("t::b", "skipped")],
+                                   [("t::a", "pass"), ("t::b", "pass"), ("t::b", "error")]])
+def test_a_rerun_report_without_positive_evidence_stays_red(suite, again):
+    r = suite.go([{"cases": RED, "rc": 1}, {"cases": again, "stages": False}])
+    assert r.state == "red", r
+
+
+def test_a_stage_without_a_healable_entry_stays_red(suite):
+    r = suite.go([{"cases": RED, "rc": 1}, {"cases": GREEN}], red_ids=())
+    assert r.state == "red" and "not healable" in r.reason
+
+
+def test_a_custom_command_never_heals(suite):
+    r = suite.go([{"cases": RED, "rc": 1}, {"cases": GREEN}], heal=False)
+    assert r.state == "red"
+
+
+def test_a_dirtied_tree_takes_no_rerun(suite):
+    r = suite.go([{"cases": RED, "rc": 1, "dirty": True}, {"cases": GREEN}])
+    assert r.state == "red" and "tree changed" in r.reason
+
+
+def test_a_stale_marker_that_cannot_be_removed_blocks_the_heal(suite, monkeypatch):
+    monkeypatch.setattr(suite.cert, "clear_run", lambda root: False)
+    r = suite.go([{"cases": RED, "rc": 1}, {"cases": GREEN}])
+    assert r.state == "red" and not r.complete
+
+
+def test_an_abort_marker_is_an_environment_abort(suite):
+    r = suite.go([{"cases": RED, "rc": 1, "abort": "lane-busy full"}])
+    assert r.state == "aborted" and "lane-busy" in r.reason
+
+
+def test_rc_0_with_a_marker_line_is_green(suite):
+    assert suite.go([{"cases": GREEN, "abort": "watchdog"}]).state == "green"
+
+
+def test_a_memory_kill_repeats_once_with_half_the_workers(suite):
+    r = suite.go([{"rc": 137, "print": "x"}, {"cases": GREEN}], workers=4)
+    assert r.state == "green"
+    assert Path(str(suite.plan) + ".w").read_text().split() == ["4", "2"]
+    r = suite.go([{"rc": 137}, {"rc": 137}])
+    assert r.state == "aborted" and r.reason == suite.f.MEMORY_ABORT
+    assert Path(str(suite.plan) + ".w").read_text().split() == ["-", "-"]  # no baseline: nothing exported
+
+
+def test_a_second_attempt_does_not_see_the_first_attempts_markers(suite):
+    # memory repeat: the second attempt starts clean; a stage only the first attempt marked
+    r = suite.go([{"rc": 137, "markers": {"unit": 0, "old": 0}, "names": ["unit", "old"]},
+                  {"cases": RED, "rc": 1}, {"cases": GREEN, "stages": False}])
+    assert r.state == "green", r
+    folder = Path(subprocess.run(["git", "-C", str(suite.repo), "rev-parse", "--absolute-git-dir"],
+                                 capture_output=True, text=True).stdout.strip()) / "merge-suite"
+    assert not (folder / "old.time").exists()
