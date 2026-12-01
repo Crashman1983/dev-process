@@ -254,14 +254,14 @@ def probe(binary: str, cwd: Path, env: dict[str, str], model: str, effort: str |
 # --- when Codex cannot review: a recorded way out ------------------------------------
 
 def record_unavailable(records: Path, *, issue: int, phase: str, model: str, branch: str, reason: str,
-                       head: str | None = None) -> str:
+                       head: str | None = None, harness: str = "codex") -> str:
     """One line in `<records>/codex/unavailable.jsonl`; its id is what the skip line
     names, so a `codex unavailable` skip points at a recorded attempt."""
     folder = records / "codex"
     folder.mkdir(parents=True, exist_ok=True)
     row_id = uuid.uuid4().hex[:12]
     row = {"id": row_id, "ts": _dt.datetime.now().isoformat(timespec="seconds"), "issue": issue, "phase": phase,
-           "model": model, "branch": branch, "head": head, "reason": reason[:500]}
+           "model": model, "branch": branch, "head": head, "reason": reason[:500], "harness": harness}
     with (folder / UNAVAILABLE).open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     return row_id
@@ -275,14 +275,22 @@ def unavailable_ids(records: Path) -> set[str]:
     out = set()
     for ln in lines:
         try:
-            out.add(str(json.loads(ln)["id"]))
-        except (ValueError, KeyError, TypeError, RecursionError):
+            row = json.loads(ln)
+            if row.get("harness", "codex") == "codex":  # an agy failure certifies no `codex unavailable`
+                out.add(str(row["id"]))
+        except (ValueError, KeyError, TypeError, RecursionError, AttributeError):
             continue
     return out
 
 
 def fallback_hint(issue: int, phase: str, plan_review: bool, row: str | None, tier: int | None = None,
-                  work: str | None = None) -> str:
+                  work: str | None = None, harness: str = "codex") -> str:
+    if harness != "codex":
+        # an agy review that failed proves nothing about Codex: route the review again without agy
+        return ("dispatch: the agy review gave no usable result — it is no Codex skip evidence; "
+                f"start the review on another harness:\n  dispatch.py start --issue "
+                f"{issue} --phase review" + (f" --tier {tier}" if tier is not None else "")
+                + (" --plan-review" if plan_review else "") + " --harness codex   (or claude)")
     if phase != "review":
         return "dispatch: start it with --harness claude, or fix the Codex CLI on this host"
     work = f"{work or issue}-plan" if plan_review else (work or str(issue))
@@ -442,6 +450,8 @@ def stop_owned(rec: dict, same_process) -> bool:
 
 def _result_ok(rec: dict) -> bool:
     try:
+        if Path(rec["result"]).stat().st_size > MAX_RESULT_BYTES:
+            return False
         return _validated(json.loads(Path(rec["result"]).read_bytes()), rec) is not None
     except (OSError, ValueError, KeyError, TypeError):
         return False
@@ -459,6 +469,7 @@ def supervise(evidence: Path) -> int:
     interrupted = False
     worker = None
     code = None
+    used = 0
     status = "failed"
 
     def interrupt(_sig, _frame):
@@ -492,6 +503,9 @@ def supervise(evidence: Path) -> int:
         attempts = 2 if rec.get("phase") == "review" else 1
         agy = rec.get("harness") == "antigravity"
         for attempt in range(attempts):
+            used = attempt + 1
+            if rec.get("result"):  # an earlier attempt's result never stands for this one
+                Path(rec["result"]).unlink(missing_ok=True)
             # `stdout.log` stays the one pinned log; an agy attempt's envelope is the bytes it appended
             offset = (evidence / "stdout.log").stat().st_size if (evidence / "stdout.log").exists() else 0
             with (evidence / "stdout.log").open("ab") as stdout, (evidence / "stderr.log").open("ab") as stderr:
@@ -511,7 +525,10 @@ def supervise(evidence: Path) -> int:
             if agy and rec.get("result") and not interrupted:
                 with (evidence / "stdout.log").open("rb") as fh:
                     fh.seek(offset)
-                    structured_result(fh.read(), Path(rec["result"]))
+                    chunk = fh.read(4 * MAX_RESULT_BYTES + 1)  # an envelope beyond that is no result
+                (evidence / f"stdout.{used}.log").write_bytes(chunk)
+                if len(chunk) <= 4 * MAX_RESULT_BYTES:
+                    structured_result(chunk, Path(rec["result"]))
             if interrupted or code != 0 or rec.get("phase") != "review" or _result_ok(rec):
                 break
         status = "interrupted" if interrupted or (code is not None and code < 0) else (
@@ -523,8 +540,15 @@ def supervise(evidence: Path) -> int:
             shutil.rmtree(rec["scratch"], ignore_errors=True)
         stdout_path = evidence / "stdout.log"
         result_path = Path(rec["result"]) if rec.get("result") else None
+        # what the worktree looked like when the reviewer ended, seen from outside the sandbox:
+        # a review that moved HEAD or left files is never attested (round-1 refute 1)
+        cwd = Path(config["cwd"])
+        try:
+            at_exit = {"head_at_exit": _head(cwd), "dirty_at_exit": dirty(cwd)}
+        except ValueError:
+            at_exit = {"head_at_exit": None, "dirty_at_exit": ["<unreadable>"]}
         atomic_json(evidence / "terminal.json", {
-            **identity, "exit_code": code, "outcome": status,
+            **identity, "exit_code": code, "outcome": status, "attempt": used, **at_exit,
             "stdout_sha256": digest(stdout_path) if stdout_path.exists() else None,
             "result_sha256": digest(result_path) if result_path and result_path.exists() else None})
 
@@ -705,6 +729,7 @@ def _report_text(rec: dict, result: dict, *, work: str, plan_review: bool, refut
              *([f"round: {review_round}"] if review_round is not None else []),
              f"publish-waived: a dispatched {who} review — its verdict is the REVIEW line beside this report",
              f"model: {rec['model']}", f"invocation: {rec['invocation']}",
+             *([f"route: {(rec.get('route') or {}).get('reason')}"] if rec.get("route") else []),
              f"artifact: base={b['base']} head={b['head']} diff_sha256={b['diff_sha256']}",
              f"{who}-result: {rec['result_sha256']}", f"verdict: {result['verdict']}", "",
              f"# {who.capitalize()} review — {'plan of ' if plan_review else ''}#{rec['issue']}", ""]
@@ -778,6 +803,26 @@ def _committed_attest(wt: Path, rec: dict, work: str, plan_review: bool) -> dict
     return None
 
 
+def _announced(rec: dict, previous: dict) -> bool:
+    """An attested receipt stands only with this run's intent and a commit straight on the
+    reviewed head (or, from before v2.117, a receipt without a recorded commit)."""
+    try:
+        intent = json.loads((Path(rec["evidence"]) / INTENT).read_text())
+    except (OSError, ValueError):
+        return False
+    b = rec.get("binding") or {}
+    if not isinstance(intent, dict) or intent.get("invocation") != rec.get("invocation") \
+            or intent.get("reviewed_head") != b.get("head"):
+        return False
+    commit = previous.get("attest_commit")
+    if not commit:
+        return False
+    try:
+        return _git(Path(rec["worktree"]), "rev-parse", f"{commit}^").decode().strip() == b.get("head")
+    except ValueError:
+        return False
+
+
 def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
     """A finished Codex review, verified and attested in one step, in the worker's
     worktree: receipts and digests against the bundle and the Git artifact, the result
@@ -792,8 +837,14 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
 
     evidence = Path(rec["evidence"])
     done = evidence / HANDOFF
+    previous = None
     if done.exists():
         previous = json.loads(done.read_text())
+        if not isinstance(previous, dict) or previous.get("invocation") != rec.get("invocation"):
+            raise ValueError("the handoff receipt names another run — tampered or foreign; evidence kept")
+        if previous.get("state") == "attested" and not _announced(rec, previous):
+            raise ValueError("the attested handoff receipt has no matching announced attest commit "
+                             "(intent.json) — tampered; evidence kept")
         if previous.get("state") == "attested":
             wt = Path(rec["worktree"])
             # the attest commit stood but its push failed: push it again — only while HEAD is
@@ -822,6 +873,9 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
             raise ValueError(f"the review run's receipts are {ended} — the evidence is kept; look at "
                              f"{rec['evidence']} before anything else")
         row = terminal(rec)
+        if "head_at_exit" in row and (row.get("head_at_exit") != b["head"] or row.get("dirty_at_exit")):
+            raise ValueError("the reviewer left the worktree moved or changed (head or files at its exit) — "
+                             "never attested; evidence kept")
         line = _committed_attest(wt, rec, work, plan_review)
         if line:
             # a handoff that stopped after its own attest commit: finish it, never attest again
@@ -829,6 +883,10 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
                                            "reviewed_head": b["head"],
                                            "verdict": line.get("verdict"), "report": "(committed)",
                                            "note": "this run's attest commit is HEAD; it is pushed now"})
+        if (previous is None or previous.get("state") != "refused") and dirty(wt):
+            # only after a refusal may the steward append the records attest asked for
+            raise ValueError(f"the first handoff needs a clean worktree, not {dirty(wt)[0]} — "
+                             "nothing was attested; clean it and hand off again")
         if binding(wt, Path(b["bundle"])) != b:
             raise ValueError("the bundle or the Git artifact changed since the review ran")
         result_path = Path(rec["result"])
@@ -915,6 +973,9 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
             atomic_json(done, record)
             return record
     record["state"] = "attested"
+    notes = (r.stdout or "").strip() + ("\n" if r.stdout and r.stderr else "") + (r.stderr or "").strip()
+    if notes.strip():
+        record["attest_notes"] = notes.strip()[-1500:]  # what attest said beside its pass (#292)
     return _finish(rec, wt, done, record)
 
 

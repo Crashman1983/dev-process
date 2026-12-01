@@ -590,16 +590,18 @@ def _check_review_routing(routing: object, name: str) -> None:
 
 
 def _candidate(root: Path, h: str, *, tier: int | None, cls: str | None, plan_review: bool,
-               plan_paths: list[str], author_families: list[str | None], rules: dict) -> tuple[str | None, str]:
+               plan_paths: list[str], author_families: list[str | None], rules: dict,
+               branch: str = "", base_runtime: str | None = None) -> tuple[str | None, str]:
     """(None, why skipped) or (h, "") — one routing candidate judged on the cell and command its
     launch would use. `absent:` means not set up on this host (no policy file, no CLI); every
     other skip is a refusal of a set-up harness."""
     import _dispatch_codex as codex_run  # noqa: PLC0415
-    name = _POLICY_FILES.get(h, (POLICY,))[0]
+    on_base = h == base_runtime  # the base policy (with its local file) runs this harness
+    name = POLICY if on_base else _POLICY_FILES.get(h, (POLICY,))[0]
     if not (root / name).is_file():
         return None, f"absent:{h}"
     try:
-        pol = load_policy(root, harness=h)
+        pol = load_policy(root, harness=None if on_base else h)
     except SystemExit:
         return None, f"invalid:{h}"
     if runtime_harness(pol, "review") != h:
@@ -612,10 +614,16 @@ def _candidate(root: Path, h: str, *, tier: int | None, cls: str | None, plan_re
     except SystemExit:
         return None, f"ineligible:{h}"
     command = command_of(pol, key, cell)
+    if phase_policy(pol, "review")["remote"]:
+        return None, f"ineligible:{h}"  # a remote review is not routed (it runs on another host)
+    if effort_refusal(pol, key, cell):
+        return None, f"ineligible:{h}"
     effort, _note = effective_effort(pol, key, cell, command)
-    argv = build_argv(pol, cell.model, "PROMPT", "b", 0, "review", effort, cell.command)
+    argv = build_argv(pol, cell.model, "PROMPT", branch or "b", 0, "review", effort, cell.command)
     if runnable(argv):
         return None, f"absent:{h}"
+    if branch and override_refusal(root, "review", cell.model, argv, branch, False):
+        return None, f"ineligible:{h}"
     if h == "antigravity" and not shutil.which("bwrap"):
         return None, "unsandboxed:antigravity"
     if h in SCHEMA_HARNESSES and plan_review and len(plan_paths) > 1:
@@ -650,7 +658,11 @@ def route_review(root: Path, *, issue: int, branch: str, tier: int | None, cls: 
     order = list(routing.get(PLAN_REVIEW_CELL if plan_review else "review") or [])
     if not order:
         return None
-    rules = base.get("review_evidence") or {}
+    # the families as attest reads them: at the reviewed base, not in the steward's checkout
+    from attest_evidence import review_policy  # noqa: PLC0415
+    tip = _out(root, "rev-parse", "--verify", "-q", f"{branch}^{{commit}}") or _remote_head(root, branch)
+    rules, _problem = review_policy(root, (_integration_base(root, tip) if tip else "") or "HEAD")
+    base_runtime = runtime_harness(base, "review")
     measured, unmeasured = codex_run.implementer_models(root, issue, branch, plan_review)
     families = [codex_run.family(m, rules.get("ranks") or {}, rules.get("families") or []) for m in measured]
     out = {"preferred": order[0], "chosen": "base", "author_models": measured,
@@ -659,9 +671,9 @@ def route_review(root: Path, *, issue: int, branch: str, tier: int | None, cls: 
         if h in exclude:
             continue
         chosen, why = _candidate(root, h, tier=tier, cls=cls, plan_review=plan_review, plan_paths=plan_paths,
-                                 author_families=families, rules=rules)
+                                 author_families=families, rules=rules, branch=branch, base_runtime=base_runtime)
         if chosen:
-            out["chosen"] = "base" if h == "claude" and runtime_harness(base, "review") == "claude" else h
+            out["chosen"] = "base" if h == base_runtime else h
             break
         out["skips"].append(why)
     else:
@@ -683,6 +695,41 @@ def carried_harness(rec: dict, nxt: str) -> str | None:
     return rec.get("harness")
 
 
+NO_EXECUTE = "execute not queued"
+
+
+def lens_passed(wt: Path, rec: dict) -> str | None:
+    """Why the second lens's pass does not stand, None when it does: a `-plan` pass REVIEW
+    line of this lens's model at HEAD whose reviewed head carries the bound plan blobs
+    (records appended to a plan ride along) — a `review-pass` report alone proves nothing."""
+    from check_review import parse_review_lines, records_only  # noqa: PLC0415
+    lens = rec.get("lens") or {}
+    blobs = lens.get("plan_blobs") or {}
+    names = _out(wt, "ls-tree", "-r", "--name-only", "HEAD", "--", JOURNAL).splitlines()
+    heads = []
+    for rel in names:
+        for _ln, r in parse_review_lines(_out(wt, "show", f"HEAD:{rel}"))[0]:
+            if str(r.get("work", "")).endswith("-plan") and r.get("verdict") == "pass" \
+                    and r.get("model") == rec.get("model") and r.get("head"):
+                heads.append(r["head"])
+    if not heads:
+        return f"no `-plan` pass by {rec.get('model')} (the lens) on the branch"
+    for head in heads:
+        ok = True
+        for path, blob in blobs.items():
+            now = _out(wt, "rev-parse", "--verify", "-q", f"{head}:{path}")
+            if now == blob:
+                continue
+            before = _out(wt, "cat-file", "-p", blob) if blob else ""
+            after = _out(wt, "show", f"{head}:{path}") if now else ""
+            if not (before and after and records_only(before, after)):
+                ok = False
+                break
+        if ok:
+            return None
+    return "the lens passed another plan text than the one bound to it"
+
+
 def second_lens(root: Path, rec: dict, branch: str) -> tuple[dict | None, str | None]:
     """(the lens to queue, a note) after a plan review passed: the base policy's
     `review_routing.plan_review_also` from its tier on, when the pass came from another
@@ -698,11 +745,13 @@ def second_lens(root: Path, rec: dict, branch: str) -> tuple[dict | None, str | 
     if ran == also["harness"]:
         return None, None
     h = also["harness"]
-    name = _POLICY_FILES.get(h, (POLICY,))[0]
+    on_base = h == runtime_harness(base, "review")
+    name = POLICY if on_base else _POLICY_FILES.get(h, (POLICY,))[0]
     try:
-        pol = load_policy(root, harness=None if h == runtime_harness(base, "review") else h)
+        pol = load_policy(root, harness=None if on_base else h)
         argv = build_argv(pol, "m", "P", branch, 0, "review", None, None)
-        present = (root / name).is_file() and runtime_harness(pol, "review") == h and not runnable(argv)
+        present = (root / name).is_file() and runtime_harness(pol, "review") == h and not runnable(argv) \
+            and (h != "antigravity" or bool(shutil.which("bwrap")))
     except (SystemExit, ValueError):
         present = False
     if not present:
@@ -712,7 +761,21 @@ def second_lens(root: Path, rec: dict, branch: str) -> tuple[dict | None, str | 
     if not paths:
         return None, "plan_review_also: the passed run names no plan paths — no second lens"
     tip = _out(root, "rev-parse", "--verify", "-q", f"{branch}^{{commit}}") or _remote_head(root, branch)
-    return {"harness": h, "plan_blobs": plan_blobs(root, tip, paths)}, f"plan_review_also: {h} lens queued"
+    blobs = plan_blobs(root, tip, paths) if tip else {}
+    if not blobs or not all(blobs.values()):
+        # fail closed: no lens can be bound — no execute either; the steward decides
+        return None, f"plan_review_also: the plans cannot be read on {branch} — no lens bound; {NO_EXECUTE}"
+    return {"harness": h, "plan_blobs": blobs}, f"plan_review_also: {h} lens queued"
+
+
+def review_route(root: Path, branch: str) -> dict | None:
+    """The route record of the branch's current review run, None without one (plan D reads it)."""
+    p = _record_path(root, branch)
+    try:
+        rec = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return rec.get("route") if isinstance(rec, dict) and rec.get("phase") == "review" else None
 
 
 def plan_blobs(root: Path, ref: str, plan_paths: list[str]) -> dict[str, str]:
@@ -976,7 +1039,7 @@ def max_worktrees(policy: dict) -> int | None:
 
 
 _EFFORT_VALUE = re.compile(r"(?:[A-Za-z_][\w.]*=)?\{effort\}")
-_SETTINGS_VALUE = re.compile(r"(?:--settings=)?\{settings\}")
+_SETTINGS_VALUE = re.compile(r"(?:--settings=)?\{settings\}")  # `--settings={settings}` goes alone
 _ARGV_PLACEHOLDER = re.compile(r"\{(?:model|prompt|branch|issue|effort|settings)\}")
 
 
@@ -996,7 +1059,8 @@ def build_argv(policy: dict, model: str, prompt: str, branch: str = "", issue: i
                 # nothing to pass: the harness default applies — drop the element; a value
                 # that is only the placeholder (`--effort {effort}`, `-c key={effort}`,
                 # `--settings {settings}`) takes its flag along, or the flag eats the next one
-                if pattern.fullmatch(a) and raw and raw[-1].startswith("-") and "=" not in raw[-1]:
+                if pattern.fullmatch(a) and not a.startswith("-") and raw and raw[-1].startswith("-") \
+                        and "=" not in raw[-1]:
                     out.pop()
                     raw.pop()
                 break
@@ -1066,13 +1130,22 @@ def check_allow_extra(extra: object, name: str) -> None:
                     and not m.group(2).startswith("{worktree}"):
                 why = "a path must be relative to the worktree or start with {worktree}"
             elif m.group(1) == "command":
-                words = m.group(2).split()
-                if words[:2] == ["git", "push"] or (words[:1] == ["git"] and "push" in words[1:4]):
-                    rest = words[words.index("push") + 1:]
-                    if not rest or rest[0] != "origin" or len(rest) < 2:
-                        why = "a git push grant must name `origin <branch>`"
+                why = _push_refusal(m.group(2).split(), None)
             if why:
                 raise SystemExit(f"dispatch: {name} allow_extra.{key}: {g!r} — {why}")
+
+
+def _push_refusal(words: list[str], branch: str | None) -> str | None:
+    """Why a command grant that pushes is refused: any `git … push` (a full path, flags before
+    `push`) must be exactly `push origin <branch>` — this run's branch once it is known."""
+    if not words or os.path.basename(words[0]) != "git" or "push" not in words[1:]:
+        return None
+    rest = words[words.index("push") + 1:]
+    if len(rest) != 2 or rest[0] != "origin":
+        return "a git push grant must be exactly `git push origin <branch>`"
+    if branch is not None and rest[1] not in (branch, f"HEAD:refs/heads/{branch}"):
+        return f"pushes another branch than {branch}"
+    return None
 
 
 def _git_forms(wt: Path, sub: str) -> list[str]:
@@ -1100,14 +1173,13 @@ def agy_grants(wt: Path, branch: str, cell_key: str, extra: dict | None = None,
         out += [f"write_file({wt})", "command(mktemp -d)"]  # the prompt's Temp space rule
         for sub in ("add", "commit", f"push origin {branch}", f"push origin HEAD:refs/heads/{branch}"):
             out += _git_forms(wt, sub)
+    check_allow_extra(extra, "allow_extra")  # a malformed grant refuses, never crashes
     for g in (extra or {}).get(key, []):
         kind, arg = _GRANT.fullmatch(g).groups()
         if kind == "command":
-            words = arg.split()
-            if "push" in words[1:4] and words[0] == "git":
-                rest = words[words.index("push") + 1:]
-                if rest[1] not in (branch, f"HEAD:refs/heads/{branch}"):
-                    raise SystemExit(f"dispatch: allow_extra.{key}: {g!r} pushes another branch than {branch}")
+            why = _push_refusal(arg.split(), branch)
+            if why:
+                raise SystemExit(f"dispatch: allow_extra.{key}: {g!r} {why}")
             out.append(g)
             continue
         path = Path(arg.replace("{worktree}", str(wt)))
@@ -1792,12 +1864,6 @@ def disk_refusal(path: Path) -> str | None:
               f"below {use.floor:g} GiB free ({DISK_FLOOR_ENV}). Remove the merged worktrees with "
               f"`{CLEANUP_CMD}`", file=sys.stderr)
     return None
-
-
-def planned_worktree(root: Path, branch: str) -> Path:
-    """The worktree `ensure_worktree` returns for `branch`, without creating it."""
-    listed = _worktrees(root)
-    return listed.get(branch) or root.parent / f"{root.name}-{branch.replace('/', '-')}"
 
 
 def ensure_worktree(root: Path, branch: str) -> Path:
@@ -3482,8 +3548,10 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     # which harness runs it: `--harness`, else the cell's, else (a local review) the route (#477, #478)
     harness_source = "flag" if harness else "base"
     route: dict | None = None
-    if not harness and cell.harness and cell.harness != runtime_harness(policy, phase):
-        harness, harness_source = cell.harness, "cell"
+    if not harness and not lens and cell.harness:
+        # a cell pinned to a harness wins over the route — the base one included (#477)
+        harness_source = "cell"
+        harness = None if cell.harness == runtime_harness(policy, phase) else cell.harness
     elif not harness and phase == "review" and not remote and not lens:
         chosen = route_review(root, issue=issue, branch=branch, tier=tier, cls=cls, plan_review=plan_review,
                               plan_paths=plan_paths, exclude=route_exclude, skips=route_skips)
@@ -3502,7 +3570,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                  "skips": []}
     codex = harness == "codex"
     if lens and lens.get("harness") and harness != lens.get("harness") and \
-            not (lens.get("harness") == "claude" and harness is None):
+            not (lens.get("harness") == runtime_harness(policy, phase) and harness is None):
         print(f"dispatch: not starting — this plan-review lens belongs to {lens.get('harness')}, not "
               f"{harness or 'the base harness'}", file=sys.stderr)
         return 3
@@ -3586,9 +3654,10 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if channel and other_harness:
         print(f"dispatch: decision_channel omitted: `{word}` cell has no live channel; reports via report.py")
         channel = None
-    if codex and plan_review and len(plan_paths) > 1:
+    if (codex or (cell_word == "agy" and phase == "review" and not remote)) and plan_review \
+            and len(plan_paths) > 1:
         # one schema verdict attests one plan (`_dispatch_codex.handoff`)
-        print(f"dispatch: not starting — {len(plan_paths)} plans are due ({', '.join(plan_paths)}); a Codex plan "
+        print(f"dispatch: not starting — {len(plan_paths)} plans are due ({', '.join(plan_paths)}); a schema plan "
               f"review attests one plan per run — review them one by one, or with --harness claude",
               file=sys.stderr)
         return 3
@@ -3663,20 +3732,24 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             head = _out(root, "rev-parse", "--verify", "-q", f"{branch}^{{commit}}") or None
             row = None if dry_run else codex_run.record_unavailable(
                 _records_dir(root), issue=issue, phase=phase, model=model, branch=branch, reason=str(exc),
-                head=head)
-            if harness_source == "route" and harness not in route_exclude:
+                head=head, harness="codex" if codex else "antigravity")
+            # once, and only for a routed other harness: the base has nothing left to route to
+            if harness_source == "route" and harness and not route_exclude:
                 # the routed provider refused at launch: one more pass of the route without it
                 print(f"dispatch: {harness} refused ({exc}) — routing on")
                 return _start(root, **again, route_exclude=(*route_exclude, str(harness)),
                               route_skips=(*route_skips, f"unavailable:{harness}#{row}"))
             work = review_work(root, head or "", branch, issue, plan_paths) if phase == "review" else None
             print(f"dispatch: not starting — {exc}\n"
-                  + codex_run.fallback_hint(issue, phase, plan_review, row, tier, work), file=sys.stderr)
+                  + codex_run.fallback_hint(issue, phase, plan_review, row, tier, work,
+                                            harness="codex" if codex else "antigravity"), file=sys.stderr)
             return 3
 
         try:
             codex_binary = (codex_run.executable(argv, model, phase, effort, preview=dry_run) if codex
                             else codex_run.agy_executable(argv, model, effort, preview=dry_run))
+            if not codex and not shutil.which("bwrap"):
+                raise ValueError("no bwrap on this host — an agy review runs only inside the read-only sandbox")
             if codex and remote and not dry_run:  # no worktree on this host: the main checkout is all there is to ask
                 codex_run.probe(codex_binary, root, git_environment(_codex_env(worker_vars)), model, effort)
         except ValueError as exc:
@@ -3784,6 +3857,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
            **({"track": track} if track else {}),
            **({"status_file": str(wt / status_file)} if status_file else {}),
            "harness_source": harness_source, **({"route": route} if route else {}),
+           **({"author_models": route.get("author_models", [])} if route else {}),
            **({"lens": lens} if lens else {}), **({"plan_paths": plan_paths} if plan_review else {}),
            **({"grant_file": str(grant_path), "grants": grants_mode} if grant_path else {}),
            **({"grants": grants_mode} if grants_mode == "own-settings" else {})}
@@ -3815,6 +3889,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                 _publish_claim(root, issue=issue, branch=branch, track=track, model=model)
             codex_run.activate(rec)
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            if rec.get("schema") and "pid" not in rec:  # nothing started: no bundle or scratch stays behind
+                shutil.rmtree(Path(rec["schema"]).parent, ignore_errors=True)
             print(f"dispatch: {rec['harness']} launch refused — {exc}", file=sys.stderr)
             return 3
         print(f"dispatch: started {phase} for #{issue} on {branch} with {label} under the {rec['harness']} supervisor "
@@ -3824,7 +3900,11 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if runner == "tmux":
         session = str(policy.get("tmux_session") or "workers")
         window = branch.replace("/", "-").replace(".", "-")[:40]
-        window_id, why = _tmux_start(session, window, wt, argv, extra, log)
+        try:
+            window_id, why = _tmux_start(session, window, wt, argv, extra, log)
+        except BaseException:  # a session that cannot be made exits here: no grant file stays
+            drop_grant_file(rec)
+            raise
         if window_id is None:
             drop_grant_file(rec)
             print(f"dispatch: {why}", file=sys.stderr)
@@ -3845,7 +3925,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     prior = next((r for r in all_records if r.get("branch") == branch and r.get("state") == "dead"), None)
     if prior and prior.get("tmux_window") and prior.get("tmux_window") != rec.get("tmux_window"):
         _tmux("kill-window", "-t", prior["tmux_window"])
-    if prior:
+    if prior and prior.get("grant_file") != rec.get("grant_file"):
         drop_grant_file(prior)
     _write_record(root, branch, rec)
     _remember_issue(root, issue, branch)
@@ -3912,18 +3992,26 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
         # no usable review from this run: the recorded way out, with its row id
         row = codex_run.record_unavailable(
             _records_dir(root), issue=rec.get("issue"), phase="review", model=rec.get("model", ""),
-            branch=branch, reason=str(exc), head=(rec.get("binding") or {}).get("head"))
+            branch=branch, reason=str(exc), head=(rec.get("binding") or {}).get("head"),
+            harness=codex_run.reviewer_of(rec))
         print(f"dispatch: handoff refused — {exc}\n"
               + codex_run.fallback_hint(rec.get("issue"), "review", bool(rec.get("plan_review")), row,
-                                        rec.get("tier"), rec.get("work")), file=sys.stderr)
+                                        rec.get("tier"), rec.get("work"), harness=codex_run.reviewer_of(rec)),
+              file=sys.stderr)
         return 3
     except ValueError as exc:
         print(f"dispatch: handoff refused — {exc}", file=sys.stderr)
         return 3
     attested = done.get("state") == "attested"
     state = "review-pass" if attested and done.get("verdict") == "pass" else "blocked"
-    note = (f"Codex {done.get('verdict')} attested ({done.get('report')})" if attested
-            else f"Codex review not attested: {done.get('reasons', '')[-600:]}")
+    who = codex_run.reviewer_of(rec).capitalize()
+    note = (f"{who} {done.get('verdict')} attested ({done.get('report')})" if attested
+            else f"{who} review not attested: {done.get('reasons', '')[-600:]}")
+    route = rec.get("route") or {}
+    if route and (route.get("reason") == "steward" or route.get("chosen") != route.get("preferred")):
+        note += f"; route: fallback ({route.get('reason')})"
+    if done.get("attest_notes"):
+        note += f"; attest: {done['attest_notes'][-400:]}"
     if attested and not done.get("pushed"):
         note += f"; the attest commit is NOT pushed: {done.get('push_error')}"
         state = "blocked"
@@ -4131,7 +4219,8 @@ def _dialog_open(lines: list[str] | None, pattern: re.Pattern[str] = _PROMPT_LIN
 # agy's own dialogs (1.5.21): a header, options with a `>` cursor (which `_PROMPT_LINE`
 # takes for the input line) and a `↑/↓ Navigate` footer as the bottom line (#491)
 _AGY_FOOTER = re.compile(r"↑/↓\s*Navigate")
-_AGY_HEADERS = (("Requesting permission for:", "command"), ("Do you trust the contents of this project?", "trust"))
+_AGY_HEADERS = (("Requesting permission for:", "command"), ("Do you trust the contents of this project?", "trust"),
+                ("File access", "file"))
 AGY_DIALOG_SPAN = 30  # lines above the footer a header may stand
 
 
@@ -4147,7 +4236,9 @@ def agy_dialog(lines: list[str] | None) -> tuple[str, str, str | None] | None:
                 if kind == "command":
                     target = next((ln.strip(" │|\t") for ln in span[k + 1:-1] if ln.strip(" │|\t")), None)
                 return span[k].strip(" │|\t"), kind, target
-    return None
+    # a footer without a header in sight (a long command pushed it out): still a dialog — never
+    # an input line `say` could type into
+    return lines[-1].strip(" │|\t"), "unknown", None
 
 
 def grant_target(lines: list[str] | None) -> str | None:
@@ -4161,19 +4252,15 @@ def grant_target(lines: list[str] | None) -> str | None:
 PENDING_MAX = 400  # chars of `pending_prompt.target` / `.text` (plan B's tower reads them)
 
 
-def watch_prompts(root: Path, *, dry_run: bool = False) -> int:
+def watch_prompts(root: Path, *, dry_run: bool = False) -> list[dict]:
     """Each live tmux worker's open dialog into its record as `pending_prompt`
     `{target, text, since}` (since: first seen, epoch seconds), removed once the
     dialog is gone; a print-mode run has no screen and never gets one. An agy run
-    whose grant dialog stood `grant_grace_minutes` (default 2) from first sight is
-    stopped — the record stays when the stop cannot be confirmed. Returns the count
-    of runs stopped."""
-    stopped = 0
+    whose grant dialog stood `grant_grace_minutes` (default 2; its own harness's policy)
+    from first sight is stopped — the record stays when the stop cannot be confirmed.
+    Returns one row per open dialog: worker, issue, phase, target, since, stopped."""
+    seen: list[dict] = []
     pattern = prompt_pattern(root)
-    try:
-        grace = int(load_policy(root).get("grant_grace_minutes") or 2)
-    except SystemExit:
-        grace = 2
     for listed in records(root):
         if listed.get("remote") or not listed.get("tmux_window"):
             continue
@@ -4199,20 +4286,27 @@ def watch_prompts(root: Path, *, dry_run: bool = False) -> int:
             continue
         target = (grant_target(lines) or line)[:PENDING_MAX]
         now = int(time.time())
+        row = {"worker": branch, "issue": rec.get("issue"), "phase": rec.get("phase"), "target": target,
+               "since": now, "stopped": False}
+        seen.append(row)
         if not isinstance(pending, dict) or pending.get("target") != target:
             pending = {"target": target, "text": "\n".join(lines[-12:])[-PENDING_MAX:], "since": now}
             if not dry_run:
                 _set_pending(root, branch, rec, pending)
             print(f"dispatch: {branch} waits on a prompt — {target}")
             continue
-        if not rec.get("grants") or now - int(pending.get("since") or now) < 60 * grace:
+        row["since"] = int(pending.get("since") or now)
+        try:
+            grace = int(load_policy(root, harness=rec.get("harness")).get("grant_grace_minutes") or 2)
+        except (SystemExit, TypeError, ValueError):
+            grace = 2
+        if not rec.get("grants") or now - row["since"] < 60 * grace:
             continue
         print(f"dispatch: {branch} — agy asked for `{target}` for {grace}+ min; stopping it")
         if dry_run:
             continue
-        if _stop_for_prompt(root, branch, rec, target):
-            stopped += 1
-    return stopped
+        row["stopped"] = _stop_for_prompt(root, branch, rec, target, pattern)
+    return seen
 
 
 def _pending_write(root: Path, branch: str, rec: dict, value: dict | None) -> None:
@@ -4239,23 +4333,29 @@ def _drop_pending(root: Path, branch: str, rec: dict) -> None:
     _pending_write(root, branch, rec, None)
 
 
-def _stop_for_prompt(root: Path, branch: str, rec: dict, target: str) -> bool:
-    """Kill this run's window, only if the stored record is still this run, and remove its
-    record only once the window is confirmed gone; a failed or uncertain kill keeps it."""
+def _stop_for_prompt(root: Path, branch: str, rec: dict, target: str,
+                     pattern: re.Pattern[str] = _PROMPT_LINE) -> bool:
+    """Kill this run's window, only if the stored record is still this run and the same dialog
+    still stands on its screen, and remove its record only once the window is confirmed
+    gone; a failed or uncertain kill keeps it. Then `failed`: `needs grant <target>`."""
     found = _load_record(root, branch)
     if found is None or found[1].get("started") != rec.get("started") \
             or found[1].get("tmux_window") != rec.get("tmux_window"):
         return False
     window = rec["tmux_window"]
+    lines = _screen(window)
+    if dialog_line(lines, pattern) is None or (grant_target(lines) or dialog_line(lines, pattern))[:PENDING_MAX] \
+            != target:
+        return False  # answered or changed meanwhile: not this dialog any more
     _tmux("kill-window", "-t", window)
     if _pane_state(window) in ("live", "unknown"):
         print(f"dispatch: {branch} — the stop did not take or cannot be confirmed; record kept", file=sys.stderr)
         return False
     with contextlib.suppress(SystemExit, OSError):
-        _report.write_report(root, "blocked", issue=rec.get("issue"), worker=branch, model=rec.get("model"),
-                             note=f"stopped: agy asked for a grant this run does not have: {target} — add it "
-                                  f"to allow_extra.{grant_key(_rec_cell_key(rec))} in the agy policy, or "
-                                  f"restart the phase")
+        need = f"trust {rec.get('worktree')}" if target == "trust" else target
+        _report.write_report(root, "failed", issue=rec.get("issue"), worker=branch, model=rec.get("model"),
+                             note=f"needs grant {need} — add it to allow_extra.{grant_key(_rec_cell_key(rec))} "
+                                  f"in the agy policy, then restart the phase")
     drop_grant_file(rec)
     with contextlib.suppress(OSError):
         _record_path(root, branch).unlink()
@@ -4583,8 +4683,9 @@ def _valid_entry(e: object, root: Path | None = None) -> dict | None:
     if e.get("lens") is not None:  # a second plan-review lens (#478): its harness and plan blobs
         lens = e["lens"]
         if not (entry.get("plan_review") and isinstance(lens, dict) and lens.get("harness") in HARNESSES
-                and isinstance(lens.get("plan_blobs"), dict)
-                and all(isinstance(k, str) and isinstance(v, str) for k, v in lens["plan_blobs"].items())):
+                and isinstance(lens.get("plan_blobs"), dict) and lens["plan_blobs"]
+                and all(isinstance(k, str) and k and isinstance(v, str) and v
+                        for k, v in lens["plan_blobs"].items())):
             return None
         entry["lens"] = {"harness": lens["harness"], "plan_blobs": dict(lens["plan_blobs"])}
     return entry
@@ -5747,9 +5848,17 @@ def _chain(root: Path, *, dry_run: bool = False) -> int:
                 print(f"dispatch: {branch} passed its plan review — waiting for the `-plan` pass on its "
                       f"worktree" + (f" for {', '.join(waiting)}" if waiting else ""))
                 continue
+            if rec.get("lens"):
+                why = lens_passed(wt_rec, rec)
+                if why:
+                    print(f"dispatch: {branch} — the second plan-review lens reported review-pass, but {why}; "
+                          f"{NO_EXECUTE} (the steward decides)", file=sys.stderr)
+                    continue
             lens, why = second_lens(root, rec, branch)
             if why:
                 print(f"dispatch: {branch} — {why}")
+                if why.endswith(NO_EXECUTE):
+                    continue
             nxt = "review" if lens else "execute"
             plan_review_next = bool(lens)
         elif state == "review-pass" and phase == "review":
@@ -5966,7 +6075,12 @@ def main(argv: list[str]) -> int:
     if a.command == "chain":
         return chain(root, dry_run=a.dry_run)
     if a.command == "watch-prompts":
-        watch_prompts(root)
+        try:
+            with _ChainLock(root):  # one writer of records at a time, as autopilot
+                watch_prompts(root)
+        except _ChainBusy as exc:
+            print(f"dispatch: {exc} — not stacking", file=sys.stderr)
+            return 75
         return 0
     if a.command == "autopilot":
         return autopilot(root, dry_run=a.dry_run, tidy=a.tidy, tidy_hours=a.tidy_hours,

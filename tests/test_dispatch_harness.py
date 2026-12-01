@@ -213,7 +213,7 @@ def test_an_author_family_reviewer_is_skipped_and_none_other_is_residual(mods, t
     assert route["chosen"] == "base"  # the base Claude policy: another family than the author
     monkeypatch.setattr(codex, "implementer_models", lambda *a: (["claude-opus-5"], 0))
     (out / "docs/process/model-policy.codex.local.json").unlink(missing_ok=True)
-    monkeypatch.setenv("PATH", "/nonexistent")
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")  # git, no codex or agy
     route = d.route_review(out, issue=7, branch="7-w", tier=2, cls=None, plan_review=False, plan_paths=[])
     assert route["reason"] == "none-other" and route["chosen"] == "base"
 
@@ -368,10 +368,10 @@ def test_a_failed_kill_keeps_the_record(mods, monkeypatch):
     grant.write_text("{}")
     _tmux_record(d, out, grants="session", grant_file=str(grant),
                  pending_prompt={"target": "npm publish --tag next", "text": "t", "since": 1})
-    assert d.watch_prompts(out) == 0  # the window stays live: not stopped
+    assert [r["stopped"] for r in d.watch_prompts(out)] == [False]  # the window stays live: not stopped
     assert d._record_path(out, "7-w").exists() and grant.exists()
     state["pane"] = "unknown"  # tmux cannot say: uncertain, kept too
-    assert d.watch_prompts(out) == 0 and d._record_path(out, "7-w").exists()
+    assert not any(r["stopped"] for r in d.watch_prompts(out)) and d._record_path(out, "7-w").exists()
     # a run started after the listing is another run: never stopped for this one's dialog
     listed = d.records(out)
     replaced = json.loads(d._record_path(out, "7-w").read_text())
@@ -386,10 +386,12 @@ def test_a_failed_kill_keeps_the_record(mods, monkeypatch):
         state["pane"] = "gone"
         return subprocess.CompletedProcess(a, 0, "", "")
     monkeypatch.setattr(d, "_tmux", tmux)
-    assert d.watch_prompts(out) == 1
+    rows = d.watch_prompts(out)
+    assert rows[0]["stopped"] is True and rows[0]["worker"] == "7-w" and rows[0]["since"] == 1
+    assert set(rows[0]) == {"worker", "issue", "phase", "target", "since", "stopped"}
     assert not d._record_path(out, "7-w").exists() and not grant.exists()
-    rows = d._report.read_reports(out)
-    assert rows[-1]["state"] == "blocked" and "npm publish" in rows[-1]["note"]
+    reports = d._report.read_reports(out)
+    assert reports[-1]["state"] == "failed" and reports[-1]["note"].startswith("needs grant npm publish --tag next")
 
 
 def test_writing_phase_prompts_carry_the_temp_space_rule(mods):
@@ -538,3 +540,165 @@ def test_a_cell_harness_runs_the_cell_on_that_harness(mods, capsys, monkeypatch)
     said = capsys.readouterr()
     assert rc == 0, said.err
     assert "'exec'" in said.out and "'gpt-6-sol'" in said.out
+
+
+# --- code review round 1 -----------------------------------------------------------------------
+
+def test_cr1_a_base_review_that_cannot_launch_does_not_route_forever(mods, monkeypatch, capsys):
+    """Neon 3 / refute 1: an agy-only render whose route ends on the base, agy missing: one
+    refusal and one row — not a recursion writing a row per level."""
+    out, d, codex = mods(AGY_ONLY)
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=out, check=True)
+    monkeypatch.setattr(d, "held_lanes", lambda _: set())
+    monkeypatch.setattr(d, "disk_refusal", lambda _: None)
+    monkeypatch.setattr(d, "plan_review_due_plans", lambda *a, **k: None)
+    monkeypatch.setattr(d, "rebuild_needs_plan_review", lambda *a, **k: [])
+    monkeypatch.setattr(d, "review_conflict", lambda *a, **k: None)
+    rc = d.start(out, issue=7, phase="review", tier=2, branch="7-w", title=None, dry_run=False)
+    assert rc == 3, capsys.readouterr()
+    rows = (d._records_dir(out) / "codex" / codex.UNAVAILABLE).read_text().splitlines()
+    assert len(rows) == 1 and json.loads(rows[0])["harness"] == "antigravity"
+    assert codex.unavailable_ids(d._records_dir(out)) == set()  # refute 3: no codex certificate
+    assert "codex unavailable" not in capsys.readouterr().err
+
+
+def test_cr1_a_cell_pinned_to_the_base_harness_wins_over_the_route(mods, tmp_path, monkeypatch, capsys):
+    """Neon 6: `--harness` > cell harness > route > base, the base harness included."""
+    out, d, codex = mods()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=out, check=True)
+    bin_dir = tmp_path / "bin"
+    _fake_bin(bin_dir, "codex")
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(codex, "implementer_models", lambda *a: (["claude-opus-5"], 0))
+    assert d.route_review(out, issue=7, branch="7-w", tier=2, cls=None, plan_review=False,
+                          plan_paths=[])["chosen"] == "codex"
+    pol = json.loads((out / "docs/process/model-policy.json").read_text())
+    (out / "docs/process/model-policy.local.json").write_text(json.dumps(
+        {"tiers": {"2": {**pol["tiers"]["2"], "review": {"model": "claude-opus-5", "harness": "claude"}}}}))
+    monkeypatch.setattr(d, "plan_review_due_plans", lambda *a, **k: None)
+    d.start(out, issue=7, phase="review", tier=2, branch="7-w", title=None, dry_run=True)
+    said = capsys.readouterr().out
+    assert "review route" not in said and "claude-opus-5" in said
+
+
+def test_cr1_candidates_are_judged_on_their_real_launch(mods, tmp_path, monkeypatch):
+    """Neon 8: an effort its command cannot carry makes a candidate ineligible, not a launch
+    that fails later."""
+    out, d, codex = mods()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=out, check=True)
+    bin_dir = tmp_path / "bin"
+    _fake_bin(bin_dir, "codex")
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}/usr/bin:/bin")
+    monkeypatch.setattr(codex, "implementer_models", lambda *a: (["claude-opus-5"], 0))
+    local = out / "docs/process/model-policy.codex.local.json"  # (a remote Codex phase is invalid already)
+    local.write_text(json.dumps({"tiers": {"2": {"review": {"model": "gpt-6-sol", "effort": "high"}}},
+                                 "phases": {"review": {"command": "codex exec --model {model} --sandbox "
+                                                                  "read-only {prompt}"}}}))
+    route = d.route_review(out, issue=7, branch="7-w", tier=2, cls=None, plan_review=False, plan_paths=[])
+    assert "ineligible:codex" in route["skips"]
+
+
+def test_cr1_an_agy_review_refuses_before_any_worktree_without_bwrap_or_with_two_plans(mods, monkeypatch,
+                                                                                       tmp_path, capsys):
+    """Neon 9: both refusals come before the dry run and before a worktree."""
+    out, d, codex = mods(AGY_ONLY)
+    _plan_repo(out)
+    bin_dir = tmp_path / "bin"
+    _fake_bin(bin_dir, "agy")
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}/usr/bin:/bin")
+    monkeypatch.setattr(d, "uncleared_plans", lambda *a, **k: ["a.md", "b.md"])
+    monkeypatch.setattr(d, "ensure_worktree", lambda *a: pytest.fail("no worktree before the refusal"))
+    assert d.start(out, issue=7, phase="review", tier=2, branch="7-w", title=None, dry_run=True,
+                   plan_review=True, harness="antigravity") == 3
+    assert "2 plans are due" in capsys.readouterr().err
+    real = shutil.which
+    monkeypatch.setattr(d.shutil, "which", lambda n, *a, **k: None if n == "bwrap" else real(n, *a, **k))
+    monkeypatch.setattr(d, "plan_review_due_plans", lambda *a, **k: None)
+    assert d.start(out, issue=7, phase="review", tier=2, branch="7-w", title=None, dry_run=True,
+                   harness="antigravity") == 3
+    assert "no bwrap" in capsys.readouterr().err
+
+
+def test_cr1_agy_dialogs_without_a_header_and_file_access_are_dialogs(mods):
+    """Neon 10: a footer alone still is a dialog (never typed into); `File access` is named."""
+    _out, d, _codex = mods()
+    lost = ["> 1. Yes, run command", "  2. No", "↑/↓ Navigate · Enter select"]
+    assert d.dialog_line(lost) is not None and d.grant_target(lost) == "unknown"
+    files = ["File access", "  /etc/hosts", "> 1. Allow", "↑/↓ Navigate"]
+    assert d.agy_dialog(files)[1] == "file"
+
+
+def test_cr1_a_stop_rereads_the_screen(mods, monkeypatch):
+    """Neon 10: an answered dialog is never a reason to kill the window."""
+    out, d, _codex = mods(AGY_ONLY)
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=out, check=True)
+    monkeypatch.setattr(d, "_pane_state", lambda w: "live")
+    monkeypatch.setattr(d, "_screen", lambda w: ["> "])  # answered by now
+    kills = []
+    monkeypatch.setattr(d, "_tmux", lambda *a: kills.append(a) or subprocess.CompletedProcess(a, 0, "", ""))
+    rec = _tmux_record(d, out, grants="session")
+    assert d._stop_for_prompt(out, "7-w", rec, "npm publish --tag next") is False and not kills
+
+
+def test_cr1_settings_flag_form_never_takes_its_neighbour(mods):
+    """Neon 11."""
+    _out, d, _codex = mods()
+    argv = d.build_argv({"command": "agy -i --settings={settings} --model {model} {prompt}"}, "m", "P")
+    assert argv == ["agy", "-i", "--model", "m", "P"]
+
+
+def test_cr1_every_push_spelling_is_checked(mods, tmp_path):
+    """Neon 12: a full git path or flags before `push` do not slip past; malformed refuses."""
+    _out, d, _codex = mods()
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    for bad in ("command(/usr/bin/git push origin main)", "command(git -c a=b -C x push origin main)",
+                "command(git push)", "command(git push origin 7-w --force)", "nonsense"):
+        with pytest.raises(SystemExit):
+            d.agy_grants(wt, "7-w", "execute", {"execute": [bad]})
+
+
+def test_cr1_an_oversized_result_is_no_result(mods, tmp_path):
+    """Neon 13: the size bound holds before the retry, not only at handoff."""
+    _out, _d, codex = mods()
+    schema = tmp_path / "schema.json"
+    codex.atomic_json(schema, codex._schema(plan_review=False, gate=False))
+    result = tmp_path / "result.json"
+    result.write_text(json.dumps({"verdict": "pass", "findings": [], "criteria": [],
+                                  "refute": ["x" * (codex.MAX_RESULT_BYTES + 10)]}))
+    assert codex._result_ok({"result": str(result), "schema": str(schema)}) is False
+
+
+def test_cr1_the_second_lens_must_have_attested_the_bound_plan(mods):
+    """Neon 14 / refute 2: a lens `review-pass` without its own `-plan` pass on the bound
+    plan text queues no execute."""
+    out, d, _codex = mods()
+    rel = _plan_repo(out)
+    blob = subprocess.run(["git", "rev-parse", f"HEAD:{rel}"], cwd=out, capture_output=True,
+                          text=True).stdout.strip()
+    rec = {"model": "claude-opus-5", "lens": {"harness": "claude", "plan_blobs": {rel: blob}}}
+    assert "no `-plan` pass" in d.lens_passed(out, rec)
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=out, capture_output=True, text=True).stdout.strip()
+    journal = out / ".process-work/journal/2026/12/01.md"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text(f"REVIEW work=7-plan tier=3 round=1 reviewer=fresh-agent model=claude-opus-5 "
+                       f"independence=bundle verdict=pass base={head} head={head}\n")
+    subprocess.run(["git", "add", "-A"], cwd=out, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "attest"], cwd=out, check=True)
+    assert d.lens_passed(out, rec) is None
+    assert d.lens_passed(out, {**rec, "lens": {"harness": "claude", "plan_blobs": {rel: "0" * 40}}})
+    assert d._valid_entry({"issue": 7, "phase": "review", "plan_review": True,
+                           "lens": {"harness": "claude", "plan_blobs": {}}}) is None  # Neon 17
+
+
+def test_cr1_an_agy_failure_is_named_as_agy(mods):
+    """Refute 3 / Neon 7: no `codex unavailable` way out and no Codex label for an agy run."""
+    _out, _d, codex = mods()
+    hint = codex.fallback_hint(7, "review", False, "r1", 2, "7", harness="antigravity")
+    assert "codex unavailable" not in hint and "--harness codex" in hint
+    rec = {"branch": "7-w", "harness": "antigravity", "model": "gemini-4-neon", "invocation": "abcdef123",
+           "issue": 7, "result_sha256": "x", "route": {"reason": "first"},
+           "binding": {"base": "b", "head": "h", "diff_sha256": "d"}}
+    text = codex._report_text(rec, {"verdict": "pass", "findings": [], "criteria": [], "refute": []},
+                              work="7", plan_review=False, refute_round=None)
+    assert text.startswith("review: antigravity review") and "route: first" in text and "Codex" not in text
