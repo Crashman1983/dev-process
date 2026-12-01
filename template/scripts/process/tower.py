@@ -1697,7 +1697,10 @@ def _valid_finding(f: object) -> bool:
 # A source that is registered but absent, raises, returns junk, or overruns its timeout
 # costs a `local-findings-error` naming it — never the table, never silence.
 FINDING_SOURCES: tuple[tuple[str, str, int, float], ...] = (
-    ("tmp_scan", "findings", 600, 5.0),  # plan A #493: leftover-tmp, tmp-in-ram
+    # plan A #493: leftover-tmp, tmp-in-ram. No cache here (ttl 0): tmp_scan keeps its own
+    # 600 s cache on disk, which `tidy --tmp --yes` drops in its own process after a
+    # removal (Neon 4); the timeout covers its 4 s walk budget twice over (Neon 5)
+    ("tmp_scan", "findings", 0, 10.0),
     ("flakes", "flaky_findings", 300, 2.0),  # plan A #490: flaky
 )
 

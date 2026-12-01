@@ -571,7 +571,27 @@ def test_shipped_sources_are_plan_a_producers_and_load(tower):
     """v2.117 merge (A→B): the registry ships A's two producers, and each loads
     and answers on a fresh project without a `local-findings-error`."""
     out, t = tower
-    assert ("tmp_scan", "findings", 600, 5.0) in t.FINDING_SOURCES
+    assert ("tmp_scan", "findings", 0, 10.0) in t.FINDING_SOURCES
     assert ("flakes", "flaky_findings", 300, 2.0) in t.FINDING_SOURCES
     got = t.source_findings(out)
     assert not [f for f in got if f["kind"] == "local-findings-error"], got
+
+
+def test_a_tidied_leftover_leaves_the_tower_at_once(tower, monkeypatch):
+    """Neon 4: after `tidy --tmp --yes` (it calls `tmp_scan.forget_cache`) the tower
+    shows the removed leftover no longer — tidy is another process, so the tower keeps
+    no cache of its own over tmp_scan's shared one. Neon 5: the timeout covers the
+    walk's budget."""
+    from types import SimpleNamespace
+    out, t = tower
+    ts = importlib.import_module("tmp_scan")
+    left = [SimpleNamespace(ram=False, bytes=1 << 20, path="/tmp/left-1")]
+    monkeypatch.setattr(ts, "scan", lambda root, host=None: {"candidates": list(left), "temp": "/tmp",
+                                                             "temp_ram": False, "ram_checkouts": []})
+    ts.forget_cache(out)
+    assert any(f["kind"] == "leftover-tmp" for f in t.source_findings(out))
+    left.clear()
+    ts.forget_cache(out)  # what tidy --tmp --yes does after a removal, in its own process
+    assert not any(f["kind"] == "leftover-tmp" for f in t.source_findings(out))
+    (row,) = [r for r in t.FINDING_SOURCES if r[0] == "tmp_scan"]
+    assert row[3] >= 2 * ts.BUDGET_S
