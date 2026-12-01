@@ -402,7 +402,7 @@ def heal(repo, tmp_path):
         subprocess.run(["git", "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "s"], check=True)
 
     def go(steps=None, *, stages=("unit",), env=None, after=(), red_ids=(entry,), flake=(), red=False,
-           base=None, files=None, bind=True):
+           base=None, files=None, bind=True, host_lanes=frozenset()):
         commit(files)
         steps = steps or {"unit": [["tu/test_u.py"], ["tu/test_v.py"]]}
         stage_env = {s: ({"PROCESS_HEAL_STAGE": s} if bind else {}) for s in stages}
@@ -426,7 +426,7 @@ def heal(repo, tmp_path):
         try:
             return f.certifying_run(repo, [sys.executable, "suite.py"], env=run_env, red_ids=list(red_ids),
                                     run="finish", before_tree=certificate.evidence_tree(repo),
-                                    out=lambda text, end="\n": said.append(text))
+                                    host_lanes=host_lanes, out=lambda text, end="\n": said.append(text))
         finally:
             os.chdir(cwd)
 
@@ -588,3 +588,21 @@ def test_two_stages_each_narrowed_to_its_own_failures(heal):
     r = heal.go(steps, stages=("a", "b"), red_ids=entries, flake=["FLAKE"])
     assert r.state == "green" and r.retried == (FLAKY,)
     assert [s["select"] for s in heal.sidecars("rerun")] == [[FLAKY], []]
+
+
+_POP_LINE = ("import os, pathlib; p = pathlib.Path(os.environ['STATE']) / 'LANES'; "
+             "lines = p.read_text().splitlines(); print(lines[0], flush=True); p.write_text('\\n'.join(lines[1:]))")
+
+
+@pytest.mark.parametrize("second, healed", [(LINE.replace("r-1", "r-2"), True),
+                                            (LINE.replace("fp=ab12", "fp=cd34"), False),
+                                            ("lane: remote vm1 lane=test", False)])
+def test_a_remote_unit_heals_only_bound_to_its_first_runs_lane(heal, second, healed):
+    # A7 end to end: the stage prints lane.py's summary line in each run, kept however long the output
+    (heal.state / "LANES").write_text(f"{LINE}\n{second}\n")
+    entry = {**heal.entry, "lane": "test"}
+    steps = {"unit": [["!", sys.executable, "-c", _POP_LINE], ["tu/test_u.py"]]}
+    r = heal.go(steps, red_ids=(entry,), flake=["FLAKE"], host_lanes=frozenset({"test"}))
+    assert (r.state == "green") == healed, (r, heal.said[-3:])
+    if not healed:
+        assert heal.cert.stage_markers(heal.repo)["unit"][2] != 0 and heal.f.ledger(heal.repo) == []

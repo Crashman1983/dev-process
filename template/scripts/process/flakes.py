@@ -75,6 +75,10 @@ class Unread(Exception):
     """A report the rule cannot use — the message is the reason."""
 
 
+def _size(n: int) -> str:
+    return f"{n >> 20} MiB" if n and not n % (1 << 20) else f"{n} bytes"
+
+
 def _read_bounded(path: Path, since: float | None = None, limit: int | None = None) -> bytes:
     """A regular file (no symlink), at most `limit` (REPORT_BYTES), written at or after
     `since` — checked on the descriptor it is read from (no swap between check and
@@ -93,12 +97,12 @@ def _read_bounded(path: Path, since: float | None = None, limit: int | None = No
         if not stat.S_ISREG(st.st_mode):
             raise Unread("not a regular file")
         if st.st_size > limit:
-            raise Unread(f"larger than {limit} bytes")
+            raise Unread(f"larger than {_size(limit)}")
         if since is not None and st.st_mtime < since:
             raise Unread("not written by this run")
         raw = fh.read(limit + 1)
     if len(raw) > limit:
-        raise Unread(f"larger than {limit} bytes")
+        raise Unread(f"larger than {_size(limit)}")
     return raw
 
 
