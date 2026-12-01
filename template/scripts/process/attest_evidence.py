@@ -890,6 +890,19 @@ def snapshot(root: Path, target: Path, with_files: list[Path], journal_dir: Path
     return Snapshot(old, head, tuple(files), jrel, e, t0, records_e, records_t0, tuple(problems))
 
 
+def with_head(root: Path, snap: Snapshot, head: str | None) -> Snapshot:
+    """`snap` with its evidence tree `E` rebuilt at `head` from the same checked files —
+    for a head first known from the snapshot's own report bytes (T1, #487)."""
+    if head == snap.head:
+        return snap
+    root = Path(os.path.realpath(root))
+    e = snap.T0 if head == snap.old else (_tree_with(root, head, list(snap.files)) if head else None)
+    records_e = snap.records_T0 if e == snap.T0 else (
+        _records_at(root, e, RECORD_KINDS, snap.jrel) if e else None)
+    problems = snap.problems + (() if e else ("git cannot build the snapshot's trees — refused",))
+    return replace(snap, head=head, E=e, records_E=records_e, problems=problems)
+
+
 _LINK_MODES = ("120000", "160000")
 
 

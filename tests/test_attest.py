@@ -777,16 +777,15 @@ def test_the_dry_run_of_a_block_names_its_round(render, tmp_path):
     assert "this is round" not in r.stderr, r.stderr
 
 
-def test_a_short_head_names_the_full_sha(render, tmp_path):
-    """v2.79 D4 (#332): a short SHA that resolves is refused with the full one to pass."""
+def test_short_head_prefix_is_resolved_and_printed(render, tmp_path):
+    """v2.117 T1 (#487): a unique hex prefix resolves to its commit and attest prints the
+    mapping (old: refused, "use the full SHA"); one that names no commit stays refused."""
     out, base, head = _repo(render, tmp_path)
-
-    r = _attest(out, "--base", base, "--head", head[:12], "--dry-run")
-
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert f"use the full SHA {head}" in r.stderr, r.stderr
+    r = _attest(out, "--base", base[:10], "--head", head[:12], "--dry-run")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"--head {head[:12]} resolved to {head}" in r.stderr and f"head={head}" in r.stdout
     r = _attest(out, "--base", base, "--head", "0123456789ab", "--dry-run")
-    assert r.returncode == 1 and "use the full SHA" not in r.stderr, r.stderr
+    assert r.returncode == 1, r.stderr
 
 
 def test_a_written_block_names_the_records_the_pass_needs(render, tmp_path):
@@ -1508,3 +1507,93 @@ def test_ambiguous_candidate_does_not_strip_suffix(render, tmp_path):
     head = _git(out, "rev-parse", "HEAD").stdout.strip()
     r = _plan_attest(out, "5-plan", base, head, "--dry-run")
     assert "work=5-plan-plan" in r.stdout + r.stderr, r.stdout + r.stderr
+
+
+# --- v2.117 T1/T4 (#487): the range bound to what the reviewer saw; refusals unmasked ---
+
+def _artifact_report(out, base, head, name="evidence.md", extra=""):
+    rep = out / ".process-work/reviews" / name
+    rep.parent.mkdir(parents=True, exist_ok=True)
+    rep.write_text(f"review: widget\nartifact: base={base} head={head}{extra}\n\n" + EVIDENCE)
+    return str(rep.relative_to(out))
+
+
+def _attest_raw(out, *extra):
+    return subprocess.run([sys.executable, str(out / "scripts/process/attest.py"), "--work", "widget",
+                           "--tier", "2", "--reviewer", "fresh", "--model", "cross",
+                           "--independence", "bundle,non-implementing,cross-model", "--verdict", "pass",
+                           *extra, "."], cwd=out, capture_output=True, text=True)
+
+
+def test_head_ref_without_artifact_or_bundle_is_refused(render, tmp_path):
+    out, base, head = _repo(render, tmp_path)
+    r = _attest(out, "--base", base, "--head", "HEAD", "--dry-run")
+    assert r.returncode == 1 and f"--head HEAD names {head}" in r.stderr, r.stderr
+
+
+def test_head_ref_confirmed_by_report_artifact_is_accepted(render, tmp_path):
+    out, base, head = _repo(render, tmp_path)
+    rep = _artifact_report(out, base, head)
+    r = _attest_raw(out, "--base", base, "--head", "HEAD", "--with", rep, "--dry-run")
+    assert r.returncode == 0 and f"head={head}" in r.stdout, r.stderr
+
+
+def test_report_artifact_same_head_other_base_is_refused(render, tmp_path):
+    out, base, head = _repo(render, tmp_path)
+    rep = _artifact_report(out, head, head)
+    r = _attest_raw(out, "--base", base, "--head", head, "--with", rep, "--dry-run")
+    assert r.returncode == 1 and "attest the range the reviewer saw" in r.stderr, r.stderr
+
+
+def test_conflicting_artifacts_across_riding_reports_are_refused(render, tmp_path):
+    out, base, head = _repo(render, tmp_path)
+    one = _artifact_report(out, base, head)
+    two = _artifact_report(out, head, head, name="other.md")
+    r = _attest_raw(out, "--with", one, "--with", two, "--dry-run")
+    assert r.returncode == 1 and "name different ranges" in r.stderr, r.stderr
+
+
+def test_duplicate_artifact_line_is_refused(render, tmp_path):
+    out, base, head = _repo(render, tmp_path)
+    rep = out / ".process-work/reviews/evidence.md"
+    rep.parent.mkdir(parents=True, exist_ok=True)
+    rep.write_text(f"artifact: base={base} head={head}\nartifact: base={base} head={head}\n\n" + EVIDENCE)
+    r = _attest_raw(out, "--base", base, "--head", head, "--with", str(rep.relative_to(out)), "--dry-run")
+    assert r.returncode == 1 and "2 `artifact:` lines" in r.stderr, r.stderr
+    rep.write_text(f"artifact: base={base} head={head} head={head}\n\n" + EVIDENCE)
+    r = _attest_raw(out, "--base", base, "--head", head, "--with", str(rep.relative_to(out)), "--dry-run")
+    assert r.returncode == 1 and "repeats a key" in r.stderr, r.stderr
+
+
+def test_range_from_checked_report_bytes(render, tmp_path):
+    """No flags, no bundle: the range is the report's own header, read from the snapshot."""
+    out, base, head = _repo(render, tmp_path)
+    rep = _artifact_report(out, base, head)
+    r = _attest_raw(out, "--with", rep, "--dry-run")
+    assert r.returncode == 0, r.stderr
+    assert f"base={base} head={head}" in r.stdout and "range from" in r.stderr
+
+
+def test_no_range_refusal_names_the_resolved_command(render, tmp_path):
+    out, base, head = _repo(render, tmp_path)
+    r = _attest_raw(out, "--dry-run")
+    assert r.returncode == 1 and f"--base {base} --head {head}" in r.stderr, r.stderr
+
+
+def test_one_run_names_line_round_and_evidence_refusals(render, tmp_path):
+    """T4: a malformed field (a reviewer with a space) beside a missing report — both
+    refusals in one run; the evidence row is not replaced by "range unreadable"."""
+    out, base, head = _repo(render, tmp_path)
+    r = subprocess.run([sys.executable, str(out / "scripts/process/attest.py"), "--work", "widget",
+                        "--tier", "2", "--reviewer", "fresh agent", "--model", "cross",
+                        "--independence", "bundle,non-implementing,cross-model", "--verdict", "pass",
+                        "--base", base, "--head", head, "--dry-run", "."], cwd=out, capture_output=True, text=True)
+    assert r.returncode == 1 and "malformed" in r.stderr, r.stderr
+    assert "without its review report" in r.stderr, r.stderr
+
+
+def test_unresolvable_range_keeps_diff_facts_unknown(render, tmp_path):
+    out, base, _head = _repo(render, tmp_path)
+    r = _attest(out, "--base", base, "--head", "f" * 40, "--dry-run")
+    assert r.returncode == 1 and "does not exist in this clone" in r.stderr, r.stderr
+    assert "REFUTE" not in r.stderr and "gate code" not in r.stderr, r.stderr
