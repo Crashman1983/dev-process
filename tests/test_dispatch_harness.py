@@ -702,3 +702,15 @@ def test_cr1_an_agy_failure_is_named_as_agy(mods):
     text = codex._report_text(rec, {"verdict": "pass", "findings": [], "criteria": [], "refute": []},
                               work="7", plan_review=False, refute_round=None)
     assert text.startswith("review: antigravity review") and "route: first" in text and "Codex" not in text
+
+
+def test_cr1_a_replaced_record_takes_its_grant_file_along(mods, tmp_path):
+    """CR1 Neon 16: a gone (or supervised) record replaced by a new run left its grant file."""
+    out, d, _codex = mods()
+    old = tmp_path / "old-grants.json"
+    old.write_text("{}")
+    d._write_record(out, "7-w", {"branch": "7-w", "state": "gone", "grant_file": str(old)})
+    d._write_record(out, "7-w", {"branch": "7-w", "state": "running", "grant_file": str(old)})
+    assert old.exists()  # the same file is this run's own
+    d._write_record(out, "7-w", {"branch": "7-w", "state": "running"})
+    assert not old.exists()

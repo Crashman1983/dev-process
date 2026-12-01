@@ -507,7 +507,7 @@ def test_tmux_runner_starts_a_window_with_log_and_stops_it(render, tmp_path):
         text = ""
         while time.time() < deadline and "prompt-has-issue" not in text:
             time.sleep(0.2)
-            text = _dispatch(out, "log", "w11").stdout
+            text = _dispatch(out, "log", "w11", "--lines", "200").stdout  # the prompt wraps over many lines
         assert "hello from w11 phase=execute" in text and "issue #11" in text and "LIVE" not in text
         assert "— live" in text
         t = json.loads(subprocess.run([sys.executable, str(out / "scripts/process/tower.py"), "--json"],

@@ -156,7 +156,10 @@ harness the steward chose with `--harness` travels; a cell's or the route's is
 chosen again for the next phase. Its commands pass the effort as
 `-c model_reasoning_effort={effort}`; a cell without an effort takes the
 policy's `effort_defaults` (review and plan review: `medium`), dropped with a
-note when a project's own command has no `{effort}`. A supervisor
+note when a project's own command has no `{effort}`. A local overlay replaces
+`effort_defaults` whole — `"effort_defaults": {}` clears every default. Cells
+name model ids (`gpt-6-sol`, `gemini-4-neon`), never the display names a CLI
+prints. A supervisor
 (`scripts/process/_dispatch_codex.py`) enforces timeouts (`review_timeout_minutes`
 15, `timeout_minutes` 120), schema validation (one retry), and receipts;
 reviews run read-only on a fresh bundle.
@@ -180,7 +183,9 @@ trusts its worktree only and grants what its phase's prompt and skill name —
 read in the worktree, the read-only git and text commands, the phase's process
 scripts in every spelling the text uses; a writing phase also writes its
 worktree, commits and pushes its own branch to origin. Not a security
-boundary: a test runner runs any code, a prefix bounds no trailing argument.
+boundary: a test runner runs any code, a prefix bounds no trailing argument,
+and a granted commit can pass `--no-verify` — only server-side branch protection
+holds `main`.
 More grants go into `allow_extra.<phase>` (no wildcards, paths inside the
 worktree, a push only to the run's branch). A grant dialog agy still shows is
 recorded as the record's `pending_prompt` (`dispatch.py watch-prompts`, run by

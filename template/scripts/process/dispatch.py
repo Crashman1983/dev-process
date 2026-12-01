@@ -2187,7 +2187,14 @@ def _write_record(root: Path, branch: str, rec: dict) -> None:
     while a dispatch may still be writing, and a half-written file must never be what it
     sees. The temp name does not end in `.json`, so no reader lists it."""
     path = _record_path(root, branch)
+    try:
+        replaced = json.loads(path.read_text())
+    except (OSError, ValueError):
+        replaced = None
     process_git.atomic_write_json(path, rec, trailing_newline=False)
+    # a replaced run's grant file (dead, gone or supervised) goes with it — never this run's own
+    if isinstance(replaced, dict) and replaced.get("grant_file") != rec.get("grant_file"):
+        drop_grant_file(replaced)
     if rec.get("issue") is not None and rec.get("phase") in PHASES:
         _note_phase(path.parent / "phases", int(rec["issue"]), branch, rec)
 
