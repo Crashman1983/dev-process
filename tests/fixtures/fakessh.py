@@ -7,11 +7,16 @@ runs `sh -c COMMAND` on this machine as the "host", in its home directory: with 
 another machine would — plus the variables in `FAKESSH_ENV` (JSON: the host's own login
 environment). Each call is appended to `FAKESSH_LOG` (JSON lines). `FAKESSH_DROP`: the
 connection is cut — the command's stdin closes and this process exits 255 — once its
-output shows that text (a lane run only)."""
+output shows that text (a lane run only). A lane run's host side runs in its own
+session: killing this client reaches it only as the end of its stdin. `FAKESSH_AFTER`: a shell command run on the
+"host" after a lane run's own command (tests that tamper with the run's files).
+`FAKESSH_CUT` (`BYTES[:RC]`): a fetch (`tar`) delivers only its first BYTES and exits RC
+(default 255) — a transfer cut short. `FAKESSH_PUSH_DELAY`: seconds a push stalls."""
 import json
 import os
 import subprocess
 import sys
+import time
 
 args = sys.argv[1:]
 i = 0
@@ -36,4 +41,20 @@ if drop and "--remote-dir" in command:
             proc.stdin.close()
             os._exit(255)
     sys.exit(proc.wait())
+if os.environ.get("FAKESSH_PUSH_DELAY") and "git-receive-pack" in command:
+    time.sleep(float(os.environ["FAKESSH_PUSH_DELAY"]))
+cut = os.environ.get("FAKESSH_CUT")
+if cut and "tar " in command:
+    size, _, rc = cut.partition(":")
+    out = subprocess.run(["sh", "-c", command], env=env, stdin=subprocess.DEVNULL, capture_output=True).stdout
+    sys.stdout.buffer.write(out[:int(size)])
+    sys.stdout.flush()
+    os._exit(int(rc or 255))
+if "--remote-dir" in command:
+    # as over a real connection: killing this client does not signal the host's side —
+    # the host's process sees its stdin close (the caller's end), nothing else
+    rc = subprocess.Popen(["sh", "-c", command], env=env, start_new_session=True).wait()
+    if os.environ.get("FAKESSH_AFTER"):
+        subprocess.run(["sh", "-c", os.environ["FAKESSH_AFTER"]], env=env)
+    sys.exit(rc)
 os.execve("/bin/sh", ["sh", "-c", command], env)
