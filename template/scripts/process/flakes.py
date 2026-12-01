@@ -430,9 +430,29 @@ class Ran(NamedTuple):
     abort: tuple[str, ...]
     lanes: str = ""
     plugin_failed: bool = False
+    make_failed: tuple[str, ...] = ()  # the targets of make's `*** [<target>] Error` lines (R-A2)
 
 
 _KEEP_LINE = re.compile(r"^\s*lane: remote")
+# pytest's own line when PYTEST_PLUGINS names a module it cannot import (S1): at line start
+_PLUGIN_LINE = re.compile(r'^(?:\S+Error: )?Error importing plugin "pytest_heal"')
+# make's failure line at any level: 4.x `make[2]: *** [Makefile:5: unit] Error 1`, 3.81
+# `make: *** [unit] Error 1`; an ignored error (`-` recipe) is no failure
+_MAKE_FAILED = re.compile(r"g?make(?:\[\d+\])?: \*\*\* \[(?:[^\]]*?:\d+: )?([^\]]+)\] Error \d+(?! \(ignored\))")
+
+
+def make_failed_targets(text: str) -> list[str]:
+    """The targets make reports as failed in `text`, in order, each once — the one
+    parser of make's `*** [...] Error` lines (the train keeps them the same way)."""
+    out: list[str] = []
+    for m in _MAKE_FAILED.finditer(text):
+        if m[1] not in out:
+            out.append(m[1])
+    return out
+
+
+def _kept(line: str) -> bool:
+    return bool(_KEEP_LINE.match(line) or _PLUGIN_LINE.match(line) or _MAKE_FAILED.search(line))
 KEEP_LINES = 2000
 
 
@@ -474,7 +494,7 @@ def _tee(argv: list[str], cwd: Path, env: dict, out, timeout: float | None = Non
                 with lock:
                     out(line, end="")
                     if keep is not None and len(keep) < KEEP_LINES \
-                            and (_KEEP_LINE.match(line) or PLUGIN_FAILED in line):
+                            and _kept(line):
                         keep.append(line.rstrip("\n"))
                     kept.append(line)
                     size[0] += len(line)
@@ -540,11 +560,12 @@ def run_once(root: Path, argv: list[str], *, env: dict, out=print, timeout: floa
             with contextlib.suppress(OSError):
                 marker.unlink()
     lanes = "\n".join(k for k in keep if _KEEP_LINE.match(k))
-    failed = any(PLUGIN_FAILED in k for k in keep)
+    failed = rc != 0 and any(_PLUGIN_LINE.match(k) for k in keep)
+    made = tuple(make_failed_targets("\n".join(keep)))
     if timed_out:
-        return Ran(rc, start, text, None, lines, lanes, failed)
+        return Ran(rc, start, text, None, lines, lanes, failed, made)
     cause = environment_cause(rc, lines, bool(_KILLED.search(text)), oom_delta(before, oom_counter()))
-    return Ran(rc, start, text, cause, lines, lanes, failed)
+    return Ran(rc, start, text, cause, lines, lanes, failed, made)
 
 
 class RunResult(NamedTuple):
@@ -560,6 +581,8 @@ class RunResult(NamedTuple):
     busy: bool = False
     before_suffix: str | None = ""
     again: bool = False
+    pending: tuple = ()  # with `record=False`: the ledger lines the caller writes once all is green
+    first_text: str = ""  # with `record=False`: the first run's tail, for the caller's log
 
 
 def _workers_env(workers: int | None, halved: bool) -> dict:
@@ -581,7 +604,7 @@ PLUGIN_FAILED = 'Error importing plugin "pytest_heal"'
 UNLOADABLE = "process-heal-unloadable"  # in the git common dir: the plugin cannot load here
 UNLOADABLE_S = 30 * 86400
 HEAL_ENV = ("PROCESS_HEAL_DIR", "PROCESS_HEAL_IDS", "PROCESS_HEAL_TOP", "PROCESS_HEAL_NARROW",
-            "PROCESS_HEAL_ATTEMPT")
+            "PROCESS_HEAL_ATTEMPT", "PROCESS_HEAL_STAGE")
 SIDECAR_BYTES = 4 << 20
 ALLOWED_HOOKS = ("_pytest", "xdist", "pytest_cov", "pytest_heal", "pluggy")
 
@@ -643,6 +666,20 @@ def heal_env(base: dict, folder: Path, phase: str, attempt: str, *, ids: Path | 
 def clean_env(env: dict) -> dict:
     """`env` without any heal variable it inherited (a nested run, an outer attempt)."""
     return {k: v for k, v in env.items() if k not in HEAL_ENV}
+
+
+def plugin_unloaded(ran_failed: bool, folder: Path | None) -> bool:
+    """S1 (R-A3): the plugin failed to load — the run is red, pytest's own line starts a
+    line, and no pytest session of the first run claimed a place (`first/` has no claim).
+    A test that merely prints the message never counts."""
+    if not ran_failed or folder is None:
+        return False
+    try:
+        return not any(n.endswith(".claim") for n in os.listdir(folder / "first"))
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
 
 
 def read_sidecars(folder: Path, attempt: str, since: float) -> tuple[list[dict | None], str | None]:
@@ -748,6 +785,7 @@ class NarrowPlan(NamedTuple):
     red: list[str]
     lanes: dict
     unit_of: dict = {}
+    stages: tuple = ()  # the first run's stages: the re-run must run each again (N-B1)
 
 
 def recent_heals(root: Path, now: float | None = None) -> set[str]:
@@ -759,7 +797,7 @@ def recent_heals(root: Path, now: float | None = None) -> set[str]:
 
 def plan_narrow(root: Path, red_ids: list[dict], *, folder: Path, attempt: str, start: float,
                 before_tree: str | None, complete: bool, unit: tuple[str, str] | None = None,
-                budget: int = RETRY_MAX_IDS) -> NarrowPlan:
+                budget: int = RETRY_MAX_IDS, make_failed: tuple[str, ...] | list[str] = ()) -> NarrowPlan:
     """Rule of the heal for a run that was red in `root` from `start`: the attempt
     started clean on the tree it ends on; every red unit is opted in (`narrow`); every
     first-run session with a failure may narrow; 1..`budget` failed ids run-wide.
@@ -793,14 +831,22 @@ def plan_narrow(root: Path, red_ids: list[dict], *, folder: Path, attempt: str, 
         closed = [s for s in red if ("stage", s) not in opted]
         if closed:
             return no(f"the red stage {closed[0]} is not opted in (red_ids: narrow)")
+        # R-A2: make names every target that failed; one that is no red opted-in stage (a
+        # file target, a check outside the stages, a sub-make parent) may hide a red the
+        # whole re-run cannot see again (a stale file target)
+        foreign = [t for t in make_failed if t not in red]
+        if foreign:
+            return no(f"make reports the target {foreign[0]} failed, which is no red opted-in stage")
         units = [attribute(r, fresh) if r else None for r in first]
-        lanes = {s: opted[("stage", s)].get("lane") for s in red}
+        stages = tuple(stages)
+        lanes = {}
     else:
         if unit not in opted:
             return no(f"the {unit[0]} {unit[1]} is not opted in (red_ids: narrow)")
         red = [unit[1]]
         units = [unit[1]] * len(first)
-        lanes = {unit[1]: opted[unit].get("lane")}
+        lanes = {}
+        stages = ()
     keys = [json.dumps(r.get("key")) if r else None for r in first]
     recent = recent_heals(root)
     keep: list = []
@@ -823,11 +869,16 @@ def plan_narrow(root: Path, red_ids: list[dict], *, folder: Path, attempt: str, 
         keep.append(failed)
         retried.extend(failed)
         unit_of.update({i: units[n] for i in failed})
+        # N-M1: every unit that narrows — red, or green and asked for nothing — binds its lane
+        kind = "stack" if unit is not None else "stage"
+        lanes[units[n]] = opted[(kind, units[n])].get("lane")
     if not retried:
         return no("the sidecars name no failed test (the red is not pytest's)")
     if not within_budget(len(retried), budget):
         return no(f"{len(retried)} failed tests — over the budget of {budget}")
-    return NarrowPlan(None, first, keep, retried, red, lanes, unit_of)
+    for s in red:  # a red unit binds its lane even where its sessions narrowed elsewhere
+        lanes.setdefault(s, opted[("stack" if unit is not None else "stage", s)].get("lane"))
+    return NarrowPlan(None, first, keep, retried, red, lanes, unit_of, stages)
 
 
 def write_ids(folder: Path, plan: NarrowPlan) -> Path:
@@ -918,7 +969,8 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
                    before_tree: str | None, workers: int | None = None, heal: bool = True,
                    host_lanes=frozenset(), certify: bool = True, out=print,
                    timeout: float | None = None, cwd: Path | None = None,
-                   unit: tuple[str, str] | None = None, budget: int = RETRY_MAX_IDS) -> RunResult:
+                   unit: tuple[str, str] | None = None, budget: int = RETRY_MAX_IDS,
+                   record_heal: bool = True) -> RunResult:
     """A certifying run with the one retry rule (#490): attempts bound to their start
     (`clear_run` first, A3), an environment abort repeated once on memory (workers
     halved) and otherwise 75, and — when the narrowed re-run may run — the whole
@@ -937,7 +989,7 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
         extra = heal_env(env, folder, "first", attempt) if folder else {}
         first = run_once(root, argv, env={**env, **_workers_env(workers, memory_repeat), **extra}, out=out,
                          timeout=timeout, cwd=cwd)
-        if folder is not None and first.plugin_failed:
+        if plugin_unloaded(first.plugin_failed, folder):
             out("flakes: the pytest_heal plugin cannot load here (the recipe sets its own PYTHONPATH?) — "
                 "the run once more without it; no narrowed re-run in this repository for 30 days")
             mark_unloadable(root)
@@ -958,7 +1010,7 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
     if folder is None:
         return RunResult("red", f"exit {first.rc}", complete=complete)
     plan = plan_narrow(root, red_ids, folder=folder, attempt=attempt, start=first.start, before_tree=before_tree,
-                       complete=complete, unit=unit, budget=budget)
+                       complete=complete, unit=unit, budget=budget, make_failed=first.make_failed)
     if plan.no:
         out(f"flakes: no narrowed re-run — {plan.no}")
         return RunResult("red", f"exit {first.rc}; {plan.no}", complete=complete)
@@ -969,7 +1021,9 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
         ids = write_ids(folder, plan)
     except OSError as exc:
         return RunResult("red", f"exit {first.rc}; the ids file cannot be written ({exc})", complete=complete)
-    if not saved or not certificate.clear_run(root, keep=folder.name):
+    if not saved:  # N-M4: the first run's markers are still in place — never cleared for a backup
+        return RunResult("red", f"exit {first.rc}; the first run's markers cannot be set aside", complete=complete)
+    if not certificate.clear_run(root, keep=folder.name):
         restore_markers(root, folder / "markers", folder.name)
         return RunResult("red", f"exit {first.rc}; the first run's markers cannot be set aside", complete=complete)
     suffix1 = certificate.lane_suffix(root)
@@ -994,6 +1048,10 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
         rejected = "the tree changed during the re-run"
     if rejected is None and unit is None and not certificate.healed_complete(root, again.start):
         rejected = "not every stage has a fresh green marker"
+    if rejected is None and unit is None:
+        dropped = [st for st in plan.stages if st not in (certificate.run_stages(root) or [])]
+        if dropped:
+            rejected = f"the re-run dropped the stage {dropped[0]} of the first run"
     busy: dict[str, bool] = {}
     if rejected is None:
         for name, lane in plan.lanes.items():
@@ -1006,13 +1064,19 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
         restore_markers(root, folder / "markers", folder.name)
         out(f"flakes: the narrowed re-run does not heal — {rejected}")
         return RunResult("red", f"exit {first.rc}; {rejected}", complete=complete, again=failed_again)
+    tree = certificate.evidence_tree(root)
+    entries = [{"event": "healed", "id": tid, "unit": plan.unit_of.get(tid), "tree": tree, "run": run,
+                "certify": certify, "narrowed": True,
+                **({"busy_window": True} if busy.get(plan.unit_of.get(tid)) else {})} for tid in plan.retried]
+    if not record_heal:  # the caller records once every step is green (N-M2)
+        return RunResult("green", "healed", tuple(plan.retried), complete=complete, busy=any(busy.values()),
+                         before_suffix=suffix0, pending=tuple(entries), first_text=first.text)
+    if not record(root, entries):  # a heal nobody can count is no heal (refute hardening)
+        restore_markers(root, folder / "markers", folder.name)
+        out("flakes: the narrowed re-run is green, but the flake ledger cannot be written — red")
+        return RunResult("red", f"exit {first.rc}; the flake ledger cannot be written", complete=complete)
     for tid in plan.retried:
         out(f"flakes: {tid} — {FLAKY_SAYS}")
     log, log_error = certificate.store_log(root, attempt, first.text) if certify else (None, None)
-    tree = certificate.evidence_tree(root)
-    record(root, [{"event": "healed", "id": tid, "unit": plan.unit_of.get(tid), "tree": tree, "run": run,
-                   "certify": certify, "narrowed": True,
-                   **({"busy_window": True} if busy.get(plan.unit_of.get(tid)) else {})}
-                  for tid in plan.retried])
     return RunResult("green", "healed", tuple(plan.retried), log, log_error, complete=complete,
                      busy=any(busy.values()), before_suffix=suffix0)

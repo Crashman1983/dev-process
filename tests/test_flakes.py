@@ -349,12 +349,14 @@ plan = json.loads(Path(os.environ["SUITE_PLAN"]).read_text())
 gitdir = Path(subprocess.run(["git", "rev-parse", "--absolute-git-dir"], capture_output=True, text=True).stdout.strip())
 folder = gitdir / "merge-suite"
 folder.mkdir(exist_ok=True)
-(folder / "stages").write_text(" ".join(plan["stages"]) + "\n")
+narrow = os.environ.get("PROCESS_HEAL_NARROW") == "1"
+stages = plan.get("narrow_stages", plan["stages"]) if narrow else plan["stages"]
+(folder / "stages").write_text(" ".join(stages) + "\n")
 with open(os.environ["SUITE_PLAN"] + ".log", "a") as fh:
     fh.write(("narrow" if os.environ.get("PROCESS_HEAL_NARROW") == "1" else "full") + " "
              + os.environ.get("PYTEST_PLUGINS", "-") + "\n")
 rc = 0
-for name in plan["stages"]:
+for name in stages:
     start, code = time.time(), 0
     for cmd in plan["steps"][name]:
         argv = cmd[1:] if cmd[:1] == ["!"] else [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *cmd]
@@ -364,8 +366,8 @@ for name in plan["stages"]:
             break
     (folder / f"{name}.time").write_text(f"{start} {time.time()} {code}\n")
     rc = rc or code
-for cmd in plan.get("after", []):
-    rc = rc or subprocess.run(cmd).returncode
+for cmd in plan.get("after", []) + ([] if narrow else plan.get("after_first", [])):
+    rc = subprocess.run(cmd).returncode or rc
 sys.exit(rc)
 '''
 
@@ -412,14 +414,16 @@ def heal(repo, tmp_path):
         subprocess.run(["git", "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "s"], check=True)
 
     def go(steps=None, *, stages=("unit",), env=None, after=(), red_ids=(entry,), flake=(), red=False,
-           base=None, files=None, bind=True, host_lanes=frozenset(), budget=None):
+           base=None, files=None, bind=True, host_lanes=frozenset(), budget=None, after_first=(),
+           narrow_stages=None):
         commit(files)
         steps = steps or {"unit": [["tu/test_u.py"], ["tu/test_v.py"]]}
         stage_env = {s: ({"PROCESS_HEAL_STAGE": s} if bind else {}) for s in stages}
         for s, e in (env or {}).items():
             stage_env.setdefault(s, {}).update(e)
         plan.write_text(json.dumps({"stages": list(stages), "steps": steps, "env": stage_env,
-                                    "after": [list(a) for a in after]}))
+                                    "after": [list(a) for a in after], "after_first": [list(a) for a in after_first],
+                                    **({} if narrow_stages is None else {"narrow_stages": list(narrow_stages)})}))
         for name in flake:
             (state / name).write_text("x")
         if red:
@@ -674,3 +678,80 @@ def test_the_budget_left_by_earlier_steps_bounds_a_later_step(heal):
     r = heal.go(flake=["FLAKE"], budget=0)
     assert r.state == "red" and "over the budget of 0" in r.reason
     assert heal.runs() == ["full pytest_heal"]
+
+
+# --- code review round 2 -------------------------------------------------------------------
+
+def _say(line):
+    return [sys.executable, "-c", f"print({line!r}); raise SystemExit(1)"]
+
+
+def test_a_failed_make_target_outside_the_red_stages_closes_the_heal(heal):
+    # R-A2: a stale file target (`report.txt`) failed in the first run; the whole re-run would find it
+    # made and stay silent — make's own line names it, and it is no red opted-in stage
+    r = heal.go(flake=["FLAKE"], after_first=[_say("make: *** [Makefile:9: report.txt] Error 1")])
+    assert r.state == "red" and "report.txt" in r.reason, r
+    assert heal.runs() == ["full pytest_heal"]
+
+
+def test_a_failed_make_target_that_is_the_red_stage_still_heals(heal):
+    steps = {"unit": [["tu/test_u.py"], ["tu/test_v.py"]]}
+    r = heal.go(steps, flake=["FLAKE"], after_first=[
+        [sys.executable, "-c", "print('make[1]: *** [Makefile:3: unit] Error 1')"],
+        [sys.executable, "-c", "print('make: *** [Makefile:4: lint] Error 1 (ignored)')"]])
+    assert r.state == "green", (r, heal.said[-3:])
+
+
+def test_the_plugin_message_in_a_green_run_is_no_load_failure(heal):
+    # N-M3: a test may print pytest's message; a green run is never repeated for it
+    r = heal.go(after=[[sys.executable, "-c", "print('Error importing plugin \"pytest_heal\": x')"]])
+    assert r.state == "green" and heal.runs() == ["full pytest_heal"] and not heal.f.unloadable(heal.repo)
+
+
+def test_the_plugin_message_from_a_red_test_whose_sessions_loaded_the_plugin_heals(heal):
+    # R-A3: the line comes from a test's output, every session claimed a place: the plugin loaded
+    files = {"tu/test_p.py": "import os\nfrom pathlib import Path\n"
+                             "def test_p():\n    print('Error importing plugin \"pytest_heal\": x')\n"
+                             "    p = Path(os.environ['STATE']) / 'FLAKE'\n    if p.exists():\n"
+                             "        p.unlink()\n        raise AssertionError('flaky')\n"}
+    r = heal.go({"unit": [["-s", "tu/test_p.py"]]}, flake=["FLAKE"], files=files)
+    assert r.state == "green" and not heal.f.unloadable(heal.repo), (r, heal.said[-3:])
+
+
+def test_a_rerun_that_drops_a_stage_of_the_first_run_does_not_heal(heal):
+    # N-B1: the re-run's own `stages` file may be narrower than the first run's (b runs no pytest)
+    steps = {"a": [["tu/test_u.py"]], "b": [["!", "true"]]}
+    entries = ({**heal.entry, "stage": "a"}, {**heal.entry, "stage": "b"})
+    r = heal.go(steps, stages=("a", "b"), red_ids=entries, flake=["FLAKE"], narrow_stages=("a",))
+    assert r.state == "red" and "dropped the stage b" in r.reason, r
+
+
+def test_a_green_stage_narrowed_to_nothing_still_binds_its_lane(heal):
+    # N-M1: stage b ran green on a remote lane; narrowed to nothing it must still show its host
+    (heal.state / "LANES").write_text(f"{LINE}\n{LINE.replace('fp=ab12', 'fp=cd34')}\n")
+    steps = {"a": [["tu/test_u.py"]], "b": [["!", sys.executable, "-c", _POP_LINE], ["tu/test_v.py"]]}
+    entries = ({**heal.entry, "stage": "a"}, {**heal.entry, "stage": "b", "lane": "test"})
+    r = heal.go(steps, stages=("a", "b"), red_ids=entries, flake=["FLAKE"], host_lanes=frozenset({"test"}))
+    assert r.state == "red" and "b:" in r.reason, (r, heal.said[-3:])
+
+
+def test_markers_that_cannot_be_set_aside_stay_in_place(heal, monkeypatch):
+    # N-M4: a failed backup never clears the first run's markers
+    monkeypatch.setattr(heal.f, "save_markers", lambda root, dest: False)
+    r = heal.go(flake=["FLAKE"])
+    assert r.state == "red" and heal.cert.stage_markers(heal.repo)["unit"][2] != 0
+
+
+def test_a_heal_the_ledger_cannot_record_is_no_heal(heal, monkeypatch):
+    # refute hardening: an uncounted heal would also escape the repeat-heal rule (A6)
+    monkeypatch.setattr(heal.f, "record", lambda root, entries: False)
+    r = heal.go(flake=["FLAKE"])
+    assert r.state == "red" and "ledger" in r.reason
+    assert heal.cert.stage_markers(heal.repo)["unit"][2] != 0
+
+
+def test_the_stage_binding_is_a_heal_variable_never_inherited():
+    # E: PROCESS_HEAL_STAGE travels with the others to a remote lane and is stripped like them
+    f = _flakes()
+    assert "PROCESS_HEAL_STAGE" in f.HEAL_ENV
+    assert f.clean_env({"PROCESS_HEAL_STAGE": "x", "A": "1"}) == {"A": "1"}
