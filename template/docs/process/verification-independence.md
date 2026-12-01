@@ -160,13 +160,19 @@ criterion again. A header line `carries: <the passed report's path>` takes
 the passed report's `AC-<n>` lines; the new report names what the fix
 touched, and its own line wins. `attest.py` reads the carried lines from
 that report's blob in the one attest commit that added the work's pass of
-this tier and round, re-checks each named test at the new head, and refuses
-the carry whole — every line named again — when the fix changes a test
-file, a `conftest.py` or a runner file (`pyproject.toml`, `pytest.ini`,
-`setup.cfg`, `tox.ini`, `Makefile`, `package.json`), or the plan or spec
-beyond appended records (an answer edited in place included). Struck
+this tier and round (not an owner's exception), re-checks each named test
+at the new head, and refuses the carry whole — every line named again —
+when the carrying report has no `artifact:` line naming the attested range,
+`carries:` names anything but one report under `.process-work/reviews/`,
+or the fix changes what a test runs: a test file, a file under a test,
+fixture or test-data folder or the carried tests' own folders, a runner or
+CI configuration (`pyproject.toml`, `pytest.ini`, `tox.ini`, `noxfile.py`,
+`Makefile`, `justfile`, `package.json`, `jest.config.*`, `vitest.config.*`,
+`.mocharc*`, `karma.conf.*`, `playwright.config.*`, `.github/`, …) — or
+when the plan or spec differs at all from the pass (a record appended or
+an answer edited included). Struck
 criteria are never carried. The carrying report rides alone; an earlier
-pass's report riding again unchanged supplies no lines. Only a reviewer
+pass's report riding again unchanged (at any path) supplies no lines. Only a reviewer
 that writes its own report can carry: the supervised Codex/Antigravity
 report has no `carries:` field (v2.117).
 
