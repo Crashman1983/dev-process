@@ -10,6 +10,27 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.115.0 — Owner questions in the owner's language · 2026-12-01
+
+**Why.** A steward relayed a worker's plan-review block to the owner almost word for word — formulas, internal names, a round-cap record — and the owner could not tell whether it was a problem at all. The steward command said "relay complete to the owner immediately", while `tower.md` already said the steward decides a worker's question unless it touches a product principle or is destructive; the command won, and nothing said how to ask a non-technical owner.
+
+**What changes.**
+- [recommended] **The steward sorts every worker question first** (`tower.md`, "A worker's decision partner", now the one place for it): a technical question — how, not what — it decides itself as `DECISION <date> steward: …` and tells the owner in at most two plain sentences, who may overrule. Goals, priorities, taste (UI/UX), costs or risks the owner carries, destructive steps, and every step a gate takes only on the owner's word (`DECISION <date> owner:` lines, `attest.py --exception`, `--over-wip`, mandate, floors, budgets, release) stay the owner's; the steward never writes an `owner` line for itself.
+- [recommended] **An owner question is asked in the owner's terms:** the frame in everyday language, for a process question the flow with "we are here", per option the consequence the owner would feel (time, cost, risk, what users notice) with nothing left untranslated, the recommendation first, and a visible draft before a UI/UX question. In Claude Code, sketches and mockups go in the `AskUserQuestion` option preview. The steward command, the Antigravity skill, `AGENTS.md` and the Copilot instructions point to this rule and keep the relay guardrails.
+
+**Effect.** Fewer interruptions for the owner, and the questions that remain can be answered without a technical background.
+
+**Changed sections.**
+- `docs/process/tower.md` (What it contains; Dispatch and the model policy)
+- `.claude/commands/steward.md` (Loop)
+- `.agents/skills/steward/SKILL.md` (whole skill body)
+- `AGENTS.md` (Steward channel)
+- `.github/copilot-instructions.md` (Steward channel)
+
+**Update.** No steps. An overlay anchored on a changed section is re-read and re-stamped (the overlay gate names it).
+
+Details: [Plan](docs/analysis/2026-12-01-v2.115.md), #475
+
 ## v2.114.3 — Review of v2.108–v2.114: updates keep what a project has; attestation, merge train and gates read correctly again · 2026-11-30
 
 **Why.** A review of the last ten releases found defects the green suite did not show, because `v2.113.0` deleted the tests that covered them: an update could delete a project's opt-in modules (and turn a registered inventory gate red) or freeze an Antigravity project's adapters; the attestation accepted a called helper or a log line as the named test; the merge train misread `bash -eo pipefail …` and `python3 -I -m pytest`; and several gates failed open or misread their input.

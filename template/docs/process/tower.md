@@ -23,7 +23,7 @@ conversations.
 | `balance` | the last 7 days on the integration branch: commits touching only process records, mixed, product only; landed changes carrying product code | whether the process outweighs the work it guards |
 | `reports` | the latest `report.py` line per worker | state each worker claims, and how long ago |
 | `sessions` | every worker `dispatch.py` started: phase, model, where (tmux window or pid), alive, last printed line and when | the look at the workers; `dispatch.py log <branch>` for more |
-| `questions` | open `DECISION NEEDED` lines in active plans | what only the owner can answer — relayed with options, answered as a `DECISION` line (a question kept in place and marked `(answered …)` before its colon counts as answered too) |
+| `questions` | open `DECISION NEEDED` lines in active plans | what a worker cannot decide — the steward decides a technical one or asks the owner ("A worker's decision partner", below), answered as a `DECISION` line (a question kept in place and marked `(answered …)` before its colon counts as answered too) |
 | `findings` | deterministic, each with a *because* | the list to act on |
 | `--wait`, `--section` (flags) | `--wait [--timeout S] [--states a,b]` blocks on this host's reports file and prints each new matching line as JSON (exit 0; 3 on timeout; 2 outside a clone); with `stale` among the states it also ends on a live session silent too long, with `prompt` on a tmux session at a permission prompt (below); `--json --section NAME` (repeatable) prints only those keys | the steward's harness-neutral watch (`/steward`); a small read instead of the whole table |
 
@@ -196,9 +196,25 @@ neither the parent plan's tier nor an infrastructure failure is one.
 
 A worker's decision partner is the steward: its start prompt says so, and
 names the live channel when the policy sets one (`decision_channel`). A
-question goes into the plan as `DECISION NEEDED` with a `blocked` report;
-the steward decides it, or brings one that touches a product principle or
-is destructive to the owner. The tower flags a live worker that printed
+question goes into the plan as `DECISION NEEDED` with a `blocked` report,
+and the steward sorts it. *The steward's:* a technical question — how, not
+what — it decides, records as `DECISION <date> steward: <what> — because
+<why>`, and tells the owner in at most two plain sentences what it decided
+and what that means for them; the owner may overrule. *The owner's:* a
+question that touches a product principle, a goal or priority, taste
+(UI/UX), costs or risks the owner carries, or is destructive (deleting
+branches or data included), and every step a gate or tool takes only on the
+owner's word — a `DECISION <date> owner: …` line (round cap, review waiver),
+`attest.py --exception`, `--over-wip`, the mandate, floors, budgets, a
+release. The steward never writes an `owner` line or takes such a step for
+itself. It asks the owner at once, in the owner's terms, not the worker's:
+the frame in everyday language (what the work is for, why it stopped); for
+a process question the flow it sits in, with "we are here"; per option the
+consequence the owner would feel (time, cost, risk, what users notice),
+with no formula, internal ID or term left untranslated; the recommendation
+first; for a UI/UX question a visible draft — the one thing the question
+waits for. Issue and branch go along as references, not as the
+explanation. The tower flags a live worker that printed
 nothing for 30 minutes while its phase is not over: `waiting-for-input`
 when it routed its question (an open `DECISION NEEDED`, a `blocked`
 report), `question-unrouted` when it did not — then the question sits on

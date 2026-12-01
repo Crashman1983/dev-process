@@ -150,6 +150,32 @@ def test_claude_commands_stay_thin_routers(render_ro):
     assert "never implement" in steward and "never review" in steward and "never attest" in steward
 
 
+def test_owner_questions_have_one_owner_and_keep_their_guardrails(render_ro):
+    """#475: the steward relayed a worker's jargon to the owner. tower.md owns how a worker
+    question is sorted and how the owner is asked; every steward surface points there and
+    keeps the relay guardrails v2.113.1 restored."""
+    out = render_ro({"project_name": "demo", "harness": "claude+antigravity",
+                     "harnesses": {"claude": True, "agents_md": True, "copilot": True}})
+    rule = " ".join(_read(out, "docs/process/tower.md").split())
+    for token in ("DECISION <date> steward:", "at most two plain sentences", "how, not what",
+                  "never writes an `owner` line", "attest.py --exception", "`--over-wip`",
+                  "everyday language", '"we are here"', "consequence the owner would feel",
+                  "no formula, internal ID or term left untranslated", "a visible draft",
+                  "destructive"):
+        assert token in rule, token
+    assert "what only the owner can answer" not in rule
+    surfaces = {".claude/commands/steward.md": ("(Recommended)", 'bare "worker blocked"', "batching up to 4",
+                                                "never edit a live worker's plan silently", "`preview`"),
+                ".agents/skills/steward/SKILL.md": ("(Recommended)", 'bare "worker blocked"', "batching up to 4"),
+                "AGENTS.md": (), ".github/copilot-instructions.md": ()}
+    for rel, guards in surfaces.items():
+        text = " ".join(_read(out, rel).split())
+        assert "A worker's decision partner" in text and "DECISION <date> steward:" in text, rel
+        assert "everyday language" in text and "never" in text and "`owner` line" in text, rel
+        for g in guards:
+            assert g.lower() in text.lower(), (rel, g)
+
+
 def test_failure_catalog_pointers_pass_doc_drift(render_ro):
     out = render_ro({"project_name": "demo", "modules": {"doc_drift_gate": True}})
     r = subprocess.run([sys.executable, str(out / "scripts/process/check_doc_drift.py"), str(out)],

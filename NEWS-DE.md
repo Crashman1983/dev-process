@@ -7,6 +7,10 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.115.0 — Owner-Fragen in der Sprache des Owners
+
+Der Steward reicht technische Fragen der Worker nicht mehr an den Owner weiter. Wie-Fragen entscheidet er selbst und sagt in zwei einfachen Sätzen, was er entschieden hat; der Owner kann jederzeit widersprechen. Was beim Owner bleibt, also Ziele, Prioritäten, Aussehen und Bedienung, Kosten und Risiken sowie alles, was die Prüfungen nur auf sein Wort hin akzeptieren, kommt als verständliche Frage: worum es geht, wo im Ablauf die Arbeit steht, was jede Wahl an Zeit, Kosten und Risiko bedeutet, und bei Bildschirmen immer mit sichtbarem Entwurf.
+
 ## v2.114.3 — Review von v2.108–v2.114: Updates behalten, was ein Projekt hat
 
 Ein unabhängiges Review der letzten zehn Releases fand Fehler, die die Tests nicht mehr abdeckten. Ein Update löscht oder friert keine Module und Adapter mehr ein, die ein Projekt schon hat, auch kein eingetragenes Inventar-Gate — auch nicht mit reinem `copier update`, das bisher bei jedem Update die Dateien aller optionalen Module löschte. Das Review-Gate prüft wieder, ob ein benannter Test existiert, statt einen Helper-Aufruf oder eine Logzeile gelten zu lassen, und hält nur fest, was es geprüft hat. Der Merge-Train unterscheidet bei gängigen Shell- und Python-Optionen wieder eine rote von einer fehlenden Suite, und mehrere Gates sowie die Tower-Webansicht lehnen jetzt ab, statt durchzulassen, wenn sie ihre Eingabe nicht lesen können.

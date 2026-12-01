@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.115.0 — Owner questions in the owner's language
+
+The steward no longer passes a worker's technical questions on to the owner. It decides how-questions itself and says in two plain sentences what it decided; the owner can still overrule it. What stays with the owner — goals, priorities, look and feel, costs and risks, and everything the checks accept only on the owner's word — now arrives as an understandable question: what it is about, where in the flow the work stands, what each choice means in time, cost and risk, and a visible draft whenever it is about a screen.
+
 ## v2.114.3 — Review of v2.108–v2.114: updates keep what a project has
 
 An independent review of the last ten releases found defects the tests no longer covered. Updating a project no longer deletes or freezes modules and adapters it already has, including a registered inventory gate — also with a plain `copier update`, which until now deleted the files of every optional module on each update. The review gate again checks that a named test exists, instead of accepting a helper call or a log line, and records only what it checked. The merge train tells a red suite from a missing one again for common shell and Python options, and several gates and the tower web view now refuse instead of letting things through when they cannot read their input.
