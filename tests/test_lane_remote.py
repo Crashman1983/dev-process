@@ -169,7 +169,7 @@ def test_remote_run_pushes_exact_head_and_own_base(tmp_path):
 def test_concurrent_callers_see_their_own_base(tmp_path):
     """R-A3/C6: each run has its own clone and base ref — a second caller's push never
     moves the base a running command sees."""
-    rig = Rig(tmp_path)
+    rig = Rig(tmp_path, lane={"host_paths": [str(tmp_path)]}) # v2.118 T5: a path outside the checkout needs `host_paths`
     first = _git(rig.proj, "rev-parse", "HEAD").stdout.strip()
     (rig.proj / "b.txt").write_text("b\n")
     rig.commit()
@@ -283,7 +283,7 @@ def test_dirty_after_with_show_untracked_no_is_not_measured(tmp_path):
 
 
 def test_tools_change_during_run_is_not_measured(tmp_path):
-    rig = Rig(tmp_path, lane={"tools": [f"cat {tmp_path}/toolver"]})
+    rig = Rig(tmp_path, lane={"tools": [f"cat {tmp_path}/toolver"], "host_paths": [str(tmp_path)]})
     (tmp_path / "toolver").write_text("1\n")
     r = rig.run("sh", "-c", f"echo 2 > {tmp_path}/toolver")
     assert r.returncode == 75 and "tools changed during the run" in r.stderr
@@ -590,8 +590,9 @@ def test_artifacts_and_stages_copied_back(tmp_path):
     rig = Rig(tmp_path, lane={"artifacts": ["out"]})
     cmd = ("import os, subprocess; os.makedirs('out', exist_ok=True); open('out/cov.xml','w').write('cov');"
            "g = subprocess.check_output(['git','rev-parse','--absolute-git-dir'], text=True).strip();"
-           "os.makedirs(g + '/merge-suite', exist_ok=True); open(g + '/merge-suite/stages','w').write('unit\\nlint\\n');"
-           "open(g + '/merge-suite/unit.time','w').write('12')")
+           "m = os.path.join(g, 'merge-suite'); os.makedirs(m, exist_ok=True);"
+           "open(os.path.join(m, 'stages'),'w').write('unit\\nlint\\n');"
+           "open(os.path.join(m, 'unit.time'),'w').write('12')")  # v2.118 T5: no '/…' literal
     r = rig.run(*_py(cmd))
     assert r.returncode == 0, r.stderr
     assert (rig.proj / "out/cov.xml").read_text() == "cov"
@@ -1010,7 +1011,7 @@ def test_install_refuses_symlinked_destination(tmp_path):
 
 def test_collect_does_not_follow_symlinks(tmp_path):
     """CR1 Neon 3: a declared artifact that is a symlink on the host brings nothing back."""
-    rig = Rig(tmp_path, lane={"artifacts": ["out"]}, ignore="out\n")
+    rig = Rig(tmp_path, lane={"artifacts": ["out"], "host_paths": [str(tmp_path)]}, ignore="out\n")
     secret = tmp_path / "hostdir"
     secret.mkdir()
     (secret / "secret.txt").write_text("host only\n")
@@ -1073,7 +1074,7 @@ def test_cancel_through_callers_process_group(tmp_path):
     """T5: Ctrl-C reaches the caller's whole process group (e.g. `test_select.run`):
     the caller exits by the signal without fetching, the host's command dies, the lock frees."""
     pidfile = tmp_path / "cmd.pid"
-    rig = Rig(tmp_path)
+    rig = Rig(tmp_path, lane={"host_paths": [str(tmp_path)]}) # v2.118 T5: a path outside the checkout needs `host_paths`
     code = f"import os, time; open({str(pidfile)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
     proc = subprocess.Popen(rig.lane_argv("python3", "-c", code), cwd=rig.proj, env=rig.env(),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -1234,7 +1235,7 @@ SIDE = ("import json, os, sys\n"
         " 'PROCESS_HEAL_TOP')}\n"
         "ids = json.load(open(os.environ['PROCESS_HEAL_IDS']))\n"
         "first = os.environ['PYTHONPATH'].split(os.pathsep)[0]\n"
-        "assert first.endswith('scripts/process/heal_plugin') and '/runs/' in first, first\n"
+        "assert first.endswith('scripts/process/heal_plugin') and os.sep + 'runs' + os.sep in first, first\n"
         "open(os.path.join(os.environ['PROCESS_HEAL_DIR'], '1.json'), 'w').write(json.dumps({'env': env, 'ids': ids}))\n")
 
 
@@ -1347,7 +1348,8 @@ def _narrow_rig(tmp_path, stages=(("unit", "tu", True, 1),), venv=False):
     into the narrowed re-run; one flaky test fails once (a marker file the clone sees)."""
     toolver, flip = tmp_path / "toolver", tmp_path / "flip"
     toolver.write_text("1\n")
-    rig = Rig(tmp_path, lane={"tools": [f"cat {toolver}"]},
+    rig = Rig(tmp_path, lane={"tools": [f"cat {toolver}"],  # v2.118 T5: the suite names both
+                              "host_paths": [str(tmp_path), os.path.dirname(sys.executable)]},
               cfg={"merge_suite": f"{sys.executable} suite.py",
                    "red_ids": [{"stage": name, "narrow": True, **({"lane": "full"} if remote else {})}
                                for name, _d, remote, _n in stages]},

@@ -48,10 +48,12 @@ import argparse
 import base64
 import contextlib
 import datetime as _dt
+import fnmatch
 import hashlib
 import io
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -1225,17 +1227,51 @@ def _install_all(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str 
     return None
 
 
-def _refuse_abs(root: Path, cmd: list[str]) -> str | None:
-    """A word of `cmd` (or the value of a `--flag=value`) that names this checkout by
-    absolute path, also through a symlink: the host has another checkout."""
-    roots = {str(root), os.path.realpath(root)}
-    for a in cmd:
-        for v in (a, a.split("=", 1)[1] if "=" in a else ""):
-            if not os.path.isabs(v):
+_BOUND = r"""\s'"<>;|&,(){}`"""  # what ends a path token inside a word (round 1 A4)
+_ABS_TOKEN = re.compile(r"(?:(?<=^-[A-Za-z])|(?<![A-Za-z0-9_.~/})]))/(?!/)[^" + _BOUND + "]*")
+_REL_TOKEN = re.compile("(?<![^" + _BOUND + "=:@])[^" + _BOUND + "=:@/$~][^" + _BOUND + "=:@]*")
+SYSTEM_PREFIXES = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/proc", "/sys")
+SYSTEM_FILES = ("/", "/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr")
+
+
+def _under(path: str, prefix: str) -> bool:
+    """`path` is `prefix` or below it, on a segment boundary (`/usrlocal` is not `/usr`)."""
+    prefix = prefix.rstrip("/") or "/"
+    return path == prefix or path.startswith(prefix + "/") or prefix == "/"
+
+
+def _foreign_paths(root: Path, cmd: list[str], spec: dict, env_values: dict[str, str],
+                   cwd: Path | None = None) -> str | None:
+    """The refusal (exit 2) for a path the host cannot honour, or None (#497 point 4): an
+    absolute path into this checkout (the host has another one), an absolute path outside
+    the system prefixes and the lane's `host_paths` (the host has its own; nothing written
+    there comes back), or a relative `../` path that leaves the checkout. Scans every
+    argv word, the paths inside it (`json:/x`, `${A:-/x}`, `-I/x`, a quoted `"/x"` in a
+    `sh -c` text) and the values of the caller's `env` names."""
+    roots = [str(root), os.path.realpath(root)]
+    cwd = Path.cwd() if cwd is None else cwd
+    allowed = [*SYSTEM_PREFIXES, *(spec.get("host_paths") or [])]
+    words = [(a, a) for a in cmd] + [(f"env {n}={v}", v) for n, v in env_values.items()]
+    for label, word in words:
+        for m in _ABS_TOKEN.finditer(word):
+            raw = m.group(0)
+            path = posixpath.normpath(raw)
+            if any(_under(c, r) for r in roots for c in (path, os.path.realpath(path)) if r != "/"):
+                return (f"lane: {label} names {raw}, a local absolute path — the host has another checkout; "
+                        f"pass it relative to the working directory")
+            if path in SYSTEM_FILES or path.startswith("/dev/fd/") or any(_under(path, a) for a in allowed):
                 continue
-            for cand in (v, os.path.realpath(v)):
-                if any(cand == r or cand.startswith(r.rstrip(os.sep) + os.sep) for r in roots):
-                    return a
+            return (f"lane: `{label}` names {raw}, a local path outside the checkout: the host has its own, and "
+                    f"nothing written there comes back. Write it under ${OUT_ENV} (`--out`), pass it relative, "
+                    f"or list a host-provisioned prefix in `lanes.<lane>.host_paths`")
+        for m in _REL_TOKEN.finditer(word):
+            raw = m.group(0)
+            if ".." not in raw.split("/"):
+                continue
+            path = posixpath.normpath(posixpath.join(cwd.as_posix(), raw))
+            if not any(_under(path, r) for r in roots):
+                return (f"lane: `{label}` names {raw}, a relative path that leaves the checkout: the host's "
+                        f"checkout has nothing there. Keep it inside the checkout")
     return None
 
 
@@ -1403,10 +1439,9 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
     if root is None:
         print("lane: a remote lane runs from inside a git checkout", file=sys.stderr)
         return 2
-    bad = _refuse_abs(root, cmd)
+    bad = _foreign_paths(root, cmd, spec, {n: os.environ[n] for n in spec.get("env") or [] if n in os.environ})
     if bad is not None:
-        print(f"lane: {bad} is a local absolute path — the host has another checkout; "
-              f"pass it relative to the working directory", file=sys.stderr)
+        print(bad, file=sys.stderr)
         return 2
     try:
         rel = Path.cwd().resolve().relative_to(root.resolve()).as_posix()
@@ -1633,6 +1668,12 @@ def _note_host_findings(root: Path, lane: str, spec: dict, report: dict) -> None
     if report.get("kill") == "group":
         print(f"⚠ lane {lane}: remote {host} has no subreaper or /proc — only the process group was killed",
               file=sys.stderr, flush=True)
+    stray = [p for p in report.get("stray") or [] if isinstance(p, str)]
+    if stray:
+        count = report.get("stray_count") if isinstance(report.get("stray_count"), int) else len(stray)
+        print(f"⚠ lane {lane}: the command wrote {count} ignored file(s) that stay on the host: "
+              f"{', '.join(stray[:5])}{' …' if count > 5 else ''} — declare them in `artifacts`/`--out`, "
+              f"or list a cache in `lanes.{lane}.scratch`", file=sys.stderr, flush=True)
     fresh = [e for e in report.get("leftovers") or [] if isinstance(e, dict)]
     alive = [e for e in report.get("leftovers_alive") or [] if isinstance(e, dict)]
     if fresh:
@@ -2039,6 +2080,51 @@ def _collect(root: Path, spec: dict, cfg: dict | None, rdir: Path, before: dict,
         shutil.copyfile(p, dest)
 
 
+STRAY_MAX = 20
+STRAY_SKIP = ("__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", ".venv")
+
+
+def _stray(root: Path, spec: dict, cfg: dict | None, marker: Path) -> list[str]:
+    """Ignored files the command wrote outside what comes back (round 1 A4): they stay on
+    the host, a warning — never the verdict. New files that are not ignored are dirty."""
+    try:
+        since = marker.stat().st_mtime
+    except OSError:
+        return []
+    declared = [d.rstrip("/") for d in _declared(spec, cfg)]
+    skip = [*STRAY_SKIP, *(spec.get("scratch") or [])]
+
+    def skipped(rel: str) -> bool:
+        if any(rel == d or rel.startswith(d + "/") for d in declared):
+            return True
+        parts = rel.split("/")
+        return any(fnmatch.fnmatch(rel, g) if "/" in g else any(fnmatch.fnmatch(p, g) for p in parts)
+                   for g in skip)
+
+    new: list[str] = []
+    for d, dirs, names in os.walk(root, followlinks=False):
+        here = Path(d).relative_to(root).as_posix()
+        dirs[:] = [n for n in dirs if not (here == "." and n == ".git")
+                   and not skipped(n if here == "." else f"{here}/{n}")]
+        for n in names:
+            rel = n if here == "." else f"{here}/{n}"
+            if skipped(rel):
+                continue
+            with contextlib.suppress(OSError):
+                if os.lstat(os.path.join(d, n)).st_mtime > since:
+                    new.append(rel)
+            if len(new) > 2000:
+                break
+    if not new:
+        return []
+    try:
+        rc, out, _ = _registered(["git", "-C", str(root), "check-ignore", "--stdin", "-z"],
+                                 timeout=CHECK_TIMEOUT_S, data="\0".join(new).encode() + b"\0")
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return sorted(p for p in out.decode("utf-8", "replace").split("\0") if p) if rc in (0, 1) else []
+
+
 def _here_remote(args, settings: dict, cmd: list[str]) -> int:
     """The host's side (`--remote-dir`): a subreaper, watch the caller's connection and the
     run deadline, take this host's lock, check the profile under the allowlisted
@@ -2150,6 +2236,11 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
                 report(state="env", reason=f"the host's environment: {problem}", **extra)
                 return EX_TEMPFAIL
             before = _snapshot(root, spec, cfg, heal_dir)
+            marker = rdir / "started"
+            with contextlib.suppress(OSError):
+                marker.write_text("")
+                past = time.time() - 2.0  # round 2 M1: `-newer` misses writes in the marker's second
+                os.utime(marker, (past, past))
             full = [*(spec.get("runner") or []), *cmd]
             _LIVE["phase"] = "command"
             try:
@@ -2173,6 +2264,9 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
                 report(state="notmeasured", reason=f"after the run: {problem}", fp=fp, busy_window=window, **extra)
                 return EX_TEMPFAIL
             _LIVE["phase"] = "collect"
+            stray = _stray(root, spec, cfg, marker)
+            if stray:
+                extra.update(stray=stray[:STRAY_MAX], stray_count=len(stray))
             _collect(root, spec, cfg, rdir, before, heal_dir)
             report(state="ran", exit=rc, fp=fp, tools=outputs, busy_window=window, manifest=_manifest(rdir),
                    **extra)

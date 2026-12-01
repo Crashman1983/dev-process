@@ -514,3 +514,74 @@ def test_here_path_reads_only_kept_env_names():
     for name in ("HERE_ENV", "DIR_ENV", "POLICY_ENV"):
         assert "{" + name + "}=" in src, name
     assert "PYTHONPATH" not in line and "env -i" in line and "python3 -E -s" in mod._here_python()
+
+
+# ------------------------------------------------------------------ T5 foreign paths
+
+
+@pytest.mark.parametrize("cmd", [
+    ["true", "--cov-report=json:/tmp/x.json"],
+    ["sh", "-c", 'echo --outputFile="/tmp/t/x.json"'],
+    ["cat", "/tmp/x"],
+    ["env", "KENNI_X=/home/u/.tools/img", "true"],
+    ["sh", "-c", "echo ${OUT:-/tmp/t}"],
+    ["true", "@/tmp/args"],
+    ["true", "-I/tmp/inc"],
+    ["sh", "-c", 'echo "$OUT"/x'],
+    ["true", "/usr/../tmp/x"],
+    ["true", "/usrlocal/x"],
+    ["true", "/dev/shm/x"],
+    ["true", "/opt/x"],
+    ["true", "../../x"],
+    ["true", "/srv/tools-other/x"],
+])
+def test_foreign_absolute_path_refused(tmp_path, cmd):
+    rig = Rig(tmp_path, lane={"host_paths": ["/srv/tools"]})
+    r = rig.run(*cmd)
+    assert r.returncode == 2 and not rig.calls(), r.stderr
+    assert "outside the checkout" in r.stderr or "leaves the checkout" in r.stderr, r.stderr
+
+
+def test_env_value_with_a_foreign_path_is_refused(tmp_path):
+    rig = Rig(tmp_path, lane={"env": ["KENNI_OUT"]})
+    r = rig.run("true", KENNI_OUT="/tmp/y")
+    assert r.returncode == 2 and "env KENNI_OUT=/tmp/y" in r.stderr and not rig.calls(), r.stderr
+
+
+def test_checkout_under_a_host_paths_prefix_is_still_local(tmp_path):
+    """The checkout rule comes first: a host prefix that holds the checkout allows nothing in it."""
+    rig = Rig(tmp_path, lane={"host_paths": [str(tmp_path)]})
+    r = rig.run("cat", str(rig.proj / "README.md"))
+    assert r.returncode == 2 and "local absolute path" in r.stderr and not rig.calls(), r.stderr
+
+
+@pytest.mark.parametrize("word", [
+    "/usr/bin/python3", "2>/dev/null", "https://example.org/a", "s/a/b/", "-I/usr/include", "/dev/null",
+    "/dev/fd/3", "${PROCESS_LANE_OUT}/c.json", "$(pwd)/x", "$HOME/x", "/srv/tools/bin/x", "main..HEAD",
+    "./a/../b", "//host/x",
+])
+def test_system_and_host_paths_allowed(tmp_path, word):
+    mod = _lane_mod()
+    root = tmp_path / "proj"
+    assert mod._foreign_paths(root, ["sh", "-c", f"echo {word}"], {"host_paths": ["/srv/tools"]}, {}, root) is None
+
+
+def test_allowed_paths_run_on_the_host(tmp_path):
+    rig = Rig(tmp_path, lane={"host_paths": ["/srv/tools"]})
+    r = rig.run("sh", "-c", "ls /srv/tools/x 2>/dev/null; echo ok")
+    assert r.returncode == 0 and "ok" in r.stdout, r.stderr
+
+
+def test_stray_ignored_output_is_reported_not_75(tmp_path):
+    rig = Rig(tmp_path, ignore=".reader-trace/\n__pycache__/\n")
+    r = rig.run("sh", "-c", "mkdir -p .reader-trace __pycache__ && echo 1 > .reader-trace/x.json "
+                            "&& echo 2 > __pycache__/y.pyc && exit 4")
+    assert r.returncode == 4, r.stderr
+    assert "ignored file(s) that stay on the host" in r.stderr and ".reader-trace/x.json" in r.stderr, r.stderr
+    assert "__pycache__" not in r.stderr.split("stay on the host")[1].split("\n")[0]
+
+
+def test_scratch_names_are_not_stray(tmp_path):
+    rig = Rig(tmp_path, lane={"scratch": [".coverage*"]}, ignore=".coverage*\n")
+    r = rig.run("sh", "-c", "echo 1 > .coverage.host")
+    assert r.returncode == 0 and "stay on the host" not in r.stderr, r.stderr
