@@ -987,6 +987,7 @@ def plan(root: Path, *, min_candidates: int, max_wait_hours: float) -> dict:
 # preboard check boards it unchecked. It is not "undefined", which can blame (a
 # passenger removed the suite).
 EXIT_75_REASON = "exit 75 (EX_TEMPFAIL), the suite refused to run"
+MEMORY_EXIT_REASON = "killed (memory) — free memory or use a remote lane"
 
 # make options that take their value as the next word
 _MAKE_VALUE_OPTS = {"-C", "-f", "-I", "-o", "-W", "--directory", "--file", "--makefile", "--include-dir",
@@ -1015,11 +1016,14 @@ class SuiteFacts(NamedTuple):
     not_found: frozenset = frozenset()         # the train's `sh: 1: w: not found`: words the shell did not find
     absent: frozenset = frozenset()            # the suite's entry file or directory, missing from the tree
     abort: tuple[str, ...] = ()                # the lines of the run's abort marker, first line first
+    killed: bool = False                       # a make line `Error 137` or `Killed`: a process killed (#490)
+    oom_delta: int = 0                         # the rise of the host's `oom_kill` counter during the run
 
 
 def decide(f: SuiteFacts) -> tuple[str, str]:
     """`(state, reason)`, state "green", "red", "undefined" or "aborted" — the
-    whole rule; the first row that applies decides."""
+    whole rule; the first row that applies decides. `abort_cause` names the row
+    of an "aborted" verdict."""
     if f.rc == 0:
         return "green", "exit 0"
     # the run marked itself aborted (a held lane, a watchdog): no finding about the tree,
@@ -1029,6 +1033,12 @@ def decide(f: SuiteFacts) -> tuple[str, str]:
     # the suite itself refused to run (a lane called without make): not measured
     if f.rc == 75:
         return "aborted", f"a run aborted: {EXIT_75_REASON}"
+    # a process was killed (#490): memory, the environment — never a red test
+    if f.rc in (137, -9) or f.killed:
+        return "aborted", f"a run aborted: {MEMORY_EXIT_REASON}"
+    # the host killed a process for memory while the run ran: nothing was measured
+    if f.oom_delta > 0:
+        return "aborted", f"a run aborted: the host killed a process for memory ({f.oom_delta} oom_kill)"
     # any make call failing on a defined target makes the tree red, even when
     # a later call finds no rule (`make test; make -C examples test`)
     if f.recipe_failed:
@@ -1250,8 +1260,24 @@ def _in_tree(base: str, path: str) -> str | None:
     return None if p == ".." or p.startswith("../") else p
 
 
+def abort_cause(f: SuiteFacts) -> str | None:
+    """The cause of an "aborted" verdict, by `decide`'s row: "marker", "tempfail",
+    "memory-exit" or "memory-host"; None for any other verdict. The train's abort rule
+    keeps it per attempt: only "memory-host" never blames (#490)."""
+    if decide(f)[0] != "aborted":
+        return None
+    if f.abort:
+        return "marker"
+    if f.rc == 75:
+        return "tempfail"
+    if f.rc in (137, -9) or f.killed:
+        return "memory-exit"
+    return "memory-host"
+
+
 def read_facts(cmd: str, rc: int, lines: list[str], makelevel: str = "0",
-               exists: Callable[[str], bool] | None = None, abort: tuple[str, ...] = ()) -> SuiteFacts:
+               exists: Callable[[str], bool] | None = None, abort: tuple[str, ...] = (),
+               oom_delta: int = 0) -> SuiteFacts:
     """The facts of one run from the command, its exit code, its output lines,
     the MAKELEVEL the train runs at, the tree (`exists` answers for a path
     relative to it; None: the tree is not asked) and the lines of its abort
@@ -1319,6 +1345,8 @@ def read_facts(cmd: str, rc: int, lines: list[str], makelevel: str = "0",
             r"(?m)^sh: (?:line )?\d+: (.+): (?:not found|command not found|No such file or directory)$", text)),
         absent=frozenset(absent),
         abort=tuple(abort),
+        killed=bool(re.search(mark + r"\[.+\] (?:Error 137|Killed)\s*$", text, re.MULTILINE)),
+        oom_delta=oom_delta,
     )
 
 
@@ -1647,7 +1675,21 @@ class _DiskWatch:
         return None
 
 
+def _as_verdict(got) -> tuple[str, str, str | None]:
+    """A `_sh` answer as `(state, reason, cause)`: a stand-in that answers the state
+    alone reads as the exit-75 abort it always meant."""
+    if isinstance(got, tuple):
+        return got
+    return got, "", "tempfail" if got == "aborted" else None
+
+
 def _marked_sh(root: Path, stamp: str, cwd: Path, cmd: str, log, *args, **kw) -> tuple[str, str]:
+    """`_marked_verdict` without the cause."""
+    return _marked_verdict(root, stamp, cwd, cmd, log, *args, **kw)[:2]
+
+
+def _marked_verdict(root: Path, stamp: str, cwd: Path, cmd: str, log, *args,
+                    **kw) -> tuple[str, str, str | None]:
     """One suite run with its own abort marker: `_sh` with the marker, then
     `(state, reason)` — the reason of an "aborted" run is the marker's first line
     (or exit 75), "" otherwise. The marker is removed afterwards: a writer that keeps
@@ -1658,7 +1700,9 @@ def _marked_sh(root: Path, stamp: str, cwd: Path, cmd: str, log, *args, **kw) ->
     during it (`_DiskWatch`, with and without a marker), measured nothing — "aborted", the
     reason `disk-full <path> <use>% <free> GiB free` (read here, not from the marker: on a
     full disk it cannot be made). Never a match on the output: a suite that prints
-    `No space left on device` (a test's source line) is no measurement (r2 M3)."""
+    `No space left on device` (a test's source line) is no measurement (r2 M3).
+    The third value is the abort's cause (`abort_cause`; "disk-full" for the disk rule,
+    None when not aborted)."""
     _halt_if_disk_full(cwd, log)
     watch = _DiskWatch(_disk_paths(cwd))
     path = _abort_marker(root, stamp)
@@ -1672,11 +1716,14 @@ def _marked_sh(root: Path, stamp: str, cwd: Path, cmd: str, log, *args, **kw) ->
         kw["env"] = {**(kw.get("env") or {}), _lane.DIR_ENV: str(lane_dir)}
     if path is None:
         log(f"abort marker not made in {TRAIN_DIR}/{ABORT_DIR} — `{cmd}` runs without {SUITE_ABORT_ENV}")
-        state = _sh(cwd, cmd, log, *args, disk_watch=watch, **kw)
+        state, _why, cause = _as_verdict(_sh(cwd, cmd, log, *args, verdict=True, disk_watch=watch, **kw))
     else:
         try:
-            state = _sh(cwd, cmd, log, *args, abort=path, abort_lane_dir=lane_dir, disk_watch=watch, **kw)
+            state, _why, cause = _as_verdict(_sh(cwd, cmd, log, *args, verdict=True, abort=path,
+                                                 abort_lane_dir=lane_dir, disk_watch=watch, **kw))
             lines = _abort_lines(path, lane_dir) if state == "aborted" else ()
+            if lines and state == "aborted":
+                cause = "marker"
         finally:
             with contextlib.suppress(OSError):
                 path.unlink()
@@ -1684,15 +1731,18 @@ def _marked_sh(root: Path, stamp: str, cwd: Path, cmd: str, log, *args, **kw) ->
         full = _disk_full(cwd, log)
         if full:
             log(f"$ {cmd} → {state}, and {full} after it — the run measured nothing: aborted")
-            return "aborted", full
+            return "aborted", full, "disk-full"
         low = watch.low_line()
         if low:
             log(f"$ {cmd} → {state}, and {low} at its lowest during the run — the run measured nothing: aborted")
-            return "aborted", low
+            return "aborted", low, "disk-full"
     if state != "aborted":
-        return state, ""
-    # no marker line: only an exit 75 at the top aborts a run
-    return state, lines[0] if lines else EXIT_75_REASON
+        return state, "", None
+    if lines:
+        return state, lines[0], cause
+    # no marker line: exit 75 or a memory kill aborted the run
+    return state, _why.removeprefix("a run aborted: ") if cause in ("memory-exit", "memory-host") \
+        else EXIT_75_REASON, cause
 
 
 def _echo(text: str, end: str = "\n") -> None:
@@ -1705,9 +1755,17 @@ def _echo(text: str, end: str = "\n") -> None:
         print(text.encode(enc, "replace").decode(enc), end=end, flush=True)
 
 
-def _sh(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeout_state: str = "red",
-        env: dict[str, str] | None = None, abort: Path | None = None,
-        disk_watch: _DiskWatch | None = None, abort_lane_dir: Path | None = None) -> str:
+def _sh(cwd: Path, cmd: str, log, timeout: float | None = None, *, verdict: bool = False, **kw):
+    """`_sh_verdict`'s state alone; with `verdict` the whole `(state, reason, cause)` —
+    `_marked_verdict` asks here, so one seam runs every suite command."""
+    got = _sh_verdict(cwd, cmd, log, timeout, **kw)
+    return got if verdict else got[0]
+
+
+def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeout_state: str = "red",
+                env: dict[str, str] | None = None, abort: Path | None = None,
+                disk_watch: _DiskWatch | None = None,
+                abort_lane_dir: Path | None = None) -> tuple[str, str, str | None]:
     """Run cmd, streaming its output; "green", "red", "undefined" (the
     command or make target does not exist on this tree) or "aborted" (only
     with `abort`, or on exit 75) — `decide`'s verdict.
@@ -1718,8 +1776,11 @@ def _sh(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeout_state
     SUITE_ABORT_ENV, which no command inherits: it is `abort`, the marker of a
     suite run (`_marked_sh`), and only there; `abort_lane_dir` is its lane directory
     (`_abort_lines`). `disk_watch` (only `_marked_sh` passes it: a suite run) samples the
-    free space while the command runs, until it returns — also when the timeout kills it."""
+    free space while the command runs, until it returns — also when the timeout kills it.
+    Returns `(state, reason, cause)` — the cause of an "aborted" run (`abort_cause`), else
+    None; the host's `oom_kill` counter is read around the run (#490)."""
     _echo(f"train: $ {cmd}")
+    oom_before = flakes.oom_counter()
     # the lines that can carry a fact, over the whole run: those that make a
     # run red whatever follows without a cap, the others the last 400
     red: dict[str, None] = {}
@@ -1763,12 +1824,14 @@ def _sh(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeout_state
         if expired.is_set():
             log(f"$ {cmd} → killed after {timeout:g} s ({timeout_state})")
             _echo(f"train: `{cmd}` did not finish in {timeout:g} s — killed")
-            return timeout_state
-        state, why = decide(read_facts(cmd, rc, [*red, *kept], os.environ.get("MAKELEVEL", "0"),
-                                       lambda p: (cwd / p).exists(),
-                                       abort=_abort_lines(abort, abort_lane_dir) if abort is not None else ()))
+            return timeout_state, "timeout", None
+        facts = read_facts(cmd, rc, [*red, *kept], os.environ.get("MAKELEVEL", "0"),
+                           lambda p: (cwd / p).exists(),
+                           abort=_abort_lines(abort, abort_lane_dir) if abort is not None else (),
+                           oom_delta=flakes.oom_delta(oom_before, flakes.oom_counter()))
+        state, why = decide(facts)
         log(f"$ {cmd} → exit {rc} ({state}{'' if rc == 0 else ' — ' + why + ', ' + _load()})")
-        return state
+        return state, why, abort_cause(facts)
     finally:
         if disk_watch is not None:
             disk_watch.stop()
@@ -2688,7 +2751,8 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
         merge_scope: list[str] | None = None, suite_note: str | None = None,
         red_ids: list[dict] | None = None, preboard: str | None = None,
         preboard_timeout: float | None = None,
-        suite_timeout: float | None = None, deploy_timeout: float | None = None) -> int:
+        suite_timeout: float | None = None, deploy_timeout: float | None = None,
+        test_workers: int | None = None) -> int:
     local = local_integration(root)
     if local is None:
         print("train: no local main/master branch", file=sys.stderr)
@@ -2767,7 +2831,8 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
                         certificate_env=certificate_env or [], preflight_timeout=preflight_timeout,
                         outcome=outcome, stages=stages, merge_scope=merge_scope, measure=measure,
                         red_ids=red_ids, preboard=preboard, preboard_timeout=preboard_timeout,
-                        suite_timeout=eff_suite_timeout, deploy_timeout=eff_deploy_timeout)
+                        suite_timeout=eff_suite_timeout, deploy_timeout=eff_deploy_timeout,
+                        test_workers=test_workers)
         # a result the batch names itself (preboard: nobody left to build) stands
         result = outcome.get("result") or ("green" if rc == 0 else "red")
         return rc
@@ -2832,7 +2897,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                stages: dict | None = None, merge_scope: list[str] | None = None,
                measure: dict | None = None, red_ids: list[dict] | None = None,
                preboard: str | None = None, preboard_timeout: float | None = None,
-               suite_timeout: float | None = None, deploy_timeout: float | None = None) -> int:
+               suite_timeout: float | None = None, deploy_timeout: float | None = None,
+               test_workers: int | None = None) -> int:
     def log(line: str) -> None:
         _append_log(logfile, line)
 
@@ -2881,15 +2947,23 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
 
     suite_before: dict[Path, str | None] = {}  # the tree each suite run started from
     last_abort = ""  # the reason of the last suite run that aborted (its marker's first line)
+    abort_causes: list[str | None] = []  # the cause of every aborted suite run, in order (#490)
 
     def _suite_run(wt: Path, cmd: str, kind: str) -> str:
         """The lower layer (v2.95): one suite run with its own abort marker. It only
-        reports — "aborted" decides nothing here; `run_judged` applies the rule."""
+        reports — "aborted" decides nothing here; `run_judged` applies the rule.
+        With `test_workers` configured every run exports PROCESS_TEST_WORKERS, halved
+        after a memory abort (#490)."""
         nonlocal last_abort
-        state, reason = _marked_sh(root, stamp, wt, cmd, log, timeout=suite_timeout)
+        env = None
+        if test_workers:
+            memory = bool(abort_causes) and abort_causes[-1] in ("memory-exit", "memory-host")
+            env = {"PROCESS_TEST_WORKERS": str(max(1, test_workers // 2) if memory else test_workers)}
+        state, reason, cause = _marked_verdict(root, stamp, wt, cmd, log, timeout=suite_timeout, env=env)
         if state == "aborted":
             last_abort = reason
-            log(f"{kind}: the suite run aborted ({reason}) — not measured, nothing judged on it")
+            abort_causes.append(cause)
+            log(f"{kind}: the suite run aborted ({reason}; cause {cause}) — not measured, nothing judged on it")
         return state
 
     def full_suite(wt: Path, key: str, kind: str) -> str:
@@ -3163,8 +3237,12 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         if state != "aborted":
             return state, merged, br
         # aborted again on a green base: the run is red (a test of theirs hangs every
-        # time); its repeat was the flake run, and no red tests are read from an abort
+        # time); its repeat was the flake run, and no red tests are read from an abort.
+        # Not when the host killed for memory this time (#490): the host, not a test
         _note_abort()
+        if abort_causes and abort_causes[-1] == "memory-host":
+            raise SuiteAborted(f"a suite run aborted three times, the last for the host's memory ({last_abort}) "
+                               "— nobody is blamed: free memory or use a remote lane")
         if kind == "first":
             retried = True
             if red_ids:
@@ -3946,6 +4024,7 @@ def main(argv: list[str]) -> int:
                certificate_env=cfg["certificate_env"] if cfg else [],
                merge_scope=cfg["merge_scope"] if cfg else None, suite_note=suite_note,
                red_ids=cfg["red_ids"] if cfg else None,
+               test_workers=cfg.get("test_workers") if cfg else None,
                preflight_timeout=cfg["preflight_timeout"] if cfg else testing_config.DEFAULT_PREFLIGHT_TIMEOUT,
                preboard=preboard if preboard.strip() else None,
                preboard_timeout=cfg["preboard_timeout"] if cfg else testing_config.DEFAULT_PREBOARD_TIMEOUT,

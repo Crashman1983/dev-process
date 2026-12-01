@@ -805,6 +805,16 @@ _SUITE_TABLE = [
      "a run aborted: exit 75 (EX_TEMPFAIL), the suite refused to run", None, ()),
     ("exit 75 under make without a marker", "make -k test", 2, ["make: *** [Makefile:2: test] Error 75"],
      "0", "red", "defined target", None, ()),
+    # v2.117 (#490): a memory kill is the environment, never a red test
+    ("rc 137 at the top", "make test", 137, [], "0", "aborted", "killed (memory)", None, ()),
+    ("rc -9 at the top", "./run-tests", -9, [], "0", "aborted", "killed (memory)", None, ()),
+    ("a make line Error 137", "make test", 2, ["make: *** [Makefile:2: test] Error 137"], "0", "aborted",
+     "killed (memory)", None, ()),
+    ("a make line Killed", "make test", 2, ["make: *** [Makefile:2: test] Killed"], "0", "aborted",
+     "killed (memory)", None, ()),
+    ("a marker beats a memory kill", "make test", 137, [], "0", "aborted", "a run aborted: watchdog", None,
+     ("watchdog t::x",)),
+    ("rc 0 with a marker line stays green", "make test", 0, [], "0", "green", "exit 0", None, ("watchdog t::x",)),
 ]
 _SUITE_TABLE = [(*r, *(None, ())[len(r) - 7:]) for r in _SUITE_TABLE]
 
@@ -822,12 +832,27 @@ def test_suite_decide_table(_train_mod, case, cmd, rc, output, level, state, wor
     assert (got, words in reason) == (state, True), (case, got, reason)
 
 
+@pytest.mark.parametrize("rc, abort, delta, state, cause", [
+    (1, (), 1, "aborted", "memory-host"),          # the host's counter rose during a red run
+    (75, (), 1, "aborted", "tempfail"),            # a deliberate refusal wins over a coincidental rise
+    (1, ("lane-busy full",), 1, "aborted", "marker"),
+    (137, (), 0, "aborted", "memory-exit"),
+    (0, (), 1, "green", None),                     # a completed run measured its tests
+    (1, (), 0, "red", None),
+])
+def test_the_memory_rows_and_their_causes(_train_mod, rc, abort, delta, state, cause):
+    facts = _train_mod.read_facts("make test", rc, [], "0", None, abort=abort, oom_delta=delta)
+    assert _train_mod.decide(facts)[0] == state
+    assert _train_mod.abort_cause(facts) == cause
+
+
 def test_every_row_of_decide_has_a_table_case(_train_mod):
     # a row added to decide() without a case in the table fails here
     import inspect
     reasons = re.findall(r'return "\w+", f?"([^"{]+)', inspect.getsource(_train_mod.decide))
     reached = {_train_mod.decide(_train_mod.read_facts(c, rc, o, lv, None if p is None else p.__contains__, abort=a))[1]
                for _n, c, rc, o, lv, _s, _w, p, a in _SUITE_TABLE}
+    reached.add(_train_mod.decide(_train_mod.read_facts("make test", 1, [], "0", None, oom_delta=1))[1])
     assert any(r.startswith("a run aborted") for r in reasons), reasons  # v2.95: the rows exist
     for r in reasons:
         assert any(x.startswith(r) for x in reached), r
@@ -4662,7 +4687,8 @@ _TREES = (("one", {"a.txt": "a\n"}),
 
 
 def _aborting(render, tmp_path, monkeypatch, *, sh, n=2, retry=None, red_ids=None, seen=False, gates=None,
-              load=(0.0, 0.0, 0.0), via_run=False, preflight=None, conflicts=(), on_build=None):
+              load=(0.0, 0.0, 0.0), via_run=False, preflight=None, conflicts=(), on_build=None,
+              test_workers=None):
     """b1..bn judged on real trees — main, one = [b1], both = [b1, b2], three — with a suite
     that answers `sh(subset, cmd, nth)`: green, red, undefined, abort or a command of its own,
     run by the real `_sh` (the preflight `preflight` too). The passengers in `conflicts` never
@@ -4728,7 +4754,8 @@ def _aborting(render, tmp_path, monkeypatch, *, sh, n=2, retry=None, red_ids=Non
         else:
             rc = train._run_batch(out, "main", p, list(branches), "x", tmp_path / "t.log", suite="s",
                                   deploy=None, push=False, keep_branches=True, retry=retry, measure=measure,
-                                  red_ids=red_ids, phases=phases, preflight=preflight)
+                                  red_ids=red_ids, phases=phases, preflight=preflight,
+                                  test_workers=test_workers)
     except SystemExit:
         rc = None  # the stub train/x cannot be fast-forwarded: the judging is done
     except train.EnvironmentRed as exc:
@@ -4744,6 +4771,45 @@ def _aborting(render, tmp_path, monkeypatch, *, sh, n=2, retry=None, red_ids=Non
         log = (tmp_path / "t.log").read_text() if (tmp_path / "t.log").exists() else ""
     return SimpleNamespace(train=train, out=out, measure=measure, calls=calls, log=log, rc=rc, raised=raised,
                            written=written, phases=phases, err=err.getvalue())
+
+
+def _oom_host(tmp_path, monkeypatch):
+    """The host's `oom_kill` counter, raised by a suite command that appends to a file:
+    `(command, on_build)` — the hook patches the train's own `flakes` once it is loaded."""
+    counter = tmp_path / "oom"
+    counter.write_text("")
+
+    def patch(_subset):
+        monkeypatch.setattr(sys.modules["flakes"], "oom_counter", lambda: len(counter.read_text().splitlines()))
+    return f"echo k >> {counter}; exit 1", patch
+
+
+def test_a_third_abort_for_the_hosts_memory_blames_nobody(render, tmp_path, monkeypatch):
+    """#490: marker, marker, memory-host — the host, not a test: SuiteAborted, nobody blamed."""
+    memhost, patch = _oom_host(tmp_path, monkeypatch)
+    r = _aborting(render, tmp_path, monkeypatch, n=1, on_build=patch,
+                  sh=lambda sub, cmd, nth: "green" if not sub else ("abort" if nth <= 2 else memhost))
+    assert isinstance(r.raised, r.train.SuiteAborted) and r.written == [], (r.written, r.err, r.log)
+    assert "for the host's memory" in str(r.raised)
+
+
+def test_a_third_abort_killed_in_the_process_keeps_todays_rule(render, tmp_path, monkeypatch):
+    """#490: memory-host, memory-host, memory-exit — today's rule: counted red."""
+    memhost, patch = _oom_host(tmp_path, monkeypatch)
+    r = _aborting(render, tmp_path, monkeypatch, n=1, on_build=patch,
+                  sh=lambda sub, cmd, nth: "green" if not sub else (memhost if nth <= 2 else "exit 137"))
+    assert r.raised is None, (r.raised, r.log)
+    assert "counted red" in r.log
+
+
+def test_test_workers_is_exported_and_halved_after_a_memory_abort(render, tmp_path, monkeypatch):
+    """#490: the worker baseline — every suite run exports it, a repeat after a memory abort halves it."""
+    seen = tmp_path / "workers"
+    rec = f"echo \"$PROCESS_TEST_WORKERS\" >> {seen}"
+    r = _aborting(render, tmp_path, monkeypatch, n=1, test_workers=5,
+                  sh=lambda sub, cmd, nth: f"{rec}; exit 137" if nth == 1 else f"{rec}; true")
+    assert r.raised is None, r.log
+    assert seen.read_text().split() == ["5", "2"]
 
 
 def _subsets(r) -> list[tuple[str, ...]]:
