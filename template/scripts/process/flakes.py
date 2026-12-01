@@ -1,0 +1,1082 @@
+#!/usr/bin/env python3
+"""One retry rule for every certifying run (#490, `docs/process/testing.md`,
+"Healing a red run").
+
+A certifying run — the train's merge suite, `finish --tests` with the configured
+`merge_suite`, a `test_select` step — that is red in a few named tests may re-run
+the red *unit* once (a merge-suite stage through its own `retry` target, a stack
+step through its own argv). The re-run heals the run only on positive evidence:
+the unit's own fresh, green marker, a fresh JUnit report with at least as many
+testcases, and every first-run failed test passing in it. The failed ids (from the
+first run's JUnit report) cap the loosening (`RETRY_MAX_IDS`, run-wide), name the
+flake in the certificate (`retried`) and feed the ledger: a test healed three
+times in 14 days is a `flaky` finding — a flaky test stays a defect.
+
+The environment comes first: a run killed for memory, refused by its lane or
+marked aborted is never charged to a test (`decide` in `train.py`).
+
+This module owns the rule's pure parts (ids, budget, evidence, the remote lane
+binding, the ledger) and `retry_plan`; the callers own their loops.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+from typing import NamedTuple
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+RETRY_MAX_IDS = 5  # failed testcases across one run that a unit re-run may heal
+REPORT_BYTES = 1 << 20  # a `lastfailed` file read at most
+LEDGER = "process-flakes.jsonl"  # in the git common dir: never dirties a tree
+LEDGER_LOCK = "process-flakes.lock"
+LEDGER_LINES = 2000
+LEDGER_BYTES = 1 << 20
+FLAKY_HITS = 3
+FLAKY_DAYS = 14
+FLAKY_SAYS = "flaky — a defect: fix or quarantine today (testing.md, Suite discipline)"
+
+
+# --- the train's rule, extended (#193, #265) ---------------------------------------------
+
+def retry_plan(red_in: str, retry: str | None, *, healable: bool = False) -> tuple[str, str]:
+    """How a red combined tree is run once more before anybody is blamed —
+    `(how, why)`, the whole rule: "gates" re-runs the process gates on the
+    same worktree (minutes; a gate can read the network), "unit" re-runs the red
+    units of a suite whose red is healable (#490: few named tests, every red unit
+    configured with `junit` and `retry`), "failed" runs the project's `--retry`
+    command there (what failed and what did not run), "full" rebuilds the tree
+    and runs the whole suite again. Downstream a deterministic red cost a second
+    24-minute suite before the drop; a flake under load stays a flake either way (#193)."""
+    if red_in == "gates":
+        return "gates", "the process gates are red — re-run them on the same tree"
+    if healable:
+        return "unit", "the suite is red in a few named tests — re-run the red units (testing.md, healing)"
+    if retry:
+        return "failed", "the suite is red — re-run what failed and what did not run (--retry)"
+    return "full", "the suite is red — no --retry: rebuild and run the whole suite again"
+
+
+# --- reading reports ---------------------------------------------------------------------
+
+class Unread(Exception):
+    """A report the rule cannot use — the message is the reason."""
+
+
+def _size(n: int) -> str:
+    return f"{n >> 20} MiB" if n and not n % (1 << 20) else f"{n} bytes"
+
+
+def _read_bounded(path: Path, since: float | None = None, limit: int | None = None) -> bytes:
+    """A regular file (no symlink), at most `limit` (REPORT_BYTES), written at or after
+    `since` — checked on the descriptor it is read from (no swap between check and
+    read; a FIFO does not block the open)."""
+    limit = REPORT_BYTES if limit is None else limit
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        raise Unread("missing") from None
+    except OSError as exc:
+        if os.path.islink(path):
+            raise Unread("not a regular file") from None
+        raise Unread(f"unreadable: {exc}") from None
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise Unread("not a regular file")
+        if st.st_size > limit:
+            raise Unread(f"larger than {_size(limit)}")
+        if since is not None and st.st_mtime < since:
+            raise Unread("not written by this run")
+        raw = fh.read(limit + 1)
+    if len(raw) > limit:
+        raise Unread(f"larger than {_size(limit)}")
+    return raw
+
+
+def lastfailed_ids(path: Path) -> list[str]:
+    """The node ids of a pytest `lastfailed` file: a regular file (no symlink), at most
+    1 MiB, a UTF-8 JSON object whose keys are the ids. Measure-only (v2.88)."""
+    raw = _read_bounded(path)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Unread("not UTF-8") from None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise Unread("not JSON") from None
+    if not isinstance(data, dict):
+        raise Unread("not a JSON object")
+    return list(data)
+
+
+def within_budget(failed: int, budget: int = RETRY_MAX_IDS) -> bool:
+    """K counts failed testcases across every step of the run."""
+    return 1 <= failed <= budget
+
+
+# --- a remote lane's summary line (A6) and the binding of a re-run to it (A7) ------------
+
+LANE_LINE = re.compile(r"lane: remote (\S+) lane=([A-Za-z0-9_-]+) fp=(\S+) id=(\S+) busy_window=([01])")
+
+
+class LaneLine(NamedTuple):
+    host: str
+    lane: str
+    fp: str
+    id: str
+    busy_window: bool
+
+
+def lane_lines(text: str) -> tuple[list[LaneLine], int]:
+    """The summary lines `lane.py` prints for a remote run, from a run's output:
+    `lane: remote <h> lane=<name> fp=<fp> id=<id> busy_window=0|1`. A line that starts
+    like one and does not parse exactly is counted as malformed — a missing line."""
+    found, malformed = [], 0
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("lane: remote"):
+            continue
+        m = LANE_LINE.fullmatch(line)
+        if m is None:
+            malformed += 1
+            continue
+        found.append(LaneLine(m[1], m[2], m[3], m[4], m[5] == "1"))
+    return found, malformed
+
+
+def lane_binding(lane: str | None, host_lanes, first: str, rerun: str,
+                 suffixes: list[str | None]) -> tuple[str | None, bool]:
+    """`(why not, busy)`: why a unit's re-run is not bound to the environment of its
+    first run — None when it is — and whether a line showed a busy window (the heal
+    is then recorded, never counted). `lane` is the unit's lane (its `red_ids`
+    entry), `host_lanes` the lanes that run on another host, `first` and `rerun` the
+    two outputs, `suffixes` the `certificate.lane_suffix` seen before the first
+    attempt, before the re-run and after it.
+
+    A remote unit needs one well-formed line for its lane in each output, with the
+    same host and fingerprint; a local unit none. A local/remote mix, a changed
+    fingerprint, a missing or malformed line, or a changed or unknown suffix: no heal."""
+    if any(s is None for s in suffixes) or len(set(suffixes)) > 1:
+        return "the lane host changed or is unknown", False
+    a, bad_a = lane_lines(first)
+    b, bad_b = lane_lines(rerun)
+    remote = lane is not None and lane in host_lanes
+    if (bad_a or bad_b) and remote:  # a local unit's tests may print anything (M4)
+        return "a malformed lane summary line", False
+    mine_a = [x for x in a if x.lane == lane] if lane else []
+    mine_b = [x for x in b if x.lane == lane] if lane else []
+    busy = any(x.busy_window for x in mine_a + mine_b)
+    if bool(mine_a) != bool(mine_b):
+        return "one run was remote, the other local", busy
+    if remote and not mine_a:
+        return f"no summary line for the remote lane {lane}", busy
+    if not remote and mine_a:
+        return f"the lane {lane} is not remote here, yet a run reported a remote host", busy
+    envs_a = {(x.host, x.fp) for x in mine_a}
+    envs_b = {(x.host, x.fp) for x in mine_b}
+    if len(envs_a) > 1 or envs_a != envs_b:
+        return "the re-run ran on another host or fingerprint", busy
+    return None, busy
+
+
+# --- the host's memory kills ------------------------------------------------------------
+
+def oom_counter() -> int | None:
+    """The host's `oom_kill` counter (`/proc/vmstat`); None where there is none
+    (macOS, Windows, an old kernel): the memory-host row then never applies."""
+    try:
+        for line in Path("/proc/vmstat").read_text(encoding="ascii").splitlines():
+            name, _, value = line.partition(" ")
+            if name == "oom_kill":
+                return int(value)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def oom_delta(before: int | None, after: int | None) -> int:
+    return after - before if before is not None and after is not None and after > before else 0
+
+
+# --- the ledger -------------------------------------------------------------------------
+
+def _common(root: Path) -> Path | None:
+    try:
+        r = subprocess.run(["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else None
+
+
+def ledger_path(root: Path) -> Path | None:
+    common = _common(root)
+    return None if common is None else common / LEDGER
+
+
+def record(root: Path, entries: list[dict]) -> bool:
+    """Appends ledger lines (`{"t", "event": "healed"|"environment", "id", "unit", "tree",
+    "run", ...}`) under the ledger lock, trims to LEDGER_LINES / LEDGER_BYTES and publishes
+    atomically. Without `fcntl`: one `O_APPEND` write, no trim. False when it cannot."""
+    path = ledger_path(root)
+    if path is None or not entries:
+        return path is not None
+    now = time.time()
+    new = [json.dumps({"t": e.get("t", now), **{k: v for k, v in e.items() if k != "t"}},
+                      sort_keys=True) for e in entries]
+    try:
+        import fcntl
+    except ImportError:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                fh.write("".join(line + "\n" for line in new))
+        except OSError:
+            return False
+        return True
+    try:
+        lock = os.open(path.with_name(LEDGER_LOCK), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:  # a broken byte costs its line, never the ledger (m3)
+            old = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except FileNotFoundError:
+            old = []
+        lines = [ln for ln in old if ln.strip()] + new
+        lines = lines[-LEDGER_LINES:]
+        size = sum(len(ln.encode()) + 1 for ln in lines)
+        drop = 0
+        while drop < len(lines) and size > LEDGER_BYTES:
+            size -= len(lines[drop].encode()) + 1
+            drop += 1
+        lines = lines[drop:]
+        tmp = path.with_name(f".{LEDGER}.{os.getpid()}.tmp")
+        tmp.write_text("".join(ln + "\n" for ln in lines), encoding="utf-8")
+        os.replace(tmp, path)
+    except (OSError, UnicodeDecodeError):
+        return False
+    finally:
+        os.close(lock)
+    return True
+
+
+def ledger(root: Path) -> list[dict]:
+    path = ledger_path(root)
+    if path is None:
+        return []
+    out = []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    for line in text.splitlines():
+        with contextlib.suppress(ValueError):
+            entry = json.loads(line)
+            if isinstance(entry, dict):
+                out.append(entry)
+    return out
+
+
+def flaky_findings(root: Path, now: float | None = None) -> list[dict]:
+    """Tower findings (`flaky`, high): a test id healed FLAKY_HITS times within
+    FLAKY_DAYS days. A heal in a lane's busy window is recorded, never counted."""
+    now = time.time() if now is None else now
+    since = now - FLAKY_DAYS * 86400
+    hits: dict[str, int] = {}
+    for e in ledger(root):
+        tid = e.get("id")
+        if e.get("event") != "healed" or not isinstance(tid, str) or e.get("busy_window"):
+            continue
+        t = e.get("t")
+        if isinstance(t, (int, float)) and t >= since:
+            hits[tid] = hits.get(tid, 0) + 1
+    return [{"kind": "flaky", "severity": "high", "test_id": tid,
+             "what": f"{tid} healed {n} times in {FLAKY_DAYS} days",
+             "because": "a flaky test is a defect — fix or quarantine it today "
+                        "(testing.md, Suite discipline; the ledger is process-flakes.jsonl)"}
+            for tid, n in sorted(hits.items()) if n >= FLAKY_HITS]
+
+
+# --- the environment's causes (one owner: train's `abort_cause` reads them here) ----------
+
+_KILLED = re.compile(r"g?make(?:\[\d+\])?: \*\*\* \[.+\] (?:Error 137|Killed)\s*$", re.MULTILINE)
+MEMORY_ABORT = "environment: killed (memory) — free memory or use a remote lane"
+
+
+def environment_cause(rc: int, abort: tuple[str, ...] | list[str], killed: bool, oom: int) -> str | None:
+    """The cause that makes a non-green run an environment abort, in `decide`'s order:
+    "marker", "tempfail", "memory-exit", "memory-host"; None: the run measured its tests."""
+    if rc == 0:
+        return None
+    if abort:
+        return "marker"
+    if rc == 75:
+        return "tempfail"
+    if rc in (137, -9) or killed:
+        return "memory-exit"
+    if oom > 0:
+        return "memory-host"
+    return None
+
+
+# --- one attempt and one unit re-run --------------------------------------------------------
+
+_ATTEMPTS = iter(range(1, 1 << 30))
+SUITE_ABORT_ENV = "PROCESS_SUITE_ABORT"
+LANE_DIR_ENV = "PROCESS_LANE_DIR"
+TAIL_BYTES = 1 << 20
+DRAIN_S = 5.0  # after the command exits: how long a child still holding its output may write
+ABORT_BYTES = 64 * 1024       # what is read of an abort marker at most
+ABORT_LINES = 50
+ABORT_LINE_CHARS = 500        # of one line, the rest is cut
+# C0 and C1 controls and DEL: a terminal escape in a reason prints nowhere
+_ABORT_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def abort_lines(path: Path, lane_dir: Path | None = None) -> tuple[str, ...]:
+    """The non-empty lines of a run's abort marker, at most ABORT_LINES of its first
+    ABORT_BYTES — a regular file opened without following a link (`_lastfailed_ids`).
+    () when it cannot be read: an unreadable marker marks nothing.
+    A `lane-busy` line counts only where it names `lane_dir`, the train's own lane
+    directory (`lane_dir`), in its `dir=`, or names none (an older template, a
+    project's own script): a lane given up in another directory — a test's own — says
+    nothing about this host's load (#448). `lane_dir` None counts every line; other
+    kinds (`disk-full …`) always count."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except (OSError, ValueError):
+        return ()
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ()
+        raw = os.read(fd, ABORT_BYTES)
+    except OSError:
+        return ()
+    finally:
+        os.close(fd)
+    # a line becomes a reason (the log, `aborts`, a stop's message): no control
+    # characters, at most ABORT_LINE_CHARS — cut after the filter, which reads the whole `dir=`
+    lines = (_ABORT_CONTROL.sub(" ", ln).strip()
+             for ln in raw.decode("utf-8", "replace").splitlines())
+    return tuple(ln[:ABORT_LINE_CHARS] for ln in lines
+                 if ln and _own_lane_line(ln, lane_dir))[:ABORT_LINES]
+
+
+def _own_lane_line(line: str, lane_dir: Path | None) -> bool:
+    """False only for `lane-busy <lane> dir=<path> …` whose percent-encoded path is not
+    `lane_dir` (resolved): a give-up in a foreign lane directory."""
+    words = line.split(maxsplit=3)
+    if lane_dir is None or words[:1] != ["lane-busy"] or len(words) < 3 \
+            or not words[2].startswith("dir="):
+        return True
+    named = urllib.parse.unquote(words[2].removeprefix("dir="))
+    try:
+        return bool(named) and Path(named).resolve() == lane_dir
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def lane_dir(root: Path, env: dict | None = None) -> Path | None:
+    """The lane directory whose `lane-busy` lines count for the train (`abort_lines`):
+    `PROCESS_LANE_DIR` of the run (`_hold_full` sets it, absolute), else the lane
+    configuration of the train's checkout `root` — never the staging worktree's, which a
+    passenger could change — resolved. None when it cannot be read: every line counts.
+    `_marked_sh` hands it to every suite run as `PROCESS_LANE_DIR`, so a child in a worktree
+    names this directory too."""
+    named = (env or {}).get(LANE_DIR_ENV)
+    if named:
+        try:
+            return Path(named).expanduser().resolve()
+        except (OSError, RuntimeError):
+            return None
+    try:
+        import lane as _lane  # noqa: PLC0415
+        import testing_config  # noqa: PLC0415
+    except ImportError:
+        return None
+    try:
+        return Path(_lane.config(root)["dir"]).expanduser().resolve()
+    except (testing_config.ConfigError, OSError, RuntimeError):
+        return None
+
+
+
+
+class Ran(NamedTuple):
+    """One command's run: exit, start time, the tail of its output, the abort marker's
+    lines, the environment cause (None: measured), and the lines kept whole however
+    long the output: every `lane: remote` summary (A6, M4) and the plugin's import
+    failure (S1)."""
+    rc: int
+    start: float
+    text: str
+    cause: str | None
+    abort: tuple[str, ...]
+    lanes: str = ""
+    plugin_failed: bool = False
+    make_failed: tuple[str, ...] = ()  # the targets of make's `*** [<target>] Error` lines (R-A2)
+
+
+_KEEP_LINE = re.compile(r"^\s*lane: remote")
+# pytest's own line when PYTEST_PLUGINS names a module it cannot import (S1): at line start
+_PLUGIN_LINE = re.compile(r'^(?:\S+Error: )?Error importing plugin "pytest_heal"')
+# make's failure line at any level: 4.x `make[2]: *** [Makefile:5: unit] Error 1`, 3.81
+# `make: *** [unit] Error 1`; an ignored error (`-` recipe) is no failure
+_MAKE_FAILED = re.compile(r"g?make(?:\[\d+\])?: \*\*\* \[(?:[^\]]*?:\d+: )?([^\]]+)\] Error \d+(?! \(ignored\))")
+
+
+def make_failed_targets(text: str) -> list[str]:
+    """The targets make reports as failed in `text`, in order, each once — the one
+    parser of make's `*** [...] Error` lines (the train keeps them the same way)."""
+    out: list[str] = []
+    for m in _MAKE_FAILED.finditer(text):
+        if m[1] not in out:
+            out.append(m[1])
+    return out
+
+
+def _kept(line: str) -> bool:
+    return bool(_KEEP_LINE.match(line) or _PLUGIN_LINE.match(line) or _MAKE_FAILED.search(line))
+KEEP_LINES = 2000
+
+
+def _abort_file(root: Path) -> Path | None:
+    common = _common(root)
+    if common is None:
+        return None
+    folder = common / "process-suite-abort"
+    try:
+        folder.mkdir(exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=f"{os.getpid()}-", dir=folder)
+        os.close(fd)
+    except OSError:
+        return None
+    return Path(name)
+
+
+def _tee(argv: list[str], cwd: Path, env: dict, out, timeout: float | None = None,
+         keep: list[str] | None = None) -> tuple[int, str, bool]:
+    """Runs argv in its own process group, printing its output as it comes and keeping
+    the last TAIL_BYTES: `(exit, tail, timed out)`. Past `timeout` the whole group is
+    killed and the run is red. The run ends when the command exits: a child left
+    behind holding the output (`./server & pytest; kill %1` with pytest red) gets
+    DRAIN_S to finish writing, then its group is killed — never a silent hang."""
+    import process_git  # noqa: PLC0415
+    kept: list[str] = []
+    size = [0]
+    try:
+        proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors="replace", start_new_session=(os.name != "nt"))
+    except OSError as exc:
+        raise RuntimeError(str(exc)) from exc
+    assert proc.stdout is not None
+    lock = threading.Lock()
+
+    def _read() -> None:
+        with contextlib.suppress(OSError, ValueError):
+            for line in proc.stdout:
+                with lock:
+                    out(line, end="")
+                    if keep is not None and len(keep) < KEEP_LINES \
+                            and _kept(line):
+                        keep.append(line.rstrip("\n"))
+                    kept.append(line)
+                    size[0] += len(line)
+                    while size[0] > TAIL_BYTES and len(kept) > 1:
+                        size[0] -= len(kept.pop(0))
+    reader = threading.Thread(target=_read, daemon=True)
+    reader.start()
+    timed_out = False
+    try:
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            process_git.kill_process_group(proc, grace_s=1.0)
+            rc = proc.wait()
+        reader.join(DRAIN_S)
+        if reader.is_alive():  # a child left behind still holds the output
+            process_git.kill_process_group(proc, grace_s=1.0)
+            reader.join(DRAIN_S)
+            if not reader.is_alive():
+                out(f"flakes: `{' '.join(argv)}` left a process holding its output — killed it")
+    except BaseException:
+        process_git.kill_process_group(proc, grace_s=1.0)
+        raise
+    finally:
+        if not reader.is_alive():
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+    with lock:
+        text = "".join(kept)
+    if timed_out:
+        out(f"flakes: `{' '.join(argv)}` did not finish in {timeout:g} s — killed, red")
+        return 1, text, True
+    return rc, text, False
+
+
+def run_once(root: Path, argv: list[str], *, env: dict, out=print, timeout: float | None = None,
+             cwd: Path | None = None) -> Ran:
+    """One run of `argv` with its own fresh abort marker (A5: read like the train reads
+    it — bounded, no link, only `lane-busy` lines of the run's own lane directory — and
+    always removed) and the host's oom counter read around it. A timed-out run is red
+    for its tests, never an environment abort: the kill is ours."""
+    marker = _abort_file(root)
+    child = {**env}
+    child.pop(SUITE_ABORT_ENV, None)
+    if marker is not None:
+        child[SUITE_ABORT_ENV] = str(marker)
+    lanes = lane_dir(root, env)
+    if lanes is not None:
+        child[LANE_DIR_ENV] = str(lanes)
+    before = oom_counter()
+    start = time.time()
+    lines: tuple[str, ...] = ()
+    keep: list[str] = []
+    try:
+        rc, text, timed_out = _tee(argv, root if cwd is None else cwd, child, out, timeout, keep)
+    finally:
+        if marker is not None:
+            try:
+                lines = abort_lines(marker, lanes)
+            except OSError:
+                lines = ()
+            with contextlib.suppress(OSError):
+                marker.unlink()
+    lanes = "\n".join(k for k in keep if _KEEP_LINE.match(k))
+    failed = rc != 0 and any(_PLUGIN_LINE.match(k) for k in keep)
+    made = tuple(make_failed_targets("\n".join(keep)))
+    if timed_out:
+        return Ran(rc, start, text, None, lines, lanes, failed, made)
+    cause = environment_cause(rc, lines, bool(_KILLED.search(text)), oom_delta(before, oom_counter()))
+    return Ran(rc, start, text, cause, lines, lanes, failed, made)
+
+
+class RunResult(NamedTuple):
+    """The verdict of a certifying run: "green", "red" or "aborted" (exit 75), why,
+    and on a healed green the ids it re-ran and the first run's log. `again`: a red
+    whose retried tests failed once more — a deterministic red, no further retry."""
+    state: str
+    reason: str
+    retried: tuple[str, ...] = ()
+    first_log: str | None = None
+    first_log_error: str | None = None
+    complete: bool = True  # every attempt started clean (`clear_run`): may certify
+    busy: bool = False
+    before_suffix: str | None = ""
+    again: bool = False
+    pending: tuple = ()  # with `record=False`: the ledger lines the caller writes once all is green
+    first_text: str = ""  # with `record=False`: the first run's tail, for the caller's log
+
+
+def _workers_env(workers: int | None, halved: bool) -> dict:
+    if not workers:
+        return {}
+    return {"PROCESS_TEST_WORKERS": str(max(1, workers // 2) if halved else workers)}
+
+
+# --- the narrowed re-run (#490, REPLAN v2) --------------------------------------------------
+# One mechanism for every certifying command: the first run carries the `pytest_heal`
+# plugin, which writes one sidecar per top-level pytest session; a red run whose every
+# failed session may narrow runs the WHOLE command once more, each such session kept to
+# its failed ids (a green one to nothing) and everything else whole. See testing.md,
+# "Healing a red run", and the plan's REPLAN v2.
+
+PLUGIN_DIR = Path(__file__).resolve().parent / "heal_plugin"
+PLUGIN = "pytest_heal"
+PLUGIN_FAILED = 'Error importing plugin "pytest_heal"'
+UNLOADABLE = "process-heal-unloadable"  # in the git common dir: the plugin cannot load here
+UNLOADABLE_S = 30 * 86400
+HEAL_ENV = ("PROCESS_HEAL_DIR", "PROCESS_HEAL_IDS", "PROCESS_HEAL_TOP", "PROCESS_HEAL_NARROW",
+            "PROCESS_HEAL_ATTEMPT", "PROCESS_HEAL_STAGE")
+SIDECAR_BYTES = 4 << 20
+ALLOWED_HOOKS = ("_pytest", "xdist", "pytest_cov", "pytest_heal", "pluggy")
+
+
+def narrow_units(red_ids: list[dict]) -> dict[tuple[str, str], dict]:
+    """`(kind, name)` → entry of every unit opted into the narrowed re-run."""
+    out = {}
+    for e in red_ids or []:
+        if e.get("narrow") is True:
+            kind = "stage" if e.get("stage") else "stack"
+            out[(kind, e.get("stage") or e.get("stack"))] = e
+    return out
+
+
+def new_attempt() -> str:
+    return f"{time.time_ns()}-{os.getpid()}"
+
+
+def heal_folder(root: Path, attempt: str) -> Path | None:
+    import certificate  # noqa: PLC0415
+    folder = certificate._run_folder(root)
+    return None if folder is None else folder / f"heal-{attempt}"
+
+
+def unloadable(root: Path) -> bool:
+    """The plugin failed to load in this repository within UNLOADABLE_S: not injected."""
+    common = _common(root)
+    if common is None:
+        return False
+    try:
+        return time.time() - (common / UNLOADABLE).stat().st_mtime < UNLOADABLE_S
+    except OSError:
+        return False
+
+
+def mark_unloadable(root: Path) -> None:
+    common = _common(root)
+    if common is not None:
+        with contextlib.suppress(OSError):
+            (common / UNLOADABLE).write_text(f"{time.time()}\n", encoding="utf-8")
+
+
+def heal_env(base: dict, folder: Path, phase: str, attempt: str, *, ids: Path | None = None) -> dict:
+    """What a run of an attempt adds to its environment: the plugin appended to the
+    project's `PYTEST_PLUGINS` (never replacing it), its folder first on `PYTHONPATH`,
+    the sidecar folder of this phase, and on the re-run the ids file and
+    `PROCESS_HEAL_NARROW=1` — a recipe may skip what only makes sense on a full run."""
+    plugins = [p for p in (base.get("PYTEST_PLUGINS") or "").split(",") if p.strip()]
+    if PLUGIN not in plugins:
+        plugins.append(PLUGIN)
+    path = [str(PLUGIN_DIR)] + [p for p in (base.get("PYTHONPATH") or "").split(os.pathsep) if p]
+    env = {"PYTEST_PLUGINS": ",".join(plugins), "PYTHONPATH": os.pathsep.join(path),
+           "PROCESS_HEAL_DIR": str(folder / phase), "PROCESS_HEAL_ATTEMPT": attempt}
+    if ids is not None:
+        env.update({"PROCESS_HEAL_IDS": str(ids), "PROCESS_HEAL_NARROW": "1"})
+    return env
+
+
+def clean_env(env: dict) -> dict:
+    """`env` without any heal variable it inherited (a nested run, an outer attempt)."""
+    return {k: v for k, v in env.items() if k not in HEAL_ENV}
+
+
+def plugin_unloaded(ran_failed: bool, folder: Path | None) -> bool:
+    """S1 (R-A3): the plugin failed to load — the run is red, pytest's own line starts a
+    line, and no pytest session of the first run claimed a place (`first/` has no claim).
+    A test that merely prints the message never counts."""
+    if not ran_failed or folder is None:
+        return False
+    try:
+        return not any(n.endswith(".claim") for n in os.listdir(folder / "first"))
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def read_sidecars(folder: Path, attempt: str, since: float) -> tuple[list[dict | None], str | None]:
+    """The sidecars of one phase, by place: `(sessions, why unusable)`. A place that
+    was claimed and never written is None (the session did not end: incomplete)."""
+    import certificate  # noqa: PLC0415
+    try:
+        names = sorted(os.listdir(folder))
+    except FileNotFoundError:
+        return [], None
+    except OSError as exc:
+        return [], f"the sidecars cannot be listed ({exc})"
+    claims = sorted(int(n[:-6]) for n in names if n.endswith(".claim") and n[:-6].isdigit())
+    if claims != list(range(len(claims))):
+        return [], "the sessions' places are not contiguous"
+    out: list[dict | None] = []
+    for n in claims:
+        path = folder / f"{n:04d}.json"
+        try:
+            raw = _read_bounded(path, since - certificate.FRESH_SLACK_S, limit=SIDECAR_BYTES)
+        except Unread as exc:
+            if str(exc) == "missing":
+                out.append(None)
+                continue
+            return [], f"sidecar {n}: {exc}"
+        try:
+            rec = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return [], f"sidecar {n} is not JSON"
+        if not isinstance(rec, dict) or rec.get("n") != n or rec.get("attempt") != attempt:
+            return [], f"sidecar {n} belongs to another attempt"
+        out.append(rec)
+    return out, None
+
+
+def _fresh(mark, start: float) -> bool:
+    import certificate  # noqa: PLC0415
+    return mark is not None and mark[3] >= start - certificate.FRESH_SLACK_S
+
+
+def attribute(rec: dict, markers: dict) -> str | None:
+    """The stage a session ran in: its `PROCESS_HEAL_STAGE`, else the one stage window
+    `[start, end + 1 s)` holding it while no other window overlaps that one; None
+    (it runs whole) when that is not one stage."""
+    named = rec.get("stage")
+    if isinstance(named, str) and named in markers:
+        return named
+    s, e = rec.get("start"), rec.get("end")
+    if not isinstance(s, (int, float)) or not isinstance(e, (int, float)):
+        return None
+    holding = [st for st, m in markers.items() if m[0] <= s and e < m[1] + 1.0]
+    if len(holding) != 1:
+        return None
+    m = markers[holding[0]]
+    overlap = [st for st, o in markers.items() if st != holding[0] and o[0] < m[1] + 1.0 and m[0] < o[1] + 1.0]
+    return None if overlap else holding[0]
+
+
+def _unstable(params: list) -> bool:
+    return len(params) != 1 or not isinstance(params[0], str) or " at 0x" in params[0]
+
+
+def session_problem(rec: dict | None, recent: set[str]) -> str | None:
+    """Why a first-run session cannot narrow (it then runs whole), or None. The tool's
+    proof, no project assertion: complete, counts that agree, call failures only, no
+    hook that may change the exit, stable parameters, no repeat heal."""
+    if rec is None:
+        return "it did not end"
+    items, phases, failed = rec.get("items") or [], rec.get("phases") or {}, rec.get("failed") or []
+    if not items:
+        return "it collected nothing"
+    if rec.get("interrupted") or rec.get("nodes_down") or rec.get("shouldfail") or rec.get("shouldstop"):
+        return "it stopped early"
+    if rec.get("collect_errors"):
+        return "a collection error"
+    unreported = [i for i in items if "call" not in phases.get(i, {})
+                  and phases.get(i, {}).get("setup") not in ("failed", "skipped")]
+    if unreported:
+        return f"{len(unreported)} item(s) without a report"
+    if not (rec.get("testsfailed") == rec.get("testsfailed_reports") == len(failed)):
+        return "the failure count is not its failed tests (a session-level verdict: coverage, a plugin)"
+    if any(v == "failed" for i in failed for w, v in phases.get(i, {}).items() if w != "call"):
+        return "a setup or teardown error"
+    if rec.get("foreign_hooks"):
+        return f"a hook may change its exit ({', '.join(rec['foreign_hooks'][:3])})"
+    if rec.get("exit") not in ((1,) if failed else (0,)):
+        return f"exit {rec.get('exit')} with {len(failed)} failed test(s)"
+    params = rec.get("params") or {}
+    if any(i in params and _unstable(params[i]) for i in failed):
+        return "a failed test's parameters are not stable"
+    if any(i in recent for i in failed):
+        return "a failed test was healed within the last days — its session runs whole"
+    return None
+
+
+class NarrowPlan(NamedTuple):
+    """Whether the narrowed re-run may run (`no` None), and how: per first-run place
+    the ids to keep (None: whole), the retried ids, the red units, their lanes."""
+    no: str | None
+    first: list
+    keep: list
+    retried: list[str]
+    red: list[str]
+    lanes: dict
+    unit_of: dict = {}
+    stages: tuple = ()  # the first run's stages: the re-run must run each again (N-B1)
+
+
+def recent_heals(root: Path, now: float | None = None) -> set[str]:
+    now = time.time() if now is None else now
+    since = now - FLAKY_DAYS * 86400
+    return {e["id"] for e in ledger(root) if e.get("event") == "healed" and isinstance(e.get("id"), str)
+            and isinstance(e.get("t"), (int, float)) and e["t"] >= since}
+
+
+def plan_narrow(root: Path, red_ids: list[dict], *, folder: Path, attempt: str, start: float,
+                before_tree: str | None, complete: bool, unit: tuple[str, str] | None = None,
+                budget: int = RETRY_MAX_IDS, make_failed: tuple[str, ...] | list[str] = ()) -> NarrowPlan:
+    """Rule of the heal for a run that was red in `root` from `start`: the attempt
+    started clean on the tree it ends on; every red unit is opted in (`narrow`); every
+    first-run session with a failure may narrow; 1..`budget` failed ids run-wide.
+    `unit` is a test_select stack step `("stack", name)` (all its sessions are its);
+    None is the merge suite, whose sessions find their stage by its markers."""
+    import certificate  # noqa: PLC0415
+    opted = narrow_units(red_ids)
+
+    def no(why: str) -> NarrowPlan:
+        return NarrowPlan(why, [], [], [], [], {}, {})
+    if not complete:
+        return no("a marker of an earlier run could not be removed")
+    if before_tree is None or certificate.evidence_tree(root) != before_tree or certificate.clean_tree_problem(root):
+        return no("the tree changed during the run")
+    if certificate.noop_problem():
+        return no(certificate.noop_problem())
+    first, why = read_sidecars(folder / "first", attempt, start)
+    if why:
+        return no(why)
+    if not first:
+        return no("no pytest session wrote a sidecar (no pytest, or the plugin did not load)")
+    if unit is None:
+        markers = certificate.stage_markers(root)
+        stages = certificate.run_stages(root)
+        if markers is None or not stages:
+            return no("the run wrote no stages")
+        fresh = {s: m for s, m in markers.items() if _fresh(m, start)}
+        red = [s for s in stages if s in fresh and fresh[s][2] != 0]
+        if not red:
+            return no("no stage marker is red")
+        closed = [s for s in red if ("stage", s) not in opted]
+        if closed:
+            return no(f"the red stage {closed[0]} is not opted in (red_ids: narrow)")
+        # R-A2: make names every target that failed; one that is no red opted-in stage (a
+        # file target, a check outside the stages, a sub-make parent) may hide a red the
+        # whole re-run cannot see again (a stale file target)
+        foreign = [t for t in make_failed if t not in red]
+        if foreign:
+            return no(f"make reports the target {foreign[0]} failed, which is no red opted-in stage")
+        units = [attribute(r, fresh) if r else None for r in first]
+        stages = tuple(stages)
+        lanes = {}
+    else:
+        if unit not in opted:
+            return no(f"the {unit[0]} {unit[1]} is not opted in (red_ids: narrow)")
+        red = [unit[1]]
+        units = [unit[1]] * len(first)
+        lanes = {}
+        stages = ()
+    keys = [json.dumps(r.get("key")) if r else None for r in first]
+    recent = recent_heals(root)
+    keep: list = []
+    retried: list[str] = []
+    unit_of: dict[str, str] = {}
+    for n, rec in enumerate(first):
+        failed = list((rec or {}).get("failed") or [])
+        problem = session_problem(rec, recent)
+        if problem is None and keys.count(keys[n]) > 1:
+            problem = "its key is not unique in the run"
+        if problem is None and (unit is None and ("stage", units[n]) not in opted):
+            problem = "it belongs to no opted-in stage"
+        if problem is not None:
+            if failed or rec is None or (rec.get("exit") not in (0, None)):
+                return no(f"pytest session {n}: {problem}")
+            keep.append(None)  # a green session that cannot narrow: whole
+            continue
+        if failed and unit is None and units[n] not in red:
+            return no(f"pytest session {n} failed outside a red stage")
+        keep.append(failed)
+        retried.extend(failed)
+        unit_of.update({i: units[n] for i in failed})
+        # N-M1: every unit that narrows — red, or green and asked for nothing — binds its lane
+        kind = "stack" if unit is not None else "stage"
+        lanes[units[n]] = opted[(kind, units[n])].get("lane")
+    if not retried:
+        return no("the sidecars name no failed test (the red is not pytest's)")
+    if not within_budget(len(retried), budget):
+        return no(f"{len(retried)} failed tests — over the budget of {budget}")
+    for s in red:  # a red unit binds its lane even where its sessions narrowed elsewhere
+        lanes.setdefault(s, opted[("stack" if unit is not None else "stage", s)].get("lane"))
+    return NarrowPlan(None, first, keep, retried, red, lanes, unit_of, stages)
+
+
+def write_ids(folder: Path, plan: NarrowPlan) -> Path:
+    ids = folder / "ids.json"
+    data = {"sessions": [{"key": (r or {}).get("key"), "ids": k} for r, k in zip(plan.first, plan.keep)]}
+    ids.write_text(json.dumps(data), encoding="utf-8")
+    return ids
+
+
+def rerun_proves(plan: NarrowPlan, again: list) -> tuple[str | None, bool]:
+    """`(why the re-run is no positive evidence, a retried test failed again)`. Every
+    first-run place reappears with its key and exactly the asked items, every phase of
+    every kept item passed with the same parameters, no failure, no collection error,
+    exit 0; a session beyond the first run's ran whole and green."""
+    if len(again) < len(plan.first):
+        return f"the re-run had {len(again)} pytest session(s), the first run {len(plan.first)}", False
+    failed_again = False
+    for n, rec in enumerate(again):
+        if rec is None:
+            return f"re-run session {n} did not end", False
+        if any(i in plan.retried for i in rec.get("failed") or []):
+            failed_again = True
+    if failed_again:
+        return "a retried test failed again", True
+    for n, rec in enumerate(again):
+        want = plan.keep[n] if n < len(plan.first) else None
+        if n < len(plan.first) and rec.get("key") != plan.first[n].get("key"):
+            return f"re-run session {n} is another pytest command", False
+        if n < len(plan.first) and not rec.get("known"):
+            return f"re-run session {n} did not find its selection", False
+        if rec.get("select") != want:
+            return f"re-run session {n} kept another selection", False
+        if want is not None and sorted(rec.get("items") or []) != sorted(want):
+            return f"re-run session {n} ran other items than asked", False
+        if rec.get("exit") != 0 or rec.get("failed") or rec.get("testsfailed") or rec.get("collect_errors") \
+                or rec.get("interrupted") or rec.get("nodes_down"):
+            return f"re-run session {n} is not green", False
+        phases = rec.get("phases") or {}
+        for i in (want or []):
+            ph = phases.get(i, {})
+            if [ph.get(w) for w in ("setup", "call", "teardown")] != ["passed"] * 3:
+                return f"{i} did not pass in the re-run ({ph or 'no report'})", False
+            first_params = (plan.first[n].get("params") or {}).get(i)
+            if first_params is not None and (rec.get("params") or {}).get(i) != first_params:
+                return f"{i} ran with other parameters", False
+        if want is None and n < len(plan.first):
+            items = rec.get("items") or []
+            missing = [i for i in items if "call" not in phases.get(i, {})
+                       and phases.get(i, {}).get("setup") != "skipped"]
+            if missing:
+                return f"re-run session {n} left {len(missing)} item(s) without a report", False
+    return None, False
+
+
+def save_markers(root: Path, dest: Path) -> bool:
+    """The first run's `stages` and `*.time`, kept to put back after a rejection."""
+    import certificate  # noqa: PLC0415
+    folder = certificate._run_folder(root)
+    if folder is None:
+        return False
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        for f in [folder / "stages", *folder.glob("*.time")]:
+            if f.is_file() and not f.is_symlink():
+                shutil.copy2(f, dest / f.name)
+    except OSError:
+        return False
+    return True
+
+
+def restore_markers(root: Path, src: Path, keep: str) -> bool:
+    """After a rejected re-run (Neon B2): the re-run's markers go, the first run's come
+    back — a later `--retry` reads the first run, never a rejected green."""
+    import certificate  # noqa: PLC0415
+    folder = certificate._run_folder(root)
+    ok = certificate.clear_run(root, keep=keep)
+    if folder is None:
+        return False
+    try:
+        for f in src.iterdir():
+            shutil.copy2(f, folder / f.name)
+    except OSError:
+        return False
+    return ok
+
+
+def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict], run: str,
+                   before_tree: str | None, workers: int | None = None, heal: bool = True,
+                   host_lanes=frozenset(), certify: bool = True, out=print,
+                   timeout: float | None = None, cwd: Path | None = None,
+                   unit: tuple[str, str] | None = None, budget: int = RETRY_MAX_IDS,
+                   record_heal: bool = True) -> RunResult:
+    """A certifying run with the one retry rule (#490): attempts bound to their start
+    (`clear_run` first, A3), an environment abort repeated once on memory (workers
+    halved) and otherwise 75, and — when the narrowed re-run may run — the whole
+    command once more with the failed pytest sessions narrowed. Green only on positive
+    evidence; the ledger and `retried` only after a green verdict."""
+    import certificate  # noqa: PLC0415
+    env = clean_env(env)
+    narrowing = heal and bool(narrow_units(red_ids)) and not unloadable(root)
+    memory_repeat = False
+    attempt, folder = "", None
+    while True:
+        attempt = new_attempt()
+        folder = heal_folder(root, attempt) if narrowing else None
+        complete = certificate.clear_run(root, keep=folder.name if folder else None)
+        suffix0 = certificate.lane_suffix(root)
+        extra = heal_env(env, folder, "first", attempt) if folder else {}
+        first = run_once(root, argv, env={**env, **_workers_env(workers, memory_repeat), **extra}, out=out,
+                         timeout=timeout, cwd=cwd)
+        if plugin_unloaded(first.plugin_failed, folder):
+            out("flakes: the pytest_heal plugin cannot load here (the recipe sets its own PYTHONPATH?) — "
+                "the run once more without it; no narrowed re-run in this repository for 30 days")
+            mark_unloadable(root)
+            narrowing = False
+            continue
+        if first.rc == 0:
+            return RunResult("green", "exit 0", complete=complete, before_suffix=suffix0)
+        if first.cause in ("memory-exit", "memory-host") and not memory_repeat:
+            out(f"flakes: the run was killed for memory ({first.cause}) — once more"
+                + (" with half the workers" if workers else ""))
+            memory_repeat = True
+            continue
+        if first.cause:
+            why = MEMORY_ABORT if first.cause.startswith("memory") else \
+                f"environment: the run aborted ({(first.abort or ('exit 75',))[0]})"
+            return RunResult("aborted", why, complete=False)
+        break
+    if folder is None:
+        return RunResult("red", f"exit {first.rc}", complete=complete)
+    plan = plan_narrow(root, red_ids, folder=folder, attempt=attempt, start=first.start, before_tree=before_tree,
+                       complete=complete, unit=unit, budget=budget, make_failed=first.make_failed)
+    if plan.no:
+        out(f"flakes: no narrowed re-run — {plan.no}")
+        return RunResult("red", f"exit {first.rc}; {plan.no}", complete=complete)
+    out(f"flakes: {len(plan.retried)} failed test(s) in {', '.join(plan.red)}: {', '.join(plan.retried)} — "
+        "the run once more, those tests only where pytest may narrow")
+    saved = save_markers(root, folder / "markers")
+    try:
+        ids = write_ids(folder, plan)
+    except OSError as exc:
+        return RunResult("red", f"exit {first.rc}; the ids file cannot be written ({exc})", complete=complete)
+    if not saved:  # N-M4: the first run's markers are still in place — never cleared for a backup
+        return RunResult("red", f"exit {first.rc}; the first run's markers cannot be set aside", complete=complete)
+    if not certificate.clear_run(root, keep=folder.name):
+        restore_markers(root, folder / "markers", folder.name)
+        return RunResult("red", f"exit {first.rc}; the first run's markers cannot be set aside", complete=complete)
+    suffix1 = certificate.lane_suffix(root)
+    again = run_once(root, argv, env={**env, **_workers_env(workers, memory_repeat),
+                                      **heal_env(env, folder, "rerun", attempt, ids=ids)},
+                     out=out, timeout=timeout, cwd=cwd)
+    rejected = None
+    failed_again = False
+    if again.cause:
+        restore_markers(root, folder / "markers", folder.name)
+        return RunResult("aborted", MEMORY_ABORT if again.cause.startswith("memory") else
+                         f"environment: the re-run aborted ({again.cause})", complete=False)
+    if again.rc != 0:
+        rejected = f"the re-run is red (exit {again.rc})"
+    sidecars, why = read_sidecars(folder / "rerun", attempt, again.start)
+    if why:
+        rejected = rejected or why
+    else:
+        proof, failed_again = rerun_proves(plan, sidecars)
+        rejected = proof if failed_again else (rejected or proof)
+    if rejected is None and (certificate.evidence_tree(root) != before_tree or certificate.clean_tree_problem(root)):
+        rejected = "the tree changed during the re-run"
+    if rejected is None and unit is None and not certificate.healed_complete(root, again.start):
+        rejected = "not every stage has a fresh green marker"
+    if rejected is None and unit is None:
+        dropped = [st for st in plan.stages if st not in (certificate.run_stages(root) or [])]
+        if dropped:
+            rejected = f"the re-run dropped the stage {dropped[0]} of the first run"
+    busy: dict[str, bool] = {}
+    if rejected is None:
+        for name, lane in plan.lanes.items():
+            why, busy[name] = lane_binding(lane, host_lanes, first.lanes, again.lanes,
+                                           [suffix0, suffix1, certificate.lane_suffix(root)])
+            if why:
+                rejected = f"{name}: {why}"
+                break
+    if rejected:
+        restore_markers(root, folder / "markers", folder.name)
+        out(f"flakes: the narrowed re-run does not heal — {rejected}")
+        return RunResult("red", f"exit {first.rc}; {rejected}", complete=complete, again=failed_again)
+    tree = certificate.evidence_tree(root)
+    entries = [{"event": "healed", "id": tid, "unit": plan.unit_of.get(tid), "tree": tree, "run": run,
+                "certify": certify, "narrowed": True,
+                **({"busy_window": True} if busy.get(plan.unit_of.get(tid)) else {})} for tid in plan.retried]
+    if not record_heal:  # the caller records once every step is green (N-M2)
+        return RunResult("green", "healed", tuple(plan.retried), complete=complete, busy=any(busy.values()),
+                         before_suffix=suffix0, pending=tuple(entries), first_text=first.text)
+    if not record(root, entries):  # a heal nobody can count is no heal (refute hardening)
+        restore_markers(root, folder / "markers", folder.name)
+        out("flakes: the narrowed re-run is green, but the flake ledger cannot be written — red")
+        return RunResult("red", f"exit {first.rc}; the flake ledger cannot be written", complete=complete)
+    for tid in plan.retried:
+        out(f"flakes: {tid} — {FLAKY_SAYS}")
+    log, log_error = certificate.store_log(root, attempt, first.text) if certify else (None, None)
+    return RunResult("green", "healed", tuple(plan.retried), log, log_error, complete=complete,
+                     busy=any(busy.values()), before_suffix=suffix0)

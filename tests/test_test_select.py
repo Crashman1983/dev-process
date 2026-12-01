@@ -221,7 +221,7 @@ def test_red_stops_and_a_runner_past_its_time_is_red_and_frees_the_lane(repo, tm
     _config(repo, runner=[sys.executable, "-c", "import time; time.sleep(5)", "{paths}"], timeout=0.5)
     _change(repo, "backend/tests/api/test_api.py")
     r = _sel(repo, "run", env=env)
-    assert r.returncode == 1 and "exceeded" in r.stderr, r.stderr
+    assert r.returncode == 1 and "did not finish in" in r.stdout and "red — backend" in r.stderr, r.stdout + r.stderr
     status = subprocess.run([sys.executable, "scripts/process/lane.py", "status"], cwd=repo, capture_output=True,
                             text=True, env={**os.environ, **env, "PYTHONDONTWRITEBYTECODE": "1"}).stdout
     assert "scoped: free" in status, status
@@ -647,3 +647,195 @@ def test_in_stack_prose_does_not_escalate_to_full(repo):
 
 
 
+
+
+# --- v2.117 (#490): narrow red_ids entries and test_workers ----------------------
+
+def test_legacy_stage_less_red_ids_entry_stays_unchanged():
+    # the exact v2.88 form: no stage, rootdir defaulting to "." — measure-only, as before
+    tc = _testing_config()
+    got = tc.parse({"red_ids": [{"lastfailed": ".pytest_cache/v/cache/lastfailed"}]})["red_ids"]
+    assert got == [{"lastfailed": ".pytest_cache/v/cache/lastfailed", "rootdir": ".", "stage": None}]
+
+
+def test_narrow_red_ids_entries_parse():
+    tc = _testing_config()
+    cfg = tc.parse({
+        "stacks": {"backend": BACKEND},
+        "lanes": {"scoped": {}, "full": {}, "testlane": {}},
+        "red_ids": [
+            {"stage": "boundary", "narrow": True, "lane": "testlane"},
+            {"stack": "backend", "narrow": True, "rootdir": "backend"},
+            {"lastfailed": ".pytest_cache/v/cache/lastfailed", "stage": "boundary"},
+        ]})
+    stage, stack, legacy = cfg["red_ids"]
+    assert stage == {"lastfailed": None, "rootdir": ".", "stage": "boundary", "stack": None,
+                     "lane": "testlane", "narrow": True}
+    assert stack["stack"] == "backend" and stack["narrow"] is True and stack["rootdir"] == "backend"
+    assert legacy == {"lastfailed": ".pytest_cache/v/cache/lastfailed", "rootdir": ".", "stage": "boundary"}
+
+
+@pytest.mark.parametrize("entry, says", [
+    ({"stage": "a", "stack": "backend", "narrow": True}, r"stage or stack"),
+    ({"narrow": True}, r"stage or stack"),
+    ({"stage": "a", "narrow": False}, r"narrow"),
+    ({"stage": "a", "narrow": "yes"}, r"narrow"),
+    ({"stack": "backend", "lane": "scoped"}, r"narrow"),
+    ({"stack": "nope", "narrow": True}, r"stack.*nope"),
+    ({"stage": "a", "narrow": True, "lane": "nope"}, r"lane.*nope"),
+    ({"stage": "../x", "narrow": True}, r"stage must be one name"),   # M5: the name lands in a path
+    ({"stage": "a/b", "narrow": True}, r"stage must be one name"),
+    ({"stage": "a", "junit": "j.xml", "narrow": True}, r"unknown key"),  # the dropped JUnit form
+    ({"stage": "a", "retry": ["make", "a"], "narrow": True}, r"unknown key"),
+    ({"lastfailed": "x", "stack": "backend"}, r"narrow"),
+])
+def test_a_malformed_narrow_red_ids_entry_is_refused(entry, says):
+    tc = _testing_config()
+    with pytest.raises(tc.ConfigError, match=says):
+        tc.parse({"stacks": {"backend": BACKEND}, "red_ids": [entry]})
+
+
+def test_a_unit_is_opted_in_once_and_a_lastfailed_path_belongs_to_one_entry():
+    tc = _testing_config()
+    with pytest.raises(tc.ConfigError, match=r"red_ids\[1\].*red_ids\[0\]"):
+        tc.parse({"red_ids": [{"stage": "a", "narrow": True}, {"stage": "a", "narrow": True}]})
+    with pytest.raises(tc.ConfigError, match=r"red_ids\[1\].*red_ids\[0\]"):
+        tc.parse({"red_ids": [{"lastfailed": "r/x"}, {"stage": "a", "narrow": True, "lastfailed": "r/x"}]})
+
+
+def test_test_workers_is_an_optional_positive_integer():
+    tc = _testing_config()
+    assert tc.parse({})["test_workers"] is None
+    assert tc.parse({"test_workers": 6})["test_workers"] == 6
+    for bad in (0, -1, 1.5, True, "6"):
+        with pytest.raises(tc.ConfigError, match="test_workers"):
+            tc.parse({"test_workers": bad})
+
+
+def _sel_module():
+    import importlib
+    sys.path.insert(0, str(PROC))
+    return importlib.import_module("test_select")
+
+
+def test_push_evidence_carries_the_lane_suffix(tmp_path, monkeypatch):
+    # A1 (#490): a remote lane's host is part of the push evidence, writer and reader alike
+    s = _sel_module()
+    cfg = {"stacks": [{"name": "backend"}]}
+    assert s.push_evidence(cfg) == json.dumps(cfg["stacks"], sort_keys=True)  # no root: as before
+    monkeypatch.setattr(s.certificate, "lane_suffix", lambda root: "\nlanes=t@vm:1")
+    assert s.push_evidence(cfg, tmp_path).endswith("\nlanes=t@vm:1")
+    monkeypatch.setattr(s.certificate, "lane_suffix", lambda root: None)
+    assert s.push_evidence(cfg, tmp_path) is None
+
+
+# --- v2.117 (#490): a red stack step heals through the one retry rule -------------------
+
+_FLAKY_RUNNER = """
+import os, sys
+if os.environ.get("KILL"):
+    os.kill(os.getpid(), 9)
+os.execv(sys.executable, [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", os.environ["UT"]])
+"""
+_FLAKY_TESTS = """
+import os
+from pathlib import Path
+STATE = Path(os.environ["HEAL_STATE"])
+def _once(name):
+    p = STATE / name
+    if p.exists():
+        p.unlink()
+        return True
+    return False
+def test_a(): pass
+def test_b(): assert not _once("FLAKE"), "flaky"
+def test_c(): assert not (STATE / "RED").exists(), "real defect"
+""" + "".join(f"def test_m{i}(): assert not (STATE / 'MANY').exists()\n" for i in range(6))
+_FLAKY_ID = "test_unit.py::test_b"
+
+
+def _flaky_stack(repo, tmp_path, *, entry=True, state=("FLAKE",)):
+    _write(repo, "backend/run.py", _FLAKY_RUNNER)
+    stack = {**BACKEND, "runner": [sys.executable, "run.py", "{paths}"], "full": [sys.executable, "run.py"]}
+    cfg = {"stacks": {"backend": stack}}
+    if entry:
+        cfg["red_ids"] = [{"stack": "backend", "narrow": True}]
+    _write(repo, "docs/process/testing.local.json", json.dumps(cfg))
+    _change(repo, "backend/tests/api/test_api.py")
+    ut = tmp_path / "ut"
+    ut.mkdir()
+    (ut / "test_unit.py").write_text(_FLAKY_TESTS)
+    heal = tmp_path / "heal-state"
+    heal.mkdir()
+    for name in state:
+        (heal / name).write_text("x")
+    return {"UT": str(ut / "test_unit.py"), "HEAL_STATE": str(heal), "PYTEST_ADDOPTS": "", "PYTHONPATH": "",
+            "PYTEST_PLUGINS": ""}
+
+
+def test_a_flaky_stack_step_heals_and_certifies_with_retried(repo, tmp_path):
+    env = _flaky_stack(repo, tmp_path)
+    r = _sel(repo, "run", "--certify", env=env)
+    assert r.returncode == 0 and "push certificate written" in r.stdout, r.stdout + r.stderr
+    assert "flaky — a defect" in r.stdout
+    common = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    (line,) = (common / "process-flakes.jsonl").read_text().splitlines()
+    assert json.loads(line)["run"] == "test_select" and json.loads(line)["certify"] is True
+    assert json.loads(line)["unit"] == "backend"
+    rec = json.loads(next((common / "process-certificates/push").iterdir()).read_text())
+    assert [i.rsplit("/", 1)[-1] for i in rec["retried"]] == [_FLAKY_ID] and rec["first_log"], rec
+
+
+def test_the_hook_path_heals_without_certifying(repo, tmp_path):
+    env = _flaky_stack(repo, tmp_path)
+    r = _sel(repo, "run", env=env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    common = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    assert json.loads((common / "process-flakes.jsonl").read_text())["certify"] is False
+
+
+def test_a_stack_step_without_a_narrow_entry_stays_red(repo, tmp_path):
+    env = _flaky_stack(repo, tmp_path, entry=False)
+    r = _sel(repo, "run", env=env)
+    assert r.returncode == 1 and "red — backend" in r.stderr, r.stdout + r.stderr
+    assert "flakes:" not in r.stdout
+
+
+def test_a_stack_step_failing_again_stays_red(repo, tmp_path):
+    env = _flaky_stack(repo, tmp_path, state=("RED",))
+    r = _sel(repo, "run", env=env)
+    assert r.returncode == 1 and "failed again" in r.stdout, r.stdout + r.stderr
+
+
+def test_a_stack_step_over_the_budget_stays_red(repo, tmp_path):
+    env = _flaky_stack(repo, tmp_path, state=("MANY",))
+    r = _sel(repo, "run", env=env)
+    assert r.returncode == 1 and "over the budget" in r.stdout, r.stdout + r.stderr
+
+
+def test_a_stack_step_killed_twice_for_memory_exits_75(repo, tmp_path):
+    env = _flaky_stack(repo, tmp_path)
+    r = _sel(repo, "run", env={**env, "KILL": "1"})
+    assert r.returncode == 75 and "killed (memory)" in r.stderr, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("second", ["red", "green"])
+def test_the_ledger_is_written_only_once_every_step_is_green(repo, tmp_path, monkeypatch, second):
+    # N-M2 ("records last"): step 1 heals, step 2 is red — no ledger line, no first-run log
+    env = _flaky_stack(repo, tmp_path)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.chdir(repo)
+    s = _sel_module()
+    cfg = {"red_ids": [{"stack": "backend", "narrow": True, "stage": None, "lane": None, "lastfailed": None,
+                        "rootdir": "."}], "test_workers": None}
+    tail = [sys.executable, "-c", "raise SystemExit(1)" if second == "red" else "pass"]
+    work = [([sys.executable, "run.py"], "backend", 60.0, "backend full", "backend"),
+            (tail, ".", 60.0, "other full", "other")]
+    got = s._run_work(repo, cfg, work, klass="branch", certify=True, before=s.certificate.evidence_tree(repo))
+    common = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    if second == "red":
+        assert got == 1 and not (common / "process-flakes.jsonl").exists()
+    else:
+        assert got.state == "green" and len(got.retried) == 1 and got.first_log, got
+        assert len((common / "process-flakes.jsonl").read_text().splitlines()) == 1

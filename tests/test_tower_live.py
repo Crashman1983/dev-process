@@ -565,3 +565,13 @@ def test_remote_blobs_are_bounded_like_local_plans(tower, monkeypatch):
     got = t._read_blobs(out, [big, *small])
     assert len(got[big]) == t.MAX_PLAN_BYTES
     assert [got[o] for o in small] == ["p0", "p1", "p2"]
+
+
+def test_shipped_sources_are_plan_a_producers_and_load(tower):
+    """v2.117 merge (A→B): the registry ships A's two producers, and each loads
+    and answers on a fresh project without a `local-findings-error`."""
+    out, t = tower
+    assert ("tmp_scan", "findings", 600, 5.0) in t.FINDING_SOURCES
+    assert ("flakes", "flaky_findings", 300, 2.0) in t.FINDING_SOURCES
+    got = t.source_findings(out)
+    assert not [f for f in got if f["kind"] == "local-findings-error"], got

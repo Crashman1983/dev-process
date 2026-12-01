@@ -492,6 +492,15 @@ lane status are the slow sections: `tower.build(..., slow=False)` leaves
 them out and `tower.slow_sections()` returns them, so the LAN view refreshes
 them on their own clock; the CLI default runs everything.
 
+**Template producers (#490, #493).** Beside the project's checks the tower
+reads two of its own, both registered in `FINDING_SOURCES`: `tmp_scan.py` — `leftover-tmp` (high when the leftover
+is in RAM, low on disk: the user's unused temp copies ≥ 100 MB, untouched
+6 h; `tidy.py --tmp` lists them, `--tmp --yes` removes the provably unused)
+and `tmp-in-ram` (medium: the temp dir or a checkout of the project on a
+tmpfs) — and `flakes.py` — `flaky` (high: a test healed three times in 14
+days; testing.md, "Healing a red run"). Their findings may carry `paths`,
+`bytes`, `ram` and `test_id`.
+
 ## Channel and restart
 
 The resolved policy's `decision_channel` carries worker instructions and

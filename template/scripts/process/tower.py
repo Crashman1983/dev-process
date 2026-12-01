@@ -1696,7 +1696,10 @@ def _valid_finding(f: object) -> bool:
 # row it belongs to), `paths`, `bytes`, `ram`, `test_id`, `age_seconds`, `complete`.
 # A source that is registered but absent, raises, returns junk, or overruns its timeout
 # costs a `local-findings-error` naming it — never the table, never silence.
-FINDING_SOURCES: tuple[tuple[str, str, int, float], ...] = ()
+FINDING_SOURCES: tuple[tuple[str, str, int, float], ...] = (
+    ("tmp_scan", "findings", 600, 5.0),  # plan A #493: leftover-tmp, tmp-in-ram
+    ("flakes", "flaky_findings", 300, 2.0),  # plan A #490: flaky
+)
 
 _SOURCE_STATE: dict[tuple[str, str, str], dict] = {}  # (root, module, function) -> {"at", "result", "running_since", "skipped"}
 _SOURCE_LOCK = threading.Lock()

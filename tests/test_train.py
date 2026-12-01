@@ -805,6 +805,19 @@ _SUITE_TABLE = [
      "a run aborted: exit 75 (EX_TEMPFAIL), the suite refused to run", None, ()),
     ("exit 75 under make without a marker", "make -k test", 2, ["make: *** [Makefile:2: test] Error 75"],
      "0", "red", "defined target", None, ()),
+    # v2.117 (#490): a memory kill is the environment, never a red test
+    ("rc 137 at the top", "make test", 137, [], "0", "aborted", "killed (memory)", None, ()),
+    ("rc -9 at the top", "./run-tests", -9, [], "0", "aborted", "killed (memory)", None, ()),
+    ("a make line Error 137", "make test", 2, ["make: *** [Makefile:2: test] Error 137"], "0", "aborted",
+     "killed (memory)", None, ()),
+    ("a make line Killed", "make test", 2, ["make: *** [Makefile:2: test] Killed"], "0", "aborted",
+     "killed (memory)", None, ()),
+    ("a sub-make line Killed (m3)", "make test", 2, ["make[2]: *** [Makefile:5: unit] Killed",
+                                                     "make: *** [Makefile:2: test] Error 2"], "0", "aborted",
+     "killed (memory)", None, ()),
+    ("a marker beats a memory kill", "make test", 137, [], "0", "aborted", "a run aborted: watchdog", None,
+     ("watchdog t::x",)),
+    ("rc 0 with a marker line stays green", "make test", 0, [], "0", "green", "exit 0", None, ("watchdog t::x",)),
 ]
 _SUITE_TABLE = [(*r, *(None, ())[len(r) - 7:]) for r in _SUITE_TABLE]
 
@@ -822,12 +835,27 @@ def test_suite_decide_table(_train_mod, case, cmd, rc, output, level, state, wor
     assert (got, words in reason) == (state, True), (case, got, reason)
 
 
+@pytest.mark.parametrize("rc, abort, delta, state, cause", [
+    (1, (), 1, "aborted", "memory-host"),          # the host's counter rose during a red run
+    (75, (), 1, "aborted", "tempfail"),            # a deliberate refusal wins over a coincidental rise
+    (1, ("lane-busy full",), 1, "aborted", "marker"),
+    (137, (), 0, "aborted", "memory-exit"),
+    (0, (), 1, "green", None),                     # a completed run measured its tests
+    (1, (), 0, "red", None),
+])
+def test_the_memory_rows_and_their_causes(_train_mod, rc, abort, delta, state, cause):
+    facts = _train_mod.read_facts("make test", rc, [], "0", None, abort=abort, oom_delta=delta)
+    assert _train_mod.decide(facts)[0] == state
+    assert _train_mod.abort_cause(facts) == cause
+
+
 def test_every_row_of_decide_has_a_table_case(_train_mod):
     # a row added to decide() without a case in the table fails here
     import inspect
     reasons = re.findall(r'return "\w+", f?"([^"{]+)', inspect.getsource(_train_mod.decide))
     reached = {_train_mod.decide(_train_mod.read_facts(c, rc, o, lv, None if p is None else p.__contains__, abort=a))[1]
                for _n, c, rc, o, lv, _s, _w, p, a in _SUITE_TABLE}
+    reached.add(_train_mod.decide(_train_mod.read_facts("make test", 1, [], "0", None, oom_delta=1))[1])
     assert any(r.startswith("a run aborted") for r in reasons), reasons  # v2.95: the rows exist
     for r in reasons:
         assert any(x.startswith(r) for x in reached), r
@@ -2172,7 +2200,7 @@ def test_a_green_retry_certifies_the_tree_the_suite_started_from(render, tmp_pat
     the whole suite again on a tree that had passed every stage."""
     calls = []
 
-    def certify(wt, suite, before, env, log, scope=None):
+    def certify(wt, suite, before, env, log, scope=None, **record):
         calls.append((suite, before))
     monkeypatch.delenv("MAKEFLAGS", raising=False)
     out = render(tmp_path / "probe", {"project_name": "d", "modules": {}})
@@ -2181,6 +2209,7 @@ def test_a_green_retry_certifies_the_tree_the_suite_started_from(render, tmp_pat
     monkeypatch.setattr(train_mod.certificate, "evidence_tree", lambda wt: "tree-before")
     monkeypatch.setattr(train_mod.certificate, "clean_tree_problem", lambda wt: None)
     monkeypatch.setattr(train_mod, "_every_stage_green", lambda wt: True)
+    monkeypatch.setattr(train_mod.certificate, "healed_complete", lambda wt, since: True)
     builds, runs, log = _retry_batch_with(train_mod, render, tmp_path, monkeypatch, retry="make retry",
                                           sh=lambda cmd, n: "red" if n == 1 else "green")
     assert runs[:2] == ["suite", "make retry"]
@@ -2200,6 +2229,71 @@ def test_a_retry_that_left_a_stage_unrun_certifies_nothing(render, tmp_path, mon
     builds, runs, log = _retry_batch_with(train_mod, render, tmp_path, monkeypatch, retry="make retry",
                                           sh=lambda cmd, n: "red" if n == 1 else "green")
     assert runs[:2] == ["suite", "make retry"] and calls == [] and "no merge certificate" in log, log
+
+
+def test_a_green_retry_after_an_unclean_clear_certifies_nothing(render, tmp_path, monkeypatch):
+    """Code review round 1, B3: an undeletable stale marker can make a stage look green."""
+    calls = []
+    monkeypatch.delenv("MAKEFLAGS", raising=False)
+    out = render(tmp_path / "probe", {"project_name": "d", "modules": {}})
+    train_mod = _load_train(out)
+    monkeypatch.setattr(train_mod, "_certify_merge", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(train_mod.certificate, "clean_tree_problem", lambda wt: None)
+    monkeypatch.setattr(train_mod.certificate, "clear_run", lambda wt, keep=None: False)
+    monkeypatch.setattr(train_mod, "_every_stage_green", lambda wt: True)
+    monkeypatch.setattr(train_mod.certificate, "healed_complete", lambda wt, since: True)
+    builds, runs, log = _retry_batch_with(train_mod, render, tmp_path, monkeypatch, retry="make retry",
+                                          sh=lambda cmd, n: "red" if n == 1 else "green")
+    assert runs[:2] == ["suite", "make retry"] and calls == [] and "no merge certificate" in log, log
+
+
+def test_a_retry_whose_stage_markers_predate_the_run_certifies_nothing(render, tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.delenv("MAKEFLAGS", raising=False)
+    out = render(tmp_path / "probe", {"project_name": "d", "modules": {}})
+    train_mod = _load_train(out)
+    monkeypatch.setattr(train_mod, "_certify_merge", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(train_mod.certificate, "clean_tree_problem", lambda wt: None)
+    monkeypatch.setattr(train_mod, "_every_stage_green", lambda wt: True)
+    monkeypatch.setattr(train_mod.certificate, "healed_complete", lambda wt, since: False)
+    builds, runs, log = _retry_batch_with(train_mod, render, tmp_path, monkeypatch, retry="make retry",
+                                          sh=lambda cmd, n: "red" if n == 1 else "green")
+    assert calls == [] and "no merge certificate" in log, log
+
+
+def test_a_green_suite_after_an_unclean_clear_is_neither_memoized_nor_certified(render, tmp_path, monkeypatch):
+    """B3: the run decides green, but writes no certificate and no memo."""
+    calls, memo = [], []
+    monkeypatch.delenv("MAKEFLAGS", raising=False)
+    out = render(tmp_path / "probe", {"project_name": "d", "modules": {}})
+    train_mod = _load_train(out)
+    monkeypatch.setattr(train_mod, "_certify_merge", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(train_mod, "_remember_green_suite", lambda *a: memo.append(a))
+    monkeypatch.setattr(train_mod.certificate, "clean_tree_problem", lambda wt: None)
+    monkeypatch.setattr(train_mod.certificate, "clear_run", lambda wt, keep=None: False)
+    builds, runs, log = _retry_batch_with(train_mod, render, tmp_path, monkeypatch, retry=None,
+                                          sh=lambda cmd, n: "green")
+    assert runs[:1] == ["suite"] and calls == [] and memo == [], log
+    assert "could not clear" in log, log
+
+
+@pytest.mark.parametrize("retry", [None, "make retry"])
+def test_every_merge_certificate_carries_the_lane_host_seen_before_its_run(render, tmp_path, monkeypatch, retry):
+    """N-B3 (A2): the full suite and the `--retry` path pass the lane suffix read before the
+    first run, so a host change during the run certifies nothing (`certificate.write`)."""
+    calls = []
+    monkeypatch.delenv("MAKEFLAGS", raising=False)
+    out = render(tmp_path / "probe", {"project_name": "d", "modules": {}})
+    train_mod = _load_train(out)
+    monkeypatch.setattr(train_mod, "_certify_merge", lambda *a, **k: calls.append(k))
+    monkeypatch.setattr(train_mod.certificate, "clean_tree_problem", lambda wt: None)
+    monkeypatch.setattr(train_mod, "_every_stage_green", lambda wt: True)
+    monkeypatch.setattr(train_mod.certificate, "healed_complete", lambda wt, since: True)
+    monkeypatch.setattr(train_mod.certificate, "lane_suffix", lambda wt: "\nlanes=t@vm:1")
+    (tmp_path / "t.log").write_text("")
+    _retry_batch_with(train_mod, render, tmp_path, monkeypatch, retry=retry,
+                      sh=lambda cmd, n: "green" if retry is None or n > 1 else "red")
+    assert calls and all(k.get("before_suffix") == "\nlanes=t@vm:1" for k in calls), calls
 
 
 def test_every_stage_green_reads_the_markers(render, tmp_path):
@@ -3197,6 +3291,8 @@ def test_stage_markers_is_the_one_marker_reader(render, tmp_path):
     (folder / "a.time").write_text("1 2 0\n")
     (folder / "b.time").write_text("1 2 x\n")
     assert train_mod.stage_markers(root) == {"a": (1, 2, 0), "b": None, "c": None}
+    (folder / "c.time").write_text("1.7 2.2 1\n")  # m2: the format certificate.stage_markers reads too
+    assert train_mod.stage_markers(root)["c"] == (1, 2, 1)
 
 
 # M2: the red tests, read only from pytest's own cache
@@ -3389,6 +3485,27 @@ def test_an_unchanged_file_that_does_not_define_the_test_is_unknown(render, tmp_
     _lastfailed(r, LASTFAILED, ["tests/test_impl.py::TestImpl::test_new_case"])
     got = train.red_tests(r, "main", [{"lastfailed": LASTFAILED, "rootdir": ".", "stage": None}], {})
     assert got["sources"][0]["ids"] == {"tests/test_impl.py::TestImpl::test_new_case": "unknown"}, got
+
+
+def test_a_narrow_red_ids_entry_without_lastfailed_costs_a_field_not_the_measure(render, tmp_path):
+    """v2.117 (#490): a narrow entry without `lastfailed` reads "no lastfailed"; the
+    measure-only entry beside it is still read."""
+    train = _load_train(render(tmp_path / "probe", {"project_name": "d", "modules": {}}))
+    r = tmp_path / "ju"
+    r.mkdir()
+    _git(r, "init", "-q", "-b", "main")
+    _git(r, "config", "user.email", "t@t")
+    _git(r, "config", "user.name", "t")
+    (r / "tests").mkdir()
+    (r / "tests/test_a.py").write_text("def test_a():\n    pass\n")
+    _git(r, "add", "-A")
+    _git(r, "commit", "-q", "-m", "base")
+    _lastfailed(r, LASTFAILED, ["tests/test_a.py::test_a"])
+    got = train.red_tests(r, "main", [
+        {"lastfailed": None, "rootdir": ".", "stage": "unit", "stack": None, "lane": None, "narrow": True},
+        {"lastfailed": LASTFAILED, "rootdir": ".", "stage": None}], {})
+    assert got["sources"][0]["reason"] == "no lastfailed", got
+    assert got["sources"][1]["ids"] == {"tests/test_a.py::test_a": True}, got
 
 
 # --- v2.89 (#386): preboard — a check of seconds per candidate before it boards ----------
@@ -4640,7 +4757,8 @@ _TREES = (("one", {"a.txt": "a\n"}),
 
 
 def _aborting(render, tmp_path, monkeypatch, *, sh, n=2, retry=None, red_ids=None, seen=False, gates=None,
-              load=(0.0, 0.0, 0.0), via_run=False, preflight=None, conflicts=(), on_build=None):
+              load=(0.0, 0.0, 0.0), via_run=False, preflight=None, conflicts=(), on_build=None,
+              test_workers=None):
     """b1..bn judged on real trees — main, one = [b1], both = [b1, b2], three — with a suite
     that answers `sh(subset, cmd, nth)`: green, red, undefined, abort or a command of its own,
     run by the real `_sh` (the preflight `preflight` too). The passengers in `conflicts` never
@@ -4706,7 +4824,8 @@ def _aborting(render, tmp_path, monkeypatch, *, sh, n=2, retry=None, red_ids=Non
         else:
             rc = train._run_batch(out, "main", p, list(branches), "x", tmp_path / "t.log", suite="s",
                                   deploy=None, push=False, keep_branches=True, retry=retry, measure=measure,
-                                  red_ids=red_ids, phases=phases, preflight=preflight)
+                                  red_ids=red_ids, phases=phases, preflight=preflight,
+                                  test_workers=test_workers)
     except SystemExit:
         rc = None  # the stub train/x cannot be fast-forwarded: the judging is done
     except train.EnvironmentRed as exc:
@@ -4722,6 +4841,133 @@ def _aborting(render, tmp_path, monkeypatch, *, sh, n=2, retry=None, red_ids=Non
         log = (tmp_path / "t.log").read_text() if (tmp_path / "t.log").exists() else ""
     return SimpleNamespace(train=train, out=out, measure=measure, calls=calls, log=log, rc=rc, raised=raised,
                            written=written, phases=phases, err=err.getvalue())
+
+
+def _oom_host(tmp_path, monkeypatch):
+    """The host's `oom_kill` counter, raised by a suite command that appends to a file:
+    `(command, on_build)` — the hook patches the train's own `flakes` once it is loaded."""
+    counter = tmp_path / "oom"
+    counter.write_text("")
+
+    def patch(_subset):
+        monkeypatch.setattr(sys.modules["flakes"], "oom_counter", lambda: len(counter.read_text().splitlines()))
+    return f"echo k >> {counter}; exit 1", patch
+
+
+def test_a_third_abort_for_the_hosts_memory_blames_nobody(render, tmp_path, monkeypatch):
+    """#490: marker, marker, memory-host — the host, not a test: SuiteAborted, nobody blamed."""
+    memhost, patch = _oom_host(tmp_path, monkeypatch)
+    r = _aborting(render, tmp_path, monkeypatch, n=1, on_build=patch,
+                  sh=lambda sub, cmd, nth: "green" if not sub else ("abort" if nth <= 2 else memhost))
+    assert isinstance(r.raised, r.train.SuiteAborted) and r.written == [], (r.written, r.err, r.log)
+    assert "for the host's memory" in str(r.raised)
+
+
+def test_a_third_abort_killed_in_the_process_keeps_todays_rule(render, tmp_path, monkeypatch):
+    """#490: memory-host, memory-host, memory-exit — today's rule: counted red."""
+    memhost, patch = _oom_host(tmp_path, monkeypatch)
+    r = _aborting(render, tmp_path, monkeypatch, n=1, on_build=patch,
+                  sh=lambda sub, cmd, nth: "green" if not sub else (memhost if nth <= 2 else "exit 137"))
+    assert r.raised is None, (r.raised, r.log)
+    assert "counted red" in r.log
+
+
+def test_test_workers_is_exported_and_halved_after_a_memory_abort(render, tmp_path, monkeypatch):
+    """#490: the worker baseline — every suite run exports it, a repeat after a memory abort halves it."""
+    seen = tmp_path / "workers"
+    rec = f"echo \"$PROCESS_TEST_WORKERS\" >> {seen}"
+    r = _aborting(render, tmp_path, monkeypatch, n=1, test_workers=5,
+                  sh=lambda sub, cmd, nth: f"{rec}; exit 137" if nth == 1 else f"{rec}; true")
+    assert r.raised is None, r.log
+    assert seen.read_text().split() == ["5", "2"]
+
+
+_UNIT_STAGE = """
+import os, subprocess, sys, time
+from pathlib import Path
+gitdir = Path(subprocess.run(["git", "rev-parse", "--absolute-git-dir"], capture_output=True, text=True).stdout.strip())
+folder = gitdir / "merge-suite"
+folder.mkdir(exist_ok=True)
+(folder / "stages").write_text("unit\\n")
+import json
+keys = sorted(k for k in os.environ if k.startswith("PROCESS_HEAL_") or k == "PYTEST_PLUGINS")
+with open(Path(os.environ["HEAL_STATE"]) / "env", "a") as fh:
+    fh.write(json.dumps(keys) + "\\n")
+start = time.time()
+rc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", sys.argv[1]],
+                    env={**os.environ, "PROCESS_HEAL_STAGE": "unit"}).returncode
+(folder / "unit.time").write_text(f"{int(start)} {int(time.time())} {rc}\\n")
+sys.exit(rc)
+"""
+_UNIT_TESTS = """
+import os
+from pathlib import Path
+def test_a(): pass
+def test_b():
+    p = Path(os.environ["HEAL_STATE"]) / "FLAKE"
+    if p.exists():
+        p.unlink()
+        raise AssertionError("flaky")
+def test_c(): assert not (Path(os.environ["HEAL_STATE"]) / "RED").exists(), "real defect"
+"""
+_UNIT_ID = "test_unit.py::test_b"
+
+
+def _unit_heal(render, tmp_path, monkeypatch, *, red=False, after=""):
+    """#490 (REPLAN v2): the suite of b1 runs a real pytest session with the heal plugin;
+    its tests live outside the tree (the tree stays clean). `after` runs after the stage
+    in the second run only (a step the narrowed re-run does not reach otherwise)."""
+    script = tmp_path / "stage.py"
+    script.write_text(_UNIT_STAGE)
+    tests = tmp_path / "ut"
+    tests.mkdir()
+    (tests / "test_unit.py").write_text(_UNIT_TESTS)
+    state = tmp_path / "heal-state"
+    state.mkdir()
+    (state / ("RED" if red else "FLAKE")).write_text("x")
+    for k in ("PYTEST_ADDOPTS", "PYTEST_XDIST_WORKER", "PYTHONPATH", "PYTEST_PLUGINS"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("HEAL_STATE", str(state))
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    entry = {"stage": "unit", "rootdir": ".", "lastfailed": None, "stack": None, "lane": None, "narrow": True}
+    run = f"{sys.executable} {script} {tests / 'test_unit.py'}"
+    return _aborting(render, tmp_path, monkeypatch, n=1, red_ids=[entry],
+                     sh=lambda sub, cmd, nth: (run if nth == 1 else f"{run}{after}") if sub else "true")
+
+
+def test_a_red_stage_healed_by_the_narrowed_rerun_merges_as_flaky(render, tmp_path, monkeypatch):
+    """#490: how == "unit" — the suite once more, pytest narrowed to the failed id, green on the
+    tool's proof: the round is flaky, the certificate carries retried, the ledger a line."""
+    r = _unit_heal(render, tmp_path, monkeypatch)
+    assert r.raised is None, (r.raised, r.log)
+    assert _shape(r.measure)[0] == ("flaky", {"first": 1, "retry_unit": 1}), (r.measure, r.log)
+    common = r.out / ".git"
+    (line,) = (common / "process-flakes.jsonl").read_text().splitlines()
+    assert json.loads(line)["id"].endswith(_UNIT_ID) and json.loads(line)["run"] == "train"
+    recs = [json.loads(p.read_text()) for p in (common / "process-certificates/merge").iterdir()]
+    assert [len(rec.get("retried") or []) for rec in recs] == [1], (recs, r.log)
+    assert "flaky — a defect" in r.err
+    # E: what a remote `lane.py run` inside the recipe must carry to the VM, in each run
+    first, again = [json.loads(x) for x in (tmp_path / "heal-state/env").read_text().splitlines()]
+    assert first == ["PROCESS_HEAL_ATTEMPT", "PROCESS_HEAL_DIR", "PYTEST_PLUGINS"], first
+    assert again == ["PROCESS_HEAL_ATTEMPT", "PROCESS_HEAL_DIR", "PROCESS_HEAL_IDS", "PROCESS_HEAL_NARROW",
+                     "PYTEST_PLUGINS"], again
+
+
+def test_a_retried_test_failing_again_is_a_deterministic_red_without_a_further_retry(render, tmp_path,
+                                                                                     monkeypatch):
+    r = _unit_heal(render, tmp_path, monkeypatch, red=True)
+    assert "a retried test failed again" in r.log and "deterministic red" in r.log, r.log
+    assert "retry_full" not in _shape(r.measure)[0][1], r.measure
+    assert not (r.out / ".git/process-flakes.jsonl").exists()
+
+
+def test_a_rerun_that_proves_nothing_falls_back_to_the_full_retry(render, tmp_path, monkeypatch):
+    """Code review B1: a rejected proof (here: a step after the stage fails in the re-run) is
+    no verdict — the retry the narrowed re-run replaced runs, on the first run's markers."""
+    r = _unit_heal(render, tmp_path, monkeypatch, after="; exit 3")
+    assert "narrowed re-run proved nothing — retry: full" in r.log, r.log
+    assert _shape(r.measure)[0][1].get("retry_full") == 1, r.measure
 
 
 def _subsets(r) -> list[tuple[str, ...]]:
