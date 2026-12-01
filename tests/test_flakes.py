@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -291,6 +292,23 @@ def test_a_timed_out_run_is_red_not_a_memory_abort(repo):
                    out=lambda text, end="\n": said.append(text))
     assert r.rc != 0 and r.cause is None, r
     assert any("did not finish" in s for s in said)
+
+
+def test_run_once_exports_the_suite_deadline(repo):
+    """v2.118 #497: the run's timeout reaches a remote lane inside as PROCESS_SUITE_DEADLINE,
+    an inherited earlier one wins."""
+    f = _flakes()
+    script = "import os\nprint('DL', os.environ.get('PROCESS_SUITE_DEADLINE'))\n"
+    said = []
+    start = time.time()
+    f.run_once(repo, [sys.executable, "-c", script], env=dict(os.environ), timeout=500,
+               out=lambda text, end="\n": said.append(text))
+    (got,) = [float(s.split()[1]) for s in "\n".join(said).splitlines() if s.startswith("DL ")]
+    assert start + 499 < got < time.time() + 501
+    said.clear()
+    f.run_once(repo, [sys.executable, "-c", script], env={**os.environ, "PROCESS_SUITE_DEADLINE": "1000.0"},
+               timeout=500, out=lambda text, end="\n": said.append(text))
+    assert "DL 1000.0" in "\n".join(said)
 
 
 def test_a_lane_busy_line_from_a_foreign_lane_dir_does_not_abort(repo, tmp_path):

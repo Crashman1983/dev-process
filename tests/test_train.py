@@ -837,6 +837,17 @@ def _train_mod(render_ro):
     return _load_train(render_ro({"project_name": "d", "modules": {}}))
 
 
+def test_sh_verdict_exports_the_suite_deadline(_train_mod, tmp_path, monkeypatch):
+    """v2.118 #497: the suite's timeout reaches a remote lane inside as PROCESS_SUITE_DEADLINE."""
+    monkeypatch.delenv("PROCESS_SUITE_DEADLINE", raising=False)
+    start = time.time()
+    state, _r, _c = _train_mod._sh_verdict(tmp_path, 'echo "$PROCESS_SUITE_DEADLINE" > dl', lambda *_a: None,
+                                           timeout=600)
+    assert state == "green" and start + 599 < float((tmp_path / "dl").read_text()) < time.time() + 601
+    _train_mod._sh_verdict(tmp_path, 'echo "[$PROCESS_SUITE_DEADLINE]" > dl', lambda *_a: None)
+    assert (tmp_path / "dl").read_text().strip() == "[]"
+
+
 @pytest.mark.parametrize("case,cmd,rc,output,level,state,words,present,abort", _SUITE_TABLE,
                          ids=[r[0] for r in _SUITE_TABLE])
 def test_suite_decide_table(_train_mod, case, cmd, rc, output, level, state, words, present, abort):
