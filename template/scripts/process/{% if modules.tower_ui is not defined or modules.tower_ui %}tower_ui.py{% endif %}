@@ -1209,6 +1209,10 @@ _HTML_PAGE = r"""<!DOCTYPE html>
     .st-running { color: var(--accent); }
     .st-review-pass { color: var(--ok); }
     .st-idle { color: var(--muted); }
+    .st-ended { color: var(--err); }
+    .badge { border: 1px solid var(--warn); color: var(--warn); border-radius: 4px; padding: 0 4px; }
+    .sub-line { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 12px 8px 27px; }
+    summary.sec-head { cursor: pointer; list-style: none; }
     .detail { padding: 10px 12px 12px; background: var(--sub); border-top: 1px solid var(--border); }
     .detail > * + * { margin-top: 8px; }
     ul.tasks { list-style: none; margin: 0; padding: 0; }
@@ -1249,6 +1253,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
       <div class="row-bar">
         <h1 id="repo-name" class="mono">tower</h1>
         <span id="meta-line" class="xs mono muted"></span>
+        <span id="fresh-line" class="xs mono muted"></span>
       </div>
       <div class="row-bar">
         <div id="token-controls" class="token-box"></div>
@@ -1260,17 +1265,40 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 
     <section class="sec">
       <div class="sec-head">
-        <h2 id="items-heading">Workers</h2>
-        <span id="wip-line" class="xs mono muted"></span>
+        <h2 id="waiting-heading">Waiting</h2>
+        <span class="xs mono muted">on permission · the steward · the train</span>
       </div>
-      <div id="items-box" class="box"><div class="empty">Loading…</div></div>
+      <div id="waiting-box" class="box"><div class="empty">Loading…</div></div>
     </section>
 
     <section class="sec">
       <div class="sec-head">
-        <h2 id="worktrees-heading">Worktrees</h2>
+        <h2 id="working-heading">Working</h2>
+        <span id="wip-line" class="xs mono muted"></span>
       </div>
-      <div id="worktrees-box" class="box"><div class="empty">Loading…</div></div>
+      <div id="working-box" class="box"><div class="empty">Loading…</div></div>
+    </section>
+
+    <section class="sec">
+      <div class="sec-head">
+        <h2 id="attention-heading">Needs attention</h2>
+        <span id="slow-line" class="xs mono muted"></span>
+      </div>
+      <div id="attention-box" class="box"><div class="empty">Loading…</div></div>
+    </section>
+
+    <section class="sec">
+      <div class="sec-head">
+        <h2 id="idle-heading">Idle worktrees</h2>
+      </div>
+      <div id="idle-box" class="box"><div class="empty">Loading…</div></div>
+    </section>
+
+    <section class="sec">
+      <details id="leftover-details">
+        <summary class="sec-head"><h2 id="leftover-heading">Leftovers</h2></summary>
+        <div id="leftover-box" class="box"><div class="empty">None.</div></div>
+      </details>
     </section>
 
     <section class="sec">
@@ -1291,13 +1319,33 @@ _HTML_PAGE = r"""<!DOCTYPE html>
     (() => {
       let token = "";
       let unlocked = false;
+      let checking = false;
       let tokenUiState = "";
       let latest = null;
       let expandedKey = null;
       const openLogs = new Set();
       const logCache = new Map();
+      const logPinned = new Map();
       const sayDrafts = new Map();
       let statusLine = "";
+      // a response from an older epoch is dropped: Lock, hiding the page and a
+      // target switch bump the epochs, so nothing late refills the view (R1 B7)
+      let stateEpoch = 0;
+      let logEpoch = 0;
+      let stateInFlight = false;
+      let loadingHint = false;
+      let retryUntil = 0;
+      let followBranch = null;
+      let followTimer = null;
+      let logInFlight = false;
+
+      const SECTIONS = [
+        ["waiting", "Waiting (", "waiting-heading", "waiting-box"],
+        ["working", "Working (", "working-heading", "working-box"],
+        ["idle", "Idle worktrees (", "idle-heading", "idle-box"],
+        ["leftover", "Leftovers (", "leftover-heading", "leftover-box"]
+      ];
+      const WAITS = { permission: "needs permission", steward: "waits on the steward", train: "waits on the train" };
 
       const el = (tag, cls, text) => {
         const n = document.createElement(tag);
@@ -1308,7 +1356,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 
       const dotColor = (st) => {
         if (st === "prompt" || st === "stale") return "var(--warn)";
-        if (st === "failed" || st === "blocked") return "var(--err)";
+        if (st === "failed" || st === "blocked" || st === "ended") return "var(--err)";
         if (st === "review-pass") return "var(--ok)";
         if (st === "running") return "var(--accent)";
         return "var(--muted)";
@@ -1319,6 +1367,11 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         document.getElementById("cmd-echo").textContent = msg;
       };
 
+      const retryAfter = (res) => {
+        const v = parseInt((res.headers && res.headers.get && res.headers.get("Retry-After")) || "", 10);
+        return Number.isFinite(v) && v > 0 ? v : 2;
+      };
+
       const authHeaders = (jsonBody) => {
         const h = {};
         if (jsonBody) h["Content-Type"] = "application/json";
@@ -1326,7 +1379,33 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         return h;
       };
 
+      function stopFollow(msg) {
+        followBranch = null;
+        logEpoch += 1;
+        if (followTimer !== null) {
+          clearInterval(followTimer);
+          followTimer = null;
+        }
+        if (msg) setEcho(msg);
+      }
+
+      function lock() {
+        token = "";
+        unlocked = false;
+        latest = null;  // the unlocked view goes with the token
+        stateEpoch += 1;
+        stateInFlight = false;  // a poll from before the lock is dropped, not waited for
+        stopFollow("");
+        logCache.clear();
+        openLogs.clear();
+        setEcho("Locked (read-only)");
+        renderTokenControls(true);
+        fetchState(false);
+      }
+
       async function verifyToken(candidate) {
+        checking = true;
+        renderTokenControls(true);
         try {
           const res = await fetch("/api/auth/check", {
             method: "POST",
@@ -1336,30 +1415,51 @@ _HTML_PAGE = r"""<!DOCTYPE html>
             },
             body: "{}"
           });
+          checking = false;
           if (res.ok) {
             token = candidate;
             unlocked = true;
-            setEcho("Token verified");
-            await fetchState(false);
+            // unlocked at once from the state in hand; the refresh follows behind a hint
+            renderTokenControls(true);
+            setEcho("Token verified · loading…");
+            stateEpoch += 1;
+            stateInFlight = false;
+            fetchState(true);
           } else {
             token = "";
             unlocked = false;
-            setEcho(res.status === 429 ? "Too many auth failures — wait" : "Invalid token (" + res.status + ")");
+            setEcho(res.status === 429 ? "Too many auth failures — wait " + retryAfter(res) + " s"
+              : res.status === 503 ? "Server busy — retry in " + retryAfter(res) + " s"
+              : "Invalid token (" + res.status + ")");
             renderTokenControls(true);
           }
         } catch (_e) {
+          checking = false;
+          renderTokenControls(true);
           setEcho("Auth request failed");
         }
       }
 
       async function fetchState(force) {
+        if (stateInFlight) return;  // one poll at a time
+        stateInFlight = true;
+        loadingHint = true;
+        renderFresh();
+        const epoch = stateEpoch;
         const url = force ? "/api/state?refresh=1" : "/api/state";
         try {
           const res = await fetch(url, { headers: authHeaders(false) });
+          if (epoch !== stateEpoch) return;
           if (res.status === 429) {
             // the address is over its auth budget (another tab, another process): a
             // right token stays, and polling resumes once the window has passed
-            setEcho("Too many auth failures — wait");
+            retryUntil = Date.now() + retryAfter(res) * 1000;
+            setEcho("Too many auth failures — wait " + retryAfter(res) + " s");
+            return;
+          }
+          if (res.status === 503) {
+            retryUntil = Date.now() + retryAfter(res) * 1000;
+            setEcho("Building the state — retry in " + retryAfter(res) + " s");
             return;
           }
           if (res.status === 401) {
@@ -1367,6 +1467,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
             // against this address's auth budget until even the right token gets 429
             token = "";
             unlocked = false;
+            stopFollow("");
             latest = { read_only: false, auth_all: true, needs_token: true, items: [], queue: [], gates: [], overlaps: [], wip: [] };
             setEcho("Token required to view state");
             renderTokenControls(true);
@@ -1377,30 +1478,64 @@ _HTML_PAGE = r"""<!DOCTYPE html>
             setEcho("State error (" + res.status + ")");
             return;
           }
-          latest = await res.json();
+          const data = await res.json();
+          if (epoch !== stateEpoch) return;
+          latest = data;
+          if (statusLine === "Token verified · loading…") setEcho("Token verified");
           render();
         } catch (_e) {
-          setEcho("Offline / unreachable");
+          if (epoch === stateEpoch) setEcho("Offline / unreachable");
+        } finally {
+          if (epoch === stateEpoch) {
+            stateInFlight = false;
+            loadingHint = false;
+            renderFresh();
+          }
         }
       }
 
       async function fetchLog(branch) {
+        const epoch = logEpoch;
+        const lines = followBranch === branch ? 200 : 50;
+        logInFlight = true;
         try {
-          const res = await fetch("/api/log?branch=" + encodeURIComponent(branch) + "&lines=50", {
+          const res = await fetch("/api/log?branch=" + encodeURIComponent(branch) + "&lines=" + lines, {
             headers: authHeaders(false)
           });
+          if (epoch !== logEpoch || !openLogs.has(branch)) return;
           if (res.status === 401) {
+            stopFollow("");
             logCache.set(branch, "(unlock with token to view logs on LAN)");
+          } else if (res.status === 429 || res.status === 503) {
+            stopFollow("Log follow stopped — retry in " + retryAfter(res) + " s");
           } else if (!res.ok) {
             logCache.set(branch, "(log unavailable: HTTP " + res.status + ")");
           } else {
             const data = await res.json();
+            if (epoch !== logEpoch || !openLogs.has(branch)) return;
             logCache.set(branch, data.text || "(nothing yet)");
           }
         } catch (_e) {
-          logCache.set(branch, "(failed to fetch log)");
+          if (epoch === logEpoch) logCache.set(branch, "(failed to fetch log)");
+        } finally {
+          logInFlight = false;
         }
-        render();
+        if (epoch === logEpoch) render();
+      }
+
+      function startFollow(branch) {
+        stopFollow("");  // one log at a time; the old target's responses are dropped
+        followBranch = branch;
+        logPinned.set(branch, true);
+        followTimer = setInterval(() => {
+          if (document.visibilityState !== "visible") {
+            stopFollow("Log follow stopped (page hidden)");
+            render();
+            return;
+          }
+          if (!logInFlight && followBranch === branch) fetchLog(branch);
+        }, 2000);
+        fetchLog(branch);
       }
 
       async function runAction(payload) {
@@ -1418,18 +1553,27 @@ _HTML_PAGE = r"""<!DOCTYPE html>
           const detail = (data.stderr || data.stdout || "").trim().split("\n")[0];
           const prefix = data.busy ? "busy: " : (data.ok ? "ok: " : "exit " + data.returncode + ": ");
           setEcho(prefix + (detail || data.command || payload.action));
-          await fetchState(true);
+          stateEpoch += 1;  // the snapshot after the action, not one in flight before it
+          stateInFlight = false;
+          await fetchState(false);
         } catch (_e) {
           setEcho("Action request failed");
         }
       }
 
       function renderTokenControls(forceRebuild) {
-        const nextKey = !latest ? "none" : (!latest.needs_token ? "ro" : (unlocked ? "unlocked" : "locked"));
+        const nextKey = checking ? "checking" : !latest ? (token ? "unlocked" : "none")
+          : (!latest.needs_token ? "ro" : (unlocked ? "unlocked" : "locked"));
         if (!forceRebuild && nextKey === tokenUiState) return;
         tokenUiState = nextKey;
         const box = document.getElementById("token-controls");
         box.textContent = "";
+        if (nextKey === "checking") {
+          const b = el("button", "btn", "checking…");
+          b.disabled = true;
+          box.appendChild(b);
+          return;
+        }
         if (nextKey === "ro" || nextKey === "none") {
           box.appendChild(el("span", "xs mono muted", "read-only"));
           return;
@@ -1437,15 +1581,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         if (nextKey === "unlocked") {
           const b = el("button", "btn mono", "Token active (lock)");
           b.style.color = "var(--ok)";
-          b.onclick = () => {
-            token = "";
-            unlocked = false;
-            logCache.clear();
-            openLogs.clear();
-            setEcho("Locked (read-only)");
-            renderTokenControls(true);
-            fetchState(false);
-          };
+          b.onclick = lock;
           box.appendChild(b);
           return;
         }
@@ -1464,13 +1600,190 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         box.appendChild(go);
       }
 
+      function renderFresh() {
+        const parts = [];
+        if (latest && typeof latest.age_seconds === "number") parts.push("as of " + Math.round(latest.age_seconds) + " s ago");
+        if (loadingHint || (latest && latest.building)) parts.push("loading…");
+        if (latest && latest.build_error) parts.push("last build failed: " + latest.build_error.error);
+        document.getElementById("fresh-line").textContent = parts.join(" · ");
+      }
+
+      function renderRow(it, canWrite, logScrolls, focus) {
+        const row = el("div", "item-row");
+        const btn = el("button", "item-btn");
+        btn.onclick = () => {
+          expandedKey = expandedKey === it.key ? null : it.key;
+          render();
+        };
+
+        const left = el("div", "left");
+        const dot = el("span", "dot");
+        dot.style.background = dotColor(it.status);
+        left.appendChild(dot);
+        const st = el("span", "xs mono st-" + it.status, it.status);
+        st.style.minWidth = "78px";
+        left.appendChild(st);
+        if (it.issue !== null && it.issue !== undefined) left.appendChild(el("span", "xs mono muted", "#" + it.issue));
+        left.appendChild(el("span", "trunc", it.branch));
+        if (it.train) left.appendChild(el("span", "badge xs mono", "train"));
+
+        const right = el("div", "right xs mono muted");
+        const tierStr = (it.tier !== null && it.tier !== undefined) ? "T" + it.tier : "";
+        const pt = [it.phase, tierStr].filter(Boolean).join(" · ");
+        if (pt) right.appendChild(el("span", "", pt));
+        if (it.model) right.appendChild(el("span", "", it.model));
+        if (it.status === "running" && typeof it.quiet_minutes === "number" && it.quiet_minutes > 0) {
+          right.appendChild(el("span", "", "quiet " + it.quiet_minutes + " min"));
+        }
+        if (it.tasks_total > 0) right.appendChild(el("span", "", it.tasks_done + "/" + it.tasks_total));
+        if (it.ahead !== null && it.ahead !== undefined) {
+          right.appendChild(el("span", "", "+" + it.ahead + "/-" + (it.behind || 0) + (it.dirty ? "*" : "")));
+        }
+        right.appendChild(el("span", "", expandedKey === it.key ? "▾" : "▸"));
+
+        btn.appendChild(left);
+        btn.appendChild(right);
+        row.appendChild(btn);
+
+        // why it waits and what runs there: visible without expanding
+        const sub = el("div", "sub-line xs");
+        if (it.waits_on) sub.appendChild(el("span", "mono st-" + it.status, (WAITS[it.waits_on] || it.waits_on) + ":"));
+        if (it.waits_on_text) sub.appendChild(el("span", "", it.waits_on_text));
+        const procs = (it.processes || []).map(p => p.label + (p.busy ? "" : " (idle)"));
+        sub.appendChild(el("span", "mono muted", procs.length ? "holds " + procs.join(", ") : "no process attached"));
+        row.appendChild(sub);
+
+        if (expandedKey === it.key) {
+          const det = el("div", "detail xs");
+          const top = el("div", "sec-head");
+          top.appendChild(el("span", "mono muted", (it.plan_paths || []).join(", ") || it.branch));
+          if (it.has_record && !it.detached) {
+            const lbar = el("div", "row-bar");
+            const lb = el("button", "link-btn", openLogs.has(it.branch) ? "Hide log" : "Show log");
+            lb.onclick = () => {
+              if (openLogs.has(it.branch)) {
+                openLogs.delete(it.branch);
+                if (followBranch === it.branch) stopFollow("");
+                render();
+              } else {
+                openLogs.add(it.branch);
+                fetchLog(it.branch);
+              }
+            };
+            lbar.appendChild(lb);
+            if (openLogs.has(it.branch)) {
+              const fb = el("button", "link-btn", followBranch === it.branch ? "Stop follow" : "Follow");
+              fb.onclick = () => {
+                if (followBranch === it.branch) stopFollow("");
+                else startFollow(it.branch);
+                render();
+              };
+              lbar.appendChild(fb);
+            }
+            top.appendChild(lbar);
+          }
+          det.appendChild(top);
+
+          if (it.note) det.appendChild(el("div", "", it.note));
+          for (const q of it.questions || []) {
+            det.appendChild(el("div", "", "DECISION NEEDED (" + (q.date || "?") + "): " + q.question));
+          }
+          for (const f of it.findings || []) {
+            det.appendChild(el("div", "muted", f.kind + " (" + f.severity + "): " + (f.because || "")));
+          }
+
+          if (it.tasks && it.tasks.length) {
+            const ul = el("ul", "tasks");
+            for (const t of it.tasks) {
+              const li = el("li", t.done ? "done" : "");
+              const box = el("span", "mono", t.done ? "[x]" : "[ ]");
+              box.style.color = t.done ? "var(--ok)" : "var(--muted)";
+              li.appendChild(box);
+              li.appendChild(el("span", "", t.text));
+              ul.appendChild(li);
+            }
+            det.appendChild(ul);
+          }
+
+          if (openLogs.has(it.branch)) {
+            const pre = el("pre", "log mono xs", logCache.get(it.branch) || "Loading log…");
+            pre.dataset.logBranch = it.branch;
+            pre.onscroll = () => {
+              // the view sticks to the end until the viewer scrolls up
+              logPinned.set(it.branch, pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4);
+            };
+            det.appendChild(pre);
+            if (followBranch === it.branch && logPinned.get(it.branch) !== false) pre.scrollTop = pre.scrollHeight;
+            else if (logScrolls.has(it.branch)) pre.scrollTop = logScrolls.get(it.branch);
+          }
+
+          if (it.has_record && !it.detached && !latest.read_only) {
+            const act = el("div", "row-bar");
+            if (it.can_say) {
+              const sayInp = el("input", "inp");
+              sayInp.type = "text";
+              sayInp.placeholder = "dispatch.py say…";
+              sayInp.style.flex = "1 1 180px";
+              sayInp.dataset.sayBranch = it.branch;
+              sayInp.value = sayDrafts.get(it.branch) || "";
+              sayInp.disabled = !canWrite;
+              sayInp.oninput = () => { sayDrafts.set(it.branch, sayInp.value); };
+              const sayBtn = el("button", "btn", "Send");
+              sayBtn.disabled = !canWrite;
+              const doSay = () => {
+                const msg = sayInp.value.trim();
+                if (!msg) return;
+                sayDrafts.delete(it.branch);
+                sayInp.value = "";
+                runAction({ action: "say", branch: it.branch, text: msg });
+              };
+              sayBtn.onclick = doSay;
+              sayInp.onkeydown = (ev) => { if (ev.key === "Enter") doSay(); };
+              act.appendChild(sayInp);
+              act.appendChild(sayBtn);
+              if (focus.branch === it.branch && !sayInp.disabled) {
+                setTimeout(() => {
+                  sayInp.focus();
+                  if (focus.start !== null && focus.end !== null) {
+                    sayInp.setSelectionRange(focus.start, focus.end);
+                  }
+                }, 0);
+              }
+            }
+            if (it.can_handoff) {
+              const hb = el("button", "btn", "Handoff");
+              hb.disabled = !canWrite;
+              hb.onclick = () => runAction({ action: "handoff", branch: it.branch });
+              act.appendChild(hb);
+            }
+            if (it.can_stop) {
+              const sb = el("button", "btn btn-danger", "Stop");
+              sb.disabled = !canWrite;
+              sb.onclick = () => {
+                if (window.confirm("Stop worker " + it.branch + "? (Runs without --force; uncommitted work is protected.)")) {
+                  runAction({ action: "stop", branch: it.branch });
+                }
+              };
+              act.appendChild(sb);
+            }
+            if (act.childNodes.length) det.appendChild(act);
+          }
+
+          row.appendChild(det);
+        }
+        return row;
+      }
+
       function render() {
         if (!latest) return;
         // Capture focused say input and open log scroll positions before DOM update
         const activeEl = document.activeElement;
         const focusedSayBranch = (activeEl && activeEl.dataset && activeEl.dataset.sayBranch) || null;
-        const focusedSelStart = focusedSayBranch ? activeEl.selectionStart : null;
-        const focusedSelEnd = focusedSayBranch ? activeEl.selectionEnd : null;
+        const focus = {
+          branch: focusedSayBranch,
+          start: focusedSayBranch ? activeEl.selectionStart : null,
+          end: focusedSayBranch ? activeEl.selectionEnd : null
+        };
         const logScrolls = new Map();
         document.querySelectorAll("pre.log[data-log-branch]").forEach(n => {
           logScrolls.set(n.dataset.logBranch, n.scrollTop);
@@ -1479,6 +1792,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         document.getElementById("repo-name").textContent = latest.repo || "tower";
         const meta = [latest.integration_ref || "no-integration", latest.generated || ""].filter(Boolean).join(" · ");
         document.getElementById("meta-line").textContent = meta;
+        renderFresh();
 
         renderTokenControls(false);
         const canWrite = !latest.read_only && unlocked;
@@ -1493,150 +1807,44 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         }).join(" · ");
         document.getElementById("wip-line").textContent = wip ? "WIP: " + wip : "";
 
-        // Items
+        // Rows by section: the server decides where each row belongs
         const items = latest.items || [];
-        for (const [group, label, headingId, boxId] of [
-          ["worker", "Workers (", "items-heading", "items-box"],
-          ["worktree", "Worktrees (", "worktrees-heading", "worktrees-box"]
-        ]) {
-          const grouped = items.filter(it => it.group === group);
-          document.getElementById(headingId).textContent = label + grouped.length + ")";
-          const itemsBox = document.getElementById(boxId);
-          itemsBox.textContent = "";
-          if (!grouped.length) {
-            itemsBox.appendChild(el("div", "empty", "None."));
-          }
-          for (const it of grouped) {
-            const row = el("div", "item-row");
-            const btn = el("button", "item-btn");
-            btn.onclick = () => {
-              expandedKey = expandedKey === it.key ? null : it.key;
-              render();
-            };
-
-            const left = el("div", "left");
-            const dot = el("span", "dot");
-            dot.style.background = dotColor(it.status);
-            left.appendChild(dot);
-            const st = el("span", "xs mono st-" + it.status, it.status);
-            st.style.minWidth = "78px";
-            left.appendChild(st);
-            if (it.issue !== null && it.issue !== undefined) left.appendChild(el("span", "xs mono muted", "#" + it.issue));
-            left.appendChild(el("span", "trunc", it.branch));
-
-            const right = el("div", "right xs mono muted");
-            const tierStr = (it.tier !== null && it.tier !== undefined) ? "T" + it.tier : "";
-            const pt = [it.phase, tierStr].filter(Boolean).join(" · ");
-            if (pt) right.appendChild(el("span", "", pt));
-            if (it.model) right.appendChild(el("span", "", it.model));
-            if (it.tasks_total > 0) right.appendChild(el("span", "", it.tasks_done + "/" + it.tasks_total));
-            if (it.ahead !== null && it.ahead !== undefined) {
-              right.appendChild(el("span", "", "+" + it.ahead + "/-" + (it.behind || 0) + (it.dirty ? "*" : "")));
-            }
-            right.appendChild(el("span", "", expandedKey === it.key ? "▾" : "▸"));
-
-            btn.appendChild(left);
-            btn.appendChild(right);
-            row.appendChild(btn);
-
-            if (expandedKey === it.key) {
-              const det = el("div", "detail xs");
-              const top = el("div", "sec-head");
-              top.appendChild(el("span", "mono muted", (it.plan_paths || []).join(", ") || it.branch));
-              if (it.has_record && !it.detached) {
-                const lb = el("button", "link-btn", openLogs.has(it.branch) ? "Hide log" : "Show log");
-                lb.onclick = () => {
-                  if (openLogs.has(it.branch)) {
-                    openLogs.delete(it.branch);
-                    render();
-                  } else {
-                    openLogs.add(it.branch);
-                    fetchLog(it.branch);
-                  }
-                };
-                top.appendChild(lb);
-              }
-              det.appendChild(top);
-
-              if (it.note) det.appendChild(el("div", "", it.note));
-
-              if (it.tasks && it.tasks.length) {
-                const ul = el("ul", "tasks");
-                for (const t of it.tasks) {
-                  const li = el("li", t.done ? "done" : "");
-                  const box = el("span", "mono", t.done ? "[x]" : "[ ]");
-                  box.style.color = t.done ? "var(--ok)" : "var(--muted)";
-                  li.appendChild(box);
-                  li.appendChild(el("span", "", t.text));
-                  ul.appendChild(li);
-                }
-                det.appendChild(ul);
-              }
-
-              if (openLogs.has(it.branch)) {
-                const pre = el("pre", "log mono xs", logCache.get(it.branch) || "Loading log…");
-                pre.dataset.logBranch = it.branch;
-                det.appendChild(pre);
-                if (logScrolls.has(it.branch)) pre.scrollTop = logScrolls.get(it.branch);
-              }
-
-              if (it.has_record && !it.detached && !latest.read_only) {
-                const act = el("div", "row-bar");
-                if (it.can_say) {
-                  const sayInp = el("input", "inp");
-                  sayInp.type = "text";
-                  sayInp.placeholder = "dispatch.py say…";
-                  sayInp.style.flex = "1 1 180px";
-                  sayInp.dataset.sayBranch = it.branch;
-                  sayInp.value = sayDrafts.get(it.branch) || "";
-                  sayInp.disabled = !canWrite;
-                  sayInp.oninput = () => { sayDrafts.set(it.branch, sayInp.value); };
-                  const sayBtn = el("button", "btn", "Send");
-                  sayBtn.disabled = !canWrite;
-                  const doSay = () => {
-                    const msg = sayInp.value.trim();
-                    if (!msg) return;
-                    sayDrafts.delete(it.branch);
-                    sayInp.value = "";
-                    runAction({ action: "say", branch: it.branch, text: msg });
-                  };
-                  sayBtn.onclick = doSay;
-                  sayInp.onkeydown = (ev) => { if (ev.key === "Enter") doSay(); };
-                  act.appendChild(sayInp);
-                  act.appendChild(sayBtn);
-                  if (focusedSayBranch === it.branch && !sayInp.disabled) {
-                    setTimeout(() => {
-                      sayInp.focus();
-                      if (focusedSelStart !== null && focusedSelEnd !== null) {
-                        sayInp.setSelectionRange(focusedSelStart, focusedSelEnd);
-                      }
-                    }, 0);
-                  }
-                }
-                if (it.can_handoff) {
-                  const hb = el("button", "btn", "Handoff");
-                  hb.disabled = !canWrite;
-                  hb.onclick = () => runAction({ action: "handoff", branch: it.branch });
-                  act.appendChild(hb);
-                }
-                if (it.can_stop) {
-                  const sb = el("button", "btn btn-danger", "Stop");
-                  sb.disabled = !canWrite;
-                  sb.onclick = () => {
-                    if (window.confirm("Stop worker " + it.branch + "? (Runs without --force; uncommitted work is protected.)")) {
-                      runAction({ action: "stop", branch: it.branch });
-                    }
-                  };
-                  act.appendChild(sb);
-                }
-                if (act.childNodes.length) det.appendChild(act);
-              }
-
-              row.appendChild(det);
-            }
-            itemsBox.appendChild(row);
+        for (const [section, label, headingId, boxId] of SECTIONS) {
+          const rows = items.filter(it => (it.section || "idle") === section);
+          const qs = section === "waiting" ? (latest.questions || []).filter(
+            q => !items.some(it => (it.questions || []).some(o => o.question === q.question && o.plan === q.plan))) : [];
+          document.getElementById(headingId).textContent = label + (rows.length + qs.length) + ")";
+          const box = document.getElementById(boxId);
+          box.textContent = "";
+          if (!rows.length && !qs.length) box.appendChild(el("div", "empty", "None."));
+          for (const it of rows) box.appendChild(renderRow(it, canWrite, logScrolls, focus));
+          for (const q of qs) {
+            const r = el("div", "q-row xs");
+            r.appendChild(el("span", "mono st-blocked", "DECISION NEEDED"));
+            r.appendChild(el("span", "", q.question));
+            r.appendChild(el("span", "mono muted", (q.branch || "") + " " + (q.plan || "")));
+            box.appendChild(r);
           }
         }
+
+        // Findings no row carries
+        const att = latest.attention || [];
+        document.getElementById("attention-heading").textContent = "Needs attention (" + att.length + ")";
+        const aBox = document.getElementById("attention-box");
+        aBox.textContent = "";
+        if (!att.length) aBox.appendChild(el("div", "empty", "Nothing."));
+        for (const f of att) {
+          const r = el("div", "q-row xs");
+          r.appendChild(el("span", "mono st-" + (f.severity === "high" ? "failed" : f.severity === "medium" ? "stale" : "idle"),
+            f.kind));
+          r.appendChild(el("span", "", f.what || ""));
+          if (f.paths && f.paths.length) r.appendChild(el("span", "mono muted", f.paths.join(", ")));
+          if (typeof f.age_seconds === "number") r.appendChild(el("span", "mono muted", "as of " + f.age_seconds + " s ago"));
+          aBox.appendChild(r);
+        }
+        document.getElementById("slow-line").textContent =
+          typeof latest.slow_age_seconds === "number" ? "slow checks as of " + latest.slow_age_seconds + " s ago"
+            : "slow checks loading…";
 
         // Queue
         const queue = latest.queue || [];
@@ -1711,11 +1919,17 @@ _HTML_PAGE = r"""<!DOCTYPE html>
       document.getElementById("btn-refresh").onclick = () => fetchState(true);
       document.getElementById("btn-drain").onclick = () => runAction({ action: "drain" });
       document.getElementById("btn-autopilot").onclick = () => runAction({ action: "autopilot" });
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState !== "visible" && followBranch !== null) {
+          stopFollow("Log follow stopped (page hidden)");
+        }
+      });
 
       fetchState(false);
       setInterval(() => {
         if (document.visibilityState !== "visible") return;
         if (latest && latest.auth_all && !unlocked) return;
+        if (Date.now() < retryUntil) return;
         fetchState(false);
       }, 5000);
     })();

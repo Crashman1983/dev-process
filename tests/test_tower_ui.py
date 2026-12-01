@@ -897,6 +897,8 @@ def test_attribution_html_sections(attribution_state):
     html = mod._HTML_PAGE
     assert not re.search(r'<h2[^>]*id="items-heading"[^>]*>Active', html)
     assert '"Active ("' not in html
-    assert '"Workers ("' in html and '"Worktrees ("' in html
+    # v2.117 (#492): the page groups by section; #472's `group` field stays in the state
+    assert all(f'"{h} ("' in html for h in ("Waiting", "Working", "Idle worktrees", "Leftovers"))
+    assert '<details id="leftover-details">' in html  # collapsed: no `open`
     assert "No active worktrees or sessions." not in html
     assert "innerHTML" not in html

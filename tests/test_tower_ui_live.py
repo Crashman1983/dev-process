@@ -527,3 +527,224 @@ def test_log_tail_reads_bounded_bytes(ui, monkeypatch, tmp_path):
     text, mins = mod._record_output({"branch": "b", "log": str(log), "runner": "detached"}, 3)
     assert text.endswith("last line") and mins == 0
     assert read and all(0 < n <= mod.MAX_LOG_BYTES for n in read)
+
+
+# --- the page, in node with a stub DOM (skipped without node, like `node --check`) ---
+
+_HARNESS = r"""
+class N {
+  constructor(tag) { this.tagName = tag; this.children = []; this._t = ""; this.className = "";
+    this.style = {}; this.dataset = {}; this.disabled = false; this.value = "";
+    this.scrollTop = 0; this.scrollHeight = 1000; this.clientHeight = 100; }
+  appendChild(c) { this.children.push(c); return c; }
+  get childNodes() { return this.children; }
+  set textContent(v) { this._t = String(v); this.children = []; }
+  get textContent() { return this._t + this.children.map(c => c.textContent).join(" "); }
+  focus() {} setSelectionRange() {}
+}
+const ids = new Map();
+const listeners = {};
+globalThis.document = {
+  getElementById(id) { if (!ids.has(id)) ids.set(id, new N("div")); return ids.get(id); },
+  createElement(t) { return new N(t); },
+  querySelectorAll() { return []; },
+  activeElement: null, visibilityState: "visible",
+  addEventListener(e, f) { listeners[e] = f; },
+};
+globalThis.window = { confirm: () => true };
+const pending = [];
+globalThis.fetch = (url, opts) => new Promise(resolve => pending.push({ url, opts, resolve }));
+let nextTimer = 1;
+const intervals = new Map();
+globalThis.setInterval = (fn, ms) => { const id = nextTimer++; intervals.set(id, { fn, ms }); return id; };
+globalThis.clearInterval = (id) => { intervals.delete(id); };
+globalThis.setTimeout = (fn) => { Promise.resolve().then(fn); return 0; };
+const resp = (status, body, headers) => ({ status, ok: status >= 200 && status < 300,
+  headers: { get: k => (headers || {})[k] }, json: async () => body });
+const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(r => setImmediate(r)); };
+const find = (n, pred) => { if (pred(n)) return n; for (const c of n.children) { const f = find(c, pred); if (f) return f; } return null; };
+const btn = (id, label) => find(document.getElementById(id), n => n.tagName === "button" && n.textContent === label);
+const text = (id) => document.getElementById(id).textContent;
+const all = () => [...ids.values()].map(n => n.textContent).join(" | ");
+const take = (frag) => { const i = pending.findIndex(p => p.url.includes(frag)); return i < 0 ? null : pending.splice(i, 1)[0]; };
+const fire = (ms) => { for (const v of [...intervals.values()]) if (v.ms === ms) v.fn(); };
+const state = (extra) => Object.assign({ repo: "r", needs_token: true, read_only: false, auth_all: false,
+  items: [], queue: [], questions: [], attention: [], age_seconds: 1, building: false }, extra || {});
+const row = (extra) => Object.assign({ key: "feat/a", branch: "feat/a", status: "running", section: "working",
+  group: "worker", has_record: true, detached: false, processes: [], tasks: [], findings: [], questions: [],
+  note: "" }, extra || {});
+async function unlock() {
+  take("/api/state").resolve(resp(200, state()));
+  await flush();
+  const box = document.getElementById("token-controls");
+  box.children[0].value = "tok_123456789";
+  box.children[1].onclick();
+  await flush();
+  const checking = text("token-controls");
+  take("/api/auth/check").resolve(resp(200, { ok: true }));
+  await flush();
+  return checking;
+}
+const out = {};
+const SCENARIO = process.argv[2];
+(async () => {
+  __PAGE__
+  await flush();
+  if (SCENARIO === "unlock") {
+    out.checking = await unlock();
+    out.controls = text("token-controls");
+    out.statePending = pending.filter(p => p.url.startsWith("/api/state")).length;
+    out.fresh = text("fresh-line");
+  } else if (SCENARIO === "poll") {
+    fire(5000); fire(5000);
+    out.calls = pending.filter(p => p.url.startsWith("/api/state")).length;
+  } else if (SCENARIO === "lock-late-state") {
+    await unlock();
+    const late = take("/api/state");
+    btn("token-controls", "Token active (lock)").onclick();
+    late.resolve(resp(200, state({ items: [row({ note: "UNLOCKED_ONLY" , waits_on_text: "UNLOCKED_ONLY"})] })));
+    await flush();
+    take("/api/state").resolve(resp(200, state({ items: [row()] })));
+    await flush();
+    out.leak = all().includes("UNLOCKED_ONLY");
+    out.controls = text("token-controls");
+  } else if (SCENARIO === "follow") {
+    await unlock();
+    take("/api/state").resolve(resp(200, state({ items: [row()] })));
+    await flush();
+    find(document.getElementById("working-box"), n => n.className === "item-btn").onclick();
+    btn("working-box", "Show log").onclick();
+    take("/api/log").resolve(resp(200, { text: "first" }));
+    await flush();
+    btn("working-box", "Follow").onclick();
+    take("/api/log").resolve(resp(200, { text: "second" }));
+    await flush();
+    out.interval = [...intervals.values()].some(v => v.ms === 2000);
+    fire(2000);
+    const p = take("/api/log");
+    out.lines200 = !!p && p.url.endsWith("lines=200");
+    out.pinned = find(document.getElementById("working-box"), n => n.tagName === "pre").scrollTop === 1000;
+    p.resolve(resp(503, {}, { "Retry-After": "7" }));
+    await flush();
+    out.stopped = ![...intervals.values()].some(v => v.ms === 2000);
+    out.echo = text("cmd-echo");
+  } else if (SCENARIO === "lock-late-log") {
+    await unlock();
+    take("/api/state").resolve(resp(200, state({ items: [row()] })));
+    await flush();
+    find(document.getElementById("working-box"), n => n.className === "item-btn").onclick();
+    btn("working-box", "Show log").onclick();
+    const late = take("/api/log");
+    btn("token-controls", "Token active (lock)").onclick();
+    late.resolve(resp(200, { text: "LATE_LOG" }));
+    await flush();
+    take("/api/state").resolve(resp(200, state({ items: [row()] })));
+    await flush();
+    out.leak = all().includes("LATE_LOG");
+  } else if (SCENARIO === "hidden") {
+    await unlock();
+    take("/api/state").resolve(resp(200, state({ items: [row()] })));
+    await flush();
+    find(document.getElementById("working-box"), n => n.className === "item-btn").onclick();
+    btn("working-box", "Show log").onclick();
+    take("/api/log").resolve(resp(200, { text: "x" }));
+    await flush();
+    btn("working-box", "Follow").onclick();
+    take("/api/log").resolve(resp(200, { text: "y" }));
+    await flush();
+    document.visibilityState = "hidden";
+    listeners.visibilitychange();
+    out.stopped = ![...intervals.values()].some(v => v.ms === 2000);
+  } else if (SCENARIO === "token-429-401") {
+    await unlock();
+    take("/api/state").resolve(resp(429, {}, { "Retry-After": "60" }));
+    await flush();
+    out.after429 = text("token-controls");
+    out.echo429 = text("cmd-echo");
+    document.getElementById("btn-refresh").onclick();
+    take("/api/state").resolve(resp(401, {}));
+    await flush();
+    out.after401 = text("token-controls");
+  } else if (SCENARIO === "sections") {
+    take("/api/state").resolve(resp(200, state({
+      items: [row({ key: "w", branch: "feat/w", status: "blocked", section: "waiting", waits_on: "steward",
+                    waits_on_text: "needs a call", train: true }),
+              row({ key: "l", branch: "feat/l", status: "idle", section: "leftover", group: "leftover",
+                    has_record: false, processes: [{ label: "nvim", busy: true }] })],
+      attention: [{ kind: "leftover-tmp", severity: "medium", what: "/dev/shm/x", paths: ["/dev/shm/x"] }],
+      questions: [{ plan: "p.md", branch: "main", question: "which way?" }] })));
+    await flush();
+    out.waiting = text("waiting-box");
+    out.waitingHead = text("waiting-heading");
+    out.leftover = text("leftover-box");
+    out.attention = text("attention-box");
+  }
+  console.log(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+
+
+@pytest.fixture
+def page(ui, tmp_path):
+    import re
+    import shutil
+    import subprocess
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    _out, mod, _t = ui
+    script, = re.findall(r"<script[^>]*>(.*?)</script>", mod._HTML_PAGE, re.S)
+    js = tmp_path / "harness.js"
+    js.write_text(_HARNESS.replace("__PAGE__", script), encoding="utf-8")
+
+    def run(scenario: str) -> dict:
+        r = subprocess.run([node, str(js), scenario], capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0, r.stderr
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    return run
+
+
+def test_page_unlock_shows_at_once(page):
+    got = page("unlock")
+    assert got["checking"].strip() == "checking…"
+    assert got["controls"].strip() == "Token active (lock)" and got["statePending"] == 1
+    assert "loading…" in got["fresh"]
+
+
+def test_page_polls_one_at_a_time(page):
+    assert page("poll")["calls"] == 1
+
+
+def test_page_lock_drops_late_state(page):
+    got = page("lock-late-state")
+    assert got["leak"] is False and "Unlock" in got["controls"]
+
+
+def test_page_follow_polls_pins_and_stops(page):
+    got = page("follow")
+    assert got["interval"] and got["lines200"] and got["pinned"]
+    assert got["stopped"] and "7 s" in got["echo"]
+
+
+def test_page_lock_drops_late_log(page):
+    assert page("lock-late-log")["leak"] is False
+
+
+def test_page_follow_stops_when_hidden(page):
+    assert page("hidden")["stopped"] is True
+
+
+def test_page_token_429_keeps_401_clears(page):
+    """(guard) the v2.114.3 token behaviour."""
+    got = page("token-429-401")
+    assert got["after429"].strip() == "Token active (lock)" and "60 s" in got["echo429"]
+    assert "Unlock" in got["after401"]
+
+
+def test_page_sections(page):
+    got = page("sections")
+    assert "waits on the steward:" in got["waiting"] and "needs a call" in got["waiting"]
+    assert "train" in got["waiting"] and "which way?" in got["waiting"]
+    assert got["waitingHead"] == "Waiting (2)"
+    assert "holds nvim" in got["leftover"]
+    assert "/dev/shm/x" in got["attention"]
