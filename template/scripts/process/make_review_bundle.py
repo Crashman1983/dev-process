@@ -1364,7 +1364,7 @@ def build(root: Path, base: str | None, plan_filter: str | None = None,
 # Who judges the pixels of a visible pair (v2.118 T4, measured): "reviewer" — the
 # cross-model reviewer opens the images; "refute" — the Claude-family refuter does,
 # and the cross-model pass covers the code only (refute.md, When table).
-VISUAL_ROUTE = "refute"
+VISUAL_ROUTE = "reviewer"
 
 
 def _visual_block(root: Path, dirs: list[Path]) -> list[str]:
