@@ -649,7 +649,7 @@ def test_in_stack_prose_does_not_escalate_to_full(repo):
 
 
 
-# --- v2.117 (#490): healable red_ids entries and test_workers ----------------------
+# --- v2.117 (#490): narrow red_ids entries and test_workers ----------------------
 
 def test_legacy_stage_less_red_ids_entry_stays_unchanged():
     # the exact v2.88 form: no stage, rootdir defaulting to "." — measure-only, as before
@@ -658,47 +658,49 @@ def test_legacy_stage_less_red_ids_entry_stays_unchanged():
     assert got == [{"lastfailed": ".pytest_cache/v/cache/lastfailed", "rootdir": ".", "stage": None}]
 
 
-def test_healable_red_ids_entries_parse():
+def test_narrow_red_ids_entries_parse():
     tc = _testing_config()
     cfg = tc.parse({
         "stacks": {"backend": BACKEND},
         "lanes": {"scoped": {}, "full": {}, "testlane": {}},
         "red_ids": [
-            {"stage": "boundary", "junit": "build/junit-boundary.xml", "retry": ["make", "stage-boundary"],
-             "lane": "testlane"},
-            {"stack": "backend", "junit": "build/junit-backend.xml", "rootdir": "backend"},
+            {"stage": "boundary", "narrow": True, "lane": "testlane"},
+            {"stack": "backend", "narrow": True, "rootdir": "backend"},
             {"lastfailed": ".pytest_cache/v/cache/lastfailed", "stage": "boundary"},
         ]})
-    heal, stack, legacy = cfg["red_ids"]
-    assert heal == {"lastfailed": None, "junit": "build/junit-boundary.xml", "rootdir": ".",
-                    "stage": "boundary", "stack": None, "retry": ["make", "stage-boundary"],
-                    "lane": "testlane"}
-    assert stack["stack"] == "backend" and stack["retry"] is None and stack["rootdir"] == "backend"
+    stage, stack, legacy = cfg["red_ids"]
+    assert stage == {"lastfailed": None, "rootdir": ".", "stage": "boundary", "stack": None,
+                     "lane": "testlane", "narrow": True}
+    assert stack["stack"] == "backend" and stack["narrow"] is True and stack["rootdir"] == "backend"
     assert legacy == {"lastfailed": ".pytest_cache/v/cache/lastfailed", "rootdir": ".", "stage": "boundary"}
 
 
 @pytest.mark.parametrize("entry, says", [
-    ({"stage": "a", "stack": "backend", "junit": "j.xml", "retry": ["make", "a"]}, r"stage or stack"),
-    ({"junit": "j.xml", "retry": ["make", "a"]}, r"stage or stack"),
-    ({"stack": "backend", "junit": "j.xml", "retry": ["x"]}, r"stack.*retry"),
-    ({"stage": "a", "junit": "j.xml"}, r"retry"),
-    ({"stage": "a", "retry": ["make", "a"]}, r"junit"),
-    ({"stack": "nope", "junit": "j.xml"}, r"stack.*nope"),
-    ({"stage": "a", "junit": "j.xml", "retry": ["make", "a"], "lane": "nope"}, r"lane.*nope"),
-    ({"stage": "a", "junit": "j.xml", "retry": "make a"}, r"retry"),
-    ({"stage": "a", "junit": "../j.xml", "retry": ["make", "a"]}, r"junit"),
-    ({"lastfailed": "x", "stack": "backend"}, r"stack"),
+    ({"stage": "a", "stack": "backend", "narrow": True}, r"stage or stack"),
+    ({"narrow": True}, r"stage or stack"),
+    ({"stage": "a", "narrow": False}, r"narrow"),
+    ({"stage": "a", "narrow": "yes"}, r"narrow"),
+    ({"stack": "backend", "lane": "scoped"}, r"narrow"),
+    ({"stack": "nope", "narrow": True}, r"stack.*nope"),
+    ({"stage": "a", "narrow": True, "lane": "nope"}, r"lane.*nope"),
+    ({"stage": "../x", "narrow": True}, r"stage must be one name"),   # M5: the name lands in a path
+    ({"stage": "a/b", "narrow": True}, r"stage must be one name"),
+    ({"stage": "a", "junit": "j.xml", "narrow": True}, r"unknown key"),  # the dropped JUnit form
+    ({"stage": "a", "retry": ["make", "a"], "narrow": True}, r"unknown key"),
+    ({"lastfailed": "x", "stack": "backend"}, r"narrow"),
 ])
-def test_a_malformed_healable_red_ids_entry_is_refused(entry, says):
+def test_a_malformed_narrow_red_ids_entry_is_refused(entry, says):
     tc = _testing_config()
     with pytest.raises(tc.ConfigError, match=says):
         tc.parse({"stacks": {"backend": BACKEND}, "red_ids": [entry]})
 
 
-def test_a_report_path_belongs_to_one_entry_across_formats():
+def test_a_unit_is_opted_in_once_and_a_lastfailed_path_belongs_to_one_entry():
     tc = _testing_config()
     with pytest.raises(tc.ConfigError, match=r"red_ids\[1\].*red_ids\[0\]"):
-        tc.parse({"red_ids": [{"lastfailed": "r/x"}, {"stage": "a", "junit": "r/x", "retry": ["make", "a"]}]})
+        tc.parse({"red_ids": [{"stage": "a", "narrow": True}, {"stage": "a", "narrow": True}]})
+    with pytest.raises(tc.ConfigError, match=r"red_ids\[1\].*red_ids\[0\]"):
+        tc.parse({"red_ids": [{"lastfailed": "r/x"}, {"stage": "a", "narrow": True, "lastfailed": "r/x"}]})
 
 
 def test_test_workers_is_an_optional_positive_integer():

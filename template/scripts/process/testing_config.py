@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -237,9 +238,10 @@ def _parcels(raw) -> dict[str, list[str]]:
 
 
 RED_IDS_KEYS = ("lastfailed", "rootdir", "stage")
-# v2.117 (#490): an entry with `junit` names a unit that may heal — a stage (re-run by its
-# own `retry` target) or a stack step (re-run by test_select itself)
-RED_IDS_HEAL_KEYS = ("junit", "stack", "retry", "lane")
+# v2.117 (#490): `"narrow": true` opts one unit into the narrowed re-run — a stage of the
+# merge suite or a test_select stack step — with the lane it runs on
+RED_IDS_HEAL_KEYS = ("narrow", "stack", "lane")
+_UNIT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 def _inside(value, where: str) -> str:
@@ -251,23 +253,24 @@ def _inside(value, where: str) -> str:
 
 
 def _red_ids(raw, stacks: frozenset[str] = frozenset(), lanes: frozenset[str] = frozenset()) -> list[dict]:
-    """Where the red tests of a suite-red run are read. Two forms:
+    """Where the red tests of a suite-red run are read, and which units may narrow:
 
     - measure-only (v2.88): `{lastfailed, rootdir?, stage?}` — pytest's own `lastfailed`,
       read by the train's measure; returned exactly as before (three keys);
-    - healable (v2.117, #490): has `junit`, the JUnit XML report the unit writes on every
-      run, and names its unit — `stage` (with `retry`, the stage's own target, which writes
-      its own marker and makes its own lane call) or `stack` (no `retry`: test_select
-      re-runs the step itself); optional `lane`, `lastfailed`, `rootdir`.
+    - narrowed re-run (v2.117, #490): `{"stage": "<name>", "narrow": true}` or
+      `{"stack": "<name>", "narrow": true}`, optional `lane` (the lane the unit runs on),
+      `lastfailed`, `rootdir`. With it the project asserts that the unit's post-steps do
+      not depend on what its tests produced (testing.md, "Healing a red run").
 
-    Every report path belongs to one entry, across both formats. A malformed entry is a
-    ConfigError like any other key; reading the data later costs a field, never the run."""
+    A unit name is one path-safe token; a unit is opted in once; every `lastfailed` file
+    belongs to one entry. A malformed entry is a ConfigError like any other key."""
     if raw is None:
         return []
     if not isinstance(raw, list):
         raise ConfigError("red_ids must be a list of {lastfailed, rootdir, stage} entries")
     out: list[dict] = []
     seen: dict[str, int] = {}
+    units: dict[tuple[str, str], int] = {}
 
     def claim(path: str, here: str, key: str, i: int) -> None:
         if path in seen:
@@ -287,40 +290,35 @@ def _red_ids(raw, stacks: frozenset[str] = frozenset(), lanes: frozenset[str] = 
         stage = entry.get("stage")
         if stage is not None and not (isinstance(stage, str) and stage.strip()):
             raise ConfigError(f"{here}.stage must be a stage name")
-        healable = any(k in entry for k in RED_IDS_HEAL_KEYS)
-        if not healable:
+        if not any(k in entry for k in RED_IDS_HEAL_KEYS):
             lastfailed = _inside(entry.get("lastfailed"), f"{here}.lastfailed")
             claim(lastfailed, here, "lastfailed", i)
             out.append({"lastfailed": lastfailed, "rootdir": rootdir, "stage": stage})
             continue
+        if entry.get("narrow") is not True:
+            raise ConfigError(f"{here}: stack and lane belong to a narrowed unit — it needs \"narrow\": true")
         stack = entry.get("stack")
         if stack is not None and not (isinstance(stack, str) and stack.strip()):
             raise ConfigError(f"{here}.stack must be a stack name")
         if (stage is None) == (stack is None):
             raise ConfigError(f"{here} names exactly one unit: stage or stack")
-        if "junit" not in entry:
-            raise ConfigError(f"{here}: stack, retry and lane make a healable entry — it needs junit, the report its unit writes")
-        junit = _inside(entry.get("junit"), f"{here}.junit")
-        claim(junit, here, "junit", i)
+        kind, name = ("stage", stage) if stage is not None else ("stack", stack)
+        if not _UNIT_NAME.fullmatch(name):
+            raise ConfigError(f"{here}.{kind} must be one name of letters, digits, `.`, `_`, `-`")
+        if (kind, name) in units:
+            raise ConfigError(f"{here}: the {kind} {name!r} is opted in by red_ids[{units[(kind, name)]}] already")
+        units[(kind, name)] = i
+        if stack is not None and stack not in stacks:
+            raise ConfigError(f"{here}.stack {stack!r} is no configured stack")
         lastfailed = None
         if entry.get("lastfailed") is not None:
             lastfailed = _inside(entry["lastfailed"], f"{here}.lastfailed")
             claim(lastfailed, here, "lastfailed", i)
-        retry = entry.get("retry")
-        if stack is not None:
-            if stack not in stacks:
-                raise ConfigError(f"{here}.stack {stack!r} is no configured stack")
-            if retry is not None:
-                raise ConfigError(f"{here}: a stack entry takes no retry — test_select re-runs the step itself")
-        else:
-            if retry is None:
-                raise ConfigError(f"{here}: a stage entry needs retry, the stage's own target")
-            retry = _argv(retry, f"{here}.retry")
         lane = entry.get("lane")
         if lane is not None and lane not in lanes:
             raise ConfigError(f"{here}.lane {lane!r} is no configured lane")
-        out.append({"lastfailed": lastfailed, "junit": junit, "rootdir": rootdir, "stage": stage,
-                    "stack": stack, "retry": retry, "lane": lane})
+        out.append({"lastfailed": lastfailed, "rootdir": rootdir, "stage": stage, "stack": stack,
+                    "lane": lane, "narrow": True})
     return out
 
 
