@@ -379,7 +379,8 @@ def family_of(model: str | None, ranks: dict, families) -> str | None:
     rule of `_dispatch_codex.family`, spelled as a token for the FAMILY line."""
     cls = model_class(model or "", ranks, families) if model else None
     if cls is None:
-        return None
+        # a bare family name (`claude`) names no ranked class but is the policy's own family
+        return "own" if model and any(p.startswith(model + "-") for p in ranks) else None
     return "own" if cls[1] is not None else (cls[0].rstrip("-") or None)
 
 
@@ -1737,9 +1738,13 @@ def carry_claims(root: Path, *, carrier: str, carried: str, keys: set, tier: int
     # whole below — are no test input: a `test` branch's shard or a `test_*.md` report
     # moves nothing (code review round 2, N3)
     kept = {plan_rel, spec}
-    homes = [h for h in (JOURNAL_DIR, jrel, *(f"{BOOKKEEPING}{d}" for d in BOOKKEEPING_DIRS)) if h]
-    moved = [p for p in changed if p not in kept and not any(p.startswith(h.rstrip("/") + "/") for h in homes)
-             and moves_tests(p, policy, test_dirs)]
+    homes = [f"{BOOKKEEPING}{d}" for d in BOOKKEEPING_DIRS]
+    shards = [h for h in (JOURNAL_DIR, jrel) if h]  # a journal home exempts its shards only
+
+    def written_by_attest(p: str) -> bool:
+        return any(p.startswith(h.rstrip("/") + "/") for h in homes) or (
+            p.endswith(".md") and any(p.startswith(h.rstrip("/") + "/") for h in shards))
+    moved = [p for p in changed if p not in kept and not written_by_attest(p) and moves_tests(p, policy, test_dirs)]
     if moved:
         return {}, [f"{where}, but the fix changes what a test runs ({', '.join(sorted(moved)[:3])}){fresh}"]
     # the plan against the anchor commit (what the pass read, its riding records included);

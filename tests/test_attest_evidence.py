@@ -2087,6 +2087,13 @@ def test_unknown_reviewer_note_names_the_reviewer(ev_mod):
     assert mod.Evidence("w", 2, "pass", False, "m").cross_model_from == 2
 
 
+def test_bare_family_name_is_the_own_family(repo):
+    """Round 3: `--model claude` names no ranked class, but its family is the policy's own."""
+    _row(repo, "claude-opus-5")
+    r = _attest(repo, "--with", _report(repo), model="claude")
+    assert r.returncode == 1 and "attest the cross-model lens of this head first" in r.stderr, r.stderr
+
+
 def test_compacted_shard_keeps_the_lens_pair(repo):
     """compact_journal keeps FAMILY lines as it keeps REVIEW lines: the pair still counts."""
     _cross_lens(repo)
@@ -2661,6 +2668,59 @@ def test_carry_refused_when_a_carried_tests_folder_changes(repo):
     _fix(repo, "checks/helper.py", "X = 1\n")
     r = _attest(repo, "--with", _carrying(repo, body="- AC-2: `checks/test_widget.py::test_b`\n"))
     assert r.returncode == 1 and "changes what a test runs" in r.stderr, r.stderr
+
+
+def test_carry_ignores_no_test_under_a_journal_dir_named_tests(repo):
+    """Round 3: `--journal-dir tests` exempts its shards (`.md`), never a test file there."""
+    _feat(repo)
+    assert _attest(repo, "--with", _report(repo, REVIEW_BODY), "--journal-dir", "tests",
+                   "--commit").returncode == 0
+    _fix(repo, "tests/test_widget.py", TEST2 + "\n\ndef test_c():\n    assert True\n")
+    r = _attest(repo, "--with", _carrying(repo), "--journal-dir", "tests")
+    assert r.returncode == 1 and "changes what a test runs" in r.stderr, r.stderr
+
+
+def _attest_head(repo, head, *extra, work="widget"):
+    """A pass of `head` while HEAD has moved on (a commit between the reviewed head and the anchor)."""
+    base = _git(repo, "merge-base", "main", "HEAD")
+    return subprocess.run([sys.executable, str(repo / "scripts/process/attest.py"), "--work", work, "--tier",
+                           "2", "--model", "claude-opus-5", "--independence",
+                           "bundle,non-implementing,cross-model", "--verdict", "pass", "--base", base,
+                           "--head", head, *extra, "."], cwd=repo, capture_output=True, text=True)
+
+
+@pytest.mark.parametrize("what", ["plan", "spec"])
+def test_carry_refused_when_plan_or_spec_moved_before_the_anchor(repo, what):
+    """Round 3: the spec is compared at the reviewed head; the plan may change between the
+    reviewed head and the anchor only by the anchor itself."""
+    work = "widget"
+    if what == "spec":
+        work = "007-widget"
+        spec = repo / "specs/007-widget"
+        spec.mkdir(parents=True)
+        (spec / "plan.md").write_text("# Plan\n\nissue: #7\ntier: 2\n\nDelivers AC-1 and AC-2.\n")
+        (spec / "spec.md").write_text("# Spec\n\n- AC-1: answers 42\n- AC-2: answers 43\n")
+        (repo / "tests/test_widget.py").write_text(TEST2)
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "spec")
+        moved = spec / "spec.md"
+    else:
+        _feat(repo)
+        moved = repo / ".process-work/plans/2026-10-14-widget.md"
+    was = _git(repo, "rev-parse", "HEAD")
+    # the spec changes in substance; the plan only gains a record (attest itself allows that)
+    moved.write_text(moved.read_text() + ("- AC-9: added after the review\n" if what == "spec"
+                                          else "\nskipped refute work=widget: product code only\n"))
+    _git(repo, "commit", "-qam", "docs: after the review")
+    r = _attest_head(repo, was, "--with", _report(repo, REVIEW_BODY), "--commit", work=work)
+    assert r.returncode == 0, r.stderr
+    _fix(repo)
+    base, head = _range(repo)
+    rep = repo / FIX_REPORT
+    rep.write_text(f"review: {work}\nartifact: base={base} head={head}\n"
+                   "carries: .process-work/reviews/widget.md\n\n- AC-2: `tests/test_widget.py::test_b`\n")
+    r = _attest(repo, "--with", FIX_REPORT, work=work)
+    assert r.returncode == 1 and "changed since the pass" in r.stderr, r.stderr
 
 
 def test_struck_criterion_is_not_carried(repo):
