@@ -156,6 +156,30 @@ the verdict vouches for all of it. Pair this with batching: one fix pass and one
 push per round, never a drip of per-finding commits that each re-pay the
 push-time gates and tests.
 
+**A fix after a pass** (v2.117, owner: "Prüfung bleibt, weniger Papierkram").
+The fix still gets its review round; its report need not name every
+criterion again. A header line `carries: <the passed report's path>` takes
+the passed report's `AC-<n>` lines; the new report names what the fix
+touched, and its own line wins. `attest.py` reads the carried lines from
+that report's blob in the one attest commit that added the work's pass of
+this tier and round (not an owner's exception), re-checks each named test
+at the new head, and refuses the carry whole — every line named again —
+when the carrying report has no `artifact:` line naming the attested range,
+`carries:` names anything but one report under `.process-work/reviews/`,
+or the fix changes what a test runs: a test file, a file under a test,
+fixture or test-data folder or the carried tests' own folders, a runner or
+CI configuration (`pyproject.toml`, `pytest.ini`, `tox.ini`, `noxfile.py`,
+`Makefile`, `justfile`, `package.json`, `jest.config.*`, `vitest.config.*`,
+`.mocharc*`, `karma.conf.*`, `playwright.config.*`, `.github/`, …) — or
+when the plan or spec differs at all from the pass (a record appended or
+an answer edited included). Struck
+criteria are never carried. The carrying report rides alone; an earlier
+review's report riding again unchanged supplies no lines: any report in
+the tree of a commit that recorded a review of the work, whatever its
+verdict or an owner's exception, at any path. Only a reviewer
+that writes its own report can carry: the supervised Codex/Antigravity
+report has no `carries:` field (v2.117).
+
 **What each round judges.** This paragraph owns the rule; `/review` and the
 bundle preamble carry it. Round 1 names every blocker, not the first — a
 blocker held back is a round. A delta round judges the fix diff and the open
@@ -309,10 +333,15 @@ enforces what a language-agnostic gate honestly can, and no more:
   head; each rule has a committed way out, `skipped <kind> work=<id>:
   <reason>`, countable by grep:
   - from `review_evidence.cross_model_from_tier` (`model-policy.json`,
-    default 3; a project may lower it; a base older than these rules takes
-    the checkout's stricter floor) a code-review pass carries
-    `cross-model`, or `single-family` plus `skipped cross-model` — the
-    declaration names why the second family did not run;
+    default 2 since v2.117, before 3; a project may set its own value in
+    `model-policy.local.json`; a base older than these rules takes the
+    checkout's stricter floor) a code-review pass carries `cross-model`, or
+    `single-family` plus `skipped cross-model` — the declaration names why
+    the second family did not run. The value is read at the reviewed
+    **base**: a branch based on a policy that still says 3 keeps 3 until it
+    rebases, and a base without the key takes the default. The push gate's
+    tier arithmetic (`independence_problems`) still asks this from Tier 3
+    only; a REVIEW line typed by hand bypasses attest (named residual);
   - from `review_evidence.own_family_from_tier` (default 4, never) only a
     pass by the project's own family — a model `ranks` places, or the bare
     family name `/review` records (`claude`) — clears a plan and proves its code current (`check_review`, `finish.py`, the

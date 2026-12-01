@@ -2050,7 +2050,7 @@ def test_clean_rebase_accepted_by_patch_digest_without_old_sha(render, tmp_path)
     att = subprocess.run(
         [sys.executable, str(out / "scripts/process/attest.py"),
          "--work", "10", "--tier", "2", "--reviewer", "r", "--model", "claude-opus",
-         "--independence", "bundle,non-implementing", "--verdict", "pass",
+         "--independence", "bundle,non-implementing,cross-model", "--verdict", "pass",
          "--base", base, "--head", head, "--with", ".process-work/reviews/r1.md", "--commit"],
         cwd=out, capture_output=True, text=True,
     )
@@ -2126,7 +2126,7 @@ def test_post_review_tasks_and_news_do_not_stale_review(render, tmp_path):
     att = subprocess.run(
         [sys.executable, str(out / "scripts/process/attest.py"),
          "--work", "11", "--tier", "2", "--reviewer", "r", "--model", "claude-opus",
-         "--independence", "bundle,non-implementing", "--verdict", "pass",
+         "--independence", "bundle,non-implementing,cross-model", "--verdict", "pass",
          "--base", base, "--head", head, "--with", ".process-work/reviews/r1.md", "--commit"],
         cwd=out, capture_output=True, text=True,
     )

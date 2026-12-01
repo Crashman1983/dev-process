@@ -55,6 +55,13 @@ even when the result is identical to the new release.
   migration: the release was reviewed and refuted upstream, and the
   acknowledgment covers its behavior notes (downstream, every release made
   every update a Tier 3 review of code no project line had touched).
+  An update that drops the project's own change to a gate file back to
+  the exact new release is no migration either (since v2.117): the tip is
+  the released code. It needs a concrete successor in the release, the
+  recorded answers unchanged and no owned or reserved path; the file
+  stays project delta, so a Tier 2 review of the update range covers it.
+  Deleting a project-only gate file, or keeping the own change, stays
+  Tier 3.
 
 The owner or steward acknowledges the release behavior notes with
 `uv run --script scripts/process/template_verify.py --base <integration-base> --ack <owner>`; commit

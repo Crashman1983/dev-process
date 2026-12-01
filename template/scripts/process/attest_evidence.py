@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -69,6 +70,7 @@ from check_review import (  # noqa: E402  (sibling import; the guard above keeps
     SKIP_LINE,
     SPEC_PLAN,
     SPECS_DIR,
+    BOOKKEEPING,
     GitReadError,
     _plan_work_ids,
     _unfenced,
@@ -76,6 +78,7 @@ from check_review import (  # noqa: E402  (sibling import; the guard above keeps
     integration_refs,
     is_gate_path,
     merge_base,
+    REVIEW_EXCEPTION_LINE,
     parse_review_lines,
     plan_stem,
     readable,
@@ -95,7 +98,7 @@ POLICY_KEY = "review_evidence"
 # the template's values, also in model-policy.json (a test pins them equal): they
 # apply where the policy at the reviewed base predates the key
 DEFAULTS = {
-    "cross_model_from_tier": 3,
+    "cross_model_from_tier": 2,
     # from this tier on only a pass of the ranked (own) family clears a plan and proves
     # its code current — check_review; 4: never (#241)
     "own_family_from_tier": 4,
@@ -160,7 +163,7 @@ class Evidence:
     model: str
     head_ok: bool = True
     policy_problem: str = ""
-    cross_model_from: int = 3
+    cross_model_from: int = 2  # DEFAULTS["cross_model_from_tier"] (T8)
     ranks: dict = field(default_factory=dict)
     families: tuple = ()
     gate_code: bool | None = False  # None: git could not list base..head
@@ -184,6 +187,9 @@ class Evidence:
     plan_state: str = "ok"  # ok | missing | ambiguous | differs | unreadable
     plan_rel: str = ""
     plan_gate_code: bool = False
+    plan_gate_mentions: tuple = ()  # (line, token) the refusal names (#485)
+    # the owed REFUTE's wording when the range's gate code is release-identical (Frage 2a)
+    refute_provenance: str = ""
     plan_acs: frozenset = frozenset()
     plan_struck: frozenset = frozenset()  # struck with a reason: the report confirms each
     plan_foreign: frozenset = frozenset()  # named only beside another issue: not required (#287)
@@ -201,6 +207,15 @@ class Evidence:
     plan_ids: frozenset = frozenset()
     skip_ids: frozenset = frozenset()
     journal_keys: frozenset = frozenset()
+    # T7 (#478): the reviewer's and the measured authors' families (`family_of`; None:
+    # unknown), their relation, and whether a recorded cross-model lens of the same
+    # work, round, tier, base and evidence tree stands beside this pass (`panel_lens`)
+    reviewer_family: str | None = None
+    carry_problems: tuple = ()  # T9: why a `carries:` report's carry is refused
+    author_families: tuple = ()
+    relation: str = "unknown"  # cross | same | unknown
+    panel: bool = False
+    tree: str | None = None  # the evidence tree of head, computed once (Neon 8)
 
 
 # --- git -------------------------------------------------------------------------
@@ -249,7 +264,17 @@ def plan_names_gate_code(text: str) -> bool:
     `no changes to Makefile`, `outside Makefile`, `leaves Makefile untouched`) does not count;
     spellings (`./`, `/abs/…`, backslashes) are normalized here, for plan text only — a
     diff's paths go to `is_gate_path` as is."""
-    for line in text.splitlines():
+    return bool(gate_code_mentions(text))
+
+
+def gate_code_mentions(text: str) -> list[tuple[int, str]]:
+    """(1-based line in `text`, token) of every gate path the plan prose names as one it
+    may change — `plan_names_gate_code`'s reading, with the line a refusal can name
+    (#485). Lines as rendered (`markdown_read.visible_lines`), so the numbers stay true
+    past fenced blocks and HTML comments."""
+    from markdown_read import visible_lines  # noqa: PLC0415
+    out: list[tuple[int, str]] = []
+    for lineno, line in visible_lines(text):
         for m in _PATH_TOKEN.finditer(line):
             prefix = line[:m.start()]
             if _RUN_BEFORE.search(prefix):
@@ -263,8 +288,8 @@ def plan_names_gate_code(text: str) -> bool:
             parts = norm.split("/")
             # an absolute or nested spelling of a repository path: try each suffix
             if any(is_gate_path("/".join(parts[i:])) for i in range(len(parts))):
-                return True
-    return False
+                out.append((lineno, m.group("path")))
+    return out
 
 
 # --- policy ----------------------------------------------------------------------
@@ -344,6 +369,198 @@ def model_class(model: str, ranks: dict, families) -> tuple[str, int | None] | N
     if best is None:
         return None
     return best, ranks.get(best) if best in ranks else None
+
+
+# --- the measured families (T7, #478) ---------------------------------------------
+
+def family_of(model: str | None, ranks: dict, families) -> str | None:
+    """The family of a model id: `own` for every ranked prefix (the policy's own family),
+    the `families` prefix without its hyphen for another (`gpt`); None: unknown — the
+    rule of `_dispatch_codex.family`, spelled as a token for the FAMILY line."""
+    cls = model_class(model or "", ranks, families) if model else None
+    if cls is None:
+        # a bare family name (`claude`) names no ranked class but is the policy's own family
+        return "own" if model and any(p.startswith(model + "-") for p in ranks) else None
+    return "own" if cls[1] is not None else (cls[0].rstrip("-") or None)
+
+
+def _current_branch(root: Path) -> str:
+    r = _git(root, "symbolic-ref", "-q", "--short", "HEAD")
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def _commit_time(root: Path, rev: str | None) -> int | None:
+    if not rev or rev.startswith("-"):
+        return None
+    r = _git(root, "show", "-s", "--format=%ct", rev)
+    out = r.stdout.strip()
+    return int(out) if r.returncode == 0 and out.isdigit() else None
+
+
+def author_models(root: Path, issues: set[int], branch: str, plan_review: bool,
+                  since: int | None) -> list[str | None]:
+    """The models of what is reviewed, one per qualifying report row (None: the row
+    measured none): `planned` rows for a plan review, `pushed` for code, local and
+    published (`report.read_reports(remote=True)`). A row qualifies only with one of the
+    work's issues, this branch exactly (an empty one is a legacy row: unattributable) and
+    an `epoch` at or after `since`, the reviewed base's commit time (an earlier phase's
+    rows do not speak). Unknown `since` or branch: no row qualifies — unmeasured (3a).
+    The attribution contract C's routing is to share (plan D, R2-6)."""
+    if not issues or not branch or since is None:
+        return []
+    from report import UNMEASURED, read_reports  # late: report imports dispatch lazily
+    state = "planned" if plan_review else "pushed"
+    out: list[str | None] = []
+    for r in read_reports(root, remote=True):
+        epoch = r.get("epoch")
+        if (r.get("issue") in issues and r.get("state") == state and r.get("branch") == branch
+                and isinstance(epoch, (int, float)) and not isinstance(epoch, bool) and epoch >= since):
+            model = str(r.get("model") or "")
+            out.append(None if model in ("", UNMEASURED) else model)
+    return out
+
+
+def relation(reviewer: str | None, authors: list[str | None] | tuple) -> str:
+    """`same` when one measured author is of the reviewer's family; `cross` only when the
+    reviewer's family is known and every qualifying author is measured, known and of
+    another; else `unknown` (nothing measured, an unknown model, or a mix)."""
+    if reviewer is None or not authors:
+        return "unknown"
+    if any(a is not None and a == reviewer for a in authors):
+        return "same"
+    return "cross" if all(a is not None for a in authors) else "unknown"
+
+
+# what attest and the tools write beside a review — dropped from the evidence tree; the
+# plans and everything else under `.process-work/` stay (code review round 2, N2)
+BOOKKEEPING_DIRS = ("journal", "reviews", "state", "inbox", "template-delta")
+
+
+def _tree_id(entries: bytes, oid_len: int, drop: tuple[bytes, ...] = (),
+             sub: dict[bytes, bytes | None] | None = None) -> tuple[bytes, int] | None:
+    """(raw tree body, oid length) of an `ls-tree -z` listing without the `drop` names,
+    with `sub` names' oids replaced (None: left out). Hashed, never written."""
+    body, sub = bytearray(), sub or {}
+    for rec in entries.split(b"\0"):
+        if not rec:
+            continue
+        meta, sep, name = rec.partition(b"\t")
+        parts = meta.split(b" ")
+        if not sep or len(parts) != 3:
+            return None
+        mode, _typ, oid = parts
+        oid_len = oid_len or len(oid)
+        if name in drop:
+            continue
+        if name in sub:
+            if sub[name] is None:
+                continue
+            raw = sub[name]
+        else:
+            try:
+                raw = bytes.fromhex(oid.decode("ascii"))
+            except (ValueError, UnicodeDecodeError):
+                return None
+        body += mode.lstrip(b"0") + b" " + name + b"\0" + raw
+    return bytes(body), oid_len
+
+
+def evidence_tree_at(root: Path, rev: str | None) -> str | None:
+    """`rev`'s tree without the bookkeeping folders under `.process-work/`
+    (`BOOKKEEPING_DIRS`): an attest-only commit leaves it unchanged, any content change —
+    a plan's included — does not. The id is hashed from read-only `ls-tree -z` listings,
+    never written (`--dry-run` leaves `.git` alone; Neon 8). None when git cannot tell."""
+    if not rev or rev.startswith("-"):
+        return None
+    top = BOOKKEEPING.rstrip("/")
+    if not top or "/" in top:
+        return None
+
+    def ls(spec: str) -> bytes | None:
+        r = subprocess.run(["git", "-C", str(root), "ls-tree", "-z", spec], capture_output=True,
+                           env=git_environment(), check=False)
+        return r.stdout if r.returncode == 0 else None
+
+    full = _git(root, "rev-parse", "--verify", "-q", f"{rev}^{{commit}}").stdout.strip()
+    outer = ls(rev) if full else None
+    if outer is None:
+        return None
+    oid_len = len(full)
+    hasher = hashlib.sha256 if oid_len == 64 else hashlib.sha1
+
+    def oid(body: bytes) -> bytes:
+        return hasher(f"tree {len(body)}\0".encode("ascii") + body).digest()
+
+    sub: dict[bytes, bytes | None] = {}
+    if f"\t{top}\0".encode() in outer:  # every `-z` record ends in NUL
+        inner = ls(f"{full}:{top}")
+        if inner is None:
+            return None
+        kept = _tree_id(inner, oid_len, drop=tuple(d.encode() for d in BOOKKEEPING_DIRS))
+        if kept is None:
+            return None
+        sub[top.encode()] = oid(kept[0]) if kept[0] else None
+    made = _tree_id(outer, oid_len, sub=sub)
+    return None if made is None else hasher(f"tree {len(made[0])}\0".encode("ascii") + made[0]).hexdigest()
+
+
+# `FAMILY work=<id> round=<r> tier=<t> base=<sha> head=<sha> tree=<sha> author=<f,..|unknown>
+# reviewer=<f|unknown> relation=cross|same|unknown` — written by attest.py after a Tier 2+
+# pass (and its SIZE line), never typed: a line of its own, so no REVIEW reader sees it
+FAMILY_LINE = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?FAMILY[ \t]+(?P<body>\S.*?)[ \t]*$", re.MULTILINE)
+FAMILY_KEYS = ("work", "round", "tier", "base", "head", "tree", "author", "reviewer", "relation")
+
+
+def family_line(*, work: str, round_: int | str, tier: int | str, base: str, head: str, tree: str,
+                authors: list[str | None] | tuple, reviewer: str | None, rel: str) -> str:
+    fams = sorted({a for a in authors if a is not None}) + (["unknown"] if any(a is None for a in authors) else [])
+    return (f"FAMILY work={work} round={round_} tier={tier} base={base} head={head} tree={tree} "
+            f"author={','.join(fams) or 'unknown'} reviewer={reviewer or 'unknown'} relation={rel}")
+
+
+def _family_fields(body: str) -> dict | None:
+    fields: dict[str, str] = {}
+    for tok in body.split():
+        k, sep, v = tok.partition("=")
+        if not sep or k in fields:
+            return None
+        fields[k] = v
+    return fields if set(fields) == set(FAMILY_KEYS) else None
+
+
+def panel_lens(records: list[tuple[str, str]] | None, keys: set[str], round_: int | None, tier: int,
+               base: str | None, tree: str | None) -> bool:
+    """Whether the records hold a recorded cross-model lens beside this pass: a FAMILY line
+    with `relation=cross` of the same work, round, tier, base and evidence tree, inside the
+    attest block of a REVIEW `verdict=pass` line with those values (the block: the REVIEW
+    line, an optional SIZE line, the FAMILY line — R2-1; attest writes no FAMILY line under
+    an owner's exception). Legacy, unmeasured, wrong-tier and wrong-tree records never
+    qualify. A hand-typed FAMILY line passes, as a hand-typed REVIEW line does (residual)."""
+    if not records or round_ is None or not base or not tree:
+        return False
+    for rel, text in records:
+        if record_kind(rel) not in ("journal", None):
+            continue  # a plan quoting the block records no lens (Neon 6)
+        text = readable(text)  # neither a fence nor an HTML comment records one
+        lines = text.splitlines()
+        passes = {ln: f for ln, f in parse_review_lines(text)[0]}
+        for i, raw in fenced_lines(text)[0]:
+            m = FAMILY_LINE.match(raw)
+            f = _family_fields(m.group("body")) if m else None
+            if not f or f["relation"] != "cross" or work_key(f["work"]) not in keys \
+                    or f["round"] != str(round_) or f["tier"] != str(tier) \
+                    or f["base"] != base or f["tree"] != tree:
+                continue
+            # the block: walk back over one optional SIZE line to the REVIEW line
+            j = i - 1
+            if j >= 1 and lines[j - 1].lstrip().startswith("SIZE "):
+                j -= 1
+            rv = passes.get(j)
+            if rv and rv.get("verdict") == "pass" and work_key(rv["work"]) in keys \
+                    and rv.get("round") == str(round_) and rv.get("tier") == str(tier) \
+                    and rv.get("base") == base and rv.get("head") == f["head"] and "cross-model" in rv.get("independence", "").split(","):
+                return True
+    return False
 
 
 # --- reading the evidence --------------------------------------------------------
@@ -734,6 +951,19 @@ def snapshot(root: Path, target: Path, with_files: list[Path], journal_dir: Path
     records_t0 = _records_at(root, t0, RECORD_KINDS, jrel) if t0 else None
     records_e = records_t0 if e == t0 else (_records_at(root, e, RECORD_KINDS, jrel) if e else None)
     return Snapshot(old, head, tuple(files), jrel, e, t0, records_e, records_t0, tuple(problems))
+
+
+def with_head(root: Path, snap: Snapshot, head: str | None) -> Snapshot:
+    """`snap` with its evidence tree `E` rebuilt at `head` from the same checked files —
+    for a head first known from the snapshot's own report bytes (T1, #487)."""
+    if head == snap.head:
+        return snap
+    root = Path(os.path.realpath(root))
+    e = snap.T0 if head == snap.old else (_tree_with(root, head, list(snap.files)) if head else None)
+    records_e = snap.records_T0 if e == snap.T0 else (
+        _records_at(root, e, RECORD_KINDS, snap.jrel) if e else None)
+    problems = snap.problems + (() if e else ("git cannot build the snapshot's trees — refused",))
+    return replace(snap, head=head, E=e, records_E=records_e, problems=problems)
 
 
 _LINK_MODES = ("120000", "160000")
@@ -1306,6 +1536,230 @@ def held_open(plan: str) -> set[str]:
     return out
 
 
+# --- T9 (#486, owner A): a post-pass report carries the passed report's AC lines ---------
+
+_CARRIES = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*carries[*_]*\s*:\s*`?(?P<path>[^\s`]+)`?\s*$", re.IGNORECASE)
+_FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_ARTIFACT = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*artifact[*_]*\s*:\s*(.*)$", re.IGNORECASE)
+# files whose change moves what a test runs, beside the declared tests (fnmatch on the
+# repository path, `*` spans folders): runners' configs of any language, CI, and any path
+# with a test-tree segment — helpers, data and fixtures (code review round 1, refute 1)
+RUNNER_FILES = ("pyproject.toml", "pytest.ini", ".pytest.ini", "setup.cfg", "setup.py", "tox.ini", "noxfile.py",
+                "sitecustomize.py", "usercustomize.py",
+                "conftest.py", "Makefile", "makefile", "GNUmakefile", "justfile", "Justfile",
+                "package.json", "jest.config.*", "vitest.config.*", "vitest.workspace.*", ".mocharc*",
+                "karma.conf.*", "playwright.config.*", "cypress.config.*", "babel.config.*",
+                ".babelrc*", "tsconfig*.json")
+RUNNER_PATHS = ("docs/process/testing.json", "docs/process/testing.local.json", ".github/*", ".gitlab-ci.yml", ".circleci/*", "Jenkinsfile", "azure-pipelines.yml",
+                ".pre-commit-config.yaml")
+TEST_SEGMENTS = ("test", "tests", "testdata", "test_data", "testing", "fixtures", "__fixtures__",
+                 "__mocks__", "mocks", "spec", "specs", "e2e")
+
+
+def report_carries(data: bytes | None) -> list[str]:
+    """Every `carries: <report path>` of a report's header block (one is the only valid count)."""
+    if data is None:
+        return []
+    out = []
+    for line in _unfenced(data.decode("utf-8", errors="replace")).splitlines():
+        if not line.strip():
+            break
+        m = _CARRIES.match(line)
+        if m:
+            out.append(m.group("path").removeprefix("./"))
+    return out
+
+
+def report_artifact(data: bytes | None) -> list[str]:
+    """Every `artifact:` value of a report's header block."""
+    out = []
+    for line in _unfenced((data or b"").decode("utf-8", errors="replace")).splitlines():
+        if not line.strip():
+            break
+        m = _ARTIFACT.match(line)
+        if m:
+            out.append(m.group(1).strip())
+    return out
+
+
+def _is_report_path(rel: str) -> bool:
+    parts = rel.split("/")
+    return (rel.startswith(REVIEW_REPORTS + "/") and "\\" not in rel and rel.endswith(".md")
+            and not any(p in ("", ".", "..") for p in parts))
+
+
+def moves_tests(path: str, policy: dict, test_dirs: set[str] = frozenset()) -> bool:
+    """Whether a change of `path` may move what a test runs or what it checks (fail closed)."""
+    name = path.rsplit("/", 1)[-1]
+    parts = path.split("/")[:-1]
+    return (any(fnmatch.fnmatchcase(name, g) for g in (*RUNNER_FILES, *policy.get("python_files", ())))
+            or any(fnmatch.fnmatchcase(path, g) for g in (*RUNNER_PATHS, *policy.get("test_files", ())))
+            or any(p.lower() in TEST_SEGMENTS for p in parts)
+            or any(path.startswith(d + "/") for d in test_dirs if d))
+
+
+def _first_parent(root: Path, base: str, head: str) -> list[str]:
+    if not base or not head or base.startswith("-") or head.startswith("-"):
+        return []
+    r = _git(root, "rev-list", "--first-parent", f"{base}..{head}")
+    return r.stdout.split() if r.returncode == 0 else []
+
+
+def _commit_blobs(root: Path, c: str) -> dict[str, str] | None:
+    """{path: new blob} of what commit `c` adds or changes against its first parent (a merge
+    too) — `-z`, so no path is quoted or split (None: git cannot tell)."""
+    if c.startswith("-"):
+        return None
+    parent = _git(root, "rev-parse", "-q", "--verify", f"{c}^1").stdout.strip()
+    r = _git(root, "diff", "--raw", "-z", "--no-renames", parent, c) if parent else \
+        _git(root, "diff-tree", "--no-commit-id", "-r", "-z", "--root", "--no-renames", c)
+    if r.returncode != 0:
+        return None
+    items = r.stdout.split("\0")
+    out: dict[str, str] = {}
+    for meta, path in zip(items[0::2], items[1::2]):
+        fields = meta.lstrip(":").split()
+        if len(fields) >= 4 and path:
+            out[path] = fields[3]
+    return out
+
+
+def _pass_commits(root: Path, commits: list[str], keys: set, *, tier: int | None = None,
+                  round_: int | None = None, rel: str | None = None, jrel: str = "",
+                  any_review: bool = False) -> list[tuple[str, dict, dict[str, str]]]:
+    """(commit, pass line fields, {path: blob} it touched) of each commit that adds a REVIEW
+    `verdict=pass` line of the work (`keys`) — of that tier and round when given — and,
+    with `rel`, touches `rel`. The journal's shards (the default home and `jrel`) are read
+    whole at the commit and its parent, so a fence or comment opened earlier holds; a pass
+    beside a REVIEW-EXCEPTION of its work and round is the owner's, no pass (Neon 5).
+    `any_review`: every REVIEW line of the work counts — any verdict, an exception's too
+    (what reviewed a report, for `spent_reports`; the filters choose a carry anchor only)."""
+    homes = [h for h in (JOURNAL_DIR, jrel) if h]
+    out = []
+    for c in commits:
+        touched = _commit_blobs(root, c)
+        if touched is None or (rel is not None and rel not in touched):
+            continue
+        shards = [p for p in touched if p.endswith(".md") and any(p.startswith(h + "/") for h in homes)]
+        for shard in shards:
+            now = readable(_show(root, c, shard) or "")
+            before = readable(_show(root, f"{c}^", shard) or "")
+            had = [tuple(sorted(f.items())) for _ln, f in parse_review_lines(before)[0]]
+            excepted = {(work_key(m.group("work")), m.group("round"))
+                        for m in REVIEW_EXCEPTION_LINE.finditer(now)}
+            hit = None
+            for _ln, f in parse_review_lines(now)[0]:
+                t = tuple(sorted(f.items()))
+                if t in had:
+                    had.remove(t)
+                    continue
+                if work_key(f.get("work", "")) in keys and (any_review or (
+                        f.get("verdict") == "pass"
+                        and (tier is None or f.get("tier") == str(tier))
+                        and (round_ is None or f.get("round") == str(round_))
+                        and (work_key(f["work"]), f.get("round")) not in excepted)):
+                    hit = f
+                    break
+            if hit:
+                out.append((c, hit, touched))
+                break
+    return out
+
+
+def spent_reports(root: Path, files, base: str | None, old: str | None, keys: set,
+                  jrel: str = "", head: str | None = None) -> set[str]:
+    """Riding reports an earlier review already read, unchanged: their bytes are a review
+    report's blob in the tree of a commit that adds a REVIEW line of the work — any verdict,
+    an owner's exception too, every commit of base..HEAD and base..head (merges included),
+    at any path, however the report got there (pre-committed, renamed, restored, copied).
+    The root cause of code review round 2: spent was derived from passes, not from reviews.
+    Only new reports speak — an old report riding again supplies no claims (R1 attack 1)."""
+    rides = [f for f in files if f.data is not None and f.rel.startswith(REVIEW_REPORTS + "/")]
+    if not (base and rides) or base.startswith("-"):
+        return set()
+    commits: list[str] = []
+    for tip in dict.fromkeys(t for t in (old, head) if t and not t.startswith("-")):
+        r = _git(root, "rev-list", f"{base}..{tip}")
+        commits += [c for c in r.stdout.split() if c not in commits] if r.returncode == 0 else []
+    reviewed: set[str] = set()
+    for c, _f, _touched in _pass_commits(root, commits, keys, jrel=jrel, any_review=True):
+        r = _git(root, "ls-tree", "-r", "-z", c, "--", REVIEW_REPORTS + "/")
+        for rec in r.stdout.split("\0") if r.returncode == 0 else []:
+            meta, _sep, _path = rec.partition("\t")
+            parts = meta.split()
+            if len(parts) == 3 and parts[1] == "blob":
+                reviewed.add(parts[2])
+    return {f.rel for f in rides if f.blob in reviewed}
+
+
+def carry_claims(root: Path, *, carrier: str, carried: str, keys: set, tier: int, round_: int | None,
+                 base: str, head: str, plan_rel: str, policy: dict, artifact: list[str] | None = None,
+                 plan_riding: str = "", jrel: str = "") -> tuple[dict, list[str]]:
+    """(the carried AC lines, problems) — the passed report's claims, read from its blob at
+    the one attest commit that added the work's pass of this tier and round and touched it
+    (the anchor), never from the worktree. Refused whole (fresh claims) when `carried` is no
+    review report, the carrier names no `artifact:` range equal to this one (R2-4), the
+    anchor's reviewed head is no ancestor of this head or forks elsewhere, anchor head..head
+    changes what a test runs (`moves_tests`, the carried tests' folders included), or the
+    plan or `spec.md` differs at all from the anchor commit's (R2-5: records and in-place
+    answers included, riding ones too). Struck criteria are never carried."""
+    where = f"{carrier} carries {carried}"
+    fresh = " — name every AC line in the new report"
+    if not _is_report_path(carried):
+        return {}, [f"{where}, but that names no review report (a `.md` under {REVIEW_REPORTS}/){fresh}"]
+    rng = dict(tok.split("=", 1) for tok in (artifact or [""])[0].split() if "=" in tok)
+    if len(artifact or []) != 1 or rng.get("base") != base or rng.get("head") != head:
+        return {}, [f"{where}, but it has no `artifact:` line naming base={base} head={head} — the "
+                    f"range it reviewed (R2-4){fresh}"]
+    anchors = _pass_commits(root, _first_parent(root, base, head), keys, tier=tier, round_=round_,
+                            rel=carried, jrel=jrel)
+    if len(anchors) != 1:
+        return {}, [f"{where}, but {'no' if not anchors else 'more than one'} attest commit on this "
+                    f"branch adds a tier-{tier} round-{round_} pass of the work and that report{fresh}"]
+    commit, line, _touched = anchors[0]
+    was = line.get("head")
+    if not was or line.get("base") != base or not _FULL_SHA.fullmatch(was) \
+            or _git(root, "merge-base", "--is-ancestor", was, head).returncode:
+        return {}, [f"{where}, but its pass ({commit[:12]}) reviewed another range than this branch "
+                    f"from {base[:12]}{fresh}"]
+    text = _show(root, commit, carried)
+    if text is None:
+        return {}, [f"{where}, but {carried} is not in its attest commit {commit[:12]}"]
+    claims = {n: [b for b in bodies if not _STRUCK_CONFIRMED.match(b.strip())]
+              for n, bodies in _claims([readable(text)]).items()}
+    claims = {n: b for n, b in claims.items() if b}
+    test_dirs = {f.rsplit("/", 1)[0] for bodies in claims.values() for b in bodies
+                 for f, _t in claimed_tests(b) if "/" in f}
+    changed = _changed(root, was, head)
+    if changed is None:
+        return {}, [f"{where}, but git cannot list {was[:12]}..{head[:12]}{fresh}"]
+    spec = plan_rel.rsplit("/", 1)[0] + "/spec.md" if record_kind(plan_rel) == "spec-plan" else None
+    # what attest itself writes (shards, reports, state) and the plan and spec — compared
+    # whole below — are no test input: a `test` branch's shard or a `test_*.md` report
+    # moves nothing (code review round 2, N3)
+    kept = {plan_rel, spec}
+    homes = [f"{BOOKKEEPING}{d}" for d in BOOKKEEPING_DIRS]
+    shards = [h for h in (JOURNAL_DIR, jrel) if h]  # a journal home exempts its shards only
+
+    def written_by_attest(p: str) -> bool:
+        return any(p.startswith(h.rstrip("/") + "/") for h in homes) or (
+            p.endswith(".md") and any(p.startswith(h.rstrip("/") + "/") for h in shards))
+    moved = [p for p in changed if p not in kept and not written_by_attest(p) and moves_tests(p, policy, test_dirs)]
+    if moved:
+        return {}, [f"{where}, but the fix changes what a test runs ({', '.join(sorted(moved)[:3])}){fresh}"]
+    # the plan against the anchor commit (what the pass read, its riding records included);
+    # the spec, which never rides, against the reviewed head
+    for rel, at in ((plan_rel, commit), (spec, was)):
+        if rel is None:
+            continue
+        # between the reviewed head and the anchor only the anchor itself may touch the plan
+        drift = rel == plan_rel and _show(root, was, rel) != _show(root, f"{commit}^", rel)
+        if drift or _show(root, at, rel) != _show(root, head, rel) or (rel == plan_rel and plan_riding):
+            return {}, [f"{where}, but {rel} changed since the pass (a criterion, an answer or a "
+                        f"record may differ){fresh}"]
+    return claims, []
+
+
 def _claims(texts: list[str]) -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
     for t in texts:
@@ -1613,7 +2067,8 @@ def test_status(root: Path, head: str, file: str, name: str, rules: dict) -> str
 def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, independence: str,
            base: str | None, head: str | None, plan_review: bool, model: str,
            reports: list[Path], blocks: list[tuple[int, str]] | None = None,
-           journal_dir: Path | None = None, snapshot: Snapshot | None = None) -> Evidence:
+           journal_dir: Path | None = None, snapshot: Snapshot | None = None,
+           round_: int | None = None) -> Evidence:
     """`ids`: the work's ids (`attest.round_ids` of the plain work, no `-plan`); `blocks`:
     the work's blocking REVIEW lines the round counter counts (`attest.block_lines`) —
     None on a code pass is unknown, and refused where a row asks for it. `snapshot`: what
@@ -1657,7 +2112,44 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
     if plan_review and not reported and (m := PLAN_SESSION.search(plan_read)):
         session, source = m.group("model"), "plan-line"
     changed = _changed(root, base, head)
+    # T9: only new reports speak; one carrying report takes the passed report's AC lines
+    carry_problems: list[str] = []
+    carried_claims: dict = {}
+    if snapshot is not None and not plan_review:
+        lens = {work_key(work)} | {work_key(i) for i in ids}
+        spent = spent_reports(root, report_files, base, snapshot.old, lens, snapshot.jrel, head)
+        riding = len(report_files)  # counted before the spent ones drop: a carrier rides alone
+        if any(report_carries(f.data) for f in report_files if f.rel in spent):
+            carry_problems.append("an earlier pass's carrying report rides again — a carry is one new "
+                                  "report, written for this range")
+        if spent:
+            keep = [i for i, f in enumerate(report_files) if f.rel not in spent]
+            for f in report_files:
+                if f.rel in spent:
+                    print(f"attest: note — {f.rel} is an earlier pass's report, unchanged: it supplies "
+                          f"no claims (only new reports speak; carry its lines with `carries:`)",
+                          file=sys.stderr)
+            report_files = [report_files[i] for i in keep]
+            report_texts = [report_texts[i] for i in keep]
+            reports = [root / f.rel for f in report_files]
+        carriers = [(f, c) for f in report_files if (c := report_carries(f.data))]
+        if carry_problems:
+            carriers = []
+        if any(len(c) > 1 for _f, c in carriers):
+            f, c = next((f, c) for f, c in carriers if len(c) > 1)
+            carry_problems.append(f"{f.rel} has {len(c)} `carries:` lines — one names the passed report")
+        elif carriers and (len(carriers) > 1 or riding > 1):
+            carry_problems.append("a carrying report rides alone — one new review report with "
+                                  "`carries:` per pass, no other review report beside it (R2-4)")
+        elif carriers:
+            f, target = carriers[0]
+            carried_claims, carry_problems = carry_claims(
+                root, carrier=f.rel, carried=target[0], keys=lens, tier=tier, round_=round_,
+                base=base, head=head, plan_rel=rel, policy=policy, artifact=report_artifact(f.data),
+                plan_riding=appended, jrel=snapshot.jrel)
     claims = _claims(report_texts) if not plan_review else {}
+    for n, bodies in carried_claims.items():
+        claims.setdefault(n, bodies)  # the new report's own line wins
     status: dict = {}
     for bodies in claims.values():
         for body in bodies:
@@ -1674,6 +2166,18 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
     # a journal skip lifts only the per-round duties; every other kind counts from the plan
     skips = _skips([own], skip_ids) | (_skips([journal], skip_ids) & JOURNAL_SKIPS)
     replanned = {int(m.group("round")) for m in REPLAN_LINE.finditer(own) if _binds(m.group("work"), plan_ids)}
+    # T7: the measured families, at the base's policy; the panel from the snapshot's T0
+    # records (committed shards, today's shard, the riding files) — never E alone
+    ranks, fams = dict(policy["ranks"]), tuple(policy["families"])
+    reviewer = family_of(model, ranks, fams)
+    authors = [family_of(m, ranks, fams) if m else None for m in author_models(
+        root, issues, _current_branch(root), plan_review, _commit_time(root, base))] \
+        if verdict == "pass" and tier >= 2 else []
+    lens_keys = {work_key(work)} | {work_key(f"{i}-plan" if plan_review else i) for i in ids}
+    mentions = tuple(gate_code_mentions(plan_text))  # read once (Neon 11)
+    tree = evidence_tree_at(root, head) if verdict == "pass" and tier >= 2 else None
+    panel = verdict == "pass" and tier >= 2 and snapshot is not None and panel_lens(
+        snapshot.records_T0, lens_keys, round_, tier, base, tree)
     return Evidence(
         work=work, tier=tier, verdict=verdict, plan_review=plan_review, model=model,
         cross_model_from=policy["cross_model_from_tier"], ranks=dict(policy["ranks"]),
@@ -1690,7 +2194,7 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         replan_open=tuple(r for r in (rounds or [])[1:] if r not in replanned),
         class_test_open=_class_tests_open(root, head, rounds, mine, plan_ids, policy) if rounds else (),
         records=tuple(required_records.table(policy)),
-        plan_state=state, plan_rel=rel, plan_gate_code=plan_names_gate_code(plan_read),
+        plan_state=state, plan_rel=rel, plan_gate_code=bool(mentions), plan_gate_mentions=mentions,
         plan_acs=crit[0], plan_struck=crit[1], plan_foreign=crit[2],
         plan_unqualified=tuple(
             (u.key, rel if u.where == "plan" else spec_rel,
@@ -1698,7 +2202,8 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         plan_session=session, plan_session_source=source,
         has_reports=bool(reports), claims=claims, test_status=status,
         plan_text=plan_text, plan_ids=frozenset(plan_ids), skip_ids=frozenset(skip_ids),
-        journal_keys=journal_keys)
+        journal_keys=journal_keys, reviewer_family=reviewer, author_families=tuple(authors),
+        relation=relation(reviewer, authors), panel=panel, tree=tree, carry_problems=tuple(carry_problems))
 
 
 # --- the decision table ----------------------------------------------------------
@@ -1725,7 +2230,8 @@ def _plan_problem(ev: Evidence) -> str | None:
 
 
 def _cross_model(ev: Evidence, what: str) -> list[str]:
-    if ev.cross_model or (ev.single_family and "cross-model" in ev.skips):
+    # beside a recorded cross-model lens of this tree, a same-family lens owes no skip (T7)
+    if ev.cross_model or ev.panel or (ev.single_family and "cross-model" in ev.skips):
         return []
     if ev.single_family:
         return [f"{what} declares single-family without a reason — commit {_skip('cross-model', ev)}"]
@@ -1766,7 +2272,10 @@ def _decide_plan_review(ev: Evidence) -> list[str]:
                        f"{ev.plan_session} ({ev.plan_session_source}) — review with a model of at "
                        f"least its class, or commit {_skip('plan-review', ev)}")
     if ev.plan_gate_code:
-        out += _cross_model(ev, "a plan naming gate code, reviewed")
+        named = ", ".join(f"{tok} line {n}" for n, tok in ev.plan_gate_mentions[:5]) \
+            + (", …" if len(ev.plan_gate_mentions) > 5 else "")
+        what = f"a plan naming gate code ({ev.plan_rel}: {named})" if named else "a plan naming gate code"
+        out += _cross_model(ev, f"{what}, reviewed")
     return out
 
 
@@ -1808,7 +2317,8 @@ def _owed_records(ev: Evidence, *, kinds: set[str] | None = None) -> list[str]:
              "waived": False}  # a waived plan has no pass to attest; the gate asks its owner
     # a REFUTE in the review report counts for gate code below Tier 3 on a cross-model pass
     # (the refute ran inside that review; refute.md)
-    refuted = ev.refute or (ev.report_refute and ev.cross_model and ev.tier < 3)
+    # — not a lens attest writes as single-family (Neon 7)
+    refuted = ev.refute or (ev.report_refute and ev.cross_model and not family_rewrite(ev) and ev.tier < 3)
     # per round: present only when every blocked round has its record, and the rounds are known
     rounds_known = ev.blocked_rounds is not None
     present = {k for k, have in (("refute", refuted), ("root-cause", ev.root_cause),
@@ -1827,12 +2337,13 @@ def _owed_records(ev: Evidence, *, kinds: set[str] | None = None) -> list[str]:
             w=ev.work, kind=o.kind, replan=", ".join(map(str, ev.replan_open)),
             class_test=", ".join(ev.class_test_open))
         skip = f", or commit {_skip(o.kind, ev)}" if o.skippable else ""
-        out.append(f"{ask}{skip} (owed: {o.why})")
+        why = f"; {ev.refute_provenance}" if o.kind == "refute" and ev.refute_provenance else ""
+        out.append(f"{ask}{skip} (owed: {o.why}{why})")
     return out
 
 
 def _decide_code(ev: Evidence) -> list[str]:
-    out: list[str] = list(ev.evidence_problems)
+    out: list[str] = list(ev.evidence_problems) + list(ev.carry_problems)
     if ev.tier >= ev.cross_model_from:
         out += _cross_model(ev, f"a pass at tier {ev.tier}")
     out += _owed_records(ev)
@@ -1883,6 +2394,41 @@ def _decide_code(ev: Evidence) -> list[str]:
     return out
 
 
+def _family_problem(ev: Evidence) -> list[str]:
+    """T7 (#478): a declared `cross-model` the measurement contradicts — a measured author
+    of the reviewer's own family. Beside a recorded cross-model lens of this tree attest
+    writes the pass as `single-family` instead (`family_rewrite`). Every Tier 2+ pass,
+    whatever the floor or the gate-code trigger (R1-6)."""
+    if not ev.cross_model or ev.relation != "same" or ev.panel:
+        return []
+    return [f"the pass declares 'cross-model', but a measured author of work {ev.work} is of the "
+            f"reviewer's family ({ev.reviewer_family}) — attest the cross-model lens of this head "
+            f"first (this lens is then written as single-family), or declare 'single-family' and "
+            f"commit {_skip('cross-model', ev)}"]
+
+
+def family_rewrite(ev: Evidence) -> bool:
+    """Whether attest writes this declared `cross-model` pass as `single-family`: the
+    measured author is of the reviewer's family and a cross-model lens stands beside it."""
+    return ev.cross_model and ev.relation == "same" and ev.panel
+
+
+def family_notes(ev: Evidence) -> list[str]:
+    """What T7 says without refusing (owner 3a): an unmeasured author, a rewritten lens."""
+    if ev.verdict != "pass" or ev.tier < 2 or not ev.cross_model:
+        return []
+    if family_rewrite(ev):
+        return [f"the author of work {ev.work} is of the reviewer's family; a cross-model lens of "
+                f"this tree is recorded — this lens is written as single-family"]
+    if ev.relation == "unknown" and ev.reviewer_family is None:
+        return [f"the reviewer's model {ev.model} is of no known family (model-policy.json) — "
+                f"'cross-model' stands as declared"]
+    if ev.relation == "unknown":
+        return [f"the author's family of work {ev.work} is not measured (no report of the work with "
+                f"a known model on this branch since the base) — 'cross-model' stands as declared"]
+    return []
+
+
 def decide(ev: Evidence) -> list[str]:
     """The refusals for a verdict (empty: the evidence is there). Pure: `ev` decides."""
     if ev.verdict != "pass" or ev.tier < 2:
@@ -1893,7 +2439,53 @@ def decide(ev: Evidence) -> list[str]:
         return [ev.policy_problem]
     plan = _plan_problem(ev)
     rest = _decide_plan_review(ev) if ev.plan_review else _decide_code(ev)
-    return ([plan] if plan else []) + rest
+    return ([plan] if plan else []) + _family_problem(ev) + rest
+
+
+TEMPLATE_UPDATE = re.compile(r"^template-update:\s*true\s*$", re.MULTILINE)
+PROVENANCE_DEADLINE_S = 60  # one total deadline, below the 300 s attest handoff budget (R2-9)
+
+
+def _provenance_wanted(ev: Evidence) -> bool:
+    """Only a template update's pass that owes a REFUTE and has none asks the
+    diagnostic (Frage 2a, R1-9): an ordinary or already-satisfied attest runs no render."""
+    if ev.plan_review or not ev.head_ok or ev.policy_problem or not ev.gate_code:
+        return False
+    if not TEMPLATE_UPDATE.search(_unfenced(ev.plan_text or "")):
+        return False
+    return any("REFUTE" in p for p in _owed_records(ev, kinds={"refute"}))
+
+
+def release_identical(gate_paths: list[str], report: dict) -> bool:
+    """Every gate path of the reviewed diff exactly as released, by a verification
+    without errors; anything less (mixed, an error, no gate path) is not."""
+    if not gate_paths or report.get("errors") or not report.get("update"):
+        return False
+    return set(gate_paths) <= set(report.get("identical") or ())
+
+
+def release_provenance(root: Path, base: str | None, gate_paths: list[str], *,
+                       head: str | None = None, runner=subprocess.run) -> str:
+    """The owed REFUTE's added wording when the range's gate code is release-identical,
+    else "" — the old text stands. `template_verify.py` runs once, under one total
+    deadline (`PROVENANCE_DEADLINE_S`); missing PyYAML, a timeout, an error, a mixed
+    result or anything unreadable keeps the old text (R1-9, R2-9)."""
+    if not base or not gate_paths:
+        return ""
+    if head is not None and head != _rev(root, "HEAD^{commit}"):
+        return ""  # template_verify reads HEAD and the worktree, not this head (Neon 10)
+    script = Path(__file__).resolve().parent / "template_verify.py"
+    try:
+        done = runner([sys.executable, str(script), "--base", base, str(root)], capture_output=True,
+                      text=True, timeout=PROVENANCE_DEADLINE_S, env=git_environment())
+        report = json.loads(done.stdout) if done.returncode == 0 else {}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return ""
+    if not isinstance(report, dict) or not release_identical(gate_paths, report):
+        return ""
+    return ("the gate code of this range is exactly as released (template_verify: identical) — the "
+            "refute duty stays for template updates: refute what the release changes for this project "
+            "(refute.md), or skip it with the reason")
 
 
 def fix_round_record_problems(root: Path, *, work: str, ids: set[str], tier: int,
@@ -1929,7 +2521,9 @@ def fix_round_record_problems(root: Path, *, work: str, ids: set[str], tier: int
 def evidence_problems(root: Path, *, work: str, ids: set[str], tier: int, verdict: str,
                       independence: str, base: str | None, head: str | None, plan_review: bool,
                       model: str, reports: list[Path], blocks: list[tuple[int, str]] | None = None,
-                      journal_dir: Path | None = None, snapshot: Snapshot | None = None) -> list[str]:
+                      journal_dir: Path | None = None, snapshot: Snapshot | None = None,
+                      round_: int | None = None, family: dict | None = None,
+                      exception: bool = False) -> list[str]:
     """attest.py's one entry: gather at E (objects only), then the refusal readers (I5) —
     a plan the worktree or index holds more of (`_plan_differs`), a journal line only in
     the worktree (`_foreign_shard_problems`) — then decide; only for a Tier 2+ pass."""
@@ -1937,9 +2531,22 @@ def evidence_problems(root: Path, *, work: str, ids: set[str], tier: int, verdic
         return []
     ev = gather(root, work=work, ids=ids, tier=tier, verdict=verdict, independence=independence,
                 base=base, head=head, plan_review=plan_review, model=model, reports=reports,
-                blocks=blocks, journal_dir=journal_dir, snapshot=snapshot)
+                blocks=blocks, journal_dir=journal_dir, snapshot=snapshot, round_=round_)
+    if family is not None and ev.head_ok and not ev.policy_problem:
+        # what attest writes on the FAMILY line, and whether it writes single-family (T7)
+        family.update(reviewer=ev.reviewer_family, authors=ev.author_families,
+                      relation=ev.relation, rewrite=family_rewrite(ev),
+                      tree=ev.tree)
+    # under an owner's exception attest writes the line as declared: no rewrite to name (Neon 7)
+    for note in family_notes(ev) if ev.head_ok and not ev.policy_problem and not (
+            exception and family_rewrite(ev)) else []:
+        print(f"attest: note — {note}", file=sys.stderr)
     if ev.plan_state == "ok" and ev.plan_rel and _plan_differs(root, ev.plan_rel, ev.plan_text):
         ev = replace(ev, plan_state="differs")
+    if _provenance_wanted(ev):
+        changed = _changed(root, base, head) or []
+        ev = replace(ev, refute_provenance=release_provenance(
+            root, base, [p for p in changed if is_gate_path(p)], head=head))
     if ev.head_ok and not ev.policy_problem and not plan_review and ev.blocked_rounds is not None:
         ev = replace(ev, evidence_problems=tuple(_foreign_shard_problems(
             root, head, journal_dir, ev.plan_ids, ev.skip_ids, ev.journal_keys)))

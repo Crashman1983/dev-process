@@ -98,7 +98,9 @@ from attest_evidence import (  # noqa: E402  (one file-set owner)
     _link_problem,
     _rev,
     evidence_problems,
+    family_line,
     snapshot,
+    with_head,
 )
 from check_review import (  # noqa: E402  (one owner for grammar, digest, record homes)
     BOOKKEEPING,
@@ -107,6 +109,9 @@ from check_review import (  # noqa: E402  (one owner for grammar, digest, record
     REVIEW_REPORTS,
     ROUND_CAP,
     TELEMETRY_MODULE,
+    GIT_SHA,
+    GitReadError,
+    _integration_base,
     full_round_base_problem,
     has_cap_owner_decision,
     integration_targets,
@@ -332,6 +337,14 @@ def round_ids(args, root: Path, records: list | None = None) -> set[str]:
     work = args.work
     if work.endswith("-plan"):  # plan reviews count apart, literally
         return {work}
+    cands = plan_candidates(work, root, records)
+    return {work} | cands[0][1] if len(cands) == 1 else {work}
+
+
+def plan_candidates(work: str, root: Path, records: list | None = None) -> list[tuple[str, set]]:
+    """(plan path, its ids) of the plans `work` names — `round_ids`' resolver, apart so
+    a caller can tell none (`[]`) from several (more than one) — R2-8: an ambiguous id
+    is no absent one. Active plans first; several narrowed to the branch's slug."""
     key = work_key(work)
     plans = [(rel, _plan_work_ids(plan_stem(rel), _unfenced(text), include_dedated=True))
              for rel, text in _plan_records(root, PLAN_KINDS + ("plan-archive",), records)]
@@ -340,9 +353,31 @@ def round_ids(args, root: Path, records: list | None = None) -> set[str]:
     cands = active if (isinstance(key, tuple) or active) else hits
     if len(cands) > 1:
         leaf = (_git(root, "symbolic-ref", "--short", "HEAD") or "").rsplit("/", 1)[-1]
-        cands = [(rel, ids) for rel, ids in cands
-                 if _slug_in_name(DATE_PREFIX.sub("", plan_stem(rel)), leaf)]
-    return {work} | cands[0][1] if len(cands) == 1 else {work}
+        narrowed = [(rel, ids) for rel, ids in cands
+                    if _slug_in_name(DATE_PREFIX.sub("", plan_stem(rel)), leaf)]
+        cands = narrowed if len(narrowed) == 1 else cands
+    return cands
+
+
+def plan_review_work(work: str, root: Path, records: list | None) -> tuple[str, str, str]:
+    """(the work id a plan review writes, a note, a refusal) — #487: `--plan-review
+    --work X-plan` read once. `--plan-review` appends `-plan`; a given `X-plan` is read as
+    `X` only when `X` names exactly one plan and `X-plan` none (the T0 plans). A slug that
+    itself ends in `-plan` keeps `X-plan-plan` (e1e49d5f: its plan review must not clear
+    its code); both resolving is refused; an ambiguous `X` never strips the suffix."""
+    if not work.endswith("-plan"):
+        return work + "-plan", "", ""
+    plain = work.removesuffix("-plan")
+    as_plain, as_given = plan_candidates(plain, root, records), plan_candidates(work, root, records)
+    if as_plain and as_given:
+        return work + "-plan", "", (
+            f"--work {work} names two plans: {', '.join(r for r, _ in as_plain)} (as {plain}) and "
+            f"{', '.join(r for r, _ in as_given)} (as {work}) — pass the plan slug itself; "
+            f"--plan-review appends -plan")
+    if len(as_plain) == 1 and not as_given:
+        return work, (f"--work {work} read as the plan review of {plain} (written work={work}); "
+                      f"--plan-review appends -plan — pass the plain id"), ""
+    return work + "-plan", "", ""
 
 
 def _block_lines(texts: list[str], mine: set) -> list[tuple[int, str]]:
@@ -396,6 +431,12 @@ def _report_claimed_rounds(snap) -> list[int]:
             if m and int(m.group(1)) >= 1:
                 out.append(int(m.group(1)))
     return out
+
+
+def _accepted_ids(ids: set[str]) -> list[str]:
+    """The ids a round-cap owner line may name: slugs first, longest (the full slug)
+    first, then issue forms."""
+    return sorted(ids, key=lambda i: (work_key(i) != i, -len(i), i))
 
 
 def round_problems(args, root: Path, journal_dir: Path, records: list | None = None,
@@ -478,15 +519,20 @@ def round_problems(args, root: Path, journal_dir: Path, records: list | None = N
         else:
             cap_ids = set(rids)
         if not has_cap_owner_decision(texts, cap_ids):
+            # every id the owner line may name, the full slug first (#487: a shortened
+            # slug matched none, and the message named one id)
+            accepted = _accepted_ids(cap_ids)
             refusals.append(
                 f"work={args.work} has {len(prior_blocks)} prior blocking round(s) "
                 f"({', '.join(map(str, prior_blocks))}) — reached the {ROUND_CAP}-round cap; "
-                f"record `DECISION <YYYY-MM-DD> owner: round-cap work={args.work} …` in the "
-                f"plan or journal before starting round {written} (or override with --exception)")
+                f"record `DECISION <YYYY-MM-DD> owner: round-cap work={accepted[0]} …` in the "
+                f"plan or journal before starting round {written} (or override with --exception); "
+                f"accepted work ids: {', '.join(accepted)}")
     # a cause is read as rendered: a quoted example or a commented line is no cause
     causes = {int(m.group("round")) for t in texts for m in ROOT_CAUSE.finditer(readable(t))
               if work_key(m.group("work")) in mine}
-    missing = [r for r in blocks if merged_pass < r < written and r not in causes]
+    # the duty is per code round: a plan review owes no ROOT-CAUSE (#487)
+    missing = [] if is_plan_review else [r for r in blocks if merged_pass < r < written and r not in causes]
     if missing:
         notes.append(
             "no root cause for the fix of blocking round(s) " + ", ".join(map(str, missing))
@@ -511,11 +557,129 @@ def artifact_range(args) -> tuple[str | None, str | None, list[str]]:
                             f"head) — rebuild it: a REVIEW binds the whole branch")
         else:
             base, head = m.group("base"), m.group("head")
+    # the bundle's own range, kept for resolve_range: the bundle is read once (Neon 9)
+    args.bundle_range = (base, head) if base and head else None
     if args.base or args.head:
         if not (args.base and args.head):
             problems.append("--base and --head go together")
         base, head = args.base, args.head
     return base, head, problems
+
+
+_HEX_PREFIX = re.compile(r"[0-9a-f]{4,63}")
+_ARTIFACT_HEADER = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*artifact[*_]*\s*:\s*(.*)$", re.IGNORECASE)
+
+
+def report_ranges(snap) -> tuple[list[tuple[str, str | None, str | None]], list[str]]:
+    """(path, base, head) of every riding review report's `artifact:` header, read from the
+    snapshot's checked bytes (#308), and the problems: two `artifact:` lines, a repeated key,
+    or a base/head that is no full SHA (T1, R1-4)."""
+    out: list[tuple[str, str | None, str | None]] = []
+    problems: list[str] = []
+    for f in getattr(snap, "files", ()):
+        if not (f.rel.startswith(REVIEW_REPORTS + "/") and f.data is not None):
+            continue
+        heads = []
+        for line in _unfenced(f.data.decode("utf-8", errors="replace")).splitlines():
+            if not line.strip():
+                break
+            m = _ARTIFACT_HEADER.match(line)
+            if m:
+                heads.append(m.group(1))
+        if not heads:
+            continue
+        if len(heads) > 1:
+            problems.append(f"{f.rel} carries {len(heads)} `artifact:` lines — one names the reviewed range")
+            continue
+        pairs = [tok.split("=", 1) for tok in heads[0].split() if "=" in tok]
+        keys = [k for k, _v in pairs]
+        if len(keys) != len(set(keys)):
+            problems.append(f"{f.rel}: its `artifact:` line repeats a key — refused")
+            continue
+        got = dict(pairs)
+        base, head = got.get("base"), got.get("head")
+        if base is None and head is None:
+            continue
+        bad = [k for k, v in (("base", base), ("head", head)) if not (v and GIT_SHA.fullmatch(v))]
+        if bad:
+            problems.append(f"{f.rel}: its `artifact:` {bad[0]} is no full 40/64-hex SHA — the range "
+                            f"the reviewer saw must be named whole")
+            continue
+        out.append((f.rel, base, head))
+    return out, problems
+
+
+def _full_or_none(root: Path, sha: str | None) -> str | None:
+    """A full SHA git resolves to a commit, else None (the evidence stays unknown)."""
+    return sha if sha and GIT_SHA.fullmatch(sha) and _commit_id(root, sha) == sha else None
+
+
+def resolve_range(root: Path, args, rng, snap) -> tuple[str | None, str | None, list[str], list[str]]:
+    """(base, head, problems, notes) — T1 (#487): the range bound to what the reviewer saw.
+    A unique hex prefix resolves to its commit (the mapping is printed); a ref (`HEAD`, a
+    branch) counts only when the bundle or a riding report's `artifact:` names the same
+    commit (R1 attack 4: HEAD may hold commits the reviewer never saw). Without flags or
+    bundle the report's own header is the range. Every report naming a range agrees on
+    base and head. No head is ever taken from HEAD alone."""
+    base, head, problems = rng
+    problems, notes = list(problems), []
+    ranges, header_problems = report_ranges(snap)
+    problems += header_problems
+    bundle = getattr(args, "bundle_range", None) if args.bundle and not rng[2] else None
+    if len({(b, h) for _rel, b, h in ranges}) > 1:
+        problems.append("the riding review reports name different ranges ("
+                        + "; ".join(f"{rel}: {b[:12]}..{h[:12]}" for rel, b, h in ranges) + ") — one "
+                        "attestation binds one reviewed range")
+        return base, head, problems, notes
+    if base is None and head is None:
+        if problems:
+            return base, head, problems, notes  # the range's own problem, no `?..?` beside it
+        if ranges:
+            _rel, base, head = ranges[0]
+            notes.append(f"range from {ranges[0][0]}'s artifact: base={base[:12]} head={head[:12]}")
+        elif args.verdict == "pass" and args.tier.isascii() and args.tier.isdigit() and int(args.tier) >= 2:
+            # where the evidence check needs a range (a block or Tier 0/1 line may go without)
+            tip = _commit_id(root, "HEAD")
+            try:
+                fork = _integration_base(root, tip) if tip else None
+            except GitReadError:
+                fork = None  # an ambiguous fork point: the hint names its placeholder
+            problems.append(
+                "no reviewed range — pass --bundle, --base/--head, or a review report with its "
+                "`artifact: base=… head=…` header; check that this is the reviewed range, then: "
+                f"attest.py … --base {fork[1] if fork else '<fork point>'} --head {tip or '<head>'}")
+        return base, head, problems, notes
+    confirmed = {"base": {b for _r, b, _h in ranges} | ({bundle[0]} if bundle else set()),
+                 "head": {h for _r, _b, h in ranges} | ({bundle[1]} if bundle else set())}
+    resolved: dict[str, str | None] = {}
+    for key, value in (("base", base), ("head", head)):
+        if not value:
+            resolved[key] = value
+            continue
+        full = _commit_id(root, value)
+        if GIT_SHA.fullmatch(value) or not full:
+            resolved[key] = value  # a full SHA, or nothing git resolves: build_line names it
+        elif _HEX_PREFIX.fullmatch(value) and full.startswith(value):
+            resolved[key] = full
+            notes.append(f"--{key} {value} resolved to {full}")
+        elif full in confirmed[key]:
+            resolved[key] = full
+            notes.append(f"--{key} {value} resolved to {full}, as the review's artifact names it")
+        else:
+            resolved[key] = value
+            problems.append(f"--{key} {value} names {full} — a ref counts only when the bundle or the "
+                            f"review report's `artifact:` names the same commit; check it is the "
+                            f"reviewed one and pass --{key} {full}")
+    base, head = resolved["base"], resolved["head"]
+    for rel, b, h in ranges:
+        if (b, h) != (base, head):
+            problems.append(f"{rel} names the range {b[:12]}..{h[:12]}, this attestation "
+                            f"{(base or '?')[:12]}..{(head or '?')[:12]} — attest the range the "
+                            f"reviewer saw")
+    if bundle and (args.base or args.head) and bundle != (base, head):
+        problems.append(f"{args.bundle} names {bundle[0][:12]}..{bundle[1][:12]}, the flags another "
+                        f"range — pass one")
+    return base, head, problems, notes
 
 
 def build_line(args, root: Path, journal_dir: Path | None = None,
@@ -864,17 +1028,22 @@ def main() -> int:
     # lexical on purpose: `snapshot` checks every component before any read, so a
     # symlink in `--journal-dir` (or the default) cannot be hidden by dereferencing
     target = _journal_target(root, journal_dir)
-    if args.plan_review:
-        # always: a plan whose own id ends in `-plan` would otherwise have its
-        # plan review clear its code (refutation)
-        args.work += "-plan"
     # D-6: the range (an input), then the one snapshot this attestation fixes — `old`
     # first, the file set read through checked descriptors, E and T0 (design §4) — and
     # only then the count, the line, the evidence and the refusals, all from it
     rng = artifact_range(args)
-    head = rng[1] if rng[1] and _git(root, "cat-file", "-e", f"{rng[1]}^{{commit}}") is not None else None
+    head = _commit_id(root, rng[1]) if rng[1] else ""
     with_files = [root / rel for rel in args.with_ or []]
-    snap = snapshot(root, target, with_files, journal_dir, head=head)
+    snap = snapshot(root, target, with_files, journal_dir, head=head or None)
+    # T1: the range bound to what the reviewer saw — the report's range from the snapshot's
+    # checked bytes, then E rebuilt at the resolved head from the same files
+    base_r, head_r, range_problems, range_notes = resolve_range(root, args, rng, snap)
+    rng = (base_r, head_r, range_problems)
+    for note in range_notes:
+        print(f"attest: note — {note}", file=sys.stderr)
+    resolved_head = _commit_id(root, head_r) if head_r else ""
+    if resolved_head and resolved_head != snap.head:
+        snap = with_head(root, snap, resolved_head)
     records = snap.records_T0
     if records is None or snap.records_E is None:
         # unknown is no "no records" (design §7): a symlink or submodule as a record or
@@ -885,9 +1054,17 @@ def main() -> int:
                   "the tree); replace it by the file or directory itself"]:
             print(f"  - {p}", file=sys.stderr)
         return 1
+    suffix_refusal = ""
+    if args.plan_review:
+        # after the snapshot, against its plans (T2, #487): `-plan` appended once; a plan
+        # whose own id ends in `-plan` keeps its review apart from its code (refutation)
+        args.work, suffix_note, suffix_refusal = plan_review_work(args.work, root, records)
+        if suffix_note:
+            print(f"attest: note — {suffix_note}", file=sys.stderr)
     counted, round_notes, round_issues = round_problems(
         args, root, journal_dir, records, snapshot=snap)
     round_issues += work_problems(args, root, records)  # an owner exception overrides it too
+    round_issues += [suffix_refusal] if suffix_refusal else []
     args.round_ = counted
     line, problems = build_line(args, root, journal_dir, rng)
     # the evidence a Tier 2+ pass must show (attest_evidence.py), read at the
@@ -895,15 +1072,28 @@ def main() -> int:
     record = next((f for _ln, f in parse_review_lines(line)[0]), {})
     plain = args.work.removesuffix("-plan") if args.plan_review else args.work
     carried, carried_problems = snap.carried, list(snap.problems)
+    family: dict = {}
     evidence = evidence_problems(
         root, work=args.work, ids=round_ids(argparse.Namespace(work=plain), root, records),
         tier=int(args.tier) if args.tier.isascii() and args.tier.isdigit() else 0,
-        verdict=args.verdict, independence=args.independence, base=record.get("base"),
-        head=record.get("head"), plan_review=args.plan_review, model=args.model,
+        verdict=args.verdict, independence=args.independence,
+        # T4 (#487): the resolved range, also when the line has other problems — a
+        # malformed field must not mask the evidence refusals behind "range unreadable"
+        base=record.get("base") or _full_or_none(root, rng[0]),
+        head=record.get("head") or _full_or_none(root, rng[1]),
+        plan_review=args.plan_review, model=args.model,
         reports=[],  # the snapshot's files under the reports' home (gather, lexical)
         # a plan review asks no code round's records
         blocks=None if args.plan_review else block_lines(args, root, journal_dir, records),
-        journal_dir=journal_dir, snapshot=snap)
+        journal_dir=journal_dir, snapshot=snap, round_=counted, family=family,
+        exception=bool(args.exception))
+    if family.get("rewrite") and not args.exception:
+        # T7: a same-family lens beside a recorded cross-model lens of this tree — attest
+        # writes what was measured, not what was declared; no skip line is owed
+        args.independence = ",".join("single-family" if t == "cross-model" else t
+                                     for t in args.independence.split(","))
+        line, problems = build_line(args, root, journal_dir, rng)
+        record = next((f for _ln, f in parse_review_lines(line)[0]), {})
     round_issues += uncommitted_blocks(args, root, journal_dir, records)
     exception_note = ""
     if args.exception:
@@ -947,6 +1137,9 @@ def main() -> int:
     size = size_line(root, record, plan_review=args.plan_review)
     if size:
         appended += size + "\n"
+    fam = _family_record(args, record, family)
+    if fam:
+        appended += fam + "\n"
     target_bytes = (target_old or b"") + appended.encode("utf-8")
     message = f"docs: attest {args.work} round {args.round_}"
     # one write phase (design §8): only the attestation's own paths — anything else staged
@@ -964,6 +1157,21 @@ def main() -> int:
     elif staged:
         print(f'attest: staged — commit with: git commit -m "{message}"')
     return 0
+
+
+def _family_record(args, record: dict, family: dict) -> str | None:
+    """The FAMILY line after a Tier 2+ pass (T7, #478): the measured families, bound to
+    work, round, tier, base and the head's evidence tree — computed, never a flag. None
+    under an owner's exception (its pass is no measured lens), for a block, or where the
+    range or the tree is unknown."""
+    if args.exception or record.get("verdict") != "pass" or not record.get("tier", "").isdigit() \
+            or int(record["tier"]) < 2 or not (record.get("base") and record.get("head")) \
+            or not family.get("tree"):
+        return None
+    return family_line(work=record["work"], round_=record["round"], tier=record["tier"],
+                       base=record["base"], head=record["head"], tree=family["tree"],
+                       authors=family.get("authors") or (), reviewer=family.get("reviewer"),
+                       rel=family.get("relation", "unknown"))
 
 
 def _block_notes(args, *, written: bool, total_blocks: int = 0) -> None:

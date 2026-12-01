@@ -619,8 +619,16 @@ def test_a_refused_attest_leaves_the_worktree_clean_and_can_be_handed_off_again(
     assert "skipped ac-trace" in _git(out, "show", "HEAD:.process-work/plans/2026-10-15-widget.md")
 
 
+def _single_family_reason(out):
+    plan = out / ".process-work/plans/2026-10-15-widget.md"
+    plan.write_text(plan.read_text() + "\nskipped cross-model work=7: the implementer is of the reviewer's family\n")
+    _git(out, "commit", "-qam", "docs: single-family reason")
+    _git(out, "push", "-q", "origin", "7-widget")
+
+
 def test_the_same_family_is_never_claimed_cross_model(review_repo):
     out, d, codex = review_repo(PASS, implementer="gpt-6-luna")
+    _single_family_reason(out)  # v2.117 T8: a Tier 2 single-family pass names its reason
     _run_review(out, d, codex)
     assert d.handoff(out, "7-widget") == 0
     journal = "\n".join(p.read_text() for p in (out / ".process-work/journal").glob("**/*.md"))
@@ -988,6 +996,7 @@ def test_a_codex_finding_says_where_it_came_from(review_repo):
 
 def test_the_implementer_flag_never_overrides_a_measured_model(review_repo):
     out, d, codex = review_repo(PASS, implementer="gpt-6-luna")
+    _single_family_reason(out)  # v2.117 T8: a Tier 2 single-family pass names its reason
     d._report.write_report(out, "pushed", issue=7, note="", worker="7-widget", model=None)  # not measured
     _run_review(out, d, codex)
     assert d.handoff(out, "7-widget", implementer="claude-opus-5") == 0
@@ -1111,6 +1120,7 @@ def test_a_handoff_reads_the_families_at_the_base(review_repo):
     """F1 through the call site (delta review round 3): the branch under review adds its
     implementer as a family of its own; the attested review stays single-family."""
     out, d, codex = review_repo(PASS, implementer="gpt-6-luna")
+    _single_family_reason(out)  # v2.117 T8: a Tier 2 single-family pass names its reason
     policy = out / "docs/process/model-policy.json"
     data = json.loads(policy.read_text())
     data["review_evidence"]["families"] = [*data["review_evidence"]["families"], "gpt-6-luna"]

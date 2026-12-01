@@ -10,13 +10,13 @@ Run the independent merge review (`docs/process/workflow.md`, Review; `docs/proc
 
 - **Bundle & mechanics first:** run mechanical checks first, then build `python scripts/process/make_review_bundle.py -o .process-work/reviews/<slug>.bundle.md` (round 2+ adds `--since <last-reviewed-head>`; warn above 30 files / 1,500 lines). For UI stories, inspect **UI evidence** before/after and consumer blast radius (`docs/process/review-checklist.md`).
 - **What to judge:** check **Plan decides:** lines first, then code questions, failure classes, and single-owner rules (differential-test-proven duplicate owner blocks unless a `DECISION` justifies it). Keep lenses concise (~400 words, worst first, citing rule/spec/scenario). For cross-model Tier 2 gate-code reviews, use the refuter brief (`docs/process/refute.md`); single-family gate-code reviews require a `REFUTE` (or `skipped refute`) line in the plan — committed before the bundle or appended after the plan's last line and attested with `--with <plan>`.
-- **Verify blocks & frame the report:** state the feature contract in one sentence, separate process ideas, verify every blocking finding with a fresh subagent against the >=80 rubric (`docs/process/verification-independence.md`), list `AC-<n>: <test-path>::<test-name>` (or `unproven`) for every Tier 2+ acceptance criterion, and close with two-line **Merge danger**.
+- **Verify blocks & frame the report:** state the feature contract in one sentence, separate process ideas, verify every blocking finding with a fresh subagent against the >=80 rubric (`docs/process/verification-independence.md`), list `AC-<n>: <test-path>::<test-name>` (or `unproven`) for every Tier 2+ acceptance criterion (after a pass, a fix's report may carry the passed report's lines: `carries: <its path>`), and close with two-line **Merge danger**.
 - **Round economy:** keep the same lens set across delta rounds; on round 2+, check `ROOT-CAUSE` (`REPLAN` from block 2) and ask for a full bundle if a fix changed a contract, architecture, or risk scope. After 3 blocks, require owner `DECISION <date> owner: round-cap work=<id> …`.
 - **Attest & report (never edit journal lines by hand):**
   ```
   python scripts/process/attest.py --work <id> --tier <n> --reviewer <id> \
     --model <model-id> --independence bundle,non-implementing[,cross-model] \
     --verdict pass|block --bundle .process-work/reviews/<slug>.bundle.md \
-    --commit --with .process-work/reviews/<report>.md   # [--plan-review] [--exception "<why>"]
+    --commit --with .process-work/reviews/<report>.md   # [--plan-review: appends -plan, pass the plain id] [--exception "<why>"]
   ```
   Commit the `.process-work/reviews/` report (`FINDING sev=… action=… issue=…`, with `class=` and `at=<path>:<line>` on every blocker and major) with the `REVIEW` line. Push only your own branch, never `main`; on a clearing pass run `uv run scripts/process/report.py review-pass --issue N` (`docs/process/train.md`).
