@@ -16,7 +16,7 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 
 **What changes.**
 - [required] **The steward command is `/tower`** in Claude Code and Antigravity (`.claude/commands/tower.md`, `.agents/skills/tower/`); the role is still the steward. Docs, `BOOTSTRAP.md` and the loop line (`/loop 30m /tower`) follow. An update removes the old command files.
-- [required] **Its overlay moves to `docs/process/commands/tower.local.md`.** Until v2.117 the command also reads an old `steward.local.md`; the overlay gate turns red on it, naming the vanished `overlay-of:` target, until it is moved.
+- [required] **Its overlay moves to `docs/process/commands/tower.local.md`.** Until v2.117 (#484) the command also reads an old `steward.local.md`; the overlay gate turns red on it, naming the vanished `overlay-of:` target, until it is moved.
 
 **Effect.** The steward starts again with one command, and `/steward` stays Claude Code's own.
 
@@ -31,9 +31,9 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 **Update.** `template_update.py` as usual, then the migration.
 
 **Migration.**
-1. Old command files gone: `test ! -e .claude/commands/steward.md && test ! -e .agents/skills/steward` succeeds. A project that owns one of them (`.process-owned`) deletes it by hand, or renames its own copy to `tower` and moves the `.process-owned` line with it.
+1. Old command files gone: `test ! -e .claude/commands/steward.md && test ! -e .agents/skills/steward` succeeds. A project that owns one of them (`.process-owned`) — the update restores it unchanged — deletes it by hand, or renames its own copy to `tower`, changes every `/steward` inside it to `/tower` (heading, `/loop` line) and moves its `.process-owned` line along. Check: `! grep -q 'steward' .process-owned` and `! grep -rq '/steward' .claude/commands .agents/skills` succeed.
 2. Only if `docs/process/commands/steward.local.md` exists: `git mv` it to `docs/process/commands/tower.local.md`; set its head to `overlay-of: .claude/commands/tower.md` (an Antigravity-only project: `.agents/skills/tower/SKILL.md`); rename an anchor on `"# /steward"` to `"# /tower"`; re-read, then `python3 scripts/process/check_overlays.py --stamp docs/process/commands/tower.local.md`. Check: `python3 scripts/process/check_overlays.py` is green.
-3. Running steward sessions: stop a `/loop … /steward` (it now starts Claude Code's pull-request watcher) and restart with `/tower`. Check: `/tower` shows the steward's first announcement.
+3. Running steward sessions: stop a `/loop … /steward` (it now starts Claude Code's pull-request watcher) and restart with `/tower`. Check: `/loop list` (or the session's scheduled tasks) names no `/steward`, and `/tower` starts the steward's loop.
 
 Details: [Plan](docs/analysis/2026-12-01-v2.116.md), #453
 

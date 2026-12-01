@@ -9,7 +9,7 @@ English version: [NEWS.md](NEWS.md).
 
 ## v2.116.0 — Der Steward startet mit `/tower`
 
-Claude Code hat jetzt einen eigenen Befehl namens `/steward`, deshalb startete unserer nicht mehr. Die Steward-Rolle startet jetzt mit `/tower`. Ein Update ersetzt den alten Befehl. Ein Projekt mit eigenen Ergänzungen zum Steward-Befehl verschiebt eine Datei, und laufende Steward-Sitzungen werden mit `/tower` neu gestartet.
+Claude Code hat jetzt einen eigenen Befehl namens `/steward`, deshalb startete unser eigener Befehl nicht mehr. Die Steward-Rolle startet jetzt mit `/tower`. Ein Update ersetzt den alten Befehl. Ein Projekt mit eigenen Ergänzungen zum Steward-Befehl verschiebt eine Datei, und laufende Steward-Sitzungen werden mit `/tower` neu gestartet.
 
 ## v2.115.0 — Owner-Fragen in der Sprache des Owners
 

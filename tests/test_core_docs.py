@@ -150,7 +150,7 @@ def test_claude_commands_stay_thin_routers(render_ro):
     assert "never implement" in steward and "never review" in steward and "never attest" in steward
 
 
-def test_steward_starts_as_tower_on_every_harness(render_ro):
+def test_steward_starts_as_tower_in_claude_and_antigravity(render_ro):
     """#453: Claude Code ships a built-in /steward that shadows a project command of that
     name (\"A custom /steward isn't loaded … rename it\"), so the steward starts as /tower."""
     out = render_ro({"project_name": "demo", "harness": "claude+antigravity",
@@ -162,10 +162,14 @@ def test_steward_starts_as_tower_on_every_harness(render_ro):
     assert claude.startswith("# /tower") and "name: tower" in skill and "# /tower" in skill
     assert "/loop 30m /tower" in claude
     for text in (claude, skill):
+        # the steward.local.md fallback goes in v2.117 (#484)
         assert "docs/process/commands/tower.local.md" in text and "steward.local.md" in text
     for path in sorted(out.rglob("*")):
-        if path.is_file() and path.suffix in {".md", ".jinja", ".py", ".json", ".yml", ".yaml"}:
-            text = path.read_text(encoding="utf-8", errors="ignore")
+        if path.is_file() and ".git" not in path.parts:
+            raw = path.read_bytes()
+            if b"\0" in raw:
+                continue  # binary
+            text = raw.decode("utf-8", errors="ignore")
             assert not re.search(r"(?:^|[\s`(\"'])/steward\b", text), path
 
 

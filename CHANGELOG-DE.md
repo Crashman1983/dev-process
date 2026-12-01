@@ -15,7 +15,7 @@ English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 
 **Was sich ändert.**
 - [required] **Das Steward-Kommando heißt `/tower`**, in Claude Code und Antigravity (`.claude/commands/tower.md`, `.agents/skills/tower/`). Die Rolle heißt weiter Steward. Doku, `BOOTSTRAP.md` und die Loop-Zeile (`/loop 30m /tower`) ziehen mit. Ein Update entfernt die alten Kommandodateien.
-- [required] **Sein Overlay zieht nach `docs/process/commands/tower.local.md` um.** Bis v2.117 liest das Kommando auch ein altes `steward.local.md`. Das Overlay-Gate wird darauf rot und nennt das verschwundene `overlay-of:`-Ziel, bis es umgezogen ist.
+- [required] **Sein Overlay zieht nach `docs/process/commands/tower.local.md` um.** Bis v2.117 (#484) liest das Kommando auch ein altes `steward.local.md`. Das Overlay-Gate wird darauf rot und nennt das verschwundene `overlay-of:`-Ziel, bis es umgezogen ist.
 
 **Wirkung.** Der Steward startet wieder mit einem Befehl, und `/steward` bleibt das von Claude Code.
 
@@ -30,9 +30,9 @@ English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 **Update.** `template_update.py` wie gewohnt, danach die Migration.
 
 **Migration.**
-1. Alte Kommandodateien entfernt: `test ! -e .claude/commands/steward.md && test ! -e .agents/skills/steward` gelingt. Ein Projekt, dem eine davon gehört (`.process-owned`), löscht sie von Hand oder benennt die eigene Kopie in `tower` um und zieht die Zeile in `.process-owned` mit.
+1. Alte Kommandodateien entfernt: `test ! -e .claude/commands/steward.md && test ! -e .agents/skills/steward` gelingt. Ein Projekt, dem eine davon gehört (`.process-owned`), bekommt sie vom Update unverändert zurück. Es löscht sie von Hand, oder es benennt die eigene Kopie in `tower` um, ändert darin jedes `/steward` in `/tower` (Überschrift, `/loop`-Zeile) und zieht die Zeile in `.process-owned` mit. Prüfung: `! grep -q 'steward' .process-owned` und `! grep -rq '/steward' .claude/commands .agents/skills` gelingen.
 2. Nur wenn `docs/process/commands/steward.local.md` existiert: per `git mv` nach `docs/process/commands/tower.local.md` verschieben, den Kopf auf `overlay-of: .claude/commands/tower.md` setzen (reines Antigravity-Projekt: `.agents/skills/tower/SKILL.md`), einen Anker auf `"# /steward"` in `"# /tower"` umbenennen, neu lesen, dann `python3 scripts/process/check_overlays.py --stamp docs/process/commands/tower.local.md`. Prüfung: `python3 scripts/process/check_overlays.py` ist grün.
-3. Laufende Steward-Sitzungen: ein `/loop … /steward` beenden (es startet jetzt den Pull-Request-Wächter von Claude Code) und mit `/tower` neu starten. Prüfung: `/tower` zeigt die erste Ansage des Stewards.
+3. Laufende Steward-Sitzungen: ein `/loop … /steward` beenden (es startet jetzt den Pull-Request-Wächter von Claude Code) und mit `/tower` neu starten. Prüfung: Die geplanten Aufgaben der Sitzung nennen kein `/steward` mehr, und `/tower` startet die Schleife des Stewards.
 
 Details: [Plan](docs/analysis/2026-12-01-v2.116.md), #453
 
