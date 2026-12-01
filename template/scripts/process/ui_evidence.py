@@ -55,6 +55,7 @@ REGISTRY_DIR = "docs/process/design-contracts"
 # visible: at least this many pixels differ by more than the tolerance in any channel.
 # Absolute, not a page fraction: a real label change was 0.33 % of a 1440x900 page
 MIN_CHANGED_PIXELS = 16
+SAVE_EVERY = 8  # decoded pairs between cache saves: a run cut short keeps its work
 CHANNEL_TOLERANCE = 24
 MAX_PIXELS = 12_000_000
 THUMB_WIDTH = 360
@@ -191,6 +192,8 @@ def decode_png(data: bytes) -> tuple[int, int, list[bytes]]:
     idat: list[bytes] = []
     for typ, body, _crc in _png_chunks(data):
         if typ == b"IHDR":
+            if len(body) != 13:
+                raise Unmeasured("IHDR of the wrong length")
             ihdr = struct.unpack(">IIBBBBB", body)
         elif typ == b"PLTE":
             plte = body
@@ -203,6 +206,8 @@ def decode_png(data: bytes) -> tuple[int, int, list[bytes]]:
     if ihdr is None:
         raise Unmeasured("no IHDR")
     w, h, depth, ctype, _comp, _filt, interlace = ihdr
+    if not (w and h):
+        raise Unmeasured(f"{w}x{h}: no pixels")
     if depth != 8:
         raise Unmeasured(f"bit depth {depth}")
     if interlace:
@@ -223,12 +228,10 @@ def decode_png(data: bytes) -> tuple[int, int, list[bytes]]:
         raise Unmeasured("pixel data of the wrong length")  # short, or a decompression bomb
     if ctype == 3:
         n = len(plte) // 3
-        tr = bytes(range(256))
         pr = bytes(plte[3 * i] if i < n else 0 for i in range(256))
         pg = bytes(plte[3 * i + 1] if i < n else 0 for i in range(256))
         pb = bytes(plte[3 * i + 2] if i < n else 0 for i in range(256))
         pa = bytes(trns[i] if i < len(trns) else 255 for i in range(256))
-        del tr
     rows: list[bytes] = []
     prev = bytearray(stride)
     pos = 0
@@ -434,12 +437,12 @@ def blobs(root: Path, shas: list[str], *, limit: int = 32 * 1024 * 1024) -> dict
             break
         header = out[pos:nl].split()
         pos = nl + 1
-        if len(header) < 3 or header[1] != b"blob":
+        if len(header) < 3:  # "<sha> missing": no content follows
             continue
         size = int(header[2])
-        if size <= limit:
+        if header[1] == b"blob" and size <= limit:
             got[sha] = out[pos:pos + size]
-        pos += size + 1
+        pos += size + 1  # every existing object carries its content, blob or not
     return got
 
 
@@ -566,7 +569,7 @@ def _verdicts(root: Path, cache: Cache, pairs: list[dict]) -> None:
     """Fill each pair's `verdict`, decoding only what the cache does not know."""
     todo = [p for p in pairs if cache.verdict(p["before_blob"], p["after_blob"]) is None]
     data = blobs(root, [s for p in todo for s in (p["before_blob"], p["after_blob"]) if s])
-    for p in todo:
+    for n, p in enumerate(todo, 1):
         b = data.get(p["before_blob"]) if p["before_blob"] else None
         a = data.get(p["after_blob"]) if p["after_blob"] else None
         if (p["before_blob"] and b is None) or (p["after_blob"] and a is None):
@@ -575,6 +578,8 @@ def _verdicts(root: Path, cache: Cache, pairs: list[dict]) -> None:
         else:
             v = verdict(b, a)
         cache.put_verdict(p["before_blob"], p["after_blob"], v)
+        if n % SAVE_EVERY == 0:
+            cache.save()
     for p in pairs:
         p["verdict"] = cache.verdict(p["before_blob"], p["after_blob"])
 
@@ -744,7 +749,11 @@ def ui_globs_at(root: Path, trees: list[str]) -> tuple[list[str], bool]:
 def legs(root: Path, base: str, tip: str = "HEAD") -> list[tuple[str, str, str]]:
     """[(from, to, label)] of the pushed range: each first-parent `train: merge` commit is
     judged alone on its merge delta `M^1..M`; runs of other first-parent commits form one
-    leg each."""
+    leg each. The first plain leg starts at `base` itself, never behind it: after a
+    `git merge main` the first first-parent commit's parent is the old fork point, and
+    main's own pairs and `n/a` lines must not count for the branch."""
+    base = _must(_git(root, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}"),
+                 "git rev-parse base").decode().strip()
     out = _must(_git(root, "log", "--first-parent", "--reverse", "--format=%H%x01%P%x01%s%x00",
                      f"{base}..{tip}"), "git log")
     commits: list[tuple[str, str, bool]] = []
@@ -757,6 +766,8 @@ def legs(root: Path, base: str, tip: str = "HEAD") -> list[tuple[str, str, str]]
         # only a real merge commit on the first-parent line, written by the train
         train = len(parents) >= 2 and bool(_TRAIN_MERGE.match(subject))
         commits.append((sha, parents[0] if parents else base, train))
+    if not any(train for _s, _p, train in commits):
+        return [(base, tip, "this push")] if commits else []
     result: list[tuple[str, str, str]] = []
     run_from: str | None = None
     run_to: str | None = None
@@ -767,7 +778,8 @@ def legs(root: Path, base: str, tip: str = "HEAD") -> list[tuple[str, str, str]]
                 run_from = run_to = None
             result.append((parent, sha, f"train merge {sha[:10]}"))
         else:
-            run_from = run_from or parent
+            # after a train leg the run starts at the commit before it; the first at base
+            run_from = run_from or (parent if result else base)
             run_to = sha
     if run_to:
         result.append((run_from, run_to, "this push"))
@@ -777,12 +789,6 @@ def legs(root: Path, base: str, tip: str = "HEAD") -> list[tuple[str, str, str]]
 def _changed(root: Path, a: str, b: str) -> list[str]:
     out = _must(_git(root, "diff", "--name-only", "--no-renames", "-z", a, b), "git diff")
     return [p for p in out.decode("utf-8", "surrogateescape").split("\0") if p]
-
-
-def _added_lines(root: Path, a: str, b: str, rel: str) -> str:
-    out = _git(root, "diff", "-U0", "--no-renames", a, b, "--", rel) or b""
-    return "\n".join(line[1:] for line in out.decode("utf-8", "replace").splitlines()
-                     if line.startswith("+") and not line.startswith("+++"))
 
 
 def _show(root: Path, tree: str, rel: str) -> str | None:
@@ -798,11 +804,13 @@ def _qualifying_pairs(root: Path, tip_entries, dirs: list[str] | None, base_blob
                       void: set[str], allow_identical: bool) -> tuple[bool, list[str]]:
     """(a pair qualifies, why the others do not) in `dirs` (None: anywhere)."""
     pairs = pairs_at(tip_entries)
-    blob_keys: dict[str, set[tuple[str, str]]] = {}
+    # VOID is one image under several names in one story: another story's AFTER may
+    # well be this story's BEFORE
+    blob_keys: dict[tuple[str, str], set[tuple[str, str]]] = {}
     for key, pair in pairs.items():
         for side in ("before", "after"):
             if pair[side]:
-                blob_keys.setdefault(pair[side][1], set()).add(key)
+                blob_keys.setdefault((key[0], pair[side][1]), set()).add(key)
     data = blobs(root, [p[s][1] for p in pairs.values() for s in ("before", "after") if p[s]],
                  limit=64 * 1024 * 1024)
     why: list[str] = []
@@ -823,7 +831,7 @@ def _qualifying_pairs(root: Path, tip_entries, dirs: list[str] | None, base_blob
         if a[1] in base_blobs:
             why.append(f"{name}: the after image is not new in this push")
             continue
-        if len(blob_keys[a[1]]) > 1 or len(blob_keys[b[1]]) > 1:
+        if len(blob_keys[(d, a[1])]) > 1 or len(blob_keys[(d, b[1])]) > 1:
             why.append(f"{name}: VOID — one image under several pair names")
             continue
         problem = structure_problem(data.get(a[1], b"")) or structure_problem(data.get(b[1], b""))

@@ -526,8 +526,11 @@ def test_forged_train_merge_evil_content_arms(project):
 
 
 def test_non_merge_train_subject_is_no_leg(project):
-    _commit(project, "train: merge nothing", **{"app/ui/button.tsx": "new\n"})
-    assert _check(project).returncode == 1
+    # were the subject alone a train leg, commit 1 would be judged without its pair
+    _commit(project, "fix: button", **{"app/ui/button.tsx": "new\n"})
+    _commit(project, "train: merge x", **_pair("btn"))
+    r = _check(project)
+    assert r.returncode == 0, r.stdout
 
 
 def test_check_review_wiring_phase(project):
@@ -722,3 +725,79 @@ def test_contract_plan_na_blocks(render, tmp_path):
                     PLAN.format(tier=2, body="design-contract: web\n\nui-check: n/a — no time")})
     r = _check(out)
     assert r.returncode == 1 and "2026-12-01-web.md" in r.stdout, r.stdout
+
+
+def _main_moves(project, msg="feat: on main\n\nui-check: n/a — main's own reason", **files):
+    """A commit on origin/main made elsewhere, then fetched; back on feature."""
+    _git(project, "checkout", "-q", "-b", "elsewhere", "origin/main")
+    _commit(project, msg, **files)
+    _git(project, "push", "-q", "origin", "elsewhere:main")
+    _git(project, "checkout", "-q", "feature")
+    _git(project, "fetch", "-q", "origin")
+
+
+def test_merge_of_main_into_ui_branch_still_blocks(project):
+    _commit(project, "fix: button", **{"app/ui/button.tsx": "new\n"})
+    _main_moves(project, **{"app/ui/other.tsx": "x\n", **_pair("main-story"),
+                            ".process-work/plans/2026-12-01-main.md":
+                                PLAN.format(tier=2, body="ui-check: n/a — main's plan")})
+    _git(project, "merge", "-q", "--no-ff", "-m", "merge main", "origin/main")
+    r = _check(project)
+    assert r.returncode == 1, r.stdout  # main's pair and n/a are not this branch's
+
+
+def test_backend_branch_merging_main_not_blocked(project):
+    _commit(project, "feat: api", **{"server/api.py": "v2\n"})
+    _main_moves(project, "feat: ui on main", **{"app/ui/other.tsx": "x\n"})  # main's own debt
+    _git(project, "merge", "-q", "--no-ff", "-m", "merge main", "origin/main")
+    r = _check(project)
+    assert r.returncode == 0, r.stdout
+
+
+def test_before_equal_to_other_storys_after_is_not_void(project):
+    shared = img(block=(2, 2, 6, (0, 0, 255, 255)))
+    _commit(project, **{"app/ui/button.tsx": "new\n",
+                        **_pair("first", after=shared),
+                        **_pair("second", before=shared, after=img(block=(9, 9, 6, (255, 255, 0, 255))))})
+    r = _check(project)
+    assert r.returncode == 0, r.stdout
+
+
+def test_decode_short_ihdr_and_zero_dim_unmeasured():
+    import struct
+
+    def png(ihdr):
+        def chunk(t, b):
+            return struct.pack(">I", len(b)) + t + b + struct.pack(">I", zlib.crc32(t + b))
+        return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(b"")) + chunk(b"IEND", b"")
+    for data in (png(struct.pack(">IIBBBB", 4, 4, 8, 2, 0, 0)),
+                 png(struct.pack(">IIBBBBB", 0, 4, 8, 2, 0, 0, 0))):
+        with pytest.raises(ue.Unmeasured):
+            ue.decode_png(data)
+        assert ue.verdict(data, img())["measured"] is False
+
+
+def test_blobs_skips_non_blob_objects_in_step(project):
+    _commit(project, **_pair("btn"))
+    commit = _git(project, "rev-parse", "HEAD").strip()
+    blob = _git(project, "rev-parse", "HEAD:.process-work/reviews/btn/after-x-375-light.png").strip()
+    got = ue.blobs(project, [commit, blob])
+    assert commit not in got and got[blob].startswith(b"\x89PNG")
+
+
+def test_verdicts_saved_while_decoding(project, monkeypatch):
+    files = {}
+    for i in range(12):
+        files.update(_pair(f"s{i}", after=img(block=(1, 1, 5, (i * 20, 0, 0, 255)))))
+    _commit(project, **files)
+    real, calls = ue.verdict, []
+
+    def flaky(b, a):
+        calls.append(1)
+        if len(calls) > 10:
+            raise TimeoutError("killed")
+        return real(b, a)
+    monkeypatch.setattr(ue, "verdict", flaky)
+    with pytest.raises(TimeoutError):
+        ue.changes(project, "HEAD", 7)
+    assert len(ue.Cache(project).data["verdicts"]) >= ue.SAVE_EVERY  # the work done is kept

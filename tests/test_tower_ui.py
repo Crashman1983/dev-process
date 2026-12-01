@@ -1023,8 +1023,9 @@ def test_ui_image_needs_token_with_auth_all(screens_repo):
         after = _blob(screens_repo, ".process-work/reviews/send-button/after-btn-375-light.png")
         code, _h, _b = _req(srv.bound_port, "GET", f"/api/ui-image?id={after}&size=full")
         assert code == 401
-        code, _h, body = _req(srv.bound_port, "GET", f"/api/ui-image?id={after}&size=full", headers=auth)
+        code, hdrs, body = _req(srv.bound_port, "GET", f"/api/ui-image?id={after}&size=full", headers=auth)
         assert code == 200 and body.startswith(b"\x89PNG")
+        assert hdrs["cache-control"] == "no-store"  # a gated image stays out of every cache
     finally:
         _stop_server(srv, th)
 
