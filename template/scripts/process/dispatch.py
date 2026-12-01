@@ -564,6 +564,12 @@ SCHEMA_HARNESSES = ("codex", "antigravity")  # one schema verdict attests one pl
 SUPERVISED = ("codex", "antigravity")  # review runs under the supervisor (`_dispatch_codex`)
 
 
+def supervised_run(rec: dict) -> bool:
+    """A run the supervisor owns: every Codex run, an agy one started under it (it has an
+    invocation; an agy tmux or detached run has none)."""
+    return rec.get("harness") == "codex" or (rec.get("harness") in SUPERVISED and bool(rec.get("invocation")))
+
+
 def _check_review_routing(routing: object, name: str) -> None:
     if routing is None:
         return
@@ -3083,7 +3089,7 @@ def records(root: Path) -> list[dict]:
             rec["state"] = _pane_state(rec["tmux_window"])
         else:
             rec["state"] = "live" if _same_process(rec) else "gone"
-        if rec.get("harness") in SUPERVISED and rec.get("invocation") and rec["state"] != "unknown":
+        if supervised_run(rec) and rec["state"] != "unknown":
             _codex_state(rec)
         rec["alive"] = rec["state"] == "live"
         out.append(rec)
@@ -3896,8 +3902,7 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
     reasons attest refused — so the chain moves on as after any review."""
     import _dispatch_codex as codex_run  # noqa: PLC0415
     found = _load_record(root, branch)
-    if found is None or found[1].get("harness") not in SUPERVISED or found[1].get("phase") != "review" \
-            or not found[1].get("invocation"):
+    if found is None or not supervised_run(found[1]) or found[1].get("phase") != "review":
         print(f"dispatch: {branch} has no supervised (Codex, agy) review run to hand off", file=sys.stderr)
         return 3
     rec = found[1]
@@ -4009,7 +4014,7 @@ def _load_record(root: Path, branch: str) -> tuple[Path, dict] | None:
     defect = record_anchor_defect(rec)
     if defect:
         rec["state"], rec["defect"] = "unknown", defect
-    elif rec.get("harness") in SUPERVISED and rec.get("invocation"):
+    elif supervised_run(rec):
         _codex_state(rec)
     return p, rec
 
@@ -4363,7 +4368,7 @@ def stop(root: Path, branch: str, *, force: bool, keep_report: bool = False) -> 
         print(f"dispatch: {branch} was not started by this tool — stop only what you started", file=sys.stderr)
         return 2
     p, rec = found
-    if rec.get("harness") in SUPERVISED and rec.get("invocation"):
+    if supervised_run(rec):
         import _dispatch_codex as codex_run  # noqa: PLC0415
         wt = Path(rec["worktree"]) if rec.get("worktree") else None
         if wt and wt.is_dir() and _out(wt, "status", "--porcelain") and not force:
@@ -5546,7 +5551,7 @@ def _autopilot_review_handoffs(root: Path, *, dry_run: bool = False) -> int:
     import _dispatch_codex as codex_run  # noqa: PLC0415
     handled = 0
     for rec in records(root):
-        if (rec.get("harness") not in SUPERVISED or not rec.get("invocation") or rec.get("phase") != "review"
+        if (not supervised_run(rec) or rec.get("phase") != "review"
                 or rec.get("remote") or rec.get("state") == "unknown"):
             continue
         branch = rec.get("branch")
