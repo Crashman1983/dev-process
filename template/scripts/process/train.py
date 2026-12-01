@@ -2260,7 +2260,9 @@ def stage_markers(wt: Path) -> dict[str, tuple[int, int, int] | None] | None:
     markers: dict[str, tuple[int, int, int] | None] = {}
     for name in names:
         try:
-            t0, t1, verdict = (int(x) for x in (folder / f"{name}.time").read_text(encoding="utf-8").split())
+            # one format with `certificate.stage_markers` (m2): seconds may carry a fraction
+            a, b, c = (folder / f"{name}.time").read_text(encoding="utf-8").split()[:3]
+            t0, t1, verdict = int(float(a)), int(float(b)), int(c)
         except (OSError, ValueError):
             markers[name] = None
             continue

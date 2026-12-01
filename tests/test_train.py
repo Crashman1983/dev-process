@@ -3269,6 +3269,8 @@ def test_stage_markers_is_the_one_marker_reader(render, tmp_path):
     (folder / "a.time").write_text("1 2 0\n")
     (folder / "b.time").write_text("1 2 x\n")
     assert train_mod.stage_markers(root) == {"a": (1, 2, 0), "b": None, "c": None}
+    (folder / "c.time").write_text("1.7 2.2 1\n")  # m2: the format certificate.stage_markers reads too
+    assert train_mod.stage_markers(root)["c"] == (1, 2, 1)
 
 
 # M2: the red tests, read only from pytest's own cache
