@@ -322,6 +322,20 @@ def test_remote_preserve_keeps_each_branch_question(ui):
     mod._apply_remote_preserve(table, {"remote_questions": [{**q, "branch": "feat/r", "remote": True}]})
     assert [x["branch"] for x in table["questions"]] == ["main", "feat/r"]
 
+
+def test_a_branch_question_outside_the_row_plans_is_the_row_own(ui):
+    """Code review R3 N2: the row that waits on a question shows it, so the
+    Waiting list does not show it a second time."""
+    out, mod, table = ui
+    q = {"plan": ".process-work/plans/2026-12-01-other.md", "branch": "feat/9-x", "date": "2026-12-01",
+         "who": "w", "question": "A or B?"}
+    table["questions"] = [q]
+    table["findings"] = [{"kind": "question", "severity": "high", "branch": "feat/9-x", "plan": q["plan"],
+                          "what": "w asks", "because": "x"}]
+    item, = mod.build_ui_state(out)["items"]
+    assert item["plan_paths"] == [] and [x["question"] for x in item["questions"]] == ["A or B?"]
+    assert item["waits_on"] == "steward"
+
 # --- attribution fallback (T5) ---
 
 def test_attribution_falls_back_to_changed_plans(ui):
@@ -964,6 +978,17 @@ const SCENARIO = process.argv[2];
     out.waitingHead = text("waiting-heading");
     out.leftover = text("leftover-box");
     out.attention = text("attention-box");
+  } else if (SCENARIO === "dup-questions") {
+    const q = (branch) => ({ plan: "p.md", branch, question: "A or B?" });
+    take("/api/state").resolve(resp(200, state({
+      items: [row({ key: "m", branch: "main", status: "running", section: "waiting", waits_on: "steward",
+                    waits_on_text: "asks", questions: [q("main")] }),
+              row({ key: "f", branch: "feat/7-x", status: "running", section: "waiting", waits_on: "steward",
+                    waits_on_text: "asks", questions: [q("feat/7-x")] })],
+      questions: [q("main"), q("feat/7-x"), q("feat/8-y")] })));
+    await flush();
+    out.waitingHead = text("waiting-heading");
+    out.waiting = text("waiting-box");
   }
   console.log(JSON.stringify(out));
 })().catch(e => { console.error(e); process.exit(1); });
@@ -1034,6 +1059,14 @@ def test_page_sections(page):
     assert got["waitingHead"] == "Waiting (2)"
     assert "holds nvim" in got["leftover"]
     assert "/dev/shm/x" in got["attention"]
+
+
+def test_page_waiting_counts_each_question_once_per_branch(page):
+    """Code review R3 N2: a row's question is not repeated; another branch's
+    question with the same text is not hidden."""
+    got = page("dup-questions")
+    assert got["waitingHead"] == "Waiting (3)"
+    assert "feat/8-y" in got["waiting"]
 
 
 def test_page_lock_clears_every_box_and_offers_unlock(page):

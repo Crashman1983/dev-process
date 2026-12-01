@@ -891,8 +891,10 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
         matched.update(i for i in b_idx if all_findings[i].get("kind") in _ROW_KINDS
                        or all_findings[i].get("severity") not in ("high", "medium"))
         plan_paths = [p["path"] for p in wt_plans if p.get("path")]
-        own_qs = [q for q in all_questions if q.get("plan") in plan_paths
-                  and q.get("branch") in (None, branch) and not q.get("remote")]
+        # `tower.questions` owns the attribution: a question tagged with this branch is
+        # this row's, whatever the plan attribution says (code review R3 N2)
+        own_qs = [q for q in all_questions if not q.get("remote") and not is_detached
+                  and (q.get("branch") == branch or (q.get("branch") is None and q.get("plan") in plan_paths))]
         waits_on, waits_text = _waits_on(status, note, b_findings, hold, own_qs)
         first_plan = wt_plans[0] if wt_plans else {}
         issue = (_issue_int((sess or {}).get("issue"))
@@ -1866,7 +1868,8 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         for (const [section, label, headingId, boxId] of SECTIONS) {
           const rows = items.filter(it => (it.section || "idle") === section);
           const qs = section === "waiting" ? (latest.questions || []).filter(
-            q => !items.some(it => (it.questions || []).some(o => o.question === q.question && o.plan === q.plan))) : [];
+            q => !items.some(it => (q.branch == null || it.branch === q.branch)
+              && (it.questions || []).some(o => o.question === q.question && o.plan === q.plan))) : [];
           document.getElementById(headingId).textContent = label + (rows.length + qs.length) + ")";
           const box = document.getElementById(boxId);
           box.textContent = "";

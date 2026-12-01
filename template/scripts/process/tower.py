@@ -540,33 +540,50 @@ def questions(root: Path, wts: list[dict], elsewhere: list[dict] | None = None) 
     (`check_review.open_questions`). Uncommitted text
     counts on this host: the question is asked the moment it is written.
 
-    A question belongs to the worktree whose branch changed the plan: a copy
-    with the same text as the clone's main checkout has (written or committed)
-    is an inherited copy and asks nothing for its branch — every branch forked
-    from main carries main's tracked plans (code review R2 N1). Main's own copy
-    still asks, on main."""
+    A question belongs to the worktree whose branch changed the plan. A copy
+    with main's text (written, at HEAD or at the integration ref) or with the
+    text at the branch's fork point from main is inherited and asks nothing for
+    its branch — every branch forked from main carries main's tracked plans, and
+    one forked before main answered still carries the old line (code review R2
+    N1, R3 N1). Main's own copy still asks, on main."""
     out: list[dict] = []
     seen: set[tuple] = set()
     root_resolved = root.resolve()
-    head = _plan_blobs_in_ref(root, "HEAD")
-    listed = [(b, _plan_blobs_in_ref(root, f"origin/{b['branch']}")) for b in elsewhere or []]
-    texts = _read_blobs(root, [oid for _rel, oid in head] + [oid for _b, entries in listed for _rel, oid in entries])
-    base = {(rel, _digest(texts.get(oid, ""))) for rel, oid in head}  # main's copies: inherited elsewhere
+    ref = integration_ref(root)
+    tips = list(dict.fromkeys((_git(root, "rev-parse", "HEAD", *([ref] if ref else [])) or "").split()))
+
     def is_main(wt: dict) -> bool:
         return Path(wt["path"]).resolve() == root_resolved
-    for wt in sorted(wts, key=lambda w: not is_main(w)):  # main first: its written copies join the base
+
+    def fork_points(cwd: Path, tip: str) -> list[str]:
+        return list(dict.fromkeys(b.strip() for t in tips if (b := _git(cwd, "merge-base", tip, t)) and b.strip()))
+
+    local = [wt for wt in sorted(wts, key=lambda w: not is_main(w))  # main first: its written copies join the base
+             if not wt.get("missing") and Path(wt["path"]).is_dir()]
+    forks = {id(wt): [e for c in fork_points(Path(wt["path"]), "HEAD") for e in _plan_blobs_in_ref(root, c)]
+             for wt in local if not is_main(wt)}
+    listed = [(b, _plan_blobs_in_ref(root, f"origin/{b['branch']}")) for b in elsewhere or []]
+    remote_forks = [[e for c in fork_points(root, f"origin/{b['branch']}") for e in _plan_blobs_in_ref(root, c)]
+                    for b, _e in listed]
+    heads = [e for t in tips for e in _plan_blobs_in_ref(root, t)]
+    texts = _read_blobs(root, [oid for _rel, oid in heads] + [oid for es in forks.values() for _rel, oid in es]
+                        + [oid for _b, es in listed for _rel, oid in es] + [oid for es in remote_forks for _rel, oid in es])
+
+    def copies(entries: list[tuple[str, str]]) -> set[tuple[str, str]]:
+        return {(rel, _digest(texts.get(oid, ""))) for rel, oid in entries}
+    base = copies(heads)  # main's copies: inherited elsewhere
+    for wt in local:
         wroot = Path(wt["path"])
-        if wt.get("missing") or not wroot.is_dir():
-            continue
         wroot_resolved = wroot.resolve()
         main_copy = is_main(wt)
+        inherited = base if main_copy else base | copies(forks[id(wt)])
         for p in plans(wroot):
             text = _read_contained_plan(wroot / p["path"], wroot_resolved)
             if text is None:
                 continue
             if main_copy:
                 base.add((p["path"], _digest(text)))
-            elif (p["path"], _digest(text)) in base:
+            elif (p["path"], _digest(text)) in inherited:
                 continue  # unchanged on this branch: main's copy asks
             for q in _questions_in(text, p["path"], wt.get("branch"), p.get("issue")):
                 # the branch is part of the key: a copy of the plan in the integration
@@ -575,10 +592,11 @@ def questions(root: Path, wts: list[dict], elsewhere: list[dict] | None = None) 
                 if key not in seen:
                     seen.add(key)
                     out.append(q)
-    for b, entries in listed:
+    for (b, entries), fork in zip(listed, remote_forks):
+        inherited = base | copies(fork)
         for rel, oid in entries:
             text = texts.get(oid, "")
-            if (rel, _digest(text)) in base:
+            if (rel, _digest(text)) in inherited:
                 continue  # the same text as main's copy: inherited, not this branch's question
             issues = sorted(_review._plan_issue_numbers(_review._unfenced(text)))
             for q in _questions_in(text, rel, b["branch"], f"#{issues[0]}" if issues else None):

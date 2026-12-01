@@ -374,29 +374,69 @@ def test_slow_sections_stay_out_of_the_core_build(tower, monkeypatch):
 
 def test_remote_plans_are_read_once_per_blob(tower, monkeypatch):
     """#473: other hosts' plans come through one `cat-file --batch`; a blob two
-    refs share is read once; each branch keeps its question."""
+    refs share is read once; each branch that changed the plan keeps its
+    question, a branch that did not asks nothing (code review R2 N1, R3 N1)."""
     out, t = tower
     init_repo(out)
     p = out / ".process-work/plans/2026-12-01-r.md"
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(PLAN.format(n=4), encoding="utf-8")
     _commit(out, "plan")
-    head = _git(out, "rev-parse", "HEAD").strip()
+    fork = _git(out, "rev-parse", "HEAD").strip()
+    p.write_text(PLAN.format(n=4) + "DECISION NEEDED 2026-12-02 worker: C or D?\n", encoding="utf-8")
+    _commit(out, "the branch's own question")
     for b in ("a", "b"):
-        _git(out, "update-ref", f"refs/remotes/origin/{b}", head)
-    p.write_text(PLAN.format(n=4) + "main moved on\n", encoding="utf-8")
-    _commit(out, "main's own text")  # a and b now differ from main
+        _git(out, "update-ref", f"refs/remotes/origin/{b}", "HEAD")
+    _git(out, "reset", "-q", "--hard", fork)
+    p.write_text(PLAN.format(n=4).replace("DECISION NEEDED", "DECISION"), encoding="utf-8")
+    _commit(out, "main answered")
     batches = []
     real = t.subprocess.run
     monkeypatch.setattr(t.subprocess, "run", lambda argv, **k: (
         batches.append(k.get("input")) if argv[:2] == ["git", "cat-file"] else None) or real(argv, **k))
     qs = t.questions(out, [], [{"branch": "a"}, {"branch": "b"}])
-    assert sorted(q["branch"] for q in qs) == ["a", "b"] and all(q["remote"] for q in qs)
-    assert len(batches) == 1 and batches[0].count(b"\n") == 2  # main's HEAD blob and the shared one
+    assert sorted((q["branch"], q["question"]) for q in qs) == [
+        ("a", "A or B?"), ("a", "C or D?"), ("b", "A or B?"), ("b", "C or D?")] and all(q["remote"] for q in qs)
+    assert len(batches) == 1 and batches[0].count(b"\n") == 3  # main's HEAD, the fork point, the shared blob
     t.questions(out, [], [{"branch": "a"}])
     assert len(batches) == 1  # cached by oid
     _git(out, "update-ref", "refs/remotes/origin/c", "HEAD")
-    assert t.questions(out, [], [{"branch": "c"}]) == []  # main's text: inherited (code review R2 N1)
+    _git(out, "update-ref", "refs/remotes/origin/d", fork)
+    # main's text, and the old text of a branch forked before main answered: inherited
+    assert t.questions(out, [], [{"branch": "c"}, {"branch": "d"}]) == []
+
+
+def test_a_branch_forked_before_main_answered_asks_nothing(tower):
+    """Code review R3 N1: main answered after the fork; the worktree still
+    carries the old open line, unchanged since its fork point — inherited, as
+    is a plan origin/main gained that HEAD has not pulled yet."""
+    out, t = tower
+    init_repo(out)
+    p = out / ".process-work/plans/2026-12-01-r.md"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(PLAN.format(n=4), encoding="utf-8")
+    _commit(out, "plan")
+    _git(out, "branch", "feat/4-x")
+    wt = out.parent / "wt-4"
+    _git(out, "worktree", "add", "-q", str(wt), "feat/4-x")
+    p.write_text(PLAN.format(n=4).replace("DECISION NEEDED", "DECISION"), encoding="utf-8")
+    _commit(out, "main answered")
+    wts = [{"path": str(out), "branch": "main"}, {"path": str(wt), "branch": "feat/4-x"}]
+    assert t.questions(out, wts) == []
+    (wt / ".process-work/plans/2026-12-01-r.md").write_text(
+        PLAN.format(n=4) + "more\n", encoding="utf-8")  # the branch changed it: its own question again
+    assert [q["branch"] for q in t.questions(out, wts)] == ["feat/4-x"]
+    # origin/main gained a plan local main has not pulled; a worktree forked from it
+    q = out / ".process-work/plans/2026-12-02-o.md"
+    q.write_text(PLAN.format(n=5), encoding="utf-8")
+    _commit(out, "upstream plan")
+    _git(out, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(out, "branch", "feat/5-y")
+    _git(out, "reset", "-q", "--hard", "HEAD~1")
+    wt5 = out.parent / "wt-5"
+    _git(out, "worktree", "add", "-q", str(wt5), "feat/5-y")
+    got = t.questions(out, wts + [{"path": str(wt5), "branch": "feat/5-y"}])
+    assert [q["branch"] for q in got] == ["feat/4-x"]
 
 
 # --- code review round 1 -----------------------------------------------------------------
