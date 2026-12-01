@@ -262,8 +262,18 @@ def _verify(root: Path, base: str, tip: str, *, worktree: bool = False,
                 # owner acknowledges its behavior notes; only the project's own change to
                 # it migrates enforcement here (downstream, every release made every
                 # update a Tier 3 review of code no project line had touched).
-                if _enforcement(rel) and not exact and (old_render != new_render
-                                                        or actual_old != actual_new):
+                # A project that drops its own change back to the exact new release
+                # migrates nothing (owner, v2.117 T6): the tip is the released code,
+                # reviewed upstream; the path stays project delta, so a Tier 2 review of
+                # the update range still covers it. Only with a concrete successor, the
+                # answers unchanged (one render cannot show an answer left this file
+                # alone) and no owned or reserved path.
+                reverted = (new_render is not None and actual_new == new_render
+                            and actual_old != old_render and not _reserved(rel, owned)
+                            and {k: v for k, v in old_record.items() if k != '_commit'} ==
+                            {k: v for k, v in new_record.items() if k != '_commit'})
+                if _enforcement(rel) and not exact and not reverted and (
+                        old_render != new_render or actual_old != actual_new):
                     result['migration'] = True
             # Acknowledgment is attested, like reviewer identity; file coverage is computed.
             ack_raw = _file(root, ACK) if worktree else _entry(root, tip, ACK)

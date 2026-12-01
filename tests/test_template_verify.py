@@ -1168,3 +1168,91 @@ def test_a_passenger_that_lost_the_answers_file_is_no_certain_carrier(update, mo
     commit(root)
     _train_with(root, base, 'gone', 'plain')
     assert cr._update_carrier(root, 'main') == 'HEAD'
+
+
+# --- v2.117 T6 (#485, owner 2c): dropping one's own gate change back to the release ---
+
+GATE = 'scripts/process/check_something.py'
+
+
+def _own_gate_change_then_release(root, source, base, verifier, *, data=None, owned=False,
+                                  project_only=False):
+    """The project carries its own change to released gate code (base2); the next
+    release changes that file, and the update renders it exactly (the own change dropped)."""
+    import copier
+    _gate_release(root, source, base, verifier)
+    commit(root)
+    if project_only:
+        write(root, 'scripts/process/check_own.py', '# project-only gate\n')
+    else:
+        write(root, GATE, '# released, then changed locally\n')
+    if owned:
+        write(root, verifier.OWNED_FILE, GATE + '\n')
+    base2 = commit(root)
+    write(source, 'template/scripts/process/check_something.py', '# newer enforcement\n')
+    new = commit(source)
+    git(source, 'tag', 'v1.3.0')
+    copier.run_copy(str(source), str(root), vcs_ref='v1.3.0', defaults=True, overwrite=True,
+                    quiet=True, **({'data': data} if data else {}))
+    if project_only:
+        (root / 'scripts/process/check_own.py').unlink()
+    write(root, verifier.ACK, json.dumps(dict(base=base2, release=new, owner='owner')))
+    commit(root)
+    return base2
+
+
+def test_dropping_own_gate_change_back_to_release_is_project_delta(update):
+    root, source, base, verifier = update
+    base2 = _own_gate_change_then_release(root, source, base, verifier)
+    proof = verifier.verify(root, base2)
+    assert not proof['errors'], proof
+    assert GATE in proof['project_delta'] and not proof['migration'], proof
+
+
+def test_own_gate_change_kept_stays_migration(update):
+    root, source, base, verifier = update
+    base2 = _own_gate_change_then_release(root, source, base, verifier)
+    write(root, GATE, '# released, then changed locally\n')
+    commit(root)
+    proof = verifier.verify(root, base2)
+    assert proof['migration'] and GATE in proof['project_delta'], proof
+
+
+def test_project_only_gate_file_deleted_stays_migration(update):
+    root, source, base, verifier = update
+    base2 = _own_gate_change_then_release(root, source, base, verifier, project_only=True)
+    proof = verifier.verify(root, base2)
+    assert proof['migration'] and 'scripts/process/check_own.py' in proof['project_delta'], proof
+
+
+def test_answer_change_keeps_migration(update):
+    root, source, base, verifier = update
+    base2 = _own_gate_change_then_release(root, source, base, verifier, data={'project_name': 'other'})
+    proof = verifier.verify(root, base2)
+    assert proof['migration'], proof
+
+
+def test_owned_gate_path_stays_migration(update):
+    root, source, base, verifier = update
+    base2 = _own_gate_change_then_release(root, source, base, verifier, owned=True)
+    proof = verifier.verify(root, base2)
+    assert proof['migration'], proof
+
+
+def test_reverted_gate_change_clears_with_tier2_review(update, monkeypatch):
+    root, source, base, verifier = update
+    base2 = _own_gate_change_then_release(root, source, base, verifier)
+    git(root, 'update-ref', 'refs/heads/main', base2)  # the project's own change is integrated
+    hard, _ = check(root, monkeypatch)
+    assert any('tier 2 REVIEW of the update range required' in h for h in hard), hard
+    assert not any('tier 3 REVIEW' in h for h in hard), hard
+
+
+def test_retained_gate_change_still_needs_tier3(update, monkeypatch):
+    root, source, base, verifier = update
+    base2 = _own_gate_change_then_release(root, source, base, verifier)
+    git(root, 'update-ref', 'refs/heads/main', base2)
+    write(root, GATE, '# released, then changed locally\n')
+    commit(root)
+    hard, _ = check(root, monkeypatch)
+    assert any('tier 3 REVIEW of the update range required' in h for h in hard), hard
