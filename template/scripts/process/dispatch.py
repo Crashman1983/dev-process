@@ -4351,11 +4351,21 @@ def _stop_for_prompt(root: Path, branch: str, rec: dict, target: str,
     if _pane_state(window) in ("live", "unknown"):
         print(f"dispatch: {branch} — the stop did not take or cannot be confirmed; record kept", file=sys.stderr)
         return False
-    with contextlib.suppress(SystemExit, OSError):
-        need = f"trust {rec.get('worktree')}" if target == "trust" else target
-        _report.write_report(root, "failed", issue=rec.get("issue"), worker=branch, model=rec.get("model"),
-                             note=f"needs grant {need} — add it to allow_extra.{grant_key(_rec_cell_key(rec))} "
-                                  f"in the agy policy, then restart the phase")
+    prev_phase = os.environ.get("PROCESS_PHASE")
+    os.environ["PROCESS_PHASE"] = str(rec.get("phase") or "")
+    try:
+        with contextlib.suppress(SystemExit, OSError):
+            need = f"trust {rec.get('worktree')}" if target == "trust" else target
+            _report.write_report(root, "failed", issue=rec.get("issue"), worker=branch, model=rec.get("model"),
+                                 note=f"needs grant {need} — add it to allow_extra.{grant_key(_rec_cell_key(rec))} "
+                                      f"in the agy policy, then restart the phase")
+    finally:
+        if prev_phase is None:
+            os.environ.pop("PROCESS_PHASE", None)
+        else:
+            os.environ["PROCESS_PHASE"] = prev_phase
+    if _report.publish_if_steered(root) is False:  # the other host would count it until a sync
+        print(f"dispatch: {branch}'s failed report is written but not published", file=sys.stderr)
     drop_grant_file(rec)
     with contextlib.suppress(OSError):
         _record_path(root, branch).unlink()

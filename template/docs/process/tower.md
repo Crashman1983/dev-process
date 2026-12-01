@@ -184,9 +184,11 @@ boundary: a test runner runs any code, a prefix bounds no trailing argument.
 More grants go into `allow_extra.<phase>` (no wildcards, paths inside the
 worktree, a push only to the run's branch). A grant dialog agy still shows is
 recorded as the record's `pending_prompt` (`dispatch.py watch-prompts`, run by
-`autopilot`); one that stood `grant_grace_minutes` (2) from first sight stops
-the run with a `blocked` report naming the command — the record stays when the
-stop cannot be confirmed. An agy review runs under the Codex supervisor in
+`autopilot` — run it at least once a minute, or the grace is measured late);
+one that stood `grant_grace_minutes` (2) from first sight, and still shows the
+same target when read again, stops the run with a `failed` report
+`needs grant <target>` (`needs grant trust <worktree>` for the trust dialog) —
+the record stays when the stop cannot be confirmed. An agy review runs under the Codex supervisor in
 print mode with the output schema (`--output-format json --json-schema`,
 `review_timeout_minutes` 30), inside a bubblewrap sandbox: the host read-only,
 its own pid/ipc/session namespace, the steward's tmux, the session bus,
