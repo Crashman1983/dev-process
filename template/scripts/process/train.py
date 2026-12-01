@@ -115,12 +115,10 @@ import re
 import shlex
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import threading
 import time
-import urllib.parse
 from pathlib import Path
 from typing import Callable, NamedTuple
 
@@ -1385,12 +1383,11 @@ ABORT_RETRIES = 1
 ABORT_WAIT_S = 600.0
 ABORT_POLL_S = 10.0
 ABORT_DIR = "suite-abort"     # under the train's directory: `<stamp>-<pid>.<n>`, one file per run
-ABORT_BYTES = 64 * 1024       # what the train reads of a marker at most
-ABORT_LINES = 50
-ABORT_LINE_CHARS = 500        # of one line, the rest is cut
+ABORT_BYTES = flakes.ABORT_BYTES
+ABORT_LINES = flakes.ABORT_LINES
+ABORT_LINE_CHARS = flakes.ABORT_LINE_CHARS
 ABORT_STALE_S = 86400.0       # a marker this old is a killed train's: any cleanup removes it
-# C0 and C1 controls and DEL: a terminal escape in a reason prints nowhere
-_ABORT_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_ABORT_CONTROL = flakes._ABORT_CONTROL
 # what `wait_for_load` waits with; the tests replace them
 _abort_clock = time.monotonic
 _abort_sleep = time.sleep
@@ -1424,65 +1421,11 @@ def wait_for_load(log, *, budget: float | None = None, clock: Callable[[], float
         sleep(min(ABORT_POLL_S, budget - waited))
 
 
-def _abort_lines(path: Path, lane_dir: Path | None = None) -> tuple[str, ...]:
-    """The non-empty lines of a run's abort marker, at most ABORT_LINES of its first
-    ABORT_BYTES — a regular file opened without following a link (`_lastfailed_ids`).
-    () when it cannot be read: an unreadable marker marks nothing.
-    A `lane-busy` line counts only where it names `lane_dir`, the train's own lane
-    directory (`_train_lane_dir`), in its `dir=`, or names none (an older template, a
-    project's own script): a lane given up in another directory — a test's own — says
-    nothing about this host's load (#448). `lane_dir` None counts every line; other
-    kinds (`disk-full …`) always count."""
-    try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-    except (OSError, ValueError):
-        return ()
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return ()
-        raw = os.read(fd, ABORT_BYTES)
-    except OSError:
-        return ()
-    finally:
-        os.close(fd)
-    # a line becomes a reason (the log, `aborts`, a stop's message): no control
-    # characters, at most ABORT_LINE_CHARS — cut after the filter, which reads the whole `dir=`
-    lines = (_ABORT_CONTROL.sub(" ", ln).strip()
-             for ln in raw.decode("utf-8", "replace").splitlines())
-    return tuple(ln[:ABORT_LINE_CHARS] for ln in lines
-                 if ln and _own_lane_line(ln, lane_dir))[:ABORT_LINES]
-
-
-def _own_lane_line(line: str, lane_dir: Path | None) -> bool:
-    """False only for `lane-busy <lane> dir=<path> …` whose percent-encoded path is not
-    `lane_dir` (resolved): a give-up in a foreign lane directory."""
-    words = line.split(maxsplit=3)
-    if lane_dir is None or words[:1] != ["lane-busy"] or len(words) < 3 \
-            or not words[2].startswith("dir="):
-        return True
-    named = urllib.parse.unquote(words[2].removeprefix("dir="))
-    try:
-        return bool(named) and Path(named).resolve() == lane_dir
-    except (OSError, ValueError, RuntimeError):
-        return False
-
-
-def _train_lane_dir(root: Path) -> Path | None:
-    """The lane directory whose `lane-busy` lines count for the train (`_abort_lines`):
-    `PROCESS_LANE_DIR` of the run (`_hold_full` sets it, absolute), else the lane
-    configuration of the train's checkout `root` — never the staging worktree's, which a
-    passenger could change — resolved. None when it cannot be read: every line counts.
-    `_marked_sh` hands it to every suite run as `PROCESS_LANE_DIR`, so a child in a worktree
-    names this directory too."""
-    try:
-        import lane as _lane  # noqa: PLC0415
-        import testing_config  # noqa: PLC0415
-    except ImportError:
-        return None
-    try:
-        return Path(_lane.config(root)["dir"]).expanduser().resolve()
-    except (testing_config.ConfigError, OSError, RuntimeError):
-        return None
+# one owner for reading a marker (flakes, A5): `finish --tests` and `test_select` read
+# it the same way the train does
+_abort_lines = flakes.abort_lines
+_own_lane_line = flakes._own_lane_line
+_train_lane_dir = flakes.lane_dir
 
 
 def _abort_marker(root: Path, stamp: str) -> Path | None:

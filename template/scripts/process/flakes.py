@@ -28,8 +28,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.parse
 import xml.etree.ElementTree as ET
+import xml.parsers.expat
 from pathlib import Path
 from typing import NamedTuple
 
@@ -74,24 +77,25 @@ class Unread(Exception):
 
 
 def _read_bounded(path: Path, since: float | None = None) -> bytes:
-    """A regular file (no symlink), at most REPORT_BYTES, written at or after `since`."""
+    """A regular file (no symlink), at most REPORT_BYTES, written at or after `since` —
+    checked on the descriptor it is read from (no swap between check and read; a FIFO
+    does not block the open)."""
     try:
-        st = os.lstat(path)
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         raise Unread("missing") from None
     except OSError as exc:
-        raise Unread(f"unreadable: {exc}") from None
-    if not stat.S_ISREG(st.st_mode):
-        raise Unread("not a regular file")
-    if st.st_size > REPORT_BYTES:
-        raise Unread("larger than 1 MiB")
-    if since is not None and st.st_mtime < since:
-        raise Unread("not written by this run")
-    try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    except OSError as exc:
+        if os.path.islink(path):
+            raise Unread("not a regular file") from None
         raise Unread(f"unreadable: {exc}") from None
     with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise Unread("not a regular file")
+        if st.st_size > REPORT_BYTES:
+            raise Unread("larger than 1 MiB")
+        if since is not None and st.st_mtime < since:
+            raise Unread("not written by this run")
         raw = fh.read(REPORT_BYTES + 1)
     if len(raw) > REPORT_BYTES:
         raise Unread("larger than 1 MiB")
@@ -134,29 +138,47 @@ def _int(value: str | None) -> int:
         return 0
 
 
+def _no_dtd(raw: bytes) -> None:
+    """Refuses a document type declaration or an entity declaration as the XML parser
+    sees it — in any encoding (UTF-16 included), never text inside an element (an HTML
+    page in a failure message). Expat stops at the declaration: nothing is expanded."""
+    parser = xml.parsers.expat.ParserCreate()
+
+    def refuse(*_args) -> None:
+        raise Unread("a DTD or entity in the report")
+    parser.StartDoctypeDeclHandler = refuse
+    parser.EntityDeclHandler = refuse
+    parser.UnparsedEntityDeclHandler = refuse
+    try:
+        parser.Parse(raw, True)
+    except xml.parsers.expat.ExpatError as exc:
+        raise Unread(f"not XML: {exc}") from None
+
+
 def read_junit(path: Path, since: float | None = None) -> Report:
     """The JUnit XML report at `path`, written at or after `since`. Entities and
-    DTDs are refused (no expansion), the size is bounded. Raises Unread."""
+    DTDs are refused (no expansion), the size is bounded. Every `<testsuite>` counts,
+    nested ones too: each testcase once (under its own suite), each suite's `errors`
+    against the errors of every testcase beneath it. Raises Unread."""
     raw = _read_bounded(path, since)
-    if b"<!DOCTYPE" in raw or b"<!ENTITY" in raw:
-        raise Unread("a DTD or entity in the report")
+    _no_dtd(raw)
     try:
         top = ET.fromstring(raw)
     except ET.ParseError as exc:
         raise Unread(f"not XML: {exc}") from None
-    suites = [top] if top.tag == "testsuite" else list(top.iter("testsuite"))
     cases: list[tuple[str, str]] = []
     unmatched = False
-    for suite in suites:
-        errors = 0
-        for case in suite.findall("testcase"):
-            outcome = "pass"
-            for tag in ("error", "failure", "skipped"):
-                if case.find(tag) is not None:
-                    outcome = tag
-                    break
-            errors += outcome == "error"
-            cases.append((f"{case.get('classname', '')}::{case.get('name', '')}", outcome))
+    outcome_of: dict[int, str] = {}
+    for case in top.iter("testcase"):
+        outcome = "pass"
+        for tag in ("error", "failure", "skipped"):
+            if case.find(tag) is not None:
+                outcome = tag
+                break
+        outcome_of[id(case)] = outcome
+        cases.append((f"{case.get('classname', '')}::{case.get('name', '')}", outcome))
+    for suite in top.iter("testsuite"):
+        errors = sum(outcome_of[id(c)] == "error" for c in suite.iter("testcase"))
         if _int(suite.get("errors")) > errors:
             unmatched = True
     return Report(tuple(cases), unmatched)
@@ -401,7 +423,83 @@ def environment_cause(rc: int, abort: tuple[str, ...] | list[str], killed: bool,
 
 _ATTEMPTS = iter(range(1, 1 << 30))
 SUITE_ABORT_ENV = "PROCESS_SUITE_ABORT"
+LANE_DIR_ENV = "PROCESS_LANE_DIR"
 TAIL_BYTES = 1 << 20
+DRAIN_S = 5.0  # after the command exits: how long a child still holding its output may write
+ABORT_BYTES = 64 * 1024       # what is read of an abort marker at most
+ABORT_LINES = 50
+ABORT_LINE_CHARS = 500        # of one line, the rest is cut
+# C0 and C1 controls and DEL: a terminal escape in a reason prints nowhere
+_ABORT_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def abort_lines(path: Path, lane_dir: Path | None = None) -> tuple[str, ...]:
+    """The non-empty lines of a run's abort marker, at most ABORT_LINES of its first
+    ABORT_BYTES — a regular file opened without following a link (`_lastfailed_ids`).
+    () when it cannot be read: an unreadable marker marks nothing.
+    A `lane-busy` line counts only where it names `lane_dir`, the train's own lane
+    directory (`lane_dir`), in its `dir=`, or names none (an older template, a
+    project's own script): a lane given up in another directory — a test's own — says
+    nothing about this host's load (#448). `lane_dir` None counts every line; other
+    kinds (`disk-full …`) always count."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except (OSError, ValueError):
+        return ()
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ()
+        raw = os.read(fd, ABORT_BYTES)
+    except OSError:
+        return ()
+    finally:
+        os.close(fd)
+    # a line becomes a reason (the log, `aborts`, a stop's message): no control
+    # characters, at most ABORT_LINE_CHARS — cut after the filter, which reads the whole `dir=`
+    lines = (_ABORT_CONTROL.sub(" ", ln).strip()
+             for ln in raw.decode("utf-8", "replace").splitlines())
+    return tuple(ln[:ABORT_LINE_CHARS] for ln in lines
+                 if ln and _own_lane_line(ln, lane_dir))[:ABORT_LINES]
+
+
+def _own_lane_line(line: str, lane_dir: Path | None) -> bool:
+    """False only for `lane-busy <lane> dir=<path> …` whose percent-encoded path is not
+    `lane_dir` (resolved): a give-up in a foreign lane directory."""
+    words = line.split(maxsplit=3)
+    if lane_dir is None or words[:1] != ["lane-busy"] or len(words) < 3 \
+            or not words[2].startswith("dir="):
+        return True
+    named = urllib.parse.unquote(words[2].removeprefix("dir="))
+    try:
+        return bool(named) and Path(named).resolve() == lane_dir
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def lane_dir(root: Path, env: dict | None = None) -> Path | None:
+    """The lane directory whose `lane-busy` lines count for the train (`abort_lines`):
+    `PROCESS_LANE_DIR` of the run (`_hold_full` sets it, absolute), else the lane
+    configuration of the train's checkout `root` — never the staging worktree's, which a
+    passenger could change — resolved. None when it cannot be read: every line counts.
+    `_marked_sh` hands it to every suite run as `PROCESS_LANE_DIR`, so a child in a worktree
+    names this directory too."""
+    named = (env or {}).get(LANE_DIR_ENV)
+    if named:
+        try:
+            return Path(named).expanduser().resolve()
+        except (OSError, RuntimeError):
+            return None
+    try:
+        import lane as _lane  # noqa: PLC0415
+        import testing_config  # noqa: PLC0415
+    except ImportError:
+        return None
+    try:
+        return Path(_lane.config(root)["dir"]).expanduser().resolve()
+    except (testing_config.ConfigError, OSError, RuntimeError):
+        return None
+
+
 
 
 class Ran(NamedTuple):
@@ -428,67 +526,91 @@ def _abort_file(root: Path) -> Path | None:
     return Path(name)
 
 
-def _tee(argv: list[str], cwd: Path, env: dict, out, timeout: float | None = None) -> tuple[int, str]:
+def _tee(argv: list[str], cwd: Path, env: dict, out, timeout: float | None = None) -> tuple[int, str, bool]:
     """Runs argv in its own process group, printing its output as it comes and keeping
-    the last TAIL_BYTES; past `timeout` the whole group is killed and the run is red."""
-    import threading  # noqa: PLC0415
-
+    the last TAIL_BYTES: `(exit, tail, timed out)`. Past `timeout` the whole group is
+    killed and the run is red. The run ends when the command exits: a child left
+    behind holding the output (`./server & pytest; kill %1` with pytest red) gets
+    DRAIN_S to finish writing, then its group is killed — never a silent hang."""
     import process_git  # noqa: PLC0415
     kept: list[str] = []
-    size = 0
+    size = [0]
     try:
         proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, errors="replace", start_new_session=(os.name != "nt"))
     except OSError as exc:
         raise RuntimeError(str(exc)) from exc
     assert proc.stdout is not None
-    expired = threading.Event()
+    lock = threading.Lock()
 
-    def _expire() -> None:
-        expired.set()
-        process_git.kill_process_group(proc, grace_s=1.0)
-    timer = threading.Timer(timeout, _expire) if timeout else None
-    if timer:
-        timer.daemon = True
-        timer.start()
+    def _read() -> None:
+        with contextlib.suppress(OSError, ValueError):
+            for line in proc.stdout:
+                with lock:
+                    out(line, end="")
+                    kept.append(line)
+                    size[0] += len(line)
+                    while size[0] > TAIL_BYTES and len(kept) > 1:
+                        size[0] -= len(kept.pop(0))
+    reader = threading.Thread(target=_read, daemon=True)
+    reader.start()
+    timed_out = False
     try:
-        for line in proc.stdout:
-            out(line, end="")
-            kept.append(line)
-            size += len(line)
-            while size > TAIL_BYTES and len(kept) > 1:
-                size -= len(kept.pop(0))
-        rc = proc.wait()
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            process_git.kill_process_group(proc, grace_s=1.0)
+            rc = proc.wait()
+        reader.join(DRAIN_S)
+        if reader.is_alive():  # a child left behind still holds the output
+            process_git.kill_process_group(proc, grace_s=1.0)
+            reader.join(DRAIN_S)
+            if not reader.is_alive():
+                out(f"flakes: `{' '.join(argv)}` left a process holding its output — killed it")
     except BaseException:
         process_git.kill_process_group(proc, grace_s=1.0)
         raise
     finally:
-        if timer:
-            timer.cancel()
-    if expired.is_set():
+        if not reader.is_alive():
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+    with lock:
+        text = "".join(kept)
+    if timed_out:
         out(f"flakes: `{' '.join(argv)}` did not finish in {timeout:g} s — killed, red")
-        return 1, "".join(kept)
-    return rc, "".join(kept)
+        return 1, text, True
+    return rc, text, False
 
 
 def run_once(root: Path, argv: list[str], *, env: dict, out=print, timeout: float | None = None) -> Ran:
-    """One run of `argv` with its own fresh abort marker (A5) and the host's oom
-    counter read around it."""
+    """One run of `argv` with its own fresh abort marker (A5: read like the train reads
+    it — bounded, no link, only `lane-busy` lines of the run's own lane directory — and
+    always removed) and the host's oom counter read around it. A timed-out run is red
+    for its tests, never an environment abort: the kill is ours."""
     marker = _abort_file(root)
     child = {**env}
     child.pop(SUITE_ABORT_ENV, None)
     if marker is not None:
         child[SUITE_ABORT_ENV] = str(marker)
+    lanes = lane_dir(root, env)
+    if lanes is not None:
+        child[LANE_DIR_ENV] = str(lanes)
     before = oom_counter()
     start = time.time()
+    lines: tuple[str, ...] = ()
     try:
-        rc, text = _tee(argv, root, child, out, timeout)
+        rc, text, timed_out = _tee(argv, root, child, out, timeout)
     finally:
-        lines: tuple[str, ...] = ()
         if marker is not None:
+            try:
+                lines = abort_lines(marker, lanes)
+            except OSError:
+                lines = ()
             with contextlib.suppress(OSError):
-                lines = tuple(ln.strip() for ln in marker.read_text(errors="replace").splitlines() if ln.strip())
                 marker.unlink()
+    if timed_out:
+        return Ran(rc, start, text, None, lines)
     cause = environment_cause(rc, lines, bool(_KILLED.search(text)), oom_delta(before, oom_counter()))
     return Ran(rc, start, text, cause, lines)
 

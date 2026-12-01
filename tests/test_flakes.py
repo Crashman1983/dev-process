@@ -389,3 +389,98 @@ def test_a_second_attempt_does_not_see_the_first_attempts_markers(suite):
     folder = Path(subprocess.run(["git", "-C", str(suite.repo), "rev-parse", "--absolute-git-dir"],
                                  capture_output=True, text=True).stdout.strip()) / "merge-suite"
     assert not (folder / "old.time").exists()
+
+
+# --- code review round 1: M2 (the report), M3 (the marker, the timeout), refute 2 (a hang) ---
+
+def test_html_in_a_failure_message_is_no_dtd(tmp_path):
+    f = _flakes()
+    p = tmp_path / "j.xml"
+    p.write_text("<testsuite errors='0'><testcase classname='a' name='t'>"
+                 "<failure message='bad page'>&lt;!DOCTYPE html&gt;&lt;html/&gt;</failure>"
+                 "<system-out><![CDATA[<!DOCTYPE html><!ENTITY x 'y'>]]></system-out>"
+                 "</testcase></testsuite>")
+    assert f.read_junit(p).failed == ["a::t"]
+
+
+def test_a_dtd_in_utf16_is_refused(tmp_path):
+    f = _flakes()
+    p = tmp_path / "j.xml"
+    text = ("<?xml version='1.0' encoding='UTF-16'?><!DOCTYPE x [<!ENTITY e 'y'>]>"
+            "<testsuite><testcase classname='a' name='&e;'/></testsuite>")
+    p.write_bytes(text.encode("utf-16"))
+    with pytest.raises(f.Unread, match="DTD"):
+        f.read_junit(p)
+
+
+def test_nested_testsuites_are_read_whole(tmp_path):
+    f = _flakes()
+    p = tmp_path / "j.xml"
+    p.write_text("<testsuite name='top' errors='1'>"
+                 "<testsuite name='inner' errors='1'><testcase classname='a' name='t'><error/></testcase>"
+                 "<testcase classname='a' name='u'/></testsuite></testsuite>")
+    r = f.read_junit(p)
+    assert r.failed == ["a::t"] and len(r.cases) == 2 and not r.unmatched_errors
+
+
+def test_a_fifo_in_place_of_the_report_is_unread_without_blocking(tmp_path):
+    f = _flakes()
+    p = tmp_path / "j.xml"
+    os.mkfifo(p)
+    with pytest.raises(f.Unread, match="regular"):
+        f.read_junit(p)
+
+
+def test_a_timed_out_run_is_red_not_a_memory_abort(repo):
+    f = _flakes()
+    said = []
+    script = "import time\nprint('make: *** [unit] Killed', flush=True)\ntime.sleep(30)\n"
+    r = f.run_once(repo, [sys.executable, "-c", script], env=dict(os.environ), timeout=1.5,
+                   out=lambda text, end="\n": said.append(text))
+    assert r.rc != 0 and r.cause is None, r
+    assert any("did not finish" in s for s in said)
+
+
+def test_a_lane_busy_line_from_a_foreign_lane_dir_does_not_abort(repo, tmp_path):
+    f = _flakes()
+    own = tmp_path / "lanes"
+    own.mkdir()
+    script = ("import os\nopen(os.environ['PROCESS_SUITE_ABORT'],'a').write("
+              f"'lane-busy full dir={tmp_path}/other pid=1\\n')\nraise SystemExit(1)\n")
+    r = f.run_once(repo, [sys.executable, "-c", script], env={**os.environ, "PROCESS_LANE_DIR": str(own)},
+                   out=lambda *a, **k: None)
+    assert r.abort == () and r.cause is None, r
+    script_own = script.replace(f"{tmp_path}/other", str(own))
+    r = f.run_once(repo, [sys.executable, "-c", script_own], env={**os.environ, "PROCESS_LANE_DIR": str(own)},
+                   out=lambda *a, **k: None)
+    assert r.cause == "marker", r
+
+
+def test_the_abort_marker_is_read_bounded_and_without_control_characters(repo):
+    f = _flakes()
+    script = ("import os\nopen(os.environ['PROCESS_SUITE_ABORT'],'a').write("
+              "'disk-full \\x1b[31mred\\n' + 'x' * 5000 + '\\n')\nraise SystemExit(1)\n")
+    r = f.run_once(repo, [sys.executable, "-c", script], env=dict(os.environ), out=lambda *a, **k: None)
+    assert r.cause == "marker" and "\x1b" not in r.abort[0] and all(len(ln) <= f.ABORT_LINE_CHARS for ln in r.abort)
+
+
+def test_the_abort_marker_is_removed_even_when_unreadable(repo, monkeypatch):
+    f = _flakes()
+    monkeypatch.setattr(f, "abort_lines", lambda path, lane_dir=None: (_ for _ in ()).throw(OSError("boom")))
+    r = f.run_once(repo, [sys.executable, "-c", "pass"], env=dict(os.environ), out=lambda *a, **k: None)
+    assert r.rc == 0
+    folder = Path(subprocess.run(["git", "-C", str(repo), "rev-parse", "--git-common-dir"], capture_output=True,
+                                 text=True, cwd=repo).stdout.strip())
+    folder = (folder if folder.is_absolute() else repo / folder) / "process-suite-abort"
+    assert not list(folder.iterdir())
+
+
+def test_a_background_child_holding_the_output_does_not_hang_the_run(repo, monkeypatch):
+    """Refute 2: `./server & pytest e2e; kill %1` with pytest red leaves the server on stdout."""
+    import time
+    f = _flakes()
+    monkeypatch.setattr(f, "DRAIN_S", 0.5)
+    t0 = time.monotonic()
+    r = f.run_once(repo, ["sh", "-c", "sleep 30 & echo ok; exit 1"], env=dict(os.environ),
+                   out=lambda *a, **k: None)
+    assert r.rc == 1 and "ok" in r.text and time.monotonic() - t0 < 10, r

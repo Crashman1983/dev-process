@@ -672,6 +672,35 @@ def test_bare_tests_runs_the_merge_suite_and_certifies(render, tmp_path):
     assert hit and hit["writer"] == "finish --tests", r.stdout
 
 
+def test_a_merge_suite_past_its_timeout_does_not_hang_finish(render, tmp_path):
+    """Refute 2 of code review round 1: `finish --tests` passes merge_suite_timeout."""
+    import json
+    import time
+    out, _bare = _repo_with_origin(render, tmp_path)
+    (out / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": "sleep 60",
+                                                                      "merge_suite_timeout": 2}))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "test config")
+    t0 = time.monotonic()
+    r = _run_args(out, "--apply", "--tests")
+    assert time.monotonic() - t0 < 40 and r.returncode != 0, r.stdout + r.stderr
+    assert "did not finish" in r.stdout + r.stderr and _merge_certificate(out, "sleep 60") is None
+
+
+def test_a_green_suite_after_an_unclean_clear_merges_without_a_certificate(render, tmp_path):
+    """M8: a stale marker that cannot be removed — the run decides green, certifies nothing."""
+    import json
+    out, _bare = _repo_with_origin(render, tmp_path)
+    (out / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": "true"}))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "test config")
+    stale = _common_dir(out) / "merge-suite" / "old.time"
+    (stale / "inside").mkdir(parents=True)  # a directory: unlink fails, the clear is incomplete
+    r = _run_args(out, "--apply", "--tests")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _merge_certificate(out, "true") is None, r.stdout
+
+
 def test_bare_tests_without_a_merge_suite_names_the_way_out(render, tmp_path):
     out, _bare = _repo_with_origin(render, tmp_path)
     r = _run_args(out, "--apply", "--tests")

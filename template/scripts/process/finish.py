@@ -671,7 +671,8 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
                             before_tree=before[0] if before else certificate.evidence_tree(root),
                             workers=cfg.get("test_workers") if cfg else None,
                             heal=bool(is_configured_suite and cfg), certify=before is not None,
-                            host_lanes=frozenset(certificate._remote_lanes(root) or ()))
+                            host_lanes=frozenset(certificate._remote_lanes(root) or ()),
+                            timeout=cfg.get("merge_suite_timeout") if cfg and is_configured_suite else None)
                     except RuntimeError as exc:  # no such command, not executable
                         print(f"finish: --tests cannot run ({exc}) — not merging")
                         return 1
