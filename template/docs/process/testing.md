@@ -355,8 +355,17 @@ certifies that tree — also for the merge.
   (a `test_select` step); optional `"lane"`, the lane the unit runs on. With
   the entry the project states: **this stage's post-steps do not read what its
   tests produced** (goldens, `git diff --exit-code`, leak, duration or warning
-  checks). A stage whose post-steps do sets no `narrow`, or skips those steps
-  when `PROCESS_HEAL_NARROW` is set.
+  checks).
+- **What `PROCESS_HEAL_NARROW` may skip: only steps that cannot fail the
+  stage.** A trend line, a report, the *write* of a memo or certificate that
+  nothing checks on this run. Never a step that can make the stage red — a
+  coverage threshold (`--cov-fail-under`), a gate that checks a certificate, a
+  diff or leak check: skipped, it ran zero times (the first run's red stopped
+  the recipe before it), and the narrowed run certifies the tree without it.
+  A stage with such a step sets no `narrow`, unless that step still runs on
+  the narrowed run and can fail there. A write that would record the narrowed
+  run as complete (a coverage memo of the tree) must be skipped: the narrowed
+  run measured a few tests, not the tree.
 - **The whole command runs once more, pytest narrowed.** Every certifying
   run loads the `pytest_heal` plugin (`scripts/process/heal_plugin/`: appended
   to `PYTEST_PLUGINS`, its folder first on `PYTHONPATH`). Each top-level pytest
