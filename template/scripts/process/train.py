@@ -127,6 +127,7 @@ from typing import Callable, NamedTuple
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling imports
 import certificate  # noqa: E402
+import flakes  # noqa: E402  (the retry rule and the id readers, #490)
 import check_review as _review  # noqa: E402
 from gate_invoke import gate_runner_argv, not_runnable_reason  # noqa: E402
 import report as _report  # noqa: E402
@@ -2309,41 +2310,13 @@ def _every_stage_green(wt: Path) -> bool:
 # (`red_ids` in testing.local.json, v2.88 #378): what a later partial re-run would pick,
 # measured first. A measuring error costs a field, never the train.
 RED_IDS_MAX = 200
-RED_IDS_BYTES = 1 << 20
+RED_IDS_BYTES = flakes.REPORT_BYTES
 IMPLICIT_STAGE = "suite"  # a suite without stages is one stage
 
 
-class _Unread(Exception):
-    """A `lastfailed` file the measure cannot use — the message is the field's reason."""
-
-
-def _lastfailed_ids(path: Path) -> list[str]:
-    """The node ids of a pytest `lastfailed` file: a regular file (no symlink), at most
-    1 MiB, a UTF-8 JSON object whose keys are the ids."""
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        raise _Unread("missing") from None
-    if not stat.S_ISREG(st.st_mode):
-        raise _Unread("not a regular file")
-    if st.st_size > RED_IDS_BYTES:
-        raise _Unread("larger than 1 MiB")
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    with os.fdopen(fd, "rb") as fh:
-        raw = fh.read(RED_IDS_BYTES + 1)
-    if len(raw) > RED_IDS_BYTES:
-        raise _Unread("larger than 1 MiB")
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        raise _Unread("not UTF-8") from None
-    try:
-        data = json.loads(text)
-    except ValueError:
-        raise _Unread("not JSON") from None
-    if not isinstance(data, dict):
-        raise _Unread("not a JSON object")
-    return list(data)
+# the id readers and the retry rule have one owner (#490): `flakes.py`
+_Unread = flakes.Unread
+_lastfailed_ids = flakes.lastfailed_ids
 
 
 def _tree_blobs(wt: Path, ref: str) -> dict[str, str] | None:
@@ -2531,19 +2504,7 @@ def _certify_merge(wt: Path, suite: str, before: str | None, env_names: list[str
     log(f"merge certificate {'written' if ok else 'not written — ' + why}")
 
 
-def retry_plan(red_in: str, retry: str | None) -> tuple[str, str]:
-    """How a red combined tree is run once more before anybody is blamed —
-    `(how, why)`, the whole rule: "gates" re-runs the process gates on the
-    same worktree (minutes; a gate can read the network), "failed" runs the
-    project's `--retry` command there (what failed and what did not run),
-    "full" rebuilds the tree and runs the whole suite again. Downstream a
-    deterministic red cost a second 24-minute suite before the drop; a
-    flake under load stays a flake either way (#193)."""
-    if red_in == "gates":
-        return "gates", "the process gates are red — re-run them on the same tree"
-    if retry:
-        return "failed", "the suite is red — re-run what failed and what did not run (--retry)"
-    return "full", "the suite is red — no --retry: rebuild and run the whole suite again"
+retry_plan = flakes.retry_plan
 
 
 PREBOARD_SUFFIX = "-preboard"
