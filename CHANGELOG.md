@@ -33,7 +33,7 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 **Migration.**
 1. Old command files gone: `test ! -e .claude/commands/steward.md && test ! -e .agents/skills/steward` succeeds. A project that owns one of them (`.process-owned`) — the update restores it unchanged — deletes it by hand, or renames its own copy to `tower`, changes every `/steward` inside it to `/tower` (heading, `/loop` line) and moves its `.process-owned` line along. Check: `! grep -q 'steward' .process-owned` and `! grep -rq '/steward' .claude/commands .agents/skills` succeed.
 2. Only if `docs/process/commands/steward.local.md` exists: `git mv` it to `docs/process/commands/tower.local.md`; set its head to `overlay-of: .claude/commands/tower.md` (an Antigravity-only project: `.agents/skills/tower/SKILL.md`); rename an anchor on `"# /steward"` to `"# /tower"`; re-read, then `python3 scripts/process/check_overlays.py --stamp docs/process/commands/tower.local.md`. Check: `python3 scripts/process/check_overlays.py` is green.
-3. Running steward sessions: stop a `/loop … /steward` (it now starts Claude Code's pull-request watcher) and restart with `/tower`. Check: `/loop list` (or the session's scheduled tasks) names no `/steward`, and `/tower` starts the steward's loop.
+3. Running steward sessions: stop a `/loop … /steward` (it now starts Claude Code's pull-request watcher) and restart with `/tower`. Check: the session's scheduled tasks name no `/steward`, and `/tower` starts the steward's loop.
 
 Details: [Plan](docs/analysis/2026-12-01-v2.116.md), #453
 
