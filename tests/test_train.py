@@ -2200,7 +2200,7 @@ def test_a_green_retry_certifies_the_tree_the_suite_started_from(render, tmp_pat
     the whole suite again on a tree that had passed every stage."""
     calls = []
 
-    def certify(wt, suite, before, env, log, scope=None):
+    def certify(wt, suite, before, env, log, scope=None, **record):
         calls.append((suite, before))
     monkeypatch.delenv("MAKEFLAGS", raising=False)
     out = render(tmp_path / "probe", {"project_name": "d", "modules": {}})
