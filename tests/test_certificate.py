@@ -320,6 +320,9 @@ def test_lane_suffix_reads_a_matching_cache_and_refuses_a_mismatch(repo, monkeyp
     assert c.lane_suffix(repo) is None
     _cache(c, repo, "testlane", host="vm", remote_root="/srv", profile="stale", fp="ab12")
     assert c.lane_suffix(repo) is None
+    for fp in (["ab12"], " ", 12):  # m3: a fingerprint is a non-blank string
+        _cache(c, repo, "testlane", host="vm", remote_root="/srv", profile=c.lane_profile(spec), fp=fp)
+        assert c.lane_suffix(repo) is None, fp
 
 
 def test_lane_suffix_joins_the_merge_evidence(repo, monkeypatch):

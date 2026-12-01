@@ -421,7 +421,8 @@ def lane_suffix(root: Path) -> str | None:
             cache = json.loads(common.joinpath(*LANE_CACHE, f"{name}.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        if not isinstance(cache, dict) or not cache.get("fp") or cache.get("host") != spec.get("host") \
+        fp = cache.get("fp") if isinstance(cache, dict) else None
+        if not isinstance(fp, str) or not fp.strip() or " " in fp or cache.get("host") != spec.get("host") \
                 or cache.get("remote_root") != spec.get("remote_root") or cache.get("profile") != lane_profile(spec):
             return None
         parts.append(f"{name}@{spec['host']}:{cache['fp']}")
