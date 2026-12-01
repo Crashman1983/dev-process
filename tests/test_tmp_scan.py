@@ -387,10 +387,14 @@ def test_a_bare_repository_is_kept(env, project):
     assert d.exists() and "bare" in out, out
 
 
-def _worktree(env, project, name="wt", lock=False):
-    path = env.scan / name
+def _worktree(env, project, name="wt", lock=False, where=None):
+    """A clean registered worktree whose branch has its own commit, merged into main."""
+    path = (where or env.scan) / name
     _git(project, "worktree", "add", "-q", "-b", f"w-{name}", str(path))
     (path / "pad").write_bytes(b"x" * 2048)
+    _git(path, "add", "pad")
+    _git(path, "commit", "-q", "-m", "pad")
+    _git(project, "merge", "-q", "--ff-only", f"w-{name}")
     if lock:
         _git(project, "worktree", "lock", str(path))
     _settle(env, path)
@@ -411,7 +415,103 @@ def test_a_registered_worktree_takes_the_dispatch_path(env, project, monkeypatch
 def test_a_clean_but_locked_registered_worktree_is_kept(env, project):
     path = _worktree(env, project, lock=True)
     out = _run(env, project)
-    assert path.exists() and "kept" in out, out
+    assert path.exists() and "kept" in out and "locked" in out, out
+
+
+def test_a_clean_merged_registered_worktree_is_removed_through_dispatch(env, project):
+    path = _worktree(env, project)
+    out = _run(env, project)
+    assert not path.exists() and "removed" in out, out
+    assert str(path.resolve()) not in _git(project, "worktree", "list", "--porcelain")
+
+
+def test_the_dry_run_names_why_a_locked_worktree_stays(env, project):
+    path = _worktree(env, project, lock=True)
+    lines = []
+    env.ts.run(project, yes=False, host=env.host(), out=lines.append)
+    out = "\n".join(lines)
+    assert path.exists() and "locked" in out and "may be removed" not in out, out
+
+
+def test_a_0755_worktree_on_a_host_with_another_human_lists_only(env, project, monkeypatch):
+    import dispatch
+    monkeypatch.setattr(dispatch, "remove_worktree", lambda *a: pytest.fail("removed"))
+    path = _worktree(env, project)
+    path.chmod(0o755)
+    env.proc.add(uid=1001)
+    out = _run(env, project)
+    assert path.exists() and "other users" in out, out
+
+
+def test_a_worktree_nested_in_a_wrapper_directory_lists_only(env, project, monkeypatch):
+    import dispatch
+    monkeypatch.setattr(dispatch, "remove_worktree", lambda *a: pytest.fail("removed"))
+    wrapper = env.scan / "wrapper"
+    (wrapper / "sub").mkdir(parents=True)
+    _worktree(env, project, where=wrapper / "sub")
+    _settle(env, wrapper)
+    out = _run(env, project)
+    assert wrapper.exists() and "nested" in out, out
+
+
+def test_a_clone_nested_in_a_wrapper_directory_lists_only(env, project):
+    wrapper = env.scan / "wrapper"
+    wrapper.mkdir()
+    _clone(env, project, name="wrapper/clone")
+    (wrapper / "notes").write_text("mine")
+    _settle(env, wrapper)
+    out = _run(env, project)
+    assert (wrapper / "notes").exists() and "nested" in out, out
+
+
+def test_a_clone_with_a_linked_worktree_elsewhere_is_kept(env, project, tmp_path):
+    d = _clone(env, project)
+    elsewhere = tmp_path / "elsewhere"
+    _git(d, "worktree", "add", "-q", "--detach", str(elsewhere))
+    _settle(env, d)
+    out = _run(env, project)
+    assert d.exists() and "worktree" in out, out
+
+
+def test_a_clone_without_a_commit_is_kept(env, project):
+    d = env.scan / "unborn"
+    subprocess.run(["git", "init", "-q", str(d)], check=True)
+    (d / ".git/info/exclude").write_text("*\n")
+    (d / "big").write_bytes(b"x" * 4096)
+    _settle(env, d)
+    out = _run(env, project)
+    assert d.exists() and "commit" in out, out
+
+
+def test_a_clone_that_changes_in_the_quarantine_is_put_back(env, project, monkeypatch):
+    d = _clone(env, project)
+    _settle(env, d)
+    ts = env.ts
+    real = ts.clone_problem
+    calls = []
+
+    def problem(root, clone):
+        calls.append(str(clone))
+        return "local changes" if ".process-tidy-q-" in str(clone) else real(root, clone)
+    monkeypatch.setattr(ts, "clone_problem", problem)
+    out = _run(env, project)
+    assert d.exists() and "local changes" in out, out
+    assert ".process-tidy-q-" in calls[-1]
+    assert not list(env.scan.glob(".process-tidy-q-*"))
+
+
+def test_a_mode_change_during_the_move_is_kept(env, monkeypatch):
+    d = _leftover(env.scan, "x")
+    ts = env.ts
+    real = ts.used_paths
+
+    def used(host):
+        for q in env.scan.glob(".process-tidy-q-*"):  # the re-check after the move
+            (q / "x").chmod(0o755)
+        return real(host)
+    monkeypatch.setattr(ts, "used_paths", used)
+    out = _run(env)
+    assert d.exists() and "changed" in out, out
 
 
 def test_tidy_tmp_lists_without_yes(env, tmp_path, monkeypatch):
@@ -425,3 +525,79 @@ def test_tidy_tmp_lists_without_yes(env, tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["tidy.py", "--tmp", str(tmp_path)])
     assert tidy.main() == 0
     assert d.exists()
+
+
+# --- edge cases of the host reading (M7, m3) -------------------------------------------------
+
+def test_unescape_takes_only_octal_escapes(env):
+    assert env.ts._unescape("/a\\040b") == "/a b"
+    assert env.ts._unescape("/a\\890") == "/a\\890"
+    assert env.ts._unescape("/end\\") == "/end\\"
+
+
+def test_a_flat_directory_past_the_cap_is_incomplete(env, monkeypatch):
+    d = _leftover(env.scan, "flat")
+    for i in range(50):
+        (d / f"f{i}").write_bytes(b"x")
+    _settle(env, d)
+    monkeypatch.setattr(env.ts, "WALK_CAP", 10)
+    monkeypatch.setattr(env.ts, "MIN_BYTES", 1)
+    out = _run(env)
+    assert d.exists() and "incomplete" in out, out
+
+
+def test_an_entry_that_is_itself_a_mount_point_lists_only(env):
+    d = _leftover(env.scan, "x")
+    with env.mi.open("a") as fh:
+        fh.write(f"3 2 0:9 / {d} rw - tmpfs tmpfs rw\n")
+    out = _run(env)
+    assert d.exists() and "mount point" in out, out
+
+
+def test_hidepid_on_proc_counts_as_other_users(env):
+    d = _leftover(env.scan, "x", mode=0o755)
+    with env.mi.open("a") as fh:
+        fh.write(f"4 1 0:5 / {env.proc.root} rw,nosuid - proc proc rw,hidepid=invisible\n")
+    out = _run(env)
+    assert d.exists() and "other users" in out, out
+
+
+def test_a_status_without_a_uid_line_counts_as_other_users(env):
+    d = _leftover(env.scan, "x", mode=0o755)
+    p = env.proc.add()
+    (p / "status").write_text("Name:\tx\n")
+    out = _run(env)
+    assert d.exists() and "other users" in out, out
+
+
+def test_an_unparsed_session_line_fails_closed(env):
+    parse = env.ts._parse_sessions
+    assert parse("loginctl", "  3 1000 me seat0\n") == [(1000, "me")]
+    assert parse("loginctl", "  3 1000\n") is None
+    assert parse("who", "me pts/0 2026-12-01\n") == [(None, "me")]
+
+
+def test_a_deleted_file_held_open_still_counts_as_use(env):
+    d = _leftover(env.scan, "busy")
+    p = env.proc.add()
+    os.symlink(f"{d} (deleted)", p / "fd" / "9")  # a cwd or fd whose target was renamed away
+    assert _paths(env.ts.scan(None, env.host())) == []
+
+
+def test_a_read_only_subtree_is_removed_whole(env, tmp_path):
+    d = _leftover(env.scan, "gomod")
+    sub = d / "ro"
+    sub.mkdir()
+    (sub / "f").write_bytes(b"x")
+    sub.chmod(0o555)
+    _settle(env, d)
+    out = _run(env)
+    assert not d.exists() and not list(env.scan.glob(".process-tidy-q-*")), out
+
+
+def test_a_removal_drops_the_cached_findings(env, project):
+    cache = project / ".git" / env.ts.CACHE
+    cache.write_text(json.dumps({"t": 9e18, "findings": [{"kind": "leftover-tmp"}]}))
+    _leftover(env.scan, "x")
+    out = _run(env, project)
+    assert "removed" in out and not cache.exists(), out

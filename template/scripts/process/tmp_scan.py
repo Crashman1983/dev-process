@@ -23,6 +23,7 @@ both named residuals.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -61,17 +62,25 @@ def _sessions_default() -> list[tuple[int | None, str]] | None:
             continue
         if r.returncode != 0:
             continue
-        out = []
-        for line in r.stdout.splitlines():
-            words = line.split()
-            if not words:
-                continue
-            if argv[0] == "loginctl" and len(words) >= 3:
-                out.append((int(words[1]) if words[1].isdigit() else None, words[2]))
-            elif argv[0] == "who":
-                out.append((None, words[0]))
-        return out
+        return _parse_sessions(argv[0], r.stdout)
     return None
+
+
+def _parse_sessions(tool: str, text: str) -> list[tuple[int | None, str]] | None:
+    """The sessions of `loginctl list-sessions --no-legend` or `who` output; None when
+    a line does not parse — an unread session may be another user's."""
+    out = []
+    for line in text.splitlines():
+        words = line.split()
+        if not words:
+            continue
+        if tool == "loginctl":
+            if len(words) < 3 or not words[1].isdigit():
+                return None
+            out.append((int(words[1]), words[2]))
+        else:
+            out.append((None, words[0]))
+    return out
 
 
 def _user_name(uid: int) -> str | None:
@@ -104,7 +113,8 @@ class Host:
 def _unescape(text: str) -> str:
     out, i = [], 0
     while i < len(text):
-        if text[i] == "\\" and text[i + 1:i + 4].isdigit():
+        chunk = text[i + 1:i + 4]
+        if text[i] == "\\" and len(chunk) == 3 and all(c in "01234567" for c in chunk):
             out.append(chr(int(text[i + 1:i + 4], 8)))
             i += 4
         else:
@@ -114,7 +124,8 @@ def _unescape(text: str) -> str:
 
 
 def mounts(host: Host) -> list[tuple[str, str, str]] | None:
-    """`(mount point, fs type, options)` from mountinfo; None when it cannot be read."""
+    """`(mount point, fs type, options)` from mountinfo — the mount's options, then the
+    superblock's; None when it cannot be read."""
     try:
         text = host.mountinfo.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -125,7 +136,7 @@ def mounts(host: Host) -> list[tuple[str, str, str]] | None:
         f, r = left.split(), right.split()
         if not sep or len(f) < 6 or not r:
             continue
-        out.append((_unescape(f[4]), r[0], f[5]))
+        out.append((_unescape(f[4]), r[0], f[5] + ("," + r[2] if len(r) > 2 else "")))
     return out
 
 
@@ -196,8 +207,9 @@ def walk(entry: Path, table: list[tuple[str, str, str]] | None, deadline: float,
     if not stat.S_ISDIR(top.st_mode):
         w.bytes = top.st_size
         return w
-    prefix = str(entry).rstrip("/") + "/"
-    if table is None or any(mp.startswith(prefix) for mp, _t, _o in table):
+    exact = str(entry).rstrip("/")
+    prefix = exact + "/"
+    if table is None or any(mp == exact or mp.startswith(prefix) for mp, _t, _o in table):
         w.complete, w.why = False, "a mount point beneath it" if table is not None else "mounts unknown"
     stack = [str(entry)]
     while stack:
@@ -211,9 +223,13 @@ def walk(entry: Path, table: list[tuple[str, str, str]] | None, deadline: float,
             w.complete, w.why = False, f"unreadable: {exc}"
             continue
         with it:
-            names = []
+            names, dirs = [], set()
             for e in it:
                 budget[0] -= 1
+                if budget[0] < 0 or (budget[0] % 1024 == 0 and time.monotonic() > deadline):
+                    w.complete, w.why = False, "the walk's budget ran out"
+                    stack.clear()
+                    break
                 names.append(e.name)
                 try:
                     st = e.stat(follow_symlinks=False)
@@ -224,14 +240,14 @@ def walk(entry: Path, table: list[tuple[str, str, str]] | None, deadline: float,
                 if e.name == ".git":
                     w.gits.append((d, "dotgit-dir" if stat.S_ISDIR(st.st_mode) else "dotgit-file"))
                 if stat.S_ISDIR(st.st_mode):
+                    dirs.add(e.name)
                     if st.st_dev != top.st_dev:
                         w.complete, w.why = False, "another device beneath it"
                         continue
                     stack.append(e.path)
                 else:
                     w.bytes += st.st_size
-            if os.path.basename(d) != ".git" and {"HEAD", "objects", "refs"} <= set(names) \
-                    and os.path.isdir(os.path.join(d, "objects")) and os.path.isdir(os.path.join(d, "refs")):
+            if os.path.basename(d) != ".git" and "HEAD" in names and {"objects", "refs"} <= dirs:
                 w.gits.append((d, "bare"))
     return w
 
@@ -256,13 +272,13 @@ def used_paths(host: Host) -> set[str] | None:
         base = host.proc / pid
         for link in ("cwd", "root"):
             try:
-                out.add(os.readlink(base / link))
+                out.add(os.readlink(base / link).removesuffix(" (deleted)"))
             except OSError:
                 pass
         try:
             for fd in os.listdir(base / "fd"):
                 try:
-                    out.add(os.readlink(base / "fd" / fd))
+                    out.add(os.readlink(base / "fd" / fd).removesuffix(" (deleted)"))
                 except OSError:
                     pass
         except OSError:
@@ -294,9 +310,26 @@ def in_use(path: Path | str, used: set[str] | None) -> bool:
     return any(u == p or u.startswith(p + "/") for u in used)
 
 
+def _hidepid(host: Host) -> bool:
+    """Whether the proc mount hides other users' processes (`hidepid=1|2|invisible|
+    noaccess`, or a mount we cannot find)."""
+    table = mounts(host)
+    if table is None:
+        return True
+    proc = str(host.proc).rstrip("/") or "/"
+    for mp, fstype, opts in table:
+        if mp == proc and fstype == "proc":
+            return any(o.startswith("hidepid=") and o not in ("hidepid=0", "hidepid=off")
+                       for o in opts.split(","))
+    return False  # not a proc mount (a test's fake): nothing hidden by the kernel
+
+
 def other_users(host: Host) -> bool:
     """Whether another human user may use the host: a process under a UID ≥ 1000 other
-    than ours and `nobody`, or another user's login session. Unreadable: True."""
+    than ours and `nobody`, or another user's login session. Unreadable, a status
+    without its `Uid:` line, or a `/proc` that hides other users' processes: True."""
+    if _hidepid(host):
+        return True
     pids = _pids(host)
     if pids is None:
         return True
@@ -307,11 +340,11 @@ def other_users(host: Host) -> bool:
             continue
         except OSError:
             return True
-        for line in text.splitlines():
-            if line.startswith("Uid:"):
-                for value in line.split()[1:]:
-                    if value.isdigit() and int(value) >= HUMAN_UID and int(value) not in (host.uid, NOBODY):
-                        return True
+        uids = [line.split()[1:] for line in text.splitlines() if line.startswith("Uid:")]
+        if len(uids) != 1 or not uids[0] or not all(v.isdigit() for v in uids[0]):
+            return True
+        if any(int(v) >= HUMAN_UID and int(v) not in (host.uid, NOBODY) for v in uids[0]):
+            return True
     sessions = host.sessions()
     if sessions is None:
         return True
@@ -339,7 +372,7 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess | None:
     except ImportError:
         env = None
     try:
-        return subprocess.run(["git", "-C", str(cwd), "--no-optional-locks", *args],
+        return subprocess.run(["git", "-C", str(cwd), "--no-optional-locks", "-c", "core.fsmonitor=false", *args],
                               capture_output=True, text=True, timeout=60, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -348,7 +381,9 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess | None:
 def clone_problem(root: Path, clone: Path) -> str | None:
     """Why the clone at `clone` may hold work the project lacks, or None: (b) every
     ref's and HEAD's commit is in the project and contained in a project ref, (c) no
-    stash, (d) no local change. Any git failure is a problem."""
+    stash, (d) no local change, and (e) no linked worktree (its HEAD and changes
+    live elsewhere and die with the clone). Any git failure is a problem, and so is a
+    clone without a commit."""
     refs = _git(clone, "for-each-ref", "--format=%(objectname) %(*objectname) %(refname)")
     if refs is None or refs.returncode != 0:
         return "git cannot list its refs"
@@ -360,10 +395,14 @@ def clone_problem(root: Path, clone: Path) -> str | None:
         if len(words) >= 2:
             tips.append(words[1] if len(words) == 3 else words[0])  # a tag: its commit
     head = _git(clone, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-    if head is None:
-        return "git cannot read HEAD"
-    if head.returncode == 0 and head.stdout.strip():
-        tips.append(head.stdout.strip())
+    if head is None or head.returncode != 0 or not head.stdout.strip():
+        return "no commit at HEAD (git cannot read it)"
+    tips.append(head.stdout.strip())
+    linked = _git(clone, "worktree", "list", "--porcelain")
+    if linked is None or linked.returncode != 0:
+        return "git cannot list its worktrees"
+    if sum(line.startswith("worktree ") for line in linked.stdout.splitlines()) != 1:
+        return "a linked worktree of the clone"
     for sha in sorted(set(tips)):
         has = _git(root, "cat-file", "-e", f"{sha}^{{commit}}")
         if has is None or has.returncode != 0:
@@ -388,8 +427,10 @@ def _worktrees(root: Path) -> dict[str, dict]:
         return {}
 
 
-def classify(root: Path | None, w: Walk, worktrees: dict[str, dict]) -> tuple[str, object]:
-    """`("none", None)`, `("worktree", entry)`, `("clone", path)` or `("list", why)`."""
+def classify(root: Path | None, entry: Path, w: Walk, worktrees: dict[str, dict]) -> tuple[str, object]:
+    """`("none", None)`, `("worktree", entry)`, `("clone", path)` or `("list", why)`. A
+    worktree or clone qualifies only as the scanned entry itself, never nested inside a
+    folder (the folder's other content would go with it, or stay behind as "removed")."""
     if not w.gits:
         return "none", None
     if root is None:
@@ -398,6 +439,8 @@ def classify(root: Path | None, w: Walk, worktrees: dict[str, dict]) -> tuple[st
         return "list", "more than one repository inside"
     (path, kind), = w.gits
     resolved = str(Path(path).resolve())
+    if kind != "bare" and resolved != str(entry.resolve()):
+        return "list", "a repository nested inside a directory"
     if kind == "dotgit-file":
         wt = worktrees.get(resolved)
         if wt is None or wt.get("main"):
@@ -455,7 +498,7 @@ def scan(root: Path | None = None, host: Host | None = None, *, budget_s: float 
             w = walk(path, table, deadline, budget)
             if w.bytes < MIN_BYTES or now - w.newest < MIN_AGE_S or (used is not None and in_use(path, used)):
                 continue
-            kind, detail = classify(root, w, worktrees)
+            kind, detail = classify(root, path, w, worktrees)
             found.append(Candidate(str(path), w.bytes, is_ram(path, table), w.newest, w.complete, w.why,
                                    kind, detail, st.st_dev, st.st_ino, st.st_uid, st.st_mode))
     found.sort(key=lambda c: (c.ram is not True, -c.bytes))
@@ -513,12 +556,25 @@ def findings(root: Path, host: Host | None = None) -> list[dict]:
                                "there; use a disk TMPDIR or the scratchpad (testing.md, Temp space)"})
     if cache is not None and host is None:
         try:
-            tmp = cache.with_name(f".{CACHE}.{os.getpid()}.tmp")
-            tmp.write_text(json.dumps({"t": time.time(), "findings": out}), encoding="utf-8")
-            os.replace(tmp, cache)
+            fd, tmp = tempfile.mkstemp(prefix=f".{CACHE}.", suffix=".tmp", dir=cache.parent)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"t": time.time(), "findings": out}))
+                os.replace(tmp, cache)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
         except OSError:
             pass
     return out
+
+
+def forget_cache(root: Path | None) -> None:
+    """Drops the cached findings: after a removal the tower must not show it CACHE_S on."""
+    common = _common(root) if root is not None else None
+    if common is not None:
+        with contextlib.suppress(OSError):
+            (common / CACHE).unlink()
 
 
 # --- removal ------------------------------------------------------------------------------
@@ -541,9 +597,16 @@ def removal_problem(root: Path | None, c: Candidate, host: Host) -> str | None:
         return "gone"
     if (st.st_dev, st.st_ino, st.st_uid, st.st_mode) != (c.dev, c.ino, c.uid, c.mode):
         return "it changed since the scan"
-    if c.kind == "worktree":
-        return None  # dispatch owns the keep policy and the removal
-    return exclusive_problem(st, host)
+    problem = exclusive_problem(st, host)
+    if problem or c.kind != "worktree":
+        return problem
+    return _worktree_keep_reason(root, c.detail)  # dispatch owns the keep policy
+
+
+def _worktree_keep_reason(root: Path | None, wt) -> str | None:
+    import dispatch  # noqa: PLC0415
+    import tidy  # noqa: PLC0415
+    return dispatch.worktree_keep_reason(root, wt, tidy.worktree_base(root), dispatch.records(root))
 
 
 def remove(root: Path | None, c: Candidate, host: Host) -> str | None:
@@ -556,11 +619,7 @@ def remove(root: Path | None, c: Candidate, host: Host) -> str | None:
     if c.kind == "worktree":
         import dispatch  # noqa: PLC0415
         import tidy  # noqa: PLC0415
-        base = tidy.worktree_base(root)
-        reason = dispatch.worktree_keep_reason(root, c.detail, base, dispatch.records(root))
-        if reason:
-            return reason
-        return dispatch.remove_worktree(root, Path(c.detail["path"]), base)
+        return dispatch.remove_worktree(root, Path(c.detail["path"]), tidy.worktree_base(root))
     src = Path(c.path)
     try:
         quarantine = Path(tempfile.mkdtemp(prefix=".process-tidy-q-", dir=src.parent))
@@ -575,20 +634,45 @@ def remove(root: Path | None, c: Candidate, host: Host) -> str | None:
     used = used_paths(host)
     try:
         st = os.lstat(moved)
-        same = (st.st_dev, st.st_ino) == (c.dev, c.ino)
+        same = (st.st_dev, st.st_ino, st.st_uid, st.st_mode) == (c.dev, c.ino, c.uid, c.mode)
     except OSError:
         same = False
-    if not same or in_use(moved, used) or in_use(src, used):
+    why = None if same else "it changed during the move"
+    if why is None and (in_use(moved, used) or in_use(src, used)):
+        why = "in use"
+    if why is None and c.kind == "clone":
+        # what a short-lived process committed or changed before the move: checked
+        # where nobody can reach it by the old path any more
+        why = clone_problem(root, moved)  # type: ignore[arg-type]
+    if why is not None:
         try:
             os.rename(moved, src)
             os.rmdir(quarantine)
         except OSError as exc:
-            return f"in use after the move, and it could not be put back: {exc} (it is in {quarantine})"
-        return "in use" if same else "it changed during the move"
-    shutil.rmtree(quarantine, ignore_errors=True)
+            return f"{why} after the move, and it could not be put back: {exc} (it is in {quarantine})"
+        return why
+    _rmtree(quarantine)
     if quarantine.exists():
         return f"partly removed: {quarantine} is left"
     return None
+
+
+def _rmtree(path: Path) -> None:
+    """Removes the quarantine whole: a read-only directory inside (a Go module cache)
+    is made writable first — never through a symlink."""
+    def fix(func, p, _exc):
+        parent = os.path.dirname(p)
+        with contextlib.suppress(OSError):
+            if not os.path.islink(parent):
+                os.chmod(parent, 0o700)
+            if os.path.isdir(p) and not os.path.islink(p):
+                os.chmod(p, 0o700)
+        with contextlib.suppress(OSError):
+            func(p)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=fix)
+    else:  # pragma: no cover
+        shutil.rmtree(path, onerror=fix)
 
 
 def record_removal(root: Path | None, c: Candidate) -> None:
@@ -619,6 +703,7 @@ def run(root: Path | None, *, yes: bool, host: Host | None = None, out=print) ->
             verdict = remove(root, c, host)
             if verdict is None:
                 record_removal(root, c)
+                forget_cache(root)
                 out(f"removed  {_human(c.bytes):>8}  {where:4}  {c.path}")
                 continue
         out(f"{'kept' if yes else 'listed':7}  {_human(c.bytes):>8}  {where:4}  {c.path}"
