@@ -585,3 +585,138 @@ def test_scratch_names_are_not_stray(tmp_path):
     rig = Rig(tmp_path, lane={"scratch": [".coverage*"]}, ignore=".coverage*\n")
     r = rig.run("sh", "-c", "echo 1 > .coverage.host")
     assert r.returncode == 0 and "stay on the host" not in r.stderr, r.stderr
+
+
+# ------------------------------------------------------------------ T6 --out
+
+
+def _out_run(rig, rel, *cmd, lane="full", **extra):
+    argv = rig.lane_argv(*cmd, lane=lane)
+    cut = argv.index("--")
+    argv[cut:cut] = ["--out", rel]
+    return subprocess.run(argv, cwd=rig.proj, env=rig.env(**extra), capture_output=True, text=True, timeout=120)
+
+
+def _lane_json(rig, rel="out/run"):
+    p = rig.proj / rel / ".lane.json"
+    return json.loads(p.read_text()) if p.exists() else None
+
+
+WRITE_OUT = 'echo "$PROCESS_LANE_OUT|$PROCESS_LANE_ROOT" > "$PROCESS_LANE_OUT/where.txt"'
+
+
+def test_out_dir_comes_back_with_lane_json_root(tmp_path):
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    r = _out_run(rig, "out/run", "sh", "-c", WRITE_OUT + "; exit 3")
+    assert r.returncode == 3, r.stderr
+    out, root = (rig.proj / "out/run/where.txt").read_text().strip().split("|")
+    meta = _lane_json(rig)
+    assert meta["root"] == root and out == root + "/out/run" and str(rig.rroot) in root
+    assert meta["lane"] == "full" and meta["host"] == "fakehost" and meta["exit"] == 3 and meta["fp"] and meta["id"]
+
+
+def test_out_dir_cleared_before_the_run(tmp_path):
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    (rig.proj / "out/run").mkdir(parents=True)
+    (rig.proj / "out/run/stale.txt").write_text("old\n")
+    r = _out_run(rig, "out/run", "true")
+    assert r.returncode == 0, r.stderr
+    assert sorted(p.name for p in (rig.proj / "out/run").iterdir()) == [".lane.json"]
+
+
+def test_out_dir_empty_after_75(tmp_path):
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    (rig.proj / "out/run").mkdir(parents=True)
+    (rig.proj / "out/run/stale.txt").write_text("old\n")
+    r = _out_run(rig, "out/run", "sh", "-c", WRITE_OUT + "; touch dirty-file")  # dirty tree: 75
+    assert r.returncode == 75, r.stderr
+    assert list((rig.proj / "out/run").iterdir()) == []
+
+
+def test_lane_json_from_the_host_is_overwritten(tmp_path):
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    r = _out_run(rig, "out/run", "sh", "-c", 'echo \'{"root": "forged"}\' > "$PROCESS_LANE_OUT/.lane.json"')
+    assert r.returncode == 0, r.stderr
+    assert _lane_json(rig)["root"] != "forged"
+
+
+def test_host_cannot_make_lane_json_a_directory(tmp_path):
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    r = _out_run(rig, "out/run", "sh", "-c", 'mkdir -p "$PROCESS_LANE_OUT/.lane.json/x" && '
+                                             'echo y > "$PROCESS_LANE_OUT/.lane.json/x/f"')
+    assert r.returncode == 0, r.stderr
+    assert (rig.proj / "out/run/.lane.json").is_file() and _lane_json(rig)["exit"] == 0
+
+
+def test_lane_json_root_is_the_hosts_resolved_root(tmp_path):
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    link = rig.vm / "link"
+    link.symlink_to(rig.rroot)
+    rig.cfg["lanes"]["full"]["remote_root"] = str(link)
+    rig.write_cfg()
+    rig.commit()
+    r = _out_run(rig, "out/run", "true")
+    assert r.returncode == 0, r.stderr
+    root = _lane_json(rig)["root"]
+    assert root.startswith(os.path.realpath(rig.rroot) + "/") and "/link/" not in root, root
+
+
+@pytest.mark.parametrize("rel, setup, why", [
+    ("elsewhere/run", None, "strictly inside a declared `artifacts`"),
+    ("out", None, "strictly inside a declared `artifacts`"),
+    ("out/../x", None, "plain path"),
+    ("/abs", None, "plain path"),
+    ("out/.git/x", None, ".git"),
+    ("out/run", "file", "no directory"),
+    ("out/run", "link", "symlink"),
+    ("out/run", "tracked", "tracked files"),
+])
+def test_out_refused(tmp_path, rel, setup, why):
+    """M5.1/M5.2, B3: equal to an artifact root, outside one, a file, behind a symlink,
+    with a tracked file inside — exit 2, nothing pushed."""
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    if setup == "file":
+        (rig.proj / "out").mkdir()
+        (rig.proj / "out/run").write_text("x")
+    elif setup == "link":
+        (tmp_path / "elsewhere").mkdir()
+        (rig.proj / "out").symlink_to(tmp_path / "elsewhere")
+    elif setup == "tracked":
+        (rig.proj / "out/run").mkdir(parents=True)
+        (rig.proj / "out/run/keep.txt").write_text("k")
+        _git_add_force(rig, "out/run/keep.txt")
+    r = _out_run(rig, rel, "true")
+    assert r.returncode == 2 and why in r.stderr and not rig.calls(), r.stderr
+
+
+def _git_add_force(rig, rel):
+    subprocess.run(["git", "-C", str(rig.proj), "add", "-f", rel], check=True)
+    rig.commit("tracked")
+
+
+def test_out_not_ignored_refused(tmp_path):
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]}, ignore="out/run/*\n!out/run/.lane.json\n")
+    r = _out_run(rig, "out/run", "true")
+    assert r.returncode == 2 and ".lane.json is not git-ignored" in r.stderr and not rig.calls(), r.stderr
+
+
+def test_out_on_a_local_lane_same_contract(tmp_path):
+    rig = Rig(tmp_path)
+    (rig.proj / "out/run").mkdir(parents=True)
+    (rig.proj / "out/run/stale.txt").write_text("old\n")
+    r = _out_run(rig, "out/run", "sh", "-c", WRITE_OUT, lane="scoped",
+                 PROCESS_LANE_OUT="/inherited", PROCESS_LANE_ROOT="/inherited")
+    assert r.returncode == 0, r.stderr
+    out, root = (rig.proj / "out/run/where.txt").read_text().strip().split("|")
+    assert root == os.path.realpath(rig.proj) and out == str(rig.proj / "out/run")
+    assert not (rig.proj / "out/run/stale.txt").exists()
+    meta = _lane_json(rig)
+    assert meta == {"root": root, "lane": "scoped", "host": None, "id": None, "fp": None, "exit": 0}
+
+
+def test_local_lane_drops_inherited_out_vars(tmp_path):
+    rig = Rig(tmp_path)
+    r = subprocess.run(rig.lane_argv("sh", "-c", 'echo "[${PROCESS_LANE_OUT-unset}]"', lane="scoped"),
+                       cwd=rig.proj, env=rig.env(PROCESS_LANE_OUT="/inherited"), capture_output=True, text=True,
+                       timeout=60)
+    assert r.returncode == 0 and "[unset]" in r.stdout, (r.stdout, r.stderr)

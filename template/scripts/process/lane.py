@@ -977,6 +977,71 @@ def _covered(rel: str, declared: list[str]) -> bool:
     return any(rel == d or rel.startswith(d.rstrip("/") + "/") for d in declared)
 
 
+LANE_JSON = ".lane.json"
+_OUTCOME: dict = {}  # the last remote run's measured outcome (`--out`'s `.lane.json`)
+
+
+def _is_lane_json(rel: str) -> bool:
+    """`<out>/.lane.json` and anything under it: written by the caller only, never brought
+    back from the host (round 1 M5.3)."""
+    return LANE_JSON in rel.split("/")
+
+
+def _out_problem(root: Path, spec: dict, rel: str) -> str | None:
+    """Why `--out REL` cannot be this run's output directory, or None (#497 point 5)."""
+    norm = posixpath.normpath(rel) if rel else ""
+    if not rel or os.path.isabs(rel) or norm in (".", "") or ".." in rel.split("/") or norm != rel.rstrip("/"):
+        return f"--out {rel!r} must be a plain path relative to the checkout root (no `..`, not `.`)"
+    if ".git" in (part.lower() for part in norm.split("/")):
+        return f"--out {rel} lies in a .git directory"
+    if spec.get("host"):
+        arts = [a.rstrip("/") for a in spec.get("artifacts") or []]
+        if not any(norm != a and norm.startswith(a + "/") for a in arts):
+            return (f"--out {rel} must lie strictly inside a declared `artifacts` path of the lane "
+                    f"({', '.join(arts) or 'none declared'}) — only those come back")
+    target = root / norm
+    link = _link_below(root, target)
+    if link is not None:
+        return f"--out {rel} is reached through the symlink {link.relative_to(root).as_posix()}"
+    if os.path.lexists(target) and not target.is_dir():
+        return f"--out {rel} exists and is no directory"
+    if _git_rc(root, "check-ignore", "-q", "--no-index", "--", f"{norm}/{LANE_JSON}") != 0:
+        return f"--out {rel}/{LANE_JSON} is not git-ignored — writing it would dirty the worktree"
+    if _git_rc(root, "check-ignore", "-q", "--no-index", "--", norm + "/") != 0:
+        return f"--out {rel} is not git-ignored"
+    if _git(root, "ls-files", "--", norm):
+        return f"--out {rel} holds tracked files — clearing it would delete them"
+    return None
+
+
+def _out_clear(root: Path, rel: str) -> Path:
+    target = root / rel
+    if target.is_dir():
+        shutil.rmtree(target)
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def _out_record(root: Path, rel: str, record: dict) -> None:
+    """`REL/.lane.json`, last: this run's outputs are complete; `root` is the checkout the
+    command ran in (the host's resolved root for a remote lane)."""
+    target = root / rel / LANE_JSON
+    if os.path.lexists(target) and (target.is_dir() and not target.is_symlink()):
+        shutil.rmtree(target)
+    elif os.path.lexists(target):
+        target.unlink()
+    process_git.atomic_write_json(target, record)
+
+
+def _out_env(env: dict, out: Path | None, root: Path | None) -> dict:
+    """The command's environment: inherited `PROCESS_LANE_OUT`/`_ROOT` never pass on; this
+    run's are set only with `--out`."""
+    env = {k: v for k, v in env.items() if k not in (OUT_ENV, LANE_ROOT_ENV)}
+    if out is not None and root is not None:
+        env.update({OUT_ENV: str(out), LANE_ROOT_ENV: str(root)})
+    return env
+
+
 def _remote_abort(lane: str, host: str, reason: str, settings: dict) -> int:
     """Nothing was measured: the train reads it aborted (its own lane directory in the
     line), every caller sees 75 — never a green, never red."""
@@ -1114,6 +1179,8 @@ def _install_all(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str 
     plan: list[tuple[Path, Path]] = []
     for p in files:
         rel = p.relative_to(art).as_posix()
+        if _is_lane_json(rel):
+            continue  # the caller writes it (round 1 M5.3)
         if p.is_symlink() or not _covered(rel, declared):
             return f"{rel} is no declared artifact"
         if ".git" in (part.lower() for part in Path(rel).parts):
@@ -1537,6 +1604,7 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
         f"{HERE_ENV}=1 {DIR_ENV}={q(rroot + '/lanes')} {POLICY_ENV}={q(rdir + '/policy.json')} "
         f"{_here_python()} {q(clone + '/scripts/process/lane.py')} run --remote-dir={q(rdir)} --lane={q(lane)} "
         f"--wait={remaining:.3f} --label={q(label)}" + (" --no-nice" if args.no_nice else "") + timing
+        + (f" --out={q(args.out)}" if args.out else "")
         + f" -- {' '.join(q(a) for a in cmd)}",
     ])
     try:
@@ -1647,6 +1715,7 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
             verified = False  # nothing installed: the host keeps the run's files for a day
             return _remote_abort(lane, host, f"not measured: {problem}", settings)
         _write_cache(root, lane, spec, fp, report.get("tools") or [])
+        _OUTCOME.update(root=report.get("root"), id=run_id, fp=fp, exit=report["exit"])
         return report["exit"]
     except OSError as exc:
         verified = False
@@ -2075,6 +2144,8 @@ def _collect(root: Path, spec: dict, cfg: dict | None, rdir: Path, before: dict,
     for p, name in _candidates(root, spec, cfg, heal).items():
         if p in before and before[p] == _stat_key(p):
             continue
+        if name.startswith("art/") and _is_lane_json(name.removeprefix("art/")):
+            continue
         dest = rdir / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(p, dest)
@@ -2183,7 +2254,7 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
         report(state="env", reason=f"the caller's test policy: {exc}")
         return EX_TEMPFAIL
     root = _root()
-    where["root"] = str(root) if root else None
+    where["root"] = os.path.realpath(root) if root else None  # round 1 M5.4: resolved, for `.lane.json`
     extra: dict = {} if subreaper else {"kill": "group"}
     try:
         _LIVE["phase"] = "queue"
@@ -2228,7 +2299,14 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
             except OSError as exc:
                 report(state="env", reason=f"the heal folder: {exc}", **extra)
                 return EX_TEMPFAIL
-            cmd_env = {**run_env, **heal_env}
+            out = None
+            if args.out:
+                problem = _out_problem(root, spec, args.out)
+                if problem:
+                    report(state="env", reason=problem, **extra)
+                    return EX_TEMPFAIL
+                out = _out_clear(root, args.out)
+            cmd_env = _out_env({**run_env, **heal_env}, out, root)
             import certificate  # noqa: PLC0415 — the one owner of the environment rules; host side only
             with _environ(cmd_env):  # round 2 M3: the command's environment, not the wrapper's
                 problem = certificate.noop_problem() or certificate.env_problem(cfg["certificate_env"])
@@ -2297,6 +2375,16 @@ def cmd_run(args, settings: dict) -> int:
             if left <= 0:  # before the hold and the probes: nothing is pushed (round 1 M4.3/M4.4)
                 return _remote_abort(args.lane, spec["host"], spent, settings)
             wait = min(wait, left)
+    out_root = None
+    if args.out:
+        out_root = _root()
+        if out_root is None:
+            print("lane: --out needs a git checkout", file=sys.stderr)
+            return 2
+        problem = _out_problem(out_root, settings["lanes"][args.lane], args.out)
+        if problem:
+            print(f"lane: {problem}", file=sys.stderr)
+            return 2
     deadline = time.monotonic() + wait
     argv = cmd if args.no_nice else niced(settings, args.lane, cmd)
     proc = None
@@ -2312,16 +2400,31 @@ def cmd_run(args, settings: dict) -> int:
 
     try:
         with hold(args.lane, wait=wait, label=args.label or " ".join(cmd)[:80], settings=settings):
+            out = _out_clear(out_root, args.out) if out_root is not None else None
             if spec is not None:
                 # remote even under a pass-through hold: the host's lock is the heavy run's queue
-                return _run_remote(args, settings, cmd, spec, deadline, wait, run_deadline)
+                _OUTCOME.clear()
+                rc = _run_remote(args, settings, cmd, spec, deadline, wait, run_deadline)
+                if out is not None:
+                    if _OUTCOME:
+                        _out_record(out_root, args.out, {"root": _OUTCOME["root"], "lane": args.lane,
+                                                         "host": spec["host"], "id": _OUTCOME["id"],
+                                                         "fp": _OUTCOME["fp"], "exit": _OUTCOME["exit"]})
+                    else:  # 75: nothing measured — the directory stays empty
+                        _out_clear(out_root, args.out)
+                return rc
             for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)):
                 if sig is not None:
                     signal.signal(sig, _forward)
             popen_kw = {"start_new_session": True} if os.name != "nt" else {}
-            proc = subprocess.Popen(argv, **popen_kw)
+            env = _out_env(dict(os.environ), out, os.path.realpath(out_root) if out_root else None)
+            proc = subprocess.Popen(argv, env=env, **popen_kw)
             try:
-                return proc.wait()
+                rc = proc.wait()
+                if out is not None:
+                    _out_record(out_root, args.out, {"root": os.path.realpath(out_root), "lane": args.lane,
+                                                     "host": None, "id": None, "fp": None, "exit": rc})
+                return rc
             except BaseException:
                 process_git.kill_process_group(proc, grace_s=1.0)
                 raise
@@ -2503,6 +2606,9 @@ def main(argv: list[str]) -> int:
     wait.add_argument("--quiet", action="store_true")
     wait.set_defaults(func=cmd_wait)
     run.add_argument("--remote-dir", default=None, help=argparse.SUPPRESS)  # the host's side
+    run.add_argument("--out", default=None, metavar="REL",
+                     help="a per-run output directory, relative to the checkout root: cleared first, "
+                          "$PROCESS_LANE_OUT for the command, REL/.lane.json after a measured run")
     run.add_argument("--t0", type=float, default=None, help=argparse.SUPPRESS)
     run.add_argument("--deadline-epoch", type=float, default=None, help=argparse.SUPPRESS)
     status = sub.add_parser("status", help="who holds which lane")
