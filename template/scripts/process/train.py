@@ -1702,7 +1702,8 @@ def _sh(cwd: Path, cmd: str, log, timeout: float | None = None, *, verdict: bool
 def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeout_state: str = "red",
                 env: dict[str, str] | None = None, abort: Path | None = None,
                 disk_watch: _DiskWatch | None = None,
-                abort_lane_dir: Path | None = None) -> tuple[str, str, str | None]:
+                abort_lane_dir: Path | None = None,
+                keep: list[str] | None = None) -> tuple[str, str, str | None]:
     """Run cmd, streaming its output; "green", "red", "undefined" (the
     command or make target does not exist on this tree) or "aborted" (only
     with `abort`, or on exit 75) — `decide`'s verdict.
@@ -1714,6 +1715,8 @@ def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeo
     suite run (`_marked_sh`), and only there; `abort_lane_dir` is its lane directory
     (`_abort_lines`). `disk_watch` (only `_marked_sh` passes it: a suite run) samples the
     free space while the command runs, until it returns — also when the timeout kills it.
+    `keep` collects, however long the output, the lines the narrowed re-run binds to
+    (#490): every `lane: remote` summary and the heal plugin's import failure.
     Returns `(state, reason, cause)` — the cause of an "aborted" run (`abort_cause`), else
     None; the host's `oom_kill` counter is read around the run (#490)."""
     _echo(f"train: $ {cmd}")
@@ -1747,6 +1750,9 @@ def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeo
             for line in proc.stdout:
                 _echo(line, end="")
                 line = line.rstrip("\n")
+                if keep is not None and len(keep) < flakes.KEEP_LINES \
+                        and (flakes._KEEP_LINE.match(line) or flakes.PLUGIN_FAILED in line):
+                    keep.append(line)
                 if _RED_LINE.search(line):
                     red[line] = None
                 elif _FACT_LINE.search(line):
@@ -2883,21 +2889,27 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
     preflight_done = not preflight
 
     suite_before: dict[Path, str | None] = {}  # the tree each suite run started from
+    # the narrowed re-run (#490): per worktree the last suite run's attempt, its sidecar
+    # folder, its lane suffix before the run (refute 4) and its kept lane lines
+    suite_heal: dict[Path, dict] = {}
+    narrowing = bool(flakes.narrow_units(red_ids or []))
     suite_started: dict[Path, tuple[float, bool]] = {}  # each suite run's start, and a clean clear_run
     last_abort = ""  # the reason of the last suite run that aborted (its marker's first line)
     abort_causes: list[str | None] = []  # the cause of every aborted suite run, in order (#490)
 
-    def _suite_run(wt: Path, cmd: str, kind: str) -> str:
+    def _suite_run(wt: Path, cmd: str, kind: str, extra: dict | None = None, keep: list | None = None) -> str:
         """The lower layer (v2.95): one suite run with its own abort marker. It only
         reports — "aborted" decides nothing here; `run_judged` applies the rule.
         With `test_workers` configured every run exports PROCESS_TEST_WORKERS, halved
-        after a memory abort (#490)."""
+        after a memory abort (#490). `extra`: the heal plugin's environment; `keep`
+        collects the lines the narrowed re-run binds to (`_sh_verdict`)."""
         nonlocal last_abort
-        env = None
+        env = dict(extra or {}) or None
         if test_workers:
             memory = bool(abort_causes) and abort_causes[-1] in ("memory-exit", "memory-host")
-            env = {"PROCESS_TEST_WORKERS": str(max(1, test_workers // 2) if memory else test_workers)}
-        state, reason, cause = _marked_verdict(root, stamp, wt, cmd, log, timeout=suite_timeout, env=env)
+            env = {**(env or {}), "PROCESS_TEST_WORKERS": str(max(1, test_workers // 2) if memory else test_workers)}
+        state, reason, cause = _marked_verdict(root, stamp, wt, cmd, log, timeout=suite_timeout, env=env,
+                                               keep=keep)
         if state == "aborted":
             last_abort = reason
             abort_causes.append(cause)
@@ -2907,18 +2919,32 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
     def full_suite(wt: Path, key: str, kind: str) -> str:
         """The suite on `wt`, remembered and — on a tree it left as found — certified.
         An aborted run is passed through untouched: no memo, no certificate, no stage times."""
+        nonlocal narrowing
         dirty = certificate.clean_tree_problem(wt)
         if dirty:
             log(f"no merge certificate for this run: {dirty} before the suite")
         before = certificate.evidence_tree(wt) if dirty is None else None
         suite_before[wt] = before
+        attempt = flakes.new_attempt()
+        folder = flakes.heal_folder(wt, attempt) if narrowing and not flakes.unloadable(wt) else None
         # the `stages` file the certificate reads is this run's; a heal (#490) needs it whole
-        cleared = certificate.clear_run(wt)
+        cleared = certificate.clear_run(wt, keep=folder.name if folder else None)
         suite_started[wt] = (time.time(), cleared)
+        keep: list[str] = []
+        suite_heal[wt] = {"attempt": attempt, "folder": folder, "suffix": certificate.lane_suffix(wt),
+                          "keep": keep}
         if not cleared:
             log("no merge certificate or memo for this run: the train could not clear the last run's "
                 "stage markers (an undeletable stale marker may look green)")
-        state = timed("suite", _suite_run, wt, suite, kind)
+        extra = flakes.heal_env(dict(os.environ), folder, "first", attempt) if folder else None
+        state = timed("suite", _suite_run, wt, suite, kind, extra, keep)
+        if folder is not None and any(flakes.PLUGIN_FAILED in k for k in keep):
+            # S1: the recipe hides the plugin (its own PYTHONPATH): this run measured the plugin,
+            # not the tree — once more without it, and not again in this repository for 30 days
+            log("the pytest_heal plugin cannot load in this suite — the run once more without it")
+            flakes.mark_unloadable(wt)
+            narrowing = False
+            return full_suite(wt, key, kind)
         if state == "aborted":
             return state
         _collect_stage_times(wt, stages, stage_seen, log)
@@ -2936,52 +2962,79 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             _certify_merge(wt, suite, before, certificate_env or [], log, merge_scope)
         return state
 
-    def _heal_units(wt: Path, heal) -> tuple[str, str]:
-        """`how == "unit"` (#490): each red stage of `heal` once more through its own
-        `retry` target on the same tree. `("green" | "red" | "aborted", abort reason)`;
-        green only on positive evidence, then certified with `retried` and the ledger
-        written. The remote binding (A7) needs the first run's lane line, which the
-        train does not keep: a stage on a remote lane takes the `--retry`/full path."""
-        start = suite_started[wt][0]
-        hosts = frozenset(certificate._remote_lanes(wt) or ())
-        suffix = certificate.lane_suffix(wt)
-        for stage in heal.red:
-            entry = heal.entries[stage]
-            if entry.get("lane") in hosts:
-                log(f"unit re-run of {stage}: a remote lane — no binding to its first run, red")
-                return "red", ""
-            ran, why = flakes.rerun_unit(wt, entry, start, env=os.environ.copy(), timeout=suite_timeout,
-                                         out=lambda text, end="\n": _echo(text, end=end))
-            if ran.cause:
-                abort_causes.append(ran.cause)
-                return "aborted", (ran.abort[0] if ran.abort else ran.cause)
-            if why is None:
-                try:
-                    why = flakes.rerun_proves(heal.reports[stage],
-                                              flakes.read_junit(wt / entry["junit"], since=ran.start),
-                                              heal.failed[stage])
-                except flakes.Unread as exc:
-                    why = f"the re-run's report is unusable ({exc})"
-            log(f"unit re-run of {stage}: {'green' if why is None else 'red — ' + why}")
-            if why:
-                return "red", ""
-        if certificate.lane_suffix(wt) != suffix or not certificate.healed_complete(wt, start):
-            log("unit re-run green, but not every stage has a fresh green marker, or the lane host changed")
-            return "red", ""
-        ids = [k for st in heal.red for k in heal.failed[st]]
-        for tid in ids:
+    def _heal_units(wt: Path, plan) -> tuple[str, str, bool]:
+        """`how == "unit"` (#490, REPLAN v2): the suite once more on the same tree, each
+        first-run pytest session narrowed to its failed ids (`plan`, `flakes.plan_narrow`),
+        everything else whole. `("green" | "red" | "aborted", abort reason, failed again)`;
+        green only on the tool's proof (`flakes.rerun_proves`), the tree unchanged, every
+        stage freshly green and each remote unit bound to its first run (A7) — then
+        certified with `retried` and the ledger written. A rejection puts the first
+        run's markers back (Neon B2): a later `--retry` reads the first run."""
+        heal = suite_heal[wt]
+        folder, attempt = heal["folder"], heal["attempt"]
+        saved = flakes.save_markers(wt, folder / "markers")
+        try:
+            ids = flakes.write_ids(folder, plan)
+        except OSError as exc:
+            log(f"narrowed re-run: the ids file cannot be written ({exc}) — red")
+            return "red", "", False
+        if not saved or not certificate.clear_run(wt, keep=folder.name):
+            flakes.restore_markers(wt, folder / "markers", folder.name)
+            log("narrowed re-run: the first run's markers cannot be set aside — red")
+            return "red", "", False
+        suffix1 = certificate.lane_suffix(wt)
+        keep: list[str] = []
+        start = time.time()
+        state = timed("suite", _suite_run, wt, suite, "retry_unit",
+                      flakes.heal_env(dict(os.environ), folder, "rerun", attempt, ids=ids), keep)
+        if state == "aborted":
+            flakes.restore_markers(wt, folder / "markers", folder.name)
+            return "aborted", last_abort, False
+        rejected = None if state == "green" else f"the re-run is {state}"
+        again = False
+        sidecars, why = flakes.read_sidecars(folder / "rerun", attempt, start)
+        if why:
+            rejected = rejected or why
+        else:
+            proof, again = flakes.rerun_proves(plan, sidecars)
+            rejected = proof if again else (rejected or proof)
+        if rejected is None and (_changed_by_run(wt) or certificate.evidence_tree(wt) != suite_before.get(wt)):
+            rejected = "the tree changed during the re-run"
+        if rejected is None and not certificate.healed_complete(wt, start):
+            rejected = "not every stage has a fresh green marker"
+        busy: dict[str, bool] = {}
+        if rejected is None:
+            hosts = frozenset(certificate._remote_lanes(wt) or ())
+            first_lanes = "\n".join(k for k in heal["keep"] if flakes._KEEP_LINE.match(k))
+            again_lanes = "\n".join(k for k in keep if flakes._KEEP_LINE.match(k))
+            for name, lane in plan.lanes.items():
+                why, busy[name] = flakes.lane_binding(lane, hosts, first_lanes, again_lanes,
+                                                      [heal["suffix"], suffix1, certificate.lane_suffix(wt)])
+                if why:
+                    rejected = f"{name}: {why}"
+                    break
+        if rejected:
+            flakes.restore_markers(wt, folder / "markers", folder.name)
+            log(f"narrowed re-run: red — {rejected}")
+            return "red", "", again
+        _collect_stage_times(wt, stages, stage_seen, log)
+        for tid in plan.retried:
             log(f"{tid} — {flakes.FLAKY_SAYS}")
+            print(f"train: {tid} — {flakes.FLAKY_SAYS}", file=sys.stderr)
         tree = certificate.evidence_tree(wt)
-        flakes.record(root, [{"event": "healed", "id": tid, "unit": st, "tree": tree, "run": "train"}
-                             for st in heal.red for tid in heal.failed[st]])
+        flakes.record(root, [{"event": "healed", "id": tid, "unit": plan.unit_of.get(tid), "tree": tree,
+                              "run": "train", "narrowed": True,
+                              **({"busy_window": True} if busy.get(plan.unit_of.get(tid)) else {})}
+                             for tid in plan.retried])
         try:
             text = logfile.read_text(encoding="utf-8", errors="replace")
         except OSError:
             text = ""
         first_log, log_error = certificate.store_log(wt, f"train-{stamp}", text)
         _certify_merge(wt, suite, suite_before.get(wt), certificate_env or [], log, merge_scope,
-                       retried=ids, first_log=first_log, first_log_error=log_error)
-        return "green", ""
+                       retried=list(plan.retried), first_log=first_log, first_log_error=log_error,
+                       before_suffix=heal["suffix"])
+        return "green", "", False
 
     # what boarding judged (#391): every run builds the SHAs on the base's SHA, so a
     # commit or a fetch after it changes no tree of this train. Without them (a caller
@@ -3384,12 +3437,16 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 # an offender — bisecting a flake blames whoever sits in the prefix
                 retried = True
                 heal = None
-                if red_in == "suite" and red_ids and last_wt is not None and last_wt in suite_started \
+                if red_in == "suite" and narrowing and last_wt is not None and last_wt in suite_started \
+                        and (suite_heal.get(last_wt) or {}).get("folder") is not None \
                         and not _changed_by_run(last_wt):
                     start, cleared = suite_started[last_wt]
-                    heal = flakes.plan_heal(last_wt, red_ids, start, suite_before.get(last_wt), cleared)
+                    h = suite_heal[last_wt]
+                    heal = flakes.plan_narrow(last_wt, red_ids or [], folder=h["folder"], attempt=h["attempt"],
+                                              start=start, before_tree=suite_before.get(last_wt),
+                                              complete=cleared)
                     if heal.no:
-                        log(f"no unit re-run: {heal.no}")
+                        log(f"no narrowed re-run: {heal.no}")
                 how, why = retry_plan(red_in, retry, healable=heal is not None and heal.no is None)
                 if how != "full" and (last_wt is None or _changed_by_run(last_wt)):
                     # the first run wrote into the tree (a snapshot baseline it
@@ -3400,6 +3457,25 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 # what the retry really ran decides what a green may claim (#263): only the
                 # same suite on the same tree is a flake; a narrower command is a subset
                 ran = "full"
+                if how == "unit" and last_wt is not None and heal is not None:
+                    ran = "unit"
+                    with counted("retry_unit"):
+                        state, unit_abort, again = _heal_units(last_wt, heal)
+                    if state == "aborted":
+                        # the repeat rebuilds the tree and runs the whole suite (#490, as `--retry`)
+                        last_abort, ran = unit_abort, "full"
+                        state, merged, branch = abort_rule(aboard, state, aboard, branch, kind="retry_unit")
+                        aboard = merged
+                    elif state == "red" and not again:
+                        # code review B1: a re-run that proved nothing is no verdict on the tree —
+                        # the retry it replaced runs (the first run's markers are back)
+                        how, why = retry_plan(red_in, retry)
+                        if how != "full" and _changed_by_run(last_wt):
+                            how, why = "full", "the re-run changed the worktree — rebuild and run the whole suite"
+                        log(f"narrowed re-run proved nothing — retry: {how} — {why}")
+                        ran = "full"
+                    elif state == "red":
+                        log("a retried test failed again on the identical tree — a deterministic red")
                 if how == "gates" and last_wt is not None:
                     ran = "gates"
                     # the same tree, no judge before it: its own check point (v2.98 B1)
@@ -3418,15 +3494,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                             aboard = merged
                             if state != "green":
                                 ran = "full"
-                elif how == "unit" and last_wt is not None and heal is not None:
-                    ran = "unit"
-                    with counted("retry_unit"):
-                        state, unit_abort = _heal_units(last_wt, heal)
-                    if state == "aborted":
-                        # the repeat rebuilds the tree and runs the whole suite (#490, as `--retry`)
-                        last_abort, ran = unit_abort, "full"
-                        state, merged, branch = abort_rule(aboard, state, aboard, branch, kind="retry_unit")
-                        aboard = merged
+                elif how == "unit":
+                    pass  # ran above
                 elif how == "failed" and last_wt is not None:
                     ran = "retry"
                     with counted("retry_failed"):
@@ -3456,7 +3525,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                     _end_round(measure, "gate-flaky" if ran == "gates" else "flaky")
                     if ran == "unit":
                         print(f"train: FLAKY — {', '.join(heal.red)} red, then green when re-run on the "
-                              f"identical tree ({', '.join(k for v in heal.failed.values() for k in v)}); "
+                              f"identical tree ({', '.join(heal.retried)}); "
                               f"merging (see {logfile}; {_load()})", file=sys.stderr)
                         log("red, then the red units green on the identical tree — flaky tests, merging")
                     elif ran == "retry":

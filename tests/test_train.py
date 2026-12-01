@@ -3463,8 +3463,8 @@ def test_an_unchanged_file_that_does_not_define_the_test_is_unknown(render, tmp_
     assert got["sources"][0]["ids"] == {"tests/test_impl.py::TestImpl::test_new_case": "unknown"}, got
 
 
-def test_a_junit_only_red_ids_entry_costs_a_field_not_the_measure(render, tmp_path):
-    """v2.117 (#490): a healable entry without `lastfailed` reads "no lastfailed"; the
+def test_a_narrow_red_ids_entry_without_lastfailed_costs_a_field_not_the_measure(render, tmp_path):
+    """v2.117 (#490): a narrow entry without `lastfailed` reads "no lastfailed"; the
     measure-only entry beside it is still read."""
     train = _load_train(render(tmp_path / "probe", {"project_name": "d", "modules": {}}))
     r = tmp_path / "ju"
@@ -3478,8 +3478,7 @@ def test_a_junit_only_red_ids_entry_costs_a_field_not_the_measure(render, tmp_pa
     _git(r, "commit", "-q", "-m", "base")
     _lastfailed(r, LASTFAILED, ["tests/test_a.py::test_a"])
     got = train.red_tests(r, "main", [
-        {"lastfailed": None, "junit": "build/j.xml", "rootdir": ".", "stage": None, "stack": None,
-         "retry": ["make", "x"], "lane": None},
+        {"lastfailed": None, "rootdir": ".", "stage": "unit", "stack": None, "lane": None, "narrow": True},
         {"lastfailed": LASTFAILED, "rootdir": ".", "stage": None}], {})
     assert got["sources"][0]["reason"] == "no lastfailed", got
     assert got["sources"][1]["ids"] == {"tests/test_a.py::test_a": True}, got
@@ -4860,54 +4859,82 @@ def test_test_workers_is_exported_and_halved_after_a_memory_abort(render, tmp_pa
 
 
 _UNIT_STAGE = """
-import subprocess, sys, time
+import os, subprocess, sys, time
 from pathlib import Path
-red = sys.argv[1] == "red"
 gitdir = Path(subprocess.run(["git", "rev-parse", "--absolute-git-dir"], capture_output=True, text=True).stdout.strip())
-(gitdir / "merge-suite").mkdir(exist_ok=True)
-if len(sys.argv) < 3:
-    (gitdir / "merge-suite/stages").write_text("unit\\n")
-Path("reports").mkdir(exist_ok=True)
-Path("reports/unit.xml").write_text("<testsuite errors='0'><testcase classname='t' name='a'/>"
-                                    "<testcase classname='t' name='b'>" + ("<failure/>" if red else "")
-                                    + "</testcase></testsuite>")
-(gitdir / "merge-suite/unit.time").write_text(f"{time.time()} {time.time()} {1 if red else 0}\\n")
-sys.exit(1 if red else 0)
+folder = gitdir / "merge-suite"
+folder.mkdir(exist_ok=True)
+(folder / "stages").write_text("unit\\n")
+start = time.time()
+rc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", sys.argv[1]],
+                    env={**os.environ, "PROCESS_HEAL_STAGE": "unit"}).returncode
+(folder / "unit.time").write_text(f"{int(start)} {int(time.time())} {rc}\\n")
+sys.exit(rc)
 """
+_UNIT_TESTS = """
+import os
+from pathlib import Path
+def test_a(): pass
+def test_b():
+    p = Path(os.environ["HEAL_STATE"]) / "FLAKE"
+    if p.exists():
+        p.unlink()
+        raise AssertionError("flaky")
+def test_c(): assert not (Path(os.environ["HEAL_STATE"]) / "RED").exists(), "real defect"
+"""
+_UNIT_ID = "test_unit.py::test_b"
 
 
-def _unit_heal(render, tmp_path, monkeypatch, retry_arg):
+def _unit_heal(render, tmp_path, monkeypatch, *, red=False, after=""):
+    """#490 (REPLAN v2): the suite of b1 runs a real pytest session with the heal plugin;
+    its tests live outside the tree (the tree stays clean). `after` runs after the stage
+    in the second run only (a step the narrowed re-run does not reach otherwise)."""
     script = tmp_path / "stage.py"
     script.write_text(_UNIT_STAGE)
-    entry = {"stage": "unit", "junit": "reports/unit.xml", "retry": [sys.executable, str(script), retry_arg, "retry"],
-             "rootdir": ".", "lastfailed": None, "stack": None, "lane": None}
+    tests = tmp_path / "ut"
+    tests.mkdir()
+    (tests / "test_unit.py").write_text(_UNIT_TESTS)
+    state = tmp_path / "heal-state"
+    state.mkdir()
+    (state / ("RED" if red else "FLAKE")).write_text("x")
+    for k in ("PYTEST_ADDOPTS", "PYTEST_XDIST_WORKER", "PYTHONPATH", "PYTEST_PLUGINS"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("HEAL_STATE", str(state))
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    entry = {"stage": "unit", "rootdir": ".", "lastfailed": None, "stack": None, "lane": None, "narrow": True}
+    run = f"{sys.executable} {script} {tests / 'test_unit.py'}"
+    return _aborting(render, tmp_path, monkeypatch, n=1, red_ids=[entry],
+                     sh=lambda sub, cmd, nth: (run if nth == 1 else f"{run}{after}") if sub else "true")
 
-    def exclude(_subset):
-        for out in tmp_path.glob("repo*"):
-            info = out / ".git/info"
-            if info.is_dir():
-                (info / "exclude").write_text("reports/\n")
-    return _aborting(render, tmp_path, monkeypatch, n=1, red_ids=[entry], on_build=exclude,
-                     sh=lambda sub, cmd, nth: f"{sys.executable} {script} red" if nth == 1 else "true")
 
-
-def test_a_red_stage_healed_by_its_unit_rerun_merges_as_flaky(render, tmp_path, monkeypatch):
-    """#490: how == "unit" — the red stage once more through its own retry target, green on
-    positive evidence: the round is flaky, the certificate carries retried, the ledger a line."""
-    r = _unit_heal(render, tmp_path, monkeypatch, "green")
+def test_a_red_stage_healed_by_the_narrowed_rerun_merges_as_flaky(render, tmp_path, monkeypatch):
+    """#490: how == "unit" — the suite once more, pytest narrowed to the failed id, green on the
+    tool's proof: the round is flaky, the certificate carries retried, the ledger a line."""
+    r = _unit_heal(render, tmp_path, monkeypatch)
     assert r.raised is None, (r.raised, r.log)
     assert _shape(r.measure)[0] == ("flaky", {"first": 1, "retry_unit": 1}), (r.measure, r.log)
     common = r.out / ".git"
     (line,) = (common / "process-flakes.jsonl").read_text().splitlines()
-    assert json.loads(line)["id"] == "t::b" and json.loads(line)["run"] == "train"
+    assert json.loads(line)["id"].endswith(_UNIT_ID) and json.loads(line)["run"] == "train"
     recs = [json.loads(p.read_text()) for p in (common / "process-certificates/merge").iterdir()]
-    assert [rec.get("retried") for rec in recs] == [["t::b"]], (recs, r.log)
+    assert [len(rec.get("retried") or []) for rec in recs] == [1], (recs, r.log)
+    assert "flaky — a defect" in r.err
 
 
-def test_a_red_unit_rerun_takes_todays_path(render, tmp_path, monkeypatch):
-    r = _unit_heal(render, tmp_path, monkeypatch, "red")
-    assert "unit re-run of unit: red" in r.log, r.log
+def test_a_retried_test_failing_again_is_a_deterministic_red_without_a_further_retry(render, tmp_path,
+                                                                                     monkeypatch):
+    r = _unit_heal(render, tmp_path, monkeypatch, red=True)
+    assert "a retried test failed again" in r.log and "deterministic red" in r.log, r.log
+    assert "retry_full" not in _shape(r.measure)[0][1], r.measure
     assert not (r.out / ".git/process-flakes.jsonl").exists()
+
+
+def test_a_rerun_that_proves_nothing_falls_back_to_the_full_retry(render, tmp_path, monkeypatch):
+    """Code review B1: a rejected proof (here: a step after the stage fails in the re-run) is
+    no verdict — the retry the narrowed re-run replaced runs, on the first run's markers."""
+    r = _unit_heal(render, tmp_path, monkeypatch, after="; exit 3")
+    assert "narrowed re-run proved nothing — retry: full" in r.log, r.log
+    assert _shape(r.measure)[0][1].get("retry_full") == 1, r.measure
 
 
 def _subsets(r) -> list[tuple[str, ...]]:
