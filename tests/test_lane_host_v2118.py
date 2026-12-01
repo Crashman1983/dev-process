@@ -910,3 +910,98 @@ def test_doctor_lists_live_leftovers_read_only(tmp_path):
     d = rig.doctor()
     assert d.returncode == 1 and f"run r1 pid {os.getpid()}" in d.stdout and "run r2" not in d.stdout, d.stdout
     assert {p.name: p.read_text() for p in folder.iterdir()} == before
+
+
+# ------------------------------------------------------------------ deadline paths (code review prep)
+# Timing: each deadline sits ≥ 15 s past the work it must not cut, or the test waits on a
+# state (a file, a zombie) instead of a clock — a loaded host makes them slower, not red.
+
+
+def test_deadline_during_setup_kills_setup(tmp_path):
+    rig = Rig(tmp_path, lane={"run_timeout": 25, "setup": ["sh", "-c", 'echo $$ > "$HOME/setup.pid"; sleep 600']})
+    r = rig.run("echo", "never")
+    assert r.returncode == 75 and "deadline: setup" in r.stderr and "never" not in r.stdout, r.stderr
+    assert _wait_dead(_pid_from(rig.home / "setup.pid"), 5)
+
+
+def test_deadline_during_git_status_is_not_read_as_clean(tmp_path):
+    """A3: the timer fires while `_dirty`'s registered `git status` runs; that git answers
+    the TERM with exit 0 and no output — "clean" — yet the wrapper never reads it."""
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "git").write_text('#!/bin/sh\necho started > "$MARK"\ntrap \'exit 0\' TERM\nsleep 30 &\nwait\n')
+    (fake / "git").chmod(0o755)
+    r = _script(tmp_path, f"""
+        import os, threading, time
+        os.environ["PATH"] = {str(fake)!r} + os.pathsep + os.environ["PATH"]
+        os.environ["MARK"] = {str(tmp_path / "mark")!r}
+        def fire():
+            while not os.path.exists(os.environ["MARK"]):
+                time.sleep(0.05)
+            lane._end("deadline")
+        threading.Thread(target=fire, daemon=True).start()
+        print("verdict", repr(lane._dirty(lane.Path("."))), flush=True)
+    """)
+    assert r.returncode == 75 and "verdict" not in r.stdout, (r.stdout, r.stderr)
+
+
+def test_reap_never_steals_a_live_popen_child(tmp_path):
+    """A3/B1: a registered child that exited (a zombie) keeps its exit code for its Popen
+    when the kill walk's zombie reaping runs meanwhile."""
+    r = _script(tmp_path, """
+        import subprocess, time
+        proc = subprocess.Popen(["sh", "-c", "exit 7"])
+        lane._LIVE["procs"].add(proc.pid)
+        while lane._proc_stat(proc.pid)["state"] != "Z":
+            time.sleep(0.02)
+        for _ in range(3):
+            lane._reap_zombies(lane._proc_table())
+        print("rc", proc.wait(), flush=True)
+    """)
+    assert "rc 7" in r.stdout, (r.stdout, r.stderr)
+
+
+def test_fetch_past_the_suite_deadline_is_75_lost_at_fetch(tmp_path, monkeypatch, capsys):
+    """The fetch's timeout is what is left of the suite's budget: a fetch that never answers
+    ends 75 `lost at fetch: deadline` before the caller's kill, never a later read."""
+    rig = Rig(tmp_path)
+    suite = time.time() + 3600
+    mod, run = _in_process(rig, monkeypatch, "sh", "-c", "exit 3", FAKESSH_STALL="report.json art gitdir",
+                           PROCESS_SUITE_DEADLINE=repr(suite))
+    monkeypatch.setattr(mod, "FETCH_MARGIN_S", 3600 - 20.0)  # 20 s of the suite's budget left for the run + fetch
+    assert run() == 75
+    assert "lost at fetch: deadline" in capsys.readouterr().err
+    assert time.time() < suite - (3600 - 20.0) + 10
+
+
+def test_result_before_deadline_counts_even_if_fetch_is_slow_within_budget(tmp_path):
+    """The command ended before its run deadline; the fetch lands after it, inside the
+    suite's budget: the measured exit stands."""
+    rig = Rig(tmp_path, lane={"run_timeout": 15})
+    r = rig.run("sh", "-c", "exit 3", FAKESSH_SLOW="report.json art gitdir:17",
+                PROCESS_SUITE_DEADLINE=repr(time.time() + 3600))
+    assert r.returncode == 3, r.stderr
+    assert "deadline" not in r.stderr, r.stderr
+
+
+def test_make_k_second_stage_gives_up_at_once(tmp_path):
+    """Two lane calls under `make -k`: the first spends the suite's budget (75 deadline),
+    the second sees less than the reserve and gives up before the hold — no push."""
+    rig = Rig(tmp_path, ignore="out/\nt1\nt2\n")
+    lane = f"{sys.executable} scripts/process/lane.py run --lane full --"
+    (rig.proj / "Makefile").write_text(
+        f"all: one two\none:\n\t{lane} sleep 600\ntwo:\n\tdate +%s.%N > t1; {lane} true; rc=$$?; "
+        f"date +%s.%N > t2; exit $$rc\n")
+    rig.commit("make")
+    r = subprocess.run(["make", "-k", "all"], cwd=rig.proj, capture_output=True, text=True, timeout=300,
+                       env=rig.env(PROCESS_SUITE_DEADLINE=repr(time.time() + mod_reserve() + 20)))
+    assert r.returncode != 0
+    assert r.stderr.count("deadline:") >= 2 and "below the lane's reserve" in r.stderr, r.stderr
+    pushes = [c for c in rig.calls() if "git-receive-pack" in c["command"]]
+    assert len(pushes) == 1, pushes
+    took = float((rig.proj / "t2").read_text()) - float((rig.proj / "t1").read_text())
+    assert took < 5, took
+
+
+def mod_reserve() -> float:
+    return _lane_mod().RESERVE_S

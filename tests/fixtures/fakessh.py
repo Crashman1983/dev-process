@@ -14,7 +14,8 @@ ends only when the host side's stdout and stderr close (as with sshd). `FAKESSH_
 `FAKESSH_CUT` (`BYTES[:RC]`): a fetch (`tar`) delivers only its first BYTES and exits RC
 (default 255) — a transfer cut short. `FAKESSH_PUSH_DELAY`: seconds a push stalls.
 `FAKESSH_STALL` (v2.118): a call whose command contains this text hangs (a link that never
-answers) until killed. `FAKESSH_SLOW_CLONE`: seconds the host's `git clone` takes."""
+answers) until killed. `FAKESSH_SLOW` (`TEXT:SECONDS`): such a call starts that late.
+`FAKESSH_SLOW_CLONE`: seconds the host's `git clone` takes."""
 import json
 import os
 import subprocess
@@ -38,6 +39,9 @@ stall = os.environ.get("FAKESSH_STALL")
 if stall and stall in command:
     time.sleep(3600)
     os._exit(255)
+slow = os.environ.get("FAKESSH_SLOW")  # TEXT:SECONDS — a call whose command contains TEXT answers late
+if slow and slow.rpartition(":")[0] in command:
+    time.sleep(float(slow.rpartition(":")[2]))
 if os.environ.get("FAKESSH_SLOW_CLONE"):
     shim = os.path.join(home, ".fakessh-bin")
     os.makedirs(shim, exist_ok=True)
