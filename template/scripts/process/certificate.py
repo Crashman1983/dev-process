@@ -396,9 +396,10 @@ def _remote_lanes(root: Path) -> dict[str, dict] | None:
 
 def lane_profile(spec: dict) -> str:
     """What a remote lane's cached fingerprint was taken for: a changed requirement,
-    tool list or setup makes the cache stale."""
-    keys = {k: spec.get(k) for k in ("require", "tools", "match_local", "setup")}
-    return hashlib.sha256(json.dumps(keys, sort_keys=True).encode()).hexdigest()
+    tool list or setup makes the cache stale. One owner: `lane.profile`, which
+    writes the cache this reads (a second hash here drifted at the v2.117 merge)."""
+    import lane  # noqa: PLC0415
+    return lane.profile(spec)
 
 
 def lane_suffix(root: Path) -> str | None:
