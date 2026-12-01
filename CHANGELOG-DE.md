@@ -110,7 +110,7 @@ English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 11. Freiwillig, um eine entfernte Lane einzuführen (eine bestehende `lanes`-Konfiguration ohne `host` funktioniert unverändert):
     1. Den Host einrichten (Pakete, Git-Identität, `/tmp` auf der Platte, derselbe Python-Build) und dort `git init --bare <remote_root>/repo.git` ausführen.
     2. Die Lane-Schlüssel in `docs/process/testing.local.json` eintragen und die Datei committen; ein Projekt, das sie ausschließt, muss sie zuerst tracken. Prüfung: `python3 scripts/process/lane.py doctor --lane full` endet mit 0 und zeigt `✓ docs/process/testing.local.json is HEAD's`.
-    3. Die schweren Befehle über `scripts/process/lane.py run --lane full -- …` leiten und jeder eingeengten Stage, die dort läuft, `"lane": "full"` in ihrem `red_ids`-Eintrag geben. Prüfung: doctor zeigt keinen `merge_suite`-Hinweis.
+    3. Die schweren Befehle über `scripts/process/lane.py run --lane full -- …` leiten und jeder eingeengten Stage, die dort läuft, `"lane": "full"` in ihrem `red_ids`-Eintrag geben. Prüfung: `lane.py doctor` zeigt weder den `merge_suite`-Hinweis noch den `red_ids`-Lane-Hinweis.
     4. Nach jeder Neueinrichtung die Prüfung aus 11.2 wiederholen.
 12. Empfohlen: einen laufenden `tower_ui.py`-Server neu starten, damit er den neuen Code ausführt. Prüfung: Der Kopf der Seite zeigt „as of N s ago“ und die Abschnitte Waiting, Working und Leftovers.
 13. Empfohlen: Ein Server, der mit langem `--cache-seconds` gestartet wurde (etwa 900, als Behelf für langsame Builds), lässt ihn weg; der Standard genügt jetzt. Prüfung: `pgrep -af tower_ui.py` zeigt kein `--cache-seconds`.

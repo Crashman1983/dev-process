@@ -111,7 +111,7 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 11. Optional, to adopt a remote lane (an existing `lanes` configuration without `host` keeps working unchanged):
     1. Provision the host (packages, git identity, `/tmp` on disk, the same Python build) and run `git init --bare <remote_root>/repo.git` there.
     2. Add the lane keys to `docs/process/testing.local.json` and commit the file; a project that keeps it excluded must track it first. Check: `python3 scripts/process/lane.py doctor --lane full` exits 0 and prints `✓ docs/process/testing.local.json is HEAD's`.
-    3. Route the heavy commands through `scripts/process/lane.py run --lane full -- …`, and give each narrowed stage that runs there `"lane": "full"` in its `red_ids` entry. Check: doctor prints no `merge_suite` hint.
+    3. Route the heavy commands through `scripts/process/lane.py run --lane full -- …`, and give each narrowed stage that runs there `"lane": "full"` in its `red_ids` entry. Check: `lane.py doctor` prints no `merge_suite` hint and no `red_ids` lane hint.
     4. After every re-provisioning, run the check of 11.2 again.
 12. Recommended: restart a running `tower_ui.py` server so it runs the new code. Check: the page header shows "as of N s ago" and the sections Waiting, Working and Leftovers.
 13. Recommended: a server started with a long `--cache-seconds` (for example 900, as a workaround for slow builds) drops it; the default is enough now. Check: `pgrep -af tower_ui.py` shows no `--cache-seconds`.
