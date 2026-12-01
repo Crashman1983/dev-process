@@ -57,7 +57,8 @@ def test_lane_host_rejects_option_injection(host):
         tc.parse(_lane(host=host, remote_root="/srv/lane"))
 
 
-@pytest.mark.parametrize("root", ["srv/lane", "/srv/la ne", "/srv/$(x)", "/srv/../etc"])
+@pytest.mark.parametrize("root", ["srv/lane", "/srv/la ne", "/srv/$(x)", "/srv/../etc", "//", "//tmp/foo",
+                                  "/srv//lane", "/"])
 def test_lane_remote_root_must_be_a_plain_absolute_path(root):
     tc = _tc()
     with pytest.raises(tc.ConfigError, match="remote_root"):
@@ -65,7 +66,8 @@ def test_lane_remote_root_must_be_a_plain_absolute_path(root):
 
 
 @pytest.mark.parametrize("name", ["PROCESS_LANE_HERE", "PROCESS_LANE_DIR", "PROCESS_SUITE_ABORT",
-                                  "PROCESS_LANE_HELD", "MAKEFLAGS", "GNUMAKEFLAGS", "1BAD", "A-B"])
+                                  "PROCESS_LANE_HELD", "MAKEFLAGS", "GNUMAKEFLAGS", "1BAD", "A-B",
+                                  "PROCESS_LANE_SLOT", "PROCESS_LANE_RESOURCE", "PROCESS_LANE_CLOCK"])
 def test_lane_env_rejects_reserved_names(name):
     tc = _tc()
     with pytest.raises(tc.ConfigError, match="env"):
@@ -88,7 +90,7 @@ def test_busy_window_defer_is_kept():
     assert cfg["lanes"]["full"]["busy_window"]["policy"] == "defer"
 
 
-@pytest.mark.parametrize("path", ["../x", "/abs", ""])
+@pytest.mark.parametrize("path", ["../x", "/abs", "", ".", "./"])
 def test_lane_artifact_path_rejects_dotdot_and_absolute(path):
     tc = _tc()
     with pytest.raises(tc.ConfigError, match="artifacts"):

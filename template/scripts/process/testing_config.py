@@ -105,7 +105,8 @@ _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _HHMM = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]\Z")
 # set by the wrapper itself, or local only: never sent from the caller's environment
 RESERVED_ENV = ("PROCESS_LANE_HERE", "PROCESS_LANE_DIR", "PROCESS_LANE_POLICY", "PROCESS_SUITE_ABORT",
-                "PROCESS_LANE_HELD", "MAKEFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "MFLAGS")
+                "PROCESS_LANE_HELD", "PROCESS_LANE_SLOT", "PROCESS_LANE_RESOURCE", "PROCESS_LANE_CLOCK",
+                "MAKEFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "MFLAGS")
 
 
 def _remote_lane(name: str, spec: dict) -> dict:
@@ -122,9 +123,10 @@ def _remote_lane(name: str, spec: dict) -> dict:
     if not (isinstance(host, str) and _HOST.match(host)):
         raise ConfigError(f"{where}.host must be an ssh host or alias (letters, digits, . _ @ -; "
                           f"no leading -)")
-    if not (isinstance(root, str) and _REMOTE_ROOT.match(root) and ".." not in root.split("/")):
-        raise ConfigError(f"{where}.remote_root must be an absolute path on the host "
-                          f"(letters, digits, . _ / -; no ..)")
+    if not (isinstance(root, str) and _REMOTE_ROOT.match(root) and ".." not in root.split("/")
+            and "//" not in root and root.rstrip("/")):
+        raise ConfigError(f"{where}.remote_root must be an absolute path on the host below / "
+                          f"(letters, digits, . _ / -; no .., no //)")
     out: dict = {"host": host, "remote_root": root.rstrip("/") or "/"}
     for key in ("require", "tools", "match_local"):
         if key in spec:
@@ -143,6 +145,9 @@ def _remote_lane(name: str, spec: dict) -> dict:
         if not isinstance(raw, list):
             raise ConfigError(f"{where}.artifacts must be a list of paths inside the repository")
         out["artifacts"] = [_inside(p, f"{where}.artifacts[{i}]") for i, p in enumerate(raw)]
+        if "." in out["artifacts"]:
+            raise ConfigError(f"{where}.artifacts: `.` is the whole checkout (git internals included) "
+                              "— name the directories the run writes")
     if "busy_window" in spec:
         bw = spec["busy_window"]
         if not (isinstance(bw, dict) and set(bw) <= {"from", "to", "policy"}
