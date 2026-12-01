@@ -1010,6 +1010,9 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
     if isinstance(got_cfg, int):
         return got_cfg
     raw_cfg, cfg = got_cfg
+    if ((cfg or {}).get("lanes") or {}).get(lane) != spec:
+        # the spec was read before the local wait; the checkout's configuration moved on
+        return _remote_abort(lane, host, f"refused: lane {lane} changed while queued — run it again", settings)
     base = _default_branch(root)
     if base is None:
         print("lane: no local origin/<default> — the host's run has none either", file=sys.stderr)
@@ -1546,8 +1549,8 @@ def cmd_doctor(args, settings: dict) -> int:
         ok = rc == 0 and here.startswith("0:") and f"{rc}:{out}" == here
         line(ok, f"match_local `{probe}`" + ("" if ok else f" — host {rc}:{out!r}, gate host {here!r} "
                                              "(both must exit 0 with equal output)"))
-    slots, _ = _slot_spec(settings, lane)
-    for slot in [None] if slots == 1 else range(slots):
+    slots, resources = _slot_spec(settings, lane)
+    for slot in [None] if slots == 1 and resources is None else range(slots):  # as `hold` names them
         name = f"test-lane-{lane}.lock" if slot is None else f"test-lane-{lane}-slot-{slot}.lock"
         rc, out = ssh(f"python3 -c {q(_PEEK)} {q(rroot + '/lanes/' + name)}")
         line(rc == 0, f"host lock of {lane}{'' if slot is None else f' slot {slot}'}: {out or rc}")
@@ -1569,10 +1572,19 @@ def cmd_doctor(args, settings: dict) -> int:
         except testing_config.ConfigError:
             cfg = None
         for rel in spec.get("artifacts") or []:
-            tracked = _git_rc(root, "ls-files", "--error-unmatch", "--", rel) != 1
-            # `out/` in .gitignore matches the directory only: a fresh checkout has none yet
+            try:
+                listed = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--", rel], capture_output=True,
+                                        timeout=CHECK_TIMEOUT_S)
+                # the path itself tracked (a tracked placeholder inside a directory is no
+                # conflict: `run` brings back only what the run wrote, and refuses a tracked file)
+                tracked = listed.returncode != 0 or rel.rstrip("/").encode() in listed.stdout.split(b"\0")
+            except (OSError, subprocess.TimeoutExpired):
+                tracked = True
+            # `out/` in .gitignore matches the directory only (a fresh checkout has none yet);
+            # `out/*` matches what lands inside it
+            base = rel.rstrip("/")
             ignored = any(_git_rc(root, "check-ignore", "-q", "--no-index", "--", r) == 0
-                          for r in (rel, rel.rstrip("/") + "/"))
+                          for r in (base, base + "/", base + "/.lane-doctor-probe"))
             line(not tracked and ignored, f"artifact {rel}" + ("" if not tracked and ignored else
                  " — must be untracked and git-ignored here"))
         if cfg and cfg.get("merge_suite") and "lane.py run" not in cfg["merge_suite"]:

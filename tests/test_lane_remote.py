@@ -1184,3 +1184,40 @@ def test_install_refuses_git_dir_paths_and_bad_stages(tmp_path):
     (rig.proj / ".git/merge-suite").mkdir()
     (rig.proj / ".git/merge-suite/stages").write_bytes(b"\xff\n")
     assert mod._install(rig.proj, {}, None, bad)
+
+
+def test_lane_changed_while_queued_is_refused(tmp_path):
+    """CR2 N4: the lane's spec was read before the local wait; a committed configuration
+    that changed it meanwhile is not run under the old spec — 75."""
+    rig = Rig(tmp_path)
+    local = _hold_local_lock(rig, 3)
+    try:
+        proc = subprocess.Popen(rig.lane_argv(*_py("print('ran')"), wait=30), cwd=rig.proj, env=rig.env(),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(1)
+        rig.cfg["lanes"]["full"]["require"] = ["true"]
+        rig.write_cfg()
+        rig.commit("another host profile")
+        out, err = proc.communicate(timeout=60)
+    finally:
+        local.wait()
+    assert proc.returncode == 75 and "ran" not in out, err
+    assert "changed while" in err, err
+
+
+def test_doctor_accepts_artifact_dir_with_tracked_placeholder(tmp_path):
+    """CR2 N7: `out/*` plus a tracked `out/.gitkeep` — `run` brings `out/cov.xml` home,
+    so doctor passes it too."""
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]}, ignore="out/*\n!out/.gitkeep\n")
+    (rig.proj / "out").mkdir()
+    (rig.proj / "out/.gitkeep").write_text("")
+    rig.commit("keep out/")
+    r = rig.doctor()
+    assert r.returncode == 0 and "✓ artifact out" in r.stdout, r.stdout
+
+
+def test_doctor_peeks_the_slot_lock_of_a_one_resource_lane(tmp_path):
+    """CR2 N7: one resource is one slot lock (`test-lane-full-slot-0.lock`), as `hold` names it."""
+    rig = Rig(tmp_path, lane={"resources": ["gpu0"]})
+    r = rig.doctor()
+    assert "host lock of full slot 0: free" in r.stdout, r.stdout + r.stderr
