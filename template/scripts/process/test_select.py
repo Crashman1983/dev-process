@@ -46,6 +46,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import certificate  # noqa: E402
+import flakes  # noqa: E402  (the one retry rule, #490)
 import testing_config  # noqa: E402
 from check_review import GitReadError, _git_bytes, integration_refs, merge_base, paths_in_flight  # noqa: E402
 from process_git import git_environment, path_captures, path_matches, run_isolated  # noqa: E402
@@ -297,22 +298,16 @@ def _argv(stack: dict, targets: list[str]) -> list[str]:
     return out
 
 
-def push_evidence(cfg: dict) -> str:
+def push_evidence(cfg: dict, root: Path | None = None) -> str | None:
     """What a `push` certificate certifies: the stack configuration, serialised
-    stably — a changed map or runner certifies nothing old."""
-    return json.dumps(cfg["stacks"], sort_keys=True)
-
-
-def _run(root: Path, argv: list[str], cwd: str, timeout: float, label: str) -> int:
-    print(f"test_select: $ {shlex.join(argv)}   # {label}", flush=True)
-    try:
-        return run_isolated(argv, cwd=root / cwd, timeout=timeout).returncode
-    except subprocess.TimeoutExpired:
-        print(f"test_select: {label} exceeded {int(timeout)} s — red", file=sys.stderr)
-        return 1
-    except OSError as exc:
-        print(f"test_select: {label} cannot start ({exc}) — red", file=sys.stderr)
-        return 1
+    stably — a changed map or runner certifies nothing old. With `root`, plus the
+    remote lane host (`certificate.lane_suffix`, #490 A1); None when that host is
+    unknown — then nothing is certified and nothing is found."""
+    stacks = json.dumps(cfg["stacks"], sort_keys=True)
+    if root is None:
+        return stacks
+    lanes = certificate.lane_suffix(root)
+    return None if lanes is None else stacks + lanes
 
 
 def _preflight_problem(root: Path, cfg: dict) -> str | None:
@@ -456,7 +451,8 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
         if wanted:
             hit = certificate.find(root, ("merge",), {"merge": wanted}, tree=tree)
     else:
-        hit = certificate.find(root, ("push",), {"push": push_evidence(cfg)}, tree=tree)
+        pushed = push_evidence(cfg, root)
+        hit = certificate.find(root, ("push",), {"push": pushed}, tree=tree) if pushed else None
         if hit is None and cfg["merge_suite"]:
             wanted = merge_certificate_evidence(root, cfg)
             if wanted:
@@ -512,27 +508,27 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
     else:
         steps = plan(root, cfg, changed, klass, frozenset(deferred), tracked=tracked)
     _report(steps)
-    work: list[tuple[list[str], str, float, str]] = []
+    work: list[tuple[list[str], str, float, str, str | None]] = []  # argv, cwd, timeout, label, stack
     if klass == "merge":
         if cfg["merge_suite"]:
             work.append((["sh", "-c", cfg["merge_suite"]], ".", max(s["timeout"] for s in cfg["stacks"])
-                         if cfg["stacks"] else 3600.0, "merge_suite"))
+                         if cfg["stacks"] else 3600.0, "merge_suite", None))
         else:
             for stack in cfg["stacks"]:
                 if stack["full"] is None:
                     print(f"test_select: stack {stack['name']} has no `full` command and there is no "
                           f"`merge_suite` — a merge push cannot be tested; configure one", file=sys.stderr)
                     return 2
-                work.append((stack["full"], stack["cwd"], stack["timeout"], f"{stack['name']} full"))
+                work.append((stack["full"], stack["cwd"], stack["timeout"], f"{stack['name']} full", stack["name"]))
     else:
         by_name = {s["name"]: s for s in cfg["stacks"]}
         for step in steps:
             stack = by_name[step["name"]]
             if step["action"] == "full":
-                work.append((stack["full"], stack["cwd"], stack["timeout"], f"{stack['name']} full"))
+                work.append((stack["full"], stack["cwd"], stack["timeout"], f"{stack['name']} full", stack["name"]))
             elif step["action"] == "run":
                 work.append((_argv(stack, step["targets"]), stack["cwd"], stack["timeout"],
-                             f"{stack['name']} selected"))
+                             f"{stack['name']} selected", stack["name"]))
     for name in deferred:
         # never a silent pass: named here, no certificate, no stamp (pre_push)
         print(f"test_select: owed on the gate host — {name} (this host cannot run it; the train runs it)")
@@ -550,6 +546,10 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
         return EX_CANNOT_JUDGE
     name = "full" if klass == "merge" else "scoped"
     started = time.monotonic()
+    # what the run starts from, read before any step (M1): the tree a heal must end on and
+    # the lane host a certificate must still name (A2)
+    start_tree = before or certificate.evidence_tree(root)
+    before_suffix = certificate.lane_suffix(root)
     try:
         settings = lane.config(root)
         hold = lane.hold(name, label=f"tests {klass}", settings=settings) \
@@ -560,19 +560,68 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
                 print(f"test_select: environment — {problem}; no test ran, nothing certified "
                       f"(fix the host, not the tests)", file=sys.stderr)
                 return EX_CANNOT_JUDGE
-            if klass == "merge" and cfg["merge_suite"]:
-                certificate.clear_run(root)
-            for argv, cwd, timeout, label in work:
-                if _run(root, argv, cwd, timeout, label) != 0:
-                    print(f"test_select: red — {label}", file=sys.stderr)
-                    return 1
+            healed = _run_work(root, cfg, work, klass=klass, certify=certify, before=start_tree)
+            if isinstance(healed, int):
+                return healed
     except lane.LaneBusy as busy:
         lane.give_up(name, str(busy), settings=settings)  # this run stops: it gave up the lane
         print(lane.tempfail_message(busy, settings["lanes"][name]["wait"]), file=sys.stderr)
         return EX_TEMPFAIL
     print(f"test_select: green in {int(time.monotonic() - started)} s"
           + (f" — owed on the gate host: {', '.join(deferred)}" if deferred else ""))
-    return _certify(root, cfg, certify and not deferred, before, klass=klass)
+    return _certify(root, cfg, certify and not deferred, before, klass=klass, healed=healed,
+                    before_suffix=before_suffix)
+
+
+def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
+              before: str | None):
+    """The steps under one retry rule (#490, `flakes.py`): every step — the
+    `merge_suite`, or each stack step in order — through `flakes.certifying_run`: its
+    own abort marker, `test_workers`, a memory kill repeated once (then 75), and for a
+    stack opted in with `red_ids` (`"narrow": true`) the narrowed re-run of that step,
+    the failed tests counted against one budget for the whole run. `before` is the tree
+    read before the first step. Returns an exit code (stop) or the combined `RunResult`
+    of a green run."""
+    red_ids = cfg.get("red_ids") or []
+    host_lanes = frozenset(certificate._remote_lanes(root) or ())
+    retried: list[str] = []
+    pending: list[dict] = []
+    texts: list[str] = []
+    complete = True
+    for argv, cwd, timeout, label, stack in work:
+        print(f"test_select: $ {shlex.join(argv)}   # {label}", flush=True)
+        try:
+            result = flakes.certifying_run(root, argv, env=git_environment(), red_ids=red_ids, run="test_select",
+                                           before_tree=before, workers=cfg.get("test_workers"), certify=certify,
+                                           host_lanes=host_lanes, timeout=timeout, cwd=root / cwd,
+                                           unit=("stack", stack) if stack else None,
+                                           budget=flakes.RETRY_MAX_IDS - len(retried), record_heal=False)
+        except RuntimeError as exc:  # the command cannot start
+            print(f"test_select: {label} cannot start ({exc}) — red", file=sys.stderr)
+            return 1
+        if result.state == "aborted":
+            print(f"test_select: {result.reason} — nothing certified", file=sys.stderr)
+            return EX_TEMPFAIL
+        if result.state != "green":
+            print(f"test_select: red — {label}", file=sys.stderr)
+            return 1
+        retried.extend(result.retried)
+        pending.extend(result.pending)
+        complete = complete and result.complete
+        if result.retried:
+            texts.append(f"# {label}\n{result.first_text}")
+    first_log = first_log_error = None
+    if retried:
+        # N-M2: the ledger and the first runs' log only once every step is green ("records last")
+        if not flakes.record(root, pending):
+            print("test_select: red — healed, but the flake ledger cannot be written", file=sys.stderr)
+            return 1
+        for tid in retried:
+            print(f"flakes: {tid} — {flakes.FLAKY_SAYS}")
+        if certify:
+            first_log, first_log_error = certificate.store_log(root, f"test_select-{flakes.new_attempt()}", "\n".join(texts))
+    return flakes.RunResult("green", "healed" if retried else "exit 0", tuple(retried), first_log, first_log_error,
+                            complete=complete)
 
 
 class _no_hold:
@@ -586,7 +635,15 @@ class _no_hold:
         return False
 
 
-def _certify(root: Path, cfg: dict, certify: bool, before: str | None, *, klass: str = "branch") -> int:
+def _certify(root: Path, cfg: dict, certify: bool, before: str | None, *, klass: str = "branch",
+             healed=None, before_suffix=certificate._UNSET) -> int:
+    extra: dict = {} if before_suffix is certificate._UNSET else {"before_suffix": before_suffix}
+    if healed is not None and healed.retried:
+        extra.update({"retried": list(healed.retried), "first_log": healed.first_log,
+                      "first_log_error": healed.first_log_error})
+    if healed is not None and not healed.complete:
+        print("test_select: no certificate — a marker of an earlier run could not be removed")
+        return 0
     if certify and before:
         if klass == "merge":
             if not cfg["merge_suite"]:
@@ -597,11 +654,15 @@ def _certify(root: Path, cfg: dict, certify: bool, before: str | None, *, klass:
                 return 0
             ok, why = certificate.write(root, "merge", ev, before_tree=before,
                                         writer="test_select --class merge --certify",
-                                        env_names=cfg["certificate_env"])
+                                        env_names=cfg["certificate_env"], **extra)
             print(f"test_select: {'merge certificate written' if ok else 'no merge certificate — ' + why}")
             return 0
-        ok, why = certificate.write(root, "push", push_evidence(cfg), before_tree=before,
-                                    writer="test_select --certify", env_names=cfg["certificate_env"])
+        pushed = push_evidence(cfg, root)
+        if pushed is None:
+            print("test_select: no certificate — the lane host is unknown")
+            return 0
+        ok, why = certificate.write(root, "push", pushed, before_tree=before,
+                                    writer="test_select --certify", env_names=cfg["certificate_env"], **extra)
         print(f"test_select: {'push certificate written' if ok else 'no certificate — ' + why}")
     return 0
 

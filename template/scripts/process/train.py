@@ -115,18 +115,17 @@ import re
 import shlex
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import threading
 import time
-import urllib.parse
 from pathlib import Path
 from typing import Callable, NamedTuple
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling imports
 import certificate  # noqa: E402
+import flakes  # noqa: E402  (the retry rule and the id readers, #490)
 import check_review as _review  # noqa: E402
 from gate_invoke import gate_runner_argv, not_runnable_reason  # noqa: E402
 import report as _report  # noqa: E402
@@ -986,6 +985,7 @@ def plan(root: Path, *, min_candidates: int, max_wait_hours: float) -> dict:
 # preboard check boards it unchecked. It is not "undefined", which can blame (a
 # passenger removed the suite).
 EXIT_75_REASON = "exit 75 (EX_TEMPFAIL), the suite refused to run"
+MEMORY_EXIT_REASON = "killed (memory) — free memory or use a remote lane"
 
 # make options that take their value as the next word
 _MAKE_VALUE_OPTS = {"-C", "-f", "-I", "-o", "-W", "--directory", "--file", "--makefile", "--include-dir",
@@ -1014,11 +1014,14 @@ class SuiteFacts(NamedTuple):
     not_found: frozenset = frozenset()         # the train's `sh: 1: w: not found`: words the shell did not find
     absent: frozenset = frozenset()            # the suite's entry file or directory, missing from the tree
     abort: tuple[str, ...] = ()                # the lines of the run's abort marker, first line first
+    killed: bool = False                       # a make line `Error 137` or `Killed`: a process killed (#490)
+    oom_delta: int = 0                         # the rise of the host's `oom_kill` counter during the run
 
 
 def decide(f: SuiteFacts) -> tuple[str, str]:
     """`(state, reason)`, state "green", "red", "undefined" or "aborted" — the
-    whole rule; the first row that applies decides."""
+    whole rule; the first row that applies decides. `abort_cause` names the row
+    of an "aborted" verdict."""
     if f.rc == 0:
         return "green", "exit 0"
     # the run marked itself aborted (a held lane, a watchdog): no finding about the tree,
@@ -1028,6 +1031,12 @@ def decide(f: SuiteFacts) -> tuple[str, str]:
     # the suite itself refused to run (a lane called without make): not measured
     if f.rc == 75:
         return "aborted", f"a run aborted: {EXIT_75_REASON}"
+    # a process was killed (#490): memory, the environment — never a red test
+    if f.rc in (137, -9) or f.killed:
+        return "aborted", f"a run aborted: {MEMORY_EXIT_REASON}"
+    # the host killed a process for memory while the run ran: nothing was measured
+    if f.oom_delta > 0:
+        return "aborted", f"a run aborted: the host killed a process for memory ({f.oom_delta} oom_kill)"
     # any make call failing on a defined target makes the tree red, even when
     # a later call finds no rule (`make test; make -C examples test`)
     if f.recipe_failed:
@@ -1249,8 +1258,18 @@ def _in_tree(base: str, path: str) -> str | None:
     return None if p == ".." or p.startswith("../") else p
 
 
+def abort_cause(f: SuiteFacts) -> str | None:
+    """The cause of an "aborted" verdict, by `decide`'s row: "marker", "tempfail",
+    "memory-exit" or "memory-host"; None for any other verdict. The train's abort rule
+    keeps it per attempt: only "memory-host" never blames (#490)."""
+    if decide(f)[0] != "aborted":
+        return None
+    return flakes.environment_cause(f.rc, f.abort, f.killed, f.oom_delta)  # one owner of the causes
+
+
 def read_facts(cmd: str, rc: int, lines: list[str], makelevel: str = "0",
-               exists: Callable[[str], bool] | None = None, abort: tuple[str, ...] = ()) -> SuiteFacts:
+               exists: Callable[[str], bool] | None = None, abort: tuple[str, ...] = (),
+               oom_delta: int = 0) -> SuiteFacts:
     """The facts of one run from the command, its exit code, its output lines,
     the MAKELEVEL the train runs at, the tree (`exists` answers for a path
     relative to it; None: the tree is not asked) and the lines of its abort
@@ -1318,6 +1337,9 @@ def read_facts(cmd: str, rc: int, lines: list[str], makelevel: str = "0",
             r"(?m)^sh: (?:line )?\d+: (.+): (?:not found|command not found|No such file or directory)$", text)),
         absent=frozenset(absent),
         abort=tuple(abort),
+        # any make level (m3): a sub-make's `make[2]: *** [...] Killed` is the same kill
+        killed=bool(flakes._KILLED.search(text)),
+        oom_delta=oom_delta,
     )
 
 
@@ -1362,12 +1384,11 @@ ABORT_RETRIES = 1
 ABORT_WAIT_S = 600.0
 ABORT_POLL_S = 10.0
 ABORT_DIR = "suite-abort"     # under the train's directory: `<stamp>-<pid>.<n>`, one file per run
-ABORT_BYTES = 64 * 1024       # what the train reads of a marker at most
-ABORT_LINES = 50
-ABORT_LINE_CHARS = 500        # of one line, the rest is cut
+ABORT_BYTES = flakes.ABORT_BYTES
+ABORT_LINES = flakes.ABORT_LINES
+ABORT_LINE_CHARS = flakes.ABORT_LINE_CHARS
 ABORT_STALE_S = 86400.0       # a marker this old is a killed train's: any cleanup removes it
-# C0 and C1 controls and DEL: a terminal escape in a reason prints nowhere
-_ABORT_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_ABORT_CONTROL = flakes._ABORT_CONTROL
 # what `wait_for_load` waits with; the tests replace them
 _abort_clock = time.monotonic
 _abort_sleep = time.sleep
@@ -1401,65 +1422,11 @@ def wait_for_load(log, *, budget: float | None = None, clock: Callable[[], float
         sleep(min(ABORT_POLL_S, budget - waited))
 
 
-def _abort_lines(path: Path, lane_dir: Path | None = None) -> tuple[str, ...]:
-    """The non-empty lines of a run's abort marker, at most ABORT_LINES of its first
-    ABORT_BYTES — a regular file opened without following a link (`_lastfailed_ids`).
-    () when it cannot be read: an unreadable marker marks nothing.
-    A `lane-busy` line counts only where it names `lane_dir`, the train's own lane
-    directory (`_train_lane_dir`), in its `dir=`, or names none (an older template, a
-    project's own script): a lane given up in another directory — a test's own — says
-    nothing about this host's load (#448). `lane_dir` None counts every line; other
-    kinds (`disk-full …`) always count."""
-    try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-    except (OSError, ValueError):
-        return ()
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return ()
-        raw = os.read(fd, ABORT_BYTES)
-    except OSError:
-        return ()
-    finally:
-        os.close(fd)
-    # a line becomes a reason (the log, `aborts`, a stop's message): no control
-    # characters, at most ABORT_LINE_CHARS — cut after the filter, which reads the whole `dir=`
-    lines = (_ABORT_CONTROL.sub(" ", ln).strip()
-             for ln in raw.decode("utf-8", "replace").splitlines())
-    return tuple(ln[:ABORT_LINE_CHARS] for ln in lines
-                 if ln and _own_lane_line(ln, lane_dir))[:ABORT_LINES]
-
-
-def _own_lane_line(line: str, lane_dir: Path | None) -> bool:
-    """False only for `lane-busy <lane> dir=<path> …` whose percent-encoded path is not
-    `lane_dir` (resolved): a give-up in a foreign lane directory."""
-    words = line.split(maxsplit=3)
-    if lane_dir is None or words[:1] != ["lane-busy"] or len(words) < 3 \
-            or not words[2].startswith("dir="):
-        return True
-    named = urllib.parse.unquote(words[2].removeprefix("dir="))
-    try:
-        return bool(named) and Path(named).resolve() == lane_dir
-    except (OSError, ValueError, RuntimeError):
-        return False
-
-
-def _train_lane_dir(root: Path) -> Path | None:
-    """The lane directory whose `lane-busy` lines count for the train (`_abort_lines`):
-    `PROCESS_LANE_DIR` of the run (`_hold_full` sets it, absolute), else the lane
-    configuration of the train's checkout `root` — never the staging worktree's, which a
-    passenger could change — resolved. None when it cannot be read: every line counts.
-    `_marked_sh` hands it to every suite run as `PROCESS_LANE_DIR`, so a child in a worktree
-    names this directory too."""
-    try:
-        import lane as _lane  # noqa: PLC0415
-        import testing_config  # noqa: PLC0415
-    except ImportError:
-        return None
-    try:
-        return Path(_lane.config(root)["dir"]).expanduser().resolve()
-    except (testing_config.ConfigError, OSError, RuntimeError):
-        return None
+# one owner for reading a marker (flakes, A5): `finish --tests` and `test_select` read
+# it the same way the train does
+_abort_lines = flakes.abort_lines
+_own_lane_line = flakes._own_lane_line
+_train_lane_dir = flakes.lane_dir
 
 
 def _abort_marker(root: Path, stamp: str) -> Path | None:
@@ -1646,7 +1613,21 @@ class _DiskWatch:
         return None
 
 
+def _as_verdict(got) -> tuple[str, str, str | None]:
+    """A `_sh` answer as `(state, reason, cause)`: a stand-in that answers the state
+    alone reads as the exit-75 abort it always meant."""
+    if isinstance(got, tuple):
+        return got
+    return got, "", "tempfail" if got == "aborted" else None
+
+
 def _marked_sh(root: Path, stamp: str, cwd: Path, cmd: str, log, *args, **kw) -> tuple[str, str]:
+    """`_marked_verdict` without the cause."""
+    return _marked_verdict(root, stamp, cwd, cmd, log, *args, **kw)[:2]
+
+
+def _marked_verdict(root: Path, stamp: str, cwd: Path, cmd: str, log, *args,
+                    **kw) -> tuple[str, str, str | None]:
     """One suite run with its own abort marker: `_sh` with the marker, then
     `(state, reason)` — the reason of an "aborted" run is the marker's first line
     (or exit 75), "" otherwise. The marker is removed afterwards: a writer that keeps
@@ -1657,7 +1638,9 @@ def _marked_sh(root: Path, stamp: str, cwd: Path, cmd: str, log, *args, **kw) ->
     during it (`_DiskWatch`, with and without a marker), measured nothing — "aborted", the
     reason `disk-full <path> <use>% <free> GiB free` (read here, not from the marker: on a
     full disk it cannot be made). Never a match on the output: a suite that prints
-    `No space left on device` (a test's source line) is no measurement (r2 M3)."""
+    `No space left on device` (a test's source line) is no measurement (r2 M3).
+    The third value is the abort's cause (`abort_cause`; "disk-full" for the disk rule,
+    None when not aborted)."""
     _halt_if_disk_full(cwd, log)
     watch = _DiskWatch(_disk_paths(cwd))
     path = _abort_marker(root, stamp)
@@ -1671,11 +1654,14 @@ def _marked_sh(root: Path, stamp: str, cwd: Path, cmd: str, log, *args, **kw) ->
         kw["env"] = {**(kw.get("env") or {}), _lane.DIR_ENV: str(lane_dir)}
     if path is None:
         log(f"abort marker not made in {TRAIN_DIR}/{ABORT_DIR} — `{cmd}` runs without {SUITE_ABORT_ENV}")
-        state = _sh(cwd, cmd, log, *args, disk_watch=watch, **kw)
+        state, _why, cause = _as_verdict(_sh(cwd, cmd, log, *args, verdict=True, disk_watch=watch, **kw))
     else:
         try:
-            state = _sh(cwd, cmd, log, *args, abort=path, abort_lane_dir=lane_dir, disk_watch=watch, **kw)
+            state, _why, cause = _as_verdict(_sh(cwd, cmd, log, *args, verdict=True, abort=path,
+                                                 abort_lane_dir=lane_dir, disk_watch=watch, **kw))
             lines = _abort_lines(path, lane_dir) if state == "aborted" else ()
+            if lines and state == "aborted":
+                cause = "marker"
         finally:
             with contextlib.suppress(OSError):
                 path.unlink()
@@ -1683,15 +1669,18 @@ def _marked_sh(root: Path, stamp: str, cwd: Path, cmd: str, log, *args, **kw) ->
         full = _disk_full(cwd, log)
         if full:
             log(f"$ {cmd} → {state}, and {full} after it — the run measured nothing: aborted")
-            return "aborted", full
+            return "aborted", full, "disk-full"
         low = watch.low_line()
         if low:
             log(f"$ {cmd} → {state}, and {low} at its lowest during the run — the run measured nothing: aborted")
-            return "aborted", low
+            return "aborted", low, "disk-full"
     if state != "aborted":
-        return state, ""
-    # no marker line: only an exit 75 at the top aborts a run
-    return state, lines[0] if lines else EXIT_75_REASON
+        return state, "", None
+    if lines:
+        return state, lines[0], cause
+    # no marker line: exit 75 or a memory kill aborted the run
+    return state, _why.removeprefix("a run aborted: ") if cause in ("memory-exit", "memory-host") \
+        else EXIT_75_REASON, cause
 
 
 def _echo(text: str, end: str = "\n") -> None:
@@ -1704,9 +1693,18 @@ def _echo(text: str, end: str = "\n") -> None:
         print(text.encode(enc, "replace").decode(enc), end=end, flush=True)
 
 
-def _sh(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeout_state: str = "red",
-        env: dict[str, str] | None = None, abort: Path | None = None,
-        disk_watch: _DiskWatch | None = None, abort_lane_dir: Path | None = None) -> str:
+def _sh(cwd: Path, cmd: str, log, timeout: float | None = None, *, verdict: bool = False, **kw):
+    """`_sh_verdict`'s state alone; with `verdict` the whole `(state, reason, cause)` —
+    `_marked_verdict` asks here, so one seam runs every suite command."""
+    got = _sh_verdict(cwd, cmd, log, timeout, **kw)
+    return got if verdict else got[0]
+
+
+def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeout_state: str = "red",
+                env: dict[str, str] | None = None, abort: Path | None = None,
+                disk_watch: _DiskWatch | None = None,
+                abort_lane_dir: Path | None = None,
+                keep: list[str] | None = None) -> tuple[str, str, str | None]:
     """Run cmd, streaming its output; "green", "red", "undefined" (the
     command or make target does not exist on this tree) or "aborted" (only
     with `abort`, or on exit 75) — `decide`'s verdict.
@@ -1717,13 +1715,19 @@ def _sh(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeout_state
     SUITE_ABORT_ENV, which no command inherits: it is `abort`, the marker of a
     suite run (`_marked_sh`), and only there; `abort_lane_dir` is its lane directory
     (`_abort_lines`). `disk_watch` (only `_marked_sh` passes it: a suite run) samples the
-    free space while the command runs, until it returns — also when the timeout kills it."""
+    free space while the command runs, until it returns — also when the timeout kills it.
+    `keep` collects, however long the output, the lines the narrowed re-run binds to
+    (#490): every `lane: remote` summary and the heal plugin's import failure.
+    Returns `(state, reason, cause)` — the cause of an "aborted" run (`abort_cause`), else
+    None; the host's `oom_kill` counter is read around the run (#490)."""
     _echo(f"train: $ {cmd}")
+    oom_before = flakes.oom_counter()
     # the lines that can carry a fact, over the whole run: those that make a
     # run red whatever follows without a cap, the others the last 400
     red: dict[str, None] = {}
     kept: list[str] = []
-    child = {**{k: v for k, v in os.environ.items() if k != SUITE_ABORT_ENV}, **(env or {})}
+    # no heal variable is inherited (Neon 2: as `flakes.certifying_run`); the caller's own pass
+    child = {**flakes.clean_env({k: v for k, v in os.environ.items() if k != SUITE_ABORT_ENV}), **(env or {})}
     if abort is not None:
         child[SUITE_ABORT_ENV] = str(abort)
     try:
@@ -1748,6 +1752,9 @@ def _sh(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeout_state
             for line in proc.stdout:
                 _echo(line, end="")
                 line = line.rstrip("\n")
+                if keep is not None and len(keep) < flakes.KEEP_LINES \
+                        and flakes._kept(line):
+                    keep.append(line)
                 if _RED_LINE.search(line):
                     red[line] = None
                 elif _FACT_LINE.search(line):
@@ -1762,12 +1769,14 @@ def _sh(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeout_state
         if expired.is_set():
             log(f"$ {cmd} → killed after {timeout:g} s ({timeout_state})")
             _echo(f"train: `{cmd}` did not finish in {timeout:g} s — killed")
-            return timeout_state
-        state, why = decide(read_facts(cmd, rc, [*red, *kept], os.environ.get("MAKELEVEL", "0"),
-                                       lambda p: (cwd / p).exists(),
-                                       abort=_abort_lines(abort, abort_lane_dir) if abort is not None else ()))
+            return timeout_state, "timeout", None
+        facts = read_facts(cmd, rc, [*red, *kept], os.environ.get("MAKELEVEL", "0"),
+                           lambda p: (cwd / p).exists(),
+                           abort=_abort_lines(abort, abort_lane_dir) if abort is not None else (),
+                           oom_delta=flakes.oom_delta(oom_before, flakes.oom_counter()))
+        state, why = decide(facts)
         log(f"$ {cmd} → exit {rc} ({state}{'' if rc == 0 else ' — ' + why + ', ' + _load()})")
-        return state
+        return state, why, abort_cause(facts)
     finally:
         if disk_watch is not None:
             disk_watch.stop()
@@ -2253,7 +2262,9 @@ def stage_markers(wt: Path) -> dict[str, tuple[int, int, int] | None] | None:
     markers: dict[str, tuple[int, int, int] | None] = {}
     for name in names:
         try:
-            t0, t1, verdict = (int(x) for x in (folder / f"{name}.time").read_text(encoding="utf-8").split())
+            # one format with `certificate.stage_markers` (m2): seconds may carry a fraction
+            a, b, c = (folder / f"{name}.time").read_text(encoding="utf-8").split()[:3]
+            t0, t1, verdict = int(float(a)), int(float(b)), int(c)
         except (OSError, ValueError):
             markers[name] = None
             continue
@@ -2309,41 +2320,13 @@ def _every_stage_green(wt: Path) -> bool:
 # (`red_ids` in testing.local.json, v2.88 #378): what a later partial re-run would pick,
 # measured first. A measuring error costs a field, never the train.
 RED_IDS_MAX = 200
-RED_IDS_BYTES = 1 << 20
+RED_IDS_BYTES = flakes.REPORT_BYTES
 IMPLICIT_STAGE = "suite"  # a suite without stages is one stage
 
 
-class _Unread(Exception):
-    """A `lastfailed` file the measure cannot use — the message is the field's reason."""
-
-
-def _lastfailed_ids(path: Path) -> list[str]:
-    """The node ids of a pytest `lastfailed` file: a regular file (no symlink), at most
-    1 MiB, a UTF-8 JSON object whose keys are the ids."""
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        raise _Unread("missing") from None
-    if not stat.S_ISREG(st.st_mode):
-        raise _Unread("not a regular file")
-    if st.st_size > RED_IDS_BYTES:
-        raise _Unread("larger than 1 MiB")
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    with os.fdopen(fd, "rb") as fh:
-        raw = fh.read(RED_IDS_BYTES + 1)
-    if len(raw) > RED_IDS_BYTES:
-        raise _Unread("larger than 1 MiB")
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        raise _Unread("not UTF-8") from None
-    try:
-        data = json.loads(text)
-    except ValueError:
-        raise _Unread("not JSON") from None
-    if not isinstance(data, dict):
-        raise _Unread("not a JSON object")
-    return list(data)
+# the id readers and the retry rule have one owner (#490): `flakes.py`
+_Unread = flakes.Unread
+_lastfailed_ids = flakes.lastfailed_ids
 
 
 def _tree_blobs(wt: Path, ref: str) -> dict[str, str] | None:
@@ -2417,9 +2400,14 @@ def red_tests(wt: Path, base: str, entries: list[dict], cache: dict) -> dict:
         board = base_blobs = None
         sources: list[dict] = []
         for e in entries:
+            if e.get("stack") is not None:
+                continue  # a stack step's source (#490): no stage of the merge suite
             stage = e.get("stage") or IMPLICIT_STAGE
-            src: dict = {"lastfailed": e["lastfailed"], "rootdir": e.get("rootdir") or ".", "stage": stage}
+            src: dict = {"lastfailed": e.get("lastfailed"), "rootdir": e.get("rootdir") or ".", "stage": stage}
             sources.append(src)
+            if not e.get("lastfailed"):
+                src["reason"] = "no lastfailed"  # a JUnit-only entry heals; it is not measured here
+                continue
             if stage not in names:
                 src["reason"] = "unknown stage"
                 continue
@@ -2504,7 +2492,7 @@ def _record_phases(root: Path, stamp: str, phases: dict[str, float], result: str
 
 
 def _certify_merge(wt: Path, suite: str, before: str | None, env_names: list[str], log,
-                   scope_argv: list[str] | None = None) -> None:
+                   scope_argv: list[str] | None = None, **record) -> None:
     """The `merge` certificate of the tree the suite just ran green on — only
     when the run left the worktree as it found it (S6)."""
     if not before:
@@ -2522,23 +2510,11 @@ def _certify_merge(wt: Path, suite: str, before: str | None, env_names: list[str
         log("suite green, but the scope of the run is unknown — no merge certificate")
         return
     ok, why = certificate.write(wt, "merge", evidence, before_tree=before, writer="train",
-                                env_names=env_names)
+                                env_names=env_names, **record)
     log(f"merge certificate {'written' if ok else 'not written — ' + why}")
 
 
-def retry_plan(red_in: str, retry: str | None) -> tuple[str, str]:
-    """How a red combined tree is run once more before anybody is blamed —
-    `(how, why)`, the whole rule: "gates" re-runs the process gates on the
-    same worktree (minutes; a gate can read the network), "failed" runs the
-    project's `--retry` command there (what failed and what did not run),
-    "full" rebuilds the tree and runs the whole suite again. Downstream a
-    deterministic red cost a second 24-minute suite before the drop; a
-    flake under load stays a flake either way (#193)."""
-    if red_in == "gates":
-        return "gates", "the process gates are red — re-run them on the same tree"
-    if retry:
-        return "failed", "the suite is red — re-run what failed and what did not run (--retry)"
-    return "full", "the suite is red — no --retry: rebuild and run the whole suite again"
+retry_plan = flakes.retry_plan
 
 
 PREBOARD_SUFFIX = "-preboard"
@@ -2722,7 +2698,8 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
         merge_scope: list[str] | None = None, suite_note: str | None = None,
         red_ids: list[dict] | None = None, preboard: str | None = None,
         preboard_timeout: float | None = None,
-        suite_timeout: float | None = None, deploy_timeout: float | None = None) -> int:
+        suite_timeout: float | None = None, deploy_timeout: float | None = None,
+        test_workers: int | None = None) -> int:
     local = local_integration(root)
     if local is None:
         print("train: no local main/master branch", file=sys.stderr)
@@ -2801,7 +2778,8 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
                         certificate_env=certificate_env or [], preflight_timeout=preflight_timeout,
                         outcome=outcome, stages=stages, merge_scope=merge_scope, measure=measure,
                         red_ids=red_ids, preboard=preboard, preboard_timeout=preboard_timeout,
-                        suite_timeout=eff_suite_timeout, deploy_timeout=eff_deploy_timeout)
+                        suite_timeout=eff_suite_timeout, deploy_timeout=eff_deploy_timeout,
+                        test_workers=test_workers)
         # a result the batch names itself (preboard: nobody left to build) stands
         result = outcome.get("result") or ("green" if rc == 0 else "red")
         return rc
@@ -2866,7 +2844,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                stages: dict | None = None, merge_scope: list[str] | None = None,
                measure: dict | None = None, red_ids: list[dict] | None = None,
                preboard: str | None = None, preboard_timeout: float | None = None,
-               suite_timeout: float | None = None, deploy_timeout: float | None = None) -> int:
+               suite_timeout: float | None = None, deploy_timeout: float | None = None,
+               test_workers: int | None = None) -> int:
     def log(line: str) -> None:
         _append_log(logfile, line)
 
@@ -2914,28 +2893,62 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
     preflight_done = not preflight
 
     suite_before: dict[Path, str | None] = {}  # the tree each suite run started from
+    # the narrowed re-run (#490): per worktree the last suite run's attempt, its sidecar
+    # folder, its lane suffix before the run (refute 4) and its kept lane lines
+    suite_heal: dict[Path, dict] = {}
+    narrowing = bool(flakes.narrow_units(red_ids or []))
+    suite_started: dict[Path, tuple[float, bool]] = {}  # each suite run's start, and a clean clear_run
     last_abort = ""  # the reason of the last suite run that aborted (its marker's first line)
+    abort_causes: list[str | None] = []  # the cause of every aborted suite run, in order (#490)
 
-    def _suite_run(wt: Path, cmd: str, kind: str) -> str:
+    def _suite_run(wt: Path, cmd: str, kind: str, extra: dict | None = None, keep: list | None = None) -> str:
         """The lower layer (v2.95): one suite run with its own abort marker. It only
-        reports — "aborted" decides nothing here; `run_judged` applies the rule."""
+        reports — "aborted" decides nothing here; `run_judged` applies the rule.
+        With `test_workers` configured every run exports PROCESS_TEST_WORKERS, halved
+        after a memory abort (#490). `extra`: the heal plugin's environment; `keep`
+        collects the lines the narrowed re-run binds to (`_sh_verdict`)."""
         nonlocal last_abort
-        state, reason = _marked_sh(root, stamp, wt, cmd, log, timeout=suite_timeout)
+        env = dict(extra or {}) or None
+        if test_workers:
+            memory = bool(abort_causes) and abort_causes[-1] in ("memory-exit", "memory-host")
+            env = {**(env or {}), "PROCESS_TEST_WORKERS": str(max(1, test_workers // 2) if memory else test_workers)}
+        state, reason, cause = _marked_verdict(root, stamp, wt, cmd, log, timeout=suite_timeout, env=env,
+                                               keep=keep)
         if state == "aborted":
             last_abort = reason
-            log(f"{kind}: the suite run aborted ({reason}) — not measured, nothing judged on it")
+            abort_causes.append(cause)
+            log(f"{kind}: the suite run aborted ({reason}; cause {cause}) — not measured, nothing judged on it")
         return state
 
     def full_suite(wt: Path, key: str, kind: str) -> str:
         """The suite on `wt`, remembered and — on a tree it left as found — certified.
         An aborted run is passed through untouched: no memo, no certificate, no stage times."""
+        nonlocal narrowing
         dirty = certificate.clean_tree_problem(wt)
         if dirty:
             log(f"no merge certificate for this run: {dirty} before the suite")
         before = certificate.evidence_tree(wt) if dirty is None else None
         suite_before[wt] = before
-        certificate.clear_run(wt)  # the `stages` file the certificate reads is this run's
-        state = timed("suite", _suite_run, wt, suite, kind)
+        attempt = flakes.new_attempt()
+        folder = flakes.heal_folder(wt, attempt) if narrowing and not flakes.unloadable(wt) else None
+        # the `stages` file the certificate reads is this run's; a heal (#490) needs it whole
+        cleared = certificate.clear_run(wt, keep=folder.name if folder else None)
+        suite_started[wt] = (time.time(), cleared)
+        keep: list[str] = []
+        suite_heal[wt] = {"attempt": attempt, "folder": folder, "suffix": certificate.lane_suffix(wt),
+                          "keep": keep}
+        if not cleared:
+            log("no merge certificate or memo for this run: the train could not clear the last run's "
+                "stage markers (an undeletable stale marker may look green)")
+        extra = flakes.heal_env(dict(os.environ), folder, "first", attempt) if folder else None
+        state = timed("suite", _suite_run, wt, suite, kind, extra, keep)
+        if flakes.plugin_unloaded(state != "green" and any(flakes._PLUGIN_LINE.match(k) for k in keep), folder):
+            # S1: the recipe hides the plugin (its own PYTHONPATH): this run measured the plugin,
+            # not the tree — once more without it, and not again in this repository for 30 days
+            log("the pytest_heal plugin cannot load in this suite — the run once more without it")
+            flakes.mark_unloadable(wt)
+            narrowing = False
+            return full_suite(wt, key, kind)
         if state == "aborted":
             return state
         _collect_stage_times(wt, stages, stage_seen, log)
@@ -2944,14 +2957,97 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             raise EnvironmentRed(f"the suite ran under an environment that runs no recipe ({noop})")
         # the memo names what ran: a run whose scope differs from the predicted one
         # (the key's) is no green of that key (plan review)
-        ran = certificate.run_evidence(wt, suite, merge_scope) if state == "green" else None
+        ran = certificate.run_evidence(wt, suite, merge_scope) if state == "green" and cleared else None
         if state == "green" and key and ran is not None \
                 and key.rsplit(" ", 1)[-1] == certificate.evidence_hash(ran):
             _remember_green_suite(root, key)
             green_here.add(key)
-        if state == "green":
-            _certify_merge(wt, suite, before, certificate_env or [], log, merge_scope)
+        if state == "green" and cleared:
+            # A2 (N-B3): the lane host seen before this run must still be the host now
+            _certify_merge(wt, suite, before, certificate_env or [], log, merge_scope,
+                           before_suffix=suite_heal[wt]["suffix"])
         return state
+
+    def _heal_units(wt: Path, plan) -> tuple[str, str, bool]:
+        """`how == "unit"` (#490, REPLAN v2): the suite once more on the same tree, each
+        first-run pytest session narrowed to its failed ids (`plan`, `flakes.plan_narrow`),
+        everything else whole. `("green" | "red" | "aborted", abort reason, failed again)`;
+        green only on the tool's proof (`flakes.rerun_proves`), the tree unchanged, every
+        stage freshly green and each remote unit bound to its first run (A7) — then
+        certified with `retried` and the ledger written. A rejection puts the first
+        run's markers back (Neon B2): a later `--retry` reads the first run."""
+        heal = suite_heal[wt]
+        folder, attempt = heal["folder"], heal["attempt"]
+        saved = flakes.save_markers(wt, folder / "markers")
+        try:
+            ids = flakes.write_ids(folder, plan)
+        except OSError as exc:
+            log(f"narrowed re-run: the ids file cannot be written ({exc}) — red")
+            return "red", "", False
+        if not saved or not certificate.clear_run(wt, keep=folder.name):
+            flakes.restore_markers(wt, folder / "markers", folder.name)
+            log("narrowed re-run: the first run's markers cannot be set aside — red")
+            return "red", "", False
+        suffix1 = certificate.lane_suffix(wt)
+        keep: list[str] = []
+        start = time.time()
+        state = timed("suite", _suite_run, wt, suite, "retry_unit",
+                      flakes.heal_env(dict(os.environ), folder, "rerun", attempt, ids=ids), keep)
+        if state == "aborted":
+            flakes.restore_markers(wt, folder / "markers", folder.name)
+            return "aborted", last_abort, False
+        rejected = None if state == "green" else f"the re-run is {state}"
+        again = False
+        sidecars, why = flakes.read_sidecars(folder / "rerun", attempt, start)
+        if why:
+            rejected = rejected or why
+        else:
+            proof, again = flakes.rerun_proves(plan, sidecars)
+            rejected = proof if again else (rejected or proof)
+        if rejected is None and (_changed_by_run(wt) or certificate.evidence_tree(wt) != suite_before.get(wt)):
+            rejected = "the tree changed during the re-run"
+        if rejected is None and not certificate.healed_complete(wt, start):
+            rejected = "not every stage has a fresh green marker"
+        if rejected is None:
+            dropped = [st for st in plan.stages if st not in (certificate.run_stages(wt) or [])]
+            if dropped:
+                rejected = f"the re-run dropped the stage {dropped[0]} of the first run"
+        busy: dict[str, bool] = {}
+        if rejected is None:
+            hosts = frozenset(certificate._remote_lanes(wt) or ())
+            first_lanes = "\n".join(k for k in heal["keep"] if flakes._KEEP_LINE.match(k))
+            again_lanes = "\n".join(k for k in keep if flakes._KEEP_LINE.match(k))
+            for name, lane in plan.lanes.items():
+                why, busy[name] = flakes.lane_binding(lane, hosts, first_lanes, again_lanes,
+                                                      [heal["suffix"], suffix1, certificate.lane_suffix(wt)])
+                if why:
+                    rejected = f"{name}: {why}"
+                    break
+        if rejected:
+            flakes.restore_markers(wt, folder / "markers", folder.name)
+            log(f"narrowed re-run: red — {rejected}")
+            return "red", "", again
+        tree = certificate.evidence_tree(wt)
+        if not flakes.record(root, [{"event": "healed", "id": tid, "unit": plan.unit_of.get(tid), "tree": tree,
+                                     "run": "train", "narrowed": True,
+                                     **({"busy_window": True} if busy.get(plan.unit_of.get(tid)) else {})}
+                                    for tid in plan.retried]):
+            flakes.restore_markers(wt, folder / "markers", folder.name)
+            log("narrowed re-run: green, but the flake ledger cannot be written — red")
+            return "red", "", False
+        _collect_stage_times(wt, stages, stage_seen, log)
+        for tid in plan.retried:
+            log(f"{tid} — {flakes.FLAKY_SAYS}")
+            print(f"train: {tid} — {flakes.FLAKY_SAYS}", file=sys.stderr)
+        try:
+            text = logfile.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        first_log, log_error = certificate.store_log(wt, f"train-{stamp}", text)
+        _certify_merge(wt, suite, suite_before.get(wt), certificate_env or [], log, merge_scope,
+                       retried=list(plan.retried), first_log=first_log, first_log_error=log_error,
+                       before_suffix=heal["suffix"])
+        return "green", "", False
 
     # what boarding judged (#391): every run builds the SHAs on the base's SHA, so a
     # commit or a fetch after it changes no tree of this train. Without them (a caller
@@ -3197,8 +3293,12 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         if state != "aborted":
             return state, merged, br
         # aborted again on a green base: the run is red (a test of theirs hangs every
-        # time); its repeat was the flake run, and no red tests are read from an abort
+        # time); its repeat was the flake run, and no red tests are read from an abort.
+        # Not when the host killed for memory this time (#490): the host, not a test
         _note_abort()
+        if abort_causes and abort_causes[-1] == "memory-host":
+            raise SuiteAborted(f"a suite run aborted three times, the last for the host's memory ({last_abort}) "
+                               "— nobody is blamed: free memory or use a remote lane")
         if kind == "first":
             retried = True
             if red_ids:
@@ -3349,7 +3449,19 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 # 5 s lock wait and a 5.1 s UI test under load 10 on 6 CPUs), not
                 # an offender — bisecting a flake blames whoever sits in the prefix
                 retried = True
-                how, why = retry_plan(red_in, retry)
+                heal = None
+                if red_in == "suite" and narrowing and last_wt is not None and last_wt in suite_started \
+                        and (suite_heal.get(last_wt) or {}).get("folder") is not None \
+                        and not _changed_by_run(last_wt):
+                    start, cleared = suite_started[last_wt]
+                    h = suite_heal[last_wt]
+                    heal = flakes.plan_narrow(last_wt, red_ids or [], folder=h["folder"], attempt=h["attempt"],
+                                              start=start, before_tree=suite_before.get(last_wt),
+                                              complete=cleared,
+                                              make_failed=flakes.make_failed_targets("\n".join(h["keep"])))
+                    if heal.no:
+                        log(f"no narrowed re-run: {heal.no}")
+                how, why = retry_plan(red_in, retry, healable=heal is not None and heal.no is None)
                 if how != "full" and (last_wt is None or _changed_by_run(last_wt)):
                     # the first run wrote into the tree (a snapshot baseline it
                     # generated, a lockfile): the worktree is no longer the judged
@@ -3359,6 +3471,25 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 # what the retry really ran decides what a green may claim (#263): only the
                 # same suite on the same tree is a flake; a narrower command is a subset
                 ran = "full"
+                if how == "unit" and last_wt is not None and heal is not None:
+                    ran = "unit"
+                    with counted("retry_unit"):
+                        state, unit_abort, again = _heal_units(last_wt, heal)
+                    if state == "aborted":
+                        # the repeat rebuilds the tree and runs the whole suite (#490, as `--retry`)
+                        last_abort, ran = unit_abort, "full"
+                        state, merged, branch = abort_rule(aboard, state, aboard, branch, kind="retry_unit")
+                        aboard = merged
+                    elif state == "red" and not again:
+                        # code review B1: a re-run that proved nothing is no verdict on the tree —
+                        # the retry it replaced runs (the first run's markers are back)
+                        how, why = retry_plan(red_in, retry)
+                        if how != "full" and _changed_by_run(last_wt):
+                            how, why = "full", "the re-run changed the worktree — rebuild and run the whole suite"
+                        log(f"narrowed re-run proved nothing — retry: {how} — {why}")
+                        ran = "full"
+                    elif state == "red":
+                        log("a retried test failed again on the identical tree — a deterministic red")
                 if how == "gates" and last_wt is not None:
                     ran = "gates"
                     # the same tree, no judge before it: its own check point (v2.98 B1)
@@ -3377,6 +3508,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                             aboard = merged
                             if state != "green":
                                 ran = "full"
+                elif how == "unit":
+                    pass  # ran above
                 elif how == "failed" and last_wt is not None:
                     ran = "retry"
                     with counted("retry_failed"):
@@ -3404,13 +3537,21 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 searching = ""
                 if state == "green":
                     _end_round(measure, "gate-flaky" if ran == "gates" else "flaky")
-                    if ran == "retry":
+                    if ran == "unit":
+                        print(f"train: FLAKY — {', '.join(heal.red)} red, then green when re-run on the "
+                              f"identical tree ({', '.join(heal.retried)}); "
+                              f"merging (see {logfile}; {_load()})", file=sys.stderr)
+                        log("red, then the red units green on the identical tree — flaky tests, merging")
+                    elif ran == "retry":
                         # the suite ran whole on this tree and the retry re-ran what failed, green:
                         # certified only when every stage of the scope has a green marker now — a
                         # stage the first run never reached is no pass the retry made (#265, refute)
-                        if _every_stage_green(last_wt):
+                        started, clean = suite_started.get(last_wt, (None, False))
+                        if clean and started is not None and _every_stage_green(last_wt) \
+                                and certificate.healed_complete(last_wt, started):
                             _certify_merge(last_wt, suite, suite_before.get(last_wt), certificate_env or [], log,
-                                           merge_scope)
+                                           merge_scope,
+                                           before_suffix=(suite_heal.get(last_wt) or {}).get("suffix"))
                         else:
                             log("retry green, but not every stage of the scope ran green on this tree — "
                                 "no merge certificate; the push runs the suite")
@@ -3980,6 +4121,7 @@ def main(argv: list[str]) -> int:
                certificate_env=cfg["certificate_env"] if cfg else [],
                merge_scope=cfg["merge_scope"] if cfg else None, suite_note=suite_note,
                red_ids=cfg["red_ids"] if cfg else None,
+               test_workers=cfg.get("test_workers") if cfg else None,
                preflight_timeout=cfg["preflight_timeout"] if cfg else testing_config.DEFAULT_PREFLIGHT_TIMEOUT,
                preboard=preboard if preboard.strip() else None,
                preboard_timeout=cfg["preboard_timeout"] if cfg else testing_config.DEFAULT_PREBOARD_TIMEOUT,

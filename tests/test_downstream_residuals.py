@@ -342,7 +342,7 @@ def test_worker_channel_names_events_and_empty_channel_keeps_the_prompt():
 def test_steward_channel_and_restart_contract_reaches_each_harness(render, tmp_path):
     root = render(tmp_path, {'project_name': 'test',
                             'harnesses': {'claude': True, 'agents_md': True, 'copilot': True}})
-    for path in ('.claude/commands/steward.md', 'AGENTS.md', '.github/copilot-instructions.md'):
+    for path in ('.claude/commands/tower.md', 'AGENTS.md', '.github/copilot-instructions.md'):
         text = (root / path).read_text()
         assert 'decision_channel' in text and 'restart' in text and 'reports' in text
 

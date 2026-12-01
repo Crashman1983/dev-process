@@ -44,6 +44,10 @@ Active optional modules — read the module doc for the area you touch:
 {% for _slug in _active %}- `docs/process/modules/{{ _slug }}.md`
 {% endfor %}{%- endif %}
 
+## Temp space
+
+Never put checkouts, worktrees or build output on a tmpfs (`/dev/shm`, a RAM `/tmp`): `mktemp -d` on disk, removed when the run ends; the steward clears leftovers with `tidy.py --tmp --yes` (`docs/process/testing.md`, Temp space).
+
 ## Steward channel
 
-When acting as steward, follow `docs/process/tower.md` (`decision_channel` via `uv run scripts/process/dispatch.py policy`, announce once on start/restart, handle worker reports, respect WIP tracks via `dispatch.py start --track`) and, with the optimization module (`modules.optimization`), `docs/process/optimization.md` (daily `optimize.py status`).
+When acting as steward, follow `docs/process/tower.md` (`decision_channel` via `uv run scripts/process/dispatch.py policy`, announce once on start/restart, handle worker reports, respect WIP tracks via `dispatch.py start --track`) and, with the optimization module (`modules.optimization`), `docs/process/optimization.md` (daily `optimize.py status`). A worker's question is decided or asked as `docs/process/tower.md` says ("A worker's decision partner"): a technical one by the steward as `DECISION <date> steward: …`, reported in two plain sentences — never an `owner` line for itself; the owner's in the owner's terms (frame in everyday language, the flow with "we are here", the consequence per option, a draft before a UI/UX question).

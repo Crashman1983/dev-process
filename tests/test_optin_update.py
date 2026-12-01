@@ -142,3 +142,45 @@ def test_a_plain_copier_update_keeps_the_modules_the_project_has(_template_src, 
     text = (dst / ".copier-answers.yml").read_text(encoding="utf-8")
     assert text.count("\nmodules:") == 1 and text.count("\nharnesses:") == 1
     assert git("status", "--porcelain").stdout.splitlines() == [" M .copier-answers.yml"]
+
+
+def test_an_update_removes_the_shadowed_steward_command(_template_src, tmp_path):
+    # #453: the command moved from steward to tower; an update must not leave the old file
+    # behind, or the project keeps a command Claude Code refuses to load and an overlay
+    # anchored on it stays silently green
+    import shutil
+    import subprocess
+
+    import copier
+    repo = tmp_path / "tpl"
+    shutil.copytree(_template_src, repo)
+    claude = repo / "template" / "{% if harnesses.claude %}.claude{% endif %}" / "commands"
+    agents = repo / "template" / "{% if harnesses.antigravity or 'antigravity' in harness %}.agents{% endif %}" / "skills"
+    run = lambda *a: subprocess.run(["git", "-C", str(repo), "-c", "user.name=t",  # noqa: E731
+                                     "-c", "user.email=t@t", *a], check=True, capture_output=True)
+    (claude / "tower.md").rename(claude / "steward.md")
+    (agents / "tower").rename(agents / "steward")
+    run("init", "-q", "-b", "main")
+    run("add", "-A")
+    run("commit", "-qm", "a")
+    run("tag", "v9.0.0")
+    (claude / "steward.md").rename(claude / "tower.md")
+    (agents / "steward").rename(agents / "tower")
+    run("add", "-A")
+    run("commit", "-qm", "b")
+    run("tag", "v9.0.1")
+    dst = tmp_path / "proj"
+    copier.run_copy(str(repo), str(dst), vcs_ref="v9.0.0", defaults=True, unsafe=True, quiet=True,
+                    data={"project_name": "d", "harness": "claude+antigravity"})
+    assert (dst / ".claude/commands/steward.md").is_file()
+    git = lambda *a: subprocess.run(["git", "-C", str(dst), "-c", "user.name=t",  # noqa: E731
+                                     "-c", "user.email=t@t", *a], check=True, capture_output=True)
+    git("init", "-q", "-b", "main")
+    git("add", "-A")
+    git("commit", "-qm", "init")
+    copier.run_update(str(dst), vcs_ref="v9.0.1", defaults=True, unsafe=True, quiet=True,
+                      overwrite=True, conflict="inline")
+    assert (dst / ".claude/commands/tower.md").is_file()
+    assert (dst / ".agents/skills/tower/SKILL.md").is_file()
+    assert not (dst / ".claude/commands/steward.md").exists()
+    assert not (dst / ".agents/skills/steward").exists()

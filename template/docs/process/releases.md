@@ -69,7 +69,8 @@ record, not an accident.
    touched an update path or the fingerprint changed.
 5. Apply the template-update tier rules in `risk-tiers.md`: pure updates need
    gates and project tests — released gate code included — project deltas need
-   one Tier 2 review, the project's own changes to gate code retain Tier 3.
+   one Tier 2 review, the project's own changes to gate code retain Tier 3 —
+   unless the update drops such a change back to the exact new release (Tier 2).
    Use `template-update: true` on the update's plan.
    Archive it before merging; finish and the merge train use the same proof.
 

@@ -124,7 +124,20 @@ def test_canonical_process_docs_own_their_contracts(render_ro):
                   "quiet.py", "PROCESS_SUITE_ABORT"):
         assert token in testing, token
 
+    # v2.117 (#490, #493): the healing contract and "Temp space" have their owner here
+    for token in ("## Temp space", "mktemp -d", "tidy.py --tmp", "### Healing a red run", "RETRY_MAX_IDS",
+                  "test_workers", "process-flakes.jsonl", "retried", '"narrow": true', "PROCESS_HEAL_NARROW",
+                  "PROCESS_HEAL_STAGE", "pytest_heal", "post-steps do not read what its",
+                  "only steps that cannot fail the", "Never a step that can make the stage red"):
+        assert token in testing, token
+    for token in ('"unit"', "memory-host", "memory-exit"):
+        assert token in train, token
+    cert = _read(out, "scripts/process/certificate.py")
+    assert "`retried`" in cert and "`lane_suffix`" in cert  # A4: the contract in the docstring
+
     tower = _read(out, "docs/process/tower.md")
+    for token in ("leftover-tmp", "tmp-in-ram", "`flaky`"):
+        assert token in tower, token
     for token in ("track_refs", "## Minimal LAN view (`tower_ui.py`)",
                   "dispatch.py queue move", "dispatch.py queue drop",
                   "TOWER_UI_TOKEN", "--read-only", "no TLS", "--harness codex",
@@ -139,15 +152,75 @@ def test_claude_commands_stay_thin_routers(render_ro):
         "plan.md": ("docs/process/workflow.md", "docs/process/risk-tiers.md", "plan-session model:", 120),
         "execute.md": ("docs/process/workflow.md", "ROOT-CAUSE", "REPLAN", 80),
         "review.md": ("docs/process/verification-independence.md", "attest.py", "make_review_bundle.py", 80),
-        "steward.md": ("docs/process/tower.md", "docs/process/optimization.md", "dispatch.py autopilot --tidy", 120),
+        "tower.md": ("docs/process/tower.md", "docs/process/optimization.md", "dispatch.py autopilot --tidy", 120),
     }
     for name, (*tokens, max_lines) in expectations.items():
         text = _read(out, f".claude/commands/{name}")
         assert len(text.splitlines()) <= max_lines, f"{name} bloated to {len(text.splitlines())} lines"
         for tok in tokens:
             assert tok in text, f"{name} missing {tok!r}"
-    steward = _read(out, ".claude/commands/steward.md").lower()
+    steward = _read(out, ".claude/commands/tower.md").lower()
     assert "never implement" in steward and "never review" in steward and "never attest" in steward
+
+
+def test_steward_starts_as_tower_in_claude_and_antigravity(render_ro):
+    """#453: Claude Code ships a built-in /steward that shadows a project command of that
+    name (\"A custom /steward isn't loaded … rename it\"), so the steward starts as /tower."""
+    out = render_ro({"project_name": "demo", "harness": "claude+antigravity",
+                     "harnesses": {"claude": True, "agents_md": True, "copilot": True}})
+    assert not (out / ".claude/commands/steward.md").exists()
+    assert not (out / ".agents/skills/steward").exists()
+    claude = _read(out, ".claude/commands/tower.md")
+    skill = _read(out, ".agents/skills/tower/SKILL.md")
+    assert claude.startswith("# /tower") and "name: tower" in skill and "# /tower" in skill
+    assert "/loop 30m /tower" in claude
+    for text in (claude, skill):
+        # the steward.local.md fallback goes in v2.118 (#484)
+        assert "docs/process/commands/tower.local.md" in text and "steward.local.md" in text
+    for path in sorted(out.rglob("*")):
+        if path.is_file() and ".git" not in path.parts:
+            raw = path.read_bytes()
+            if b"\0" in raw:
+                continue  # binary
+            text = raw.decode("utf-8", errors="ignore")
+            assert not re.search(r"(?:^|[\s`(\"'])/steward\b", text), path
+
+
+def test_owner_questions_have_one_owner_and_keep_their_guardrails(render_ro):
+    """#475: the steward relayed a worker's jargon to the owner. tower.md owns how a worker
+    question is sorted and how the owner is asked; every steward surface points there and
+    keeps the relay guardrails v2.113.1 restored."""
+    out = render_ro({"project_name": "demo", "harness": "claude+antigravity",
+                     "harnesses": {"claude": True, "agents_md": True, "copilot": True}})
+    rule = " ".join(_read(out, "docs/process/tower.md").split())
+    for token in ("DECISION <date> steward:", "at most two plain sentences", "how, not what",
+                  "never writes an `owner` line", "attest.py --exception", "`--over-wip`",
+                  "everyday language", '"we are here"', "consequence the owner would feel",
+                  "no formula, internal ID or term left untranslated", "a visible draft",
+                  "destructive", "taste (UI/UX)", "a goal or a priority beyond the existing rules",
+                  "product or compatibility promises", "costs or risks the owner carries",
+                  "(round cap, review waiver)", "widening the mandate, floors, budgets, a release",
+                  "the owner may overrule", "the recommendation first"):
+        assert token in rule, token
+    assert "what only the owner can answer" not in rule
+    surfaces = {".claude/commands/tower.md": ("(Recommended)", 'bare "worker blocked"', "batching up to 4",
+                                                "never edit a live worker's plan silently", "`preview`"),
+                ".agents/skills/tower/SKILL.md": ("(Recommended)", 'bare "worker blocked"', "batching up to 4",
+                                                    "without silently editing a live worker's plan"),
+                "AGENTS.md": (), ".github/copilot-instructions.md": ()}
+    for rel, guards in surfaces.items():
+        text = " ".join(_read(out, rel).split())
+        assert "A worker's decision partner" in text and "DECISION <date> steward:" in text, rel
+        assert "everyday language" in text and "never" in text and "`owner` line for" in text, rel
+        for g in guards:
+            assert g.lower() in text.lower(), (rel, g)
+    # the second text that won over tower.md in #475 must not come back elsewhere
+    for rel in ("scripts/process/dispatch.py", "scripts/process/tower.py",
+                ".claude/commands/plan.md", ".claude/commands/execute.md"):
+        text = _read(out, rel)
+        assert "product principle" not in text and "owner decisions" not in text, rel
+        assert "relays it to the owner" not in text and "owner questions" not in text, rel
+    assert "A worker's decision partner" in _read(out, "scripts/process/dispatch.py")
 
 
 def test_failure_catalog_pointers_pass_doc_drift(render_ro):

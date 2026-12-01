@@ -184,8 +184,9 @@ the scripts; three steps switch it on:
    resulting `.claude/settings.json`. After every compaction or resume, the
    hook re-injects the kernel, the mandatory rules and the active plan's
    decisions; `--check` reports whether it is installed.
-3. **Start the steward.** In a session on the main clone, run the `steward`
-   command (Claude Code; with another harness, the same scripts work by hand). It reads the situation table (`python3 scripts/process/tower.py`),
+3. **Start the steward.** In a session on the main clone, run the `/tower`
+   command — the steward role (Claude Code and Antigravity; Claude Code's own
+   `/steward` is an unrelated built-in; with another harness, the same scripts work by hand). It reads the situation table (`python3 scripts/process/tower.py`),
    starts workers (`python3 scripts/process/dispatch.py start --issue N --phase
    plan|execute|review [--track <name>]`; `--track` is required on the first
    start once the mandate sets `steering.tracks`), relays questions, and merges finished branches as a

@@ -42,6 +42,7 @@ import check_review as _review  # noqa: E402
 import dispatch as _dispatch  # noqa: E402
 import process_git  # noqa: E402
 import tower as _tower  # noqa: E402
+from process_context import _scope  # noqa: E402
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -61,7 +62,10 @@ SOCKET_TIMEOUT_SECONDS = 10.0
 # socket timeout counts per read, so a byte every few seconds held a slot for ever
 REQUEST_READ_DEADLINE_SECONDS = 15.0
 # one client cannot hold every slot (a browser opens about six)
-MAX_CONNECTIONS_PER_CLIENT = 8
+MAX_CONNECTIONS_PER_CLIENT = 8  # plus one reserve connection, for POST /api/auth/check only
+COLD_RETRY_AFTER_SECONDS = 2
+ACTION_WAIT_SECONDS = 30.0  # a state request after an action waits this long for the build after it
+SLOW_SECTIONS_SECONDS = 60.0  # lanes, local/Codex/source findings refresh on this clock
 AUTH_WINDOW_SECONDS = 60.0
 AUTH_MAX_FAILURES = 10
 AUTH_MAX_TRACKED_CLIENTS = 256
@@ -77,10 +81,18 @@ _FAILED_KINDS = frozenset({
     "failed", "dead-worker", "session-defect", "codex-handoff-failed", "handover-failed",
 })
 _STALE_KINDS = frozenset({"stale", "stale-worker"})
+# kinds the row's status or `waits_on` speaks for; any other high or medium
+# finding stays in Needs attention beside the row (code review R2, refute 1)
+_ROW_KINDS = _FAILED_KINDS | _STALE_KINDS | frozenset({
+    "blocked", "train-hold", "permission-prompt", "prompt", "question", "waiting-for-input", "question-unrouted"})
+# findings whose text quotes the worker's screen — log content, kept behind the token
+_SCREEN_KINDS = frozenset({"permission-prompt", "prompt", "question-unrouted"})
+LEFTOVER_HOURS = 6
 
 _URGENCY = {
     "prompt": 0,
     "failed": 1,
+    "ended": 1,
     "blocked": 2,
     "stale": 3,
     "running": 4,
@@ -350,11 +362,68 @@ def _extract_tasks_from_file(wroot_resolved: Path, rel: str) -> list[dict[str, A
     return tasks
 
 
-def _worktree_plans_and_tasks(wt_path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    if not wt_path.is_dir():
-        return [], []
+def _worktree_plans_and_tasks(
+    wt_path: Path, branch: str | None, changed: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int | None]:
+    """The worktree's own plans and their tasks. The `_scope` rule decides
+    first; only when it resolves neither an issue nor a spec leaf do the plans
+    the branch itself changes count (`changed`, `tower.describe_worktree`'s
+    `plans_changed`, v2.117 #492)."""
+    if not branch or branch in ("detached", "?") or not wt_path.is_dir():
+        return [], [], None
     wroot_resolved = wt_path.resolve()
-    plans = _tower.plans(wt_path)
+    spec_issues: dict[str, int | None] = {}
+    specs = wt_path / _tower.SPECS_DIR
+    try:
+        spec_dirs = sorted(specs.iterdir())
+    except OSError:
+        spec_dirs = []
+    for fdir in spec_dirs:
+        if not fdir.is_dir():
+            continue
+        try:
+            # Keep spec metadata inside the same containment boundary as plan tasks.
+            fdir.resolve().relative_to(wroot_resolved)
+        except (OSError, ValueError):
+            continue
+        spec_issues[fdir.name] = None
+        # Match spec_dir_issue: the first declaration decides, even if invalid.
+        for name in ("spec.md", "plan.md"):
+            text = _tower._read_contained_plan(fdir / name, wroot_resolved)
+            match = _review.ISSUE_DECL.search(text) if text is not None else None
+            if match:
+                numbers = _review.declared_issue_numbers(match.group(0))
+                spec_issues[fdir.name] = numbers[0] if numbers else None
+                break
+    scope, spec_leaf = _scope(None, branch, spec_issues)
+    scope_issue = scope["issue"]
+    if scope_issue is None and spec_leaf is None:
+        if not changed:
+            return [], [], None
+        own = {Path(str(c).replace("\\", "/")).as_posix() for c in changed}
+        plans = [p for p in _tower.plans(wt_path)
+                 if Path(str(p.get("path") or "").replace("\\", "/")).as_posix() in own]
+        return (*_plan_tasks(wroot_resolved, plans), None) if plans else ([], [], None)
+    plans = []
+    for p in _tower.plans(wt_path):
+        rel = Path(str(p.get("path") or "").replace("\\", "/"))
+        if rel.parts[:1] == (_tower.SPECS_DIR,) and len(rel.parts) == 3:
+            owned = rel.parts[1] == spec_leaf or (
+                scope_issue is not None and spec_issues.get(rel.parts[1]) == scope_issue)
+        elif rel.parent.as_posix() == _tower.PLANS_ACTIVE and not rel.name.startswith("design-"):
+            text = _tower._read_contained_plan(wt_path / rel, wroot_resolved)
+            owned = (scope_issue is not None and text is not None
+                     and scope_issue in _review.declared_issue_numbers(text))
+        else:
+            owned = False
+        if owned:
+            plans.append(p)
+    plans, tasks = _plan_tasks(wroot_resolved, plans)
+    return plans, tasks, scope_issue
+
+
+def _plan_tasks(wroot_resolved: Path, plans: list[dict[str, Any]],
+                ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     tasks: list[dict[str, Any]] = []
     seen_files: set[str] = set()
     for p in plans:
@@ -391,6 +460,9 @@ def _issue_int(value: object) -> int | None:
 
 
 def _finding_matches_branch(finding: dict[str, Any], branch: str) -> bool:
+    owner = finding.get("branch")
+    if isinstance(owner, str) and owner:
+        return owner == branch  # the field decides; the text is only the fallback
     what = str(finding.get("what") or "").strip()
     if not what or not branch:
         return False
@@ -421,14 +493,115 @@ def _report_note(rec: dict[str, Any] | None) -> str:
     return ""
 
 
+def _epoch_of(rec: dict[str, Any] | None, key: str = "epoch") -> int | None:
+    val = (rec or {}).get(key)
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0:
+        return None
+    return int(val)
+
+
+def _ago(rec: dict[str, Any] | None) -> str:
+    mins = (rec or {}).get("minutes_ago")
+    return f" {mins} min ago" if isinstance(mins, int) and not isinstance(mins, bool) else ""
+
+
 def _derive_status(session: dict[str, Any] | None, report: dict[str, Any] | None,
                    branch_findings: list[dict[str, Any]], hold: dict[str, Any] | None,
-                   *, redact_screen: bool = False) -> tuple[str, str]:
-    if session and session.get("prompt"):
-        msg = "Waiting at prompt (unlock to view details)" if redact_screen else str(session["prompt"])
-        return "prompt", msg
-    rep_state = (report or {}).get("state") or (session or {}).get("report_state")
+                   *, redact_screen: bool = False,
+                   procs: list[dict[str, Any]] | None = None) -> tuple[str, str]:
+    """One rule (v2.117, #492): the newer word wins against the session start.
+
+    Only the start of the current dispatched session (`started`) outranks a
+    report or a hold; a busy process lifts `idle` to `running` on a row
+    without a record and nothing else. `session` is the `tower.sessions()`
+    entry (present exactly when the row has a record), `report` the branch's
+    latest report of any run, `hold` its effective train hold. Screen text
+    reaches the note only when `redact_screen` is false."""
+    sess = session or {}
+    alive = bool(sess.get("alive"))
+    remote = sess.get("state") == "remote"
+    started = _epoch_of(sess, "started")
+    rep_state = (report or {}).get("state")
     rep_msg = _report_note(report)
+
+    def newer(rec: dict[str, Any] | None) -> bool:
+        # an unknown time is read as newer: the waiting side, never `running`
+        e = _epoch_of(rec)
+        return started is None or e is None or e >= started
+
+    # 1. a permission prompt — only while the run is alive and local
+    if alive and not remote and sess.get("prompt"):
+        target = sess.get("prompt_target")
+        mins = sess.get("prompt_minutes")
+        msg = "needs permission" + (f": {target}" if target else "")
+        msg += f" for {mins} min" if isinstance(mins, int) and not isinstance(mins, bool) else ""
+        if redact_screen:
+            return "prompt", msg + " (unlock to view the prompt)"
+        return "prompt", f"{msg} — {sess['prompt']}"
+    # 2. untimed defects of the current record
+    defect = next((f for f in branch_findings
+                   if f.get("kind") in _FAILED_KINDS - {"failed", "dead-worker"}), None)
+    if defect is not None:
+        return "failed", str(defect.get("because") or defect.get("what") or "Worker failed")
+
+    if session is not None:
+        # the current run's own word (`dispatch.session_report`), or the branch's
+        # latest report when it is not older than the run
+        cur = sess.get("report_state")
+        cur_note = str(sess.get("report_note") or "")
+        # a branch report newer than the session's own word supersedes it: a remote
+        # host's `failed` after the local `started` (code review R1 #4)
+        cur_epoch, rep_epoch = _epoch_of(sess, "report_epoch"), _epoch_of(report)
+        if report is not None and rep_state and newer(report) and (
+                not cur or cur_epoch is None or rep_epoch is None or rep_epoch > cur_epoch):
+            cur, cur_note = rep_state, rep_msg
+        history = ""
+        if report is not None and rep_state and not newer(report):
+            history = f"last report: {rep_state}{_ago(report)}, previous run" + (f" — {rep_msg}" if rep_msg else "")
+        if alive or remote:
+            # 3. a word newer than the session start
+            if cur in ("failed", "blocked"):
+                return cur, cur_note or ("Worker reported failed" if cur == "failed" else "Blocked — awaiting decision")
+            if hold and newer(hold):
+                return "blocked", _report_note(hold) or "Held by merge train"
+            # 4. the live session runs; older words are history
+            if remote:
+                base = str(sess.get("where") or "Running remotely")
+            elif redact_screen:
+                base = "Running (unlock to view live output)"
+            else:
+                base = str(sess.get("last_output") or "")
+            earlier = [h for h in (history and f"earlier: {history}",
+                                   hold and "earlier: held by merge train") if h]
+            stale = next((f for f in branch_findings if f.get("kind") in _STALE_KINDS), None)
+            if stale is not None:
+                earlier.append(f"quiet: {stale.get('because') or 'no output'}")
+            return "running", " · ".join([base, *earlier]) if earlier else base
+        # 5. no live session
+        if cur == "failed":
+            return "failed", cur_note or "Worker reported failed"
+        state = sess.get("state")
+        gone = state in ("dead", "gone") or (state == "unknown" and sess.get("outcome") == "unknown")
+        terminal = cur in ("done", "failed", "review-pass", "pushed", "idle")
+        if gone and not terminal and sess.get("phase_over") is not True:
+            why = "ended without a report" if not cur else f"ended after reporting {cur}"
+            return "ended", why + (f" · {history}" if history else "")
+        if cur == "blocked":
+            return "blocked", cur_note or "Blocked — awaiting decision"
+        if hold:
+            return "blocked", _report_note(hold) or "Held by merge train"
+        stale = next((f for f in branch_findings if f.get("kind") in _STALE_KINDS), None)
+        if stale is not None:
+            return "stale", str(stale.get("because") or "Worker appears stale")
+        if cur == "review-pass":
+            return "review-pass", cur_note or "Review passed"
+        if state == "unknown" and not gone:
+            return "idle", "liveness unknown (tmux unavailable)"
+        if cur == "done":
+            return "idle", "done" + (f" — {cur_note}" if cur_note else "")
+        return "idle", cur_note or history
+
+    # no record: the branch's latest word, findings, then processes
     if rep_state == "failed":
         return "failed", rep_msg or "Worker reported failed"
     failed_finding = next((f for f in branch_findings if f.get("kind") in _FAILED_KINDS), None)
@@ -441,15 +614,64 @@ def _derive_status(session: dict[str, Any] | None, report: dict[str, Any] | None
     stale_finding = next((f for f in branch_findings if f.get("kind") in _STALE_KINDS), None)
     if stale_finding is not None:
         return "stale", str(stale_finding.get("because") or "Worker appears stale")
-    if session and session.get("alive"):
-        if redact_screen:
-            return "running", "Running (unlock to view live output)"
-        return "running", str(session.get("last_output") or "")
     if rep_state == "review-pass":
         return "review-pass", rep_msg or "Review passed"
-    if session and session.get("state") == "remote":
-        return "running", str(session.get("where") or "Running remotely")
+    busy = [p.get("label") for p in (procs or []) if p.get("busy") and p.get("label")]
+    if busy:
+        return "running", "busy: " + ", ".join(dict.fromkeys(str(b) for b in busy))
     return "idle", rep_msg
+
+
+_STEWARD_KINDS = ("question", "waiting-for-input", "question-unrouted")
+
+
+def _waits_on(status: str, note: str, findings: list[dict[str, Any]], hold: dict[str, Any] | None,
+              questions: list[dict[str, Any]]) -> tuple[str | None, str]:
+    """Who the row waits on, highest first (R1 B5): `permission`, `steward`,
+    `train`, None — with the text that says why. `findings` are the row's
+    findings as the viewer may see them (already redacted)."""
+    if status == "prompt":
+        return "permission", note
+    if status in ("failed", "ended", "blocked"):
+        return "steward", note
+    if questions:
+        q = questions[0]
+        return "steward", f"DECISION NEEDED: {q.get('question') or ''}".strip()
+    for kind in _STEWARD_KINDS:
+        f = next((f for f in findings if f.get("kind") == kind), None)
+        if f is not None:
+            return "steward", str(f.get("what") or f.get("because") or kind)
+    if hold:
+        return "train", _report_note(hold) or "held by merge train"
+    if status == "review-pass":
+        return "train", note or "review passed — waits for the train"
+    return None, ""
+
+
+def _last_sign_minutes(wt: dict[str, Any], rep: dict[str, Any] | None) -> int | None:
+    """Minutes since the newest sign of the row: commit or report. None when
+    neither is known — an unknown age is never a leftover."""
+    signs = [v for v in (wt.get("minutes_since_commit"), (rep or {}).get("minutes_ago"))
+             if isinstance(v, int) and not isinstance(v, bool)]
+    return min(signs) if signs else None
+
+
+def _redact_finding(f: dict[str, Any], redact_screen: bool) -> dict[str, Any]:
+    if redact_screen and f.get("kind") in _SCREEN_KINDS:
+        return {**f, "what": f"{f.get('branch') or 'a worker'}: worker screen output redacted "
+                            "(unlock to view details)"}
+    return f
+
+
+def _scrub(text: str, wt_paths: list[str]) -> str:
+    """A worktree's absolute path shows as `<wt>`, `$HOME` as `~` (R1 B1)."""
+    for p in sorted(wt_paths, key=len, reverse=True):
+        if p and p in text:
+            text = text.replace(p, "<wt>")
+    home = os.path.expanduser("~")
+    if home and home != "/" and home in text:
+        text = text.replace(home, "~")
+    return text
 
 
 def _sanitize_tower_table(table: dict[str, Any], *, redact_screen: bool = False) -> dict[str, Any]:
@@ -467,12 +689,25 @@ def _sanitize_tower_table(table: dict[str, Any], *, redact_screen: bool = False)
     for f in (table.get("findings") or []):
         kind = f.get("kind")
         what = f.get("what")
-        if redact_screen and kind in ("permission-prompt", "prompt", "question-unrouted"):
+        if redact_screen and kind in _SCREEN_KINDS:
             what = "Worker screen output redacted (unlock to view details)"
-        findings.append({
-            "kind": kind, "severity": f.get("severity"),
-            "what": what, "because": f.get("because"),
-        })
+        item = {"kind": kind, "severity": f.get("severity"), "what": what, "because": f.get("because")}
+        # structured hook fields (v2.117): visible to every viewer
+        if isinstance(f.get("branch"), str):
+            item["branch"] = f["branch"]
+        if isinstance(f.get("source"), str):
+            item["source"] = f["source"]
+        if isinstance(f.get("plan"), str):
+            item["plan"] = f["plan"]
+        if isinstance(f.get("age_seconds"), (int, float)) and not isinstance(f.get("age_seconds"), bool):
+            item["age_seconds"] = int(f["age_seconds"])
+        if isinstance(f.get("paths"), list):
+            item["paths"] = [str(p)[:300] for p in f["paths"][:20]]
+        for key, typ in (("bytes", int), ("ram", bool), ("test_id", str), ("complete", bool)):
+            val = f.get(key)
+            if isinstance(val, typ) and (typ is bool or not isinstance(val, bool)):
+                item[key] = val[:300] if isinstance(val, str) else val
+        findings.append(item)
     questions = [
         {"plan": q.get("plan"), "branch": q.get("branch"), "issue": q.get("issue"),
          "date": q.get("date"), "who": q.get("who"), "question": q.get("question"),
@@ -513,9 +748,10 @@ def _apply_remote_preserve(table: dict[str, Any], preserved: dict[str, Any] | No
             local_keys.add(rk)
     table["reports"] = local_reports
     local_qs = list(table.get("questions") or [])
-    seen_q = {(q.get("plan"), q.get("date"), q.get("question")) for q in local_qs}
+    # the branch is part of the key, as in `tower.questions` (code review R2 N2)
+    seen_q = {(q.get("plan"), q.get("date"), q.get("question"), q.get("branch")) for q in local_qs}
     for q in preserved.get("remote_questions") or []:
-        qk = (q.get("plan"), q.get("date"), q.get("question"))
+        qk = (q.get("plan"), q.get("date"), q.get("question"), q.get("branch"))
         if qk not in seen_q:
             local_qs.append(q)
             seen_q.add(qk)
@@ -567,32 +803,53 @@ def _extract_remote_preserve(table: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def build_table(root: Path, *, remote: bool = False, slow: bool = True) -> dict[str, Any]:
+    """The tower table both views are made from (one build, two views)."""
+    stale_m = _tower.resolve_stale_minutes(root)
+    prompt_m = _tower.resolve_prompt_minutes(root)
+    if slow:
+        return _tower.build(root, stale_minutes=stale_m, prompt_minutes=prompt_m, remote=remote)
+    return _tower.build(root, stale_minutes=stale_m, prompt_minutes=prompt_m, remote=remote, slow=False)
+
+
+def _row_processes(procs: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    return [{"label": str(p.get("label") or "?")[:80], "unit": bool(p.get("unit")), "busy": bool(p.get("busy"))}
+            for p in (procs or [])][:12]
+
+
 def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
                    auth_all: bool = False, needs_token: bool = True,
                    is_loopback: bool = True, redact_screen: bool = False,
                    preserved_remote: dict[str, Any] | None = None,
-                   remote_out: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Assemble sanitized JSON state for GET /api/state from tower.py + dispatch.py."""
-    stale_m = _tower.resolve_stale_minutes(root)
-    prompt_m = _tower.resolve_prompt_minutes(root)
-    table = _tower.build(root, stale_minutes=stale_m, prompt_minutes=prompt_m, remote=remote)
-    if remote:
-        if remote_out is not None:
-            remote_out.clear()
-            remote_out.update(_extract_remote_preserve(table))
-    elif preserved_remote:
-        _apply_remote_preserve(table, preserved_remote)
+                   remote_out: dict[str, Any] | None = None,
+                   table: dict[str, Any] | None = None,
+                   memo: dict[Any, Any] | None = None) -> dict[str, Any]:
+    """Assemble sanitized JSON state for GET /api/state from tower.py + dispatch.py.
+
+    With `table`, the view is made from that prebuilt table (the server builds
+    once and makes both views); without it, the table is built here."""
+    if table is None:
+        table = build_table(root, remote=remote)
+        if remote:
+            if remote_out is not None:
+                remote_out.clear()
+                remote_out.update(_extract_remote_preserve(table))
+        elif preserved_remote:
+            _apply_remote_preserve(table, preserved_remote)
 
     queue = _dispatch.queue_load(root, read_only=True)
     raw_records = {r["branch"]: r for r in _dispatch.records(root) if isinstance(r.get("branch"), str)}
 
     integration_ref = table.get("integration_ref") or ""
     integration_branch = integration_ref.removeprefix("origin/") if integration_ref else ""
+    wt_paths = [str(w.get("path")) for w in (table.get("worktrees") or []) if w.get("path")] + [str(root)]
 
     sessions_by_branch: dict[str, dict[str, Any]] = {}
     for s in table.get("sessions") or []:
         b = s.get("branch")
         if isinstance(b, str) and b:
+            if redact_screen:  # screen text never reaches a locked view, by construction
+                s = {**s, "last_output": "", "prompt": "redacted" if s.get("prompt") else None}
             sessions_by_branch[b] = s
 
     # tower.py / report.py key reports and holds by `worker` (newest-first); preserve newest via setdefault
@@ -608,10 +865,89 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
         if isinstance(b, str) and b:
             holds_by_branch.setdefault(b, h)
 
-    all_findings = list(table.get("findings") or [])
+    all_findings = [_redact_finding(f, redact_screen) for f in (table.get("findings") or [])]
+    all_questions = list(table.get("questions") or [])
+    matched: set[int] = set()
     items: list[dict[str, Any]] = []
     seen_branches: set[str] = set()
     detached_idx = 0
+
+    def row(*, key: str, branch: str, is_detached: bool, wt: dict[str, Any], sess: dict[str, Any] | None,
+            wt_plans: list[dict[str, Any]], tasks: list[dict[str, Any]], scope_issue: int | None,
+            ) -> dict[str, Any] | None:
+        rep = None if is_detached else reports_by_branch.get(branch)
+        hold = None if is_detached else holds_by_branch.get(branch)
+        raw_rec = None if is_detached else raw_records.get(branch)
+        procs = wt.get("processes") or []
+        b_idx = [] if is_detached else [i for i, f in enumerate(all_findings) if _finding_matches_branch(f, branch)]
+        b_findings = [all_findings[i] for i in b_idx]
+        status, note = _derive_status(sess, rep, b_findings, hold, redact_screen=redact_screen, procs=procs)
+        busy = any(p.get("busy") for p in procs)
+        # Omit the integration branch unless it holds a session, plan, non-done report or busy process
+        if (not is_detached and integration_branch and branch == integration_branch
+                and sess is None and not wt_plans and not busy
+                and (rep is None or rep.get("state") in ("done", "idle"))):
+            return None
+        matched.update(i for i in b_idx if all_findings[i].get("kind") in _ROW_KINDS
+                       or all_findings[i].get("severity") not in ("high", "medium"))
+        plan_paths = [p["path"] for p in wt_plans if p.get("path")]
+        # `tower.questions` owns the attribution: a question tagged with this branch is
+        # this row's, whatever the plan attribution says (code review R3 N2)
+        own_qs = [q for q in all_questions if not q.get("remote") and not is_detached
+                  and (q.get("branch") == branch or (q.get("branch") is None and q.get("plan") in plan_paths))]
+        waits_on, waits_text = _waits_on(status, note, b_findings, hold, own_qs)
+        first_plan = wt_plans[0] if wt_plans else {}
+        issue = (_issue_int((sess or {}).get("issue"))
+                 or (scope_issue if wt_plans else None)
+                 or _issue_int(first_plan.get("issue"))
+                 or _issue_int((rep or {}).get("issue")))
+        is_worker = sess is not None or raw_rec is not None or status in {
+            "prompt", "failed", "blocked", "review-pass", "running", "stale", "ended"}
+        quiet = _last_sign_minutes(wt, rep)
+        leftover = (not is_worker and status == "idle" and not busy and quiet is not None
+                    and quiet >= LEFTOVER_HOURS * 60
+                    and not any(f.get("severity") in ("high", "medium") for f in b_findings))
+        group = "worker" if is_worker else "leftover" if leftover else "worktree"
+        section = ("waiting" if waits_on else "working" if status == "running"
+                   else "leftover" if leftover else "idle")
+        return {
+            "key": key,
+            "group": group,
+            "section": section,
+            "branch": branch,
+            "detached": is_detached,
+            "issue": issue,
+            "tier": first_plan.get("tier"),
+            "phase": (sess or {}).get("phase") or (rep or {}).get("phase") or "",
+            "model": (sess or {}).get("model") or "",
+            "status": status,
+            "urgency": _URGENCY.get(status, 6),
+            "note": _scrub(note, wt_paths)[:400],
+            "waits_on": waits_on,
+            "waits_on_text": _scrub(waits_text, wt_paths)[:400],
+            "train": bool(hold),
+            "quiet_minutes": (sess or {}).get("minutes_since_output") if sess else None,
+            "prompt_target": _scrub(str((sess or {}).get("prompt_target") or ""), wt_paths)[:400] or None,
+            "processes": _row_processes(procs),
+            "ahead": wt.get("ahead"),
+            "behind": wt.get("behind"),
+            "dirty": bool(wt.get("dirty")),
+            "minutes_since_commit": wt.get("minutes_since_commit") if wt else (sess or {}).get("minutes_since_output"),
+            "session_alive": bool((sess or {}).get("alive")),
+            "session_state": (sess or {}).get("state"),
+            "has_record": raw_rec is not None,
+            "can_say": bool(raw_rec and raw_rec.get("tmux_window") and (sess or {}).get("alive")),
+            "can_stop": raw_rec is not None,
+            "can_handoff": bool(raw_rec and raw_rec.get("harness") == "codex" and raw_rec.get("phase") == "review"),
+            "tasks": tasks,
+            "tasks_done": sum(1 for t in tasks if t["done"]),
+            "tasks_total": len(tasks),
+            "plan_paths": plan_paths,
+            "questions": [{"plan": q.get("plan"), "date": q.get("date"), "who": q.get("who"),
+                           "question": q.get("question")} for q in own_qs],
+            "findings": [{"kind": f.get("kind"), "severity": f.get("severity"),
+                          "because": f.get("because")} for f in b_findings],
+        }
 
     for wt in table.get("worktrees") or []:
         raw_branch = wt.get("branch") or ""
@@ -624,101 +960,51 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
             branch = raw_branch
             key = branch
             seen_branches.add(branch)
-
         sess = None if is_detached else sessions_by_branch.get(branch)
-        rep = None if is_detached else reports_by_branch.get(branch)
-        hold = None if is_detached else holds_by_branch.get(branch)
-        raw_rec = None if is_detached else raw_records.get(branch)
-
         wt_path = Path(wt["path"]) if wt.get("path") and not wt.get("missing") else None
-        wt_plans, tasks = _worktree_plans_and_tasks(wt_path) if wt_path else ([], [])
-
-        # Omit the integration branch unless it actively holds a session, plan, or non-done report
-        if (not is_detached and integration_branch and branch == integration_branch
-                and sess is None and not wt_plans
-                and (rep is None or rep.get("state") in ("done", "idle"))):
-            continue
-
-        b_findings = [] if is_detached else [f for f in all_findings if _finding_matches_branch(f, branch)]
-        status, note = _derive_status(sess, rep, b_findings, hold, redact_screen=redact_screen)
-        first_plan = wt_plans[0] if wt_plans else {}
-        issue = _issue_int((sess or {}).get("issue")) or _issue_int(first_plan.get("issue")) or _issue_int((rep or {}).get("issue"))
-        tier = first_plan.get("tier")
-        phase = (sess or {}).get("phase") or (rep or {}).get("phase") or ""
-        model = (sess or {}).get("model") or ""
-        can_handoff = bool(raw_rec and raw_rec.get("harness") == "codex" and raw_rec.get("phase") == "review")
-        can_say = bool(raw_rec and raw_rec.get("tmux_window") and (sess or {}).get("alive"))
-        can_stop = raw_rec is not None
-
-        items.append({
-            "key": key,
-            "branch": branch,
-            "detached": is_detached,
-            "issue": issue,
-            "tier": tier,
-            "phase": phase,
-            "model": model,
-            "status": status,
-            "urgency": _URGENCY.get(status, 6),
-            "note": note[:400],
-            "ahead": wt.get("ahead"),
-            "behind": wt.get("behind"),
-            "dirty": bool(wt.get("dirty")),
-            "minutes_since_commit": wt.get("minutes_since_commit"),
-            "session_alive": bool((sess or {}).get("alive")),
-            "session_state": (sess or {}).get("state"),
-            "has_record": raw_rec is not None,
-            "can_say": can_say,
-            "can_stop": can_stop,
-            "can_handoff": can_handoff,
-            "tasks": tasks,
-            "tasks_done": sum(1 for t in tasks if t["done"]),
-            "tasks_total": len(tasks),
-            "plan_paths": [p["path"] for p in wt_plans if p.get("path")],
-            "findings": [{"kind": f.get("kind"), "severity": f.get("severity"),
-                          "because": f.get("because")} for f in b_findings],
-        })
+        # both views of one table share the plan reading (`memo`, one per build)
+        mkey = (str(wt_path), None if is_detached else branch, tuple(wt.get("plans_changed") or ()))
+        if memo is not None and mkey in memo:
+            wt_plans, tasks, scope_issue = memo[mkey]
+        else:
+            wt_plans, tasks, scope_issue = (
+                _worktree_plans_and_tasks(wt_path, None if is_detached else branch, wt.get("plans_changed"))
+                if wt_path else ([], [], None)
+            )
+            if memo is not None:
+                memo[mkey] = (wt_plans, tasks, scope_issue)
+        it = row(key=key, branch=branch, is_detached=is_detached, wt=wt, sess=sess,
+                 wt_plans=wt_plans, tasks=tasks, scope_issue=scope_issue)
+        if it is not None:
+            items.append(it)
 
     # Include remote or non-worktree dispatched sessions
     for branch, sess in sessions_by_branch.items():
         if branch in seen_branches:
             continue
-        rep = reports_by_branch.get(branch)
-        hold = holds_by_branch.get(branch)
-        raw_rec = raw_records.get(branch)
-        b_findings = [f for f in all_findings if _finding_matches_branch(f, branch)]
-        status, note = _derive_status(sess, rep, b_findings, hold, redact_screen=redact_screen)
-        items.append({
-            "key": branch,
-            "branch": branch,
-            "detached": False,
-            "issue": _issue_int(sess.get("issue")) or _issue_int((rep or {}).get("issue")),
-            "tier": None,
-            "phase": sess.get("phase") or "",
-            "model": sess.get("model") or "",
-            "status": status,
-            "urgency": _URGENCY.get(status, 6),
-            "note": note[:400],
-            "ahead": None,
-            "behind": None,
-            "dirty": False,
-            "minutes_since_commit": sess.get("minutes_since_output"),
-            "session_alive": bool(sess.get("alive")),
-            "session_state": sess.get("state"),
-            "has_record": raw_rec is not None,
-            "can_say": bool(raw_rec and raw_rec.get("tmux_window") and sess.get("alive")),
-            "can_stop": raw_rec is not None,
-            "can_handoff": bool(raw_rec and raw_rec.get("harness") == "codex" and raw_rec.get("phase") == "review"),
-            "tasks": [],
-            "tasks_done": 0,
-            "tasks_total": 0,
-            "plan_paths": [],
-            "findings": [{"kind": f.get("kind"), "severity": f.get("severity"),
-                          "because": f.get("because")} for f in b_findings],
-        })
+        it = row(key=branch, branch=branch, is_detached=False, wt={}, sess=sess,
+                 wt_plans=[], tasks=[], scope_issue=None)
+        if it is not None:
+            items.append(it)
 
     items.sort(key=lambda it: (it["urgency"], it["branch"]))
-    sanitized = _sanitize_tower_table(table, redact_screen=redact_screen)
+    sanitized = _sanitize_tower_table({**table, "findings": all_findings}, redact_screen=redact_screen)
+    for f in sanitized["findings"]:
+        f["what"] = _scrub(str(f.get("what") or ""), wt_paths)
+        f["because"] = _scrub(str(f.get("because") or ""), wt_paths)
+        if "paths" in f:
+            f["paths"] = [_scrub(p, wt_paths) for p in f["paths"]]
+    for q in sanitized["questions"]:
+        q["question"] = _scrub(str(q.get("question") or ""), wt_paths)
+    for it in items:
+        for f in it["findings"]:
+            f["because"] = _scrub(str(f.get("because") or ""), wt_paths)
+        for q in it["questions"]:
+            q["question"] = _scrub(str(q.get("question") or ""), wt_paths)
+    # a question finding the Waiting list already shows (main's own, a remote one) is not said twice
+    asked = {(q.get("plan"), q.get("branch")) for q in sanitized["questions"]}
+    attention = [f for i, f in enumerate(sanitized["findings"]) if i not in matched
+                 and not (f.get("kind") == "question" and (f.get("plan"), f.get("branch")) in asked)]
     clean_queue = []
     for idx, e in enumerate(queue, 1):
         clean_queue.append({
@@ -746,6 +1032,7 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
         "needs_token": needs_token,
         "log_requires_token": (not is_loopback) or auth_all,
         "items": items,
+        "attention": attention,
         "queue": clean_queue,
         **sanitized,
     })
@@ -959,6 +1246,10 @@ _HTML_PAGE = r"""<!DOCTYPE html>
     .st-running { color: var(--accent); }
     .st-review-pass { color: var(--ok); }
     .st-idle { color: var(--muted); }
+    .st-ended { color: var(--err); }
+    .badge { border: 1px solid var(--warn); color: var(--warn); border-radius: 4px; padding: 0 4px; }
+    .sub-line { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 12px 8px 27px; }
+    summary.sec-head { cursor: pointer; list-style: none; }
     .detail { padding: 10px 12px 12px; background: var(--sub); border-top: 1px solid var(--border); }
     .detail > * + * { margin-top: 8px; }
     ul.tasks { list-style: none; margin: 0; padding: 0; }
@@ -999,6 +1290,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
       <div class="row-bar">
         <h1 id="repo-name" class="mono">tower</h1>
         <span id="meta-line" class="xs mono muted"></span>
+        <span id="fresh-line" class="xs mono muted"></span>
       </div>
       <div class="row-bar">
         <div id="token-controls" class="token-box"></div>
@@ -1010,10 +1302,40 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 
     <section class="sec">
       <div class="sec-head">
-        <h2 id="items-heading">Active</h2>
+        <h2 id="waiting-heading">Waiting</h2>
+        <span class="xs mono muted">on permission · the steward · the train</span>
+      </div>
+      <div id="waiting-box" class="box"><div class="empty">Loading…</div></div>
+    </section>
+
+    <section class="sec">
+      <div class="sec-head">
+        <h2 id="working-heading">Working</h2>
         <span id="wip-line" class="xs mono muted"></span>
       </div>
-      <div id="items-box" class="box"><div class="empty">Loading…</div></div>
+      <div id="working-box" class="box"><div class="empty">Loading…</div></div>
+    </section>
+
+    <section class="sec">
+      <div class="sec-head">
+        <h2 id="attention-heading">Needs attention</h2>
+        <span id="slow-line" class="xs mono muted"></span>
+      </div>
+      <div id="attention-box" class="box"><div class="empty">Loading…</div></div>
+    </section>
+
+    <section class="sec">
+      <div class="sec-head">
+        <h2 id="idle-heading">Idle worktrees</h2>
+      </div>
+      <div id="idle-box" class="box"><div class="empty">Loading…</div></div>
+    </section>
+
+    <section class="sec">
+      <details id="leftover-details">
+        <summary class="sec-head"><h2 id="leftover-heading">Leftovers</h2></summary>
+        <div id="leftover-box" class="box"><div class="empty">None.</div></div>
+      </details>
     </section>
 
     <section class="sec">
@@ -1034,13 +1356,34 @@ _HTML_PAGE = r"""<!DOCTYPE html>
     (() => {
       let token = "";
       let unlocked = false;
+      let checking = false;
       let tokenUiState = "";
       let latest = null;
       let expandedKey = null;
       const openLogs = new Set();
       const logCache = new Map();
+      const logPinned = new Map();
       const sayDrafts = new Map();
       let statusLine = "";
+      // a response from an older epoch is dropped: Lock, hiding the page and a
+      // target switch bump the epochs, so nothing late refills the view (R1 B7)
+      let stateEpoch = 0;
+      let logEpoch = 0;
+      let stateInFlight = false;
+      let loadingHint = false;
+      let retryUntil = 0;
+      let followBranch = null;
+      let followTimer = null;
+      let logInFlight = false;
+      let needsToken = false;  // remembered across Lock, when `latest` is dropped
+
+      const SECTIONS = [
+        ["waiting", "Waiting (", "waiting-heading", "waiting-box"],
+        ["working", "Working (", "working-heading", "working-box"],
+        ["idle", "Idle worktrees (", "idle-heading", "idle-box"],
+        ["leftover", "Leftovers (", "leftover-heading", "leftover-box"]
+      ];
+      const WAITS = { permission: "needs permission", steward: "waits on the steward", train: "waits on the train" };
 
       const el = (tag, cls, text) => {
         const n = document.createElement(tag);
@@ -1051,7 +1394,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 
       const dotColor = (st) => {
         if (st === "prompt" || st === "stale") return "var(--warn)";
-        if (st === "failed" || st === "blocked") return "var(--err)";
+        if (st === "failed" || st === "blocked" || st === "ended") return "var(--err)";
         if (st === "review-pass") return "var(--ok)";
         if (st === "running") return "var(--accent)";
         return "var(--muted)";
@@ -1062,6 +1405,11 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         document.getElementById("cmd-echo").textContent = msg;
       };
 
+      const retryAfter = (res) => {
+        const v = parseInt((res.headers && res.headers.get && res.headers.get("Retry-After")) || "", 10);
+        return Number.isFinite(v) && v > 0 ? v : 2;
+      };
+
       const authHeaders = (jsonBody) => {
         const h = {};
         if (jsonBody) h["Content-Type"] = "application/json";
@@ -1069,7 +1417,39 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         return h;
       };
 
+      function stopFollow(msg) {
+        followBranch = null;
+        logEpoch += 1;
+        logInFlight = false;  // the old epoch's request no longer counts
+        if (followTimer !== null) {
+          clearInterval(followTimer);
+          followTimer = null;
+        }
+        if (msg) setEcho(msg);
+      }
+
+      function lock() {
+        token = "";
+        unlocked = false;
+        latest = null;  // the unlocked view goes with the token
+        stateEpoch += 1;
+        stateInFlight = false;  // a poll from before the lock is dropped, not waited for
+        stopFollow("");
+        logCache.clear();
+        openLogs.clear();
+        for (const boxId of [...SECTIONS.map(s => s[3]), "attention-box", "queue-box"]) {
+          const box = document.getElementById(boxId);
+          box.textContent = "";
+          box.appendChild(el("div", "empty", "Locked — loading…"));
+        }
+        setEcho("Locked (read-only)");
+        renderTokenControls(true);
+        fetchState(false);
+      }
+
       async function verifyToken(candidate) {
+        checking = true;
+        renderTokenControls(true);
         try {
           const res = await fetch("/api/auth/check", {
             method: "POST",
@@ -1079,30 +1459,54 @@ _HTML_PAGE = r"""<!DOCTYPE html>
             },
             body: "{}"
           });
+          checking = false;
           if (res.ok) {
             token = candidate;
             unlocked = true;
-            setEcho("Token verified");
-            await fetchState(false);
+            // unlocked at once from the state in hand; the refresh follows behind a hint
+            renderTokenControls(true);
+            setEcho("Token verified · loading…");
+            stateEpoch += 1;
+            stateInFlight = false;
+            fetchState(true);
           } else {
             token = "";
             unlocked = false;
-            setEcho(res.status === 429 ? "Too many auth failures — wait" : "Invalid token (" + res.status + ")");
+            setEcho(res.status === 429 ? "Too many auth failures — wait " + retryAfter(res) + " s"
+              : res.status === 503 ? "Server busy — retry in " + retryAfter(res) + " s"
+              : "Invalid token (" + res.status + ")");
             renderTokenControls(true);
           }
         } catch (_e) {
+          checking = false;
+          renderTokenControls(true);
           setEcho("Auth request failed");
         }
       }
 
       async function fetchState(force) {
+        if (stateInFlight) return;  // one poll at a time
+        stateInFlight = true;
+        loadingHint = true;
+        renderFresh();
+        const epoch = stateEpoch;
         const url = force ? "/api/state?refresh=1" : "/api/state";
         try {
           const res = await fetch(url, { headers: authHeaders(false) });
+          if (epoch !== stateEpoch) return;
           if (res.status === 429) {
             // the address is over its auth budget (another tab, another process): a
             // right token stays, and polling resumes once the window has passed
-            setEcho("Too many auth failures — wait");
+            retryUntil = Date.now() + retryAfter(res) * 1000;
+            setEcho("Too many auth failures — wait " + retryAfter(res) + " s");
+            return;
+          }
+          if (res.status === 503) {
+            retryUntil = Date.now() + retryAfter(res) * 1000;
+            const body = await res.json().catch(() => ({}));
+            if (epoch !== stateEpoch) return;
+            setEcho(body && body.build_error ? "State build failed: " + body.build_error.error
+              : "Building the state — next try in " + Math.max(retryAfter(res), 5) + " s");
             return;
           }
           if (res.status === 401) {
@@ -1110,6 +1514,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
             // against this address's auth budget until even the right token gets 429
             token = "";
             unlocked = false;
+            stopFollow("");
             latest = { read_only: false, auth_all: true, needs_token: true, items: [], queue: [], gates: [], overlaps: [], wip: [] };
             setEcho("Token required to view state");
             renderTokenControls(true);
@@ -1120,30 +1525,73 @@ _HTML_PAGE = r"""<!DOCTYPE html>
             setEcho("State error (" + res.status + ")");
             return;
           }
-          latest = await res.json();
+          const data = await res.json();
+          if (epoch !== stateEpoch) return;
+          latest = data;
+          needsToken = !!data.needs_token;
+          if (statusLine === "Token verified · loading…") setEcho("Token verified");
           render();
         } catch (_e) {
-          setEcho("Offline / unreachable");
+          if (epoch === stateEpoch) setEcho("Offline / unreachable");
+        } finally {
+          if (epoch === stateEpoch) {
+            stateInFlight = false;
+            loadingHint = false;
+            renderFresh();
+          }
         }
       }
 
       async function fetchLog(branch) {
+        const epoch = logEpoch;
+        const lines = followBranch === branch ? 200 : 50;
+        logInFlight = true;
         try {
-          const res = await fetch("/api/log?branch=" + encodeURIComponent(branch) + "&lines=50", {
+          const res = await fetch("/api/log?branch=" + encodeURIComponent(branch) + "&lines=" + lines, {
             headers: authHeaders(false)
           });
+          if (epoch !== logEpoch || !openLogs.has(branch)) return;
           if (res.status === 401) {
-            logCache.set(branch, "(unlock with token to view logs on LAN)");
+            // a stale token (server restarted) is cleared here too (v2.114.3 rule)
+            token = "";
+            unlocked = false;
+            renderTokenControls(true);
+          }
+          if (res.status === 401 || res.status === 429 || res.status === 503) {
+            const wasFollowing = followBranch !== null;
+            stopFollow(res.status === 401 || !wasFollowing ? "" : "Log follow stopped — retry in " + retryAfter(res) + " s");
+            logCache.set(branch, res.status === 401 ? "(unlock with token to view logs on LAN)"
+              : "(log busy — retry in " + retryAfter(res) + " s)");
+            render();
+            return;
           } else if (!res.ok) {
             logCache.set(branch, "(log unavailable: HTTP " + res.status + ")");
           } else {
             const data = await res.json();
+            if (epoch !== logEpoch || !openLogs.has(branch)) return;
             logCache.set(branch, data.text || "(nothing yet)");
           }
         } catch (_e) {
-          logCache.set(branch, "(failed to fetch log)");
+          if (epoch === logEpoch) logCache.set(branch, "(failed to fetch log)");
+        } finally {
+          if (epoch === logEpoch) logInFlight = false;
         }
-        render();
+        if (epoch === logEpoch) render();
+      }
+
+      function startFollow(branch) {
+        stopFollow("");  // one log at a time; the old target's responses are dropped
+        followBranch = branch;
+        logPinned.set(branch, true);
+        followTimer = setInterval(() => {
+          if (document.visibilityState !== "visible") {
+            stopFollow("Log follow stopped (page hidden)");
+            render();
+            return;
+          }
+          if (!logInFlight && followBranch === branch) fetchLog(branch);
+        }, 2000);
+        fetchLog(branch);
       }
 
       async function runAction(payload) {
@@ -1161,18 +1609,27 @@ _HTML_PAGE = r"""<!DOCTYPE html>
           const detail = (data.stderr || data.stdout || "").trim().split("\n")[0];
           const prefix = data.busy ? "busy: " : (data.ok ? "ok: " : "exit " + data.returncode + ": ");
           setEcho(prefix + (detail || data.command || payload.action));
-          await fetchState(true);
+          stateEpoch += 1;  // the snapshot after the action, not one in flight before it
+          stateInFlight = false;
+          await fetchState(false);
         } catch (_e) {
           setEcho("Action request failed");
         }
       }
 
       function renderTokenControls(forceRebuild) {
-        const nextKey = !latest ? "none" : (!latest.needs_token ? "ro" : (unlocked ? "unlocked" : "locked"));
+        const nextKey = checking ? "checking" : !latest ? (token ? "unlocked" : needsToken ? "locked" : "none")
+          : (!latest.needs_token ? "ro" : (unlocked ? "unlocked" : "locked"));
         if (!forceRebuild && nextKey === tokenUiState) return;
         tokenUiState = nextKey;
         const box = document.getElementById("token-controls");
         box.textContent = "";
+        if (nextKey === "checking") {
+          const b = el("button", "btn", "checking…");
+          b.disabled = true;
+          box.appendChild(b);
+          return;
+        }
         if (nextKey === "ro" || nextKey === "none") {
           box.appendChild(el("span", "xs mono muted", "read-only"));
           return;
@@ -1180,15 +1637,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         if (nextKey === "unlocked") {
           const b = el("button", "btn mono", "Token active (lock)");
           b.style.color = "var(--ok)";
-          b.onclick = () => {
-            token = "";
-            unlocked = false;
-            logCache.clear();
-            openLogs.clear();
-            setEcho("Locked (read-only)");
-            renderTokenControls(true);
-            fetchState(false);
-          };
+          b.onclick = lock;
           box.appendChild(b);
           return;
         }
@@ -1207,13 +1656,190 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         box.appendChild(go);
       }
 
+      function renderFresh() {
+        const parts = [];
+        if (latest && typeof latest.age_seconds === "number") parts.push("as of " + Math.round(latest.age_seconds) + " s ago");
+        if (loadingHint || (latest && latest.building)) parts.push("loading…");
+        if (latest && latest.build_error) parts.push("last build failed: " + latest.build_error.error);
+        document.getElementById("fresh-line").textContent = parts.join(" · ");
+      }
+
+      function renderRow(it, canWrite, logScrolls, focus) {
+        const row = el("div", "item-row");
+        const btn = el("button", "item-btn");
+        btn.onclick = () => {
+          expandedKey = expandedKey === it.key ? null : it.key;
+          render();
+        };
+
+        const left = el("div", "left");
+        const dot = el("span", "dot");
+        dot.style.background = dotColor(it.status);
+        left.appendChild(dot);
+        const st = el("span", "xs mono st-" + it.status, it.status);
+        st.style.minWidth = "78px";
+        left.appendChild(st);
+        if (it.issue !== null && it.issue !== undefined) left.appendChild(el("span", "xs mono muted", "#" + it.issue));
+        left.appendChild(el("span", "trunc", it.branch));
+        if (it.train) left.appendChild(el("span", "badge xs mono", "train"));
+
+        const right = el("div", "right xs mono muted");
+        const tierStr = (it.tier !== null && it.tier !== undefined) ? "T" + it.tier : "";
+        const pt = [it.phase, tierStr].filter(Boolean).join(" · ");
+        if (pt) right.appendChild(el("span", "", pt));
+        if (it.model) right.appendChild(el("span", "", it.model));
+        if (it.status === "running" && typeof it.quiet_minutes === "number" && it.quiet_minutes > 0) {
+          right.appendChild(el("span", "", "quiet " + it.quiet_minutes + " min"));
+        }
+        if (it.tasks_total > 0) right.appendChild(el("span", "", it.tasks_done + "/" + it.tasks_total));
+        if (it.ahead !== null && it.ahead !== undefined) {
+          right.appendChild(el("span", "", "+" + it.ahead + "/-" + (it.behind || 0) + (it.dirty ? "*" : "")));
+        }
+        right.appendChild(el("span", "", expandedKey === it.key ? "▾" : "▸"));
+
+        btn.appendChild(left);
+        btn.appendChild(right);
+        row.appendChild(btn);
+
+        // why it waits and what runs there: visible without expanding
+        const sub = el("div", "sub-line xs");
+        if (it.waits_on) sub.appendChild(el("span", "mono st-" + it.status, (WAITS[it.waits_on] || it.waits_on) + ":"));
+        if (it.waits_on_text) sub.appendChild(el("span", "", it.waits_on_text));
+        const procs = (it.processes || []).map(p => p.label + (p.busy ? "" : " (idle)"));
+        sub.appendChild(el("span", "mono muted", procs.length ? "holds " + procs.join(", ") : "no process attached"));
+        row.appendChild(sub);
+
+        if (expandedKey === it.key) {
+          const det = el("div", "detail xs");
+          const top = el("div", "sec-head");
+          top.appendChild(el("span", "mono muted", (it.plan_paths || []).join(", ") || it.branch));
+          if (it.has_record && !it.detached) {
+            const lbar = el("div", "row-bar");
+            const lb = el("button", "link-btn", openLogs.has(it.branch) ? "Hide log" : "Show log");
+            lb.onclick = () => {
+              if (openLogs.has(it.branch)) {
+                openLogs.delete(it.branch);
+                if (followBranch === it.branch) stopFollow("");
+                render();
+              } else {
+                openLogs.add(it.branch);
+                fetchLog(it.branch);
+              }
+            };
+            lbar.appendChild(lb);
+            if (openLogs.has(it.branch)) {
+              const fb = el("button", "link-btn", followBranch === it.branch ? "Stop follow" : "Follow");
+              fb.onclick = () => {
+                if (followBranch === it.branch) stopFollow("");
+                else startFollow(it.branch);
+                render();
+              };
+              lbar.appendChild(fb);
+            }
+            top.appendChild(lbar);
+          }
+          det.appendChild(top);
+
+          if (it.note) det.appendChild(el("div", "", it.note));
+          for (const q of it.questions || []) {
+            det.appendChild(el("div", "", "DECISION NEEDED (" + (q.date || "?") + "): " + q.question));
+          }
+          for (const f of it.findings || []) {
+            det.appendChild(el("div", "muted", f.kind + " (" + f.severity + "): " + (f.because || "")));
+          }
+
+          if (it.tasks && it.tasks.length) {
+            const ul = el("ul", "tasks");
+            for (const t of it.tasks) {
+              const li = el("li", t.done ? "done" : "");
+              const box = el("span", "mono", t.done ? "[x]" : "[ ]");
+              box.style.color = t.done ? "var(--ok)" : "var(--muted)";
+              li.appendChild(box);
+              li.appendChild(el("span", "", t.text));
+              ul.appendChild(li);
+            }
+            det.appendChild(ul);
+          }
+
+          if (openLogs.has(it.branch)) {
+            const pre = el("pre", "log mono xs", logCache.get(it.branch) || "Loading log…");
+            pre.dataset.logBranch = it.branch;
+            pre.onscroll = () => {
+              // the view sticks to the end until the viewer scrolls up
+              logPinned.set(it.branch, pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4);
+            };
+            det.appendChild(pre);
+            if (followBranch === it.branch && logPinned.get(it.branch) !== false) pre.scrollTop = pre.scrollHeight;
+            else if (logScrolls.has(it.branch)) pre.scrollTop = logScrolls.get(it.branch);
+          }
+
+          if (it.has_record && !it.detached && !latest.read_only) {
+            const act = el("div", "row-bar");
+            if (it.can_say) {
+              const sayInp = el("input", "inp");
+              sayInp.type = "text";
+              sayInp.placeholder = "dispatch.py say…";
+              sayInp.style.flex = "1 1 180px";
+              sayInp.dataset.sayBranch = it.branch;
+              sayInp.value = sayDrafts.get(it.branch) || "";
+              sayInp.disabled = !canWrite;
+              sayInp.oninput = () => { sayDrafts.set(it.branch, sayInp.value); };
+              const sayBtn = el("button", "btn", "Send");
+              sayBtn.disabled = !canWrite;
+              const doSay = () => {
+                const msg = sayInp.value.trim();
+                if (!msg) return;
+                sayDrafts.delete(it.branch);
+                sayInp.value = "";
+                runAction({ action: "say", branch: it.branch, text: msg });
+              };
+              sayBtn.onclick = doSay;
+              sayInp.onkeydown = (ev) => { if (ev.key === "Enter") doSay(); };
+              act.appendChild(sayInp);
+              act.appendChild(sayBtn);
+              if (focus.branch === it.branch && !sayInp.disabled) {
+                setTimeout(() => {
+                  sayInp.focus();
+                  if (focus.start !== null && focus.end !== null) {
+                    sayInp.setSelectionRange(focus.start, focus.end);
+                  }
+                }, 0);
+              }
+            }
+            if (it.can_handoff) {
+              const hb = el("button", "btn", "Handoff");
+              hb.disabled = !canWrite;
+              hb.onclick = () => runAction({ action: "handoff", branch: it.branch });
+              act.appendChild(hb);
+            }
+            if (it.can_stop) {
+              const sb = el("button", "btn btn-danger", "Stop");
+              sb.disabled = !canWrite;
+              sb.onclick = () => {
+                if (window.confirm("Stop worker " + it.branch + "? (Runs without --force; uncommitted work is protected.)")) {
+                  runAction({ action: "stop", branch: it.branch });
+                }
+              };
+              act.appendChild(sb);
+            }
+            if (act.childNodes.length) det.appendChild(act);
+          }
+
+          row.appendChild(det);
+        }
+        return row;
+      }
+
       function render() {
         if (!latest) return;
         // Capture focused say input and open log scroll positions before DOM update
         const activeEl = document.activeElement;
         const focusedSayBranch = (activeEl && activeEl.dataset && activeEl.dataset.sayBranch) || null;
-        const focusedSelStart = focusedSayBranch ? activeEl.selectionStart : null;
-        const focusedSelEnd = focusedSayBranch ? activeEl.selectionEnd : null;
+        const focus = {
+          branch: focusedSayBranch,
+          start: focusedSayBranch ? activeEl.selectionStart : null,
+          end: focusedSayBranch ? activeEl.selectionEnd : null
+        };
         const logScrolls = new Map();
         document.querySelectorAll("pre.log[data-log-branch]").forEach(n => {
           logScrolls.set(n.dataset.logBranch, n.scrollTop);
@@ -1222,6 +1848,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         document.getElementById("repo-name").textContent = latest.repo || "tower";
         const meta = [latest.integration_ref || "no-integration", latest.generated || ""].filter(Boolean).join(" · ");
         document.getElementById("meta-line").textContent = meta;
+        renderFresh();
 
         renderTokenControls(false);
         const canWrite = !latest.read_only && unlocked;
@@ -1236,145 +1863,45 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         }).join(" · ");
         document.getElementById("wip-line").textContent = wip ? "WIP: " + wip : "";
 
-        // Items
+        // Rows by section: the server decides where each row belongs
         const items = latest.items || [];
-        document.getElementById("items-heading").textContent = "Active (" + items.length + ")";
-        const itemsBox = document.getElementById("items-box");
-        itemsBox.textContent = "";
-        if (!items.length) {
-          itemsBox.appendChild(el("div", "empty", "No active worktrees or sessions."));
-        } else {
-          for (const it of items) {
-            const row = el("div", "item-row");
-            const btn = el("button", "item-btn");
-            btn.onclick = () => {
-              expandedKey = expandedKey === it.key ? null : it.key;
-              render();
-            };
-
-            const left = el("div", "left");
-            const dot = el("span", "dot");
-            dot.style.background = dotColor(it.status);
-            left.appendChild(dot);
-            const st = el("span", "xs mono st-" + it.status, it.status);
-            st.style.minWidth = "78px";
-            left.appendChild(st);
-            if (it.issue !== null && it.issue !== undefined) left.appendChild(el("span", "xs mono muted", "#" + it.issue));
-            left.appendChild(el("span", "trunc", it.branch));
-
-            const right = el("div", "right xs mono muted");
-            const tierStr = (it.tier !== null && it.tier !== undefined) ? "T" + it.tier : "";
-            const pt = [it.phase, tierStr].filter(Boolean).join(" · ");
-            if (pt) right.appendChild(el("span", "", pt));
-            if (it.model) right.appendChild(el("span", "", it.model));
-            if (it.tasks_total > 0) right.appendChild(el("span", "", it.tasks_done + "/" + it.tasks_total));
-            if (it.ahead !== null && it.ahead !== undefined) {
-              right.appendChild(el("span", "", "+" + it.ahead + "/-" + (it.behind || 0) + (it.dirty ? "*" : "")));
-            }
-            right.appendChild(el("span", "", expandedKey === it.key ? "▾" : "▸"));
-
-            btn.appendChild(left);
-            btn.appendChild(right);
-            row.appendChild(btn);
-
-            if (expandedKey === it.key) {
-              const det = el("div", "detail xs");
-              const top = el("div", "sec-head");
-              top.appendChild(el("span", "mono muted", (it.plan_paths || []).join(", ") || it.branch));
-              if (it.has_record && !it.detached) {
-                const lb = el("button", "link-btn", openLogs.has(it.branch) ? "Hide log" : "Show log");
-                lb.onclick = () => {
-                  if (openLogs.has(it.branch)) {
-                    openLogs.delete(it.branch);
-                    render();
-                  } else {
-                    openLogs.add(it.branch);
-                    fetchLog(it.branch);
-                  }
-                };
-                top.appendChild(lb);
-              }
-              det.appendChild(top);
-
-              if (it.note) det.appendChild(el("div", "", it.note));
-
-              if (it.tasks && it.tasks.length) {
-                const ul = el("ul", "tasks");
-                for (const t of it.tasks) {
-                  const li = el("li", t.done ? "done" : "");
-                  const box = el("span", "mono", t.done ? "[x]" : "[ ]");
-                  box.style.color = t.done ? "var(--ok)" : "var(--muted)";
-                  li.appendChild(box);
-                  li.appendChild(el("span", "", t.text));
-                  ul.appendChild(li);
-                }
-                det.appendChild(ul);
-              }
-
-              if (openLogs.has(it.branch)) {
-                const pre = el("pre", "log mono xs", logCache.get(it.branch) || "Loading log…");
-                pre.dataset.logBranch = it.branch;
-                det.appendChild(pre);
-                if (logScrolls.has(it.branch)) pre.scrollTop = logScrolls.get(it.branch);
-              }
-
-              if (it.has_record && !it.detached && !latest.read_only) {
-                const act = el("div", "row-bar");
-                if (it.can_say) {
-                  const sayInp = el("input", "inp");
-                  sayInp.type = "text";
-                  sayInp.placeholder = "dispatch.py say…";
-                  sayInp.style.flex = "1 1 180px";
-                  sayInp.dataset.sayBranch = it.branch;
-                  sayInp.value = sayDrafts.get(it.branch) || "";
-                  sayInp.disabled = !canWrite;
-                  sayInp.oninput = () => { sayDrafts.set(it.branch, sayInp.value); };
-                  const sayBtn = el("button", "btn", "Send");
-                  sayBtn.disabled = !canWrite;
-                  const doSay = () => {
-                    const msg = sayInp.value.trim();
-                    if (!msg) return;
-                    sayDrafts.delete(it.branch);
-                    sayInp.value = "";
-                    runAction({ action: "say", branch: it.branch, text: msg });
-                  };
-                  sayBtn.onclick = doSay;
-                  sayInp.onkeydown = (ev) => { if (ev.key === "Enter") doSay(); };
-                  act.appendChild(sayInp);
-                  act.appendChild(sayBtn);
-                  if (focusedSayBranch === it.branch && !sayInp.disabled) {
-                    setTimeout(() => {
-                      sayInp.focus();
-                      if (focusedSelStart !== null && focusedSelEnd !== null) {
-                        sayInp.setSelectionRange(focusedSelStart, focusedSelEnd);
-                      }
-                    }, 0);
-                  }
-                }
-                if (it.can_handoff) {
-                  const hb = el("button", "btn", "Handoff");
-                  hb.disabled = !canWrite;
-                  hb.onclick = () => runAction({ action: "handoff", branch: it.branch });
-                  act.appendChild(hb);
-                }
-                if (it.can_stop) {
-                  const sb = el("button", "btn btn-danger", "Stop");
-                  sb.disabled = !canWrite;
-                  sb.onclick = () => {
-                    if (window.confirm("Stop worker " + it.branch + "? (Runs without --force; uncommitted work is protected.)")) {
-                      runAction({ action: "stop", branch: it.branch });
-                    }
-                  };
-                  act.appendChild(sb);
-                }
-                if (act.childNodes.length) det.appendChild(act);
-              }
-
-              row.appendChild(det);
-            }
-            itemsBox.appendChild(row);
+        for (const [section, label, headingId, boxId] of SECTIONS) {
+          const rows = items.filter(it => (it.section || "idle") === section);
+          const qs = section === "waiting" ? (latest.questions || []).filter(
+            q => !items.some(it => (q.branch == null || it.branch === q.branch)
+              && (it.questions || []).some(o => o.question === q.question && o.plan === q.plan))) : [];
+          document.getElementById(headingId).textContent = label + (rows.length + qs.length) + ")";
+          const box = document.getElementById(boxId);
+          box.textContent = "";
+          if (!rows.length && !qs.length) box.appendChild(el("div", "empty", "None."));
+          for (const it of rows) box.appendChild(renderRow(it, canWrite, logScrolls, focus));
+          for (const q of qs) {
+            const r = el("div", "q-row xs");
+            r.appendChild(el("span", "mono st-blocked", "DECISION NEEDED"));
+            r.appendChild(el("span", "", q.question));
+            r.appendChild(el("span", "mono muted", (q.branch || "") + " " + (q.plan || "")));
+            box.appendChild(r);
           }
         }
+
+        // Findings no row carries
+        const att = latest.attention || [];
+        document.getElementById("attention-heading").textContent = "Needs attention (" + att.length + ")";
+        const aBox = document.getElementById("attention-box");
+        aBox.textContent = "";
+        if (!att.length) aBox.appendChild(el("div", "empty", "Nothing."));
+        for (const f of att) {
+          const r = el("div", "q-row xs");
+          r.appendChild(el("span", "mono st-" + (f.severity === "high" ? "failed" : f.severity === "medium" ? "stale" : "idle"),
+            f.kind));
+          r.appendChild(el("span", "", f.what || ""));
+          if (f.paths && f.paths.length) r.appendChild(el("span", "mono muted", f.paths.join(", ")));
+          if (typeof f.age_seconds === "number") r.appendChild(el("span", "mono muted", "as of " + f.age_seconds + " s ago"));
+          aBox.appendChild(r);
+        }
+        document.getElementById("slow-line").textContent =
+          typeof latest.slow_age_seconds === "number" ? "slow checks as of " + latest.slow_age_seconds + " s ago"
+            : "slow checks loading…";
 
         // Queue
         const queue = latest.queue || [];
@@ -1449,11 +1976,18 @@ _HTML_PAGE = r"""<!DOCTYPE html>
       document.getElementById("btn-refresh").onclick = () => fetchState(true);
       document.getElementById("btn-drain").onclick = () => runAction({ action: "drain" });
       document.getElementById("btn-autopilot").onclick = () => runAction({ action: "autopilot" });
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState !== "visible" && followBranch !== null) {
+          stopFollow("Log follow stopped (page hidden)");
+          render();
+        }
+      });
 
       fetchState(false);
       setInterval(() => {
         if (document.visibilityState !== "visible") return;
         if (latest && latest.auth_all && !unlocked) return;
+        if (Date.now() < retryUntil) return;
         fetchState(false);
       }, 5000);
     })();
@@ -1497,8 +2031,21 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
         self.token_env = token_env
         self.needs_token = (not read_only) or auth_all or (not is_loopback)
         self.cache_seconds = cache_seconds
-        self._state_lock = threading.Lock()
-        self._state_cache: dict[bool, tuple[dict[str, Any], float]] = {}
+        # background builder (v2.117, #489): one table, two views, generations
+        self._cond = threading.Condition()
+        self._views: dict[bool, dict[str, Any]] | None = None
+        self._gen = 0
+        self._snap_gen = -1
+        self._failed_gen = -1
+        self._building = False
+        self._rebuild = False
+        self._closing = False
+        self._built_mono = 0.0
+        self._built_wall = 0.0
+        self._build_error: dict[str, Any] | None = None
+        self._slow: dict[str, Any] | None = None
+        self._slow_at = 0.0
+        self._slow_running = False
         self._remote_at: float = 0.0
         self._remote_preserve: dict[str, Any] = {}
         self._action_lock = threading.Lock()
@@ -1507,6 +2054,7 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
         self._req_sem = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
         self._conn_lock = threading.Lock()
         self._conns_by_ip: dict[str, int] = {}
+        self._reserve_ips: set[str] = set()
         super().__init__(server_address, _Handler)
         self.bound_port = int(self.server_address[1])
         self.allowed_hosts = _build_allowed_hosts(
@@ -1514,44 +2062,153 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
         )
 
     def invalidate_cache(self) -> None:
-        with self._state_lock:
-            self._state_cache.clear()
+        """An action happened: the next snapshot must be built after it. Bumps
+        the generation; a build that started before is superseded (R1 B6)."""
+        with self._cond:
+            self._gen += 1
+            self._schedule_locked()
 
-    def get_state(self, *, force_refresh: bool = False, redact_screen: bool = False) -> dict[str, Any]:
-        with self._state_lock:
+    def _schedule_locked(self, *, force: bool = False) -> None:
+        """Start the builder unless it runs. A running build is followed by one
+        more only when forced (Refresh); an action's newer generation is seen
+        by the builder itself."""
+        if self._closing:
+            return
+        if self._building:
+            self._rebuild = self._rebuild or force
+            return
+        self._building = True
+        threading.Thread(target=self._build_loop, name="tower-ui-build", daemon=True).start()
+
+    def _slow_table(self, table: dict[str, Any]) -> None:
+        """Merge the slow sections (lanes, local/Codex/source findings) kept on
+        their own clock; refresh them in the background when older than
+        SLOW_SECTIONS_SECONDS (#473, R2 #10)."""
+        with self._cond:
+            slow, at, running = self._slow, self._slow_at, self._slow_running
+            due = not running and (slow is None or time.monotonic() - at >= SLOW_SECTIONS_SECONDS)
+            if due:
+                self._slow_running = True
+        if due:
+            def run(base: dict[str, Any] = dict(table)) -> None:
+                got = None
+                try:
+                    got = _tower.slow_sections(self.root, base)
+                except Exception as exc:  # noqa: BLE001 — a slow section costs a finding, never the view
+                    why = _scrub(f"{type(exc).__name__}: {exc}", [str(self.root)])[:300]
+                    got = {"lanes": [], "findings": [{"kind": "local-findings-error", "severity": "low",
+                                                      "what": "slow sections", "because": why}]}
+                finally:
+                    with self._cond:
+                        if got is not None:
+                            self._slow, self._slow_at = got, time.monotonic()
+                        self._slow_running = False
+            threading.Thread(target=run, name="tower-ui-slow", daemon=True).start()
+        if slow is not None:
+            table["lanes"] = list(slow.get("lanes") or [])
+            table["findings"] = list(table.get("findings") or []) + list(slow.get("findings") or [])
+            table["slow_age_seconds"] = int(time.monotonic() - at)
+
+    def _build_once(self) -> tuple[dict[bool, dict[str, Any]], dict[str, Any] | None]:
+        now = time.monotonic()
+        do_remote = self.remote and (self._remote_at == 0.0
+                                     or now - self._remote_at >= MIN_REMOTE_COOLDOWN_SECONDS)
+        table = build_table(self.root, remote=do_remote, slow=False)
+        remote_out = None
+        if do_remote:
+            remote_out = _extract_remote_preserve(table)
+        elif self.remote and self._remote_preserve:
+            _apply_remote_preserve(table, self._remote_preserve)
+        self._slow_table(table)
+        memo: dict[Any, Any] = {}
+        views = {
+            redact: build_ui_state(
+                self.root, read_only=self.read_only, auth_all=self.auth_all,
+                needs_token=self.needs_token, is_loopback=self.is_loopback,
+                redact_screen=redact, table=table, memo=memo)
+            for redact in (False, True)
+        }
+        for v in views.values():
+            v["slow_age_seconds"] = table.get("slow_age_seconds")
+        return views, remote_out
+
+    def _build_loop(self) -> None:
+        """The one builder (single-flight): builds until no newer generation
+        and no forced rebuild is pending; it releases the slot in the same
+        locked step that decides to stop, and on any error."""
+        try:
+            while True:
+                with self._cond:
+                    gen = self._gen
+                    self._rebuild = False
+                    started_mono, started_wall = time.monotonic(), time.time()
+                try:
+                    views, remote_out = self._build_once()
+                    error = None
+                except Exception as exc:  # noqa: BLE001 — keep the last snapshot, say why
+                    error = _scrub(f"{type(exc).__name__}: {exc}", [str(self.root)])[:300]
+                    views, remote_out = None, None
+                with self._cond:
+                    if views is not None:
+                        self._views, self._snap_gen = views, gen
+                        self._built_mono, self._built_wall = started_mono, started_wall
+                        self._build_error = None
+                        if remote_out is not None:
+                            self._remote_preserve, self._remote_at = remote_out, time.monotonic()
+                    else:
+                        self._build_error = {"error": error, "at": int(time.time())}
+                        self._failed_gen = gen
+                    # a newer generation is built even after a failed build: a state request
+                    # waits for it (code review R1 #3); the next pass reads the new gen, no loop
+                    if self._closing or not (self._rebuild or self._gen > gen):
+                        self._building = False
+                        self._cond.notify_all()
+                        return
+                    self._cond.notify_all()
+        except BaseException:
+            with self._cond:
+                self._building = False
+                self._cond.notify_all()
+            raise
+
+    def get_state(self, *, force_refresh: bool = False, redact_screen: bool = False,
+                  wait_seconds: float = ACTION_WAIT_SECONDS) -> dict[str, Any] | None:
+        """The current snapshot, at once. None before the first snapshot (the
+        caller answers 503 + Retry-After). A snapshot older than an action
+        waits for the build after it (bounded); an old or forced one is served
+        while the next build runs (`building: true`)."""
+        with self._cond:
             now = time.monotonic()
-            cached = self._state_cache.get(redact_screen)
-            min_refresh = min(MIN_LOCAL_REFRESH_SECONDS, self.cache_seconds)
-            if cached is not None:
-                snap_cached, built_at = cached
-                age = now - built_at
-                if not force_refresh and age < self.cache_seconds:
-                    return snap_cached
-                if force_refresh and age < min_refresh:
-                    return snap_cached
-            do_remote = False
-            if self.remote:
-                remote_age = now - self._remote_at
-                if self._remote_at == 0.0 or remote_age >= MIN_REMOTE_COOLDOWN_SECONDS:
-                    do_remote = True
-            remote_out: dict[str, Any] | None = {} if do_remote else None
-            snap = build_ui_state(
-                self.root,
-                remote=do_remote,
-                read_only=self.read_only,
-                auth_all=self.auth_all,
-                needs_token=self.needs_token,
-                is_loopback=self.is_loopback,
-                redact_screen=redact_screen,
-                preserved_remote=self._remote_preserve if (self.remote and not do_remote) else None,
-                remote_out=remote_out,
-            )
-            now_done = time.monotonic()
-            self._state_cache[redact_screen] = (snap, now_done)
-            if do_remote and remote_out is not None:
-                self._remote_preserve = remote_out
-                self._remote_at = now_done
-            return snap
+            if self._views is None:
+                self._schedule_locked()
+                return None
+            want = self._gen
+            if self._snap_gen < want:
+                self._schedule_locked()
+                self._cond.wait_for(lambda: self._snap_gen >= want or self._failed_gen >= want
+                                    or self._closing or not self._building, timeout=wait_seconds)
+            else:
+                age = now - self._built_mono
+                min_refresh = min(MIN_LOCAL_REFRESH_SECONDS, self.cache_seconds)
+                if age >= self.cache_seconds or (force_refresh and age >= min_refresh):
+                    self._schedule_locked(force=force_refresh)
+            views = self._views
+            return {**views[redact_screen],
+                    "built_at": int(self._built_wall),
+                    "age_seconds": round(time.monotonic() - self._built_mono, 1),
+                    "building": self._building,
+                    "build_error": self._build_error}
+
+    def cold_error(self) -> dict[str, Any] | None:
+        """Why the first snapshot is missing, when its build failed."""
+        with self._cond:
+            return self._build_error
+
+    def server_close(self) -> None:
+        with self._cond:
+            self._closing = True
+            self._cond.notify_all()
+        super().server_close()
 
     def is_valid_bearer(self, auth_header: str | None) -> bool:
         """Pure side-effect-free check (never modifies failure counters)."""
@@ -1588,6 +2245,50 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
             return False, 401
 
 
+def _log_record(root: Path, branch: str) -> dict[str, Any] | None:
+    """The one record `/api/log` serves: loaded alone (`dispatch._load_record`,
+    C keeps its signature), and only when its stored branch is the one asked
+    for — `_record_path` maps `/` to `__`, so two branches can share a file.
+    A missing, unreadable or non-object record is None, never a 500 (R2 #5)."""
+    try:
+        loaded = _dispatch._load_record(root, branch)
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        return None
+    if not loaded:
+        return None
+    rec = loaded[1]
+    if not isinstance(rec, dict) or rec.get("branch") != branch:
+        return None
+    return rec
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+
+
+def _tail_file(path: Path, max_bytes: int = MAX_LOG_BYTES) -> str:
+    """The last `max_bytes` of a file, read by seeking — a followed detached
+    log is never read whole every 2 s (R2 #6)."""
+    with path.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        size = fh.tell()
+        fh.seek(max(0, size - max_bytes))
+        data = fh.read(max_bytes)
+    return _ANSI_RE.sub("", data.decode("utf-8", "replace"))
+
+
+def _record_output(rec: dict[str, Any], lines: int) -> tuple[str, int | None]:
+    """A tmux worker's screen via `dispatch.last_output`; any other record's
+    log through the bounded tail reader."""
+    if rec.get("tmux_window") and rec.get("state") in (None, "live", "dead", "remote"):
+        return _dispatch.last_output(rec, lines)
+    log = Path(str(rec.get("log") or ""))
+    if not rec.get("log") or not log.is_file():
+        return "", None
+    mins = int((time.time() - log.stat().st_mtime) // 60)
+    text = [ln for ln in _tail_file(log).splitlines() if ln.strip()][-lines:]
+    return "\n".join(text), mins
+
+
 def _same_token(supplied: str, token: str) -> bool:
     """Constant-time compare on bytes: a header holds Latin-1, and `compare_digest` on
     `str` refuses any non-ASCII character with a TypeError (an HTTP 500)."""
@@ -1604,17 +2305,29 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         return  # stay quiet; never log tokens or noisy polling lines
 
     def _claim_client_slot(self) -> bool:
+        """One of the client's MAX_CONNECTIONS_PER_CLIENT slots, else its one
+        reserve connection — which serves only POST /api/auth/check, so Unlock
+        answers while state polls hold every slot (R2 tower 1). Which one this
+        connection holds is decided here, under the lock, before any parse."""
         ip = self._client_ip()
+        self._reserve = False
         with self.server._conn_lock:
             held = self.server._conns_by_ip.get(ip, 0)
             if held >= MAX_CONNECTIONS_PER_CLIENT:
-                return False
+                if ip in self.server._reserve_ips:
+                    return False
+                self.server._reserve_ips.add(ip)
+                self._reserve = True
+                return True
             self.server._conns_by_ip[ip] = held + 1
             return True
 
     def _release_client_slot(self) -> None:
         ip = self._client_ip()
         with self.server._conn_lock:
+            if getattr(self, "_reserve", False):
+                self.server._reserve_ips.discard(ip)
+                return
             held = self.server._conns_by_ip.get(ip, 0) - 1
             if held > 0:
                 self.server._conns_by_ip[ip] = held
@@ -1671,6 +2384,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 b"Referrer-Policy: no-referrer\r\n"
                 b"Cache-Control: no-store\r\n"
                 b"Content-Type: application/json; charset=utf-8\r\n"
+                + f"Retry-After: {COLD_RETRY_AFTER_SECONDS}\r\n".encode("ascii")
                 + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
                 + body
             )
@@ -1817,6 +2531,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
+            if getattr(self, "_reserve", False):
+                # the reserve connection serves one auth check and closes
+                self.close_connection = True
+                if not (method == "POST" and path == "/api/auth/check"):
+                    self._send_busy()
+                    return
             query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
             client_ip = self._client_ip()
 
@@ -1844,6 +2564,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     redact_screen = (not self.server.is_loopback) and (not authed)
                     force = query.get("refresh", ["0"])[0] == "1"
                     snap = self.server.get_state(force_refresh=force, redact_screen=redact_screen)
+                    if snap is None:  # cold: the build is scheduled; never hold the slot through it
+                        self._send_json(503, {"ok": False, "building": True, "error": "state is being built",
+                                              "build_error": self.server.cold_error()},
+                                        extra_headers={"Retry-After": str(COLD_RETRY_AFTER_SECONDS)})
+                        return
                     self._send_json(200, snap)
                     return
                 if path == "/api/log":
@@ -1867,12 +2592,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     if lines < 1 or lines > 200:
                         self._send_json(400, {"ok": False, "error": "lines must be 1..200"})
                         return
-                    rec = next((r for r in _dispatch.records(self.server.root)
-                                if r.get("branch") == branch), None)
+                    rec = _log_record(self.server.root, branch)
                     if rec is None:
                         self._send_json(404, {"ok": False, "error": "no dispatched record for branch"})
                         return
-                    text, mins = _dispatch.last_output(rec, lines)
+                    try:
+                        text, mins = _record_output(rec, lines)
+                    except (OSError, ValueError, AttributeError, TypeError):
+                        self._send_json(404, {"ok": False, "error": "no dispatched record for branch"})
+                        return
                     self._send_json(200, {
                         "branch": branch,
                         "state": rec.get("state"),

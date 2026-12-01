@@ -1,6 +1,11 @@
 _subdirectory: template
 _answers_file: .copier-answers.yml
 _min_copier_version: "9.4.0"
+# copier drops its default excludes once _subdirectory is set: without these, a
+# stray __pycache__ in a template checkout rides along into every render
+_exclude:
+  - "__pycache__"
+  - "*.py[co]"
 
 project_name:
   type: str

@@ -264,7 +264,7 @@ REVIEW work=42 tier=2 reviewer=fresh-agent model=claude-opus-5 independence=bund
 
 | field | meaning |
 |---|---|
-| `work` | attribution: the issue number, or the archived plan's slug it reviews |
+| `work` | attribution: the issue number, or the archived plan's slug it reviews; a plan review is written `<id>-plan` — `attest.py --plan-review` appends `-plan`, so pass the plain id |
 | `tier` | the reviewed change's tier (0–3) |
 | `reviewer` | an id for the reviewing process (presence gated; truthfulness attested) |
 | `model` | concrete reviewing model id (e.g. `claude-opus-5`, `gpt-6-astra`); `independence` records the relation to the implementer (`attest.py` compares plan-review classes via `review_evidence.ranks`; legacy family slugs remain readable) |

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -90,8 +91,75 @@ def _lanes(raw) -> dict[str, dict]:
                 raise ConfigError(f"lanes.{name}.slots ({slots_raw}) must equal len(resources) ({len(res)})")
             entry["slots"] = len(res)
             entry["resources"] = res
+        entry.update(_remote_lane(name, spec))
         lanes[name] = entry
     return lanes
+
+
+# a remote lane (v2.117, #488, `lane.py`): `lane.py run` on it runs on `host` over ssh
+REMOTE_KEYS = ("host", "remote_root", "require", "tools", "match_local", "setup", "env",
+               "artifacts", "busy_window")
+_HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]*\Z")
+_REMOTE_ROOT = re.compile(r"/[A-Za-z0-9._/-]+\Z")
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_HHMM = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]\Z")
+# set by the wrapper itself, or local only: never sent from the caller's environment
+RESERVED_ENV = ("PROCESS_LANE_HERE", "PROCESS_LANE_DIR", "PROCESS_LANE_POLICY", "PROCESS_SUITE_ABORT",
+                "PROCESS_LANE_HELD", "PROCESS_LANE_SLOT", "PROCESS_LANE_RESOURCE", "PROCESS_LANE_CLOCK",
+                "MAKEFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "MFLAGS")
+
+
+def _remote_lane(name: str, spec: dict) -> dict:
+    """The remote keys of lane `name`, validated; {} for a local lane. Every remote
+    command is built from these with `shlex.quote`, but the host and the root are
+    checked here too: a leading `-` would be an ssh option (`-oProxyCommand=…`)."""
+    given = [k for k in REMOTE_KEYS if k in spec]
+    if not given:
+        return {}
+    where = f"lanes.{name}"
+    if "host" not in spec:
+        raise ConfigError(f"{where}: {', '.join(given)} need a `host` (a remote lane)")
+    host, root = spec.get("host"), spec.get("remote_root")
+    if not (isinstance(host, str) and _HOST.match(host)):
+        raise ConfigError(f"{where}.host must be an ssh host or alias (letters, digits, . _ @ -; "
+                          f"no leading -)")
+    if not (isinstance(root, str) and _REMOTE_ROOT.match(root) and ".." not in root.split("/")
+            and "//" not in root and "." not in root.split("/") and root.rstrip("/")):
+        raise ConfigError(f"{where}.remote_root must be an absolute path on the host below / "
+                          f"(letters, digits, . _ / -; no . or .. parts, no //)")
+    out: dict = {"host": host, "remote_root": root.rstrip("/") or "/"}
+    for key in ("require", "tools", "match_local"):
+        if key in spec:
+            out[key] = _strings(spec[key], f"{where}.{key}")
+    if "setup" in spec:
+        out["setup"] = _argv(spec["setup"], f"{where}.setup")
+    if "env" in spec:
+        names = _strings(spec["env"], f"{where}.env")
+        for n in names:
+            if not _ENV_NAME.match(n) or n in RESERVED_ENV:
+                raise ConfigError(f"{where}.env: {n!r} is no variable name the lane may send "
+                                  f"(reserved: {', '.join(RESERVED_ENV)})")
+        out["env"] = names
+    if "artifacts" in spec:
+        raw = spec["artifacts"]
+        if not isinstance(raw, list):
+            raise ConfigError(f"{where}.artifacts must be a list of paths inside the repository")
+        out["artifacts"] = [_inside(p, f"{where}.artifacts[{i}]") for i, p in enumerate(raw)]
+        for i, p in enumerate(out["artifacts"]):
+            if ".git" in (part.lower() for part in Path(p).parts):
+                raise ConfigError(f"{where}.artifacts[{i}]: nothing comes back into a `.git` directory")
+        if "." in out["artifacts"]:
+            raise ConfigError(f"{where}.artifacts: `.` is the whole checkout (git internals included) "
+                              "— name the directories the run writes")
+    if "busy_window" in spec:
+        bw = spec["busy_window"]
+        if not (isinstance(bw, dict) and set(bw) <= {"from", "to", "policy"}
+                and all(isinstance(bw.get(k), str) and _HHMM.match(bw[k]) for k in ("from", "to"))
+                and bw.get("policy", "warn") in ("warn", "defer")):
+            raise ConfigError(f"{where}.busy_window must be {{from: HH:MM, to: HH:MM, "
+                              f"policy: warn|defer}}")
+        out["busy_window"] = {"from": bw["from"], "to": bw["to"], "policy": bw.get("policy", "warn")}
+    return out
 
 
 def _map(raw, where: str) -> list[dict]:
@@ -237,6 +305,10 @@ def _parcels(raw) -> dict[str, list[str]]:
 
 
 RED_IDS_KEYS = ("lastfailed", "rootdir", "stage")
+# v2.117 (#490): `"narrow": true` opts one unit into the narrowed re-run — a stage of the
+# merge suite or a test_select stack step — with the lane it runs on
+RED_IDS_HEAL_KEYS = ("narrow", "stack", "lane")
+_UNIT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 def _inside(value, where: str) -> str:
@@ -247,34 +319,73 @@ def _inside(value, where: str) -> str:
     return Path(value).as_posix()
 
 
-def _red_ids(raw) -> list[dict]:
-    """Where the train reads the red tests of a suite-red run — pytest's own
-    `lastfailed` files, read only (`docs/process/train.md`). A malformed entry is a
-    ConfigError like any other key; reading the data later costs a field, never the run."""
+def _red_ids(raw, stacks: frozenset[str] = frozenset(), lanes: frozenset[str] = frozenset()) -> list[dict]:
+    """Where the red tests of a suite-red run are read, and which units may narrow:
+
+    - measure-only (v2.88): `{lastfailed, rootdir?, stage?}` — pytest's own `lastfailed`,
+      read by the train's measure; returned exactly as before (three keys);
+    - narrowed re-run (v2.117, #490): `{"stage": "<name>", "narrow": true}` or
+      `{"stack": "<name>", "narrow": true}`, optional `lane` (the lane the unit runs on),
+      `lastfailed`, `rootdir`. With it the project asserts that the unit's post-steps do
+      not depend on what its tests produced (testing.md, "Healing a red run").
+
+    A unit name is one path-safe token; a unit is opted in once; every `lastfailed` file
+    belongs to one entry. A malformed entry is a ConfigError like any other key."""
     if raw is None:
         return []
     if not isinstance(raw, list):
         raise ConfigError("red_ids must be a list of {lastfailed, rootdir, stage} entries")
     out: list[dict] = []
     seen: dict[str, int] = {}
+    units: dict[tuple[str, str], int] = {}
+
+    def claim(path: str, here: str, key: str, i: int) -> None:
+        if path in seen:
+            # two units writing one file: it would name the tests of the other one
+            raise ConfigError(f"{here}.{key} names the file of red_ids[{seen[path]}] — each stage needs its own")
+        seen[path] = i
+
     for i, entry in enumerate(raw):
         here = f"red_ids[{i}]"
         if not isinstance(entry, dict):
             raise ConfigError(f"{here} must be an object {{lastfailed, rootdir, stage}}")
-        unknown = sorted(set(entry) - set(RED_IDS_KEYS))
+        known = RED_IDS_KEYS + RED_IDS_HEAL_KEYS
+        unknown = sorted(set(entry) - set(known))
         if unknown:
-            raise ConfigError(f"{here}: unknown key(s) {', '.join(unknown)} (known: {', '.join(RED_IDS_KEYS)})")
-        lastfailed = _inside(entry.get("lastfailed"), f"{here}.lastfailed")
+            raise ConfigError(f"{here}: unknown key(s) {', '.join(unknown)} (known: {', '.join(known)})")
         rootdir = _inside(entry.get("rootdir", "."), f"{here}.rootdir")
         stage = entry.get("stage")
         if stage is not None and not (isinstance(stage, str) and stage.strip()):
             raise ConfigError(f"{here}.stage must be a stage name")
-        if lastfailed in seen:
-            # two stages writing one file: it would name the tests of the other stage
-            raise ConfigError(f"{here}.lastfailed names the file of red_ids[{seen[lastfailed]}] "
-                              "— each stage needs its own")
-        seen[lastfailed] = i
-        out.append({"lastfailed": lastfailed, "rootdir": rootdir, "stage": stage})
+        if not any(k in entry for k in RED_IDS_HEAL_KEYS):
+            lastfailed = _inside(entry.get("lastfailed"), f"{here}.lastfailed")
+            claim(lastfailed, here, "lastfailed", i)
+            out.append({"lastfailed": lastfailed, "rootdir": rootdir, "stage": stage})
+            continue
+        if entry.get("narrow") is not True:
+            raise ConfigError(f"{here}: stack and lane belong to a narrowed unit — it needs \"narrow\": true")
+        stack = entry.get("stack")
+        if stack is not None and not (isinstance(stack, str) and stack.strip()):
+            raise ConfigError(f"{here}.stack must be a stack name")
+        if (stage is None) == (stack is None):
+            raise ConfigError(f"{here} names exactly one unit: stage or stack")
+        kind, name = ("stage", stage) if stage is not None else ("stack", stack)
+        if not _UNIT_NAME.fullmatch(name):
+            raise ConfigError(f"{here}.{kind} must be one name of letters, digits, `.`, `_`, `-`")
+        if (kind, name) in units:
+            raise ConfigError(f"{here}: the {kind} {name!r} is opted in by red_ids[{units[(kind, name)]}] already")
+        units[(kind, name)] = i
+        if stack is not None and stack not in stacks:
+            raise ConfigError(f"{here}.stack {stack!r} is no configured stack")
+        lastfailed = None
+        if entry.get("lastfailed") is not None:
+            lastfailed = _inside(entry["lastfailed"], f"{here}.lastfailed")
+            claim(lastfailed, here, "lastfailed", i)
+        lane = entry.get("lane")
+        if lane is not None and lane not in lanes:
+            raise ConfigError(f"{here}.lane {lane!r} is no configured lane")
+        out.append({"lastfailed": lastfailed, "rootdir": rootdir, "stage": stage, "stack": stack,
+                    "lane": lane, "narrow": True})
     return out
 
 
@@ -284,7 +395,8 @@ def parse(data) -> dict:
         raise ConfigError("the configuration must be a JSON object")
     known = {"lane_dir", "lanes", "certificate_env", "merge_suite", "merge_scope", "preflight",
              "preflight_timeout", "preboard", "preboard_timeout", "stacks", "areas", "red_ids",
-             "worktree_disposable_ignored", "parcels", "merge_suite_timeout", "deploy_timeout"}
+             "worktree_disposable_ignored", "parcels", "merge_suite_timeout", "deploy_timeout",
+             "test_workers"}
     unknown = sorted(set(data) - known)
     if unknown:
         raise ConfigError(f"unknown key(s): {', '.join(unknown)} (known: {', '.join(sorted(known))})")
@@ -326,9 +438,17 @@ def parse(data) -> dict:
         "preboard_timeout": float(preboard_timeout),
         "stacks": [_stack(name, raw) for name, raw in stacks_raw.items()],
         "areas": _areas(data.get("areas", {})),
-        # pytest's `lastfailed` files the train reads after a suite-red run (v2.88, #378)
-        "red_ids": _red_ids(data.get("red_ids")),
     }
+    # where the red tests of a suite-red run are read (v2.88, #378), and which units may
+    # heal by one re-run (v2.117, #490)
+    parsed["red_ids"] = _red_ids(data.get("red_ids"), frozenset(s["name"] for s in parsed["stacks"]),
+                                 frozenset(parsed["lanes"]))
+    # the worker count a certifying run exports as PROCESS_TEST_WORKERS; a memory repeat
+    # halves it (#490). None: nothing exported, nothing halved
+    workers = data.get("test_workers")
+    if workers is not None and (isinstance(workers, bool) or not isinstance(workers, int) or workers < 1):
+        raise ConfigError("test_workers must be an integer ≥ 1")
+    parsed["test_workers"] = workers
     if "worktree_disposable_ignored" in data:
         parsed["worktree_disposable_ignored"] = _worktree_disposable(data["worktree_disposable_ignored"])
     if "parcels" in data:

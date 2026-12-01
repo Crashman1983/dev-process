@@ -672,6 +672,35 @@ def test_bare_tests_runs_the_merge_suite_and_certifies(render, tmp_path):
     assert hit and hit["writer"] == "finish --tests", r.stdout
 
 
+def test_a_merge_suite_past_its_timeout_does_not_hang_finish(render, tmp_path):
+    """Refute 2 of code review round 1: `finish --tests` passes merge_suite_timeout."""
+    import json
+    import time
+    out, _bare = _repo_with_origin(render, tmp_path)
+    (out / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": "sleep 60",
+                                                                      "merge_suite_timeout": 2}))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "test config")
+    t0 = time.monotonic()
+    r = _run_args(out, "--apply", "--tests")
+    assert time.monotonic() - t0 < 40 and r.returncode != 0, r.stdout + r.stderr
+    assert "did not finish" in r.stdout + r.stderr and _merge_certificate(out, "sleep 60") is None
+
+
+def test_a_green_suite_after_an_unclean_clear_merges_without_a_certificate(render, tmp_path):
+    """M8: a stale marker that cannot be removed — the run decides green, certifies nothing."""
+    import json
+    out, _bare = _repo_with_origin(render, tmp_path)
+    (out / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": "true"}))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "test config")
+    stale = _common_dir(out) / "merge-suite" / "old.time"
+    (stale / "inside").mkdir(parents=True)  # a directory: unlink fails, the clear is incomplete
+    r = _run_args(out, "--apply", "--tests")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _merge_certificate(out, "true") is None, r.stdout
+
+
 def test_bare_tests_without_a_merge_suite_names_the_way_out(render, tmp_path):
     out, _bare = _repo_with_origin(render, tmp_path)
     r = _run_args(out, "--apply", "--tests")
@@ -1667,3 +1696,75 @@ def test_finish_refuses_when_origin_main_moved_past_head_after_the_rebase(render
     assert "is not an ancestor of HEAD — rebase" in r.stderr, r.stdout + r.stderr
     assert _rev(bare, "main") == _rev(racer, "HEAD") != _rev(out, "HEAD")
     assert _rev(other, "HEAD") == head_main
+
+
+# --- v2.117 (#490): one retry rule for `finish --tests` ---------------------------------
+
+_HEAL_SUITE = '''
+import os, subprocess, sys, time
+from pathlib import Path
+if os.environ.get("SUITE_EXIT"):
+    sys.exit(int(os.environ["SUITE_EXIT"]))
+gitdir = Path(subprocess.run(["git", "rev-parse", "--absolute-git-dir"], capture_output=True, text=True).stdout.strip())
+folder = gitdir / "merge-suite"
+folder.mkdir(exist_ok=True)
+(folder / "stages").write_text("unit\\n")
+start = time.time()
+rc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tu/test_u.py"]).returncode
+(folder / "unit.time").write_text(f"{int(start)} {int(time.time())} {rc}\\n")
+sys.exit(rc)
+'''
+_HEAL_TESTS = '''
+import os
+from pathlib import Path
+def test_a(): pass
+def test_b():
+    p = Path(os.environ["STATE"]) / "FLAKE"
+    if p.exists():
+        p.unlink()
+        raise AssertionError("flaky")
+'''
+
+
+def _heal_repo(render, tmp_path, *, red_ids=True, flake=True, extra=None):
+    import json
+    out, _bare = _repo_with_origin(render, tmp_path)
+    (out / "suite.py").write_text(_HEAL_SUITE)
+    (out / "tu").mkdir()
+    (out / "tu/test_u.py").write_text(_HEAL_TESTS)
+    cfg = {"merge_suite": f"{sys.executable} suite.py"}
+    if red_ids:
+        cfg["red_ids"] = [{"stage": "unit", "narrow": True}]
+    (out / "docs/process/testing.local.json").write_text(json.dumps(cfg))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "heal suite")
+    state = tmp_path / "state"
+    state.mkdir()
+    if flake:
+        (state / "FLAKE").write_text("x")
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTEST_ADDOPTS", "PYTEST_XDIST_WORKER", "PYTHONPATH")}
+    env.update({"STATE": str(state), "PYTHONDONTWRITEBYTECODE": "1", **(extra or {})})
+    r = subprocess.run([sys.executable, str(out / "scripts/process/finish.py"), "--tests", "--apply"],
+                       cwd=out, capture_output=True, text=True, env=env)
+    return out, cfg["merge_suite"], r
+
+
+def test_finish_heals_a_flaky_stage_by_the_narrowed_rerun_and_certifies_with_retried(render, tmp_path):
+    out, suite, r = _heal_repo(render, tmp_path)
+    assert r.returncode == 0 and "merge certificate written" in r.stdout, r.stdout + r.stderr
+    hit = _merge_certificate(out, suite)
+    assert hit["retried"] == ["tu/test_u.py::test_b"] and hit["first_log"], hit
+    assert "flaky — a defect" in r.stdout
+    gitdir = Path(_git(out, "rev-parse", "--absolute-git-dir").stdout.strip()) / "merge-suite"
+    (heal,) = gitdir.glob("heal-*")  # the E interface: <git-dir>/merge-suite/heal-<attempt>/
+    assert {p.name for p in heal.iterdir()} >= {"first", "rerun", "ids.json"}
+
+
+def test_finish_without_a_narrow_entry_stays_red(render, tmp_path):
+    _out, _suite, r = _heal_repo(render, tmp_path, red_ids=False)
+    assert r.returncode == 1 and "full suite red" in r.stdout, r.stdout + r.stderr
+
+
+def test_finish_exits_75_when_memory_kills_the_suite_twice(render, tmp_path):
+    _out, _suite, r = _heal_repo(render, tmp_path, extra={"SUITE_EXIT": "137"})
+    assert r.returncode == 75 and "killed (memory)" in r.stderr, r.stdout + r.stderr

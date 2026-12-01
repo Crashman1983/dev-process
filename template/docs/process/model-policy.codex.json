@@ -1,60 +1,21 @@
 {
   "_comment": "Codex harness variant (`dispatch.py --harness codex`, docs/process/tower.md \"Codex workers\"); lay project overrides (models, timeouts, context_sources) in docs/process/model-policy.codex.local.json.",
   "runner": "detached",
-  "command": "codex exec --model {model} --sandbox workspace-write {prompt}",
+  "command": "codex exec --model {model} --sandbox workspace-write -c model_reasoning_effort={effort} {prompt}",
   "max_workers": 4,
   "review_timeout_minutes": 15,
   "timeout_minutes": 120,
+  "effort_defaults": {"review": "medium", "plan_review": "medium"},
   "context_sources": [],
-  "default": {
-    "brainstorm": "gpt-6-sol",
-    "plan": "gpt-6-sol",
-    "execute": "gpt-6-sol",
-    "fix": "gpt-6-sol",
-    "review": "gpt-6-sol"
-  },
+  "default": {"brainstorm": "gpt-6-sol", "plan": "gpt-6-sol", "execute": "gpt-6-sol", "fix": "gpt-6-sol", "review": "gpt-6-sol"},
   "tiers": {
-    "0": {
-      "brainstorm": "gpt-6-luna",
-      "plan": "gpt-6-luna",
-      "execute": "gpt-6-luna",
-      "fix": "gpt-6-luna",
-      "review": "gpt-6-luna"
-    },
-    "1": {
-      "brainstorm": "gpt-6-luna",
-      "plan": "gpt-6-luna",
-      "execute": "gpt-6-luna",
-      "fix": "gpt-6-luna",
-      "review": "gpt-6-luna"
-    },
-    "2": {
-      "brainstorm": "gpt-6-sol",
-      "plan": "gpt-6-sol",
-      "execute": "gpt-6-sol",
-      "fix": "gpt-6-sol",
-      "review": "gpt-6-sol"
-    },
-    "3": {
-      "brainstorm": "gpt-6-astra",
-      "plan": "gpt-6-astra",
-      "execute": "gpt-6-sol",
-      "fix": "gpt-6-astra",
-      "review": "gpt-6-astra"
-    }
+    "0": {"brainstorm": "gpt-6-luna", "plan": "gpt-6-luna", "execute": "gpt-6-luna", "fix": "gpt-6-luna", "review": "gpt-6-luna"},
+    "1": {"brainstorm": "gpt-6-luna", "plan": "gpt-6-luna", "execute": "gpt-6-luna", "fix": "gpt-6-luna", "review": "gpt-6-luna"},
+    "2": {"brainstorm": "gpt-6-sol", "plan": "gpt-6-sol", "execute": "gpt-6-sol", "fix": "gpt-6-sol", "review": "gpt-6-sol"},
+    "3": {"brainstorm": "gpt-6-astra", "plan": "gpt-6-astra", "execute": "gpt-6-sol", "fix": "gpt-6-astra", "review": "gpt-6-astra", "plan_review": "gpt-6-sol"}
   },
   "phases": {
-    "review": {
-      "command": "codex exec --model {model} --sandbox read-only {prompt}",
-      "runner": "detached"
-    }
+    "review": {"command": "codex exec --model {model} --sandbox read-only -c model_reasoning_effort={effort} {prompt}", "runner": "detached"}
   },
-  "classes": {
-    "mechanical": {
-      "execute": "gpt-6-luna"
-    },
-    "design": {
-      "execute": "gpt-6-sol"
-    }
-  }
+  "classes": {"mechanical": {"execute": "gpt-6-luna"}, "design": {"execute": "gpt-6-sol"}}
 }

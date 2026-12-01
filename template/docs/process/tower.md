@@ -23,20 +23,20 @@ conversations.
 | `balance` | the last 7 days on the integration branch: commits touching only process records, mixed, product only; landed changes carrying product code | whether the process outweighs the work it guards |
 | `reports` | the latest `report.py` line per worker | state each worker claims, and how long ago |
 | `sessions` | every worker `dispatch.py` started: phase, model, where (tmux window or pid), alive, last printed line and when | the look at the workers; `dispatch.py log <branch>` for more |
-| `questions` | open `DECISION NEEDED` lines in active plans | what only the owner can answer — relayed with options, answered as a `DECISION` line (a question kept in place and marked `(answered …)` before its colon counts as answered too) |
+| `questions` | open `DECISION NEEDED` lines in active plans | what a worker cannot decide — the steward decides a technical one or asks the owner ("A worker's decision partner", below), answered as a `DECISION` line (a question kept in place and marked `(answered …)` before its colon counts as answered too) |
 | `findings` | deterministic, each with a *because* | the list to act on |
-| `--wait`, `--section` (flags) | `--wait [--timeout S] [--states a,b]` blocks on this host's reports file and prints each new matching line as JSON (exit 0; 3 on timeout; 2 outside a clone); with `stale` among the states it also ends on a live session silent too long, with `prompt` on a tmux session at a permission prompt (below); `--json --section NAME` (repeatable) prints only those keys | the steward's harness-neutral watch (`/steward`); a small read instead of the whole table |
+| `--wait`, `--section` (flags) | `--wait [--timeout S] [--states a,b]` blocks on this host's reports file and prints each new matching line as JSON (exit 0; 3 on timeout; 2 outside a clone); with `stale` among the states it also ends on a live session silent too long, with `prompt` on a tmux session at a permission prompt (below); `--json --section NAME` (repeatable) prints only those keys | the steward's harness-neutral watch (`/tower`); a small read instead of the whole table |
 
 ## Findings (deterministic)
 
-- **question** (high) — a worker wrote `DECISION NEEDED … — options: …; recommendation: …` into its plan: relay now, answer in the plan
+- **question** (high) — a worker wrote `DECISION NEEDED … — options: …; recommendation: …` into its plan: sort it now — decide or ask the owner ("A worker's decision partner") — and answer in the plan
 - **overlap** (high for a shared file, low for a shared directory) — never with the integration branch, and `.process-work/` (which every branch writes) is not a shared directory
 - **plan-without-issue** — Tier 2+ plan, no issue, not waived
 - **plan-without-decisions** — Tier 2+ plan without a `## Decisions` section
 - **plan-without-tier** — an active plan no gate can see
 - **chronic-red** — a gate red for two days or more
-- **stale-worker** — a branch with work (ahead or dirty) but no commit and no report for an hour (`--stale-minutes`, else `PROCESS_STALE_MINUTES`, else the policy's `stale_minutes`); a worker whose latest report is `review-pass`, `done` or `idle` is parked, not stale
-- **permission-prompt** (high) — a live `runner: tmux` worker whose screen shows a permission dialog (its last 15 lines below the input line: `Do you want to …`, `Allow …?`, `(y/n)`, numbered Yes/No — `dispatch.dialog_line`, the recogniser `say` uses) and printed nothing for 3 minutes (`--prompt-minutes`, else `PROCESS_PROMPT_MINUTES`, else the policy's `prompt_minutes`); names the dialog line; approve it in the session or put that one simple command on the allowlist — never a wait loop, a worker runs one simple command per Bash call. No `question-unrouted` for that session: a prompt is no question for the steward. A detached `claude -p` run never shows a prompt (a tool it may not use is refused there), so it never has this finding
+- **stale-worker** — a branch with work (ahead or dirty) but no commit and no report for an hour (`--stale-minutes`, else `PROCESS_STALE_MINUTES`, else the policy's `stale_minutes`); a worker whose latest report is `review-pass`, `done` or `idle` is parked, not stale. When processes run in the worktree, `what` names them ("busy: claude"): a busy process is no sign of progress, so the finding stays `medium`
+- **permission-prompt** (high) — a live `runner: tmux` worker whose screen shows a permission dialog (its last 30 lines below the input line: `Do you want to …`, `Allow …?`, `(y/n)`, numbered Yes/No — `dispatch.dialog_line`, the recogniser `say` uses) and printed nothing for 3 minutes (`--prompt-minutes`, else `PROCESS_PROMPT_MINUTES`, else the policy's `prompt_minutes`); names the dialog line; approve it in the session or put that one simple command on the allowlist — never a wait loop, a worker runs one simple command per Bash call. No `question-unrouted` for that session: a prompt is no question for the steward. A detached `claude -p` run never shows a prompt (a tool it may not use is refused there), so it never has this finding
 - **remote-unreachable** — `--remote` could not fetch; the table may be stale
 - **remote-residue** — unmerged branches on origin untouched for 14 days, counted not listed
 - **train-hold** (medium) — a live local branch ahead of the base that the train holds by its own rule (`tower.train_holds`, the one owner the train reads too), while a later report (`idle`, `planned`) hides the hold from the reports list; a `blocked` that is the latest report is the `blocked` finding instead
@@ -57,7 +57,7 @@ earliest. `last_output` is its last printed line (`dispatch.py log`).
 Each silence is announced once (`stale-announced.json` beside the reports
 file): a re-armed watch does not wake on it again, and a session that
 commits or reports and then falls silent again is a new episode. The
-steward reads the log, then nudges or stops it (`/steward`). With `prompt`
+steward reads the log, then nudges or stops it (`/tower`). With `prompt`
 among the states the same look ends the wait on a tmux session at a
 permission prompt for `prompt_minutes` (default 3): a synthetic
 `{"state": "prompt", "worker": …, "line": …, "minutes_quiet": …}` record,
@@ -151,7 +151,15 @@ tower flags `model-drift` when transcripts show a different model.
 CLI (`codex exec` + `codex app-server --stdio`) and uses
 `docs/process/model-policy.codex.json` (+ `model-policy.codex.local.json`).
 `--harness codex` propagates through `queue` and `chain` except across review
-boundaries (so reviewer and implementer stay on separate families). A supervisor
+boundaries (so reviewer and implementer stay on separate families) — only a
+harness the steward chose with `--harness` travels; a cell's or the route's is
+chosen again for the next phase. Its commands pass the effort as
+`-c model_reasoning_effort={effort}`; a cell without an effort takes the
+policy's `effort_defaults` (review and plan review: `medium`), dropped with a
+note when a project's own command has no `{effort}`. A local overlay replaces
+`effort_defaults` whole — `"effort_defaults": {}` clears every default. Cells
+name model ids (`gpt-6-sol`, `gemini-4-neon`), never the display names a CLI
+prints. A supervisor
 (`scripts/process/_dispatch_codex.py`) enforces timeouts (`review_timeout_minutes`
 15, `timeout_minutes` 120), schema validation (one retry), and receipts;
 reviews run read-only on a fresh bundle.
@@ -167,11 +175,51 @@ in `<records>/codex/unavailable.jsonl` so you can fall back to
 **Antigravity workers (`--harness antigravity`).** Uses the installed, logged-in
 Antigravity CLI (`agy`) with `docs/process/model-policy.antigravity.json`
 (+ `model-policy.antigravity.local.json`) and Gemini 4 defaults (`gemini-4-hydrogen`,
-`gemini-4-neon`, `gemini-4-carbon`; `gemini-3.5-flash-lite` for `[mechanical]`),
-running over the regular `detached` or `tmux` worker runner without a separate
-supervisor. Repositories rendered with `harness: antigravity` or `claude+antigravity`
+`gemini-4-neon`, `gemini-4-carbon`; `gemini-3.5-flash-lite` for `[mechanical]`).
+Brainstorm, plan and execute (fix, build) run interactively in `tmux` (`agy -i`):
+only there does agy enforce grants. Each run gets its own session settings
+file (`--settings`, under the git common dir, removed with the run) that
+trusts its worktree only and grants what its phase's prompt and skill name —
+read in the worktree, the read-only git and text commands, the phase's process
+scripts in every spelling the text uses; a writing phase also writes its
+worktree, commits and pushes its own branch to origin. Not a security
+boundary: a test runner runs any code, a prefix bounds no trailing argument,
+and a granted commit can pass `--no-verify` — only server-side branch protection
+holds `main`.
+More grants go into `allow_extra.<phase>` (no wildcards, paths inside the
+worktree, a push only to the run's branch). A grant dialog agy still shows is
+recorded as the record's `pending_prompt` (`dispatch.py watch-prompts`, run by
+`autopilot` — run it at least once a minute, or the grace is measured late);
+one that stood `grant_grace_minutes` (2) from first sight, and still shows the
+same target when read again, stops the run with a `failed` report
+`needs grant <target>` (`needs grant trust <worktree>` for the trust dialog) —
+the record stays when the stop cannot be confirmed. An agy review runs under the Codex supervisor in
+print mode with the output schema (`--output-format json --json-schema`,
+`review_timeout_minutes` 30), inside a bubblewrap sandbox: the host read-only,
+its own pid/ipc/session namespace, the steward's tmux, the session bus,
+agents and container sockets hidden, one private scratch folder as `TMPDIR`.
+The network stays (the provider needs it) and abstract sockets are a
+residual; without `bwrap` an agy review is not routed. Repositories rendered with `harness: antigravity` or `claude+antigravity`
 also install `AGENTS.md` and native `.agents/skills/<name>/SKILL.md` commands so an
-Antigravity CLI session can run `/steward`, `/plan`, `/execute`, or `/review` directly.
+Antigravity CLI session can run `/tower` (the steward), `/plan`, `/execute`, or `/review` directly.
+
+**Review routing.** A local review started without `--harness` runs on the
+first harness of the base policy's `review_routing.review` (a plan review:
+`.plan_review`) that is set up on this host (policy file and CLI; agy also
+needs `bwrap`), can take the review with its effective cell and command, and
+is of another family than every author model the reports measured. Each
+skipped candidate is named in the record's `route` (`absent`, `ineligible`,
+`class`, `multi-plan`, `unclassed`, `author-family`, `unavailable` after a
+refused launch, which routes once more without it); with no candidate the
+base harness runs it as `none-other`, a residual the attest evidence judges.
+`--harness` always wins (`reason: steward`). From `plan_review_also.from_tier`
+(3) a passed plan review from another harness queues a second lens on
+`plan_review_also.harness`, bound to the plans' blob ids: a plan changed in
+between replaces the lens with a new plan review in the same queue save; an
+`also` harness not set up here lets execute proceed (residual), one set up
+that fails blocks like any review. A supervised review's handoff writes
+`intent.json` before its attest commit (only an announced commit is ever
+finished after a crash) and records `reviewed_head` in its receipt.
 
 **Model by task class.** A task line may carry a class as a bracket token
 after its id, beside `[P]` and `[US1]`: `[mechanical]` (zero-context, exact
@@ -196,9 +244,26 @@ neither the parent plan's tier nor an infrastructure failure is one.
 
 A worker's decision partner is the steward: its start prompt says so, and
 names the live channel when the policy sets one (`decision_channel`). A
-question goes into the plan as `DECISION NEEDED` with a `blocked` report;
-the steward decides it, or brings one that touches a product principle or
-is destructive to the owner. The tower flags a live worker that printed
+question goes into the plan as `DECISION NEEDED` with a `blocked` report,
+and the steward sorts it. *The steward's:* a technical question — how, not
+what — it decides, records as `DECISION <date> steward: <what> — because
+<why>`, and tells the owner in at most two plain sentences what it decided
+and what that means for them; the owner may overrule. *The owner's:* a
+question that touches a product principle, a goal or a priority beyond
+the existing rules, taste (UI/UX), product or compatibility promises, costs
+or risks the owner carries, or is destructive (deleting branches or data
+included), and every step a gate or tool takes only on the owner's word — a
+`DECISION <date> owner: …` line (round cap, review waiver), `attest.py
+--exception`, `--over-wip`, widening the mandate, floors, budgets, a
+release. The steward never writes an `owner` line or takes such a step for
+itself. It asks the owner at once, in the owner's terms, not the worker's:
+the frame in everyday language (what the work is for, why it stopped); for
+a process question the flow it sits in, with "we are here"; per option the
+consequence the owner would feel (time, cost, risk, what users notice),
+with no formula, internal ID or term left untranslated; the recommendation
+first; for a UI/UX question a visible draft — the one thing the question
+waits for. Issue and branch go along as references, not as the
+explanation. The tower flags a live worker that printed
 nothing for 30 minutes while its phase is not over: `waiting-for-input`
 when it routed its question (an open `DECISION NEEDED`, a `blocked`
 report), `question-unrouted` when it did not — then the question sits on
@@ -241,8 +306,10 @@ line per issue and phase.
 **Zero-LLM autopilot (`dispatch.py autopilot`).** Routine transitions need no
 LLM session: `dispatch.py autopilot [--dry-run] [--tidy] [--tidy-hours N]
 [--purge-caches]` acquires the chain lock non-blockingly (exit 75 if already
-running), hands off completed local Codex review runs (with bounded one-shot
+running), hands off ended local supervised (Codex, agy) review runs — a failed
+or timed-out one is reported `blocked` once (with bounded one-shot
 push retry and failure markers so broken runs never spam `blocked` reports),
+records open worker dialogs (`watch-prompts`),
 runs `chain` and `drain` under a fresh remote-head cache, and with `--tidy`
 runs interval-gated host-only hygiene (`tidy.apply_host()` — merged worktrees,
 merged local branches, stale `train/*` branches when no train holds its lock,
@@ -411,6 +478,29 @@ are read-only: they do not stop servers. Findings are added to core findings;
 a malformed configuration, timeout or failed command becomes a high-severity
 `local-findings-error`. Commands are trusted project code, reviewed like CI.
 
+Template modules add finding sources in code: a row in `tower.py`'s
+`FINDING_SOURCES` — `(module, function, ttl_seconds, timeout_seconds)` —
+names a sibling module's `function(root) -> list[dict]` with the same four
+fields, plus optional `branch` (attaches the finding to that worktree's row
+in the LAN view), `paths`, `bytes`, `ram` and `test_id`. Each source runs in
+its own thread under its timeout, its result is reused for its TTL and
+carries `source` and `age_seconds`. An exception, an invalid item, a module
+that cannot be loaded, a timeout, or a call still running from an earlier
+build each cost one low `local-findings-error` naming the source — never
+the table. These sources, `tower.local.json` commands, Codex traces and the
+lane status are the slow sections: `tower.build(..., slow=False)` leaves
+them out and `tower.slow_sections()` returns them, so the LAN view refreshes
+them on their own clock; the CLI default runs everything.
+
+**Template producers (#490, #493).** Beside the project's checks the tower
+reads two of its own, both registered in `FINDING_SOURCES`: `tmp_scan.py` — `leftover-tmp` (high when the leftover
+is in RAM, low on disk: the user's unused temp copies ≥ 100 MB, untouched
+6 h; `tidy.py --tmp` lists them, `--tmp --yes` removes the provably unused)
+and `tmp-in-ram` (medium: the temp dir or a checkout of the project on a
+tmpfs) — and `flakes.py` — `flaky` (high: a test healed three times in 14
+days; testing.md, "Healing a red run"). Their findings may carry `paths`,
+`bytes`, `ram` and `test_id`.
+
 ## Channel and restart
 
 The resolved policy's `decision_channel` carries worker instructions and
@@ -443,4 +533,45 @@ HTML/CSS/JS, stdlib only.
   stop` and never bypasses `dispatch.py say`'s exit-5 dialog guard. Stdlib
   HTTP provides no TLS — expose `--host` only on a trusted private LAN or over
   an SSH/WireGuard tunnel.
+- **Status of a row:** the newer word wins against the session start. Only
+  the start of the current dispatched session outranks a report or a train
+  hold: a `blocked` or `failed` written after it shows `blocked` or `failed`,
+  an older one shows as `earlier: …` under `running`. A busy process in the
+  worktree lifts `idle` to `running` on a row without a record, nothing
+  else. `ended` is a run whose session is gone or dead (or a Codex run
+  without a receipt) with no terminal report of its own and its phase not
+  over; tmux being unavailable shows `idle`, "liveness unknown".
+- **Who a row waits on (`waits_on`):** `permission` (a prompt; its target is
+  shown, the worktree as `<wt>/`), else `steward` (`failed`, `ended`,
+  `blocked`, an open `DECISION NEEDED` in the row's own plans, or a
+  `waiting-for-input` / `question-unrouted` finding), else `train` (a train
+  hold, shown as a `train` badge even beside another status, or
+  `review-pass`). The row carries the reason's text.
+- **Sections:** Waiting (every row with `waits_on`, live or not, and the open
+  questions), Working (`running`, waiting on no one, with minutes quiet),
+  Needs attention (findings no row carries), Idle worktrees, and Leftovers —
+  collapsed: idle rows without a session, a busy process or a high/medium
+  finding, quiet for 6 hours. Every row names the processes in its worktree
+  (systemd unit or command name, never arguments) or "no process attached".
+- **Background build:** one builder thread builds the table once for both
+  views; a request is answered from the last snapshot at once, with "as of N
+  s ago" and "loading…" while the next build runs, and each slow section
+  shows its own age. Before the first snapshot `/api/state` answers 503 with
+  `Retry-After`. After an action, the next state waits for a build that
+  started after it. A failed build keeps the last snapshot and shows why.
+  Each client may hold 8 connections plus one reserve that serves only
+  `POST /api/auth/check`, so Unlock answers while polls hold the rest.
+- **Unlock and follow:** Unlock shows "checking…", then unlocks at once and
+  refreshes behind a hint; 429 and 503 show the wait. An open log can be
+  followed: one log at a time, every 2 s, the last 200 lines, pinned to the
+  end until you scroll up; it stops when the page is hidden, on 401/429/503,
+  on Lock and on switching logs. Lock drops the unlocked state and any
+  response still in flight. `/api/log` reads only the requested record and a
+  detached log's last 16 KiB.
+- **What a locked viewer sees:** everything structured — statuses, notes,
+  process names, the prompt target, findings and questions. The worker's
+  screen (its last output, the prompt line and the screen excerpt in
+  `permission-prompt` and `question-unrouted`) stays behind the token, like
+  logs and controls; `--auth-all` gates the whole state. Absolute worktree
+  and log paths never appear.
 

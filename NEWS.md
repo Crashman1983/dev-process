@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.117.0 — Steward on `/tower`, plain owner questions, faster red runs, a current tower view, cross-model reviews and remote lanes
+
+This release bundles several improvements into one update. The steward role now starts with `/tower`, because Claude Code took the name `/steward` for its own command; a project with its own notes on the steward command moves one file, and running steward sessions are restarted with `/tower`. The steward settles technical questions from workers itself and asks the owner only about goals, look and feel, costs and risks, in plain language and with a visible draft whenever it is about a screen. A test that fails only sometimes no longer forces the whole test suite to run again: a project can let just the failed tests run once more, and the test stays recorded as a defect to fix. A run the machine stopped for lack of memory no longer counts against anyone, and a new tidy command clears leftover copies from temporary folders. The tower's overview now shows what is working and what waits on whom, seconds old instead of minutes. Reviews go to a different AI model family on their own, the review check wastes fewer rounds, and it now verifies that a second model family really read the work. A test run can move to a stronger computer, and its results still count.
+
 ## v2.114.3 — Review of v2.108–v2.114: updates keep what a project has
 
 An independent review of the last ten releases found defects the tests no longer covered. Updating a project no longer deletes or freezes modules and adapters it already has, including a registered inventory gate — also with a plain `copier update`, which until now deleted the files of every optional module on each update. The review gate again checks that a named test exists, instead of accepting a helper call or a log line, and records only what it checked. The merge train tells a red suite from a missing one again for common shell and Python options, and several gates and the tower web view now refuse instead of letting things through when they cannot read their input.

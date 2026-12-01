@@ -2305,8 +2305,10 @@ def _stage_lines(rows: list[dict]) -> list[str]:
 
 
 # The run kinds of a red-path round (`rounds[].runs`, train.md), in the order the train runs them;
-# `retry_abort` (v2.95), the repeat of a run that aborted, can follow any of them.
-_RED_PATH_KINDS = ("first", "retry_gates", "retry_failed", "retry_full", "base", "probe", "retry_abort")
+# `retry_unit` (#490) re-runs the red units of a healable suite; `retry_abort` (v2.95), the
+# repeat of a run that aborted, can follow any of them.
+_RED_PATH_KINDS = ("first", "retry_gates", "retry_unit", "retry_failed", "retry_full", "base", "probe",
+                   "retry_abort")
 _FLAKE_PATHS = ("flaky", "gate-flaky")
 
 

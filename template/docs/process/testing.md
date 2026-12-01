@@ -188,6 +188,14 @@ proof (observed: a slot file let concurrent worktrees invalidate each
 other's boundary runs). The same goes for any scratch file the run
 writes — per run (`mktemp`), never a fixed shared path.
 
+**A remote lane pays for this clone.** Certificates live in the clone's
+common dir and another clone pays its own — except through a remote lane: a
+`lane.py run` on a configured host pays for this clone, because it exits 0
+only when the host ran the pushed tree, clean before and after, under one tool
+profile. Every reuse key — certificate, the train's memo, a pre-push stamp —
+names that host's fingerprint, so a re-provisioned host is a new key. No
+store is shared or imported; the local writers write, recording the host.
+
 The transfer works downhill too: **stronger evidence supersedes weaker.**
 A push-time full-run trigger may memo-hit on a certificate that covers
 the same tree in a configuration that is a strict superset (a coverage
@@ -297,6 +305,38 @@ code. A project supplies data; the template owns the sequence:
   A lane may declare `"slots": N` (or `"resources": [...]`) in
   `testing.local.json` to cap parallel holders at `N` and export
   `PROCESS_LANE_SLOT` / `PROCESS_LANE_RESOURCE` to the child.
+- **Remote lanes** (`lane.py`, v2.117) — a lane with `host` and
+  `remote_root` runs `lane.py run --lane <name> -- …` on that host over ssh
+  (`PROCESS_LANE_SSH`, default `ssh -o BatchMode=yes …`): the exact HEAD
+  goes to `<remote_root>/repo.git` with your `origin/<default>`; a fresh run
+  clone, the host's own lock (its queue), the host profile — the template's
+  checks (git identity, a temp dir not in RAM), `require`, `match_local`
+  (outputs equal to this gate host's, e.g. the Python build and the kernel),
+  the project's preflights and `setup` — and the environment check (`make -n`,
+  `certificate_env`) run there, before the command. Output streams back,
+  the exit passes through, declared `artifacts` and `red_ids` reports come
+  back (ignored, untracked paths only), the merge suite's stage records too.
+  Only committed state travels (a dirty worktree is refused, and so is a
+  `testing.local.json` that is not exactly HEAD's — untracked, excluded or
+  skip-worktree: the host would test another policy), only the variables
+  in `env` travel. Artifacts come back all or nothing, checked against the
+  run's manifest; a transfer cut short is "lost at fetch" and the host keeps
+  the run for a day. A heal re-run (`PROCESS_HEAL_*`, `PYTEST_PLUGINS`) goes
+  to the same lane: its ids and sidecar folder map to the run clone's git
+  dir, and the sidecars come home with the stage records. A local absolute
+  path inside an `env` value or a glued option (`-I/abs/…`) is not checked —
+  keep `env` values free of checkout paths. Anything that keeps a run from being a
+  measurement — the host busy, unreachable, a dropped connection, a failed
+  check, a checkout moved or dirty after the run, tools changed during it —
+  is exit 75 with a `lane-busy … remote <host> <reason>` abort line: never
+  green, never red. Each run prints `lane: remote <host> lane=<name>
+  fp=<fingerprint> id=<id> busy_window=0|1`. `busy_window` (the host's
+  clock) warns by default, `policy: defer` gives up. Only `lane.py run`
+  goes remote — a suite whose heavy commands do not run through it stays
+  here. `lane.py doctor --lane <name>` checks the host read-only and caches
+  its fingerprint: **run it after every (re-)provisioning** — that is what
+  retires certificates of the old tools. `PROCESS_LANE_HERE=1` runs a remote
+  lane here (keyed as local).
 - **`sim_pool.py`** (macOS, optional `modules.sim_pool: true`) — reuses a bounded pool of
   named `dp-pool-*` iOS simulators (default 3 slots on lane `ios-sim`)
   instead of running `xcrun simctl create` per issue or worktree. Agents
@@ -340,7 +380,78 @@ any project skipping stages via `merge_scope` must also run an unattended
 daily full suite across all stacks on the integration branch). Optional
 `"red_ids": [{"stage": "…", "rootdir": "…", "lastfailed": "…"}]` lets
 `train-phases` classify red rounds from pytest's `lastfailed` cache without
-changing what runs.
+changing what runs. An entry with `"narrow": true` opts its unit into the
+narrowed re-run (below).
+
+### Healing a red run
+
+One retry rule for every run that certifies (`scripts/process/flakes.py`,
+#490): the train's `merge_suite`, `finish --tests` with exactly that command,
+and `test_select` steps. A green re-run of what failed, on the same tree,
+certifies that tree — also for the merge.
+
+- **Opt in per unit.** `{"stage": "test-boundary", "narrow": true}` in
+  `red_ids` (a merge-suite stage), or `{"stack": "backend", "narrow": true}`
+  (a `test_select` step); optional `"lane"`, the lane the unit runs on. With
+  the entry the project states: **this stage's post-steps do not read what its
+  tests produced** (goldens, `git diff --exit-code`, leak, duration or warning
+  checks).
+- **What `PROCESS_HEAL_NARROW` may skip: only steps that cannot fail the
+  stage.** A trend line, a report, the *write* of a memo or certificate that
+  nothing checks on this run. Never a step that can make the stage red — a
+  coverage threshold (`--cov-fail-under`), a gate that checks a certificate, a
+  diff or leak check: skipped, it ran zero times (the first run's red stopped
+  the recipe before it), and the narrowed run certifies the tree without it.
+  A stage with such a step sets no `narrow`, unless that step still runs on
+  the narrowed run and can fail there. A write that would record the narrowed
+  run as complete (a coverage memo of the tree) must be skipped: the narrowed
+  run measured a few tests, not the tree.
+- **The whole command runs once more, pytest narrowed.** Every certifying
+  run loads the `pytest_heal` plugin (`scripts/process/heal_plugin/`: appended
+  to `PYTEST_PLUGINS`, its folder first on `PYTHONPATH`). Each top-level pytest
+  session writes a sidecar to `<git-dir>/merge-suite/heal-<attempt>/first/`.
+  On a red run the same command runs again with `PROCESS_HEAL_NARROW=1`: each
+  pytest session that may narrow keeps only its failed tests (a green one keeps
+  none and exits 0); everything else — other sessions, non-pytest steps, the
+  recipe's own checks, stages the first run never reached — runs whole.
+- **When a session may narrow** (the tool's proof, no project assertion): it
+  belongs to an opted-in stage (`PROCESS_HEAL_STAGE=<stage>` in the stage's
+  recipe, or else one stage window that overlaps no other), its command is
+  unique in the run, every item reported, nothing stopped early (`-x`,
+  `pytest.exit`, a crashed worker, a collection error), only test calls failed
+  (no setup or teardown error), no plugin outside pytest, xdist and pytest-cov
+  has a `sessionfinish`/`terminal_summary` hook, the failure count is its failed
+  tests (a coverage threshold is not), the parameters print stably, and no
+  failed test was healed in the last 14 days. The failed tests over the run are
+  at most `RETRY_MAX_IDS` (5); the tree, the lane host and `make -n` unchanged.
+  Otherwise the run stays red as before (the train keeps `--retry` or a full
+  rebuild).
+- **When the re-run counts as green.** Exit 0; every session reappears with
+  the same command and ran exactly what it was asked; each retried test passed
+  setup, call and teardown with the same parameters; every stage has a fresh
+  green marker; the tree is unchanged; a remote unit shows the same lane, host
+  and fingerprint in `lane.py`'s summary line in both runs. A retried test that
+  fails again is a deterministic red (the train blames without `--retry`); any
+  other rejection puts the first run's markers back and falls back as before.
+- **A recipe that hides the plugin** (its own `PYTHONPATH`): pytest stops with
+  `Error importing plugin "pytest_heal"`; the run repeats once without the
+  plugin, and for 30 days the plugin is not loaded in this repository
+  (`<git-common-dir>/process-heal-unloadable`) — it never narrows, and is never
+  red because of the plugin.
+- **What it leaves.** The certificate carries `retried` (the ids) and
+  `first_log` (the first run's tail); each id lands in
+  `<git-common-dir>/process-flakes.jsonl` (`"narrowed": true`) and is printed
+  with "flaky — a defect". Three heals of one test in 14 days are a `flaky`
+  finding on the tower. Healing does not make a flaky test acceptable (Suite
+  discipline).
+- **The environment first.** A run killed for memory (exit 137, `Killed`, a
+  rise of the host's `oom_kill`), refused by its lane (75) or marked aborted
+  (`PROCESS_SUITE_ABORT`) measured nothing: no test is blamed. `finish` and
+  `test_select` repeat once after a memory kill and exit 75 after a second.
+  `"test_workers": <n>` in `testing.local.json` exports
+  `PROCESS_TEST_WORKERS=<n>` to every certifying run and half of it to the
+  repeat after a memory kill — read it in your runner (`pytest -n
+  "${PROCESS_TEST_WORKERS:-4}"`).
 
 ## Areas — gates by what a change contains
 
@@ -510,6 +621,25 @@ tests so tests that provoke aborts never abort the outer train.
   patience.
 - Test code is code: mandatory rule 9 (written to be read) applies — a test
   nobody understands proves nothing when it fails.
+
+## Temp space
+
+A tmpfs is RAM: `/dev/shm`, and `/tmp` on hosts that mount it so (Debian 13
+does by default). Leftover checkouts there held 11 GB of RAM on one host and
+got its suite OOM-killed (#493).
+
+- Never put checkouts, worktrees, suite copies or build output on a tmpfs.
+  Use your scratchpad or a disk `TMPDIR`.
+- Make scratch folders with `mktemp -d` (mode `0700`: only you can reach it,
+  which also lets the steward remove a leftover safely).
+- Remove what a run creates (`trap 'rm -rf "$d"' EXIT`, `finally`).
+- `scripts/process/tidy.py --tmp` lists your leftovers, RAM first, each with
+  why it stays; `tidy.py --tmp --yes` removes those that are provably unused
+  and hold nothing the project lacks (a registered worktree only through
+  `dispatch.py`'s keep policy; a clone only when the project holds every
+  commit, with no stash and no local change). The steward may run it without
+  asking and reports what it removed. The tower shows `leftover-tmp` and
+  `tmp-in-ram`.
 
 ## Test under the conditions the change creates
 

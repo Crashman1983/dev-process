@@ -75,7 +75,7 @@ def _attest(root, *extra):
     return subprocess.run([sys.executable, str(root / "scripts/process/attest.py"),
                            "--work", "widget", "--tier", "2", "--reviewer", "fresh",
                            "--model", "claude-opus-5" if plan_review else "cross",
-                           "--independence", "bundle,non-implementing",
+                           "--independence", "bundle,non-implementing,cross-model",
                            "--verdict", "pass", "--round", "1", *report, *extra, "."],
                           cwd=root, capture_output=True, text=True)
 
@@ -368,7 +368,7 @@ def test_the_round_is_counted_from_recorded_blocks_not_claimed(render, tmp_path)
                     "— test_widget_per_tenant failed before the fix\n")
     _commit_path(out, plan)  # the counter reads T0: a cause it counts is committed or carried (#308)
     r = _attest(out, *ab, "--round", "2")
-    assert r.returncode == 0 and "note —" not in r.stderr, r.stderr
+    assert r.returncode == 0 and "no root cause" not in r.stderr, r.stderr
     assert "verdict=pass round=2" in _journal(out)
     # a re-check after the pass (a rebase, a short look) keeps the round
     r = _attest(out, *ab, "--round", "3")
@@ -439,7 +439,7 @@ def test_a_root_cause_in_a_spec_kit_plan_counts(render, tmp_path):
                                   "cache key ignored the tenant — test_widget_per_tenant failed before\n")
     _commit_path(out, spec / "plan.md")
     r = _attest(out, *ab, "--round", "2", "--dry-run")
-    assert r.returncode == 0 and "note —" not in r.stderr, r.stderr
+    assert r.returncode == 0 and "no root cause" not in r.stderr, r.stderr
     r = _attest(out, *ab, "--round", "3", "--dry-run")
     assert r.returncode == 0 and "written as round 2" in r.stderr
 
@@ -535,7 +535,7 @@ def test_several_lenses_blocking_one_round_count_once(render, tmp_path):
     plan.write_text(plan.read_text() + "\nROOT-CAUSE work=widget round=1: x — test_x\n")
     _commit_path(out, plan)
     r = _attest(out, *ab, "--round", "2")
-    assert r.returncode == 0 and "note —" not in r.stderr, r.stderr
+    assert r.returncode == 0 and "no root cause" not in r.stderr, r.stderr
 
 
 
@@ -679,7 +679,7 @@ def test_later_reviewed_work_is_not_blamed_on_a_merged_plan(render, tmp_path):
     later_base = _git(out, "merge-base", "main", "HEAD").stdout.strip()
     later_head = _git(out, "rev-parse", "HEAD").stdout.strip()
     r = subprocess.run([sys.executable, str(out / "scripts/process/attest.py"), "--work", "later", "--tier", "2",
-                        "--reviewer", "fresh", "--model", "cross", "--independence", "bundle,non-implementing",
+                        "--reviewer", "fresh", "--model", "cross", "--independence", "bundle,non-implementing,cross-model",
                         "--verdict", "pass", "--round", "1", "--base", later_base, "--head", later_head,
                         "--with", ".process-work/reviews/later.md", "."],
                        cwd=out, capture_output=True, text=True)
@@ -702,7 +702,7 @@ def test_unreviewed_follow_up_under_a_merged_plan_is_still_refused(render, tmp_p
 def test_a_plan_review_of_a_plan_named_plan_does_not_clear_its_code(render, tmp_path):
     out, base, head = _repo(render, tmp_path)
     r = subprocess.run([sys.executable, str(out / "scripts/process/attest.py"), "--work", "deploy-plan", "--tier", "2",
-                        "--reviewer", "fresh", "--model", "cross", "--independence", "bundle,non-implementing",
+                        "--reviewer", "fresh", "--model", "cross", "--independence", "bundle,non-implementing,cross-model",
                         "--verdict", "pass", "--round", "1", "--plan-review", "--base", base, "--head", head,
                         "--dry-run", "."], cwd=out, capture_output=True, text=True)
     assert "work=deploy-plan-plan" in r.stdout + r.stderr, r.stdout + r.stderr
@@ -777,16 +777,15 @@ def test_the_dry_run_of_a_block_names_its_round(render, tmp_path):
     assert "this is round" not in r.stderr, r.stderr
 
 
-def test_a_short_head_names_the_full_sha(render, tmp_path):
-    """v2.79 D4 (#332): a short SHA that resolves is refused with the full one to pass."""
+def test_short_head_prefix_is_resolved_and_printed(render, tmp_path):
+    """v2.117 T1 (#487): a unique hex prefix resolves to its commit and attest prints the
+    mapping (old: refused, "use the full SHA"); one that names no commit stays refused."""
     out, base, head = _repo(render, tmp_path)
-
-    r = _attest(out, "--base", base, "--head", head[:12], "--dry-run")
-
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert f"use the full SHA {head}" in r.stderr, r.stderr
+    r = _attest(out, "--base", base[:10], "--head", head[:12], "--dry-run")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"--head {head[:12]} resolved to {head}" in r.stderr and f"head={head}" in r.stdout
     r = _attest(out, "--base", base, "--head", "0123456789ab", "--dry-run")
-    assert r.returncode == 1 and "use the full SHA" not in r.stderr, r.stderr
+    assert r.returncode == 1, r.stderr
 
 
 def test_a_written_block_names_the_records_the_pass_needs(render, tmp_path):
@@ -1405,3 +1404,247 @@ def test_a_record_with_glob_characters_stages_only_itself(tmp_path):
     assert ok is True
     shown = _git(root, "show", "--name-only", "--format=", "HEAD").stdout.split()
     assert "docs/r[1].md" in shown and "docs/r1.md" not in shown
+
+
+# --- v2.117 T3 (#487): the cap names every accepted id; no root-cause note on plan reviews ---
+
+def _three_blocks(out, base, *, plan_review=False):
+    extra = ("--plan-review",) if plan_review else ()
+    for r in ("1", "2", "3"):
+        head = _git(out, "rev-parse", "HEAD").stdout.strip()
+        got = _attest(out, "--base", base, "--head", head, "--verdict", "block", "--round", r, "--commit", *extra)
+        assert got.returncode == 0, got.stderr
+    return _git(out, "rev-parse", "HEAD").stdout.strip()
+
+
+def test_round_cap_refusal_names_every_accepted_id(render, tmp_path):
+    """2327 shape: the owner wrote a shortened slug (`work=widg`), which matches no id; the
+    refusal now lists every id the line may name, the full slug first."""
+    out, base, _head = _repo(render, tmp_path)
+    plan = out / ".process-work/plans/2026-09-10-widget.md"
+    plan.write_text(plan.read_text().replace("tier: 2\n", "tier: 2\nissue: #42\n"))
+    _commit_path(out, plan)
+    head = _three_blocks(out, base)
+    plan.write_text(plan.read_text() + "\nDECISION 2026-09-11 owner: round-cap work=widg continue\n")
+    r = _attest(out, "--base", base, "--head", head, "--verdict", "block", "--round", "4",
+                "--with", str(plan.relative_to(out)), "--dry-run")
+    assert r.returncode == 1 and "accepted work ids: " in r.stderr, r.stderr
+    listed = r.stderr.split("accepted work ids: ")[1].splitlines()[0]
+    assert listed.split(", ") == ["2026-09-10-widget", "widget", "#42", "42"], listed
+    assert "round-cap work=2026-09-10-widget" in r.stderr
+
+
+def test_plan_review_gets_no_root_cause_note(render, tmp_path):
+    out, base, head = _repo(render, tmp_path)
+    assert _attest(out, "--base", base, "--head", head, "--verdict", "block", "--round", "1",
+                   "--plan-review", "--commit").returncode == 0
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    r = _attest(out, "--base", base, "--head", head, "--round", "2", "--plan-review",
+                "--independence", "bundle,non-implementing,cross-model", "--dry-run")
+    assert "no root cause" not in r.stderr, r.stderr
+
+
+def test_code_round_still_gets_root_cause_note(render, tmp_path):
+    out, base, head = _repo(render, tmp_path)
+    assert _attest(out, "--base", base, "--head", head, "--verdict", "block", "--round", "1",
+                   "--commit").returncode == 0
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    r = _attest(out, "--base", base, "--head", head, "--round", "2", "--dry-run")
+    assert "no root cause for the fix of blocking round(s) 1" in r.stderr, r.stderr
+
+
+# --- v2.117 T2 (#487): `--plan-review --work X-plan` read once, against the T0 plans ---
+
+def _plan_attest(out, work, base, head, *extra):
+    return subprocess.run([sys.executable, str(out / "scripts/process/attest.py"), "--work", work, "--tier", "2",
+                           "--reviewer", "fresh", "--model", "claude-opus-5",
+                           "--independence", "bundle,non-implementing,cross-model", "--verdict", "pass",
+                           "--plan-review", "--base", base, "--head", head, *extra, "."],
+                          cwd=out, capture_output=True, text=True)
+
+
+def test_plan_review_with_suffixed_work_writes_one_suffix(render, tmp_path):
+    out, base, head = _repo(render, tmp_path)
+    r = _plan_attest(out, "widget-plan", base, head, "--commit")
+    assert r.returncode == 0, r.stderr
+    assert "work=widget-plan " in r.stdout and "widget-plan-plan" not in r.stdout, r.stdout
+    assert "pass the plain id" in r.stderr
+    # the plan review clears no code: the code gate still asks widget's review
+    _git(out, "checkout", "-q", "main")
+    _git(out, "merge", "-q", "--no-ff", "--no-edit", "feature")
+    gate = _main_push_gate(out)
+    assert "tier 2 plan has no clearing REVIEW" in gate.stdout, gate.stdout
+
+
+def test_genuine_plan_slug_ending_in_plan(render, tmp_path):
+    out, base, _head = _repo(render, tmp_path)
+    (out / ".process-work/plans/2026-09-10-widget.md").rename(out / ".process-work/plans/2026-09-10-deploy-plan.md")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "rename")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    r = _plan_attest(out, "deploy-plan", base, head, "--dry-run")
+    assert "work=deploy-plan-plan" in r.stdout, r.stdout + r.stderr
+
+
+def test_both_candidates_resolve_is_refused(render, tmp_path):
+    out, base, _head = _repo(render, tmp_path)
+    (out / ".process-work/plans/2026-09-11-widget-plan.md").write_text(PLAN)
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "a second plan named widget-plan")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    r = _plan_attest(out, "widget-plan", base, head, "--dry-run")
+    assert r.returncode == 1 and "names two plans" in r.stderr, r.stderr
+
+
+def test_ambiguous_candidate_does_not_strip_suffix(render, tmp_path):
+    """R2-8: `X` matching several plans is no absent `X` — the suffix is not stripped."""
+    out, base, _head = _repo(render, tmp_path)
+    plans = out / ".process-work/plans"
+    (plans / "2026-09-10-widget.md").write_text(PLAN.replace("tier: 2\n", "tier: 2\nissue: #5\n"))
+    (plans / "2026-09-11-gizmo.md").write_text(PLAN.replace("tier: 2\n", "tier: 2\nissue: #5\n"))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "two plans of #5")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    r = _plan_attest(out, "5-plan", base, head, "--dry-run")
+    assert "work=5-plan-plan" in r.stdout + r.stderr, r.stdout + r.stderr
+
+
+# --- v2.117 T1/T4 (#487): the range bound to what the reviewer saw; refusals unmasked ---
+
+def _artifact_report(out, base, head, name="evidence.md", extra=""):
+    rep = out / ".process-work/reviews" / name
+    rep.parent.mkdir(parents=True, exist_ok=True)
+    rep.write_text(f"review: widget\nartifact: base={base} head={head}{extra}\n\n" + EVIDENCE)
+    return str(rep.relative_to(out))
+
+
+def _attest_raw(out, *extra):
+    return subprocess.run([sys.executable, str(out / "scripts/process/attest.py"), "--work", "widget",
+                           "--tier", "2", "--reviewer", "fresh", "--model", "cross",
+                           "--independence", "bundle,non-implementing,cross-model", "--verdict", "pass",
+                           *extra, "."], cwd=out, capture_output=True, text=True)
+
+
+def test_head_ref_without_artifact_or_bundle_is_refused(render, tmp_path):
+    out, base, head = _repo(render, tmp_path)
+    r = _attest(out, "--base", base, "--head", "HEAD", "--dry-run")
+    assert r.returncode == 1 and f"--head HEAD names {head}" in r.stderr, r.stderr
+
+
+def test_head_ref_confirmed_by_report_artifact_is_accepted(render, tmp_path):
+    out, base, head = _repo(render, tmp_path)
+    rep = _artifact_report(out, base, head)
+    r = _attest_raw(out, "--base", base, "--head", "HEAD", "--with", rep, "--dry-run")
+    assert r.returncode == 0 and f"head={head}" in r.stdout, r.stderr
+
+
+def test_report_artifact_same_head_other_base_is_refused(render, tmp_path):
+    out, base, head = _repo(render, tmp_path)
+    rep = _artifact_report(out, head, head)
+    r = _attest_raw(out, "--base", base, "--head", head, "--with", rep, "--dry-run")
+    assert r.returncode == 1 and "attest the range the reviewer saw" in r.stderr, r.stderr
+
+
+def test_conflicting_artifacts_across_riding_reports_are_refused(render, tmp_path):
+    out, base, head = _repo(render, tmp_path)
+    one = _artifact_report(out, base, head)
+    two = _artifact_report(out, head, head, name="other.md")
+    r = _attest_raw(out, "--with", one, "--with", two, "--dry-run")
+    assert r.returncode == 1 and "name different ranges" in r.stderr, r.stderr
+
+
+def test_duplicate_artifact_line_is_refused(render, tmp_path):
+    out, base, head = _repo(render, tmp_path)
+    rep = out / ".process-work/reviews/evidence.md"
+    rep.parent.mkdir(parents=True, exist_ok=True)
+    rep.write_text(f"artifact: base={base} head={head}\nartifact: base={base} head={head}\n\n" + EVIDENCE)
+    r = _attest_raw(out, "--base", base, "--head", head, "--with", str(rep.relative_to(out)), "--dry-run")
+    assert r.returncode == 1 and "2 `artifact:` lines" in r.stderr, r.stderr
+    rep.write_text(f"artifact: base={base} head={head} head={head}\n\n" + EVIDENCE)
+    r = _attest_raw(out, "--base", base, "--head", head, "--with", str(rep.relative_to(out)), "--dry-run")
+    assert r.returncode == 1 and "repeats a key" in r.stderr, r.stderr
+
+
+def test_range_from_checked_report_bytes(render, tmp_path):
+    """No flags, no bundle: the range is the report's own header, read from the snapshot."""
+    out, base, head = _repo(render, tmp_path)
+    rep = _artifact_report(out, base, head)
+    r = _attest_raw(out, "--with", rep, "--dry-run")
+    assert r.returncode == 0, r.stderr
+    assert f"base={base} head={head}" in r.stdout and "range from" in r.stderr
+
+
+def test_bundle_without_artifact_beside_a_report_names_no_empty_range(render, tmp_path):
+    """Neon 9: a bundle with no REVIEW_ARTIFACT is refused for that, not as a `?..?` range."""
+    out, base, head = _repo(render, tmp_path)
+    bundle = out / "bundle.md"
+    bundle.write_text("# bundle without its artifact line\n")
+    r = _attest_raw(out, "--bundle", str(bundle), "--with", _artifact_report(out, base, head), "--dry-run")
+    assert r.returncode == 1 and "no REVIEW_ARTIFACT line" in r.stderr, r.stderr
+    assert "?..?" not in r.stderr, r.stderr
+
+
+def _attest_module(out):
+    import importlib
+    names = ("attest", "attest_evidence", "check_review", "check_fix_streak", "dispatch", "report",
+             "process_git", "required_records")
+    for name in names:
+        sys.modules.pop(name, None)
+    sys.path.insert(0, str(out / "scripts/process"))
+    try:
+        return importlib.import_module("attest")
+    finally:
+        sys.path.remove(str(out / "scripts/process"))
+
+
+def test_resolve_range_unreadable_fork_point_is_named(render, tmp_path, monkeypatch):
+    """Neon 9: an ambiguous fork point (`GitReadError`) is a refusal with `<fork point>`."""
+    import argparse
+    out, _base, _head = _repo(render, tmp_path)
+    attest = _attest_module(out)
+
+    def boom(*_a, **_k):
+        raise attest.GitReadError("criss-cross")
+    monkeypatch.setattr(attest, "_integration_base", boom)
+    ns = argparse.Namespace(bundle=None, base=None, head=None, verdict="pass", tier="2")
+    _b, _h, problems, _notes = attest.resolve_range(out, ns, (None, None, []), None)
+    assert any("<fork point>" in p for p in problems), problems
+
+
+def test_resolve_range_reads_the_bundle_once(render, tmp_path):
+    """Neon 9: the bundle's range is the one `artifact_range` read — no second read."""
+    import argparse
+    out, base, head = _repo(render, tmp_path)
+    attest = _attest_module(out)
+    bundle = out / "bundle.md"
+    bundle.write_text(f"REVIEW_ARTIFACT base={base} head={head}\n")
+    ns = argparse.Namespace(bundle=str(bundle), base=None, head=None, verdict="pass", tier="2")
+    rng = attest.artifact_range(ns)
+    bundle.unlink()
+    b, h, problems, _notes = attest.resolve_range(out, ns, rng, None)
+    assert (b, h, problems) == (base, head, []), problems
+
+
+def test_no_range_refusal_names_the_resolved_command(render, tmp_path):
+    out, base, head = _repo(render, tmp_path)
+    r = _attest_raw(out, "--dry-run")
+    assert r.returncode == 1 and f"--base {base} --head {head}" in r.stderr, r.stderr
+
+
+def test_one_run_names_line_round_and_evidence_refusals(render, tmp_path):
+    """T4: a malformed field (a reviewer with a space) beside a missing report — both
+    refusals in one run; the evidence row is not replaced by "range unreadable"."""
+    out, base, head = _repo(render, tmp_path)
+    r = subprocess.run([sys.executable, str(out / "scripts/process/attest.py"), "--work", "widget",
+                        "--tier", "2", "--reviewer", "fresh agent", "--model", "cross",
+                        "--independence", "bundle,non-implementing,cross-model", "--verdict", "pass",
+                        "--base", base, "--head", head, "--dry-run", "."], cwd=out, capture_output=True, text=True)
+    assert r.returncode == 1 and "malformed" in r.stderr, r.stderr
+    assert "without its review report" in r.stderr, r.stderr
+
+
+def test_unresolvable_range_keeps_diff_facts_unknown(render, tmp_path):
+    out, base, _head = _repo(render, tmp_path)
+    r = _attest(out, "--base", base, "--head", "f" * 40, "--dry-run")
+    assert r.returncode == 1 and "does not exist in this clone" in r.stderr, r.stderr
+    assert "REFUTE" not in r.stderr and "gate code" not in r.stderr, r.stderr

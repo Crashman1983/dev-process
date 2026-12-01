@@ -38,7 +38,13 @@ Two things it only LISTS, because they are the owner's decision: active
 plans older than the window (abandoned, or just slow?) and open issues
 untouched for a while (needs `gh`; skipped without it).
 
+`--tmp` (#493) lists the user's leftovers in temp space instead — RAM first
+(`/dev/shm`, a tmpfs `/tmp`), each with why it stays; `--tmp --yes` removes
+those that are provably unused and hold nothing the project lacks
+(`tmp_scan.py` owns the rule; testing.md, Temp space) and records each removal.
+
 Usage: tidy.py [root] [--apply] [--days N] [--keep GLOB ...]
+       tidy.py [root] --tmp [--yes]
 """
 from __future__ import annotations
 
@@ -1069,6 +1075,10 @@ def main() -> int:
     purge_caches = "--purge-caches" in args
     positional = [a for a in args if not a.startswith("--")]
     root = Path(positional[0] if positional else ".").resolve()
+    if "--tmp" in args:
+        import tmp_scan  # noqa: PLC0415 (sibling; the one owner of the temp-space rule)
+        project = root if _git(root, "rev-parse", "--git-dir") is not None else None
+        return tmp_scan.run(project, yes="--yes" in args, host=tmp_scan.Host())
     lines, items = report(root, days, tuple(keep), state_days=state_days)
     print(f"tidy: residue report (window {days} days)")
     for ln in lines:
