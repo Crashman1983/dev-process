@@ -1125,3 +1125,41 @@ def test_page_screens_section_csp_and_loader(render, tmp_path):
     assert "MAX_IMG_FETCHES = 2" in page and "MAX_IMG_TRIES = 3" in page
     assert "URL.revokeObjectURL" in page and "dropImages();" in page
     assert "/api/ui-image?id=" in page and "IntersectionObserver" in page
+
+
+def test_thumb_queue_dedup_bounded(render, tmp_path):
+    out = render(tmp_path, {"project_name": "d", "modules": {"tower_ui": True}})
+    _repo(out)
+    mod = _load_ui(out, "tower_ui_thumbq")
+    srv, _tok, th = _start_server(mod, out, host="127.0.0.1")
+    try:
+        with srv._thumb_lock:
+            srv._thumb_running = True  # hold the worker: only the queue is under test
+        srv.queue_thumbs(["a" * 40, "a" * 40, "b" * 40])
+        assert list(srv._thumb_q) == ["a" * 40, "b" * 40]
+        srv.queue_thumbs([f"{i:040x}" for i in range(mod.THUMB_QUEUE_MAX + 50)])
+        assert len(srv._thumb_q) == mod.THUMB_QUEUE_MAX
+    finally:
+        with srv._thumb_lock:
+            srv._thumb_q.clear()
+            srv._thumb_running = False
+        _stop_server(srv, th)
+
+
+def test_screens_job_failure_is_shown_not_fatal(screens_repo, monkeypatch):
+    mod = _load_ui(screens_repo, "tower_ui_screens_fail")
+
+    def boom(*_a, **_k):
+        raise RuntimeError("cannot list")
+    monkeypatch.setattr(mod._ui, "changes", boom)
+    srv, _tok, th = _start_server(mod, screens_repo, host="127.0.0.1")
+    try:
+        for _ in range(300):
+            code, _h, body = _req(srv.bound_port, "GET", "/api/state")
+            s = json.loads(body).get("screens") or {} if code == 200 else {}
+            if s.get("error"):
+                break
+            time.sleep(0.05)
+        assert "RuntimeError: cannot list" in s["error"] and s["merged"] == []
+    finally:
+        _stop_server(srv, th)

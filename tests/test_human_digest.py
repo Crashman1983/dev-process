@@ -298,3 +298,31 @@ def test_digest_survives_a_failing_news_script_and_names_the_failure(render, tmp
     r = _run(out)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "news.py failed: RuntimeError: boom" in r.stdout
+
+
+def test_section6_lists_archived_plan_na(render, tmp_path):
+    import datetime as dt
+    out = _shots_repo(render, tmp_path)
+    arch = out / ".process-work/plans/archive"
+    arch.mkdir(parents=True, exist_ok=True)
+    (arch / f"{dt.date.today().isoformat()}-api.md").write_text(
+        "# Plan\n\ntier: 2\n\nui-check: n/a — only the API moved\n")
+    (arch / "2001-01-01-old.md").write_text("# Plan\n\ntier: 2\n\nui-check: n/a — long ago\n")
+    _commit_all(out, "docs: plans")
+    r = _run(out)
+    assert "- only the API moved" in r.stdout and "long ago" not in r.stdout
+
+
+def test_section6_output_outside_root(render, tmp_path):
+    out = _shots_repo(render, tmp_path)
+    ev = out / ".process-work/reviews/s"
+    ev.mkdir(parents=True)
+    (ev / "before-x.png").write_bytes(_png((0, 0, 0)))
+    (ev / "after-x.png").write_bytes(_png((255, 255, 255)))
+    _commit_all(out, "feat: x")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    r = _run(out, "-o", str(elsewhere / "d.md"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    text = (elsewhere / "d.md").read_text()
+    assert "![after](../" in text and "/.process-work/reviews/s/after-x.png)" in text

@@ -680,3 +680,12 @@ def test_today_cli_marks_only_after_the_line_is_out(project):
     assert "1 screens changed" in r.stdout and told.exists(), r.stdout + r.stderr
     r = subprocess.run(cmd, cwd=project, capture_output=True, text=True, env=_env())
     assert r.stdout == ""
+
+
+def test_cache_corrupt_file_starts_empty(project):
+    p = Path(_git(project, "rev-parse", "--absolute-git-dir").strip()) / "process-ui-evidence.json"
+    p.write_text("{not json")
+    _commit(project, **_pair("btn"))
+    rows = ue.changes(project, "HEAD", 7)
+    assert [r["story"] for r in rows] == ["btn"]
+    assert json.loads(p.read_text())["verdicts"]  # rewritten whole
