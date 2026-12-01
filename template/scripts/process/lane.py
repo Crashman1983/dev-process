@@ -1588,36 +1588,18 @@ def cmd_wait(args, settings: dict) -> int:
         return EX_TEMPFAIL
 
 
-def cmd_status(_args, settings: dict) -> int:
-    for lane in settings["lanes"]:
-        print(describe(settings["dir"], lane, settings))
-    return 0
-
-
-def _retry_on_lane(retry: list[str], lane: str) -> bool:
-    """Whether a `red_ids` retry argv runs `lane.py run --lane <lane> …` — parsed, not
-    any argv that mentions lane.py."""
-    for i, word in enumerate(retry):
-        if Path(word).name != "lane.py" or retry[i + 1:i + 2] != ["run"]:
-            continue
-        rest = retry[i + 2:]
-        for j, opt in enumerate(rest):
-            if opt == "--":
-                break
-            if opt == "--lane":
-                return rest[j + 1:j + 2] == [lane]
-            if opt.startswith("--lane="):
-                return opt.removeprefix("--lane=") == lane
-        return False
-    return False
-
-
 _PEEK = ("import fcntl,os,sys\n"
          "p=sys.argv[1]\n"
          "try: fd=os.open(p,os.O_RDONLY)\n"
          "except FileNotFoundError: print('free'); sys.exit(0)\n"
          "try: fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB); print('free')\n"
          "except BlockingIOError: print('held')\n")
+
+
+def cmd_status(_args, settings: dict) -> int:
+    for lane in settings["lanes"]:
+        print(describe(settings["dir"], lane, settings))
+    return 0
 
 
 def cmd_doctor(args, settings: dict) -> int:
@@ -1716,11 +1698,12 @@ def cmd_doctor(args, settings: dict) -> int:
         if cfg and cfg.get("merge_suite") and "lane.py run" not in cfg["merge_suite"]:
             print("· hint: merge_suite does not mention `lane.py run` — only commands that run "
                   "through it go to the host")
-        for entry in (cfg or {}).get("red_ids") or []:
-            retry = entry.get("retry")
-            if retry and not _retry_on_lane(retry, lane):
-                print(f"· hint: red_ids retry {shlex.join(retry)} does not run through `lane.py run --lane {lane}` — "
-                      f"a heal would run on another host than the first run")
+        narrowed = [e for e in (cfg or {}).get("red_ids") or [] if e.get("narrow")]
+        if narrowed and not any(e.get("lane") == lane for e in narrowed):
+            units = ", ".join(e.get("stage") or e.get("stack") or "?" for e in narrowed if not e.get("lane"))
+            print(f"· hint: no narrowed red_ids entry names `\"lane\": \"{lane}\"` — set it on the entry of each "
+                  f"stage that runs on this host ({units or 'none without a lane'}), or its heal is not bound "
+                  f"to this host")
         if "PROCESS_TEST_WORKERS" not in (spec.get("env") or []):
             print("· hint: PROCESS_TEST_WORKERS is not in `env` — a repeat's halved worker count stays here")
         if failed == 0:

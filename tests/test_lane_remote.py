@@ -1117,17 +1117,17 @@ def test_doctor_refuses_non_bare_repo(tmp_path):
     assert r.returncode == 1 and "✗ bare repo" in r.stdout, r.stdout
 
 
-def test_doctor_retry_check_names_lane():
-    """CR1 Neon 5/11: a retry runs through `lane.py run --lane <this lane>`, parsed —
-    not any argv that mentions lane.py."""
-    mod = _lane_mod()
-    ok = ["python3", "scripts/process/lane.py", "run", "--lane", "full", "--", "pytest", "{ids}"]
-    assert mod._retry_on_lane(ok, "full")
-    assert mod._retry_on_lane(["python3", "scripts/process/lane.py", "run", "--lane=full", "--", "x"], "full")
-    assert not mod._retry_on_lane(["pytest", "tests/test_lane.py"], "full")
-    assert not mod._retry_on_lane(["python3", "scripts/process/lane.py", "run", "--lane", "scoped", "--", "x"],
-                                  "full")
-
+def test_doctor_hints_the_lane_on_narrowed_red_ids(tmp_path):
+    """A stage that runs on the host binds its heal with `"lane": "full"` on its narrowed
+    red_ids entry (no `retry` key any more): doctor names a missing one, and is quiet once set."""
+    rig = Rig(tmp_path, cfg={"red_ids": [{"stage": "unit", "narrow": True}]})
+    r = rig.doctor()
+    assert 'hint: no narrowed red_ids entry names `"lane": "full"`' in r.stdout and "(unit)" in r.stdout, r.stdout
+    assert "retry" not in r.stdout
+    rig.cfg["red_ids"] = [{"stage": "unit", "narrow": True, "lane": "full"}]
+    rig.write_cfg()
+    rig.commit("lane on the entry")
+    assert "red_ids" not in rig.doctor().stdout
 
 def test_doctor_and_run_agree_on_the_fingerprint(tmp_path):
     """CR1: a tool that writes to stderr first — the run's probe and doctor's read its
