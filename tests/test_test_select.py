@@ -647,3 +647,64 @@ def test_in_stack_prose_does_not_escalate_to_full(repo):
 
 
 
+
+
+# --- v2.117 (#490): healable red_ids entries and test_workers ----------------------
+
+def test_legacy_stage_less_red_ids_entry_stays_unchanged():
+    # the exact v2.88 form: no stage, rootdir defaulting to "." — measure-only, as before
+    tc = _testing_config()
+    got = tc.parse({"red_ids": [{"lastfailed": ".pytest_cache/v/cache/lastfailed"}]})["red_ids"]
+    assert got == [{"lastfailed": ".pytest_cache/v/cache/lastfailed", "rootdir": ".", "stage": None}]
+
+
+def test_healable_red_ids_entries_parse():
+    tc = _testing_config()
+    cfg = tc.parse({
+        "stacks": {"backend": BACKEND},
+        "lanes": {"scoped": {}, "full": {}, "testlane": {}},
+        "red_ids": [
+            {"stage": "boundary", "junit": "build/junit-boundary.xml", "retry": ["make", "stage-boundary"],
+             "lane": "testlane"},
+            {"stack": "backend", "junit": "build/junit-backend.xml", "rootdir": "backend"},
+            {"lastfailed": ".pytest_cache/v/cache/lastfailed", "stage": "boundary"},
+        ]})
+    heal, stack, legacy = cfg["red_ids"]
+    assert heal == {"lastfailed": None, "junit": "build/junit-boundary.xml", "rootdir": ".",
+                    "stage": "boundary", "stack": None, "retry": ["make", "stage-boundary"],
+                    "lane": "testlane"}
+    assert stack["stack"] == "backend" and stack["retry"] is None and stack["rootdir"] == "backend"
+    assert legacy == {"lastfailed": ".pytest_cache/v/cache/lastfailed", "rootdir": ".", "stage": "boundary"}
+
+
+@pytest.mark.parametrize("entry, says", [
+    ({"stage": "a", "stack": "backend", "junit": "j.xml", "retry": ["make", "a"]}, r"stage or stack"),
+    ({"junit": "j.xml", "retry": ["make", "a"]}, r"stage or stack"),
+    ({"stack": "backend", "junit": "j.xml", "retry": ["x"]}, r"stack.*retry"),
+    ({"stage": "a", "junit": "j.xml"}, r"retry"),
+    ({"stage": "a", "retry": ["make", "a"]}, r"junit"),
+    ({"stack": "nope", "junit": "j.xml"}, r"stack.*nope"),
+    ({"stage": "a", "junit": "j.xml", "retry": ["make", "a"], "lane": "nope"}, r"lane.*nope"),
+    ({"stage": "a", "junit": "j.xml", "retry": "make a"}, r"retry"),
+    ({"stage": "a", "junit": "../j.xml", "retry": ["make", "a"]}, r"junit"),
+    ({"lastfailed": "x", "stack": "backend"}, r"stack"),
+])
+def test_a_malformed_healable_red_ids_entry_is_refused(entry, says):
+    tc = _testing_config()
+    with pytest.raises(tc.ConfigError, match=says):
+        tc.parse({"stacks": {"backend": BACKEND}, "red_ids": [entry]})
+
+
+def test_a_report_path_belongs_to_one_entry_across_formats():
+    tc = _testing_config()
+    with pytest.raises(tc.ConfigError, match=r"red_ids\[1\].*red_ids\[0\]"):
+        tc.parse({"red_ids": [{"lastfailed": "r/x"}, {"stage": "a", "junit": "r/x", "retry": ["make", "a"]}]})
+
+
+def test_test_workers_is_an_optional_positive_integer():
+    tc = _testing_config()
+    assert tc.parse({})["test_workers"] is None
+    assert tc.parse({"test_workers": 6})["test_workers"] == 6
+    for bad in (0, -1, 1.5, True, "6"):
+        with pytest.raises(tc.ConfigError, match="test_workers"):
+            tc.parse({"test_workers": bad})

@@ -237,6 +237,9 @@ def _parcels(raw) -> dict[str, list[str]]:
 
 
 RED_IDS_KEYS = ("lastfailed", "rootdir", "stage")
+# v2.117 (#490): an entry with `junit` names a unit that may heal — a stage (re-run by its
+# own `retry` target) or a stack step (re-run by test_select itself)
+RED_IDS_HEAL_KEYS = ("junit", "stack", "retry", "lane")
 
 
 def _inside(value, where: str) -> str:
@@ -247,9 +250,17 @@ def _inside(value, where: str) -> str:
     return Path(value).as_posix()
 
 
-def _red_ids(raw) -> list[dict]:
-    """Where the train reads the red tests of a suite-red run — pytest's own
-    `lastfailed` files, read only (`docs/process/train.md`). A malformed entry is a
+def _red_ids(raw, stacks: frozenset[str] = frozenset(), lanes: frozenset[str] = frozenset()) -> list[dict]:
+    """Where the red tests of a suite-red run are read. Two forms:
+
+    - measure-only (v2.88): `{lastfailed, rootdir?, stage?}` — pytest's own `lastfailed`,
+      read by the train's measure; returned exactly as before (three keys);
+    - healable (v2.117, #490): has `junit`, the JUnit XML report the unit writes on every
+      run, and names its unit — `stage` (with `retry`, the stage's own target, which writes
+      its own marker and makes its own lane call) or `stack` (no `retry`: test_select
+      re-runs the step itself); optional `lane`, `lastfailed`, `rootdir`.
+
+    Every report path belongs to one entry, across both formats. A malformed entry is a
     ConfigError like any other key; reading the data later costs a field, never the run."""
     if raw is None:
         return []
@@ -257,24 +268,59 @@ def _red_ids(raw) -> list[dict]:
         raise ConfigError("red_ids must be a list of {lastfailed, rootdir, stage} entries")
     out: list[dict] = []
     seen: dict[str, int] = {}
+
+    def claim(path: str, here: str, key: str, i: int) -> None:
+        if path in seen:
+            # two units writing one file: it would name the tests of the other one
+            raise ConfigError(f"{here}.{key} names the file of red_ids[{seen[path]}] — each stage needs its own")
+        seen[path] = i
+
     for i, entry in enumerate(raw):
         here = f"red_ids[{i}]"
         if not isinstance(entry, dict):
             raise ConfigError(f"{here} must be an object {{lastfailed, rootdir, stage}}")
-        unknown = sorted(set(entry) - set(RED_IDS_KEYS))
+        known = RED_IDS_KEYS + RED_IDS_HEAL_KEYS
+        unknown = sorted(set(entry) - set(known))
         if unknown:
-            raise ConfigError(f"{here}: unknown key(s) {', '.join(unknown)} (known: {', '.join(RED_IDS_KEYS)})")
-        lastfailed = _inside(entry.get("lastfailed"), f"{here}.lastfailed")
+            raise ConfigError(f"{here}: unknown key(s) {', '.join(unknown)} (known: {', '.join(known)})")
         rootdir = _inside(entry.get("rootdir", "."), f"{here}.rootdir")
         stage = entry.get("stage")
         if stage is not None and not (isinstance(stage, str) and stage.strip()):
             raise ConfigError(f"{here}.stage must be a stage name")
-        if lastfailed in seen:
-            # two stages writing one file: it would name the tests of the other stage
-            raise ConfigError(f"{here}.lastfailed names the file of red_ids[{seen[lastfailed]}] "
-                              "— each stage needs its own")
-        seen[lastfailed] = i
-        out.append({"lastfailed": lastfailed, "rootdir": rootdir, "stage": stage})
+        healable = any(k in entry for k in RED_IDS_HEAL_KEYS)
+        if not healable:
+            lastfailed = _inside(entry.get("lastfailed"), f"{here}.lastfailed")
+            claim(lastfailed, here, "lastfailed", i)
+            out.append({"lastfailed": lastfailed, "rootdir": rootdir, "stage": stage})
+            continue
+        stack = entry.get("stack")
+        if stack is not None and not (isinstance(stack, str) and stack.strip()):
+            raise ConfigError(f"{here}.stack must be a stack name")
+        if (stage is None) == (stack is None):
+            raise ConfigError(f"{here} names exactly one unit: stage or stack")
+        if "junit" not in entry:
+            raise ConfigError(f"{here}: stack, retry and lane make a healable entry — it needs junit, the report its unit writes")
+        junit = _inside(entry.get("junit"), f"{here}.junit")
+        claim(junit, here, "junit", i)
+        lastfailed = None
+        if entry.get("lastfailed") is not None:
+            lastfailed = _inside(entry["lastfailed"], f"{here}.lastfailed")
+            claim(lastfailed, here, "lastfailed", i)
+        retry = entry.get("retry")
+        if stack is not None:
+            if stack not in stacks:
+                raise ConfigError(f"{here}.stack {stack!r} is no configured stack")
+            if retry is not None:
+                raise ConfigError(f"{here}: a stack entry takes no retry — test_select re-runs the step itself")
+        else:
+            if retry is None:
+                raise ConfigError(f"{here}: a stage entry needs retry, the stage's own target")
+            retry = _argv(retry, f"{here}.retry")
+        lane = entry.get("lane")
+        if lane is not None and lane not in lanes:
+            raise ConfigError(f"{here}.lane {lane!r} is no configured lane")
+        out.append({"lastfailed": lastfailed, "junit": junit, "rootdir": rootdir, "stage": stage,
+                    "stack": stack, "retry": retry, "lane": lane})
     return out
 
 
@@ -284,7 +330,8 @@ def parse(data) -> dict:
         raise ConfigError("the configuration must be a JSON object")
     known = {"lane_dir", "lanes", "certificate_env", "merge_suite", "merge_scope", "preflight",
              "preflight_timeout", "preboard", "preboard_timeout", "stacks", "areas", "red_ids",
-             "worktree_disposable_ignored", "parcels", "merge_suite_timeout", "deploy_timeout"}
+             "worktree_disposable_ignored", "parcels", "merge_suite_timeout", "deploy_timeout",
+             "test_workers"}
     unknown = sorted(set(data) - known)
     if unknown:
         raise ConfigError(f"unknown key(s): {', '.join(unknown)} (known: {', '.join(sorted(known))})")
@@ -326,9 +373,17 @@ def parse(data) -> dict:
         "preboard_timeout": float(preboard_timeout),
         "stacks": [_stack(name, raw) for name, raw in stacks_raw.items()],
         "areas": _areas(data.get("areas", {})),
-        # pytest's `lastfailed` files the train reads after a suite-red run (v2.88, #378)
-        "red_ids": _red_ids(data.get("red_ids")),
     }
+    # where the red tests of a suite-red run are read (v2.88, #378), and which units may
+    # heal by one re-run (v2.117, #490)
+    parsed["red_ids"] = _red_ids(data.get("red_ids"), frozenset(s["name"] for s in parsed["stacks"]),
+                                 frozenset(parsed["lanes"]))
+    # the worker count a certifying run exports as PROCESS_TEST_WORKERS; a memory repeat
+    # halves it (#490). None: nothing exported, nothing halved
+    workers = data.get("test_workers")
+    if workers is not None and (isinstance(workers, bool) or not isinstance(workers, int) or workers < 1):
+        raise ConfigError("test_workers must be an integer ≥ 1")
+    parsed["test_workers"] = workers
     if "worktree_disposable_ignored" in data:
         parsed["worktree_disposable_ignored"] = _worktree_disposable(data["worktree_disposable_ignored"])
     if "parcels" in data:

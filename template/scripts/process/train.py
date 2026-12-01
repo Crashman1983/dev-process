@@ -2417,9 +2417,14 @@ def red_tests(wt: Path, base: str, entries: list[dict], cache: dict) -> dict:
         board = base_blobs = None
         sources: list[dict] = []
         for e in entries:
+            if e.get("stack") is not None:
+                continue  # a stack step's source (#490): no stage of the merge suite
             stage = e.get("stage") or IMPLICIT_STAGE
-            src: dict = {"lastfailed": e["lastfailed"], "rootdir": e.get("rootdir") or ".", "stage": stage}
+            src: dict = {"lastfailed": e.get("lastfailed"), "rootdir": e.get("rootdir") or ".", "stage": stage}
             sources.append(src)
+            if not e.get("lastfailed"):
+                src["reason"] = "no lastfailed"  # a JUnit-only entry heals; it is not measured here
+                continue
             if stage not in names:
                 src["reason"] = "unknown stage"
                 continue

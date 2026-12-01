@@ -3391,6 +3391,28 @@ def test_an_unchanged_file_that_does_not_define_the_test_is_unknown(render, tmp_
     assert got["sources"][0]["ids"] == {"tests/test_impl.py::TestImpl::test_new_case": "unknown"}, got
 
 
+def test_a_junit_only_red_ids_entry_costs_a_field_not_the_measure(render, tmp_path):
+    """v2.117 (#490): a healable entry without `lastfailed` reads "no lastfailed"; the
+    measure-only entry beside it is still read."""
+    train = _load_train(render(tmp_path / "probe", {"project_name": "d", "modules": {}}))
+    r = tmp_path / "ju"
+    r.mkdir()
+    _git(r, "init", "-q", "-b", "main")
+    _git(r, "config", "user.email", "t@t")
+    _git(r, "config", "user.name", "t")
+    (r / "tests").mkdir()
+    (r / "tests/test_a.py").write_text("def test_a():\n    pass\n")
+    _git(r, "add", "-A")
+    _git(r, "commit", "-q", "-m", "base")
+    _lastfailed(r, LASTFAILED, ["tests/test_a.py::test_a"])
+    got = train.red_tests(r, "main", [
+        {"lastfailed": None, "junit": "build/j.xml", "rootdir": ".", "stage": None, "stack": None,
+         "retry": ["make", "x"], "lane": None},
+        {"lastfailed": LASTFAILED, "rootdir": ".", "stage": None}], {})
+    assert got["sources"][0]["reason"] == "no lastfailed", got
+    assert got["sources"][1]["ids"] == {"tests/test_a.py::test_a": True}, got
+
+
 # --- v2.89 (#386): preboard — a check of seconds per candidate before it boards ----------
 
 def _probe_gone(out: Path) -> bool:
