@@ -585,7 +585,8 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
     red_ids = cfg.get("red_ids") or []
     host_lanes = frozenset(certificate._remote_lanes(root) or ())
     retried: list[str] = []
-    first_log = first_log_error = None
+    pending: list[dict] = []
+    texts: list[str] = []
     complete = True
     for argv, cwd, timeout, label, stack in work:
         print(f"test_select: $ {shlex.join(argv)}   # {label}", flush=True)
@@ -594,7 +595,7 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
                                            before_tree=before, workers=cfg.get("test_workers"), certify=certify,
                                            host_lanes=host_lanes, timeout=timeout, cwd=root / cwd,
                                            unit=("stack", stack) if stack else None,
-                                           budget=flakes.RETRY_MAX_IDS - len(retried))
+                                           budget=flakes.RETRY_MAX_IDS - len(retried), record_heal=False)
         except RuntimeError as exc:  # the command cannot start
             print(f"test_select: {label} cannot start ({exc}) — red", file=sys.stderr)
             return 1
@@ -605,9 +606,20 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
             print(f"test_select: red — {label}", file=sys.stderr)
             return 1
         retried.extend(result.retried)
+        pending.extend(result.pending)
         complete = complete and result.complete
-        if result.retried and first_log is None:
-            first_log, first_log_error = result.first_log, result.first_log_error
+        if result.retried:
+            texts.append(f"# {label}\n{result.first_text}")
+    first_log = first_log_error = None
+    if retried:
+        # N-M2: the ledger and the first runs' log only once every step is green ("records last")
+        if not flakes.record(root, pending):
+            print("test_select: red — healed, but the flake ledger cannot be written", file=sys.stderr)
+            return 1
+        for tid in retried:
+            print(f"flakes: {tid} — {flakes.FLAKY_SAYS}")
+        if certify:
+            first_log, first_log_error = certificate.store_log(root, f"test_select-{flakes.new_attempt()}", "\n".join(texts))
     return flakes.RunResult("green", "healed" if retried else "exit 0", tuple(retried), first_log, first_log_error,
                             complete=complete)
 

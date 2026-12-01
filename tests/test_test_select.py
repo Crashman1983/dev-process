@@ -817,3 +817,25 @@ def test_a_stack_step_killed_twice_for_memory_exits_75(repo, tmp_path):
     env = _flaky_stack(repo, tmp_path)
     r = _sel(repo, "run", env={**env, "KILL": "1"})
     assert r.returncode == 75 and "killed (memory)" in r.stderr, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("second", ["red", "green"])
+def test_the_ledger_is_written_only_once_every_step_is_green(repo, tmp_path, monkeypatch, second):
+    # N-M2 ("records last"): step 1 heals, step 2 is red — no ledger line, no first-run log
+    env = _flaky_stack(repo, tmp_path)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.chdir(repo)
+    s = _sel_module()
+    cfg = {"red_ids": [{"stack": "backend", "narrow": True, "stage": None, "lane": None, "lastfailed": None,
+                        "rootdir": "."}], "test_workers": None}
+    tail = [sys.executable, "-c", "raise SystemExit(1)" if second == "red" else "pass"]
+    work = [([sys.executable, "run.py"], "backend", 60.0, "backend full", "backend"),
+            (tail, ".", 60.0, "other full", "other")]
+    got = s._run_work(repo, cfg, work, klass="branch", certify=True, before=s.certificate.evidence_tree(repo))
+    common = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    if second == "red":
+        assert got == 1 and not (common / "process-flakes.jsonl").exists()
+    else:
+        assert got.state == "green" and len(got.retried) == 1 and got.first_log, got
+        assert len((common / "process-flakes.jsonl").read_text().splitlines()) == 1
