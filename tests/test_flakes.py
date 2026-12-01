@@ -606,6 +606,21 @@ def test_two_stages_each_narrowed_to_its_own_failures(heal):
     assert [s["select"] for s in heal.sidecars("rerun")] == [[FLAKY], []]
 
 
+
+_ONCE_RED = ("import os, pathlib, sys; p = pathlib.Path(os.environ['STATE']) / 'STEP'; "
+             "sys.exit(p.exists() and (p.unlink() or 1))")
+
+
+def test_a_red_stage_no_sidecar_names_takes_no_narrowed_rerun(heal):
+    # integration review A1: stage a is red by a step that is no pytest (or whose record
+    # was lost); stage b's flaky test must not carry a's red into a narrowed re-run
+    (heal.state / "STEP").write_text("x")
+    steps = {"a": [["!", sys.executable, "-c", _ONCE_RED], ["tu/test_v.py"]], "b": [["tu/test_u.py"]]}
+    entries = ({**heal.entry, "stage": "a"}, {**heal.entry, "stage": "b"})
+    r = heal.go(steps, stages=("a", "b"), red_ids=entries, flake=["FLAKE"])
+    assert r.state != "green" and not r.retried, (r, heal.said[-3:])
+    assert any("red stage a" in line for line in heal.said), heal.said[-5:]
+
 _POP_LINE = ("import os, pathlib; p = pathlib.Path(os.environ['STATE']) / 'LANES'; "
              "lines = p.read_text().splitlines(); print(lines[0], flush=True); p.write_text('\\n'.join(lines[1:]))")
 

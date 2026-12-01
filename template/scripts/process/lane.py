@@ -865,7 +865,7 @@ def _install_all(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str 
             sidecars.append((p, rel))  # plan A's heal sidecars: only this run's folder, flat
         else:
             return f"git-dir file {rel} is not allowed"
-    local = None
+    local, fresh = None, set()
     if found:
         git_dir = _git(root, "rev-parse", "--absolute-git-dir")
         if not git_dir:
@@ -878,7 +878,10 @@ def _install_all(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str 
             link = _link_below(Path(git_dir), dest)
             if link is not None or dest.is_dir():
                 return f"git-dir file {rel} would land behind a symlink or on a directory"
+            if os.path.lexists(dest):  # integration review A1: never another session's record
+                return f"heal sidecar {rel} would overwrite another session's"
             plan.append((p, dest))
+            fresh.add(dest)
     if not plan and not marks:
         return None
     lock = None
@@ -910,6 +913,10 @@ def _install_all(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str 
         try:
             for tmp, dest in staged:
                 backup = None
+                if dest in fresh:  # a heal sidecar: placed only where none is (a local claim races)
+                    os.link(tmp, dest)
+                    done.append((dest, None))
+                    continue
                 if dest.exists():
                     backup = dest.parent / f".{dest.name}{tag}.bak"
                     os.replace(dest, backup)
@@ -1002,6 +1009,8 @@ HEAL_IDS_BYTES = 4 << 20
 _HEAL_DIR = re.compile(r"merge-suite/heal-[A-Za-z0-9_-]+/(first|rerun)\Z")
 _HEAL_IDS = re.compile(r"merge-suite/heal-[A-Za-z0-9_-]+/ids\.json\Z")
 _HEAL_FILE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*\Z")
+_HEAL_PLACE = re.compile(r"(\d{4,})\.(?:claim|json)\Z")
+HEAL_PLACE_MAX = 10000
 
 
 def _heal_policy(root: Path) -> dict | str | None:
@@ -1027,6 +1036,15 @@ def _heal_policy(root: Path) -> dict | str | None:
         out["dir"] = rel_of(folder, _HEAL_DIR)
         if out["dir"] is None:
             return f"PROCESS_HEAL_DIR {folder} is no heal folder of this checkout's git dir"
+        # integration review A1: every lane run starts claiming behind the places this
+        # attempt already holds here (earlier stages, local or remote), never at 0
+        try:
+            taken = [int(m.group(1)) for n in os.listdir(folder) if (m := _HEAL_PLACE.match(n))]
+        except FileNotFoundError:
+            taken = []
+        except OSError as exc:
+            return f"cannot read PROCESS_HEAL_DIR {folder} ({exc})"
+        out["place_base"] = max(taken) + 1 if taken else 0
     if ids:
         out["ids"] = rel_of(ids, _HEAL_IDS)
         if out["ids"] is None:
@@ -1050,8 +1068,14 @@ def _heal_env(root: Path, heal: dict | None) -> dict:
     env = dict(heal.get("env") or {})
     git_dir = Path(_git(root, "rev-parse", "--absolute-git-dir") or root / ".git")
     if heal.get("dir"):
-        (git_dir / heal["dir"]).mkdir(parents=True, exist_ok=True)
-        env["PROCESS_HEAL_DIR"] = str(git_dir / heal["dir"])
+        folder = git_dir / heal["dir"]
+        folder.mkdir(parents=True, exist_ok=True)
+        base = heal.get("place_base") or 0
+        if not isinstance(base, int) or not 0 <= base <= HEAL_PLACE_MAX:
+            raise OSError(f"heal place base {base!r} is out of range")
+        for n in range(base):  # the caller's places: this run's sessions claim the ones after
+            (folder / f"{n:04d}.claim").touch()
+        env["PROCESS_HEAL_DIR"] = str(folder)
     if heal.get("ids"):
         target = git_dir / heal["ids"]
         target.parent.mkdir(parents=True, exist_ok=True)

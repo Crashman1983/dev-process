@@ -876,6 +876,10 @@ def plan_narrow(root: Path, red_ids: list[dict], *, folder: Path, attempt: str, 
         return no("the sidecars name no failed test (the red is not pytest's)")
     if not within_budget(len(retried), budget):
         return no(f"{len(retried)} failed tests — over the budget of {budget}")
+    if unit is None:  # integration review A1: a red stage whose failure no sidecar names
+        silent = [s for s in red if not any(units[n] == s and keep[n] for n in range(len(first)))]
+        if silent:
+            return no(f"no pytest session of the red stage {silent[0]} names a failed test")
     for s in red:  # a red unit binds its lane even where its sessions narrowed elsewhere
         lanes.setdefault(s, opted[("stack" if unit is not None else "stage", s)].get("lane"))
     return NarrowPlan(None, first, keep, retried, red, lanes, unit_of, stages)
