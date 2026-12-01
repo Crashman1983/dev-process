@@ -46,7 +46,7 @@ wheels = [
 
 [[package]]
 name = "dev-process"
-version = "2.114.3"
+version = "2.117.0"
 source = { virtual = "." }
 
 [package.dev-dependencies]
