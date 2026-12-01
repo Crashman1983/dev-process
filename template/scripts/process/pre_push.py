@@ -217,11 +217,16 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
         _say(line)
     head, tree = _fingerprint(root)
     # the configuration is part of what a stamp proves: an untracked (excluded)
-    # testing.local.json changes no tree
-    proved = certificate.evidence_hash(json.dumps(cfg, sort_keys=True)) if cfg else "none"
+    # testing.local.json changes no tree. So is a remote lane's host fingerprint
+    # (`lane.evidence_suffix`, v2.117 #488): "" without one; None when unknown — then
+    # no stamp is read or written, and the tests run
+    import lane  # noqa: PLC0415
+
+    suffix = lane.evidence_suffix(root) if cfg else ""
+    proved = certificate.evidence_hash(json.dumps(cfg, sort_keys=True) + (suffix or "")) if cfg else "none"
     sha_key = f"sha {head} {klass} {scope} {proved}"
     tree_key = f"tree {tree} {klass} {scope} {proved}" if tree else ""
-    stamps = _stamps(root) if not skips else set()
+    stamps = _stamps(root) if not skips and suffix is not None else set()
     if head and sha_key in stamps:
         _say(f"{head[:10]} passed this push before ({klass}, {scope}) — nothing to run")
         ran["gates"] = True
@@ -247,9 +252,13 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
         # a stack this host could not run passed nothing: no stamp, the next push asks again
         _say(f"no stamp — owed on the gate host: {', '.join(owed)}")
     elif not skips:
+        after = lane.evidence_suffix(root) if cfg else ""
         problem = (certificate.clean_tree_problem(root)
                    or certificate.env_problem(cfg["certificate_env"] if cfg else ())
-                   or ("HEAD or the tree moved during the run" if _fingerprint(root) != (head, tree) else None))
+                   or ("HEAD or the tree moved during the run" if _fingerprint(root) != (head, tree) else None)
+                   # the keys were made before the run: a stamp names the fingerprint the run used
+                   or ("the remote lane's fingerprint is unknown" if suffix is None or after is None else None)
+                   or ("the remote lane's fingerprint changed during the run" if after != suffix else None))
         if problem:
             _say(f"no stamp — {problem}")
         else:

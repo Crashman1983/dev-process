@@ -589,3 +589,78 @@ def test_a_bookkeeping_only_stamp_does_not_clear_the_same_sha_when_code_is_in_sc
     assert r.returncode == 0, r.stderr
     assert "passed this push before" not in r.stderr, r.stderr
     assert _probe(tmp_path) == ["g", "t app_tests"]
+
+
+# --- v2.117 #488: a remote lane's fingerprint is part of every stamp (plan E, R2 #1) ---------
+
+REMOTE_LANE = {"wait": 30, "host": "fakehost", "remote_root": "/srv/lane"}
+
+
+def _remote_cfg(runner_code: str | None = None) -> dict:
+    stack = dict(STACK)
+    if runner_code:
+        stack["runner"] = [sys.executable, "-c", runner_code, "{paths}"]
+    return {"lanes": {"scoped": {"wait": 30}, "full": REMOTE_LANE}, "stacks": {"app": stack}}
+
+
+def _lane_cache(out: Path, fp: str) -> Path:
+    import importlib.util
+    proc = out / "scripts/process"
+    sys.path.insert(0, str(proc))
+    try:
+        spec = importlib.util.spec_from_file_location("lane_pp_t", proc / "lane.py")
+        lane = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lane)
+    finally:
+        sys.path.remove(str(proc))
+    path = out / ".git/process-lanes/remote/full.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"host": "fakehost", "remote_root": "/srv/lane",
+                                "profile": lane.profile(REMOTE_LANE), "fp": fp, "tools": [], "time": 0}))
+    return path
+
+
+def test_pre_push_no_stamp_lookup_or_write_on_none_suffix(project, tmp_path):
+    """A remote lane whose fingerprint is unknown: the tests run, nothing is stamped, and a
+    repeat runs them again — never a stamp keyed on a host nobody measured."""
+    out, bare, git = project
+    _write(out, "docs/process/testing.local.json", json.dumps(_remote_cfg()))
+    git("commit", "-qam", "remote lane")
+    _probe(tmp_path)
+    r = _push(git, "origin", "feature")
+    assert r.returncode == 0 and "no stamp — the remote lane's fingerprint is unknown" in r.stderr, r.stderr
+    assert "t app_tests" in _probe(tmp_path)
+    r = _push(git, "origin", "feature:refs/heads/copy")
+    assert r.returncode == 0 and "passed this push before" not in r.stderr, r.stderr
+    assert "t app_tests" in _probe(tmp_path)
+
+
+def test_pre_push_same_sha_retests_after_fingerprint_change(project, tmp_path):
+    out, bare, git = project
+    _write(out, "docs/process/testing.local.json", json.dumps(_remote_cfg()))
+    git("commit", "-qam", "remote lane")
+    _lane_cache(out, "a" * 16)
+    _probe(tmp_path)
+    assert _push(git, "origin", "feature").returncode == 0
+    assert "t app_tests" in _probe(tmp_path)
+    r = _push(git, "origin", "feature:refs/heads/same")
+    assert r.returncode == 0 and "passed this push before" in r.stderr, r.stderr
+    _lane_cache(out, "b" * 16)  # the host was re-provisioned: doctor refreshed the fingerprint
+    r = _push(git, "origin", "feature:refs/heads/copy")
+    assert r.returncode == 0 and "passed this push before" not in r.stderr, r.stderr
+    assert "t app_tests" in _probe(tmp_path)
+
+
+def test_pre_push_stamp_not_written_when_fp_changed_by_run(project, tmp_path):
+    """R2 #1: the keys are computed before the run; a run that measured another
+    fingerprint (its finish rewrote the cache) leaves no stamp under the old one."""
+    out, bare, git = project
+    cache = out / ".git/process-lanes/remote/full.json"
+    flip = ("import json, os; p = " + repr(str(cache)) + "; d = json.load(open(p)); d['fp'] = 'b' * 16; "
+            "json.dump(d, open(p, 'w')); open(os.environ['PROBE'], 'a').write('t\\n')")
+    _write(out, "docs/process/testing.local.json", json.dumps(_remote_cfg(flip)))
+    git("commit", "-qam", "remote lane")
+    _lane_cache(out, "a" * 16)
+    r = _push(git, "origin", "feature")
+    assert r.returncode == 0 and "no stamp — the remote lane's fingerprint changed during the run" in r.stderr, \
+        r.stderr
