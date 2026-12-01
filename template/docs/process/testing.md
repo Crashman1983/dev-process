@@ -340,7 +340,47 @@ any project skipping stages via `merge_scope` must also run an unattended
 daily full suite across all stacks on the integration branch). Optional
 `"red_ids": [{"stage": "…", "rootdir": "…", "lastfailed": "…"}]` lets
 `train-phases` classify red rounds from pytest's `lastfailed` cache without
-changing what runs.
+changing what runs. An entry with `junit` makes its unit healable (below).
+
+### Healing a red run
+
+One retry rule for every run that certifies (`scripts/process/flakes.py`,
+#490): the train's `merge_suite`, `finish --tests` with exactly that command,
+and `test_select` steps. A green re-run of what failed, on the same tree,
+certifies that tree — also for the merge.
+
+- **The unit, not the ids, runs again.** A healable `red_ids` entry names one
+  unit — `"stage"` (a merge-suite stage) or `"stack"` (a `test_select` step) —
+  and its JUnit report: `{"stage": "unit", "junit": "reports/unit.xml",
+  "retry": ["make", "stage-unit"], "lane": "full"}`. `retry` is the stage's
+  own target: it writes its own `<stage>.time` and makes its own lane call, as
+  in the full run. A stack entry has no `retry` (the step's own argv runs
+  again). `junit` is worktree-relative and ignored by git. Any JUnit writer
+  works: pytest, jest, vitest, gotestsum, cargo-nextest, gradle, ctest.
+- **When it may run again.** Every red unit has such an entry; its first report
+  is fresh, names its failed tests and has no error outside a testcase; the
+  failed tests over the whole run are at most `RETRY_MAX_IDS` (5); the tree,
+  the lane host (`lane_suffix`) and the markers of this attempt are unchanged.
+  Otherwise the run stays red as before (the train keeps `--retry` or a full
+  rebuild).
+- **When the re-run counts as green.** Its exit is 0, the stage's own marker
+  comes back fresh and green, and its fresh report holds at least as many
+  testcases with every first-run failure passing. `retry: ["true"]` heals
+  nothing. A remote unit's re-run must show the same lane, host and
+  fingerprint in `lane.py`'s summary line.
+- **What it leaves.** The certificate carries `retried` (the ids) and
+  `first_log` (the first run's tail); each id lands in
+  `<git-common-dir>/process-flakes.jsonl` and is printed with "flaky — a
+  defect". Three heals of one test in 14 days are a `flaky` finding on the
+  tower. Healing does not make a flaky test acceptable (Suite discipline).
+- **The environment first.** A run killed for memory (exit 137, `Killed`, a
+  rise of the host's `oom_kill`), refused by its lane (75) or marked aborted
+  (`PROCESS_SUITE_ABORT`) measured nothing: no test is blamed. `finish` and
+  `test_select` repeat once after a memory kill and exit 75 after a second.
+  `"test_workers": <n>` in `testing.local.json` exports
+  `PROCESS_TEST_WORKERS=<n>` to every certifying run and half of it to the
+  repeat after a memory kill — read it in your runner (`pytest -n
+  "${PROCESS_TEST_WORKERS:-4}"`).
 
 ## Areas — gates by what a change contains
 
@@ -510,6 +550,25 @@ tests so tests that provoke aborts never abort the outer train.
   patience.
 - Test code is code: mandatory rule 9 (written to be read) applies — a test
   nobody understands proves nothing when it fails.
+
+## Temp space
+
+A tmpfs is RAM: `/dev/shm`, and `/tmp` on hosts that mount it so (Debian 13
+does by default). Leftover checkouts there held 11 GB of RAM on one host and
+got its suite OOM-killed (#493).
+
+- Never put checkouts, worktrees, suite copies or build output on a tmpfs.
+  Use your scratchpad or a disk `TMPDIR`.
+- Make scratch folders with `mktemp -d` (mode `0700`: only you can reach it,
+  which also lets the steward remove a leftover safely).
+- Remove what a run creates (`trap 'rm -rf "$d"' EXIT`, `finally`).
+- `scripts/process/tidy.py --tmp` lists your leftovers, RAM first, each with
+  why it stays; `tidy.py --tmp --yes` removes those that are provably unused
+  and hold nothing the project lacks (a registered worktree only through
+  `dispatch.py`'s keep policy; a clone only when the project holds every
+  commit, with no stash and no local change). The steward may run it without
+  asking and reports what it removed. The tower shows `leftover-tmp` and
+  `tmp-in-ram`.
 
 ## Test under the conditions the change creates
 

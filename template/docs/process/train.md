@@ -296,8 +296,24 @@ test runs and tests that intentionally provoke aborts must unset
 
 **Retry rule:** an aborted run waits until host load drops below CPU count (or
 600 s) and retries once (`abort_wait`). If it aborts again, the train runs a
-fresh base check: green base -> one final retry (a third abort counts red);
-red base -> `base-red`; aborted base -> `suite-aborted` (`environment`).
+fresh base check: green base -> one final retry (a third abort counts red,
+unless its cause is `memory-host`: then `suite-aborted`, nobody blamed); red
+base -> `base-red`; aborted base -> `suite-aborted` (`environment`).
+
+**The abort table (#490):** the first row that applies decides — exit 0 is
+green; a timeout; a marker line (cause `marker`); exit 75 (`tempfail`); a
+process killed — exit 137 or −9, a make line `Error 137` or `Killed`
+(`memory-exit`); a rise of the host's `oom_kill` counter in `/proc/vmstat`
+during the run (`memory-host`; unknown on macOS and Windows); then today's
+red and undefined rows. With `test_workers` configured every suite run exports
+`PROCESS_TEST_WORKERS`, halved after a memory abort.
+
+**A red suite, healed:** `retry_plan` (`scripts/process/flakes.py`) answers
+`"unit"` when every red stage is healable (testing.md, "Healing a red run"):
+the train re-runs each red stage once through its `retry` target on the same
+tree and counts the round green only on positive evidence; the certificate
+carries `retried`. Without healable units the train keeps `"failed"`
+(`--retry`) or `"full"` (a rebuild) as before.
 
 **Full disk guard:** the train and `dispatch.py start` check worktree and temp
 disks against `PROCESS_DISK_FLOOR_GB` (default `2` GiB free; `0` disables) and
