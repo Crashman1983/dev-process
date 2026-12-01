@@ -1004,7 +1004,9 @@ def test_attest_names_the_id_it_left_out(repo):
     # a bare mention stays required, and the refusal names the way out
     plan.write_text(PLAN + "\ndsh runs only up to the AC-11 measurement (#2659).\n")
     _git(repo, "commit", "-qam", "docs: bare mention")
-    r = _attest(repo, "--with", _report(repo))
+    # a new review of the changed plan writes a new report (v2.117 T9: the passed one,
+    # unchanged, supplies no claims)
+    r = _attest(repo, "--with", _report(repo, "- AC-1: `tests/test_widget.py::test_widget` (round 2)\n"))
     assert r.returncode == 1 and "write it `#<issue>/AC-11`" in r.stderr, r.stderr
 
 
@@ -2019,6 +2021,13 @@ def test_family_line_written_by_attest_after_review_and_size(repo):
     assert "tree=" in fam and len(fam.split("tree=")[1].split()[0]) == len(tree)
 
 
+def _lens2(repo):
+    """The second lens's own report (an earlier pass's report, unchanged, supplies nothing)."""
+    rep = repo / ".process-work/reviews/widget-lens2.md"
+    rep.write_text("# Review\n\nreview: widget\n\n- AC-1: `tests/test_widget.py::test_widget`\n")
+    return ".process-work/reviews/widget-lens2.md"
+
+
 def _cross_lens(repo):
     _row(repo, "claude-opus-5")
     r = _attest(repo, "--with", _report(repo), "--commit", model="gpt-6.1-sol")
@@ -2029,7 +2038,7 @@ def test_attest_only_commit_between_lenses_keeps_the_pair(repo):
     """R2-2 (lead): the second lens reviews HEAD after the first lens's attest commit; the
     evidence tree, not the head SHA, binds the pair."""
     _cross_lens(repo)
-    r = _attest(repo, "--with", _report(repo), "--commit")
+    r = _attest(repo, "--with", _lens2(repo), "--commit")
     assert r.returncode == 0, r.stderr
     assert "written as single-family" in r.stderr, r.stderr
     claude = [ln for ln in _shard(repo).splitlines() if ln.startswith("REVIEW work=widget")][-1]
@@ -2038,7 +2047,7 @@ def test_attest_only_commit_between_lenses_keeps_the_pair(repo):
 
 def test_single_family_lens_beside_cross_lens_needs_no_skip(repo):
     _cross_lens(repo)
-    r = _attest(repo, "--with", _report(repo), independence="bundle,non-implementing,single-family")
+    r = _attest(repo, "--with", _lens2(repo), independence="bundle,non-implementing,single-family")
     assert r.returncode == 0, r.stderr
 
 
@@ -2046,9 +2055,9 @@ def test_content_change_between_lenses_breaks_the_pair(repo):
     _cross_lens(repo)
     (repo / "widget.py").write_text("def widget():\n    return 42  # changed\n")
     _git(repo, "commit", "-qam", "fix: widget")
-    r = _attest(repo, "--with", _report(repo))
+    r = _attest(repo, "--with", _lens2(repo))
     assert r.returncode == 1 and "attest the cross-model lens of this head first" in r.stderr, r.stderr
-    r = _attest(repo, "--with", _report(repo), independence="bundle,non-implementing,single-family")
+    r = _attest(repo, "--with", _lens2(repo), independence="bundle,non-implementing,single-family")
     assert r.returncode == 1 and "without a reason" in r.stderr, r.stderr
 
 
@@ -2188,3 +2197,126 @@ def test_no_render_when_refute_present_or_not_owed(ev_mod, plan_extra, refute):
     # owed, missing, a template update: asked
     assert mod._provenance_wanted(mod.Evidence(**{**base, "plan_text": "# P\ntemplate-update: true\n",
                                                   "refute": False})) is True
+
+
+# --- v2.117 T9 (#486, owner A): a post-pass report carries the passed report's AC lines ---
+
+PLAN2 = PLAN + "- AC-2: When y, the widget shall answer 43.\n"
+TEST2 = TEST + "\n\ndef test_b():\n    assert widget() + 1 == 43\n"
+FIX_REPORT = ".process-work/reviews/widget-fix.md"
+
+
+def _passed(repo, *, plan=PLAN2, extra=""):
+    """A passed review of AC-1 and AC-2, committed by attest (the anchor)."""
+    (repo / ".process-work/plans/2026-10-14-widget.md").write_text(plan)
+    (repo / "tests/test_widget.py").write_text(TEST2)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "feat: AC-2")
+    r = _attest(repo, "--with", _report(repo, "- AC-1: `tests/test_widget.py::test_widget`\n"
+                                              "- AC-2: `tests/test_widget.py::test_b`\n" + extra), "--commit")
+    assert r.returncode == 0, r.stderr
+
+
+def _fix(repo, rel="widget.py", body="def widget():\n    return 42  # fixed\n"):
+    p = repo / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(body)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "fix: post-pass")
+
+
+def _carrying(repo, body="- AC-2: `tests/test_widget.py::test_b`\n", carries=True):
+    p = repo / FIX_REPORT
+    p.write_text("review: widget\n" + ("carries: .process-work/reviews/widget.md\n" if carries else "")
+                 + "\n" + body)
+    return FIX_REPORT
+
+
+def test_post_pass_report_carries_previous_ac_lines(repo):
+    _passed(repo)
+    _fix(repo)
+    r = _attest(repo, "--with", _carrying(repo))
+    assert r.returncode == 0, r.stderr
+
+
+def test_post_pass_report_without_carries_names_every_line(repo):
+    _passed(repo)
+    _fix(repo)
+    r = _attest(repo, "--with", _carrying(repo, carries=False))
+    assert r.returncode == 1 and "AC-1 has no line in the report" in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("carries", [True, False])
+def test_second_with_report_carries_no_claims(repo, carries):
+    """Attack 1 / R2-4: the old report rides again beside a new one — with `carries:` the
+    carrier must ride alone; without, the old report (unchanged, committed by its pass)
+    supplies nothing."""
+    _passed(repo)
+    _fix(repo)
+    r = _attest(repo, "--with", _carrying(repo, carries=carries), "--with", ".process-work/reviews/widget.md")
+    assert r.returncode == 1, r.stderr
+    assert ("rides alone" in r.stderr) if carries else ("AC-1 has no line in the report" in r.stderr), r.stderr
+
+
+@pytest.mark.parametrize("rel,body", [("tests/conftest.py", "import pytest\n"),
+                                      ("tests/helpers/util.py", "X = 1\n"),
+                                      ("pytest.ini", "[pytest]\naddopts = -k nothing\n")])
+def test_carry_refused_when_test_support_file_changed(repo, rel, body):
+    """Attack 3 / R2-5: a conftest, a test-tree helper or a runner file moves what runs."""
+    _passed(repo)
+    _fix(repo, rel, body)
+    r = _attest(repo, "--with", _carrying(repo))
+    assert r.returncode == 1 and "changes what a test runs" in r.stderr, r.stderr
+
+
+def test_carry_refused_when_criterion_text_changed(repo):
+    _passed(repo)
+    plan = repo / ".process-work/plans/2026-10-14-widget.md"
+    plan.write_text(plan.read_text().replace("answer 42", "answer 41"))
+    _fix(repo)
+    r = _attest(repo, "--with", _carrying(repo))
+    assert r.returncode == 1 and "beyond appended records" in r.stderr, r.stderr
+
+
+def test_carry_refused_after_in_place_answer(repo):
+    _passed(repo, plan=PLAN2 + "\n## Open questions\n\n- Q1: which answer? — \n")
+    plan = repo / ".process-work/plans/2026-10-14-widget.md"
+    plan.write_text(plan.read_text().replace("which answer? — ", "which answer? — 41 (owner)"))
+    _fix(repo)
+    r = _attest(repo, "--with", _carrying(repo))
+    assert r.returncode == 1 and "beyond appended records" in r.stderr, r.stderr
+
+
+def test_carry_keeps_appended_records(repo):
+    _passed(repo)
+    plan = repo / ".process-work/plans/2026-10-14-widget.md"
+    plan.write_text(plan.read_text() + "\nskipped refute work=widget: product code only\n")
+    _fix(repo)
+    assert _attest(repo, "--with", _carrying(repo)).returncode == 0
+
+
+def test_carry_bound_to_report_blob_at_attest_commit(repo):
+    """The passed report replaced later: the carry reads its blob at the attest commit."""
+    _passed(repo)
+    _report(repo, "- AC-1: `tests/test_widget.py::test_gone`\n")
+    _fix(repo)
+    r = _attest(repo, "--with", _carrying(repo))
+    assert r.returncode == 0, r.stderr
+
+
+def test_carry_from_unrelated_pass_is_refused(repo):
+    _passed(repo)
+    other = repo / ".process-work/reviews/other.md"
+    other.write_text("review: widget\n\n- AC-1: `tests/test_widget.py::test_widget`\n")
+    _fix(repo)
+    p = repo / FIX_REPORT
+    p.write_text("review: widget\ncarries: .process-work/reviews/other.md\n\n- AC-2: `tests/test_widget.py::test_b`\n")
+    r = _attest(repo, "--with", FIX_REPORT)
+    assert r.returncode == 1 and "no attest commit" in r.stderr, r.stderr
+
+
+def test_struck_criterion_is_not_carried(repo):
+    _passed(repo, plan=PLAN2 + "- AC-3: struck — out of scope\n", extra="- AC-3: struck\n")
+    _fix(repo)
+    r = _attest(repo, "--with", _carrying(repo))
+    assert r.returncode == 1 and "AC-3 is struck" in r.stderr, r.stderr

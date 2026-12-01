@@ -209,6 +209,7 @@ class Evidence:
     # unknown), their relation, and whether a recorded cross-model lens of the same
     # work, round, tier, base and evidence tree stands beside this pass (`panel_lens`)
     reviewer_family: str | None = None
+    carry_problems: tuple = ()  # T9: why a `carries:` report's carry is refused
     author_families: tuple = ()
     relation: str = "unknown"  # cross | same | unknown
     panel: bool = False
@@ -1473,6 +1474,120 @@ def held_open(plan: str) -> set[str]:
     return out
 
 
+# --- T9 (#486, owner A): a post-pass report carries the passed report's AC lines ---------
+
+_CARRIES = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*carries[*_]*\s*:\s*`?(?P<path>[^\s`]+)`?\s*$", re.IGNORECASE)
+# files whose change moves what a test runs, beside the declared tests and any conftest.py
+RUNNER_FILES = ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini", "Makefile", "package.json")
+# a line a plan may gain after its review without changing a criterion: records only
+_RECORD_APPEND = re.compile(r"^\s*(?:[-*+]\s+)?(?:REFUTE|ROOT-CAUSE|REPLAN|DECISION|REVIEW|skipped)\b|^\s*$")
+
+
+def report_carries(data: bytes | None) -> str | None:
+    """The `carries: <report path>` of a report's header block, or None."""
+    if data is None:
+        return None
+    for line in _unfenced(data.decode("utf-8", errors="replace")).splitlines():
+        if not line.strip():
+            return None
+        m = _CARRIES.match(line)
+        if m:
+            return m.group("path").removeprefix("./")
+    return None
+
+
+def _first_parent(root: Path, base: str, head: str) -> list[str]:
+    r = _git(root, "rev-list", "--first-parent", f"{base}..{head}")
+    return r.stdout.split() if r.returncode == 0 else []
+
+
+def _pass_commits(root: Path, commits: list[str], keys: set, *, tier: int | None = None,
+                  round_: int | None = None, rel: str | None = None) -> list[tuple[str, dict]]:
+    """(commit, pass line fields) of each commit that adds a REVIEW `verdict=pass` line of the
+    work (`keys`) — of that tier and round when given — and, with `rel`, touches `rel`."""
+    out = []
+    for c in commits:
+        if rel is not None:
+            names = _git(root, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", c).stdout.split()
+            if rel not in names:
+                continue
+        diff = _git(root, "diff-tree", "-p", "--no-commit-id", "--root", c, "--", JOURNAL_DIR).stdout
+        added = "\n".join(ln[1:] for ln in diff.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
+        for _ln, f in parse_review_lines(added)[0]:
+            if f["verdict"] == "pass" and work_key(f["work"]) in keys \
+                    and (tier is None or f["tier"] == str(tier)) and (round_ is None or f["round"] == str(round_)):
+                out.append((c, f))
+                break
+    return out
+
+
+def spent_reports(root: Path, files, base: str | None, old: str | None, keys: set) -> set[str]:
+    """Riding reports that are an earlier pass's report, unchanged: their bytes equal HEAD's
+    blob and a commit on the branch that added a pass of the work committed them. Only new
+    reports speak — an old report riding again supplies no claims (R1 attack 1, R2-4)."""
+    out: set[str] = set()
+    if not (base and old):
+        return out
+    commits = None
+    for f in files:
+        if f.data is None or not f.rel.startswith(REVIEW_REPORTS + "/"):
+            continue
+        at_old = _git(root, "rev-parse", "-q", "--verify", f"{old}:{f.rel}").stdout.strip()
+        if not at_old or at_old != f.blob:
+            continue
+        commits = _first_parent(root, base, old) if commits is None else commits
+        if _pass_commits(root, commits, keys, rel=f.rel):
+            out.add(f.rel)
+    return out
+
+
+def carry_claims(root: Path, *, carrier: str, carried: str, keys: set, tier: int, round_: int | None,
+                 base: str, head: str, plan_rel: str, policy: dict) -> tuple[dict, list[str]]:
+    """(the carried AC lines, problems) — the passed report's claims, read from its blob at
+    the one attest commit that added the work's pass of this tier and round and touched it
+    (the anchor), never from the worktree. Refused whole (fresh claims) when the anchor's
+    reviewed head is no ancestor of this head or forks elsewhere, or when anchor head..head
+    changes a test file, a conftest.py, a runner file, or the plan or spec beyond appended
+    records (R2-5: in-place answers included). Struck criteria are never carried."""
+    where = f"{carrier} carries {carried}"
+    anchors = _pass_commits(root, _first_parent(root, base, head), keys, tier=tier, round_=round_, rel=carried)
+    if len(anchors) != 1:
+        return {}, [f"{where}, but {'no' if not anchors else 'more than one'} attest commit on this "
+                    f"branch adds a tier-{tier} round-{round_} pass of the work and that report — name "
+                    f"every AC line in the new report"]
+    commit, line = anchors[0]
+    was = line.get("head")
+    if not was or line.get("base") != base or _git(root, "merge-base", "--is-ancestor", was, head).returncode:
+        return {}, [f"{where}, but its pass ({commit[:12]}) reviewed another range than this branch "
+                    f"from {base[:12]} — name every AC line in the new report"]
+    changed = _changed(root, was, head)
+    if changed is None:
+        return {}, [f"{where}, but git cannot list {was[:12]}..{head[:12]} — name every AC line"]
+    rules = policy
+    moved = [p for p in changed
+             if p.rsplit("/", 1)[-1] in ("conftest.py", *RUNNER_FILES)
+             or any(fnmatch.fnmatchcase(p.rsplit("/", 1)[-1], g) for g in rules.get("python_files", ()))
+             or any(fnmatch.fnmatchcase(p, g) for g in rules.get("test_files", ()))]
+    if moved:
+        return {}, [f"{where}, but the fix changes what a test runs ({', '.join(sorted(moved)[:3])}) — "
+                    f"name every AC line in the new report"]
+    spec = plan_rel.rsplit("/", 1)[0] + "/spec.md" if record_kind(plan_rel) == "spec-plan" else None
+    for rel in filter(None, (plan_rel, spec)):
+        before, now = _show(root, was, rel), _show(root, head, rel)
+        if before == now:
+            continue
+        rest = (now or "")[len(before or ""):] if before is not None and (now or "").startswith(before) else None
+        if rest is None or not all(_RECORD_APPEND.match(ln) for ln in rest.splitlines()):
+            return {}, [f"{where}, but {rel} changed since the pass beyond appended records (a criterion "
+                        f"or an answer may differ) — name every AC line in the new report"]
+    text = _show(root, commit, carried)
+    if text is None:
+        return {}, [f"{where}, but {carried} is not in its attest commit {commit[:12]}"]
+    claims = {n: [b for b in bodies if not _STRUCK_CONFIRMED.match(b.strip())]
+              for n, bodies in _claims([readable(text)]).items()}
+    return {n: b for n, b in claims.items() if b}, []
+
+
 def _claims(texts: list[str]) -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
     for t in texts:
@@ -1825,7 +1940,35 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
     if plan_review and not reported and (m := PLAN_SESSION.search(plan_read)):
         session, source = m.group("model"), "plan-line"
     changed = _changed(root, base, head)
+    # T9: only new reports speak; one carrying report takes the passed report's AC lines
+    carry_problems: list[str] = []
+    carried_claims: dict = {}
+    if snapshot is not None and not plan_review:
+        lens = {work_key(work)} | {work_key(i) for i in ids}
+        spent = spent_reports(root, report_files, base, snapshot.old, lens)
+        carriers = [(f, c) for f in report_files if (c := report_carries(f.data))]
+        riding = len(report_files)  # counted before the spent ones drop: a carrier rides alone
+        if spent:
+            keep = [i for i, f in enumerate(report_files) if f.rel not in spent]
+            for f in report_files:
+                if f.rel in spent:
+                    print(f"attest: note — {f.rel} is an earlier pass's report, unchanged: it supplies "
+                          f"no claims (only new reports speak; carry its lines with `carries:`)",
+                          file=sys.stderr)
+            report_files = [report_files[i] for i in keep]
+            report_texts = [report_texts[i] for i in keep]
+            reports = [root / f.rel for f in report_files]
+        if carriers and (len(carriers) > 1 or riding > 1):
+            carry_problems.append("a carrying report rides alone — one new review report with "
+                                  "`carries:` per pass, no other review report beside it (R2-4)")
+        elif carriers:
+            f, target = carriers[0]
+            carried_claims, carry_problems = carry_claims(
+                root, carrier=f.rel, carried=target, keys=lens, tier=tier, round_=round_,
+                base=base, head=head, plan_rel=rel, policy=policy)
     claims = _claims(report_texts) if not plan_review else {}
+    for n, bodies in carried_claims.items():
+        claims.setdefault(n, bodies)  # the new report's own line wins
     status: dict = {}
     for bodies in claims.values():
         for body in bodies:
@@ -1878,7 +2021,7 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         has_reports=bool(reports), claims=claims, test_status=status,
         plan_text=plan_text, plan_ids=frozenset(plan_ids), skip_ids=frozenset(skip_ids),
         journal_keys=journal_keys, reviewer_family=reviewer, author_families=tuple(authors),
-        relation=relation(reviewer, authors), panel=panel)
+        relation=relation(reviewer, authors), panel=panel, carry_problems=tuple(carry_problems))
 
 
 # --- the decision table ----------------------------------------------------------
@@ -2017,7 +2160,7 @@ def _owed_records(ev: Evidence, *, kinds: set[str] | None = None) -> list[str]:
 
 
 def _decide_code(ev: Evidence) -> list[str]:
-    out: list[str] = list(ev.evidence_problems)
+    out: list[str] = list(ev.evidence_problems) + list(ev.carry_problems)
     if ev.tier >= ev.cross_model_from:
         out += _cross_model(ev, f"a pass at tier {ev.tier}")
     out += _owed_records(ev)

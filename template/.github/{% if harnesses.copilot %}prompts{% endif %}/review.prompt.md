@@ -15,7 +15,8 @@ writer, never by hand: `python scripts/process/attest.py --work <id> --tier <n>
 --bundle <bundle> --with .process-work/reviews/<report>.md` takes the reviewed range
 (base, head) from the bundle — a Tier 2+ pass carries its report with one line
 `AC-<id>: <path>::<test>` per criterion (`verification-independence.md`, "Evidence at
-the writer"), a plan review names its concrete `--model` id — and
+the writer"; after a pass, a fix's report may carry the passed report's lines with
+`carries: <its path>`, "A fix after a pass"), a plan review names its concrete `--model` id — and
 appends the `REVIEW` line the core `review` gate parses
 (`journal-state-plans.md`). A findings-producing or Tier 3 review also writes
 `FINDING sev=… action=… issue=… gate=…` lines in a `.process-work/reviews/`

@@ -154,6 +154,22 @@ the verdict vouches for all of it. Pair this with batching: one fix pass and one
 push per round, never a drip of per-finding commits that each re-pay the
 push-time gates and tests.
 
+**A fix after a pass** (v2.117, owner: "Prüfung bleibt, weniger Papierkram").
+The fix still gets its review round; its report need not name every
+criterion again. A header line `carries: <the passed report's path>` takes
+the passed report's `AC-<n>` lines; the new report names what the fix
+touched, and its own line wins. `attest.py` reads the carried lines from
+that report's blob in the one attest commit that added the work's pass of
+this tier and round, re-checks each named test at the new head, and refuses
+the carry whole — every line named again — when the fix changes a test
+file, a `conftest.py` or a runner file (`pyproject.toml`, `pytest.ini`,
+`setup.cfg`, `tox.ini`, `Makefile`, `package.json`), or the plan or spec
+beyond appended records (an answer edited in place included). Struck
+criteria are never carried. The carrying report rides alone; an earlier
+pass's report riding again unchanged supplies no lines. Only a reviewer
+that writes its own report can carry: the supervised Codex/Antigravity
+report has no `carries:` field (v2.117).
+
 **What each round judges.** This paragraph owns the rule; `/review` and the
 bundle preamble carry it. Round 1 names every blocker, not the first — a
 blocker held back is a round. A delta round judges the fix diff and the open
