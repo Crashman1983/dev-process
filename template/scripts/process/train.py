@@ -1752,7 +1752,7 @@ def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeo
                 _echo(line, end="")
                 line = line.rstrip("\n")
                 if keep is not None and len(keep) < flakes.KEEP_LINES \
-                        and (flakes._KEEP_LINE.match(line) or flakes.PLUGIN_FAILED in line):
+                        and flakes._kept(line):
                     keep.append(line)
                 if _RED_LINE.search(line):
                     red[line] = None
@@ -2941,7 +2941,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 "stage markers (an undeletable stale marker may look green)")
         extra = flakes.heal_env(dict(os.environ), folder, "first", attempt) if folder else None
         state = timed("suite", _suite_run, wt, suite, kind, extra, keep)
-        if folder is not None and any(flakes.PLUGIN_FAILED in k for k in keep):
+        if flakes.plugin_unloaded(state != "green" and any(flakes._PLUGIN_LINE.match(k) for k in keep), folder):
             # S1: the recipe hides the plugin (its own PYTHONPATH): this run measured the plugin,
             # not the tree — once more without it, and not again in this repository for 30 days
             log("the pytest_heal plugin cannot load in this suite — the run once more without it")
@@ -2962,7 +2962,9 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             _remember_green_suite(root, key)
             green_here.add(key)
         if state == "green" and cleared:
-            _certify_merge(wt, suite, before, certificate_env or [], log, merge_scope)
+            # A2 (N-B3): the lane host seen before this run must still be the host now
+            _certify_merge(wt, suite, before, certificate_env or [], log, merge_scope,
+                           before_suffix=suite_heal[wt]["suffix"])
         return state
 
     def _heal_units(wt: Path, plan) -> tuple[str, str, bool]:
@@ -3005,6 +3007,10 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             rejected = "the tree changed during the re-run"
         if rejected is None and not certificate.healed_complete(wt, start):
             rejected = "not every stage has a fresh green marker"
+        if rejected is None:
+            dropped = [st for st in plan.stages if st not in (certificate.run_stages(wt) or [])]
+            if dropped:
+                rejected = f"the re-run dropped the stage {dropped[0]} of the first run"
         busy: dict[str, bool] = {}
         if rejected is None:
             hosts = frozenset(certificate._remote_lanes(wt) or ())
@@ -3020,15 +3026,18 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             flakes.restore_markers(wt, folder / "markers", folder.name)
             log(f"narrowed re-run: red — {rejected}")
             return "red", "", again
+        tree = certificate.evidence_tree(wt)
+        if not flakes.record(root, [{"event": "healed", "id": tid, "unit": plan.unit_of.get(tid), "tree": tree,
+                                     "run": "train", "narrowed": True,
+                                     **({"busy_window": True} if busy.get(plan.unit_of.get(tid)) else {})}
+                                    for tid in plan.retried]):
+            flakes.restore_markers(wt, folder / "markers", folder.name)
+            log("narrowed re-run: green, but the flake ledger cannot be written — red")
+            return "red", "", False
         _collect_stage_times(wt, stages, stage_seen, log)
         for tid in plan.retried:
             log(f"{tid} — {flakes.FLAKY_SAYS}")
             print(f"train: {tid} — {flakes.FLAKY_SAYS}", file=sys.stderr)
-        tree = certificate.evidence_tree(wt)
-        flakes.record(root, [{"event": "healed", "id": tid, "unit": plan.unit_of.get(tid), "tree": tree,
-                              "run": "train", "narrowed": True,
-                              **({"busy_window": True} if busy.get(plan.unit_of.get(tid)) else {})}
-                             for tid in plan.retried])
         try:
             text = logfile.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -3447,7 +3456,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                     h = suite_heal[last_wt]
                     heal = flakes.plan_narrow(last_wt, red_ids or [], folder=h["folder"], attempt=h["attempt"],
                                               start=start, before_tree=suite_before.get(last_wt),
-                                              complete=cleared)
+                                              complete=cleared,
+                                              make_failed=flakes.make_failed_targets("\n".join(h["keep"])))
                     if heal.no:
                         log(f"no narrowed re-run: {heal.no}")
                 how, why = retry_plan(red_in, retry, healable=heal is not None and heal.no is None)
@@ -3539,7 +3549,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                         if clean and started is not None and _every_stage_green(last_wt) \
                                 and certificate.healed_complete(last_wt, started):
                             _certify_merge(last_wt, suite, suite_before.get(last_wt), certificate_env or [], log,
-                                           merge_scope)
+                                           merge_scope,
+                                           before_suffix=(suite_heal.get(last_wt) or {}).get("suffix"))
                         else:
                             log("retry green, but not every stage of the scope ran green on this tree — "
                                 "no merge certificate; the push runs the suite")

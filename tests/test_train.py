@@ -2277,6 +2277,25 @@ def test_a_green_suite_after_an_unclean_clear_is_neither_memoized_nor_certified(
     assert "could not clear" in log, log
 
 
+@pytest.mark.parametrize("retry", [None, "make retry"])
+def test_every_merge_certificate_carries_the_lane_host_seen_before_its_run(render, tmp_path, monkeypatch, retry):
+    """N-B3 (A2): the full suite and the `--retry` path pass the lane suffix read before the
+    first run, so a host change during the run certifies nothing (`certificate.write`)."""
+    calls = []
+    monkeypatch.delenv("MAKEFLAGS", raising=False)
+    out = render(tmp_path / "probe", {"project_name": "d", "modules": {}})
+    train_mod = _load_train(out)
+    monkeypatch.setattr(train_mod, "_certify_merge", lambda *a, **k: calls.append(k))
+    monkeypatch.setattr(train_mod.certificate, "clean_tree_problem", lambda wt: None)
+    monkeypatch.setattr(train_mod, "_every_stage_green", lambda wt: True)
+    monkeypatch.setattr(train_mod.certificate, "healed_complete", lambda wt, since: True)
+    monkeypatch.setattr(train_mod.certificate, "lane_suffix", lambda wt: "\nlanes=t@vm:1")
+    (tmp_path / "t.log").write_text("")
+    _retry_batch_with(train_mod, render, tmp_path, monkeypatch, retry=retry,
+                      sh=lambda cmd, n: "green" if retry is None or n > 1 else "red")
+    assert calls and all(k.get("before_suffix") == "\nlanes=t@vm:1" for k in calls), calls
+
+
 def test_every_stage_green_reads_the_markers(render, tmp_path):
     """The retry certificate's precondition: every listed stage has a green marker."""
     train_mod = _load_train(render(tmp_path / "probe", {"project_name": "d", "modules": {}}))
@@ -4870,6 +4889,10 @@ gitdir = Path(subprocess.run(["git", "rev-parse", "--absolute-git-dir"], capture
 folder = gitdir / "merge-suite"
 folder.mkdir(exist_ok=True)
 (folder / "stages").write_text("unit\\n")
+import json
+keys = sorted(k for k in os.environ if k.startswith("PROCESS_HEAL_") or k == "PYTEST_PLUGINS")
+with open(Path(os.environ["HEAL_STATE"]) / "env", "a") as fh:
+    fh.write(json.dumps(keys) + "\\n")
 start = time.time()
 rc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", sys.argv[1]],
                     env={**os.environ, "PROCESS_HEAL_STAGE": "unit"}).returncode
@@ -4924,6 +4947,11 @@ def test_a_red_stage_healed_by_the_narrowed_rerun_merges_as_flaky(render, tmp_pa
     recs = [json.loads(p.read_text()) for p in (common / "process-certificates/merge").iterdir()]
     assert [len(rec.get("retried") or []) for rec in recs] == [1], (recs, r.log)
     assert "flaky — a defect" in r.err
+    # E: what a remote `lane.py run` inside the recipe must carry to the VM, in each run
+    first, again = [json.loads(x) for x in (tmp_path / "heal-state/env").read_text().splitlines()]
+    assert first == ["PROCESS_HEAL_ATTEMPT", "PROCESS_HEAL_DIR", "PYTEST_PLUGINS"], first
+    assert again == ["PROCESS_HEAL_ATTEMPT", "PROCESS_HEAL_DIR", "PROCESS_HEAL_IDS", "PROCESS_HEAL_NARROW",
+                     "PYTEST_PLUGINS"], again
 
 
 def test_a_retried_test_failing_again_is_a_deterministic_red_without_a_further_retry(render, tmp_path,
