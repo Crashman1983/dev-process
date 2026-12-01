@@ -2,7 +2,7 @@
 
 Auftrag des Owners (2026-12-01): alle Agent-Anweisungen, auch die der Phasen,
 auf Vollständigkeit, Generik und Angemessenheit prüfen. Durchgeführt als
-read-only Audit in frischer Sitzung gegen `main` @ 2493b14f (v2.114.3).
+read-only Audit in frischer Sitzung gegen `main` @ 2493b14f (previous release).
 Zeilennummern beziehen sich auf diesen Stand unter `template/`.
 
 ## Befunde (nach Gewicht)
