@@ -797,3 +797,27 @@ def test_cr2_a_queued_lens_is_listed_and_droppable(mods, capsys):
     assert d._select_queue_index(d.queue_load(out), issue=7, phase="review", plan_review=True) == (0, None)
     assert d.main(["--root", str(out), "queue", "list"]) == 0
     assert "(lens claude)" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(not _bwrap_works(), reason="no usable bubblewrap on this host")
+def test_review_sandbox_hides_a_socket_behind_a_symlinked_folder_and_skips_a_missing_one(mods, tmp_path,
+                                                                                       monkeypatch):
+    """On a GitHub runner `/var/run` links to `/run` and the docker socket exists: bwrap
+    cannot bind over a path through an absolute symlink, so every agy review failed. The
+    sandbox hides the resolved path, once, and skips a path that does not exist."""
+    _out, _d, codex = mods()
+    real = tmp_path / "run"
+    real.mkdir()
+    (real / "daemon.sock").write_text("SECRET")
+    (tmp_path / "var-run").symlink_to(real)
+    linked = tmp_path / "var-run" / "daemon.sock"
+    monkeypatch.setattr(codex, "HIDDEN_SOCKETS", (str(linked), str(real / "daemon.sock"),
+                                                  str(tmp_path / "missing" / "docker.sock")))
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    argv = codex.sandboxed(["sh", "-c", f"cat {linked} 2>/dev/null; echo STARTED"], scratch)
+    assert argv.count(str(real / "daemon.sock")) == 1
+    assert str(tmp_path / "missing" / "docker.sock") not in argv
+    r = subprocess.run(argv, capture_output=True, text=True)
+    assert r.returncode == 0 and "STARTED" in r.stdout, r.stderr
+    assert "SECRET" not in r.stdout

@@ -115,18 +115,25 @@ def sandboxed(argv: list[str], scratch: Path) -> list[str]:
 # user's session bus and agents, a container daemon — hidden; the network stays (the
 # provider needs it), abstract sockets are a residual (docs/process/tower.md)
 HIDDEN_ENV = ("SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "TMUX", "TMUX_PANE", "GPG_AGENT_INFO")
+HIDDEN_SOCKETS = ("/var/run/docker.sock", "/run/docker.sock", "/run/podman/podman.sock")
 
 
 def _hidden() -> list[str]:
+    """Each hidden path that exists, by its resolved name: bwrap cannot mount over a path
+    that runs through an absolute symlink (`/var/run` → `/run`), and a path named twice
+    that way is hidden once."""
     uid = os.getuid()
     out: list[str] = []
+    seen: set[str] = set()
     for d in (f"/run/user/{uid}", f"/tmp/tmux-{uid}", os.environ.get("TMUX_TMPDIR") and
               f"{os.environ['TMUX_TMPDIR']}/tmux-{uid}"):
-        if d and Path(d).is_dir():
-            out += ["--tmpfs", d]
-    for sock in ("/var/run/docker.sock", "/run/docker.sock", "/run/podman/podman.sock"):
-        if Path(sock).exists():
-            out += ["--ro-bind", "/dev/null", sock]
+        if d and Path(d).is_dir() and (real := os.path.realpath(d)) not in seen:
+            seen.add(real)
+            out += ["--tmpfs", real]
+    for sock in HIDDEN_SOCKETS:
+        if Path(sock).exists() and not Path(sock).is_dir() and (real := os.path.realpath(sock)) not in seen:
+            seen.add(real)
+            out += ["--ro-bind", "/dev/null", real]
     return out
 
 
