@@ -604,7 +604,7 @@ PLUGIN_FAILED = 'Error importing plugin "pytest_heal"'
 UNLOADABLE = "process-heal-unloadable"  # in the git common dir: the plugin cannot load here
 UNLOADABLE_S = 30 * 86400
 HEAL_ENV = ("PROCESS_HEAL_DIR", "PROCESS_HEAL_IDS", "PROCESS_HEAL_TOP", "PROCESS_HEAL_NARROW",
-            "PROCESS_HEAL_ATTEMPT", "PROCESS_HEAL_STAGE")
+            "PROCESS_HEAL_ATTEMPT", "PROCESS_HEAL_STAGE", "PROCESS_HEAL_BASE")
 SIDECAR_BYTES = 4 << 20
 ALLOWED_HOOKS = ("_pytest", "xdist", "pytest_cov", "pytest_heal", "pluggy")
 

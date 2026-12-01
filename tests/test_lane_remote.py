@@ -1271,3 +1271,105 @@ def test_heal_file_outside_this_runs_folder_installs_nothing(tmp_path):
     shutil.rmtree(got / "gitdir/merge-suite/heal-9-9")
     assert mod._install(rig.proj, {}, None, got, "merge-suite/heal-1-1/rerun") is None
     assert (rig.proj / ".git/merge-suite/heal-1-1/rerun/1.json").read_text() == "{}"
+
+
+# ------------------------------------------------------------------ narrowed heal over a remote lane (A + E)
+
+HEAL_SUITE = '''import os, subprocess, sys, time
+from pathlib import Path
+gd = Path(subprocess.run(["git", "rev-parse", "--absolute-git-dir"], capture_output=True, text=True).stdout.strip())
+folder = gd / "merge-suite"
+folder.mkdir(exist_ok=True)
+(folder / "stages").write_text("unit\\n")
+start = time.time()
+rc = subprocess.run([sys.executable, "scripts/process/lane.py", "run", "--lane", "full", "--", sys.executable,
+                     "-m", "pytest", "-q", "-p", "no:cacheprovider", "tu"],
+                    env={**os.environ, "PROCESS_HEAL_STAGE": "unit"}).returncode
+(folder / "unit.time").write_text(f"{start} {time.time()} {rc}\\n")
+flip = Path(FLIP)
+if os.environ.get("PROCESS_HEAL_NARROW") != "1" and flip.exists():
+    Path(TOOLVER).write_text("2\\n")  # the host is re-provisioned between the two runs
+sys.exit(rc)
+'''
+
+HEAL_DRIVER = '''import json, os, shlex, sys
+sys.path.insert(0, "scripts/process")
+from pathlib import Path
+import certificate, flakes, testing_config
+root = Path.cwd()
+cfg = testing_config.load(root)
+before = certificate.evidence_tree(root)
+r = flakes.certifying_run(root, shlex.split(cfg["merge_suite"]), env=dict(os.environ), red_ids=cfg["red_ids"],
+                          run="finish", before_tree=before, host_lanes=frozenset(certificate._remote_lanes(root)),
+                          out=lambda text, end="\\n": print(text, file=sys.stderr))
+ok, why, record = False, "not green", None
+if r.state == "green":
+    evidence = certificate.run_evidence(root, cfg["merge_suite"], cfg["merge_scope"])
+    ok, why = certificate.write(root, "merge", evidence, before_tree=before, writer="test",
+                                retried=list(r.retried) or None, first_log=r.first_log,
+                                first_log_error=r.first_log_error, before_suffix=r.before_suffix)
+    record = json.loads(Path(why).read_text()) if ok else None
+print(json.dumps({"state": r.state, "reason": r.reason, "retried": list(r.retried), "ok": ok, "why": why,
+                  "before_suffix": r.before_suffix, "record": record}))
+'''
+
+
+def _narrow_rig(tmp_path):
+    toolver, flake, flip = tmp_path / "toolver", tmp_path / "FLAKE", tmp_path / "flip"
+    toolver.write_text("1\n")
+    flake.write_text("x")
+    rig = Rig(tmp_path, lane={"tools": [f"cat {toolver}"]},
+              cfg={"merge_suite": f"{sys.executable} suite.py",
+                   "red_ids": [{"stage": "unit", "narrow": True, "lane": "full"}]},
+              ignore="out/\n.pytest_cache/\n__pycache__/\n")
+    shutil.copytree(PROC / "heal_plugin", rig.proj / "scripts/process/heal_plugin",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    (rig.proj / "suite.py").write_text(f"FLIP = {str(flip)!r}\nTOOLVER = {str(toolver)!r}\n" + HEAL_SUITE)
+    (rig.proj / "tu").mkdir()
+    (rig.proj / "tu/test_u.py").write_text(
+        f"from pathlib import Path\nFLAKE = Path({str(flake)!r})\n"
+        "def test_ok():\n    pass\n"
+        "def test_flaky():\n    if FLAKE.exists():\n        FLAKE.unlink()\n        assert False, 'flaky'\n")
+    rig.commit("suite")
+    assert rig.doctor().returncode == 0  # the fingerprint is known before the first attempt
+    return rig, flip
+
+
+def _certify(rig):
+    r = subprocess.run([sys.executable, "-c", HEAL_DRIVER], cwd=rig.proj, env=rig.env(), capture_output=True,
+                       text=True, timeout=300)
+    assert r.returncode == 0, r.stderr[-3000:]
+    return json.loads(r.stdout.strip().splitlines()[-1]), r.stderr
+
+
+def test_narrowed_heal_end_to_end_over_a_remote_lane(tmp_path):
+    """A + E: a merge suite whose pytest stage runs through `lane.py run --lane full`; the
+    stage is opted in and holds one flaky test. The first run is red; the heal re-runs
+    only the failed id on the host, its `rerun` sidecars come home through the manifest,
+    and the certificate names `retried` with the lane suffix the run started on."""
+    rig, _flip = _narrow_rig(tmp_path)
+    out, err = _certify(rig)
+    assert out["state"] == "green" and out["retried"] == ["tu/test_u.py::test_flaky"], (out, err[-3000:])
+    assert "flaky" in err  # the first run was red
+    (heal,) = (rig.proj / ".git/merge-suite").glob("heal-*")
+    first = [json.loads(p.read_text()) for p in sorted((heal / "first").glob("*.json"))]
+    rerun = [json.loads(p.read_text()) for p in sorted((heal / "rerun").glob("*.json"))]
+    assert first and first[0]["failed"] == ["tu/test_u.py::test_flaky"]
+    assert rerun and rerun[0]["select"] == ["tu/test_u.py::test_flaky"]
+    assert rerun[0]["items"] == ["tu/test_u.py::test_flaky"]  # only the failed id ran on the host
+    lines = _summary(err)
+    assert len(lines) == 2 and lines[0].split()[4] == lines[1].split()[4], lines  # same lane, same fp
+    record = out["record"]
+    assert out["ok"] and record["retried"] == ["tu/test_u.py::test_flaky"], out
+    suffix = out["before_suffix"]
+    assert suffix.startswith("\nlanes=full@") and record["evidence"].endswith(suffix), record
+
+
+def test_narrowed_heal_over_a_remote_lane_refuses_a_fingerprint_change(tmp_path):
+    rig, flip = _narrow_rig(tmp_path)
+    flip.write_text("")
+    out, err = _certify(rig)
+    assert out["state"] == "red" and not out["ok"] and out["record"] is None, (out, err[-3000:])
+    assert "lane host changed" in out["reason"] or "fingerprint" in out["reason"], out["reason"]
+    lines = _summary(err)
+    assert len(lines) == 2 and lines[0].split()[4] != lines[1].split()[4], lines

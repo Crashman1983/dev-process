@@ -4,7 +4,7 @@
 Loaded through `PYTEST_PLUGINS` in a certifying run, inert unless
 `PROCESS_HEAL_DIR` names a folder. Every top-level pytest session claims the next
 place `n` in that folder and, at its very end, writes `<n>.json`: its key (rootdir,
-args, cwd, interpreter), the items it kept, each item's phase outcomes, the failed
+args, cwd, interpreter; on a remote lane relative to its run clone), the items it kept, each item's phase outcomes, the failed
 ids with their parameters, collection errors, early stops, the plugins that can
 change the exit, and the exit pytest returns.
 
@@ -30,6 +30,9 @@ import pytest
 DIR_ENV = "PROCESS_HEAL_DIR"
 IDS_ENV = "PROCESS_HEAL_IDS"
 TOP_ENV = "PROCESS_HEAL_TOP"
+# set by a remote lane (lane.py) to its run clone: each run has its own clone, so the
+# key names paths inside it relative to it — the first run and the re-run compare equal
+BASE_ENV = "PROCESS_HEAL_BASE"
 SIDE_KEY = "process_heal"
 # plugins whose sessionfinish / terminal_summary hooks are known: the core, xdist,
 # pytest-cov (its fail-under shows as testsfailed above the failed ids), this one
@@ -68,7 +71,17 @@ def _claim(folder):
 
 def _key(config):
     p = config.invocation_params
-    return [str(config.rootpath), [str(a) for a in p.args], str(p.dir), sys.executable]
+    base = os.environ.get(BASE_ENV)
+    base = os.path.realpath(base) if base else None
+
+    def rel(path):
+        path = str(path)
+        if base:
+            real = os.path.realpath(path) if os.path.isabs(path) else None
+            if real == base or (real and real.startswith(base.rstrip(os.sep) + os.sep)):
+                return "<clone>/" + os.path.relpath(real, base).replace(os.sep, "/")
+        return path
+    return [rel(config.rootpath), [rel(a) for a in p.args], rel(p.dir), sys.executable]
 
 
 def _state(config):

@@ -1062,6 +1062,7 @@ def _heal_env(root: Path, heal: dict | None) -> dict:
         rest = [p for p in (os.environ.get("PYTHONPATH") or "").split(os.pathsep)
                 if p and p != heal.get("plugin_local")]
         env["PYTHONPATH"] = os.pathsep.join([str(plugin), *rest])
+        env["PROCESS_HEAL_BASE"] = str(root)  # each run has its own clone: keys relative to it
     return env
 
 
