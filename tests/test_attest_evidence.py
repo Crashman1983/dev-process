@@ -2024,7 +2024,7 @@ def test_family_line_written_by_attest_after_review_and_size(repo):
 def _lens2(repo):
     """The second lens's own report (an earlier pass's report, unchanged, supplies nothing)."""
     rep = repo / ".process-work/reviews/widget-lens2.md"
-    rep.write_text("# Review\n\nreview: widget\n\n- AC-1: `tests/test_widget.py::test_widget`\n")
+    rep.write_text("# Review (lens 2)\n\nreview: widget\n\n- AC-1: `tests/test_widget.py::test_widget`\n")
     return ".process-work/reviews/widget-lens2.md"
 
 
@@ -2085,6 +2085,8 @@ FAM = ("FAMILY work=widget round=1 tier={t} base={b} head={h} tree={tree} author
     ("not in a block", REV + "\nsome prose\n" + FAM, False),
     ("block verdict", REV.replace("verdict=pass", "verdict=block") + "\n" + FAM, False),
     ("fenced", "```\n" + REV + "\n" + FAM + "\n```", False),
+    ("commented", "<!--\n" + REV + "\n" + FAM + "\n-->", False),
+    ("other head", REV.replace("head={h}", "head=" + "a" * 40) + "\n" + FAM, False),
 ], ids=lambda v: v if isinstance(v, str) and len(v) < 40 else None)
 def test_family_record_legacy_unknown_exception_wrong_tier_wrong_head_do_not_qualify(ev_mod, name, text, ok):
     mod, _out = ev_mod
@@ -2092,6 +2094,25 @@ def test_family_record_legacy_unknown_exception_wrong_tier_wrong_head_do_not_qua
         "{h}", H40).replace("{tree}", T40)
     got = mod.panel_lens([("j.md", body)], {"widget"}, 1, 2, B40, T40)
     assert got is ok, name
+
+
+def test_family_block_in_a_plan_is_no_lens(ev_mod):
+    """Neon 6: only the journal records a lens; a plan quoting the block does not."""
+    mod, _out = ev_mod
+    body = (REV + "\n" + FAM).replace("{t}", "2").replace("{rel}", "cross").replace("{b}", B40).replace(
+        "{h}", H40).replace("{tree}", T40)
+    assert mod.panel_lens([(".process-work/journal/2026-10-14.md", body)], {"widget"}, 1, 2, B40, T40)
+    assert not mod.panel_lens([(".process-work/plans/2026-10-14-widget.md", body)], {"widget"}, 1, 2, B40, T40)
+
+
+def test_rewritten_lens_owes_the_refute_in_the_plan(ev_mod):
+    """Neon 7: a lens attest writes as single-family is no cross-model pass for the report's
+    REFUTE line below Tier 3."""
+    mod, _out = ev_mod
+    base = {**OK_CODE, "gate_code": True, "report_refute": True, "cross_model": True}
+    assert not any("refute" in g.lower() for g in mod._owed_records(mod.Evidence(**base)))
+    got = mod._owed_records(mod.Evidence(**{**base, "relation": "same", "panel": True}))
+    assert any("refute" in g.lower() for g in got), got
 
 
 def test_review_readers_ignore_family_line(ev_mod):
@@ -2225,10 +2246,13 @@ def _fix(repo, rel="widget.py", body="def widget():\n    return 42  # fixed\n"):
     _git(repo, "commit", "-q", "-m", "fix: post-pass")
 
 
-def _carrying(repo, body="- AC-2: `tests/test_widget.py::test_b`\n", carries=True):
+def _carrying(repo, body="- AC-2: `tests/test_widget.py::test_b`\n", carries=True,
+              target=".process-work/reviews/widget.md", artifact=True, header=""):
+    """The fix's own report: its `artifact:` range the attested one (R2-4), `carries:` the pass."""
+    base, head = _range(repo)
     p = repo / FIX_REPORT
-    p.write_text("review: widget\n" + ("carries: .process-work/reviews/widget.md\n" if carries else "")
-                 + "\n" + body)
+    p.write_text("review: widget\n" + (f"artifact: base={base} head={head}\n" if artifact else "")
+                 + (f"carries: {target}\n" if carries else "") + header + "\n" + body)
     return FIX_REPORT
 
 
@@ -2260,7 +2284,21 @@ def test_second_with_report_carries_no_claims(repo, carries):
 
 @pytest.mark.parametrize("rel,body", [("tests/conftest.py", "import pytest\n"),
                                       ("tests/helpers/util.py", "X = 1\n"),
-                                      ("pytest.ini", "[pytest]\naddopts = -k nothing\n")])
+                                      ("pytest.ini", "[pytest]\naddopts = -k nothing\n"),
+                                      # code review round 1, refute 1: what decides what a test runs
+                                      # beyond pytest — other runners' configs, CI, test helpers, data
+                                      (".mocharc.yml", "spec: none\n"),
+                                      ("jest.config.js", "module.exports = {}\n"),
+                                      ("vitest.config.ts", "export default {}\n"),
+                                      ("karma.conf.js", "module.exports = {}\n"),
+                                      ("playwright.config.ts", "export default {}\n"),
+                                      (".pytest.ini", "[pytest]\n"),
+                                      ("noxfile.py", "X = 1\n"),
+                                      ("justfile", "test:\n"),
+                                      (".github/workflows/ci.yml", "on: push\n"),
+                                      ("test/helpers.js", "exports.x = 1\n"),
+                                      ("testdata/golden.json", "{}\n"),
+                                      ("src/fixtures/a.json", "{}\n")])
 def test_carry_refused_when_test_support_file_changed(repo, rel, body):
     """Attack 3 / R2-5: a conftest, a test-tree helper or a runner file moves what runs."""
     _passed(repo)
@@ -2275,7 +2313,7 @@ def test_carry_refused_when_criterion_text_changed(repo):
     plan.write_text(plan.read_text().replace("answer 42", "answer 41"))
     _fix(repo)
     r = _attest(repo, "--with", _carrying(repo))
-    assert r.returncode == 1 and "beyond appended records" in r.stderr, r.stderr
+    assert r.returncode == 1 and "changed since the pass" in r.stderr, r.stderr
 
 
 def test_carry_refused_after_in_place_answer(repo):
@@ -2284,15 +2322,142 @@ def test_carry_refused_after_in_place_answer(repo):
     plan.write_text(plan.read_text().replace("which answer? — ", "which answer? — 41 (owner)"))
     _fix(repo)
     r = _attest(repo, "--with", _carrying(repo))
-    assert r.returncode == 1 and "beyond appended records" in r.stderr, r.stderr
+    assert r.returncode == 1 and "changed since the pass" in r.stderr, r.stderr
 
 
-def test_carry_keeps_appended_records(repo):
+@pytest.mark.parametrize("riding", [False, True])
+def test_carry_refused_after_appended_record(repo, riding):
+    """Code review round 1, Neon 1 (R2-5): any change of the plan since the pass refuses the
+    carry, an appended record too — committed or riding `--with` the plan."""
     _passed(repo)
+    _fix(repo)
     plan = repo / ".process-work/plans/2026-10-14-widget.md"
     plan.write_text(plan.read_text() + "\nskipped refute work=widget: product code only\n")
+    if not riding:
+        _git(repo, "commit", "-qam", "docs: record")
+    extra = ("--with", ".process-work/plans/2026-10-14-widget.md") if riding else ()
+    r = _attest(repo, "--with", _carrying(repo), *extra)
+    assert r.returncode == 1 and "changed since the pass" in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("target", [".process-work/plans/2026-10-14-widget.md",
+                                    ".process-work/reviews/../plans/2026-10-14-widget.md",
+                                    ".process-work/reviews\\widget.md"])
+def test_carries_names_a_review_report_only(repo, target):
+    """Neon 2: `carries:` names a report under the reviews' home, never a plan or a shard."""
+    _passed(repo)
     _fix(repo)
-    assert _attest(repo, "--with", _carrying(repo)).returncode == 0
+    r = _attest(repo, "--with", _carrying(repo, target=target))
+    assert r.returncode == 1 and "names no review report" in r.stderr, r.stderr
+
+
+def test_two_carries_lines_are_refused(repo):
+    _passed(repo)
+    _fix(repo)
+    r = _attest(repo, "--with", _carrying(repo, header="carries: .process-work/reviews/other.md\n"))
+    assert r.returncode == 1 and "2 `carries:` lines" in r.stderr, r.stderr
+
+
+def test_carrying_report_without_artifact_is_refused(repo):
+    """Neon 4 (R2-4): the carrying report binds the range it reviewed."""
+    _passed(repo)
+    _fix(repo)
+    r = _attest(repo, "--with", _carrying(repo, artifact=False))
+    assert r.returncode == 1 and "no `artifact:` line" in r.stderr, r.stderr
+
+
+REVIEW_BODY = "- AC-1: `tests/test_widget.py::test_widget`\n- AC-2: `tests/test_widget.py::test_b`\n"
+
+
+@pytest.mark.parametrize("where", ["restored", "copied"])
+def test_a_passed_report_replayed_supplies_no_claims(repo, where):
+    """Neon 3: a report whose bytes a pass committed is spent — restored after a later
+    commit changed it, or copied to another path."""
+    _passed(repo)
+    rep = repo / ".process-work/reviews/widget.md"
+    passed = rep.read_bytes()
+    if where == "restored":
+        _report(repo, "- AC-1: `tests/test_widget.py::test_gone`\n")
+        _fix(repo)
+        rep.write_bytes(passed)
+        rel = ".process-work/reviews/widget.md"
+    else:
+        _fix(repo)
+        rel = ".process-work/reviews/widget-copy.md"
+        (repo / rel).write_bytes(passed)
+    r = _attest(repo, "--with", rel)
+    assert r.returncode == 1 and "earlier pass's report" in r.stderr, r.stderr
+
+
+def test_an_updated_committed_report_is_not_spent(repo):
+    """Neon 3: a new report committed at the passed report's path speaks."""
+    _passed(repo)
+    _report(repo, REVIEW_BODY + "- the fix keeps both answers\n")
+    _fix(repo)
+    r = _attest(repo, "--with", ".process-work/reviews/widget.md")
+    assert r.returncode == 0, r.stderr
+
+
+def test_overridden_pass_anchors_no_carry(repo):
+    """Neon 5: a pass the owner's exception wrote is no anchor for a carry."""
+    (repo / ".process-work/plans/2026-10-14-widget.md").write_text(PLAN2)
+    (repo / "tests/test_widget.py").write_text(TEST2)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "feat: AC-2")
+    r = _attest(repo, "--with", _report(repo, REVIEW_BODY), "--exception", "owner: hotfix", "--commit")
+    assert r.returncode == 0, r.stderr
+    _fix(repo)
+    r = _attest(repo, "--with", _carrying(repo))
+    assert r.returncode == 1 and "no attest commit" in r.stderr, r.stderr
+
+
+def test_carry_reads_the_attested_journal_dir(repo):
+    """Neon 5: a pass under `--journal-dir` anchors a carry under the same."""
+    (repo / ".process-work/plans/2026-10-14-widget.md").write_text(PLAN2)
+    (repo / "tests/test_widget.py").write_text(TEST2)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "feat: AC-2")
+    r = _attest(repo, "--with", _report(repo, REVIEW_BODY), "--journal-dir", "docs/journal", "--commit")
+    assert r.returncode == 0, r.stderr
+    _fix(repo)
+    r = _attest(repo, "--with", _carrying(repo), "--journal-dir", "docs/journal")
+    assert r.returncode == 0, r.stderr
+
+
+def test_carry_from_a_non_ascii_report_path(repo):
+    """Neon 5: git quotes such a path unless `-z`; the anchor still matches."""
+    (repo / ".process-work/plans/2026-10-14-widget.md").write_text(PLAN2)
+    (repo / "tests/test_widget.py").write_text(TEST2)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "feat: AC-2")
+    rel = ".process-work/reviews/prüfung.md"
+    (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+    (repo / rel).write_text("# Review\n\nreview: widget\n\n" + REVIEW_BODY)
+    r = _attest(repo, "--with", rel, "--commit")
+    assert r.returncode == 0, r.stderr
+    _fix(repo)
+    r = _attest(repo, "--with", _carrying(repo, target=rel))
+    assert r.returncode == 0, r.stderr
+
+
+def test_pass_line_added_inside_a_fence_is_no_pass(ev_mod, repo):
+    """Neon 5: the shard is read whole, so a fence opened by an earlier commit holds."""
+    mod, _out = ev_mod
+    shard = repo / ".process-work/journal/2026-10-14.md"
+    shard.parent.mkdir(parents=True, exist_ok=True)
+    line = ("REVIEW work=widget tier=2 reviewer=fresh-agent model=gpt-6.1-sol independence=bundle "
+            f"verdict=pass round=1 base={B40} head={H40}\n")
+    shard.write_text("# Journal\n\n```\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "docs: fence")
+    shard.write_text("# Journal\n\n```\n" + line)
+    _git(repo, "commit", "-qam", "docs: quoted")
+    fenced = _git(repo, "rev-parse", "HEAD")
+    shard.write_text("# Journal\n\n```\n" + line + "```\n\n" + line.replace("round=1", "round=2"))
+    _git(repo, "commit", "-qam", "docs: pass")
+    plain = _git(repo, "rev-parse", "HEAD")
+    got = [c for c, *_rest in mod._pass_commits(repo, [fenced, plain], {"widget"})]
+    assert got == [plain], got
 
 
 def test_carry_bound_to_report_blob_at_attest_commit(repo):
@@ -2304,14 +2469,16 @@ def test_carry_bound_to_report_blob_at_attest_commit(repo):
     assert r.returncode == 0, r.stderr
 
 
-def test_carry_from_unrelated_pass_is_refused(repo):
+@pytest.mark.parametrize("case", ["unattested report", "pass of another tier"])
+def test_carry_from_unrelated_pass_is_refused(repo, case):
     _passed(repo)
     other = repo / ".process-work/reviews/other.md"
     other.write_text("review: widget\n\n- AC-1: `tests/test_widget.py::test_widget`\n")
     _fix(repo)
-    p = repo / FIX_REPORT
-    p.write_text("review: widget\ncarries: .process-work/reviews/other.md\n\n- AC-2: `tests/test_widget.py::test_b`\n")
-    r = _attest(repo, "--with", FIX_REPORT)
+    if case == "unattested report":
+        r = _attest(repo, "--with", _carrying(repo, target=".process-work/reviews/other.md"))
+    else:  # the report a tier-2 pass committed, carried into a tier-3 pass
+        r = _attest(repo, "--with", _carrying(repo), tier="3")
     assert r.returncode == 1 and "no attest commit" in r.stderr, r.stderr
 
 

@@ -77,6 +77,7 @@ from check_review import (  # noqa: E402  (sibling import; the guard above keeps
     integration_refs,
     is_gate_path,
     merge_base,
+    REVIEW_EXCEPTION_LINE,
     parse_review_lines,
     plan_stem,
     readable,
@@ -479,7 +480,10 @@ def panel_lens(records: list[tuple[str, str]] | None, keys: set[str], round_: in
     qualify. A hand-typed FAMILY line passes, as a hand-typed REVIEW line does (residual)."""
     if not records or round_ is None or not base or not tree:
         return False
-    for _rel, text in records:
+    for rel, text in records:
+        if record_kind(rel) not in ("journal", None):
+            continue  # a plan quoting the block records no lens (Neon 6)
+        text = readable(text)  # neither a fence nor an HTML comment records one
         lines = text.splitlines()
         passes = {ln: f for ln, f in parse_review_lines(text)[0]}
         for i, raw in fenced_lines(text)[0]:
@@ -496,7 +500,7 @@ def panel_lens(records: list[tuple[str, str]] | None, keys: set[str], round_: in
             rv = passes.get(j)
             if rv and rv.get("verdict") == "pass" and work_key(rv["work"]) in keys \
                     and rv.get("round") == str(round_) and rv.get("tier") == str(tier) \
-                    and rv.get("base") == base and "cross-model" in rv.get("independence", "").split(","):
+                    and rv.get("base") == base and rv.get("head") == f["head"] and "cross-model" in rv.get("independence", "").split(","):
                 return True
     return False
 
@@ -1477,115 +1481,189 @@ def held_open(plan: str) -> set[str]:
 # --- T9 (#486, owner A): a post-pass report carries the passed report's AC lines ---------
 
 _CARRIES = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*carries[*_]*\s*:\s*`?(?P<path>[^\s`]+)`?\s*$", re.IGNORECASE)
-# files whose change moves what a test runs, beside the declared tests and any conftest.py
-RUNNER_FILES = ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini", "Makefile", "package.json")
-# a line a plan may gain after its review without changing a criterion: records only
-_RECORD_APPEND = re.compile(r"^\s*(?:[-*+]\s+)?(?:REFUTE|ROOT-CAUSE|REPLAN|DECISION|REVIEW|skipped)\b|^\s*$")
+_FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_ARTIFACT = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*artifact[*_]*\s*:\s*(.*)$", re.IGNORECASE)
+# files whose change moves what a test runs, beside the declared tests (fnmatch on the
+# repository path, `*` spans folders): runners' configs of any language, CI, and any path
+# with a test-tree segment — helpers, data and fixtures (code review round 1, refute 1)
+RUNNER_FILES = ("pyproject.toml", "pytest.ini", ".pytest.ini", "setup.cfg", "tox.ini", "noxfile.py",
+                "conftest.py", "Makefile", "makefile", "GNUmakefile", "justfile", "Justfile",
+                "package.json", "jest.config.*", "vitest.config.*", "vitest.workspace.*", ".mocharc*",
+                "karma.conf.*", "playwright.config.*", "cypress.config.*", "babel.config.*",
+                ".babelrc*", "tsconfig*.json")
+RUNNER_PATHS = (".github/*", ".gitlab-ci.yml", ".circleci/*", "Jenkinsfile", "azure-pipelines.yml",
+                ".pre-commit-config.yaml")
+TEST_SEGMENTS = ("test", "tests", "testdata", "test_data", "testing", "fixtures", "__fixtures__",
+                 "__mocks__", "spec", "specs", "e2e")
 
 
-def report_carries(data: bytes | None) -> str | None:
-    """The `carries: <report path>` of a report's header block, or None."""
+def report_carries(data: bytes | None) -> list[str]:
+    """Every `carries: <report path>` of a report's header block (one is the only valid count)."""
     if data is None:
-        return None
+        return []
+    out = []
     for line in _unfenced(data.decode("utf-8", errors="replace")).splitlines():
         if not line.strip():
-            return None
+            break
         m = _CARRIES.match(line)
         if m:
-            return m.group("path").removeprefix("./")
-    return None
+            out.append(m.group("path").removeprefix("./"))
+    return out
+
+
+def report_artifact(data: bytes | None) -> list[str]:
+    """Every `artifact:` value of a report's header block."""
+    out = []
+    for line in _unfenced((data or b"").decode("utf-8", errors="replace")).splitlines():
+        if not line.strip():
+            break
+        m = _ARTIFACT.match(line)
+        if m:
+            out.append(m.group(1).strip())
+    return out
+
+
+def _is_report_path(rel: str) -> bool:
+    parts = rel.split("/")
+    return (rel.startswith(REVIEW_REPORTS + "/") and "\\" not in rel and rel.endswith(".md")
+            and not any(p in ("", ".", "..") for p in parts))
+
+
+def moves_tests(path: str, policy: dict, test_dirs: set[str] = frozenset()) -> bool:
+    """Whether a change of `path` may move what a test runs or what it checks (fail closed)."""
+    name = path.rsplit("/", 1)[-1]
+    parts = path.split("/")[:-1]
+    return (any(fnmatch.fnmatchcase(name, g) for g in (*RUNNER_FILES, *policy.get("python_files", ())))
+            or any(fnmatch.fnmatchcase(path, g) for g in (*RUNNER_PATHS, *policy.get("test_files", ())))
+            or any(p.lower() in TEST_SEGMENTS for p in parts)
+            or any(path.startswith(d + "/") for d in test_dirs if d))
 
 
 def _first_parent(root: Path, base: str, head: str) -> list[str]:
+    if not base or not head or base.startswith("-") or head.startswith("-"):
+        return []
     r = _git(root, "rev-list", "--first-parent", f"{base}..{head}")
     return r.stdout.split() if r.returncode == 0 else []
 
 
+def _commit_blobs(root: Path, c: str) -> dict[str, str] | None:
+    """{path: new blob} of what commit `c` adds or changes against its first parent — `-z`,
+    so no path is quoted or split (None: git cannot tell)."""
+    r = _git(root, "diff-tree", "--no-commit-id", "-r", "-z", "--root", "--no-renames", c)
+    if r.returncode != 0:
+        return None
+    items = r.stdout.split("\0")
+    out: dict[str, str] = {}
+    for meta, path in zip(items[0::2], items[1::2]):
+        fields = meta.lstrip(":").split()
+        if len(fields) >= 4 and path:
+            out[path] = fields[3]
+    return out
+
+
 def _pass_commits(root: Path, commits: list[str], keys: set, *, tier: int | None = None,
-                  round_: int | None = None, rel: str | None = None) -> list[tuple[str, dict]]:
-    """(commit, pass line fields) of each commit that adds a REVIEW `verdict=pass` line of the
-    work (`keys`) — of that tier and round when given — and, with `rel`, touches `rel`."""
+                  round_: int | None = None, rel: str | None = None, jrel: str = ""
+                  ) -> list[tuple[str, dict, dict[str, str]]]:
+    """(commit, pass line fields, {path: blob} it touched) of each commit that adds a REVIEW
+    `verdict=pass` line of the work (`keys`) — of that tier and round when given — and,
+    with `rel`, touches `rel`. The journal's shards (the default home and `jrel`) are read
+    whole at the commit and its parent, so a fence or comment opened earlier holds; a pass
+    beside a REVIEW-EXCEPTION of its work and round is the owner's, no pass (Neon 5)."""
+    homes = [h for h in (JOURNAL_DIR, jrel) if h]
     out = []
     for c in commits:
-        if rel is not None:
-            names = _git(root, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", c).stdout.split()
-            if rel not in names:
-                continue
-        diff = _git(root, "diff-tree", "-p", "--no-commit-id", "--root", c, "--", JOURNAL_DIR).stdout
-        added = "\n".join(ln[1:] for ln in diff.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
-        for _ln, f in parse_review_lines(added)[0]:
-            if f["verdict"] == "pass" and work_key(f["work"]) in keys \
-                    and (tier is None or f["tier"] == str(tier)) and (round_ is None or f["round"] == str(round_)):
-                out.append((c, f))
+        touched = _commit_blobs(root, c)
+        if touched is None or (rel is not None and rel not in touched):
+            continue
+        shards = [p for p in touched if p.endswith(".md") and any(p.startswith(h + "/") for h in homes)]
+        for shard in shards:
+            now = readable(_show(root, c, shard) or "")
+            before = readable(_show(root, f"{c}^", shard) or "")
+            had = [tuple(sorted(f.items())) for _ln, f in parse_review_lines(before)[0]]
+            excepted = {(work_key(m.group("work")), m.group("round"))
+                        for m in REVIEW_EXCEPTION_LINE.finditer(now)}
+            hit = None
+            for _ln, f in parse_review_lines(now)[0]:
+                t = tuple(sorted(f.items()))
+                if t in had:
+                    had.remove(t)
+                    continue
+                if f.get("verdict") == "pass" and work_key(f.get("work", "")) in keys \
+                        and (tier is None or f.get("tier") == str(tier)) \
+                        and (round_ is None or f.get("round") == str(round_)) \
+                        and (work_key(f["work"]), f.get("round")) not in excepted:
+                    hit = f
+                    break
+            if hit:
+                out.append((c, hit, touched))
                 break
     return out
 
 
-def spent_reports(root: Path, files, base: str | None, old: str | None, keys: set) -> set[str]:
-    """Riding reports that are an earlier pass's report, unchanged: their bytes equal HEAD's
-    blob and a commit on the branch that added a pass of the work committed them. Only new
-    reports speak — an old report riding again supplies no claims (R1 attack 1, R2-4)."""
-    out: set[str] = set()
-    if not (base and old):
-        return out
-    commits = None
-    for f in files:
-        if f.data is None or not f.rel.startswith(REVIEW_REPORTS + "/"):
-            continue
-        at_old = _git(root, "rev-parse", "-q", "--verify", f"{old}:{f.rel}").stdout.strip()
-        if not at_old or at_old != f.blob:
-            continue
-        commits = _first_parent(root, base, old) if commits is None else commits
-        if _pass_commits(root, commits, keys, rel=f.rel):
-            out.add(f.rel)
-    return out
+def spent_reports(root: Path, files, base: str | None, old: str | None, keys: set,
+                  jrel: str = "") -> set[str]:
+    """Riding reports that are an earlier pass's report, unchanged: their bytes are a review
+    report's blob that a commit on the branch adding a pass of the work committed — at any
+    path, so a restored or copied report counts too (Neon 3). Only new reports speak — an
+    old report riding again supplies no claims (R1 attack 1, R2-4)."""
+    rides = [f for f in files if f.data is not None and f.rel.startswith(REVIEW_REPORTS + "/")]
+    if not (base and old and rides):
+        return set()
+    passed = {blob for _c, _f, touched in _pass_commits(root, _first_parent(root, base, old), keys, jrel=jrel)
+              for p, blob in touched.items() if p.startswith(REVIEW_REPORTS + "/")}
+    return {f.rel for f in rides if f.blob in passed}
 
 
 def carry_claims(root: Path, *, carrier: str, carried: str, keys: set, tier: int, round_: int | None,
-                 base: str, head: str, plan_rel: str, policy: dict) -> tuple[dict, list[str]]:
+                 base: str, head: str, plan_rel: str, policy: dict, artifact: list[str] | None = None,
+                 plan_riding: str = "", jrel: str = "") -> tuple[dict, list[str]]:
     """(the carried AC lines, problems) — the passed report's claims, read from its blob at
     the one attest commit that added the work's pass of this tier and round and touched it
-    (the anchor), never from the worktree. Refused whole (fresh claims) when the anchor's
-    reviewed head is no ancestor of this head or forks elsewhere, or when anchor head..head
-    changes a test file, a conftest.py, a runner file, or the plan or spec beyond appended
-    records (R2-5: in-place answers included). Struck criteria are never carried."""
+    (the anchor), never from the worktree. Refused whole (fresh claims) when `carried` is no
+    review report, the carrier names no `artifact:` range equal to this one (R2-4), the
+    anchor's reviewed head is no ancestor of this head or forks elsewhere, anchor head..head
+    changes what a test runs (`moves_tests`, the carried tests' folders included), or the
+    plan or `spec.md` differs at all from the anchor commit's (R2-5: records and in-place
+    answers included, riding ones too). Struck criteria are never carried."""
     where = f"{carrier} carries {carried}"
-    anchors = _pass_commits(root, _first_parent(root, base, head), keys, tier=tier, round_=round_, rel=carried)
+    fresh = " — name every AC line in the new report"
+    if not _is_report_path(carried):
+        return {}, [f"{where}, but that names no review report (a `.md` under {REVIEW_REPORTS}/){fresh}"]
+    rng = dict(tok.split("=", 1) for tok in (artifact or [""])[0].split() if "=" in tok)
+    if len(artifact or []) != 1 or rng.get("base") != base or rng.get("head") != head:
+        return {}, [f"{where}, but it has no `artifact:` line naming base={base} head={head} — the "
+                    f"range it reviewed (R2-4){fresh}"]
+    anchors = _pass_commits(root, _first_parent(root, base, head), keys, tier=tier, round_=round_,
+                            rel=carried, jrel=jrel)
     if len(anchors) != 1:
         return {}, [f"{where}, but {'no' if not anchors else 'more than one'} attest commit on this "
-                    f"branch adds a tier-{tier} round-{round_} pass of the work and that report — name "
-                    f"every AC line in the new report"]
-    commit, line = anchors[0]
+                    f"branch adds a tier-{tier} round-{round_} pass of the work and that report{fresh}"]
+    commit, line, _touched = anchors[0]
     was = line.get("head")
-    if not was or line.get("base") != base or _git(root, "merge-base", "--is-ancestor", was, head).returncode:
+    if not was or line.get("base") != base or not _FULL_SHA.fullmatch(was) \
+            or _git(root, "merge-base", "--is-ancestor", was, head).returncode:
         return {}, [f"{where}, but its pass ({commit[:12]}) reviewed another range than this branch "
-                    f"from {base[:12]} — name every AC line in the new report"]
-    changed = _changed(root, was, head)
-    if changed is None:
-        return {}, [f"{where}, but git cannot list {was[:12]}..{head[:12]} — name every AC line"]
-    rules = policy
-    moved = [p for p in changed
-             if p.rsplit("/", 1)[-1] in ("conftest.py", *RUNNER_FILES)
-             or any(fnmatch.fnmatchcase(p.rsplit("/", 1)[-1], g) for g in rules.get("python_files", ()))
-             or any(fnmatch.fnmatchcase(p, g) for g in rules.get("test_files", ()))]
-    if moved:
-        return {}, [f"{where}, but the fix changes what a test runs ({', '.join(sorted(moved)[:3])}) — "
-                    f"name every AC line in the new report"]
-    spec = plan_rel.rsplit("/", 1)[0] + "/spec.md" if record_kind(plan_rel) == "spec-plan" else None
-    for rel in filter(None, (plan_rel, spec)):
-        before, now = _show(root, was, rel), _show(root, head, rel)
-        if before == now:
-            continue
-        rest = (now or "")[len(before or ""):] if before is not None and (now or "").startswith(before) else None
-        if rest is None or not all(_RECORD_APPEND.match(ln) for ln in rest.splitlines()):
-            return {}, [f"{where}, but {rel} changed since the pass beyond appended records (a criterion "
-                        f"or an answer may differ) — name every AC line in the new report"]
+                    f"from {base[:12]}{fresh}"]
     text = _show(root, commit, carried)
     if text is None:
         return {}, [f"{where}, but {carried} is not in its attest commit {commit[:12]}"]
     claims = {n: [b for b in bodies if not _STRUCK_CONFIRMED.match(b.strip())]
               for n, bodies in _claims([readable(text)]).items()}
-    return {n: b for n, b in claims.items() if b}, []
+    claims = {n: b for n, b in claims.items() if b}
+    test_dirs = {f.rsplit("/", 1)[0] for bodies in claims.values() for b in bodies
+                 for f, _t in claimed_tests(b) if "/" in f}
+    changed = _changed(root, was, head)
+    if changed is None:
+        return {}, [f"{where}, but git cannot list {was[:12]}..{head[:12]}{fresh}"]
+    moved = [p for p in changed if moves_tests(p, policy, test_dirs)]
+    if moved:
+        return {}, [f"{where}, but the fix changes what a test runs ({', '.join(sorted(moved)[:3])}){fresh}"]
+    spec = plan_rel.rsplit("/", 1)[0] + "/spec.md" if record_kind(plan_rel) == "spec-plan" else None
+    for rel in filter(None, (plan_rel, spec)):
+        if _show(root, commit, rel) != _show(root, head, rel) or (rel == plan_rel and plan_riding):
+            return {}, [f"{where}, but {rel} changed since the pass (a criterion, an answer or a "
+                        f"record may differ){fresh}"]
+    return claims, []
 
 
 def _claims(texts: list[str]) -> dict[str, list[str]]:
@@ -1945,9 +2023,11 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
     carried_claims: dict = {}
     if snapshot is not None and not plan_review:
         lens = {work_key(work)} | {work_key(i) for i in ids}
-        spent = spent_reports(root, report_files, base, snapshot.old, lens)
-        carriers = [(f, c) for f in report_files if (c := report_carries(f.data))]
+        spent = spent_reports(root, report_files, base, snapshot.old, lens, snapshot.jrel)
         riding = len(report_files)  # counted before the spent ones drop: a carrier rides alone
+        if any(report_carries(f.data) for f in report_files if f.rel in spent):
+            carry_problems.append("an earlier pass's carrying report rides again — a carry is one new "
+                                  "report, written for this range")
         if spent:
             keep = [i for i, f in enumerate(report_files) if f.rel not in spent]
             for f in report_files:
@@ -1958,14 +2038,21 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
             report_files = [report_files[i] for i in keep]
             report_texts = [report_texts[i] for i in keep]
             reports = [root / f.rel for f in report_files]
-        if carriers and (len(carriers) > 1 or riding > 1):
+        carriers = [(f, c) for f in report_files if (c := report_carries(f.data))]
+        if carry_problems:
+            carriers = []
+        if any(len(c) > 1 for _f, c in carriers):
+            f, c = next((f, c) for f, c in carriers if len(c) > 1)
+            carry_problems.append(f"{f.rel} has {len(c)} `carries:` lines — one names the passed report")
+        elif carriers and (len(carriers) > 1 or riding > 1):
             carry_problems.append("a carrying report rides alone — one new review report with "
                                   "`carries:` per pass, no other review report beside it (R2-4)")
         elif carriers:
             f, target = carriers[0]
             carried_claims, carry_problems = carry_claims(
-                root, carrier=f.rel, carried=target, keys=lens, tier=tier, round_=round_,
-                base=base, head=head, plan_rel=rel, policy=policy)
+                root, carrier=f.rel, carried=target[0], keys=lens, tier=tier, round_=round_,
+                base=base, head=head, plan_rel=rel, policy=policy, artifact=report_artifact(f.data),
+                plan_riding=appended, jrel=snapshot.jrel)
     claims = _claims(report_texts) if not plan_review else {}
     for n, bodies in carried_claims.items():
         claims.setdefault(n, bodies)  # the new report's own line wins
@@ -2135,7 +2222,8 @@ def _owed_records(ev: Evidence, *, kinds: set[str] | None = None) -> list[str]:
              "waived": False}  # a waived plan has no pass to attest; the gate asks its owner
     # a REFUTE in the review report counts for gate code below Tier 3 on a cross-model pass
     # (the refute ran inside that review; refute.md)
-    refuted = ev.refute or (ev.report_refute and ev.cross_model and ev.tier < 3)
+    # — not a lens attest writes as single-family (Neon 7)
+    refuted = ev.refute or (ev.report_refute and ev.cross_model and not family_rewrite(ev) and ev.tier < 3)
     # per round: present only when every blocked round has its record, and the rounds are known
     rounds_known = ev.blocked_rounds is not None
     present = {k for k, have in (("refute", refuted), ("root-cause", ev.root_cause),
