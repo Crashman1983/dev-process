@@ -35,8 +35,8 @@ conversations.
 - **plan-without-decisions** — Tier 2+ plan without a `## Decisions` section
 - **plan-without-tier** — an active plan no gate can see
 - **chronic-red** — a gate red for two days or more
-- **stale-worker** — a branch with work (ahead or dirty) but no commit and no report for an hour (`--stale-minutes`, else `PROCESS_STALE_MINUTES`, else the policy's `stale_minutes`); a worker whose latest report is `review-pass`, `done` or `idle` is parked, not stale
-- **permission-prompt** (high) — a live `runner: tmux` worker whose screen shows a permission dialog (its last 15 lines below the input line: `Do you want to …`, `Allow …?`, `(y/n)`, numbered Yes/No — `dispatch.dialog_line`, the recogniser `say` uses) and printed nothing for 3 minutes (`--prompt-minutes`, else `PROCESS_PROMPT_MINUTES`, else the policy's `prompt_minutes`); names the dialog line; approve it in the session or put that one simple command on the allowlist — never a wait loop, a worker runs one simple command per Bash call. No `question-unrouted` for that session: a prompt is no question for the steward. A detached `claude -p` run never shows a prompt (a tool it may not use is refused there), so it never has this finding
+- **stale-worker** — a branch with work (ahead or dirty) but no commit and no report for an hour (`--stale-minutes`, else `PROCESS_STALE_MINUTES`, else the policy's `stale_minutes`); a worker whose latest report is `review-pass`, `done` or `idle` is parked, not stale. When processes run in the worktree, `what` names them ("busy: claude"): a busy process is no sign of progress, so the finding stays `medium`
+- **permission-prompt** (high) — a live `runner: tmux` worker whose screen shows a permission dialog (its last 30 lines below the input line: `Do you want to …`, `Allow …?`, `(y/n)`, numbered Yes/No — `dispatch.dialog_line`, the recogniser `say` uses) and printed nothing for 3 minutes (`--prompt-minutes`, else `PROCESS_PROMPT_MINUTES`, else the policy's `prompt_minutes`); names the dialog line; approve it in the session or put that one simple command on the allowlist — never a wait loop, a worker runs one simple command per Bash call. No `question-unrouted` for that session: a prompt is no question for the steward. A detached `claude -p` run never shows a prompt (a tool it may not use is refused there), so it never has this finding
 - **remote-unreachable** — `--remote` could not fetch; the table may be stale
 - **remote-residue** — unmerged branches on origin untouched for 14 days, counted not listed
 - **train-hold** (medium) — a live local branch ahead of the base that the train holds by its own rule (`tower.train_holds`, the one owner the train reads too), while a later report (`idle`, `planned`) hides the hold from the reports list; a `blocked` that is the latest report is the `blocked` finding instead
@@ -428,6 +428,20 @@ are read-only: they do not stop servers. Findings are added to core findings;
 a malformed configuration, timeout or failed command becomes a high-severity
 `local-findings-error`. Commands are trusted project code, reviewed like CI.
 
+Template modules add finding sources in code: a row in `tower.py`'s
+`FINDING_SOURCES` — `(module, function, ttl_seconds, timeout_seconds)` —
+names a sibling module's `function(root) -> list[dict]` with the same four
+fields, plus optional `branch` (attaches the finding to that worktree's row
+in the LAN view), `paths`, `bytes`, `ram` and `test_id`. Each source runs in
+its own thread under its timeout, its result is reused for its TTL and
+carries `source` and `age_seconds`. An exception, an invalid item, a module
+that cannot be loaded, a timeout, or a call still running from an earlier
+build each cost one low `local-findings-error` naming the source — never
+the table. These sources, `tower.local.json` commands, Codex traces and the
+lane status are the slow sections: `tower.build(..., slow=False)` leaves
+them out and `tower.slow_sections()` returns them, so the LAN view refreshes
+them on their own clock; the CLI default runs everything.
+
 ## Channel and restart
 
 The resolved policy's `decision_channel` carries worker instructions and
@@ -460,4 +474,45 @@ HTML/CSS/JS, stdlib only.
   stop` and never bypasses `dispatch.py say`'s exit-5 dialog guard. Stdlib
   HTTP provides no TLS — expose `--host` only on a trusted private LAN or over
   an SSH/WireGuard tunnel.
+- **Status of a row:** the newer word wins against the session start. Only
+  the start of the current dispatched session outranks a report or a train
+  hold: a `blocked` or `failed` written after it shows `blocked` or `failed`,
+  an older one shows as `earlier: …` under `running`. A busy process in the
+  worktree lifts `idle` to `running` on a row without a record, nothing
+  else. `ended` is a run whose session is gone or dead (or a Codex run
+  without a receipt) with no terminal report of its own and its phase not
+  over; tmux being unavailable shows `idle`, "liveness unknown".
+- **Who a row waits on (`waits_on`):** `permission` (a prompt; its target is
+  shown, the worktree as `<wt>/`), else `steward` (`failed`, `ended`,
+  `blocked`, an open `DECISION NEEDED` in the row's own plans, or a
+  `waiting-for-input` / `question-unrouted` finding), else `train` (a train
+  hold, shown as a `train` badge even beside another status, or
+  `review-pass`). The row carries the reason's text.
+- **Sections:** Waiting (every row with `waits_on`, live or not, and the open
+  questions), Working (`running`, waiting on no one, with minutes quiet),
+  Needs attention (findings no row carries), Idle worktrees, and Leftovers —
+  collapsed: idle rows without a session, a busy process or a high/medium
+  finding, quiet for 6 hours. Every row names the processes in its worktree
+  (systemd unit or command name, never arguments) or "no process attached".
+- **Background build:** one builder thread builds the table once for both
+  views; a request is answered from the last snapshot at once, with "as of N
+  s ago" and "loading…" while the next build runs, and each slow section
+  shows its own age. Before the first snapshot `/api/state` answers 503 with
+  `Retry-After`. After an action, the next state waits for a build that
+  started after it. A failed build keeps the last snapshot and shows why.
+  Each client may hold 8 connections plus one reserve that serves only
+  `POST /api/auth/check`, so Unlock answers while polls hold the rest.
+- **Unlock and follow:** Unlock shows "checking…", then unlocks at once and
+  refreshes behind a hint; 429 and 503 show the wait. An open log can be
+  followed: one log at a time, every 2 s, the last 200 lines, pinned to the
+  end until you scroll up; it stops when the page is hidden, on 401/429/503,
+  on Lock and on switching logs. Lock drops the unlocked state and any
+  response still in flight. `/api/log` reads only the requested record and a
+  detached log's last 16 KiB.
+- **What a locked viewer sees:** everything structured — statuses, notes,
+  process names, the prompt target, findings and questions. The worker's
+  screen (its last output, the prompt line and the screen excerpt in
+  `permission-prompt` and `question-unrouted`) stays behind the token, like
+  logs and controls; `--auth-all` gates the whole state. Absolute worktree
+  and log paths never appear.
 
