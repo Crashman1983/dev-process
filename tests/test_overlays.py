@@ -373,3 +373,20 @@ def test_the_template_docs_read_one_way_and_keep_their_sections(render, tmp_path
             sys.modules.pop("check_overlays", None)
             sys.modules.pop("markdown_read", None)
     assert checked > 100 and not found, "\n".join(found)
+
+
+def test_a_leftover_steward_overlay_is_named_not_silently_dropped(render, tmp_path):
+    """#484: v2.118 no longer reads docs/process/commands/steward.local.md. A project
+    that skipped the rename would lose its steward rules without a word, even with a
+    head that already names tower.md — the gate names the file and the move."""
+    out = render(tmp_path, {"project_name": "d"})
+    old = out / "docs/process/commands/steward.local.md"
+    old.parent.mkdir(parents=True)
+    old.write_text("# project steward rules\n")
+    r = _run(out)
+    assert r.returncode == 1 and "steward.local.md" in r.stdout and "tower.local.md" in r.stdout
+    old.write_text("overlay-of: .claude/commands/tower.md\n\nproject steward rules\n")
+    r = _run(out)
+    assert r.returncode == 1 and "git mv" in r.stdout
+    old.unlink()
+    assert "steward.local.md" not in _run(out).stdout

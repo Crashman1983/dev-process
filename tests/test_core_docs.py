@@ -175,8 +175,8 @@ def test_steward_starts_as_tower_in_claude_and_antigravity(render_ro):
     assert claude.startswith("# /tower") and "name: tower" in skill and "# /tower" in skill
     assert "/loop 30m /tower" in claude
     for text in (claude, skill):
-        # the steward.local.md fallback goes in v2.118 (#484)
-        assert "docs/process/commands/tower.local.md" in text and "steward.local.md" in text
+        # #484: the steward.local.md fallback is gone in v2.118; the overlay is tower.local.md
+        assert "docs/process/commands/tower.local.md" in text and "steward.local.md" not in text
     for path in sorted(out.rglob("*")):
         if path.is_file() and ".git" not in path.parts:
             raw = path.read_bytes()

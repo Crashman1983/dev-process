@@ -223,8 +223,20 @@ def check_one(root: Path, overlay: Path) -> list[str]:
     return problems
 
 
+RETIRED = {"docs/process/commands/steward.local.md": "docs/process/commands/tower.local.md"}  # #484, v2.118
+
+
+def retired(root: Path) -> list[str]:
+    """Overlay names the template no longer reads: the file still exists, nothing reads
+    it, so the project's rules in it are dropped without a word unless the gate says so."""
+    return [f"{old}: no longer read (the steward starts as /tower) — `git mv {old} {new}` and set its head to "
+            f"`overlay-of: .claude/commands/tower.md` (an Antigravity-only project: "
+            f"`.agents/skills/tower/SKILL.md`)"
+            for old, new in RETIRED.items() if (root / old).is_file()]
+
+
 def check(root: Path) -> list[str]:
-    return [p for o in overlays(root) for p in check_one(root, o)]
+    return retired(root) + [p for o in overlays(root) for p in check_one(root, o)]
 
 
 def stamp(root: Path, overlay: Path) -> list[str]:
