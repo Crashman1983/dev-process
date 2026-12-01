@@ -336,9 +336,13 @@ never the stylesheet.
   under different names is evidence of nothing (the harness rendered the
   wrong thing — observed: desktop renders under mobile names), and so is
   a pair that shows only a loading state. The review bundle names such
-  pairs as VOID; a project puts screenshots of its known void states (a
+  images as VOID; a project puts screenshots of its known void states (a
   loading placeholder) under `docs/process/void-evidence/`, and any
   evidence image identical to one is void too.
+- For each **VISUAL** line in the bundle, open the AFTER and the BEFORE
+  and say in one sentence what the AFTER shows. An **INVISIBLE** pair
+  (before and after byte-identical) says "nothing visible changed": a
+  finding when the plan promises a visible change, right for a refactor.
 - Where the surface has a **design contract** (the `design-contracts` module):
   does the AFTER picture match the **sealed reference board** for each ID
   the plan cites, do the tests and snapshots cite those IDs, and is every
