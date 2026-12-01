@@ -1726,7 +1726,8 @@ def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeo
     # run red whatever follows without a cap, the others the last 400
     red: dict[str, None] = {}
     kept: list[str] = []
-    child = {**{k: v for k, v in os.environ.items() if k != SUITE_ABORT_ENV}, **(env or {})}
+    # no heal variable is inherited (Neon 2: as `flakes.certifying_run`); the caller's own pass
+    child = {**flakes.clean_env({k: v for k, v in os.environ.items() if k != SUITE_ABORT_ENV}), **(env or {})}
     if abort is not None:
         child[SUITE_ABORT_ENV] = str(abort)
     try:

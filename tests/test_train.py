@@ -586,6 +586,16 @@ def test_after_a_drop_the_rest_gets_its_own_flake_rerun(render, tmp_path, monkey
     assert "flaky" in (tmp_path / "t.log").read_text()
 
 
+def test_a_suite_command_inherits_no_heal_variable(render, tmp_path, monkeypatch):
+    # Neon 2: an inherited PROCESS_HEAL_BASE (an outer lane run, a shell) would rewrite
+    # the key of every pytest session the train starts; the caller's own env still passes
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    train = _load_train(out)
+    monkeypatch.setenv("PROCESS_HEAL_BASE", "/")
+    monkeypatch.setenv("PROCESS_HEAL_DIR", str(tmp_path / "x"))
+    cmd = 'test -z "${PROCESS_HEAL_BASE+x}${PROCESS_HEAL_DIR+x}" && test "$PROCESS_HEAL_STAGE" = a'
+    assert train._sh(tmp_path, cmd, lambda _l: None, env={"PROCESS_HEAL_STAGE": "a"}) == "green"
+
 def test_the_suites_own_make_is_recognised_at_any_makelevel(render, tmp_path, monkeypatch):
     # `make train` runs the train at MAKELEVEL 1: the suite's make prints
     # `make[1]:` — still undefined; a deeper make inside a test stays red
