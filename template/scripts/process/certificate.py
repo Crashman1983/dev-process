@@ -37,6 +37,7 @@ import contextlib
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -92,13 +93,18 @@ def _run_folder(root: Path) -> Path | None:
     return Path(r.stdout.decode().strip()).joinpath(*RUN_STAGES[:-1])
 
 
-def clear_run(root: Path) -> bool:
+FRESH_SLACK_S = 1.0  # a file system stamps mtimes coarser than time.time() (m1)
+
+
+def clear_run(root: Path, keep: str | None = None) -> bool:
     """Removes what an earlier merge-suite run in `root` left — the `stages` file, the
     `<stage>.time` markers and the `<stage>.retry` records — before a writer starts the
     suite, so the `stages` file `run_evidence` trusts is this run's: a leftover wider one
     would otherwise certify a narrower run (plan review). Called before every attempt
     (#490): True when nothing of an earlier attempt is left, False when a file stayed —
-    the caller then certifies nothing, since a stale green marker could pass for fresh."""
+    the caller then certifies nothing, since a stale green marker could pass for fresh.
+    Also every `heal-<attempt>/` folder of the narrowed re-run (#490) except `keep`: a
+    sidecar of another attempt never counts for this one."""
     folder = _run_folder(root)
     if folder is None:
         return False
@@ -106,6 +112,18 @@ def clear_run(root: Path) -> bool:
     for f in [folder / RUN_STAGES[-1], *folder.glob("*.time"), *folder.glob("*.retry")]:
         try:
             f.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            complete = False
+    for d in folder.glob("heal-*"):
+        if d.name == keep:
+            continue
+        try:
+            if d.is_symlink() or not d.is_dir():
+                d.unlink()
+            else:
+                shutil.rmtree(d)
         except FileNotFoundError:
             pass
         except OSError:
@@ -139,7 +157,7 @@ def healed_complete(root: Path, since: float) -> bool:
     marks = stage_markers(root)
     if not stages or marks is None:
         return False
-    return all(s in marks and marks[s][2] == 0 and marks[s][3] >= since for s in stages)
+    return all(s in marks and marks[s][2] == 0 and marks[s][3] >= since - FRESH_SLACK_S for s in stages)
 
 
 def merge_evidence(root: Path, suite: str, scope_argv: list[str] | None, *,

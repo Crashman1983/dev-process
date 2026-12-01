@@ -364,6 +364,19 @@ def test_clear_run_reports_a_marker_it_could_not_remove(repo, monkeypatch):
     assert c.clear_run(repo) is False
 
 
+def test_clear_run_removes_every_heal_folder_but_the_attempts_own(repo):
+    # S3 (#490): a sidecar of another attempt never counts for this one
+    c = _cert()
+    folder = Path(_git(repo, "rev-parse", "--absolute-git-dir")) / "merge-suite"
+    for name in ("heal-1-1", "heal-2-2"):
+        (folder / name / "first").mkdir(parents=True)
+        (folder / name / "first" / "0000.json").write_text("{}")
+    (folder / "heal-3-3").symlink_to(folder / "heal-1-1")
+    assert c.clear_run(repo, keep="heal-2-2") is True
+    assert sorted(p.name for p in folder.iterdir()) == ["heal-2-2"]
+    assert c.clear_run(repo) is True and not any(folder.iterdir())
+
+
 def test_healed_complete_needs_every_stage_fresh_and_green(repo):
     c = _cert()
     gitdir = Path(_git(repo, "rev-parse", "--absolute-git-dir"))
