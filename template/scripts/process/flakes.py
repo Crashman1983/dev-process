@@ -907,10 +907,22 @@ def rerun_proves(plan: NarrowPlan, again: list) -> tuple[str | None, bool]:
             failed_again = True
     if failed_again:
         return "a retried test failed again", True
+    # integration refute r2: the environment is no part of the key. A session the first
+    # run never reached (an && chain stopped) can share a later session's command and
+    # read its place; it shows as one key more often than in the first run, or as
+    # another stage at that place
+    first_keys = [json.dumps(r.get("key")) for r in plan.first]
+    again_keys = [json.dumps(r.get("key")) for r in again]
+    for n, k in enumerate(again_keys):
+        if again_keys.count(k) != first_keys.count(k) and (again_keys.count(k) > 1 or n < len(plan.first)):
+            return f"re-run session {n}'s command ran {again_keys.count(k)} time(s), " \
+                   f"in the first run {first_keys.count(k)}", False
     for n, rec in enumerate(again):
         want = plan.keep[n] if n < len(plan.first) else None
         if n < len(plan.first) and rec.get("key") != plan.first[n].get("key"):
             return f"re-run session {n} is another pytest command", False
+        if n < len(plan.first) and rec.get("stage") != plan.first[n].get("stage"):
+            return f"re-run session {n} ran in stage {rec.get('stage')}, the first run's in {plan.first[n].get('stage')}", False
         if n < len(plan.first) and not rec.get("known"):
             return f"re-run session {n} did not find its selection", False
         if rec.get("select") != want:

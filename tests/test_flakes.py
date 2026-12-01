@@ -809,3 +809,21 @@ def test_the_heal_key_names_clone_paths_relative_to_it(monkeypatch, tmp_path):
     assert keys[0] == [["clone", "", "."],
                        ["tu", ["clone", "--rootdir=", "."], ["clone", "", "tu"], "<clone>/tu"],
                        ["clone", "", "."], ["clone", "", "venv/bin/python"]]
+
+
+_DB_TESTS = ("import os\n"
+             "def test_db(): assert os.environ.get('DB') != 'sqlite', 'deterministic sqlite defect'\n"
+             "def test_other(): pass\n")
+
+
+@pytest.mark.parametrize("bind", [True, False])
+def test_a_session_the_first_run_never_reached_cannot_take_a_later_place(heal, bind):
+    # integration refute r2: stage a stops after its flaky session (&&), so its sqlite
+    # session never ran; in the re-run it runs and has b's command — the environment is
+    # no part of the key. It must not read b's place, select nothing and pass.
+    # bind=False: no PROCESS_HEAL_STAGE, only the key count can tell
+    a, b = {**heal.entry, "stage": "a"}, {**heal.entry, "stage": "b"}
+    r = heal.go(stages=("a", "b"), steps={"a": [["tu/test_u.py"], ["tu/test_db.py"]], "b": [["tu/test_db.py"]]},
+                env={"a": {"DB": "sqlite"}, "b": {"DB": "pg"}}, red_ids=(a, b), flake=["FLAKE"],
+                files={"tu/test_db.py": _DB_TESTS}, bind=bind)
+    assert r.state != "green" and not r.retried, (r, heal.said[-3:])
