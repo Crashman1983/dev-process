@@ -2085,6 +2085,24 @@ def test_unknown_reviewer_note_names_the_reviewer(ev_mod):
     assert mod.Evidence("w", 2, "pass", False, "m").cross_model_from == 2
 
 
+def test_compacted_shard_keeps_the_lens_pair(repo):
+    """compact_journal keeps FAMILY lines as it keeps REVIEW lines: the pair still counts."""
+    _cross_lens(repo)
+    jdir = repo / ".process-work/journal"
+    shard = next(p for p in jdir.rglob("*.md") if "FAMILY " in p.read_text())
+    old = shard.with_name("2020-01-01.md")
+    _git(repo, "mv", str(shard.relative_to(repo)), str(old.relative_to(repo)))
+    _git(repo, "commit", "-q", "-m", "chore: old shard")
+    r = subprocess.run([sys.executable, str(repo / "scripts/process/compact_journal.py"), "--weeks", "1",
+                        "--apply", "."], cwd=repo, capture_output=True, text=True)
+    assert r.returncode == 0 and not old.exists(), r.stdout + r.stderr
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "chore: compact the journal")
+    assert "FAMILY " in _shard(repo)
+    r = _attest(repo, "--with", _lens2(repo))
+    assert r.returncode == 0 and "written as single-family" in r.stderr, r.stderr
+
+
 def test_single_family_lens_beside_cross_lens_needs_no_skip(repo):
     _cross_lens(repo)
     r = _attest(repo, "--with", _lens2(repo), independence="bundle,non-implementing,single-family")

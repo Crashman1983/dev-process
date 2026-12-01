@@ -45,7 +45,7 @@ DATE_IN_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})")
 # the record grammars the tools own; kept verbatim, matched loosely here
 # (a malformed record stays a malformed record — this tool never repairs)
 RECORD = re.compile(
-    r"^\s*(?:[-*+]\s+)?[*_]*(?:REVIEW-EXCEPTION|REVIEW|GRADE|SIZE|COST|ROOT-CAUSE|REPLAN|REFUTE)\b"
+    r"^\s*(?:[-*+]\s+)?[*_]*(?:REVIEW-EXCEPTION|REVIEW|FAMILY|GRADE|SIZE|COST|ROOT-CAUSE|REPLAN|REFUTE)\b"
 )
 
 
