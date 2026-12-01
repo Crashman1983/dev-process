@@ -34,6 +34,13 @@ hook run from a lane-held command would otherwise wait for itself.
 
 Without `fcntl` (Windows) there is no lock: the run goes ahead unqueued and
 says so once — lanes are a Unix host's queue.
+
+A lane with `host` and `remote_root` is a remote lane (v2.117, #488): `run` on it
+pushes HEAD to the host and runs the command there, under the host's lock and
+after the host profile's checks; exit 0 only when that run was a measurement,
+75 with an abort line otherwise (`docs/process/testing.md`, "Remote lanes").
+
+    lane.py doctor [--lane NAME]                            # check a remote lane's host
 """
 from __future__ import annotations
 

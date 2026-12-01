@@ -695,3 +695,58 @@ def test_status_of_remote_lane_runs_no_ssh(tmp_path):
                        env=rig.env(), capture_output=True, text=True)
     assert r.returncode == 0 and r.stdout.splitlines() == ["scoped: free", "full: free"]
     assert not rig.calls()
+
+
+# ------------------------------------------------------------------ remote heals (lead decision, A7)
+
+FLAKY = ("import json, os, sys\n"
+         "ids = sys.argv[1:]\n"
+         "os.makedirs('out', exist_ok=True)\n"
+         "red = [] if ids else ['tests/test_x.py::test_flaky[a b]']\n"
+         "open('out/junit.xml', 'w').write(json.dumps({'ran': ids or 'all', 'red': red}))\n"
+         "os.makedirs('.pytest_cache/v/cache', exist_ok=True)\n"
+         "open('.pytest_cache/v/cache/lastfailed', 'w').write(json.dumps({i: True for i in red}))\n"
+         "sys.exit(1 if red else 0)\n")
+
+
+def _heal_rig(tmp_path, tools=None):
+    lane = {"artifacts": ["out"], **({"tools": tools} if tools else {})}
+    rig = Rig(tmp_path, lane=lane, cfg={"red_ids": [{"lastfailed": ".pytest_cache/v/cache/lastfailed",
+                                                     "stage": "unit"}]})
+    (rig.proj / "flaky.py").write_text(FLAKY)
+    rig.commit("flaky")
+    return rig
+
+
+def test_remote_heal_round_trip(tmp_path):
+    """Lead decision (#490 on remote lanes): the first remote run fails one ID; A's re-run
+    goes through the same lane with the IDs, unchanged, and passes. Both reports come home
+    as validated, fresh artifacts, and both summary lines carry the same lane and `fp`."""
+    rig = _heal_rig(tmp_path)
+    first = rig.run("python3", "flaky.py")
+    assert first.returncode == 1, first.stderr
+    lastfailed = json.loads((rig.proj / ".pytest_cache/v/cache/lastfailed").read_text())
+    assert list(lastfailed) == ["tests/test_x.py::test_flaky[a b]"]
+    assert json.loads((rig.proj / "out/junit.xml").read_text())["red"] == list(lastfailed)
+    rerun = rig.run("python3", "flaky.py", *lastfailed)
+    assert rerun.returncode == 0, rerun.stderr
+    report = json.loads((rig.proj / "out/junit.xml").read_text())
+    assert report == {"ran": list(lastfailed), "red": []}  # the ID reached the host byte for byte
+    assert time.time() - (rig.proj / "out/junit.xml").stat().st_mtime < 60
+    one, two = _summary(first.stderr), _summary(rerun.stderr)
+    assert len(one) == len(two) == 1
+    w1, w2 = one[0].split(), two[0].split()
+    assert w1[3] == w2[3] == "lane=full" and w1[4] == w2[4] and w1[5] != w2[5]
+    assert _git(rig.proj, "status", "--porcelain").stdout == ""
+
+
+def test_remote_rerun_with_changed_fp_is_visible(tmp_path):
+    """The host's tools changed between the first run and the re-run: the summary lines
+    differ in `fp`, so A withholds the heal (A7)."""
+    rig = _heal_rig(tmp_path, tools=[f"cat {tmp_path}/toolver"])
+    (tmp_path / "toolver").write_text("1\n")
+    first = rig.run("python3", "flaky.py")
+    (tmp_path / "toolver").write_text("2\n")
+    rerun = rig.run("python3", "flaky.py", "tests/test_x.py::test_flaky[a b]")
+    assert first.returncode == 1 and rerun.returncode == 0
+    assert _summary(first.stderr)[0].split()[4] != _summary(rerun.stderr)[0].split()[4]
