@@ -13,6 +13,8 @@ import pytest
 PROC = Path(__file__).resolve().parents[1] / "template/scripts/process"
 OLD = 1_000_000.0  # an mtime far older than six hours
 NOW = OLD + 30 * 86400
+# another human: a UID ≥ 1000 that is not ours (GitHub's runner user is 1001 itself)
+OTHER_UID = 1001 if os.getuid() != 1001 else 1002
 
 
 def _ts():
@@ -214,7 +216,7 @@ def test_a_bind_mount_beneath_the_entry_lists_only(env):
 
 def test_0755_on_a_host_with_another_human_lists_only(env):
     d = _leftover(env.scan, "x", mode=0o755)
-    env.proc.add(uid=1001)
+    env.proc.add(uid=OTHER_UID)
     out = _run(env)
     assert d.exists() and "other users" in out, out
 
@@ -235,7 +237,7 @@ def test_0755_without_a_readable_session_list_lists_only(env):
 
 def test_0755_with_another_users_session_but_no_process_lists_only(env):
     d = _leftover(env.scan, "x", mode=0o755)
-    out = _run(env, sessions=lambda: [(os.getuid(), "me"), (1001, "other")])
+    out = _run(env, sessions=lambda: [(os.getuid(), "me"), (OTHER_UID, "other")])
     assert d.exists(), out
 
 
@@ -438,7 +440,7 @@ def test_a_0755_worktree_on_a_host_with_another_human_lists_only(env, project, m
     monkeypatch.setattr(dispatch, "remove_worktree", lambda *a: pytest.fail("removed"))
     path = _worktree(env, project)
     path.chmod(0o755)
-    env.proc.add(uid=1001)
+    env.proc.add(uid=OTHER_UID)
     out = _run(env, project)
     assert path.exists() and "other users" in out, out
 
