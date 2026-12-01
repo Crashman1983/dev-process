@@ -98,7 +98,7 @@ def test_antigravity_and_multi_harness_adapters(render_raw, tmp_path):
 
     both = render_raw(tmp_path / "both", {"project_name": "d", "harness": "claude+antigravity"})
     assert (both / "CLAUDE.md").is_file() and (both / "AGENTS.md").is_file()
-    assert (both / ".claude/commands/steward.md").is_file()
-    assert (both / ".agents/skills/steward/SKILL.md").is_file()
+    assert (both / ".claude/commands/tower.md").is_file()
+    assert (both / ".agents/skills/tower/SKILL.md").is_file()
     assert _kernel((both / "CLAUDE.md").read_text()) == _kernel((both / "AGENTS.md").read_text())
 

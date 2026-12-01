@@ -288,7 +288,7 @@ def test_gate_code_boards_only_on_its_own_review_pass(render, tmp_path):
 def test_core_files_present(render, tmp_path):
     out = render(tmp_path, {"project_name": "d", "modules": {}})
     assert (out / "scripts/process/train.py").is_file()
-    assert (out / ".claude/commands/steward.md").is_file()
+    assert (out / ".claude/commands/tower.md").is_file()
     assert (out / "docs/process/train.md").is_file()
 
 

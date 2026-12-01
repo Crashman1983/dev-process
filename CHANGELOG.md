@@ -10,6 +10,33 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.116.0 — The steward starts with `/tower` · 2026-12-01
+
+**Why.** Claude Code now ships a built-in `/steward` (a watcher for one pull request). Typing `/steward` in a project ran nothing: "A custom /steward isn't loaded, because Claude Code has a built-in command of that name. To use the custom one, rename it." The owner had to load the steward role by hand.
+
+**What changes.**
+- [required] **The steward command is `/tower`** in Claude Code and Antigravity (`.claude/commands/tower.md`, `.agents/skills/tower/`); the role is still the steward. Docs, `BOOTSTRAP.md` and the loop line (`/loop 30m /tower`) follow. An update removes the old command files.
+- [required] **Its overlay moves to `docs/process/commands/tower.local.md`.** Until v2.117 the command also reads an old `steward.local.md`; the overlay gate turns red on it, naming the vanished `overlay-of:` target, until it is moved.
+
+**Effect.** The steward starts again with one command, and `/steward` stays Claude Code's own.
+
+**Changed sections.**
+- `.claude/commands/steward.md` (all sections — removed; the text lives on in `.claude/commands/tower.md`)
+- `.agents/skills/steward/SKILL.md` (removed; now `.agents/skills/tower/SKILL.md`)
+- `.claude/commands/tower.md` (new, replaces `.claude/commands/steward.md`)
+- `.agents/skills/tower/SKILL.md` (new, replaces `.agents/skills/steward/SKILL.md`)
+- `docs/process/tower.md` (What it contains; Findings (deterministic); Dispatch and the model policy)
+- `docs/process/workflow.md` (Parallel agents)
+
+**Update.** `template_update.py` as usual, then the migration.
+
+**Migration.**
+1. Old command files gone: `test ! -e .claude/commands/steward.md && test ! -e .agents/skills/steward` succeeds. A project that owns one of them (`.process-owned`) deletes it by hand, or renames its own copy to `tower` and moves the `.process-owned` line with it.
+2. Only if `docs/process/commands/steward.local.md` exists: `git mv` it to `docs/process/commands/tower.local.md`; set its head to `overlay-of: .claude/commands/tower.md` (an Antigravity-only project: `.agents/skills/tower/SKILL.md`); rename an anchor on `"# /steward"` to `"# /tower"`; re-read, then `python3 scripts/process/check_overlays.py --stamp docs/process/commands/tower.local.md`. Check: `python3 scripts/process/check_overlays.py` is green.
+3. Running steward sessions: stop a `/loop … /steward` (it now starts Claude Code's pull-request watcher) and restart with `/tower`. Check: `/tower` shows the steward's first announcement.
+
+Details: [Plan](docs/analysis/2026-12-01-v2.116.md), #453
+
 ## v2.115.0 — Owner questions in the owner's language · 2026-12-01
 
 **Why.** A steward relayed a worker's plan-review block to the owner almost word for word — formulas, internal names, a round-cap record — and the owner could not tell whether it was a problem at all. The steward command said "relay complete to the owner immediately", while `tower.md` already said the steward decides a worker's question unless it touches a product principle or is destructive; the command won, and nothing said how to ask a non-technical owner.

@@ -1,6 +1,6 @@
-# /steward
+# /tower
 
-Overlay: read `docs/process/commands/steward.local.md` first if present (`docs/process/overlays.md`).
+Overlay: read `docs/process/commands/tower.local.md` first if present (`docs/process/overlays.md`; until v2.117 a project's `docs/process/commands/steward.local.md` is read the same way — move it, see the v2.116.0 migration). The role is the steward; the command is `/tower` because Claude Code ships a built-in pull-request watcher under the role's name, which shadows a project command of that name.
 
 Run the tower and act as the owner's interactive partner: brainstorm ideas, slice parcels, show disposable UI drafts, steer workers, run the merge train, and guide improvement trials (`docs/process/tower.md`, `docs/process/train.md`, `docs/process/optimization.md`). **Hard boundary:** never implement repository product code, never review, never attest, and never certify (`docs/process/verification-independence.md`).
 
@@ -15,7 +15,7 @@ Check `uv run scripts/process/dispatch.py policy`. When `decision_channel` is se
 
 ## Loop
 
-Run `uv run scripts/process/dispatch.py autopilot --tidy` on a schedule or hook for zero-LLM mechanical transitions (`planned → execute`, `pushed → review`, Codex handoffs, queue drain, safe host tidy). Arm the watch on every wake: `uv run scripts/process/tower.py --wait --timeout 1800 --states blocked,failed,stale,prompt,review-pass` (include `planned,pushed,done` if autopilot is not scheduled externally), paired with `/loop 30m /steward`. On each wake:
+Run `uv run scripts/process/dispatch.py autopilot --tidy` on a schedule or hook for zero-LLM mechanical transitions (`planned → execute`, `pushed → review`, Codex handoffs, queue drain, safe host tidy). Arm the watch on every wake: `uv run scripts/process/tower.py --wait --timeout 1800 --states blocked,failed,stale,prompt,review-pass` (include `planned,pushed,done` if autopilot is not scheduled externally), paired with `/loop 30m /tower`. On each wake:
 
 1. Read `uv run scripts/process/tower.py --json --section findings --section questions --section sessions --section wip` (full `--json` on demand; `dispatch.py log <branch>` for detail — never guess).
 2. Act on findings in severity order:

@@ -139,15 +139,34 @@ def test_claude_commands_stay_thin_routers(render_ro):
         "plan.md": ("docs/process/workflow.md", "docs/process/risk-tiers.md", "plan-session model:", 120),
         "execute.md": ("docs/process/workflow.md", "ROOT-CAUSE", "REPLAN", 80),
         "review.md": ("docs/process/verification-independence.md", "attest.py", "make_review_bundle.py", 80),
-        "steward.md": ("docs/process/tower.md", "docs/process/optimization.md", "dispatch.py autopilot --tidy", 120),
+        "tower.md": ("docs/process/tower.md", "docs/process/optimization.md", "dispatch.py autopilot --tidy", 120),
     }
     for name, (*tokens, max_lines) in expectations.items():
         text = _read(out, f".claude/commands/{name}")
         assert len(text.splitlines()) <= max_lines, f"{name} bloated to {len(text.splitlines())} lines"
         for tok in tokens:
             assert tok in text, f"{name} missing {tok!r}"
-    steward = _read(out, ".claude/commands/steward.md").lower()
+    steward = _read(out, ".claude/commands/tower.md").lower()
     assert "never implement" in steward and "never review" in steward and "never attest" in steward
+
+
+def test_steward_starts_as_tower_on_every_harness(render_ro):
+    """#453: Claude Code ships a built-in /steward that shadows a project command of that
+    name (\"A custom /steward isn't loaded … rename it\"), so the steward starts as /tower."""
+    out = render_ro({"project_name": "demo", "harness": "claude+antigravity",
+                     "harnesses": {"claude": True, "agents_md": True, "copilot": True}})
+    assert not (out / ".claude/commands/steward.md").exists()
+    assert not (out / ".agents/skills/steward").exists()
+    claude = _read(out, ".claude/commands/tower.md")
+    skill = _read(out, ".agents/skills/tower/SKILL.md")
+    assert claude.startswith("# /tower") and "name: tower" in skill and "# /tower" in skill
+    assert "/loop 30m /tower" in claude
+    for text in (claude, skill):
+        assert "docs/process/commands/tower.local.md" in text and "steward.local.md" in text
+    for path in sorted(out.rglob("*")):
+        if path.is_file() and path.suffix in {".md", ".jinja", ".py", ".json", ".yml", ".yaml"}:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            assert not re.search(r"(?:^|[\s`(\"'])/steward\b", text), path
 
 
 def test_owner_questions_have_one_owner_and_keep_their_guardrails(render_ro):
@@ -167,9 +186,9 @@ def test_owner_questions_have_one_owner_and_keep_their_guardrails(render_ro):
                   "the owner may overrule", "the recommendation first"):
         assert token in rule, token
     assert "what only the owner can answer" not in rule
-    surfaces = {".claude/commands/steward.md": ("(Recommended)", 'bare "worker blocked"', "batching up to 4",
+    surfaces = {".claude/commands/tower.md": ("(Recommended)", 'bare "worker blocked"', "batching up to 4",
                                                 "never edit a live worker's plan silently", "`preview`"),
-                ".agents/skills/steward/SKILL.md": ("(Recommended)", 'bare "worker blocked"', "batching up to 4",
+                ".agents/skills/tower/SKILL.md": ("(Recommended)", 'bare "worker blocked"', "batching up to 4",
                                                     "without silently editing a live worker's plan"),
                 "AGENTS.md": (), ".github/copilot-instructions.md": ()}
     for rel, guards in surfaces.items():

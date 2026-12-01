@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.116.0 — The steward starts with `/tower`
+
+Claude Code now has its own command named `/steward`, so ours no longer started. The steward role now starts with `/tower`. An update replaces the old command; a project with its own notes on the steward command moves one file, and running steward sessions are restarted with `/tower`.
+
 ## v2.115.0 — Owner questions in the owner's language
 
 The steward no longer passes a worker's technical questions on to the owner. It decides how-questions itself and says in two plain sentences what it decided; the owner can still overrule it. What stays with the owner — goals, priorities, look and feel, costs and risks, and everything the checks accept only on the owner's word — now arrives as an understandable question: what it is about, where in the flow the work stands, what each choice means in time, cost and risk, and a visible draft whenever it is about a screen.

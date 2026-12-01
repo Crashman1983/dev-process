@@ -25,7 +25,7 @@ conversations.
 | `sessions` | every worker `dispatch.py` started: phase, model, where (tmux window or pid), alive, last printed line and when | the look at the workers; `dispatch.py log <branch>` for more |
 | `questions` | open `DECISION NEEDED` lines in active plans | what a worker cannot decide — the steward decides a technical one or asks the owner ("A worker's decision partner", below), answered as a `DECISION` line (a question kept in place and marked `(answered …)` before its colon counts as answered too) |
 | `findings` | deterministic, each with a *because* | the list to act on |
-| `--wait`, `--section` (flags) | `--wait [--timeout S] [--states a,b]` blocks on this host's reports file and prints each new matching line as JSON (exit 0; 3 on timeout; 2 outside a clone); with `stale` among the states it also ends on a live session silent too long, with `prompt` on a tmux session at a permission prompt (below); `--json --section NAME` (repeatable) prints only those keys | the steward's harness-neutral watch (`/steward`); a small read instead of the whole table |
+| `--wait`, `--section` (flags) | `--wait [--timeout S] [--states a,b]` blocks on this host's reports file and prints each new matching line as JSON (exit 0; 3 on timeout; 2 outside a clone); with `stale` among the states it also ends on a live session silent too long, with `prompt` on a tmux session at a permission prompt (below); `--json --section NAME` (repeatable) prints only those keys | the steward's harness-neutral watch (`/tower`); a small read instead of the whole table |
 
 ## Findings (deterministic)
 
@@ -57,7 +57,7 @@ earliest. `last_output` is its last printed line (`dispatch.py log`).
 Each silence is announced once (`stale-announced.json` beside the reports
 file): a re-armed watch does not wake on it again, and a session that
 commits or reports and then falls silent again is a new episode. The
-steward reads the log, then nudges or stops it (`/steward`). With `prompt`
+steward reads the log, then nudges or stops it (`/tower`). With `prompt`
 among the states the same look ends the wait on a tmux session at a
 permission prompt for `prompt_minutes` (default 3): a synthetic
 `{"state": "prompt", "worker": …, "line": …, "minutes_quiet": …}` record,
@@ -171,7 +171,7 @@ Antigravity CLI (`agy`) with `docs/process/model-policy.antigravity.json`
 running over the regular `detached` or `tmux` worker runner without a separate
 supervisor. Repositories rendered with `harness: antigravity` or `claude+antigravity`
 also install `AGENTS.md` and native `.agents/skills/<name>/SKILL.md` commands so an
-Antigravity CLI session can run `/steward`, `/plan`, `/execute`, or `/review` directly.
+Antigravity CLI session can run `/tower` (the steward), `/plan`, `/execute`, or `/review` directly.
 
 **Model by task class.** A task line may carry a class as a bracket token
 after its id, beside `[P]` and `[US1]`: `[mechanical]` (zero-context, exact
