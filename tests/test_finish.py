@@ -1667,3 +1667,67 @@ def test_finish_refuses_when_origin_main_moved_past_head_after_the_rebase(render
     assert "is not an ancestor of HEAD — rebase" in r.stderr, r.stdout + r.stderr
     assert _rev(bare, "main") == _rev(racer, "HEAD") != _rev(out, "HEAD")
     assert _rev(other, "HEAD") == head_main
+
+
+# --- v2.117 (#490): one retry rule for `finish --tests` ---------------------------------
+
+_HEAL_SUITE = '''
+import json, os, subprocess, sys, time
+from pathlib import Path
+plan = json.loads(Path(os.environ["SUITE_PLAN"]).read_text())
+count = Path(os.environ["SUITE_PLAN"] + ".n")
+n = int(count.read_text()) if count.exists() else 0
+count.write_text(str(n + 1))
+step = plan[min(n, len(plan) - 1)]
+gitdir = Path(subprocess.run(["git", "rev-parse", "--absolute-git-dir"], capture_output=True, text=True).stdout.strip())
+(gitdir / "merge-suite").mkdir(exist_ok=True)
+if n == 0:
+    (gitdir / "merge-suite/stages").write_text("unit\\n")
+cases = step.get("cases", [])
+Path("reports").mkdir(exist_ok=True)
+rows = "".join(f"<testcase classname='t' name='{k}'>" + ("" if o == "pass" else f"<{o}/>") + "</testcase>"
+               for k, o in cases)
+Path("reports/unit.xml").write_text(f"<testsuite errors='0'>{rows}</testsuite>")
+(gitdir / "merge-suite/unit.time").write_text(f"{time.time()} {time.time()} {step['rc']}\\n")
+sys.exit(step["rc"])
+'''
+
+
+def _heal_repo(render, tmp_path, steps, *, red_ids=True):
+    import json
+    out, _bare = _repo_with_origin(render, tmp_path)
+    (out / "suite.py").write_text(_HEAL_SUITE)
+    with (out / ".gitignore").open("a") as fh:
+        fh.write("\nreports/\n")
+    cfg = {"merge_suite": f"{sys.executable} suite.py"}
+    if red_ids:
+        cfg["red_ids"] = [{"stage": "unit", "junit": "reports/unit.xml", "retry": [sys.executable, "suite.py"]}]
+    (out / "docs/process/testing.local.json").write_text(json.dumps(cfg))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "heal suite")
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps(steps))
+    env = {**os.environ, "SUITE_PLAN": str(plan)}
+    r = subprocess.run([sys.executable, str(out / "scripts/process/finish.py"), "--tests", "--apply"],
+                       cwd=out, capture_output=True, text=True, env=env)
+    return out, cfg["merge_suite"], r
+
+
+def test_finish_heals_a_flaky_stage_and_certifies_with_retried(render, tmp_path):
+    out, suite, r = _heal_repo(render, tmp_path, [{"rc": 1, "cases": [["a", "pass"], ["b", "failure"]]},
+                                                  {"rc": 0, "cases": [["a", "pass"], ["b", "pass"]]}])
+    assert r.returncode == 0 and "merge certificate written" in r.stdout, r.stdout + r.stderr
+    hit = _merge_certificate(out, suite)
+    assert hit["retried"] == ["t::b"] and hit["first_log"], hit
+    assert "flaky — a defect" in r.stdout
+
+
+def test_finish_without_a_healable_entry_stays_red(render, tmp_path):
+    _out, _suite, r = _heal_repo(render, tmp_path, [{"rc": 1, "cases": [["b", "failure"]]},
+                                                    {"rc": 0, "cases": [["b", "pass"]]}], red_ids=False)
+    assert r.returncode == 1 and "full suite red" in r.stdout, r.stdout + r.stderr
+
+
+def test_finish_exits_75_when_memory_kills_the_suite_twice(render, tmp_path):
+    _out, _suite, r = _heal_repo(render, tmp_path, [{"rc": 137}, {"rc": 137}])
+    assert r.returncode == 75 and "killed (memory)" in r.stderr, r.stdout + r.stderr

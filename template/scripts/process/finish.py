@@ -88,6 +88,7 @@ GATE_LINE_CHARS = 400  # … each at most this long
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling import
 from process_git import git_environment  # noqa: E402
 import certificate  # noqa: E402
+import flakes  # noqa: E402  (the one retry rule, #490)
 import lane  # noqa: E402
 import testing_config  # noqa: E402
 from check_review import (  # noqa: E402  (one owner for grammar + arithmetic)
@@ -660,14 +661,27 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
                             return 1
                     # the certificate serves the pre-push only; a local merge pushes nothing
                     before = None if local_only else _certifiable_tree(root, tests)
-                    certificate.clear_run(root)  # the `stages` file the certificate reads is this run's
                     print(f"finish: $ {shown}   # the FULL suite, once per batch")
+                    # one retry rule (#490, `flakes.py`): each attempt clears the last run's
+                    # markers first; only the configured `merge_suite` may heal a red stage
                     try:
-                        green = subprocess.run(argv, cwd=str(root),
-                                               env={**git_environment(), **assigned}).returncode == 0
-                    except OSError as exc:  # no such command, not executable
+                        result = flakes.certifying_run(
+                            root, argv, env={**git_environment(), **assigned},
+                            red_ids=cfg["red_ids"] if cfg else [], run="finish",
+                            before_tree=before[0] if before else certificate.evidence_tree(root),
+                            workers=cfg.get("test_workers") if cfg else None,
+                            heal=bool(is_configured_suite and cfg), certify=before is not None,
+                            host_lanes=frozenset(certificate._remote_lanes(root) or ()))
+                    except RuntimeError as exc:  # no such command, not executable
                         print(f"finish: --tests cannot run ({exc}) — not merging")
                         return 1
+                    if result.state == "aborted":
+                        print(f"finish: {result.reason}; the suite measured nothing, nothing merged. "
+                              "Not a red suite: re-run once the host has room", file=sys.stderr)
+                        return lane.EX_TEMPFAIL
+                    green = result.state == "green"
+                    if not result.complete:
+                        before = None  # an earlier run's marker stayed: this run certifies nothing
             except lane.LaneBusy as busy:
                 lane.give_up(FULL_LANE, str(busy), settings=lane.config(root))  # finish stops here
                 print(f"finish: lane {busy} — its wait ran out; the suite did not run, nothing merged. "
@@ -684,7 +698,10 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
                 ok, why = False, "the scope of the run is unknown"
             else:
                 ok, why = certificate.write(root, "merge", evidence, before_tree=before[0],
-                                            writer="finish --tests", env_names=before[2])
+                                            writer="finish --tests", env_names=before[2],
+                                            retried=list(result.retried) or None, first_log=result.first_log,
+                                            first_log_error=result.first_log_error,
+                                            before_suffix=result.before_suffix)
             print(f"finish: merge certificate {'written — the push runs no suite again' if ok else 'not written — ' + why}")
     elif not tests_passed and not quiet_range:
         suite, _broken = _configured_merge_suite(root)
