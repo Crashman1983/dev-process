@@ -1079,9 +1079,10 @@ def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUT
                     "what": f"{q['who']} asks on {q['plan']}"
                             f"{' [' + q['branch'] + (', another host' if q.get('remote') else '') + ']' if q.get('branch') else ''}"
                             f"{' (' + q['issue'] + ')' if q.get('issue') else ''}: {q['question']}",
-                    "because": "a worker is waiting for a decision — decide it, or relay one that touches a "
-                               "product principle or is destructive to the owner with its options; write the "
-                               "answer back as a DECISION line"})
+                    "because": "a worker is waiting for a decision — sort it as tower.md says (\"A worker's "
+                               "decision partner\"): decide a technical one as a DECISION … steward: line and "
+                               "tell the owner in two plain sentences, or ask the owner the rest in the owner's "
+                               "terms; write the answer back as a DECISION line"})
     for o in table["overlaps"]:
         out.append({"kind": "overlap", "severity": "high" if o["kind"] == "file" else "low",
                     "what": f"{o['a']} and {o['b']} both carry {o['kind']}(s): {', '.join(o['paths'][:5])}",
@@ -1192,7 +1193,7 @@ def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUT
                         "what": f"{s['branch']} ({s.get('phase')}) waits for input for {quiet} min on its "
                                 f"{'open question' if s['branch'] in asked else 'blocked report'}",
                         "because": "the question is routed — the steward decides and writes the answer back as a "
-                                   "DECISION line, or relays it to the owner"})
+                                   "DECISION line, or asks the owner in the owner's terms (tower.md)"})
         else:
             out.append({"kind": "question-unrouted", "severity": "medium" if unsure else "high",
                         "what": f"{s['branch']} ({s.get('phase')}) waits for input for {quiet} min, and its plan "

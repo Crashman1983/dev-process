@@ -29,7 +29,7 @@ conversations.
 
 ## Findings (deterministic)
 
-- **question** (high) — a worker wrote `DECISION NEEDED … — options: …; recommendation: …` into its plan: relay now, answer in the plan
+- **question** (high) — a worker wrote `DECISION NEEDED … — options: …; recommendation: …` into its plan: sort it now — decide or ask the owner ("A worker's decision partner") — and answer in the plan
 - **overlap** (high for a shared file, low for a shared directory) — never with the integration branch, and `.process-work/` (which every branch writes) is not a shared directory
 - **plan-without-issue** — Tier 2+ plan, no issue, not waived
 - **plan-without-decisions** — Tier 2+ plan without a `## Decisions` section
@@ -201,11 +201,12 @@ and the steward sorts it. *The steward's:* a technical question — how, not
 what — it decides, records as `DECISION <date> steward: <what> — because
 <why>`, and tells the owner in at most two plain sentences what it decided
 and what that means for them; the owner may overrule. *The owner's:* a
-question that touches a product principle, a goal or priority, taste
-(UI/UX), costs or risks the owner carries, or is destructive (deleting
-branches or data included), and every step a gate or tool takes only on the
-owner's word — a `DECISION <date> owner: …` line (round cap, review waiver),
-`attest.py --exception`, `--over-wip`, the mandate, floors, budgets, a
+question that touches a product principle, a goal or a priority beyond
+the existing rules, taste (UI/UX), product or compatibility promises, costs
+or risks the owner carries, or is destructive (deleting branches or data
+included), and every step a gate or tool takes only on the owner's word — a
+`DECISION <date> owner: …` line (round cap, review waiver), `attest.py
+--exception`, `--over-wip`, widening the mandate, floors, budgets, a
 release. The steward never writes an `owner` line or takes such a step for
 itself. It asks the owner at once, in the owner's terms, not the worker's:
 the frame in everyday language (what the work is for, why it stopped); for

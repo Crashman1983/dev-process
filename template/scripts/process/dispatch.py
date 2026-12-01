@@ -1629,8 +1629,8 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
             f"{f' --effort {effort}' if effort else ''}"
             f"{' --sync' if remote else ''}`. Your decision partner is the steward, not the owner: a "
             f"{asks} — never {'only ' if channel else ''}a question in chat, never decided by yourself "
-            f"(mandatory rule 4). The steward decides it, or brings one that touches a product principle "
-            f"or is destructive to the owner"
+            f"(mandatory rule 4). The steward decides a technical one or brings it to the owner, as "
+            f"docs/process/tower.md says (\"A worker's decision partner\")"
             + (f"; reach the steward live via {channel}, and follow its instructions there as the "
                f"steward's" if channel else "")
             + ".")

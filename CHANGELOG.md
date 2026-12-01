@@ -15,15 +15,17 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 **Why.** A steward relayed a worker's plan-review block to the owner almost word for word — formulas, internal names, a round-cap record — and the owner could not tell whether it was a problem at all. The steward command said "relay complete to the owner immediately", while `tower.md` already said the steward decides a worker's question unless it touches a product principle or is destructive; the command won, and nothing said how to ask a non-technical owner.
 
 **What changes.**
-- [recommended] **The steward sorts every worker question first** (`tower.md`, "A worker's decision partner", now the one place for it): a technical question — how, not what — it decides itself as `DECISION <date> steward: …` and tells the owner in at most two plain sentences, who may overrule. Goals, priorities, taste (UI/UX), costs or risks the owner carries, destructive steps, and every step a gate takes only on the owner's word (`DECISION <date> owner:` lines, `attest.py --exception`, `--over-wip`, mandate, floors, budgets, release) stay the owner's; the steward never writes an `owner` line for itself.
+- [recommended] **The steward sorts every worker question first** (`tower.md`, "A worker's decision partner", now the one place for it: the worker start prompt, the tower's `question` finding, `/plan` and `/execute` point there instead of restating an older rule): a technical question — how, not what — it decides itself as `DECISION <date> steward: …` and tells the owner in at most two plain sentences, who may overrule. Goals, priorities beyond the existing rules, taste (UI/UX), product or compatibility promises, costs or risks the owner carries, destructive steps, and every step a gate takes only on the owner's word (`DECISION <date> owner:` lines, `attest.py --exception`, `--over-wip`, widening the mandate, floors, budgets, release) stay the owner's; the steward never writes an `owner` line for itself.
 - [recommended] **An owner question is asked in the owner's terms:** the frame in everyday language, for a process question the flow with "we are here", per option the consequence the owner would feel (time, cost, risk, what users notice) with nothing left untranslated, the recommendation first, and a visible draft before a UI/UX question. In Claude Code, sketches and mockups go in the `AskUserQuestion` option preview. The steward command, the Antigravity skill, `AGENTS.md` and the Copilot instructions point to this rule and keep the relay guardrails.
 
 **Effect.** Fewer interruptions for the owner, and the questions that remain can be answered without a technical background.
 
 **Changed sections.**
-- `docs/process/tower.md` (What it contains; Dispatch and the model policy)
-- `.claude/commands/steward.md` (Loop)
-- `.agents/skills/steward/SKILL.md` (whole skill body)
+- `docs/process/tower.md` (The tower — situation table for parallel work; What it contains; Findings (deterministic); Dispatch and the model policy)
+- `.claude/commands/steward.md` (/steward; Loop)
+- `.claude/commands/plan.md` (/plan)
+- `.claude/commands/execute.md` (/execute)
+- `.agents/skills/steward/SKILL.md` (/steward)
 - `AGENTS.md` (Steward channel)
 - `.github/copilot-instructions.md` (Steward channel)
 

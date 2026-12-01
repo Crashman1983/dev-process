@@ -14,15 +14,17 @@ English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 **Warum.** Ein Steward gab die Blockade eines Plan-Reviews fast wörtlich an den Owner weiter, mit Formeln, internen Namen und einem Round-Cap-Record. Der Owner konnte nicht einmal einschätzen, ob das überhaupt ein Problem ist. Das Steward-Kommando verlangte „relay complete to the owner immediately“. `tower.md` sagte dagegen schon, dass der Steward die Frage eines Workers selbst entscheidet, außer sie berührt ein Produktprinzip oder ist destruktiv. Das Kommando setzte sich durch, und nirgends stand, wie man einen Owner ohne Technikhintergrund fragt.
 
 **Was sich ändert.**
-- [recommended] **Der Steward sortiert jede Worker-Frage zuerst** (`tower.md`, „A worker's decision partner“, jetzt der eine Ort dafür): Eine technische Frage (wie, nicht was) entscheidet er selbst als `DECISION <date> steward: …` und sagt dem Owner in höchstens zwei verständlichen Sätzen, was er entschieden hat. Der Owner kann widersprechen. Beim Owner bleiben Ziele, Prioritäten, Geschmack (UI/UX), Kosten oder Risiken, die er trägt, destruktive Schritte und jeder Schritt, den ein Gate nur auf das Wort des Owners hin geht (`DECISION <date> owner:`-Zeilen, `attest.py --exception`, `--over-wip`, Mandat, Untergrenzen, Budgets, Release). Eine `owner`-Zeile schreibt der Steward nie für sich selbst.
+- [recommended] **Der Steward sortiert jede Worker-Frage zuerst** (`tower.md`, „A worker's decision partner“, jetzt der eine Ort dafür: Start-Prompt der Worker, der Tower-Befund `question`, `/plan` und `/execute` verweisen dorthin, statt eine ältere Regel zu wiederholen): Eine technische Frage (wie, nicht was) entscheidet er selbst als `DECISION <date> steward: …` und sagt dem Owner in höchstens zwei verständlichen Sätzen, was er entschieden hat. Der Owner kann widersprechen. Beim Owner bleiben Ziele, Prioritäten über die bestehenden Regeln hinaus, Geschmack (UI/UX), Produkt- und Kompatibilitätszusagen, Kosten oder Risiken, die er trägt, destruktive Schritte und jeder Schritt, den ein Gate nur auf das Wort des Owners hin geht (`DECISION <date> owner:`-Zeilen, `attest.py --exception`, `--over-wip`, Erweitern des Mandats, Untergrenzen, Budgets, Release). Eine `owner`-Zeile schreibt der Steward nie für sich selbst.
 - [recommended] **Eine Owner-Frage kommt in der Sprache des Owners:** der Rahmen in Alltagssprache, bei Prozessfragen der Ablauf mit „hier stehen wir“, je Option die Folge, die der Owner spürt (Zeit, Kosten, Risiko, was Nutzer merken), nichts unübersetzt, die Empfehlung zuerst und vor einer UI/UX-Frage ein sichtbarer Entwurf. In Claude Code kommen Skizzen und Mockups in die Vorschau der `AskUserQuestion`-Optionen. Steward-Kommando, Antigravity-Skill, `AGENTS.md` und die Copilot-Anweisungen verweisen auf diese Regel und behalten die Leitplanken für das Weiterleiten.
 
 **Wirkung.** Der Owner wird seltener unterbrochen, und die verbleibenden Fragen lassen sich ohne Technikwissen beantworten.
 
 **Geänderte Abschnitte.**
-- `docs/process/tower.md` (What it contains; Dispatch and the model policy)
-- `.claude/commands/steward.md` (Loop)
-- `.agents/skills/steward/SKILL.md` (gesamter Skill-Text)
+- `docs/process/tower.md` (The tower — situation table for parallel work; What it contains; Findings (deterministic); Dispatch and the model policy)
+- `.claude/commands/steward.md` (/steward; Loop)
+- `.claude/commands/plan.md` (/plan)
+- `.claude/commands/execute.md` (/execute)
+- `.agents/skills/steward/SKILL.md` (/steward)
 - `AGENTS.md` (Steward channel)
 - `.github/copilot-instructions.md` (Steward channel)
 

@@ -161,19 +161,30 @@ def test_owner_questions_have_one_owner_and_keep_their_guardrails(render_ro):
                   "never writes an `owner` line", "attest.py --exception", "`--over-wip`",
                   "everyday language", '"we are here"', "consequence the owner would feel",
                   "no formula, internal ID or term left untranslated", "a visible draft",
-                  "destructive"):
+                  "destructive", "taste (UI/UX)", "a goal or a priority beyond the existing rules",
+                  "product or compatibility promises", "costs or risks the owner carries",
+                  "(round cap, review waiver)", "widening the mandate, floors, budgets, a release",
+                  "the owner may overrule", "the recommendation first"):
         assert token in rule, token
     assert "what only the owner can answer" not in rule
     surfaces = {".claude/commands/steward.md": ("(Recommended)", 'bare "worker blocked"', "batching up to 4",
                                                 "never edit a live worker's plan silently", "`preview`"),
-                ".agents/skills/steward/SKILL.md": ("(Recommended)", 'bare "worker blocked"', "batching up to 4"),
+                ".agents/skills/steward/SKILL.md": ("(Recommended)", 'bare "worker blocked"', "batching up to 4",
+                                                    "without silently editing a live worker's plan"),
                 "AGENTS.md": (), ".github/copilot-instructions.md": ()}
     for rel, guards in surfaces.items():
         text = " ".join(_read(out, rel).split())
         assert "A worker's decision partner" in text and "DECISION <date> steward:" in text, rel
-        assert "everyday language" in text and "never" in text and "`owner` line" in text, rel
+        assert "everyday language" in text and "never" in text and "`owner` line for" in text, rel
         for g in guards:
             assert g.lower() in text.lower(), (rel, g)
+    # the second text that won over tower.md in #475 must not come back elsewhere
+    for rel in ("scripts/process/dispatch.py", "scripts/process/tower.py",
+                ".claude/commands/plan.md", ".claude/commands/execute.md"):
+        text = _read(out, rel)
+        assert "product principle" not in text and "owner decisions" not in text, rel
+        assert "relays it to the owner" not in text and "owner questions" not in text, rel
+    assert "A worker's decision partner" in _read(out, "scripts/process/dispatch.py")
 
 
 def test_failure_catalog_pointers_pass_doc_drift(render_ro):
