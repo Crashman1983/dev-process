@@ -497,3 +497,19 @@ def test_stale_sessions_still_wake_with_a_busy_process(tower, monkeypatch):
     monkeypatch.delenv("GIT_COMMITTER_DATE")
     got = t.stale_sessions(out, 60)
     assert [g["worker"] for g in got] == ["feat/busy"]
+
+
+def test_remote_blobs_are_bounded_like_local_plans(tower, monkeypatch):
+    """Code review R1 #11: a remote plan blob is read to MAX_PLAN_BYTES, and a
+    batch larger than the cache still returns every text it read."""
+    out, t = tower
+    init_repo(out)
+    t._BLOBS.clear()
+    big = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=out, input=b"y" * (600 * 1024),
+                         capture_output=True, check=True).stdout.decode().strip()
+    small = [subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=out, input=f"p{i}".encode(),
+                            capture_output=True, check=True).stdout.decode().strip() for i in range(3)]
+    monkeypatch.setattr(t, "CACHE_ENTRIES", 2)
+    got = t._read_blobs(out, [big, *small])
+    assert len(got[big]) == t.MAX_PLAN_BYTES
+    assert [got[o] for o in small] == ["p0", "p1", "p2"]

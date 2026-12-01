@@ -338,15 +338,33 @@ CACHE_ENTRIES = 4096
 
 
 class _LRU(dict):
+    """A dict with least-recently-used eviction; one lock, since finding sources
+    and the UI's builder threads may share the module (code review R1 #11)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+
     def get_or(self, key, make):
-        if key in self:
-            val = self.pop(key)
-        else:
-            val = make()
+        with self._lock:
+            if key in self:
+                val = self.pop(key)
+                self[key] = val
+                return val
+        val = make()  # outside the lock: a parse may be slow; a double parse is harmless
+        self.put(key, val)
+        return val
+
+    def put(self, key, val) -> None:
+        with self._lock:
+            self.pop(key, None)
             while len(self) >= CACHE_ENTRIES:
                 self.pop(next(iter(self)))
-        self[key] = val
-        return val
+            self[key] = val
+
+    def lookup(self, key):
+        with self._lock:
+            return self.get(key)
 
 
 _PLAN_FACTS: _LRU = _LRU()  # sha256(bounded plan text) -> facts
@@ -471,7 +489,8 @@ def _plan_blobs_in_ref(root: Path, ref: str) -> list[tuple[str, str]]:
 
 def _read_blobs(root: Path, oids: list[str]) -> dict[str, str]:
     """Blob texts by oid, read in one `git cat-file --batch` for those not cached."""
-    missing = [o for o in dict.fromkeys(oids) if o not in _BLOBS]
+    found = {o: t for o in dict.fromkeys(oids) if (t := _BLOBS.lookup(o)) is not None}
+    missing = [o for o in dict.fromkeys(oids) if o not in found]
     if missing:
         try:
             r = subprocess.run(["git", "cat-file", "--batch"], cwd=root, capture_output=True, timeout=60,
@@ -489,11 +508,12 @@ def _read_blobs(root: Path, oids: list[str]) -> dict[str, str]:
             if len(head) != 3 or head[1] != b"blob":
                 continue  # `<oid> missing`: no text
             size = int(head[2])
-            _BLOBS[head[0].decode()] = data[pos:pos + size].decode("utf-8", errors="replace")
-            while len(_BLOBS) > CACHE_ENTRIES:
-                _BLOBS.pop(next(iter(_BLOBS)))
+            # the bound `_read_contained_plan` puts on a local plan
+            text = data[pos:pos + min(size, MAX_PLAN_BYTES)].decode("utf-8", errors="replace")
+            found[head[0].decode()] = text
+            _BLOBS.put(head[0].decode(), text)
             pos += size + 1
-    return {o: _BLOBS[o] for o in oids if o in _BLOBS}
+    return {o: found[o] for o in oids if o in found}
 
 
 def questions(root: Path, wts: list[dict], elsewhere: list[dict] | None = None) -> list[dict]:
