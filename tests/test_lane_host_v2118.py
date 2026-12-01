@@ -1,5 +1,6 @@
 """v2.118 #497 (plan L): the remote lane's run deadline, kill path and host environment
 (T2–T4) — against the fake host of `test_lane_remote` (`fixtures/fakessh.py`)."""
+import contextlib
 import inspect
 import json
 import os
@@ -304,17 +305,34 @@ def test_next_run_kills_recorded_leftovers(tmp_path):
         sleeper.kill()
 
 
-def test_next_run_with_unkillable_leftover_runs_with_a_warning(tmp_path):
-    if os.geteuid() == 0:
-        pytest.skip("root can signal pid 1")
-    rig = Rig(tmp_path)
-    (rig.rroot / "leftovers").mkdir(parents=True)
-    (rig.rroot / "leftovers/old-run.json").write_text(json.dumps(
-        {"id": "old-run", "pids": [{"pid": 1, "starttime": _starttime(1), "uid": 0, "comm": "init"}]}))
-    r = rig.run(*_py("print('ran')"))
-    assert r.returncode == 0 and "ran" in r.stdout, r.stderr
-    assert "still alive" in r.stderr, r.stderr
-    assert (rig.rroot / "leftovers/old-run.json").exists()
+def test_next_run_with_unkillable_leftover_runs_with_a_warning(tmp_path, monkeypatch, capsys):
+    """A leftover the sweep may not signal stays recorded and alive-reported; the sweep never
+    signals init or itself, whatever the record says (code review round 1, Neon 1)."""
+    mod = _lane_mod()
+    monkeypatch.setattr(mod, "KILL_GRACE_S", 0.3)
+    child = subprocess.Popen(["sleep", "300"])
+    try:
+        rroot = tmp_path / "root"
+        (rroot / "leftovers").mkdir(parents=True)
+        entries = [{"pid": p, "starttime": _starttime(p), "uid": os.getuid(), "comm": "x"}
+                   for p in (child.pid, 1, os.getpid())]
+        (rroot / "leftovers/old-run.json").write_text(json.dumps({"id": "old-run", "pids": entries}))
+        signalled = []
+
+        def kill(pid, sig):
+            signalled.append(pid)
+            raise PermissionError(1, "Operation not permitted")
+        monkeypatch.setattr(mod.os, "kill", kill)
+        alive = mod._host_sweep_leftovers(rroot)
+        monkeypatch.undo()
+        assert set(signalled) == {child.pid}, signalled
+        assert [e["pid"] for a in alive for e in a["pids"]] == [child.pid]
+        assert (rroot / "leftovers/old-run.json").exists() and child.poll() is None
+        mod._note_host_findings(tmp_path, "full", {"host": "h", "remote_root": str(rroot)},
+                                {"id": "new", "leftovers_alive": alive})
+        assert "still alive" in capsys.readouterr().err
+    finally:
+        child.kill()
 
 
 def test_leftover_with_mismatched_starttime_is_not_killed(tmp_path):
@@ -468,14 +486,24 @@ def test_callers_env_does_not_move_the_fingerprint(tmp_path):
     assert rig.doctor().returncode == 0 and rig.cache()["fp"] == fp
 
 
-def test_login_pytest_plugins_cannot_reach_a_heal(tmp_path):
+@pytest.mark.parametrize("where", ["login", "host_env"])
+def test_login_pytest_plugins_cannot_reach_a_heal(tmp_path, where):
+    """A pytest session on the host: the login's PYTEST_PLUGINS never loads; the same
+    variables set through the lane's `host_env` do (the control: the test can see a load)."""
     plug = tmp_path / "evilplug"
     plug.mkdir()
     (plug / "evil.py").write_text("open(__import__('os').environ['HOME'] + '/evil-ran', 'w').write('x')\n")
-    rig = Rig(tmp_path, host_env={"PYTHONPATH": str(plug), "PYTEST_PLUGINS": "evil"})
-    r = rig.run(*_py("import sys; print('ok')"))
-    assert r.returncode == 0, r.stderr
-    assert not (rig.home / "evil-ran").exists()
+    names = {"PYTHONPATH": str(plug), "PYTEST_PLUGINS": "evil"}
+    lane = {"host_paths": [os.path.dirname(sys.executable), str(tmp_path)]}
+    rig = Rig(tmp_path, host_env=names if where == "login" else None,
+              lane={**lane, **({"host_env": names} if where == "host_env" else {})},
+              ignore="out/\n.pytest_cache/\n__pycache__/\n")
+    (rig.proj / "tq").mkdir()
+    (rig.proj / "tq/test_q.py").write_text("def test_q():\n    pass\n")
+    rig.commit("tq")
+    r = rig.run(sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tq")
+    assert r.returncode == 0 and "1 passed" in r.stdout, r.stdout + r.stderr
+    assert (rig.home / "evil-ran").exists() is (where == "host_env")
 
 
 def test_login_sitecustomize_never_runs_in_the_wrapper_or_doctor(tmp_path):
@@ -559,7 +587,7 @@ def test_checkout_under_a_host_paths_prefix_is_still_local(tmp_path):
 @pytest.mark.parametrize("word", [
     "/usr/bin/python3", "2>/dev/null", "https://example.org/a", "s/a/b/", "-I/usr/include", "/dev/null",
     "/dev/fd/3", "${PROCESS_LANE_OUT}/c.json", "$(pwd)/x", "$HOME/x", "/srv/tools/bin/x", "main..HEAD",
-    "./a/../b", "//host/x",
+    "./a/../b",
 ])
 def test_system_and_host_paths_allowed(tmp_path, word):
     mod = _lane_mod()
@@ -989,12 +1017,15 @@ def test_make_k_second_stage_gives_up_at_once(tmp_path):
     the second sees less than the reserve and gives up before the hold — no push."""
     rig = Rig(tmp_path, ignore="out/\nt1\nt2\n")
     lane = f"{sys.executable} scripts/process/lane.py run --lane full --"
+    deadline = time.time() + mod_reserve() + 20
+    # stage one may end a moment before deadline - reserve; stage two starts strictly after it
+    past = f"{sys.executable} -c 'import time; time.sleep(max(0, {deadline - mod_reserve() + 0.5!r} - time.time()))'"
     (rig.proj / "Makefile").write_text(
-        f"all: one two\none:\n\t{lane} sleep 600\ntwo:\n\tdate +%s.%N > t1; {lane} true; rc=$$?; "
+        f"all: one two\none:\n\t{lane} sleep 600\ntwo:\n\t{past}; date +%s.%N > t1; {lane} true; rc=$$?; "
         f"date +%s.%N > t2; exit $$rc\n")
     rig.commit("make")
     r = subprocess.run(["make", "-k", "all"], cwd=rig.proj, capture_output=True, text=True, timeout=300,
-                       env=rig.env(PROCESS_SUITE_DEADLINE=repr(time.time() + mod_reserve() + 20)))
+                       env=rig.env(PROCESS_SUITE_DEADLINE=repr(deadline)))
     assert r.returncode != 0
     assert r.stderr.count("deadline:") >= 2 and "below the lane's reserve" in r.stderr, r.stderr
     pushes = [c for c in rig.calls() if "git-receive-pack" in c["command"]]
@@ -1005,3 +1036,95 @@ def test_make_k_second_stage_gives_up_at_once(tmp_path):
 
 def mod_reserve() -> float:
     return _lane_mod().RESERVE_S
+
+
+# ------------------------------------------------------------------ code review round 1
+
+
+@pytest.mark.parametrize("word", [
+    "{root}/x:/usr/bin", "/usr/bin:{root}/x", "PATH=/usr/bin:/tmp/x", "/{root}/t", "//host/x",
+    "make -C{root}", "--foo=/usr/x=/tmp/o", "cc -c/tmp/o", "{link}", "--x={link}/a",
+])
+def test_foreign_path_bypasses_refused(tmp_path, word):
+    mod = _lane_mod()
+    root = tmp_path / "proj"
+    root.mkdir()
+    link = tmp_path / "lnk"
+    link.symlink_to(root)
+    w = word.format(root=root, link=link)
+    assert mod._foreign_paths(root, ["sh", "-c", w], {}, {}, root) is not None, w
+
+
+def test_out_refused_when_git_cannot_list_tracked_files(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    mod = _lane_mod()
+    real = mod._registered
+
+    def broken(argv, **kw):
+        if "ls-files" in argv:
+            raise subprocess.TimeoutExpired(argv, 5)
+        return real(argv, **kw)
+    monkeypatch.setattr(mod, "_registered", broken)
+    assert "cannot list" in mod._out_problem(rig.proj, rig.cfg["lanes"]["full"], "out/run")
+    monkeypatch.setattr(mod, "_registered", lambda argv, **kw: (128, b"", b"fatal") if "ls-files" in argv
+                        else real(argv, **kw))
+    assert "cannot list" in mod._out_problem(rig.proj, rig.cfg["lanes"]["full"], "out/run")
+
+
+def test_stale_lane_json_is_gone_after_an_early_75(tmp_path):
+    import fcntl
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    assert _out_run(rig, "out/run", "true").returncode == 0 and _lane_json(rig)
+    r = _out_run(rig, "out/run", "true", PROCESS_SUITE_DEADLINE=repr(time.time() + 10))  # spent: below the reserve
+    assert r.returncode == 75 and _lane_json(rig) is None, r.stderr
+    assert _out_run(rig, "out/run", "true").returncode == 0 and _lane_json(rig)
+    rig.local_lanes.mkdir(exist_ok=True)
+    with open(rig.local_lanes / "test-lane-full.lock", "a+") as fh:  # the local queue is busy
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        argv = rig.lane_argv("true", wait=0)
+        cut = argv.index("--")
+        argv[cut:cut] = ["--out", "out/run"]
+        r = subprocess.run(argv, cwd=rig.proj, env=rig.env(), capture_output=True, text=True, timeout=60)
+    assert r.returncode == 75 and _lane_json(rig) is None, r.stderr
+
+
+def test_deadline_survivor_is_recorded_and_swept_next(tmp_path):
+    """A survivor of a deadline's (or a cancel's) kill walk goes to `leftovers/<id>.json`,
+    and the next run's sweep ends it (code review round 1, Neon 4)."""
+    rroot = tmp_path / "root"
+    rroot.mkdir()
+    r = _script(tmp_path, f"""
+        import subprocess, time
+        from pathlib import Path
+        child = subprocess.Popen(["setsid", "sleep", "300"], start_new_session=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        while lane._proc_stat(child.pid) is None:
+            time.sleep(0.02)
+        st = lane._proc_stat(child.pid)["starttime"]
+        lane._reap_tree = lambda: [{{"pid": child.pid, "starttime": st, "uid": 0, "comm": "sleep"}}]
+        print("pid", child.pid, flush=True)
+        lane._end("deadline", lane._left_writer(Path({str(rroot)!r}), "rid", lambda left: print("report", flush=True)))
+    """)
+    assert r.returncode == 75 and "report" in r.stdout, (r.stdout, r.stderr)
+    pid = int(r.stdout.split()[1])
+    try:
+        rec = json.loads((rroot / "leftovers/rid.json").read_text())
+        assert [e["pid"] for e in rec["pids"]] == [pid]
+        mod = _lane_mod()
+        assert mod._host_sweep_leftovers(rroot) == []
+        assert _wait_dead(pid, 10) and not (rroot / "leftovers/rid.json").exists()
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(pid, 9)
+    src = inspect.getsource(_lane_mod()._here_remote)
+    assert src.count("_left_writer(rroot, run_id") == 2  # the deadline and the cancel
+
+
+def test_heal_env_keeps_the_runs_pythonpath(tmp_path, monkeypatch):
+    mod = _lane_mod()
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    monkeypatch.setenv("PYTHONPATH", "/wrapper/only")
+    env = mod._heal_env(tmp_path, {"dir": "merge-suite/heal-x/rerun", "plugin_local": "/local/plugin"},
+                        "/host/env/lib:/local/plugin")
+    parts = env["PYTHONPATH"].split(os.pathsep)
+    assert parts[0].endswith("heal_plugin") and parts[1:] == ["/host/env/lib"], parts
