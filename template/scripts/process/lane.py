@@ -3,7 +3,7 @@
 parallel worktrees thrashing one CPU, or one agent sitting blind in an hour's
 wait (`docs/process/testing.md`, "Test lanes are a shared resource").
 
-    lane.py run [--lane NAME] [--wait SECONDS] [--label TEXT] [--no-nice] -- CMD...
+    lane.py run [--lane NAME] [--wait SECONDS] [--label TEXT] [--no-nice] [--out REL] -- CMD...
     lane.py wait [--lane NAME] [--wait SECONDS] [--quiet]   # until free, run nothing
     lane.py status                                          # who holds which lane
 
@@ -41,6 +41,14 @@ after the host profile's checks; exit 0 only when that run was a measurement,
 75 with an abort line otherwise (`docs/process/testing.md`, "Remote lanes").
 
     lane.py doctor [--lane NAME]                            # check a remote lane's host
+
+v2.118 (#497): a remote run has a deadline (`run_timeout`, and
+`PROCESS_SUITE_DEADLINE` − `RESERVE_S` from the caller's suite), the host kills every
+descendant as a subreaper, the run sees only `LOGIN_KEEP` + `host_env` (never the
+login profile), foreign paths in the command are refused (`host_paths` opens a
+prefix), and `run --out REL` gives the command a cleared output directory that comes
+back with `REL/.lane.json`. A failed clean-up or a leftover process is a warning and a
+ledger entry (`cleanup_findings`, the tower's `lane-cleanup`), never the verdict.
 """
 from __future__ import annotations
 
