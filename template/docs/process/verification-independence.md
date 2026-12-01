@@ -172,7 +172,9 @@ CI configuration (`pyproject.toml`, `pytest.ini`, `tox.ini`, `noxfile.py`,
 when the plan or spec differs at all from the pass (a record appended or
 an answer edited included). Struck
 criteria are never carried. The carrying report rides alone; an earlier
-pass's report riding again unchanged (at any path) supplies no lines. Only a reviewer
+review's report riding again unchanged supplies no lines: any report in
+the tree of a commit that recorded a review of the work, whatever its
+verdict or an owner's exception, at any path. Only a reviewer
 that writes its own report can carry: the supervised Codex/Antigravity
 report has no `carries:` field (v2.117).
 
