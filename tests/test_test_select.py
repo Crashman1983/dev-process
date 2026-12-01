@@ -725,3 +725,74 @@ def test_push_evidence_carries_the_lane_suffix(tmp_path, monkeypatch):
     assert s.push_evidence(cfg, tmp_path).endswith("\nlanes=t@vm:1")
     monkeypatch.setattr(s.certificate, "lane_suffix", lambda root: None)
     assert s.push_evidence(cfg, tmp_path) is None
+
+
+# --- v2.117 (#490): a red stack step heals through the one retry rule -------------------
+
+_FLAKY_RUNNER = '''
+import os, sys
+from pathlib import Path
+count = Path(os.environ["RUNS"])
+n = int(count.read_text()) if count.exists() else 0
+count.write_text(str(n + 1))
+outcomes = os.environ["OUTCOMES"].split(",")
+outcome = outcomes[min(n, len(outcomes) - 1)]
+if outcome == "kill":
+    os.kill(os.getpid(), 9)
+fails = int(outcome)
+rows = "".join(f"<testcase classname='t' name='x{i}'>" + ("<failure/>" if i < fails else "") + "</testcase>"
+               for i in range(max(fails, 2)))
+Path("../reports").mkdir(exist_ok=True)
+Path("../reports/backend.xml").write_text(f"<testsuite errors='0'>{rows}</testsuite>")
+sys.exit(1 if fails else 0)
+'''
+
+
+def _flaky_stack(repo, tmp_path, *, entry=True):
+    _write(repo, "backend/run.py", _FLAKY_RUNNER)
+    stack = {**BACKEND, "runner": [sys.executable, "run.py", "{paths}"], "full": [sys.executable, "run.py"]}
+    cfg = {"stacks": {"backend": stack}}
+    if entry:
+        cfg["red_ids"] = [{"stack": "backend", "junit": "reports/backend.xml"}]
+    _write(repo, "docs/process/testing.local.json", json.dumps(cfg))
+    (repo / ".gitignore").write_text("reports/\n")
+    _change(repo, "backend/tests/api/test_api.py")
+    return {"RUNS": str(tmp_path / "runs")}
+
+
+def test_a_flaky_stack_step_heals_and_certifies_with_retried(repo, tmp_path):
+    env = _flaky_stack(repo, tmp_path)
+    r = _sel(repo, "run", "--certify", env={**env, "OUTCOMES": "1,0"})
+    assert r.returncode == 0 and "push certificate written" in r.stdout, r.stdout + r.stderr
+    assert "flaky — a defect" in r.stdout
+    common = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    (line,) = (common / "process-flakes.jsonl").read_text().splitlines()
+    assert json.loads(line)["run"] == "test_select" and json.loads(line)["certify"] is True
+    rec = json.loads(next((common / "process-certificates/push").iterdir()).read_text())
+    assert rec["retried"] == ["t::x0"]
+
+
+def test_the_hook_path_heals_without_certifying(repo, tmp_path):
+    env = _flaky_stack(repo, tmp_path)
+    r = _sel(repo, "run", env={**env, "OUTCOMES": "1,0"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    common = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    assert json.loads((common / "process-flakes.jsonl").read_text())["certify"] is False
+
+
+def test_a_stack_step_without_a_healable_entry_stays_red(repo, tmp_path):
+    env = _flaky_stack(repo, tmp_path, entry=False)
+    r = _sel(repo, "run", env={**env, "OUTCOMES": "1,0"})
+    assert r.returncode == 1 and (tmp_path / "runs").read_text() == "1", r.stdout + r.stderr
+
+
+def test_a_stack_step_over_the_budget_stays_red(repo, tmp_path):
+    env = _flaky_stack(repo, tmp_path)
+    r = _sel(repo, "run", env={**env, "OUTCOMES": "6,0"})
+    assert r.returncode == 1 and "over the budget" in r.stdout, r.stdout + r.stderr
+
+
+def test_a_stack_step_killed_twice_for_memory_exits_75(repo, tmp_path):
+    env = _flaky_stack(repo, tmp_path)
+    r = _sel(repo, "run", env={**env, "OUTCOMES": "kill,kill"})
+    assert r.returncode == 75 and "killed (memory)" in r.stderr, r.stdout + r.stderr

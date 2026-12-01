@@ -428,26 +428,50 @@ def _abort_file(root: Path) -> Path | None:
     return Path(name)
 
 
-def _tee(argv: list[str], cwd: Path, env: dict, out) -> tuple[int, str]:
-    """Runs argv, printing its output as it comes and keeping the last TAIL_BYTES."""
+def _tee(argv: list[str], cwd: Path, env: dict, out, timeout: float | None = None) -> tuple[int, str]:
+    """Runs argv in its own process group, printing its output as it comes and keeping
+    the last TAIL_BYTES; past `timeout` the whole group is killed and the run is red."""
+    import threading  # noqa: PLC0415
+
+    import process_git  # noqa: PLC0415
     kept: list[str] = []
     size = 0
     try:
         proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, errors="replace")
+                                text=True, errors="replace", start_new_session=(os.name != "nt"))
     except OSError as exc:
         raise RuntimeError(str(exc)) from exc
     assert proc.stdout is not None
-    for line in proc.stdout:
-        out(line, end="")
-        kept.append(line)
-        size += len(line)
-        while size > TAIL_BYTES and len(kept) > 1:
-            size -= len(kept.pop(0))
-    return proc.wait(), "".join(kept)
+    expired = threading.Event()
+
+    def _expire() -> None:
+        expired.set()
+        process_git.kill_process_group(proc, grace_s=1.0)
+    timer = threading.Timer(timeout, _expire) if timeout else None
+    if timer:
+        timer.daemon = True
+        timer.start()
+    try:
+        for line in proc.stdout:
+            out(line, end="")
+            kept.append(line)
+            size += len(line)
+            while size > TAIL_BYTES and len(kept) > 1:
+                size -= len(kept.pop(0))
+        rc = proc.wait()
+    except BaseException:
+        process_git.kill_process_group(proc, grace_s=1.0)
+        raise
+    finally:
+        if timer:
+            timer.cancel()
+    if expired.is_set():
+        out(f"flakes: `{' '.join(argv)}` did not finish in {timeout:g} s — killed, red")
+        return 1, "".join(kept)
+    return rc, "".join(kept)
 
 
-def run_once(root: Path, argv: list[str], *, env: dict, out=print) -> Ran:
+def run_once(root: Path, argv: list[str], *, env: dict, out=print, timeout: float | None = None) -> Ran:
     """One run of `argv` with its own fresh abort marker (A5) and the host's oom
     counter read around it."""
     marker = _abort_file(root)
@@ -458,7 +482,7 @@ def run_once(root: Path, argv: list[str], *, env: dict, out=print) -> Ran:
     before = oom_counter()
     start = time.time()
     try:
-        rc, text = _tee(argv, root, child, out)
+        rc, text = _tee(argv, root, child, out, timeout)
     finally:
         lines: tuple[str, ...] = ()
         if marker is not None:
@@ -488,7 +512,8 @@ def _workers_env(workers: int | None, halved: bool) -> dict:
     return {"PROCESS_TEST_WORKERS": str(max(1, workers // 2) if halved else workers)}
 
 
-def rerun_unit(root: Path, entry: dict, attempt_start: float, *, env: dict, out=print) -> tuple[Ran, str | None]:
+def rerun_unit(root: Path, entry: dict, attempt_start: float, *, env: dict, out=print,
+               timeout: float | None = None) -> tuple[Ran, str | None]:
     """Re-runs one red stage through its own `retry` target: removes its marker, its
     `.retry` record and its report first, then runs it; `(ran, why not green)`. The
     stage writes its own marker and makes its own lane call, as in the full run."""
@@ -500,7 +525,7 @@ def rerun_unit(root: Path, entry: dict, attempt_start: float, *, env: dict, out=
         with contextlib.suppress(FileNotFoundError):
             stale.unlink()
     out(f"flakes: $ {' '.join(entry['retry'])}   # re-run of the red unit {stage}")
-    ran = run_once(root, list(entry["retry"]), env=env, out=out)
+    ran = run_once(root, list(entry["retry"]), env=env, out=out, timeout=timeout)
     if folder is not None:
         with contextlib.suppress(OSError):
             (folder / f"{stage}.retry").write_text(f"{attempt_start} {ran.rc} {time.time()}\n", encoding="utf-8")
@@ -515,9 +540,65 @@ def rerun_unit(root: Path, entry: dict, attempt_start: float, *, env: dict, out=
     return ran, None
 
 
+class HealPlan(NamedTuple):
+    """Whether the red stages of a run may re-run (`no` None), and what for."""
+    no: str | None
+    red: list[str]
+    reports: dict
+    failed: dict
+    entries: dict
+
+
+def plan_heal(root: Path, red_ids: list[dict], start: float, before_tree: str | None,
+              complete: bool = True) -> HealPlan:
+    """Rule 2 of the heal for a staged suite that ran red in `root` from `start`: every
+    red stage (a fresh marker with a non-zero exit) has a healable `red_ids` entry with
+    a fresh report naming 1..K failed tests run-wide; the attempt started clean; the
+    tree is the one the run started on; no `make -n`."""
+    import certificate  # noqa: PLC0415
+    entries = {e["stage"]: e for e in red_ids if e.get("junit") and e.get("stage") and e.get("retry")}
+    marks = certificate.stage_markers(root)
+    stages = certificate.run_stages(root)
+    no = None
+    if not complete:
+        no = "a marker of an earlier run could not be removed"
+    elif marks is None or not stages:
+        no = "the run wrote no stages"
+    elif before_tree is None or certificate.evidence_tree(root) != before_tree \
+            or certificate.clean_tree_problem(root):
+        no = "the tree changed during the run"
+    elif certificate.noop_problem():
+        no = certificate.noop_problem()
+    red = [s for s in (stages or []) if s in (marks or {}) and marks[s][2] != 0 and marks[s][3] >= start]
+    if no is None and not red:
+        no = "no stage marker is red"
+    failed: dict[str, list[str]] = {}
+    reports = {}
+    for stage in red if no is None else ():
+        entry = entries.get(stage)
+        if entry is None:
+            no = f"the red stage {stage} is not healable (no red_ids entry with junit and retry)"
+            break
+        try:
+            report = read_junit(root / entry["junit"], since=start)
+        except Unread as exc:
+            no = f"the report of {stage} is unusable ({exc})"
+            break
+        problem = first_allows(report)
+        if problem:
+            no = f"{stage}: {problem}"
+            break
+        reports[stage], failed[stage] = report, report.failed
+    total = sum(len(v) for v in failed.values())
+    if no is None and not within_budget(total):
+        no = f"{total} failed tests — over the budget of {RETRY_MAX_IDS}"
+    return HealPlan(no, red, reports, failed, entries)
+
+
 def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict], run: str,
                    before_tree: str | None, workers: int | None = None, heal: bool = True,
-                   host_lanes=frozenset(), certify: bool = True, out=print) -> RunResult:
+                   host_lanes=frozenset(), certify: bool = True, out=print,
+                   timeout: float | None = None) -> RunResult:
     """A certifying merge-suite run with the one retry rule (#490): attempts bound to
     their start (`clear_run` first, A3), an environment abort repeated once on memory
     (workers halved) and otherwise 75, and — when every red stage is healable, the
@@ -528,7 +609,7 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
     while True:
         complete = certificate.clear_run(root)
         suffix0 = certificate.lane_suffix(root)
-        first = run_once(root, argv, env={**env, **_workers_env(workers, memory_repeat)}, out=out)
+        first = run_once(root, argv, env={**env, **_workers_env(workers, memory_repeat)}, out=out, timeout=timeout)
         if first.rc == 0:
             return RunResult("green", "exit 0", complete=complete, before_suffix=suffix0)
         if first.cause in ("memory-exit", "memory-host") and not memory_repeat:
@@ -544,52 +625,20 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
     if not heal:
         return RunResult("red", f"exit {first.rc}", complete=complete)
     attempt = f"{run}-{os.getpid()}-{next(_ATTEMPTS)}"
-    entries = {e["stage"]: e for e in red_ids if e.get("junit") and e.get("stage") and e.get("retry")}
-    marks = certificate.stage_markers(root)
-    stages = certificate.run_stages(root)
-    no = None
-    if not complete:
-        no = "a marker of an earlier run could not be removed"
-    elif marks is None or not stages:
-        no = "the run wrote no stages"
-    elif before_tree is None or certificate.evidence_tree(root) != before_tree \
-            or certificate.clean_tree_problem(root):
-        no = "the tree changed during the run"
-    elif certificate.noop_problem():
-        no = certificate.noop_problem()
-    red = [s for s in (stages or []) if s in (marks or {}) and marks[s][2] != 0 and marks[s][3] >= first.start]
-    if no is None and not red:
-        no = "no stage marker is red"
-    failed: dict[str, list[str]] = {}
-    reports = {}
-    for stage in red if no is None else ():
-        entry = entries.get(stage)
-        if entry is None:
-            no = f"the red stage {stage} is not healable (no red_ids entry with junit and retry)"
-            break
-        try:
-            report = read_junit(root / entry["junit"], since=first.start)
-        except Unread as exc:
-            no = f"the report of {stage} is unusable ({exc})"
-            break
-        problem = first_allows(report)
-        if problem:
-            no = f"{stage}: {problem}"
-            break
-        reports[stage], failed[stage] = report, report.failed
+    plan = plan_heal(root, red_ids, first.start, before_tree, complete)
+    if plan.no:
+        out(f"flakes: no re-run — {plan.no}")
+        return RunResult("red", f"exit {first.rc}; {plan.no}", complete=complete)
+    red, reports, failed, entries = plan.red, plan.reports, plan.failed, plan.entries
     total = sum(len(v) for v in failed.values())
-    if no is None and not within_budget(total):
-        no = f"{total} failed tests — over the budget of {RETRY_MAX_IDS}"
-    if no:
-        out(f"flakes: no re-run — {no}")
-        return RunResult("red", f"exit {first.rc}; {no}", complete=complete)
     ids = [k for s in red for k in failed[s]]
     out(f"flakes: {total} failed test(s) in {', '.join(red)}: {', '.join(ids)} — re-running the red unit(s) once")
     busy = False
     for stage in red:
         entry = entries[stage]
         suffix1 = certificate.lane_suffix(root)
-        ran, why = rerun_unit(root, entry, first.start, env={**env, **_workers_env(workers, False)}, out=out)
+        ran, why = rerun_unit(root, entry, first.start, env={**env, **_workers_env(workers, False)}, out=out,
+                              timeout=timeout)
         if ran.cause:
             return RunResult("aborted", MEMORY_ABORT if ran.cause.startswith("memory") else
                              f"environment: the re-run aborted ({ran.cause})", complete=False)
@@ -615,3 +664,65 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
                    **({"busy_window": True} if busy else {})} for s in red for tid in failed[s]])
     return RunResult("green", "healed", tuple(ids), log, log_error, complete=complete, busy=busy,
                      before_suffix=suffix0)
+
+
+def heal_steps(root: Path, reds: list[tuple], *, before_tree: str | None, runner, run: str,
+               certify: bool, host_lanes=frozenset(), out=print) -> RunResult:
+    """The heal for `test_select` stack steps: `reds` holds `(argv, cwd, timeout, label,
+    entry, start)` of every red step whose stack has a healable `red_ids` entry; the
+    caller ran the whole first pass. `runner(argv, cwd, timeout, label) -> exit` re-runs
+    a step inside the caller's lane hold. Same evidence rule as `certifying_run`, the
+    step's exit standing in for a stage marker."""
+    import certificate  # noqa: PLC0415
+    no = None
+    if before_tree is None or certificate.evidence_tree(root) != before_tree or certificate.clean_tree_problem(root):
+        no = "the tree changed during the run"
+    elif certificate.noop_problem():
+        no = certificate.noop_problem()
+    reports, failed = {}, {}
+    for _argv, _cwd, _t, label, entry, start in reds if no is None else ():
+        if entry.get("lane") in host_lanes:
+            no = f"{label} runs on a remote lane and test_select keeps no lane summary line"
+            break
+        try:
+            report = read_junit(root / entry["junit"], since=start)
+        except Unread as exc:
+            no = f"the report of {label} is unusable ({exc})"
+            break
+        problem = first_allows(report)
+        if problem:
+            no = f"{label}: {problem}"
+            break
+        reports[label], failed[label] = report, report.failed
+    total = sum(len(v) for v in failed.values())
+    if no is None and not within_budget(total):
+        no = f"{total} failed tests — over the budget of {RETRY_MAX_IDS}"
+    if no:
+        out(f"flakes: no re-run — {no}")
+        return RunResult("red", no)
+    ids = [k for *_x, label, _e, _s in reds for k in failed[label]]
+    out(f"flakes: {total} failed test(s) in {', '.join(r[3] for r in reds)}: {', '.join(ids)} — re-running once")
+    for argv, cwd, timeout, label, entry, _start in reds:
+        with contextlib.suppress(FileNotFoundError):
+            (root / entry["junit"]).unlink()
+        t1 = time.time()
+        rc = runner(argv, cwd, timeout, f"{label} (re-run)")
+        if rc in (137, -9, 75):
+            return RunResult("aborted", MEMORY_ABORT if rc != 75 else "environment: the re-run aborted (exit 75)",
+                             complete=False)
+        why = f"the re-run is red (exit {rc})" if rc else None
+        if why is None:
+            try:
+                why = rerun_proves(reports[label], read_junit(root / entry["junit"], since=t1), failed[label])
+            except Unread as exc:
+                why = f"the re-run's report is unusable ({exc})"
+        if why:
+            out(f"flakes: {label} stays red — {why}")
+            return RunResult("red", f"{label}: {why}")
+    for tid in ids:
+        out(f"flakes: {tid} — {FLAKY_SAYS}")
+    tree = certificate.evidence_tree(root)
+    record(root, [{"event": "healed", "id": tid, "unit": label, "tree": tree, "run": run, "certify": certify}
+                  for *_x, label, _e, _s in reds for tid in failed[label]])
+    return RunResult("green", "healed", tuple(ids), None,
+                     "test_select keeps no step output" if certify else None)
