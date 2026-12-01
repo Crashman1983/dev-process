@@ -692,12 +692,20 @@ def today_line(root: Path, branches: list[str], url: str, *, mark: bool = False)
     if not n:
         return ""
     line = f"{n} screens changed ({len(merged)} merged, {len(open_)} in progress): {url}"
-    if mark and p is not None:
-        try:
-            p.write_text(now + "\n", encoding="utf-8")
-        except OSError:
-            pass
+    if mark:
+        mark_told(root, now)
     return line
+
+
+def mark_told(root: Path, when: str | None = None) -> None:
+    """Remember that the owner was told (the CLI calls it only after the line is out)."""
+    p = _told_path(root)
+    if p is None:
+        return
+    try:
+        p.write_text((when or _now()) + "\n", encoding="utf-8")
+    except OSError:
+        pass
 
 
 # --- the D8 gate ---------------------------------------------------------------------
@@ -959,9 +967,14 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     root = Path(a.root).resolve()
     if a.cmd == "today":
-        line = today_line(root, _worktree_branches(root), a.url, mark=a.mark)
+        line = today_line(root, _worktree_branches(root), a.url)
         if line:
-            print(line)
+            if sys.stdout is None:  # no stdout at all: print() would drop the line silently
+                return 1
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+            if a.mark:  # only once the line is out: a failed print leaves it untold (U4)
+                mark_told(root)
         return 0
     if a.base:
         findings, notes = d8_findings(root, a.base)

@@ -665,3 +665,18 @@ def test_today_carries_untold_to_next_day(project):
     told = Path(_git(project, "rev-parse", "--absolute-git-dir").strip()) / ue.TOLD_FILE
     told.write_text("2020-01-01T00:00:00+00:00\n")
     assert "1 screens changed" in ue.today_line(project, ["feature"], "http://t/")
+
+
+def test_today_cli_marks_only_after_the_line_is_out(project):
+    ue.in_progress(project, "main", ["feature"])
+    _commit(project, **_pair("btn"))
+    told = Path(_git(project, "rev-parse", "--absolute-git-dir").strip()) / ue.TOLD_FILE
+    cmd = [sys.executable, str(project / "scripts/process/ui_evidence.py"), "today", "--mark", "--url", "http://t/"]
+    # stdout closed: the print fails, nothing is marked, the change stays untold (U4)
+    r = subprocess.run(cmd, cwd=project, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_env(),
+                       pass_fds=(), stdin=subprocess.DEVNULL, preexec_fn=lambda: os.close(1))
+    assert r.returncode != 0 and not told.exists()
+    r = subprocess.run(cmd, cwd=project, capture_output=True, text=True, env=_env())
+    assert "1 screens changed" in r.stdout and told.exists(), r.stdout + r.stderr
+    r = subprocess.run(cmd, cwd=project, capture_output=True, text=True, env=_env())
+    assert r.stdout == ""
