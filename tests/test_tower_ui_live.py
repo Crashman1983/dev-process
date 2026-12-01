@@ -551,9 +551,13 @@ def test_action_during_a_failing_build_is_built_at_once(srv_ui):
     assert got["s"]["generated"] == 3 and got["s"]["build_error"] is None
 
 
-def test_one_build_serves_both_views(srv_ui):
-    _out, _mod, srv, calls, _gate, _fail = srv_ui
+def test_one_build_serves_both_views(srv_ui, monkeypatch):
+    _out, mod, srv, calls, _gate, _fail = srv_ui
+    reads = []
+    orig = mod._worktree_plans_and_tasks
+    monkeypatch.setattr(mod, "_worktree_plans_and_tasks", lambda *a: (reads.append(a[1]), orig(*a))[1])
     assert _wait(lambda: srv.get_state() is not None)
+    assert reads == ["feat/9-x"]  # both views share one plan read per worktree (bench, #473)
     a, b = srv.get_state(redact_screen=False), srv.get_state(redact_screen=True)
     assert calls["n"] == 1 and a["generated"] == b["generated"] == 1
 

@@ -815,7 +815,8 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
                    is_loopback: bool = True, redact_screen: bool = False,
                    preserved_remote: dict[str, Any] | None = None,
                    remote_out: dict[str, Any] | None = None,
-                   table: dict[str, Any] | None = None) -> dict[str, Any]:
+                   table: dict[str, Any] | None = None,
+                   memo: dict[Any, Any] | None = None) -> dict[str, Any]:
     """Assemble sanitized JSON state for GET /api/state from tower.py + dispatch.py.
 
     With `table`, the view is made from that prebuilt table (the server builds
@@ -951,10 +952,17 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
             seen_branches.add(branch)
         sess = None if is_detached else sessions_by_branch.get(branch)
         wt_path = Path(wt["path"]) if wt.get("path") and not wt.get("missing") else None
-        wt_plans, tasks, scope_issue = (
-            _worktree_plans_and_tasks(wt_path, None if is_detached else branch, wt.get("plans_changed"))
-            if wt_path else ([], [], None)
-        )
+        # both views of one table share the plan reading (`memo`, one per build)
+        mkey = (str(wt_path), None if is_detached else branch, tuple(wt.get("plans_changed") or ()))
+        if memo is not None and mkey in memo:
+            wt_plans, tasks, scope_issue = memo[mkey]
+        else:
+            wt_plans, tasks, scope_issue = (
+                _worktree_plans_and_tasks(wt_path, None if is_detached else branch, wt.get("plans_changed"))
+                if wt_path else ([], [], None)
+            )
+            if memo is not None:
+                memo[mkey] = (wt_plans, tasks, scope_issue)
         it = row(key=key, branch=branch, is_detached=is_detached, wt=wt, sess=sess,
                  wt_plans=wt_plans, tasks=tasks, scope_issue=scope_issue)
         if it is not None:
@@ -2098,11 +2106,12 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
         elif self.remote and self._remote_preserve:
             _apply_remote_preserve(table, self._remote_preserve)
         self._slow_table(table)
+        memo: dict[Any, Any] = {}
         views = {
             redact: build_ui_state(
                 self.root, read_only=self.read_only, auth_all=self.auth_all,
                 needs_token=self.needs_token, is_loopback=self.is_loopback,
-                redact_screen=redact, table=table)
+                redact_screen=redact, table=table, memo=memo)
             for redact in (False, True)
         }
         for v in views.values():

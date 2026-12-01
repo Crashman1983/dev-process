@@ -308,23 +308,33 @@ MAX_PLAN_BYTES = 256 * 1024
 
 def _read_contained_plan(path: Path, root_resolved: Path) -> str | None:
     """Read a plan file only if its resolved target is a regular file inside `root_resolved`."""
+    got = _read_contained(path, root_resolved)
+    return None if got is None else got[0]
+
+
+def _read_contained(path: Path, root_resolved: Path) -> tuple[str, float] | None:
+    """`_read_contained_plan` with the file's mtime. String paths, not pathlib:
+    the tower reads every plan of every worktree on each build, and
+    `Path.resolve`/`relative_to` were most of its time (#473, bench)."""
     import stat as _stat
     try:
-        resolved = path.resolve()
-        resolved.relative_to(root_resolved)
-        st = resolved.stat()
+        resolved = os.path.realpath(path)
+        base = str(root_resolved)
+        if resolved != base and not resolved.startswith(base.rstrip(os.sep) + os.sep):
+            return None
+        st = os.stat(resolved)
     except (OSError, ValueError):
         return None
     if not _stat.S_ISREG(st.st_mode):
         return None
     try:
-        with resolved.open("rb") as fh:
+        with open(resolved, "rb") as fh:
             raw = fh.read(MAX_PLAN_BYTES + 1)
     except OSError:
         return None
     if len(raw) > MAX_PLAN_BYTES:
         raw = raw[:MAX_PLAN_BYTES]
-    return raw.decode("utf-8", errors="replace")
+    return raw.decode("utf-8", errors="replace"), st.st_mtime
 
 
 # --- the content cache (#473) -----------------------------------------------------------
@@ -410,16 +420,20 @@ def plans(root: Path) -> list[dict]:
     if s.is_dir():
         files += sorted(s.glob("*/plan.md"))
     root_resolved = root.resolve()
+    prefix = str(root).rstrip(os.sep) + os.sep
+    now = time.time()
     out: list[dict] = []
     for p in files:
         if p.name != "plan.md" and not PLAN_NAME.match(p.name):
             continue  # a README or a note in the plans folder is not a plan
-        raw = _read_contained_plan(p, root_resolved)
-        if raw is None:
+        got = _read_contained(p, root_resolved)
+        if got is None:
             continue
+        raw, mtime = got
         facts = _plan_facts(raw)
+        sp = str(p)
         out.append({
-            "path": str(p.relative_to(root)),
+            "path": sp[len(prefix):] if sp.startswith(prefix) else str(p.relative_to(root)),
             "kind": "design" if p.stem.startswith("design-") else "plan",
             "tier": facts["tier"],
             "issue": facts["issue"],
@@ -427,7 +441,7 @@ def plans(root: Path) -> list[dict]:
             "has_decisions_section": facts["has_decisions_section"],
             "design_contract": facts["design_contract"],
             "waived": facts["waived"],
-            "age_days": int((time.time() - p.stat().st_mtime) // 86400),
+            "age_days": int((now - mtime) // 86400),
         })
     return out
 
