@@ -175,6 +175,36 @@ def test_ending_thread_that_raises_still_exits_75(tmp_path):
     assert r.returncode == 75 and "main went on" not in r.stdout, (r.stdout, r.stderr)
 
 
+def test_ending_thread_that_hangs_still_exits_75(tmp_path):
+    """Round 2 R1, the other half: the latch holder never finishes — the waiting thread
+    gives up after `KILL_TOTAL_S + 10 s` and ends with 75."""
+    r = _script(tmp_path, """
+        import threading, time
+        lane.KILL_TOTAL_S = -9.0   # the waiter's bound: 1 s
+        lane._reap_tree = lambda *a, **k: time.sleep(3600)
+        threading.Thread(target=lane._end, args=("deadline",), daemon=True).start()
+        time.sleep(0.3)
+        lane._check_end()
+        print("main went on")
+    """)
+    assert r.returncode == 75 and "main went on" not in r.stdout, (r.stdout, r.stderr)
+
+
+def test_unwritable_ledger_keeps_the_verdict(tmp_path, monkeypatch, capsys):
+    """Owner rule: a clean-up whose ledger cannot be written still returns the command's
+    own exit, with a warning."""
+    rig = Rig(tmp_path)
+    mod, run = _in_process(rig, monkeypatch, "sh", "-c", "exit 3", FAKESSH_STALL="update-ref -d")
+    monkeypatch.setattr(mod, "CLEANUP_TIMEOUT_S", 1.0)
+
+    def broken(*_a, **_k):
+        raise RuntimeError("ledger broken")
+    monkeypatch.setattr(mod, "_ledger_update", broken)
+    assert run() == 3
+    err = capsys.readouterr().err
+    assert "not the verdict" in err and "ledger broken" in err, err
+
+
 # ------------------------------------------------------------------ T3 kill path
 
 

@@ -1587,7 +1587,10 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
             return _remote_abort(lane, host, problem, settings)
         verified = True  # the host's copy goes once this is settled (kept when the install fails)
         state = report.get("state")
-        _note_host_findings(root, lane, spec, report)
+        try:
+            _note_host_findings(root, lane, spec, report)
+        except Exception as exc:  # noqa: BLE001 — clean-up news never replaces the verdict (owner)
+            print(f"⚠ lane {lane}: the clean-up ledger could not be updated ({exc!r})", file=sys.stderr, flush=True)
         if state == "deadline":
             return _remote_abort(lane, host, f"deadline: {report.get('phase') or '?'} after "
                                  f"{report.get('after', '?')} s", settings)
@@ -1616,7 +1619,11 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
     finally:
         shutil.rmtree(work, ignore_errors=True)
         if verified:
-            _settle_cleanup(root, lane, spec, run_id)
+            try:
+                _settle_cleanup(root, lane, spec, run_id)
+            except Exception as exc:  # noqa: BLE001 — a failed clean-up never voids the verdict (owner)
+                print(f"⚠ lane {lane}: remote {host} clean-up failed ({exc!r}) — not the verdict",
+                      file=sys.stderr, flush=True)
 
 
 def _note_host_findings(root: Path, lane: str, spec: dict, report: dict) -> None:
