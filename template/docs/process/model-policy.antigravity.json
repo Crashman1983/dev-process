@@ -4,6 +4,16 @@
   "tmux_session": "workers",
   "command": "agy -p {prompt} --model {model} --effort {effort} --mode accept-edits",
   "max_workers": 4,
+  "review_timeout_minutes": 30,
+  "grant_grace_minutes": 2,
+  "effort_defaults": {"brainstorm": "medium", "plan": "medium", "execute": "medium", "fix": "medium",
+                      "review": "medium", "plan_review": "medium"},
+  "phases": {
+    "brainstorm": {"runner": "tmux", "command": "agy --settings {settings} -i {prompt} --model {model} --effort {effort} --mode accept-edits"},
+    "plan": {"runner": "tmux", "command": "agy --settings {settings} -i {prompt} --model {model} --effort {effort} --mode accept-edits"},
+    "execute": {"runner": "tmux", "command": "agy --settings {settings} -i {prompt} --model {model} --effort {effort} --mode accept-edits"},
+    "review": {"runner": "detached", "command": "agy -p {prompt} --model {model} --effort {effort}"}
+  },
   "default": {
     "brainstorm": "gemini-4-neon",
     "plan": "gemini-4-neon",
@@ -38,7 +48,7 @@
       "plan": {"model": "gemini-4-carbon", "effort": "high"},
       "execute": "gemini-4-neon",
       "fix": {"model": "gemini-4-carbon", "effort": "high"},
-      "review": {"model": "gemini-4-carbon", "effort": "high"}
+      "review": "gemini-4-neon"
     }
   },
   "classes": {

@@ -5,6 +5,16 @@
   "tmux_session": "workers",
   "command": "agy -p {prompt} --model {model} --effort {effort} --mode accept-edits",
   "max_workers": 4,
+  "review_timeout_minutes": 30,
+  "grant_grace_minutes": 2,
+  "effort_defaults": {"brainstorm": "medium", "plan": "medium", "execute": "medium", "fix": "medium",
+                      "review": "medium", "plan_review": "medium"},
+  "phases": {
+    "brainstorm": {"runner": "tmux", "command": "agy --settings {settings} -i {prompt} --model {model} --effort {effort} --mode accept-edits"},
+    "plan": {"runner": "tmux", "command": "agy --settings {settings} -i {prompt} --model {model} --effort {effort} --mode accept-edits"},
+    "execute": {"runner": "tmux", "command": "agy --settings {settings} -i {prompt} --model {model} --effort {effort} --mode accept-edits"},
+    "review": {"runner": "detached", "command": "agy -p {prompt} --model {model} --effort {effort}"}
+  },
   "default": {
     "plan": "gemini-4-neon",
     "execute": "gemini-4-hydrogen",
@@ -38,7 +48,7 @@
       "plan": {"model": "gemini-4-carbon", "effort": "high"},
       "execute": "gemini-4-neon",
       "fix": {"model": "gemini-4-carbon", "effort": "high"},
-      "review": {"model": "gemini-4-carbon", "effort": "high"},
+      "review": "gemini-4-neon",
       "brainstorm": {"model": "gemini-4-carbon", "effort": "high"}
     }
   },
@@ -50,6 +60,9 @@
       "execute": "gemini-4-neon"
     }
   },
+  "review_routing": {"plan_review": ["codex", "antigravity", "claude"],
+                     "review": ["antigravity", "codex", "claude"],
+                     "plan_review_also": {"from_tier": 3, "harness": "claude"}},
   "review_evidence": {
     "_comment": "Tier 2+ pass evidence thresholds read at the reviewed base by scripts/process/attest_evidence.py (docs/process/verification-independence.md); lay project overrides in docs/process/model-policy.local.json.",
     "cross_model_from_tier": 3,
@@ -123,6 +136,9 @@
       "execute": "claude-opus-5"
     }
   },
+  "review_routing": {"plan_review": ["codex", "antigravity", "claude"],
+                     "review": ["antigravity", "codex", "claude"],
+                     "plan_review_also": {"from_tier": 3, "harness": "claude"}},
   "review_evidence": {
     "_comment": "Tier 2+ pass evidence thresholds read at the reviewed base by scripts/process/attest_evidence.py (docs/process/verification-independence.md); lay project overrides in docs/process/model-policy.local.json.",
     "cross_model_from_tier": 3,
