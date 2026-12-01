@@ -1878,9 +1878,8 @@ def cleanup_findings(root: Path) -> list[dict]:
             sev, what = "low", f"{len(owed)} run clean-up(s) owed"
         else:
             continue
-        out.append({"kind": "lane-cleanup", "severity": sev, "lane": lane, "host": host,
-                    "summary": f"lane {lane} on {host}: {what}",
-                    "hint": f"scripts/process/lane.py doctor --lane {lane}"})
+        out.append({"kind": "lane-cleanup", "severity": sev, "what": f"lane {lane} on {host}",
+                    "because": f"{what} — see `scripts/process/lane.py doctor --lane {lane}`"})
     return out
 
 

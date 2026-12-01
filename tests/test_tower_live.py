@@ -577,6 +577,24 @@ def test_shipped_sources_are_plan_a_producers_and_load(tower):
     assert not [f for f in got if f["kind"] == "local-findings-error"], got
 
 
+def test_tower_shows_lane_cleanup(tower):
+    """v2.118 #497: the lane's clean-up ledger is a finding source; a cleared ledger
+    clears the finding at the next build (ttl 0)."""
+    out, t = tower
+    assert ("lane", "cleanup_findings", 0, 2.0) in t.FINDING_SOURCES
+    subprocess.run(["git", "init", "-q", str(out)], check=True)
+    ledger = out / ".git/process-lanes/remote/vm.cleanup.json"
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text(json.dumps({"host": "h", "remote_root": "/r", "owed": ["a"], "leftovers": [],
+                                  "leftovers_alive": [{"pid": 7}]}))
+    every = t.source_findings(out)
+    got = [f for f in every if f["kind"] == "lane-cleanup"]
+    assert [(f["severity"], f["what"]) for f in got] == [("high", "lane vm on h")], every
+    assert not [f for f in t.source_findings(out) if f["kind"] == "local-findings-error"]
+    ledger.unlink()
+    assert not [f for f in t.source_findings(out) if f["kind"] == "lane-cleanup"]
+
+
 def test_a_tidied_leftover_leaves_the_tower_at_once(tower, monkeypatch):
     """Neon 4: after `tidy --tmp --yes` (it calls `tmp_scan.forget_cache`) the tower
     shows the removed leftover no longer — tidy is another process, so the tower keeps

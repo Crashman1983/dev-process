@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 import pytest
+from test_lane_remote import HOST as HOST_NAME
 from test_lane_remote import PROC, Rig, _lane_mod, _py
 
 # ------------------------------------------------------------------ helpers
@@ -720,3 +721,122 @@ def test_local_lane_drops_inherited_out_vars(tmp_path):
                        cwd=rig.proj, env=rig.env(PROCESS_LANE_OUT="/inherited"), capture_output=True, text=True,
                        timeout=60)
     assert r.returncode == 0 and "[unset]" in r.stdout, (r.stdout, r.stderr)
+
+
+# ------------------------------------------------------------------ T8 clean-up ledger
+
+
+def _ledger(rig):
+    p = rig.proj / ".git/process-lanes/remote/full.cleanup.json"
+    return json.loads(p.read_text()) if p.exists() else None
+
+
+def _lock_own_ref(ref):  # the #3179 shape: a stale ref lock makes `update-ref -d` fail
+    return ('id=$(basename "$PWD"); repo=$(dirname "$(dirname "$PWD")")/repo.git; '
+            f'touch "$repo/refs/lane/$id/{ref}.lock" 2>/dev/null || {{ mkdir -p "$repo/refs/lane/$id" && '
+            f'touch "$repo/refs/lane/$id/{ref}.lock"; }}; echo "$id" > id.txt')
+
+
+@pytest.mark.parametrize("ref", ["head", "base"])
+def test_failed_cleanup_keeps_the_verdict(tmp_path, ref):
+    """`base.lock` too: the check covers every ref of the run (M2.2)."""
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]}, ignore="out/\nid.txt\n")
+    r = rig.run("sh", "-c", _lock_own_ref(ref))
+    assert r.returncode == 0, r.stderr
+    assert "clean-up owed" in r.stderr and "not the verdict" in r.stderr, r.stderr
+    assert len(_ledger(rig)["owed"]) == 1
+
+
+def test_next_run_removes_owed_runs_and_clears_the_ledger(tmp_path):
+    rig = Rig(tmp_path, ignore="out/\nid.txt\n")
+    assert rig.run("sh", "-c", _lock_own_ref("head")).returncode == 0
+    (owed,) = _ledger(rig)["owed"]
+    for lock in (rig.rroot / "repo.git/refs/lane" / owed).glob("*.lock"):
+        lock.unlink()
+    r = rig.run("true")
+    assert r.returncode == 0, r.stderr
+    assert _ledger(rig) is None and owed not in rig.runs_left()
+    assert not [x for x in rig.lane_refs() if owed in x]
+
+
+def test_live_owed_run_stays_owed(tmp_path):
+    import fcntl
+    rig = Rig(tmp_path, ignore="out/\nid.txt\n")
+    assert rig.run("sh", "-c", _lock_own_ref("head")).returncode == 0
+    (owed,) = _ledger(rig)["owed"]
+    ctl = rig.rroot / "runs" / f"{owed}.lane"
+    ctl.mkdir(parents=True, exist_ok=True)
+    with open(ctl / "alive", "a+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        assert rig.run("true").returncode == 0
+    assert _ledger(rig)["owed"] == [owed]
+
+
+def test_cleanup_findings_reads_only_the_ledger_and_grades(tmp_path):
+    rig = Rig(tmp_path)
+    mod = _lane_mod()
+    folder = rig.proj / ".git/process-lanes/remote"
+    folder.mkdir(parents=True)
+    base = {"host": "h", "remote_root": "/r", "owed": [], "leftovers": [], "leftovers_alive": []}
+    (folder / "a.cleanup.json").write_text(json.dumps({**base, "owed": ["x"]}))
+    (folder / "b.cleanup.json").write_text(json.dumps({**base, "leftovers": [{"pid": 1}]}))
+    (folder / "c.cleanup.json").write_text(json.dumps({**base, "leftovers_alive": [{"pid": 1}], "owed": ["y"]}))
+    got = mod.cleanup_findings(rig.proj)
+    assert [(f["what"], f["severity"]) for f in got] == [("lane a on h", "low"), ("lane b on h", "medium"),
+                                                        ("lane c on h", "high")]
+    assert all(f["kind"] == "lane-cleanup" and f["because"] for f in got) and not rig.calls()
+
+
+def test_busy_report_keeps_leftovers(tmp_path, capsys):
+    rig = Rig(tmp_path)
+    mod = _lane_mod()
+    spec = {"host": "h", "remote_root": "/r"}
+    mod._ledger_update(rig.proj, "full", spec, lambda rec: rec["leftovers"].append({"pid": 5}))
+    mod._note_host_findings(rig.proj, "full", spec, {"state": "busy", "id": "x"})
+    assert _ledger(rig)["leftovers"] == [{"pid": 5}]
+    mod._note_host_findings(rig.proj, "full", spec, {"state": "ran", "id": "x", "leftovers_alive": []})
+    assert _ledger(rig) is None
+
+
+def test_concurrent_runs_merge_owed_ids(tmp_path):
+    import threading
+    rig = Rig(tmp_path)
+    mod = _lane_mod()
+    spec = {"host": "h", "remote_root": "/r"}
+
+    def add(i):
+        def change(rec):
+            seen = list(rec["owed"])
+            time.sleep(0.05)  # a lost update without the lock
+            rec["owed"] = [*seen, f"{i:012x}-20261201000000-{i}"]
+        mod._ledger_update(rig.proj, "full", spec, change)
+
+    threads = [threading.Thread(target=add, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(_ledger(rig)["owed"]) == 8
+
+
+def test_owed_is_capped_and_sent_in_slices(tmp_path):
+    rig = Rig(tmp_path)
+    mod = _lane_mod()
+    spec = {"host": HOST_NAME, "remote_root": str(rig.rroot)}
+    ids = [f"{i:012x}-20261201000000-{i}" for i in range(3000)]
+    mod._ledger_update(rig.proj, "full", spec, lambda rec: rec["owed"].extend(ids))
+    assert len(_ledger(rig)["owed"]) == mod.OWED_KEEP_MAX
+    assert len(mod._owed_to_send(rig.proj, "full", spec)) == mod.OWED_SEND_MAX
+    r = rig.run("true")
+    assert r.returncode == 0, r.stderr
+    assert len(_ledger(rig)["owed"]) == mod.OWED_KEEP_MAX - mod.OWED_SEND_MAX  # already gone: drained
+
+
+def test_host_refuses_malformed_owed_ids_and_reports_gone_ones(tmp_path):
+    mod = _lane_mod()
+    rroot = tmp_path / "root"
+    subprocess.run(["git", "init", "-q", "--bare", str(rroot / "repo.git")], check=True)
+    (rroot / "runs").mkdir()
+    gone = "0123456789ab-20261201000000-1"
+    assert mod._host_clean_owed(rroot, ["../repo.git", "..", "x/../../repo.git", gone]) == [gone]
+    assert (rroot / "repo.git/HEAD").is_file()
