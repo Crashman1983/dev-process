@@ -126,7 +126,8 @@ def test_canonical_process_docs_own_their_contracts(render_ro):
 
     # v2.117 (#490, #493): the healing contract and "Temp space" have their owner here
     for token in ("## Temp space", "mktemp -d", "tidy.py --tmp", "### Healing a red run", "RETRY_MAX_IDS",
-                  "test_workers", "process-flakes.jsonl", "retried"):
+                  "test_workers", "process-flakes.jsonl", "retried", '"narrow": true', "PROCESS_HEAL_NARROW",
+                  "PROCESS_HEAL_STAGE", "pytest_heal", "post-steps do not read what its"):
         assert token in testing, token
     for token in ('"unit"', "memory-host", "memory-exit"):
         assert token in train, token

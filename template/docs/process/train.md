@@ -309,11 +309,13 @@ red and undefined rows. With `test_workers` configured every suite run exports
 `PROCESS_TEST_WORKERS`, halved after a memory abort.
 
 **A red suite, healed:** `retry_plan` (`scripts/process/flakes.py`) answers
-`"unit"` when every red stage is healable (testing.md, "Healing a red run"):
-the train re-runs each red stage once through its `retry` target on the same
-tree and counts the round green only on positive evidence; the certificate
-carries `retried`. Without healable units the train keeps `"failed"`
-(`--retry`) or `"full"` (a rebuild) as before.
+`"unit"` when the narrowed re-run may run (testing.md, "Healing a red run"):
+the train runs the suite once more on the same tree with each failed pytest
+session narrowed to its failed tests, and counts the round green (`flaky`) only
+on the tool's proof; the certificate carries `retried`. A retried test that
+fails again is a deterministic red — no `--retry`, the search starts. Any other
+rejection puts the first run's stage markers back and takes `"failed"`
+(`--retry`) or `"full"` (a rebuild), as without opted-in units.
 
 **Full disk guard:** the train and `dispatch.py start` check worktree and temp
 disks against `PROCESS_DISK_FLOOR_GB` (default `2` GiB free; `0` disables) and

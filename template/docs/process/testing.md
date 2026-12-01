@@ -340,7 +340,8 @@ any project skipping stages via `merge_scope` must also run an unattended
 daily full suite across all stacks on the integration branch). Optional
 `"red_ids": [{"stage": "…", "rootdir": "…", "lastfailed": "…"}]` lets
 `train-phases` classify red rounds from pytest's `lastfailed` cache without
-changing what runs. An entry with `junit` makes its unit healable (below).
+changing what runs. An entry with `"narrow": true` opts its unit into the
+narrowed re-run (below).
 
 ### Healing a red run
 
@@ -349,30 +350,51 @@ One retry rule for every run that certifies (`scripts/process/flakes.py`,
 and `test_select` steps. A green re-run of what failed, on the same tree,
 certifies that tree — also for the merge.
 
-- **The unit, not the ids, runs again.** A healable `red_ids` entry names one
-  unit — `"stage"` (a merge-suite stage) or `"stack"` (a `test_select` step) —
-  and its JUnit report: `{"stage": "unit", "junit": "reports/unit.xml",
-  "retry": ["make", "stage-unit"], "lane": "full"}`. `retry` is the stage's
-  own target: it writes its own `<stage>.time` and makes its own lane call, as
-  in the full run. A stack entry has no `retry` (the step's own argv runs
-  again). `junit` is worktree-relative and ignored by git. Any JUnit writer
-  works: pytest, jest, vitest, gotestsum, cargo-nextest, gradle, ctest.
-- **When it may run again.** Every red unit has such an entry; its first report
-  is fresh, names its failed tests and has no error outside a testcase; the
-  failed tests over the whole run are at most `RETRY_MAX_IDS` (5); the tree,
-  the lane host (`lane_suffix`) and the markers of this attempt are unchanged.
+- **Opt in per unit.** `{"stage": "test-boundary", "narrow": true}` in
+  `red_ids` (a merge-suite stage), or `{"stack": "backend", "narrow": true}`
+  (a `test_select` step); optional `"lane"`, the lane the unit runs on. With
+  the entry the project states: **this stage's post-steps do not read what its
+  tests produced** (goldens, `git diff --exit-code`, leak, duration or warning
+  checks). A stage whose post-steps do sets no `narrow`, or skips those steps
+  when `PROCESS_HEAL_NARROW` is set.
+- **The whole command runs once more, pytest narrowed.** Every certifying
+  run loads the `pytest_heal` plugin (`scripts/process/heal_plugin/`: appended
+  to `PYTEST_PLUGINS`, its folder first on `PYTHONPATH`). Each top-level pytest
+  session writes a sidecar to `<git-dir>/merge-suite/heal-<attempt>/first/`.
+  On a red run the same command runs again with `PROCESS_HEAL_NARROW=1`: each
+  pytest session that may narrow keeps only its failed tests (a green one keeps
+  none and exits 0); everything else — other sessions, non-pytest steps, the
+  recipe's own checks, stages the first run never reached — runs whole.
+- **When a session may narrow** (the tool's proof, no project assertion): it
+  belongs to an opted-in stage (`PROCESS_HEAL_STAGE=<stage>` in the stage's
+  recipe, or else one stage window that overlaps no other), its command is
+  unique in the run, every item reported, nothing stopped early (`-x`,
+  `pytest.exit`, a crashed worker, a collection error), only test calls failed
+  (no setup or teardown error), no plugin outside pytest, xdist and pytest-cov
+  has a `sessionfinish`/`terminal_summary` hook, the failure count is its failed
+  tests (a coverage threshold is not), the parameters print stably, and no
+  failed test was healed in the last 14 days. The failed tests over the run are
+  at most `RETRY_MAX_IDS` (5); the tree, the lane host and `make -n` unchanged.
   Otherwise the run stays red as before (the train keeps `--retry` or a full
   rebuild).
-- **When the re-run counts as green.** Its exit is 0, the stage's own marker
-  comes back fresh and green, and its fresh report holds at least as many
-  testcases with every first-run failure passing. `retry: ["true"]` heals
-  nothing. A remote unit's re-run must show the same lane, host and
-  fingerprint in `lane.py`'s summary line.
+- **When the re-run counts as green.** Exit 0; every session reappears with
+  the same command and ran exactly what it was asked; each retried test passed
+  setup, call and teardown with the same parameters; every stage has a fresh
+  green marker; the tree is unchanged; a remote unit shows the same lane, host
+  and fingerprint in `lane.py`'s summary line in both runs. A retried test that
+  fails again is a deterministic red (the train blames without `--retry`); any
+  other rejection puts the first run's markers back and falls back as before.
+- **A recipe that hides the plugin** (its own `PYTHONPATH`): pytest stops with
+  `Error importing plugin "pytest_heal"`; the run repeats once without the
+  plugin, and for 30 days the plugin is not loaded in this repository
+  (`<git-common-dir>/process-heal-unloadable`) — it never narrows, and is never
+  red because of the plugin.
 - **What it leaves.** The certificate carries `retried` (the ids) and
   `first_log` (the first run's tail); each id lands in
-  `<git-common-dir>/process-flakes.jsonl` and is printed with "flaky — a
-  defect". Three heals of one test in 14 days are a `flaky` finding on the
-  tower. Healing does not make a flaky test acceptable (Suite discipline).
+  `<git-common-dir>/process-flakes.jsonl` (`"narrowed": true`) and is printed
+  with "flaky — a defect". Three heals of one test in 14 days are a `flaky`
+  finding on the tower. Healing does not make a flaky test acceptable (Suite
+  discipline).
 - **The environment first.** A run killed for memory (exit 137, `Killed`, a
   rise of the host's `oom_kill`), refused by its lane (75) or marked aborted
   (`PROCESS_SUITE_ABORT`) measured nothing: no test is blamed. `finish` and
