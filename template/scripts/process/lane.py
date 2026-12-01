@@ -450,7 +450,8 @@ FETCH_TIMEOUT_S = 300.0
 CHECK_TIMEOUT_S = 120.0
 SETUP_TIMEOUT_S = 1800.0
 PRUNE_AGE_S = 24 * 3600.0
-PROFILE_KEYS = ("require", "tools", "match_local", "setup")
+PROFILE_KEYS = ("require", "tools", "match_local", "setup", "runner", "host_env")
+PROFILE_CONTRACT = 2  # v2.118 #497: `runner`, `host_env`, probes under the allowlist
 
 
 def remote_spec(settings: dict, lane: str) -> dict | None:
@@ -463,7 +464,9 @@ def remote_spec(settings: dict, lane: str) -> dict | None:
 def profile(spec: dict) -> str:
     """sha256 of the lane's host profile texts — `certificate.lane_suffix` computes the
     same from the same `_lanes` output (plan A1)."""
-    body = json.dumps({k: list(spec.get(k) or []) for k in PROFILE_KEYS}, sort_keys=True)
+    # by type (v2.118 round 1 B4): `host_env` is a mapping — its values name the host's tools
+    keys = {k: (dict(spec.get(k) or {}) if k == "host_env" else list(spec.get(k) or [])) for k in PROFILE_KEYS}
+    body = json.dumps({**keys, "contract": PROFILE_CONTRACT}, sort_keys=True)
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
