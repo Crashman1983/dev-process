@@ -78,10 +78,14 @@ _FAILED_KINDS = frozenset({
     "failed", "dead-worker", "session-defect", "codex-handoff-failed", "handover-failed",
 })
 _STALE_KINDS = frozenset({"stale", "stale-worker"})
+# findings whose text quotes the worker's screen — log content, kept behind the token
+_SCREEN_KINDS = frozenset({"permission-prompt", "prompt", "question-unrouted"})
+LEFTOVER_HOURS = 6
 
 _URGENCY = {
     "prompt": 0,
     "failed": 1,
+    "ended": 1,
     "blocked": 2,
     "stale": 3,
     "running": 4,
@@ -352,8 +356,12 @@ def _extract_tasks_from_file(wroot_resolved: Path, rel: str) -> list[dict[str, A
 
 
 def _worktree_plans_and_tasks(
-    wt_path: Path, branch: str | None,
+    wt_path: Path, branch: str | None, changed: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int | None]:
+    """The worktree's own plans and their tasks. The `_scope` rule decides
+    first; only when it resolves neither an issue nor a spec leaf do the plans
+    the branch itself changes count (`changed`, `tower.describe_worktree`'s
+    `plans_changed`, v2.117 #492)."""
     if not branch or branch in ("detached", "?") or not wt_path.is_dir():
         return [], [], None
     wroot_resolved = wt_path.resolve()
@@ -383,7 +391,12 @@ def _worktree_plans_and_tasks(
     scope, spec_leaf = _scope(None, branch, spec_issues)
     scope_issue = scope["issue"]
     if scope_issue is None and spec_leaf is None:
-        return [], [], None
+        if not changed:
+            return [], [], None
+        own = {Path(str(c).replace("\\", "/")).as_posix() for c in changed}
+        plans = [p for p in _tower.plans(wt_path)
+                 if Path(str(p.get("path") or "").replace("\\", "/")).as_posix() in own]
+        return (*_plan_tasks(wroot_resolved, plans), None) if plans else ([], [], None)
     plans = []
     for p in _tower.plans(wt_path):
         rel = Path(str(p.get("path") or "").replace("\\", "/"))
@@ -398,6 +411,12 @@ def _worktree_plans_and_tasks(
             owned = False
         if owned:
             plans.append(p)
+    plans, tasks = _plan_tasks(wroot_resolved, plans)
+    return plans, tasks, scope_issue
+
+
+def _plan_tasks(wroot_resolved: Path, plans: list[dict[str, Any]],
+                ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     tasks: list[dict[str, Any]] = []
     seen_files: set[str] = set()
     for p in plans:
@@ -419,7 +438,7 @@ def _worktree_plans_and_tasks(
                 break
         if len(tasks) >= MAX_TASKS_PER_ITEM:
             break
-    return plans, tasks, scope_issue
+    return plans, tasks
 
 
 def _issue_int(value: object) -> int | None:
@@ -434,6 +453,9 @@ def _issue_int(value: object) -> int | None:
 
 
 def _finding_matches_branch(finding: dict[str, Any], branch: str) -> bool:
+    owner = finding.get("branch")
+    if isinstance(owner, str) and owner:
+        return owner == branch  # the field decides; the text is only the fallback
     what = str(finding.get("what") or "").strip()
     if not what or not branch:
         return False
@@ -464,14 +486,111 @@ def _report_note(rec: dict[str, Any] | None) -> str:
     return ""
 
 
+def _epoch_of(rec: dict[str, Any] | None, key: str = "epoch") -> int | None:
+    val = (rec or {}).get(key)
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0:
+        return None
+    return int(val)
+
+
+def _ago(rec: dict[str, Any] | None) -> str:
+    mins = (rec or {}).get("minutes_ago")
+    return f" {mins} min ago" if isinstance(mins, int) and not isinstance(mins, bool) else ""
+
+
 def _derive_status(session: dict[str, Any] | None, report: dict[str, Any] | None,
                    branch_findings: list[dict[str, Any]], hold: dict[str, Any] | None,
-                   *, redact_screen: bool = False) -> tuple[str, str]:
-    if session and session.get("prompt"):
-        msg = "Waiting at prompt (unlock to view details)" if redact_screen else str(session["prompt"])
-        return "prompt", msg
-    rep_state = (report or {}).get("state") or (session or {}).get("report_state")
+                   *, redact_screen: bool = False,
+                   procs: list[dict[str, Any]] | None = None) -> tuple[str, str]:
+    """One rule (v2.117, #492): the newer word wins against the session start.
+
+    Only the start of the current dispatched session (`started`) outranks a
+    report or a hold; a busy process lifts `idle` to `running` on a row
+    without a record and nothing else. `session` is the `tower.sessions()`
+    entry (present exactly when the row has a record), `report` the branch's
+    latest report of any run, `hold` its effective train hold. Screen text
+    reaches the note only when `redact_screen` is false."""
+    sess = session or {}
+    alive = bool(sess.get("alive"))
+    remote = sess.get("state") == "remote"
+    started = _epoch_of(sess, "started")
+    rep_state = (report or {}).get("state")
     rep_msg = _report_note(report)
+
+    def newer(rec: dict[str, Any] | None) -> bool:
+        # an unknown time is read as newer: the waiting side, never `running`
+        e = _epoch_of(rec)
+        return started is None or e is None or e >= started
+
+    # 1. a permission prompt — only while the run is alive and local
+    if alive and not remote and sess.get("prompt"):
+        target = sess.get("prompt_target")
+        mins = sess.get("prompt_minutes")
+        msg = "needs permission" + (f": {target}" if target else "")
+        msg += f" for {mins} min" if isinstance(mins, int) and not isinstance(mins, bool) else ""
+        if redact_screen:
+            return "prompt", msg + " (unlock to view the prompt)"
+        return "prompt", f"{msg} — {sess['prompt']}"
+    # 2. untimed defects of the current record
+    defect = next((f for f in branch_findings
+                   if f.get("kind") in _FAILED_KINDS - {"failed", "dead-worker"}), None)
+    if defect is not None:
+        return "failed", str(defect.get("because") or defect.get("what") or "Worker failed")
+
+    if session is not None:
+        # the current run's own word (`dispatch.session_report`), or the branch's
+        # latest report when it is not older than the run
+        cur = sess.get("report_state")
+        cur_note = str(sess.get("report_note") or "")
+        if not cur and report is not None and newer(report):
+            cur, cur_note = rep_state, rep_msg
+        history = ""
+        if report is not None and rep_state and not newer(report):
+            history = f"last report: {rep_state}{_ago(report)}, previous run" + (f" — {rep_msg}" if rep_msg else "")
+        if alive or remote:
+            # 3. a word newer than the session start
+            if cur in ("failed", "blocked"):
+                return cur, cur_note or ("Worker reported failed" if cur == "failed" else "Blocked — awaiting decision")
+            if hold and newer(hold):
+                return "blocked", _report_note(hold) or "Held by merge train"
+            # 4. the live session runs; older words are history
+            if remote:
+                base = str(sess.get("where") or "Running remotely")
+            elif redact_screen:
+                base = "Running (unlock to view live output)"
+            else:
+                base = str(sess.get("last_output") or "")
+            earlier = [h for h in (history and f"earlier: {history}",
+                                   hold and "earlier: held by merge train") if h]
+            stale = next((f for f in branch_findings if f.get("kind") in _STALE_KINDS), None)
+            if stale is not None:
+                earlier.append(f"quiet: {stale.get('because') or 'no output'}")
+            return "running", " · ".join([base, *earlier]) if earlier else base
+        # 5. no live session
+        if cur == "failed":
+            return "failed", cur_note or "Worker reported failed"
+        state = sess.get("state")
+        gone = state in ("dead", "gone") or (state == "unknown" and sess.get("outcome") == "unknown")
+        terminal = cur in ("done", "failed", "review-pass", "pushed", "idle")
+        if gone and not terminal and sess.get("phase_over") is not True:
+            why = "ended without a report" if not cur else f"ended after reporting {cur}"
+            return "ended", why + (f" · {history}" if history else "")
+        if cur == "blocked":
+            return "blocked", cur_note or "Blocked — awaiting decision"
+        if hold:
+            return "blocked", _report_note(hold) or "Held by merge train"
+        stale = next((f for f in branch_findings if f.get("kind") in _STALE_KINDS), None)
+        if stale is not None:
+            return "stale", str(stale.get("because") or "Worker appears stale")
+        if cur == "review-pass":
+            return "review-pass", cur_note or "Review passed"
+        if state == "unknown" and not gone:
+            return "idle", "liveness unknown (tmux unavailable)"
+        if cur == "done":
+            return "idle", "done" + (f" — {cur_note}" if cur_note else "")
+        return "idle", cur_note or history
+
+    # no record: the branch's latest word, findings, then processes
     if rep_state == "failed":
         return "failed", rep_msg or "Worker reported failed"
     failed_finding = next((f for f in branch_findings if f.get("kind") in _FAILED_KINDS), None)
@@ -484,15 +603,64 @@ def _derive_status(session: dict[str, Any] | None, report: dict[str, Any] | None
     stale_finding = next((f for f in branch_findings if f.get("kind") in _STALE_KINDS), None)
     if stale_finding is not None:
         return "stale", str(stale_finding.get("because") or "Worker appears stale")
-    if session and session.get("alive"):
-        if redact_screen:
-            return "running", "Running (unlock to view live output)"
-        return "running", str(session.get("last_output") or "")
     if rep_state == "review-pass":
         return "review-pass", rep_msg or "Review passed"
-    if session and session.get("state") == "remote":
-        return "running", str(session.get("where") or "Running remotely")
+    busy = [p.get("label") for p in (procs or []) if p.get("busy") and p.get("label")]
+    if busy:
+        return "running", "busy: " + ", ".join(dict.fromkeys(str(b) for b in busy))
     return "idle", rep_msg
+
+
+_STEWARD_KINDS = ("question", "waiting-for-input", "question-unrouted")
+
+
+def _waits_on(status: str, note: str, findings: list[dict[str, Any]], hold: dict[str, Any] | None,
+              questions: list[dict[str, Any]]) -> tuple[str | None, str]:
+    """Who the row waits on, highest first (R1 B5): `permission`, `steward`,
+    `train`, None — with the text that says why. `findings` are the row's
+    findings as the viewer may see them (already redacted)."""
+    if status == "prompt":
+        return "permission", note
+    if status in ("failed", "ended", "blocked"):
+        return "steward", note
+    if questions:
+        q = questions[0]
+        return "steward", f"DECISION NEEDED: {q.get('question') or ''}".strip()
+    for kind in _STEWARD_KINDS:
+        f = next((f for f in findings if f.get("kind") == kind), None)
+        if f is not None:
+            return "steward", str(f.get("what") or f.get("because") or kind)
+    if hold:
+        return "train", _report_note(hold) or "held by merge train"
+    if status == "review-pass":
+        return "train", note or "review passed — waits for the train"
+    return None, ""
+
+
+def _last_sign_minutes(wt: dict[str, Any], rep: dict[str, Any] | None) -> int | None:
+    """Minutes since the newest sign of the row: commit or report. None when
+    neither is known — an unknown age is never a leftover."""
+    signs = [v for v in (wt.get("minutes_since_commit"), (rep or {}).get("minutes_ago"))
+             if isinstance(v, int) and not isinstance(v, bool)]
+    return min(signs) if signs else None
+
+
+def _redact_finding(f: dict[str, Any], redact_screen: bool) -> dict[str, Any]:
+    if redact_screen and f.get("kind") in _SCREEN_KINDS:
+        return {**f, "what": f"{f.get('branch') or 'a worker'}: worker screen output redacted "
+                            "(unlock to view details)"}
+    return f
+
+
+def _scrub(text: str, wt_paths: list[str]) -> str:
+    """A worktree's absolute path shows as `<wt>`, `$HOME` as `~` (R1 B1)."""
+    for p in sorted(wt_paths, key=len, reverse=True):
+        if p and p in text:
+            text = text.replace(p, "<wt>")
+    home = os.path.expanduser("~")
+    if home and home != "/" and home in text:
+        text = text.replace(home, "~")
+    return text
 
 
 def _sanitize_tower_table(table: dict[str, Any], *, redact_screen: bool = False) -> dict[str, Any]:
@@ -510,12 +678,19 @@ def _sanitize_tower_table(table: dict[str, Any], *, redact_screen: bool = False)
     for f in (table.get("findings") or []):
         kind = f.get("kind")
         what = f.get("what")
-        if redact_screen and kind in ("permission-prompt", "prompt", "question-unrouted"):
+        if redact_screen and kind in _SCREEN_KINDS:
             what = "Worker screen output redacted (unlock to view details)"
-        findings.append({
-            "kind": kind, "severity": f.get("severity"),
-            "what": what, "because": f.get("because"),
-        })
+        item = {"kind": kind, "severity": f.get("severity"), "what": what, "because": f.get("because")}
+        # structured hook fields (v2.117): visible to every viewer
+        if isinstance(f.get("branch"), str):
+            item["branch"] = f["branch"]
+        if isinstance(f.get("source"), str):
+            item["source"] = f["source"]
+        if isinstance(f.get("age_seconds"), (int, float)) and not isinstance(f.get("age_seconds"), bool):
+            item["age_seconds"] = int(f["age_seconds"])
+        if isinstance(f.get("paths"), list):
+            item["paths"] = [str(p)[:300] for p in f["paths"][:20]]
+        findings.append(item)
     questions = [
         {"plan": q.get("plan"), "branch": q.get("branch"), "issue": q.get("issue"),
          "date": q.get("date"), "who": q.get("who"), "question": q.get("question"),
@@ -610,32 +785,52 @@ def _extract_remote_preserve(table: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def build_table(root: Path, *, remote: bool = False, slow: bool = True) -> dict[str, Any]:
+    """The tower table both views are made from (one build, two views)."""
+    stale_m = _tower.resolve_stale_minutes(root)
+    prompt_m = _tower.resolve_prompt_minutes(root)
+    if slow:
+        return _tower.build(root, stale_minutes=stale_m, prompt_minutes=prompt_m, remote=remote)
+    return _tower.build(root, stale_minutes=stale_m, prompt_minutes=prompt_m, remote=remote, slow=False)
+
+
+def _row_processes(procs: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    return [{"label": str(p.get("label") or "?")[:80], "unit": bool(p.get("unit")), "busy": bool(p.get("busy"))}
+            for p in (procs or [])][:12]
+
+
 def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
                    auth_all: bool = False, needs_token: bool = True,
                    is_loopback: bool = True, redact_screen: bool = False,
                    preserved_remote: dict[str, Any] | None = None,
-                   remote_out: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Assemble sanitized JSON state for GET /api/state from tower.py + dispatch.py."""
-    stale_m = _tower.resolve_stale_minutes(root)
-    prompt_m = _tower.resolve_prompt_minutes(root)
-    table = _tower.build(root, stale_minutes=stale_m, prompt_minutes=prompt_m, remote=remote)
-    if remote:
-        if remote_out is not None:
-            remote_out.clear()
-            remote_out.update(_extract_remote_preserve(table))
-    elif preserved_remote:
-        _apply_remote_preserve(table, preserved_remote)
+                   remote_out: dict[str, Any] | None = None,
+                   table: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Assemble sanitized JSON state for GET /api/state from tower.py + dispatch.py.
+
+    With `table`, the view is made from that prebuilt table (the server builds
+    once and makes both views); without it, the table is built here."""
+    if table is None:
+        table = build_table(root, remote=remote)
+        if remote:
+            if remote_out is not None:
+                remote_out.clear()
+                remote_out.update(_extract_remote_preserve(table))
+        elif preserved_remote:
+            _apply_remote_preserve(table, preserved_remote)
 
     queue = _dispatch.queue_load(root, read_only=True)
     raw_records = {r["branch"]: r for r in _dispatch.records(root) if isinstance(r.get("branch"), str)}
 
     integration_ref = table.get("integration_ref") or ""
     integration_branch = integration_ref.removeprefix("origin/") if integration_ref else ""
+    wt_paths = [str(w.get("path")) for w in (table.get("worktrees") or []) if w.get("path")] + [str(root)]
 
     sessions_by_branch: dict[str, dict[str, Any]] = {}
     for s in table.get("sessions") or []:
         b = s.get("branch")
         if isinstance(b, str) and b:
+            if redact_screen:  # screen text never reaches a locked view, by construction
+                s = {**s, "last_output": "", "prompt": "redacted" if s.get("prompt") else None}
             sessions_by_branch[b] = s
 
     # tower.py / report.py key reports and holds by `worker` (newest-first); preserve newest via setdefault
@@ -651,10 +846,86 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
         if isinstance(b, str) and b:
             holds_by_branch.setdefault(b, h)
 
-    all_findings = list(table.get("findings") or [])
+    all_findings = [_redact_finding(f, redact_screen) for f in (table.get("findings") or [])]
+    all_questions = list(table.get("questions") or [])
+    matched: set[int] = set()
     items: list[dict[str, Any]] = []
     seen_branches: set[str] = set()
     detached_idx = 0
+
+    def row(*, key: str, branch: str, is_detached: bool, wt: dict[str, Any], sess: dict[str, Any] | None,
+            wt_plans: list[dict[str, Any]], tasks: list[dict[str, Any]], scope_issue: int | None,
+            ) -> dict[str, Any] | None:
+        rep = None if is_detached else reports_by_branch.get(branch)
+        hold = None if is_detached else holds_by_branch.get(branch)
+        raw_rec = None if is_detached else raw_records.get(branch)
+        procs = wt.get("processes") or []
+        b_idx = [] if is_detached else [i for i, f in enumerate(all_findings) if _finding_matches_branch(f, branch)]
+        b_findings = [all_findings[i] for i in b_idx]
+        status, note = _derive_status(sess, rep, b_findings, hold, redact_screen=redact_screen, procs=procs)
+        busy = any(p.get("busy") for p in procs)
+        # Omit the integration branch unless it holds a session, plan, non-done report or busy process
+        if (not is_detached and integration_branch and branch == integration_branch
+                and sess is None and not wt_plans and not busy
+                and (rep is None or rep.get("state") in ("done", "idle"))):
+            return None
+        matched.update(b_idx)
+        plan_paths = [p["path"] for p in wt_plans if p.get("path")]
+        own_qs = [q for q in all_questions if q.get("plan") in plan_paths
+                  and q.get("branch") in (None, branch) and not q.get("remote")]
+        waits_on, waits_text = _waits_on(status, note, b_findings, hold, own_qs)
+        first_plan = wt_plans[0] if wt_plans else {}
+        issue = (_issue_int((sess or {}).get("issue"))
+                 or (scope_issue if wt_plans else None)
+                 or _issue_int(first_plan.get("issue"))
+                 or _issue_int((rep or {}).get("issue")))
+        is_worker = sess is not None or raw_rec is not None or status in {
+            "prompt", "failed", "blocked", "review-pass", "running", "stale", "ended"}
+        quiet = _last_sign_minutes(wt, rep)
+        leftover = (not is_worker and status == "idle" and not busy and quiet is not None
+                    and quiet >= LEFTOVER_HOURS * 60
+                    and not any(f.get("severity") in ("high", "medium") for f in b_findings))
+        group = "worker" if is_worker else "leftover" if leftover else "worktree"
+        section = ("waiting" if waits_on else "working" if status == "running"
+                   else "leftover" if leftover else "idle")
+        return {
+            "key": key,
+            "group": group,
+            "section": section,
+            "branch": branch,
+            "detached": is_detached,
+            "issue": issue,
+            "tier": first_plan.get("tier"),
+            "phase": (sess or {}).get("phase") or (rep or {}).get("phase") or "",
+            "model": (sess or {}).get("model") or "",
+            "status": status,
+            "urgency": _URGENCY.get(status, 6),
+            "note": _scrub(note, wt_paths)[:400],
+            "waits_on": waits_on,
+            "waits_on_text": _scrub(waits_text, wt_paths)[:400],
+            "train": bool(hold),
+            "quiet_minutes": (sess or {}).get("minutes_since_output") if sess else None,
+            "prompt_target": _scrub(str((sess or {}).get("prompt_target") or ""), wt_paths)[:400] or None,
+            "processes": _row_processes(procs),
+            "ahead": wt.get("ahead"),
+            "behind": wt.get("behind"),
+            "dirty": bool(wt.get("dirty")),
+            "minutes_since_commit": wt.get("minutes_since_commit") if wt else (sess or {}).get("minutes_since_output"),
+            "session_alive": bool((sess or {}).get("alive")),
+            "session_state": (sess or {}).get("state"),
+            "has_record": raw_rec is not None,
+            "can_say": bool(raw_rec and raw_rec.get("tmux_window") and (sess or {}).get("alive")),
+            "can_stop": raw_rec is not None,
+            "can_handoff": bool(raw_rec and raw_rec.get("harness") == "codex" and raw_rec.get("phase") == "review"),
+            "tasks": tasks,
+            "tasks_done": sum(1 for t in tasks if t["done"]),
+            "tasks_total": len(tasks),
+            "plan_paths": plan_paths,
+            "questions": [{"plan": q.get("plan"), "date": q.get("date"), "who": q.get("who"),
+                           "question": q.get("question")} for q in own_qs],
+            "findings": [{"kind": f.get("kind"), "severity": f.get("severity"),
+                          "because": f.get("because")} for f in b_findings],
+        }
 
     for wt in table.get("worktrees") or []:
         raw_branch = wt.get("branch") or ""
@@ -667,111 +938,33 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
             branch = raw_branch
             key = branch
             seen_branches.add(branch)
-
         sess = None if is_detached else sessions_by_branch.get(branch)
-        rep = None if is_detached else reports_by_branch.get(branch)
-        hold = None if is_detached else holds_by_branch.get(branch)
-        raw_rec = None if is_detached else raw_records.get(branch)
-
         wt_path = Path(wt["path"]) if wt.get("path") and not wt.get("missing") else None
         wt_plans, tasks, scope_issue = (
-            _worktree_plans_and_tasks(wt_path, None if is_detached else branch)
+            _worktree_plans_and_tasks(wt_path, None if is_detached else branch, wt.get("plans_changed"))
             if wt_path else ([], [], None)
         )
-
-        # Omit the integration branch unless it actively holds a session, plan, or non-done report
-        if (not is_detached and integration_branch and branch == integration_branch
-                and sess is None and not wt_plans
-                and (rep is None or rep.get("state") in ("done", "idle"))):
-            continue
-
-        b_findings = [] if is_detached else [f for f in all_findings if _finding_matches_branch(f, branch)]
-        status, note = _derive_status(sess, rep, b_findings, hold, redact_screen=redact_screen)
-        first_plan = wt_plans[0] if wt_plans else {}
-        issue = (_issue_int((sess or {}).get("issue"))
-                 or (scope_issue if wt_plans else None)
-                 or _issue_int(first_plan.get("issue"))
-                 or _issue_int((rep or {}).get("issue")))
-        tier = first_plan.get("tier")
-        phase = (sess or {}).get("phase") or (rep or {}).get("phase") or ""
-        model = (sess or {}).get("model") or ""
-        can_handoff = bool(raw_rec and raw_rec.get("harness") == "codex" and raw_rec.get("phase") == "review")
-        can_say = bool(raw_rec and raw_rec.get("tmux_window") and (sess or {}).get("alive"))
-        can_stop = raw_rec is not None
-
-        items.append({
-            "key": key,
-            "group": "worker" if (sess is not None or raw_rec is not None or status in {
-                "prompt", "failed", "blocked", "review-pass", "running", "stale"
-            }) else "worktree",
-            "branch": branch,
-            "detached": is_detached,
-            "issue": issue,
-            "tier": tier,
-            "phase": phase,
-            "model": model,
-            "status": status,
-            "urgency": _URGENCY.get(status, 6),
-            "note": note[:400],
-            "ahead": wt.get("ahead"),
-            "behind": wt.get("behind"),
-            "dirty": bool(wt.get("dirty")),
-            "minutes_since_commit": wt.get("minutes_since_commit"),
-            "session_alive": bool((sess or {}).get("alive")),
-            "session_state": (sess or {}).get("state"),
-            "has_record": raw_rec is not None,
-            "can_say": can_say,
-            "can_stop": can_stop,
-            "can_handoff": can_handoff,
-            "tasks": tasks,
-            "tasks_done": sum(1 for t in tasks if t["done"]),
-            "tasks_total": len(tasks),
-            "plan_paths": [p["path"] for p in wt_plans if p.get("path")],
-            "findings": [{"kind": f.get("kind"), "severity": f.get("severity"),
-                          "because": f.get("because")} for f in b_findings],
-        })
+        it = row(key=key, branch=branch, is_detached=is_detached, wt=wt, sess=sess,
+                 wt_plans=wt_plans, tasks=tasks, scope_issue=scope_issue)
+        if it is not None:
+            items.append(it)
 
     # Include remote or non-worktree dispatched sessions
     for branch, sess in sessions_by_branch.items():
         if branch in seen_branches:
             continue
-        rep = reports_by_branch.get(branch)
-        hold = holds_by_branch.get(branch)
-        raw_rec = raw_records.get(branch)
-        b_findings = [f for f in all_findings if _finding_matches_branch(f, branch)]
-        status, note = _derive_status(sess, rep, b_findings, hold, redact_screen=redact_screen)
-        items.append({
-            "key": branch,
-            "group": "worker",
-            "branch": branch,
-            "detached": False,
-            "issue": _issue_int(sess.get("issue")) or _issue_int((rep or {}).get("issue")),
-            "tier": None,
-            "phase": sess.get("phase") or "",
-            "model": sess.get("model") or "",
-            "status": status,
-            "urgency": _URGENCY.get(status, 6),
-            "note": note[:400],
-            "ahead": None,
-            "behind": None,
-            "dirty": False,
-            "minutes_since_commit": sess.get("minutes_since_output"),
-            "session_alive": bool(sess.get("alive")),
-            "session_state": sess.get("state"),
-            "has_record": raw_rec is not None,
-            "can_say": bool(raw_rec and raw_rec.get("tmux_window") and sess.get("alive")),
-            "can_stop": raw_rec is not None,
-            "can_handoff": bool(raw_rec and raw_rec.get("harness") == "codex" and raw_rec.get("phase") == "review"),
-            "tasks": [],
-            "tasks_done": 0,
-            "tasks_total": 0,
-            "plan_paths": [],
-            "findings": [{"kind": f.get("kind"), "severity": f.get("severity"),
-                          "because": f.get("because")} for f in b_findings],
-        })
+        it = row(key=branch, branch=branch, is_detached=False, wt={}, sess=sess,
+                 wt_plans=[], tasks=[], scope_issue=None)
+        if it is not None:
+            items.append(it)
 
     items.sort(key=lambda it: (it["urgency"], it["branch"]))
-    sanitized = _sanitize_tower_table(table, redact_screen=redact_screen)
+    sanitized = _sanitize_tower_table({**table, "findings": all_findings}, redact_screen=redact_screen)
+    for f in sanitized["findings"]:
+        f["what"] = _scrub(str(f.get("what") or ""), wt_paths)
+        if "paths" in f:
+            f["paths"] = [_scrub(p, wt_paths) for p in f["paths"]]
+    attention = [f for i, f in enumerate(sanitized["findings"]) if i not in matched]
     clean_queue = []
     for idx, e in enumerate(queue, 1):
         clean_queue.append({
@@ -799,6 +992,7 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
         "needs_token": needs_token,
         "log_requires_token": (not is_loopback) or auth_all,
         "items": items,
+        "attention": attention,
         "queue": clean_queue,
         **sanitized,
     })
