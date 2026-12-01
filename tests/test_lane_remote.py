@@ -1221,3 +1221,53 @@ def test_doctor_peeks_the_slot_lock_of_a_one_resource_lane(tmp_path):
     rig = Rig(tmp_path, lane={"resources": ["gpu0"]})
     r = rig.doctor()
     assert "host lock of full slot 0: free" in r.stdout, r.stdout + r.stderr
+
+
+SIDE = ("import json, os, sys\n"
+        "env = {k: os.environ.get(k) for k in ('PROCESS_HEAL_NARROW', 'PYTEST_PLUGINS', 'PROCESS_HEAL_ATTEMPT',"
+        " 'PROCESS_HEAL_TOP')}\n"
+        "ids = json.load(open(os.environ['PROCESS_HEAL_IDS']))\n"
+        "first = os.environ['PYTHONPATH'].split(os.pathsep)[0]\n"
+        "assert first.endswith('scripts/process/heal_plugin') and '/runs/' in first, first\n"
+        "open(os.path.join(os.environ['PROCESS_HEAL_DIR'], '1.json'), 'w').write(json.dumps({'env': env, 'ids': ids}))\n")
+
+
+def test_heal_sidecars_come_home_and_heal_env_reaches_the_host(tmp_path):
+    """Plan A's narrowed re-test (#490, REPLAN v2 "E interface"): the re-run's
+    `PROCESS_HEAL_NARROW` and `PYTEST_PLUGINS` reach the command unchanged; the ids
+    file and the sidecar folder map to the run clone's git dir, the clone's
+    `heal_plugin` comes first on PYTHONPATH; the sidecar comes home, manifest-checked."""
+    rig = Rig(tmp_path)
+    heal = rig.proj / ".git/merge-suite/heal-17-42"
+    (heal / "rerun").mkdir(parents=True)
+    (heal / "ids.json").write_text(json.dumps(["tests/test_x.py::test_a[1]"]))
+    r = rig.run(*_py(SIDE), PROCESS_HEAL_DIR=str(heal / "rerun"), PROCESS_HEAL_IDS=str(heal / "ids.json"),
+                PROCESS_HEAL_NARROW="1", PYTEST_PLUGINS="theirs,pytest_heal", PROCESS_HEAL_ATTEMPT="17-42",
+                PROCESS_HEAL_TOP="outer", PYTHONPATH=str(rig.proj / "scripts/process/heal_plugin"))
+    assert r.returncode == 0, r.stderr
+    side = json.loads((heal / "rerun/1.json").read_text())
+    assert side["env"] == {"PROCESS_HEAL_NARROW": "1", "PYTEST_PLUGINS": "theirs,pytest_heal",
+                           "PROCESS_HEAL_ATTEMPT": "17-42", "PROCESS_HEAL_TOP": None}
+    assert side["ids"] == ["tests/test_x.py::test_a[1]"]
+
+
+def test_heal_dir_outside_the_git_dir_is_refused(tmp_path):
+    rig = Rig(tmp_path)
+    r = rig.run("true", PROCESS_HEAL_DIR=str(tmp_path / "elsewhere/rerun"))
+    assert r.returncode == 75 and "PROCESS_HEAL_DIR" in r.stderr and not rig.calls(), r.stderr
+
+
+def test_heal_file_outside_this_runs_folder_installs_nothing(tmp_path):
+    """The allowlist is the run's own heal folder, flat; another attempt's is refused."""
+    mod = _lane_mod()
+    rig = Rig(tmp_path)
+    got = tmp_path / "got"
+    (got / "gitdir/merge-suite/heal-1-1/rerun").mkdir(parents=True)
+    (got / "gitdir/merge-suite/heal-1-1/rerun/1.json").write_text("{}")
+    (got / "gitdir/merge-suite/heal-9-9/first").mkdir(parents=True)
+    (got / "gitdir/merge-suite/heal-9-9/first/1.json").write_text("{}")
+    assert mod._install(rig.proj, {}, None, got, "merge-suite/heal-1-1/rerun")
+    assert not (rig.proj / ".git/merge-suite/heal-1-1").exists()
+    shutil.rmtree(got / "gitdir/merge-suite/heal-9-9")
+    assert mod._install(rig.proj, {}, None, got, "merge-suite/heal-1-1/rerun") is None
+    assert (rig.proj / ".git/merge-suite/heal-1-1/rerun/1.json").read_text() == "{}"

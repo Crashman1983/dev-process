@@ -52,6 +52,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -720,9 +721,10 @@ def _run_id(root: Path) -> str:
 
 
 def _extract(data: bytes, dest: Path) -> str | None:
-    """Unpack the fetched archive (gzip: its CRC and length trailer refuse a stream cut
-    short, even at a member boundary) into `dest`: regular files and directories with
-    plain relative names only (a link or an escaping name refuses the whole archive)."""
+    """Unpack the fetched archive (gzip) into `dest`: regular files and directories with
+    plain relative names only (a link or an escaping name refuses the whole archive).
+    A stream cut short mostly fails here; what does not (tarfile may stop cleanly at a
+    member boundary) `_verify`'s manifest catches — that check is the guarantee."""
     try:
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
             members = tar.getmembers()
@@ -814,19 +816,19 @@ def _link_below(root: Path, dest: Path) -> Path | None:
     return None
 
 
-def _install(root: Path, spec: dict, cfg: dict | None, got: Path) -> str | None:
+def _install(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str | None = None) -> str | None:
     """Install what the run brought back — all or nothing. Every file is checked first
     (declared; untracked and git-ignored here; no symlink on its way; git-dir files
     only `merge-suite/stages` and `merge-suite/*.time`), then staged next to its
     destination, then put in place with `os.replace` — a failure there rolls back what
     was replaced. The stages file is a union, under a lock. Any OSError: the problem."""
     try:
-        return _install_all(root, spec, cfg, got)
+        return _install_all(root, spec, cfg, got, heal)
     except (OSError, ValueError) as exc:  # ValueError: a stages file that is no text (CR2 N8)
         return f"install failed ({exc})"
 
 
-def _install_all(root: Path, spec: dict, cfg: dict | None, got: Path) -> str | None:
+def _install_all(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str | None = None) -> str | None:
     declared = _declared(spec, cfg)
     art, gitdir = got / "art", got / "gitdir"
     files = sorted(p for p in art.rglob("*") if p.is_file() or p.is_symlink()) if art.is_dir() else []
@@ -850,20 +852,33 @@ def _install_all(root: Path, spec: dict, cfg: dict | None, got: Path) -> str | N
         if dest.is_dir():
             return f"{rel} would land on a directory"
         plan.append((p, dest))
-    marks = sorted(p for p in gitdir.rglob("*") if p.is_file() or p.is_symlink()) if gitdir.is_dir() else []
-    for p in marks:
+    found = sorted(p for p in gitdir.rglob("*") if p.is_file() or p.is_symlink()) if gitdir.is_dir() else []
+    marks, sidecars = [], []
+    for p in found:
         rel = p.relative_to(gitdir).as_posix()
-        if p.is_symlink() or not (rel == "merge-suite/stages" or (
-                rel.startswith("merge-suite/") and rel.endswith(".time") and rel.count("/") == 1)):
+        if p.is_symlink():
+            return f"git-dir file {rel} is not allowed"
+        if rel == "merge-suite/stages" or (rel.startswith("merge-suite/") and rel.endswith(".time")
+                                           and rel.count("/") == 1):
+            marks.append(p)
+        elif heal and rel.startswith(heal + "/") and _HEAL_FILE.match(rel.removeprefix(heal + "/")):
+            sidecars.append((p, rel))  # plan A's heal sidecars: only this run's folder, flat
+        else:
             return f"git-dir file {rel} is not allowed"
     local = None
-    if marks:
+    if found:
         git_dir = _git(root, "rev-parse", "--absolute-git-dir")
         if not git_dir:
             return "git cannot name this checkout's git dir"
         local = Path(git_dir) / "merge-suite"
         if local.is_symlink():
             return f"{local} is a symlink"
+        for p, rel in sidecars:
+            dest = Path(git_dir) / rel
+            link = _link_below(Path(git_dir), dest)
+            if link is not None or dest.is_dir():
+                return f"git-dir file {rel} would land behind a symlink or on a directory"
+            plan.append((p, dest))
     if not plan and not marks:
         return None
     lock = None
@@ -979,6 +994,77 @@ def _policy_config(root: Path, lane: str, host: str, settings: dict) -> tuple[di
         return _remote_abort(lane, host, f"refused: {testing_config.CONFIG}: {exc}", settings)
 
 
+# Plan A's narrowed re-test (#490): its pytest plugin writes sidecars into
+# `<git-dir>/merge-suite/heal-<attempt>/{first,rerun}/` and reads the ids to re-run from
+# `heal-<attempt>/ids.json`. On a remote lane they map to the run clone's git dir.
+HEAL_PASS = ("PROCESS_HEAL_ATTEMPT", "PROCESS_HEAL_NARROW", "PROCESS_HEAL_STAGE", "PYTEST_PLUGINS")
+HEAL_IDS_BYTES = 4 << 20
+_HEAL_DIR = re.compile(r"merge-suite/heal-[A-Za-z0-9_-]+/(first|rerun)\Z")
+_HEAL_IDS = re.compile(r"merge-suite/heal-[A-Za-z0-9_-]+/ids\.json\Z")
+_HEAL_FILE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*\Z")
+
+
+def _heal_policy(root: Path) -> dict | str | None:
+    """What a heal attempt sends along (None when there is none): the sidecar folder and
+    the ids file relative to the git dir, the ids' text, and the variables that reach
+    the command unchanged. A heal path elsewhere is refused (the reason, a str)."""
+    passed = {n: os.environ[n] for n in HEAL_PASS if os.environ.get(n) is not None}
+    folder, ids = os.environ.get("PROCESS_HEAL_DIR"), os.environ.get("PROCESS_HEAL_IDS")
+    if not folder and not ids and not passed:
+        return None
+    git_dir = _git(root, "rev-parse", "--absolute-git-dir")
+    if not git_dir:
+        return "git cannot name this checkout's git dir"
+    base = os.path.realpath(git_dir)
+
+    def rel_of(value: str, pattern) -> str | None:
+        rel = os.path.relpath(os.path.realpath(value), base).replace(os.sep, "/")
+        return rel if pattern.match(rel) else None
+
+    out = {"env": passed, "dir": None, "ids": None, "ids_text": None,
+           "plugin_local": str(Path(__file__).resolve().parent / "heal_plugin")}
+    if folder:
+        out["dir"] = rel_of(folder, _HEAL_DIR)
+        if out["dir"] is None:
+            return f"PROCESS_HEAL_DIR {folder} is no heal folder of this checkout's git dir"
+    if ids:
+        out["ids"] = rel_of(ids, _HEAL_IDS)
+        if out["ids"] is None:
+            return f"PROCESS_HEAL_IDS {ids} is no heal ids file of this checkout's git dir"
+        try:
+            with open(ids, "rb") as fh:
+                data = fh.read(HEAL_IDS_BYTES + 1)
+            if len(data) > HEAL_IDS_BYTES:
+                return f"PROCESS_HEAL_IDS {ids} is larger than {HEAL_IDS_BYTES} bytes"
+            out["ids_text"] = data.decode("utf-8")
+        except (OSError, ValueError) as exc:
+            return f"cannot read PROCESS_HEAL_IDS {ids} ({exc})"
+    return out
+
+
+def _heal_env(root: Path, heal: dict | None) -> dict:
+    """On the host: the command's heal variables, mapped to the run clone (its git dir,
+    its `heal_plugin` first on PYTHONPATH); the ids file written where the plugin reads it."""
+    if not heal:
+        return {}
+    env = dict(heal.get("env") or {})
+    git_dir = Path(_git(root, "rev-parse", "--absolute-git-dir") or root / ".git")
+    if heal.get("dir"):
+        (git_dir / heal["dir"]).mkdir(parents=True, exist_ok=True)
+        env["PROCESS_HEAL_DIR"] = str(git_dir / heal["dir"])
+    if heal.get("ids"):
+        target = git_dir / heal["ids"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(heal.get("ids_text") or "", encoding="utf-8")
+        env["PROCESS_HEAL_IDS"] = str(target)
+    if heal.get("dir") or heal.get("ids"):
+        plugin = Path(__file__).resolve().parent / "heal_plugin"  # this run clone's copy
+        rest = [p for p in (os.environ.get("PYTHONPATH") or "").split(os.pathsep)
+                if p and p != heal.get("plugin_local")]
+        env["PYTHONPATH"] = os.pathsep.join([str(plugin), *rest])
+    return env
+
+
 def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: float, wait: float) -> int:
     """The caller's side of a remote run, inside its local hold: push, one streaming ssh
     session, a verified fetch, then the host's cleanup. Returns the command's exit when
@@ -1021,10 +1107,13 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
         if not out.startswith("0:"):
             return _remote_abort(lane, host, f"refused: match_local `{p}` fails here ({out[:200]!r}) — "
                                  "a probe that fails proves no match", settings)
+    heal = _heal_policy(root)
+    if isinstance(heal, str):
+        return _remote_abort(lane, host, f"refused: {heal}", settings)
     run_id = _run_id(root)
     policy = {"v": 1, "id": run_id, "lane": lane, "sha": sha, "tree": tree, "config": raw_cfg,
               "match_local": probes,
-              "env": {n: os.environ[n] for n in spec.get("env") or [] if n in os.environ}}
+              "env": {n: os.environ[n] for n in spec.get("env") or [] if n in os.environ}, "heal": heal}
     url = f"{host}:{rroot}/repo.git"
     refs = [f"{sha}:refs/lane/{run_id}/head"] + ([f"{base[1]}:refs/lane/{run_id}/base"] if base else [])
     push_env = {**os.environ, "GIT_SSH_COMMAND": os.environ.get(SSH_ENV) or DEFAULT_SSH}
@@ -1131,7 +1220,7 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
                   f"busy_window={1 if report.get('busy_window') else 0}", file=sys.stderr, flush=True)
         if state != "ran" or type(report.get("exit")) is not int or not (isinstance(fp, str) and fp):
             return _remote_abort(lane, host, f"not measured: {report.get('reason') or state}", settings)
-        problem = _install(root, spec, cfg, work)
+        problem = _install(root, spec, cfg, work, (policy.get("heal") or {}).get("dir"))
         if problem:
             verified = False  # nothing installed: the host keeps the run's files for a day
             return _remote_abort(lane, host, f"not measured: {problem}", settings)
@@ -1280,7 +1369,7 @@ def _below(root: Path, rel: str) -> list[Path]:
     return sorted(found)
 
 
-def _candidates(root: Path, spec: dict, cfg: dict | None) -> dict[Path, str]:
+def _candidates(root: Path, spec: dict, cfg: dict | None, heal: str | None = None) -> dict[Path, str]:
     """{file: archive path} of everything a run may bring back: the declared
     artifacts, and the merge suite's stage records in the git dir."""
     out = {}
@@ -1293,6 +1382,11 @@ def _candidates(root: Path, spec: dict, cfg: dict | None) -> dict[Path, str]:
         for p in suite.iterdir():
             if (p.name == "stages" or p.name.endswith(".time")) and p.is_file() and not p.is_symlink():
                 out[p] = f"gitdir/merge-suite/{p.name}"
+        folder = Path(gitdir) / heal if heal else None
+        if folder is not None and _link_below(Path(gitdir), folder) is None and folder.is_dir():
+            for p in folder.iterdir():
+                if _HEAL_FILE.match(p.name) and p.is_file() and not p.is_symlink():
+                    out[p] = f"gitdir/{heal}/{p.name}"
     return out
 
 
@@ -1304,15 +1398,15 @@ def _stat_key(p: Path) -> tuple | None:
     return st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns
 
 
-def _snapshot(root: Path, spec: dict, cfg: dict | None) -> dict[Path, tuple | None]:
+def _snapshot(root: Path, spec: dict, cfg: dict | None, heal: str | None = None) -> dict[Path, tuple | None]:
     """Right before the command starts: what is already there, by stat."""
-    return {p: _stat_key(p) for p in _candidates(root, spec, cfg)}
+    return {p: _stat_key(p) for p in _candidates(root, spec, cfg, heal)}
 
 
-def _collect(root: Path, spec: dict, cfg: dict | None, rdir: Path, before: dict) -> None:
+def _collect(root: Path, spec: dict, cfg: dict | None, rdir: Path, before: dict, heal: str | None = None) -> None:
     """Copy what this run wrote — new, or changed since `before` (CR1 Neon 4: no clock
     window that sweeps in the checkout's own files)."""
-    for p, name in _candidates(root, spec, cfg).items():
+    for p, name in _candidates(root, spec, cfg, heal).items():
         if p in before and before[p] == _stat_key(p):
             continue
         dest = rdir / name
@@ -1384,10 +1478,17 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
             if problem:
                 report(state="env", reason=f"the host's environment: {problem}")
                 return EX_TEMPFAIL
-            before = _snapshot(root, spec, cfg)
+            heal = policy.get("heal") or None
+            heal_dir = (heal or {}).get("dir")
+            try:
+                heal_env = _heal_env(root, heal)
+            except OSError as exc:
+                report(state="env", reason=f"the heal folder: {exc}")
+                return EX_TEMPFAIL
+            before = _snapshot(root, spec, cfg, heal_dir)
             # the command's own lane calls read their checkout's configuration (it equals the
             # policy: the caller refuses any other), never this run's policy file
-            env = {k: v for k, v in os.environ.items() if k != POLICY_ENV}
+            env = {**{k: v for k, v in os.environ.items() if k != POLICY_ENV}, **heal_env}
             try:
                 rc, _ = _spawn(cmd if args.no_nice else niced(settings, lane, cmd), env=env)
             except OSError as exc:
@@ -1400,7 +1501,7 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
             if problem:
                 report(state="notmeasured", reason=f"after the run: {problem}", fp=fp, busy_window=window)
                 return EX_TEMPFAIL
-            _collect(root, spec, cfg, rdir, before)
+            _collect(root, spec, cfg, rdir, before, heal_dir)
             report(state="ran", exit=rc, fp=fp, tools=outputs, busy_window=window, manifest=_manifest(rdir))
             return rc
     except LaneBusy as busy:

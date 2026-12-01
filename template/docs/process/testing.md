@@ -321,7 +321,11 @@ code. A project supplies data; the template owns the sequence:
   skip-worktree: the host would test another policy), only the variables
   in `env` travel. Artifacts come back all or nothing, checked against the
   run's manifest; a transfer cut short is "lost at fetch" and the host keeps
-  the run for a day. Anything that keeps a run from being a
+  the run for a day. A heal re-run (`PROCESS_HEAL_*`, `PYTEST_PLUGINS`) goes
+  to the same lane: its ids and sidecar folder map to the run clone's git
+  dir, and the sidecars come home with the stage records. A local absolute
+  path inside an `env` value or a glued option (`-I/abs/…`) is not checked —
+  keep `env` values free of checkout paths. Anything that keeps a run from being a
   measurement — the host busy, unreachable, a dropped connection, a failed
   check, a checkout moved or dirty after the run, tools changed during it —
   is exit 75 with a `lane-busy … remote <host> <reason>` abort line: never
