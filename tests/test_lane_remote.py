@@ -77,9 +77,12 @@ class Rig:
             argv += ["--wait", str(wait)]
         return argv + (["--", *cmd] if sub == "run" else [])
 
-    def run(self, *cmd, wait=None, cwd=None, **extra):
-        return subprocess.run(self.lane_argv(*cmd, wait=wait), cwd=cwd or self.proj, env=self.env(**extra),
-                              capture_output=True, text=True, timeout=120)
+    def run(self, *cmd, wait=None, cwd=None, timeout_s=120, **extra):
+        try:
+            return subprocess.run(self.lane_argv(*cmd, wait=wait), cwd=cwd or self.proj, env=self.env(**extra),
+                                  capture_output=True, text=True, timeout=timeout_s)
+        except subprocess.TimeoutExpired as exc:
+            raise AssertionError(f"lane.py run hung past {timeout_s} s") from exc
 
     def doctor(self, **extra):
         return subprocess.run(self.lane_argv(sub="doctor"), cwd=self.proj, env=self.env(**extra),
@@ -1134,3 +1137,24 @@ def test_doctor_and_run_agree_on_the_fingerprint(tmp_path):
     fp = rig.cache()["fp"]
     assert rig.doctor().returncode == 0
     assert rig.cache()["fp"] == fp
+
+
+# ------------------------------------------------------------------ code review round 2
+
+@pytest.mark.parametrize("leftover", ["sleep 60 &", "setsid sleep 60 &", "nohup sleep 60 &"])
+def test_background_leftover_does_not_hold_the_session(tmp_path, leftover):
+    """CR2 refute R1: a process the command leaves behind keeps the host's pipes open;
+    the session (fakessh, like sshd, waits for them) must still end with the command."""
+    rig = Rig(tmp_path)
+    started = time.monotonic()
+    r = rig.run("sh", "-c", f"{leftover} echo done", timeout_s=40)
+    assert r.returncode == 0 and "done" in r.stdout, r.stderr
+    assert time.monotonic() - started < 30
+
+
+def test_setup_leftover_does_not_hold_the_session(tmp_path):
+    rig = Rig(tmp_path, lane={"setup": ["sh", "-c", "sleep 60 &"]})
+    started = time.monotonic()
+    r = rig.run(*_py("print('ran')"), timeout_s=40)
+    assert r.returncode == 0 and "ran" in r.stdout, r.stderr
+    assert time.monotonic() - started < 30

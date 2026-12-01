@@ -8,7 +8,8 @@ another machine would — plus the variables in `FAKESSH_ENV` (JSON: the host's 
 environment). Each call is appended to `FAKESSH_LOG` (JSON lines). `FAKESSH_DROP`: the
 connection is cut — the command's stdin closes and this process exits 255 — once its
 output shows that text (a lane run only). A lane run's host side runs in its own
-session: killing this client reaches it only as the end of its stdin. `FAKESSH_AFTER`: a shell command run on the
+session: killing this client reaches it only as the end of its stdin, and the session
+ends only when the host side's stdout and stderr close (as with sshd). `FAKESSH_AFTER`: a shell command run on the
 "host" after a lane run's own command (tests that tamper with the run's files).
 `FAKESSH_CUT` (`BYTES[:RC]`): a fetch (`tar`) delivers only its first BYTES and exits RC
 (default 255) — a transfer cut short. `FAKESSH_PUSH_DELAY`: seconds a push stalls."""
@@ -16,6 +17,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 args = sys.argv[1:]
@@ -53,7 +55,20 @@ if cut and "tar " in command:
 if "--remote-dir" in command:
     # as over a real connection: killing this client does not signal the host's side —
     # the host's process sees its stdin close (the caller's end), nothing else
-    rc = subprocess.Popen(["sh", "-c", command], env=env, start_new_session=True).wait()
+    # and, as sshd, the session ends only when the host side's stdout and stderr close
+    proc = subprocess.Popen(["sh", "-c", command], env=env, start_new_session=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE)
+
+    def pump(src, dst):
+        while chunk := os.read(src.fileno(), 65536):
+            os.write(dst, chunk)
+
+    pumps = [threading.Thread(target=pump, args=(proc.stdout, 1)), threading.Thread(target=pump, args=(proc.stderr, 2))]
+    for t in pumps:
+        t.start()
+    for t in pumps:
+        t.join()
+    rc = proc.wait()
     if os.environ.get("FAKESSH_AFTER"):
         subprocess.run(["sh", "-c", os.environ["FAKESSH_AFTER"]], env=env)
     sys.exit(rc)

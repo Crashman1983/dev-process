@@ -558,33 +558,72 @@ def _ssh_argv() -> list[str]:
 _LIVE: dict = {"lock": threading.Lock(), "gone": False, "proc": None}
 
 
+DRAIN_S = 2.0  # after a process ends: how long its pipes may still deliver output
+
+
+def _pump(fd: int, sink: list[bytes] | None, out_fd: int | None) -> None:
+    """Read `fd` to its end: into `sink`, or on to `out_fd` (this process's own stdout or
+    stderr — the only holder of the ssh channel, CR2 refute R1)."""
+    with contextlib.suppress(OSError):
+        while chunk := os.read(fd, 65536):
+            if sink is not None:
+                sink.append(chunk)
+            elif out_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.write(out_fd, chunk)
+
+
+def _text(chunks: list[bytes]) -> str:
+    return b"".join(chunks).decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _spawn(argv: list[str], *, cwd: Path | None = None, timeout: float | None = None,
            capture: bool = False, env: dict | None = None) -> tuple[int, str]:
     """Run `argv` in its own session, registered in `_LIVE`; on a timeout its whole group
-    is killed (exit 124). Returns (exit, output) — output only when `capture`: stdout,
-    then stderr, as text (the same form doctor reads over ssh: one fingerprint)."""
+    is killed (exit 124). Its output goes through pipes this process reads — passed on,
+    or with `capture` returned (stdout, then stderr, as text: the form doctor reads over
+    ssh, one fingerprint). When it ends, what is left of its group is killed and the
+    pipes get `DRAIN_S` more: a leftover background process (a `cmd &`, a detached
+    server) never holds the caller's ssh session open (CR2 refute R1)."""
     kw: dict = {"start_new_session": True} if os.name != "nt" else {}
-    if capture:
-        kw.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
     with _LIVE["lock"]:
         if _LIVE["gone"]:
             os._exit(EX_TEMPFAIL)  # the watcher is ending this process; start nothing
-        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, **kw)
+        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, **kw)
         _LIVE["proc"] = proc
+    sinks: tuple[list[bytes], list[bytes]] = ([], [])
+    pumps = [threading.Thread(target=_pump, daemon=True,
+                              args=(stream.fileno(), sinks[i] if capture else None, None if capture else i + 1))
+             for i, stream in enumerate((proc.stdout, proc.stderr))]
+    for t in pumps:
+        t.start()
+    timed_out = False
     try:
-        out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        process_git.kill_process_group(proc, grace_s=1.0)
-        with contextlib.suppress(OSError, ValueError, subprocess.TimeoutExpired):
-            proc.communicate(timeout=5.0)
-        return 124, f"timed out after {timeout:g} s"
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            process_git.kill_process_group(proc, grace_s=1.0)
     except BaseException:
         process_git.kill_process_group(proc, grace_s=1.0)
         raise
     finally:
+        if os.name != "nt" and hasattr(os, "killpg"):
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)  # the group's leftovers, after the leader
+        end = time.monotonic() + DRAIN_S
+        for t in pumps:
+            t.join(max(0.0, end - time.monotonic()))
+        for stream in (proc.stdout, proc.stderr):
+            if not any(t.is_alive() for t in pumps):
+                with contextlib.suppress(OSError):
+                    stream.close()
         with _LIVE["lock"]:
             _LIVE["proc"] = None
-    return proc.returncode, ((out or "") + (err or "")).strip()
+    if timed_out:
+        return 124, f"timed out after {timeout:g} s"
+    return proc.returncode, (_text(sinks[0]) + _text(sinks[1])).strip()
 
 
 def _sh(cmd: str, *, cwd: Path | None = None, timeout: float = CHECK_TIMEOUT_S) -> tuple[int, str]:
