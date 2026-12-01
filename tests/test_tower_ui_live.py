@@ -4,10 +4,15 @@ the background build and the log follow."""
 from __future__ import annotations
 
 import json
+import socket
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
-from test_tower_ui import _load_ui
+from test_tower_ui import _load_ui, _req_once, _start_server, _stop_server
 
 T0 = 1_764_590_000  # the current session's start
 
@@ -339,3 +344,186 @@ def test_state_keeps_absolute_paths_out(ui):
                           "because": "b", "paths": [f"{out}/tmp/x"]}]
     raw = json.dumps(mod.build_ui_state(out))
     assert str(out) not in raw
+
+
+# --- the server: background build, generations, reserve slot, log lookup ---
+
+@pytest.fixture
+def srv_ui(ui, monkeypatch):
+    out, mod, table = ui
+    calls = {"n": 0}
+    gate = threading.Event()
+    gate.set()
+    fail = {"next": False}
+
+    def build_table(root, *, remote=False, slow=True):
+        assert slow is False  # the server's core build leaves the slow sections out
+        calls["n"] += 1
+        gate.wait(10)
+        if fail["next"]:
+            fail["next"] = False
+            raise RuntimeError("build broke")
+        return {**table, "generated": calls["n"]}
+
+    monkeypatch.setattr(mod, "build_table", build_table)
+    monkeypatch.setattr(mod._tower, "slow_sections", lambda root, t: {"lanes": [], "findings": []})
+    srv, _tok, th = _start_server(mod, out, host="127.0.0.1", cache_seconds=30.0)
+    yield out, mod, srv, calls, gate, fail
+    gate.set()
+    _stop_server(srv, th)
+
+
+def _wait(pred, timeout=5.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if pred():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def _auth_check(port: int, token: str = "x" * 16):
+    return _req_once(port, "POST", "/api/auth/check", body=b"",
+                     headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+
+
+def test_cold_state_answers_at_once(srv_ui):
+    _out, _mod, srv, calls, gate, _fail = srv_ui
+    gate.clear()  # the first build hangs
+    t0 = time.monotonic()
+    with ThreadPoolExecutor(10) as ex:
+        got = list(ex.map(lambda _i: _req_once(srv.bound_port, "GET", "/api/state"), range(10)))
+    assert time.monotonic() - t0 < 2.5
+    assert {c for c, _h, _b in got} == {503}
+    assert all(h.get("retry-after") == "2" and json.loads(b)["building"] is True for _c, h, b in got)
+    assert calls["n"] == 1  # single flight
+    code, _h, _b = _auth_check(srv.bound_port)
+    assert code in (401, 403)  # answered by its handler while the build hangs, not 503
+    gate.set()
+    assert _wait(lambda: _req_once(srv.bound_port, "GET", "/api/state")[0] == 200)
+
+
+def test_auth_check_reachable_with_client_slots_full(ui, monkeypatch):
+    out, mod, _table = ui
+    monkeypatch.setattr(mod, "MAX_CONNECTIONS_PER_CLIENT", 2)
+    token = "reserve_slot_token_1"
+    srv, _gen, th = _start_server(mod, out, host="127.0.0.1", token=token)
+    held = [socket.create_connection(("127.0.0.1", srv.bound_port), timeout=5.0) for _ in range(2)]
+    try:
+        for s in held:
+            s.sendall(b"GET /api/state HTTP/1.1\r\n")  # unfinished: each holds a slot
+        time.sleep(0.3)
+        code, _h, body = _auth_check(srv.bound_port, token)
+        assert (code, json.loads(body)) == (200, {"ok": True})
+        code, hdrs, _b = _req_once(srv.bound_port, "GET", "/")
+        assert code == 503 and hdrs.get("retry-after") == "2"  # the reserve serves auth only
+    finally:
+        for s in held:
+            s.close()
+        _stop_server(srv, th)
+
+
+def test_forced_refresh_answers_at_once_with_old_snapshot(srv_ui):
+    _out, _mod, srv, calls, gate, _fail = srv_ui
+    assert _wait(lambda: srv.get_state() is not None)
+    first = srv.get_state()
+    time.sleep(1.1)
+    gate.clear()
+    snap = srv.get_state(force_refresh=True)
+    assert snap["building"] is True and snap["built_at"] == first["built_at"]
+    assert snap["generated"] == first["generated"]
+    gate.set()
+    assert _wait(lambda: srv.get_state()["generated"] > first["generated"])
+
+
+def test_build_failure_keeps_snapshot_and_releases(srv_ui):
+    _out, _mod, srv, calls, _gate, fail = srv_ui
+    assert _wait(lambda: srv.get_state() is not None)
+    first = srv.get_state()
+    fail["next"] = True
+    time.sleep(1.1)
+    srv.get_state(force_refresh=True)
+    assert _wait(lambda: srv.get_state()["build_error"] is not None)
+    snap = srv.get_state()
+    assert snap["generated"] == first["generated"] and "build broke" in snap["build_error"]["error"]
+    time.sleep(1.1)
+    srv.get_state(force_refresh=True)
+    assert _wait(lambda: srv.get_state()["generated"] > first["generated"])
+    assert srv.get_state()["build_error"] is None
+
+
+def test_action_is_followed_by_a_later_generation(srv_ui):
+    _out, _mod, srv, calls, gate, _fail = srv_ui
+    assert _wait(lambda: srv.get_state() is not None)
+    gate.clear()
+    time.sleep(1.1)
+    srv.get_state(force_refresh=True)  # a build starts before the action ...
+    assert _wait(lambda: calls["n"] == 2)
+    srv.invalidate_cache()  # ... the action ends during it
+    got = {}
+    t = threading.Thread(target=lambda: got.setdefault("s", srv.get_state()))
+    t.start()
+    time.sleep(0.2)
+    assert t.is_alive()  # the state after an action waits for the build after it
+    gate.set()
+    t.join(10)
+    assert got["s"]["generated"] == 3 and calls["n"] == 3
+
+
+def test_one_build_serves_both_views(srv_ui):
+    _out, _mod, srv, calls, _gate, _fail = srv_ui
+    assert _wait(lambda: srv.get_state() is not None)
+    a, b = srv.get_state(redact_screen=False), srv.get_state(redact_screen=True)
+    assert calls["n"] == 1 and a["generated"] == b["generated"] == 1
+
+
+def _write_record(mod, out: Path, branch: str, content: str) -> Path:
+    p = mod._dispatch._record_path(out, branch)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+    return p
+
+
+@pytest.mark.parametrize("content", ["[1, 2]", "null", "{not json", '"text"',
+                                     json.dumps({"branch": "feat__x", "log": "x"})],
+                         ids=["array", "null", "bad-json", "string", "mismatch"])
+def test_log_lookup_rejects_bad_records(srv_ui, monkeypatch, content):
+    out, mod, srv, _calls, _gate, _fail = srv_ui
+    _write_record(mod, out, "feat/x", content)
+    monkeypatch.setattr(mod._dispatch, "records", lambda _r: pytest.fail("records() read for one log"))
+    code, _h, body = _req_once(srv.bound_port, "GET", "/api/log?branch=feat/x&lines=5")
+    assert (code, json.loads(body)["error"]) == (404, "no dispatched record for branch")
+
+
+def test_log_lookup_loads_only_the_requested_record(srv_ui, monkeypatch):
+    out, mod, srv, _calls, _gate, _fail = srv_ui
+    log = out / "w.log"
+    log.write_text("one\ntwo\nthree\n", encoding="utf-8")
+    _write_record(mod, out, "feat/x", json.dumps({"branch": "feat/x", "log": str(log), "pid": 0}))
+    seen = []
+    orig = mod._dispatch._load_record
+    monkeypatch.setattr(mod._dispatch, "_load_record", lambda r, b: (seen.append(b), orig(r, b))[1])
+    monkeypatch.setattr(mod._dispatch, "records", lambda _r: pytest.fail("records() read for one log"))
+    code, _h, body = _req_once(srv.bound_port, "GET", "/api/log?branch=feat/x&lines=2")
+    assert code == 200 and json.loads(body)["text"] == "two\nthree"
+    assert seen == ["feat/x"]
+
+
+def test_log_tail_reads_bounded_bytes(ui, monkeypatch, tmp_path):
+    _out, mod, _table = ui
+    log = tmp_path / "big.log"
+    log.write_bytes(b"x" * 4_000_000 + b"\nlast line\n")
+    read = []
+    orig_open = Path.open
+
+    def spy_open(self, *a, **k):
+        fh = orig_open(self, *a, **k)
+        if self == log:
+            real = fh.read
+            fh.read = lambda n=-1: (read.append(n), real(n))[1]  # type: ignore[method-assign]
+        return fh
+
+    monkeypatch.setattr(Path, "open", spy_open)
+    text, mins = mod._record_output({"branch": "b", "log": str(log), "runner": "detached"}, 3)
+    assert text.endswith("last line") and mins == 0
+    assert read and all(0 < n <= mod.MAX_LOG_BYTES for n in read)

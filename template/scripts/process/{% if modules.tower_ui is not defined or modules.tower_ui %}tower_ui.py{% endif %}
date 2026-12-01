@@ -62,7 +62,10 @@ SOCKET_TIMEOUT_SECONDS = 10.0
 # socket timeout counts per read, so a byte every few seconds held a slot for ever
 REQUEST_READ_DEADLINE_SECONDS = 15.0
 # one client cannot hold every slot (a browser opens about six)
-MAX_CONNECTIONS_PER_CLIENT = 8
+MAX_CONNECTIONS_PER_CLIENT = 8  # plus one reserve connection, for POST /api/auth/check only
+COLD_RETRY_AFTER_SECONDS = 2
+ACTION_WAIT_SECONDS = 30.0  # a state request after an action waits this long for the build after it
+SLOW_SECTIONS_SECONDS = 60.0  # lanes, local/Codex/source findings refresh on this clock
 AUTH_WINDOW_SECONDS = 60.0
 AUTH_MAX_FAILURES = 10
 AUTH_MAX_TRACKED_CLIENTS = 256
@@ -1756,8 +1759,21 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
         self.token_env = token_env
         self.needs_token = (not read_only) or auth_all or (not is_loopback)
         self.cache_seconds = cache_seconds
-        self._state_lock = threading.Lock()
-        self._state_cache: dict[bool, tuple[dict[str, Any], float]] = {}
+        # background builder (v2.117, #489): one table, two views, generations
+        self._cond = threading.Condition()
+        self._views: dict[bool, dict[str, Any]] | None = None
+        self._gen = 0
+        self._snap_gen = -1
+        self._failed_gen = -1
+        self._building = False
+        self._rebuild = False
+        self._closing = False
+        self._built_mono = 0.0
+        self._built_wall = 0.0
+        self._build_error: dict[str, Any] | None = None
+        self._slow: dict[str, Any] | None = None
+        self._slow_at = 0.0
+        self._slow_running = False
         self._remote_at: float = 0.0
         self._remote_preserve: dict[str, Any] = {}
         self._action_lock = threading.Lock()
@@ -1766,6 +1782,7 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
         self._req_sem = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
         self._conn_lock = threading.Lock()
         self._conns_by_ip: dict[str, int] = {}
+        self._reserve_ips: set[str] = set()
         super().__init__(server_address, _Handler)
         self.bound_port = int(self.server_address[1])
         self.allowed_hosts = _build_allowed_hosts(
@@ -1773,44 +1790,132 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
         )
 
     def invalidate_cache(self) -> None:
-        with self._state_lock:
-            self._state_cache.clear()
+        """An action happened: the next snapshot must be built after it. Bumps
+        the generation; a build that started before is superseded (R1 B6)."""
+        with self._cond:
+            self._gen += 1
+            self._schedule_locked()
 
-    def get_state(self, *, force_refresh: bool = False, redact_screen: bool = False) -> dict[str, Any]:
-        with self._state_lock:
+    def _schedule_locked(self) -> None:
+        if self._closing:
+            return
+        if self._building:
+            self._rebuild = True
+            return
+        self._building = True
+        threading.Thread(target=self._build_loop, name="tower-ui-build", daemon=True).start()
+
+    def _slow_table(self, table: dict[str, Any]) -> None:
+        """Merge the slow sections (lanes, local/Codex/source findings) kept on
+        their own clock; refresh them in the background when older than
+        SLOW_SECTIONS_SECONDS (#473, R2 #10)."""
+        with self._cond:
+            slow, at, running = self._slow, self._slow_at, self._slow_running
+            due = not running and (slow is None or time.monotonic() - at >= SLOW_SECTIONS_SECONDS)
+            if due:
+                self._slow_running = True
+        if due:
+            def run(base: dict[str, Any] = dict(table)) -> None:
+                try:
+                    got = _tower.slow_sections(self.root, base)
+                except Exception as exc:  # noqa: BLE001 — a slow section costs a finding, never the view
+                    got = {"lanes": [], "findings": [{"kind": "local-findings-error", "severity": "low",
+                                                      "what": "slow sections", "because": str(exc)[:300]}]}
+                with self._cond:
+                    self._slow, self._slow_at, self._slow_running = got, time.monotonic(), False
+            threading.Thread(target=run, name="tower-ui-slow", daemon=True).start()
+        if slow is not None:
+            table["lanes"] = list(slow.get("lanes") or [])
+            table["findings"] = list(table.get("findings") or []) + list(slow.get("findings") or [])
+            table["slow_age_seconds"] = int(time.monotonic() - at)
+
+    def _build_once(self) -> tuple[dict[bool, dict[str, Any]], dict[str, Any] | None]:
+        now = time.monotonic()
+        do_remote = self.remote and (self._remote_at == 0.0
+                                     or now - self._remote_at >= MIN_REMOTE_COOLDOWN_SECONDS)
+        table = build_table(self.root, remote=do_remote, slow=False)
+        remote_out = None
+        if do_remote:
+            remote_out = _extract_remote_preserve(table)
+        elif self.remote and self._remote_preserve:
+            _apply_remote_preserve(table, self._remote_preserve)
+        self._slow_table(table)
+        views = {
+            redact: build_ui_state(
+                self.root, read_only=self.read_only, auth_all=self.auth_all,
+                needs_token=self.needs_token, is_loopback=self.is_loopback,
+                redact_screen=redact, table=table)
+            for redact in (False, True)
+        }
+        for v in views.values():
+            v["slow_age_seconds"] = table.get("slow_age_seconds")
+        return views, remote_out
+
+    def _build_loop(self) -> None:
+        """The one builder (single-flight): builds until no newer generation
+        and no forced rebuild is pending; released in `finally`."""
+        try:
+            while True:
+                with self._cond:
+                    gen = self._gen
+                    self._rebuild = False
+                    started_mono, started_wall = time.monotonic(), time.time()
+                try:
+                    views, remote_out = self._build_once()
+                    error = None
+                except Exception as exc:  # noqa: BLE001 — keep the last snapshot, say why
+                    views, remote_out, error = None, None, f"{type(exc).__name__}: {exc}"[:300]
+                with self._cond:
+                    if views is not None:
+                        self._views, self._snap_gen = views, gen
+                        self._built_mono, self._built_wall = started_mono, started_wall
+                        self._build_error = None
+                        if remote_out is not None:
+                            self._remote_preserve, self._remote_at = remote_out, time.monotonic()
+                    else:
+                        self._build_error = {"error": error, "at": int(time.time())}
+                        self._failed_gen = gen
+                    self._cond.notify_all()
+                    if self._closing or not (self._rebuild or (views is not None and self._gen > gen)):
+                        return
+        finally:
+            with self._cond:
+                self._building = False
+                self._cond.notify_all()
+
+    def get_state(self, *, force_refresh: bool = False, redact_screen: bool = False,
+                  wait_seconds: float = ACTION_WAIT_SECONDS) -> dict[str, Any] | None:
+        """The current snapshot, at once. None before the first snapshot (the
+        caller answers 503 + Retry-After). A snapshot older than an action
+        waits for the build after it (bounded); an old or forced one is served
+        while the next build runs (`building: true`)."""
+        with self._cond:
             now = time.monotonic()
-            cached = self._state_cache.get(redact_screen)
-            min_refresh = min(MIN_LOCAL_REFRESH_SECONDS, self.cache_seconds)
-            if cached is not None:
-                snap_cached, built_at = cached
-                age = now - built_at
-                if not force_refresh and age < self.cache_seconds:
-                    return snap_cached
-                if force_refresh and age < min_refresh:
-                    return snap_cached
-            do_remote = False
-            if self.remote:
-                remote_age = now - self._remote_at
-                if self._remote_at == 0.0 or remote_age >= MIN_REMOTE_COOLDOWN_SECONDS:
-                    do_remote = True
-            remote_out: dict[str, Any] | None = {} if do_remote else None
-            snap = build_ui_state(
-                self.root,
-                remote=do_remote,
-                read_only=self.read_only,
-                auth_all=self.auth_all,
-                needs_token=self.needs_token,
-                is_loopback=self.is_loopback,
-                redact_screen=redact_screen,
-                preserved_remote=self._remote_preserve if (self.remote and not do_remote) else None,
-                remote_out=remote_out,
-            )
-            now_done = time.monotonic()
-            self._state_cache[redact_screen] = (snap, now_done)
-            if do_remote and remote_out is not None:
-                self._remote_preserve = remote_out
-                self._remote_at = now_done
-            return snap
+            if self._views is None:
+                self._schedule_locked()
+                return None
+            want = self._gen
+            if self._snap_gen < want:
+                self._schedule_locked()
+                self._cond.wait_for(lambda: self._snap_gen >= want or self._failed_gen >= want
+                                    or self._closing, timeout=wait_seconds)
+            else:
+                age = now - self._built_mono
+                min_refresh = min(MIN_LOCAL_REFRESH_SECONDS, self.cache_seconds)
+                if age >= self.cache_seconds or (force_refresh and age >= min_refresh):
+                    self._schedule_locked()
+            views = self._views
+            return {**views[redact_screen],
+                    "built_at": int(self._built_wall),
+                    "age_seconds": round(time.monotonic() - self._built_mono, 1),
+                    "building": self._building,
+                    "build_error": self._build_error}
+
+    def server_close(self) -> None:
+        with self._cond:
+            self._closing = True
+            self._cond.notify_all()
+        super().server_close()
 
     def is_valid_bearer(self, auth_header: str | None) -> bool:
         """Pure side-effect-free check (never modifies failure counters)."""
@@ -1847,6 +1952,50 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
             return False, 401
 
 
+def _log_record(root: Path, branch: str) -> dict[str, Any] | None:
+    """The one record `/api/log` serves: loaded alone (`dispatch._load_record`,
+    C keeps its signature), and only when its stored branch is the one asked
+    for — `_record_path` maps `/` to `__`, so two branches can share a file.
+    A missing, unreadable or non-object record is None, never a 500 (R2 #5)."""
+    try:
+        loaded = _dispatch._load_record(root, branch)
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        return None
+    if not loaded:
+        return None
+    rec = loaded[1]
+    if not isinstance(rec, dict) or rec.get("branch") != branch:
+        return None
+    return rec
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+
+
+def _tail_file(path: Path, max_bytes: int = MAX_LOG_BYTES) -> str:
+    """The last `max_bytes` of a file, read by seeking — a followed detached
+    log is never read whole every 2 s (R2 #6)."""
+    with path.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        size = fh.tell()
+        fh.seek(max(0, size - max_bytes))
+        data = fh.read(max_bytes)
+    return _ANSI_RE.sub("", data.decode("utf-8", "replace"))
+
+
+def _record_output(rec: dict[str, Any], lines: int) -> tuple[str, int | None]:
+    """A tmux worker's screen via `dispatch.last_output`; any other record's
+    log through the bounded tail reader."""
+    if rec.get("tmux_window") and rec.get("state") in (None, "live", "dead", "remote"):
+        return _dispatch.last_output(rec, lines)
+    log = Path(str(rec.get("log") or ""))
+    if not rec.get("log") or not log.is_file():
+        return "", None
+    mins = int((time.time() - log.stat().st_mtime) // 60)
+    text = [ln for ln in _tail_file(log).splitlines() if ln.strip()][-lines:]
+    return "\n".join(text), mins
+
+
 def _same_token(supplied: str, token: str) -> bool:
     """Constant-time compare on bytes: a header holds Latin-1, and `compare_digest` on
     `str` refuses any non-ASCII character with a TypeError (an HTTP 500)."""
@@ -1863,17 +2012,29 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         return  # stay quiet; never log tokens or noisy polling lines
 
     def _claim_client_slot(self) -> bool:
+        """One of the client's MAX_CONNECTIONS_PER_CLIENT slots, else its one
+        reserve connection — which serves only POST /api/auth/check, so Unlock
+        answers while state polls hold every slot (R2 tower 1). Which one this
+        connection holds is decided here, under the lock, before any parse."""
         ip = self._client_ip()
+        self._reserve = False
         with self.server._conn_lock:
             held = self.server._conns_by_ip.get(ip, 0)
             if held >= MAX_CONNECTIONS_PER_CLIENT:
-                return False
+                if ip in self.server._reserve_ips:
+                    return False
+                self.server._reserve_ips.add(ip)
+                self._reserve = True
+                return True
             self.server._conns_by_ip[ip] = held + 1
             return True
 
     def _release_client_slot(self) -> None:
         ip = self._client_ip()
         with self.server._conn_lock:
+            if getattr(self, "_reserve", False):
+                self.server._reserve_ips.discard(ip)
+                return
             held = self.server._conns_by_ip.get(ip, 0) - 1
             if held > 0:
                 self.server._conns_by_ip[ip] = held
@@ -1930,6 +2091,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 b"Referrer-Policy: no-referrer\r\n"
                 b"Cache-Control: no-store\r\n"
                 b"Content-Type: application/json; charset=utf-8\r\n"
+                + f"Retry-After: {COLD_RETRY_AFTER_SECONDS}\r\n".encode("ascii")
                 + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
                 + body
             )
@@ -2076,6 +2238,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
+            if getattr(self, "_reserve", False):
+                # the reserve connection serves one auth check and closes
+                self.close_connection = True
+                if not (method == "POST" and path == "/api/auth/check"):
+                    self._send_busy()
+                    return
             query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
             client_ip = self._client_ip()
 
@@ -2103,6 +2271,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     redact_screen = (not self.server.is_loopback) and (not authed)
                     force = query.get("refresh", ["0"])[0] == "1"
                     snap = self.server.get_state(force_refresh=force, redact_screen=redact_screen)
+                    if snap is None:  # cold: the build is scheduled; never hold the slot through it
+                        self._send_json(503, {"ok": False, "building": True, "error": "state is being built"},
+                                        extra_headers={"Retry-After": str(COLD_RETRY_AFTER_SECONDS)})
+                        return
                     self._send_json(200, snap)
                     return
                 if path == "/api/log":
@@ -2126,12 +2298,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     if lines < 1 or lines > 200:
                         self._send_json(400, {"ok": False, "error": "lines must be 1..200"})
                         return
-                    rec = next((r for r in _dispatch.records(self.server.root)
-                                if r.get("branch") == branch), None)
+                    rec = _log_record(self.server.root, branch)
                     if rec is None:
                         self._send_json(404, {"ok": False, "error": "no dispatched record for branch"})
                         return
-                    text, mins = _dispatch.last_output(rec, lines)
+                    try:
+                        text, mins = _record_output(rec, lines)
+                    except (OSError, ValueError, AttributeError, TypeError):
+                        self._send_json(404, {"ok": False, "error": "no dispatched record for branch"})
+                        return
                     self._send_json(200, {
                         "branch": branch,
                         "state": rec.get("state"),

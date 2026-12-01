@@ -54,7 +54,22 @@ def _stop_server(srv, th) -> None:
     th.join(timeout=3.0)
 
 
+def _cold(code: int, body: bytes) -> bool:
+    """v2.117: a cold /api/state answers 503 + Retry-After at once while the
+    first build runs; these tests read the first snapshot, so they retry."""
+    return code == 503 and b'"building": true' in body
+
+
 def _raw_http(host: str, port: int, request_bytes: bytes) -> tuple[int, dict[str, str], bytes]:
+    for _ in range(200):
+        got = _raw_http_once(host, port, request_bytes)
+        if not (b"/api/state" in request_bytes and _cold(got[0], got[2])):
+            return got
+        time.sleep(0.05)
+    return got
+
+
+def _raw_http_once(host: str, port: int, request_bytes: bytes) -> tuple[int, dict[str, str], bytes]:
     with socket.create_connection((host, port), timeout=5.0) as s:
         s.sendall(request_bytes)
         chunks = []
@@ -77,6 +92,16 @@ def _raw_http(host: str, port: int, request_bytes: bytes) -> tuple[int, dict[str
 
 def _req(port: int, method: str, path: str, *, body: bytes | None = None,
          headers: dict[str, str] | None = None, host_hdr: str | None = None):
+    for _ in range(200):
+        got = _req_once(port, method, path, body=body, headers=headers, host_hdr=host_hdr)
+        if not (path.startswith("/api/state") and _cold(got[0], got[2])):
+            return got
+        time.sleep(0.05)
+    return got
+
+
+def _req_once(port: int, method: str, path: str, *, body: bytes | None = None,
+              headers: dict[str, str] | None = None, host_hdr: str | None = None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
     hdrs = dict(headers or {})
     if host_hdr is not None:
@@ -546,7 +571,9 @@ def test_tower_ui_regressions_review_and_refutation(render, tmp_path, monkeypatc
         orig_popen = mod.subprocess.Popen
 
         def spy_popen(*a, **k):
-            seen_envs.append(dict(k.get("env") or {}))
+            # the action's own child only: the background build runs commands too (v2.117)
+            if "drain" in (a[0] if a else k.get("args") or []):
+                seen_envs.append(dict(k.get("env") or {}))
             return orig_popen(*a, **k)
 
         monkeypatch.setattr(mod.subprocess, "Popen", spy_popen)
