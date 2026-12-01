@@ -430,20 +430,17 @@ def relation(reviewer: str | None, authors: list[str | None] | tuple) -> str:
     return "cross" if all(a is not None for a in authors) else "unknown"
 
 
-def evidence_tree_at(root: Path, rev: str | None) -> str | None:
-    """`rev`'s tree without the bookkeeping paths — `certificate.evidence_tree` for any
-    commit: an attest-only commit leaves it unchanged, any content change does not.
-    The id is hashed from one read-only `ls-tree -z`, never written (`--dry-run` leaves
-    `.git` alone; Neon 8). None when git cannot tell."""
-    if not rev or rev.startswith("-"):
-        return None
-    top = BOOKKEEPING.rstrip("/").encode("utf-8")
-    r = subprocess.run(["git", "-C", str(root), "ls-tree", "-z", rev], capture_output=True,
-                       env=git_environment(), check=False)
-    if r.returncode != 0 or "/" in BOOKKEEPING.rstrip("/") or not top:
-        return None
-    body, oid_len = bytearray(), 0
-    for rec in r.stdout.split(b"\0"):
+# what attest and the tools write beside a review — dropped from the evidence tree; the
+# plans and everything else under `.process-work/` stay (code review round 2, N2)
+BOOKKEEPING_DIRS = ("journal", "reviews", "state", "inbox", "template-delta")
+
+
+def _tree_id(entries: bytes, oid_len: int, drop: tuple[bytes, ...] = (),
+             sub: dict[bytes, bytes | None] | None = None) -> tuple[bytes, int] | None:
+    """(raw tree body, oid length) of an `ls-tree -z` listing without the `drop` names,
+    with `sub` names' oids replaced (None: left out). Hashed, never written."""
+    body, sub = bytearray(), sub or {}
+    for rec in entries.split(b"\0"):
         if not rec:
             continue
         meta, sep, name = rec.partition(b"\t")
@@ -452,20 +449,58 @@ def evidence_tree_at(root: Path, rev: str | None) -> str | None:
             return None
         mode, _typ, oid = parts
         oid_len = oid_len or len(oid)
-        if name == top:
+        if name in drop:
             continue
-        try:
-            raw = bytes.fromhex(oid.decode("ascii"))
-        except (ValueError, UnicodeDecodeError):
-            return None
+        if name in sub:
+            if sub[name] is None:
+                continue
+            raw = sub[name]
+        else:
+            try:
+                raw = bytes.fromhex(oid.decode("ascii"))
+            except (ValueError, UnicodeDecodeError):
+                return None
         body += mode.lstrip(b"0") + b" " + name + b"\0" + raw
-    if not oid_len:
-        full = _git(root, "rev-parse", "--verify", "-q", f"{rev}^{{commit}}").stdout.strip()
-        if not full:
-            return None
-        oid_len = len(full)
+    return bytes(body), oid_len
+
+
+def evidence_tree_at(root: Path, rev: str | None) -> str | None:
+    """`rev`'s tree without the bookkeeping folders under `.process-work/`
+    (`BOOKKEEPING_DIRS`): an attest-only commit leaves it unchanged, any content change —
+    a plan's included — does not. The id is hashed from read-only `ls-tree -z` listings,
+    never written (`--dry-run` leaves `.git` alone; Neon 8). None when git cannot tell."""
+    if not rev or rev.startswith("-"):
+        return None
+    top = BOOKKEEPING.rstrip("/")
+    if not top or "/" in top:
+        return None
+
+    def ls(spec: str) -> bytes | None:
+        r = subprocess.run(["git", "-C", str(root), "ls-tree", "-z", spec], capture_output=True,
+                           env=git_environment(), check=False)
+        return r.stdout if r.returncode == 0 else None
+
+    full = _git(root, "rev-parse", "--verify", "-q", f"{rev}^{{commit}}").stdout.strip()
+    outer = ls(rev) if full else None
+    if outer is None:
+        return None
+    oid_len = len(full)
     hasher = hashlib.sha256 if oid_len == 64 else hashlib.sha1
-    return hasher(f"tree {len(body)}\0".encode("ascii") + bytes(body)).hexdigest()
+
+    def oid(body: bytes) -> bytes:
+        return hasher(f"tree {len(body)}\0".encode("ascii") + body).digest()
+
+    sub: dict[bytes, bytes | None] = {}
+    if f"\t{top}\0".encode() in outer:  # every `-z` record ends in NUL
+        inner = ls(f"{full}:{top}")
+        if inner is None:
+            return None
+        kept = _tree_id(inner, oid_len, drop=tuple(d.encode() for d in BOOKKEEPING_DIRS))
+        if kept is None:
+            return None
+        sub[top.encode()] = oid(kept[0]) if kept[0] else None
+    made = _tree_id(outer, oid_len, sub=sub)
+    return None if made is None else hasher(f"tree {len(made[0])}\0".encode("ascii") + made[0]).hexdigest()
 
 
 # `FAMILY work=<id> round=<r> tier=<t> base=<sha> head=<sha> tree=<sha> author=<f,..|unknown>
@@ -1508,15 +1543,16 @@ _ARTIFACT = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*artifact[*_]*\s*:\s*(.*)$", re.IG
 # files whose change moves what a test runs, beside the declared tests (fnmatch on the
 # repository path, `*` spans folders): runners' configs of any language, CI, and any path
 # with a test-tree segment — helpers, data and fixtures (code review round 1, refute 1)
-RUNNER_FILES = ("pyproject.toml", "pytest.ini", ".pytest.ini", "setup.cfg", "tox.ini", "noxfile.py",
+RUNNER_FILES = ("pyproject.toml", "pytest.ini", ".pytest.ini", "setup.cfg", "setup.py", "tox.ini", "noxfile.py",
+                "sitecustomize.py", "usercustomize.py",
                 "conftest.py", "Makefile", "makefile", "GNUmakefile", "justfile", "Justfile",
                 "package.json", "jest.config.*", "vitest.config.*", "vitest.workspace.*", ".mocharc*",
                 "karma.conf.*", "playwright.config.*", "cypress.config.*", "babel.config.*",
                 ".babelrc*", "tsconfig*.json")
-RUNNER_PATHS = (".github/*", ".gitlab-ci.yml", ".circleci/*", "Jenkinsfile", "azure-pipelines.yml",
+RUNNER_PATHS = ("docs/process/testing.json", "docs/process/testing.local.json", ".github/*", ".gitlab-ci.yml", ".circleci/*", "Jenkinsfile", "azure-pipelines.yml",
                 ".pre-commit-config.yaml")
 TEST_SEGMENTS = ("test", "tests", "testdata", "test_data", "testing", "fixtures", "__fixtures__",
-                 "__mocks__", "spec", "specs", "e2e")
+                 "__mocks__", "mocks", "spec", "specs", "e2e")
 
 
 def report_carries(data: bytes | None) -> list[str]:
@@ -1569,9 +1605,13 @@ def _first_parent(root: Path, base: str, head: str) -> list[str]:
 
 
 def _commit_blobs(root: Path, c: str) -> dict[str, str] | None:
-    """{path: new blob} of what commit `c` adds or changes against its first parent — `-z`,
-    so no path is quoted or split (None: git cannot tell)."""
-    r = _git(root, "diff-tree", "--no-commit-id", "-r", "-z", "--root", "--no-renames", c)
+    """{path: new blob} of what commit `c` adds or changes against its first parent (a merge
+    too) — `-z`, so no path is quoted or split (None: git cannot tell)."""
+    if c.startswith("-"):
+        return None
+    parent = _git(root, "rev-parse", "-q", "--verify", f"{c}^1").stdout.strip()
+    r = _git(root, "diff", "--raw", "-z", "--no-renames", parent, c) if parent else \
+        _git(root, "diff-tree", "--no-commit-id", "-r", "-z", "--root", "--no-renames", c)
     if r.returncode != 0:
         return None
     items = r.stdout.split("\0")
@@ -1584,13 +1624,15 @@ def _commit_blobs(root: Path, c: str) -> dict[str, str] | None:
 
 
 def _pass_commits(root: Path, commits: list[str], keys: set, *, tier: int | None = None,
-                  round_: int | None = None, rel: str | None = None, jrel: str = ""
-                  ) -> list[tuple[str, dict, dict[str, str]]]:
+                  round_: int | None = None, rel: str | None = None, jrel: str = "",
+                  any_review: bool = False) -> list[tuple[str, dict, dict[str, str]]]:
     """(commit, pass line fields, {path: blob} it touched) of each commit that adds a REVIEW
     `verdict=pass` line of the work (`keys`) — of that tier and round when given — and,
     with `rel`, touches `rel`. The journal's shards (the default home and `jrel`) are read
     whole at the commit and its parent, so a fence or comment opened earlier holds; a pass
-    beside a REVIEW-EXCEPTION of its work and round is the owner's, no pass (Neon 5)."""
+    beside a REVIEW-EXCEPTION of its work and round is the owner's, no pass (Neon 5).
+    `any_review`: every REVIEW line of the work counts — any verdict, an exception's too
+    (what reviewed a report, for `spent_reports`; the filters choose a carry anchor only)."""
     homes = [h for h in (JOURNAL_DIR, jrel) if h]
     out = []
     for c in commits:
@@ -1610,10 +1652,11 @@ def _pass_commits(root: Path, commits: list[str], keys: set, *, tier: int | None
                 if t in had:
                     had.remove(t)
                     continue
-                if f.get("verdict") == "pass" and work_key(f.get("work", "")) in keys \
-                        and (tier is None or f.get("tier") == str(tier)) \
-                        and (round_ is None or f.get("round") == str(round_)) \
-                        and (work_key(f["work"]), f.get("round")) not in excepted:
+                if work_key(f.get("work", "")) in keys and (any_review or (
+                        f.get("verdict") == "pass"
+                        and (tier is None or f.get("tier") == str(tier))
+                        and (round_ is None or f.get("round") == str(round_))
+                        and (work_key(f["work"]), f.get("round")) not in excepted)):
                     hit = f
                     break
             if hit:
@@ -1623,17 +1666,29 @@ def _pass_commits(root: Path, commits: list[str], keys: set, *, tier: int | None
 
 
 def spent_reports(root: Path, files, base: str | None, old: str | None, keys: set,
-                  jrel: str = "") -> set[str]:
-    """Riding reports that are an earlier pass's report, unchanged: their bytes are a review
-    report's blob that a commit on the branch adding a pass of the work committed — at any
-    path, so a restored or copied report counts too (Neon 3). Only new reports speak — an
-    old report riding again supplies no claims (R1 attack 1, R2-4)."""
+                  jrel: str = "", head: str | None = None) -> set[str]:
+    """Riding reports an earlier review already read, unchanged: their bytes are a review
+    report's blob in the tree of a commit that adds a REVIEW line of the work — any verdict,
+    an owner's exception too, every commit of base..HEAD and base..head (merges included),
+    at any path, however the report got there (pre-committed, renamed, restored, copied).
+    The root cause of code review round 2: spent was derived from passes, not from reviews.
+    Only new reports speak — an old report riding again supplies no claims (R1 attack 1)."""
     rides = [f for f in files if f.data is not None and f.rel.startswith(REVIEW_REPORTS + "/")]
-    if not (base and old and rides):
+    if not (base and rides) or base.startswith("-"):
         return set()
-    passed = {blob for _c, _f, touched in _pass_commits(root, _first_parent(root, base, old), keys, jrel=jrel)
-              for p, blob in touched.items() if p.startswith(REVIEW_REPORTS + "/")}
-    return {f.rel for f in rides if f.blob in passed}
+    commits: list[str] = []
+    for tip in dict.fromkeys(t for t in (old, head) if t and not t.startswith("-")):
+        r = _git(root, "rev-list", f"{base}..{tip}")
+        commits += [c for c in r.stdout.split() if c not in commits] if r.returncode == 0 else []
+    reviewed: set[str] = set()
+    for c, _f, _touched in _pass_commits(root, commits, keys, jrel=jrel, any_review=True):
+        r = _git(root, "ls-tree", "-r", "-z", c, "--", REVIEW_REPORTS + "/")
+        for rec in r.stdout.split("\0") if r.returncode == 0 else []:
+            meta, _sep, _path = rec.partition("\t")
+            parts = meta.split()
+            if len(parts) == 3 and parts[1] == "blob":
+                reviewed.add(parts[2])
+    return {f.rel for f in rides if f.blob in reviewed}
 
 
 def carry_claims(root: Path, *, carrier: str, carried: str, keys: set, tier: int, round_: int | None,
@@ -1677,12 +1732,24 @@ def carry_claims(root: Path, *, carrier: str, carried: str, keys: set, tier: int
     changed = _changed(root, was, head)
     if changed is None:
         return {}, [f"{where}, but git cannot list {was[:12]}..{head[:12]}{fresh}"]
-    moved = [p for p in changed if moves_tests(p, policy, test_dirs)]
+    spec = plan_rel.rsplit("/", 1)[0] + "/spec.md" if record_kind(plan_rel) == "spec-plan" else None
+    # what attest itself writes (shards, reports, state) and the plan and spec — compared
+    # whole below — are no test input: a `test` branch's shard or a `test_*.md` report
+    # moves nothing (code review round 2, N3)
+    kept = {plan_rel, spec}
+    homes = [h for h in (JOURNAL_DIR, jrel, *(f"{BOOKKEEPING}{d}" for d in BOOKKEEPING_DIRS)) if h]
+    moved = [p for p in changed if p not in kept and not any(p.startswith(h.rstrip("/") + "/") for h in homes)
+             and moves_tests(p, policy, test_dirs)]
     if moved:
         return {}, [f"{where}, but the fix changes what a test runs ({', '.join(sorted(moved)[:3])}){fresh}"]
-    spec = plan_rel.rsplit("/", 1)[0] + "/spec.md" if record_kind(plan_rel) == "spec-plan" else None
-    for rel in filter(None, (plan_rel, spec)):
-        if _show(root, commit, rel) != _show(root, head, rel) or (rel == plan_rel and plan_riding):
+    # the plan against the anchor commit (what the pass read, its riding records included);
+    # the spec, which never rides, against the reviewed head
+    for rel, at in ((plan_rel, commit), (spec, was)):
+        if rel is None:
+            continue
+        # between the reviewed head and the anchor only the anchor itself may touch the plan
+        drift = rel == plan_rel and _show(root, was, rel) != _show(root, f"{commit}^", rel)
+        if drift or _show(root, at, rel) != _show(root, head, rel) or (rel == plan_rel and plan_riding):
             return {}, [f"{where}, but {rel} changed since the pass (a criterion, an answer or a "
                         f"record may differ){fresh}"]
     return claims, []
@@ -2045,7 +2112,7 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
     carried_claims: dict = {}
     if snapshot is not None and not plan_review:
         lens = {work_key(work)} | {work_key(i) for i in ids}
-        spent = spent_reports(root, report_files, base, snapshot.old, lens, snapshot.jrel)
+        spent = spent_reports(root, report_files, base, snapshot.old, lens, snapshot.jrel, head)
         riding = len(report_files)  # counted before the spent ones drop: a carrier rides alone
         if any(report_carries(f.data) for f in report_files if f.rel in spent):
             carry_problems.append("an earlier pass's carrying report rides again — a carry is one new "

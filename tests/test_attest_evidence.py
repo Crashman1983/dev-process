@@ -1413,6 +1413,8 @@ def test_replan_is_owed_per_follow_up_block_in_the_plan(repo):
     r = _pass(repo)
     assert r.returncode == 0, r.stderr  # one block: no follow-up yet
     _append(repo, SHARD, _review("widget", 2), _review("widget", 3))
+    # the blocks' commit holds no report: one in the tree of a review's commit is spent
+    (repo / ".process-work/reviews/widget.md").unlink()
     _append(repo, PLAN_FILE, "REPLAN work=widget round=2: increment — one owner, one more case",
             commit="docs: replan round 2")
     r = _pass(repo)
@@ -2103,6 +2105,45 @@ def test_compacted_shard_keeps_the_lens_pair(repo):
     assert r.returncode == 0 and "written as single-family" in r.stderr, r.stderr
 
 
+def test_plan_edit_between_lenses_breaks_the_pair(repo):
+    """Code review round 2, N2: the evidence tree holds the plans — only bookkeeping drops."""
+    _cross_lens(repo)
+    plan = repo / ".process-work/plans/2026-10-14-widget.md"
+    plan.write_text(plan.read_text() + "- AC-9: When z, the widget shall answer 0.\n")
+    _git(repo, "commit", "-qam", "docs: plan rewritten")
+    r = _attest(repo, "--with", _lens2(repo))
+    assert r.returncode == 1 and "attest the cross-model lens of this head first" in r.stderr, r.stderr
+
+
+def test_evidence_tree_drops_bookkeeping_only(ev_mod, repo):
+    mod, _out = ev_mod
+    t0 = mod.evidence_tree_at(repo, "HEAD")
+    for rel in (".process-work/journal/x.md", ".process-work/reviews/r.md", ".process-work/state/s.json"):
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text("x\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "attest-only")
+    assert mod.evidence_tree_at(repo, "HEAD") == t0
+    plan = repo / ".process-work/plans/2026-10-14-widget.md"
+    plan.write_text(plan.read_text() + "edit\n")
+    _git(repo, "commit", "-qam", "plan edit")
+    assert mod.evidence_tree_at(repo, "HEAD") != t0
+
+
+def test_plan_review_lens_pair_breaks_on_plan_edit(repo):
+    """N2 at plan-review tier: an attest-only commit keeps the pair, a plan edit breaks it."""
+    _row(repo, "claude-opus-5", state="planned")
+    r = _attest(repo, "--commit", model="gpt-6.1-sol", plan_review=True)
+    assert r.returncode == 0, r.stderr
+    r = _attest(repo, plan_review=True)
+    assert r.returncode == 0 and "written as single-family" in r.stderr, r.stderr
+    plan = repo / ".process-work/plans/2026-10-14-widget.md"
+    plan.write_text(plan.read_text() + "- AC-9: When z, the widget shall answer 0.\n")
+    _git(repo, "commit", "-qam", "docs: plan rewritten")
+    r = _attest(repo, plan_review=True)
+    assert r.returncode == 1 and "attest the cross-model lens of this head first" in r.stderr, r.stderr
+
+
 def test_single_family_lens_beside_cross_lens_needs_no_skip(repo):
     _cross_lens(repo)
     r = _attest(repo, "--with", _lens2(repo), independence="bundle,non-implementing,single-family")
@@ -2356,7 +2397,13 @@ def test_second_with_report_carries_no_claims(repo, carries):
                                       (".github/workflows/ci.yml", "on: push\n"),
                                       ("test/helpers.js", "exports.x = 1\n"),
                                       ("testdata/golden.json", "{}\n"),
-                                      ("src/fixtures/a.json", "{}\n")])
+                                      ("src/fixtures/a.json", "{}\n"),
+                                      # code review round 2, N3: the template's test lanes, setup hooks
+                                      ("docs/process/testing.json", '{"lanes": []}\n'),
+                                      ("docs/process/testing.local.json", '{"lanes": []}\n'),
+                                      ("setup.py", "X = 1\n"),
+                                      ("sitecustomize.py", "X = 1\n"),
+                                      ("src/mocks/a.py", "X = 1\n")])
 def test_carry_refused_when_test_support_file_changed(repo, rel, body):
     """Attack 3 / R2-5: a conftest, a test-tree helper or a runner file moves what runs."""
     _passed(repo)
@@ -2538,6 +2585,82 @@ def test_carry_from_unrelated_pass_is_refused(repo, case):
     else:  # the report a tier-2 pass committed, carried into a tier-3 pass
         r = _attest(repo, "--with", _carrying(repo), tier="3")
     assert r.returncode == 1 and "no attest commit" in r.stderr, r.stderr
+
+
+def _feat(repo):
+    (repo / ".process-work/plans/2026-10-14-widget.md").write_text(PLAN2)
+    (repo / "tests/test_widget.py").write_text(TEST2)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "feat: AC-2")
+
+
+@pytest.mark.parametrize("how", ["pre-committed", "exception pass", "blocking report", "control"])
+def test_a_reviewed_report_replayed_supplies_no_claims(repo, how):
+    """Code review round 2 (N1, R1-R3): every report in the tree of a commit that adds a
+    REVIEW line of the work is spent — any verdict, an exception's too, however committed."""
+    _feat(repo)
+    rel = _report(repo, REVIEW_BODY)
+    if how == "pre-committed":
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "docs: review report")
+    if how == "blocking report":
+        base, head = _range(repo)
+        r = subprocess.run([sys.executable, str(repo / "scripts/process/attest.py"), "--work", "widget",
+                            "--tier", "2", "--model", "claude-opus-5", "--independence",
+                            "bundle,non-implementing,cross-model", "--verdict", "block", "--base", base,
+                            "--head", head, "--with", rel, "--commit", "."], cwd=repo, capture_output=True,
+                           text=True)
+    else:
+        r = _attest(repo, "--with", rel, "--commit",
+                    *(("--exception", "owner: hotfix") if how == "exception pass" else ()))
+    assert r.returncode == 0, r.stderr
+    _fix(repo)
+    if how == "blocking report":
+        plan = repo / ".process-work/plans/2026-10-14-widget.md"
+        plan.write_text(plan.read_text() + "\nskipped class-test work=widget: config-only defect\n")
+        _git(repo, "commit", "-qam", "docs: skip")
+    r = _attest(repo, "--with", rel)
+    assert r.returncode == 1 and "earlier pass's report" in r.stderr, r.stderr
+
+
+def test_carry_from_a_test_named_report(repo):
+    """N3: the attest commit's own paths (a `test_*.md` report, the shard) move no test."""
+    _feat(repo)
+    rel = ".process-work/reviews/test_widget.md"
+    (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+    (repo / rel).write_text("# Review\n\nreview: widget\n\n" + REVIEW_BODY)
+    assert _attest(repo, "--with", rel, "--commit").returncode == 0
+    _fix(repo)
+    r = _attest(repo, "--with", _carrying(repo, target=rel))
+    assert r.returncode == 0, r.stderr
+
+
+def test_carry_from_off_fork_or_off_branch_anchor_is_refused(repo):
+    """N6 (plan T9): main merged after the pass moves the base — the anchor reviewed another range."""
+    _passed(repo)
+    _git(repo, "checkout", "-q", "main")
+    (repo / "NOTES.md").write_text("main moved\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "docs: main moves")
+    _git(repo, "checkout", "-q", "7-widget")
+    _git(repo, "merge", "-q", "--no-edit", "main")
+    _fix(repo)
+    r = _attest(repo, "--with", _carrying(repo))
+    assert r.returncode == 1 and "reviewed another range" in r.stderr, r.stderr
+
+
+def test_carry_refused_when_a_carried_tests_folder_changes(repo):
+    """N6: a helper beside a carried test, in a folder no pattern names, moves what it runs."""
+    _feat(repo)
+    (repo / "checks").mkdir()
+    (repo / "checks/test_widget.py").write_text(TEST2)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "test: checks")
+    body = "- AC-1: `checks/test_widget.py::test_widget`\n- AC-2: `checks/test_widget.py::test_b`\n"
+    assert _attest(repo, "--with", _report(repo, body), "--commit").returncode == 0
+    _fix(repo, "checks/helper.py", "X = 1\n")
+    r = _attest(repo, "--with", _carrying(repo, body="- AC-2: `checks/test_widget.py::test_b`\n"))
+    assert r.returncode == 1 and "changes what a test runs" in r.stderr, r.stderr
 
 
 def test_struck_criterion_is_not_carried(repo):
