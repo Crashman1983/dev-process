@@ -290,6 +290,38 @@ def test_question_follows_owning_worktree(ui, tmp_path):
     assert "which way?" in item["waits_on_text"]
 
 
+
+@pytest.mark.parametrize("severity, attention", [("high", True), ("medium", True), ("low", False)])
+def test_branch_finding_the_status_does_not_read_stays_in_attention(ui, severity, attention):
+    """Code review R2, refute 1: a high flaky on a working row changes neither
+    status nor waits_on — it stays in Needs attention, beside the row."""
+    out, mod, table = ui
+    table["sessions"] = [_live()]
+    table["findings"] = [{"kind": "flaky", "severity": severity, "branch": "feat/9-x",
+                          "what": "t::refund failed 3 of 10", "because": "z", "test_id": "t::refund"}]
+    st = mod.build_ui_state(out)
+    item, = st["items"]
+    assert [f["kind"] for f in item["findings"]] == ["flaky"]
+    assert ([f.get("test_id") for f in st["attention"]] == ["t::refund"]) is attention
+    assert not [f for f in st["attention"] if f["kind"] == "stale-worker"]
+
+
+def test_row_status_findings_do_not_repeat_in_attention(ui):
+    out, mod, table = ui
+    table["findings"] = [{"kind": "stale-worker", "severity": "medium", "branch": "feat/9-x",
+                          "what": "feat/9-x: no commit", "because": "z"}]
+    assert mod.build_ui_state(out)["attention"] == []
+
+
+def test_remote_preserve_keeps_each_branch_question(ui):
+    """Code review R2 N2: a remote branch's question on a plan main also
+    carries survives the cooldown — the branch is part of the key."""
+    _out, mod, _t = ui
+    q = {"plan": "p.md", "date": "2026-12-01", "who": "w", "question": "A or B?"}
+    table = {"questions": [{**q, "branch": "main"}]}
+    mod._apply_remote_preserve(table, {"remote_questions": [{**q, "branch": "feat/r", "remote": True}]})
+    assert [x["branch"] for x in table["questions"]] == ["main", "feat/r"]
+
 # --- attribution fallback (T5) ---
 
 def test_attribution_falls_back_to_changed_plans(ui):
@@ -391,6 +423,62 @@ def test_dirty_main_plan_end_to_end(render, tmp_path):
     item = next(i for i in mod.build_ui_state(out)["items"] if i["branch"] == "main")
     assert item["plan_paths"] == [".process-work/plans/2026-12-01-steward.md"]
 
+
+
+def test_main_question_stays_on_main_end_to_end(render, tmp_path, monkeypatch):
+    """Code review R2 N1 (Neon's repro): main carries an open DECISION NEEDED;
+    two worktrees forked from it change nothing. The inherited copy asks nothing
+    for their branches: no steward wait, the idle one is a leftover, a quiet
+    worker there still gets a high question-unrouted, and main's question shows
+    once."""
+    import os
+    import subprocess
+    old = f"@{int(time.time()) - 3 * 86400} +0000"
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+           "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@t", "GIT_AUTHOR_DATE": old, "GIT_COMMITTER_DATE": old}
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(out), *args], check=True, env=env, capture_output=True)
+    out = render(tmp_path / "repo", {"project_name": "e2e", "modules": {"tower_ui": True}})
+    plan = out / ".process-work/plans/2026-12-01-main.md"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text("# Plan\ntier: 2\nissue: #9\n\n## Decisions\n\n"
+                    "DECISION NEEDED 2026-12-01 steward: A or B?\n", encoding="utf-8")
+    git("init", "-q", "-b", "main")
+    git("add", ".")
+    git("commit", "-q", "-m", "init")
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(out), str(bare)], check=True, capture_output=True)
+    git("remote", "add", "origin", str(bare))
+    git("fetch", "-q", "origin")
+    git("remote", "set-head", "origin", "main")
+    for b in ("feat/9-x", "feat/10-other"):
+        git("worktree", "add", "-q", "-b", b, str(tmp_path / b.replace("/", "-")), "origin/main")
+    mod = _load_ui(out, "tower_ui_e2e_n1")
+    monkeypatch.setattr(mod._dispatch, "records", lambda _r: [])
+    real_build = mod._tower.build
+
+    def build(*a, **k):
+        t = real_build(*a, **k)
+        t.setdefault("findings", []).append({"kind": "flaky", "severity": "low", "branch": "feat/10-other",
+                                             "what": "t::x flaked once", "because": "z"})
+        return t
+    monkeypatch.setattr(mod._tower, "build", build)
+    st = mod.build_ui_state(out)
+    rows = {i["branch"]: i for i in st["items"]}
+    assert [(q["branch"], q["question"]) for q in st.get("questions", [])] == [("main", "A or B?")]
+    for b in ("feat/9-x", "feat/10-other"):
+        assert rows[b]["waits_on"] != "steward" and not rows[b].get("questions"), rows[b]
+    # 0 ahead: nothing in flight, not "paths unknown" (a medium finding would keep it out of Leftovers)
+    assert rows["feat/10-other"]["section"] == "leftover", rows["feat/10-other"]["findings"]
+    assert not [f for f in st["attention"] if f["kind"] == "question"]  # shown once, under Waiting
+    table = mod._tower.build(out)
+    quiet = {"branch": "feat/10-other", "phase": "execute", "alive": True, "state": "live",
+             "minutes_since_output": 60, "phase_over": False}
+    got = mod._tower.findings({**table, "sessions": [quiet], "overlaps": table.get("overlaps", [])}, 60)
+    unrouted, = [f for f in got if f["kind"] in ("question-unrouted", "waiting-for-input")]
+    assert (unrouted["kind"], unrouted["severity"]) == ("question-unrouted", "high")
 
 # --- the server: background build, generations, reserve slot, log lookup ---
 

@@ -74,19 +74,23 @@ def test_plan_facts_parse_once_per_content_and_equal_a_fresh_parse(tower, monkey
     assert len(calls) == 1 and edited[0]["issue"] == "#9"
 
 
-def test_question_follows_every_worktree_that_carries_it(tower):
-    """R2 #8: the dedup key keeps the branch — a plan copy in the integration
-    checkout must not swallow the owning worker's question."""
+def test_question_belongs_to_the_branch_that_changed_the_plan(tower):
+    """R2 #8 and code review R2 N1: an inherited copy (the same text as main's)
+    asks nothing for its branch; a branch that changed the plan asks on its own
+    row, and main keeps its own copy's question."""
     out, t = tower
     wts = []
-    for name in ("main", "feat/7-x"):
-        r = out.parent / name.replace("/", "-")
+    for name, extra in (("main", ""), ("feat/7-x", "DECISION NEEDED 2026-12-02 worker: C or D?\n"),
+                        ("feat/10-other", "")):
+        r = out if name == "main" else out.parent / name.replace("/", "-")
         p = r / ".process-work/plans/2026-12-01-q.md"
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(PLAN.format(n=7), encoding="utf-8")
+        p.write_text(PLAN.format(n=7) + extra, encoding="utf-8")
         wts.append({"path": str(r), "branch": name})
     qs = t.questions(out, wts)
-    assert sorted(q["branch"] for q in qs) == ["feat/7-x", "main"]
+    assert sorted((q["branch"], q["question"]) for q in qs) == [
+        ("feat/7-x", "A or B?"), ("feat/7-x", "C or D?"), ("main", "A or B?")]
+    assert all(q["plan"] == ".process-work/plans/2026-12-01-q.md" for q in qs)
 
 
 def test_codex_work_ids_cache_keys_on_stem_and_full_text(tower, monkeypatch):
@@ -380,15 +384,19 @@ def test_remote_plans_are_read_once_per_blob(tower, monkeypatch):
     head = _git(out, "rev-parse", "HEAD").strip()
     for b in ("a", "b"):
         _git(out, "update-ref", f"refs/remotes/origin/{b}", head)
+    p.write_text(PLAN.format(n=4) + "main moved on\n", encoding="utf-8")
+    _commit(out, "main's own text")  # a and b now differ from main
     batches = []
     real = t.subprocess.run
     monkeypatch.setattr(t.subprocess, "run", lambda argv, **k: (
         batches.append(k.get("input")) if argv[:2] == ["git", "cat-file"] else None) or real(argv, **k))
     qs = t.questions(out, [], [{"branch": "a"}, {"branch": "b"}])
     assert sorted(q["branch"] for q in qs) == ["a", "b"] and all(q["remote"] for q in qs)
-    assert len(batches) == 1 and batches[0].count(b"\n") == 1
+    assert len(batches) == 1 and batches[0].count(b"\n") == 2  # main's HEAD blob and the shared one
     t.questions(out, [], [{"branch": "a"}])
     assert len(batches) == 1  # cached by oid
+    _git(out, "update-ref", "refs/remotes/origin/c", "HEAD")
+    assert t.questions(out, [], [{"branch": "c"}]) == []  # main's text: inherited (code review R2 N1)
 
 
 # --- code review round 1 -----------------------------------------------------------------
@@ -405,6 +413,10 @@ def test_a_stale_or_future_field_leaves_the_screen_to_decide(tower):
         got = t._prompt_of(d, _rec(pending_prompt=field), "Allow?", ["Allow?"], 4, None, now=NOW)
         assert got == {"text": "Allow?", "target": "x" * 400, "since": NOW - 240, "source": "screen"}, field
         assert t._prompt_of(d, _rec(pending_prompt=field), None, [], 4, None, now=NOW) is None
+    # code review R2 N3: inside the clock slack it is now; a record without a start and since 0 is no field
+    got = t._prompt_of(d, _rec(pending_prompt={**base, "since": NOW + 60}), None, [], 4, None, now=NOW)
+    assert got["since"] == NOW and got["source"] == "field"
+    assert t._prompt_of(d, _rec(started=0, pending_prompt={**base, "since": 0}), None, [], 4, None, now=NOW) is None
 
 
 def test_plans_changed_on_dirty_main_and_a_branch_before_its_first_commit(tower):

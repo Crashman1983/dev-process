@@ -81,6 +81,10 @@ _FAILED_KINDS = frozenset({
     "failed", "dead-worker", "session-defect", "codex-handoff-failed", "handover-failed",
 })
 _STALE_KINDS = frozenset({"stale", "stale-worker"})
+# kinds the row's status or `waits_on` speaks for; any other high or medium
+# finding stays in Needs attention beside the row (code review R2, refute 1)
+_ROW_KINDS = _FAILED_KINDS | _STALE_KINDS | frozenset({
+    "blocked", "train-hold", "permission-prompt", "prompt", "question", "waiting-for-input", "question-unrouted"})
 # findings whose text quotes the worker's screen — log content, kept behind the token
 _SCREEN_KINDS = frozenset({"permission-prompt", "prompt", "question-unrouted"})
 LEFTOVER_HOURS = 6
@@ -693,6 +697,8 @@ def _sanitize_tower_table(table: dict[str, Any], *, redact_screen: bool = False)
             item["branch"] = f["branch"]
         if isinstance(f.get("source"), str):
             item["source"] = f["source"]
+        if isinstance(f.get("plan"), str):
+            item["plan"] = f["plan"]
         if isinstance(f.get("age_seconds"), (int, float)) and not isinstance(f.get("age_seconds"), bool):
             item["age_seconds"] = int(f["age_seconds"])
         if isinstance(f.get("paths"), list):
@@ -742,9 +748,10 @@ def _apply_remote_preserve(table: dict[str, Any], preserved: dict[str, Any] | No
             local_keys.add(rk)
     table["reports"] = local_reports
     local_qs = list(table.get("questions") or [])
-    seen_q = {(q.get("plan"), q.get("date"), q.get("question")) for q in local_qs}
+    # the branch is part of the key, as in `tower.questions` (code review R2 N2)
+    seen_q = {(q.get("plan"), q.get("date"), q.get("question"), q.get("branch")) for q in local_qs}
     for q in preserved.get("remote_questions") or []:
-        qk = (q.get("plan"), q.get("date"), q.get("question"))
+        qk = (q.get("plan"), q.get("date"), q.get("question"), q.get("branch"))
         if qk not in seen_q:
             local_qs.append(q)
             seen_q.add(qk)
@@ -881,7 +888,8 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
                 and sess is None and not wt_plans and not busy
                 and (rep is None or rep.get("state") in ("done", "idle"))):
             return None
-        matched.update(b_idx)
+        matched.update(i for i in b_idx if all_findings[i].get("kind") in _ROW_KINDS
+                       or all_findings[i].get("severity") not in ("high", "medium"))
         plan_paths = [p["path"] for p in wt_plans if p.get("path")]
         own_qs = [q for q in all_questions if q.get("plan") in plan_paths
                   and q.get("branch") in (None, branch) and not q.get("remote")]
@@ -991,7 +999,10 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
             f["because"] = _scrub(str(f.get("because") or ""), wt_paths)
         for q in it["questions"]:
             q["question"] = _scrub(str(q.get("question") or ""), wt_paths)
-    attention = [f for i, f in enumerate(sanitized["findings"]) if i not in matched]
+    # a question finding the Waiting list already shows (main's own, a remote one) is not said twice
+    asked = {(q.get("plan"), q.get("branch")) for q in sanitized["questions"]}
+    attention = [f for i, f in enumerate(sanitized["findings"]) if i not in matched
+                 and not (f.get("kind") == "question" and (f.get("plan"), f.get("branch")) in asked)]
     clean_queue = []
     for idx, e in enumerate(queue, 1):
         clean_queue.append({

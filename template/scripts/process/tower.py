@@ -147,6 +147,8 @@ def describe_worktree(wt: dict, ref: str | None) -> dict:
     except _review.GitReadError:
         in_flight = None  # an ambiguous fork point: an overlap cannot be ruled out
         read_failed = True
+    if in_flight is None and not read_failed and d.get("ahead") == 0:
+        in_flight = set()  # 0 ahead: no commit to carry — the base refuses a ref holding the tip, not "unknown"
     d["in_flight"] = sorted(in_flight or ())
     if in_flight is None:
         d["in_flight_unknown"] = True  # git failed: an overlap here cannot be ruled out
@@ -536,18 +538,36 @@ def questions(root: Path, wts: list[dict], elsewhere: list[dict] | None = None) 
     lives in ITS worktree, not the steward's) and in the branches other hosts
     pushed. Answered = the line was rewritten to DECISION or marked answered
     (`check_review.open_questions`). Uncommitted text
-    counts on this host: the question is asked the moment it is written."""
+    counts on this host: the question is asked the moment it is written.
+
+    A question belongs to the worktree whose branch changed the plan: a copy
+    with the same text as the clone's main checkout has (written or committed)
+    is an inherited copy and asks nothing for its branch — every branch forked
+    from main carries main's tracked plans (code review R2 N1). Main's own copy
+    still asks, on main."""
     out: list[dict] = []
     seen: set[tuple] = set()
-    for wt in wts:
+    root_resolved = root.resolve()
+    head = _plan_blobs_in_ref(root, "HEAD")
+    listed = [(b, _plan_blobs_in_ref(root, f"origin/{b['branch']}")) for b in elsewhere or []]
+    texts = _read_blobs(root, [oid for _rel, oid in head] + [oid for _b, entries in listed for _rel, oid in entries])
+    base = {(rel, _digest(texts.get(oid, ""))) for rel, oid in head}  # main's copies: inherited elsewhere
+    def is_main(wt: dict) -> bool:
+        return Path(wt["path"]).resolve() == root_resolved
+    for wt in sorted(wts, key=lambda w: not is_main(w)):  # main first: its written copies join the base
         wroot = Path(wt["path"])
         if wt.get("missing") or not wroot.is_dir():
             continue
         wroot_resolved = wroot.resolve()
+        main_copy = is_main(wt)
         for p in plans(wroot):
             text = _read_contained_plan(wroot / p["path"], wroot_resolved)
             if text is None:
                 continue
+            if main_copy:
+                base.add((p["path"], _digest(text)))
+            elif (p["path"], _digest(text)) in base:
+                continue  # unchanged on this branch: main's copy asks
             for q in _questions_in(text, p["path"], wt.get("branch"), p.get("issue")):
                 # the branch is part of the key: a copy of the plan in the integration
                 # checkout must not take the owning worker's question away (R2 #8)
@@ -555,11 +575,11 @@ def questions(root: Path, wts: list[dict], elsewhere: list[dict] | None = None) 
                 if key not in seen:
                     seen.add(key)
                     out.append(q)
-    listed = [(b, _plan_blobs_in_ref(root, f"origin/{b['branch']}")) for b in elsewhere or []]
-    texts = _read_blobs(root, [oid for _b, entries in listed for _rel, oid in entries])
     for b, entries in listed:
         for rel, oid in entries:
             text = texts.get(oid, "")
+            if (rel, _digest(text)) in base:
+                continue  # the same text as main's copy: inherited, not this branch's question
             issues = sorted(_review._plan_issue_numbers(_review._unfenced(text)))
             for q in _questions_in(text, rel, b["branch"], f"#{issues[0]}" if issues else None):
                 key = (q["plan"], q["date"], q["question"], q["branch"])
@@ -648,9 +668,10 @@ def _prompt_of(_dispatch, rec: dict, dialog: str | None, tail: list[str], quiet:
     if isinstance(field, dict) and isinstance(field.get("text"), str) and field["text"].strip() \
             and isinstance(field.get("since"), int) and not isinstance(field.get("since"), bool) \
             and isinstance(field.get("target"), (str, type(None))) \
-            and started <= field["since"] <= now + PROMPT_CLOCK_SLACK:
+            and 0 < field["since"] and started <= field["since"] <= now + PROMPT_CLOCK_SLACK:
+        # within the clock slack it is "now": no negative minutes (code review R2 N3)
         found = {"text": field["text"][:400], "target": (field.get("target") or None) and field["target"][:400],
-                 "since": field["since"], "source": "field"}
+                 "since": min(field["since"], int(now)), "source": "field"}
     elif dialog:
         target = _dispatch.grant_target(tail) if hasattr(_dispatch, "grant_target") else None
         found = {"text": dialog, "target": target[:400] if isinstance(target, str) and target else None,
@@ -1398,7 +1419,7 @@ def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUT
                                "(process_kpis.py rounds) and whether bookkeeping is batched one commit per "
                                "round (testing.md, bookkeeping-only push)"})
     for q in table.get("questions", []):
-        out.append({"kind": "question", "severity": "high", "branch": q.get("branch"),
+        out.append({"kind": "question", "severity": "high", "branch": q.get("branch"), "plan": q.get("plan"),
                     "what": f"{q['who']} asks on {q['plan']}"
                             f"{' [' + q['branch'] + (', another host' if q.get('remote') else '') + ']' if q.get('branch') else ''}"
                             f"{' (' + q['issue'] + ')' if q.get('issue') else ''}: {q['question']}",
