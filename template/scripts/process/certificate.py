@@ -55,6 +55,7 @@ STORE = "process-certificates"
 LOGS = "logs"  # in the store: the first-run logs of retried certificates
 LOG_BYTES = 1 << 20  # the tail of a first run that is kept
 LOG_GRACE_S = 3600  # an unreferenced log younger than this may still be on its way to a record
+LOG_AGE_S = 30 * 86400  # without `fcntl` (no lock, no reference sweep) logs go by age
 LANE_CACHE = ("process-lanes", "remote")  # in the common dir: one `<lane>.json` per remote lane
 _UNSET = object()
 
@@ -359,13 +360,14 @@ def _store(root: Path, kind: str) -> Path | None:
     return None if common is None else common / STORE / kind
 
 
-def _remote_lanes(root: Path) -> dict[str, dict]:
-    """The configured lanes that run on another host (`host` set)."""
+def _remote_lanes(root: Path) -> dict[str, dict] | None:
+    """The configured lanes that run on another host (`host` set); None when the
+    configuration cannot be read — it might name one."""
+    import testing_config  # noqa: PLC0415
     try:
-        import testing_config
         cfg = testing_config.load(root) or {}
-    except Exception:  # noqa: BLE001 — a broken config names no host; the hook reports it
-        return {}
+    except testing_config.ConfigError:
+        return None
     return {name: spec for name, spec in (cfg.get("lanes") or {}).items()
             if isinstance(spec, dict) and spec.get("host")}
 
@@ -384,6 +386,8 @@ def lane_suffix(root: Path) -> str | None:
     its host, remote root and profile match the configuration. None when any is missing
     or stale: the host is unknown, and unknown evidence certifies nothing."""
     lanes = _remote_lanes(root)
+    if lanes is None:
+        return None
     if not lanes or os.environ.get("PROCESS_LANE_HERE"):
         return ""
     common = _common(root)
@@ -560,6 +564,15 @@ def _sweep_logs(root: Path, dropped: list[str | None]) -> None:
     logs = _logs_dir(root)
     common = _common(root)
     if logs is None or common is None or not logs.is_dir():
+        return
+    try:
+        import fcntl  # noqa: F401 — only its presence: without the lock no reference sweep
+    except ImportError:
+        now = time.time()
+        for p in logs.iterdir():
+            with contextlib.suppress(OSError):
+                if now - p.stat().st_mtime > LOG_AGE_S:
+                    p.unlink()
         return
     kept = set()
     for kind in KINDS:

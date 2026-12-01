@@ -359,3 +359,22 @@ def test_healed_complete_needs_every_stage_fresh_and_green(repo):
     (folder / "b.time").write_text("1 2 1\n")
     os.utime(folder / "b.time", (300, 300))
     assert c.healed_complete(repo, since=50) is False  # a red stage
+
+
+def test_without_fcntl_logs_go_by_age_not_by_reference(repo, monkeypatch):
+    import sys as _sys
+    c = _cert()
+    young, _ = c.store_log(repo, "young", "x")
+    old, _ = c.store_log(repo, "old", "x")
+    os.utime(old, (1, 1))
+    monkeypatch.setitem(_sys.modules, "fcntl", None)
+    assert _write(c, repo, retried=["t"], first_log=None)[0]
+    assert Path(young).exists() and not Path(old).exists()
+
+
+def test_an_unreadable_lane_config_is_an_unknown_host(repo):
+    c = _cert()
+    d = repo / "docs/process"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "testing.local.json").write_text("{not json")
+    assert c.lane_suffix(repo) is None
