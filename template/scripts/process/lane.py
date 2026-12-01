@@ -2454,6 +2454,35 @@ _PEEK = ("import fcntl,os,sys\n"
          "except BlockingIOError: print('held')\n")
 
 
+# doctor, read-only: the leftover records whose processes still run (start time matched)
+_LEFTOVER_PEEK = ("import glob,json,os,sys\n"
+                  "for p in sorted(glob.glob(os.path.join(sys.argv[1],'leftovers','*.json'))):\n"
+                  "  try: rec=json.load(open(p))\n"
+                  "  except Exception: continue\n"
+                  "  for e in rec.get('pids') or []:\n"
+                  "    try: st=open('/proc/%d/stat'%e['pid']).read().rsplit(')',1)[1].split()\n"
+                  "    except Exception: continue\n"
+                  "    if st[0] not in 'ZX' and st[19]==str(e.get('starttime')): print(rec.get('id'),e['pid'])\n")
+DEFAULT_MERGE_SUITE_TIMEOUT_S = 3600.0  # train.DEFAULT_SUITE_TIMEOUT: an omitted merge_suite_timeout (M4.2)
+
+
+def _budget_lines(spec: dict, cfg: dict | None) -> list[tuple[bool | None, str]]:
+    """Doctor's budget check (#497 point 1): the lane's own cap must fire before the
+    caller's kill, and a suite budget must leave room for the reserve."""
+    lines: list[tuple[bool | None, str]] = []
+    suite = float((cfg or {}).get("merge_suite_timeout") or DEFAULT_MERGE_SUITE_TIMEOUT_S)
+    timeout = spec.get("run_timeout")
+    if timeout is None:
+        lines.append((None, "hint: no `run_timeout` — a manual run outside a suite has no deadline"))
+    elif float(timeout) >= suite - RESERVE_S:
+        lines.append((False, f"run_timeout {float(timeout):g} s ≥ merge_suite_timeout {suite:g} s − the "
+                             f"reserve {RESERVE_S:g} s: the lane's cap never fires before the suite's kill"))
+    if suite <= RESERVE_S + 60:
+        lines.append((None, f"hint: merge_suite_timeout {suite:g} s leaves no room after the lane's reserve "
+                            f"({RESERVE_S:g} s) — every remote run of the suite ends 75 deadline"))
+    return lines
+
+
 def cmd_status(_args, settings: dict) -> int:
     for lane in settings["lanes"]:
         print(describe(settings["dir"], lane, settings))
@@ -2531,6 +2560,15 @@ def cmd_doctor(args, settings: dict) -> int:
         name = f"test-lane-{lane}.lock" if slot is None else f"test-lane-{lane}-slot-{slot}.lock"
         rc, out = ssh(f"{prefix} {_here_python()} -c {q(_PEEK)} {q(rroot + '/lanes/' + name)}")
         line(rc == 0, f"host lock of {lane}{'' if slot is None else f' slot {slot}'}: {out or rc}")
+    rc, out = ssh(f"{prefix} {_here_python()} -c {q(_LEFTOVER_PEEK)} {q(rroot)}")
+    live = [ln.split() for ln in out.splitlines() if len(ln.split()) == 2] if rc == 0 else []
+    if live:
+        line(False, f"{len(live)} leftover process(es) of earlier runs still alive on the host: "
+                    + ", ".join(f"run {i} pid {p}" for i, p in live[:5]) + " — the next run kills them")
+    rc, out = ssh(f"find {q(rroot + '/runs')} -mindepth 1 -maxdepth 1 -mmin +1440 2>/dev/null | wc -l")
+    if rc == 0 and out.strip().isdigit() and int(out.strip()):
+        print(f"· {out.strip()} run folder(s) older than 24 h on the host — the next run's prune removes "
+              f"those whose wrapper is gone")
     if spec.get("busy_window"):
         rc, now = ssh("date +%H:%M")
         bw = spec["busy_window"]
@@ -2564,9 +2602,21 @@ def cmd_doctor(args, settings: dict) -> int:
                           for r in (base, base + "/", base + "/.lane-doctor-probe"))
             line(not tracked and ignored, f"artifact {rel}" + ("" if not tracked and ignored else
                  " — must be untracked and git-ignored here"))
-        if cfg and cfg.get("merge_suite") and "lane.py run" not in cfg["merge_suite"]:
-            print("· hint: merge_suite does not mention `lane.py run` — only commands that run "
-                  "through it go to the host")
+        if cfg and cfg.get("merge_suite") and "lane.py run" in cfg["merge_suite"]:
+            print(f"⚠ merge_suite wraps `lane.py run` itself: state the suite writes outside the clone "
+                  f"(markers, stores under $HOME) stays on the host — route each stage's heavy command "
+                  f"(`lane.py run --lane {lane}` inside the stage's recipe)")
+        for ok, text in _budget_lines(spec, cfg):
+            if ok is False:
+                line(ok, text)
+            else:
+                print(f"· {text}")
+        rec = _ledger_read(ledger_path(root, lane) or Path("/nonexistent"))
+        owed = rec.get("owed") or [] if rec.get("host") == host else []
+        if owed:
+            print(f"· {len(owed)} owed clean-up(s) on the host — the next run retries {OWED_SEND_MAX} at a time"
+                  + (f"; {len(owed) - OWED_SEND_MAX} wait their turn or the 24-hour prune"
+                     if len(owed) > OWED_SEND_MAX else ""))
         narrowed = [e for e in (cfg or {}).get("red_ids") or [] if e.get("narrow")]
         if narrowed and not any(e.get("lane") == lane for e in narrowed):
             units = ", ".join(e.get("stage") or e.get("stack") or "?" for e in narrowed if not e.get("lane"))

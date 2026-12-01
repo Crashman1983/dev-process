@@ -724,7 +724,8 @@ def test_doctor_flags_retry_not_on_lane(tmp_path):
     rig.cfg["merge_suite"] = "make test-merge"
     rig.write_cfg()
     r = rig.doctor()
-    assert "hint: merge_suite does not mention `lane.py run`" in r.stdout
+    # v2.118 (#497): inverted — per-stage routing is the way; only a whole-suite wrap warns
+    assert "merge_suite does not mention" not in r.stdout and "wraps `lane.py run`" not in r.stdout
     assert "hint: PROCESS_TEST_WORKERS is not in `env`" in r.stdout
 
 

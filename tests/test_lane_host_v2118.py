@@ -840,3 +840,73 @@ def test_host_refuses_malformed_owed_ids_and_reports_gone_ones(tmp_path):
     gone = "0123456789ab-20261201000000-1"
     assert mod._host_clean_owed(rroot, ["../repo.git", "..", "x/../../repo.git", gone]) == [gone]
     assert (rroot / "repo.git/HEAD").is_file()
+
+
+# ------------------------------------------------------------------ T9 doctor
+
+
+def _doctor_with(rig, **cfg):
+    if cfg:
+        rig.cfg.update(cfg)
+        rig.write_cfg()
+        rig.commit()
+    return rig.doctor()
+
+
+def test_doctor_flags_a_whole_suite_wrap(tmp_path):
+    rig = Rig(tmp_path)
+    d = _doctor_with(rig, merge_suite="python3 scripts/process/lane.py run --lane full -- make test-merge")
+    assert "wraps `lane.py run`" in d.stdout and "route each stage" in d.stdout, d.stdout
+
+
+def test_doctor_no_hint_for_per_stage_merge_suite(tmp_path):
+    rig = Rig(tmp_path)
+    d = _doctor_with(rig, merge_suite="make test-merge")
+    assert "wraps `lane.py run`" not in d.stdout and d.returncode == 0, d.stdout
+
+
+def test_doctor_checks_the_runner(tmp_path):
+    rig = Rig(tmp_path, lane={"runner": ["env"]})
+    d = rig.doctor()
+    assert d.returncode == 0 and "✓ runner `env` runs as the wrapper's uid" in d.stdout, d.stdout
+
+
+@pytest.mark.parametrize("cfg, run_timeout, failed", [
+    ({"merge_suite_timeout": 1000}, 900, True),
+    ({}, 3500, True),            # M4.2: an omitted suite timeout is the default 3600 s
+    ({}, 3000, False),
+])
+def test_doctor_flags_run_timeout_above_suite_budget(tmp_path, cfg, run_timeout, failed):
+    rig = Rig(tmp_path, lane={"run_timeout": run_timeout})
+    d = _doctor_with(rig, **cfg)
+    assert ("✗ run_timeout" in d.stdout) is failed and (d.returncode == 1) is failed, d.stdout
+
+
+def test_doctor_budget_default_is_the_trains(tmp_path):
+    import importlib
+    import sys as _sys
+    _sys.path.insert(0, str(PROC))
+    try:
+        train = importlib.import_module("train")
+    finally:
+        _sys.path.remove(str(PROC))
+    assert _lane_mod().DEFAULT_MERGE_SUITE_TIMEOUT_S == train.DEFAULT_SUITE_TIMEOUT
+
+
+def test_doctor_hints_a_suite_timeout_below_the_reserve(tmp_path):
+    rig = Rig(tmp_path)
+    d = _doctor_with(rig, merge_suite_timeout=150)
+    assert d.returncode == 0 and "· hint: merge_suite_timeout 150 s leaves no room" in d.stdout, d.stdout
+
+
+def test_doctor_lists_live_leftovers_read_only(tmp_path):
+    rig = Rig(tmp_path)
+    folder = rig.rroot / "leftovers"
+    folder.mkdir(parents=True)
+    me = {"pid": os.getpid(), "starttime": _starttime(os.getpid())}
+    (folder / "r1.json").write_text(json.dumps({"id": "r1", "pids": [me]}))
+    (folder / "r2.json").write_text(json.dumps({"id": "r2", "pids": [{"pid": os.getpid(), "starttime": "1"}]}))
+    before = {p.name: p.read_text() for p in folder.iterdir()}
+    d = rig.doctor()
+    assert d.returncode == 1 and f"run r1 pid {os.getpid()}" in d.stdout and "run r2" not in d.stdout, d.stdout
+    assert {p.name: p.read_text() for p in folder.iterdir()} == before
