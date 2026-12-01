@@ -561,17 +561,18 @@ _LIVE: dict = {"lock": threading.Lock(), "gone": False, "proc": None}
 def _spawn(argv: list[str], *, cwd: Path | None = None, timeout: float | None = None,
            capture: bool = False, env: dict | None = None) -> tuple[int, str]:
     """Run `argv` in its own session, registered in `_LIVE`; on a timeout its whole group
-    is killed (exit 124). Returns (exit, output) — output only when `capture`."""
-    kw = {"start_new_session": True} if os.name != "nt" else {}
-    pipe = subprocess.PIPE if capture else None
+    is killed (exit 124). Returns (exit, output) — output only when `capture`: stdout,
+    then stderr, as text (the same form doctor reads over ssh: one fingerprint)."""
+    kw: dict = {"start_new_session": True} if os.name != "nt" else {}
+    if capture:
+        kw.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
     with _LIVE["lock"]:
         if _LIVE["gone"]:
             os._exit(EX_TEMPFAIL)  # the watcher is ending this process; start nothing
-        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=pipe,
-                                stderr=subprocess.STDOUT if capture else None, **kw)
+        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, **kw)
         _LIVE["proc"] = proc
     try:
-        out, _ = proc.communicate(timeout=timeout)
+        out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         process_git.kill_process_group(proc, grace_s=1.0)
         with contextlib.suppress(OSError, ValueError, subprocess.TimeoutExpired):
@@ -583,7 +584,7 @@ def _spawn(argv: list[str], *, cwd: Path | None = None, timeout: float | None = 
     finally:
         with _LIVE["lock"]:
             _LIVE["proc"] = None
-    return proc.returncode, (out or b"").decode("utf-8", "replace").strip()
+    return proc.returncode, ((out or "") + (err or "")).strip()
 
 
 def _sh(cmd: str, *, cwd: Path | None = None, timeout: float = CHECK_TIMEOUT_S) -> tuple[int, str]:
@@ -898,33 +899,38 @@ def _refuse_abs(root: Path, cmd: list[str]) -> str | None:
     return None
 
 
-def _policy_config(root: Path, lane: str, host: str, settings: dict) -> tuple[dict, dict | None] | int:
-    """The test configuration the host's checkout will read: refused (75) unless the
-    local `testing.local.json` is exactly HEAD's (CR1 refute 1: an untracked, excluded
-    or skip-worktree configuration is not what the host sees — every reader there but
-    `lane.py` would select from another policy). Fails closed on a read or parse error."""
+def _config_state(root: Path) -> tuple[bytes | None, str | None]:
+    """(the local `testing.local.json` bytes or None, why the host would not read exactly
+    them — or None). CR1 refute 1: an untracked, excluded or skip-worktree copy is not
+    what the host's checkout holds; every reader there but `lane.py` would select from
+    another policy. A read error is a problem too (fails closed)."""
     path = root / testing_config.CONFIG
     head = _git(root, "rev-parse", "--verify", "-q", f"HEAD:{testing_config.CONFIG}")
     try:
         data = path.read_bytes() if path.exists() else None
     except OSError as exc:
-        return _remote_abort(lane, host, f"refused: cannot read {testing_config.CONFIG} ({exc})", settings)
-    hint = f"commit it, or run here with {HERE_ENV}=1"
-    if data is None and head:
-        return _remote_abort(lane, host, f"refused: {testing_config.CONFIG} is missing here but in HEAD — "
-                             f"{hint}", settings)
-    if data is not None:
-        if not head:
-            return _remote_abort(lane, host, f"refused: {testing_config.CONFIG} is not committed — the "
-                                 f"host's checkout would have no test configuration; {hint}", settings)
-        try:
-            here = subprocess.run(["git", "-C", str(root), "hash-object", f"--path={testing_config.CONFIG}",
-                                   "--stdin"], input=data, capture_output=True, timeout=CHECK_TIMEOUT_S)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return _remote_abort(lane, host, f"refused: git hash-object failed ({exc})", settings)
-        if here.returncode != 0 or here.stdout.decode().strip() != head:
-            return _remote_abort(lane, host, f"refused: {testing_config.CONFIG} differs from HEAD — "
-                                 f"the host would test another policy; {hint}", settings)
+        return None, f"cannot read {testing_config.CONFIG} ({exc})"
+    if data is None:
+        return None, (f"{testing_config.CONFIG} is missing here but in HEAD" if head else None)
+    if not head:
+        return data, f"{testing_config.CONFIG} is not committed — the host's checkout would have none"
+    try:
+        here = subprocess.run(["git", "-C", str(root), "hash-object", f"--path={testing_config.CONFIG}",
+                               "--stdin"], input=data, capture_output=True, timeout=CHECK_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return data, f"git hash-object failed ({exc})"
+    if here.returncode != 0 or here.stdout.decode().strip() != head:
+        return data, f"{testing_config.CONFIG} differs from HEAD — the host would test another policy"
+    return data, None
+
+
+def _policy_config(root: Path, lane: str, host: str, settings: dict) -> tuple[dict, dict | None] | int:
+    """The test configuration the host's checkout will read, raw and parsed — or 75
+    (`_config_state`'s problem, or a parse error: fails closed)."""
+    data, problem = _config_state(root)
+    if problem:
+        return _remote_abort(lane, host, f"refused: {problem}; commit it, or run here with {HERE_ENV}=1",
+                             settings)
     try:
         raw = json.loads(data) if data is not None else {}
         return raw, testing_config.parse(raw)
@@ -1055,6 +1061,7 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
         work = Path(tempfile.mkdtemp(prefix=f"fetch-{run_id}-", dir=_ensure(common / "process-lanes")))
     except OSError as exc:
         return _remote_abort(lane, host, f"not measured: {exc}", settings)
+    verified = False
     try:
         problem = _extract(data, work)
         if problem:
@@ -1062,7 +1069,7 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
         report, problem = _verify(work, run_id)
         if problem:
             return _remote_abort(lane, host, problem, settings)
-        _cleanup(host, rroot, run_id)  # verified: the host's copy is no longer needed
+        verified = True  # the host's copy goes once this is settled (kept when the install fails)
         state = report.get("state")
         if state == "busy":
             give_up(lane, f"{lane}: remote {host} {report.get('holder') or 'busy'}", settings=settings)
@@ -1079,13 +1086,17 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
             return _remote_abort(lane, host, f"not measured: {report.get('reason') or state}", settings)
         problem = _install(root, spec, cfg, work)
         if problem:
+            verified = False  # nothing installed: the host keeps the run's files for a day
             return _remote_abort(lane, host, f"not measured: {problem}", settings)
         _write_cache(root, lane, spec, fp, report.get("tools") or [])
         return report["exit"]
     except OSError as exc:
+        verified = False
         return _remote_abort(lane, host, f"not measured: {exc}", settings)
     finally:
         shutil.rmtree(work, ignore_errors=True)
+        if verified:
+            _cleanup(host, rroot, run_id)
 
 
 def _cleanup(host: str, rroot: str, run_id: str) -> None:
@@ -1503,6 +1514,9 @@ def cmd_doctor(args, settings: dict) -> int:
         print(f"· busy window {bw['from']}–{bw['to']} ({bw['policy']}), host clock {now.strip() or '?'}"
               + (" — inside now" if inside else ""))
     if root is not None:
+        _data, problem = _config_state(root)
+        line(problem is None, f"{testing_config.CONFIG} is HEAD's" + (f" — {problem}; commit it" if problem
+                                                                      else ""))
         base = _default_branch(root)
         print(f"· origin/{base[0]} is sent with every run" if base else
               "· no local origin/<default>: runs have none either")

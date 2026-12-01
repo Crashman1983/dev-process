@@ -315,6 +315,24 @@ def test_excluded_config_is_refused(tmp_path):
     assert r.returncode == 75 and "ran" not in r.stdout, r.stderr
     assert "refused: docs/process/testing.local.json is not committed" in r.stderr, r.stderr
     assert not rig.calls()
+    d = rig.doctor()  # doctor says so before the first run
+    assert d.returncode == 1 and "✗ docs/process/testing.local.json is HEAD's — " in d.stdout, d.stdout
+
+
+def test_unreadable_config_fails_closed(tmp_path):
+    """CR1 Neon 6: a configuration that cannot be read refuses — never an empty policy."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads anything")
+    mod = _lane_mod()
+    rig = Rig(tmp_path)
+    path = rig.proj / "docs/process/testing.local.json"
+    os.chmod(path, 0)
+    try:
+        data, problem = mod._config_state(rig.proj)
+    finally:
+        os.chmod(path, 0o644)
+    assert data is None and problem.startswith("cannot read docs/process/testing.local.json")
+    assert mod._config_state(rig.proj) == (path.read_bytes(), None)
 
 
 def test_untracked_config_false_green_refused(tmp_path):
@@ -942,6 +960,7 @@ def test_install_failure_is_75_and_installs_nothing(tmp_path):
     assert r.returncode == 75 and "not measured" in r.stderr, r.stderr
     assert not (rig.proj / "out/a.txt").exists() and not (rig.proj / "res/b.txt").exists()
     assert rig.cache() is None
+    assert rig.runs_left()  # the host keeps what could not be installed
 
 
 def test_install_rolls_back_when_a_replace_fails(tmp_path, monkeypatch):
@@ -1105,3 +1124,13 @@ def test_doctor_retry_check_names_lane():
     assert not mod._retry_on_lane(["pytest", "tests/test_lane.py"], "full")
     assert not mod._retry_on_lane(["python3", "scripts/process/lane.py", "run", "--lane", "scoped", "--", "x"],
                                   "full")
+
+
+def test_doctor_and_run_agree_on_the_fingerprint(tmp_path):
+    """CR1: a tool that writes to stderr first — the run's probe and doctor's read its
+    output the same way (stdout, then stderr), so doctor keeps the run's fingerprint."""
+    rig = Rig(tmp_path, lane={"tools": ["echo w >&2; echo v"]})
+    assert rig.run("true").returncode == 0
+    fp = rig.cache()["fp"]
+    assert rig.doctor().returncode == 0
+    assert rig.cache()["fp"] == fp
