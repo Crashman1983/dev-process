@@ -84,11 +84,10 @@ class LaneBusy(RuntimeError):
 
 def _git(root: Path | None, *args: str) -> str:
     try:
-        r = subprocess.run(["git", *(["-C", str(root)] if root else []), *args],
-                           capture_output=True, text=True, timeout=5)
+        rc, out, _err = _registered(["git", *(["-C", str(root)] if root else []), *args], timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return ""
-    return r.stdout.strip() if r.returncode == 0 else ""
+    return out.decode("utf-8", "replace").strip() if rc == 0 else ""
 
 
 def _root() -> Path | None:
@@ -453,6 +452,27 @@ PRUNE_AGE_S = 24 * 3600.0
 PROFILE_KEYS = ("require", "tools", "match_local", "setup", "runner", "host_env")
 PROFILE_CONTRACT = 2  # v2.118 #497: `runner`, `host_env`, probes under the allowlist
 
+# v2.118 #497 — the run deadline and its budget (plan L, "Deadline"). Host side: the kill
+# walk and the report fit in the link grace; local side: link grace, fetch, clean-up and
+# the recipe's post-steps fit in the reserve kept below the caller's own deadline.
+KILL_GRACE_S = 5.0        # SIGTERM → SIGKILL in the kill walk
+KILL_TOTAL_S = 15.0       # the kill walk gives up after this (survivors are a clean-up failure)
+REPORT_S = 5.0            # writing the deadline report
+LINK_GRACE_S = 45.0       # the local watchdog: a host that never answers past the run deadline
+FETCH_SHARE_S = 45.0      # what the reserve guarantees the fetch after a run that used its deadline
+CLEANUP_SHARE_S = 15.0
+POST_STEPS_S = 15.0       # the recipe's own local steps after the lane call
+RESERVE_S = 120.0         # the run deadline sits this far below PROCESS_SUITE_DEADLINE
+FETCH_MARGIN_S = 15.0     # fetch and clean-up end this far before PROCESS_SUITE_DEADLINE
+CLEANUP_TIMEOUT_S = 30.0
+OWED_SEND_MAX = 20        # owed clean-ups one run sends (one ssh argument: E2BIG, round 1 A5)
+OWED_KEEP_MAX = 200
+LOGIN_KEEP = ("HOME", "USER", "LOGNAME", "SHELL", "TMPDIR")
+DEFAULT_HOST_PATH = "/usr/local/bin:/usr/bin:/bin"
+OUT_ENV = "PROCESS_LANE_OUT"            # `run --out REL`: the absolute REL where the command runs
+LANE_ROOT_ENV = "PROCESS_LANE_ROOT"     # … and that checkout's root
+_RUN_ID = re.compile(r"[0-9a-f]{12}-[0-9]{14}-[0-9]+\Z")
+
 
 def remote_spec(settings: dict, lane: str) -> dict | None:
     """The lane's spec when `lane.py run` on it goes to a host; None for a local lane and
@@ -556,10 +576,258 @@ def _ssh_argv() -> list[str]:
     return shlex.split(os.environ.get(SSH_ENV) or DEFAULT_SSH)
 
 
-# The one process a remote run's wrapper is waiting for (a check, a preflight, `setup`,
-# the command): its stdin watcher kills that process's group when the caller goes away,
-# and only then exits and frees the host's lock. `gone`: no new process starts after.
-_LIVE: dict = {"lock": threading.Lock(), "gone": False, "proc": None}
+# The processes a remote run's wrapper is waiting for (a check, a preflight, `setup`, the
+# command, every git call): `procs` are their pids, never reaped behind their Popen's back.
+# One thread ends the process (v2.118 round 1 B1/A3, round 2 R1): the deadline timer or
+# the stdin watcher takes the latch `ending`, kills the whole tree, writes the one report
+# (the deadline only) and exits 75 — whatever happens on the way. Any other thread that
+# finds the latch taken waits for that exit and never reaches a report of its own.
+_LIVE: dict = {"lock": threading.Lock(), "proc": None, "procs": set(), "ending": None, "ender": None,
+               "here": False, "phase": "start", "leftovers": []}
+_REAP_LOCK = threading.Lock()
+_SUBREAPER = {"on": False}
+_ENVS: dict = {"probe": None}           # on the host: the environment of every probe (`_sh`)
+
+
+def _take_latch(kind: str) -> bool:
+    """Take the right to end this process; True when this thread holds it."""
+    with _LIVE["lock"]:
+        if _LIVE["ending"] is not None:
+            return _LIVE["ender"] == threading.get_ident()
+        _LIVE["ending"], _LIVE["ender"] = kind, threading.get_ident()
+        return True
+
+
+def _await_end() -> None:
+    """Another thread is ending this process: wait for its exit, bounded (round 2 R1)."""
+    threading.Event().wait(KILL_TOTAL_S + 10.0)
+    os._exit(EX_TEMPFAIL)
+
+
+def _check_end() -> None:
+    if _LIVE["ending"] is not None and _LIVE["ender"] != threading.get_ident():
+        _await_end()
+
+
+def _end(kind: str, write=None) -> None:
+    """End the run from this thread: kill the tree, `write(leftovers)` (the deadline's
+    report), exit 75. The exit happens even when the kill walk or the write raises."""
+    if not _take_latch(kind):
+        return
+    try:
+        left = _reap_tree()
+        if left is None:  # no /proc: the registered processes' groups, as v2.117
+            with _LIVE["lock"]:
+                pids = list(_LIVE["procs"])
+            for pid in pids:
+                with contextlib.suppress(OSError):
+                    os.killpg(pid, signal.SIGKILL)
+            left = []
+        if write is not None:
+            write(left)
+    finally:
+        os._exit(EX_TEMPFAIL)
+
+
+def _registered(argv: list[str], *, timeout: float, cwd: Path | None = None, env: dict | None = None,
+                data: bytes | None = None) -> tuple[int, bytes, bytes]:
+    """`subprocess.run` for the host's wrapper: the child is registered (the kill walk
+    never reaps it behind its Popen; a deadline kills it) and, when a deadline or cancel
+    ended the run meanwhile, its result is never read. Raises OSError / TimeoutExpired."""
+    _check_end()
+    kw: dict = {"start_new_session": True} if os.name != "nt" else {}
+    with _LIVE["lock"]:
+        proc = subprocess.Popen(argv, cwd=cwd, env=env,
+                                stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
+        _LIVE["procs"].add(proc.pid)
+    try:
+        try:
+            out, err = proc.communicate(data, timeout=timeout)
+        except BaseException:
+            process_git.kill_process_group(proc, grace_s=1.0)
+            with contextlib.suppress(Exception):
+                proc.communicate(timeout=5)
+            raise
+    finally:
+        with _LIVE["lock"]:
+            _LIVE["procs"].discard(proc.pid)
+    _check_end()
+    return proc.returncode, out, err
+
+
+def _set_subreaper() -> bool:
+    """`PR_SET_CHILD_SUBREAPER`: orphans of the run reparent to this process, so the kill
+    walk finds a `setsid`/`nohup`/double-forked leftover too (#497 point 2)."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes  # noqa: PLC0415
+        libc = ctypes.CDLL(None, use_errno=True)
+        _SUBREAPER["on"] = libc.prctl(36, 1, 0, 0, 0) == 0
+    except (OSError, AttributeError):
+        _SUBREAPER["on"] = False
+    return _SUBREAPER["on"]
+
+
+def _proc_stat(pid: int) -> dict | None:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    head, _, rest = raw.rpartition(")")
+    fields = rest.split()
+    try:
+        return {"state": fields[0], "ppid": int(fields[1]), "starttime": fields[19],
+                "comm": head.partition("(")[2]}
+    except (IndexError, ValueError):
+        return None
+
+
+def _proc_table() -> dict[int, dict] | None:
+    """{pid: stat} of every process, None without a Linux `/proc`."""
+    if not os.path.isfile("/proc/self/stat"):
+        return None
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return None
+    out = {}
+    for n in names:
+        if n.isdigit():
+            st = _proc_stat(int(n))
+            if st is not None:
+                out[int(n)] = st
+    return out
+
+
+def _descendants(table: dict[int, dict], top: int) -> list[int]:
+    children: dict[int, list[int]] = {}
+    for pid, st in table.items():
+        children.setdefault(st["ppid"], []).append(pid)
+    out, stack = [], list(children.get(top, []))
+    while stack:
+        pid = stack.pop()
+        out.append(pid)
+        stack.extend(children.get(pid, []))
+    return out
+
+
+def _uid_of(pid: int) -> int | None:
+    with contextlib.suppress(OSError, ValueError, IndexError):
+        for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("Uid:"):
+                return int(line.split()[1])
+    return None
+
+
+def _reap_zombies(table: dict[int, dict]) -> None:
+    """Reap this process's dead children that no Popen waits for (orphans that came to
+    the subreaper) — never `waitpid(-1)`, never a registered pid (round 2 B1)."""
+    me = os.getpid()
+    with _LIVE["lock"]:
+        for pid, st in table.items():
+            if st["ppid"] == me and st["state"] == "Z" and pid not in _LIVE["procs"]:
+                with contextlib.suppress(OSError):
+                    os.waitpid(pid, os.WNOHANG)
+
+
+def _reap_walk() -> list[dict] | None:
+    table = _proc_table()
+    if table is None:
+        return None
+    start = time.monotonic()
+    live: list[int] = []
+    while True:
+        _reap_zombies(table)
+        table = _proc_table() or {}
+        live = [p for p in _descendants(table, os.getpid()) if table[p]["state"] not in ("Z", "X")]
+        if not live:
+            return []
+        took = time.monotonic() - start
+        if took >= KILL_TOTAL_S:
+            break
+        sig = signal.SIGKILL if took >= KILL_GRACE_S else signal.SIGTERM
+        refused = set()
+        for pid in live:
+            try:
+                os.kill(pid, sig)
+            except PermissionError:
+                refused.add(pid)
+            except OSError:
+                pass
+        if sig == signal.SIGKILL and refused and refused >= set(live):
+            break  # nothing left this process may kill
+        time.sleep(0.1)
+    return [{"pid": p, "starttime": table[p]["starttime"], "uid": _uid_of(p), "comm": table[p]["comm"]}
+            for p in live if p in table]
+
+
+def _reap_tree() -> list[dict] | None:
+    """The kill walk (#497 point 2): every descendant of this process, whatever its group
+    or session, gets SIGTERM, then SIGKILL after `KILL_GRACE_S`, until none is left or
+    `KILL_TOTAL_S` passed. A zombie is dead, never a survivor. Returns the survivors
+    (EPERM, or alive at the end), None without `/proc`. One walk at a time."""
+    with _REAP_LOCK:
+        return _reap_walk()
+
+
+def _tilde(value: str, home: str) -> str:
+    if not home:
+        return value
+    return ":".join(home + e[1:] if e.startswith("~/") else home if e == "~" else e for e in value.split(":"))
+
+
+def host_env(login: dict, spec: dict, sent: dict | None = None) -> dict:
+    """The host's run environment, built from an allowlist (#497 point 3): from the login
+    only `LOGIN_KEEP`; `PATH` the default unless `host_env` sets it; the lane's
+    `host_env` (`~/` → the host's HOME); then the caller's `env` values (`sent`)."""
+    env = {k: login[k] for k in LOGIN_KEEP if login.get(k)}
+    env["PATH"] = DEFAULT_HOST_PATH
+    for k, v in (spec.get("host_env") or {}).items():
+        env[k] = _tilde(v, login.get("HOME") or "")
+    env.update(sent or {})
+    return env
+
+
+def _shell_value(value: str) -> str:
+    """`value` as one shell word, its `~/` elements expanded by the host's shell."""
+    q = shlex.quote
+    return ":".join('"$HOME"' + (q(e[1:]) if e[1:] else "") if e.startswith("~/") else
+                    '"$HOME"' if e == "~" else q(e) for e in value.split(":"))
+
+
+def _login_words() -> str:
+    return " ".join(f'${{{n}:+"{n}=${n}"}}' for n in LOGIN_KEEP)
+
+
+def _exec_env_words() -> str:
+    """The `env -i` that starts the host's wrapper (round 1 A2): the login's `LOGIN_KEEP`,
+    its `PATH` (to find `python3`), the test clock — nothing else of the login."""
+    return f'env -i {_login_words()} "PATH=$PATH" ${{{CLOCK_ENV}:+"{CLOCK_ENV}=${CLOCK_ENV}"}}'
+
+
+def _here_python() -> str:
+    return "python3 -E -s"  # no PYTHON* variables, no user site; not -I (it drops the script dir)
+
+
+def _probe_prefix(spec: dict) -> str:
+    """Doctor's form of `host_env(login, spec)` for one ssh command: the same names."""
+    pairs = {"PATH": DEFAULT_HOST_PATH, **(spec.get("host_env") or {})}
+    return f"env -i {_login_words()} " + " ".join(f"{k}={_shell_value(v)}" for k, v in pairs.items())
+
+
+@contextlib.contextmanager
+def _environ(env: dict):
+    """`os.environ` is `env` for the body (the certificate's checks read it)."""
+    saved = dict(os.environ)
+    os.environ.clear()
+    os.environ.update(env)
+    try:
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
 
 
 DRAIN_S = 2.0  # after a process ends: how long its pipes may still deliver output
@@ -589,13 +857,13 @@ def _spawn(argv: list[str], *, cwd: Path | None = None, timeout: float | None = 
     ssh, one fingerprint). When it ends, what is left of its group is killed and the
     pipes get `DRAIN_S` more: a leftover background process (a `cmd &`, a detached
     server) never holds the caller's ssh session open (CR2 refute R1)."""
+    _check_end()  # the deadline or the watcher is ending this process: start nothing
     kw: dict = {"start_new_session": True} if os.name != "nt" else {}
     with _LIVE["lock"]:
-        if _LIVE["gone"]:
-            os._exit(EX_TEMPFAIL)  # the watcher is ending this process; start nothing
         proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, **kw)
         _LIVE["proc"] = proc
+        _LIVE["procs"].add(proc.pid)
     sinks: tuple[list[bytes], list[bytes]] = ([], [])
     pumps = [threading.Thread(target=_pump, daemon=True,
                               args=(stream.fileno(), sinks[i] if capture else None, None if capture else i + 1))
@@ -613,9 +881,13 @@ def _spawn(argv: list[str], *, cwd: Path | None = None, timeout: float | None = 
         process_git.kill_process_group(proc, grace_s=1.0)
         raise
     finally:
-        if os.name != "nt" and hasattr(os, "killpg"):
+        _check_end()  # its result belongs to a run that is ending: never read it
+        left = _reap_tree() if _LIVE["here"] and _SUBREAPER["on"] else None
+        if left is None and os.name != "nt" and hasattr(os, "killpg"):
             with contextlib.suppress(OSError):
                 os.killpg(proc.pid, signal.SIGKILL)  # the group's leftovers, after the leader
+        elif left:
+            _LIVE["leftovers"].extend(left)
         end = time.monotonic() + DRAIN_S
         for t in pumps:
             t.join(max(0.0, end - time.monotonic()))
@@ -625,20 +897,23 @@ def _spawn(argv: list[str], *, cwd: Path | None = None, timeout: float | None = 
                     stream.close()
         with _LIVE["lock"]:
             _LIVE["proc"] = None
+            _LIVE["procs"].discard(proc.pid)
     if timed_out:
         return 124, f"timed out after {timeout:g} s"
     return proc.returncode, (_text(sinks[0]) + _text(sinks[1])).strip()
 
 
-def _sh(cmd: str, *, cwd: Path | None = None, timeout: float = CHECK_TIMEOUT_S) -> tuple[int, str]:
+def _sh(cmd: str, *, cwd: Path | None = None, timeout: float = CHECK_TIMEOUT_S,
+        env: dict | None = None) -> tuple[int, str]:
     try:
-        return _spawn(["sh", "-c", cmd], cwd=cwd, timeout=timeout, capture=True)
+        return _spawn(["sh", "-c", cmd], cwd=cwd, timeout=timeout, capture=True,
+                      env=env if env is not None else _ENVS["probe"])
     except OSError as exc:
         return 127, str(exc)
 
 
-def _probe(cmd: str) -> str:
-    rc, out = _sh(cmd)
+def _probe(cmd: str, timeout: float = CHECK_TIMEOUT_S) -> str:
+    rc, out = _sh(cmd, timeout=timeout)
     return f"{rc}:{out}"
 
 
@@ -646,13 +921,13 @@ def _dirty(root: Path) -> str | None:
     """Why `root` is no clean image of HEAD (untracked files reported whatever the git
     configuration says), None when clean."""
     try:
-        r = subprocess.run(["git", "-C", str(root), "--no-optional-locks", "status", "--porcelain", "-z",
-                            "--untracked-files=normal"], capture_output=True, timeout=CHECK_TIMEOUT_S)
+        rc, out, err = _registered(["git", "-C", str(root), "--no-optional-locks", "status", "--porcelain", "-z",
+                                    "--untracked-files=normal"], timeout=CHECK_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"git status failed ({exc})"
-    if r.returncode != 0:
-        return f"git status failed ({r.stderr.decode(errors='replace').strip()})"
-    entries = [e[3:] for e in r.stdout.decode("utf-8", "replace").split("\0") if e]
+    if rc != 0:
+        return f"git status failed ({err.decode(errors='replace').strip()})"
+    entries = [e[3:] for e in out.decode("utf-8", "replace").split("\0") if e]
     if entries:
         return "dirty (" + ", ".join(entries[:3]) + (", …" if len(entries) > 3 else "") + ")"
     return None
@@ -802,8 +1077,7 @@ def _verify(work: Path, run_id: str) -> tuple[dict | None, str | None]:
 
 def _git_rc(root: Path, *args: str) -> int:
     try:
-        return subprocess.run(["git", "-C", str(root), *args], capture_output=True,
-                              timeout=CHECK_TIMEOUT_S).returncode
+        return _registered(["git", "-C", str(root), *args], timeout=CHECK_TIMEOUT_S)[0]
     except (OSError, subprocess.TimeoutExpired):
         return -1
 
@@ -1093,10 +1367,37 @@ def _heal_env(root: Path, heal: dict | None) -> dict:
     return env
 
 
-def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: float, wait: float) -> int:
+def _run_deadline(spec: dict, now: float | None = None) -> tuple[float | None, str]:
+    """(the run deadline as epoch seconds or None, what a spent one is called): the
+    earlier of `start + run_timeout` and `PROCESS_SUITE_DEADLINE − RESERVE_S` (#497 point 1)."""
+    now = time.time() if now is None else now
+    bounds = []
+    if spec.get("run_timeout"):
+        bounds.append((now + float(spec["run_timeout"]), "deadline: spent before the push"))
+    suite = testing_config.suite_deadline(os.environ)
+    if suite is not None:
+        bounds.append((suite - RESERVE_S, f"deadline: the caller's budget ({max(0.0, suite - now):.0f} s left) is "
+                                          f"below the lane's reserve of {RESERVE_S:g} s"))
+    if not bounds:
+        return None, ""
+    return min(bounds)
+
+
+def _left(run_deadline: float | None) -> float | None:
+    return None if run_deadline is None else run_deadline - time.time()
+
+
+def _suite_left(margin: float) -> float | None:
+    suite = testing_config.suite_deadline(os.environ)
+    return None if suite is None else suite - time.time() - margin
+
+
+def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: float, wait: float,
+                run_deadline: float | None = None) -> int:
     """The caller's side of a remote run, inside its local hold: push, one streaming ssh
     session, a verified fetch, then the host's cleanup. Returns the command's exit when
-    measured, else 75 (`_remote_abort`), or 128+N when a signal N cancelled it."""
+    measured, else 75 (`_remote_abort`), or 128+N when a signal N cancelled it. The run
+    deadline (epoch, or None) caps every step, `--wait 0` included (round 1 M4.3)."""
     lane, host, rroot = args.lane, spec["host"], spec["remote_root"]
     root = _root()
     if root is None:
@@ -1130,7 +1431,11 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
     base = _default_branch(root)
     if base is None:
         print("lane: no local origin/<default> — the host's run has none either", file=sys.stderr)
-    probes = {p: _probe(p) for p in spec.get("match_local") or []}
+    left = _left(run_deadline)
+    if left is not None and left <= 0:
+        return _remote_abort(lane, host, "deadline: spent before the push", settings)
+    probes = {p: _probe(p, timeout=CHECK_TIMEOUT_S if left is None else max(1.0, min(CHECK_TIMEOUT_S, left)))
+              for p in spec.get("match_local") or []}
     for p, out in probes.items():
         if not out.startswith("0:"):
             return _remote_abort(lane, host, f"refused: match_local `{p}` fails here ({out[:200]!r}) — "
@@ -1141,7 +1446,8 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
     run_id = _run_id(root)
     policy = {"v": 1, "id": run_id, "lane": lane, "sha": sha, "tree": tree, "config": raw_cfg,
               "match_local": probes,
-              "env": {n: os.environ[n] for n in spec.get("env") or [] if n in os.environ}, "heal": heal}
+              "env": {n: os.environ[n] for n in spec.get("env") or [] if n in os.environ}, "heal": heal,
+              "owed": _owed_to_send(root, lane, spec)}
     url = f"{host}:{rroot}/repo.git"
     refs = [f"{sha}:refs/lane/{run_id}/head"] + ([f"{base[1]}:refs/lane/{run_id}/base"] if base else [])
     push_env = {**os.environ, "GIT_SSH_COMMAND": os.environ.get(SSH_ENV) or DEFAULT_SSH}
@@ -1151,6 +1457,11 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
         if rem <= 0:
             return _remote_abort(lane, host, "busy: the wait budget was spent queueing here", settings)
         push_timeout = min(PUSH_TIMEOUT_S, rem)
+    left = _left(run_deadline)
+    if left is not None:
+        if left <= 0:
+            return _remote_abort(lane, host, "deadline: spent before the push", settings)
+        push_timeout = min(push_timeout, left)
     try:
         pushed = subprocess.run(["git", "-C", str(root), "push", "-q", "--no-verify", url, *refs],
                                 env=push_env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
@@ -1159,27 +1470,38 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
     except (OSError, subprocess.TimeoutExpired) as exc:
         push_problem = str(exc)
     if push_problem:
+        left = _left(run_deadline)
+        if left is not None and left <= 0:
+            return _remote_abort(lane, host, "deadline: push", settings)
         return _remote_abort(lane, host, f"lost at push: {push_problem}", settings)
     remaining = max(0.0, deadline - time.monotonic())
     if wait > 0 and remaining <= 0:
         # the pushed refs go with the host's prune (they carry the run's time)
         return _remote_abort(lane, host, "busy: the wait budget ran out during the push", settings)
+    left = _left(run_deadline)
+    if left is not None:
+        if left <= 0:
+            return _remote_abort(lane, host, "deadline: push", settings)
+        remaining = min(remaining, left)
     q = shlex.quote
     rdir, clone = f"{rroot}/runs/{run_id}.lane", f"{rroot}/runs/{run_id}"
     blob = base64.b64encode(json.dumps(policy).encode("utf-8")).decode("ascii")
     label = args.label or " ".join(cmd)[:80]
+    # the host's clock starts at the script's first line: clone, checkout and the wrapper's
+    # start count against the run deadline, not against the link grace (round 1 B2.2)
+    timing = " --t0=$t0" + (f" --deadline-epoch=$((t0 + {int(left)}))" if left is not None else "")
     script = "; ".join([
-        "set -e", f"cd {q(rroot)}", f"mkdir -p {q(rdir)}/art {q(rdir)}/gitdir",
+        "t0=$(date +%s)", "set -e", f"cd {q(rroot)}", f"mkdir -p {q(rdir)}/art {q(rdir)}/gitdir",
         f"printf %s {q(blob)} | base64 -d > {q(rdir)}/policy.json",
         f"git clone -q --shared --no-checkout repo.git {q(clone)} 2>/dev/null",
         f"cd {q(clone)}",
         *([f"git update-ref {q('refs/remotes/origin/' + base[0])} {base[1]}"] if base else []),
         f"git -c advice.detachedHead=false checkout -q --detach {sha}",
         f"cd {q(rel)}",
-        "exec env -u PROCESS_SUITE_ABORT -u PROCESS_LANE_HELD "
+        f"exec {_exec_env_words()} "
         f"{HERE_ENV}=1 {DIR_ENV}={q(rroot + '/lanes')} {POLICY_ENV}={q(rdir + '/policy.json')} "
-        f"python3 {q(clone + '/scripts/process/lane.py')} run --remote-dir={q(rdir)} --lane={q(lane)} "
-        f"--wait={remaining:.3f} --label={q(label)}" + (" --no-nice" if args.no_nice else "")
+        f"{_here_python()} {q(clone + '/scripts/process/lane.py')} run --remote-dir={q(rdir)} --lane={q(lane)} "
+        f"--wait={remaining:.3f} --label={q(label)}" + (" --no-nice" if args.no_nice else "") + timing
         + f" -- {' '.join(q(a) for a in cmd)}",
     ])
     try:
@@ -1197,9 +1519,26 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
 
     sigs = [s for s in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)) if s is not None]
     previous = {s: signal.signal(s, _stop) for s in sigs}
+    fired: list[bool] = []
+    dog = None
+    if run_deadline is not None:
+        def _dog():  # a host that never answers past the run deadline (a hung link)
+            fired.append(True)
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, sig)
+                if sig == signal.SIGTERM:
+                    time.sleep(KILL_GRACE_S)
+        dog = threading.Timer(max(0.0, run_deadline + LINK_GRACE_S - time.time()), _dog)
+        dog.daemon = True
+        dog.start()
     try:
         proc.wait()
     finally:
+        if dog is not None:
+            dog.cancel()
         with contextlib.suppress(OSError):
             proc.stdin.close()
         for s, handler in previous.items():
@@ -1207,13 +1546,26 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
     if stopped:
         # cancelled: no fetch — the host's wrapper is still stopping; its prune cleans up
         return 128 + stopped[0]
+    if fired:
+        return _remote_abort(lane, host, f"deadline: link — no answer {LINK_GRACE_S:g} s past the run deadline",
+                             settings)
     fetch = (f"cd {q(rdir)} || exit 3; test -f report.json || exit 3; "
              "exec tar -czf - report.json art gitdir")
+    fetch_timeout, capped = FETCH_TIMEOUT_S, False
+    suite_left = _suite_left(FETCH_MARGIN_S)
+    if suite_left is not None and suite_left < fetch_timeout:
+        fetch_timeout, capped = suite_left, True
+    if fetch_timeout <= 0:
+        return _remote_abort(lane, host, "lost at fetch: deadline", settings)
     try:
         fetched = subprocess.run([*_ssh_argv(), host, fetch], stdin=subprocess.DEVNULL, capture_output=True,
-                                 timeout=FETCH_TIMEOUT_S)
+                                 timeout=fetch_timeout)
         fetch_rc, data = fetched.returncode, fetched.stdout
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired as exc:
+        if capped:
+            return _remote_abort(lane, host, "lost at fetch: deadline", settings)
+        fetch_rc, data = -1, str(exc).encode()
+    except OSError as exc:
         fetch_rc, data = -1, str(exc).encode()
     if fetch_rc == 3:
         return _remote_abort(lane, host, "lost at run: no report", settings)
@@ -1235,6 +1587,10 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
             return _remote_abort(lane, host, problem, settings)
         verified = True  # the host's copy goes once this is settled (kept when the install fails)
         state = report.get("state")
+        _note_host_findings(root, lane, spec, report)
+        if state == "deadline":
+            return _remote_abort(lane, host, f"deadline: {report.get('phase') or '?'} after "
+                                 f"{report.get('after', '?')} s", settings)
         if state == "busy":
             give_up(lane, f"{lane}: remote {host} {report.get('holder') or 'busy'}", settings=settings)
             print(f"✗ lane {lane}: remote {host} {report.get('holder') or 'busy'} — nothing ran",
@@ -1260,20 +1616,234 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
     finally:
         shutil.rmtree(work, ignore_errors=True)
         if verified:
-            _cleanup(host, rroot, run_id)
+            _settle_cleanup(root, lane, spec, run_id)
 
 
-def _cleanup(host: str, rroot: str, run_id: str) -> None:
-    """Remove a fetched run's clone, control files and refs on the host. Best effort: a
-    failure changes no outcome (the host's prune removes what is left after a day)."""
+def _note_host_findings(root: Path, lane: str, spec: dict, report: dict) -> None:
+    """The report's clean-up news: warnings here, the ledger for the tower. Never the
+    verdict (owner): leftovers and owed clean-ups change no exit code."""
+    host = spec["host"]
+    if report.get("kill") == "group":
+        print(f"⚠ lane {lane}: remote {host} has no subreaper or /proc — only the process group was killed",
+              file=sys.stderr, flush=True)
+    fresh = [e for e in report.get("leftovers") or [] if isinstance(e, dict)]
+    alive = [e for e in report.get("leftovers_alive") or [] if isinstance(e, dict)]
+    if fresh:
+        print(f"⚠ lane {lane}: remote {host} {len(fresh)} leftover process(es) of run {report.get('id')} survived "
+              f"the kill walk ({', '.join(str(e.get('pid')) for e in fresh[:5])}) — a clean-up failure, "
+              f"not the verdict", file=sys.stderr, flush=True)
+    if alive:
+        print(f"⚠ lane {lane}: remote {host} leftover of run {', '.join(str(e.get('id')) for e in alive)} still alive "
+              f"after this run's kill — see `lane.py doctor --lane {lane}`", file=sys.stderr, flush=True)
+    swept = "leftovers_alive" in report  # only a report whose run swept the host's leftovers
+    cleaned = [i for i in report.get("cleaned") or [] if isinstance(i, str)]
+    if not (swept or fresh or cleaned):
+        return
+
+    def change(rec: dict) -> None:
+        rec["owed"] = [i for i in rec["owed"] if i not in cleaned]
+        if swept:
+            rec["leftovers_alive"] = alive
+            rec["leftovers"] = fresh
+        elif fresh:
+            rec["leftovers"] = fresh
+
+    _ledger_update(root, lane, spec, change)
+
+
+def _settle_cleanup(root: Path, lane: str, spec: dict, run_id: str) -> None:
+    """Clean the host up after a verified fetch, within the suite deadline (round 1 B2.1);
+    an owed clean-up is a warning and a ledger entry, never the verdict (owner)."""
+    budget, suite_left = CLEANUP_TIMEOUT_S, _suite_left(FETCH_MARGIN_S)
+    if suite_left is not None:
+        budget = min(budget, suite_left)
+    ok = budget >= 5.0 and _cleanup(spec["host"], spec["remote_root"], run_id, timeout=budget)
+    if ok:
+        return
+    print(f"⚠ lane {lane}: remote {spec['host']} clean-up owed for {run_id} — the next run retries it "
+          f"(a clean-up failure, not the verdict)", file=sys.stderr, flush=True)
+    _ledger_update(root, lane, spec, lambda rec: rec["owed"].append(run_id))
+
+
+def _cleanup(host: str, rroot: str, run_id: str, timeout: float = CLEANUP_TIMEOUT_S) -> bool:
+    """Remove a fetched run's clone, control files and refs on the host, then check that
+    all are gone (every ref of the run, round 1 M2.2). False on any failure or timeout:
+    the caller owes the clean-up (ledger, warning) — it never changes the verdict."""
     q = shlex.quote
     script = "; ".join([f"cd {q(rroot)}",
                         f"rm -rf {q(f'runs/{run_id}')} {q(f'runs/{run_id}.lane')} >/dev/null 2>&1 || true",
                         *[f"git -C repo.git update-ref -d refs/lane/{run_id}/{r} >/dev/null 2>&1 || true"
-                          for r in ("head", "base")]])
-    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-        subprocess.run([*_ssh_argv(), host, script], stdin=subprocess.DEVNULL, capture_output=True,
-                       timeout=CHECK_TIMEOUT_S)
+                          for r in ("head", "base")],
+                        f"test ! -e {q(f'runs/{run_id}')} && test ! -e {q(f'runs/{run_id}.lane')} && "
+                        f"test -z \"$(git -C repo.git for-each-ref refs/lane/{run_id}/)\""])
+    try:
+        return subprocess.run([*_ssh_argv(), host, script], stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=timeout).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+# ---------------------------------------------------------------- clean-up ledger (v2.118 #497)
+#
+# A clean-up that failed is owed, never the verdict (owner): `<common>/process-lanes/remote/
+# <lane>.cleanup.json` keeps the owed run ids and the leftover processes the host reported;
+# the next run sends some owed ids along, and the tower shows the rest (`cleanup_findings`).
+
+def ledger_path(root: Path, lane: str) -> Path | None:
+    common = _common_dir(root)
+    return common / "process-lanes" / "remote" / f"{lane}.cleanup.json" if common else None
+
+
+def _ledger_read(path: Path) -> dict:
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return rec if isinstance(rec, dict) else {}
+
+
+def _ledger_update(root: Path, lane: str, spec: dict, change) -> dict:
+    """Read-modify-write of the lane's ledger under its own lock (two worktrees share it,
+    round 1 M2.3). `change(record)` edits the record in place. Never raises."""
+    path = ledger_path(root, lane)
+    if path is None:
+        return {}
+    rec: dict = {}
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path.with_suffix(".lock"), "a+") as lock:
+            fcntl = _fcntl()
+            if fcntl is not None:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            rec = _ledger_read(path)
+            if rec.get("host") != spec["host"] or rec.get("remote_root") != spec["remote_root"]:
+                rec = {}  # another host: its debts are not this one's
+            rec.update({"host": spec["host"], "remote_root": spec["remote_root"]})
+            for key in ("owed", "leftovers", "leftovers_alive"):
+                rec[key] = [x for x in rec.get(key) or [] if isinstance(x, (str, dict))]
+            change(rec)
+            rec["owed"] = list(dict.fromkeys(rec["owed"]))[-OWED_KEEP_MAX:]
+            rec["time"] = time.time()
+            if rec["owed"] or rec["leftovers"] or rec["leftovers_alive"]:
+                process_git.atomic_write_json(path, rec)
+            else:
+                path.unlink(missing_ok=True)
+    return rec
+
+
+def _owed_to_send(root: Path, lane: str, spec: dict) -> list[str]:
+    path = ledger_path(root, lane)
+    rec = _ledger_read(path) if path else {}
+    if rec.get("host") != spec["host"] or rec.get("remote_root") != spec["remote_root"]:
+        return []
+    return [i for i in rec.get("owed") or [] if isinstance(i, str) and _RUN_ID.match(i)][-OWED_SEND_MAX:]
+
+
+def cleanup_findings(root: Path) -> list[dict]:
+    """Tower findings (`kind: lane-cleanup`) from the local ledgers only — no ssh: high
+    for a leftover still alive after a later run's kill, medium for a fresh leftover,
+    low for owed clean-ups only."""
+    common = _common_dir(root)
+    folder = common / "process-lanes" / "remote" if common else None
+    out: list[dict] = []
+    if folder is None or not folder.is_dir():
+        return out
+    for path in sorted(folder.glob("*.cleanup.json")):
+        rec = _ledger_read(path)
+        lane = path.name.removesuffix(".cleanup.json")
+        host = rec.get("host") or "?"
+        alive, fresh, owed = rec.get("leftovers_alive") or [], rec.get("leftovers") or [], rec.get("owed") or []
+        if alive:
+            sev, what = "high", f"{len(alive)} leftover process(es) still alive after a later run's kill"
+        elif fresh:
+            sev, what = "medium", f"{len(fresh)} leftover process(es) of a run survived its kill walk"
+        elif owed:
+            sev, what = "low", f"{len(owed)} run clean-up(s) owed"
+        else:
+            continue
+        out.append({"kind": "lane-cleanup", "severity": sev, "lane": lane, "host": host,
+                    "summary": f"lane {lane} on {host}: {what}",
+                    "hint": f"scripts/process/lane.py doctor --lane {lane}"})
+    return out
+
+
+def _host_clean_owed(rroot: Path, ids: list) -> list[str]:
+    """On the host, under its lock: remove owed runs whose wrapper is gone. Only ids of
+    `_run_id`'s shape, only below `runs/` and `refs/lane/<id>/` (round 1 A5). Returns the
+    ids that are gone now — already-gone ones too, so the caller's ledger drains."""
+    fcntl = _fcntl()
+    runs, repo, cleaned = rroot / "runs", rroot / "repo.git", []
+    for run_id in ids[:OWED_SEND_MAX] if isinstance(ids, list) else []:
+        if not (isinstance(run_id, str) and _RUN_ID.match(run_id)):
+            continue
+        ctl = runs / f"{run_id}.lane"
+        with contextlib.suppress(OSError):
+            alive = ctl / "alive"
+            if alive.exists() and fcntl is not None:
+                with open(alive) as fh:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+        shutil.rmtree(runs / run_id, ignore_errors=True)
+        shutil.rmtree(ctl, ignore_errors=True)
+        try:
+            _rc, listed, _err = _registered(["git", "-C", str(repo), "for-each-ref", "--format=%(refname)",
+                                             f"refs/lane/{run_id}/"], timeout=CHECK_TIMEOUT_S)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        for ref in listed.decode("utf-8", "replace").split():
+            _git_rc(repo, "update-ref", "-d", ref)
+        if not (runs / run_id).exists() and not ctl.exists() and not _git_out(repo, "for-each-ref",
+                                                                                f"refs/lane/{run_id}/"):
+            cleaned.append(run_id)
+    return cleaned
+
+
+def _git_out(root: Path, *args: str) -> str:
+    return _git(root, *args)
+
+
+def _host_sweep_leftovers(rroot: Path) -> list[dict]:
+    """On the host, under its lock, before the checks: kill what earlier runs left alive
+    (only pids whose start time still matches the record — never a reused pid). Returns
+    what is still alive: a loud warning and a high finding, never an abort (owner)."""
+    folder = rroot / "leftovers"
+    alive_out: list[dict] = []
+    if not folder.is_dir():
+        return alive_out
+    for path in sorted(folder.glob("*.json")):
+        try:
+            rec = json.loads(path.read_text(encoding="utf-8"))
+            entries = [e for e in rec.get("pids") or [] if isinstance(e, dict) and isinstance(e.get("pid"), int)]
+        except (OSError, ValueError, AttributeError):
+            continue
+        targets = []
+        for e in entries:
+            st = _proc_stat(e["pid"])
+            if st is not None and st["state"] not in ("Z", "X") and st["starttime"] == str(e.get("starttime")):
+                targets.append(e)
+        end = time.monotonic() + KILL_GRACE_S
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            for e in targets:
+                with contextlib.suppress(OSError):
+                    os.kill(e["pid"], sig)
+            while time.monotonic() < end and any(_alive_as(e) for e in targets):
+                time.sleep(0.1)
+            end = time.monotonic() + 1.0
+        still = [e for e in targets if _alive_as(e)]
+        with contextlib.suppress(OSError):
+            if still:
+                process_git.atomic_write_json(path, {**rec, "pids": still})
+                alive_out.append({"id": rec.get("id"), "pids": still})
+            else:
+                path.unlink()
+    return alive_out
+
+
+def _alive_as(entry: dict) -> bool:
+    st = _proc_stat(entry["pid"])
+    return st is not None and st["state"] not in ("Z", "X") and st["starttime"] == str(entry.get("starttime"))
 
 
 def _ensure(path: Path) -> Path:
@@ -1304,8 +1874,7 @@ def _prune(runs: Path, own: str) -> None:
                 shutil.rmtree(runs / run_id, ignore_errors=True)
                 shutil.rmtree(d, ignore_errors=True)
                 for r in ("head", "base"):
-                    subprocess.run(["git", "-C", str(runs.parent / "repo.git"), "update-ref", "-d",
-                                    f"refs/lane/{run_id}/{r}"], capture_output=True)
+                    _git_rc(runs.parent / "repo.git", "update-ref", "-d", f"refs/lane/{run_id}/{r}")
     _prune_refs(runs, now)
 
 
@@ -1314,11 +1883,11 @@ def _prune_refs(runs: Path, now: float) -> None:
     older than a day by the time in their id, and no `<id>.lane` beside them."""
     repo = runs.parent / "repo.git"
     try:
-        r = subprocess.run(["git", "-C", str(repo), "for-each-ref", "--format=%(refname)", "refs/lane/"],
-                           capture_output=True, text=True, timeout=CHECK_TIMEOUT_S)
+        _rc, listed, _err = _registered(["git", "-C", str(repo), "for-each-ref", "--format=%(refname)",
+                                         "refs/lane/"], timeout=CHECK_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired):
         return
-    for ref in r.stdout.split():
+    for ref in listed.decode("utf-8", "replace").split():
         parts = ref.split("/")
         if len(parts) != 4:
             continue
@@ -1329,12 +1898,10 @@ def _prune_refs(runs: Path, now: float) -> None:
             continue
         if now - stamp.timestamp() < PRUNE_AGE_S or (runs / f"{run_id}.lane").exists():
             continue
-        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-            subprocess.run(["git", "-C", str(repo), "update-ref", "-d", ref], capture_output=True,
-                           timeout=CHECK_TIMEOUT_S)
+        _git_rc(repo, "update-ref", "-d", ref)
 
 
-def _host_checks(root: Path, spec: dict, cfg: dict | None, policy: dict) -> str | None:
+def _host_checks(root: Path, spec: dict, cfg: dict | None, policy: dict, run_env: dict | None = None) -> str | None:
     """The host profile, on the host, in the run clone: the template's checks, `require`,
     `match_local` against the gate host's outputs, the project's preflights (they come
     from the pushed tree), `setup`. The first failure, or None."""
@@ -1360,14 +1927,15 @@ def _host_checks(root: Path, spec: dict, cfg: dict | None, policy: dict) -> str 
             if not argv:
                 continue
             try:
-                rc, _ = _spawn(argv, cwd=root, timeout=cfg.get("preflight_timeout", 600.0))
+                rc, _ = _spawn(argv, cwd=root, timeout=cfg.get("preflight_timeout", 600.0), env=run_env)
             except OSError as exc:
                 return f"{what} {shlex.join(argv)} cannot run ({exc})"
             if rc:
                 return f"{what} {shlex.join(argv)} exited {rc}"
     if spec.get("setup"):
+        _LIVE["phase"] = "setup"
         try:
-            rc, _ = _spawn(spec["setup"], cwd=root, timeout=SETUP_TIMEOUT_S)
+            rc, _ = _spawn(spec["setup"], cwd=root, timeout=SETUP_TIMEOUT_S, env=run_env)
         except OSError as exc:
             return f"setup {shlex.join(spec['setup'])} cannot run ({exc})"
         if rc:
@@ -1375,9 +1943,31 @@ def _host_checks(root: Path, spec: dict, cfg: dict | None, policy: dict) -> str 
     return None
 
 
+def _tool_probes(spec: dict) -> list[str]:
+    """The fingerprint's probes: the implicit ones, `tools`, and the runner's uid."""
+    probes = [*IMPLICIT_TOOLS, *(spec.get("tools") or [])]
+    if spec.get("runner"):
+        probes.append(shlex.join([*spec["runner"], "id", "-u"]))
+    return probes
+
+
 def _tools(spec: dict) -> tuple[str, list]:
-    outputs = [[p, _probe(p)] for p in (*IMPLICIT_TOOLS, *(spec.get("tools") or []))]
+    outputs = [[p, _probe(p)] for p in _tool_probes(spec)]
     return fingerprint(profile(spec), outputs), outputs
+
+
+def _runner_uid_problem(spec: dict, outputs: list, want: int) -> str | None:
+    """The runner must run the command as the wrapper's user (round 1 A1): a root
+    namespace makes the tests that skip under root pass unseen."""
+    if not spec.get("runner"):
+        return None
+    probe = shlex.join([*spec["runner"], "id", "-u"])
+    got = dict((p, o) for p, o in outputs).get(probe, "")
+    rc, _, text = got.partition(":")
+    if rc == "0" and text.strip() == str(want):
+        return None
+    return (f"runner `{shlex.join(spec['runner'])}` runs as uid {text.strip() or '?'}, not {want}: "
+            f"tests that skip as root would pass unseen")
 
 
 def _below(root: Path, rel: str) -> list[Path]:
@@ -1443,97 +2033,145 @@ def _collect(root: Path, spec: dict, cfg: dict | None, rdir: Path, before: dict,
 
 
 def _here_remote(args, settings: dict, cmd: list[str]) -> int:
-    """The host's side (`--remote-dir`): watch the caller's connection, take this host's
-    lock, check the profile and the environment, run, measure again, report."""
+    """The host's side (`--remote-dir`): a subreaper, watch the caller's connection and the
+    run deadline, take this host's lock, check the profile under the allowlisted
+    environment, run, kill what the run left, measure again, report."""
+    subreaper = _set_subreaper() and _proc_table() is not None
+    _LIVE["here"] = True
     rdir = Path(args.remote_dir)
     policy = json.loads((rdir / "policy.json").read_text(encoding="utf-8"))
     run_id = policy["id"]
+    rroot = rdir.parent.parent
+    t0 = args.t0 if args.t0 is not None else time.time()
+    where: dict = {"root": None}
+
+    def _write(fields: dict) -> None:
+        process_git.atomic_write_json(rdir / "report.json", {"id": run_id, "root": where["root"], **fields})
 
     def report(**fields) -> None:
-        process_git.atomic_write_json(rdir / "report.json", {"id": run_id, **fields})
+        if not _take_latch("report"):
+            _await_end()  # the deadline is ending this run: its report is the one
+        _write(fields)
 
     def _watch():
         with contextlib.suppress(OSError):
             while os.read(0, 65536):
                 pass
-        # the caller is gone (cut off, killed, interrupted): kill whatever runs (a check,
-        # setup, the command) with its group, then exit — only then is the lock free
-        with _LIVE["lock"]:
-            _LIVE["gone"] = True
-            if _LIVE["proc"] is not None:
-                process_git.kill_process_group(_LIVE["proc"], grace_s=2.0)
-            os._exit(EX_TEMPFAIL)
+        # the caller is gone (cut off, killed, interrupted): kill the whole tree, then exit
+        # without a report — only then is the lock free (round 2 B2.1)
+        _end("cancel")
 
     threading.Thread(target=_watch, daemon=True).start()
+    if args.deadline_epoch is not None:
+        def _fire():
+            _end("deadline", lambda left: _write({"state": "deadline", "phase": _LIVE["phase"],
+                                                  "after": round(time.time() - t0), "leftovers": left}))
+        timer = threading.Timer(max(0.0, args.deadline_epoch - time.time()), _fire)
+        timer.daemon = True
+        timer.start()
+    lane = args.lane
+    if not subreaper:
+        print(f"lane: {lane}: no subreaper or /proc on this host — only the process group is killed",
+              file=sys.stderr, flush=True)
     fcntl = _fcntl()
     alive = open(rdir / "alive", "a+")  # noqa: SIM115 — held for the process's life
     if fcntl is not None:
         fcntl.flock(alive.fileno(), fcntl.LOCK_EX)
     _prune(rdir.parent, run_id)
-    lane = args.lane
     spec = settings["lanes"][lane]
+    clock = os.environ.get(CLOCK_ENV)  # the test clock: read here, never passed on (round 1 B6)
+    login = {k: v for k, v in os.environ.items() if k in LOGIN_KEEP}
+    _ENVS["probe"] = host_env(login, spec)
+    run_env = {**host_env(login, spec, policy.get("env") or {}), HERE_ENV: "1",
+               DIR_ENV: os.environ.get(DIR_ENV) or str(rroot / "lanes")}
     try:
         cfg = testing_config.parse(policy.get("config") or {})
     except testing_config.ConfigError as exc:
         report(state="env", reason=f"the caller's test policy: {exc}")
         return EX_TEMPFAIL
     root = _root()
+    where["root"] = str(root) if root else None
+    extra: dict = {} if subreaper else {"kill": "group"}
     try:
+        _LIVE["phase"] = "queue"
         with hold(lane, wait=args.wait, label=args.label or " ".join(cmd)[:80], settings=settings):
+            _LIVE["phase"] = "checks"
+            leftovers_alive = _host_sweep_leftovers(rroot) if subreaper else []
+            for rec in leftovers_alive:
+                print(f"lane: ⚠ {lane}: leftover of run {rec.get('id')} still alive on this host "
+                      f"(pids {', '.join(str(e['pid']) for e in rec['pids'])}) — a clean-up failure, "
+                      f"not this run's result", file=sys.stderr, flush=True)
+            extra["leftovers_alive"] = leftovers_alive
+            extra["cleaned"] = _host_clean_owed(rroot, policy.get("owed") or [])
             if root is None:
-                report(state="notmeasured", reason="no checkout")
+                report(state="notmeasured", reason="no checkout", **extra)
                 return EX_TEMPFAIL
             problem = _measure(root, policy["sha"], policy["tree"])
             if problem:
-                report(state="notmeasured", reason=f"before the run: {problem}")
+                report(state="notmeasured", reason=f"before the run: {problem}", **extra)
                 return EX_TEMPFAIL
-            window = in_busy_window(spec)
+            window = in_busy_window(spec, clock)
             if window and spec["busy_window"]["policy"] == "defer":
-                report(state="busy", holder=f"busy window until {spec['busy_window']['to']}")
+                report(state="busy", holder=f"busy window until {spec['busy_window']['to']}", **extra)
                 return EX_TEMPFAIL
             if window:
                 print(f"lane: {lane} runs in the host's busy window "
                       f"({spec['busy_window']['from']}–{spec['busy_window']['to']}) — slower, not wrong",
                       file=sys.stderr, flush=True)
-            os.environ.update(policy.get("env") or {})
-            problem = _host_checks(root, spec, cfg, policy)
+            problem = _host_checks(root, spec, cfg, policy, run_env)
             if problem:
-                report(state="env", reason=problem)
+                report(state="env", reason=problem, **extra)
                 return EX_TEMPFAIL
+            _LIVE["phase"] = "checks"
             fp, outputs = _tools(spec)
-            import certificate  # noqa: PLC0415 — the one owner of the environment rules; host side only
-            problem = certificate.noop_problem() or certificate.env_problem(cfg["certificate_env"])
+            problem = _runner_uid_problem(spec, outputs, os.getuid())
             if problem:
-                report(state="env", reason=f"the host's environment: {problem}")
+                report(state="env", reason=problem, **extra)
                 return EX_TEMPFAIL
             heal = policy.get("heal") or None
             heal_dir = (heal or {}).get("dir")
             try:
                 heal_env = _heal_env(root, heal)
             except OSError as exc:
-                report(state="env", reason=f"the heal folder: {exc}")
+                report(state="env", reason=f"the heal folder: {exc}", **extra)
+                return EX_TEMPFAIL
+            cmd_env = {**run_env, **heal_env}
+            import certificate  # noqa: PLC0415 — the one owner of the environment rules; host side only
+            with _environ(cmd_env):  # round 2 M3: the command's environment, not the wrapper's
+                problem = certificate.noop_problem() or certificate.env_problem(cfg["certificate_env"])
+            if problem:
+                report(state="env", reason=f"the host's environment: {problem}", **extra)
                 return EX_TEMPFAIL
             before = _snapshot(root, spec, cfg, heal_dir)
-            # the command's own lane calls read their checkout's configuration (it equals the
-            # policy: the caller refuses any other), never this run's policy file
-            env = {**{k: v for k, v in os.environ.items() if k != POLICY_ENV}, **heal_env}
+            full = [*(spec.get("runner") or []), *cmd]
+            _LIVE["phase"] = "command"
             try:
-                rc, _ = _spawn(cmd if args.no_nice else niced(settings, lane, cmd), env=env)
+                rc, _ = _spawn(full if args.no_nice else niced(settings, lane, full), env=cmd_env)
             except OSError as exc:
-                report(state="env", reason=f"cannot start {shlex.join(cmd)} ({exc})")
+                report(state="env", reason=f"cannot start {shlex.join(cmd)} ({exc})", **extra)
                 return EX_TEMPFAIL
+            _LIVE["phase"] = "re-probe"
+            leftovers = list(_LIVE["leftovers"])
+            if leftovers:
+                with contextlib.suppress(OSError):
+                    _ensure(rroot / "leftovers")
+                    process_git.atomic_write_json(rroot / "leftovers" / f"{run_id}.json",
+                                                  {"id": run_id, "pids": leftovers, "time": time.time()})
+            extra["leftovers"] = leftovers
             problem = _measure(root, policy["sha"], policy["tree"])
             fp_after, _ = _tools(spec)
             if not problem and fp_after != fp:
                 problem = f"the host's tools changed during the run ({fp} → {fp_after})"
             if problem:
-                report(state="notmeasured", reason=f"after the run: {problem}", fp=fp, busy_window=window)
+                report(state="notmeasured", reason=f"after the run: {problem}", fp=fp, busy_window=window, **extra)
                 return EX_TEMPFAIL
+            _LIVE["phase"] = "collect"
             _collect(root, spec, cfg, rdir, before, heal_dir)
-            report(state="ran", exit=rc, fp=fp, tools=outputs, busy_window=window, manifest=_manifest(rdir))
+            report(state="ran", exit=rc, fp=fp, tools=outputs, busy_window=window, manifest=_manifest(rdir),
+                   **extra)
             return rc
     except LaneBusy as busy:
-        report(state="busy", holder=str(busy).removeprefix(f"{lane}: "))
+        report(state="busy", holder=str(busy).removeprefix(f"{lane}: "), **extra)
         return EX_TEMPFAIL
 
 
@@ -1546,6 +2184,18 @@ def cmd_run(args, settings: dict) -> int:
     if getattr(args, "remote_dir", None):
         return _here_remote(args, settings, cmd)
     spec = remote_spec(settings, args.lane)
+    run_deadline = None
+    if spec is not None:
+        if testing_config.suite_deadline_malformed(os.environ):
+            print(f"lane: {testing_config.SUITE_DEADLINE_ENV}="
+                  f"{os.environ.get(testing_config.SUITE_DEADLINE_ENV)!r} is not epoch seconds", file=sys.stderr)
+            return 2
+        run_deadline, spent = _run_deadline(spec)
+        if run_deadline is not None:
+            left = run_deadline - time.time()
+            if left <= 0:  # before the hold and the probes: nothing is pushed (round 1 M4.3/M4.4)
+                return _remote_abort(args.lane, spec["host"], spent, settings)
+            wait = min(wait, left)
     deadline = time.monotonic() + wait
     argv = cmd if args.no_nice else niced(settings, args.lane, cmd)
     proc = None
@@ -1563,7 +2213,7 @@ def cmd_run(args, settings: dict) -> int:
         with hold(args.lane, wait=wait, label=args.label or " ".join(cmd)[:80], settings=settings):
             if spec is not None:
                 # remote even under a pass-through hold: the host's lock is the heavy run's queue
-                return _run_remote(args, settings, cmd, spec, deadline, wait)
+                return _run_remote(args, settings, cmd, spec, deadline, wait, run_deadline)
             for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)):
                 if sig is not None:
                     signal.signal(sig, _forward)
@@ -1575,6 +2225,8 @@ def cmd_run(args, settings: dict) -> int:
                 process_git.kill_process_group(proc, grace_s=1.0)
                 raise
     except LaneBusy as busy:
+        if spec is not None and run_deadline is not None and time.time() >= run_deadline - 0.5:
+            return _remote_abort(args.lane, spec["host"], f"deadline: queue — {busy}", settings)
         give_up(args.lane, str(busy), settings=settings)
         print(tempfail_message(busy, wait), file=sys.stderr)
         return EX_TEMPFAIL
@@ -1632,6 +2284,11 @@ def cmd_doctor(args, settings: dict) -> int:
         return r.returncode, (r.stdout + r.stderr).strip()
 
     q = shlex.quote
+    prefix = _probe_prefix(spec)
+
+    def run(script: str) -> tuple[int, str]:  # as the run sees it: `host_env`, not the login (round 1 A2)
+        return ssh(f"{prefix} sh -c {q(script)}")
+
     rc, out = ssh("true")
     line(rc == 0, f"ssh {host}" + ("" if rc == 0 else f" — {out[-200:]}"))
     if rc:
@@ -1641,21 +2298,27 @@ def cmd_doctor(args, settings: dict) -> int:
     line(bare, f"bare repo {rroot}/repo.git" + ("" if bare else
          f" — missing or not bare: on the host, `git init --bare {rroot}/repo.git`"))
     for label, check in GENERIC_REQUIRE:
-        rc, out = ssh(check)
+        rc, out = run(check)
         line(rc == 0, label + ("" if rc == 0 else f" — {out[-200:] or rc}"))
     for check in spec.get("require") or []:
-        rc, _ = ssh(check)
+        rc, _ = run(check)
         line(rc == 0, f"require `{check}`" + ("" if rc == 0 else f" — exited {rc}"))
     outputs = []
-    for probe in (*IMPLICIT_TOOLS, *(spec.get("tools") or [])):
-        rc, out = ssh(probe)
+    for probe in _tool_probes(spec):
+        rc, out = run(probe)
         outputs.append([probe, f"{rc}:{out}"])
         if rc == 255:  # ssh itself failed: no output of the host's tool, nothing to cache
             line(False, f"tool `{probe}` — ssh failed: {out[-200:]}")
         else:
             print(f"· tool `{probe}`: {out.splitlines()[0] if out else rc}")
+    if spec.get("runner"):
+        rc, me = ssh("id -u")
+        want = int(me.strip()) if rc == 0 and me.strip().isdigit() else -1
+        problem = _runner_uid_problem(spec, outputs, want)
+        line(problem is None, f"runner `{shlex.join(spec['runner'])}`" + (f" — {problem}" if problem else
+                                                                          " runs as the wrapper's uid"))
     for probe in spec.get("match_local") or []:
-        rc, out = ssh(probe)
+        rc, out = run(probe)
         here = _probe(probe)
         ok = rc == 0 and here.startswith("0:") and f"{rc}:{out}" == here
         line(ok, f"match_local `{probe}`" + ("" if ok else f" — host {rc}:{out!r}, gate host {here!r} "
@@ -1663,7 +2326,7 @@ def cmd_doctor(args, settings: dict) -> int:
     slots, resources = _slot_spec(settings, lane)
     for slot in [None] if slots == 1 and resources is None else range(slots):  # as `hold` names them
         name = f"test-lane-{lane}.lock" if slot is None else f"test-lane-{lane}-slot-{slot}.lock"
-        rc, out = ssh(f"python3 -c {q(_PEEK)} {q(rroot + '/lanes/' + name)}")
+        rc, out = ssh(f"{prefix} {_here_python()} -c {q(_PEEK)} {q(rroot + '/lanes/' + name)}")
         line(rc == 0, f"host lock of {lane}{'' if slot is None else f' slot {slot}'}: {out or rc}")
     if spec.get("busy_window"):
         rc, now = ssh("date +%H:%M")
@@ -1739,6 +2402,8 @@ def main(argv: list[str]) -> int:
     wait.add_argument("--quiet", action="store_true")
     wait.set_defaults(func=cmd_wait)
     run.add_argument("--remote-dir", default=None, help=argparse.SUPPRESS)  # the host's side
+    run.add_argument("--t0", type=float, default=None, help=argparse.SUPPRESS)
+    run.add_argument("--deadline-epoch", type=float, default=None, help=argparse.SUPPRESS)
     status = sub.add_parser("status", help="who holds which lane")
     status.set_defaults(func=cmd_status)
     doctor = sub.add_parser("doctor", help="check a remote lane's host (read-only there)")

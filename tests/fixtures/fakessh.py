@@ -12,7 +12,9 @@ session: killing this client reaches it only as the end of its stdin, and the se
 ends only when the host side's stdout and stderr close (as with sshd). `FAKESSH_AFTER`: a shell command run on the
 "host" after a lane run's own command (tests that tamper with the run's files).
 `FAKESSH_CUT` (`BYTES[:RC]`): a fetch (`tar`) delivers only its first BYTES and exits RC
-(default 255) — a transfer cut short. `FAKESSH_PUSH_DELAY`: seconds a push stalls."""
+(default 255) — a transfer cut short. `FAKESSH_PUSH_DELAY`: seconds a push stalls.
+`FAKESSH_STALL` (v2.118): a call whose command contains this text hangs (a link that never
+answers) until killed. `FAKESSH_SLOW_CLONE`: seconds the host's `git clone` takes."""
 import json
 import os
 import subprocess
@@ -32,6 +34,19 @@ if os.environ.get("FAKESSH_LOG"):
 env = {"HOME": home, "PATH": os.environ["PATH"], "TMPDIR": os.path.join(home, "tmp"), "LANG": "C.UTF-8"}
 env.update(json.loads(os.environ.get("FAKESSH_ENV") or "{}"))
 os.chdir(home)  # a login lands in its home directory
+stall = os.environ.get("FAKESSH_STALL")
+if stall and stall in command:
+    time.sleep(3600)
+    os._exit(255)
+if os.environ.get("FAKESSH_SLOW_CLONE"):
+    shim = os.path.join(home, ".fakessh-bin")
+    os.makedirs(shim, exist_ok=True)
+    real = subprocess.run(["sh", "-c", "command -v git"], capture_output=True, text=True, env=env).stdout.strip()
+    with open(os.path.join(shim, "git"), "w", encoding="utf-8") as fh:
+        fh.write(f"#!/bin/sh\n[ \"$1\" = clone ] && sleep {float(os.environ['FAKESSH_SLOW_CLONE'])}\n"
+                 f"exec {real} \"$@\"\n")
+    os.chmod(os.path.join(shim, "git"), 0o755)
+    env["PATH"] = shim + os.pathsep + env["PATH"]
 drop = os.environ.get("FAKESSH_DROP")
 if drop and "--remote-dir" in command:
     proc = subprocess.Popen(["sh", "-c", command], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

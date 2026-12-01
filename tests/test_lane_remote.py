@@ -292,18 +292,24 @@ def test_tools_change_during_run_is_not_measured(tmp_path):
 # ------------------------------------------------------------------ the host (T4)
 
 def test_remote_env_makeflags_noop_refused(tmp_path):
-    """R-A1/#265: a `make -n` in the host's login environment runs nothing."""
-    rig = Rig(tmp_path, host_env={"MAKEFLAGS": "n"})
+    """R-A1/#265: a `make -n` in the run's environment runs nothing. v2.118: the login's
+    environment no longer reaches the run (#497); the lane's `host_env` cannot name it (a
+    reserved name: a config error before anything is pushed)."""
+    rig = Rig(tmp_path, lane={"host_env": {"MAKEFLAGS": "n"}})
     r = rig.run(*_py("print('ran')"))
-    assert r.returncode == 75 and "ran" not in r.stdout
-    assert "env: the host's environment: MAKEFLAGS carries `-n`" in r.stderr, r.stderr
+    assert r.returncode == 2 and "ran" not in r.stdout and "MAKEFLAGS" in r.stderr, r.stderr
+    assert not rig.calls()
+    login = Rig(tmp_path / "login", host_env={"MAKEFLAGS": "n"}).run(*_py("print('ran')"))
+    assert login.returncode == 0 and "ran" in login.stdout, login.stderr
 
 
-def test_remote_certificate_env_var_refused(tmp_path):
+def test_remote_certificate_env_var_in_the_login_is_dropped(tmp_path):
+    """v2.118 (#497): a certificate variable of the host's login never reaches the run;
+    one set by the lane's `host_env` is refused (`test_host_env_certificate_env_name_is_env_75`)."""
     rig = Rig(tmp_path, cfg={"certificate_env": ["PYTEST_ADDOPTS"]},
               host_env={"PYTEST_ADDOPTS": "--deselect x"})
     r = rig.run(*_py("print('ran')"))
-    assert r.returncode == 75 and "PYTEST_ADDOPTS is set" in r.stderr, r.stderr
+    assert r.returncode == 0 and "ran" in r.stdout, r.stderr
 
 
 def test_excluded_config_is_refused(tmp_path):

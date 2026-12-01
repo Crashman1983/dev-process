@@ -1,0 +1,486 @@
+"""v2.118 #497 (plan L): the remote lane's run deadline, kill path and host environment
+(T2–T4) — against the fake host of `test_lane_remote` (`fixtures/fakessh.py`)."""
+import inspect
+import json
+import os
+import subprocess
+import sys
+import textwrap
+import time
+from pathlib import Path
+
+import pytest
+from test_lane_remote import PROC, Rig, _lane_mod, _py
+
+# ------------------------------------------------------------------ helpers
+
+
+def _alive(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return stat.rsplit(")", 1)[1].split()[0] not in ("Z", "X")
+
+
+def _starttime(pid: int) -> str:
+    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+
+
+def _wait_dead(pid: int, s: float = 10.0) -> bool:
+    end = time.monotonic() + s
+    while time.monotonic() < end:
+        if not _alive(pid):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _pid_from(path: Path, s: float = 10.0) -> int:
+    end = time.monotonic() + s
+    while time.monotonic() < end:
+        if path.exists() and path.read_text().strip():
+            return int(path.read_text().split()[0])
+        time.sleep(0.1)
+    raise AssertionError(f"no pid in {path}")
+
+
+def _in_process(rig, monkeypatch, *cmd, **extra):
+    """`lane.py run --lane full -- CMD` in this process (module constants can be patched)."""
+    mod = _lane_mod("lane_inproc_t")
+    for k in [k for k in os.environ if k.startswith(("PROCESS_", "FAKESSH_"))]:
+        monkeypatch.delenv(k)
+    for k, v in rig.env(**extra).items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.chdir(rig.proj)
+    return mod, (lambda: mod.main(["run", "--lane", "full", "--", *cmd]))
+
+
+def _script(tmp_path: Path, body: str) -> subprocess.CompletedProcess:
+    """Run `body` in a fresh interpreter with `lane` imported (own process: a subreaper,
+    zombies and `os._exit` never touch the test runner)."""
+    src = tmp_path / "probe_script.py"
+    src.write_text(f"import sys; sys.path.insert(0, {str(PROC)!r})\nimport lane\n" + textwrap.dedent(body))
+    return subprocess.run([sys.executable, str(src)], capture_output=True, text=True, timeout=60)
+
+
+# ------------------------------------------------------------------ T2 deadline
+
+
+def test_run_past_run_timeout_is_75_with_deadline_line(tmp_path):
+    rig = Rig(tmp_path, lane={"run_timeout": 8})
+    abort = tmp_path / "abort"
+    abort.write_text("")
+    started = time.monotonic()
+    r = rig.run("sh", "-c", 'sleep 120 & echo $! > "$HOME/pid"; wait', PROCESS_SUITE_ABORT=str(abort))
+    assert r.returncode == 75, r.stderr
+    assert "deadline: command" in r.stderr, r.stderr
+    line = abort.read_text()
+    assert "dir=" in line and "deadline: command" in line, line
+    assert time.monotonic() - started < 60
+    assert _wait_dead(_pid_from(rig.home / "pid"))
+    assert _lane_mod().peek(rig.rroot / "lanes/test-lane-full.lock") is True
+
+
+def test_suite_deadline_caps_the_run(tmp_path):
+    mod = _lane_mod()
+    rig = Rig(tmp_path)
+    r = rig.run(*_py("import time; time.sleep(120)"),
+                PROCESS_SUITE_DEADLINE=repr(time.time() + mod.RESERVE_S + 8))
+    assert r.returncode == 75 and "deadline:" in r.stderr, r.stderr
+
+
+def test_spent_suite_deadline_pushes_nothing(tmp_path):
+    rig = Rig(tmp_path)
+    r = rig.run(*_py("print('ran')"), PROCESS_SUITE_DEADLINE=repr(time.time() + 30))
+    assert r.returncode == 75 and "ran" not in r.stdout
+    assert "below the lane's reserve of 120 s" in r.stderr, r.stderr
+    assert not rig.calls()
+
+
+@pytest.mark.parametrize("value", ["abc", "nan", "inf"])
+def test_malformed_suite_deadline_is_exit_2(tmp_path, value):
+    rig = Rig(tmp_path)
+    r = rig.run(*_py("print('ran')"), PROCESS_SUITE_DEADLINE=value)
+    assert r.returncode == 2 and "PROCESS_SUITE_DEADLINE" in r.stderr and not rig.calls(), r.stderr
+
+
+def test_command_that_traps_term_and_exits_0_is_75(tmp_path):
+    """Round 1 B1/A3: the command ends by itself inside the grace — still the deadline's run."""
+    rig = Rig(tmp_path, lane={"run_timeout": 8})
+    r = rig.run("sh", "-c", "trap 'sleep 1; exit 0' TERM; sleep 120 & wait; echo after")
+    assert r.returncode == 75 and "deadline:" in r.stderr, r.stderr
+
+
+def test_deadline_counts_from_the_ssh_script_start(tmp_path):
+    """Round 1 B2.2: a clone slower than the whole run deadline — the command never starts."""
+    rig = Rig(tmp_path, lane={"run_timeout": 6})
+    r = rig.run("sh", "-c", 'touch "$HOME/ran"', FAKESSH_SLOW_CLONE="8")
+    assert r.returncode == 75 and "deadline:" in r.stderr, r.stderr
+    assert not (rig.home / "ran").exists()
+
+
+def test_wait_0_run_is_still_capped_by_the_deadline(tmp_path):
+    """Round 1 M4.3: `--wait 0` keeps the try-once queue, not an uncapped push."""
+    rig = Rig(tmp_path, lane={"run_timeout": 3})
+    started = time.monotonic()
+    r = rig.run(*_py("print('ran')"), wait=0, FAKESSH_PUSH_DELAY="30")
+    assert r.returncode == 75 and "ran" not in r.stdout, r.stderr
+    assert time.monotonic() - started < 20
+
+
+def test_deadline_constants_leave_room():
+    mod = _lane_mod()
+    assert mod.KILL_TOTAL_S + mod.REPORT_S < mod.LINK_GRACE_S
+    assert mod.LINK_GRACE_S + mod.FETCH_SHARE_S + mod.CLEANUP_SHARE_S + mod.POST_STEPS_S <= mod.RESERVE_S
+    assert mod.KILL_GRACE_S < mod.KILL_TOTAL_S
+
+
+def test_hung_link_past_deadline_is_75(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, lane={"run_timeout": 2})
+    mod, run = _in_process(rig, monkeypatch, "true", FAKESSH_STALL="--remote-dir")
+    monkeypatch.setattr(mod, "LINK_GRACE_S", 1.0)
+    started = time.monotonic()
+    assert run() == 75
+    assert time.monotonic() - started < 30
+
+
+def test_slow_cleanup_near_the_suite_deadline_keeps_the_verdict(tmp_path, monkeypatch, capsys):
+    rig = Rig(tmp_path)
+    mod, run = _in_process(rig, monkeypatch, "true", FAKESSH_STALL="update-ref -d",
+                           PROCESS_SUITE_DEADLINE=repr(time.time() + 3600))
+    monkeypatch.setattr(mod, "CLEANUP_TIMEOUT_S", 1.0)
+    started = time.monotonic()
+    assert run() == 0
+    assert time.monotonic() - started < 60
+    ledger = json.loads((rig.proj / ".git/process-lanes/remote/full.cleanup.json").read_text())
+    assert len(ledger["owed"]) == 1
+    assert "clean-up owed" in capsys.readouterr().err
+
+
+def test_ending_thread_that_raises_still_exits_75(tmp_path):
+    """Round 2 R1: the thread holding the latch dies inside the kill walk — the process
+    still ends with 75, and the main thread never waits for good."""
+    r = _script(tmp_path, """
+        import threading, time
+        lane.KILL_TOTAL_S = 1.0
+        def boom():
+            raise RuntimeError("ENOSPC")
+        lane._reap_tree = boom
+        threading.Thread(target=lane._end, args=("deadline",), daemon=True).start()
+        time.sleep(0.5)
+        lane._check_end()   # another thread holds the latch: this never returns
+        print("main went on")
+    """)
+    assert r.returncode == 75 and "main went on" not in r.stdout, (r.stdout, r.stderr)
+
+
+# ------------------------------------------------------------------ T3 kill path
+
+
+def test_setsid_leftover_is_dead_after_the_run(tmp_path):
+    rig = Rig(tmp_path)
+    r = rig.run("sh", "-c", 'setsid sleep 300 > /dev/null 2>&1 & echo $! > "$HOME/pid"; echo done')
+    assert r.returncode == 0 and "done" in r.stdout, r.stderr
+    assert _wait_dead(_pid_from(rig.home / "pid"), 2)
+
+
+def test_double_forked_orphan_is_killed_through_the_subreaper(tmp_path):
+    rig = Rig(tmp_path)
+    r = rig.run("sh", "-c", '(setsid sh -c \'sleep 300 & echo $! > "$HOME/pid"\' &) ; sleep 1; echo done')
+    assert r.returncode == 0, r.stderr
+    assert _wait_dead(_pid_from(rig.home / "pid"), 2)
+
+
+def test_cancel_kills_a_setsid_descendant(tmp_path):
+    rig = Rig(tmp_path)
+    r = rig.run("sh", "-c", 'setsid sleep 300 > /dev/null 2>&1 & echo $! > "$HOME/pid"; echo started; sleep 60',
+                FAKESSH_DROP="started")
+    assert r.returncode == 75, r.stderr
+    assert _wait_dead(_pid_from(rig.home / "pid"), 15)
+
+
+def test_deadline_kills_a_setsid_descendant(tmp_path):
+    rig = Rig(tmp_path, lane={"run_timeout": 8})
+    r = rig.run("sh", "-c", 'setsid sleep 300 > /dev/null 2>&1 & echo $! > "$HOME/pid"; sleep 120')
+    assert r.returncode == 75, r.stderr
+    assert _wait_dead(_pid_from(rig.home / "pid"), 5)
+
+
+def test_kill_happens_before_the_measure(tmp_path):
+    rig = Rig(tmp_path)
+    r = rig.run("sh", "-c", '(setsid sh -c \'sleep 2; touch "$HOME/late"\' > /dev/null 2>&1 &); echo done')
+    assert r.returncode == 0, r.stderr
+    time.sleep(3)
+    assert not (rig.home / "late").exists()
+
+
+def test_runner_prefix_wraps_only_the_command(tmp_path):
+    runner = ["sh", "-c", 'echo "$*" >> "$HOME/runner.log"; exec "$@"', "runner"]
+    rig = Rig(tmp_path, lane={"runner": runner, "setup": ["sh", "-c", "echo setup-ran"]})
+    r = rig.run(*_py("print('cmd-ran')"))
+    assert r.returncode == 0 and "cmd-ran" in r.stdout, r.stderr
+    lines = (rig.home / "runner.log").read_text().splitlines()
+    assert any("cmd-ran" in ln for ln in lines) and not any("setup-ran" in ln for ln in lines), lines
+    assert all(ln == "id -u" or "cmd-ran" in ln for ln in lines), lines
+
+
+def test_survivor_is_a_warning_not_75(tmp_path):
+    """A descendant that cannot be killed (EPERM): a leftover, never an abort."""
+    r = _script(tmp_path, """
+        import os, signal, subprocess, time, json
+        lane._set_subreaper()
+        child = subprocess.Popen(["sleep", "30"])
+        real = os.kill
+        def kill(pid, sig):
+            if pid == child.pid and sig != 0:
+                raise PermissionError
+            return real(pid, sig)
+        lane.os.kill = kill
+        lane.KILL_GRACE_S, lane.KILL_TOTAL_S = 0.2, 1.0
+        t = time.monotonic()
+        left = lane._reap_tree()
+        print(json.dumps({"left": [e["pid"] for e in left], "s": time.monotonic() - t, "pid": child.pid}))
+        real(child.pid, signal.SIGKILL)
+    """)
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert out["left"] == [out["pid"]] and out["s"] < 3, (r.stdout, r.stderr)
+
+
+def test_reported_leftovers_warn_and_keep_the_exit(tmp_path):
+    rig = Rig(tmp_path)
+    after = ("python3 - <<'PY'\nimport json,glob\nfor p in glob.glob('" + str(rig.rroot) + "/runs/*.lane/report.json'):\n"
+             "    r=json.load(open(p)); r['leftovers']=[{'pid':4242,'starttime':'1','uid':0,'comm':'x'}]\n"
+             "    json.dump(r,open(p,'w'))\nPY")
+    r = rig.run("sh", "-c", "exit 3", FAKESSH_AFTER=after)
+    assert r.returncode == 3, r.stderr
+    assert "leftover process" in r.stderr, r.stderr
+
+
+def test_next_run_kills_recorded_leftovers(tmp_path):
+    rig = Rig(tmp_path)
+    sleeper = subprocess.Popen(["setsid", "sleep", "300"], start_new_session=True)
+    try:
+        (rig.rroot / "leftovers").mkdir(parents=True)
+        (rig.rroot / "leftovers/old-run.json").write_text(json.dumps(
+            {"id": "old-run", "pids": [{"pid": sleeper.pid, "starttime": _starttime(sleeper.pid), "uid": os.getuid(),
+                                        "comm": "sleep"}]}))
+        r = rig.run(*_py("print('ran')"))
+        assert r.returncode == 0, r.stderr
+        sleeper.wait(timeout=15)
+        assert not (rig.rroot / "leftovers/old-run.json").exists()
+    finally:
+        sleeper.kill()
+
+
+def test_next_run_with_unkillable_leftover_runs_with_a_warning(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root can signal pid 1")
+    rig = Rig(tmp_path)
+    (rig.rroot / "leftovers").mkdir(parents=True)
+    (rig.rroot / "leftovers/old-run.json").write_text(json.dumps(
+        {"id": "old-run", "pids": [{"pid": 1, "starttime": _starttime(1), "uid": 0, "comm": "init"}]}))
+    r = rig.run(*_py("print('ran')"))
+    assert r.returncode == 0 and "ran" in r.stdout, r.stderr
+    assert "still alive" in r.stderr, r.stderr
+    assert (rig.rroot / "leftovers/old-run.json").exists()
+
+
+def test_leftover_with_mismatched_starttime_is_not_killed(tmp_path):
+    rig = Rig(tmp_path)
+    sleeper = subprocess.Popen(["sleep", "300"])
+    try:
+        (rig.rroot / "leftovers").mkdir(parents=True)
+        (rig.rroot / "leftovers/old-run.json").write_text(json.dumps(
+            {"id": "old-run", "pids": [{"pid": sleeper.pid, "starttime": "1", "uid": os.getuid(), "comm": "sleep"}]}))
+        r = rig.run(*_py("print('ran')"))
+        assert r.returncode == 0, r.stderr
+        assert sleeper.poll() is None
+        assert not (rig.rroot / "leftovers/old-run.json").exists()
+    finally:
+        sleeper.kill()
+
+
+def test_without_proc_falls_back_to_group_kill_with_a_warning(tmp_path):
+    r = _script(tmp_path, """
+        lane._proc_table = lambda: None
+        print(lane._reap_tree())
+    """)
+    assert r.stdout.strip() == "None", (r.stdout, r.stderr)
+
+
+def test_zombie_descendant_is_not_a_survivor(tmp_path):
+    r = _script(tmp_path, """
+        import subprocess, time, json, os
+        lane._set_subreaper()
+        child = subprocess.Popen(["true"])
+        time.sleep(0.5)
+        t = time.monotonic()
+        left = lane._reap_tree()
+        gone = not os.path.exists(f"/proc/{child.pid}")
+        print(json.dumps({"left": left, "s": time.monotonic() - t, "reaped": gone}))
+    """)
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert out["left"] == [] and out["s"] < 1 and out["reaped"], (r.stdout, r.stderr)
+
+
+def test_reap_tree_with_registered_child_exited(tmp_path):
+    """Round 2 B1: a registered child that already exited is skipped, never reaped behind
+    its Popen's back (whose returncode would read 0)."""
+    r = _script(tmp_path, """
+        import subprocess, time, json
+        lane._set_subreaper()
+        child = subprocess.Popen(["sh", "-c", "exit 3"])
+        with lane._LIVE["lock"]:
+            lane._LIVE["procs"].add(child.pid)
+        time.sleep(0.5)
+        t = time.monotonic()
+        left = lane._reap_tree()
+        print(json.dumps({"left": left, "s": time.monotonic() - t, "rc": child.wait(timeout=5)}))
+    """)
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert out == {"left": [], "s": out["s"], "rc": 3} and out["s"] < 1, (r.stdout, r.stderr)
+
+
+def test_reap_tree_is_serialised(tmp_path):
+    r = _script(tmp_path, """
+        import threading, time
+        active, peak = [0], [0]
+        def walk():
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+            time.sleep(0.3)
+            active[0] -= 1
+            return []
+        lane._reap_walk = walk
+        ts = [threading.Thread(target=lane._reap_tree) for _ in range(3)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        print(peak[0])
+    """)
+    assert r.stdout.strip() == "1", (r.stdout, r.stderr)
+
+
+def test_runner_gets_its_grace_before_sigkill(tmp_path):
+    runner = ["sh", "-c", 'trap \'echo graceful > "$HOME/grace"; exit 0\' TERM; "$@" & wait', "runner"]
+    rig = Rig(tmp_path, lane={"runner": runner, "run_timeout": 8})
+    r = rig.run("sleep", "120")
+    assert r.returncode == 75, r.stderr
+    assert (rig.home / "grace").exists()
+
+
+def test_runner_that_changes_the_uid_is_refused(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("the fake runner reports uid 0")
+    runner = ["sh", "-c", 'if [ "$1" = id ]; then echo 0; exit 0; fi; exec "$@"', "runner"]
+    rig = Rig(tmp_path, lane={"runner": runner})
+    r = rig.run(*_py("print('ran')"))
+    assert r.returncode == 75 and "ran" not in r.stdout, r.stderr
+    assert "runs as uid 0" in r.stderr, r.stderr
+    d = rig.doctor()
+    assert d.returncode == 1 and "runs as uid 0" in d.stdout, d.stdout
+
+
+# ------------------------------------------------------------------ T4 environment allowlist
+
+_LOGIN = {"PYTEST_ADDOPTS": "-x", "MAKEFLAGS": "n", "PYTHONPATH": "/nowhere", "PYTEST_PLUGINS": "evil",
+          "UV_PYTHON": "/usr/bin/python9", "RANDOM_X": "1"}
+
+
+def test_login_env_never_reaches_the_command(tmp_path):
+    rig = Rig(tmp_path, host_env=_LOGIN)
+    r = rig.run(*_py("import os, json; print(json.dumps(sorted(os.environ)))"))
+    assert r.returncode == 0, r.stderr
+    names = json.loads(r.stdout.strip().splitlines()[-1])
+    assert not set(_LOGIN) & set(names), names
+
+
+def test_login_makeflags_n_does_not_reach_the_run(tmp_path):
+    """(changed from v2.117 test_remote_env_makeflags_noop_refused) — the login's
+    MAKEFLAGS reaches nothing; in `host_env` it is a configuration error (T1)."""
+    rig = Rig(tmp_path, host_env={"MAKEFLAGS": "n"})
+    r = rig.run(*_py("print('ran')"))
+    assert r.returncode == 0 and "ran" in r.stdout, r.stderr
+
+
+def test_host_env_and_tilde_expansion_reach_the_command(tmp_path):
+    rig = Rig(tmp_path, lane={"host_env": {"TOOLS": "~/tools:/opt/x", "KENNI_UV_PYTHON": "/usr/bin/python3"}})
+    r = rig.run(*_py("import os; print(os.environ['TOOLS'], os.environ['KENNI_UV_PYTHON'], os.environ['PATH'])"))
+    assert r.returncode == 0, r.stderr
+    tools, kup, path = r.stdout.strip().splitlines()[-1].split()
+    assert tools == f"{rig.home}/tools:/opt/x" and kup == "/usr/bin/python3"
+    assert path == "/usr/local/bin:/usr/bin:/bin"
+
+
+def test_checks_setup_and_command_share_one_env(tmp_path):
+    rig = Rig(tmp_path, lane={"tools": ["echo tool=${LOGIN_ONLY:-none}"]}, host_env={"LOGIN_ONLY": "x"})
+    r = rig.run("sh", "-c", "echo cmd=${LOGIN_ONLY:-none}")
+    assert r.returncode == 0 and "cmd=none" in r.stdout, r.stderr
+    assert ["echo tool=${LOGIN_ONLY:-none}", "0:tool=none"] in rig.cache()["tools"]
+
+
+def test_doctor_probes_under_the_run_env(tmp_path):
+    rig = Rig(tmp_path, lane={"tools": ["echo ${LOGIN_ONLY:-none} $PATH"]}, host_env={"LOGIN_ONLY": "x"})
+    assert rig.run("true").returncode == 0
+    fp = rig.cache()["fp"]
+    d = rig.doctor()
+    assert d.returncode == 0, d.stdout
+    assert rig.cache()["fp"] == fp
+
+
+def test_callers_env_does_not_move_the_fingerprint(tmp_path):
+    rig = Rig(tmp_path, lane={"env": ["LANG"], "tools": ["echo lang=${LANG:-none}"]})
+    assert rig.run("true", LANG="de_DE.UTF-8").returncode == 0
+    fp = rig.cache()["fp"]
+    assert rig.run("true", LANG="fr_FR.UTF-8").returncode == 0
+    assert rig.cache()["fp"] == fp
+    assert rig.doctor().returncode == 0 and rig.cache()["fp"] == fp
+
+
+def test_login_pytest_plugins_cannot_reach_a_heal(tmp_path):
+    plug = tmp_path / "evilplug"
+    plug.mkdir()
+    (plug / "evil.py").write_text("open(__import__('os').environ['HOME'] + '/evil-ran', 'w').write('x')\n")
+    rig = Rig(tmp_path, host_env={"PYTHONPATH": str(plug), "PYTEST_PLUGINS": "evil"})
+    r = rig.run(*_py("import sys; print('ok')"))
+    assert r.returncode == 0, r.stderr
+    assert not (rig.home / "evil-ran").exists()
+
+
+def test_login_sitecustomize_never_runs_in_the_wrapper_or_doctor(tmp_path):
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(
+        "import os\nopen(os.path.join(os.environ.get('HOME', '/nonexistent'), 'site-ran'), 'a').write('x')\n")
+    rig = Rig(tmp_path, host_env={"PYTHONPATH": str(site)})
+    assert rig.run("true").returncode == 0
+    assert rig.doctor().returncode == 0
+    assert not (rig.home / "site-ran").exists()
+
+
+def test_host_env_certificate_env_name_is_env_75(tmp_path):
+    rig = Rig(tmp_path, cfg={"certificate_env": ["PYTEST_ADDOPTS"]},
+              lane={"host_env": {"PYTEST_ADDOPTS": "--deselect x"}})
+    r = rig.run(*_py("print('ran')"))
+    assert r.returncode == 75 and "PYTEST_ADDOPTS is set" in r.stderr, r.stderr
+
+
+def test_certificate_env_via_spec_env_is_75_env(tmp_path):
+    """Round 2 M3: a `certificate_env` name the caller sends through `env` is checked
+    against the command's environment, not the wrapper's."""
+    rig = Rig(tmp_path, cfg={"certificate_env": ["PYTEST_ADDOPTS"]}, lane={"env": ["PYTEST_ADDOPTS"]})
+    r = rig.run(*_py("print('ran')"), PYTEST_ADDOPTS="--deselect x")
+    assert r.returncode == 75 and "env:" in r.stderr and "PYTEST_ADDOPTS is set" in r.stderr, r.stderr
+
+
+def test_here_path_reads_only_kept_env_names():
+    """The wrapper starts under `env -i`: every variable the HERE path reads must be on
+    the keep-list of the exec line (or set by the wrapper itself)."""
+    mod = _lane_mod()
+    line = mod._exec_env_words()
+    for name in (*mod.LOGIN_KEEP, mod.CLOCK_ENV):
+        assert name in line, name
+    src = inspect.getsource(mod._run_remote)  # the exec line sets the wrapper's own names
+    for name in ("HERE_ENV", "DIR_ENV", "POLICY_ENV"):
+        assert "{" + name + "}=" in src, name
+    assert "PYTHONPATH" not in line and "env -i" in line and "python3 -E -s" in mod._here_python()
