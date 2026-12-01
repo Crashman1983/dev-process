@@ -106,7 +106,9 @@ Dispatching is harness-plumbing around that artifact — pick what exists:
   verifies its result against the bundle and the Git artifact, writes the
   review report and runs attest.py in one step — `cross-model` only when the
   implementer's model is measured and of another family (`tower.md`, "Codex
-  workers"). Its residual: whoever runs attest.py by hand with a report of
+  workers"). A review without `--harness` is routed to another family than
+  the measured authors where one is set up (`tower.md`, "Review routing"); an
+  agy review attests the same way under the same supervisor. Its residual: whoever runs attest.py by hand with a report of
   their own bypasses handoff — the process's threat model is accidents, not
   an attacker. Gate code reviewed `single-family` at Tier 2 needs a REFUTE in
   the plan (or `skipped refute`): the reviewer's own refute counts only
