@@ -390,14 +390,21 @@ code. A project supplies data; the template owns the sequence:
     must be git-ignored, hold no tracked file, and on a remote lane lie
     strictly inside an `artifacts` path. After a measured run REL holds the
     run's files and a `.lane.json` (`root`, `lane`, `host`, `id`, `fp`,
-    `exit`) — relativize host paths against its `root`; after 75 it is
+    `exit`; remote: `timing`) — relativize host paths against its `root`; after 75 it is
     empty. A local lane keeps the same contract (`host`/`id`/`fp` null).
     A narrowed pytest stage may pass `--cov-report=json:` followed by a path
     under `$PROCESS_LANE_OUT`: the heal key maps the run's clone either way.
-  - **Clean-up is never the verdict.** An owed clean-up or a leftover goes
-    into `<git common dir>/process-lanes/remote/<lane>.cleanup.json`; the
-    next run retries 20 owed runs at a time, the tower shows `lane-cleanup`,
-    doctor lists live leftovers (✗), owed runs and day-old run folders (·).
+  - **Verdict channel.** Only the wrapper's report decides, and only with the
+    run's nonce (sent on the ssh stdin, never seen by the command) and an
+    ssh exit that matches it; the wrapper empties its output area before it
+    collects. Any unexpected error after the push is 75 with an abort line.
+    A measured run prints `lane: timing …` (seconds per phase) on its own
+    line; the `lane: remote …` line stays as the heal binding reads it.
+  - **Clean-up is never the verdict.** A cancelled run is owed as well. An
+    owed clean-up or a leftover goes into
+    `<git common dir>/process-lanes/remote/<lane>.cleanup.json`; the next run
+    retries 20 owed runs at a time, the tower shows `lane-cleanup`, doctor
+    lists live leftovers (✗), owed runs and day-old run folders (·).
     Ignored files the command writes outside `artifacts`/`--out` stay on the
     host and are named once per run — declare them, or list a cache in the
     lane's `scratch` (`fnmatch` names, `.coverage*`).
