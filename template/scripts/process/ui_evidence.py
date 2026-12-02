@@ -1082,7 +1082,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         import check_review  # noqa: PLC0415
         base = a.base or check_review.merge_base(root)
-        globs, declared, _notes = ui_globs_at(root, [t for t in (base, "HEAD") if t])
+        globs, declared, more = ui_globs_at(root, [t for t in (base, "HEAD") if t])
+        notes += [n for n in more if n not in notes]  # r5: `gate()` says nothing on main
     except Exception as exc:  # noqa: BLE001
         print(f"D8: cannot read what is UI — {exc}")
         return 1

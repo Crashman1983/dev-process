@@ -731,6 +731,20 @@ def test_merge_push_reads_the_work_tree_config_too(project, tracked):
     assert ("is not committed" in c.stdout) is (not tracked), c.stdout
 
 
+@pytest.mark.parametrize("staged", [False, True])
+def test_check_on_main_names_an_uncommitted_config(project, staged):
+    """integration r5: with nothing ahead of origin/main, `check` still prints the
+    "not committed" note for an edited (or only staged) config — the B2 check relies on it."""
+    _git(project, "checkout", "-q", "main")
+    cfg = project / "docs/process/testing.local.json"
+    cfg.write_text(cfg.read_text() + "\n")  # an uncommitted edit: bytes differ from HEAD
+    if staged:
+        _git(project, "add", "docs/process/testing.local.json")
+    c = _check(project)
+    assert "is not committed" in c.stdout, c.stdout
+    assert c.stdout.count("is not committed") == 1, c.stdout
+
+
 def test_train_staging_worktree_does_not_see_an_uncommitted_config(project, tmp_path):
     """Pin of the named residual (round 4 fallback, owner decision; CHANGELOG residuals,
     migration B2): D8 reads base, tip and the current work tree only, so the train's fresh

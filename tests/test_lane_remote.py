@@ -461,9 +461,11 @@ def test_local_wait_consumes_vm_budget(tmp_path):
     (CR1 Neon 11: a real local holder, so the subtraction is what is tested)."""
     rig = Rig(tmp_path)
     holder = _hold_host_lock(rig)
-    local = _hold_local_lock(rig, 1.5)
+    local = _hold_local_lock(rig, 2.0)
     try:
-        r = rig.run(*_py("print('ran')"), wait=3)
+        # a budget well above the local wait: under host load the push must still
+        # fit, else no remote call is made and nothing is measured (v2.118 suite flake)
+        r = rig.run(*_py("print('ran')"), wait=10)
     finally:
         local.wait()
         holder.kill()
@@ -471,7 +473,7 @@ def test_local_wait_consumes_vm_budget(tmp_path):
     assert r.returncode == 75, r.stderr
     script = [c["command"] for c in rig.calls() if "--remote-dir" in c["command"]][0]
     waited = float(script.split("--wait")[1].split()[0].lstrip("="))
-    assert waited < 2.0, waited
+    assert waited < 8.2, waited  # at least the 2 s local wait came off the 10 s budget
 
 
 def test_deadline_spent_locally_runs_nothing_remote(tmp_path):
