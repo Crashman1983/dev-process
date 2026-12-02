@@ -1319,6 +1319,9 @@ _ABS_TOKEN = re.compile(r"(?:(?<=^-[A-Za-z])|(?<=[\s'\"=]-[A-Za-z])|(?<![A-Za-z0
 _REL_TOKEN = re.compile("(?<![^" + _BOUND + "=:@])[^" + _BOUND + "=:@/$~][^" + _BOUND + "=:@]*")
 SYSTEM_PREFIXES = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/proc", "/sys")
 SYSTEM_FILES = ("/", "/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr")
+# a glued option of one or more letters (`-isystem/x`, `-kC/x`, `;-C/x`): `re` has no
+# variable-width lookbehind, so the path is its group (code review round 2)
+_GLUED_OPT = re.compile(r"(?:^|[\s'\"=;(&|])-[A-Za-z]+(/[^" + _BOUND + ":=]*)")
 
 
 def _under(path: str, prefix: str) -> bool:
@@ -1346,8 +1349,9 @@ def _foreign_paths(root: Path, cmd: list[str], spec: dict, env_values: dict[str,
             # the floor (v2.117): a whole word or `=` value that resolves into the checkout
             if os.path.isabs(raw) and any(_under(os.path.realpath(raw), r) for r in roots if r != "/"):
                 return local.format(label=label, raw=raw)
-        for m in _ABS_TOKEN.finditer(word):
-            raw = m.group(0)
+        tokens = [m.group(0) for m in _ABS_TOKEN.finditer(word)]
+        tokens += [m.group(1) for m in _GLUED_OPT.finditer(word)]
+        for raw in tokens:
             path = posixpath.normpath(raw)
             if path.startswith("//"):
                 path = "/" + path.lstrip("/")
@@ -2401,6 +2405,18 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
         return EX_TEMPFAIL
 
 
+def _drop_lane_json(out_root: Path | None, rel: str | None) -> None:
+    """A 75 before the hold (busy, a spent deadline) must not leave a `.lane.json` that
+    reads as this run's — the last run's, or one the lane's holder wrote while this run
+    queued (code review rounds 1 and 2). A symlink goes too; a directory stays."""
+    if out_root is None or not rel:
+        return
+    path = out_root / rel / LANE_JSON
+    if path.is_symlink() or not path.is_dir():
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+
+
 def cmd_run(args, settings: dict) -> int:
     cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
     if not cmd:
@@ -2420,11 +2436,6 @@ def cmd_run(args, settings: dict) -> int:
         if problem:
             print(f"lane: {problem}", file=sys.stderr)
             return 2
-        # a 75 before the hold (busy, a spent deadline) must not leave the last run's
-        # record behind as this one's (code review round 1, Refute 2)
-        stale = out_root / args.out / LANE_JSON
-        if os.path.lexists(stale) and not stale.is_dir():
-            stale.unlink()
     run_deadline = None
     if spec is not None:
         if testing_config.suite_deadline_malformed(os.environ):
@@ -2435,6 +2446,7 @@ def cmd_run(args, settings: dict) -> int:
         if run_deadline is not None:
             left = run_deadline - time.time()
             if left <= 0:  # before the hold and the probes: nothing is pushed (round 1 M4.3/M4.4)
+                _drop_lane_json(out_root, args.out)
                 return _remote_abort(args.lane, spec["host"], spent, settings)
             wait = min(wait, left)
     deadline = time.monotonic() + wait
@@ -2481,6 +2493,7 @@ def cmd_run(args, settings: dict) -> int:
                 process_git.kill_process_group(proc, grace_s=1.0)
                 raise
     except LaneBusy as busy:
+        _drop_lane_json(out_root, args.out)
         if spec is not None and run_deadline is not None and time.time() >= run_deadline - 0.5:
             return _remote_abort(args.lane, spec["host"], f"deadline: queue — {busy}", settings)
         give_up(args.lane, str(busy), settings=settings)

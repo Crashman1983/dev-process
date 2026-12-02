@@ -1044,6 +1044,9 @@ def mod_reserve() -> float:
 @pytest.mark.parametrize("word", [
     "{root}/x:/usr/bin", "/usr/bin:{root}/x", "PATH=/usr/bin:/tmp/x", "/{root}/t", "//host/x",
     "make -C{root}", "--foo=/usr/x=/tmp/o", "cc -c/tmp/o", "{link}", "--x={link}/a",
+    # code review round 2: a glued option of more than one letter
+    "cc -isystem{root}/inc", "make -kC{root}", "pytest -qc{root}/x.ini", "make -sC{root} t", "true;-C{root}",
+    "cc -isystem/tmp/inc", "(-C{root})", "a&&-kC{root}", "tar -cf{root}/a.tar",
 ])
 def test_foreign_path_bypasses_refused(tmp_path, word):
     mod = _lane_mod()
@@ -1053,6 +1056,25 @@ def test_foreign_path_bypasses_refused(tmp_path, word):
     link.symlink_to(root)
     w = word.format(root=root, link=link)
     assert mod._foreign_paths(root, ["sh", "-c", w], {}, {}, root) is not None, w
+
+
+@pytest.mark.parametrize("word", ["-isystem{root}/inc", "-kC{root}", "-qc{root}/x.ini", "-isystem/tmp/inc"])
+def test_glued_multi_letter_option_word_refused(tmp_path, word):
+    """The same glued options as plain argv words, not inside a `sh -c` text."""
+    mod = _lane_mod()
+    root = tmp_path / "proj"
+    root.mkdir()
+    w = word.format(root=root)
+    assert mod._foreign_paths(root, ["tool", w], {}, {}, root) is not None, w
+
+
+@pytest.mark.parametrize("word", ["-isystem/usr/include", "-kC/usr/src", "a-b/c", "x-y/z", "--url=https://h/p",
+                                  "-qc ci/x.ini"])
+def test_glued_multi_letter_option_allowed(tmp_path, word):
+    mod = _lane_mod()
+    root = tmp_path / "proj"
+    root.mkdir()
+    assert mod._foreign_paths(root, ["sh", "-c", f"tool {word}"], {}, {}, root) is None, word
 
 
 def test_out_refused_when_git_cannot_list_tracked_files(tmp_path, monkeypatch):
@@ -1086,6 +1108,37 @@ def test_stale_lane_json_is_gone_after_an_early_75(tmp_path):
         argv[cut:cut] = ["--out", "out/run"]
         r = subprocess.run(argv, cwd=rig.proj, env=rig.env(), capture_output=True, text=True, timeout=60)
     assert r.returncode == 75 and _lane_json(rig) is None, r.stderr
+
+
+def test_malformed_deadline_exit2_keeps_lane_json(tmp_path):
+    """Code review round 2: an exit 2 (nothing ran, nothing queued) leaves the last
+    run's record alone — only a 75 drops it."""
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    assert _out_run(rig, "out/run", "true").returncode == 0
+    before = _lane_json(rig)
+    assert before
+    r = _out_run(rig, "out/run", "true", PROCESS_SUITE_DEADLINE="abc")
+    assert r.returncode == 2 and _lane_json(rig) == before, r.stderr
+
+
+def test_lane_json_gone_after_busy_75_even_if_a_holder_wrote_it(tmp_path):
+    """Code review round 2: the holder of the lane writes `.lane.json` while this run
+    queues; this run gives up (75) — the file it leaves must not read as its own."""
+    import fcntl
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    rig.local_lanes.mkdir(exist_ok=True)
+    (rig.proj / "out/run").mkdir(parents=True, exist_ok=True)
+    with open(rig.local_lanes / "test-lane-full.lock", "a+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        argv = rig.lane_argv("true", wait=3)
+        cut = argv.index("--")
+        argv[cut:cut] = ["--out", "out/run"]
+        waiter = subprocess.Popen(argv, cwd=rig.proj, env=rig.env(), stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True)
+        time.sleep(1.0)  # the waiter is queued; the holder records its own run
+        (rig.proj / "out/run/.lane.json").write_text(json.dumps({"exit": 0, "lane": "full"}))
+        _out, err = waiter.communicate(timeout=60)
+    assert waiter.returncode == 75 and _lane_json(rig) is None, err
 
 
 def test_deadline_survivor_is_recorded_and_swept_next(tmp_path):
