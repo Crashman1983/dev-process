@@ -297,6 +297,9 @@ def _outside_ci(monkeypatch):
     # own CI/GITHUB_ACTIONS variables must not switch it off under them
     monkeypatch.delenv("CI", raising=False)
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    # the owner digest links screenshots to the blob view when these name a CI run
+    for k in ("GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_SHA"):
+        monkeypatch.delenv(k, raising=False)
     # dispatch refuses to start on a nearly full filesystem; a parallel suite fills
     # the host's /tmp towards that limit, and a test about something else then fails
     # on the host's disk. The disk-guard tests set or drop the variables themselves; the
