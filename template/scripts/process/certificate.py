@@ -26,8 +26,10 @@ Every hit is printed with who wrote the certificate, when, and for what.
 
 A run that healed (#490, `flakes.py`) certifies like any other — the evidence
 string is the same, so a retried certificate is found by the same lookup — and
-its record carries `retried` (the healed test ids) and `first_log` (the tail of
-the red first run, under `logs/`). With a remote test lane (`lane_suffix`) the
+its record carries `retried` (the healed test ids, or `stage:<name>` / `suite`
+for a whole re-run) and `first_log` (the tail of the red first run, under
+`logs/`); a re-run after host load also carries `reason: "load"` and `load`
+(peak, mean, CPUs; #501). With a remote test lane (`lane_suffix`) the
 evidence names the lane host and its fingerprint: a run on another host is
 other evidence, and a run whose host changed under it certifies nothing.
 """

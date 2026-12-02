@@ -518,8 +518,10 @@ def parse(data) -> dict:
     if workers is not None and (isinstance(workers, bool) or not isinstance(workers, int) or workers < 1):
         raise ConfigError("test_workers must be an integer ≥ 1")
     parsed["test_workers"] = workers
-    # literal texts the train also reads as a timeout in a red run's failures (v2.119 T, #501)
-    parsed["timeout_signatures"] = _timeout_signatures(data.get("timeout_signatures"))
+    # literal texts the train also reads as a timeout in a red run's failures (v2.119 T, #501);
+    # only when present, so an unchanged config keeps the push stamp's `proved` hash
+    if "timeout_signatures" in data:
+        parsed["timeout_signatures"] = _timeout_signatures(data["timeout_signatures"])
     if "worktree_disposable_ignored" in data:
         parsed["worktree_disposable_ignored"] = _worktree_disposable(data["worktree_disposable_ignored"])
     if "parcels" in data:

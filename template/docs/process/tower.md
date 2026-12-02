@@ -263,7 +263,17 @@ consequence the owner would feel (time, cost, risk, what users notice),
 with no formula, internal ID or term left untranslated; the recommendation
 first; for a UI/UX question a visible draft — the one thing the question
 waits for. Issue and branch go along as references, not as the
-explanation. The tower flags a live worker that printed
+explanation. On a UI/UX question the steward gives its own `Usability:`
+verdict and a fix, or an A/B with its pick — never a bare option. Where the
+answer departs from the reference board or an owner-approved draft, the
+worker builds nothing (`DECISION NEEDED`) and the steward shows the owner a
+before/after (the current AFTER and a draft of the fix) before anything is
+built. A reviewer's `Usability: limited` the steward either sends back as a
+fix or accepts with its reasons as `DECISION <date> steward:
+usability-limited work=<id> after=<id7>,… — <reasons>` (an owner grant,
+#498: it covers only the AFTERs it names, a new render voids it; `not
+usable` is never accepted). That line is a decision, not a review: the
+steward still writes no REVIEW line and no report. The tower flags a live worker that printed
 nothing for 30 minutes while its phase is not over: `waiting-for-input`
 when it routed its question (an open `DECISION NEEDED`, a `blocked`
 report), `question-unrouted` when it did not — then the question sits on

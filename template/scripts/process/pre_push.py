@@ -178,8 +178,13 @@ def _fingerprint(root: Path) -> tuple[str, str | None]:
 
 
 def _is_note(rel: str) -> bool:
-    """Bookkeeping prose or media: no script, no config (#499, owner 2026-12-02)."""
-    return rel.startswith(BOOKKEEPING) and quiet.inert_type(rel)
+    """Bookkeeping prose or media: no script, no config (#499, owner 2026-12-02). The
+    stress-fixture manifest `reviews/<story>/ui-fixture.json` (#498) is a note too: data
+    the UI evidence gate reads, never code a test runs."""
+    if not rel.startswith(BOOKKEEPING):
+        return False
+    return bool(quiet.inert_type(rel)) or (
+        rel.startswith(BOOKKEEPING + "reviews/") and rel.rsplit("/", 1)[-1] == "ui-fixture.json")
 
 
 def _stamp_clean(root: Path) -> tuple[str | None, int]:

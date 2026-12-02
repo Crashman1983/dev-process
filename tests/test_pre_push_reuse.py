@@ -589,3 +589,25 @@ def test_a_path_that_became_a_test_input_breaks_the_chain(project, tmp_path):
     r = _push(git, "origin", "feature")
     assert r.returncode == 0 and "t app_tests" in _probe(tmp_path), r.stderr
     assert DELTA not in r.stderr
+
+
+def test_ui_fixture_manifest_is_a_note_but_other_json_is_not(render, tmp_path):
+    """Integration review (Neon 2): plan U makes `reviews/<story>/ui-fixture.json` the
+    first tracked JSON under `.process-work/`; leaving it aside must not cost the stamp,
+    while any other JSON there (config-like) still does."""
+    import importlib
+    out = render(tmp_path, {"project_name": "n", "modules": {}})
+    sys.path.insert(0, str(out / "scripts/process"))
+    try:
+        for m in ("pre_push", "quiet", "certificate"):
+            sys.modules.pop(m, None)
+        pp = importlib.import_module("pre_push")
+        assert pp._is_note(".process-work/reviews/card/ui-fixture.json")
+        assert pp._is_note(".process-work/reviews/card/after-x.png")
+        assert not pp._is_note(".process-work/reviews/card/other.json")
+        assert not pp._is_note(".process-work/ui-fixture.json")
+        assert not pp._is_note("src/ui-fixture.json")
+    finally:
+        sys.path.remove(str(out / "scripts/process"))
+        for m in ("pre_push", "quiet", "certificate"):
+            sys.modules.pop(m, None)

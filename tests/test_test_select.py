@@ -497,7 +497,7 @@ def test_a_malformed_red_ids_is_a_broken_configuration(bad, says):
 
 def test_timeout_signatures_parse_as_literal_texts():
     tc = _testing_config()
-    assert tc.parse({})["timeout_signatures"] == []
+    assert "timeout_signatures" not in tc.parse({})  # absent: the v2.118 `proved` hash stays
     got = tc.parse({"timeout_signatures": ["Unable to find an element by", "("]})
     assert got["timeout_signatures"] == ["Unable to find an element by", "("]  # literal: "(" is fine
 

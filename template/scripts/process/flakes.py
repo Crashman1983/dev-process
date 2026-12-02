@@ -1114,8 +1114,6 @@ LOAD_STOPS = 2       # consecutive load-stops per passenger SHA before the backs
 RECORD_LINES = 2000  # a record longer than this is cut short: the scan is unparsed
 SCAN_RECORDS = 5000
 SCAN_LINE_CHARS = 2000
-SIGNATURES_MAX = 20
-SIGNATURE_CHARS = 200
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 # the runners' own texts: the train's fixed regexes (a project adds literal text only, A4)
 DEFAULT_TIMEOUT_SIGNATURES = tuple(re.compile(p) for p in (
