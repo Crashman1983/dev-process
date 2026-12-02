@@ -300,7 +300,8 @@ supply:
 ## Surfaces — the UI acceptance floor
 
 **Plan decides:** the four states, the reuse map (DoR R5) and the design
-contract IDs the surface follows.
+contract IDs the surface follows — and for a new navigation surface, what it
+does that the existing one does not.
 
 For any change with a UI surface. These are the defects that ship when nobody
 opens the page: each is cheap to see and expensive to discover from a user.
@@ -339,10 +340,36 @@ never the stylesheet.
   images as VOID; a project puts screenshots of its known void states (a
   loading placeholder) under `docs/process/void-evidence/`, and any
   evidence image identical to one is void too.
-- For each **VISUAL** line in the bundle, open the AFTER and the BEFORE
-  and say in one sentence what the AFTER shows. An **INVISIBLE** pair
-  (before and after byte-identical) says "nothing visible changed": a
-  finding when the plan promises a visible change, right for a refactor.
+- **Judge usability, do not only describe** (DoD D9). For each pair the
+  bundle's **USABILITY** block lists, open the AFTER first and read it as a
+  user who has never seen it, top to bottom — the whole screen before the
+  delta — then the BEFORE. Write into your report:
+  - one line per key, each `ok`, `issue` or `n/a` with a reason:
+    `UX purpose:` (each element has a distinct purpose; a new navigation
+    surface says what it does that the existing one does not),
+    `UX primary:` (the primary action sits where the eye starts),
+    `UX controls:` (every control's effect is clear),
+    `UX volume:` (the layout holds with real lengths and volumes — the
+    stress render), `UX states:` (each state is unambiguous: empty, error,
+    focus, hover where captured), `UX tasks:` (the screen serves the plan's
+    tasks, or its stated intent);
+  - per pair `SCREEN <rest> @<id>: <the whole AFTER screen>` **above**
+    `DELTA <rest> @<id>: <what changed, or none>` — the `@<id>` the bundle
+    prints binds the verdict to these pixels;
+  - one `Usability: usable|limited|not usable — <reasons>`. `usable` beside
+    any `UX … issue` is malformed. **`limited` and `not usable` block:**
+    write the FINDING with a fix. Where the fix departs from the sealed
+    reference board or an owner-approved draft, say so — the owner decides,
+    from a before/after the steward shows before anything is built. Only a
+    steward's dated `usability-limited` decision lets `limited` pass.
+  An **INVISIBLE** pair (before and after byte-identical) says "nothing
+  visible changed": a finding when the plan promises a visible change, right
+  for a refactor — it is judged all the same (`DELTA … none`).
+- Were the screenshots rendered from the project's **stress fixture**
+  (`ui_fixture`, real name lengths and volumes, synthetic data) — the bundle
+  shows each directory's `ui-fixture.json` — and does a story that touches
+  **focus, hover or error states** capture them (`…-<state>.png`), and an
+  empty state where the screen has one (`…-empty`)?
 - Where the surface has a **design contract** (the `design-contracts` module):
   does the AFTER picture match the **sealed reference board** for each ID
   the plan cites, do the tests and snapshots cite those IDs, and is every

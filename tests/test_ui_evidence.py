@@ -279,7 +279,7 @@ def test_branch_push_same_is_note(project):
 
 
 def test_fresh_pair_passes(project):
-    _commit(project, **{"app/ui/button.tsx": "new\n", **_pair("button")})
+    _commit(project, _usable_commit(), **{"app/ui/button.tsx": "new\n", **_pair("button")})
     r = _check(project)
     assert r.returncode == 0, r.stdout
 
@@ -349,7 +349,8 @@ def test_identical_pair_passes_for_tier2_plan(project):
     a = img()
     _commit(project, **{"app/ui/button.tsx": "new\n",
                         ".process-work/plans/2026-12-01-button.md": PLAN.format(tier=2, body=UI_BLOCK),
-                        **_pair("button", before=a, after=a)})
+                        **_pair("button", before=a, after=a),
+                        **_usable_report("button", _pair("button", before=a, after=a))})
     assert _check(project).returncode == 0
 
 
@@ -428,7 +429,7 @@ def test_tier1_plan_carried_needs_pair(project):
 
 
 def test_two_plans_one_pair_blocks_other(project):
-    _commit(project, **{"app/ui/button.tsx": "new\n", **_pair("btn"),
+    _commit(project, **{"app/ui/button.tsx": "new\n", **_pair("btn"), **_usable_report("btn", _pair("btn")),
                         ".process-work/plans/2026-12-01-btn.md": PLAN.format(tier=2, body=UI_BLOCK),
                         ".process-work/plans/2026-12-01-api.md": PLAN.format(tier=2, body="")})
     r = _check(project)
@@ -485,7 +486,7 @@ def _train(project, branches):
 
 
 def test_train_batch_ui_and_backend_passenger_passes(project):
-    _commit(project, **{"app/ui/button.tsx": "new\n", **_pair("btn"),
+    _commit(project, **{"app/ui/button.tsx": "new\n", **_pair("btn"), **_usable_report("btn", _pair("btn")),
                         ".process-work/plans/2026-12-01-btn.md": PLAN.format(tier=2, body=UI_BLOCK)})
     _git(project, "checkout", "-q", "-b", "backend", "origin/main")
     _commit(project, **{"server/api.py": "v2\n", ".process-work/plans/2026-12-01-api.md": PLAN.format(tier=2, body="")})
@@ -498,7 +499,7 @@ def test_train_forked_passenger_judged_on_merge_delta(project):
     _git(project, "checkout", "-q", "-b", "backend", "origin/main")  # forked before feature merges
     _commit(project, **{"server/api.py": "v2\n", ".process-work/plans/2026-12-01-api.md": PLAN.format(tier=2, body="")})
     _git(project, "checkout", "-q", "feature")
-    _commit(project, **{"app/ui/button.tsx": "new\n", **_pair("btn"),
+    _commit(project, **{"app/ui/button.tsx": "new\n", **_pair("btn"), **_usable_report("btn", _pair("btn")),
                         ".process-work/plans/2026-12-01-btn.md": PLAN.format(tier=2, body=UI_BLOCK)})
     _train(project, ["feature", "backend"])
     assert _check(project).returncode == 0
@@ -528,7 +529,7 @@ def test_forged_train_merge_evil_content_arms(project):
 def test_non_merge_train_subject_is_no_leg(project):
     # were the subject alone a train leg, commit 1 would be judged without its pair
     _commit(project, "fix: button", **{"app/ui/button.tsx": "new\n"})
-    _commit(project, "train: merge x", **_pair("btn"))
+    _commit(project, "train: merge x\n\n" + _usable_commit().split("\n\n", 1)[1], **_pair("btn"))
     r = _check(project)
     assert r.returncode == 0, r.stdout
 
@@ -1095,7 +1096,7 @@ def test_legs_one_leg_unless_rooted_at_base(project):
 
 def test_before_equal_to_other_storys_after_is_not_void(project):
     shared = img(block=(2, 2, 6, (0, 0, 255, 255)))
-    _commit(project, **{"app/ui/button.tsx": "new\n",
+    _commit(project, _usable_commit(), **{"app/ui/button.tsx": "new\n",
                         **_pair("first", after=shared),
                         **_pair("second", before=shared, after=img(block=(9, 9, 6, (255, 255, 0, 255))))})
     r = _check(project)
@@ -1155,3 +1156,1143 @@ def test_verdicts_saved_while_decoding(project, monkeypatch):
     with pytest.raises(TimeoutError):
         ue.changes(project, "HEAD", 7)
     assert len(ue.Cache(project).data["verdicts"]) >= ue.SAVE_EVERY  # the work done is kept
+
+
+# === v2.119 U (#498): the usability verdict, the stress fixture ==========================
+
+import hashlib  # noqa: E402
+
+REASON = "long names fit and the search sits above the list"
+
+
+def _blob(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _afters(files: dict) -> list[tuple[str, str]]:
+    """(rest, blob id) of every AFTER image in a `_pair`-style dict."""
+    out = []
+    for rel, data in files.items():
+        key = ue.pair_key(rel.rsplit("/", 1)[-1])
+        if key and key[0] == "after":
+            out.append((key[1], _blob(data)))
+    return out
+
+
+def _block(files: dict, verdict: str = "usable", *, ux: dict | None = None, skip=(), order="screen-first",
+           extra: str = "") -> str:
+    """A judging block for the AFTERs of `files`."""
+    keys = {k: "ok" for k in ue.UX_KEYS} | (ux or {})
+    lines = [f"UX {k}: {v} — the {k} reads clearly on the stress render" for k, v in keys.items() if k not in skip]
+    for rest, blob in _afters(files):
+        screen = f"SCREEN {rest} @{blob[:7]}: the whole screen — search on top, the list below, {REASON}"
+        delta = f"DELTA {rest} @{blob[:7]}: the button colour changed"
+        lines += [screen, delta] if order == "screen-first" else [delta, screen]
+    if verdict is not None:
+        lines.append(f"Usability: {verdict} — {REASON}")
+    return "\n".join(lines) + ("\n" + extra if extra else "")
+
+
+def _usable_report(work: str, files: dict, rnd: int | str | None = 1, name: str | None = None,
+                   body: str | None = None, **kw) -> dict:
+    """A review report of `work` (named by slug) judging the AFTERs of `files`."""
+    head = f"review: {work}\nwork: {work}\n" + (f"round: {rnd}\n" if rnd is not None else "")
+    rel = f".process-work/reviews/{name or f'{work}-r{rnd}'}.md"
+    return {rel: head + "\n## Verdict\n\n" + (body if body is not None else _block(files, **kw)) + "\n"}
+
+
+def _usable_commit(verdict: str = "usable", extra: str = "") -> str:
+    return f"ui: change\n\nusability: {verdict} — {REASON}" + (f"\n{extra}" if extra else "")
+
+
+def _tier2(project, files=None, *, report=True, tier=2, slug="btn", msg="work", **more):
+    """A Tier `tier` plan `<slug>` with a UI change, its pair and (by default) a usable report."""
+    files = _pair(slug) if files is None else files
+    allf = {"app/ui/button.tsx": f"new {slug}\n",
+            f".process-work/plans/2026-12-01-{slug}.md": PLAN.format(tier=tier, body=UI_BLOCK), **files}
+    if report:
+        allf.update(_usable_report(slug, files))
+    allf.update(more)
+    _commit(project, msg, **allf)
+    return files
+
+
+def _usab(r) -> bool:
+    return "sability" in r.stdout
+
+
+# --- T2: the grammar, unit -----------------------------------------------------------------
+
+def _p(rest="x-375-light", blob="a" * 40, d=".process-work/reviews/s"):
+    return ue.Pair(d, rest, f"{d}/after-{rest}.png", f"{d}/before-{rest}.png", blob, "b" * 40)
+
+
+def _ux(**over):
+    keys = {k: "ok" for k in ue.UX_KEYS} | over
+    return "\n".join(f"UX {k}: {v} — the {k} is clear here" for k, v in keys.items())
+
+
+_S = "SCREEN x-375-light @aaaaaaa: the whole screen reads well"
+_D = "DELTA x-375-light @aaaaaaa: none"
+
+
+@pytest.mark.parametrize("text, ok, says", [
+    (f"{_ux()}\n{_S}\n{_D}\nUsability: usable — it reads well", True, ""),
+    (f"- **{_ux()}**\n- {_S}\n- {_D}\n- **Usability:** usable: it reads well", True, ""),
+    (f"{_ux()}\n{_S}\n{_D}\nusability: USABLE - it reads well", True, ""),
+    (f"{_ux(volume='issue')}\n{_S}\n{_D}\nUsability: usable — it reads well", False, "malformed"),
+    (f"{_ux(volume='issue')}\n{_S}\n{_D}\nUsability: limited — names cut", False, "limited"),
+    (f"{_ux()}\n{_S}\n{_D}\nUsability: not usable — broken", False, "not usable"),
+    (f"{_ux()}\n{_D}\n{_S}\nUsability: usable — it reads well", False, "whole screen"),
+    (f"{_ux()}\n{_S}\nUsability: usable — it reads well", False, "missing"),
+    (f"{_ux()}\n{_S}\n{_S}\n{_D}\nUsability: usable — it reads well", False, "repeated"),
+    (f"{_ux()}\nSCREEN x-375-light @bbbbbbb: x y z\n{_D}\nUsability: usable — fine all", False, "no judged pair"),
+    (f"{_ux()}\nSCREEN other @aaaaaaa: x y z\n{_S}\n{_D}\nUsability: usable — fine all", False, "no judged pair"),
+    (f"{_ux()}\n{_S}\n{_D}\nUsability: usable — <reasons>", False, "no reason"),
+    (f"{_ux()}\n{_S}\n{_D}\nUsability: usable — TODO", False, "no reason"),
+    (f"{_ux()}\n{_S}\n{_D}\nUsability: usable — ok", False, "no reason"),
+    (f"{_ux()}\n{_S}\n{_D}", False, "Usability: usable|limited|not usable"),
+    (f"{_ux()}\n{_S}\n{_D}\nUsability: usable — fine all\nUsability: usable — fine all", False, "one verdict"),
+    (f"{_ux()}\n{_S}\n{_D}\nUsability: great — fine all", False, "must read"),
+    (f"{_ux()}\nUX layout: ok — this and that\n{_S}\n{_D}\nUsability: usable — fine all", False, "no key"),
+    (f"{_ux()}\nUX volume: issue — cut names\n{_S}\n{_D}\nUsability: limited — fine all", False, "2 times"),
+    ("\n".join(ln for ln in _ux().splitlines() if "tasks" not in ln) + f"\n{_S}\n{_D}\nUsability: usable — fine all",
+     False, "UX tasks"),
+    (f"```\n{_ux()}\n{_S}\n{_D}\nUsability: usable — it reads well\n```", False, "missing"),
+    (f"<!--\n{_ux()}\n{_S}\n{_D}\nUsability: usable — it reads well\n-->", False, "missing"),
+    (f"{_ux()}\nSCREEN x-375-light @aaaaaaa: compare @deadbee: the whole list\n{_D}\nUsability: usable — fine all",
+     True, ""),
+])
+def test_usability_problems_unit(text, ok, says):
+    got = ue.usability_problems(text, [_p()])
+    assert (got == []) is ok, got
+    if says:
+        assert any(says in g for g in got), got
+
+
+def test_usability_limited_ok_waives_only_limited():
+    limited = f"{_ux(volume='issue')}\n{_S}\n{_D}\nUsability: limited — names cut at 40 characters"
+    assert ue.usability_problems(limited, [_p()], limited_ok=True) == []
+    worse = f"{_ux()}\n{_S}\n{_D}\nUsability: not usable — broken here"
+    assert ue.usability_problems(worse, [_p()], limited_ok=True)
+
+
+def test_same_pair_in_slug_and_stem_dirs_needs_one_line():
+    pairs = [_p(d=".process-work/reviews/btn"), _p(d=".process-work/reviews/2026-12-01-btn")]
+    text = f"{_ux()}\n{_S}\n{_D}\nUsability: usable — it reads well"
+    assert ue.usability_problems(text, pairs) == []
+
+
+def test_reason_with_commit_ref_parses():
+    text = f"{_ux()}\nSCREEN x-375-light @aaaaaaa: as in @deadbee: the whole list\n{_D}\nUsability: usable — fine all"
+    assert ue.usability_problems(text, [_p()]) == []
+
+
+def test_rest_with_at_sign_parses_unit():
+    p = _p(rest="hero@2x-375-light")
+    text = (f"{_ux()}\nSCREEN hero@2x-375-light @aaaaaaa: the whole hero\n"
+            f"DELTA hero@2x-375-light @aaaaaaa: none\nUsability: usable — fine all")
+    assert ue.usability_problems(text, [p]) == []
+
+
+@pytest.mark.parametrize("line, ok", [
+    ("DECISION 2026-12-02 steward: usability-limited work=btn after=aaaaaaa — the owner accepts cut names", True),
+    ("- DECISION 2026-12-02 owner: usability-limited work=btn after=aaaaaaa,bbbbbbb — accepted for now", True),
+    ("DECISION 2026-12-02 steward: usability-limited work=api after=aaaaaaa — the owner accepts it", False),
+    ("DECISION 2026-12-02 steward: usability-limited work=btn after=aaaaa — the owner accepts it", False),
+    ("DECISION 2026-12-02 steward: usability-limited work=btn after= — the owner accepts it", False),
+    ("DECISION 2026-12-02 steward: usability-limited work=btn after=ccccccc — the owner accepts it", False),
+    ("DECISION 2026-12-02 steward: usability-limited work=btn after=aaaaaaa — <reasons>", False),
+    ("DECISION 2026-12-02 steward: the usability is limited, work=btn after=aaaaaaa — fine by me", False),
+    ("DECISION 2026-12-02 worker: usability-limited work=btn after=aaaaaaa — fine by me", False),
+])
+def test_steward_line_unit(line, ok):
+    assert ue.steward_line_ok(line, [_p()], {"btn", "2026-12-01-btn"}) is ok
+
+
+@pytest.mark.parametrize("data, ok", [
+    ({"synthetic": True, "entries": 30, "longest": 60, "empty": True}, True),
+    ({"synthetic": "true", "entries": 30, "longest": 60, "empty": True}, False),
+    ({"synthetic": True, "entries": True, "longest": 60, "empty": True}, False),
+    ({"synthetic": True, "entries": 30, "longest": 60.0, "empty": True}, False),
+    ({"synthetic": True, "entries": 30, "longest": 60, "empty": "no"}, False),
+    ({"synthetic": True, "entries": 3, "longest": 60, "empty": False}, False),
+    ({"synthetic": True, "entries": 30, "longest": 6, "empty": False}, False),
+    ([{"synthetic": True}], False),
+    ("x", False),
+])
+def test_gate_rejects_bool_entries_and_non_object_manifest(data, ok):
+    cfg = {"generator": ["g"], "min_longest": 48, "min_entries": 20}
+    assert (ue.manifest_problem(data, cfg) is None) is ok
+    entry = ("100644", "0" * 40, ".process-work/reviews/s/ui-fixture.json")
+    assert (ue.fixture_problem(entry, json.dumps(data).encode(), cfg) is None) is ok
+
+
+# --- T3: the Tier 2+ verdict at the D8 arm -----------------------------------------------
+
+def test_tier2_pair_without_usability_report_blocks_at_merge(project):
+    _tier2(project, report=False)
+    r = _check(project)
+    assert r.returncode == 1 and "2026-12-01-btn.md" in r.stdout and _usab(r), r.stdout
+    g = _review_gate(project, merge=True)
+    assert g.returncode != 0 and "D8" in g.stdout and _usab(g), g.stdout
+
+
+def test_tier2_report_usable_passes(project):
+    _tier2(project)
+    r = _check(project)
+    assert r.returncode == 0, r.stdout
+
+
+def test_tier2_report_limited_blocks(project):
+    files = _pair("btn")
+    _tier2(project, files, report=False, **_usable_report("btn", files, verdict="limited",
+                                                          ux={"volume": "issue"}))
+    r = _check(project)
+    assert r.returncode == 1 and "limited" in r.stdout, r.stdout
+
+
+def test_not_usable_blocks(project):
+    files = _pair("btn")
+    _tier2(project, files, report=False, **_usable_report("btn", files, verdict="not usable",
+                                                          ux={"controls": "issue"}))
+    r = _check(project)
+    assert r.returncode == 1 and "not usable" in r.stdout, r.stdout
+
+
+def test_usable_with_ux_issue_is_malformed(project):
+    files = _pair("btn")
+    _tier2(project, files, report=False, **_usable_report("btn", files, ux={"volume": "issue"}))
+    r = _check(project)
+    assert r.returncode == 1 and "malformed" in r.stdout, r.stdout
+
+
+def test_missing_ux_key_blocks(project):
+    files = _pair("btn")
+    _tier2(project, files, report=False, **_usable_report("btn", files, skip=("states",)))
+    r = _check(project)
+    assert r.returncode == 1 and "UX states" in r.stdout, r.stdout
+
+
+def test_duplicate_conflicting_ux_key_blocks(project):
+    files = _pair("btn")
+    _tier2(project, files, report=False, **_usable_report(
+        "btn", files, extra="UX volume: issue — names are cut at forty characters"))
+    r = _check(project)
+    assert r.returncode == 1 and "UX volume" in r.stdout, r.stdout
+
+
+def test_delta_before_screen_blocks(project):
+    files = _pair("btn")
+    _tier2(project, files, report=False, **_usable_report("btn", files, order="delta-first"))
+    r = _check(project)
+    assert r.returncode == 1 and "whole screen" in r.stdout, r.stdout
+
+
+def test_screen_missing_for_judged_pair_blocks(project):
+    files = _pair("btn")
+    other = _pair("btn", rest="y-1440-dark", after=img(block=(3, 3, 5, (0, 0, 255, 255))),
+                  before=img(colour=(1, 1, 1, 255)))
+    _tier2(project, {**files, **other}, report=False, **_usable_report("btn", files))
+    r = _check(project)
+    assert r.returncode == 1 and "y-1440-dark" in r.stdout, r.stdout
+
+
+def test_duplicate_screen_line_blocks(project):
+    files = _pair("btn")
+    (rest, blob), = _afters(files)
+    _tier2(project, files, report=False, **_usable_report(
+        "btn", files, extra=f"SCREEN {rest} @{blob[:7]}: the whole screen again, it reads fine"))
+    r = _check(project)
+    assert r.returncode == 1 and "repeated" in r.stdout, r.stdout
+
+
+def test_rest_with_at_sign_parses(project):
+    files = _pair("btn", rest="hero@2x-375-light")
+    _tier2(project, files)
+    r = _check(project)
+    assert r.returncode == 0, r.stdout
+
+
+def test_screen_blob_id_mismatch_blocks(project):
+    _tier2(project)
+    # the AFTER swapped after the review: the report's `@<id>` names the old image
+    _commit(project, "re-render", **_pair("btn", after=img(block=(9, 9, 6, (0, 255, 255, 255)))))
+    r = _check(project)
+    assert r.returncode == 1 and _usab(r), r.stdout
+
+
+def test_placeholder_reason_blocks(project):
+    files = _pair("btn")
+    report = _usable_report("btn", files)
+    rel, text = next(iter(report.items()))
+    _tier2(project, files, report=False, **{rel: text.replace(f"Usability: usable — {REASON}",
+                                                               "Usability: usable — <reasons>")})
+    r = _check(project)
+    assert r.returncode == 1 and "no reason" in r.stdout, r.stdout
+
+
+def test_usability_in_fence_does_not_count(project):
+    files = _pair("btn")
+    _tier2(project, files, report=False, **_usable_report("btn", files, body="```\n" + _block(files) + "\n```"))
+    r = _check(project)
+    assert r.returncode == 1 and _usab(r), r.stdout
+
+
+def test_report_of_other_work_does_not_count(project):
+    files = _pair("btn")
+    _tier2(project, files, report=False, **_usable_report("other", files))
+    r = _check(project)
+    assert r.returncode == 1 and _usab(r), r.stdout
+
+
+def test_sibling_plan_report_does_not_count(project):
+    files = _pair("btn")
+    sib = {".process-work/plans/2026-12-01-btn-b.md": PLAN.format(tier=2, body="ui-check: n/a — carried along")}
+    # phase b's report, named for phase b, its header naming the shared issue
+    rep = {".process-work/reviews/btn-b-r1.md": "review: btn-b\nwork: #1\nround: 1\n\n" + _block(files) + "\n"}
+    _tier2(project, files, report=False, **sib, **rep)
+    r = _check(project)
+    assert r.returncode == 1 and "2026-12-01-btn.md" in r.stdout and _usab(r), r.stdout
+
+
+def test_symlink_report_does_not_count(project):
+    files = _pair("btn")
+    (rel, text), = _usable_report("btn", files).items()
+    _tier2(project, files, report=False, **{"docs/notes/real.md": text})
+    os.symlink("../../docs/notes/real.md", project / rel)
+    _commit(project)
+    r = _check(project)
+    assert r.returncode == 1 and _usab(r), r.stdout
+
+
+def test_plan_review_report_does_not_count(project):
+    files = _pair("btn")
+    (rel, text), = _usable_report("btn", files).items()
+    _tier2(project, files, report=False, **{rel: text.replace("round: 1\n", "round: 1\nphase: plan\n")})
+    r = _check(project)
+    assert r.returncode == 1 and _usab(r), r.stdout
+
+
+def test_report_without_round_header_blocks(project):
+    files = _pair("btn")
+    _tier2(project, files, report=False, **_usable_report("btn", files, rnd=None, name="btn-review"))
+    r = _check(project)
+    assert r.returncode == 1 and "round:" in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("rnd", ["0", "two", "1\nround: 2"])
+def test_round_zero_or_text_or_duplicate_blocks(project, rnd):
+    files = _pair("btn")
+    _tier2(project, files, report=False, **_usable_report("btn", files, rnd=rnd, name="btn-review"))
+    r = _check(project)
+    assert r.returncode == 1 and "round:" in r.stdout, r.stdout
+
+
+def test_newest_round_decides(project):
+    files = _pair("btn")
+    _tier2(project, files, **_usable_report("btn", files, rnd=2, verdict="limited", ux={"volume": "issue"}))
+    r = _check(project)
+    assert r.returncode == 1 and "limited" in r.stdout, r.stdout
+
+
+def test_newest_round_without_verdict_blocks(project):
+    files = _pair("btn")
+    _tier2(project, files, **{".process-work/reviews/btn-r2.md": "review: btn\nwork: btn\nround: 2\n\nAll fine.\n"})
+    r = _check(project)
+    assert r.returncode == 1 and "round 2" in r.stdout, r.stdout
+
+
+def test_round1_limited_fix_round2_since_bundle_usable_merges(project):
+    files = _pair("btn")
+    _tier2(project, files, report=False, **_usable_report("btn", files, verdict="limited", ux={"volume": "issue"}))
+    fixed = _pair("btn", after=img(block=(4, 4, 7, (0, 99, 255, 255))))
+    _commit(project, "fix: wider column", **{"app/ui/button.tsx": "wider\n", **fixed,
+                                              **_usable_report("btn", fixed, rnd=2)})
+    r = _check(project)
+    assert r.returncode == 0, r.stdout
+
+
+def test_report_from_base_not_fresh_blocks(project):
+    files = _pair("btn")
+    _commit(project, **_usable_report("btn", files))
+    _git(project, "push", "-q", "origin", "feature:main")
+    _git(project, "fetch", "-q", "origin")
+    _tier2(project, files, report=False)
+    r = _check(project)
+    assert r.returncode == 1 and _usab(r), r.stdout
+
+
+def test_identical_pair_with_ui_change_owes_verdict(project):
+    a = img()
+    _tier2(project, _pair("btn", before=a, after=a), report=False)
+    r = _check(project)
+    assert r.returncode == 1 and _usab(r), r.stdout
+
+
+def test_void_twin_beside_good_pair_is_still_judged(project):
+    a, b = img(colour=(5, 5, 5, 255)), img(block=(1, 1, 5, (9, 0, 0, 255)))
+    twins = {**_pair("btn", before=a, after=b, rest="t-375-light"),
+             **_pair("btn", before=a, after=b, rest="t-1440-dark")}
+    good = _pair("btn")
+    _tier2(project, {**twins, **good}, report=False, **_usable_report("btn", good))
+    r = _check(project)
+    assert r.returncode == 1 and "t-375-light" in r.stdout, r.stdout
+
+
+def test_after_only_new_screen_is_judged(project):
+    good = _pair("btn")
+    new = {".process-work/reviews/btn/after-new-375-light.png": img(block=(2, 2, 9, (0, 0, 0, 255)))}
+    _tier2(project, {**good, **new}, report=False, **_usable_report("btn", good))
+    r = _check(project)
+    assert r.returncode == 1 and "new-375-light" in r.stdout, r.stdout
+    _commit(project, "review", **_usable_report("btn", {**good, **new}, rnd=2))
+    assert _check(project).returncode == 0
+
+
+def test_byte_different_pixel_equal_pair_is_judged(project):
+    w, h = 6, 4
+    rows = [bytes([10, 20, 30] * w) for _ in range(h)]
+    before, after = _filtered_png(w, h, rows, 2, 3, [0]), _filtered_png(w, h, rows, 2, 3, [1])
+    assert before != after and not ue.verdict(before, after)["visible"]
+    _tier2(project, _pair("btn", before=before, after=after), report=False)
+    r = _check(project)
+    assert r.returncode == 1 and _usab(r), r.stdout
+
+
+def test_train_leg_reads_passenger_report(project):
+    _tier2(project)
+    _git(project, "checkout", "-q", "-b", "backend", "origin/main")
+    _commit(project, **{"server/api.py": "v2\n"})
+    _train(project, ["feature", "backend"])
+    assert _check(project).returncode == 0
+    _git(project, "checkout", "-q", "-b", "nofeature", "origin/main")
+    _git(project, "checkout", "-q", "feature")
+    _git(project, "rm", "-q", ".process-work/reviews/btn-r1.md")
+    _commit(project, "drop the report")
+    _git(project, "branch", "-q", "-D", "staging")
+    _train(project, ["feature", "backend"])
+    r = _check(project)
+    assert r.returncode == 1 and "train merge" in r.stdout and _usab(r), r.stdout
+
+
+def test_branch_push_missing_verdict_is_note(project):
+    _tier2(project, report=False)
+    r = _review_gate(project, merge=False)
+    line = next((ln for ln in r.stdout.splitlines() if "D8" in ln and "sability" in ln), "")
+    assert line and "note only" in r.stdout, r.stdout
+
+
+def test_lens_with_ux_issue_but_malformed_verdict_blocks(project):
+    files = _pair("btn")
+    lens = {".process-work/reviews/btn-lens-r1.md":
+            "review: btn\nwork: btn\nround: 1\n\nUX volume: issue — names are cut at forty characters\n"}
+    _tier2(project, files, **lens)
+    r = _check(project)
+    assert r.returncode == 1 and "btn-lens-r1.md" in r.stdout, r.stdout
+
+
+def test_post_pass_rerender_same_round_passes(project):
+    _tier2(project)
+    again = _pair("btn", after=img(block=(6, 6, 6, (40, 40, 200, 255))))
+    _commit(project, "re-render", **again, **_usable_report("btn", again, name="btn-r1-again"))
+    r = _check(project)
+    assert r.returncode == 0, r.stdout
+
+
+def test_same_round_two_lenses_conflicting_verdict_blocks(project):
+    files = _pair("btn")
+    _tier2(project, files, **_usable_report("btn", files, name="btn-lens", verdict="not usable",
+                                            ux={"tasks": "issue"}))
+    r = _check(project)
+    assert r.returncode == 1 and ("disagree" in r.stdout or "not usable" in r.stdout), r.stdout
+
+
+def test_plan_on_main_tier3_after_swapped_post_pass_blocks(project):
+    _tier2(project, tier=3)
+    _git(project, "push", "-q", "origin", "feature:main")
+    _git(project, "fetch", "-q", "origin")
+    # a later push records the pass and swaps the AFTER, carrying no plan change
+    review = ("REVIEW work=btn tier=3 reviewer=fresh model=cross independence=bundle,non-implementing,"
+              "cross-model verdict=pass round=1")
+    _commit(project, "attest", **{".process-work/journal/2026-12-02.md": review + "\n",
+                                  "app/ui/button.tsx": "swapped\n",
+                                  **_pair("btn", after=img(block=(8, 8, 6, (250, 0, 250, 255))))})
+    r = _check(project)
+    assert r.returncode == 1 and "2026-12-01-btn.md" in r.stdout and _usab(r), r.stdout
+
+
+# --- the steward's decision (Q3) -----------------------------------------------------------
+
+def _steward(files, work="btn", who="steward", after=None, tag="usability-limited"):
+    ids = after if after is not None else ",".join(b[:7] for _r, b in _afters(files))
+    return f"DECISION 2026-12-02 {who}: {tag} work={work} after={ids} — the owner accepts cut names for now"
+
+
+def _limited(project, files, line=None, verdict="limited", **kw):
+    body = PLAN.format(tier=2, body=UI_BLOCK + ("\n" + line + "\n" if line else ""))
+    _commit(project, **{"app/ui/button.tsx": "new\n", ".process-work/plans/2026-12-01-btn.md": body, **files,
+                        **_usable_report("btn", files, verdict=verdict, ux={"volume": "issue"}, **kw)})
+
+
+def test_steward_limited_decision_passes(project):
+    files = _pair("btn")
+    _limited(project, files, _steward(files))
+    r = _check(project)
+    assert r.returncode == 0, r.stdout
+
+
+def test_steward_decision_does_not_pass_not_usable(project):
+    files = _pair("btn")
+    _limited(project, files, _steward(files), verdict="not usable")
+    assert _check(project).returncode == 1
+
+
+def test_steward_decision_does_not_pass_malformed_block(project):
+    files = _pair("btn")
+    _limited(project, files, _steward(files), skip=("tasks",))
+    r = _check(project)
+    assert r.returncode == 1 and "UX tasks" in r.stdout, r.stdout
+
+
+def test_steward_decision_for_other_work_blocks(project):
+    files = _pair("btn")
+    _limited(project, files, _steward(files, work="api"))
+    assert _check(project).returncode == 1
+
+
+def test_general_decision_mentioning_usability_blocks(project):
+    files = _pair("btn")
+    _limited(project, files, _steward(files, tag="usability limited, fine"))
+    assert _check(project).returncode == 1
+
+
+def test_steward_decision_stale_after_blob_blocks(project):
+    files = _pair("btn")
+    _limited(project, files, _steward(files))
+    again = _pair("btn", after=img(block=(7, 7, 7, (1, 200, 1, 255))))
+    _commit(project, "re-render", **again, **_usable_report("btn", again, rnd=2, verdict="limited",
+                                                            ux={"volume": "issue"}))
+    r = _check(project)
+    assert r.returncode == 1 and "limited" in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("after", ["abc12", ""])
+def test_steward_decision_short_or_empty_after_prefix_blocks(project, after):
+    files = _pair("btn")
+    _limited(project, files, _steward(files, after=after))
+    assert _check(project).returncode == 1
+
+
+def test_steward_line_in_journal_shard_passes(project):
+    files = _pair("btn")
+    _limited(project, files, **{})
+    _commit(project, "steward", **{".process-work/journal/2026-12-02.md": _steward(files) + "\n"})
+    assert _check(project).returncode == 0
+
+
+def test_preexisting_same_day_journal_line_does_not_count(project):
+    files = _pair("btn")
+    shard = ".process-work/journal/2026-12-02.md"
+    _commit(project, "steward", **{shard: _steward(files) + "\n"})
+    _git(project, "push", "-q", "origin", "feature:main")
+    _git(project, "fetch", "-q", "origin")
+    _limited(project, files, **{})
+    _commit(project, "journal", **{shard: _steward(files) + "\nanother line of the day\n"})
+    r = _check(project)
+    assert r.returncode == 1 and "limited" in r.stdout, r.stdout
+
+
+def test_archive_move_keeps_steward_line_not_new(project):
+    files = _pair("btn")
+    plan = ".process-work/plans/2026-12-01-btn.md"
+    _commit(project, **{plan: PLAN.format(tier=2, body=UI_BLOCK + "\n" + _steward(files) + "\n")})
+    _git(project, "push", "-q", "origin", "feature:main")
+    _git(project, "fetch", "-q", "origin")
+    _git(project, "mv", plan, ".process-work/plans/archive/2026-12-01-btn.md")
+    _commit(project, **{"app/ui/button.tsx": "new\n", **files,
+                        ".process-work/plans/archive/2026-12-01-btn.md":
+                            PLAN.format(tier=2, body=UI_BLOCK + "\n" + _steward(files) + "\n\nmerged\n"),
+                        **_usable_report("btn", files, verdict="limited", ux={"volume": "issue"})})
+    r = _check(project)
+    assert r.returncode == 1 and "limited" in r.stdout, r.stdout
+
+
+# --- Tier 0–1: the implementer's commit line (Q1 = A) -------------------------------------
+
+def test_planless_pair_without_usability_line_blocks(project):
+    _commit(project, **{"app/ui/button.tsx": "new\n", **_pair("button")})
+    r = _check(project)
+    assert r.returncode == 1 and "usability:" in r.stdout, r.stdout
+
+
+def test_planless_usable_line_passes(project):
+    _commit(project, _usable_commit(), **{"app/ui/button.tsx": "new\n", **_pair("button")})
+    r = _check(project)
+    assert r.returncode == 0, r.stdout
+
+
+def test_planless_usability_limited_blocks(project):
+    _commit(project, _usable_commit("limited"), **{"app/ui/button.tsx": "new\n", **_pair("button")})
+    r = _check(project)
+    assert r.returncode == 1 and "limited" in r.stdout, r.stdout
+
+
+def test_planless_limited_with_steward_line_passes(project):
+    files = _pair("button")
+    line = _steward(files).replace(" work=btn", "")
+    _commit(project, _usable_commit("limited", extra=line), **{"app/ui/button.tsx": "new\n", **files})
+    r = _check(project)
+    assert r.returncode == 0, r.stdout
+
+
+def test_planless_usable_before_last_ui_commit_blocks(project):
+    _commit(project, _usable_commit(), **{"app/ui/button.tsx": "new\n", **_pair("button")})
+    _commit(project, "fix: redesign", **{"app/ui/button.tsx": "redesigned\n"})
+    r = _check(project)
+    assert r.returncode == 1 and "usability:" in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("first, last, ok", [("limited", "usable", True), ("usable", "limited", False)])
+def test_planless_newest_line_decides_topo_order(project, first, last, ok):
+    _commit(project, _usable_commit(first), **{"app/ui/button.tsx": "new\n", **_pair("button")})
+    _commit(project, _usable_commit(last), **{"server/api.py": "v2\n"})
+    assert (_check(project).returncode == 0) is ok
+
+
+def test_planless_placeholder_reason_blocks(project):
+    _commit(project, "ui\n\nusability: usable — <reasons>", **{"app/ui/button.tsx": "new\n", **_pair("button")})
+    assert _check(project).returncode == 1
+
+
+def test_tier1_plan_needs_commit_line(project):
+    files = {"app/ui/button.tsx": "new\n", **_pair("btn"),
+             ".process-work/plans/2026-12-01-btn.md": PLAN.format(tier=1, body="")}
+    _commit(project, **files)
+    r = _check(project)
+    assert r.returncode == 1 and "usability:" in r.stdout, r.stdout
+    _commit(project, _usable_commit(), **{"server/api.py": "v2\n"})
+    assert _check(project).returncode == 0
+
+
+def test_planless_git_log_failure_is_finding(project, monkeypatch):
+    _commit(project, _usable_commit(), **{"app/ui/button.tsx": "new\n", **_pair("button")})
+    base = _git(project, "rev-parse", "origin/main").strip()
+    real = ue._git
+
+    def failing(root, *args, **kw):
+        return None if args[:2] == ("log", "--topo-order") else real(root, *args, **kw)
+    monkeypatch.setattr(ue, "_git", failing)
+    findings, _notes = ue.d8_findings(project, base)
+    assert findings and any("unknown is no pass" in f for f in findings), findings
+
+
+def test_planless_parallel_ui_branch_after_line_blocks(project):
+    _git(project, "checkout", "-q", "-b", "side")
+    _commit(project, "side: ui", **{"app/ui/side.tsx": "side\n"})
+    _git(project, "checkout", "-q", "feature")
+    _commit(project, _usable_commit(), **{"app/ui/button.tsx": "new\n", **_pair("button")})
+    _git(project, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+    r = _check(project)
+    assert r.returncode == 1 and "usability:" in r.stdout, r.stdout
+
+
+def test_planless_ui_edit_in_merge_commit_blocks(project):
+    _git(project, "checkout", "-q", "-b", "side")
+    _commit(project, "side: api", **{"server/side.py": "x\n"})
+    _git(project, "checkout", "-q", "feature")
+    _commit(project, _usable_commit(), **{"app/ui/button.tsx": "new\n", **_pair("button")})
+    _forged_merge(project, "merge side", "side", **{"app/ui/button.tsx": "changed in the merge\n"})
+    r = _check(project)
+    assert r.returncode == 1 and "usability:" in r.stdout, r.stdout
+
+
+def test_planless_stale_na_does_not_waive_not_usable(project):
+    _commit(project, "fix: spacing\n\nui-check: n/a — whitespace only", **{"app/ui/button.tsx": "new\n"})
+    _commit(project, _usable_commit("not usable"), **{"app/ui/button.tsx": "redesign\n", **_pair("button")})
+    r = _check(project)
+    assert r.returncode == 1 and "not usable" in r.stdout, r.stdout
+
+
+def test_planless_stale_na_before_ui_edit_waives_nothing(project):
+    _commit(project, "fix: spacing\n\nui-check: n/a — whitespace only", **{"app/ui/button.tsx": "new\n"})
+    _commit(project, "feat: redesign", **{"app/ui/button.tsx": "redesign\n"})
+    assert _check(project).returncode == 1
+
+
+# --- the stress fixture at the gate ------------------------------------------------------
+
+GEN = {"generator": ["python3", "tools/gen.py"], "min_longest": 48, "min_entries": 20}
+
+
+def _cfg(fx, ui=("app/ui/**",)) -> dict:
+    data = {"areas": {"ui": list(ui)}}
+    if fx is not None:
+        data["ui_fixture"] = fx
+    return {"docs/process/testing.local.json": json.dumps(data)}
+
+
+def _manifest(story="button", **over) -> dict:
+    data = {"synthetic": True, "entries": 25, "longest": 60, "empty": True,
+            "generator": ["python3", "tools/gen.py"], "generated_at": "2026-12-02T10:00:00+00:00",
+            "story": story} | over
+    return {f".process-work/reviews/{story}/ui-fixture.json": json.dumps(data)}
+
+
+def _ui_push(project, *, manifest=None, story="button", **more):
+    _commit(project, _usable_commit(), **{"app/ui/button.tsx": "new\n", **_pair(story),
+                                          **(manifest if manifest is not None else {}), **more})
+
+
+def test_fixture_declared_pair_without_manifest_blocks(project):
+    _commit(project, "cfg", **_cfg(GEN))
+    _ui_push(project)
+    r = _check(project)
+    assert r.returncode == 1 and "ui-fixture.json" in r.stdout, r.stdout
+    _commit(project, "fixture", **_manifest())
+    r = _check(project)
+    assert r.returncode == 0, r.stdout
+
+
+def test_fixture_manifest_below_floor_blocks(project):
+    _commit(project, "cfg", **_cfg(GEN))
+    _ui_push(project, manifest=_manifest(longest=12))
+    r = _check(project)
+    assert r.returncode == 1 and "below the floor" in r.stdout, r.stdout
+
+
+def test_fixture_manifest_synthetic_string_blocks(project):
+    _commit(project, "cfg", **_cfg(GEN))
+    _ui_push(project, manifest=_manifest(synthetic="true"))
+    r = _check(project)
+    assert r.returncode == 1 and "synthetic" in r.stdout, r.stdout
+
+
+def test_fixture_manifest_symlink_blocks(project):
+    _commit(project, "cfg", **_cfg(GEN))
+    (rel, text), = _manifest().items()
+    _ui_push(project, **{"docs/real-fixture.json": text})
+    os.symlink("../../../docs/real-fixture.json", project / rel)
+    _commit(project, "link")
+    r = _check(project)
+    assert r.returncode == 1 and "regular file" in r.stdout, r.stdout
+
+
+def test_fixture_floor_is_max_over_sources(project):
+    _commit(project, "cfg", **_cfg(GEN))
+    _git(project, "push", "-q", "origin", "feature:main")
+    _git(project, "fetch", "-q", "origin")
+    _commit(project, "lower", **_cfg(GEN | {"min_longest": 5}))
+    _ui_push(project, manifest=_manifest(longest=12))
+    r = _check(project)
+    assert r.returncode == 1 and "below the floor of 48" in r.stdout, r.stdout
+
+
+def test_worktree_only_fixture_config_counts_with_note(project):
+    _untrack_config(project)
+    (project / "docs/process/testing.local.json").write_text(json.dumps(
+        {"areas": {"ui": ["app/ui/**"]}, "ui_fixture": GEN}))
+    _ui_push(project)
+    r = _check(project)
+    assert r.returncode == 1 and "ui-fixture.json" in r.stdout, r.stdout
+    assert r.stdout.count("is not committed") == 1, r.stdout
+
+
+def _broken_main_with(project, fx) -> None:
+    _commit(project, **{"docs/process/testing.local.json": json.dumps(
+        {"areas": {"ui": ["app/ui/**"]}, "ui_fixture": fx, "no_such_key": 1})})
+    _git(project, "push", "-q", "origin", "feature:main")
+    _git(project, "fetch", "-q", "origin")
+    _git(project, "checkout", "-q", "-b", "repair", "origin/main")
+
+
+def test_broken_base_repair_keeps_base_fixture_floors(project):
+    _broken_main_with(project, GEN)
+    _commit(project, "fix: config", **_cfg(GEN | {"min_longest": 5}))
+    _ui_push(project, manifest=_manifest(longest=12))
+    r = _check(project)
+    assert r.returncode == 1 and "below the floor of 48" in r.stdout and "at the base" in r.stdout, r.stdout
+
+
+def test_broken_base_repair_cannot_downgrade_generator(project):
+    _broken_main_with(project, GEN)
+    _commit(project, "fix: config", **_cfg("none — a settings page without lists"))
+    _ui_push(project)
+    r = _check(project)
+    assert r.returncode == 1 and "ui-fixture.json" in r.stdout, r.stdout
+
+
+def test_fixture_none_with_reason_waives(project):
+    _commit(project, "cfg", **_cfg("none — a settings page without lists"))
+    _ui_push(project)
+    r = _check(project)
+    assert r.returncode == 0 and "stress fixture: none — a settings page" in r.stdout, r.stdout
+    assert "no stress fixture" not in r.stdout, r.stdout
+
+
+def test_ui_declared_without_fixture_is_note_once(project):
+    _ui_push(project)
+    _git(project, "checkout", "-q", "-b", "other", "origin/main")
+    _commit(project, _usable_commit(), **{"app/ui/other.tsx": "x\n",
+                                          **_pair("other", after=img(block=(3, 3, 9, (7, 7, 250, 255))))})
+    _train(project, ["feature", "other"])
+    r = _check(project)
+    assert r.returncode == 0, r.stdout
+    assert r.stdout.count("no stress fixture") == 1, r.stdout
+
+
+def test_non_ui_push_has_no_fixture_note(project):
+    _commit(project, **{"server/api.py": "v2\n"})
+    r = _check(project)
+    assert r.returncode == 0 and "no stress fixture" not in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("fx, says", [
+    (GEN, "stress fixture: ['python3', 'tools/gen.py']"),
+    ("none — a settings page without lists", "stress fixture: none — a settings page without lists"),
+    (None, "stress fixture undeclared (recommended:"),
+])
+def test_check_prints_stress_fixture_line(project, fx, says):
+    if fx is not None:
+        _commit(project, "cfg", **_cfg(fx))
+    r = _check(project)
+    assert says in r.stdout, r.stdout
+
+
+# --- the fixture helper (CLI) --------------------------------------------------------------
+
+def _gen(project, body: str, fx: dict | None = None) -> None:
+    """A generator script and a committed config declaring it."""
+    _write(project, "tools/gen.py", body)
+    cfg = {"generator": [sys.executable, "tools/gen.py"], "min_longest": 48, "min_entries": 20,
+           "timeout": 3} | (fx or {})
+    _commit(project, "gen", **_cfg(cfg))
+
+
+GOOD = "import json\nprint(json.dumps({'synthetic': True, 'entries': 25, 'longest': 60, 'empty': True}))\n"
+
+
+def _fixture(project, d=".process-work/reviews/button/"):
+    return subprocess.run([sys.executable, str(project / "scripts/process/ui_evidence.py"), "fixture",
+                           "--dir", d], cwd=project, capture_output=True, text=True, env=_env(), timeout=60)
+
+
+def test_fixture_cli_writes_manifest(project):
+    _gen(project, GOOD)
+    r = _fixture(project)
+    assert r.returncode == 0, r.stdout + r.stderr
+    data = json.loads((project / ".process-work/reviews/button/ui-fixture.json").read_text())
+    assert data["synthetic"] is True and data["entries"] == 25 and data["story"] == "button"
+    assert data["generator"][-1] == "tools/gen.py" and data["generated_at"]
+    assert not (project / ".process-work/reviews/button/ui-fixture.json.partial").exists()
+
+
+@pytest.mark.parametrize("body", [
+    "import json\nprint(json.dumps({'synthetic': True, 'entries': 3, 'longest': 60, 'empty': True}))\n",
+    "import time\ntime.sleep(30)\n",
+])
+def test_fixture_cli_failure_removes_old_manifest(project, body):
+    _gen(project, body)
+    old = project / ".process-work/reviews/button/ui-fixture.json"
+    _write(project, ".process-work/reviews/button/ui-fixture.json", json.dumps({"synthetic": True}))
+    r = _fixture(project)
+    assert r.returncode == 1 and not old.exists(), r.stdout + r.stderr
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:  # a zombie is dead for our purpose
+        return Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0] != "Z"
+    except OSError:
+        return True
+
+
+GRANDCHILD = ("import subprocess, sys, time\n"
+              "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+              "open('child.pid', 'w').write(str(p.pid))\n{tail}")
+
+
+def test_fixture_cli_timeout_kills_process_group(project):
+    _gen(project, GRANDCHILD.format(tail="time.sleep(60)\n"), {"timeout": 1})
+    r = _fixture(project)
+    assert r.returncode == 1 and "timed out" in (r.stdout + r.stderr), r.stdout + r.stderr
+    pid = int((project / "child.pid").read_text())
+    import time
+    for _ in range(50):
+        if not _alive(pid):
+            break
+        time.sleep(0.1)
+    assert not _alive(pid)
+
+
+def test_fixture_cli_stdout_overflow_kills_group(project):
+    _gen(project, GRANDCHILD.format(tail="sys.stdout.write('x' * 100000)\nsys.stdout.flush()\ntime.sleep(60)\n"),
+         {"timeout": 20})
+    import time
+    t0 = time.monotonic()
+    r = _fixture(project)
+    assert r.returncode == 1 and time.monotonic() - t0 < 15, r.stdout + r.stderr
+    assert "64 KiB" in r.stdout + r.stderr
+    pid = int((project / "child.pid").read_text())
+    for _ in range(50):
+        if not _alive(pid):
+            break
+        time.sleep(0.1)
+    assert not _alive(pid)
+
+
+def test_fixture_cli_rejects_nonzero_exit(project):
+    _gen(project, GOOD + "raise SystemExit(3)\n")
+    assert _fixture(project).returncode == 1
+    assert not (project / ".process-work/reviews/button/ui-fixture.json").exists()
+
+
+def test_fixture_cli_rejects_two_json_objects(project):
+    _gen(project, GOOD + GOOD.split("\n", 1)[1])
+    assert _fixture(project).returncode == 1
+    assert not (project / ".process-work/reviews/button/ui-fixture.json").exists()
+
+
+def test_fixture_cli_rejects_bool_entries(project):
+    _gen(project, "import json\nprint(json.dumps({'synthetic': True, 'entries': True, 'longest': 60, 'empty': True}))\n")
+    assert _fixture(project).returncode == 1
+
+
+@pytest.mark.parametrize("d", ["docs/x/", ".process-work/reviews/", ".process-work/reviews/../plans/x/",
+                               "link/x/"])
+def test_fixture_cli_rejects_dir_outside_reviews_or_symlink(project, d):
+    _gen(project, GOOD)
+    os.symlink(".process-work/reviews", project / "link")
+    r = _fixture(project, d)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert not (project / d / "ui-fixture.json").exists()
+
+
+@pytest.mark.parametrize("fx", [None, "none — a settings page without lists"])
+def test_fixture_cli_rejects_undeclared_or_none(project, fx):
+    if fx is not None:
+        _commit(project, "cfg", **_cfg(fx))
+    r = _fixture(project)
+    assert r.returncode == 1 and not (project / ".process-work/reviews/button/ui-fixture.json").exists()
+
+
+@pytest.mark.parametrize("d", ["docs/x/", ".process-work/reviews/", "link/x/"])
+def test_fixture_cli_refused_dir_leaves_foreign_file(project, d):
+    _gen(project, GOOD)
+    (project / ".process-work/reviews").mkdir(parents=True, exist_ok=True)
+    real = project / "elsewhere/x"
+    real.mkdir(parents=True)
+    os.symlink(str(project / "elsewhere"), project / "link")
+    target = project / d / "ui-fixture.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("foreign\n")
+    (target.parent / "ui-fixture.json.partial").write_text("foreign\n")
+    r = _fixture(project, d)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert target.read_text() == "foreign\n"
+    assert (target.parent / "ui-fixture.json.partial").read_text() == "foreign\n"
+
+
+# --- code review round 1 ------------------------------------------------------------------
+
+REVIEW3 = ("REVIEW work=btn tier=3 reviewer=fresh model=cross independence=bundle,non-implementing,"
+           "cross-model verdict=pass round=1")
+
+
+def _btn_on_main(project, tier=3):
+    _tier2(project, tier=tier)
+    _git(project, "push", "-q", "origin", "feature:main")
+    _git(project, "fetch", "-q", "origin")
+
+
+def _swapped():
+    return _pair("btn", after=img(block=(8, 8, 6, (250, 0, 250, 255))))
+
+
+def test_r2_carried_tier1_plan_does_not_skip_plan_on_main(project):
+    _btn_on_main(project)
+    other = _pair("other", after=img(block=(2, 2, 4, (0, 0, 255, 255))))
+    _commit(project, _usable_commit(), **{".process-work/journal/2026-12-02.md": REVIEW3 + "\n",
+                                          "app/ui/button.tsx": "swapped\n", **_swapped(), **other,
+                                          ".process-work/plans/2026-12-02-other.md": PLAN.format(tier=1, body="")})
+    r = _check(project)
+    assert r.returncode == 1 and "2026-12-01-btn.md" in r.stdout and _usab(r), r.stdout
+
+
+def test_r2_covering_na_does_not_skip_plan_on_main(project):
+    _btn_on_main(project)
+    _commit(project, "fix\n\nui-check: n/a — nothing visible",
+            **{".process-work/journal/2026-12-02.md": REVIEW3 + "\n", "app/ui/button.tsx": "swapped\n",
+               **_swapped()})
+    r = _check(project)
+    assert r.returncode == 1 and "2026-12-01-btn.md" in r.stdout, r.stdout
+
+
+def test_r2_foreign_dir_pair_does_not_skip_plan_on_main(project):
+    _btn_on_main(project)
+    other = _pair("other", after=img(block=(2, 2, 4, (0, 0, 255, 255))))
+    _commit(project, _usable_commit(), **{".process-work/journal/2026-12-02.md": REVIEW3 + "\n",
+                                          "app/ui/button.tsx": "swapped\n", **other})
+    r = _check(project)
+    assert r.returncode == 1 and "2026-12-01-btn.md" in r.stdout, r.stdout
+
+
+def test_r2_identical_pair_not_falsely_blocked(project):
+    _btn_on_main(project, tier=2)
+    same = img(block=(3, 3, 3, (0, 200, 0, 255)))
+    files = _pair("btn", before=same, after=same, rest="y-375-light")
+    _commit(project, **{".process-work/journal/2026-12-02.md": REVIEW3.replace("tier=3", "tier=2") + "\n",
+                        "app/ui/button.tsx": "refactor\n", **files,
+                        **_usable_report("btn", files, rnd=2)})
+    r = _check(project)
+    assert r.returncode == 0, r.stdout
+
+
+def test_r2_plan_review_line_not_falsely_blocked(project):
+    line = REVIEW3.replace("work=btn", "work=btn-plan")
+    _commit(project, _usable_commit(), **{".process-work/journal/2026-12-02.md": line + "\n",
+                                          "app/ui/button.tsx": "new\n", **_pair("button")})
+    r = _check(project)
+    assert r.returncode == 0, r.stdout
+
+
+def test_tier1_not_usable_not_overridden_by_later_usable(project):
+    _commit(project, _usable_commit("not usable"), **{"app/ui/button.tsx": "new\n", **_pair("btn"),
+                                                      ".process-work/plans/2026-12-01-btn.md": PLAN.format(tier=1, body="")})
+    _commit(project, _usable_commit(), **{"server/api.py": "v2\n"})
+    r = _check(project)
+    assert r.returncode == 1 and "not usable" in r.stdout, r.stdout
+
+
+def test_two_tier1_plans_rerender_of_second_after_blocks(project):
+    _commit(project, _usable_commit(), **{"app/ui/button.tsx": "new\n", **_pair("aaa"), **_pair("zzz"),
+                                          ".process-work/plans/2026-12-01-aaa.md": PLAN.format(tier=1, body=""),
+                                          ".process-work/plans/2026-12-01-zzz.md": PLAN.format(tier=1, body="")})
+    assert _check(project).returncode == 0
+    _commit(project, "re-render", **_pair("zzz", after=img(block=(4, 4, 5, (0, 90, 90, 255)))))
+    r = _check(project)
+    assert r.returncode == 1 and "zzz" in r.stdout, r.stdout
+
+
+def test_void_before_keeps_fresh_after_judged(project):
+    void = img(colour=(9, 9, 9, 255))
+    good = _pair("btn")
+    main = _pair("btn", before=void, after=img(block=(6, 6, 4, (10, 10, 200, 255))), rest="main-375-light")
+    _commit(project, **{"docs/process/void-evidence/loading.png": void, "app/ui/button.tsx": "new\n",
+                        ".process-work/plans/2026-12-01-btn.md": PLAN.format(tier=2, body=UI_BLOCK),
+                        **good, **main, **_usable_report("btn", good)})
+    r = _check(project)
+    assert r.returncode == 1 and "main-375-light" in r.stdout, r.stdout
+
+
+def test_heading_not_usable_blocks(project):
+    files = _tier2(project)
+    _commit(project, "lens", **_usable_report("btn", files, name="btn-lens-r1",
+                                              body="### Usability: not usable — the tree duplicates the list"))
+    r = _check(project)
+    assert r.returncode == 1 and _usab(r), r.stdout
+
+
+def test_train_passengers_sharing_a_ui_file_pass(project):
+    base = "\n".join(f"line {i}" for i in range(20)) + "\n"
+    _git(project, "checkout", "-q", "main")
+    _commit(project, "s.css", **{"app/ui/s.css": base})
+    _git(project, "push", "-q", "origin", "main")
+    for name, n, colour in (("p1", 1, (255, 0, 0, 255)), ("p2", 15, (0, 0, 255, 255))):
+        _git(project, "checkout", "-q", "-b", name, "origin/main")
+        _commit(project, _usable_commit(), **{"app/ui/s.css": base.replace(f"line {n}\n", f"{name}\n"),
+                                              **_pair(name, after=img(block=(2, 2, 3, colour)))})
+    _train(project, ["p1", "p2"])
+    r = _check(project)
+    assert r.returncode == 0, r.stdout
+
+
+def test_fixture_work_tree_generator_beats_head(project):
+    _commit(project, "cfg", **_cfg({"generator": ["python3", "old.py"], "min_longest": 10}))
+    _write(project, *next(iter(_cfg({"generator": ["python3", "new.py"], "min_longest": 10}).items())))
+    assert ue.ui_fixture_at(project, ["HEAD"])["generator"] == ["python3", "new.py"]
+
+
+def test_plan_reports_filters_extra_like_the_tree(project):
+    files = _tier2(project, report=False)
+    rel, body = next(iter(_usable_report("btn", files).items()))
+    plan = ".process-work/plans/2026-12-01-btn.md"
+    text = (project / plan).read_text()
+    assert ue.plan_reports(project, plan, text, set(), "HEAD", extra=[(rel, body)])
+    assert not ue.plan_reports(project, plan, text, set(), "HEAD",
+                               extra=[(rel.replace(".md", ".bundle.md"), body)])
+    assert not ue.plan_reports(project, plan, text, {_blob(body.encode())}, "HEAD", extra=[(rel, body)])
+
+
+def test_steward_line_ok_false_on_no_pairs():
+    line = "DECISION 2026-12-02 steward: usability-limited work=btn after=abcdef1 — the owner accepts it"
+    assert ue.steward_line_ok(line, [], None) is False
+
+
+# --- code review round 2 ------------------------------------------------------------------
+
+def test_r2_archived_plan_edited_in_place_still_judged(project):
+    _tier2(project, tier=3)
+    _git(project, "mv", ".process-work/plans/2026-12-01-btn.md", ".process-work/plans/archive/2026-12-01-btn.md")
+    _commit(project, "archive")
+    _git(project, "push", "-q", "origin", "feature:main")
+    _git(project, "fetch", "-q", "origin")
+    arch = ".process-work/plans/archive/2026-12-01-btn.md"
+    _commit(project, "fix\n\nui-check: n/a — nothing visible",
+            **{arch: (project / arch).read_text() + "\nnote: touched\n",
+               ".process-work/journal/2026-12-02.md": REVIEW3 + "\n", "app/ui/button.tsx": "swapped\n",
+               **_swapped()})
+    r = _check(project)
+    assert r.returncode == 1 and "2026-12-01-btn.md" in r.stdout, r.stdout
+
+
+def test_two_tier1_plans_not_usable_not_lost_to_other_plans_rerender(project):
+    _commit(project, _usable_commit("not usable"),
+            **{"app/ui/button.tsx": "new\n", **_pair("aaa"), **_pair("zzz"),
+               ".process-work/plans/2026-12-01-aaa.md": PLAN.format(tier=1, body=""),
+               ".process-work/plans/2026-12-01-zzz.md": PLAN.format(tier=1, body="")})
+    _commit(project, _usable_commit(), **_pair("aaa", after=img(block=(4, 4, 5, (0, 90, 90, 255)))))
+    r = _check(project)
+    assert r.returncode == 1 and "zzz" in r.stdout and "not usable" in r.stdout, r.stdout
+
+
+def test_exempt_plan_does_not_skip_not_usable(project):
+    _commit(project, _usable_commit("not usable"),
+            **{"app/ui/button.tsx": "new\n", **_pair("button"),
+               ".process-work/plans/2026-12-02-na.md": PLAN.format(tier=2, body="ui-check: n/a — carried along")})
+    r = _check(project)
+    assert r.returncode == 1 and "not usable" in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("lead", ["- ", "### ", "1. ", "**", "* "])
+def test_commit_verdict_line_forms_parse(project, lead):
+    head = f"{lead}usability:** not usable" if lead == "**" else f"{lead}usability: not usable"
+    _commit(project, f"ui\n\n{head} — {REASON}", **{"app/ui/button.tsx": "new\n", **_pair("button")})
+    _commit(project, _usable_commit(), **{"server/api.py": "v2\n"})
+    r = _check(project)
+    assert r.returncode == 1 and "not usable" in r.stdout, r.stdout
+
+
+def test_fresh_pair_outside_plan_dirs_judged(project):
+    files = _pair("btn")
+    other = _pair("other", after=img(block=(2, 2, 4, (0, 0, 255, 255))))
+    _commit(project, _usable_commit("not usable"),
+            **{"app/ui/button.tsx": "new\n", ".process-work/plans/2026-12-01-btn.md": PLAN.format(tier=2, body=UI_BLOCK),
+               **files, **other, **_usable_report("btn", files)})
+    r = _check(project)
+    assert r.returncode == 1 and "not usable" in r.stdout, r.stdout
+
+
+def test_r2_real_slug_ending_in_plan_judged(project):
+    _tier2(project, tier=3, slug="seating-plan")
+    _git(project, "push", "-q", "origin", "feature:main")
+    _git(project, "fetch", "-q", "origin")
+    line = REVIEW3.replace("work=btn", "work=seating-plan")
+    _commit(project, _usable_commit(), **{".process-work/journal/2026-12-02.md": line + "\n",
+                                          "app/ui/button.tsx": "swapped\n",
+                                          **_pair("seating-plan", after=img(block=(8, 8, 6, (250, 0, 250, 255))))})
+    r = _check(project)
+    assert r.returncode == 1 and "seating-plan.md" in r.stdout, r.stdout

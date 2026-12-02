@@ -857,3 +857,61 @@ def test_the_ledger_is_written_only_once_every_step_is_green(repo, tmp_path, mon
     else:
         assert got.state == "green" and len(got.retried) == 1 and got.first_log, got
         assert len((common / "process-flakes.jsonl").read_text().splitlines()) == 1
+
+
+# --- v2.119 U (#498): the stress fixture key `ui_fixture` -----------------------------------
+
+def test_ui_fixture_valid():
+    tc = _testing_config()
+    got = tc.parse({"ui_fixture": {"generator": ["uv", "run", "tools/f.py"], "min_longest": 48}})
+    assert got["ui_fixture"] == {"generator": ["uv", "run", "tools/f.py"], "min_longest": 48,
+                                 "min_entries": 20, "timeout": 300.0}
+    got = tc.parse({"ui_fixture": {"generator": ["g"], "min_longest": 3, "min_entries": 5, "timeout": 9}})
+    assert got["ui_fixture"]["min_entries"] == 5 and got["ui_fixture"]["timeout"] == 9.0
+    for sep in ("—", "–", "-", ":"):
+        got = tc.parse({"ui_fixture": f"none {sep} a settings page without lists"})
+        assert got["ui_fixture"] == {"none": "a settings page without lists"}, sep
+    assert "ui_fixture" not in tc.parse({})
+
+
+@pytest.mark.parametrize("case, raw, says", [
+    ("type", 5, "ui_fixture must be"),
+    ("list", ["g"], "ui_fixture must be"),
+    ("unknown_subkey", {"generator": ["g"], "min_longest": 3, "seed": 1}, "unknown key"),
+    ("empty_argv", {"generator": [], "min_longest": 3}, "generator"),
+    ("string_argv", {"generator": "uv run x", "min_longest": 3}, "generator"),
+    ("min_longest_missing", {"generator": ["g"]}, "min_longest"),
+    ("min_longest_zero", {"generator": ["g"], "min_longest": 0}, "min_longest"),
+    ("min_longest_bool", {"generator": ["g"], "min_longest": True}, "min_longest"),
+    ("min_longest_float", {"generator": ["g"], "min_longest": 4.0}, "min_longest"),
+    ("min_entries_zero", {"generator": ["g"], "min_longest": 3, "min_entries": 0}, "min_entries"),
+    ("min_entries_bool", {"generator": ["g"], "min_longest": 3, "min_entries": False}, "min_entries"),
+    ("timeout_bool", {"generator": ["g"], "min_longest": 3, "timeout": True}, "timeout"),
+    ("timeout_text", {"generator": ["g"], "min_longest": 3, "timeout": "60"}, "timeout"),
+    ("timeout_inf", {"generator": ["g"], "min_longest": 3, "timeout": float("inf")}, "timeout"),
+    ("timeout_zero", {"generator": ["g"], "min_longest": 3, "timeout": 0}, "timeout"),
+    ("none_without_reason", "none", "reason"),
+    ("none_placeholder_reason", "none — <reason>", "reason"),
+    ("none_todo_reason", "none — TODO", "reason"),
+    ("other_string", "maybe later", "none"),
+])
+def test_ui_fixture_rejects_case(case, raw, says):
+    tc = _testing_config()
+    with pytest.raises(tc.ConfigError, match=says):
+        tc.parse({"ui_fixture": raw})
+
+
+def test_ui_fixture_placeholder_parity():
+    """testing_config stays stdlib-only, so it keeps its own copy of the placeholder rule."""
+    import re
+    tc = _testing_config()
+    from _helpers import TEMPLATE_SCRIPTS
+    src = (TEMPLATE_SCRIPTS / "check_review.py").read_text(encoding="utf-8")
+    m = re.search(r'^PLACEHOLDER = (r".*")$', src, re.MULTILINE)
+    assert m and tc._PLACEHOLDER == eval(m.group(1))  # noqa: S307 — a literal from our own source
+
+
+def test_unknown_key_still_rejected():
+    tc = _testing_config()
+    with pytest.raises(tc.ConfigError, match="unknown key"):
+        tc.parse({"ui_fixtures": {"generator": ["g"], "min_longest": 3}})

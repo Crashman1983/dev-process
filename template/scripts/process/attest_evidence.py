@@ -216,6 +216,9 @@ class Evidence:
     relation: str = "unknown"  # cross | same | unknown
     panel: bool = False
     tree: str | None = None  # the evidence tree of head, computed once (Neon 8)
+    # v2.119 U (#498): why the usability verdict for the plan's judged screenshots does not
+    # stand (`ui_evidence.decisive`); () when no pair is judged or it stands
+    usability: tuple = ()
 
 
 # --- git -------------------------------------------------------------------------
@@ -2147,6 +2150,11 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
                 root, carrier=f.rel, carried=target[0], keys=lens, tier=tier, round_=round_,
                 base=base, head=head, plan_rel=rel, policy=policy, artifact=report_artifact(f.data),
                 plan_riding=appended, jrel=snapshot.jrel)
+    usability: tuple = ()
+    if not plan_review and verdict == "pass" and tier >= 2 and snapshot is not None and rel:
+        usability = tuple(usability_problems(
+            root, rel, head, snapshot, plan_text,
+            [(f.rel, f.data.decode("utf-8", errors="replace")) for f in report_files]))
     claims = _claims(report_texts) if not plan_review else {}
     for n, bodies in carried_claims.items():
         claims.setdefault(n, bodies)  # the new report's own line wins
@@ -2203,7 +2211,42 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         has_reports=bool(reports), claims=claims, test_status=status,
         plan_text=plan_text, plan_ids=frozenset(plan_ids), skip_ids=frozenset(skip_ids),
         journal_keys=journal_keys, reviewer_family=reviewer, author_families=tuple(authors),
-        relation=relation(reviewer, authors), panel=panel, tree=tree, carry_problems=tuple(carry_problems))
+        relation=relation(reviewer, authors), panel=panel, tree=tree, carry_problems=tuple(carry_problems),
+        usability=usability)
+
+
+def usability_problems(root: Path, rel: str, head: str, snapshot, plan_text: str,
+                       riding: list[tuple[str, str]]) -> list[str]:
+    """v2.119 U (#498): the usability verdict a Tier 2+ code pass owes for its plan's judged
+    screenshots — the pairs at the reviewed head, fresh against the fork point
+    (`check_review.merge_base`, whatever `--base` says), and the plan's reports read at the
+    snapshot's `T0` (a lens committed above the head counts) plus the riding ones
+    (`ui_evidence.decisive`, the one owner the D8 arm calls too). A fork point git cannot
+    name, or any read that fails, is a refusal — never "no judged pair"."""
+    import ui_evidence  # noqa: PLC0415 — sibling; it imports check_review lazily
+    from check_review import GitReadError, merge_base  # noqa: PLC0415
+
+    try:
+        dirs = [f"{ui_evidence.EVIDENCE_DIR}/{s}" for s in ui_evidence.plan_slugs(rel)]
+        entries = ui_evidence.tree_entries(root, head)
+        if not any(p.rpartition("/")[0] in dirs and ui_evidence.pair_key(p.rpartition("/")[2])
+                   for _m, _s, p in entries):
+            return []  # no screenshot of the plan at the head: nothing can be judged
+        fork = merge_base(root, head)
+        if fork is None:
+            return [f"the usability verdict for {rel}'s screenshots cannot be bound: no fork point with "
+                    f"the integration ref — unknown is no pass"]
+        fresh_against = {sha for _m, sha, _p in ui_evidence.tree_entries(root, fork, None)}
+        void = ui_evidence._void_blobs(root, [fork, head])
+        pairs = ui_evidence.judged_pairs(root, head, dirs, fresh_against, void, entries)
+        if not pairs:
+            return []
+        _texts, problems = ui_evidence.decisive(root, rel, fork, snapshot.T0 or head, riding, pairs=pairs,
+                                                fresh_against=fresh_against, plan_text=plan_text)
+    except (GitReadError, ui_evidence.GitFailed, OSError, ValueError) as exc:
+        return [f"the usability verdict for {rel}'s screenshots cannot be read ({exc}) — unknown is no pass"]
+    return [f"usability verdict ({rel}): {p} — the review report carries the `UX`/`SCREEN`/`DELTA`/"
+            f"`Usability:` block the bundle asks for" for p in problems]
 
 
 # --- the decision table ----------------------------------------------------------
@@ -2347,6 +2390,7 @@ def _decide_code(ev: Evidence) -> list[str]:
     if ev.tier >= ev.cross_model_from:
         out += _cross_model(ev, f"a pass at tier {ev.tier}")
     out += _owed_records(ev)
+    out += list(ev.usability)  # before the ac-trace return: that skip waives no verdict (v2.119)
     if "ac-trace" in ev.skips:
         return out
     if not ev.has_reports:

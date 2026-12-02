@@ -18,5 +18,8 @@ a choice between valid designs, or the work needs parallel subagents.
 A change to UI (DoD D8, any tier) commits a before/after screenshot pair
 under `.process-work/reviews/<branch-leaf>/` (`fix/812-button-color` →
 `reviews/812-button-color/`, `before-`/`after-<story>-<viewport>-<theme>.png`),
-or a commit line `ui-check: n/a — <reason>` when nothing visible changed;
+or a commit line `ui-check: n/a — <reason>` when nothing visible changed,
+and judges it: a commit line `usability: usable — <reasons>` at or after the
+last UI change, against the six keys of `review-checklist.md` (DoD D9;
+`limited` or `not usable` blocks);
 `uv run scripts/process/ui_evidence.py check` shows what the merge will ask.

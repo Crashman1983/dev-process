@@ -1271,3 +1271,30 @@ def test_cr2_only_a_real_fallback_is_named_fallback(review_repo, route, fallback
     assert d.handoff(out, "7-widget") == 0
     note = [r for r in d._report.read_reports(out) if r.get("state") == "review-pass"][-1]["note"]
     assert ("route: fallback" in note) is fallback, note
+
+
+# --- v2.119 U (#498): the usability block rides in `criteria` -----------------------------
+
+def test_review_prompt_names_ux_lines_in_criteria(mods, tmp_path):
+    load, _out = mods
+    codex = load("_dispatch_codex")
+    schema = tmp_path / "schema.json"
+    schema.write_text("{}")
+    text = codex.review_prompt({"schema": str(schema), "binding": {"bundle": "b.md"}})
+    assert "`UX`/`SCREEN`/`DELTA`/`Usability` lines, put them in `criteria` after the AC lines" in text
+    schema.write_text(json.dumps({"x-plan-review": True}))
+    assert "`UX`/`SCREEN`" not in codex.review_prompt({"schema": str(schema), "binding": {"bundle": "b.md"}})
+
+
+def test_criteria_ux_lines_rendered_verbatim(mods):
+    load, _out = mods
+    codex = load("_dispatch_codex")
+    rec = {"binding": {"base": "b", "head": "h", "diff_sha256": "x"}, "branch": "7-w", "model": "m",
+           "invocation": "i", "result_sha256": "r", "issue": 7}
+    block = ["AC-1: tests/test_widget.py::test_widget", "UX volume: issue — names cut at forty characters",
+             "SCREEN list-375-light @abcdef1: the whole list, search on top",
+             "DELTA list-375-light @abcdef1: the column is wider", "Usability: limited — names cut"]
+    result = {"verdict": "block", "findings": [], "criteria": block, "refute": []}
+    text = codex._report_text(rec, result, work="7", plan_review=False, refute_round=None, review_round=2)
+    assert all(f"\n{line}\n" in text for line in block), text
+    assert "round: 2" in text.split("\n\n", 1)[0]

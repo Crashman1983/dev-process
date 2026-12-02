@@ -2194,10 +2194,14 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
     if not attests:
         return (f"/review branch `{branch}` for issue #{issue} as an independent reviewer: produce the verdict "
                 f"and findings as report text in your output, with one line `AC-<id>: <path>::<test>` (or "
-                f"`AC-<id>: unproven`) per acceptance criterion the plan names; do not run attest.py or git — "
+                f"`AC-<id>: unproven`) per acceptance criterion the plan names, and the `UX`/`SCREEN`/`DELTA`/"
+                f"`Usability:` lines when the bundle's UI section asks for them; do not run attest.py or git — "
                 f"the steward writes your output as the review report and attests with `--model {model}` "
                 f"from it (`dispatch.py log`); stop; never fix code." + tail)
-    return f"/review branch `{branch}` for issue #{issue} as an independent reviewer: attest the REVIEW line with attest.py, report `review-pass` or `blocked` with the findings, stop; never fix code." + tail
+    return (f"/review branch `{branch}` for issue #{issue} as an independent reviewer: when the bundle's UI section "
+            f"asks for `UX`/`SCREEN`/`DELTA`/`Usability:` lines, write them into your review report; attest the "
+            f"REVIEW line with attest.py, report `review-pass` or `blocked` with the findings, stop; never fix "
+            f"code." + tail)
 
 
 # --- records and liveness -------------------------------------------------------------
