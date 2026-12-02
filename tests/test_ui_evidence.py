@@ -2230,3 +2230,69 @@ def test_plan_reports_filters_extra_like_the_tree(project):
 def test_steward_line_ok_false_on_no_pairs():
     line = "DECISION 2026-12-02 steward: usability-limited work=btn after=abcdef1 — the owner accepts it"
     assert ue.steward_line_ok(line, [], None) is False
+
+
+# --- code review round 2 ------------------------------------------------------------------
+
+def test_r2_archived_plan_edited_in_place_still_judged(project):
+    _tier2(project, tier=3)
+    _git(project, "mv", ".process-work/plans/2026-12-01-btn.md", ".process-work/plans/archive/2026-12-01-btn.md")
+    _commit(project, "archive")
+    _git(project, "push", "-q", "origin", "feature:main")
+    _git(project, "fetch", "-q", "origin")
+    arch = ".process-work/plans/archive/2026-12-01-btn.md"
+    _commit(project, "fix\n\nui-check: n/a — nothing visible",
+            **{arch: (project / arch).read_text() + "\nnote: touched\n",
+               ".process-work/journal/2026-12-02.md": REVIEW3 + "\n", "app/ui/button.tsx": "swapped\n",
+               **_swapped()})
+    r = _check(project)
+    assert r.returncode == 1 and "2026-12-01-btn.md" in r.stdout, r.stdout
+
+
+def test_two_tier1_plans_not_usable_not_lost_to_other_plans_rerender(project):
+    _commit(project, _usable_commit("not usable"),
+            **{"app/ui/button.tsx": "new\n", **_pair("aaa"), **_pair("zzz"),
+               ".process-work/plans/2026-12-01-aaa.md": PLAN.format(tier=1, body=""),
+               ".process-work/plans/2026-12-01-zzz.md": PLAN.format(tier=1, body="")})
+    _commit(project, _usable_commit(), **_pair("aaa", after=img(block=(4, 4, 5, (0, 90, 90, 255)))))
+    r = _check(project)
+    assert r.returncode == 1 and "zzz" in r.stdout and "not usable" in r.stdout, r.stdout
+
+
+def test_exempt_plan_does_not_skip_not_usable(project):
+    _commit(project, _usable_commit("not usable"),
+            **{"app/ui/button.tsx": "new\n", **_pair("button"),
+               ".process-work/plans/2026-12-02-na.md": PLAN.format(tier=2, body="ui-check: n/a — carried along")})
+    r = _check(project)
+    assert r.returncode == 1 and "not usable" in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("lead", ["- ", "### ", "1. ", "**", "* "])
+def test_commit_verdict_line_forms_parse(project, lead):
+    head = f"{lead}usability:** not usable" if lead == "**" else f"{lead}usability: not usable"
+    _commit(project, f"ui\n\n{head} — {REASON}", **{"app/ui/button.tsx": "new\n", **_pair("button")})
+    _commit(project, _usable_commit(), **{"server/api.py": "v2\n"})
+    r = _check(project)
+    assert r.returncode == 1 and "not usable" in r.stdout, r.stdout
+
+
+def test_fresh_pair_outside_plan_dirs_judged(project):
+    files = _pair("btn")
+    other = _pair("other", after=img(block=(2, 2, 4, (0, 0, 255, 255))))
+    _commit(project, _usable_commit("not usable"),
+            **{"app/ui/button.tsx": "new\n", ".process-work/plans/2026-12-01-btn.md": PLAN.format(tier=2, body=UI_BLOCK),
+               **files, **other, **_usable_report("btn", files)})
+    r = _check(project)
+    assert r.returncode == 1 and "not usable" in r.stdout, r.stdout
+
+
+def test_r2_real_slug_ending_in_plan_judged(project):
+    _tier2(project, tier=3, slug="seating-plan")
+    _git(project, "push", "-q", "origin", "feature:main")
+    _git(project, "fetch", "-q", "origin")
+    line = REVIEW3.replace("work=btn", "work=seating-plan")
+    _commit(project, _usable_commit(), **{".process-work/journal/2026-12-02.md": line + "\n",
+                                          "app/ui/button.tsx": "swapped\n",
+                                          **_pair("seating-plan", after=img(block=(8, 8, 6, (250, 0, 250, 255))))})
+    r = _check(project)
+    assert r.returncode == 1 and "seating-plan.md" in r.stdout, r.stdout

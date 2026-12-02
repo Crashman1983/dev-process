@@ -1043,7 +1043,6 @@ def _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matc
     for rel, (status, src) in sorted(check_review.plan_moves(root, frm, to).items()):
         if not check_review._judged_plan_path(rel):
             continue
-        moved.add(rel)
         if rel.startswith(check_review.PLANS_ARCHIVE + "/") and src and src.startswith(check_review.PLANS_ARCHIVE + "/"):
             continue  # history edited in place reopens nothing
         raw = _show(root, to, rel)
@@ -1058,8 +1057,10 @@ def _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matc
             old_na = bool(old) and bool(check_ui.parse_blocks(check_ui._readable(old))[1])
             if not old_na:
                 exempt += 1
+                moved.add(rel)
             continue  # a stale n/a: the plan is not this push's, the planless rule decides
         owing.append((rel, raw, _plan_tier(raw)))
+        moved.add(rel)
     out: list[str] = []
     # a Tier 2+ plan already on main whose pass this leg records judges its own pairs (R2),
     # whatever else the leg carries (code review r1: before every early return)
@@ -1067,16 +1068,18 @@ def _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matc
     out += [f"D8 ({label}): a REVIEW line of tier ≥ 2 for `{w}` is added here, but no plan at the tip is "
             f"that work's — its usability verdict cannot be read, and unknown is no pass" for w in unresolved]
     for rel, text, tier in reviewed:
-        if rel in moved:
-            continue  # the plan moves in this leg: plan_moves above decided it
+        if rel in moved or any(o[0] == rel for o in owing):
+            continue  # plan_moves above decided it in this leg
         blocks, opt_outs = check_ui.parse_blocks(check_ui._readable(text))
         if opt_outs and not blocks and not check_ui.declared_contracts(check_ui._readable(text), list(regs.values())) \
                 and any(re.search(r"\w", r) for _l, r in opt_outs):
             continue  # its UI is only carried along (main's own n/a): the planless rule decides
         owing.append((rel, text, max(tier, _plan_tier(text))))
     commits = _Commits(root, frm, to, set(ui), train=label.startswith("train merge"))
+    claimed: set[str] = set()
     for rel, raw, tier in owing:
         dirs = [f"{EVIDENCE_DIR}/{s}" for s in plan_slugs(rel)]
+        claimed |= set(dirs)
         ok, why = _qualifying_pairs(root, tip_entries, dirs, base_blobs, void, allow_identical=tier >= 2,
                                     fixture=fixture)
         if not ok:
@@ -1093,16 +1096,24 @@ def _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matc
             out += [f"D8 ({label}): `{rel}` — usability verdict: {p}" for p in problems[:6]]
         else:
             out += [f"D8 ({label}): `{rel}` (tier {tier}) — {p}" for p in commits.verdict_problems(pairs)]
-    if owing or exempt or unresolved:
-        return out
     judged = judged_pairs(root, to, None, base_blobs, void, tip_entries)
-    commits.judged_after = {p.after_path for p in judged}
-    worst = commits.not_usable()
+    if owing or exempt or unresolved:
+        # nothing fresh escapes: a pair no owed plan claims owes the implementer's verdict (R3);
+        # a covering `not usable` blocks whatever the plans say (N4)
+        rest = [p for p in judged if p.dir not in claimed]
+        if rest:
+            out += [f"D8 ({label}): UI changed ({shown}) — {p}" for p in commits.verdict_problems(rest)]
+        elif (worst := commits.not_usable({p.after_path for p in judged})):
+            out.append(f"D8 ({label}): `usability: not usable` in {worst[:10]} — the screen blocks until it "
+                       f"is fixed, whatever else the push says")
+        return out
+    after = {p.after_path for p in judged}
+    worst = commits.not_usable(after)
     if worst:
         out.append(f"D8 ({label}): `usability: not usable` in {worst[:10]} — the screen blocks until it is "
                    f"fixed, whatever else the push says")
         return out
-    if commits.covering_na():
+    if commits.covering_na(after):
         return out
     ok, why = _qualifying_pairs(root, tip_entries, None, base_blobs, void, allow_identical=False, fixture=fixture)
     if not ok:
@@ -1130,7 +1141,6 @@ class _Commits:
 
     def __init__(self, root: Path, frm: str, to: str, leg_ui: set[str], *, train: bool = False) -> None:
         self.root, self.frm, self.to, self.leg_ui = root, frm, to, leg_ui
-        self.judged_after: set[str] = set()
         self._bodies: list[tuple[str, str]] | None = None
         self._later: dict[str, set[str]] = {}
         self._side: tuple[str, set[str]] | None = self._train_side() if train else None
@@ -1157,40 +1167,41 @@ class _Commits:
                             if parts[i].strip()]
         return self._bodies
 
-    def covers(self, sha: str) -> bool:
+    def covers(self, sha: str, after: set[str] | frozenset[str] = frozenset()) -> bool:
         if sha not in self._later:
             if self._side is not None and sha != self.to:
                 side, resolved = self._side
                 self._later[sha] = set(_changed(self.root, sha, side)) | resolved
             else:
                 self._later[sha] = set(_changed(self.root, sha, self.to))
-        return not any(p in self.leg_ui or p in self.judged_after for p in self._later[sha])
+        return not any(p in self.leg_ui or p in after for p in self._later[sha])
 
     def _verdict_lines(self, body: str) -> list[str]:
-        return [m.group("rest").strip() for ln in body.splitlines() if (m := _COMMIT_VERDICT.match(ln))]
+        return [m.group("rest").strip() for ln in body.splitlines()
+                if (m := _COMMIT_VERDICT.match(_LINE_LEAD.sub("", ln, count=1)))]
 
-    def not_usable(self) -> str | None:
+    def not_usable(self, after: set[str] | frozenset[str] = frozenset()) -> str | None:
         for sha, body in self.bodies():
             if any(re.match(r"^[*_]*not[ \t]+usable\b", v, re.IGNORECASE) for v in self._verdict_lines(body)) \
-                    and self.covers(sha):
+                    and self.covers(sha, after):
                 return sha
         return None
 
-    def covering_na(self) -> bool:
-        return any(_has_reasoned_na(body) and self.covers(sha) for sha, body in self.bodies())
+    def covering_na(self, after: set[str] | frozenset[str] = frozenset()) -> bool:
+        return any(_has_reasoned_na(body) and self.covers(sha, after) for sha, body in self.bodies())
 
     def verdict_problems(self, pairs: list[Pair]) -> list[str]:
         """The implementer's verdict at Tier 0–1: the newest covering commit with a
         `usability:` line decides (its last line); `limited` passes beside a steward's
         `usability-limited after=…` line in that commit or a later one."""
-        self.judged_after |= {p.after_path for p in pairs}
-        worst = self.not_usable()
+        after = {p.after_path for p in pairs}  # this call's AFTERs only (code review r2, N2)
+        worst = self.not_usable(after)
         if worst:  # in any covering commit, whatever a later line says (owner: not usable always blocks)
             return [f"`usability: not usable` in {worst[:10]} — the screen blocks until it is fixed"]
         deciding = None
         for i, (sha, body) in enumerate(self.bodies()):
             lines = self._verdict_lines(body)
-            if lines and self.covers(sha):
+            if lines and self.covers(sha, after):
                 deciding = (i, sha, lines[-1])
                 break
         want = ("a commit line `usability: usable — <reasons>` at or after the last UI change (judge the "
@@ -1218,14 +1229,12 @@ class _Commits:
 def _reviewed_plans(root: Path, frm: str, to: str, check_review) -> tuple[list[tuple[str, str, int]], list[str]]:
     """([(plan, text, tier)], unresolved works) of the Tier 2+ REVIEW lines this leg adds to
     the journal: a plan already on main whose pass the leg records is judged by its reports.
-    A plan review (`work=<id>-plan`) judges no screen and is skipped."""
+    A plan review (`work=<id>-plan`, no plan of that literal name) judges no screen."""
     shards = [(p, p) for m, _s, p in tree_entries(root, to, check_review.JOURNAL_DIR)
               if p.endswith(".md") and m in REGULAR_MODES]
     added = added_lines(root, frm, to, shards)
     works: dict[str, int] = {}
     for _ln, f in check_review.parse_review_lines("\n".join(added))[0]:
-        if f.get("work", "").endswith("-plan"):
-            continue
         try:
             t = int(f.get("tier", "0"))
         except ValueError:
@@ -1244,8 +1253,8 @@ def _reviewed_plans(root: Path, frm: str, to: str, check_review) -> tuple[list[t
         hits = [(rel, text) for rel, text in plans
                 if key in {check_review.work_key(i) for i in check_review._plan_work_ids(
                     check_review.plan_stem(rel), check_review._unfenced(text), include_dedated=True)}]
-        if not hits:
-            unresolved.append(w)
+        if not hits and not w.endswith("-plan"):
+            unresolved.append(w)  # `<id>-plan` without a plan of that name is a plan review
         for rel, text in hits:
             found[rel] = (text, max(t, found.get(rel, ("", 0))[1]))
     return [(rel, text, t) for rel, (text, t) in sorted(found.items())], unresolved
@@ -1298,7 +1307,7 @@ NO_FIXTURE_NOTE = ("D8: UI is declared but no stress fixture (`ui_fixture` in te
                    "what real lengths and volumes break")
 FIXTURE_MAX_OUT = 64 * 1024
 _SEP = r"[ \t]*(?:—|–|-|:)[ \t]*"
-_LINE_LEAD = re.compile(r"^[ \t]*(?:#{1,6}[ \t]+)?(?:[-*+][ \t]+)?[*_]*")
+_LINE_LEAD = re.compile(r"^[ \t]*(?:#{1,6}[ \t]+)?(?:(?:[-*+]|\d{1,3}[.)])[ \t]+)?[*_]*")
 _UX = re.compile(r"^UX[ \t]+(?P<key>[\w-]+)[*_]*[ \t]*:[*_]*[ \t]*(?P<rest>.*)$", re.IGNORECASE)
 _UX_VALUE = re.compile(r"^[*_]*(?P<val>ok|issue|n/a)[*_]*" + _SEP + r"(?P<reason>.*)$", re.IGNORECASE)
 _SHOT = re.compile(r"^(?P<kind>SCREEN|DELTA)[ \t]+(?P<rest>.+?)\s+@(?P<id>[0-9a-f]{7,40})\s*[*_]*:[*_]*"
@@ -1311,7 +1320,8 @@ _VERDICT_VALUE = re.compile(r"^[*_]*(?P<val>not[ \t]+usable|usable|limited)[*_]*
 _STEWARD = re.compile(r"^ {0,3}(?:(?:[-*+]|\d+[.)])[ \t]+)?[*_]*DECISION[*_]*[ \t]+\d{4}-\d{2}-\d{2}[ \t]+"
                       r"(?:steward|owner)[ \t]*:[ \t]*usability-limited\b(?P<rest>.*)$", re.IGNORECASE)
 _TOKEN = re.compile(r"^(?P<key>work|after)=(?P<val>\S*)$")
-_COMMIT_VERDICT = re.compile(r"^[ \t]*[*_]*usability[*_]*[ \t]*:[ \t]*(?P<rest>.*)$", re.IGNORECASE)
+# read after `_LINE_LEAD` (list, numbered, heading and emphasis leads), as the report lines are
+_COMMIT_VERDICT = re.compile(r"^usability[*_]*[ \t]*:[*_]*[ \t]*(?P<rest>.*)$", re.IGNORECASE)
 
 
 class Pair(NamedTuple):
