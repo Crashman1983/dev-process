@@ -269,7 +269,22 @@ code. A project supplies data; the template owns the sequence:
   (an argv the train runs per candidate before the combined build, seconds
   long; `preboard_timeout`, default 120 s — `train.md`), `red_ids` ("Red
   tests" below), `lanes`, `lane_dir`,
-  `certificate_env`, and `areas` (what a change contains — "Areas" below).
+  `certificate_env`, `areas` (what a change contains — "Areas" below), and
+  `ui_fixture` — the stress data of UI screenshots (DoD D8): `{"generator":
+  [argv], "min_longest": <int>, "min_entries": 20, "timeout": 300}`, or
+  `"none — <reason>"` for a UI with no names or lists. The **generator
+  contract**: it seeds the project's screenshot environment with
+  **synthetic** data only and never reads production or customer data; its
+  longest list holds at least `min_entries` entries and its longest name at
+  least `min_longest` characters (the longest realistic name in the
+  project's own domain); it can seed the empty state; it prints one JSON
+  object, `{"synthetic": true, "entries": <int>, "longest": <int>,
+  "empty": <bool>}`. The screenshot harness runs `uv run
+  scripts/process/ui_evidence.py fixture --dir .process-work/reviews/<story>/`
+  before it captures (it validates the output and writes `ui-fixture.json`);
+  the D8 gate checks that manifest, never runs the generator. That the
+  pictures were rendered from that data, and that it holds no customer data,
+  is the reviewer's and the project's to check.
   No file: the gates run, no tests.
   A malformed file refuses the push — a typo in a map must not skip tests.
 - **`scripts/process/test_select.py plan|run|check`** — the one selection
