@@ -292,6 +292,23 @@ code. A project supplies data; the template owns the sequence:
   refused, 2 cannot judge (a red preflight among them: the host's failure,
   no test ran, nothing stamped or certified), 75 a lane stayed busy (no
   test ran).
+  The stamp (per worktree) is reused three ways: the same commit, class,
+  scope and configuration passed before → nothing runs; the same evidence
+  tree (HEAD's tree without `.process-work/`) → the gates only; and on a
+  branch push, the newest ancestor (up to 200 back) whose `reach` line
+  matches — the same configuration, lane and code paths since the fork,
+  written only after that push's own green selection run, never on a tree
+  or certificate hit — when the change since it is bookkeeping and inert
+  paths only (`quiet.py`; listed with submodules shown, a link or gitlink
+  is never quiet) → the gates only (`<head> differs from <ancestor> only in
+  bookkeeping and inert paths — passed before, no tests to run`). A merge
+  push never uses that third route (#499). Notes — prose or media under
+  `.process-work/` — left uncommitted, or committed during the run, do not
+  cost the stamp; any other file, a script under `.process-work/` included,
+  does. After notes were left aside or HEAD moved, the stamp has no
+  same-commit line: the gates read the working tree, so only the routes
+  that run them again reuse it. A project hook that runs its own selection
+  gets no stamp; exec the frame to get the reuse.
 - **`scripts/process/lane.py`** — lanes `scoped` and `full` per host
   (`flock`; without it, unqueued and said once). A push holds one lane once
   for all its stacks — released between stages, another push took the gap

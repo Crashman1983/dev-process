@@ -13,10 +13,17 @@ import subprocess
 import sys
 from pathlib import Path
 
-from test_pre_push import (MERGE_SUITE, PROBE_GATE, STACK, _certify, _env, _lane_cache,  # noqa: F401
-                           _probe, _push, _remote, _remote_cfg, _write, project)
+import pytest
+from test_pre_push import (STACK, _certify, _env, _lane_cache, _make_project, _probe, _push, _remote,
+                           _remote_cfg, _write)
 
 CFG = "docs/process/testing.local.json"
+
+
+@pytest.fixture
+def project(render, tmp_path):
+    return _make_project(render, tmp_path)
+
 DELTA = "only in bookkeeping and inert paths — passed before, no tests to run"
 ROUTE = {"PROCESS_MERGE_ROUTE": "finish"}
 

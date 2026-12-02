@@ -50,6 +50,11 @@ def _write(root: Path, rel: str, text: str) -> None:
 
 @pytest.fixture
 def project(render, tmp_path):
+    return _make_project(render, tmp_path)
+
+
+def _make_project(render, tmp_path):
+    """The rendered repo with a bare origin, the probe gate and stack, on `feature`."""
     out = render(tmp_path / "work", {"project_name": "d", "modules": {"git_hooks": True}})
     bare = tmp_path / "origin.git"
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
