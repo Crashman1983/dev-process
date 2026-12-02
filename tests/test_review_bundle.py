@@ -530,29 +530,43 @@ def _visual_repo(render, tmp_path, tier=2):
     return out
 
 
+def _blob_id(out: Path, rel: str) -> str:
+    return _git(out, "rev-parse", f"HEAD:{rel}").stdout.strip()
+
+
 def test_visual_route_reviewer_block(render, tmp_path):
+    """v2.119 U (#498): the VISUAL description became the usability judging block."""
     out = _visual_repo(render, tmp_path)
     _route(out, "reviewer")
     t = _run(out, "--base", "main").stdout
-    assert "VISUAL — open each pair" in t
-    assert ("- VISUAL: open `.process-work/reviews/panel/after-p-375-light.png` and "
-            "`.process-work/reviews/panel/before-p-375-light.png`, state in one sentence") in t
-    assert "VISUAL CHECK — for the Claude-family refuter" not in t
-    assert "VISUAL: open `.process-work/reviews/panel/after-same" not in t  # invisible: no duty
+    assert "USABILITY — judge each screen, do not only describe it" in t
+    p = _blob_id(out, ".process-work/reviews/panel/after-p-375-light.png")
+    assert (f"`SCREEN p-375-light @{p[:7]}: <the whole AFTER screen: what the eye meets first, what each "
+            f"region is for, what is wrong>`") in t
+    assert "open `.process-work/reviews/panel/after-p-375-light.png` and " \
+           "`.process-work/reviews/panel/before-p-375-light.png`" in t
+    assert "for the Claude-family refuter" not in t
+    assert "- VISUAL:" not in t
+    for k in ("purpose", "primary", "controls", "volume", "states", "tasks"):
+        assert f"`UX {k}: ok|issue|n/a — <reason>`" in t
+    assert "Whole screen first: read the AFTER as a user who has never seen it" in t
+    assert "`limited` or `not usable` is a blocking review: write the FINDING with a fix" in t
 
 
 def test_visual_route_refute_block(render, tmp_path):
     out = _visual_repo(render, tmp_path)
     _route(out, "refute")
     t = _run(out, "--base", "main").stdout
-    assert "VISUAL CHECK — for the Claude-family refuter; the cross-model pass covers the code only" in t
-    assert "- VISUAL: open `.process-work/reviews/panel/after-p-375-light.png`" in t
+    assert "USABILITY — for the Claude-family refuter: write this block into your report" in t
+    assert "`round: <N>`" in t
+    p = _blob_id(out, ".process-work/reviews/panel/after-p-375-light.png")
+    assert f"`SCREEN p-375-light @{p[:7]}:" in t
 
 
 def test_visual_route_refute_tier2_block(render, tmp_path):
     out = _visual_repo(render, tmp_path, tier=2)
     _route(out, "refute")
-    assert "at every tier from 2" in _run(out, "--base", "main").stdout
+    assert "the cross-model pass covers the code only" in _run(out, "--base", "main").stdout
 
 
 def test_bundle_uses_ui_evidence_owner(render, tmp_path):
@@ -586,7 +600,7 @@ def test_bundle_both_candidates_and_planless(render, tmp_path):
     _git(out2, "commit", "-q", "-m", "fix: btn")
     t = _run(out2, "--base", "main").stdout
     assert "Evidence for `this change` in `.process-work/reviews/812-btn/`" in t
-    assert "- VISUAL: open `.process-work/reviews/812-btn/after-b.png`" in t
+    assert "open `.process-work/reviews/812-btn/after-b.png`" in t and "`SCREEN b @" in t
 
 
 def test_bundle_lists_a_distinct_pair_without_void(render, tmp_path):
@@ -2618,4 +2632,110 @@ def test_v2109_bundle_shows_ui_hygiene_and_blast_radius_when_configured_only(ren
     assert "Blast radius `src/components/ui/Button.tsx`: 1 consumer(s) — `src/pages/Login.tsx`" in t1
 
 
+# --- v2.119 U (#498): the judged set, the fixture and the steward lines in the bundle ------
+
+def _screens(text: str) -> set[tuple[str, str]]:
+    return set(re.findall(r"`SCREEN (\S+) @([0-9a-f]{7}):", text))
+
+
+def test_bundle_judged_set_equals_gate_set(render, tmp_path):
+    from _helpers import TEMPLATE_SCRIPTS, load_script
+    ue = load_script(TEMPLATE_SCRIPTS / "ui_evidence.py")
+    out = _visual_repo(render, tmp_path)
+    ev = out / ".process-work/reviews/panel"
+    (ev / "after-new-375-light.png").write_bytes(b"\x89PNG brand new")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: a new screen")
+    # main moves ahead and happens to carry the branch's AFTER bytes: against the fork
+    # point the pair is still fresh, against main it would not be
+    _git(out, "checkout", "-q", "main")
+    (out / "copied.png").write_bytes(b"\x89PNG new")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "chore: main moves")
+    _git(out, "checkout", "-q", "feat")
+    t = _run(out, "--base", "main").stdout
+    fork = _git(out, "merge-base", "main", "HEAD").stdout.strip()
+    fresh = {sha for _m, sha, _p in ue.tree_entries(out, fork, None)}
+    dirs = [f".process-work/reviews/{s}" for s in ue.plan_slugs(".process-work/plans/2026-09-07-panel.md")]
+    dirs += [f".process-work/reviews/{s}" for s in ue.plan_slugs(".process-work/plans/2026-07-09-widget.md")]
+    gate = {(p.rest, p.after_blob[:7]) for p in ue.judged_pairs(out, "HEAD", dirs, fresh, set())}
+    assert gate and _screens(t) == gate, (t, gate)
+    assert ("p-375-light", _blob_id(out, ".process-work/reviews/panel/after-p-375-light.png")[:7]) in gate
+
+
+def test_bundle_prints_blob_ids_and_delta_none(render, tmp_path):
+    out = _visual_repo(render, tmp_path)
+    t = _run(out, "--base", "main").stdout
+    same = _blob_id(out, ".process-work/reviews/panel/after-same-375-light.png")
+    assert f"`DELTA same-375-light @{same[:7]}: none`" in t
+    assert "(pixels equal)" in t or "not measured" in t
+
+
+def _ui_cfg(out: Path, fixture) -> None:
+    cfg = {"areas": {"ui": ["app/ui/**"]}}
+    if fixture is not None:
+        cfg["ui_fixture"] = fixture
+    (out / "docs/process").mkdir(parents=True, exist_ok=True)
+    (out / "docs/process/testing.local.json").write_text(json.dumps(cfg))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "cfg")
+
+
+def test_bundle_fixture_none_gives_no_instruction(render, tmp_path):
+    out = _visual_repo(render, tmp_path)
+    _ui_cfg(out, "none — a settings page without lists")
+    t = _run(out, "--base", "main").stdout
+    assert "stress fixture: none — a settings page without lists" in t
+    assert "say in `UX volume`" not in t and "as `issue`" not in t
+
+
+def test_bundle_shows_manifest_problem(render, tmp_path):
+    out = _visual_repo(render, tmp_path)
+    _ui_cfg(out, {"generator": ["python3", "tools/gen.py"], "min_longest": 48})
+    t = _run(out, "--base", "main").stdout
+    assert "no `ui-fixture.json`" in t and "the D8 gate blocks this pair" in t
+    (out / ".process-work/reviews/panel/ui-fixture.json").write_text(json.dumps(
+        {"synthetic": True, "entries": 30, "longest": 60, "empty": False}))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "fixture")
+    t = _run(out, "--base", "main").stdout
+    assert "30 entries, longest name 60 characters, empty state seeded: no" in t
+    assert "an `…-empty` pair is missing" in t
+
+
+def test_bundle_undeclared_fixture_asks_about_volume(render, tmp_path):
+    out = _visual_repo(render, tmp_path)
+    t = _run(out, "--base", "main").stdout
+    assert "no stress fixture declared: say in `UX volume` whether this render shows real lengths" in t
+
+
+def test_bundle_lists_covering_steward_lines(render, tmp_path):
+    out = _visual_repo(render, tmp_path)
+    ids = [_blob_id(out, f".process-work/reviews/panel/after-{r}-375-light.png")[:7] for r in ("p", "same")]
+    line = (f"DECISION 2026-12-02 steward: usability-limited work=panel after={','.join(ids)} — "
+            f"the owner accepts the narrow column for now")
+    plan = out / ".process-work/plans/2026-09-07-panel.md"
+    plan.write_text(plan.read_text() + "\n" + line + "\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "plan: steward decision")
+    t = _run(out, "--base", "main").stdout
+    assert "Steward decisions that cover the current AFTERs" in t and line in t
+
+
+def test_bundle_without_base_says_so(render, tmp_path):
+    out = _visual_repo(render, tmp_path)
+    t = _run(out, "--base", "no-such-ref", "--plan", "panel").stdout
+    assert "no base ref: the screenshots that owe a usability verdict cannot be listed" in t
+    assert "`SCREEN " not in t
+
+
+def test_bundle_warns_after_older_than_last_ui_commit(render, tmp_path):
+    out = _visual_repo(render, tmp_path)
+    _ui_cfg(out, None)
+    (out / "app/ui").mkdir(parents=True, exist_ok=True)
+    (out / "app/ui/panel.tsx").write_text("changed after the screenshots\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: panel tweak")
+    t = _run(out, "--base", "main").stdout
+    assert "WARNING: `.process-work/reviews/panel/after-p-375-light.png` was last rendered before" in t
 
