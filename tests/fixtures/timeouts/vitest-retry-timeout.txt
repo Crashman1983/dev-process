@@ -1,0 +1,43 @@
+# vitest 3 (generic, cut from a real trigger run; names replaced) — the retry: one timeout
+stderr | src/app/a.test.tsx > renders
+Error: Not implemented: window.scrollTo
+    at module.exports (node_modules/jsdom/lib/jsdom/browser/not-implemented.js:9:17)
+stderr | src/app/b.test.tsx > throws on purpose
+Error: Uncaught [Error: kapow]
+ ✓ |dom| src/app/c.test.tsx (12 tests) 812ms
+stderr | src/app/a.test.tsx > renders
+Error: Not implemented: window.scrollTo
+    at module.exports (node_modules/jsdom/lib/jsdom/browser/not-implemented.js:9:17)
+stderr | src/app/b.test.tsx > throws on purpose
+Error: Uncaught [Error: kapow]
+ ✓ |dom| src/app/c.test.tsx (12 tests) 812ms
+stderr | src/app/a.test.tsx > renders
+Error: Not implemented: window.scrollTo
+    at module.exports (node_modules/jsdom/lib/jsdom/browser/not-implemented.js:9:17)
+stderr | src/app/b.test.tsx > throws on purpose
+Error: Uncaught [Error: kapow]
+ ✓ |dom| src/app/c.test.tsx (12 tests) 812ms
+stderr | src/app/a.test.tsx > renders
+Error: Not implemented: window.scrollTo
+    at module.exports (node_modules/jsdom/lib/jsdom/browser/not-implemented.js:9:17)
+stderr | src/app/b.test.tsx > throws on purpose
+Error: Uncaught [Error: kapow]
+ ✓ |dom| src/app/c.test.tsx (12 tests) 812ms
+stderr | src/app/d.test.tsx > fails to load a chunk
+Error: Uncaught [Error: chunk broken]
+
+⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  |dom| src/routes/index.test.tsx > phone reader menu > locks the status entry
+Error: Test timed out in 5000ms.
+ ❯ src/app/x.test.tsx:41:5
+     39|   it('waits', async () => {
+     40|     render(<X />)
+     41|     await screen.findByTestId('panel')
+
+If this is a long-running test, pass a timeout value as the last argument or configure it globally with "testTimeout".
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+
+ Test Files  1 failed | 38 passed (39)
+      Tests  1 failed | 414 passed (415)
+   Duration  398.02s

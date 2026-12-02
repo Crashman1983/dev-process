@@ -1,0 +1,11 @@
+# pytest 9.1.1, pytest-timeout 2.4.0 (thread): the process ends, no summary
+============================= test session starts ==============================
+collected 2 items
+
+test_p.py .
+
++++++++++++++++++++++++++++++++++++ Timeout ++++++++++++++++++++++++++++++++++++
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ Stack of MainThread (140) ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  File "/usr/lib/python3.12/threading.py", line 1030, in _bootstrap
+    time.sleep(5)
++++++++++++++++++++++++++++++++++++ Timeout ++++++++++++++++++++++++++++++++++++

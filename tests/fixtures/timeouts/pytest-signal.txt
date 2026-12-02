@@ -1,0 +1,31 @@
+# pytest 9.1.1, pytest-timeout 2.4.0 (signal), xdist 3.8.0, -n 2
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-9.1.1
+created: 2/2 workers
+2 workers [3 items]
+
+F.F
+=================================== FAILURES ===================================
+_________________________________ test_assert __________________________________
+[gw0] linux -- Python 3.12.3 /usr/bin/python3
+
+    def test_assert():
+>       time.sleep(5)
+E       Failed: Timeout (>1.0s) from pytest-timeout.
+
+test_p.py:7: Failed
+_ test_slow[a-rather-long-parameter-id-that-the-short-summary-cuts-off-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] _
+[gw1] linux -- Python 3.12.3 /usr/bin/python3
+
+x = 'a'
+
+    @pytest.mark.parametrize('x', ['a'])
+    def test_slow(x):
+>       time.sleep(5)
+E       Failed: Timeout (>1.0s) from pytest-timeout.
+
+test_p.py:12: Failed
+=========================== short test summary info ============================
+FAILED test_p.py::test_assert - Failed: Timeout (>1.0s) from pytest-timeout.
+FAILED test_p.py::test_slow[a-rather-long-parameter-id-that-the-short-summary-cuts-off-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]
+========================= 2 failed, 1 passed in 1.56s ==========================

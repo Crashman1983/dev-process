@@ -2529,12 +2529,14 @@ def train_phases(runs: int = 20) -> int:
     lane_held = sum(1 for row in rows if row.get("result") == "environment"
                     and (_ending(row) or {}).get("red_path") == "lane-held")
     disk_full = sum(1 for row in rows if row.get("result") == "environment" and _disk_full_line(row) is not None)
+    load_stop = sum(1 for row in rows if (_ending(row) or {}).get("red_path") == "load-stop")  # v2.119 T
     print(f"  {results.count('red')}/{len(rows)} runs ended red, "
-          f"{results.count('environment') - aborted - lane_held - disk_full} stopped by the preflight "
+          f"{results.count('environment') - aborted - lane_held - disk_full - load_stop} stopped by the preflight "
           f"(the host, not a passenger)"
           + (f", {aborted} suite aborted, nobody blamed" if aborted else "")
           + (f", {lane_held} held at the lane full (another run held it), nobody blamed" if lane_held else "")
           + (f", {disk_full} halted on a full disk (disk-full), nobody blamed" if disk_full else "")
+          + (f", {load_stop} stopped for host load, nobody blamed" if load_stop else "")
           + (f", {stopped} ended at the preboard check (every candidate dropped)" if stopped else ""))
     for line in _suite_abort_lines(every, rows):
         print(line)

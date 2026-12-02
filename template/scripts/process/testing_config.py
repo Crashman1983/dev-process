@@ -465,7 +465,7 @@ def parse(data) -> dict:
     known = {"lane_dir", "lanes", "certificate_env", "merge_suite", "merge_scope", "preflight",
              "preflight_timeout", "preboard", "preboard_timeout", "stacks", "areas", "red_ids",
              "worktree_disposable_ignored", "parcels", "merge_suite_timeout", "deploy_timeout",
-             "test_workers", "ui_fixture"}
+             "test_workers", "timeout_signatures", "ui_fixture"}
     unknown = sorted(set(data) - known)
     if unknown:
         raise ConfigError(f"unknown key(s): {', '.join(unknown)} (known: {', '.join(sorted(known))})")
@@ -518,6 +518,8 @@ def parse(data) -> dict:
     if workers is not None and (isinstance(workers, bool) or not isinstance(workers, int) or workers < 1):
         raise ConfigError("test_workers must be an integer ≥ 1")
     parsed["test_workers"] = workers
+    # literal texts the train also reads as a timeout in a red run's failures (v2.119 T, #501)
+    parsed["timeout_signatures"] = _timeout_signatures(data.get("timeout_signatures"))
     if "worktree_disposable_ignored" in data:
         parsed["worktree_disposable_ignored"] = _worktree_disposable(data["worktree_disposable_ignored"])
     if "parcels" in data:
@@ -608,6 +610,22 @@ def lane_status(root: Path, env: dict | None = None) -> list[str]:
     except (OSError, subprocess.TimeoutExpired):
         return []
     return [ln for ln in r.stdout.splitlines() if ln.strip()]
+
+
+TIMEOUT_SIGNATURES_MAX = 20
+TIMEOUT_SIGNATURE_CHARS = 200
+
+
+def _timeout_signatures(raw) -> list[str]:
+    """`timeout_signatures` (v2.119 T, #501): literal substrings, never regexes (a regex
+    could backtrack and freeze the train) — added to the train's own, never replacing one."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > TIMEOUT_SIGNATURES_MAX or not all(
+            isinstance(s, str) and s and len(s) <= TIMEOUT_SIGNATURE_CHARS for s in raw):
+        raise ConfigError(f"timeout_signatures must be a list of at most {TIMEOUT_SIGNATURES_MAX} non-empty "
+                          f"texts of at most {TIMEOUT_SIGNATURE_CHARS} characters (literal, not regexes)")
+    return list(raw)
 
 
 # --- v2.119 U (#498): the stress fixture of the UI screenshots ----------------------------

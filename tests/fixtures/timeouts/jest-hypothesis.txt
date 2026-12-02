@@ -1,0 +1,15 @@
+# jest — hypothesis (not captured: no jest on the planning host, R4)
+FAIL src/a.test.js (6.2 s)
+  ● suite › waits
+
+    thrown: "Exceeded timeout of 5000 ms for a test.
+
+Summary of all failing tests
+FAIL src/a.test.js (6.2 s)
+  ● suite › waits
+
+    thrown: "Exceeded timeout of 5000 ms for a test.
+    Add a timeout value to this test to increase the timeout, if this is a long-running test.
+
+Test Suites: 1 failed, 3 passed, 4 total
+Tests:       1 failed, 20 passed, 21 total

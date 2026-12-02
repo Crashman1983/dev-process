@@ -4779,14 +4779,16 @@ _TREES = (("one", {"a.txt": "a\n"}),
 
 def _aborting(render, tmp_path, monkeypatch, *, sh, n=2, retry=None, red_ids=None, seen=False, gates=None,
               load=(0.0, 0.0, 0.0), via_run=False, preflight=None, conflicts=(), on_build=None,
-              test_workers=None):
+              test_workers=None, run_load=None, wait_load=None, timeout_signatures=None):
     """b1..bn judged on real trees — main, one = [b1], both = [b1, b2], three — with a suite
     that answers `sh(subset, cmd, nth)`: green, red, undefined, abort or a command of its own,
     run by the real `_sh` (the preflight `preflight` too). The passengers in `conflicts` never
     merge. `on_build(subset)` runs before each build (a disk a rebuild frees, v2.98). The load
     is `load` on the host's CPUs; the wait's clock and sleep are fake. `via_run`: through `run()`, with `plan` answering the candidates. Returns a
     namespace: the rounds, the `_sh` calls, the log, rc, the EnvironmentRed raised, the
-    `blocked` reports, the phases and what went to stderr."""
+    `blocked` reports, the phases and what went to stderr.
+    v2.119 T: `run_load(subset, nth)` is the load the run's watch samples (4 CPUs), `wait_load(clock)`
+    the load a wait for it reads; `certs` collects what `_certify_merge` was asked to record."""
     import io
     from types import SimpleNamespace
     out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
@@ -4822,7 +4824,21 @@ def _aborting(render, tmp_path, monkeypatch, *, sh, n=2, retry=None, red_ids=Non
     clock = [0.0]
     monkeypatch.setattr(train, "_abort_clock", lambda: clock[0])
     monkeypatch.setattr(train, "_abort_sleep", lambda s: clock.__setitem__(0, clock[0] + s))
-    monkeypatch.setattr(train.os, "getloadavg", lambda: load, raising=False)
+    if wait_load is not None:
+        monkeypatch.setattr(train.os, "getloadavg", lambda: (wait_load(clock[0]), 0.0, 0.0), raising=False)
+    else:
+        monkeypatch.setattr(train.os, "getloadavg", lambda: load, raising=False)
+    if run_load is not None or wait_load is not None:
+        monkeypatch.setattr(train.os, "sched_getaffinity", lambda pid: {0, 1, 2, 3}, raising=False)
+    if run_load is not None:
+        monkeypatch.setattr(train, "_load_sample", lambda: run_load(tuple(current), len(calls)))
+    certs: list[dict] = []
+    real_certify = train._certify_merge
+
+    def certify(*a, **kw):
+        certs.append(kw)
+        return real_certify(*a, **kw)
+    monkeypatch.setattr(train, "_certify_merge", certify)
     monkeypatch.setattr(train, "build_train", build)
     gate = iter(gates) if gates is not None else None
     monkeypatch.setattr(train, "_run_gates", lambda *a, **k: next(gate, True) if gate else True)
@@ -4841,12 +4857,13 @@ def _aborting(render, tmp_path, monkeypatch, *, sh, n=2, retry=None, red_ids=Non
         if via_run:
             monkeypatch.setattr(train, "plan", lambda root, **kw: p)
             rc = train.run(out, suite="s", deploy=None, push=False, min_candidates=1, max_wait_hours=0,
-                           force=True, keep_branches=True, dry_run=False, retry=retry, red_ids=red_ids)
+                           force=True, keep_branches=True, dry_run=False, retry=retry, red_ids=red_ids,
+                           test_workers=test_workers, timeout_signatures=timeout_signatures)
         else:
             rc = train._run_batch(out, "main", p, list(branches), "x", tmp_path / "t.log", suite="s",
                                   deploy=None, push=False, keep_branches=True, retry=retry, measure=measure,
                                   red_ids=red_ids, phases=phases, preflight=preflight,
-                                  test_workers=test_workers)
+                                  test_workers=test_workers, timeout_signatures=timeout_signatures)
     except SystemExit:
         rc = None  # the stub train/x cannot be fast-forwarded: the judging is done
     except train.EnvironmentRed as exc:
@@ -4861,7 +4878,7 @@ def _aborting(render, tmp_path, monkeypatch, *, sh, n=2, retry=None, red_ids=Non
     else:
         log = (tmp_path / "t.log").read_text() if (tmp_path / "t.log").exists() else ""
     return SimpleNamespace(train=train, out=out, measure=measure, calls=calls, log=log, rc=rc, raised=raised,
-                           written=written, phases=phases, err=err.getvalue())
+                           written=written, phases=phases, err=err.getvalue(), certs=certs)
 
 
 def _oom_host(tmp_path, monkeypatch):
@@ -5669,6 +5686,16 @@ def test_train_phases_counts_lane_held_apart_from_the_preflight(render, tmp_path
     out = _train_phases(render, tmp_path, rows)
     assert ("0/4 runs ended red, 1 stopped by the preflight (the host, not a passenger), "
             "2 held at the lane full (another run held it), nobody blamed") in out, out
+
+
+def test_train_phases_counts_load_stops_apart_from_the_preflight(render, tmp_path):
+    """v2.119 T (#501, T7): `load-stop` is neither the preflight nor a suite abort."""
+    def row(red_path):
+        return {"result": "environment", "rounds": [{"red_path": red_path, "runs": {}}]}
+    rows = [row("load-stop"), row("environment"), row("load-stop"), {"result": "green", "rounds": []}]
+    out = _train_phases(render, tmp_path, rows)
+    assert ("0/4 runs ended red, 1 stopped by the preflight (the host, not a passenger), "
+            "2 stopped for host load, nobody blamed") in out, out
 
 
 # --- #448: only a real give-up writes `lane-busy`, and only the train's lane directory counts --

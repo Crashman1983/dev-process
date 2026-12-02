@@ -436,8 +436,9 @@ def merge_certificate_evidence(root: Path, cfg: dict) -> str | None:
 
 
 def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
-        owed: list[str] | None = None, tree: str | None = None) -> int:
-    """`owed`, when given, receives the stacks this branch push left to the gate host."""
+        owed: list[str] | None = None, tree: str | None = None, hits: list[str] | None = None) -> int:
+    """`owed`, when given, receives the stacks this branch push left to the gate host;
+    `hits`, when given, the kind of the certificate that spared the run (no test ran)."""
     import lane  # noqa: PLC0415 — fcntl only where tests run
 
     # P4.1 (v2.105 M3): check local certificate before running stack preflights — a merge
@@ -459,6 +460,8 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
                 hit = certificate.find(root, ("merge",), {"merge": wanted}, tree=tree)
     if hit:
         print(f"test_select: {certificate.describe(hit)} — no tests run")
+        if hits is not None:
+            hits.append(hit.get("kind", "certificate"))
         return 0
     if klass == "merge":
         for stack in (s for s in cfg["stacks"] if s.get("preflight")):

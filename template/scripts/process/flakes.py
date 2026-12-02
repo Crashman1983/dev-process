@@ -295,13 +295,15 @@ def ledger(root: Path) -> list[dict]:
 
 def flaky_findings(root: Path, now: float | None = None) -> list[dict]:
     """Tower findings (`flaky`, high): a test id healed FLAKY_HITS times within
-    FLAKY_DAYS days. A heal in a lane's busy window is recorded, never counted."""
+    FLAKY_DAYS days. A heal in a lane's busy window or after a load wait (v2.119) is
+    recorded, never counted. Also `environment-load` (`load_findings`)."""
     now = time.time() if now is None else now
     since = now - FLAKY_DAYS * 86400
     hits: dict[str, int] = {}
-    for e in ledger(root):
+    entries = ledger(root)
+    for e in entries:
         tid = e.get("id")
-        if e.get("event") != "healed" or not isinstance(tid, str) or e.get("busy_window"):
+        if e.get("event") != "healed" or not isinstance(tid, str) or e.get("busy_window") or e.get("load"):
             continue
         t = e.get("t")
         if isinstance(t, (int, float)) and t >= since:
@@ -310,7 +312,7 @@ def flaky_findings(root: Path, now: float | None = None) -> list[dict]:
              "what": f"{tid} healed {n} times in {FLAKY_DAYS} days",
              "because": "a flaky test is a defect — fix or quarantine it today "
                         "(testing.md, Suite discipline; the ledger is process-flakes.jsonl)"}
-            for tid, n in sorted(hits.items()) if n >= FLAKY_HITS]
+            for tid, n in sorted(hits.items()) if n >= FLAKY_HITS] + load_findings(root, now, entries)
 
 
 # --- the environment's causes (one owner: train's `abort_cause` reads them here) ----------
@@ -1098,3 +1100,309 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
     log, log_error = certificate.store_log(root, attempt, first.text) if certify else (None, None)
     return RunResult("green", "healed", tuple(plan.retried), log, log_error, complete=complete,
                      busy=any(busy.values()), before_suffix=suffix0)
+
+
+# --- a timeout under host load is the environment (v2.119 T, #501) -----------------------
+# The scan reads the runner's own failure sections; noise outside them never counts. It
+# decides only that the train waits and spends one quiet re-run: every green still needs
+# a real green run (docs/process/train.md, "Load").
+
+LOAD_LOADED = 1.0    # peak load per CPU over a red stage: the host was loaded
+LOAD_AGAIN = 2.0     # a quiet re-run at or above this measured nothing (another job ran beside it)
+LOAD_SAMPLE_S = 10.0
+LOAD_STOPS = 2       # consecutive load-stops per passenger SHA before the backstop measures anyway
+RECORD_LINES = 2000  # a record longer than this is cut short: the scan is unparsed
+SCAN_RECORDS = 5000
+SCAN_LINE_CHARS = 2000
+SIGNATURES_MAX = 20
+SIGNATURE_CHARS = 200
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+# the runners' own texts: the train's fixed regexes (a project adds literal text only, A4)
+DEFAULT_TIMEOUT_SIGNATURES = tuple(re.compile(p) for p in (
+    r"Failed: Timeout \(?>",              # pytest-timeout, signal method
+    r"Test timed out in \d+ms",           # vitest
+    r"Hook timed out in \d+ms",           # vitest
+    r"Exceeded timeout of \d+ ms",        # jest (hypothesis, R4)
+    r"Test timeout of \d+ms exceeded",    # Playwright (hypothesis, R4)
+    r"Timeout \d+ms exceeded",            # Playwright (hypothesis, R4)
+))
+THREAD_BANNER = re.compile(r"^\+{5,} Timeout \+{5,}$")  # pytest-timeout, thread method: os._exit
+
+
+class Runner(NamedTuple):
+    name: str
+    start: re.Pattern
+    end: re.Pattern
+    header: re.Pattern
+    count: re.Pattern | None   # a count line anywhere in the stream; its numbers add up
+    section_count: bool = False  # the section header's own number is the count (vitest)
+
+
+RUNNERS = (
+    Runner("pytest", re.compile(r"^=+ (?:FAILURES|ERRORS) =+$"), re.compile(r"^={3,} .+ ={3,}$"),
+           re.compile(r"^_+ (.+?) _+$"), re.compile(r"^=+ (?=.*\d+ (?:failed|errors?)\b)(?=.* in [\d.]+s).* =+$")),
+    Runner("vitest", re.compile(r"^⎯+ Failed (?:Tests|Suites) (\d+) ⎯+$"), re.compile(r"^ Test Files "),
+           re.compile(r"^ FAIL  (?:\|\S+\| )?\S"), None, section_count=True),
+    Runner("jest", re.compile(r"^Summary of all failing tests"), re.compile(r"^Test Suites:"),
+           re.compile(r"^  ● "), re.compile(r"^Tests:\s+(\d+) failed")),
+    Runner("playwright", re.compile(r"^\s+1\) \["), re.compile(r"^\s+\d+ failed$"),
+           re.compile(r"^\s+\d+\) \[.+\] › "), re.compile(r"^\s+(\d+) failed$")),
+)
+_PYTEST_COUNTS = re.compile(r"(\d+) (?:failed|errors?)\b")
+
+
+class ScanResult(NamedTuple):
+    records: int        # failures: one per header, a group of headers sharing a body counts each
+    timeouts: int       # failures whose record carries a timeout signature
+    mix: int            # failures of complete records without a signature
+    signatures: int     # signature lines inside the sections
+    parsed: bool        # records read whole, their count is the runner's count
+    banner: bool        # the thread method's banner: the process ended, no failure list
+    first_other: str | None  # the first header of a complete non-timeout record
+    why: str            # why not parsed ("" when parsed)
+
+
+class TimeoutScan:
+    """Fed line by line (`feed`), the failure records of a red run: `result()`.
+    `signatures`: the project's literal texts, added to DEFAULT_TIMEOUT_SIGNATURES."""
+
+    def __init__(self, signatures=()) -> None:
+        self.literal = tuple(s for s in signatures if isinstance(s, str) and s)
+        self.runner: Runner | None = None   # the section being read
+        self.headers: list[str] = []        # the open record's header group
+        self.body = 0                        # its body lines
+        self.timeout = False
+        self.records = self.timeouts = self.mix = self.signatures = 0
+        self.groups = 0
+        self.headers_in: dict[str, int] = {}
+        self.counts: dict[str, int] = {}
+        self.cut = ""
+        self.banner = False
+        self.first_other: str | None = None
+
+    def _signature(self, line: str) -> bool:
+        return any(p.search(line) for p in DEFAULT_TIMEOUT_SIGNATURES) or any(s in line for s in self.literal)
+
+    def _close(self) -> None:
+        if not self.headers:
+            return
+        n = len(self.headers)
+        self.records += n
+        self.groups += 1
+        if self.timeout:
+            self.timeouts += n
+        else:
+            self.mix += n
+            if self.first_other is None:
+                self.first_other = self.headers[0].strip()
+        self.headers, self.body, self.timeout = [], 0, False
+
+    def _open(self, runner: Runner, line: str) -> None:
+        self.runner = runner
+        if runner.section_count:
+            m = runner.start.match(line)
+            self.counts[runner.name] = self.counts.get(runner.name, 0) + int(m.group(1))
+        if runner.header.match(line):  # Playwright: the first record's header opens the section
+            self.headers.append(line)
+            self.headers_in[runner.name] = self.headers_in.get(runner.name, 0) + 1
+
+    def feed(self, line: str) -> None:
+        line = _ANSI.sub("", line.rstrip("\r\n"))[:SCAN_LINE_CHARS]
+        if THREAD_BANNER.match(line):
+            self.banner = True
+        for r in RUNNERS:
+            if r.count is not None and r.count.search(line):
+                nums = _PYTEST_COUNTS.findall(line) if r.name == "pytest" else [r.count.search(line).group(1)]
+                self.counts[r.name] = self.counts.get(r.name, 0) + sum(int(x) for x in nums)
+        runner = self.runner
+        if runner is not None:
+            other = next((r for r in RUNNERS if r.start.match(line)), None)
+            if runner.end.match(line) or other is not None:
+                self._close()
+                self.runner = None
+                if other is not None:
+                    self._open(other, line)
+                return
+            if runner.header.match(line):
+                if self.body:
+                    self._close()
+                self.headers.append(line)
+                self.headers_in[runner.name] = self.headers_in.get(runner.name, 0) + 1
+                return
+            if not self.headers:
+                return
+            self.body += 1
+            if self.body > RECORD_LINES:
+                self.cut = self.cut or f"a record of more than {RECORD_LINES} lines"
+            if self._signature(line):
+                self.signatures += 1
+                self.timeout = True
+            return
+        r = next((r for r in RUNNERS if r.start.match(line)), None)
+        if r is not None:
+            self._open(r, line)
+
+    def result(self) -> ScanResult:
+        why = self.cut
+        if self.runner is not None:
+            why = why or "the output ended inside a failure section"
+            if self.headers:  # the open record is cut short: never a mix
+                n = len(self.headers)
+                self.records += n
+                if self.timeout:
+                    self.timeouts += n
+        if self.banner:
+            why = why or "the thread method's banner: the process ended without a failure list"
+        if not why and self.records == 0:
+            why = "no failure record"
+        if not why and self.groups > SCAN_RECORDS:
+            why = f"more than {SCAN_RECORDS} records"
+        if not why:
+            for name, n in self.headers_in.items():
+                if name in self.counts and self.counts[name] != n:
+                    why = f"{n} {name} failure records, the runner counts {self.counts[name]}"
+                    break
+        mix = self.mix if not self.cut else 0  # a cut-short scan is unparsed, never a mix
+        return ScanResult(self.records, self.timeouts, mix, self.signatures, not why, self.banner,
+                          self.first_other if mix else None, why)
+
+
+class LoadVerdict(NamedTuple):
+    load: bool
+    known: bool          # row 6: every failure parsed and a timeout
+    why: str
+    peak: float | None   # per CPU, the highest red stage's peak
+    mean: float | None   # per CPU, over the run's samples
+    cpus: int | None
+    stages: tuple = ()
+
+
+def _peak(samples: list, t0: float, t1: float) -> float | None:
+    inside = [v for t, v in samples if t0 - LOAD_SAMPLE_S <= t <= t1 + LOAD_SAMPLE_S]
+    if not inside:
+        before = [(t, v) for t, v in samples if t < t0]
+        after = [(t, v) for t, v in samples if t > t1]
+        inside = [v for _t, v in ([max(before)] if before else []) + ([min(after)] if after else [])]
+    return max(inside) if inside else None
+
+
+def classify_load(scan: ScanResult, samples: list, cpus: int | None, red_windows: list, remote_times: list,
+                  killed_by_timeout: bool, *, loaded: float, marked: bool = True) -> LoadVerdict:
+    """Is a suite-red run the host's load (the plan's rows 1–7, first that applies)?
+    `samples`: `(time, one-minute load)`; `red_windows`: `(stage, start, end)` of every red
+    stage (the whole run as one window without fresh markers, `marked` False);
+    `remote_times`: when a `lane: remote` line arrived; `loaded`: LOAD_LOADED, or
+    LOAD_AGAIN for a quiet re-run."""
+    samples = [(float(t), float(v)) for t, v in samples]
+    if not samples or not cpus:
+        return LoadVerdict(False, False, "load unknown", None, None, cpus)
+    mean = sum(v for _t, v in samples) / len(samples) / cpus
+    whole = max(v for _t, v in samples) / cpus
+
+    def no(why: str, peak: float | None = whole) -> LoadVerdict:
+        return LoadVerdict(False, False, why, peak, mean, cpus)
+    if scan.mix:
+        return no(f"{scan.mix} of {scan.records} failures are not timeouts (first: {scan.first_other})")
+    if not scan.signatures and not scan.banner and not killed_by_timeout:
+        return no("no timeout in the failures")
+    if remote_times and not marked:
+        return no("a stage ran on a remote lane — its host's load is not measured")
+    for name, t0, t1 in red_windows:
+        if any(t0 <= t < t1 + 1.0 for t in remote_times):
+            return no(f"stage {name} ran on a remote lane — its host's load is not measured")
+    peaks = []
+    for name, t0, t1 in red_windows:
+        p = _peak(samples, t0, t1)
+        if p is None or p / cpus < loaded:
+            return no(f"stage {name} peak {(p or 0) / cpus:.1f}/CPU (under {loaded:g})", (p or 0) / cpus)
+        peaks.append(p / cpus)
+    peak = max(peaks) if peaks else whole
+    stages = tuple(name for name, _a, _b in red_windows)
+    if scan.parsed and scan.records == scan.timeouts and not killed_by_timeout:
+        return LoadVerdict(True, True, f"{scan.timeouts} of {scan.records} failures are timeouts",
+                           peak, mean, cpus, stages)
+    why = ("killed at the suite timeout" if killed_by_timeout else
+           "the thread method's banner" if scan.banner else scan.why or "the failures are not all read")
+    return LoadVerdict(True, False, f"red set unknown: {why}", peak, mean, cpus, stages)
+
+
+def load_line(v: LoadVerdict) -> str:
+    if not v.load:
+        return f"load: not the environment — {v.why}"
+    return f"environment: load (peak {v.peak:.1f}/CPU, mean {v.mean:.1f}/CPU; {v.why})"
+
+
+def load_stops(root: Path, sha: str) -> int:
+    """The `load-stop`s in a row for a passenger SHA: the train's load lines naming it,
+    newest first, counted until one with another outcome. A train counts once, by its
+    last line: its own `measured-red` before a stop never resets the count."""
+    n = 0
+    trains: set = set()
+    for e in reversed(ledger(root)):
+        if e.get("event") != "environment" or e.get("cause") != "load" or e.get("run") != "train":
+            continue
+        shas = e.get("shas")
+        if not isinstance(shas, list) or sha not in shas:
+            continue
+        stamp = e.get("stamp")
+        if isinstance(stamp, str) and stamp:
+            if stamp in trains:
+                continue
+            trains.add(stamp)
+        if e.get("outcome") != "stopped":
+            break
+        n += 1
+    return n
+
+
+LOAD_FINDING_S = 86400
+
+
+def load_findings(root: Path, now: float | None = None, entries: list[dict] | None = None) -> list[dict]:
+    """`environment-load`: the newest train load line within 24 h — medium when the train
+    stopped, low when it merged or measured a real red."""
+    now = time.time() if now is None else now
+    lines = [e for e in (ledger(root) if entries is None else entries)
+             if e.get("event") == "environment" and e.get("cause") == "load"
+             and isinstance(e.get("t"), (int, float)) and now - LOAD_FINDING_S <= e["t"] <= now + 60]
+    if not lines:
+        return []
+    e = max(lines, key=lambda x: x["t"])
+    peak, mean = e.get("peak"), e.get("mean")
+    load = (f"peak {peak:.1f}/CPU, mean {mean:.1f}/CPU" if isinstance(peak, (int, float))
+            and isinstance(mean, (int, float)) else "load unknown")
+    return [{"kind": "environment-load", "severity": "medium" if e.get("outcome") == "stopped" else "low",
+             "what": f"train {e.get('stamp') or '?'}: {e.get('outcome') or '?'} under host load ({load}); "
+                     f"{len(lines)} load line(s) in 24 h",
+             "because": "timeouts under host load are the environment — free the host, or route the heavy "
+                        "stages to a remote lane (train.md, Load)"}]
+
+
+def scan_text(text: str, signatures=()) -> ScanResult:
+    scan = TimeoutScan(signatures)
+    for line in text.splitlines():
+        scan.feed(line)
+    return scan.result()
+
+
+def main(argv: list[str]) -> int:
+    import argparse  # noqa: PLC0415
+    ap = argparse.ArgumentParser(prog="flakes.py")
+    sub = ap.add_subparsers(dest="command", required=True)
+    t = sub.add_parser("timeouts", help="what the train reads from a red run's output")
+    t.add_argument("file", help="the captured output, or - for stdin")
+    t.add_argument("--signature", action="append", default=[], help="a literal timeout text (as timeout_signatures)")
+    a = ap.parse_args(argv)
+    text = sys.stdin.read() if a.file == "-" else Path(a.file).read_text(encoding="utf-8", errors="replace")
+    r = scan_text(text, a.signature)
+    print(f"records: {r.records}")
+    print(f"timeouts: {r.timeouts} of {r.records}")
+    print(f"signatures: {r.signatures}" + (" (+ the thread banner)" if r.banner else ""))
+    print(f"parsed: {'yes' if r.parsed else 'no — ' + r.why}")
+    if r.first_other:
+        print(f"first non-timeout: {r.first_other}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
