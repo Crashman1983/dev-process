@@ -755,7 +755,7 @@ class N {
   get childNodes() { return this.children; }
   set textContent(v) { this._t = String(v); this.children = []; }
   get textContent() { return this._t + this.children.map(c => c.textContent).join(" "); }
-  focus() {} setSelectionRange() {}
+  focus() {} setSelectionRange() {} addEventListener() {} setAttribute(k, v) { this[k] = String(v); } removeAttribute(k) { delete this[k]; }
 }
 const ids = new Map();
 const listeners = {};
@@ -763,6 +763,7 @@ globalThis.document = {
   getElementById(id) { if (!ids.has(id)) ids.set(id, new N("div")); return ids.get(id); },
   createElement(t) { return new N(t); },
   querySelectorAll() { return []; },
+  querySelector(s) { const k = "qs:" + s; if (!ids.has(k)) ids.set(k, new N("div")); return ids.get(k); },
   activeElement: null, visibilityState: "visible",
   addEventListener(e, f) { listeners[e] = f; },
 };
