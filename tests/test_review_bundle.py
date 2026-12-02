@@ -2726,7 +2726,7 @@ def test_bundle_without_base_says_so(render, tmp_path):
     out = _visual_repo(render, tmp_path)
     t = _run(out, "--base", "no-such-ref", "--plan", "panel").stdout
     assert "no base ref: the screenshots that owe a usability verdict cannot be listed" in t
-    assert "`SCREEN " not in t
+    assert "`SCREEN p-375-light @" not in t  # the checklist text names the grammar; no per-pair prompt
 
 
 def test_bundle_warns_after_older_than_last_ui_commit(render, tmp_path):
