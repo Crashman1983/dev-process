@@ -4135,7 +4135,7 @@ def check(root: Path) -> tuple[list[str], list[str]]:
 
     # DoD D8 (#495): a push that changes UI carries a fresh before/after pair, or says
     # `ui-check: n/a — <reason>`; ui_evidence owns the rule and reads git trees, except
-    # `areas.ui`, which also comes from this checkout's and the main checkout's config
+    # `areas.ui`, which also comes from this checkout's work-tree config
     phases.enter("ui_evidence")
     if base_error is None:
         try:

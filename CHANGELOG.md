@@ -28,7 +28,7 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 *UI evidence (#495)*
 
 - [required] **D8 is a gate** (`review-gate`, new owner `scripts/process/ui_evidence.py`).
-  - It arms when the pushed range touches a UI path. UI paths are the design-contract `paths` plus `areas.ui` in `docs/process/testing.local.json`, read as a union: the base and tip trees, and this checkout's file; in a linked worktree (the train's staging run, a worker's worktree), D8 also reads the main checkout's untracked `testing.local.json`. So an untracked file arms the gate there too. A union only arms more, never less.
+  - It arms when the pushed range touches a UI path. UI paths are the design-contract `paths` plus `areas.ui` in `docs/process/testing.local.json`, read as a union of the base and tip trees and this checkout's file, as `ui-check` reads them in that checkout. A union only arms more, never less. The train and linked worktrees see only a committed file: a file this checkout has but the tip does not carry arms the gate here, with a note to commit it.
   - On the merge push, including `finish.py` and the train's staging run, it blocks a UI change that lacks a fresh before/after pair, or a fresh `ui-check: n/a — <reason>` line.
     - A fresh pair has an after image that is not in the base tree, is a well-formed image, and is not a known void state.
     - Each carried plan owes its own pair or its own `n/a`.
@@ -104,7 +104,7 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
    - A15. Optional: a project that wants the old cross-model floor sets `review_evidence.cross_model_from_tier` in `docs/process/model-policy.local.json`. Check: `grep -n cross_model_from_tier docs/process/model-policy.local.json` shows the value the project wants, or nothing.
 - **B. Every project (also coming from v2.117).**
    - B1. Required only if `docs/process/commands/steward.local.md` still exists: do A2. Check: `test ! -e docs/process/commands/steward.local.md` succeeds and `python3 scripts/process/check_overlays.py` is green.
-   - B2. Required. **Declare the UI.** Without it the D8 gate stays off and says so. `docs/process/testing.local.json` carries `areas.ui` with the globs of your screens, or `"ui": []` when the repository has none, or a design contract with `paths`. Check: `uv run scripts/process/ui_evidence.py check` prints `D8: armed (N globs)` or `D8: no UI in this repository`, never `D8 unarmed`.
+   - B2. Required. **Declare the UI.** Without it the D8 gate stays off and says so. `docs/process/testing.local.json` carries `areas.ui` with the globs of your screens, or `"ui": []` when the repository has none, or a design contract with `paths`. Commit the file: the merge train and linked worktrees see only a committed one. Check: `git ls-files --error-unmatch docs/process/testing.local.json` succeeds, and `uv run scripts/process/ui_evidence.py check` prints `D8: armed (N globs)` or `D8: no UI in this repository`, never `D8 unarmed`.
    - B3. Required. **Open UI branches.** Before merging each open UI branch, once it contains the update, add the before/after pair on it, under `.process-work/reviews/<slug or branch-leaf>/`. Where nothing visible changed, write `ui-check: n/a — <reason>` into its plan, or into a commit message when there is no plan. Check: on each such branch, `uv run scripts/process/ui_evidence.py check` exits 0 and prints `D8: armed (N globs)` or `D8: no UI in this repository`.
    - B4. Required only for a project with a remote lane (a lane with `host`). Put everything the run needs from the host's login profile (a toolchain `PATH`, a cache dir) into the lane's `host_env`, commit `docs/process/testing.local.json`, then run `python3 scripts/process/lane.py doctor --lane <name>`. Check: doctor exits 0, prints `· fingerprint … cached` and no `✗` line. A project without a remote lane has nothing to do here: its keys and certificates are unchanged.
    - B5. Required only for a project with a remote lane whose commands name a path outside the checkout (a tool under `/opt` or `/srv`, a host cache). List its prefix in `host_paths`, or write it relative or under `$PROCESS_LANE_OUT`. Check: `python3 scripts/process/lane.py run --lane <name> -- <your command>` does not exit 2 with "outside the checkout".
@@ -114,7 +114,7 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
    - B9. Recommended: restart a running `tower_ui.py`. Check: `curl -s <tower URL>/api/state` contains the key `"screens"`.
 
 **Residuals.**
-- In a linked worktree of a submodule or of a `--separate-git-dir` repository, D8 does not find the main checkout, so an untracked `testing.local.json` there does not arm it: in those layouts the file must be tracked.
+- An uncommitted `testing.local.json` arms D8 only in the checkout that has it; linked worktrees and the merge train do not see it, so B2 requires it committed.
 - Codex is not measured (its credit is used up). It gets no image attachment; a follow-up measures it with `tools/seed_visual_review.py`.
 - Screenshots are readable by anyone on the LAN (an owner decision). Only listed pair blobs are served, and `--auth-all` still gates them.
 - Visibility is PNG-only. JPEG/WebP/GIF pairs are always shown, as "not measured". The threshold is calibrated on one downstream pair plus synthetic tests.

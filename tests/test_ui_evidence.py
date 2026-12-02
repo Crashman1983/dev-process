@@ -727,11 +727,14 @@ def test_merge_push_reads_the_work_tree_config_too(project, tracked):
     assert "D8 (this push)" in r.stdout and "unarmed" not in r.stdout and "note only" not in r.stdout, r.stdout
     c = _check(project)  # D8 alone (the fixture's archived plan also reds the review gate)
     assert c.returncode == 1 and "FAILED: D8" in c.stdout, c.stdout
+    # round 4 fallback (owner): an uncommitted config arms D8 here, with a note to commit it
+    assert ("is not committed" in c.stdout) is (not tracked), c.stdout
 
 
-def test_train_staging_worktree_reads_the_main_checkouts_config(project, tmp_path):
-    """integration refute round 2, attack 1: the train runs the gates in a fresh linked
-    worktree, where an untracked config does not exist; D8 reads the main checkout's."""
+def test_train_staging_worktree_does_not_see_an_uncommitted_config(project, tmp_path):
+    """Pin of the named residual (round 4 fallback, owner decision; CHANGELOG residuals,
+    migration B2): D8 reads base, tip and the current work tree only, so the train's fresh
+    staging worktree does not see a config left uncommitted in the main checkout."""
     _untrack_config(project)
     _commit(project, "feat: button", **{"app/ui/button.tsx": "new\n"})
     stage = tmp_path / "stage"
@@ -739,17 +742,17 @@ def test_train_staging_worktree_reads_the_main_checkouts_config(project, tmp_pat
     assert not (stage / "docs/process/testing.local.json").exists()
     _git(stage, "merge", "-q", "--no-ff", "feature", "-m", "train: merge feature")
     r = _review_gate(stage, merge=True)
-    assert "without a fresh before/after pair" in r.stdout and "unarmed" not in r.stdout, r.stdout
-    assert r.returncode == 1 and "note only" not in r.stdout, r.stdout
+    assert "D8 unarmed" in r.stdout and "without a fresh before/after pair" not in r.stdout, r.stdout
 
 
-def test_worker_worktree_reads_the_main_checkouts_config(project, tmp_path):
+def test_worker_worktree_does_not_see_an_uncommitted_config(project, tmp_path):
+    """Pin of the same residual: a worker's linked worktree is unarmed."""
     _untrack_config(project)
     w = tmp_path / "w"
     _git(project, "worktree", "add", "-q", "-b", "w2", str(w), "main")
     _commit(w, "feat: button", **{"app/ui/button.tsx": "new\n"})
     r = _check(w)
-    assert r.returncode == 1 and "FAILED: D8" in r.stdout and "unarmed" not in r.stdout, r.stdout
+    assert r.returncode == 0 and "D8 unarmed" in r.stdout, r.stdout
 
 
 def test_broken_base_config_does_not_block_its_repair(project):
@@ -801,21 +804,28 @@ def test_repair_of_a_broken_main_config_passes_in_linked_worktrees(project, tmp_
     assert r.returncode == 0 and "cannot read what is UI" not in r.stdout, r.stdout
 
 
-@pytest.mark.parametrize("state", ["wider", "malformed", "wip"])
-def test_main_checkouts_tracked_config_never_blocks_a_linked_worktree(project, tmp_path, state):
-    """round 3 (neon 1): the main checkout's branch, staleness or WIP edit of a tracked
-    config never reaches a linked worktree's backend push."""
+@pytest.mark.parametrize("state", ["wider", "malformed", "wip", "staged", "untracked-malformed"])
+def test_the_main_checkout_is_never_read(project, tmp_path, state):
+    """round 4 fallback: whatever state the main checkout is in (another branch with a wider
+    or malformed config, a WIP edit, a staged or an untracked malformed file), a backend
+    push from a linked worktree passes — D8 reads only base, tip and its own work tree."""
     w = tmp_path / "w"
     _git(project, "worktree", "add", "-q", "-b", "backend", str(w), "origin/main")
     cfg = project / "docs/process/testing.local.json"
-    if state == "wip":
-        _git(project, "checkout", "-q", "main")
-        cfg.write_text("{wip")
-    else:
+    if state in ("wider", "malformed"):
         _git(project, "checkout", "-q", "-b", "exp", "main")
         _commit(project, **{"docs/process/testing.local.json":
                             json.dumps({"areas": {"ui": ["app/ui/**", "server/**"]}}) if state == "wider"
                             else "{broken"})
+    elif state == "untracked-malformed":
+        _untrack_config(project)
+        _git(w, "reset", "-q", "--hard", "origin/main")
+        cfg.write_text("{broken")
+    else:
+        _git(project, "checkout", "-q", "main")
+        cfg.write_text("{wip" if state == "wip" else json.dumps({"areas": {"ui": ["server/**"]}}))
+        if state == "staged":
+            _git(project, "add", "docs/process/testing.local.json")
     _commit(w, "fix: api", **{"server/api.py": "y\n"})
     r = _check(w)
     assert r.returncode == 0 and "FAILED" not in r.stdout, r.stdout
@@ -850,17 +860,18 @@ def test_base_equal_to_tip_with_a_malformed_head_is_a_finding(project):
     assert r.returncode == 1 and "cannot read what is UI" in r.stdout, r.stdout
 
 
-def test_a_bare_common_dir_has_no_main_checkout(project, tmp_path):
-    """round 3 (neon 3): a bare repository at `hub/.git` with linked worktrees has no main
-    work tree; its parent directory is no checkout."""
-    hub = tmp_path / "hub"
-    subprocess.run(["git", "clone", "-q", "--bare", str(tmp_path / "origin.git"), str(hub / ".git")],
-                   check=True, env=_env())
-    _git(hub / ".git", "worktree", "add", "-q", str(hub / "wt"), "main")
-    assert ue._main_checkout(hub / "wt") is None
-    w = tmp_path / "w"
-    _git(project, "worktree", "add", "-q", "-b", "w3", str(w), "origin/main")
-    assert ue._main_checkout(w) == project.resolve()  # the ordinary layout still finds it
+@pytest.mark.parametrize("ui", [["app/ui/**", 3], ["app/ui/**", ""], "app/ui/**"])
+def test_broken_base_keeps_each_usable_ui_glob(project, ui):
+    """round 4 (neon 1): a base `areas.ui` with one bad element, or a lone string, still
+    counts what is usable — a repair that clears `areas.ui` cannot carry a UI change."""
+    _commit(project, **{"docs/process/testing.local.json": json.dumps({"areas": {"ui": ui}})})
+    _git(project, "push", "-q", "origin", "feature:main")
+    _git(project, "fetch", "-q", "origin")
+    _git(project, "checkout", "-q", "-b", "clear", "origin/main")
+    _commit(project, "feat: button", **{"docs/process/testing.local.json": json.dumps({"areas": {"ui": []}}),
+                                        "app/ui/button.tsx": "new\n"})
+    r = _check(project)
+    assert r.returncode == 1 and "FAILED: D8 (this push)" in r.stdout, r.stdout
 
 
 def test_untracked_malformed_config_fails_closed(project):

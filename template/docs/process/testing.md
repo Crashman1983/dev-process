@@ -554,13 +554,12 @@ shadow mode until armed) and the D8 arm of `review` (`check_review.py` with
 `ui_evidence.py`), which is hard on the merge push as soon as UI is declared —
 a UI change without a fresh before/after pair or a `ui-check: n/a — <reason>`
 line blocks the merge (DoD D8). Both read the working tree's
-`testing.local.json` beside the committed one, so an untracked file arms them.
-In a linked worktree, D8 also reads the main checkout's untracked
-`testing.local.json` (the train's staging run and a worker's worktree have no
-copy of an untracked file); a tracked one comes from the commits. ui-check
-reads only the checkout it runs in. A submodule or a `--separate-git-dir`
-repository is not covered: there the file must be tracked. The union only arms
-more, a malformed file in any of them is a finding, and a base whose file
+`testing.local.json` beside the committed one (D8: the base and tip trees),
+so an uncommitted file arms them in the checkout that has it — and only there.
+D8 and the merge train see only a committed config: a linked worktree (the
+train's staging run, a worker's worktree) has no copy of an uncommitted file,
+so D8 notes "not committed" where it sees one. Commit the file. The union only
+arms more, a malformed file in any source is a finding, and a base whose file
 cannot be read does not block the branch that repairs it when the tip's file
 reads cleanly (a note says so).
 

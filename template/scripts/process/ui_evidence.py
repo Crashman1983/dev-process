@@ -14,10 +14,10 @@ named `before-<rest>` and `after-<rest>`. This module owns:
     CLI (`check`, `today`).
 
 The gate never decodes pixels: it checks presence, freshness and structure from the git
-trees, never the work tree. Only what counts as UI also reads work trees: `areas.ui` is
-the union of the base and tip trees, this checkout's `testing.local.json` and, in a linked
-worktree, the main checkout's (`ui_globs_at`). Decoding runs in the digest, the bundle and tower_ui's
-background job, and its verdicts are cached in the git directory. Python stdlib only.
+trees, never the work tree. Only what counts as UI also reads this checkout's work tree:
+`areas.ui` is the union of the base and tip trees and this checkout's `testing.local.json`
+(`ui_globs_at`); the main checkout is never read. Decoding runs in the digest, the bundle
+and tower_ui's background job, and its verdicts are cached in the git directory. Python stdlib only.
 
     ui_evidence.py check [--base REF]       D8 for this branch (exit 1 on a finding)
     ui_evidence.py today [--mark] [--url U] one line for the owner, at most once a day
@@ -746,42 +746,10 @@ def _strict_config(root: Path, tree: str | None) -> dict | None:
     return testing_config.parse(json.loads(raw.decode("utf-8")))
 
 
-def _main_checkout(root: Path) -> Path | None:
-    """The main work tree when `root` is a linked worktree (a train staging or a worker
-    worktree): the parent of the common git directory. None in the main checkout, for a
-    bare common directory, for a common directory not named `.git` (a submodule,
-    `--separate-git-dir`: there the file must be tracked), or when git cannot say."""
-    common = _git(root, "rev-parse", "--git-common-dir")
-    if common is None:
-        return None
-    path = Path(common.decode("utf-8", "surrogateescape").strip())
-    path = (path if path.is_absolute() else root / path).resolve()
-    if path.name != ".git" or not path.parent.is_dir():
-        return None
-    if (_git(root, "config", "--file", str(path / "config"), "--bool", "core.bare") or b"").strip() == b"true":
-        return None
-    main = path.parent
-    return None if main == root.resolve() else main
-
-
-def _untracked_in(main: Path) -> bool:
-    """`testing.local.json` exists in the main checkout and git does not track it there.
-    The location variables a hook sets would point git at the linked worktree: dropped."""
-    if not (main / CONFIG).exists():
-        return False
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")}
-    try:
-        r = subprocess.run(["git", "-C", str(main), "--no-optional-locks", "ls-files", "--error-unmatch",
-                            "--", CONFIG], capture_output=True, timeout=120, env=env)
-    except (OSError, subprocess.TimeoutExpired):
-        return True  # unknown: read it (a union only arms more)
-    return r.returncode != 0
-
-
 def _raw_ui(root: Path, tree: str) -> list[str] | None:
-    """`areas.ui` of a config at `tree` that is JSON but fails `parse()`: a list of
-    non-empty strings, else None."""
+    """`areas.ui` of a config at `tree` that is JSON but fails `parse()`: every usable
+    (non-empty string) element, a lone string as a one-item list; None when nothing
+    usable remains."""
     raw = _git(root, "show", f"{tree}:{CONFIG}")
     try:
         data = json.loads(raw.decode("utf-8")) if raw is not None else None
@@ -789,9 +757,22 @@ def _raw_ui(root: Path, tree: str) -> list[str] | None:
         return None
     areas = data.get("areas") if isinstance(data, dict) else None
     ui = areas.get("ui") if isinstance(areas, dict) else None
-    if isinstance(ui, list) and all(isinstance(g, str) and g.strip() for g in ui):
-        return ui
-    return None
+    items = [ui] if isinstance(ui, str) else ui if isinstance(ui, list) else []
+    usable = [g for g in items if isinstance(g, str) and g.strip()]
+    return usable or None
+
+
+def _uncommitted(root: Path, tip: str) -> bool:
+    """The work tree has `testing.local.json` but the tip tree does not carry it as it
+    stands (untracked, or an uncommitted edit)."""
+    path = root / CONFIG
+    if not path.is_file():
+        return False
+    blob = _git(root, "show", f"{tip}:{CONFIG}")
+    try:
+        return blob is None or blob != path.read_bytes()
+    except OSError:
+        return True
 
 
 def _tip_reads(root: Path, tip: str) -> bool:
@@ -807,24 +788,24 @@ def _tip_reads(root: Path, tip: str) -> bool:
 
 def ui_globs_at(root: Path, trees: list[str]) -> tuple[list[str], bool, list[str]]:
     """(the UI globs, whether UI was declared, notes): the union of `areas.ui` over the
-    work tree's `testing.local.json`, in a linked worktree (the train's staging, a
-    worker's) the main checkout's untracked one, and the trees — `trees` is `[base, tip]`
-    or `[tip]` — plus the design-contract `paths` of the trees. A union only arms more,
-    never less. A tracked file in the main checkout is not read: base, tip and this work
-    tree carry it, and that checkout's branch, age or WIP edits must not count.
-    Read strictly: a malformed file in a work tree or the tip raises (a finding, never
+    current work tree's `testing.local.json` and the trees — `trees` is `[base, tip]` or
+    `[tip]` — plus the design-contract `paths` of the trees, as ui-check reads them in this
+    checkout. A union only arms more, never less. The main checkout is never read (owner
+    fallback after integration round 4): a file the tip does not carry counts here, with a
+    note — linked worktrees and the merge train see only a committed one.
+    Read strictly: a malformed file in the work tree or the tip raises (a finding, never
     silence). A base (by position) that cannot be read is excused, with a note, only when
     the tip has the file and it reads cleanly — a branch that repairs main's config could
-    never merge otherwise; the base's raw `areas.ui` still counts when it is JSON."""
+    never merge otherwise; the base's usable raw `areas.ui` still counts when it is JSON."""
     import check_ui  # noqa: PLC0415 — check_ui imports check_review at its top
 
     globs: list[str] = []
     declared = False
     notes: list[str] = []
+    if trees and _uncommitted(root, trees[-1]):
+        notes.append(f"D8: {CONFIG} is not committed — linked worktrees and the merge train do not see it; "
+                     f"commit it")
     sources: list[tuple[Path, str | None, str, bool]] = [(root, None, "in the work tree", False)]
-    main = _main_checkout(root)
-    if main is not None and _untracked_in(main):
-        sources.append((main, None, "in the main checkout", False))
     sources += [(root, t, f"at {t}", i == 0 and len(trees) > 1) for i, t in enumerate(trees)]
     for where, tree, label, is_base in sources:
         try:
@@ -963,7 +944,7 @@ def _plan_tier(text: str) -> int:
 
 def d8_findings(root: Path, base: str, tip: str = "HEAD") -> tuple[list[str], list[str]]:
     """(findings, notes) of DoD D8 on the pushed range `base..tip`, read from git trees
-    (what counts as UI also from the work trees' config, see `ui_globs_at`).
+    (what counts as UI also from this work tree's config, see `ui_globs_at`).
     Each finding is a presence finding: the caller makes it hard on the merge push."""
     import check_review  # noqa: PLC0415
     import check_ui  # noqa: PLC0415
