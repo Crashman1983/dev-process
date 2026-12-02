@@ -1730,6 +1730,9 @@ def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeo
     child = {**flakes.clean_env({k: v for k, v in os.environ.items() if k != SUITE_ABORT_ENV}), **(env or {})}
     if abort is not None:
         child[SUITE_ABORT_ENV] = str(abort)
+    import testing_config  # noqa: PLC0415
+    # v2.118 #497: a remote lane inside caps its run before this timeout kills it
+    child = testing_config.export_suite_deadline(child, timeout)
     try:
         if disk_watch is not None:
             disk_watch.start()
