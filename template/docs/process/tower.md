@@ -498,7 +498,9 @@ is in RAM, low on disk: the user's unused temp copies ≥ 100 MB, untouched
 6 h; `tidy.py --tmp` lists them, `--tmp --yes` removes the provably unused)
 and `tmp-in-ram` (medium: the temp dir or a checkout of the project on a
 tmpfs) — and `flakes.py` — `flaky` (high: a test healed three times in 14
-days; testing.md, "Healing a red run") — and `lane.py` — `lane-cleanup`
+days; testing.md, "Healing a red run"; and `environment-load`: the newest
+train load line within 24 h, medium for a `load-stop`, low for a merge or a
+measured red — train.md, "Load") — and `lane.py` — `lane-cleanup`
 (from the local clean-up ledger only, no ssh, no cache: high when a leftover
 process of a remote run is still alive after a later run's kill, medium for a
 fresh leftover, low for owed clean-ups; testing.md, "Remote lanes"). Their
