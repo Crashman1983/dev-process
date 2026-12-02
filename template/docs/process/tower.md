@@ -578,7 +578,7 @@ HTML/CSS/JS, stdlib only.
   logs and controls; `--auth-all` gates the whole state. Absolute worktree
   and log paths never appear.
 - **Screens changed (v2.118):** every before/after pair whose pixels
-  changed (DoD D8), any tier. „In Arbeit“ comes first: the pairs on open
+  changed (DoD D8), any tier. "In progress" comes first: the pairs on open
   branch tips that are not on the integration ref yet. The merged pairs
   follow, by the day they were first seen and by story, for 7 days. A
   pair with no visible change is not shown.

@@ -388,5 +388,30 @@ def test_a_leftover_steward_overlay_is_named_not_silently_dropped(render, tmp_pa
     old.write_text("overlay-of: .claude/commands/tower.md\n\nproject steward rules\n")
     r = _run(out)
     assert r.returncode == 1 and "git mv" in r.stdout
+    # integration review (neon 1): a valid, stamped head is still not an overlay the
+    # template reads — one message (the move), no `--stamp` hint, no stamping, and the
+    # session rehydration does not inject it
+    co = _mod(out)
+    try:
+        sys.modules.pop("rehydrate", None)
+        import importlib
+        rh = importlib.import_module("rehydrate")
+        tower = (out / ".claude/commands/tower.md").read_text()
+        stamped = co.section_hash(co.sections(tower)["# /tower"])
+        valid = f'overlay-of: .claude/commands/tower.md\nextends: "# /tower" @{stamped}\n\nproject steward rules\n'
+        old.write_text(valid)
+        r = _run(out)
+        assert r.returncode == 1 and "git mv" in r.stdout and "--stamp" not in r.stdout, r.stdout
+        assert r.stdout.count("steward.local.md:") == 1, r.stdout
+        old.write_text(valid.replace(f"@{stamped}", "@new"))
+        s = _run(out, "--stamp", str(old))
+        assert s.returncode == 1 and "git mv" in s.stderr, s.stderr
+        assert "@new" in old.read_text()  # untouched
+        assert not [ov for _doc, ov in rh._overlay_pairs(out) if ov.endswith("steward.local.md")]
+        assert not [a for a in co.anchored(out) if a[0].endswith("steward.local.md")]
+    finally:
+        sys.path.remove(str(out / "scripts/process"))
+        sys.modules.pop("check_overlays", None)
+        sys.modules.pop("rehydrate", None)
     old.unlink()
     assert "steward.local.md" not in _run(out).stdout

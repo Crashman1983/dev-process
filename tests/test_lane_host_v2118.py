@@ -810,9 +810,12 @@ def test_cleanup_findings_reads_only_the_ledger_and_grades(tmp_path):
     (folder / "b.cleanup.json").write_text(json.dumps({**base, "leftovers": [{"pid": 1}]}))
     (folder / "c.cleanup.json").write_text(json.dumps({**base, "leftovers_alive": [{"pid": 1}], "owed": ["y"]}))
     got = mod.cleanup_findings(rig.proj)
-    assert [(f["what"], f["severity"]) for f in got] == [("lane a on h", "low"), ("lane b on h", "medium"),
-                                                        ("lane c on h", "high")]
-    assert all(f["kind"] == "lane-cleanup" and f["because"] for f in got) and not rig.calls()
+    assert [(f["what"], f["severity"]) for f in got] == [
+        ("lane a on h: 1 run clean-up(s) owed", "low"),
+        ("lane b on h: 1 leftover process(es) of a run survived its kill walk", "medium"),
+        ("lane c on h: 1 leftover process(es) still alive after a later run's kill", "high")]
+    assert [f["because"] for f in got] == [f"see `scripts/process/lane.py doctor --lane {x}`" for x in "abc"]
+    assert all(f["kind"] == "lane-cleanup" for f in got) and not rig.calls()
 
 
 def test_busy_report_keeps_leftovers(tmp_path, capsys):

@@ -24,6 +24,7 @@ Run `uv run scripts/process/dispatch.py autopilot --tidy` on a schedule or hook 
 3. Merge train: `uv run scripts/process/train.py plan`, then `train.py run --deploy "<deploy>" --push` (uses `merge_suite` from `testing.local.json`; pass no other `--suite` or its certificate won't match the push — use `--suite-differs-ok` only when a passenger changes `merge_suite`). Relay conflict/offender notes to the worker — never fix them yourself.
 4. Dispatch: start Ready issues (DoR, `docs/process/definition-of-ready-and-done.md`) with `uv run scripts/process/dispatch.py start --issue N --phase plan --tier T [--track <name>]` (`--track` required once `steering.tracks` is set; respect WIP limits and `plan_drift.py`; `--over-wip "<reason>"` needs an owner `DECISION`). Transition phases immediately on `planned`/`pushed` without making workers wait.
 5. Stay silent on empty monitoring ticks; report events concisely (departures, dropped offenders, failures, overlaps, owner decisions). In dialogue, engage freely as a partner.
+6. Screens: Where tower_ui.py is running (`modules.tower_ui`): each round, run `uv run scripts/process/ui_evidence.py today --mark --url <tower URL>`; send a non-empty line to the owner as it is (at most one a day; it says how many screens changed, merged and in progress, and links the tower).
 
 ## Issues
 
@@ -36,8 +37,6 @@ Host-local residue runs via `dispatch.py autopilot --tidy`. Once daily run `uv r
 ## Improvement loop — the process gets measurably better
 
 Daily: run `gate_modes.py sentinel` (commit/merge any relock immediately). Only where the optimization module is installed (`modules.optimization`): follow `docs/process/optimization.md` within `docs/process/optimization.local.json` — daily `optimize.py status` and `optimize.py check`; weekly: run `improvement-weekly.md` (ends with `NEWS.md` via `docs/process/news.md`); monthly: fresh session runs `improvement-monthly.md`. Use `process_kpis.py` (`flow`, `losses`, `nodes`, `outcomes`, `rounds`, `clusters`) and `.process-work/gate-triage.jsonl` to open records (`optimize.py new`), coordinate piloted trials, track spend, and adopt/roll back within `steward_may` (never lower floors or widen mandates yourself).
-
-Screens: on each round, run `uv run scripts/process/ui_evidence.py today --mark --url <tower URL>`; send a non-empty line to the owner as it is (at most one a day; it says how many screens changed, merged and in progress, and links the tower).
 
 ## Hosts
 

@@ -728,9 +728,12 @@ def mark_told(root: Path, when: str | None = None) -> None:
 
 # --- the D8 gate ---------------------------------------------------------------------
 
-def _strict_config(root: Path, tree: str) -> dict | None:
+def _strict_config(root: Path, tree: str | None) -> dict | None:
+    """The config at `tree` (None: the work tree), read strictly: malformed raises."""
     import testing_config  # noqa: PLC0415
 
+    if tree is None:
+        return testing_config.load(root)
     raw = _git(root, "show", f"{tree}:{CONFIG}")
     if raw is None:
         return None
@@ -738,20 +741,24 @@ def _strict_config(root: Path, tree: str) -> dict | None:
 
 
 def ui_globs_at(root: Path, trees: list[str]) -> tuple[list[str], bool]:
-    """(the UI globs, whether UI was declared) as the union over `trees`, read strictly:
-    a malformed `testing.local.json` raises (a finding, never silence)."""
+    """(the UI globs, whether UI was declared) as the union over the work tree's
+    `testing.local.json` and `trees`, read strictly: a malformed one raises (a finding,
+    never silence). The work tree counts as in `check_ui.ui_globs`, so a config kept out
+    of git arms D8 as it arms ui-check; the registries are read from `trees` only."""
     import check_ui  # noqa: PLC0415 — check_ui imports check_review at its top
 
     globs: list[str] = []
     declared = False
-    for t in trees:
+    for t in [None, *trees]:
         try:
             cfg = _strict_config(root, t)
         except ValueError as exc:  # json, ConfigError
-            raise ValueError(f"{CONFIG} at {t}: {exc}") from None
+            raise ValueError(f"{CONFIG} at {t or 'the work tree'}: {exc}") from None
         if cfg is not None and "ui" in cfg["areas"]:
             declared = True
             globs += cfg["areas"]["ui"]
+        if t is None:
+            continue
         for reg in check_ui.registries(root, ref=t):
             if reg["paths"]:
                 declared = True
@@ -870,7 +877,8 @@ def _plan_tier(text: str) -> int:
 
 
 def d8_findings(root: Path, base: str, tip: str = "HEAD") -> tuple[list[str], list[str]]:
-    """(findings, notes) of DoD D8 on the pushed range `base..tip`, read from git trees only.
+    """(findings, notes) of DoD D8 on the pushed range `base..tip`, read from git trees
+    (what counts as UI also from the work tree's config, see `ui_globs_at`).
     Each finding is a presence finding: the caller makes it hard on the merge push."""
     import check_review  # noqa: PLC0415
     import check_ui  # noqa: PLC0415

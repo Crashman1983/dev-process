@@ -1677,7 +1677,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         box.textContent = "";
         if (open.length) {
           const g = el("div", "shot-group wip");
-          g.appendChild(el("div", "shot-group-head", "In Arbeit (" + open.length + ")"));
+          g.appendChild(el("div", "shot-group-head", "In progress (" + open.length + ")"));
           shotStories(g, open, p => (p.branch || "?") + " · " + p.story);
           box.appendChild(g);
         }

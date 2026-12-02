@@ -223,6 +223,35 @@ def test_owner_questions_have_one_owner_and_keep_their_guardrails(render_ro):
     assert "A worker's decision partner" in _read(out, "scripts/process/dispatch.py")
 
 
+def test_screens_line_is_qualified_and_execute_names_d8(render_ro):
+    """v2.118 integration review: the steward runs `ui_evidence.py today` only where
+    tower_ui.py runs (off by default), on each wake (`## Loop`), the same in the command
+    and the skill; an execute worker learns D8 before the merge push, not from a note."""
+    out = render_ro({"project_name": "demo", "harness": "claude+antigravity",
+                     "harnesses": {"claude": True, "agents_md": True, "copilot": True}})
+    import importlib
+    sys.path.insert(0, str(out / "scripts/process"))
+    try:
+        sys.modules.pop("check_overlays", None)
+        co = importlib.import_module("check_overlays")
+        claude = _read(out, ".claude/commands/tower.md")
+        loop = co.sections(claude)["## Loop"]
+        assert "ui_evidence.py today --mark --url" in loop
+        assert "ui_evidence.py today" not in co.sections(claude)["## Improvement loop — the process gets measurably better"]
+    finally:
+        sys.path.remove(str(out / "scripts/process"))
+        sys.modules.pop("check_overlays", None)
+    qualifier = "Where tower_ui.py is running (`modules.tower_ui`):"
+    for rel in (".claude/commands/tower.md", ".agents/skills/tower/SKILL.md"):
+        text = " ".join(_read(out, rel).split())
+        assert f"{qualifier} each round, run `uv run scripts/process/ui_evidence.py today --mark --url <tower URL>`" \
+            in text, rel
+    for rel in (".claude/commands/execute.md", ".agents/skills/execute/SKILL.md"):
+        text = " ".join(_read(out, rel).split())
+        assert "D8" in text and "before/after pair" in text and "`ui-check: n/a — <reason>`" in text, rel
+        assert "merge push" in text, rel
+
+
 def test_failure_catalog_pointers_pass_doc_drift(render_ro):
     out = render_ro({"project_name": "demo", "modules": {"doc_drift_gate": True}})
     r = subprocess.run([sys.executable, str(out / "scripts/process/check_doc_drift.py"), str(out)],

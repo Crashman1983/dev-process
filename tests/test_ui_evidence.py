@@ -702,6 +702,26 @@ def test_trailer_outside_pushed_range_ignored(project):
     assert _check(project).returncode == 1  # the n/a lives on main already: not this push's
 
 
+@pytest.mark.parametrize("tracked", [False, True])
+def test_merge_push_reads_the_work_tree_config_too(project, tracked):
+    """integration refute 1: a `testing.local.json` kept out of git (`.git/info/exclude`)
+    still arms D8, as it arms ui-check — the same union of work tree and trees."""
+    if not tracked:
+        _git(project, "checkout", "-q", "main")
+        _git(project, "rm", "-q", "--cached", "docs/process/testing.local.json")
+        with (project / ".git/info/exclude").open("a") as f:
+            f.write("docs/process/testing.local.json\n")
+        _git(project, "commit", "-qm", "chore: keep the test config local")
+        _git(project, "push", "-q", "origin", "main")
+        _git(project, "checkout", "-q", "-B", "feature", "main")
+        assert "testing.local.json" not in _git(project, "ls-files", "docs/process")
+        assert (project / "docs/process/testing.local.json").is_file()
+    _commit(project, **{"app/ui/button.tsx": "new\n"})
+    r = _review_gate(project, merge=True)
+    assert r.returncode == 1, r.stdout
+    assert "D8 (this push)" in r.stdout and "unarmed" not in r.stdout, r.stdout
+
+
 def test_unknown_range_d8_not_silent(project):
     _git(project, "checkout", "-q", "--orphan", "stray")
     _commit(project, "feat: orphan", **{"app/ui/button.tsx": "new\n"})

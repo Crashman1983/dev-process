@@ -375,9 +375,11 @@ code. A project supplies data; the template owns the sequence:
   - **Foreign paths.** Every path token in the command — inside a word too
     (`json:/x`, `${A:-/x}`, `-I/x`, a quoted `"/x"` in `sh -c`) — and in the
     `env` values is checked: inside this checkout is refused (the host has
-    another one), outside it only `/usr /bin /sbin /lib* /etc /proc /sys`,
-    `/dev/null`, `/dev/std*`, `/dev/fd/*` and the lane's `host_paths`
-    prefixes pass; a relative `../` that leaves the checkout is refused. The
+    another one), outside it only what lies under
+    `/usr /bin /sbin /lib /lib32 /lib64 /etc /proc /sys` (whole path
+    components: `/libexec` is not under `/lib`), `/` itself, `/dev/null`,
+    `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/*` and the lane's
+    `host_paths` prefixes pass; a relative `../` that leaves the checkout is refused. The
     price: a path-shaped literal in inline code (`'/runs/'` in a
     `python -c`) is refused too — list a `host_paths` prefix or move the code
     into a script file. A path the host's shell assembles (`$HOME/x`,
@@ -546,8 +548,13 @@ shadow, "passed".
 
 The template's own gates are process gates — plans, reviews, records, specs —
 and run on every push; areas are for the project's checks of its product. One
-template gate reads an area: `ui-check` (`check_ui.py`) takes `areas.ui` as
-what counts as UI, beside the design-contract registries' `paths`.
+area feeds template gates: `areas.ui`, beside the design-contract registries'
+`paths`, is what counts as UI for both `ui-check` (`check_ui.py`, observing in
+shadow mode until armed) and the D8 arm of `review` (`check_review.py` with
+`ui_evidence.py`), which is hard on the merge push as soon as UI is declared —
+a UI change without a fresh before/after pair or a `ui-check: n/a — <reason>`
+line blocks the merge (DoD D8). Both read the working tree's
+`testing.local.json` too, so an untracked one arms them alike.
 
 ### Component-based UI hygiene & blast radius (opt-in)
 

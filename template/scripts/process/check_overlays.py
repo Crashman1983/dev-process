@@ -128,12 +128,18 @@ def section_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
+RETIRED = {"docs/process/commands/steward.local.md": "docs/process/commands/tower.local.md"}  # #484, v2.118
+
+
 def overlays(root: Path) -> list[Path]:
     """The project's overlays: `*.local.md` under docs/process/ that mean to name
     their template file (`overlay-of:` in any spelling — check_one says when it does
-    not parse); other local notes are not overlays. rehydrate.py lists these."""
+    not parse); other local notes are not overlays. rehydrate.py lists these. A
+    RETIRED name is none: nothing reads it, `retired()` names it."""
     found = []
     for p in sorted(root.glob(OVERLAY_GLOB)):
+        if p.relative_to(root).as_posix() in RETIRED:
+            continue
         try:
             if HEAD_INTENT.search(unfenced(p.read_text(encoding="utf-8"))):
                 found.append(p)
@@ -223,16 +229,14 @@ def check_one(root: Path, overlay: Path) -> list[str]:
     return problems
 
 
-RETIRED = {"docs/process/commands/steward.local.md": "docs/process/commands/tower.local.md"}  # #484, v2.118
-
-
-def retired(root: Path) -> list[str]:
+def retired(root: Path, only: set[str] | None = None) -> list[str]:
     """Overlay names the template no longer reads: the file still exists, nothing reads
-    it, so the project's rules in it are dropped without a word unless the gate says so."""
+    it, so the project's rules in it are dropped without a word unless the gate says so.
+    `only`: just these names (a refused `--stamp`)."""
     return [f"{old}: no longer read (the steward starts as /tower) — `git mv {old} {new}` and set its head to "
             f"`overlay-of: .claude/commands/tower.md` (an Antigravity-only project: "
             f"`.agents/skills/tower/SKILL.md`)"
-            for old, new in RETIRED.items() if (root / old).is_file()]
+            for old, new in RETIRED.items() if (root / old).is_file() and (only is None or old in only)]
 
 
 def check(root: Path) -> list[str]:
@@ -242,7 +246,11 @@ def check(root: Path) -> list[str]:
 def stamp(root: Path, overlay: Path) -> list[str]:
     """Writes the current hash into every anchor line — the record that someone
     checked the overlay against the sections as they read now. Only an overlay the
-    gate checks, whose lines all parse, is stamped."""
+    gate checks, whose lines all parse, is stamped. A RETIRED name never is: the move
+    comes first, or the stamp would bless a file nothing reads."""
+    gone = {old for old in RETIRED if (root / old).resolve() == overlay.resolve()}
+    if gone:
+        return retired(root, gone)
     if overlay.resolve() not in {p.resolve() for p in overlays(root)}:
         return [f"{overlay}: not an overlay the gate checks (docs/process/**/*.local.md with `overlay-of:`)"]
     problems = [p for p in check_one(root, overlay)

@@ -1129,7 +1129,7 @@ def test_page_screens_section_csp_and_loader(render, tmp_path):
     mod = _load_ui(out, "tower_ui_page_screens")
     assert mod._CSP_HTML.endswith("img-src blob:")
     page = mod._HTML_PAGE
-    assert 'id="screens-sec"' in page and "In Arbeit (" in page
+    assert 'id="screens-sec"' in page and "In progress (" in page
     assert "MAX_IMG_FETCHES = 2" in page and "MAX_IMG_TRIES = 3" in page
     assert "URL.revokeObjectURL" in page and "dropImages();" in page
     assert "/api/ui-image?id=" in page and "IntersectionObserver" in page

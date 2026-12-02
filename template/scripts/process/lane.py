@@ -1910,8 +1910,9 @@ def cleanup_findings(root: Path) -> list[dict]:
             sev, what = "low", f"{len(owed)} run clean-up(s) owed"
         else:
             continue
-        out.append({"kind": "lane-cleanup", "severity": sev, "what": f"lane {lane} on {host}",
-                    "because": f"{what} — see `scripts/process/lane.py doctor --lane {lane}`"})
+        # `what` carries the problem: the LAN page (tower_ui.py) shows `what`, not `because`
+        out.append({"kind": "lane-cleanup", "severity": sev, "what": f"lane {lane} on {host}: {what}",
+                    "because": f"see `scripts/process/lane.py doctor --lane {lane}`"})
     return out
 
 

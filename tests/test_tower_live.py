@@ -589,7 +589,10 @@ def test_tower_shows_lane_cleanup(tower):
                                   "leftovers_alive": [{"pid": 7}]}))
     every = t.source_findings(out)
     got = [f for f in every if f["kind"] == "lane-cleanup"]
-    assert [(f["severity"], f["what"]) for f in got] == [("high", "lane vm on h")], every
+    # integration review (neon 5): the LAN page shows `what`, never `because`
+    assert [(f["severity"], f["what"]) for f in got] == [
+        ("high", "lane vm on h: 1 leftover process(es) still alive after a later run's kill")], every
+    assert got[0]["because"] == "see `scripts/process/lane.py doctor --lane vm`", got
     assert not [f for f in t.source_findings(out) if f["kind"] == "local-findings-error"]
     ledger.unlink()
     assert not [f for f in t.source_findings(out) if f["kind"] == "lane-cleanup"]

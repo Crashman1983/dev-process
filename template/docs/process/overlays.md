@@ -73,6 +73,11 @@ The `overlays` gate (core, always on) re-reads every anchor:
   adjust the overlay (or drop a `replaces` the template now makes obsolete),
   then re-stamp; the template got it wrong — raise it upstream.
 - **template file gone**, **no anchor**, **unstamped** → red, with the way out.
+- **retired overlay name** → red: the template no longer reads the file
+  (`docs/process/commands/steward.local.md` since the steward starts as
+  `/tower`), so its rules would be dropped without a word. The gate names the
+  `git mv` to the new name and the head to set; it neither checks nor stamps
+  the old file, and the session rehydration does not load it.
 
 `template_update.py` runs the same check right after an update and lists the
 overlays to re-check, so the update commit carries the re-stamped overlays and
