@@ -1,0 +1,15 @@
+# Playwright — hypothesis (not captured: no Playwright on the planning host, R4)
+Running 4 tests using 2 workers
+
+  1) [chromium] › e2e/a.spec.ts:3:1 › opens the page ───────────────
+
+    Test timeout of 30000ms exceeded.
+
+  2) [chromium] › e2e/b.spec.ts:8:1 › clicks ───────────────
+
+    Error: locator.click: Timeout 5000ms exceeded.
+
+  2 failed
+    [chromium] › e2e/a.spec.ts:3:1 › opens the page
+    [chromium] › e2e/b.spec.ts:8:1 › clicks
+  2 passed (41.2s)

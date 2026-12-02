@@ -26,8 +26,10 @@ Every hit is printed with who wrote the certificate, when, and for what.
 
 A run that healed (#490, `flakes.py`) certifies like any other — the evidence
 string is the same, so a retried certificate is found by the same lookup — and
-its record carries `retried` (the healed test ids) and `first_log` (the tail of
-the red first run, under `logs/`). With a remote test lane (`lane_suffix`) the
+its record carries `retried` (the healed test ids, or `stage:<name>` / `suite`
+for a whole re-run) and `first_log` (the tail of the red first run, under
+`logs/`); a re-run after host load also carries `reason: "load"` and `load`
+(peak, mean, CPUs; #501). With a remote test lane (`lane_suffix`) the
 evidence names the lane host and its fingerprint: a run on another host is
 other evidence, and a run whose host changed under it certifies nothing.
 """
@@ -517,7 +519,13 @@ def describe(record: dict) -> str:
         log = record.get("first_log")
         first = (f"first run: {log}" if log else
                  f"first run log unavailable: {record.get('first_log_error') or 'not written'}")
-        text += f" — retried: {ids} ({first})"
+        load = record.get("load") if record.get("reason") == "load" else None
+        why = ""
+        if record.get("reason") == "load":
+            why = (f" (load: peak {load['peak']:.1f}/CPU, mean {load['mean']:.1f}/CPU)" if isinstance(load, dict)
+                   and isinstance(load.get("peak"), (int, float)) and isinstance(load.get("mean"), (int, float))
+                   else " (load)")
+        text += f" — retried{why}: {ids} ({first})"
     hosts = record.get("hosts")
     if hosts:
         text += " on " + ", ".join(str(h) for h in hosts)
@@ -527,7 +535,8 @@ def describe(record: dict) -> str:
 def write(root: Path, kind: str, evidence: str, *, before_tree: str | None, writer: str,
           env_names: list[str] | tuple[str, ...] = (), retried: list[str] | None = None,
           first_log: str | None = None, first_log_error: str | None = None,
-          before_suffix=_UNSET, hosts: list[str] | None = None) -> tuple[bool, str]:
+          before_suffix=_UNSET, hosts: list[str] | None = None, reason: str | None = None,
+          load: dict | None = None) -> tuple[bool, str]:
     """Certify the evidence tree for `evidence` when the run proved it:
     (True, path) or (False, why not). `before_tree` is the evidence tree the
     caller saw before its run, with a clean worktree.
@@ -535,7 +544,11 @@ def write(root: Path, kind: str, evidence: str, *, before_tree: str | None, writ
     `retried` and `first_log` (#490) are record fields, never evidence: a healed run
     names the ids it re-ran and where its first run's tail is kept. `before_suffix`
     (A2) is the `lane_suffix` the caller saw before its run: None, or a different
-    suffix now, certifies nothing. `hosts` names where the run ran."""
+    suffix now, certifies nothing. `hosts` names where the run ran. `reason` "load" and
+    `load` (`{peak, mean, cpus}`, v2.119 T): the green came from a quiet re-run after a red
+    under host load — refused without `retried` (fails closed: never a plain-looking green)."""
+    if (reason or load) and not retried:
+        return False, "a load reason needs the retried ids or stages"
     tree = evidence_tree(root)
     if not tree or not before_tree:
         return False, "git cannot name the tree"
@@ -560,6 +573,10 @@ def write(root: Path, kind: str, evidence: str, *, before_tree: str | None, writ
         record["first_log"] = first_log
         if first_log is None:
             record["first_log_error"] = first_log_error or "not written"
+    if reason:
+        record["reason"] = reason
+    if load:
+        record["load"] = dict(load)
     if hosts:
         record["hosts"] = list(hosts)
     try:

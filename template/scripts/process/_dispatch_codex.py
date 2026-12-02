@@ -642,7 +642,8 @@ def review_prompt(review: dict) -> str:
     else:
         text += ("`criteria`: one line per acceptance criterion of the plan — `AC-<id>: <path>::<test>` naming the "
                  "test that goes red when it breaks, `AC-<id>: unproven`, or `AC-<id>: struck` for one the plan "
-                 "strikes; ")
+                 "strikes; when the bundle's UI section asks for `UX`/`SCREEN`/`DELTA`/`Usability` lines, put "
+                 "them in `criteria` after the AC lines; ")
         text += ("`refute`: this diff touches gate code — attack it per docs/process/refute.md and give each "
                  "attempt as one line (`survives: <attack>` or the defect it found). " if review.get("gate_code")
                  else "`refute` empty. ")

@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.119.0 — Host load no longer blames a candidate, attest pushes reuse a passed run, and a UI change must be usable
+
+When tests fail only because the machine was busy, the merge train no longer throws out a good change or blames anyone. It waits for a quiet moment, runs the tests once more and merges, or tries again with the next train. A push that only adds review notes or a sign-off after a passing run no longer runs the tests again, so it takes seconds and cannot fail because the machine is busy. A screen change now has to be usable, not only correct: the reviewer judges each screenshot as a first-time user would, and a screen judged not usable cannot be merged. The steward gives its own view and a proposed fix with every screen question, and the owner sees a before and after before anything departs from the agreed design. Screenshots can be made with realistic but invented data, so long names and full lists show up in review without any customer data. Each project re-checks its open screen changes once after the update.
+
 ## v2.118.0 — Every visible UI change in front of the owner, a remote lane ready for routed stages, and the old steward overlay retired
 
 The owner now sees every UI change that is visible on screen. The tower's LAN view has a "Screens changed" section with before and after pictures: work in progress first, then merged changes by day. The steward sends one line a day when something changed, and the weekly digest links the same pictures. Changes with no visible difference stay out of the way. A UI change can no longer be merged without its screenshots or a stated reason, so each project declares once where its screens live. A remote test lane is now ready for single merge stages. A hung run ends as an abort, never as red. The host cleans up everything the tests left behind, and a failed clean-up shows as a warning, never as the result. The old steward notes file is no longer read; a project that still has it renames it. A project that skipped v2.117 does that release's steps first; they are repeated in the CHANGELOG entry.

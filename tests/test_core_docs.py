@@ -132,11 +132,15 @@ def test_canonical_process_docs_own_their_contracts(render_ro):
         assert token in testing, token
     for token in ('"unit"', "memory-host", "memory-exit"):
         assert token in train, token
+    # v2.119 T (#501): a timeout under host load is the environment
+    for token in ("timeout_signatures", "load-stop", "load_wait", "flakes.py timeouts"):
+        assert token in train, token
+    assert "timeout_signatures" in testing and "never regexes" in testing
     cert = _read(out, "scripts/process/certificate.py")
     assert "`retried`" in cert and "`lane_suffix`" in cert  # A4: the contract in the docstring
 
     tower = _read(out, "docs/process/tower.md")
-    for token in ("leftover-tmp", "tmp-in-ram", "`flaky`"):
+    for token in ("leftover-tmp", "tmp-in-ram", "`flaky`", "`environment-load`"):
         assert token in tower, token
     for token in ("track_refs", "## Minimal LAN view (`tower_ui.py`)",
                   "dispatch.py queue move", "dispatch.py queue drop",
@@ -266,6 +270,43 @@ def test_review_findings_v2118_docs(render_ro):
     assert "`/dev/stdin`, `/dev/stdout`, `/dev/stderr`" in testing
     assert "/lib*" not in testing and "/dev/std*" not in testing
     assert "In Arbeit" not in _read(out, "docs/process/tower.md")
+
+
+def test_usability_verdict_docs_v2119(render_ro):
+    """v2.119 U (#498): D9 and the stress-fixture clause of D8, the judging list of the
+    checklist, the steward's own verdict and its `usability-limited` line, the Tier 0–1
+    commit line, the review sentence and the `ui_fixture` contract stand in every surface."""
+    out = render_ro({"project_name": "demo", "harness": "claude+antigravity",
+                     "harnesses": {"claude": True, "agents_md": True, "copilot": True}})
+
+    def flat(rel: str) -> str:
+        return " ".join(_read(out, rel).split())
+    dod = flat("docs/process/definition-of-ready-and-done.md")
+    assert "| D9 | A UI story's screenshots are **judged for usability, not only described**" in dod
+    assert "rendered from the declared stress fixture (`ui_fixture` in `testing.local.json`" in dod
+    checklist = flat("docs/process/review-checklist.md")
+    for key in ("purpose", "primary", "controls", "volume", "states", "tasks"):
+        assert f"`UX {key}:`" in checklist, key
+    assert "**Judge usability, do not only describe** (DoD D9)" in checklist
+    assert "the whole screen before the delta" in checklist
+    assert "for a new navigation surface, what it does that the existing one does not" in checklist
+    assert "**focus, hover or error states**" in checklist
+    for rel in (".claude/commands/tower.md", ".agents/skills/tower/SKILL.md"):
+        text = flat(rel)
+        assert "give your own `Usability:` verdict and a fix, or an A/B with your pick — never a bare option" \
+            in text, rel
+        assert "`DECISION <date> steward: usability-limited work=<id> after=<id7>,… — <reasons>`" in text, rel
+        assert "before/after" in text and "before anything is built" in text, rel
+    for rel in (".claude/commands/quick.md", ".agents/skills/quick/SKILL.md", "docs/process/workflow.md"):
+        assert "`usability: usable — <reasons>` at or after" in flat(rel), rel
+    for rel in (".claude/commands/review.md", ".agents/skills/review/SKILL.md"):
+        assert "write the UX block the bundle's USABILITY section asks for — whole screen before delta" \
+            in flat(rel), rel
+    testing = flat("docs/process/testing.md")
+    assert '`ui_fixture` — the stress data of UI screenshots' in testing
+    assert '{"synthetic": true, "entries": <int>, "longest": <int>, "empty": <bool>}' in testing
+    assert "never reads production or customer data" in testing
+    assert "`ui-fixture.json` in evidence directories" in flat("docs/process/journal-state-plans.md")
 
 
 def test_failure_catalog_pointers_pass_doc_drift(render_ro):

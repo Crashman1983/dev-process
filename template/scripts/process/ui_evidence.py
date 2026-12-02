@@ -21,6 +21,7 @@ and tower_ui's background job, and its verdicts are cached in the git directory.
 
     ui_evidence.py check [--base REF]       D8 for this branch (exit 1 on a finding)
     ui_evidence.py today [--mark] [--url U] one line for the owner, at most once a day
+    ui_evidence.py fixture --dir D          run the stress-data generator, write D/ui-fixture.json
 """
 from __future__ import annotations
 
@@ -36,6 +37,7 @@ import sys
 import tempfile
 import zlib
 from pathlib import Path
+from typing import NamedTuple
 
 try:  # POSIX; elsewhere the cache is written without a lock
     import fcntl
@@ -786,27 +788,20 @@ def _tip_reads(root: Path, tip: str) -> bool:
     return True
 
 
-def ui_globs_at(root: Path, trees: list[str]) -> tuple[list[str], bool, list[str]]:
-    """(the UI globs, whether UI was declared, notes): the union of `areas.ui` over the
-    current work tree's `testing.local.json` and the trees — `trees` is `[base, tip]` or
-    `[tip]` — plus the design-contract `paths` of the trees, as ui-check reads them in this
-    checkout. A union only arms more, never less. The main checkout is never read (owner
-    fallback after integration round 4): a file the tip does not carry counts here, with a
-    note — linked worktrees and the merge train see only a committed one.
-    Read strictly: a malformed file in the work tree or the tip raises (a finding, never
-    silence). A base (by position) that cannot be read is excused, with a note, only when
-    the tip has the file and it reads cleanly — a branch that repairs main's config could
-    never merge otherwise; the base's usable raw `areas.ui` still counts when it is JSON."""
-    import check_ui  # noqa: PLC0415 — check_ui imports check_review at its top
-
-    globs: list[str] = []
-    declared = False
+def _config_sources(root: Path, trees: list[str]) -> tuple[list[tuple[str | None, dict | None, bool]], list[str]]:
+    """([(tree, cfg, excused)], notes) of the config sources D8 reads — this checkout's
+    work tree (tree None), then `trees` (`[base, tip]` or `[tip]`) — the one reader of
+    `areas.ui` and `ui_fixture`, so its notes are said once. Read strictly: a malformed
+    file in the work tree or the tip raises ValueError. A base (by position) that cannot be
+    read is excused (cfg None, excused True), with a note, only when the tip has the file
+    and it reads cleanly — a branch that repairs main's config could never merge otherwise."""
     notes: list[str] = []
     if trees and _uncommitted(root, trees[-1]):
         notes.append(f"D8: {CONFIG} is not committed — linked worktrees and the merge train do not see it; "
                      f"commit it")
     sources: list[tuple[Path, str | None, str, bool]] = [(root, None, "in the work tree", False)]
     sources += [(root, t, f"at {t}", i == 0 and len(trees) > 1) for i, t in enumerate(trees)]
+    out: list[tuple[str | None, dict | None, bool]] = []
     for where, tree, label, is_base in sources:
         try:
             cfg = _strict_config(where, tree)
@@ -815,7 +810,28 @@ def ui_globs_at(root: Path, trees: list[str]) -> tuple[list[str], bool, list[str
                 raise ValueError(f"{CONFIG} {label}: {exc}") from None
             notes.append(f"{CONFIG} at the base ({tree[:12]}) cannot be read ({exc}); the tip's reads "
                          f"cleanly and counts — the branch repairs it")
-            cfg = None
+            out.append((tree, None, True))
+            continue
+        out.append((tree, cfg, False))
+    return out, notes
+
+
+def ui_globs_at(root: Path, trees: list[str]) -> tuple[list[str], bool, list[str]]:
+    """(the UI globs, whether UI was declared, notes): the union of `areas.ui` over the
+    current work tree's `testing.local.json` and the trees — `trees` is `[base, tip]` or
+    `[tip]` — plus the design-contract `paths` of the trees, as ui-check reads them in this
+    checkout. A union only arms more, never less. The main checkout is never read (owner
+    fallback after integration round 4): a file the tip does not carry counts here, with a
+    note — linked worktrees and the merge train see only a committed one.
+    Read strictly (`_config_sources`); an excused base's usable raw `areas.ui` still counts
+    when it is JSON."""
+    import check_ui  # noqa: PLC0415 — check_ui imports check_review at its top
+
+    globs: list[str] = []
+    declared = False
+    sources, notes = _config_sources(root, trees)
+    for tree, cfg, excused in sources:
+        if excused:
             raw_ui = _raw_ui(root, tree)
             if raw_ui is not None:
                 declared = True
@@ -830,6 +846,24 @@ def ui_globs_at(root: Path, trees: list[str]) -> tuple[list[str], bool, list[str
                 declared = True
                 globs += reg["paths"]
     return sorted(set(globs)), declared, notes
+
+
+def ui_fixture_at(root: Path, trees: list[str]) -> dict | None:
+    """The stress fixture D8 holds the screenshots to, from the same sources as `ui_globs_at`
+    (`_config_sources`; its notes are said there): the strictest declaration
+    (`combine_fixtures`) — a generator anywhere beats `none`, the floors are the maximum,
+    an excused base's raw `ui_fixture` still counts. None: undeclared."""
+    found: list[dict] = []
+    sources, _notes = _config_sources(root, trees)
+    # oldest to newest — base, tip, then the work tree — so the newest generator runs (N4)
+    for tree, cfg, excused in [*sources[1:], *sources[:1]]:
+        if excused:
+            raw = _raw_fixture(root, tree)
+            if raw is not None:
+                found.append(raw)
+        if cfg is not None and cfg.get("ui_fixture") is not None:
+            found.append(cfg["ui_fixture"])
+    return combine_fixtures(found)
 
 
 def legs(root: Path, base: str, tip: str = "HEAD") -> list[tuple[str, str, str]]:
@@ -891,9 +925,12 @@ def _has_reasoned_na(text: str) -> bool:
 
 
 def _qualifying_pairs(root: Path, tip_entries, dirs: list[str] | None, base_blobs: set[str],
-                      void: set[str], allow_identical: bool) -> tuple[bool, list[str]]:
-    """(a pair qualifies, why the others do not) in `dirs` (None: anywhere)."""
+                      void: set[str], allow_identical: bool, fixture: dict | None = None) -> tuple[bool, list[str]]:
+    """(a pair qualifies, why the others do not) in `dirs` (None: anywhere). With a declared
+    generator (`fixture`), a pair qualifies only beside a valid `ui-fixture.json` (v2.119)."""
     pairs = pairs_at(tip_entries)
+    manifests = {path.rpartition("/")[0]: (mode, sha, path) for mode, sha, path in tip_entries
+                 if path.rpartition("/")[2] == FIXTURE_FILE} if fixture else {}
     # VOID is one image under several names in one story: another story's AFTER may
     # well be this story's BEFORE
     blob_keys: dict[tuple[str, str], set[tuple[str, str]]] = {}
@@ -901,8 +938,8 @@ def _qualifying_pairs(root: Path, tip_entries, dirs: list[str] | None, base_blob
         for side in ("before", "after"):
             if pair[side]:
                 blob_keys.setdefault((key[0], pair[side][1]), set()).add(key)
-    data = blobs(root, [p[s][1] for p in pairs.values() for s in ("before", "after") if p[s]],
-                 limit=64 * 1024 * 1024)
+    data = blobs(root, [p[s][1] for p in pairs.values() for s in ("before", "after") if p[s]]
+                 + [m[1] for m in manifests.values()], limit=64 * 1024 * 1024)
     why: list[str] = []
     for (d, rest), pair in sorted(pairs.items()):
         if dirs is not None and d not in dirs:
@@ -932,6 +969,12 @@ def _qualifying_pairs(root: Path, tip_entries, dirs: list[str] | None, base_blob
             why.append(f"{name}: before and after are identical — nobody reviews that here; "
                        f"add `ui-check: n/a — <reason>` if the change is not visible")
             continue
+        if fixture:
+            entry = manifests.get(d)
+            problem = fixture_problem(entry, data.get(entry[1]) if entry else None, fixture)
+            if problem:
+                why.append(f"{name}: not rendered from the declared stress fixture — {problem}")
+                continue
         return True, []
     return False, why
 
@@ -961,19 +1004,34 @@ def d8_findings(root: Path, base: str, tip: str = "HEAD") -> tuple[list[str], li
     if not globs:
         return [], notes
     try:
+        fixture = ui_fixture_at(root, [base, tip])
+    except ValueError as exc:
+        return [f"D8: cannot read what is UI — {exc}"], notes
+    touched: list[str] = []
+    try:
         leg_list = legs(root, base, tip)
         for frm, to, label in leg_list:
-            findings += _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matches)
+            findings += _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matches,
+                                      fixture=fixture if fixture and "generator" in fixture else None,
+                                      touched=touched)
     except GitFailed as exc:
         return [f"D8: cannot read the pushed range ({exc}) — unknown is no pass"], notes
+    if touched and fixture is None:
+        notes.append(NO_FIXTURE_NOTE)
     return findings, notes
 
 
-def _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matches) -> list[str]:
+def _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matches, *,
+                  fixture: dict | None = None, touched: list | None = None) -> list[str]:
+    def is_ui(p: str) -> bool:
+        return not check_ui._is_non_ui_path(p) and any(path_matches(g, p) for g in globs)
+
     paths = _changed(root, frm, to)
-    ui = [p for p in paths if not check_ui._is_non_ui_path(p) and any(path_matches(g, p) for g in globs)]
+    ui = [p for p in paths if is_ui(p)]
     if not ui:
         return []
+    if touched is not None:
+        touched.append(label)
     regs = {r["surface"]: r for t in (frm, to) for r in check_ui.registries(root, ref=t)}
     base_blobs = {sha for _m, sha, _p in tree_entries(root, frm, None)}
     tip_entries = tree_entries(root, to)
@@ -981,6 +1039,7 @@ def _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matc
     shown = ", ".join(f"`{p}`" for p in ui[:5]) + (" …" if len(ui) > 5 else "")
     owing: list[tuple[str, str, int]] = []
     exempt = 0
+    moved: set[str] = set()
     for rel, (status, src) in sorted(check_review.plan_moves(root, frm, to).items()):
         if not check_review._judged_plan_path(rel):
             continue
@@ -998,30 +1057,207 @@ def _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matc
             old_na = bool(old) and bool(check_ui.parse_blocks(check_ui._readable(old))[1])
             if not old_na:
                 exempt += 1
+                moved.add(rel)
             continue  # a stale n/a: the plan is not this push's, the planless rule decides
         owing.append((rel, raw, _plan_tier(raw)))
+        moved.add(rel)
     out: list[str] = []
+    # a Tier 2+ plan already on main whose pass this leg records judges its own pairs (R2),
+    # whatever else the leg carries (code review r1: before every early return)
+    reviewed, unresolved = _reviewed_plans(root, frm, to, check_review)
+    out += [f"D8 ({label}): a REVIEW line of tier ≥ 2 for `{w}` is added here, but no plan at the tip is "
+            f"that work's — its usability verdict cannot be read, and unknown is no pass" for w in unresolved]
+    for rel, text, tier in reviewed:
+        if rel in moved or any(o[0] == rel for o in owing):
+            continue  # plan_moves above decided it in this leg
+        blocks, opt_outs = check_ui.parse_blocks(check_ui._readable(text))
+        if opt_outs and not blocks and not check_ui.declared_contracts(check_ui._readable(text), list(regs.values())) \
+                and any(re.search(r"\w", r) for _l, r in opt_outs):
+            continue  # its UI is only carried along (main's own n/a): the planless rule decides
+        owing.append((rel, text, max(tier, _plan_tier(text))))
+    commits = _Commits(root, frm, to, set(ui), train=label.startswith("train merge"))
+    claimed: set[str] = set()
     for rel, raw, tier in owing:
         dirs = [f"{EVIDENCE_DIR}/{s}" for s in plan_slugs(rel)]
-        ok, why = _qualifying_pairs(root, tip_entries, dirs, base_blobs, void, allow_identical=tier >= 2)
+        claimed |= set(dirs)
+        ok, why = _qualifying_pairs(root, tip_entries, dirs, base_blobs, void, allow_identical=tier >= 2,
+                                    fixture=fixture)
         if not ok:
             out.append(f"D8 ({label}): `{rel}` changes UI ({shown}) without a fresh before/after pair in "
                        f"`{dirs[0]}/` (`before-<story>-<viewport>-<theme>.png` and `after-…`)"
                        + (f" — {'; '.join(why[:3])}" if why else "")
                        + "; or write `ui-check: n/a — <reason>` in the plan if its UI is only carried along")
-    if owing or exempt:
+            continue
+        pairs = judged_pairs(root, to, dirs, base_blobs, void, tip_entries)
+        if not pairs:
+            continue
+        if tier >= 2:
+            _texts, problems = decisive(root, rel, frm, to, pairs=pairs, fresh_against=base_blobs, plan_text=raw)
+            out += [f"D8 ({label}): `{rel}` — usability verdict: {p}" for p in problems[:6]]
+        else:
+            out += [f"D8 ({label}): `{rel}` (tier {tier}) — {p}" for p in commits.verdict_problems(pairs)]
+    judged = judged_pairs(root, to, None, base_blobs, void, tip_entries)
+    if owing or exempt or unresolved:
+        # nothing fresh escapes: a pair no owed plan claims owes the implementer's verdict (R3);
+        # a covering `not usable` blocks whatever the plans say (N4)
+        rest = [p for p in judged if p.dir not in claimed]
+        if rest:
+            out += [f"D8 ({label}): UI changed ({shown}) — {p}" for p in commits.verdict_problems(rest)]
+        elif (worst := commits.not_usable({p.after_path for p in judged})):
+            out.append(f"D8 ({label}): `usability: not usable` in {worst[:10]} — the screen blocks until it "
+                       f"is fixed, whatever else the push says")
         return out
-    ok, why = _qualifying_pairs(root, tip_entries, None, base_blobs, void, allow_identical=False)
-    if ok:
+    after = {p.after_path for p in judged}
+    worst = commits.not_usable(after)
+    if worst:
+        out.append(f"D8 ({label}): `usability: not usable` in {worst[:10]} — the screen blocks until it is "
+                   f"fixed, whatever else the push says")
         return out
-    log = _git(root, "log", "--format=%B%x00", f"{frm}..{to}") or b""
-    if _has_reasoned_na(log.decode("utf-8", "replace")):
+    if commits.covering_na(after):
         return out
-    out.append(f"D8 ({label}): UI changed ({shown}) without a fresh before/after pair — add one under "
-               f"`{EVIDENCE_DIR}/<branch-leaf>/` (`before-<story>-<viewport>-<theme>.png` and `after-…`)"
-               + (f" — {'; '.join(why[:3])}" if why else "")
-               + ", or a commit line `ui-check: n/a — <reason>` if nothing visible changed")
+    ok, why = _qualifying_pairs(root, tip_entries, None, base_blobs, void, allow_identical=False, fixture=fixture)
+    if not ok:
+        out.append(f"D8 ({label}): UI changed ({shown}) without a fresh before/after pair — add one under "
+                   f"`{EVIDENCE_DIR}/<branch-leaf>/` (`before-<story>-<viewport>-<theme>.png` and `after-…`)"
+                   + (f" — {'; '.join(why[:3])}" if why else "")
+                   + ", or a commit line `ui-check: n/a — <reason>` at or after the last UI change if "
+                     "nothing visible changed")
+        return out
+    if judged:
+        out += [f"D8 ({label}): UI changed ({shown}) — {p}" for p in commits.verdict_problems(judged)]
     return out
+
+
+class _Commits:
+    """The commit messages of a leg (`frm..to`, topo order, newest first) and which of them
+    cover the leg's final UI state: commit C covers it when `C..to` changes none of the
+    leg's UI paths and no judged AFTER — on diamonds and on merge commits that edit UI too
+    (v2.119 R4). Only the leg's own UI paths count: in a train leg `C..M` also holds the
+    earlier passengers' changes, which are not this leg's. On a train merge leg `M^1..M` a
+    passenger commit is measured against the passenger tip `M^2` plus what the merge itself
+    resolved beyond git's clean merge (code review r1: a file two passengers share is no
+    later change). The changed paths are cached per commit, the comparison is not: the
+    judged AFTERs grow per plan."""
+
+    def __init__(self, root: Path, frm: str, to: str, leg_ui: set[str], *, train: bool = False) -> None:
+        self.root, self.frm, self.to, self.leg_ui = root, frm, to, leg_ui
+        self._bodies: list[tuple[str, str]] | None = None
+        self._later: dict[str, set[str]] = {}
+        self._side: tuple[str, set[str]] | None = self._train_side() if train else None
+
+    def _train_side(self) -> tuple[str, set[str]] | None:
+        """(M^2, the paths M changes beyond git's clean merge of M^1 and M^2), or None when
+        that cannot be computed (then `C..M` decides, as on any leg)."""
+        side = _git(self.root, "rev-parse", "--verify", "-q", f"{self.to}^2")
+        tree = _git(self.root, "merge-tree", "--write-tree", "-z", f"{self.to}^1", f"{self.to}^2")
+        if side is None or tree is None:
+            return None
+        oid = tree.decode("utf-8", "replace").split("\0", 1)[0].strip()
+        resolved = _git(self.root, "diff", "--name-only", "--no-renames", "-z", oid, self.to)
+        if resolved is None:
+            return None
+        return side.decode().strip(), {p for p in resolved.decode("utf-8", "surrogateescape").split("\0") if p}
+
+    def bodies(self) -> list[tuple[str, str]]:
+        if self._bodies is None:
+            out = _must(_git(self.root, "log", "--topo-order", "--format=%H%x00%B%x00",
+                             f"{self.frm}..{self.to}"), "git log --topo-order")
+            parts = out.decode("utf-8", "replace").split("\0")
+            self._bodies = [(parts[i].strip(), parts[i + 1]) for i in range(0, len(parts) - 1, 2)
+                            if parts[i].strip()]
+        return self._bodies
+
+    def covers(self, sha: str, after: set[str] | frozenset[str] = frozenset()) -> bool:
+        if sha not in self._later:
+            if self._side is not None and sha != self.to:
+                side, resolved = self._side
+                self._later[sha] = set(_changed(self.root, sha, side)) | resolved
+            else:
+                self._later[sha] = set(_changed(self.root, sha, self.to))
+        return not any(p in self.leg_ui or p in after for p in self._later[sha])
+
+    def _verdict_lines(self, body: str) -> list[str]:
+        return [m.group("rest").strip() for ln in body.splitlines()
+                if (m := _COMMIT_VERDICT.match(_LINE_LEAD.sub("", ln, count=1)))]
+
+    def not_usable(self, after: set[str] | frozenset[str] = frozenset()) -> str | None:
+        for sha, body in self.bodies():
+            if any(re.match(r"^[*_]*not[ \t]+usable\b", v, re.IGNORECASE) for v in self._verdict_lines(body)) \
+                    and self.covers(sha, after):
+                return sha
+        return None
+
+    def covering_na(self, after: set[str] | frozenset[str] = frozenset()) -> bool:
+        return any(_has_reasoned_na(body) and self.covers(sha, after) for sha, body in self.bodies())
+
+    def verdict_problems(self, pairs: list[Pair]) -> list[str]:
+        """The implementer's verdict at Tier 0–1: the newest covering commit with a
+        `usability:` line decides (its last line); `limited` passes beside a steward's
+        `usability-limited after=…` line in that commit or a later one."""
+        after = {p.after_path for p in pairs}  # this call's AFTERs only (code review r2, N2)
+        worst = self.not_usable(after)
+        if worst:  # in any covering commit, whatever a later line says (owner: not usable always blocks)
+            return [f"`usability: not usable` in {worst[:10]} — the screen blocks until it is fixed"]
+        deciding = None
+        for i, (sha, body) in enumerate(self.bodies()):
+            lines = self._verdict_lines(body)
+            if lines and self.covers(sha, after):
+                deciding = (i, sha, lines[-1])
+                break
+        want = ("a commit line `usability: usable — <reasons>` at or after the last UI change (judge the "
+                "screens against the six keys: " + ", ".join(UX_KEYS) + ")")
+        if deciding is None:
+            return [f"the implementer's usability verdict is missing — {want}"]
+        i, sha, rest = deciding
+        v = _VERDICT_VALUE.match(rest)
+        if v is None or not _reasoned(v.group("reason")):
+            return [f"`usability: {rest}` in {sha[:10]} is malformed or has no reason — {want}"]
+        verdict = re.sub(r"\s+", " ", v.group("val").lower())
+        if verdict == "usable":
+            return []
+        if verdict == "limited":
+            later = [b for s, b in self.bodies()[:i + 1]
+                     if s == sha or _git(self.root, "merge-base", "--is-ancestor", sha, s) is not None]
+            if any(steward_line_ok(ln, pairs, None) for b in later for ln in b.splitlines()):
+                return []
+            return [f"`usability: limited` in {sha[:10]} blocks — fix it, or the steward accepts the limit with "
+                    f"`DECISION <date> steward: usability-limited after=<id7>,… — <reasons>` in a commit "
+                    f"message at or after it"]
+        return [f"`usability: not usable` in {sha[:10]} — the screen blocks until it is fixed"]
+
+
+def _reviewed_plans(root: Path, frm: str, to: str, check_review) -> tuple[list[tuple[str, str, int]], list[str]]:
+    """([(plan, text, tier)], unresolved works) of the Tier 2+ REVIEW lines this leg adds to
+    the journal: a plan already on main whose pass the leg records is judged by its reports.
+    A plan review (`work=<id>-plan`, no plan of that literal name) judges no screen."""
+    shards = [(p, p) for m, _s, p in tree_entries(root, to, check_review.JOURNAL_DIR)
+              if p.endswith(".md") and m in REGULAR_MODES]
+    added = added_lines(root, frm, to, shards)
+    works: dict[str, int] = {}
+    for _ln, f in check_review.parse_review_lines("\n".join(added))[0]:
+        try:
+            t = int(f.get("tier", "0"))
+        except ValueError:
+            continue
+        if t >= 2:
+            works[f["work"]] = max(t, works.get(f["work"], 0))
+    if not works:
+        return [], []
+    plans = check_review.record_texts(root, check_review.PLAN_KINDS + ("plan-archive",), ref=to)
+    if plans is None:
+        raise GitFailed(f"the plans at {to}")
+    found: dict[str, tuple[str, int]] = {}
+    unresolved: list[str] = []
+    for w, t in works.items():
+        key = check_review.work_key(w)
+        hits = [(rel, text) for rel, text in plans
+                if key in {check_review.work_key(i) for i in check_review._plan_work_ids(
+                    check_review.plan_stem(rel), check_review._unfenced(text), include_dedated=True)}]
+        if not hits and not w.endswith("-plan"):
+            unresolved.append(w)  # `<id>-plan` without a plan of that name is a plan review
+        for rel, text in hits:
+            found[rel] = (text, max(t, found.get(rel, ("", 0))[1]))
+    return [(rel, text, t) for rel, (text, t) in sorted(found.items())], unresolved
 
 
 def gate(root: Path) -> tuple[list[str], list[str]]:
@@ -1044,6 +1280,595 @@ def gate(root: Path) -> tuple[list[str], list[str]]:
     return d8_findings(root, base)
 
 
+# --- the usability verdict (v2.119 U, #498) ------------------------------------------
+#
+# A fresh screenshot is judged, not only described: the reviewer's report carries six
+# `UX <key>:` lines, a `SCREEN`/`DELTA` pair per judged pair (whole screen first, bound to
+# the AFTER blob) and one `Usability:` verdict. `limited` and `not usable` block; a
+# steward's dated `usability-limited` decision lets `limited` pass (owner grant, Q3).
+# This module is the one owner of the grammar (`usability_problems`), of the set that is
+# judged (`judged_pairs`) and of which reports decide (`decisive`); attest and the D8 arm
+# both call them.
+
+UX_KEYS = ("purpose", "primary", "controls", "volume", "states", "tasks")
+UX_MEANING = {
+    "purpose": "each element has a distinct purpose; a new navigation surface says what it does "
+               "that the existing one does not",
+    "primary": "the primary action sits where the eye starts",
+    "controls": "every control's effect is clear",
+    "volume": "the layout holds with real lengths and volumes (the stress render)",
+    "states": "each state is unambiguous (empty, error, focus, hover where captured)",
+    "tasks": "the screen serves the plan's tasks, or its stated intent when it names no tasks",
+}
+VERDICTS = ("usable", "limited", "not usable")
+FIXTURE_FILE = "ui-fixture.json"
+NO_FIXTURE_NOTE = ("D8: UI is declared but no stress fixture (`ui_fixture` in testing.local.json: a synthetic-data "
+                   "generator, or `\"ui_fixture\": \"none — <reason>\"`) — screenshots of short seed data hide "
+                   "what real lengths and volumes break")
+FIXTURE_MAX_OUT = 64 * 1024
+_SEP = r"[ \t]*(?:—|–|-|:)[ \t]*"
+_LINE_LEAD = re.compile(r"^[ \t]*(?:#{1,6}[ \t]+)?(?:(?:[-*+]|\d{1,3}[.)])[ \t]+)?[*_]*")
+_UX = re.compile(r"^UX[ \t]+(?P<key>[\w-]+)[*_]*[ \t]*:[*_]*[ \t]*(?P<rest>.*)$", re.IGNORECASE)
+_UX_VALUE = re.compile(r"^[*_]*(?P<val>ok|issue|n/a)[*_]*" + _SEP + r"(?P<reason>.*)$", re.IGNORECASE)
+_SHOT = re.compile(r"^(?P<kind>SCREEN|DELTA)[ \t]+(?P<rest>.+?)\s+@(?P<id>[0-9a-f]{7,40})\s*[*_]*:[*_]*"
+                   r"[ \t]*(?P<reason>.*)$", re.IGNORECASE)
+_SHOT_ANY = re.compile(r"^(?:SCREEN|DELTA)[ \t]+.*?\s+@[0-9a-f]{7,40}\s*[*_]*:", re.IGNORECASE)
+_VERDICT = re.compile(r"^Usability[*_]*[ \t]*:[*_]*[ \t]*(?P<rest>.*)$", re.IGNORECASE)
+_VERDICT_VALUE = re.compile(r"^[*_]*(?P<val>not[ \t]+usable|usable|limited)[*_]*" + _SEP + r"(?P<reason>.*)$",
+                            re.IGNORECASE)
+# a dated steward (or owner) decision that lets a `limited` verdict pass (Q3)
+_STEWARD = re.compile(r"^ {0,3}(?:(?:[-*+]|\d+[.)])[ \t]+)?[*_]*DECISION[*_]*[ \t]+\d{4}-\d{2}-\d{2}[ \t]+"
+                      r"(?:steward|owner)[ \t]*:[ \t]*usability-limited\b(?P<rest>.*)$", re.IGNORECASE)
+_TOKEN = re.compile(r"^(?P<key>work|after)=(?P<val>\S*)$")
+# read after `_LINE_LEAD` (list, numbered, heading and emphasis leads), as the report lines are
+_COMMIT_VERDICT = re.compile(r"^usability[*_]*[ \t]*:[*_]*[ \t]*(?P<rest>.*)$", re.IGNORECASE)
+
+
+class Pair(NamedTuple):
+    """One judged screenshot pair at a tree (`before` is optional: a new screen)."""
+    dir: str
+    rest: str
+    after_path: str
+    before_path: str | None
+    after_blob: str
+    before_blob: str | None
+
+
+def _reasoned(text: str) -> bool:
+    import testing_config  # noqa: PLC0415 — the one reason rule beside the config's `none`
+
+    return testing_config.reasoned(text)
+
+
+def _readable(text: str) -> str:
+    import check_review  # noqa: PLC0415
+
+    return check_review.readable(text or "")
+
+
+def judged_pairs(root: Path, tree: str, dirs: list[str] | None, base_blobs: set[str], void: set[str],
+                 entries: list[tuple[str, str, str]] | None = None) -> list[Pair]:
+    """The pairs that owe a usability verdict at `tree`, in `dirs` (None: anywhere under
+    reviews/): the AFTER is a regular file, fresh (not in `base_blobs`, the fork point's
+    or the leg's base tree) and no known void state; the BEFORE is optional — a void-state one counts as
+    absent. Blob-based, no decode: an identical or a pixel-equal pair is
+    judged too (`DELTA … none`), and so are shared-blob twins (VOID only for the D8 duty).
+    A void-state BEFORE drops only the BEFORE, never the fresh AFTER (code review r1, R3)."""
+    entries = tree_entries(root, tree) if entries is None else entries
+    out: list[Pair] = []
+    for (d, rest), pair in sorted(pairs_at(entries).items()):
+        if dirs is not None and d not in dirs:
+            continue
+        a, b = pair["after"], pair["before"]
+        if not a or a[0] not in REGULAR_MODES or a[1] in base_blobs or a[1] in void:
+            continue
+        b = b if b and b[0] in REGULAR_MODES and b[1] not in void else None  # a void BEFORE is no BEFORE
+        out.append(Pair(d, rest, a[2], b[2] if b else None, a[1], b[1] if b else None))
+    return out
+
+
+def _expected(pairs: list[Pair]) -> list[tuple[str, str]]:
+    """The judged keys `(rest, after_blob)`, once each (a pair in the slug and the stem
+    directory is one screen)."""
+    return list(dict.fromkeys((p.rest, p.after_blob) for p in pairs))
+
+
+def _block_lines(text: str) -> list[tuple[int, str]]:
+    """(index, line without its list marker and emphasis lead) of every judging line."""
+    out = []
+    for i, raw in enumerate(_readable(text).splitlines()):
+        line = _LINE_LEAD.sub("", raw, count=1)
+        if _UX.match(line) or _SHOT_ANY.match(line) or _VERDICT.match(line):
+            out.append((i, line))
+    return out
+
+
+def carries_block(text: str) -> bool:
+    """Does the report hold any judging line (`UX <key>:`, `SCREEN … @<hex>:`,
+    `DELTA … @<hex>:`, `Usability:`)? Such a report must then be valid in full."""
+    return bool(_block_lines(text))
+
+
+def report_verdict(text: str) -> str | None:
+    """The report's verdict (`usable`, `limited`, `not usable`) or None."""
+    for _i, line in _block_lines(text):
+        m = _VERDICT.match(line)
+        v = _VERDICT_VALUE.match(m.group("rest").strip()) if m else None
+        if v:
+            return re.sub(r"\s+", " ", v.group("val").lower())
+    return None
+
+
+def report_ids(text: str) -> list[str]:
+    """The `@<id>` of every SCREEN/DELTA line of a report."""
+    return [m.group("id").lower() for _i, line in _block_lines(text) if (m := _SHOT.match(line))]
+
+
+def usability_problems(text: str, pairs: list[Pair], *, limited_ok: bool = False) -> list[str]:
+    """Why one report's judging block does not stand for `pairs` ([] when it does): the
+    six `UX` keys once each with a reason, a SCREEN line above a DELTA line for each judged
+    `(rest, AFTER blob)` and none for another, exactly one `Usability:` line that agrees
+    with the keys — and `limited` (unless `limited_ok`) or `not usable` blocks."""
+    out: list[str] = []
+    ux: dict[str, list[tuple[str, str]]] = {}
+    verdicts: list[tuple[str, str]] = []
+    shots: dict[tuple[str, str], list[tuple[str, int, str]]] = {}
+    expected = _expected(pairs)
+    for i, line in _block_lines(text):
+        if m := _UX.match(line):
+            key = m.group("key").lower()
+            if key not in UX_KEYS:
+                out.append(f"`UX {m.group('key')}:` is no key — the keys are {', '.join(UX_KEYS)}")
+                continue
+            v = _UX_VALUE.match(m.group("rest").strip())
+            if v is None:
+                out.append(f"`UX {key}:` must read `UX {key}: ok|issue|n/a — <reason>`")
+                continue
+            if not _reasoned(v.group("reason")):
+                out.append(f"`UX {key}:` has no reason (three word characters, no placeholder)")
+            ux.setdefault(key, []).append((v.group("val").lower(), v.group("reason")))
+        elif m := _VERDICT.match(line):
+            v = _VERDICT_VALUE.match(m.group("rest").strip())
+            if v is None:
+                out.append("`Usability:` must read `Usability: usable|limited|not usable — <reasons>`")
+                verdicts.append(("", ""))
+                continue
+            if not _reasoned(v.group("reason")):
+                out.append("`Usability:` has no reason (three word characters, no placeholder)")
+            verdicts.append((re.sub(r"\s+", " ", v.group("val").lower()), v.group("reason")))
+        elif m := _SHOT.match(line):
+            kind, rest, ident = m.group("kind").upper(), m.group("rest").strip(), m.group("id").lower()
+            hit = [k for k in expected if k[0] == rest and k[1].startswith(ident)]
+            if not hit:
+                out.append(f"`{kind} {rest} @{ident}:` names no judged pair — the AFTER at the tip "
+                           f"is another image, or the pair is not judged here")
+                continue
+            if not _reasoned(m.group("reason")):
+                out.append(f"`{kind} {rest} @{ident}:` has no reason")
+            shots.setdefault(hit[0], []).append((kind, i, m.group("reason")))
+    for key in UX_KEYS:
+        got = ux.get(key, [])
+        if not got:
+            out.append(f"`UX {key}: ok|issue|n/a — <reason>` is missing ({UX_MEANING[key]})")
+        elif len(got) > 1:
+            out.append(f"`UX {key}:` appears {len(got)} times — once per report")
+    if not verdicts:
+        out.append("`Usability: usable|limited|not usable — <reasons>` is missing")
+    elif len(verdicts) > 1:
+        out.append(f"`Usability:` appears {len(verdicts)} times — one verdict per report")
+    for rest, blob in expected:
+        lines = shots.get((rest, blob), [])
+        screens = [i for k, i, _r in lines if k == "SCREEN"]
+        deltas = [i for k, i, _r in lines if k == "DELTA"]
+        want = f"`SCREEN {rest} @{blob[:7]}:` above `DELTA {rest} @{blob[:7]}:`"
+        if len(screens) != 1 or len(deltas) != 1:
+            out.append(f"{want}, once each, is missing or repeated for the judged pair `{rest}`")
+        elif screens[0] > deltas[0]:
+            out.append(f"{want}: the whole screen comes before the delta")
+    if len(verdicts) == 1 and verdicts[0][0]:
+        verdict = verdicts[0][0]
+        issues = sorted(k for k, got in ux.items() if any(v == "issue" for v, _r in got))
+        if verdict == "usable" and issues:
+            out.append(f"`Usability: usable` beside `UX … issue` ({', '.join(issues)}) — malformed: "
+                       f"a screen with an issue is `limited` or `not usable`")
+        if verdict == "not usable":
+            out.append("`Usability: not usable` — the screen blocks until it is fixed")
+        elif verdict == "limited" and not limited_ok:
+            out.append("`Usability: limited` blocks — fix it, or the steward accepts the limit with "
+                       "`DECISION <date> steward: usability-limited work=<id> after=<id7>,… — <reasons>`")
+    return out
+
+
+def steward_line_ok(line: str, pairs: list[Pair], work_ids: set | None) -> bool:
+    """Is `line` a steward's (or owner's) `usability-limited` decision that covers every
+    judged AFTER of `pairs` — `work=` one of `work_ids` (None: a Tier 0–1 commit line, no
+    `work=` wanted), each `after=` token 7–40 hex, a reason?"""
+    import check_review  # noqa: PLC0415
+
+    m = _STEWARD.match(line)
+    if m is None:
+        return False
+    rest = m.group("rest").strip()
+    tokens: dict[str, str] = {}
+    words = rest.split()
+    n = 0
+    for w in words:
+        t = _TOKEN.match(w)
+        if t is None:
+            break
+        tokens[t.group("key")] = t.group("val")
+        n += 1
+    reason = re.sub(r"^(?:—|–|-|:)[ \t]*", "", " ".join(words[n:]))
+    if not _reasoned(reason) or "after" not in tokens:
+        return False
+    if work_ids is not None:
+        work = tokens.get("work", "").rstrip(".,;:")
+        if not work or check_review.work_key(work) not in {check_review.work_key(w) for w in work_ids}:
+            return False
+    prefixes = tokens["after"].split(",")
+    if not prefixes or any(not re.fullmatch(r"[0-9a-f]{7,40}", p) for p in prefixes):
+        return False
+    expected = _expected(pairs)
+    return bool(expected) and all(any(blob.startswith(p) for p in prefixes) for _r, blob in expected)
+
+
+def added_lines(root: Path, frm: str, to: str, paths: list[tuple[str, str | None]]) -> list[str]:
+    """The lines present in each path at `to` and absent from the same path at `frm` —
+    `paths` is `[(path at to, path at frm or None)]` (an archive move compares the source).
+    Blob novelty is not enough: a shared daily journal shard carries old lines too."""
+    out: list[str] = []
+    for rel, src in paths:
+        now = _show(root, to, rel)
+        if now is None:
+            continue
+        old = _show(root, frm, src) if src else None
+        before = set(old.splitlines()) if old else set()
+        out += [ln for ln in _readable(now).splitlines() if ln not in before]
+    return out
+
+
+def _plan_keys(root: Path, plan_rel: str, text: str, tip: str):
+    """(slugs, issues, siblings, work ids) of a plan as the report readers take them —
+    siblings are the slugs of the other plans at `tip` sharing one of its issues (#345)."""
+    import check_review  # noqa: PLC0415
+
+    slugs, issues = check_review.plan_report_keys(plan_rel, text)
+    ids = check_review._plan_work_ids(check_review.plan_stem(plan_rel), check_review._unfenced(text),
+                                      include_dedated=True)
+    siblings: list[str] = []
+    if issues:
+        plans = check_review.record_texts(root, check_review.PLAN_KINDS + ("plan-archive",), ref=tip)
+        if plans is None:
+            raise GitFailed(f"the plans at {tip}")
+        for rel, other in plans:
+            if rel == plan_rel:
+                continue
+            s, i = check_review.plan_report_keys(rel, other)
+            if set(i) & set(issues):
+                siblings += [x for x in s if x not in slugs]
+    return slugs, issues, tuple(dict.fromkeys(siblings)), ids
+
+
+def plan_reports(root: Path, plan_rel: str, text: str, fresh_against: set[str], tip: str,
+                 extra=()) -> list[tuple[str, str]]:
+    """(path, text) of the plan's code-review reports at `tip` that are new against
+    `fresh_against` (the blob ids of the fork point's or the leg's base tree): regular
+    `.md` files under reviews/, this work's (`report_matches_work`, siblings passed), not
+    `phase: plan`; plus `extra` (attest's riding reports, by their paths)."""
+    import check_review  # noqa: PLC0415
+
+    slugs, issues, siblings, _ids = _plan_keys(root, plan_rel, text, tip)
+    found: dict[str, str] = {}
+    entries = [e for e in tree_entries(root, tip, check_review.REVIEW_REPORTS)
+               if e[2].endswith(".md") and not e[2].endswith(".bundle.md")
+               and e[0] in REGULAR_MODES and e[1] not in fresh_against]
+    data = blobs(root, [sha for _m, sha, _p in entries], strict=True)
+    candidates = [(p, data.get(sha, b"").decode("utf-8", "replace")) for _m, sha, p in entries]
+    candidates += [(p, t) for p, t in extra
+                   if p.endswith(".md") and not p.endswith(".bundle.md")
+                   and _blob_id(t.encode("utf-8")) not in fresh_against]
+    for rel, body in candidates:
+        if not check_review.report_matches_work(rel, body, slugs, issues, siblings):
+            continue
+        if any(v.lower() == "plan" for v in check_review.report_header(body).get("phase", [])):
+            continue
+        found[rel] = body
+    return sorted(found.items())
+
+
+def _blob_id(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _round_of(text: str) -> int | None:
+    import check_review  # noqa: PLC0415
+
+    vals = check_review.report_header(text).get("round", [])
+    if len(vals) != 1 or not (vals[0].isascii() and vals[0].isdigit()) or int(vals[0]) < 1:
+        return None
+    return int(vals[0])
+
+
+def steward_paths(root: Path, plan_rel: str, frm: str, tip: str) -> list[tuple[str, str | None]]:
+    """Where a steward's `usability-limited` line counts: the plan at `tip` (an archive move
+    compares its source at `frm`, `plan_moves`) and the journal shards."""
+    import check_review  # noqa: PLC0415
+
+    src: str | None = plan_rel
+    moves = check_review.plan_moves(root, frm, tip)
+    if plan_rel in moves:
+        status, where = moves[plan_rel]
+        src = None if status == "A" else (where or plan_rel)
+    shards = [(p, p) for m, _s, p in tree_entries(root, tip, check_review.JOURNAL_DIR)
+              if p.endswith(".md") and m in REGULAR_MODES]
+    return [(plan_rel, src), *shards]
+
+
+def decisive(root: Path, plan_rel: str, fork: str, tip: str, extra=(), *, pairs: list[Pair],
+             fresh_against: set[str] | None = None, plan_text: str | None = None) -> tuple[list[str], list[str]]:
+    """(the deciding reports' texts, problems) of a plan with judged `pairs` — the one owner
+    for attest and the D8 arm. The plan's reports at `tip` new against `fork` (`plan_reports`,
+    plus `extra`) each carry one positive `round:`; the highest round decides. Within it a
+    report whose `@<id>` lines all name AFTER blobs no longer judged is superseded (a
+    re-render). At least one other report of that round carries a block, every block
+    stands (`usability_problems`), and their verdicts agree. A steward's dated
+    `usability-limited` line, added in `fork..tip` to the plan or a journal shard and
+    covering every judged AFTER, lets `limited` pass."""
+    if fresh_against is None:
+        fresh_against = {sha for _m, sha, _p in tree_entries(root, fork, None)}
+    text = plan_text if plan_text is not None else _show(root, tip, plan_rel)
+    if text is None:
+        raise GitFailed(f"{plan_rel} at {tip}")
+    reports = plan_reports(root, plan_rel, text, fresh_against, tip, extra)
+    problems: list[str] = []
+    rounds: list[tuple[int, str, str]] = []
+    for rel, body in reports:
+        r = _round_of(body)
+        if r is None:
+            problems.append(f"`{rel}` has no single positive `round:` header — the usability verdict "
+                            f"is read from the newest round, so every report of the work names its round")
+            continue
+        rounds.append((r, rel, body))
+    if problems:
+        return [], problems
+    if not rounds:
+        return [], ["no review report new in this range carries the usability verdict (`UX …`, "
+                    "`SCREEN`/`DELTA`, `Usability:`) for the judged screenshots"]
+    top = max(r for r, _p, _b in rounds)
+    current = {blob for _rest, blob in _expected(pairs)}
+    live: list[tuple[str, str]] = []
+    for r, rel, body in rounds:
+        if r != top:
+            continue
+        ids = report_ids(body)
+        if ids and not any(b.startswith(i) for i in ids for b in current):
+            continue  # superseded by a re-render in the same round
+        if carries_block(body):
+            live.append((rel, body))
+    if not live:
+        return [], [f"no report of round {top} (the newest) carries the usability verdict for the judged "
+                    f"screenshots — a newer round without a verdict does not fall back on an older one"]
+    import check_review  # noqa: PLC0415
+
+    ids = check_review._plan_work_ids(check_review.plan_stem(plan_rel), check_review._unfenced(text),
+                                      include_dedated=True)
+    lines = added_lines(root, fork, tip, steward_paths(root, plan_rel, fork, tip))
+    limited_ok = any(steward_line_ok(ln, pairs, ids) for ln in lines)
+    verdicts = set()
+    for rel, body in live:
+        problems += [f"`{rel}`: {p}" for p in usability_problems(body, pairs, limited_ok=limited_ok)]
+        verdicts.add(report_verdict(body))
+    if len(verdicts) > 1:
+        problems.append(f"the reports of round {top} disagree on the verdict "
+                        f"({', '.join(sorted(str(v) for v in verdicts))}) — one verdict per round")
+    return [body for _rel, body in live], problems
+
+
+# --- the stress fixture (the manifest the screenshot harness writes) ------------------
+
+def manifest_problem(data, cfg: dict) -> str | None:
+    """Why a decoded `ui-fixture.json` does not meet the declared floors (None: it does) —
+    the one validator of the gate and the CLI."""
+    if not isinstance(data, dict):
+        return "the manifest is not one JSON object"
+    if data.get("synthetic") is not True:
+        return "`synthetic` is not `true` — stress screenshots use synthetic data only"
+    entries, longest = data.get("entries"), data.get("longest")
+    if type(entries) is not int or type(longest) is not int:
+        return "`entries` and `longest` must be integers"
+    if not isinstance(data.get("empty"), bool):
+        return "`empty` must be true or false"
+    if entries < cfg.get("min_entries", 1):
+        return f"{entries} entries, below the floor of {cfg.get('min_entries')}"
+    if longest < cfg.get("min_longest", 1):
+        return f"the longest name has {longest} characters, below the floor of {cfg.get('min_longest')}"
+    return None
+
+
+def fixture_problem(entry: tuple[str, str, str] | None, data: bytes | None, cfg: dict) -> str | None:
+    """Why the manifest tree entry (mode, sha, path) with its blob `data` does not stand."""
+    if entry is None:
+        return f"no `{FIXTURE_FILE}` (run `ui_evidence.py fixture --dir <dir>` before capturing)"
+    if entry[0] not in REGULAR_MODES:
+        return f"`{FIXTURE_FILE}` is not a regular file"
+    try:
+        decoded = json.loads((data or b"").decode("utf-8"))
+    except ValueError:
+        return f"`{FIXTURE_FILE}` does not parse"
+    problem = manifest_problem(decoded, cfg)
+    return f"`{FIXTURE_FILE}`: {problem}" if problem else None
+
+
+def _raw_fixture(root: Path, tree: str) -> dict | None:
+    """`ui_fixture` of a config at `tree` that is JSON but fails `parse()`: a dict keeps the
+    generator armed (valid floors count, `min_entries` defaults to 20, no `min_longest`
+    reads 1), a reasoned `none` string counts as none; anything else None."""
+    import testing_config  # noqa: PLC0415
+
+    raw = _git(root, "show", f"{tree}:{CONFIG}")
+    try:
+        data = json.loads(raw.decode("utf-8")) if raw is not None else None
+    except ValueError:
+        return None
+    fx = data.get("ui_fixture") if isinstance(data, dict) else None
+    if isinstance(fx, dict):
+        def floor(key, default):
+            v = fx.get(key, default)
+            return v if type(v) is int and v >= 1 else default
+        return {"generator": fx.get("generator") if isinstance(fx.get("generator"), list) else ["?"],
+                "min_longest": floor("min_longest", 1),
+                "min_entries": floor("min_entries", testing_config.DEFAULT_FIXTURE_ENTRIES)}
+    if isinstance(fx, str):
+        try:
+            return testing_config._ui_fixture(fx)
+        except testing_config.ConfigError:
+            return None
+    return None
+
+
+def combine_fixtures(found: list[dict]) -> dict | None:
+    """The strictest of the declared `ui_fixture` values: a generator anywhere beats `none`,
+    the floors are the maximum over the sources (a branch cannot lower them)."""
+    gens = [f for f in found if "generator" in f]
+    if gens:
+        return {"generator": gens[-1]["generator"],
+                "min_longest": max(f["min_longest"] for f in gens),
+                "min_entries": max(f["min_entries"] for f in gens),
+                "timeout": max(f.get("timeout", 300.0) for f in gens)}
+    nones = [f for f in found if "none" in f]
+    return nones[-1] if nones else None
+
+
+# --- the fixture helper ---------------------------------------------------------------
+
+def _fixture_dir(root: Path, arg: str) -> Path | str:
+    """The validated manifest directory, or why it is refused: lexically and resolved
+    strictly inside `<root>/.process-work/reviews/` (not that directory itself), and no
+    path component from the root down to it a symlink. Nothing is touched before this."""
+    reviews = root / EVIDENCE_DIR
+    p = Path(arg)
+    lexical = Path(os.path.normpath(p if p.is_absolute() else root / p))
+    if lexical == reviews or not lexical.is_relative_to(reviews):
+        return f"--dir must name a story directory inside {EVIDENCE_DIR}/ (got {arg})"
+    cur = root
+    for part in lexical.relative_to(root).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return f"--dir: {cur.relative_to(root)} is a symlink — refused"
+    resolved = lexical.resolve()
+    if resolved == reviews.resolve() or not resolved.is_relative_to(reviews.resolve()):
+        return f"--dir resolves outside {EVIDENCE_DIR}/ — refused"
+    return lexical
+
+
+def _run_generator(argv: list[str], root: Path, timeout: float) -> tuple[bytes | None, int | None, str]:
+    """(stdout, return code, why) of one generator run in its own process group: stdout
+    read bounded (64 KiB + 1) with a deadline; on a timeout or an overflow the whole group
+    is killed (a grandchild must not outlive the run)."""
+    import selectors  # noqa: PLC0415
+    import signal  # noqa: PLC0415
+    import time  # noqa: PLC0415
+
+    try:
+        proc = subprocess.Popen(argv, cwd=root, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                start_new_session=True)
+    except OSError as exc:
+        return None, None, f"the generator does not start: {exc}"
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+    why = ""
+    sel = selectors.DefaultSelector()
+    sel.register(proc.stdout, selectors.EVENT_READ)
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                why = f"the generator timed out after {timeout:g} s"
+                break
+            if not sel.select(left):
+                continue
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                break
+            buf += chunk
+            if len(buf) > FIXTURE_MAX_OUT:
+                why = "the generator printed more than 64 KiB — one JSON object is expected"
+                break
+        if not why:
+            try:
+                proc.wait(max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                why = f"the generator timed out after {timeout:g} s"
+    finally:
+        sel.close()
+        if why or proc.poll() is None:  # an interrupt leaves no generator behind
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                pass
+        proc.stdout.close()
+    return (None if why else bytes(buf)), proc.returncode, why
+
+
+def fixture_cli(root: Path, arg: str) -> int:
+    """`fixture --dir D`: validate D, remove its old manifest, run the declared generator
+    (its timeout, its own process group), check its one JSON object against the floors
+    (`manifest_problem`), then write `D/ui-fixture.json` atomically. Exit 1 on any
+    violation, and then no manifest stays behind."""
+    d = _fixture_dir(root, arg)
+    if isinstance(d, str):
+        print(f"ui_evidence fixture: {d}", file=sys.stderr)
+        return 1
+    for name in (FIXTURE_FILE, FIXTURE_FILE + ".partial"):
+        try:
+            (d / name).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(f"ui_evidence fixture: cannot remove {name}: {exc}", file=sys.stderr)
+            return 1
+    try:
+        cfg = ui_fixture_at(root, ["HEAD"] if _git(root, "rev-parse", "--verify", "HEAD") else [])
+    except ValueError as exc:
+        print(f"ui_evidence fixture: cannot read {CONFIG}: {exc}", file=sys.stderr)
+        return 1
+    if cfg is None or "generator" not in cfg:
+        print(f"ui_evidence fixture: no stress-data generator declared (`ui_fixture` in {CONFIG}"
+              + (f" says none — {cfg['none']}" if cfg else "") + ")", file=sys.stderr)
+        return 1
+    out, code, why = _run_generator(cfg["generator"], root, cfg.get("timeout", 300.0))
+    if why:
+        print(f"ui_evidence fixture: {why}", file=sys.stderr)
+        return 1
+    if code != 0:
+        print(f"ui_evidence fixture: the generator exited {code}", file=sys.stderr)
+        return 1
+    text = out.decode("utf-8", "replace").strip()
+    try:
+        data, end = json.JSONDecoder().raw_decode(text)
+    except ValueError:
+        data, end = None, 0
+    if data is None or text[end:].strip():
+        print("ui_evidence fixture: the generator must print exactly one JSON object", file=sys.stderr)
+        return 1
+    problem = manifest_problem(data, cfg)
+    if problem:
+        print(f"ui_evidence fixture: {problem}", file=sys.stderr)
+        return 1
+    manifest = {**data, "generator": cfg["generator"], "generated_at": _now(), "story": d.name}
+    d.mkdir(parents=True, exist_ok=True)
+    partial = d / (FIXTURE_FILE + ".partial")
+    partial.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(partial, d / FIXTURE_FILE)
+    print(f"stress fixture: {d.relative_to(root) / FIXTURE_FILE} — {data['entries']} entries, "
+          f"longest {data['longest']} characters")
+    return 0
+
+
 # --- CLI ------------------------------------------------------------------------------
 
 def _worktree_branches(root: Path) -> list[str]:
@@ -1059,12 +1884,16 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check", help="D8 for this branch (findings are hard here)")
     c.add_argument("--base")
+    fx = sub.add_parser("fixture", help="run the declared stress-data generator, write <dir>/ui-fixture.json")
+    fx.add_argument("--dir", required=True, help=".process-work/reviews/<story>/")
     t = sub.add_parser("today", help="one line for the owner, at most once a day")
     t.add_argument("--mark", action="store_true", help="remember that the line was sent")
     t.add_argument("--url", default="http://127.0.0.1:8765/")
     ap.add_argument("--root", default=".")
     a = ap.parse_args(argv)
     root = Path(a.root).resolve()
+    if a.cmd == "fixture":
+        return fixture_cli(root, a.dir)
     if a.cmd == "today":
         line = today_line(root, _worktree_branches(root), a.url)
         if line:
@@ -1082,13 +1911,20 @@ def main(argv: list[str] | None = None) -> int:
     try:
         import check_review  # noqa: PLC0415
         base = a.base or check_review.merge_base(root)
-        globs, declared, more = ui_globs_at(root, [t for t in (base, "HEAD") if t])
+        trees = [t for t in (base, "HEAD") if t]
+        globs, declared, more = ui_globs_at(root, trees)
         notes += [n for n in more if n not in notes]  # r5: `gate()` says nothing on main
+        fixture = ui_fixture_at(root, trees) if globs else None
     except Exception as exc:  # noqa: BLE001
         print(f"D8: cannot read what is UI — {exc}")
         return 1
     print(f"D8: armed ({len(globs)} globs)" if globs else
           "D8: no UI in this repository" if declared else "D8 unarmed: no UI declared")
+    if globs:
+        print(f"stress fixture: {fixture['generator']}" if fixture and "generator" in fixture else
+              f"stress fixture: none — {fixture['none']}" if fixture else
+              "stress fixture undeclared (recommended: `ui_fixture` in docs/process/testing.local.json — "
+              "a synthetic-data generator, or `\"none — <reason>\"`)")
     for n in notes:
         print(f"note: {n}")
     for f in findings:

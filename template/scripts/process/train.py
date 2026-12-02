@@ -107,6 +107,7 @@ import argparse
 from collections import Counter
 import contextlib
 import datetime as _dt
+import hashlib
 import itertools
 import json
 import os
@@ -1397,10 +1398,13 @@ _ABORT_RUNS = itertools.count(1)
 
 
 def wait_for_load(log, *, budget: float | None = None, clock: Callable[[], float] | None = None,
-                  sleep: Callable[[float], None] | None = None) -> tuple[float, str]:
+                  sleep: Callable[[float], None] | None = None,
+                  progress: Callable[[float, float, int], None] | None = None) -> tuple[float, str]:
     """Wait until the one-minute load is below the CPUs, at most `budget` seconds
     (ABORT_WAIT_S) — `(seconds waited, how it ended)`: "load", "budget", or "unread"
-    when the load or the CPU count cannot be read (then nothing waits; the log says so)."""
+    when the load or the CPU count cannot be read (then nothing waits; the log says so).
+    `progress(waited, load, cpus)` is called every LOAD_PROGRESS_S of the wait (v2.119 T:
+    a wait of up to 30 min stays visible)."""
     budget = ABORT_WAIT_S if budget is None else budget
     clock = clock or _abort_clock
     sleep = sleep or _abort_sleep
@@ -1409,6 +1413,7 @@ def wait_for_load(log, *, budget: float | None = None, clock: Callable[[], float
         log("abort: no CPU count on this host — no wait for the load before the repeat")
         return 0.0, "unread"
     started = clock()
+    mark = LOAD_PROGRESS_S
     while True:
         load = _one_minute_load()
         waited = clock() - started
@@ -1419,7 +1424,74 @@ def wait_for_load(log, *, budget: float | None = None, clock: Callable[[], float
             return waited, "load"
         if waited >= budget:
             return waited, "budget"
+        if progress is not None and waited >= mark:
+            with contextlib.suppress(Exception):  # a progress line costs nothing of the wait
+                progress(waited, load, cpus)
+            mark += LOAD_PROGRESS_S
         sleep(min(ABORT_POLL_S, budget - waited))
+
+
+# --- a timeout under host load is the environment (v2.119 T, #501) -------------------------
+# A suite run samples the host's load while it runs (`_LoadWatch`, like `_DiskWatch`) and
+# scans its own failure sections (`flakes.TimeoutScan`). A red run whose failures are
+# timeouts on a loaded host waits for the load and runs once more, quietly; nobody is
+# blamed under load (docs/process/train.md, "Load").
+LOAD_SAMPLE_S = flakes.LOAD_SAMPLE_S
+LOAD_WAIT_S = 1800.0       # every load wait of one train together (owner, 2026-12-02)
+LOAD_PROGRESS_S = 60.0     # one line per minute of a load wait
+LOAD_WATCH_THREAD = "train-load-watch"
+_load_wall = time.time     # the samples' clock; the tests replace it
+
+
+def _load_sample() -> float | None:
+    return _one_minute_load()
+
+
+class _LoadWatch:
+    """The one-minute load of a suite run: one sample at its start and one at its end,
+    both synchronous, and one every LOAD_SAMPLE_S between them by a daemon thread. A
+    sample that fails costs a sample, never the run."""
+
+    def __init__(self) -> None:
+        self.samples: list[tuple[float, float]] = []
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._stopped = False
+
+    def _take(self) -> None:
+        with contextlib.suppress(Exception):
+            value = _load_sample()
+            if value is not None:
+                with self._lock:
+                    self.samples.append((_load_wall(), float(value)))
+
+    def _loop(self) -> None:
+        while not self._stop.wait(LOAD_SAMPLE_S):
+            self._take()
+
+    def start(self) -> None:
+        self._take()
+        thread = threading.Thread(target=self._loop, name=LOAD_WATCH_THREAD, daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:
+            return
+        self._thread = thread
+
+    def stop(self) -> None:
+        """Idempotent: the last sample is taken once, after the thread has ended."""
+        if self._stopped:
+            return
+        self._stopped = True
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=LOAD_SAMPLE_S)
+        self._take()
+
+    def read(self) -> list[tuple[float, float]]:
+        with self._lock:
+            return list(self.samples)
 
 
 # one owner for reading a marker (flakes, A5): `finish --tests` and `test_select` read
@@ -1704,7 +1776,8 @@ def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeo
                 env: dict[str, str] | None = None, abort: Path | None = None,
                 disk_watch: _DiskWatch | None = None,
                 abort_lane_dir: Path | None = None,
-                keep: list[str] | None = None) -> tuple[str, str, str | None]:
+                keep: list[str] | None = None, observe: dict | None = None,
+                signatures: list[str] | tuple[str, ...] = ()) -> tuple[str, str, str | None]:
     """Run cmd, streaming its output; "green", "red", "undefined" (the
     command or make target does not exist on this tree) or "aborted" (only
     with `abort`, or on exit 75) — `decide`'s verdict.
@@ -1719,7 +1792,11 @@ def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeo
     `keep` collects, however long the output, the lines the narrowed re-run binds to
     (#490): every `lane: remote` summary and the heal plugin's import failure.
     Returns `(state, reason, cause)` — the cause of an "aborted" run (`abort_cause`), else
-    None; the host's `oom_kill` counter is read around the run (#490)."""
+    None; the host's `oom_kill` counter is read around the run (#490).
+    `observe` (a suite run, v2.119 T): filled with what the load rule reads — the scan of
+    the failure sections (`signatures`: the project's literal texts), the load samples
+    (the watch is stopped before they are read), the CPUs, when each `lane: remote` line
+    arrived, whether the timeout killed it, and the run's start and end."""
     _echo(f"train: $ {cmd}")
     oom_before = flakes.oom_counter()
     # the lines that can carry a fact, over the whole run: those that make a
@@ -1733,9 +1810,22 @@ def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeo
     import testing_config  # noqa: PLC0415
     # v2.118 #497: a remote lane inside caps its run before this timeout kills it
     child = testing_config.export_suite_deadline(child, timeout)
+    load_watch = _LoadWatch() if observe is not None else None
+    scan = flakes.TimeoutScan(signatures) if observe is not None else None
+    remote: list[float] = []
+    began = _load_wall()
+
+    def _observed(killed: bool) -> None:
+        if observe is None or load_watch is None or scan is None:
+            return
+        load_watch.stop()  # before the samples are read: the last one is the run's end (F8b)
+        observe.update(scan=scan.result(), samples=load_watch.read(), cpus=_cpus(), remote=list(remote),
+                       killed=killed, start=began, end=_load_wall(), wt=cwd)
     try:
         if disk_watch is not None:
             disk_watch.start()
+        if load_watch is not None:
+            load_watch.start()
         proc = subprocess.Popen(["sh", "-c", cmd], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, errors="replace", env=git_environment(child),
                                 start_new_session=(os.name != "nt"))
@@ -1758,6 +1848,10 @@ def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeo
                 if keep is not None and len(keep) < flakes.KEEP_LINES \
                         and flakes._kept(line):
                     keep.append(line)
+                if scan is not None:
+                    scan.feed(line)
+                    if flakes._KEEP_LINE.match(line):
+                        remote.append(_load_wall())
                 if _RED_LINE.search(line):
                     red[line] = None
                 elif _FACT_LINE.search(line):
@@ -1770,6 +1864,7 @@ def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeo
             if timer:
                 timer.cancel()
         if expired.is_set():
+            _observed(True)
             log(f"$ {cmd} → killed after {timeout:g} s ({timeout_state})")
             _echo(f"train: `{cmd}` did not finish in {timeout:g} s — killed")
             return timeout_state, "timeout", None
@@ -1778,11 +1873,14 @@ def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeo
                            abort=_abort_lines(abort, abort_lane_dir) if abort is not None else (),
                            oom_delta=flakes.oom_delta(oom_before, flakes.oom_counter()))
         state, why = decide(facts)
+        _observed(False)
         log(f"$ {cmd} → exit {rc} ({state}{'' if rc == 0 else ' — ' + why + ', ' + _load()})")
         return state, why, abort_cause(facts)
     finally:
         if disk_watch is not None:
             disk_watch.stop()
+        if load_watch is not None:
+            load_watch.stop()
 
 
 GATE_RUNNER_REL = "scripts/process/gate_runner.py"
@@ -2163,7 +2261,7 @@ def _changed_by_run(wt: Path) -> bool:
 
 
 PHASES = ("plan", "preboard", "preflight", "gates", "suite", "retry", "bisect", "push", "deploy",
-          "abort_wait")
+          "abort_wait", "load_wait")
 PHASES_FILE = "phases.jsonl"
 LAST_HOLD_FILE = "last-hold.txt"  # the last run that did not depart: when, why, who stayed behind
 
@@ -2176,6 +2274,12 @@ class SuiteAborted(EnvironmentRed):
     """A suite run aborted, its repeat too, and the base could not tell load from a
     hang (it aborted as well, is the one that aborted, or has no suite): nobody is
     blamed, nothing merges (`red_path` "suite-aborted")."""
+
+
+class LoadRed(EnvironmentRed):
+    """A red run under host load stayed red-under-load after its quiet repeat, or the
+    host stayed loaded past the train's load budget (v2.119 T, #501): nobody is blamed,
+    nothing merges, the candidates ride the next train (`red_path` "load-stop")."""
 
 
 class BaseRed(Exception):
@@ -2306,6 +2410,8 @@ def _collect_stage_times(wt: Path, stages: dict[str, dict], seen: set[tuple[str,
         state = "green" if verdict == 0 else "red"
         entry.update(seconds=entry["seconds"] + t1 - t0, runs=entry["runs"] + 1, state=state,
                      start=start, end=end)
+        if state == "green":
+            entry.pop("environment", None)  # a load-red stage that ran green later (v2.119 T)
         log(f"stage {name}: {state} {t1 - t0} s ({start} → {end})")
 
 
@@ -2553,7 +2659,8 @@ def _clear_worktree(root: Path, wt: Path) -> None:
 
 def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, timeout: float | None,
               log, preflight: str | None = None, preflight_timeout: float | None = None,
-              checks: dict | None = None, shas: dict[str, str] | None = None) -> tuple[list[str], dict]:
+              checks: dict | None = None, shas: dict[str, str] | None = None,
+              load: dict | None = None) -> tuple[list[str], dict]:
     """The preboard check (#386): `cmd`, a check of seconds, on base+candidate before the
     candidate boards — `(still aboard, checks)`, a new list in boarding order. The probe
     trees are `build_train`'s, in `<root>-train-preboard` on `train/<stamp>-preboard`: the
@@ -2568,7 +2675,14 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
     or a host that broke mid-check, blocked candidates before the preflight ran) — the
     base no longer green: nobody dropped; the preflight red: `EnvironmentRed`, nobody
     blamed. `shas`: the SHAs the candidates boarded with, merged as `build_train`
-    merges them (#391)."""
+    merges them (#391).
+    `load` (v2.119 T, #501): `{"suite", "signatures", "wait", "backstop", "held"}` from the
+    run. A probe red under host load says nothing about the candidate: with a merge suite
+    set it boards unchecked (#386), unless its range is quiet (`judge` skips the suite
+    there, code review r2); without one (`judge` would merge it untested, round 2 A2) it waits, runs once more quietly — only green boards, red below LOAD_AGAIN (or with
+    the backstop active) is red as today, any other state leaves it off this train without
+    a report (`checks["load"]`, a `stopped` load line through `held`), also when the base
+    recheck turns red (code review r1)."""
     wt = _preboard_worktree(root)
     probe_stamp = f"{stamp}{PREBOARD_SUFFIX}"
     checks = {} if checks is None else checks  # the caller's: it reaches the row on any exit
@@ -2588,6 +2702,30 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
         if old_branch.endswith(PREBOARD_SUFFIX):
             _git(root, "branch", "-D", old_branch)
 
+    pobs: dict = {}
+    load = load or {}
+
+    def load_red(quiet: bool) -> flakes.LoadVerdict | None:
+        """The last probe's load verdict when it was red under load, else None."""
+        if "samples" not in pobs:
+            return None
+        v = flakes.classify_load(pobs["scan"], pobs["samples"], pobs["cpus"],
+                                 [("preboard", pobs["start"], pobs["end"])], pobs["remote"], pobs["killed"],
+                                 loaded=flakes.LOAD_AGAIN if quiet else flakes.LOAD_LOADED, marked=False)
+        log(f"preboard: {flakes.load_line(v)}")
+        return v if v.load else None
+
+    def suite_skips() -> bool:
+        """The probe tree's range is quiet: `judge` skips the merge suite for it, so the
+        suite would not judge an unchecked candidate (code review r2, refute A1). Every
+        doubt is code: the suite judges."""
+        try:
+            import quiet as _quiet  # noqa: PLC0415
+            paths = _review.paths_in_flight(wt, base=base, no_renames=True)
+            return bool(paths) and _quiet.is_quiet(_quiet.classify(wt, paths))
+        except Exception:  # noqa: BLE001
+            return False
+
     def probe(subset: list[str], *, fresh_tree: bool = False) -> str:
         """green, red, undefined — or "conflict", "not built", "aborted": not judged. A
         probe that aborted (its marker, v2.95) is not repeated: it boards unchecked."""
@@ -2603,11 +2741,15 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
             return "not built"
         if any(b not in merged for b in subset):
             return "conflict"  # boards: the train's own build drops it as before
-        return _marked_sh(root, stamp, built, cmd, log, timeout, timeout_state="undefined")[0]
+        pobs.clear()
+        return _marked_sh(root, stamp, built, cmd, log, timeout, timeout_state="undefined", observe=pobs,
+                          signatures=list(load.get("signatures") or []))[0]
 
     try:
         log(f"preboard `{cmd}` on the base")
         state = probe([])
+        if state == "red" and (v := load_red(False)) is not None:
+            state = f"undefined (environment: load, peak {v.peak:.1f}/CPU)"  # nothing tells: all unchecked
         if state != "green":
             checks.update(unchecked=len(aboard), reason=f"preboard on the base: {state}")
             log(f"{checks['reason']} — not pre-checked")
@@ -2618,7 +2760,25 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
         for b in aboard:
             log(f"preboard `{cmd}` on base+{b}")
             state = probe([b])
-            if state == "red":
+            v = load_red(False) if state == "red" else None
+            if v is not None and load.get("suite") and not suite_skips():
+                state = f"undefined (environment: load, peak {v.peak:.1f}/CPU — the merge suite judges it)"
+            elif v is not None:
+                load["wait"](v, "preboard")
+                log(f"preboard red under load with {b} — once more, quietly, on a rebuilt tree")
+                state = probe([b], fresh_tree=True)
+                quiet = load_red(True) if state == "red" else None
+                measured = state == "red" and (quiet is None or load["backstop"]())
+                if state != "green" and not measured:
+                    # only a green quiet repeat boards: nothing else judges it (code review r1)
+                    checks.setdefault("load", []).append(b)
+                    load.get("held", lambda *_a: None)(quiet or v, b)
+                    log(f"preboard red under load with {b}, its quiet repeat {state} — not boarded, nobody "
+                        "blamed; it rides the next train")
+                    print(f"train: {b} did not board — its preboard check was red under host load and its quiet "
+                          f"repeat {state}; nobody is blamed, it rides the next train", file=sys.stderr)
+                    continue
+            elif state == "red":
                 log(f"preboard red with {b} — once more on a rebuilt tree")
                 state = probe([b], fresh_tree=True)
             if state == "red":
@@ -2642,7 +2802,8 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
                 print(f"train: {checks['reason']}; nobody held back", file=sys.stderr)
                 checks["unchecked"] += len(checks["dropped"])
                 checks["dropped"] = []
-                return list(aboard), checks
+                held = checks.get("load") or []
+                return [b for b in aboard if b not in held], checks  # a load hold stays off (code review r1)
             if preflight:
                 # a preflight red on ENOSPC is the disk's, not the environment's (DeepSeek F4)
                 _halt_if_disk_full(wt, log)
@@ -2702,7 +2863,7 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
         red_ids: list[dict] | None = None, preboard: str | None = None,
         preboard_timeout: float | None = None,
         suite_timeout: float | None = None, deploy_timeout: float | None = None,
-        test_workers: int | None = None) -> int:
+        test_workers: int | None = None, timeout_signatures: list[str] | None = None) -> int:
     local = local_integration(root)
     if local is None:
         print("train: no local main/master branch", file=sys.stderr)
@@ -2782,7 +2943,7 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
                         outcome=outcome, stages=stages, merge_scope=merge_scope, measure=measure,
                         red_ids=red_ids, preboard=preboard, preboard_timeout=preboard_timeout,
                         suite_timeout=eff_suite_timeout, deploy_timeout=eff_deploy_timeout,
-                        test_workers=test_workers)
+                        test_workers=test_workers, timeout_signatures=timeout_signatures)
         # a result the batch names itself (preboard: nobody left to build) stands
         result = outcome.get("result") or ("green" if rc == 0 else "red")
         return rc
@@ -2804,6 +2965,13 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
               f"({process_git.DISK_FLOOR_ENV}); nobody is blamed, nothing merged. "
               f"{full.hint or f'Free it (`{process_git.CLEANUP_CMD}`)'} — then the next run departs "
               f"(see {logfile})", file=sys.stderr)
+        _cleanup(root, stamp)
+        return rc
+    except LoadRed as loaded:
+        # before the general branch: its own red path (v2.119 T) — nobody aboard is blamed
+        result = "environment"
+        _end_round(measure, "load-stop")
+        print(f"train: {loaded} (see {logfile})", file=sys.stderr)
         _cleanup(root, stamp)
         return rc
     except SuiteAborted as aborted:
@@ -2848,7 +3016,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                measure: dict | None = None, red_ids: list[dict] | None = None,
                preboard: str | None = None, preboard_timeout: float | None = None,
                suite_timeout: float | None = None, deploy_timeout: float | None = None,
-               test_workers: int | None = None) -> int:
+               test_workers: int | None = None, timeout_signatures: list[str] | None = None) -> int:
     def log(line: str) -> None:
         _append_log(logfile, line)
 
@@ -2903,6 +3071,136 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
     suite_started: dict[Path, tuple[float, bool]] = {}  # each suite run's start, and a clean clear_run
     last_abort = ""  # the reason of the last suite run that aborted (its marker's first line)
     abort_causes: list[str | None] = []  # the cause of every aborted suite run, in order (#490)
+    # the load rule (v2.119 T, #501): the last suite run's observation — reset at every attempt
+    # and suite run, empty after an abort (an abort measures nothing) —, the train's load
+    # budget, and the fields a quiet re-run certifies with
+    signatures = list(timeout_signatures or [])
+    obs: dict = {}
+    load_left = [LOAD_WAIT_S]
+    load_ctx: dict | None = None
+    load_greens: dict[str, dict] = {}  # a green_here key a quiet re-run saw green: its context
+    hit_ctx: dict | None = None        # the context of this round's green_here hit
+    heal_v: flakes.LoadVerdict | None = None  # the last narrowed re-run's verdict, before its markers go back
+    backstop_said: list[bool] = [False]
+
+    def _first_log(wt: Path) -> tuple[str | None, str | None]:
+        try:
+            text = logfile.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        return certificate.store_log(wt, f"train-{stamp}", text)
+
+    def _ctx_fields(wt: Path) -> dict:
+        """The certificate fields of a green under a quiet re-run: never a plain green."""
+        if load_ctx is None:
+            return {}
+        first_log, log_error = _first_log(wt)
+        return {"retried": list(load_ctx["retried"]) or ["suite"], "reason": "load", "load": dict(load_ctx["load"]),
+                "first_log": first_log, "first_log_error": log_error}
+
+    def _ctx(v: flakes.LoadVerdict, retried_ids: list[str]) -> dict:
+        return {"retried": list(retried_ids) or ["suite"],
+                "load": {"peak": round(v.peak or 0.0, 2), "mean": round(v.mean or 0.0, 2), "cpus": v.cpus},
+                "verdict": v}
+
+    def _red_stages(wt: Path) -> list[str]:
+        """The stages the load-red run left red or without a fresh marker — read before
+        `--retry` rewrites them (B4.3, F4); `["suite"]` when none can be named."""
+        markers = certificate.stage_markers(wt) or {}
+        since = suite_started.get(wt, (0.0, False))[0] - certificate.FRESH_SLACK_S
+        names = certificate.run_stages(wt) or []
+        return [f"stage:{n}" for n in names
+                if n not in markers or markers[n][3] < since or markers[n][2] != 0] or ["suite"]
+
+    def _load_after_red(kind: str, *, quiet: bool) -> flakes.LoadVerdict | None:
+        """The load verdict of the suite run that just went red (Neon B2: every red suite
+        run passes here). None when the red is not the suite's or nothing was observed.
+        `quiet`: the run was a quiet re-run, judged against LOAD_AGAIN."""
+        if red_in != "suite" or "samples" not in obs:
+            return None
+        wt = obs["wt"]
+        markers = certificate.stage_markers(wt) or {}
+        fresh = {n: m for n, m in markers.items() if m[3] >= obs["start"] - certificate.FRESH_SLACK_S}
+        red = [(n, m[0], m[1]) for n, m in fresh.items() if m[2] != 0]
+        v = flakes.classify_load(obs["scan"], obs["samples"], obs["cpus"],
+                                 red or [(IMPLICIT_STAGE, obs["start"], obs["end"])], obs["remote"], obs["killed"],
+                                 loaded=flakes.LOAD_AGAIN if quiet else flakes.LOAD_LOADED, marked=bool(fresh))
+        log(f"{kind}: {flakes.load_line(v)}")
+        if v.peak is not None:
+            for name in v.stages:
+                if name in stages:
+                    stages[name]["load"] = {"peak": round(v.peak, 2), "mean": round(v.mean or 0.0, 2), "cpus": v.cpus,
+                                            "samples": len(obs["samples"])}
+                    if v.load:
+                        stages[name]["environment"] = "load"
+        return v
+
+    def _backstop() -> bool:
+        """A passenger SHA stopped LOAD_STOPS trains in a row for load: this train measures
+        whatever the load (refute 4, Neon B3)."""
+        if backstop_said[0]:
+            return True  # once active, for the whole train: its own load lines never reset it
+        hit = [b for b in aboard if flakes.load_stops(root, shas.get(b, b)) >= flakes.LOAD_STOPS]
+        if hit:
+            backstop_said[0] = True
+            line = (f"load backstop: {', '.join(hit)} stopped {flakes.LOAD_STOPS} trains in a row for host load "
+                    "— this train measures whatever the load")
+            log(line)
+            print(f"train: {line}", file=sys.stderr)
+        return bool(hit)
+
+    def _load_note(v: flakes.LoadVerdict, kind: str, outcome: str, **extra) -> None:
+        if rounds:
+            rounds[-1].setdefault("load", []).append(
+                {"kind": kind, "peak": round(v.peak or 0.0, 2), "mean": round(v.mean or 0.0, 2), "cpus": v.cpus,
+                 "outcome": outcome, **extra})
+
+    def _load_ledger(v: flakes.LoadVerdict, outcome: str, members: list[str] | None = None) -> None:
+        """One `environment` line per train-level load outcome; best effort, but said.
+        `members`: the branches it names (a preboard hold names its candidate only)."""
+        board = sorted(shas.get(b, b) for b in (aboard if members is None else members))
+        entry = {"event": "environment", "cause": "load", "run": "train", "stamp": stamp,
+                 "board": hashlib.sha256(" ".join([base, *board]).encode()).hexdigest()[:16], "shas": board,
+                 "peak": round(v.peak or 0.0, 2), "mean": round(v.mean or 0.0, 2), "cpus": v.cpus,
+                 "stages": list(v.stages), "outcome": outcome}
+        if not flakes.record(root, [entry]):
+            line = "the flake ledger cannot be written — the load backstop cannot count"
+            log(line)
+            print(f"train: {line}", file=sys.stderr)
+
+    def _load_stop(v: flakes.LoadVerdict, why: str) -> None:
+        _load_note(v, "stop", "stopped")
+        _load_ledger(v, "stopped")
+        raise LoadRed(f"environment: load (peak {v.peak or 0.0:.1f}/CPU, mean {v.mean or 0.0:.1f}/CPU) — {why}; "
+                      "nobody is blamed, nothing merged; the candidates ride the next train (free the host, or "
+                      "route the heavy stages to a remote lane)")
+
+    def _load_wait(v: flakes.LoadVerdict, kind: str) -> None:
+        """Wait for the load before the one quiet re-run; `LoadRed` when the train's load
+        budget runs out, unless the backstop is active."""
+        left = max(0.0, load_left[0])
+        line = (f"{kind}: {flakes.load_line(v)} — waiting for the load to fall below the CPUs, then once more, "
+                f"quietly ({left:.0f} s of the train's load budget left)")
+        log(line)
+        print(f"train: {line}", file=sys.stderr)
+
+        def progress(waited: float, load: float, cpus: int) -> None:
+            said = f"still waiting for the load: {load:.1f} on {cpus} CPUs after {waited:.0f} s"
+            log(said)
+            print(f"train: {said}", file=sys.stderr)
+        waited, ended = wait_for_load(log, budget=left, progress=progress)
+        load_left[0] = left - waited
+        phases["load_wait"] = phases.get("load_wait", 0.0) + waited
+        _load_note(v, kind, "waited", wait_s=round(waited, 1), ended=ended)
+        if ended == "budget":
+            if _backstop():
+                log(f"the load stayed up for {waited:.0f} s — the backstop is active: the quiet re-run starts anyway")
+                return
+            _load_stop(v, f"the host stayed loaded for {waited:.0f} s")
+        elif ended == "unread":
+            log("the load cannot be read — the quiet re-run starts at once")
+        else:
+            log(f"waited {waited:.0f} s for the load — once more, quietly")
 
     def _suite_run(wt: Path, cmd: str, kind: str, extra: dict | None = None, keep: list | None = None) -> str:
         """The lower layer (v2.95): one suite run with its own abort marker. It only
@@ -2915,9 +3213,11 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         if test_workers:
             memory = bool(abort_causes) and abort_causes[-1] in ("memory-exit", "memory-host")
             env = {**(env or {}), "PROCESS_TEST_WORKERS": str(max(1, test_workers // 2) if memory else test_workers)}
+        obs.clear()
         state, reason, cause = _marked_verdict(root, stamp, wt, cmd, log, timeout=suite_timeout, env=env,
-                                               keep=keep)
+                                               keep=keep, observe=obs, signatures=signatures)
         if state == "aborted":
+            obs.clear()  # an abort measures nothing (v2.119 T: never load-red)
             last_abort = reason
             abort_causes.append(cause)
             log(f"{kind}: the suite run aborted ({reason}; cause {cause}) — not measured, nothing judged on it")
@@ -2965,10 +3265,13 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 and key.rsplit(" ", 1)[-1] == certificate.evidence_hash(ran):
             _remember_green_suite(root, key)
             green_here.add(key)
+            if load_ctx is not None:
+                load_greens[key] = load_ctx
         if state == "green" and cleared:
-            # A2 (N-B3): the lane host seen before this run must still be the host now
+            # A2 (N-B3): the lane host seen before this run must still be the host now; a quiet
+            # re-run's green carries its load context (refute 2, Neon B4)
             _certify_merge(wt, suite, before, certificate_env or [], log, merge_scope,
-                           before_suffix=suite_heal[wt]["suffix"])
+                           before_suffix=suite_heal[wt]["suffix"], **_ctx_fields(wt))
         return state
 
     def _heal_units(wt: Path, plan) -> tuple[str, str, bool]:
@@ -2979,6 +3282,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         stage freshly green and each remote unit bound to its first run (A7) — then
         certified with `retried` and the ledger written. A rejection puts the first
         run's markers back (Neon B2): a later `--retry` reads the first run."""
+        nonlocal heal_v
+        heal_v = None  # an early red return carries no observation (round 2, F1)
         heal = suite_heal[wt]
         folder, attempt = heal["folder"], heal["attempt"]
         saved = flakes.save_markers(wt, folder / "markers")
@@ -2999,6 +3304,9 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         if state == "aborted":
             flakes.restore_markers(wt, folder / "markers", folder.name)
             return "aborted", last_abort, False
+        if state == "red":
+            # classified before any restore: the re-run's own markers (round 2, F1)
+            heal_v = _load_after_red("retry_unit", quiet=load_ctx is not None)
         rejected = None if state == "green" else f"the re-run is {state}"
         again = False
         sidecars, why = flakes.read_sidecars(folder / "rerun", attempt, start)
@@ -3033,23 +3341,24 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         tree = certificate.evidence_tree(wt)
         if not flakes.record(root, [{"event": "healed", "id": tid, "unit": plan.unit_of.get(tid), "tree": tree,
                                      "run": "train", "narrowed": True,
-                                     **({"busy_window": True} if busy.get(plan.unit_of.get(tid)) else {})}
+                                     **({"busy_window": True} if busy.get(plan.unit_of.get(tid)) else {}),
+                                     **({"load": True} if load_ctx is not None else {})}
                                     for tid in plan.retried]):
             flakes.restore_markers(wt, folder / "markers", folder.name)
             log("narrowed re-run: green, but the flake ledger cannot be written — red")
             return "red", "", False
         _collect_stage_times(wt, stages, stage_seen, log)
         for tid in plan.retried:
+            if load_ctx is not None:  # after a load wait: the load, never FLAKY (m3)
+                log(f"{tid} — environment: load — red under load, green at quiet load")
+                continue
             log(f"{tid} — {flakes.FLAKY_SAYS}")
             print(f"train: {tid} — {flakes.FLAKY_SAYS}", file=sys.stderr)
-        try:
-            text = logfile.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            text = ""
-        first_log, log_error = certificate.store_log(wt, f"train-{stamp}", text)
+        first_log, log_error = _first_log(wt)
+        loaded = {"reason": "load", "load": dict(load_ctx["load"])} if load_ctx is not None else {}
         _certify_merge(wt, suite, suite_before.get(wt), certificate_env or [], log, merge_scope,
                        retried=list(plan.retried), first_log=first_log, first_log_error=log_error,
-                       before_suffix=heal["suffix"])
+                       before_suffix=heal["suffix"], **loaded)
         return "green", "", False
 
     # what boarding judged (#391): every run builds the SHAs on the base's SHA, so a
@@ -3073,8 +3382,11 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         # reports a candidate
         checks: dict = {}
         try:
-            kept, _c = timed("preboard", lambda *a: pre_board(*a, shas=shas), root, base, aboard, stamp,
-                             preboard, preboard_timeout, log, preflight, preflight_timeout, checks)
+            preboard_load = {"suite": bool(suite), "signatures": signatures, "wait": _load_wait,
+                             "backstop": _backstop,
+                             "held": lambda v, b: _load_ledger(v, "stopped", [b])}
+            kept, _c = timed("preboard", lambda *a: pre_board(*a, shas=shas, load=preboard_load), root, base,
+                             aboard, stamp, preboard, preboard_timeout, log, preflight, preflight_timeout, checks)
         except EnvironmentRed:
             # the preflight on the base's tree stopped it: an environment round, counts kept (a
             # full disk's too: `run` ends it "disk-full")
@@ -3089,6 +3401,11 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 outcome["preboard_checks"] = checks
         if len(kept) != len(aboard):
             aboard = kept  # rebound, never changed in place: run() keeps the start count
+        if not aboard and checks.get("load"):
+            # nobody is blamed: they ride the next train (v2.119 T, round 2 A2)
+            rounds.append({"red_path": "load-stop", "runs": {}})
+            raise LoadRed("environment: load — every candidate's preboard check was red under host load twice; "
+                          "nobody is blamed, nothing merged; the candidates ride the next train (free the host)")
         if not aboard:
             if outcome is not None:
                 outcome["result"] = "preboard"
@@ -3122,7 +3439,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         passenger is blamed it runs for real. `fresh` runs the suite whatever this
         train or an earlier one saw on the tree (the abort rule's base, v2.95). A full disk
         halts before the preflight and the gates: a gate red on ENOSPC is no red base."""
-        nonlocal base_from_memo, red_in, preflight_done
+        nonlocal base_from_memo, red_in, preflight_done, hit_ctx
         _halt_if_disk_full(wt, log)
         if not preflight_done:
             if timed("preflight", _sh, wt, preflight, log, preflight_timeout) != "green":
@@ -3163,6 +3480,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             # paid twice for one tree). Only this run's verdicts: an earlier
             # train's green on a passenger's tree is not trusted for a merge
             log(f"tree {key.split()[0][:12]}: suite green earlier in this train — not run again")
+            if key in load_greens:
+                hit_ctx = load_greens[key]  # that green came from a quiet re-run (refute 2, B4)
             return "green"
         if not fresh:
             import test_select as _select  # noqa: PLC0415
@@ -3185,6 +3504,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         """One build and judge of `subset` — the state as `judge` reads it, "aborted"
         included. Callers that evaluate a run use `run_judged`."""
         nonlocal last_wt
+        obs.clear()  # a red without a suite run of its own carries no observation (m2)
         with counted(kind):
             wt, br, merged, dropped = build_train(
                 root, base, subset, stamp, log, shas=shas,
@@ -3241,7 +3561,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         `SuiteAborted`. A run and its repeat that both filled the disk (`disk-full`) are red
         at once: no wait before the repeat, no fresh base after it (v2.98 B1) — a base with no
         suite included: the subset filled a disk that had room before each run."""
-        nonlocal base_state, base_from_memo, retried
+        nonlocal base_state, base_from_memo, retried, load_ctx
         if state != "aborted":
             return state, merged, br
         reasons = [last_abort]  # the abort's and each repeat's: the disk branch needs all of them
@@ -3271,15 +3591,25 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             raise SuiteAborted(f"a suite run aborted, and so did its repeat ({last_abort}); the base has "
                                "no suite to tell a hang from the load")
         log(f"a suite run aborted twice ({last_abort}) — the base runs fresh to tell a hang from the load")
-        bstate, _m, _b = attempt([], kind="base", fresh=True)
-        if bstate == "aborted":
-            for _ in range(ABORT_RETRIES):
-                bstate, _m, _b = _repeat([], memo=True, fresh=True)
-                if bstate != "aborted":
-                    break
-            else:
-                _note_abort()
-                raise SuiteAborted(f"a suite run aborted, its repeat and the fresh base too ({last_abort})")
+        kept_ctx, load_ctx = load_ctx, None  # never the fresh base's certificate (round 2, A3)
+        try:
+            bstate, _m, _b = attempt([], kind="base", fresh=True)
+            if bstate == "aborted":
+                for _ in range(ABORT_RETRIES):
+                    bstate, _m, _b = _repeat([], memo=True, fresh=True)
+                    if bstate != "aborted":
+                        break
+                else:
+                    _note_abort()
+                    raise SuiteAborted(f"a suite run aborted, its repeat and the fresh base too ({last_abort})")
+            if bstate == "red":
+                # it aborted twice already: no further repeat. Red under load blames nobody —
+                # unless the backstop is active, then main is red (round 2, F6)
+                v = _load_after_red("base", quiet=False)
+                if v is not None and v.load and not _backstop():
+                    _load_stop(v, "the fresh base of the abort rule is red under load")
+        finally:
+            load_ctx = kept_ctx
         if bstate == "red":
             base_state = "red"
             raise BaseRed(last_abort)
@@ -3315,6 +3645,28 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         them ever sees "aborted"."""
         state, merged, br = attempt(subset, kind=kind, memo=memo, fresh=fresh)
         return abort_rule(subset, state, merged, br, kind=kind, memo=memo, fresh=fresh)
+
+    def judged_load(subset: list[str], *, kind: str, memo: bool = True,
+                    fresh: bool = False) -> tuple[str, list[str], str]:
+        """`run_judged` for a bisect probe or the base (v2.119 T): red under load waits and
+        repeats once, quietly, with the run's own `memo`/`fresh`; red again at LOAD_AGAIN
+        or more — `LoadRed`, never a blame and never "fix main first"."""
+        nonlocal load_ctx
+        state, merged, br = run_judged(subset, kind=kind, memo=memo, fresh=fresh)
+        v = _load_after_red(kind, quiet=False) if state == "red" else None
+        if v is None or not v.load:
+            return state, merged, br
+        _load_wait(v, kind)
+        load_ctx = _ctx(v, ["suite"])
+        try:
+            state, merged, br = run_judged(subset, kind=kind, memo=memo, fresh=fresh)
+            again = _load_after_red(kind, quiet=True) if state == "red" else None
+        finally:
+            load_ctx = None
+        if again is not None and again.load and not _backstop():
+            _load_stop(again, f"the {kind} run was red under load, and red again at {again.peak:.1f}/CPU")
+        _load_note(v, kind, state if state != "red" else "measured-red")
+        return state, merged, br
 
     def _report_dropped(*, conflicts: bool = True) -> None:
         """`blocked` for the passengers this train dropped. `conflicts=False` (a stop that
@@ -3374,7 +3726,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
     def check_base() -> str:
         nonlocal base_state
         if not base_state:
-            base_state = run_judged([], kind="base")[0]
+            base_state = judged_load([], kind="base")[0]
         return base_state
 
     def _red_base(aborted: str | None = None) -> int:
@@ -3412,10 +3764,16 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         while aboard:
             # a round: the first run, and each one after a drop
             rounds.append({"red_path": None, "runs": {}})
+            load_ctx = hit_ctx = None
             state, merged, branch = run_judged(aboard, kind="first")
             aboard = merged
             if state == "green" or not aboard:
                 _end_round(measure, "green" if state == "green" else "conflicts")
+                if state == "green" and hit_ctx is not None:
+                    # the tree a quiet re-run saw green earlier in this train (refute 2, B4)
+                    _end_round(measure, "load")
+                    log("environment: load — red under load, green at quiet load (earlier in this train); merging")
+                    _load_ledger(hit_ctx["verdict"], "merged")
                 if state == "green" and held_during_run():
                     continue
                 break
@@ -3452,8 +3810,13 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 # 5 s lock wait and a 5.1 s UI test under load 10 on 6 CPUs), not
                 # an offender — bisecting a flake blames whoever sits in the prefix
                 retried = True
+                # v2.119 T: red under host load waits first; that retry is the quiet re-run
+                first_v = _load_after_red("first", quiet=False) if state == "red" else None
+                quiet = first_v is not None and first_v.load
+                if quiet:
+                    _load_wait(first_v, "first")
                 heal = None
-                if red_in == "suite" and narrowing and last_wt is not None and last_wt in suite_started \
+                if red_in == "suite" and narrowing and not (quiet and not first_v.known) and last_wt is not None and last_wt in suite_started \
                         and (suite_heal.get(last_wt) or {}).get("folder") is not None \
                         and not _changed_by_run(last_wt):
                     start, cleared = suite_started[last_wt]
@@ -3465,7 +3828,11 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                     if heal.no:
                         log(f"no narrowed re-run: {heal.no}")
                 how, why = retry_plan(red_in, retry, healable=heal is not None and heal.no is None)
-                if how != "full" and (last_wt is None or _changed_by_run(last_wt)):
+                if quiet and not first_v.known:
+                    # a test the thread banner or the suite timeout killed is in no failure list:
+                    # never `--retry` or a unit re-run (round 2, A1)
+                    how, why = "load", "red set unknown under load — rebuild and run the whole suite"
+                elif how != "full" and (last_wt is None or _changed_by_run(last_wt)):
                     # the first run wrote into the tree (a snapshot baseline it
                     # generated, a lockfile): the worktree is no longer the judged
                     # tree, and a retry there could pass on that residue (refutation)
@@ -3476,13 +3843,19 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 ran = "full"
                 if how == "unit" and last_wt is not None and heal is not None:
                     ran = "unit"
+                    if quiet:
+                        load_ctx = _ctx(first_v, list(heal.retried))
                     with counted("retry_unit"):
                         state, unit_abort, again = _heal_units(last_wt, heal)
                     if state == "aborted":
                         # the repeat rebuilds the tree and runs the whole suite (#490, as `--retry`)
                         last_abort, ran = unit_abort, "full"
+                        if quiet:
+                            load_ctx = _ctx(first_v, ["suite"])
                         state, merged, branch = abort_rule(aboard, state, aboard, branch, kind="retry_unit")
                         aboard = merged
+                    elif state == "red" and quiet and heal_v is not None and heal_v.load:
+                        pass  # red again at LOAD_AGAIN or more: decided below, whatever `again` says (B2)
                     elif state == "red" and not again:
                         # code review B1: a re-run that proved nothing is no verdict on the tree —
                         # the retry it replaced runs (the first run's markers are back)
@@ -3493,7 +3866,12 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                         ran = "full"
                     elif state == "red":
                         log("a retried test failed again on the identical tree — a deterministic red")
-                if how == "gates" and last_wt is not None:
+                if how == "load":
+                    ran = "full"
+                    load_ctx = _ctx(first_v, ["suite"])
+                    state, merged, branch = run_judged(aboard, kind="retry_load")
+                    aboard = merged
+                elif how == "gates" and last_wt is not None:
                     ran = "gates"
                     # the same tree, no judge before it: its own check point (v2.98 B1)
                     _halt_if_disk_full(last_wt, log)
@@ -3515,6 +3893,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                     pass  # ran above
                 elif how == "failed" and last_wt is not None:
                     ran = "retry"
+                    if quiet:  # the red stages, before `--retry` rewrites their markers (B4.3)
+                        load_ctx = _ctx(first_v, _red_stages(last_wt))
                     with counted("retry_failed"):
                         state = timed("retry", _suite_run, last_wt, retry, "retry_failed")
                         if state != "aborted":
@@ -3527,17 +3907,66 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                         # the repeat rebuilds the tree and runs the whole suite: `--retry` does not
                         # run again, and a green is the full suite's
                         ran = "full"
+                        if quiet:
+                            load_ctx = _ctx(first_v, ["suite"])
                         state, merged, branch = abort_rule(aboard, state, aboard, branch, kind="retry_failed")
                         aboard = merged
                     if state == "undefined" and ran == "retry":  # no such command on this tree: the whole suite
                         log("the --retry command does not exist on this tree — rebuilding for the whole suite")
                         ran = "full"
+                        if quiet:
+                            load_ctx = _ctx(first_v, ["suite"])
                         state, merged, branch = run_judged(aboard, kind="retry_full")
                         aboard = merged
                 else:
+                    if quiet:
+                        load_ctx = _ctx(first_v, ["suite"])
                     state, merged, branch = run_judged(aboard, kind="retry_full")
                     aboard = merged
+                # v2.119 T: every red retry passes the load rule (Neon B2). A quiet re-run red at
+                # LOAD_AGAIN or more stops; a retry that was not quiet gets one quiet repeat —
+                # always the whole suite on a rebuilt tree, never a second `--retry` (refute 1)
+                if state == "red":
+                    v = heal_v if ran == "unit" else _load_after_red(f"retry_{ran}", quiet=quiet)
+                    if v is not None and v.load and quiet:
+                        if not _backstop():
+                            _load_stop(v, "red under load, and red again on its quiet re-run")
+                        _load_ledger(v, "measured-red")
+                    elif v is not None and v.load:
+                        _load_wait(v, "retry")
+                        quiet, first_v, ran = True, v, "full"
+                        load_ctx = _ctx(v, ["suite"])
+                        state, merged, branch = run_judged(aboard, kind="retry_load")
+                        aboard = merged
+                        again_v = _load_after_red("retry_load", quiet=True) if state == "red" else None
+                        if again_v is not None and again_v.load and not _backstop():
+                            _load_stop(again_v, "red under load, and red again on its quiet re-run")
+                        if state == "red":
+                            _load_ledger(v, "measured-red")
+                    elif quiet:
+                        _load_ledger(first_v, "measured-red")
                 searching = ""
+                if state == "green" and quiet:
+                    _end_round(measure, "load")
+                    if ran == "retry":
+                        started, clean = suite_started.get(last_wt, (None, False))
+                        if clean and started is not None and _every_stage_green(last_wt) \
+                                and certificate.healed_complete(last_wt, started):
+                            _certify_merge(last_wt, suite, suite_before.get(last_wt), certificate_env or [], log,
+                                           merge_scope, before_suffix=(suite_heal.get(last_wt) or {}).get("suffix"),
+                                           **_ctx_fields(last_wt))
+                        else:
+                            log("retry green, but not every stage of the scope ran green on this tree — "
+                                "no merge certificate; the push runs the suite")
+                    load_ctx = None
+                    _load_ledger(first_v, "merged")
+                    print(f"train: environment: load — red under load, green at quiet load; merging "
+                          f"(see {logfile}; {_load()})", file=sys.stderr)
+                    log("environment: load — red under load, green at quiet load; merging")
+                    if held_during_run():
+                        continue
+                    break
+                load_ctx = None
                 if state == "green":
                     _end_round(measure, "gate-flaky" if ran == "gates" else "flaky")
                     if ran == "unit":
@@ -3595,7 +4024,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             lo, hi = 1, len(aboard)
             while lo < hi:
                 mid = (lo + hi) // 2
-                pstate, pmerged, _br = run_judged(aboard[:mid], kind="probe")
+                pstate, pmerged, _br = judged_load(aboard[:mid], kind="probe")
                 # a prefix without the passenger that defines the suite cannot be
                 # judged by it — it is not the offender; where the base has the
                 # suite, a prefix without it lost it: red
@@ -3611,7 +4040,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 # blamed (refutation: otherwise each one is dropped in turn)
                 base_from_memo = False
                 log("first passenger about to be blamed on a remembered base — running the base")
-                base_state = run_judged([], kind="base", memo=False)[0]
+                base_state = judged_load([], kind="base", memo=False)[0]
                 if base_state == "red":
                     return _red_base()
             offender = aboard[lo - 1]
@@ -4125,6 +4554,7 @@ def main(argv: list[str]) -> int:
                merge_scope=cfg["merge_scope"] if cfg else None, suite_note=suite_note,
                red_ids=cfg["red_ids"] if cfg else None,
                test_workers=cfg.get("test_workers") if cfg else None,
+               timeout_signatures=cfg.get("timeout_signatures") if cfg else None,
                preflight_timeout=cfg["preflight_timeout"] if cfg else testing_config.DEFAULT_PREFLIGHT_TIMEOUT,
                preboard=preboard if preboard.strip() else None,
                preboard_timeout=cfg["preboard_timeout"] if cfg else testing_config.DEFAULT_PREBOARD_TIMEOUT,

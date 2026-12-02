@@ -268,8 +268,26 @@ code. A project supplies data; the template owns the sequence:
   the train for all of them together, chained into one check), `preboard`
   (an argv the train runs per candidate before the combined build, seconds
   long; `preboard_timeout`, default 120 s — `train.md`), `red_ids` ("Red
-  tests" below), `lanes`, `lane_dir`,
-  `certificate_env`, and `areas` (what a change contains — "Areas" below).
+  tests" below), `timeout_signatures` (literal texts — never regexes — the
+  train also reads as a timeout in a red run's failures, e.g.
+  `"Unable to find an element by"`; at most 20, each ≤ 200 characters;
+  train.md, "Load"), `lanes`, `lane_dir`,
+  `certificate_env`, `areas` (what a change contains — "Areas" below), and
+  `ui_fixture` — the stress data of UI screenshots (DoD D8): `{"generator":
+  [argv], "min_longest": <int>, "min_entries": 20, "timeout": 300}`, or
+  `"none — <reason>"` for a UI with no names or lists. The **generator
+  contract**: it seeds the project's screenshot environment with
+  **synthetic** data only and never reads production or customer data; its
+  longest list holds at least `min_entries` entries and its longest name at
+  least `min_longest` characters (the longest realistic name in the
+  project's own domain); it can seed the empty state; it prints one JSON
+  object, `{"synthetic": true, "entries": <int>, "longest": <int>,
+  "empty": <bool>}`. The screenshot harness runs `uv run
+  scripts/process/ui_evidence.py fixture --dir .process-work/reviews/<story>/`
+  before it captures (it validates the output and writes `ui-fixture.json`);
+  the D8 gate checks that manifest, never runs the generator. That the
+  pictures were rendered from that data, and that it holds no customer data,
+  is the reviewer's and the project's to check.
   No file: the gates run, no tests.
   A malformed file refuses the push — a typo in a map must not skip tests.
 - **`scripts/process/test_select.py plan|run|check`** — the one selection
@@ -292,6 +310,23 @@ code. A project supplies data; the template owns the sequence:
   refused, 2 cannot judge (a red preflight among them: the host's failure,
   no test ran, nothing stamped or certified), 75 a lane stayed busy (no
   test ran).
+  The stamp (per worktree) is reused three ways: the same commit, class,
+  scope and configuration passed before → nothing runs; the same evidence
+  tree (HEAD's tree without `.process-work/`) → the gates only; and on a
+  branch push, the newest ancestor (up to 200 back) whose `reach` line
+  matches — the same configuration, lane and code paths since the fork,
+  written only after that push's own green selection run, never on a tree,
+  delta or certificate hit — when the change since it is bookkeeping and inert
+  paths only (`quiet.py`; listed with submodules shown, a link or gitlink
+  is never quiet) → the gates only (`<head> differs from <ancestor> only in
+  bookkeeping and inert paths — passed before, no tests to run`). A merge
+  push never uses that third route (#499). Notes — prose or media under
+  `.process-work/` — left uncommitted, or committed during the run, do not
+  cost the stamp; any other file, a script under `.process-work/` included,
+  does. After notes were left aside or HEAD moved, the stamp has no
+  same-commit line: the gates read the working tree, so only the routes
+  that run them again reuse it. A project hook that runs its own selection
+  gets no stamp; exec the frame to get the reuse.
 - **`scripts/process/lane.py`** — lanes `scoped` and `full` per host
   (`flock`; without it, unqueued and said once). A push holds one lane once
   for all its stacks — released between stages, another push took the gap
@@ -523,6 +558,10 @@ certifies that tree — also for the merge.
   `PROCESS_TEST_WORKERS=<n>` to every certifying run and half of it to the
   repeat after a memory kill — read it in your runner (`pytest -n
   "${PROCESS_TEST_WORKERS:-4}"`).
+- **Timeouts under host load** (train only, v2.119): a red run whose failures
+  are timeouts on a loaded host waits and re-runs once, quietly; a narrowed
+  re-run after that wait is recorded with `"load": true` and never counts
+  towards `flaky` (train.md, "Load").
 
 ## Areas — gates by what a change contains
 

@@ -2217,3 +2217,19 @@ def test_canonical_diff_digest_blocks_cr_smuggling_and_ignores_host_diff_config(
 
 
 
+
+
+def test_ui_fixture_json_tracked_other_json_ignored(render_git, tmp_path):
+    """v2.119 U (#498): the stress-fixture manifest beside the screenshots is tracked;
+    every other JSON a review run leaves under reviews/ stays ignored."""
+    root = render_git(tmp_path / "p", {"project_name": "d"})
+
+    def ignored(rel: str) -> bool:
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("{}\n", encoding="utf-8")
+        return subprocess.run(["git", "check-ignore", "-q", rel], cwd=root).returncode == 0
+    assert not ignored(".process-work/reviews/story/ui-fixture.json")
+    assert not ignored(".process-work/reviews/2026-12-01-story/ui-fixture.json")
+    assert ignored(".process-work/reviews/story/result.json")
+    assert ignored(".process-work/reviews/story/ui-fixture.json.partial")

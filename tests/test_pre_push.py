@@ -50,6 +50,11 @@ def _write(root: Path, rel: str, text: str) -> None:
 
 @pytest.fixture
 def project(render, tmp_path):
+    return _make_project(render, tmp_path)
+
+
+def _make_project(render, tmp_path):
+    """The rendered repo with a bare origin, the probe gate and stack, on `feature`."""
     out = render(tmp_path / "work", {"project_name": "d", "modules": {"git_hooks": True}})
     bare = tmp_path / "origin.git"
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
@@ -409,10 +414,12 @@ def test_an_inherited_dry_run_makeflags_refuses_the_push(project, tmp_path):
 
 
 def test_a_commit_made_during_the_run_writes_no_stamp(project, tmp_path):
-    """Refute m1: the stamp names what the tests saw, or nothing."""
+    """Refute m1: the stamp names what the tests saw, or nothing. Since v2.119 (#499) a
+    commit of notes only keeps the stamp (`test_pre_push_reuse.py`); a code commit does not."""
     out, bare, git = project
     commit = ("import os, subprocess; open(os.environ['PROBE'], 'a').write('t\\n'); "
-              "subprocess.run(['git', 'commit', '-q', '--allow-empty', '-m', 'during'], check=True)")
+              "open('app/code.py', 'w').write('x = 5\\n'); "
+              "subprocess.run(['git', 'commit', '-qam', 'during'], check=True)")
     _write(out, "docs/process/testing.local.json",
            json.dumps({"stacks": {"app": {**STACK, "runner": [sys.executable, "-c", commit, "{paths}"]}}}))
     git("commit", "-qam", "committing runner")

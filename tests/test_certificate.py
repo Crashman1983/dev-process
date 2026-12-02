@@ -201,6 +201,28 @@ def test_retried_and_first_log_are_record_fields_not_evidence(repo):
     assert "retried: t.py::test_x" in text and log in text
 
 
+def test_certificate_records_and_describes_reason_load(repo):
+    """v2.119 T (#501): a green after a quiet re-run never reads as a plain green."""
+    c = _cert()
+    load = {"peak": 1.6, "mean": 1.2, "cpus": 8}
+    ok, _ = _write(c, repo, kind="merge", evidence="make test-merge", retried=["suite"], reason="load", load=load)
+    assert ok
+    rec = c.find(repo, ("merge",), {"merge": "make test-merge"})
+    assert rec["reason"] == "load" and rec["load"] == load
+    assert "retried (load: peak 1.6/CPU, mean 1.2/CPU): suite" in c.describe(rec), c.describe(rec)
+    ok, _ = _write(c, repo, kind="merge", evidence="make test-merge", retried=["stage:unit"], reason="load")
+    rec = c.find(repo, ("merge",), {"merge": "make test-merge"})
+    assert "retried (load): stage:unit" in c.describe(rec), c.describe(rec)
+
+
+def test_certificate_refuses_a_load_reason_without_retried(repo):
+    c = _cert()
+    ok, why = _write(c, repo, kind="merge", evidence="make test-merge", retried=[], reason="load",
+                     load={"peak": 1.6, "mean": 1.2, "cpus": 8})
+    assert not ok and why == "a load reason needs the retried ids or stages"
+    assert c.find(repo, ("merge",), {"merge": "make test-merge"}) is None
+
+
 def test_an_old_record_without_the_new_fields_is_still_found_and_described(repo):
     c = _cert()
     assert _write(c, repo)[0]

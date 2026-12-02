@@ -236,7 +236,8 @@ without that module the reports are simply working memory.
 review run generates beside them — `*.log`, `*.jsonl`, `*.json`, `*.txt`,
 `*.gz`, `*.patch`, `*.diff`, and the `*.bundle.md` input — is ignored
 (`.process-work/.gitignore`), at any depth under `reviews/`; a report or an
-image never is. A generated file committed before that rule stays tracked
+image never is, and `ui-fixture.json` in evidence directories neither (the
+stress-fixture manifest the D8 gate reads). A generated file committed before that rule stays tracked
 until it is taken out of the index once (`git rm -r --cached` on those
 files); the reports and images stay.
 

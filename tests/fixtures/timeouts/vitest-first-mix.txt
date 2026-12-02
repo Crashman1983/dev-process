@@ -1,0 +1,150 @@
+# vitest 3 (generic, cut from a real trigger run; names replaced) — first run: a mix
+stderr | src/app/a.test.tsx > renders
+Error: Not implemented: window.scrollTo
+    at module.exports (node_modules/jsdom/lib/jsdom/browser/not-implemented.js:9:17)
+stderr | src/app/b.test.tsx > throws on purpose
+Error: Uncaught [Error: kapow]
+ ✓ |dom| src/app/c.test.tsx (12 tests) 812ms
+stderr | src/app/a.test.tsx > renders
+Error: Not implemented: window.scrollTo
+    at module.exports (node_modules/jsdom/lib/jsdom/browser/not-implemented.js:9:17)
+stderr | src/app/b.test.tsx > throws on purpose
+Error: Uncaught [Error: kapow]
+ ✓ |dom| src/app/c.test.tsx (12 tests) 812ms
+stderr | src/app/a.test.tsx > renders
+Error: Not implemented: window.scrollTo
+    at module.exports (node_modules/jsdom/lib/jsdom/browser/not-implemented.js:9:17)
+stderr | src/app/b.test.tsx > throws on purpose
+Error: Uncaught [Error: kapow]
+ ✓ |dom| src/app/c.test.tsx (12 tests) 812ms
+
+⎯⎯⎯⎯⎯⎯ Failed Suites 3 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  |dom| src/screens/one.test.tsx [ src/screens/one.test.tsx ]
+TestingLibraryElementError: Unable to find an element by: [data-testid="panel-editor"]
+ ❯ src/app/x.test.tsx:41:5
+     39|   it('waits', async () => {
+     40|     render(<X />)
+     41|     await screen.findByTestId('panel')
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/15]⎯
+ FAIL  |dom| src/routes/two.test.tsx [ src/routes/two.test.tsx ]
+Error: Hook timed out in 10000ms.
+ ❯ src/app/x.test.tsx:41:5
+     39|   it('waits', async () => {
+     40|     render(<X />)
+     41|     await screen.findByTestId('panel')
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/15]⎯
+ FAIL  |dom| src/routes/three.test.tsx [ src/routes/three.test.tsx ]
+TestingLibraryElementError: Unable to find an element by: [data-testid="panel-editor"]
+ ❯ src/app/x.test.tsx:41:5
+     39|   it('waits', async () => {
+     40|     render(<X />)
+     41|     await screen.findByTestId('panel')
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/15]⎯
+
+⎯⎯⎯⎯⎯⎯ Failed Tests 12 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  |dom| src/routes/chat.test.tsx > mobile view > returns from a session to the list
+ FAIL  |dom| src/routes/chat.test.tsx > mobile view > returns from a new session to the list
+Error: Test timed out in 5000ms.
+ ❯ src/app/x.test.tsx:41:5
+     39|   it('waits', async () => {
+     40|     render(<X />)
+     41|     await screen.findByTestId('panel')
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/15]⎯
+ FAIL  |dom| src/screens/s0.test.tsx > suite 0 > case 0
+Error: Test timed out in 5000ms.
+ ❯ src/app/x.test.tsx:41:5
+     39|   it('waits', async () => {
+     40|     render(<X />)
+     41|     await screen.findByTestId('panel')
+
+If this is a long-running test, pass a timeout value as the last argument or configure it globally with "testTimeout".
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[5/15]⎯
+ FAIL  |dom| src/screens/s1.test.tsx > suite 1 > case 1
+Error: Test timed out in 5000ms.
+ ❯ src/app/x.test.tsx:41:5
+     39|   it('waits', async () => {
+     40|     render(<X />)
+     41|     await screen.findByTestId('panel')
+
+If this is a long-running test, pass a timeout value as the last argument or configure it globally with "testTimeout".
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[6/15]⎯
+ FAIL  |dom| src/screens/s2.test.tsx > suite 2 > case 2
+Error: Test timed out in 5000ms.
+ ❯ src/app/x.test.tsx:41:5
+     39|   it('waits', async () => {
+     40|     render(<X />)
+     41|     await screen.findByTestId('panel')
+
+If this is a long-running test, pass a timeout value as the last argument or configure it globally with "testTimeout".
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[7/15]⎯
+ FAIL  |dom| src/screens/s3.test.tsx > suite 3 > case 3
+Error: Test timed out in 5000ms.
+ ❯ src/app/x.test.tsx:41:5
+     39|   it('waits', async () => {
+     40|     render(<X />)
+     41|     await screen.findByTestId('panel')
+
+If this is a long-running test, pass a timeout value as the last argument or configure it globally with "testTimeout".
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[8/15]⎯
+ FAIL  |dom| src/screens/s4.test.tsx > suite 4 > case 4
+Error: Test timed out in 5000ms.
+ ❯ src/app/x.test.tsx:41:5
+     39|   it('waits', async () => {
+     40|     render(<X />)
+     41|     await screen.findByTestId('panel')
+
+If this is a long-running test, pass a timeout value as the last argument or configure it globally with "testTimeout".
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[9/15]⎯
+ FAIL  |dom| src/screens/s5.test.tsx > suite 5 > case 5
+Error: Test timed out in 5000ms.
+ ❯ src/app/x.test.tsx:41:5
+     39|   it('waits', async () => {
+     40|     render(<X />)
+     41|     await screen.findByTestId('panel')
+
+If this is a long-running test, pass a timeout value as the last argument or configure it globally with "testTimeout".
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[10/15]⎯
+ FAIL  |dom| src/screens/s6.test.tsx > suite 6 > case 6
+Error: Test timed out in 5000ms.
+ ❯ src/app/x.test.tsx:41:5
+     39|   it('waits', async () => {
+     40|     render(<X />)
+     41|     await screen.findByTestId('panel')
+
+If this is a long-running test, pass a timeout value as the last argument or configure it globally with "testTimeout".
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[10/15]⎯
+ FAIL  |dom| src/screens/reminders.test.tsx > offline > locks the row menu
+Error: Unable to perform pointer interaction as the element has `pointer-events: none`:
+ ❯ src/app/x.test.tsx:41:5
+     39|   it('waits', async () => {
+     40|     render(<X />)
+     41|     await screen.findByTestId('panel')
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[11/15]⎯
+ FAIL  |dom| src/routes/edit.test.tsx > keeps the input after a save error
+TestingLibraryElementError: Unable to find a label with the text of: Editor
+ ❯ src/app/x.test.tsx:41:5
+     39|   it('waits', async () => {
+     40|     render(<X />)
+     41|     await screen.findByTestId('panel')
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[12/15]⎯
+ FAIL  |node| scripts/check.vitest.ts > guard > catches only
+Error: Test timed out in 30000ms.
+ ❯ src/app/x.test.tsx:41:5
+     39|   it('waits', async () => {
+     40|     render(<X />)
+     41|     await screen.findByTestId('panel')
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[13/15]⎯
+
+ Test Files  9 failed | 30 passed (39)
+      Tests  12 failed | 400 passed | 3 skipped (415)
+   Start at  10:01:02
+   Duration  412.31s

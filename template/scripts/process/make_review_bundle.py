@@ -1361,37 +1361,160 @@ def build(root: Path, base: str | None, plan_filter: str | None = None,
     return "\n".join(out)
 
 
-# Who judges the pixels of a visible pair (v2.118 T4, measured): "reviewer" — the
-# cross-model reviewer opens the images; "refute" — the Claude-family refuter does,
-# and the cross-model pass covers the code only (refute.md, When table).
+# Who judges the pixels of a judged pair (v2.118 T4, measured): "reviewer" — the
+# cross-model reviewer opens the images and writes the usability block; "refute" — the
+# Claude-family refuter does, into its report of the round, and the cross-model pass
+# covers the code only (refute.md, When table). The block is the same under both (v2.119).
 VISUAL_ROUTE = "reviewer"
 
 
-def _visual_block(root: Path, dirs: list[Path]) -> list[str]:
-    """One VISUAL line per pair whose pixels changed (ui_evidence.verdict), headed
-    by the route's owner. An invisible pair gets its INVISIBLE line elsewhere."""
-    rows: list[str] = []
-    for d in dirs:
-        sides: dict[str, dict[str, Path]] = {}
-        for f in sorted(d.iterdir()):
-            key = _ui.pair_key(f.name) if f.is_file() else None
-            if key:
-                sides.setdefault(key[1], {})[key[0]] = f
-        for rest, pair in sorted(sides.items()):
-            b, a = pair.get("before"), pair.get("after")
-            v = _ui.verdict(b.read_bytes() if b else None, a.read_bytes() if a else None)
-            if not v["visible"]:
-                continue
-            shown = " and ".join(f"`{p.relative_to(root)}`" for p in (a, b) if p)
-            rows.append(f"- VISUAL: open {shown}, state in one sentence what the AFTER shows"
-                        + ("" if v["measured"] else f" (not measured: {v['reason']})"))
-    if not rows:
+def _judging_block(root: Path, base_ref: str | None, plans: list[Path], found_any: bool) -> list[str]:
+    """The usability judging block (v2.119 U, #498): the pairs the gate will ask a verdict
+    for — `ui_evidence.judged_pairs` at HEAD against the fork point, read from git, never
+    the work tree — with the six keys, one SCREEN/DELTA prompt per pair (bound to the AFTER
+    blob), the verdict rule, the stress fixture of each directory, the steward lines that
+    cover the current AFTERs and a warning for pixels older than the last UI commit."""
+    if base_ref is None:
+        return ["*(no base ref: the screenshots that owe a usability verdict cannot be listed — no "
+                "judging block; name the base with `--base <ref>`)*"] if found_any else []
+    fork = _fork(root, base_ref)
+    rels = [_rel(root, p) for p in plans]
+    dirs = [f"{_ui.EVIDENCE_DIR}/{s}" for r in rels for s in _ui.plan_slugs(r)] if plans else None
+    try:
+        fresh = {sha for _m, sha, _p in _ui.tree_entries(root, fork, None)}
+        void = _ui._void_blobs(root, [fork, "HEAD"])
+        entries = _ui.tree_entries(root, "HEAD")
+        pairs = _ui.judged_pairs(root, "HEAD", dirs, fresh, void, entries)
+    except _ui.GitFailed as exc:
+        return [f"*(the screenshots to judge cannot be read ({exc}) — the gate will ask for them anyway)*"]
+    if not pairs:
         return []
-    head = ("VISUAL CHECK — for the Claude-family refuter; the cross-model pass covers the "
-            "code only (`refute.md`, When table: one `VISUAL <rest>: <what it shows>` line "
-            "per pair, at every tier from 2):") if VISUAL_ROUTE == "refute" else \
-        "VISUAL — open each pair and say what the AFTER shows; judge it against the plan:"
-    return [head, *rows]
+    data = _ui.blobs(root, [b for p in pairs for b in (p.after_blob, p.before_blob) if b])
+    head = ("USABILITY — for the Claude-family refuter: write this block into your report under "
+            "`.process-work/reviews/` (header `round: <N>`); the cross-model pass covers the code only:"
+            if VISUAL_ROUTE == "refute" else
+            "USABILITY — judge each screen, do not only describe it; write this block into your report "
+            "(attest and the merge gate read it):")
+    out = [head,
+           "- Whole screen first: read the AFTER as a user who has never seen it, top to bottom, before "
+           "you look at the BEFORE.",
+           "- One line per key, each with a reason (`ok`, `issue` or `n/a`):"]
+    out += [f"  - `UX {k}: ok|issue|n/a — <reason>` — {_ui.UX_MEANING[k]}" for k in _ui.UX_KEYS]
+    out.append("- Per judged pair, the SCREEN line above its DELTA line (the `@<id>` binds your verdict "
+               "to these pixels):")
+    seen: set[tuple[str, str]] = set()
+    for p in pairs:
+        if (p.rest, p.after_blob) in seen:
+            continue
+        seen.add((p.rest, p.after_blob))
+        before = data.get(p.before_blob) if p.before_blob else None
+        v = _ui.verdict(before, data.get(p.after_blob))
+        if p.before_blob is None:
+            mark, delta = "new screen, no BEFORE", "<what this new screen adds>"
+        elif not v["measured"]:
+            mark, delta = f"not measured: {v['reason']}", "<what changed against BEFORE, or none>"
+        elif not v["visible"]:
+            mark, delta = "pixels equal", "none"
+        else:
+            mark, delta = "visible change", "<what changed against BEFORE>"
+        shown = " and ".join(f"`{x}`" for x in (p.after_path, p.before_path) if x)
+        out.append(f"  - open {shown} ({mark}):")
+        out.append(f"    `SCREEN {p.rest} @{p.after_blob[:7]}: <the whole AFTER screen: what the eye meets "
+                   f"first, what each region is for, what is wrong>`")
+        out.append(f"    `DELTA {p.rest} @{p.after_blob[:7]}: {delta}`")
+    out += ["- Then exactly one `Usability: usable|limited|not usable — <reasons>`; `usable` beside any "
+            "`UX … issue` is malformed.",
+            "- `limited` or `not usable` is a blocking review: write the FINDING with a fix. Where the fix "
+            "departs from the reference board, say so; the owner decides. `limited` blocks unless a "
+            "steward's `usability-limited` line covers the current AFTERs; `not usable` always blocks."]
+    out += _fixture_lines(root, fork, pairs, entries)
+    out += _steward_lines(root, fork, rels, pairs)
+    out += _stale_pixel_lines(root, fork, pairs)
+    return out
+
+
+def _fixture_lines(root: Path, fork: str, pairs, entries) -> list[str]:
+    """What each judged directory shows of the stress fixture — never an instruction to
+    write `issue`."""
+    try:
+        cfg = _ui.ui_fixture_at(root, [fork, "HEAD"])
+    except ValueError as exc:
+        return [f"- stress fixture: the config cannot be read ({exc})"]
+    out: list[str] = []
+    manifests = {path.rpartition("/")[0]: (mode, sha, path) for mode, sha, path in entries
+                 if path.rpartition("/")[2] == _ui.FIXTURE_FILE}
+    rests_by_dir: dict[str, list[str]] = {}
+    for p in pairs:
+        rests_by_dir.setdefault(p.dir, []).append(p.rest)
+    on_disk = _ui.pairs_at(entries)
+    for d in rests_by_dir:
+        if cfg is None:
+            out.append(f"- `{d}/`: no stress fixture declared: say in `UX volume` whether this render shows "
+                       f"real lengths and volumes")
+        elif "none" in cfg:
+            out.append(f"- `{d}/`: stress fixture: none — {cfg['none']}")
+        else:
+            entry = manifests.get(d)
+            raw = _ui.blobs(root, [entry[1]]).get(entry[1]) if entry else None
+            problem = _ui.fixture_problem(entry, raw, cfg)
+            if problem:
+                out.append(f"- `{d}/`: {problem} — the D8 gate blocks this pair")
+            else:
+                m = json.loads(raw.decode("utf-8"))
+                out.append(f"- `{d}/{_ui.FIXTURE_FILE}`: {m['entries']} entries, longest name "
+                           f"{m['longest']} characters, empty state seeded: {'yes' if m['empty'] else 'no'}")
+        empty = any(dd == d and r.endswith("-empty") for dd, r in on_disk)
+        out.append(f"  - an `…-empty` pair is {'present' if empty else 'missing'} (judge it under `UX states`)")
+    return out
+
+
+def _steward_lines(root: Path, fork: str, rels: list[str], pairs) -> list[str]:
+    """The steward's `usability-limited` lines added on this branch that cover the current
+    AFTERs — the ones that let a `limited` verdict pass."""
+    lines: list[str] = []
+    for rel in rels:
+        text = _ui._show(root, "HEAD", rel)
+        if text is None:
+            continue
+        ids = _review_gate._plan_work_ids(_review_gate.plan_stem(rel), _review_gate._unfenced(text),
+                                          include_dedated=True)
+        mine = [p for p in pairs if p.dir in {f"{_ui.EVIDENCE_DIR}/{s}" for s in _ui.plan_slugs(rel)}]
+        try:
+            added = _ui.added_lines(root, fork, "HEAD", _ui.steward_paths(root, rel, fork, "HEAD"))
+        except _ui.GitFailed:
+            continue
+        lines += [ln.strip() for ln in added if mine and _ui.steward_line_ok(ln, mine, ids)]
+    if not lines:
+        return []
+    return ["- Steward decisions that cover the current AFTERs (a `limited` verdict may pass):",
+            *[f"  - {ln}" for ln in dict.fromkeys(lines)]]
+
+
+def _stale_pixel_lines(root: Path, fork: str, pairs) -> list[str]:
+    """A warning for each AFTER last changed before the branch's last UI commit (R-U8): the
+    verdict follows the pixels, not the code."""
+    try:
+        import check_ui  # noqa: PLC0415 — sibling; sys.path set at import
+
+        globs, _declared, _notes = _ui.ui_globs_at(root, [fork, "HEAD"])
+    except Exception:  # noqa: BLE001 — a warning only; the gate reads the config itself
+        return []
+    if not globs:
+        return []
+    changed = (_git(root, "diff", "--name-only", f"{fork}..HEAD") or "").splitlines()
+    ui = [p for p in changed if not check_ui._is_non_ui_path(p) and any(path_matches(g, p) for g in globs)]
+    if not ui:
+        return []
+    last_ui = (_git(root, "log", "-1", "--format=%H", f"{fork}..HEAD", "--", *ui) or "").strip()
+    out: list[str] = []
+    for p in pairs:
+        last = (_git(root, "log", "-1", "--format=%H", f"{fork}..HEAD", "--", p.after_path) or "").strip()
+        if last and last_ui and last != last_ui and \
+                _git(root, "merge-base", "--is-ancestor", last, last_ui) is not None:
+            out.append(f"- WARNING: `{p.after_path}` was last rendered before the last UI commit "
+                       f"({last_ui[:10]}) — the verdict follows the pixels: ask for a re-render, or say why "
+                       f"this render still shows the change")
+    return out
 
 
 def _ui_evidence(root: Path, base_ref: str | None, plans: list[Path]) -> str:
@@ -1434,7 +1557,7 @@ def _ui_evidence(root: Path, base_ref: str | None, plans: list[Path]) -> str:
         if invisible:
             lines.append("**No pixel changed — a finding when the plan promises a visible change:**")
             lines += invisible
-    lines += _visual_block(root, dirs)
+    lines += _judging_block(root, base_ref, plans, bool(found))
     changed = [f"- {letter} {_shown(path)}" for letter, _source, path in entries if _ui.IMAGE_RE.search(path)]
     if changed:
         lines.append(f"Images added/modified/deleted by the diff ({len(changed)}):")
