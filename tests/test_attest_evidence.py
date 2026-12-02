@@ -2728,3 +2728,198 @@ def test_struck_criterion_is_not_carried(repo):
     _fix(repo)
     r = _attest(repo, "--with", _carrying(repo))
     assert r.returncode == 1 and "AC-3 is struck" in r.stderr, r.stderr
+
+
+# --- v2.119 U (#498): the usability verdict at attest ---------------------------------------
+
+UX_KEYS = ("purpose", "primary", "controls", "volume", "states", "tasks")
+UI_REASON = "long names fit and the search sits above the list"
+AC_LINE = "- AC-1: `tests/test_widget.py::test_widget`\n"
+
+
+def _ui_commit(out, after=b"after-image-1", msg="feat: widget screen"):
+    d = out / ".process-work/reviews/widget"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "before-list-375-light.png").write_bytes(b"before-image")
+    (d / "after-list-375-light.png").write_bytes(after)
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", msg)
+    return _git(out, "rev-parse", "HEAD:.process-work/reviews/widget/after-list-375-light.png")
+
+
+def _ui_block(blob, verdict="usable", ux=None, skip=()):
+    keys = {k: "ok" for k in UX_KEYS} | (ux or {})
+    lines = [f"UX {k}: {v} — the {k} reads clearly here" for k, v in keys.items() if k not in skip]
+    lines += [f"SCREEN list-375-light @{blob[:7]}: the whole list screen, search on top, {UI_REASON}",
+              f"DELTA list-375-light @{blob[:7]}: the column is wider"]
+    return "\n".join(lines) + (f"\nUsability: {verdict} — {UI_REASON}\n" if verdict else "\n")
+
+
+def _ui_report(out, body, name="widget-r1", rnd="1"):
+    rel = f".process-work/reviews/{name}.md"
+    head = "review: widget\nwork: widget\n" + (f"round: {rnd}\n" if rnd is not None else "")
+    (out / rel).write_text(head + "\n" + AC_LINE + "\n" + body)
+    return rel
+
+
+def _usab(r):
+    return "usability verdict" in r.stderr
+
+
+def test_pass_without_usability_refused_when_judged_pairs(repo):
+    _ui_commit(repo)
+    r = _attest(repo, "--with", _ui_report(repo, ""))
+    assert r.returncode == 1 and _usab(r), r.stderr
+
+
+def test_pass_with_usable_block_accepted(repo):
+    blob = _ui_commit(repo)
+    r = _attest(repo, "--with", _ui_report(repo, _ui_block(blob)), "--commit")
+    assert r.returncode == 0, r.stderr
+    assert "REVIEW work=widget" in r.stdout
+
+
+def test_ac_trace_skip_does_not_waive_usability(repo):
+    _ui_commit(repo)
+    plan = repo / ".process-work/plans/2026-10-14-widget.md"
+    plan.write_text(PLAN + "\nskipped ac-trace work=widget: the criteria are traced by hand here\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "plan: skip")
+    r = _attest(repo, "--with", _ui_report(repo, ""))
+    assert r.returncode == 1 and _usab(r), r.stderr
+
+
+def test_attest_refuses_limited_without_steward_line(repo):
+    blob = _ui_commit(repo)
+    r = _attest(repo, "--with", _ui_report(repo, _ui_block(blob, "limited", {"volume": "issue"})))
+    assert r.returncode == 1 and "limited" in r.stderr, r.stderr
+
+
+def test_attest_accepts_limited_with_steward_line(repo):
+    blob = _ui_commit(repo)
+    plan = repo / ".process-work/plans/2026-10-14-widget.md"
+    plan.write_text(PLAN + f"\nDECISION 2026-12-02 steward: usability-limited work=widget after={blob[:7]} — "
+                           f"the owner accepts cut names until the column work lands\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "plan: steward decision")
+    r = _attest(repo, "--with", _ui_report(repo, _ui_block(blob, "limited", {"volume": "issue"})))
+    assert r.returncode == 0, r.stderr
+
+
+def test_steward_line_in_shard_accepted_at_attest(repo):
+    blob = _ui_commit(repo)
+    shard = repo / ".process-work/journal/2026-12-01.md"
+    shard.parent.mkdir(parents=True, exist_ok=True)
+    shard.write_text(f"DECISION 2026-12-02 steward: usability-limited work=widget after={blob[:7]} — "
+                     f"the owner accepts cut names for now\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "journal: steward decision")
+    r = _attest(repo, "--with", _ui_report(repo, _ui_block(blob, "limited", {"volume": "issue"})))
+    assert r.returncode == 0, r.stderr
+
+
+@pytest.mark.parametrize("case", ["wrong-blob", "no-round"])
+def test_attest_refuses_wrong_blob_and_missing_round(repo, case):
+    blob = _ui_commit(repo)
+    if case == "wrong-blob":
+        rel = _ui_report(repo, _ui_block("deadbee" + blob[7:]))
+    else:
+        rel = _ui_report(repo, _ui_block(blob), name="widget-review", rnd=None)
+    r = _attest(repo, "--with", rel)
+    assert r.returncode == 1 and _usab(r), r.stderr
+    assert ("round:" in r.stderr) is (case == "no-round"), r.stderr
+
+
+def test_refute_route_report_of_round_counts(repo):
+    blob = _ui_commit(repo)
+    # VISUAL_ROUTE = "refute": the refuter's committed report of the round carries the block
+    (repo / ".process-work/reviews/widget-refute-r1.md").write_text(
+        "review: widget\nwork: widget\nround: 1\n\n" + _ui_block(blob))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "review: refute report")
+    r = _attest(repo, "--with", _ui_report(repo, ""))
+    assert r.returncode == 0, r.stderr
+
+
+def test_lens_report_above_head_counts_at_attest(repo):
+    blob = _ui_commit(repo)
+    head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "merge-base", "main", "HEAD")
+    (repo / ".process-work/reviews/widget-lens-r1.md").write_text(
+        "review: widget\nwork: widget\nround: 1\n\n" + _ui_block(blob))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "review: lens report")
+    cmd = [sys.executable, str(repo / "scripts/process/attest.py"), "--work", "widget", "--tier", "2",
+           "--model", "claude-opus-5", "--independence", "bundle,non-implementing,cross-model",
+           "--verdict", "pass", "--base", base, "--head", head, "--with", _ui_report(repo, ""), "."]
+    r = subprocess.run(cmd, cwd=repo, capture_output=True, text=True)
+    assert not _usab(r), r.stderr
+
+
+def test_attest_merge_base_none_refuses(repo):
+    _ui_commit(repo)
+    base, head = _range(repo)
+    blob = _git(repo, "rev-parse", "HEAD:.process-work/reviews/widget/after-list-375-light.png")
+    _git(repo, "branch", "-q", "-D", "main")  # no integration ref: no fork point
+    cmd = [sys.executable, str(repo / "scripts/process/attest.py"), "--work", "widget", "--tier", "2",
+           "--model", "claude-opus-5", "--independence", "bundle,non-implementing,cross-model",
+           "--verdict", "pass", "--base", base, "--head", head, "--with", _ui_report(repo, _ui_block(blob)), "."]
+    r = subprocess.run(cmd, cwd=repo, capture_output=True, text=True)
+    assert r.returncode == 1 and "no fork point" in r.stderr, r.stderr
+
+
+def test_attest_explicit_base_judged_against_fork(repo):
+    _ui_commit(repo)
+    (repo / "widget.py").write_text("def widget():\n    return 42  # tidy\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "refactor: tidy")
+    base = _git(repo, "rev-parse", "HEAD^")  # past the screenshot commit: the fork point still judges it
+    head = _git(repo, "rev-parse", "HEAD")
+    cmd = [sys.executable, str(repo / "scripts/process/attest.py"), "--work", "widget", "--tier", "2",
+           "--model", "claude-opus-5", "--independence", "bundle,non-implementing,cross-model",
+           "--verdict", "pass", "--base", base, "--head", head, "--with", _ui_report(repo, ""), "."]
+    r = subprocess.run(cmd, cwd=repo, capture_output=True, text=True)
+    assert r.returncode == 1 and _usab(r), r.stderr
+
+
+def test_non_ui_tier2_pass_unaffected(repo):
+    r = _attest(repo, "--with", _report(repo))
+    assert r.returncode == 0 and not _usab(r), r.stderr
+
+
+def test_block_owes_no_usability(repo):
+    _ui_commit(repo)
+    base, head = _range(repo)
+    cmd = [sys.executable, str(repo / "scripts/process/attest.py"), "--work", "widget", "--tier", "2",
+           "--model", "claude-opus-5", "--independence", "bundle,non-implementing,cross-model",
+           "--verdict", "block", "--base", base, "--head", head, "--with", _ui_report(repo, ""), "."]
+    r = subprocess.run(cmd, cwd=repo, capture_output=True, text=True)
+    assert r.returncode == 0 and not _usab(r), r.stderr
+
+
+def test_no_judged_pairs_owes_nothing(repo):
+    _ui_commit(repo)
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "merge", "-q", "--ff-only", "7-widget")  # the screenshots are on main: none is fresh
+    _git(repo, "checkout", "-q", "-b", "7-more")
+    (repo / "widget.py").write_text("def widget():\n    return 42  # more\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "feat: more")
+    r = _attest(repo, "--with", _report(repo))
+    assert not _usab(r), r.stderr
+
+
+def test_fix_round_records_unaffected(ev_mod, repo):
+    mod, _out = ev_mod
+    _ui_commit(repo)
+    base, head = _range(repo)
+    got = mod.fix_round_record_problems(repo, work="widget", ids={"widget", "7"}, tier=2, base=base, head=head)
+    assert not any("usability" in g for g in got), got
+
+
+def test_git_failure_is_refusal_not_crash(ev_mod, tmp_path):
+    from types import SimpleNamespace
+    mod, _out = ev_mod
+    got = mod.usability_problems(tmp_path, ".process-work/plans/2026-10-14-widget.md", "HEAD",
+                                 SimpleNamespace(T0=None), PLAN, [])
+    assert got and "unknown is no pass" in got[0], got
