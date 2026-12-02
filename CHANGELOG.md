@@ -28,7 +28,7 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 *UI evidence (#495)*
 
 - [required] **D8 is a gate** (`review-gate`, new owner `scripts/process/ui_evidence.py`).
-  - It arms when the pushed range touches a UI path. UI paths are the design-contract `paths` plus `areas.ui` in `docs/process/testing.local.json`, read as a union: the base and tip trees, this checkout's file and, in a linked worktree (the train's staging run, a worker's worktree), the main checkout's file. So an untracked file arms the gate there too. A union only arms more, never less.
+  - It arms when the pushed range touches a UI path. UI paths are the design-contract `paths` plus `areas.ui` in `docs/process/testing.local.json`, read as a union: the base and tip trees, and this checkout's file; in a linked worktree (the train's staging run, a worker's worktree), D8 also reads the main checkout's untracked `testing.local.json`. So an untracked file arms the gate there too. A union only arms more, never less.
   - On the merge push, including `finish.py` and the train's staging run, it blocks a UI change that lacks a fresh before/after pair, or a fresh `ui-check: n/a — <reason>` line.
     - A fresh pair has an after image that is not in the base tree, is a well-formed image, and is not a known void state.
     - Each carried plan owes its own pair or its own `n/a`.
@@ -36,7 +36,7 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
     - A byte-identical pair counts only for a Tier 2+ plan.
   - An `n/a` an archived plan already had does not count again when the plan is renamed or edited.
   - Each train merge is judged on its own delta.
-  - A malformed `testing.local.json` in any of these sources is a finding, never silence. Only a base whose file cannot be read gives a note instead, when the tip's reads fine: the branch repairs it.
+  - A malformed `testing.local.json` in any of these sources is a finding, never silence. Only a base whose file cannot be read gives a note instead, when the tip has the file and it reads cleanly: the branch repairs it. A deleted file is no repair, and the base's own `areas.ui` still counts when it is JSON.
   - On other pushes the gate gives a note.
   - `uv run scripts/process/ui_evidence.py check` shows the result for the current branch, as hard findings.
 - [recommended] **Visibility is measured.** A pure-stdlib PNG decode compares each pair. Fewer than 16 pixels that change by more than 24 in any channel means "nothing visible": such a pair is never shown to the owner. Anything that cannot be measured counts as visible and is labelled "not measured": JPEG/WebP/GIF, 16-bit, interlaced, a size change, or a new or removed screen. Verdicts are cached in the git directory, never in the work tree.
@@ -114,6 +114,7 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
    - B9. Recommended: restart a running `tower_ui.py`. Check: `curl -s <tower URL>/api/state` contains the key `"screens"`.
 
 **Residuals.**
+- In a linked worktree of a submodule or of a `--separate-git-dir` repository, D8 does not find the main checkout, so an untracked `testing.local.json` there does not arm it: in those layouts the file must be tracked.
 - Codex is not measured (its credit is used up). It gets no image attachment; a follow-up measures it with `tools/seed_visual_review.py`.
 - Screenshots are readable by anyone on the LAN (an owner decision). Only listed pair blobs are served, and `--auth-all` still gates them.
 - Visibility is PNG-only. JPEG/WebP/GIF pairs are always shown, as "not measured". The threshold is calibrated on one downstream pair plus synthetic tests.

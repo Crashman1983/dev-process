@@ -748,8 +748,9 @@ def _strict_config(root: Path, tree: str | None) -> dict | None:
 
 def _main_checkout(root: Path) -> Path | None:
     """The main work tree when `root` is a linked worktree (a train staging or a worker
-    worktree): the parent of the common git directory. None in the main checkout, in a
-    bare repository or a submodule, or when git cannot say."""
+    worktree): the parent of the common git directory. None in the main checkout, for a
+    bare common directory, for a common directory not named `.git` (a submodule,
+    `--separate-git-dir`: there the file must be tracked), or when git cannot say."""
     common = _git(root, "rev-parse", "--git-common-dir")
     if common is None:
         return None
@@ -757,38 +758,87 @@ def _main_checkout(root: Path) -> Path | None:
     path = (path if path.is_absolute() else root / path).resolve()
     if path.name != ".git" or not path.parent.is_dir():
         return None
+    if (_git(root, "config", "--file", str(path / "config"), "--bool", "core.bare") or b"").strip() == b"true":
+        return None
     main = path.parent
     return None if main == root.resolve() else main
 
 
+def _untracked_in(main: Path) -> bool:
+    """`testing.local.json` exists in the main checkout and git does not track it there.
+    The location variables a hook sets would point git at the linked worktree: dropped."""
+    if not (main / CONFIG).exists():
+        return False
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")}
+    try:
+        r = subprocess.run(["git", "-C", str(main), "--no-optional-locks", "ls-files", "--error-unmatch",
+                            "--", CONFIG], capture_output=True, timeout=120, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return True  # unknown: read it (a union only arms more)
+    return r.returncode != 0
+
+
+def _raw_ui(root: Path, tree: str) -> list[str] | None:
+    """`areas.ui` of a config at `tree` that is JSON but fails `parse()`: a list of
+    non-empty strings, else None."""
+    raw = _git(root, "show", f"{tree}:{CONFIG}")
+    try:
+        data = json.loads(raw.decode("utf-8")) if raw is not None else None
+    except ValueError:
+        return None
+    areas = data.get("areas") if isinstance(data, dict) else None
+    ui = areas.get("ui") if isinstance(areas, dict) else None
+    if isinstance(ui, list) and all(isinstance(g, str) and g.strip() for g in ui):
+        return ui
+    return None
+
+
+def _tip_reads(root: Path, tip: str) -> bool:
+    """The tip has the file and it reads cleanly."""
+    if _git(root, "cat-file", "-e", f"{tip}:{CONFIG}") is None:
+        return False
+    try:
+        _strict_config(root, tip)
+    except ValueError:
+        return False
+    return True
+
+
 def ui_globs_at(root: Path, trees: list[str]) -> tuple[list[str], bool, list[str]]:
     """(the UI globs, whether UI was declared, notes): the union of `areas.ui` over the
-    work tree's `testing.local.json`, the main checkout's when `root` is a linked worktree
-    (the train's staging, a worker's), and the trees — `trees` is `[base, tip]` or `[tip]`
-    — plus the design-contract `paths` of the trees. A union only arms more, never less.
+    work tree's `testing.local.json`, in a linked worktree (the train's staging, a
+    worker's) the main checkout's untracked one, and the trees — `trees` is `[base, tip]`
+    or `[tip]` — plus the design-contract `paths` of the trees. A union only arms more,
+    never less. A tracked file in the main checkout is not read: base, tip and this work
+    tree carry it, and that checkout's branch, age or WIP edits must not count.
     Read strictly: a malformed file in a work tree or the tip raises (a finding, never
-    silence). A base that cannot be read while the trees after it read fine counts as
-    absent, with a note: a branch that repairs main's config could never merge otherwise."""
+    silence). A base (by position) that cannot be read is excused, with a note, only when
+    the tip has the file and it reads cleanly — a branch that repairs main's config could
+    never merge otherwise; the base's raw `areas.ui` still counts when it is JSON."""
     import check_ui  # noqa: PLC0415 — check_ui imports check_review at its top
 
     globs: list[str] = []
     declared = False
     notes: list[str] = []
+    sources: list[tuple[Path, str | None, str, bool]] = [(root, None, "in the work tree", False)]
     main = _main_checkout(root)
-    sources: list[tuple[Path, str | None, str]] = [(root, None, "in the work tree")]
-    if main is not None:
-        sources.append((main, None, "in the main checkout"))
-    sources += [(root, t, f"at {t}") for t in trees]
-    for where, tree, label in sources:
+    if main is not None and _untracked_in(main):
+        sources.append((main, None, "in the main checkout", False))
+    sources += [(root, t, f"at {t}", i == 0 and len(trees) > 1) for i, t in enumerate(trees)]
+    for where, tree, label, is_base in sources:
         try:
             cfg = _strict_config(where, tree)
         except ValueError as exc:  # json, ConfigError
-            if tree is not None and len(trees) > 1 and tree == trees[0]:
-                notes.append(f"{CONFIG} at the base ({tree[:12]}) cannot be read ({exc}); the branch's own "
-                             f"counts — it repairs the file")
-                cfg = None
-            else:
-                    raise ValueError(f"{CONFIG} {label}: {exc}") from None
+            if not (is_base and tree is not None and _tip_reads(root, trees[-1])):
+                raise ValueError(f"{CONFIG} {label}: {exc}") from None
+            notes.append(f"{CONFIG} at the base ({tree[:12]}) cannot be read ({exc}); the tip's reads "
+                         f"cleanly and counts — the branch repairs it")
+            cfg = None
+            raw_ui = _raw_ui(root, tree)
+            if raw_ui is not None:
+                declared = True
+                globs += raw_ui
         if cfg is not None and "ui" in cfg["areas"]:
             declared = True
             globs += cfg["areas"]["ui"]

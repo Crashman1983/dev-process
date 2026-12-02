@@ -27,7 +27,7 @@ English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 *UI-Evidenz (#495)*
 
 - [required] **D8 ist ein Gate** (`review-gate`, neuer Owner `scripts/process/ui_evidence.py`).
-  - Es wird scharf, wenn der gepushte Bereich einen UI-Pfad berührt. UI-Pfade sind die `paths` der Design-Contracts plus `areas.ui` in `docs/process/testing.local.json`, gelesen als Vereinigung: die Bäume von Basis und Spitze, die Datei dieses Checkouts und, in einem verlinkten Worktree (der Staging-Lauf des Trains, der Worktree eines Workers), die Datei des Haupt-Checkouts. Eine unversionierte Datei macht das Gate also auch dort scharf. Eine Vereinigung macht nur schärfer, nie schwächer.
+  - Es wird scharf, wenn der gepushte Bereich einen UI-Pfad berührt. UI-Pfade sind die `paths` der Design-Contracts plus `areas.ui` in `docs/process/testing.local.json`, gelesen als Vereinigung: die Bäume von Basis und Spitze, und die Datei dieses Checkouts; in einem verlinkten Worktree (der Staging-Lauf des Trains, der Worktree eines Workers) liest D8 außerdem die unversionierte `testing.local.json` des Haupt-Checkouts. Eine unversionierte Datei macht das Gate also auch dort scharf. Eine Vereinigung macht nur schärfer, nie schwächer.
   - Beim Merge-Push, auch bei `finish.py` und im Staging-Lauf des Trains, blockiert es eine UI-Änderung ohne frisches Vorher/Nachher-Paar oder ohne frische Zeile `ui-check: n/a — <Grund>`.
     - Ein frisches Paar hat ein Nachher-Bild, das nicht im Basis-Tree liegt, ein wohlgeformtes Bild ist und kein bekannter Leerzustand.
     - Jeder mitgebrachte Plan schuldet sein eigenes Paar oder sein eigenes `n/a`.
@@ -35,7 +35,7 @@ English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
     - Ein byte-gleiches Paar zählt nur für einen Plan ab Tier 2.
   - Ein `n/a`, das ein archivierter Plan schon hatte, zählt nicht noch einmal, wenn der Plan umbenannt oder bearbeitet wird.
   - Jeder Train-Merge wird an seinem eigenen Delta gemessen.
-  - Eine fehlerhafte `testing.local.json` ist in jeder dieser Quellen ein Befund, nie Schweigen. Nur eine Basis, deren Datei sich nicht lesen lässt, gibt stattdessen einen Hinweis, wenn die der Spitze gültig ist: Der Branch repariert sie.
+  - Eine fehlerhafte `testing.local.json` ist in jeder dieser Quellen ein Befund, nie Schweigen. Nur eine Basis, deren Datei sich nicht lesen lässt, gibt stattdessen einen Hinweis, wenn die Spitze die Datei hat und sie sauber liest: Der Branch repariert sie. Eine gelöschte Datei ist keine Reparatur, und das eigene `areas.ui` der Basis zählt weiter, wenn sie gültiges JSON ist.
   - Bei anderen Pushes gibt das Gate einen Hinweis.
   - `uv run scripts/process/ui_evidence.py check` zeigt das Ergebnis für den aktuellen Branch als harte Befunde.
 - [recommended] **Sichtbarkeit wird gemessen.** Ein PNG-Decoder aus reiner Stdlib vergleicht jedes Paar. Weniger als 16 Pixel, die sich in einem Kanal um mehr als 24 ändern, heißt „nichts sichtbar“: So ein Paar wird dem Owner nie gezeigt. Was sich nicht messen lässt, gilt als sichtbar und trägt das Etikett „not measured“: JPEG/WebP/GIF, 16 Bit, Interlacing, eine Größenänderung, ein neuer oder entfernter Screen. Die Urteile liegen im Cache im Git-Verzeichnis, nie im Work Tree.
@@ -113,6 +113,7 @@ English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
    - B9. Empfohlen: einen laufenden `tower_ui.py` neu starten. Prüfung: `curl -s <Tower-URL>/api/state` enthält den Schlüssel `"screens"`.
 
 **Restrisiken.**
+- In einem verlinkten Worktree eines Submoduls oder eines Repositorys mit `--separate-git-dir` findet D8 den Haupt-Checkout nicht, eine unversionierte `testing.local.json` dort macht es also nicht scharf: In diesen Layouts muss die Datei versioniert sein.
 - Codex ist nicht gemessen (sein Guthaben ist aufgebraucht). Es bekommt keinen Bildanhang; ein Folgeauftrag misst es mit `tools/seed_visual_review.py`.
 - Screenshots sind für jeden im LAN lesbar (Owner-Entscheidung). Ausgeliefert werden nur gelistete Paar-Blobs, und `--auth-all` sperrt sie weiterhin.
 - Sichtbarkeit gibt es nur für PNG. Paare aus JPEG/WebP/GIF werden immer gezeigt, als „not measured“. Die Schwelle ist an einem Downstream-Paar plus synthetischen Tests kalibriert.

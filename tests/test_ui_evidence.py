@@ -243,8 +243,8 @@ def project(render, tmp_path):
     return out
 
 
-def _check(out: Path) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, str(out / "scripts/process/ui_evidence.py"), "check"],
+def _check(out: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(out / "scripts/process/ui_evidence.py"), "check", *args],
                           cwd=out, capture_output=True, text=True, env=_env())
 
 
@@ -768,6 +768,99 @@ def test_broken_base_config_does_not_block_its_repair(project):
     _commit(project, "feat: button", **{"app/ui/button.tsx": "new\n"})
     r = _check(project)  # the tip's globs count: still armed
     assert r.returncode == 1 and "FAILED: D8 (this push)" in r.stdout, r.stdout
+
+
+BROKEN = json.dumps({"areas": {"ui": ["app/ui/**"]}, "no_such_key": 1})  # valid JSON, fails parse()
+FIXED = json.dumps({"areas": {"ui": ["app/ui/**"]}})
+
+
+def _broken_main(project: Path) -> None:
+    """main carries a tracked config the parser rejects; the main checkout sits on main."""
+    _commit(project, **{"docs/process/testing.local.json": BROKEN})
+    _git(project, "push", "-q", "origin", "feature:main")
+    _git(project, "fetch", "-q", "origin")
+    _git(project, "checkout", "-q", "main")
+    _git(project, "reset", "-q", "--hard", "origin/main")
+    assert (project / "docs/process/testing.local.json").read_text() == BROKEN
+
+
+def test_repair_of_a_broken_main_config_passes_in_linked_worktrees(project, tmp_path):
+    """integration round 3 (refute 2, neon 1): a tracked config in the main checkout is
+    not read from a linked worktree — base, tip and the work tree carry it — so a worker
+    or the train's staging run can repair main's config while the main checkout stays."""
+    _broken_main(project)
+    w = tmp_path / "w"
+    _git(project, "worktree", "add", "-q", "-b", "repair", str(w), "origin/main")
+    _commit(w, "fix: config", **{"docs/process/testing.local.json": FIXED})
+    r = _check(w)
+    assert r.returncode == 0 and "cannot read what is UI" not in r.stdout and "at the base" in r.stdout, r.stdout
+    stage = tmp_path / "stage"
+    _git(project, "worktree", "add", "-q", "-b", "staging", str(stage), "origin/main")
+    _git(stage, "merge", "-q", "--no-ff", "repair", "-m", "train: merge repair")
+    r = _check(stage)
+    assert r.returncode == 0 and "cannot read what is UI" not in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("state", ["wider", "malformed", "wip"])
+def test_main_checkouts_tracked_config_never_blocks_a_linked_worktree(project, tmp_path, state):
+    """round 3 (neon 1): the main checkout's branch, staleness or WIP edit of a tracked
+    config never reaches a linked worktree's backend push."""
+    w = tmp_path / "w"
+    _git(project, "worktree", "add", "-q", "-b", "backend", str(w), "origin/main")
+    cfg = project / "docs/process/testing.local.json"
+    if state == "wip":
+        _git(project, "checkout", "-q", "main")
+        cfg.write_text("{wip")
+    else:
+        _git(project, "checkout", "-q", "-b", "exp", "main")
+        _commit(project, **{"docs/process/testing.local.json":
+                            json.dumps({"areas": {"ui": ["app/ui/**", "server/**"]}}) if state == "wider"
+                            else "{broken"})
+    _commit(w, "fix: api", **{"server/api.py": "y\n"})
+    r = _check(w)
+    assert r.returncode == 0 and "FAILED" not in r.stdout, r.stdout
+
+
+def test_broken_base_deleted_config_is_a_finding(project):
+    """round 3 (refute 1): deleting a broken config is no repair; the base error stays."""
+    _broken_main(project)
+    _git(project, "checkout", "-q", "-b", "drop", "origin/main")
+    _git(project, "rm", "-q", "docs/process/testing.local.json")
+    _commit(project, "feat: button", **{"app/ui/button.tsx": "new\n"})
+    r = _check(project)
+    assert r.returncode == 1 and "cannot read what is UI" in r.stdout, r.stdout
+
+
+def test_broken_base_repair_that_clears_ui_still_blocks(project):
+    """round 3 (refute 1, neon 2): the base parses as JSON; its raw `areas.ui` still counts,
+    so a repair that also clears `areas.ui` cannot carry a UI change past D8."""
+    _broken_main(project)
+    _git(project, "checkout", "-q", "-b", "clear", "origin/main")
+    _commit(project, "feat: button", **{"docs/process/testing.local.json": json.dumps({"areas": {"ui": []}}),
+                                        "app/ui/button.tsx": "new\n"})
+    r = _check(project)
+    assert r.returncode == 1 and "FAILED: D8 (this push)" in r.stdout and "at the base" in r.stdout, r.stdout
+
+
+def test_base_equal_to_tip_with_a_malformed_head_is_a_finding(project):
+    """round 3 (neon 2): the base exemption is positional, never by name (`--base HEAD`)."""
+    _commit(project, **{"docs/process/testing.local.json": "{broken"})
+    (project / "docs/process/testing.local.json").write_text(FIXED)  # a valid WIP edit
+    r = _check(project, "--base", "HEAD")
+    assert r.returncode == 1 and "cannot read what is UI" in r.stdout, r.stdout
+
+
+def test_a_bare_common_dir_has_no_main_checkout(project, tmp_path):
+    """round 3 (neon 3): a bare repository at `hub/.git` with linked worktrees has no main
+    work tree; its parent directory is no checkout."""
+    hub = tmp_path / "hub"
+    subprocess.run(["git", "clone", "-q", "--bare", str(tmp_path / "origin.git"), str(hub / ".git")],
+                   check=True, env=_env())
+    _git(hub / ".git", "worktree", "add", "-q", str(hub / "wt"), "main")
+    assert ue._main_checkout(hub / "wt") is None
+    w = tmp_path / "w"
+    _git(project, "worktree", "add", "-q", "-b", "w3", str(w), "origin/main")
+    assert ue._main_checkout(w) == project.resolve()  # the ordinary layout still finds it
 
 
 def test_untracked_malformed_config_fails_closed(project):
