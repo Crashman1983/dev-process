@@ -5688,6 +5688,16 @@ def test_train_phases_counts_lane_held_apart_from_the_preflight(render, tmp_path
             "2 held at the lane full (another run held it), nobody blamed") in out, out
 
 
+def test_train_phases_counts_load_stops_apart_from_the_preflight(render, tmp_path):
+    """v2.119 T (#501, T7): `load-stop` is neither the preflight nor a suite abort."""
+    def row(red_path):
+        return {"result": "environment", "rounds": [{"red_path": red_path, "runs": {}}]}
+    rows = [row("load-stop"), row("environment"), row("load-stop"), {"result": "green", "rounds": []}]
+    out = _train_phases(render, tmp_path, rows)
+    assert ("0/4 runs ended red, 1 stopped by the preflight (the host, not a passenger), "
+            "2 stopped for host load, nobody blamed") in out, out
+
+
 # --- #448: only a real give-up writes `lane-busy`, and only the train's lane directory counts --
 
 def _quoted(where: Path) -> str:
