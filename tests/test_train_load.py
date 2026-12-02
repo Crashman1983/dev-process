@@ -19,8 +19,14 @@ MIX = f"cat {FIX / 'vitest-first-mix.txt'}; exit 1"           # timeouts and ass
 THREAD = f"cat {FIX / 'pytest-thread.txt'}; exit 1"            # the thread banner: red set unknown
 ASSERT = "echo 'AssertionError: 1 != 2'; exit 1"               # no timeout at all
 HIGH, MID, SLOW, LOW, STORM = 8.0, 6.4, 4.8, 2.0, 12.0          # on 4 CPUs: 2.0, 1.6, 1.2, 0.5, 3.0 per CPU
-QUIET = (lambda clock: 1.0)                                     # a wait finds the host quiet at once
-NEVER = (lambda clock: 64.0)                                    # the load never falls
+
+
+def QUIET(clock):  # noqa: N802 — a wait finds the host quiet at once
+    return 1.0
+
+
+def NEVER(clock):  # noqa: N802 — the load never falls
+    return 64.0
 
 
 def _ledger(r) -> list[dict]:
