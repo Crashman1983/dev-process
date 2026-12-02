@@ -719,7 +719,9 @@ def test_merge_push_reads_the_work_tree_config_too(project, tracked):
     _commit(project, **{"app/ui/button.tsx": "new\n"})
     r = _review_gate(project, merge=True)
     assert r.returncode == 1, r.stdout
-    assert "D8 (this push)" in r.stdout and "unarmed" not in r.stdout, r.stdout
+    assert "D8 (this push)" in r.stdout and "unarmed" not in r.stdout and "note only" not in r.stdout, r.stdout
+    c = _check(project)  # D8 alone (the fixture's archived plan also reds the review gate)
+    assert c.returncode == 1 and "FAILED: D8" in c.stdout, c.stdout
 
 
 def test_unknown_range_d8_not_silent(project):

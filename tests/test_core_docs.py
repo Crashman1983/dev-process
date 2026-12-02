@@ -252,6 +252,22 @@ def test_screens_line_is_qualified_and_execute_names_d8(render_ro):
         assert "merge push" in text, rel
 
 
+def test_review_findings_v2118_docs(render_ro):
+    """v2.118 integration review: overlays.md names the retired-name red; testing.md says
+    `areas.ui` feeds ui-check and the D8 arm of review, and lists the exact system paths
+    a lane command may name (lane.py SYSTEM_PREFIXES / SYSTEM_FILES)."""
+    out = render_ro({"project_name": "demo", "harnesses": {"claude": True}})
+    ov = " ".join(_read(out, "docs/process/overlays.md").split())
+    assert "**retired overlay name** → red" in ov
+    testing = " ".join(_read(out, "docs/process/testing.md").split())
+    assert "the D8 arm of `review`" in testing and "hard on the merge push" in testing
+    assert "One template gate reads an area" not in testing
+    assert "`/usr /bin /sbin /lib /lib32 /lib64 /etc /proc /sys`" in testing
+    assert "`/dev/stdin`, `/dev/stdout`, `/dev/stderr`" in testing
+    assert "/lib*" not in testing and "/dev/std*" not in testing
+    assert "In Arbeit" not in _read(out, "docs/process/tower.md")
+
+
 def test_failure_catalog_pointers_pass_doc_drift(render_ro):
     out = render_ro({"project_name": "demo", "modules": {"doc_drift_gate": True}})
     r = subprocess.run([sys.executable, str(out / "scripts/process/check_doc_drift.py"), str(out)],
