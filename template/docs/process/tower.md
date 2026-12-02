@@ -492,14 +492,17 @@ lane status are the slow sections: `tower.build(..., slow=False)` leaves
 them out and `tower.slow_sections()` returns them, so the LAN view refreshes
 them on their own clock; the CLI default runs everything.
 
-**Template producers (#490, #493).** Beside the project's checks the tower
-reads two of its own, both registered in `FINDING_SOURCES`: `tmp_scan.py` — `leftover-tmp` (high when the leftover
+**Template producers (#490, #493, #497).** Beside the project's checks the tower
+reads three of its own, all registered in `FINDING_SOURCES`: `tmp_scan.py` — `leftover-tmp` (high when the leftover
 is in RAM, low on disk: the user's unused temp copies ≥ 100 MB, untouched
 6 h; `tidy.py --tmp` lists them, `--tmp --yes` removes the provably unused)
 and `tmp-in-ram` (medium: the temp dir or a checkout of the project on a
 tmpfs) — and `flakes.py` — `flaky` (high: a test healed three times in 14
-days; testing.md, "Healing a red run"). Their findings may carry `paths`,
-`bytes`, `ram` and `test_id`.
+days; testing.md, "Healing a red run") — and `lane.py` — `lane-cleanup`
+(from the local clean-up ledger only, no ssh, no cache: high when a leftover
+process of a remote run is still alive after a later run's kill, medium for a
+fresh leftover, low for owed clean-ups; testing.md, "Remote lanes"). Their
+findings may carry `paths`, `bytes`, `ram` and `test_id`.
 
 ## Channel and restart
 
@@ -574,4 +577,26 @@ HTML/CSS/JS, stdlib only.
   `permission-prompt` and `question-unrouted`) stays behind the token, like
   logs and controls; `--auth-all` gates the whole state. Absolute worktree
   and log paths never appear.
+- **Screens changed (v2.118):** every before/after pair whose pixels
+  changed (DoD D8), any tier. "In progress" comes first: the pairs on open
+  branch tips that are not on the integration ref yet. The merged pairs
+  follow, by the day they were first seen and by story, for 7 days. A
+  pair with no visible change is not shown.
+  - The list is built by a background job every 30 s. It reads
+    committed blobs only, never a work tree.
+  - Thumbnails are made in memory, never in a request; a missing one
+    answers 503 with `Retry-After`.
+  - The page loads at most 2 images at a time, only when the section is
+    open and in view.
+  - **The images are readable on the LAN without a token, like
+    `/api/state`** (an owner decision). `GET /api/ui-image?id=<blob>`
+    serves only the blob IDs of listed pairs, never a path or another
+    blob. `--auth-all` gates it with the rest.
+- **The steward's daily line:**
+  `uv run scripts/process/ui_evidence.py today --mark --url <tower URL>`
+  prints `N screens changed (M merged, K in progress): <URL>` at most once
+  a day, and nothing on a day without a new visible change. It marks the
+  day only after the line is out, so an unsent line is not lost. The
+  steward runs it on its rounds (the `/tower` command) and sends a
+  non-empty line to the owner.
 

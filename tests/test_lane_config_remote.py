@@ -98,9 +98,128 @@ def test_lane_artifact_path_rejects_dotdot_and_absolute(path):
         tc.parse(_lane(host="h", remote_root="/r", artifacts=[path]))
 
 
-@pytest.mark.parametrize("key", ["require", "tools", "match_local", "setup", "env", "artifacts", "busy_window"])
+@pytest.mark.parametrize("key", ["require", "tools", "match_local", "setup", "env", "artifacts", "busy_window",
+                                 "runner", "host_env", "host_paths", "run_timeout", "scratch"])
 def test_remote_keys_need_a_host(key):
     tc = _tc()
-    value = {"from": "01:00", "to": "02:00"} if key == "busy_window" else ["x"]
+    value = ({"from": "01:00", "to": "02:00"} if key == "busy_window" else {"A": "b"} if key == "host_env"
+             else 60 if key == "run_timeout" else ["/srv/x"] if key == "host_paths" else ["x"])
     with pytest.raises(tc.ConfigError, match="host"):
         tc.parse(_lane(**{key: value}))
+
+
+# ---- v2.118 #497 (plan L, T1)
+
+def _lane_mod():
+    sys.path.insert(0, str(PROC))
+    try:
+        spec = importlib.util.spec_from_file_location("lane_cfg_t", PROC / "lane.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path.remove(str(PROC))
+    return mod
+
+
+@pytest.mark.parametrize("runner", ["kenni-pidns", [], [""], [1], "x y"])
+def test_runner_must_be_an_argv(runner):
+    tc = _tc()
+    with pytest.raises(tc.ConfigError, match="runner"):
+        tc.parse(_lane(host="h", remote_root="/r", runner=runner))
+
+
+def test_runner_and_new_keys_are_kept():
+    tc = _tc()
+    full = tc.parse(_lane(host="h", remote_root="/r", runner=["kenni-pidns"], host_env={"PATH": "~/bin:/usr/bin"},
+                          host_paths=["/srv/tools/"], run_timeout=2400, scratch=[".coverage"]))["lanes"]["full"]
+    assert full["runner"] == ["kenni-pidns"] and full["host_env"] == {"PATH": "~/bin:/usr/bin"}
+    assert full["host_paths"] == ["/srv/tools"] and full["run_timeout"] == 2400.0
+    assert full["scratch"] == [".coverage"]
+
+
+@pytest.mark.parametrize("env", [{"MAKEFLAGS": "n"}, {"PROCESS_LANE_HERE": "1"}, {"1A": "x"}, {"A": 1},
+                                 {"PROCESS_LANE_OUT": "x"}, ["A"], {"MAKELEVEL": "1"}])
+def test_host_env_rejects_reserved_and_make_names(env):
+    tc = _tc()
+    with pytest.raises(tc.ConfigError, match="host_env"):
+        tc.parse(_lane(host="h", remote_root="/r", host_env=env))
+
+
+@pytest.mark.parametrize("paths", [["srv"], ["/"], ["/srv/../etc"], [""], "/srv", [1]])
+def test_host_paths_must_be_absolute_prefixes(paths):
+    tc = _tc()
+    with pytest.raises(tc.ConfigError, match="host_paths"):
+        tc.parse(_lane(host="h", remote_root="/r", host_paths=paths))
+
+
+@pytest.mark.parametrize("value", [0, -1, float("inf"), "60", True])
+def test_run_timeout_must_be_positive(value):
+    tc = _tc()
+    with pytest.raises(tc.ConfigError, match="run_timeout"):
+        tc.parse(_lane(host="h", remote_root="/r", run_timeout=value))
+
+
+@pytest.mark.parametrize("name", ["PROCESS_LANE_OUT", "PROCESS_LANE_ROOT", "PROCESS_SUITE_DEADLINE"])
+def test_out_and_deadline_names_are_reserved(name):
+    tc = _tc()
+    assert name in tc.RESERVED_ENV
+    with pytest.raises(tc.ConfigError, match="env"):
+        tc.parse(_lane(host="h", remote_root="/r", env=[name]))
+
+
+def test_profile_names_runner_and_host_env():
+    lane = _lane_mod()
+    base = {"host": "h", "remote_root": "/r", "tools": ["uv --version"]}
+    p0 = lane.profile(base)
+    assert lane.profile({**base, "runner": ["kenni-pidns"]}) != p0
+    with_env = lane.profile({**base, "host_env": {"KENNI_UV_PYTHON": "/usr/bin/python3.13"}})
+    assert with_env != p0
+    # B4: a changed value under the same name changes the profile
+    assert lane.profile({**base, "host_env": {"KENNI_UV_PYTHON": "/usr/bin/python3.12"}}) != with_env
+
+
+def test_v2117_cache_is_stale_after_the_contract_change():
+    import hashlib
+    import json
+    lane = _lane_mod()
+    spec = {"host": "h", "remote_root": "/r", "tools": ["uv --version"]}
+    v2117 = hashlib.sha256(json.dumps({k: list(spec.get(k) or []) for k in ("require", "tools", "match_local",
+                                                                             "setup")},
+                                      sort_keys=True).encode()).hexdigest()
+    assert lane.profile(spec) != v2117
+
+
+@pytest.mark.parametrize("value,want", [(None, None), ("", None), ("abc", None), ("nan", None), ("inf", None),
+                                        ("-inf", None), ("1700000000.5", 1700000000.5)])
+def test_suite_deadline_parser_rejects_malformed_values(value, want):
+    tc = _tc()
+    environ = {} if value is None else {"PROCESS_SUITE_DEADLINE": value}
+    assert tc.suite_deadline(environ) == want
+    assert tc.suite_deadline_malformed(environ) is (value not in (None, "") and want is None)
+
+
+def test_nested_deadline_keeps_the_earlier():
+    tc = _tc()
+    assert tc.export_suite_deadline({}, None) == {}
+    assert tc.export_suite_deadline({}, 100, now=1000.0)["PROCESS_SUITE_DEADLINE"] == "1100.0"
+    assert tc.export_suite_deadline({"PROCESS_SUITE_DEADLINE": "1050.0"}, 100, now=1000.0)[
+        "PROCESS_SUITE_DEADLINE"] == "1050.0"
+    assert tc.export_suite_deadline({"PROCESS_SUITE_DEADLINE": "9999.0"}, 100, now=1000.0)[
+        "PROCESS_SUITE_DEADLINE"] == "1100.0"
+
+
+def test_no_remote_lane_profile_or_suffix_change(tmp_path, monkeypatch):
+    """A project without a remote lane: its lane keys parse as in v2.117 and the reuse
+    suffix stays "" (no fingerprint, no `lanes=`)."""
+    import json
+    import subprocess
+    tc, lane = _tc(), _lane_mod()
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "docs/process").mkdir(parents=True)
+    (tmp_path / "docs/process/testing.local.json").write_text(json.dumps({"lanes": {"scoped": {"wait": 30},
+                                                                                     "full": {"wait": 3600}}}))
+    monkeypatch.delenv("PROCESS_LANE_HERE", raising=False)
+    assert lane.evidence_suffix(tmp_path) == ""
+    parsed = tc.load(tmp_path)["lanes"]
+    assert not any(k in spec for spec in parsed.values() for k in ("host_env", "runner", "host_paths",
+                                                                    "run_timeout", "scratch"))

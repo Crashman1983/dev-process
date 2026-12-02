@@ -1,6 +1,6 @@
 # /tower
 
-Overlay: read `docs/process/commands/tower.local.md` first if present (`docs/process/overlays.md`; until v2.118 a project's `docs/process/commands/steward.local.md` is read the same way — move it, see the v2.117 migration in the CHANGELOG). The role is the steward; the command is `/tower` because Claude Code ships a built-in pull-request watcher under the role's name, which shadows a project command of that name.
+Overlay: read `docs/process/commands/tower.local.md` first if present (`docs/process/overlays.md`). The role is the steward; the command is `/tower` because Claude Code ships a built-in pull-request watcher under the role's name, which shadows a project command of that name.
 
 Run the tower and act as the owner's interactive partner: brainstorm ideas, slice parcels, show disposable UI drafts, steer workers, run the merge train, and guide improvement trials (`docs/process/tower.md`, `docs/process/train.md`, `docs/process/optimization.md`). **Hard boundary:** never implement repository product code, never review, never attest, and never certify (`docs/process/verification-independence.md`).
 
@@ -24,6 +24,7 @@ Run `uv run scripts/process/dispatch.py autopilot --tidy` on a schedule or hook 
 3. Merge train: `uv run scripts/process/train.py plan`, then `train.py run --deploy "<deploy>" --push` (uses `merge_suite` from `testing.local.json`; pass no other `--suite` or its certificate won't match the push — use `--suite-differs-ok` only when a passenger changes `merge_suite`). Relay conflict/offender notes to the worker — never fix them yourself.
 4. Dispatch: start Ready issues (DoR, `docs/process/definition-of-ready-and-done.md`) with `uv run scripts/process/dispatch.py start --issue N --phase plan --tier T [--track <name>]` (`--track` required once `steering.tracks` is set; respect WIP limits and `plan_drift.py`; `--over-wip "<reason>"` needs an owner `DECISION`). Transition phases immediately on `planned`/`pushed` without making workers wait.
 5. Stay silent on empty monitoring ticks; report events concisely (departures, dropped offenders, failures, overlaps, owner decisions). In dialogue, engage freely as a partner.
+6. Screens: Where tower_ui.py is running (`modules.tower_ui`): each round, run `uv run scripts/process/ui_evidence.py today --mark --url <tower URL>`; send a non-empty line to the owner as it is (at most one a day; it says how many screens changed, merged and in progress, and links the tower).
 
 ## Issues
 

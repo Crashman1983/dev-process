@@ -1702,6 +1702,9 @@ FINDING_SOURCES: tuple[tuple[str, str, int, float], ...] = (
     # removal (Neon 4); the timeout covers its 4 s walk budget twice over (Neon 5)
     ("tmp_scan", "findings", 0, 10.0),
     ("flakes", "flaky_findings", 300, 2.0),  # plan A #490: flaky
+    # v2.118 #497: lane-cleanup. No cache (ttl 0): a few local bytes, and a cleared ledger
+    # clears the finding at once
+    ("lane", "cleanup_findings", 0, 2.0),
 )
 
 _SOURCE_STATE: dict[tuple[str, str, str], dict] = {}  # (root, module, function) -> {"at", "result", "running_since", "skipped"}

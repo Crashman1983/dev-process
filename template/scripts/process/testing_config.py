@@ -98,7 +98,11 @@ def _lanes(raw) -> dict[str, dict]:
 
 # a remote lane (v2.117, #488, `lane.py`): `lane.py run` on it runs on `host` over ssh
 REMOTE_KEYS = ("host", "remote_root", "require", "tools", "match_local", "setup", "env",
-               "artifacts", "busy_window")
+               "artifacts", "busy_window",
+               # v2.118 #497: the command's argv prefix (a pid namespace), the host's own fixed
+               # environment, host-provisioned path prefixes, the run's own deadline, and
+               # cache names the `stray` report skips
+               "runner", "host_env", "host_paths", "run_timeout", "scratch")
 _HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]*\Z")
 _REMOTE_ROOT = re.compile(r"/[A-Za-z0-9._/-]+\Z")
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -106,7 +110,43 @@ _HHMM = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]\Z")
 # set by the wrapper itself, or local only: never sent from the caller's environment
 RESERVED_ENV = ("PROCESS_LANE_HERE", "PROCESS_LANE_DIR", "PROCESS_LANE_POLICY", "PROCESS_SUITE_ABORT",
                 "PROCESS_LANE_HELD", "PROCESS_LANE_SLOT", "PROCESS_LANE_RESOURCE", "PROCESS_LANE_CLOCK",
-                "MAKEFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "MFLAGS")
+                "MAKEFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "MFLAGS",
+                # v2.118 #497: set by `lane.py run --out` and by the suite's caller
+                "PROCESS_LANE_OUT", "PROCESS_LANE_ROOT", "PROCESS_SUITE_DEADLINE")
+SUITE_DEADLINE_ENV = "PROCESS_SUITE_DEADLINE"
+
+
+def suite_deadline(environ) -> float | None:
+    """The suite's absolute deadline (Unix epoch seconds) the caller handed down in
+    `PROCESS_SUITE_DEADLINE` (v2.118 #497), or None: unset, empty, no number, or not
+    finite all count as absent — one parser for `train`, `flakes` and `lane.py`."""
+    raw = (environ.get(SUITE_DEADLINE_ENV) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def suite_deadline_malformed(environ) -> bool:
+    """True when `PROCESS_SUITE_DEADLINE` is set, non-empty, and no finite number —
+    `lane.py` fails closed on it (exit 2), the writers replace it."""
+    return bool((environ.get(SUITE_DEADLINE_ENV) or "").strip()) and suite_deadline(environ) is None
+
+
+def export_suite_deadline(env: dict, timeout: float | None, now: float | None = None) -> dict:
+    """`env` with `PROCESS_SUITE_DEADLINE` = the earlier of an inherited valid value and
+    now + `timeout` (nested runs keep the earlier one). Without a timeout: `env` as is."""
+    if timeout is None:
+        return env
+    import time as _time  # noqa: PLC0415
+    mine = (_time.time() if now is None else now) + float(timeout)
+    inherited = suite_deadline(env)
+    out = dict(env)
+    out[SUITE_DEADLINE_ENV] = repr(min(inherited, mine) if inherited is not None else mine)
+    return out
 
 
 def _remote_lane(name: str, spec: dict) -> dict:
@@ -151,6 +191,35 @@ def _remote_lane(name: str, spec: dict) -> dict:
         if "." in out["artifacts"]:
             raise ConfigError(f"{where}.artifacts: `.` is the whole checkout (git internals included) "
                               "— name the directories the run writes")
+    if "runner" in spec:
+        out["runner"] = _argv(spec["runner"], f"{where}.runner")
+    if "host_env" in spec:
+        raw_env = spec["host_env"]
+        if not isinstance(raw_env, dict):
+            raise ConfigError(f"{where}.host_env must be an object of variable name → string")
+        for n, v in raw_env.items():
+            if not (isinstance(n, str) and _ENV_NAME.match(n)) or n in RESERVED_ENV or not isinstance(v, str):
+                raise ConfigError(f"{where}.host_env: {n!r} must be a variable name the lane may set, with "
+                                  f"a string value (reserved: {', '.join(RESERVED_ENV)})")
+        out["host_env"] = dict(raw_env)
+    if "host_paths" in spec:
+        raw_paths = spec["host_paths"]
+        if not isinstance(raw_paths, list):
+            raise ConfigError(f"{where}.host_paths must be a list of absolute path prefixes on the host")
+        paths = []
+        for i, p in enumerate(raw_paths):
+            if not (isinstance(p, str) and p.startswith("/") and p.rstrip("/")
+                    and ".." not in p.split("/") and "." not in p.split("/")[1:]):
+                raise ConfigError(f"{where}.host_paths[{i}] must be an absolute prefix below / (no . or ..)")
+            paths.append(p.rstrip("/"))
+        out["host_paths"] = paths
+    if "run_timeout" in spec:
+        val = spec["run_timeout"]
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not _finite(val) or val <= 0:
+            raise ConfigError(f"{where}.run_timeout must be finite seconds > 0")
+        out["run_timeout"] = float(val)
+    if "scratch" in spec:
+        out["scratch"] = _strings(spec["scratch"], f"{where}.scratch")
     if "busy_window" in spec:
         bw = spec["busy_window"]
         if not (isinstance(bw, dict) and set(bw) <= {"from", "to", "policy"}

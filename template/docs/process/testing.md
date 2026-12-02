@@ -323,9 +323,7 @@ code. A project supplies data; the template owns the sequence:
   run's manifest; a transfer cut short is "lost at fetch" and the host keeps
   the run for a day. A heal re-run (`PROCESS_HEAL_*`, `PYTEST_PLUGINS`) goes
   to the same lane: its ids and sidecar folder map to the run clone's git
-  dir, and the sidecars come home with the stage records. A local absolute
-  path inside an `env` value or a glued option (`-I/abs/…`) is not checked —
-  keep `env` values free of checkout paths. Anything that keeps a run from being a
+  dir, and the sidecars come home with the stage records. Anything that keeps a run from being a
   measurement — the host busy, unreachable, a dropped connection, a failed
   check, a checkout moved or dirty after the run, tools changed during it —
   is exit 75 with a `lane-busy … remote <host> <reason>` abort line: never
@@ -337,6 +335,79 @@ code. A project supplies data; the template owns the sequence:
   its fingerprint: **run it after every (re-)provisioning** — that is what
   retires certificates of the old tools. `PROCESS_LANE_HERE=1` runs a remote
   lane here (keyed as local).
+- **Remote lanes after v2.118** (#497) — what a routed suite can rely on:
+  - **Route stages, not the suite.** Put `lane.py run --lane <remote>` into
+    each heavy stage's recipe; the suite itself (markers, retry, stores under
+    `$HOME`) runs here. A `merge_suite` that wraps `lane.py run` itself loses
+    every state it writes outside the clone — doctor warns about it.
+  - **Exit codes.** The command's exit when measured (report and every
+    artifact back, tree exact before and after) — also when the host's
+    clean-up failed (`⚠ … clean-up owed for <id>`), a process survived the
+    kill (`⚠ … leftover process(es)`) or the command left ignored files
+    outside `artifacts`/`--out` (`⚠ … stay on the host`). 2 for a project
+    error before anything is pushed (a foreign path, a bad `--out`, a
+    malformed `PROCESS_SUITE_DEADLINE`). 75 for everything that is no
+    measurement, `deadline: <phase>` among them.
+  - **Deadline.** A run ends at the earlier of `run_timeout` (lane key,
+    seconds, counted from the ssh script's first line on the host) and
+    `PROCESS_SUITE_DEADLINE` − 120 s (the train and the heal export it from
+    their suite timeout). Past it the host kills the tree and reports
+    `deadline`; a host that does not answer 45 s later is cut off here. Both
+    end 75, so the suite reads aborted, never red. Without either a manual
+    run has no deadline. Doctor: ✗ when `run_timeout` ≥ `merge_suite_timeout`
+    (default 3600 s) − 120 s.
+  - **Kill path.** The host's wrapper is a subreaper: after the command it
+    kills every descendant (TERM, 5 s, KILL), `setsid`/double-forked ones
+    too; a survivor is recorded and killed by the next run. `setup` and the
+    checks run under the same walk: a daemon that `setup` starts dies before
+    the command — provision services on the host, not in `setup`. Not
+    reached: a process handed to a service manager outside the tree
+    (`systemd-run`, a container daemon). `runner` (lane
+    key, an argv such as a pid-namespace wrapper) wraps only the command and
+    must keep the wrapper's uid (checked in the fingerprint; another uid is
+    `env`, 75: tests that skip as root would pass unseen).
+  - **Environment.** The run, its checks, `setup` and doctor's probes see
+    only `HOME USER LOGNAME SHELL TMPDIR`, `PATH=/usr/local/bin:/usr/bin:/bin`
+    and the lane's `host_env` (`~/` expanded on the host), plus the caller's
+    `env` names — never the host's login profile. Put what the host needs
+    (a toolchain `PATH`, a cache dir) into `host_env`. Re-run doctor after the
+    update: the fingerprint is probed under this environment now.
+  - **Foreign paths.** Every path token in the command — inside a word too
+    (`json:/x`, `${A:-/x}`, `-I/x`, a quoted `"/x"` in `sh -c`) — and in the
+    `env` values is checked: inside this checkout is refused (the host has
+    another one), outside it only what lies under
+    `/usr /bin /sbin /lib /lib32 /lib64 /etc /proc /sys` (whole path
+    components: `/libexec` is not under `/lib`), `/` itself, `/dev/null`,
+    `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/*` and the lane's
+    `host_paths` prefixes pass; a relative `../` that leaves the checkout is refused. The
+    price: a path-shaped literal in inline code (`'/runs/'` in a
+    `python -c`) is refused too — list a `host_paths` prefix or move the code
+    into a script file. A path the host's shell assembles (`$HOME/x`,
+    `${PROCESS_LANE_OUT}/x`, `"$A$B"`) is not seen.
+  - **`--out REL`.** `lane.py run --out out/<stage>` clears that directory
+    first and gives the command `PROCESS_LANE_OUT` (its absolute path where
+    the command runs) and `PROCESS_LANE_ROOT` (that checkout's root). REL
+    must be git-ignored, hold no tracked file, and on a remote lane lie
+    strictly inside an `artifacts` path. After a measured run REL holds the
+    run's files and a `.lane.json` (`root`, `lane`, `host`, `id`, `fp`,
+    `exit`; remote: `timing`) — relativize host paths against its `root`; after 75 it is
+    empty. A local lane keeps the same contract (`host`/`id`/`fp` null).
+    A narrowed pytest stage may pass `--cov-report=json:` followed by a path
+    under `$PROCESS_LANE_OUT`: the heal key maps the run's clone either way.
+  - **Verdict channel.** Only the wrapper's report decides, and only with the
+    run's nonce (sent on the ssh stdin, never seen by the command) and an
+    ssh exit that matches it; the wrapper empties its output area before it
+    collects. Any unexpected error after the push is 75 with an abort line.
+    A measured run prints `lane: timing …` (seconds per phase) on its own
+    line; the `lane: remote …` line stays as the heal binding reads it.
+  - **Clean-up is never the verdict.** A cancelled run is owed as well. An
+    owed clean-up or a leftover goes into
+    `<git common dir>/process-lanes/remote/<lane>.cleanup.json`; the next run
+    retries 20 owed runs at a time, the tower shows `lane-cleanup`, doctor
+    lists live leftovers (✗), owed runs and day-old run folders (·).
+    Ignored files the command writes outside `artifacts`/`--out` stay on the
+    host and are named once per run — declare them, or list a cache in the
+    lane's `scratch` (`fnmatch` names, `.coverage*`).
 - **`sim_pool.py`** (macOS, optional `modules.sim_pool: true`) — reuses a bounded pool of
   named `dp-pool-*` iOS simulators (default 3 slots on lane `ios-sim`)
   instead of running `xcrun simctl create` per issue or worktree. Agents
@@ -484,8 +555,20 @@ shadow, "passed".
 
 The template's own gates are process gates — plans, reviews, records, specs —
 and run on every push; areas are for the project's checks of its product. One
-template gate reads an area: `ui-check` (`check_ui.py`) takes `areas.ui` as
-what counts as UI, beside the design-contract registries' `paths`.
+area feeds template gates: `areas.ui`, beside the design-contract registries'
+`paths`, is what counts as UI for both `ui-check` (`check_ui.py`, observing in
+shadow mode until armed) and the D8 arm of `review` (`check_review.py` with
+`ui_evidence.py`), which is hard on the merge push as soon as UI is declared —
+a UI change without a fresh before/after pair or a `ui-check: n/a — <reason>`
+line blocks the merge (DoD D8). Both read the working tree's
+`testing.local.json` beside the committed one (D8: the base and tip trees),
+so an uncommitted file arms them in the checkout that has it — and only there.
+D8 and the merge train see only a committed config: a linked worktree (the
+train's staging run, a worker's worktree) has no copy of an uncommitted file,
+so D8 notes "not committed" where it sees one. Commit the file. The union only
+arms more, a malformed file in any source is a finding, and a base whose file
+cannot be read does not block the branch that repairs it when the tip's file
+reads cleanly (a note says so).
 
 ### Component-based UI hygiene & blast radius (opt-in)
 

@@ -225,7 +225,10 @@ structured `FINDING` line per finding — beside the one-line `REVIEW`
 attestation below, which stays the journal's record. A UI story's
 **before/after evidence pair** lives beside it in
 `.process-work/reviews/<slug>/` (DoD D8): screenshots per viewport, theme
-and state, which the review bundle lists and the owner digest points at. Format, publication to
+and state, which the review bundle lists and the owner digest points at. A
+change without a plan keeps its pair under `reviews/<branch-leaf>/`. The
+pairs are committed: the D8 arm of `review-gate`, the digest and the tower
+read them from git trees by blob, never from a work tree. Format, publication to
 GitHub Issues, and the gate binding are in the `github-issues` module doc;
 without that module the reports are simply working memory.
 

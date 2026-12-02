@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -291,6 +292,23 @@ def test_a_timed_out_run_is_red_not_a_memory_abort(repo):
                    out=lambda text, end="\n": said.append(text))
     assert r.rc != 0 and r.cause is None, r
     assert any("did not finish" in s for s in said)
+
+
+def test_run_once_exports_the_suite_deadline(repo):
+    """v2.118 #497: the run's timeout reaches a remote lane inside as PROCESS_SUITE_DEADLINE,
+    an inherited earlier one wins."""
+    f = _flakes()
+    script = "import os\nprint('DL', os.environ.get('PROCESS_SUITE_DEADLINE'))\n"
+    said = []
+    start = time.time()
+    f.run_once(repo, [sys.executable, "-c", script], env=dict(os.environ), timeout=500,
+               out=lambda text, end="\n": said.append(text))
+    (got,) = [float(s.split()[1]) for s in "\n".join(said).splitlines() if s.startswith("DL ")]
+    assert start + 499 < got < time.time() + 501
+    said.clear()
+    f.run_once(repo, [sys.executable, "-c", script], env={**os.environ, "PROCESS_SUITE_DEADLINE": "1000.0"},
+               timeout=500, out=lambda text, end="\n": said.append(text))
+    assert "DL 1000.0" in "\n".join(said)
 
 
 def test_a_lane_busy_line_from_a_foreign_lane_dir_does_not_abort(repo, tmp_path):
@@ -809,6 +827,18 @@ def test_the_heal_key_names_clone_paths_relative_to_it(monkeypatch, tmp_path):
     assert keys[0] == [["clone", "", "."],
                        ["tu", ["clone", "--rootdir=", "."], ["clone", "", "tu"], "<clone>/tu"],
                        ["clone", "", "."], ["clone", "", "venv/bin/python"]]
+
+
+def test_heal_key_maps_a_colon_subprefix_inside_the_clone(monkeypatch, tmp_path):
+    """v2.118 #497 B5: `--cov-report=json:$PROCESS_LANE_OUT/c.json` names the run's clone;
+    the key must not differ between the first run and the narrowed re-run."""
+    keys = []
+    for clone in (tmp_path / "run-1", tmp_path / "run-2"):
+        clone.mkdir()
+        keys.append(_heal_key(monkeypatch, clone, ["tu", f"--cov-report=json:{clone}/out/c.json",
+                                                   "--cov-report=json:/elsewhere/c.json"], clone, clone))
+    assert keys[0] == keys[1]
+    assert keys[0][1] == ["tu", ["clone", "--cov-report=json:", "out/c.json"], "--cov-report=json:/elsewhere/c.json"]
 
 
 _DB_TESTS = ("import os\n"

@@ -89,22 +89,42 @@ REGISTRY_KEYS = ("surface", "contract", "status", "pin", "id_prefixes", "adr", "
 
 # --- what the project declares --------------------------------------------------
 
-def registries(root: Path) -> list[dict]:
-    """The design-contract registries as plain data (`surface`, `paths`, `defaults`,
-    `extra_axes`, `rule_sources`); the design-contracts gate owns their validity."""
-    d = root / REGISTRY_DIR
-    out = []
-    if not d.is_dir():
+def _registry_texts(root: Path, ref: str | None) -> list[tuple[str, str]]:
+    """(file stem, text) of each registry file — in the working tree, or at `ref`."""
+    if ref is None:
+        d = root / REGISTRY_DIR
+        out = []
+        for p in sorted(d.glob("*.json")) if d.is_dir() else []:
+            try:
+                out.append((p.stem, p.read_text(encoding="utf-8")))
+            except (OSError, UnicodeDecodeError):
+                continue
         return out
-    for p in sorted(d.glob("*.json")):
-        if p.name.endswith(".example.json"):
+    raw = _git_bytes(root, "ls-tree", "-z", "--name-only", f"{ref}:{REGISTRY_DIR}")
+    out = []
+    for name in sorted((raw or b"").decode("utf-8", "surrogateescape").split("\0")):
+        if not name.endswith(".json"):
+            continue
+        blob = _git_bytes(root, "show", f"{ref}:{REGISTRY_DIR}/{name}")
+        if blob is not None:
+            out.append((name[:-len(".json")], blob.decode("utf-8", "replace")))
+    return out
+
+
+def registries(root: Path, ref: str | None = None) -> list[dict]:
+    """The design-contract registries as plain data (`surface`, `paths`, `defaults`,
+    `extra_axes`, `rule_sources`); the design-contracts gate owns their validity.
+    `ref`: as they stand at that commit (the D8 gate reads trees, never the work tree)."""
+    out = []
+    for stem, text in _registry_texts(root, ref):
+        if stem.endswith(".example"):
             continue
         try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError):
+            data = json.loads(text)
+        except ValueError:
             continue
         if isinstance(data, dict):
-            out.append({"surface": str(data.get("surface") or p.stem).lower(),
+            out.append({"surface": str(data.get("surface") or stem).lower(),
                         "paths": _strs(data.get("paths")),
                         "defaults": data.get("defaults") if isinstance(data.get("defaults"), dict) else {},
                         "extra_axes": [a.lower() for a in _strs(data.get("extra_axes"))],

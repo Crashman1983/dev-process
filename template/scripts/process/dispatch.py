@@ -1127,7 +1127,7 @@ _PHASE_SCRIPTS = {
              "check_ui.py", "news.py new"),
     # `dispatch.py policy` only: the read-only cell lookup a delegating execute names, never `start`
     "execute": ("report.py", "gate_runner.py", "process_context.py", "make_review_bundle.py", "attest.py",
-                "red_evidence.py", "news.py new", "dispatch.py policy"),
+                "red_evidence.py", "news.py new", "dispatch.py policy", "ui_evidence.py check"),
     "review": ("report.py", "make_review_bundle.py", "attest.py"),
     "plan_review": ("report.py", "make_review_bundle.py", "attest.py"),
 }

@@ -175,8 +175,8 @@ def test_steward_starts_as_tower_in_claude_and_antigravity(render_ro):
     assert claude.startswith("# /tower") and "name: tower" in skill and "# /tower" in skill
     assert "/loop 30m /tower" in claude
     for text in (claude, skill):
-        # the steward.local.md fallback goes in v2.118 (#484)
-        assert "docs/process/commands/tower.local.md" in text and "steward.local.md" in text
+        # #484: the steward.local.md fallback is gone in v2.118; the overlay is tower.local.md
+        assert "docs/process/commands/tower.local.md" in text and "steward.local.md" not in text
     for path in sorted(out.rglob("*")):
         if path.is_file() and ".git" not in path.parts:
             raw = path.read_bytes()
@@ -221,6 +221,51 @@ def test_owner_questions_have_one_owner_and_keep_their_guardrails(render_ro):
         assert "product principle" not in text and "owner decisions" not in text, rel
         assert "relays it to the owner" not in text and "owner questions" not in text, rel
     assert "A worker's decision partner" in _read(out, "scripts/process/dispatch.py")
+
+
+def test_screens_line_is_qualified_and_execute_names_d8(render_ro):
+    """v2.118 integration review: the steward runs `ui_evidence.py today` only where
+    tower_ui.py runs (off by default), on each wake (`## Loop`), the same in the command
+    and the skill; an execute worker learns D8 before the merge push, not from a note."""
+    out = render_ro({"project_name": "demo", "harness": "claude+antigravity",
+                     "harnesses": {"claude": True, "agents_md": True, "copilot": True}})
+    import importlib
+    sys.path.insert(0, str(out / "scripts/process"))
+    try:
+        sys.modules.pop("check_overlays", None)
+        co = importlib.import_module("check_overlays")
+        claude = _read(out, ".claude/commands/tower.md")
+        loop = co.sections(claude)["## Loop"]
+        assert "ui_evidence.py today --mark --url" in loop
+        assert "ui_evidence.py today" not in co.sections(claude)["## Improvement loop — the process gets measurably better"]
+    finally:
+        sys.path.remove(str(out / "scripts/process"))
+        sys.modules.pop("check_overlays", None)
+    qualifier = "Where tower_ui.py is running (`modules.tower_ui`):"
+    for rel in (".claude/commands/tower.md", ".agents/skills/tower/SKILL.md"):
+        text = " ".join(_read(out, rel).split())
+        assert f"{qualifier} each round, run `uv run scripts/process/ui_evidence.py today --mark --url <tower URL>`" \
+            in text, rel
+    for rel in (".claude/commands/execute.md", ".agents/skills/execute/SKILL.md"):
+        text = " ".join(_read(out, rel).split())
+        assert "D8" in text and "before/after pair" in text and "`ui-check: n/a — <reason>`" in text, rel
+        assert "merge push" in text, rel
+
+
+def test_review_findings_v2118_docs(render_ro):
+    """v2.118 integration review: overlays.md names the retired-name red; testing.md says
+    `areas.ui` feeds ui-check and the D8 arm of review, and lists the exact system paths
+    a lane command may name (lane.py SYSTEM_PREFIXES / SYSTEM_FILES)."""
+    out = render_ro({"project_name": "demo", "harnesses": {"claude": True}})
+    ov = " ".join(_read(out, "docs/process/overlays.md").split())
+    assert "**retired overlay name** → red" in ov
+    testing = " ".join(_read(out, "docs/process/testing.md").split())
+    assert "the D8 arm of `review`" in testing and "hard on the merge push" in testing
+    assert "One template gate reads an area" not in testing
+    assert "`/usr /bin /sbin /lib /lib32 /lib64 /etc /proc /sys`" in testing
+    assert "`/dev/stdin`, `/dev/stdout`, `/dev/stderr`" in testing
+    assert "/lib*" not in testing and "/dev/std*" not in testing
+    assert "In Arbeit" not in _read(out, "docs/process/tower.md")
 
 
 def test_failure_catalog_pointers_pass_doc_drift(render_ro):

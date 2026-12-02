@@ -122,8 +122,78 @@ def test_digest_points_at_screenshots_to_open(render, tmp_path):
     r = _run(out)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "What changed on screen" in r.stdout
-    assert "A .process-work/reviews/panel/after-panel-375-dark.png" in r.stdout
+    # an AFTER without a BEFORE is a new screen: visible, but not measured
+    assert "**panel-375-dark** (not measured) — [after](.process-work/reviews/panel/after-panel-375-dark.png)" in r.stdout
     assert "1 in e2e/shots/" in r.stdout
+
+
+def _shots_repo(render, tmp_path):
+    import subprocess as sp
+    out = render(tmp_path, {"project_name": "demo"})
+    sp.run(["git", "init", "-q", "-b", "main"], cwd=out, check=True)
+    sp.run(["git", "config", "user.email", "t@t"], cwd=out, check=True)
+    sp.run(["git", "config", "user.name", "t"], cwd=out, check=True)
+    return out
+
+
+def _png(colour, w=40, h=20):
+    import zlib
+    import struct
+    row = b"\0" + bytes(colour) * w
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(row * h)) + chunk(b"IEND", b""))
+
+
+def _commit_all(out, msg):
+    import subprocess as sp
+    sp.run(["git", "add", "-A"], cwd=out, check=True)
+    sp.run(["git", "commit", "-q", "-m", msg], cwd=out, check=True)
+
+
+def test_digest_shows_visible_pairs_and_hides_unchanged_ones(render, tmp_path):
+    out = _shots_repo(render, tmp_path)
+    ev = out / ".process-work/reviews/send-button"
+    ev.mkdir(parents=True)
+    (ev / "before-btn-375-light.png").write_bytes(_png((0, 160, 0)))
+    (ev / "after-btn-375-light.png").write_bytes(_png((200, 0, 0)))
+    (ev / "before-card-375-light.png").write_bytes(_png((9, 9, 9)))
+    (ev / "after-card-375-light.png").write_bytes(_png((9, 9, 9)))
+    _commit_all(out, "feat: red\n\nui-check: n/a — the API layer moved, nothing on screen")
+    r = _run(out)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "1 screen(s) changed visibly" in r.stdout
+    assert "- send-button" in r.stdout
+    assert "**btn-375-light** — [after](.process-work/reviews/send-button/after-btn-375-light.png)" in r.stdout
+    assert "card-375-light" not in r.stdout  # no pixel changed: nothing to show
+    assert "- the API layer moved, nothing on screen" in r.stdout
+
+
+def test_digest_links_the_blob_view_in_ci_and_embeds_with_o(render, tmp_path, monkeypatch):
+    out = _shots_repo(render, tmp_path)
+    ev = out / ".process-work/reviews/s"
+    ev.mkdir(parents=True)
+    (ev / "before-x.png").write_bytes(_png((0, 0, 0)))
+    (ev / "after-x.png").write_bytes(_png((255, 255, 255)))
+    _commit_all(out, "feat: x")
+    env = {"GITHUB_SERVER_URL": "https://github.com", "GITHUB_REPOSITORY": "o/r", "GITHUB_SHA": "abc123"}
+    r = subprocess.run([sys.executable, str(out / "scripts/process/human_digest.py"), "."],
+                       cwd=out, capture_output=True, text=True, env={**__import__("os").environ, **env})
+    assert "[after](https://github.com/o/r/blob/abc123/.process-work/reviews/s/after-x.png)" in r.stdout
+    (out / "digest").mkdir()
+    r = _run(out, "-o", "digest/d.md")
+    assert r.returncode == 0, r.stdout + r.stderr
+    text = (out / "digest/d.md").read_text()
+    assert "![after](../.process-work/reviews/s/after-x.png)" in text
+    assert not (out / "digest/d.md").read_text().count("blob/abc123")
+
+
+def test_digest_screens_section_survives_a_non_git_directory(render, tmp_path):
+    out = render(tmp_path, {"project_name": "demo"})
+    r = _run(out)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "(no git history to read screenshots from)" in r.stdout
 
 
 def test_digest_carries_the_residue_report(render, tmp_path):
@@ -228,3 +298,31 @@ def test_digest_survives_a_failing_news_script_and_names_the_failure(render, tmp
     r = _run(out)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "news.py failed: RuntimeError: boom" in r.stdout
+
+
+def test_section6_lists_archived_plan_na(render, tmp_path):
+    import datetime as dt
+    out = _shots_repo(render, tmp_path)
+    arch = out / ".process-work/plans/archive"
+    arch.mkdir(parents=True, exist_ok=True)
+    (arch / f"{dt.date.today().isoformat()}-api.md").write_text(
+        "# Plan\n\ntier: 2\n\nui-check: n/a — only the API moved\n")
+    (arch / "2001-01-01-old.md").write_text("# Plan\n\ntier: 2\n\nui-check: n/a — long ago\n")
+    _commit_all(out, "docs: plans")
+    r = _run(out)
+    assert "- only the API moved" in r.stdout and "long ago" not in r.stdout
+
+
+def test_section6_output_outside_root(render, tmp_path):
+    out = _shots_repo(render, tmp_path)
+    ev = out / ".process-work/reviews/s"
+    ev.mkdir(parents=True)
+    (ev / "before-x.png").write_bytes(_png((0, 0, 0)))
+    (ev / "after-x.png").write_bytes(_png((255, 255, 255)))
+    _commit_all(out, "feat: x")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    r = _run(out, "-o", str(elsewhere / "d.md"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    text = (elsewhere / "d.md").read_text()
+    assert "![after](../" in text and "/.process-work/reviews/s/after-x.png)" in text

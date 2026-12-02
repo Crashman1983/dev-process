@@ -3123,14 +3123,13 @@ def applies_own_family(tier: int, own_from: int) -> bool:
     return own_from < 4 and min(tier, 3) >= own_from
 
 
-def plans_moved_in(root: Path, base: str) -> dict[str, str | None]:
-    """The plan files this push brings to their path — `{path: where it stood at the
-    fork point}` from `git diff --raw -M` (plans and specs, Markdown only). Only a
-    rename with the same blob keeps its base path; a file added, or renamed with any
-    change to its content, is new (None); one changed in place stays itself. A known
-    limit: a plan rewritten in place keeps its path, and with it its age."""
-    out = _git_bytes(root, "diff", "--raw", "-M", "-z", base, "HEAD", "--", PLANS_ACTIVE, SPECS_DIR)
-    moved: dict[str, str | None] = {}
+def plan_moves(root: Path, base: str, tip: str = "HEAD") -> dict[str, tuple[str, str | None]]:
+    """The plan files `base..tip` brings to their path — `{path: (status, source)}` from
+    `git diff --raw -M` (plans and specs, Markdown only): `A` added (no source), `M`/`T`
+    changed in place (source: itself), `R`/`C` renamed or copied (source: where it stood,
+    content changed or not), `R=` a rename with the same blob."""
+    out = _git_bytes(root, "diff", "--raw", "-M", "-z", base, tip, "--", PLANS_ACTIVE, SPECS_DIR)
+    moved: dict[str, tuple[str, str | None]] = {}
     if out is None:
         return moved
     parts = out.decode("utf-8", "surrogateescape").split("\0")
@@ -3144,13 +3143,24 @@ def plans_moved_in(root: Path, base: str) -> dict[str, str | None]:
             src, dst = parts[i + 1], parts[i + 2]
             i += 3
             if dst.endswith(".md"):
-                moved[dst] = src if status[:1] == "R" and old_blob == new_blob else None
+                kind = "R=" if status[:1] == "R" and old_blob == new_blob else status[:1]
+                moved[dst] = (kind, src)
         else:
             path = parts[i + 1]
             i += 2
             if path.endswith(".md") and status[:1] in ("A", "M", "T"):
-                moved[path] = None if status[:1] == "A" else path
+                moved[path] = ("A", None) if status[:1] == "A" else (status[:1], path)
     return moved
+
+
+def plans_moved_in(root: Path, base: str) -> dict[str, str | None]:
+    """The plan files this push brings to their path — `{path: where it stood at the
+    fork point}` (`plan_moves`). Only a rename with the same blob keeps its base path; a
+    file added, or renamed with any change to its content, is new (None); one changed
+    in place stays itself. A known limit: a plan rewritten in place keeps its path, and
+    with it its age."""
+    return {path: (src if kind in ("R=", "M", "T") else None)
+            for path, (kind, src) in plan_moves(root, base).items()}
 
 
 def _judged_plan_path(rel: str) -> bool:
@@ -4122,6 +4132,20 @@ def check(root: Path) -> tuple[list[str], list[str]]:
             root, scope_base, all_records, [text for _rel, text in all_record_texts])
         hard.extend(rg_hard)
         soft.extend(rg_soft)
+
+    # DoD D8 (#495): a push that changes UI carries a fresh before/after pair, or says
+    # `ui-check: n/a — <reason>`; ui_evidence owns the rule and reads git trees, except
+    # `areas.ui`, which also comes from this checkout's work-tree config
+    phases.enter("ui_evidence")
+    if base_error is None:
+        try:
+            import ui_evidence  # noqa: PLC0415 — sibling; it imports this module lazily
+            d8, d8_notes = ui_evidence.gate(root)
+        except Exception as exc:  # noqa: BLE001 — a failing check is a finding, never a pass
+            d8, d8_notes = [f"D8: the UI evidence check failed: {type(exc).__name__}: {exc}"], []
+        for finding in d8:
+            presence(finding)
+        soft.extend(d8_notes)
 
     phases.enter("unhomed")
     hard.extend(_unhomed_plans(root))

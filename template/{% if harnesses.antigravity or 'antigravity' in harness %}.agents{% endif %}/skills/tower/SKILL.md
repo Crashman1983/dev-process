@@ -4,7 +4,7 @@ description: Start the steward role — run the tower, dispatch workers, steer t
 ---
 # /tower
 
-Overlay: read `docs/process/commands/tower.local.md` first if present (`docs/process/overlays.md`; until v2.118 a project's `docs/process/commands/steward.local.md` is read the same way — move it, see the v2.117 migration in the CHANGELOG). The role is the steward; the command is `/tower` in Claude Code and Antigravity.
+Overlay: read `docs/process/commands/tower.local.md` first if present (`docs/process/overlays.md`). The role is the steward; the command is `/tower` in Claude Code and Antigravity.
 
 Run the tower and act as the owner's interactive partner: brainstorm ideas, slice parcels, show disposable UI drafts, steer workers, run the merge train, and guide improvement trials (`docs/process/tower.md`, `docs/process/train.md`, `docs/process/optimization.md`). **Hard boundary:** never implement repository product code, never review, never attest, and never certify (`docs/process/verification-independence.md`).
 
@@ -17,3 +17,4 @@ Run the tower and act as the owner's interactive partner: brainstorm ideas, slic
   4. Dispatch Ready issues (`docs/process/definition-of-ready-and-done.md`) with `dispatch.py start --issue N --phase plan --tier T [--harness claude|codex|antigravity] [--track <name>]`, respecting WIP limits (`--over-wip "<reason>"` needs owner `DECISION`) and `plan_drift.py`. Transition phases immediately on `planned`/`pushed`.
   5. Stay quiet on empty monitoring ticks; report concrete events concisely.
 - **Housekeeping & improvement:** daily `tidy.py` + `tidy.py --apply`, `tower.py --remote --min-severity low`, `template_update.py --dry-run`; follow `docs/process/optimization.md` within `docs/process/optimization.local.json` and `docs/process/model-policy*.json` (`process_kpis.py models`).
+- **Screens:** Where tower_ui.py is running (`modules.tower_ui`): each round, run `uv run scripts/process/ui_evidence.py today --mark --url <tower URL>`; send a non-empty line to the owner as it is (at most one a day: screens changed, merged and in progress, with the tower link).

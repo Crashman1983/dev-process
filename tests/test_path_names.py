@@ -179,12 +179,15 @@ def test_digest_names_a_screenshot_under_its_real_path(render, tmp_path):
     _repo(out)
     shots = out / ".process-work/reviews/thing"
     shots.mkdir(parents=True)
-    (shots / "größe.png").write_bytes(b"\x89PNG")
+    (shots / "after-größe.png").write_bytes(b"\x89PNG")
     _commit(out, "feat: shot")
 
     lines = _load(out, "human_digest").section_ui_evidence(out, 30)
 
-    assert "- A .process-work/reviews/thing/größe.png" in lines, lines
+    from urllib.parse import quote
+    text = "\n".join(lines)
+    assert "**größe**" in text and f"[after]({quote('.process-work/reviews/thing/after-größe.png')})" in text, lines
+    assert "\\303" not in text  # never git's quoted form
 
 
 def test_fix_streak_counts_a_non_ascii_file_under_its_real_name(render, tmp_path):

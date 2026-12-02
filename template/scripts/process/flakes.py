@@ -538,7 +538,9 @@ def run_once(root: Path, argv: list[str], *, env: dict, out=print, timeout: floa
     always removed) and the host's oom counter read around it. A timed-out run is red
     for its tests, never an environment abort: the kill is ours."""
     marker = _abort_file(root)
-    child = {**env}
+    import testing_config  # noqa: PLC0415
+    # v2.118 #497: a remote lane inside caps its run before this timeout kills it
+    child = testing_config.export_suite_deadline({**env}, timeout)
     child.pop(SUITE_ABORT_ENV, None)
     if marker is not None:
         child[SUITE_ABORT_ENV] = str(marker)
