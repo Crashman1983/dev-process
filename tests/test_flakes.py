@@ -857,3 +857,272 @@ def test_a_session_the_first_run_never_reached_cannot_take_a_later_place(heal, b
                 env={"a": {"DB": "sqlite"}, "b": {"DB": "pg"}}, red_ids=(a, b), flake=["FLAKE"],
                 files={"tu/test_db.py": _DB_TESTS}, bind=bind)
     assert r.state != "green" and not r.retried, (r, heal.said[-3:])
+
+
+# --- v2.119 T (#501): a timeout under host load is the environment ------------------------
+
+FIX = Path(__file__).resolve().parent / "fixtures" / "timeouts"
+
+
+def _scan(name_or_text, signatures=()):
+    f = _flakes()
+    text = (FIX / name_or_text).read_text(encoding="utf-8") if name_or_text.endswith(".txt") else name_or_text
+    scan = f.TimeoutScan(signatures)
+    for line in text.splitlines():
+        scan.feed(line)
+    return scan.result()
+
+
+def test_scan_vitest_trigger_first_run_is_a_mix():
+    r = _scan("vitest-first-mix.txt")
+    assert r.records == 15 and r.parsed, r  # 3 suites + 12 tests, grouped headers counted each
+    assert r.mix > 0 and r.timeouts < r.records
+    assert "pointer" in (r.first_other or "") or "one.test" in (r.first_other or ""), r.first_other
+
+
+def test_scan_vitest_trigger_first_run_stays_a_mix_with_the_disguised_texts_declared():
+    r = _scan("vitest-first-mix.txt", ["Unable to find an element by", "Unable to find a label with the text of"])
+    assert r.parsed and r.mix == 1 and "reminders" in r.first_other, r  # pointer-events: none
+
+
+def test_scan_vitest_trigger_retry_is_all_timeouts():
+    r = _scan("vitest-retry-timeout.txt")
+    assert (r.records, r.timeouts, r.mix, r.parsed) == (1, 1, 0, True), r
+
+
+def test_scan_vitest_noise_outside_sections_never_counts():
+    noise = "\n".join(["Error: Test timed out in 5000ms.", " FAIL  |dom| src/x.test.tsx > y",
+                       "Error: Not implemented: window.scrollTo"] * 50)
+    r = _scan(noise + "\n")
+    assert (r.records, r.signatures, r.parsed) == (0, 0, False), r
+    r = _scan(noise + "\n" + (FIX / "vitest-retry-timeout.txt").read_text())
+    assert (r.records, r.timeouts, r.signatures) == (1, 1, 1), r
+
+
+def test_scan_vitest_disguised_counts_only_when_declared():
+    text = ("⎯⎯⎯ Failed Tests 1 ⎯⎯⎯\n FAIL  |dom| src/a.test.tsx > waits\n"
+            "TestingLibraryElementError: Unable to find an element by: [data-testid=\"p\"]\n"
+            " Test Files  1 failed | 1 passed (2)\n      Tests  1 failed | 3 passed (4)\n")
+    assert _scan(text).mix == 1
+    r = _scan(text, ["Unable to find an element by"])
+    assert (r.mix, r.timeouts, r.parsed) == (0, 1, True), r
+
+
+def test_scan_vitest_grouped_headers_count_each_failure():
+    text = ("⎯⎯⎯ Failed Tests 3 ⎯⎯⎯\n FAIL  |dom| a.test.tsx > one\n FAIL  |dom| a.test.tsx > two\n"
+            "Error: Test timed out in 5000ms.\n ❯ a.test.tsx:3:1\n FAIL  b.test.ts > three\n"
+            "Error: Test timed out in 5000ms.\n Test Files  2 failed (2)\n")
+    r = _scan(text)
+    assert (r.records, r.timeouts, r.parsed) == (3, 3, True), r
+    assert not _scan(text.replace("Failed Tests 3", "Failed Tests 4")).parsed  # count mismatch
+
+
+def test_scan_pytest_signal_timeouts_short_and_long_ids():
+    r = _scan("pytest-signal.txt")
+    assert (r.records, r.timeouts, r.mix, r.parsed, r.banner) == (2, 2, 0, True, False), r
+
+
+def test_scan_pytest_thread_banner_is_unparsed():
+    r = _scan("pytest-thread.txt")
+    assert r.banner and not r.parsed and r.records == 0, r
+
+
+def test_scan_jest_timeout():
+    r = _scan("jest-hypothesis.txt")
+    assert (r.records, r.timeouts, r.parsed) == (1, 1, True), r
+
+
+def test_scan_playwright_timeouts():
+    r = _scan("playwright-hypothesis.txt")
+    assert (r.records, r.timeouts, r.parsed) == (2, 2, True), r
+
+
+def test_scan_a_cut_short_record_is_unparsed_not_a_mix():
+    f = _flakes()
+    text = (FIX / "vitest-retry-timeout.txt").read_text()
+    eof = text[:text.index(" Test Files")]  # the stream ends inside the section
+    r = _scan(eof)
+    assert not r.parsed and r.mix == 0 and r.signatures == 1, r
+    long = ("⎯⎯⎯ Failed Tests 1 ⎯⎯⎯\n FAIL  |dom| a.test.tsx > one\n"
+            + "  at frame\n" * (f.RECORD_LINES + 1) + "Error: Test timed out in 5000ms.\n Test Files  1 failed (1)\n")
+    r = _scan(long)
+    assert not r.parsed and r.mix == 0, r
+
+
+def test_scan_counts_are_summed_across_sessions():
+    one = (FIX / "pytest-signal.txt").read_text()
+    r = _scan(one + one)  # a `make -k` suite: two sessions in one stream
+    assert (r.records, r.timeouts, r.parsed) == (4, 4, True), r
+
+
+def test_scan_count_mismatch_is_unparsed():
+    text = (FIX / "pytest-signal.txt").read_text().replace("2 failed, 1 passed", "3 failed")
+    r = _scan(text)
+    assert not r.parsed and r.timeouts == 2, r
+
+
+def test_scan_strips_ansi_and_is_bounded():
+    f = _flakes()
+    text = (FIX / "vitest-retry-timeout.txt").read_text()
+    colored = "\n".join("\x1b[31m" + ln + "\x1b[39m" for ln in text.splitlines())
+    r = _scan(colored)
+    assert (r.records, r.timeouts, r.parsed) == (1, 1, True), r
+    many = "⎯⎯⎯ Failed Tests 1 ⎯⎯⎯\n" + "".join(f" FAIL  a.test.ts > t{i}\nError: Test timed out in 5ms.\n"
+                                               for i in range(f.SCAN_RECORDS + 1)) + " Test Files  1 failed (1)\n"
+    assert not _scan(many).parsed
+    scan = f.TimeoutScan(())
+    scan.feed("x" * 100_000)
+    assert scan.result().records == 0
+
+
+def test_a_custom_signature_extends_the_defaults():
+    text = ("⎯⎯⎯ Failed Tests 2 ⎯⎯⎯\n FAIL  a.test.ts > one\nError: Test timed out in 5000ms.\n"
+            " FAIL  a.test.ts > two\nwaitFor gave up (custom)\n Test Files  1 failed (1)\n")
+    assert _scan(text).mix == 1
+    r = _scan(text, ["waitFor gave up"])
+    assert (r.timeouts, r.mix) == (2, 0), r
+
+
+def test_a_catastrophic_signature_cannot_stall_the_scan():
+    """Round 2, A4: a project signature is a literal substring, never a regex."""
+    sig = "(a+)+$"
+    text = "⎯⎯⎯ Failed Tests 1 ⎯⎯⎯\n FAIL  a.test.ts > one\n" + "a" * 1900 + "!\n Test Files  1 failed (1)\n"
+    started = time.monotonic()
+    r = _scan(text, [sig])
+    assert time.monotonic() - started < 2.0
+    assert r.mix == 1  # the regex text is not in the line: no match
+    assert _scan(text.replace("!", sig), [sig]).timeouts == 1
+
+
+def _windows(*w):
+    return [(name, t0, t1) for name, t0, t1 in w]
+
+
+def _classify(scan_name="vitest-retry-timeout.txt", samples=((0, 8.0), (100, 8.0)), cpus=4,
+              windows=(("suite", 0, 100),), remote=(), killed=False, loaded=None, marked=True, sigs=()):
+    f = _flakes()
+    return f.classify_load(_scan(scan_name, sigs), list(samples), cpus, _windows(*windows), list(remote), killed,
+                           loaded=f.LOAD_LOADED if loaded is None else loaded, marked=marked)
+
+
+def test_classify_takes_the_peak_from_the_samples_not_the_end_value():
+    v = _classify(samples=((0, 2.0), (50, 7.0), (100, 1.0)))
+    assert v.load and v.known and v.peak == 7.0 / 4, v
+    assert _flakes().load_line(v).startswith("environment: load (peak 1.8/CPU, mean 0.8/CPU; 1 of 1 failures")
+
+
+def test_classify_needs_every_red_stage_loaded():
+    v = _classify(samples=((0, 8.0), (50, 8.0), (60, 1.0), (200, 1.0)),
+                  windows=(("unit", 0, 50), ("web", 150, 200)))
+    assert not v.load and "web" in v.why and "0.2/CPU" in v.why, v
+
+
+def test_classify_a_lane_line_within_a_second_after_the_stage_end_is_remote():
+    v = _classify(windows=(("unit", 0, 50), ("web", 51, 100)), remote=[50.5])
+    assert not v.load and "unit" in v.why, v
+    # the slack is on the upper side only (round 2, F3): a line at the next stage's start is that stage's
+    v = _classify(windows=(("unit", 0, 50),), remote=[51.2])
+    assert v.load, v
+    # no fresh markers: any remote line silences the rule
+    v = _classify(windows=(("suite", 0, 100),), remote=[500.0], marked=False)
+    assert not v.load and "remote" in v.why, v
+
+
+def test_classify_an_empty_stage_window_uses_the_neighbouring_samples():
+    v = _classify(samples=((0, 8.0), (300, 8.0)), windows=(("unit", 100, 120),))
+    assert v.load and v.peak == 2.0, v
+
+
+def test_classify_without_samples_or_cpus_is_not_load():
+    assert not _classify(samples=()).load
+    v = _classify(cpus=None)
+    assert not v.load and v.why == "load unknown", v
+
+
+def test_classify_a_mix_is_not_load():
+    v = _classify("vitest-first-mix.txt")
+    assert not v.load and "are not timeouts" in v.why, v
+
+
+def test_classify_no_signature_is_not_load():
+    text = "⎯⎯⎯ Failed Tests 1 ⎯⎯⎯\n FAIL  a.test.ts > one\nAssertionError: 1 != 2\n Test Files  1 failed (1)\n"
+    f = _flakes()
+    scan = f.TimeoutScan(())
+    for ln in text.splitlines():
+        scan.feed(ln)
+    v = f.classify_load(scan.result(), [(0, 8.0)], 4, [("suite", 0, 1)], [], False, loaded=1.0, marked=True)
+    assert not v.load, v
+
+
+def test_classify_a_suite_timeout_kill_under_load_is_load_red_set_unknown():
+    f = _flakes()
+    empty = f.TimeoutScan(()).result()
+    v = f.classify_load(empty, [(0, 8.0), (10, 8.0)], 4, [("suite", 0, 10)], [], True, loaded=1.0, marked=False)
+    assert v.load and not v.known and "killed" in v.why, v
+    v = _classify("pytest-thread.txt")
+    assert v.load and not v.known and "banner" in v.why, v
+
+
+def test_classify_a_quiet_rerun_uses_load_again():
+    f = _flakes()
+    assert f.LOAD_LOADED == 1.0 and f.LOAD_AGAIN == 2.0
+    assert not _classify(samples=((0, 6.0),), loaded=f.LOAD_AGAIN).load  # 1.5/CPU: measured
+    assert _classify(samples=((0, 8.0),), loaded=f.LOAD_AGAIN).load
+
+
+def test_load_stops_counts_consecutive_stops_per_sha(repo):
+    f = _flakes()
+    assert f.load_stops(repo, "aaa") == 0
+
+    def line(outcome, shas, t):
+        return {"event": "environment", "cause": "load", "run": "train", "outcome": outcome, "shas": shas, "t": t}
+    assert f.record(repo, [line("stopped", ["aaa", "bbb"], 1), line("merged", ["aaa"], 2),
+                           line("stopped", ["aaa"], 3), line("stopped", ["ccc"], 4),
+                           line("stopped", ["aaa", "ccc"], 5),
+                           {"event": "healed", "id": "t.py::x", "t": 6}])
+    assert f.load_stops(repo, "aaa") == 2  # the merged line at t=2 ends the run of stops
+    assert f.load_stops(repo, "ccc") == 2
+    assert f.load_stops(repo, "bbb") == 1
+    assert f.load_stops(repo, "ddd") == 0
+
+
+def test_timeouts_cli_reads_stdin_and_says_signatures(tmp_path):
+    cli = [sys.executable, str(PROC / "flakes.py"), "timeouts"]
+    r = subprocess.run([*cli, "-"], input=(FIX / "vitest-retry-timeout.txt").read_text(),
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert "parsed: yes" in r.stdout and "timeouts: 1 of 1" in r.stdout and "signatures: 1" in r.stdout, r.stdout
+    r = subprocess.run([*cli, str(FIX / "vitest-first-mix.txt"), "--signature", "Unable to find an element by",
+                        "--signature", "Unable to find a label with the text of"],
+                       capture_output=True, text=True, timeout=60)
+    assert "first non-timeout:" in r.stdout and "reminders" in r.stdout, r.stdout
+
+
+def test_a_load_heal_is_recorded_with_load_and_not_counted_flaky(repo):
+    f = _flakes()
+    now = time.time()
+    f.record(repo, [{"event": "healed", "id": "t.py::a", "run": "train", "load": True, "t": now - i}
+                    for i in range(4)])
+    assert [x for x in f.flaky_findings(repo, now=now) if x["kind"] == "flaky"] == []
+    assert "t.py::a" in f.recent_heals(repo, now=now)  # stricter: it still blocks a repeat narrowing
+
+
+def test_environment_load_finding_severity_window_and_newest(repo):
+    f = _flakes()
+    sys.path.insert(0, str(PROC))
+    import tower
+    now = time.time()
+
+    def line(outcome, t, peak=1.6):
+        return {"event": "environment", "cause": "load", "run": "train", "outcome": outcome, "t": t,
+                "stamp": f"s{int(t)}", "peak": peak, "mean": 1.1, "cpus": 8, "shas": ["a"], "board": "b"}
+    f.record(repo, [line("stopped", now - 90000)])
+    assert f.flaky_findings(repo, now=now) == []  # older than 24 h
+    f.record(repo, [line("stopped", now - 600), line("merged", now - 60, peak=1.2)])
+    (hit,) = f.flaky_findings(repo, now=now)
+    assert hit["kind"] == "environment-load" and hit["severity"] == "low", hit  # the newest wins
+    assert "merged" in hit["what"] and "1.2/CPU" in hit["what"] and "2 load" in hit["what"], hit
+    assert tower._valid_finding(hit), hit
+    f.record(repo, [line("stopped", now - 10)])
+    (hit,) = f.flaky_findings(repo, now=now)
+    assert hit["severity"] == "medium", hit
