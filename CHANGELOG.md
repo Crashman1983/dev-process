@@ -10,6 +10,82 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.119.0 — Host load no longer blames a candidate, attest pushes reuse a passed run, and a UI change must be usable · 2026-12-02
+
+**Why.**
+- **Load timeouts (#501).** A downstream merge train dropped a candidate that was fine. Its first run had 51 red tests, nearly all test-runner timeouts. The retry started at once, under the same load (13 on 8 CPUs), and still had one timeout. The base alone was green, so the bisect blamed the candidate. On a quiet machine the combined tree was all green, and the test that had timed out took 1.9 s. It cost about 110 minutes and a second train. Nothing read the failures of a red run, the load was read once at the end, and only an aborted run waited for the load to fall.
+- **Attest pushes (#499).** An attest push on code that had already passed ran the test selection again, and under host load it failed. The code push before it had left no stamp, because an uncommitted review note sat in `.process-work/`. A one-line plan edit since then made the tree differ as well.
+- **Usability (#498).** A downstream screen got a new folder tree. Every gate passed, the reviewer passed it, and it matched the sealed reference board, yet it was not usable. The tree duplicated the list's navigation, real names did not fit the column, two kinds of entry looked alike, and the search field sat below what it filters. The screenshots showed two short seed names, and the reviewer only described what the AFTER showed.
+
+**What changes.**
+
+*Load timeouts (#501)*
+
+- [recommended] **A red run under host load is the environment, not the candidate** (`train.py`, `flakes.py`).
+  - Every suite run samples the host's one-minute load (start, end, every 10 s) and reads the runner's own failure sections: pytest and vitest, jest and Playwright provisionally. Output outside those sections never counts.
+  - A red run whose failures are all timeouts, while every red stage peaked at 1.0 load per CPU or more, is red under load. The train waits until the load falls below the CPU count, then runs once more, quietly, with the configured workers. All waits of one train share 30 minutes (phase `load_wait`, one line per minute). When the red set is unknown (pytest-timeout's thread banner, a kill at the suite timeout), that re-run is the whole suite on a rebuilt tree, never `--retry`.
+  - A green re-run merges with `environment: load — red under load, green at quiet load`, never FLAKY. Its certificate carries `reason: load`, the load and `retried` (ids, `stage:<name>` or `suite`); a load reason without `retried` is refused.
+  - Nobody is blamed or dropped under load: the retry, the bisect probes and the base check each get one quiet repeat. A quiet re-run that stays red below 2.0 load per CPU is a measurement, so a real slow regression is still dropped. Red at 2.0 or more, or the 30 minutes spent, ends the run as `environment` / `load-stop`: nothing merges, nobody is blamed, the candidates ride the next train. A passenger commit stopped twice in a row is then measured whatever the load.
+  - Preboard: with a merge suite, a check red under load boards unchecked and the suite decides. Without a suite, or for a candidate whose range is quiet (the suite skips it), the check waits and repeats once; only a green repeat boards.
+  - The train log and the stage record show peak and mean load. The tower shows `environment-load` (medium after a `load-stop`, low otherwise). A heal after a load wait is recorded in the flake ledger but never counted `flaky`. `process_kpis train-phases` counts load stops apart from the preflight.
+- [optional] **`timeout_signatures`** in `docs/process/testing.local.json`: literal texts (never regexes, at most 20, each at most 200 characters) that the train also reads as a timeout inside a failure section, for disguised timeouts such as `"Unable to find an element by"`. A declared text still merges only through a green quiet re-run. `uv run scripts/process/flakes.py timeouts <file|-> [--signature '<text>']` shows what the train reads from a captured red run.
+
+*Attest pushes (#499)*
+
+- [recommended] **Notes no longer cost the push stamp** (`pre_push.py`). Notes are prose or media under `.process-work/`. Left uncommitted, or committed while the push runs, they keep the stamp (`stamp written — uncommitted notes left aside (N file(s))`). Any other file, a script under `.process-work/` included, still voids it. After such a run the stamp has no same-commit line, so the next push of that tree runs the gates again.
+- [recommended] **A branch push reuses the newest stamped ancestor across bookkeeping and inert paths.** When the change since that ancestor (up to 200 back) is bookkeeping and inert paths only, the gates run and the tests do not: `pre-push: <head> differs from <ancestor> only in bookkeeping and inert paths — passed before, no tests to run`. It needs the same configuration, lane and code paths since the fork, a stamp written after that push's own green test run (a new `reach` stamp line, never written on a reuse), and real ancestry: no rebase or amend. A submodule or symlink change is never quiet. A merge push never uses this route.
+
+*Usability (#498)*
+
+- [required] **A usability verdict for every fresh screenshot** (DoD D9, `ui_evidence.py`, `attest.py`). A new screen and an identical pair are judged too. The verdict covers six keys, `purpose`, `primary`, `controls`, `volume`, `states` and `tasks`, the whole screen before the change.
+  - Tier 2+: the code reviewer writes the block into the review report: `UX <key>: ok|issue|n/a — <reason>` per key, per pair a `SCREEN <rest> @<id>:` line above a `DELTA <rest> @<id>:` line (the `@<id>` binds the verdict to the AFTER image), and exactly one `Usability: usable|limited|not usable — <reasons>`.
+  - Tier 0–1: the implementer writes a commit line `usability: usable — <reasons>` at or after the last UI change.
+  - `limited` and `not usable` block. The steward may let `limited` pass with `DECISION <date> steward: usability-limited work=<id> after=<id7>,… — <reasons>`, added to the plan or a journal shard (Tier 0–1: a commit message at or after the verdict, without `work=`). It covers only the AFTER images it names. `not usable` always blocks.
+  - `attest.py` refuses a Tier 2+ pass without a valid block. The D8 arm of `review-gate` reads the newest round's reports at the merge push; `uv run scripts/process/ui_evidence.py check` shows it for the branch.
+- [recommended] **The review bundle asks for the judgement.** Its VISUAL lines are replaced by a USABILITY block: the six keys, the exact pairs the gates will ask for with the `@<id>` to write, each directory's stress fixture, the steward lines that cover the pairs, and a warning when a screenshot is older than the branch's last UI commit. The cross-model and `/review` prompts ask for these lines.
+- [recommended] **Stress data is the default fixture.** The new key `ui_fixture` in `docs/process/testing.local.json` declares the project's synthetic-data generator (`{"generator": [argv], "min_longest": <int>, "min_entries": 20, "timeout": 300}`), or `"none — <reason>"`. Before capturing, the screenshot harness runs `uv run scripts/process/ui_evidence.py fixture --dir .process-work/reviews/<story>/`, which validates the generator's output and writes `ui-fixture.json` (tracked). Where a generator is declared, a pair without a valid manifest does not count for D8. A project with UI and no declaration gets a note.
+- [recommended] **The steward judges before it relays.** With every UI question it gives its own `Usability:` verdict and a fix, or an A/B with its pick, never a bare option. Where the answer departs from the reference board, the owner sees a before/after before anything is built.
+
+**Effect.** A red run caused by a busy host no longer drops a good candidate or blames anyone; it waits, re-runs quietly and merges, or stops and tries again with the next train. An attest or review-note push after a green code push takes seconds and cannot fail on timeouts in tests whose code did not change. A screen that passes every gate but is not usable no longer reaches acceptance unnoticed, and the screenshots show real lengths and volumes from synthetic data only.
+
+**Changed sections.**
+- `scripts/process/train.py` (load watch, quiet re-run, `load-stop`, preboard), `scripts/process/flakes.py` (timeout scan, `timeouts` command, load ledger, `environment-load`), `scripts/process/certificate.py` (`reason`, `load`), `scripts/process/testing_config.py` (`timeout_signatures`, `ui_fixture`), `scripts/process/process_kpis.py` (`train-phases`)
+- `scripts/process/pre_push.py` (notes, `reach`, the delta rule), `scripts/process/test_select.py` (`hits`)
+- `scripts/process/ui_evidence.py` (usability verdict, `fixture`), `scripts/process/attest_evidence.py` (the Tier 2+ refusal), `scripts/process/make_review_bundle.py` (USABILITY block), `scripts/process/dispatch.py` and `scripts/process/_dispatch_codex.py` (review prompts), `.process-work/.gitignore` (`ui-fixture.json` tracked, `*.partial` ignored)
+- `docs/process/train.md` (Red, undefined, aborted: "Load"), `docs/process/testing.md` (Test economy — scoped inner loop, full merge boundary: the push gate's stamp, `timeout_signatures`, `ui_fixture`; Healing a red run), `docs/process/tower.md` (Local findings)
+- `docs/process/definition-of-ready-and-done.md` (Definition of Done — gate: review / merge: D8, new D9), `docs/process/review-checklist.md` (Surfaces — the UI acceptance floor), `docs/process/journal-state-plans.md` (Review reports), `docs/process/workflow.md` (Quick)
+- `.claude/commands/tower.md` and the tower skill (Loop), `.claude/commands/review.md` and the review skill, `.claude/commands/quick.md` and the quick skill
+
+**Update.** `template_update.py` as usual, then the migration. An overlay anchored on a changed section is re-read and re-stamped; the overlay gate names it.
+
+**Migration.**
+- **A. Coming from v2.117 or earlier.** First do the Migration of v2.118 (its blocks A and B, in its entry below). Its B2 (declare the UI) and B3 (pairs on open UI branches) are what the steps here build on.
+- **B. Every project.**
+   - B1. Recommended, where `uv run scripts/process/ui_evidence.py check` prints `D8: armed`. **Declare the stress fixture:** add `"ui_fixture"` to `docs/process/testing.local.json`, a generator per the contract in `testing.md` or `"none — <reason>"`, and commit the file. Check: `uv run scripts/process/ui_evidence.py check` prints `stress fixture: [...]` or `stress fixture: none — …` and no `is not committed` note, and `git status --porcelain --ignored -- docs/process/testing.local.json` prints nothing.
+   - B2. Recommended, with B1's generator. **Wire the screenshot harness:** before it captures, it runs `uv run scripts/process/ui_evidence.py fixture --dir .process-work/reviews/<story>/` and stops when that fails; the manifest is committed with the pair. Once the integration branch declares a generator, every open UI branch, of any tier, needs the manifest in its pair directory. Check, on a branch with a real story: the command exits 0 and prints `stress fixture: .process-work/reviews/<story>/ui-fixture.json — N entries, longest L characters`, and after the commit `git ls-files .process-work/reviews/<story>/ui-fixture.json` prints the path.
+   - B3. Required. **Open UI branches, of any tier.** Once a branch contains the update: a Tier 2+ branch runs a review round whose report carries the `Usability:` block (`limited` passes only with the steward's `usability-limited` line); a Tier 0–1 branch adds a commit with `usability: usable — <reasons>` after its last UI commit. Check: on each such branch, `uv run scripts/process/ui_evidence.py check` exits 0.
+   - B4. Optional. **Check that the train reads your runner's failures.** The train log holds no suite output, so capture a red run: `make <merge-suite target> 2>&1 | tee /tmp/red.log`. Check: `uv run scripts/process/flakes.py timeouts /tmp/red.log` prints `parsed: yes` and `timeouts: N of N` for a run that only timed out. `signatures: 0` on such a run means the rule never fires: do B5.
+   - B5. Optional. **Disguised timeouts:** add `"timeout_signatures": ["<literal text>", …]` to `docs/process/testing.local.json`, only for texts that mean "waited too long" in your suite, and commit it. Check: `uv run python -c "import sys,pathlib; sys.path.insert(0,'scripts/process'); import testing_config as t; print((t.load(pathlib.Path('.')) or {}).get('timeout_signatures'))"` prints the list (a malformed one raises `ConfigError`), and `uv run scripts/process/flakes.py timeouts /tmp/red.log --signature '<text>'` counts `signatures` above 0.
+   - B6. Optional. **Plan and spec prose as inert paths:** where no stack reads them, add their glob (or `"@default"`, which holds `docs/**` and `specs/**`) to `areas.inert` in `testing.local.json` on the integration branch, and commit. A branch that declares its own `areas.inert` sees it after it merges the integration branch. Check, on the integration branch, with a sample path (prints `inert`, exits 0): `uv run python -c 'import sys; sys.path.insert(0,"scripts/process"); from pathlib import Path; import quiet, testing_config as t; from process_git import path_matches; c=t.config_at(Path("."),"HEAD"); p=sys.argv[1]; ok=bool(c) and any(path_matches(g,p) for g in c["areas"].get("inert",[])) and quiet.inert_type(p) and not quiet.is_protected_path(p) and not quiet.test_input_of(c,p); print("inert" if ok else "code"); sys.exit(0 if ok else 1)' <a plan path>`.
+
+**Residuals.**
+- The load rule covers the train only. `finish --tests`, `test_select` and the push gate still read a load timeout as red.
+- A stage on a remote lane is not judged: its host's load is not reported yet.
+- Runners outside pytest and vitest get no load rule unless their failure sections are known; jest and Playwright are provisional.
+- A candidate that makes the suite itself heavier passes once its quiet re-run stays under 2.0 load per CPU; the stage times show the growth.
+- After two load stops of the same commit the train measures whatever the load, so a host that stays loaded can then still blame falsely. The tower's `environment-load` shows the series before that.
+- A test that deadlocks only under load never becomes a `flaky` finding; it shows as `environment-load`.
+- Without a merge suite, a base check red under load still lets every candidate board unchecked, as before.
+- The push stamp is per worktree: an attest pushed from another worktree of the same clone gets no reuse. A remote lane still refuses a dirty worktree before the run. A project hook that runs its own selection gets none of this.
+- A stamp from before the update has no `reach` line: the first push after the update gets no ancestor reuse.
+- The gates check only the structure and order of the usability block, not whether a SCREEN line really reads the whole screen. A Tier 0–1 verdict is the implementer's own. A hand-written `usable` report added in the push satisfies the merge arm when nothing else of that round speaks; attest binds only passes written through it.
+- The fixture manifest shows that the generator ran, not that the pictures used its data or that it holds no customer data.
+- A code change without a re-render keeps the old verdict; the bundle warns about it.
+- A steward-accepted `limited` ships a known weakness by design.
+- A train merge git cannot resolve cleanly can read a passenger's UI change as not covered: a visible false red.
+
+Details: [Plan](docs/analysis/2026-12-02-v2.119.md) with its parts [train](docs/analysis/2026-12-02-v2.119-train.md), [push](docs/analysis/2026-12-02-v2.119-push.md), [ui](docs/analysis/2026-12-02-v2.119-ui.md); #501, #499, #498
+
 ## v2.118.0 — Every visible UI change in front of the owner, a remote lane ready for routed stages, and the old steward overlay retired · 2026-12-02
 
 **Why.**
