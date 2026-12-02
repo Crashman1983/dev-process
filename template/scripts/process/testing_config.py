@@ -465,7 +465,7 @@ def parse(data) -> dict:
     known = {"lane_dir", "lanes", "certificate_env", "merge_suite", "merge_scope", "preflight",
              "preflight_timeout", "preboard", "preboard_timeout", "stacks", "areas", "red_ids",
              "worktree_disposable_ignored", "parcels", "merge_suite_timeout", "deploy_timeout",
-             "test_workers"}
+             "test_workers", "ui_fixture"}
     unknown = sorted(set(data) - known)
     if unknown:
         raise ConfigError(f"unknown key(s): {', '.join(unknown)} (known: {', '.join(sorted(known))})")
@@ -528,6 +528,8 @@ def parse(data) -> dict:
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not _finite(val) or val <= 0:
                 raise ConfigError(f"{key} must be finite seconds > 0")
             parsed[key] = float(val)
+    if "ui_fixture" in data:
+        parsed["ui_fixture"] = _ui_fixture(data["ui_fixture"])
     return parsed
 
 
@@ -606,3 +608,53 @@ def lane_status(root: Path, env: dict | None = None) -> list[str]:
     except (OSError, subprocess.TimeoutExpired):
         return []
     return [ln for ln in r.stdout.splitlines() if ln.strip()]
+
+
+# --- v2.119 U (#498): the stress fixture of the UI screenshots ----------------------------
+
+# a reason that is a template, not a call — pinned to `check_review.PLACEHOLDER` by a parity
+# test: this module stays stdlib-only and imports no sibling
+_PLACEHOLDER = r"(?!<|TODO\b|(?i:todo)(?![\w-])|…|\.\.\.)"
+_NONE_FIXTURE = re.compile(r"^\s*none\s*(?:—|–|-|:)\s*(?P<reason>" + _PLACEHOLDER + r"\S.*?)\s*$",
+                           re.IGNORECASE | re.DOTALL)
+UI_FIXTURE_KEYS = ("generator", "min_longest", "min_entries", "timeout")
+DEFAULT_FIXTURE_ENTRIES = 20
+DEFAULT_FIXTURE_TIMEOUT = 300.0
+
+
+def reasoned(text: str) -> bool:
+    """A reason as the UI rules read one: at least three word characters, not a template."""
+    return len(re.findall(r"\w", text or "")) >= 3 and re.match(_PLACEHOLDER, text.strip()) is not None
+
+
+def _ui_fixture(raw) -> dict:
+    """`ui_fixture`: the project's stress-data generator for UI screenshots, or the
+    statement `"none — <reason>"` (a UI without names or lists). Returns
+    `{"generator", "min_longest", "min_entries", "timeout"}` or `{"none": reason}`."""
+    where = "ui_fixture"
+    if isinstance(raw, str):
+        m = _NONE_FIXTURE.match(raw)
+        if m is None or not reasoned(m.group("reason")):
+            if not re.match(r"^\s*none\b", raw, re.IGNORECASE):
+                raise ConfigError(f'{where} as a string must be "none — <reason>"')
+            raise ConfigError(f'{where}: "none" needs a reason ("none — <why this UI needs no stress data>")')
+        return {"none": m.group("reason").strip()}
+    if not isinstance(raw, dict):
+        raise ConfigError(f'{where} must be an object (generator, min_longest, …) or "none — <reason>"')
+    unknown = sorted(set(raw) - set(UI_FIXTURE_KEYS))
+    if unknown:
+        raise ConfigError(f"{where}: unknown key(s) {', '.join(unknown)} (known: {', '.join(UI_FIXTURE_KEYS)})")
+    generator = _argv(raw.get("generator"), f"{where}.generator")
+    out: dict = {"generator": generator}
+    if "min_longest" not in raw:
+        raise ConfigError(f"{where}.min_longest is required: the longest realistic name, in characters")
+    for key, default in (("min_longest", None), ("min_entries", DEFAULT_FIXTURE_ENTRIES)):
+        val = raw.get(key, default)
+        if type(val) is not int or val < 1:
+            raise ConfigError(f"{where}.{key} must be an integer ≥ 1")
+        out[key] = val
+    timeout = raw.get("timeout", DEFAULT_FIXTURE_TIMEOUT)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not _finite(timeout) or timeout <= 0:
+        raise ConfigError(f"{where}.timeout must be finite seconds > 0")
+    out["timeout"] = float(timeout)
+    return out
