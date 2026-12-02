@@ -574,4 +574,26 @@ HTML/CSS/JS, stdlib only.
   `permission-prompt` and `question-unrouted`) stays behind the token, like
   logs and controls; `--auth-all` gates the whole state. Absolute worktree
   and log paths never appear.
+- **Screens changed (v2.118):** every before/after pair whose pixels
+  changed (DoD D8), any tier. „In Arbeit“ comes first: the pairs on open
+  branch tips that are not on the integration ref yet. The merged pairs
+  follow, by the day they were first seen and by story, for 7 days. A
+  pair with no visible change is not shown.
+  - The list is built by a background job every 30 s. It reads
+    committed blobs only, never a work tree.
+  - Thumbnails are made in memory, never in a request; a missing one
+    answers 503 with `Retry-After`.
+  - The page loads at most 2 images at a time, only when the section is
+    open and in view.
+  - **The images are readable on the LAN without a token, like
+    `/api/state`** (an owner decision). `GET /api/ui-image?id=<blob>`
+    serves only the blob IDs of listed pairs, never a path or another
+    blob. `--auth-all` gates it with the rest.
+- **The steward's daily line:**
+  `uv run scripts/process/ui_evidence.py today --mark --url <tower URL>`
+  prints `N screens changed (M merged, K in progress): <URL>` at most once
+  a day, and nothing on a day without a new visible change. It marks the
+  day only after the line is out, so an unsent line is not lost. The
+  steward runs it on its rounds (the `/tower` command) and sends a
+  non-empty line to the owner.
 

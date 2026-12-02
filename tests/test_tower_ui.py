@@ -907,3 +907,267 @@ def test_attribution_html_sections(attribution_state):
     assert '<details id="leftover-details">' in html  # collapsed: no `open`
     assert "No active worktrees or sessions." not in html
     assert "innerHTML" not in html
+
+
+# --- screens (v2.118): the visible pairs, images by allow-listed blob ID ---------------
+
+def _png(colour, w=48, h=24):
+    import struct
+    import zlib
+    row = b"\0" + bytes(colour) * w
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(row * h)) + chunk(b"IEND", b""))
+
+
+@pytest.fixture
+def screens_repo(render, tmp_path):
+    out = render(tmp_path / "repo", {"project_name": "scr", "modules": {"tower_ui": True}})
+    ev = out / ".process-work/reviews/send-button"
+    ev.mkdir(parents=True)
+    (ev / "before-btn-375-light.png").write_bytes(_png((0, 150, 0)))
+    (ev / "after-btn-375-light.png").write_bytes(_png((200, 0, 0)))
+    (ev / "before-same-375-light.png").write_bytes(_png((9, 9, 9)))
+    (ev / "after-same-375-light.png").write_bytes(_png((9, 9, 9)))
+    (ev / "before-big-375-light.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\0" * 64)
+    (ev / "after-big-375-light.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\1" * 64)
+    _repo(out)
+    return out
+
+
+def _screens(port, headers=None):
+    for _ in range(300):
+        code, _h, body = _req(port, "GET", "/api/state", headers=headers)
+        if code == 200:
+            s = json.loads(body).get("screens") or {}
+            if s.get("merged") or s.get("in_progress"):
+                return s
+        time.sleep(0.05)
+    raise AssertionError("no screens in /api/state")
+
+
+def _blob(out, rel):
+    return _git(out, "rev-parse", f"HEAD:{rel}").stdout.strip()
+
+
+def test_screens_list_visible_pairs_only(screens_repo):
+    mod = _load_ui(screens_repo, "tower_ui_screens_list")
+    srv, _tok, th = _start_server(mod, screens_repo, host="127.0.0.1")
+    try:
+        s = _screens(srv.bound_port)
+        rests = sorted(p["rest"] for p in s["merged"])
+        assert rests == ["big-375-light", "btn-375-light"], rests  # "same": no pixel changed
+        btn = next(p for p in s["merged"] if p["rest"] == "btn-375-light")
+        assert btn["after"] == _blob(screens_repo, ".process-work/reviews/send-button/after-btn-375-light.png")
+        assert btn["measured"] and btn["thumb"] and btn["bbox"] == [0, 0, 47, 23]
+        big = next(p for p in s["merged"] if p["rest"] == "big-375-light")
+        assert not big["measured"] and not big["thumb"]
+        assert s["in_progress"] == [] and s["rev"]
+    finally:
+        _stop_server(srv, th)
+
+
+def test_ui_image_unknown_id_404(screens_repo):
+    mod = _load_ui(screens_repo, "tower_ui_img_404")
+    srv, _tok, th = _start_server(mod, screens_repo, host="127.0.0.1")
+    try:
+        _screens(srv.bound_port)
+        for q in ("id=" + "0" * 40, "id=../../etc/passwd", "id=HEAD", "id=.process-work%2Freviews",
+                  "size=full", "id=" + "a" * 40 + "&id=" + "b" * 40):
+            code, hdrs, _ = _req(srv.bound_port, "GET", "/api/ui-image?" + q)
+            assert code == 404, q
+            assert hdrs["cache-control"] == "no-store"
+    finally:
+        _stop_server(srv, th)
+
+
+def test_ui_image_rejects_blob_not_in_pairs(screens_repo):
+    mod = _load_ui(screens_repo, "tower_ui_img_foreign")
+    srv, _tok, th = _start_server(mod, screens_repo, host="127.0.0.1")
+    try:
+        _screens(srv.bound_port)
+        for rel in ("scripts/process/tower_ui.py",
+                    ".process-work/reviews/send-button/after-same-375-light.png"):  # invisible: not listed
+            code, _h, _b = _req(srv.bound_port, "GET", f"/api/ui-image?id={_blob(screens_repo, rel)}&size=full")
+            assert code == 404, rel
+    finally:
+        _stop_server(srv, th)
+
+
+def test_ui_image_open_on_lan_without_token(screens_repo):
+    mod = _load_ui(screens_repo, "tower_ui_img_lan")
+    srv, _tok, th = _start_server(mod, screens_repo, host="127.0.0.1", token="valid_test_token_123456")
+    srv.is_loopback = False  # as a LAN bind sees it: /api/log needs the token, the images do not
+    try:
+        _screens(srv.bound_port)
+        after = _blob(screens_repo, ".process-work/reviews/send-button/after-btn-375-light.png")
+        code, hdrs, body = _req(srv.bound_port, "GET", f"/api/ui-image?id={after}&size=full")
+        assert code == 200 and body.startswith(b"\x89PNG")
+        assert hdrs["cache-control"] == "private, max-age=86400, immutable"
+        assert hdrs["x-content-type-options"] == "nosniff"
+        c_log, _h, _b = _req(srv.bound_port, "GET", "/api/log?branch=main")
+        assert c_log == 401
+    finally:
+        _stop_server(srv, th)
+
+
+def test_ui_image_needs_token_with_auth_all(screens_repo):
+    token = "valid_test_token_123456"
+    mod = _load_ui(screens_repo, "tower_ui_img_authall")
+    srv, _tok, th = _start_server(mod, screens_repo, host="127.0.0.1", token=token, auth_all=True)
+    auth = {"Authorization": f"Bearer {token}"}
+    try:
+        _screens(srv.bound_port, headers=auth)
+        after = _blob(screens_repo, ".process-work/reviews/send-button/after-btn-375-light.png")
+        code, _h, _b = _req(srv.bound_port, "GET", f"/api/ui-image?id={after}&size=full")
+        assert code == 401
+        code, hdrs, body = _req(srv.bound_port, "GET", f"/api/ui-image?id={after}&size=full", headers=auth)
+        assert code == 200 and body.startswith(b"\x89PNG")
+        assert hdrs["cache-control"] == "no-store"  # a gated image stays out of every cache
+        for _ in range(200):  # the thumbnail is made on demand: 503 until it is ready
+            code, hdrs, body = _req(srv.bound_port, "GET", f"/api/ui-image?id={after}&size=thumb", headers=auth)
+            if code == 200:
+                break
+            time.sleep(0.05)
+        assert code == 200 and body.startswith(b"\x89PNG")
+        assert hdrs["cache-control"] == "no-store"
+    finally:
+        _stop_server(srv, th)
+
+
+def test_ui_image_thumb_not_ready_503_at_once(screens_repo):
+    mod = _load_ui(screens_repo, "tower_ui_img_thumb")
+    srv, _tok, th = _start_server(mod, screens_repo, host="127.0.0.1")
+    try:
+        _screens(srv.bound_port)
+        after = _blob(screens_repo, ".process-work/reviews/send-button/after-btn-375-light.png")
+        with srv._thumb_lock:  # as if evicted, with the worker busy elsewhere
+            srv._thumbs.pop(after, None)
+            srv._thumb_running = True
+        t0 = time.monotonic()
+        code, hdrs, _b = _req(srv.bound_port, "GET", f"/api/ui-image?id={after}&size=thumb")
+        assert code == 503 and hdrs["retry-after"] == "2" and time.monotonic() - t0 < 0.5
+        with srv._thumb_lock:
+            srv._thumb_running = False  # the worker is free: the next ask starts it on the queued blob
+        for _ in range(200):
+            code, hdrs, body = _req(srv.bound_port, "GET", f"/api/ui-image?id={after}&size=thumb")
+            if code == 200:
+                break
+            time.sleep(0.05)
+        assert code == 200 and body.startswith(b"\x89PNG") and hdrs["content-type"] == "image/png"
+        big = _blob(screens_repo, ".process-work/reviews/send-button/after-big-375-light.png")
+        code, _h, _b = _req(srv.bound_port, "GET", f"/api/ui-image?id={big}&size=thumb")
+        assert code == 404  # unmeasured: no thumbnail, the page asks for the full image
+    finally:
+        _stop_server(srv, th)
+
+
+def test_ui_image_content_type_from_signature(screens_repo):
+    mod = _load_ui(screens_repo, "tower_ui_img_ctype")
+    srv, _tok, th = _start_server(mod, screens_repo, host="127.0.0.1")
+    try:
+        _screens(srv.bound_port)
+        jpeg = b"\xff\xd8\xff\xe0" + b"\0" * 32 + b"\xff\xd9"
+        sha = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=screens_repo, input=jpeg,
+                             capture_output=True, check=True).stdout.decode().strip()
+        with srv._cond:
+            srv._allow[sha] = False  # listed under a .png name; the bytes say JPEG
+        code, hdrs, _b = _req(srv.bound_port, "GET", f"/api/ui-image?id={sha}&size=full")
+        assert code == 200 and hdrs["content-type"] == "image/jpeg"
+        text = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=screens_repo, input=b"<html>",
+                              capture_output=True, check=True).stdout.decode().strip()
+        with srv._cond:
+            srv._allow[text] = False
+        code, _h, _b = _req(srv.bound_port, "GET", f"/api/ui-image?id={text}&size=full")
+        assert code == 415
+    finally:
+        _stop_server(srv, th)
+
+
+def test_ui_image_full_size_cap_413(screens_repo):
+    mod = _load_ui(screens_repo, "tower_ui_img_cap")
+    srv, _tok, th = _start_server(mod, screens_repo, host="127.0.0.1")
+    try:
+        _screens(srv.bound_port)
+        after = _blob(screens_repo, ".process-work/reviews/send-button/after-btn-375-light.png")
+        mod.MAX_FULL_IMAGE_BYTES = 10
+        code, _h, _b = _req(srv.bound_port, "GET", f"/api/ui-image?id={after}&size=full")
+        assert code == 413
+    finally:
+        _stop_server(srv, th)
+
+
+def test_screens_in_progress_from_branch_tips(screens_repo, tmp_path):
+    wt = tmp_path / "wt"
+    _git(screens_repo, "worktree", "add", "-q", "-b", "feat/9-card", str(wt))
+    ev = wt / ".process-work/reviews/card"
+    ev.mkdir(parents=True)
+    (ev / "before-card-375-light.png").write_bytes(_png((1, 1, 200)))
+    (ev / "after-card-375-light.png").write_bytes(_png((250, 250, 0)))
+    _git(wt, "add", "-A")
+    _git(wt, "commit", "-q", "-m", "feat: card")
+    (ev / "after-uncommitted-375-light.png").write_bytes(_png((0, 0, 0)))  # never listed
+    mod = _load_ui(screens_repo, "tower_ui_wip")
+    srv, _tok, th = _start_server(mod, screens_repo, host="127.0.0.1")
+    try:
+        for _ in range(300):
+            s = _screens(srv.bound_port)
+            if s["in_progress"]:
+                break
+            time.sleep(0.05)
+        assert [(p["branch"], p["story"], p["rest"]) for p in s["in_progress"]] == [
+            ("feat/9-card", "card", "card-375-light")]
+        assert all(p["branch"] is None for p in s["merged"])
+    finally:
+        _stop_server(srv, th)
+
+
+def test_page_screens_section_csp_and_loader(render, tmp_path):
+    out = render(tmp_path, {"project_name": "d", "modules": {"tower_ui": True}})
+    mod = _load_ui(out, "tower_ui_page_screens")
+    assert mod._CSP_HTML.endswith("img-src blob:")
+    page = mod._HTML_PAGE
+    assert 'id="screens-sec"' in page and "In Arbeit (" in page
+    assert "MAX_IMG_FETCHES = 2" in page and "MAX_IMG_TRIES = 3" in page
+    assert "URL.revokeObjectURL" in page and "dropImages();" in page
+    assert "/api/ui-image?id=" in page and "IntersectionObserver" in page
+
+
+def test_thumb_queue_dedup_bounded(render, tmp_path):
+    out = render(tmp_path, {"project_name": "d", "modules": {"tower_ui": True}})
+    _repo(out)
+    mod = _load_ui(out, "tower_ui_thumbq")
+    srv, _tok, th = _start_server(mod, out, host="127.0.0.1")
+    try:
+        with srv._thumb_lock:
+            srv._thumb_running = True  # hold the worker: only the queue is under test
+        srv.queue_thumbs(["a" * 40, "a" * 40, "b" * 40])
+        assert list(srv._thumb_q) == ["a" * 40, "b" * 40]
+        srv.queue_thumbs([f"{i:040x}" for i in range(mod.THUMB_QUEUE_MAX + 50)])
+        assert len(srv._thumb_q) == mod.THUMB_QUEUE_MAX
+    finally:
+        with srv._thumb_lock:
+            srv._thumb_q.clear()
+            srv._thumb_running = False
+        _stop_server(srv, th)
+
+
+def test_screens_job_failure_is_shown_not_fatal(screens_repo, monkeypatch):
+    mod = _load_ui(screens_repo, "tower_ui_screens_fail")
+
+    def boom(*_a, **_k):
+        raise RuntimeError("cannot list")
+    monkeypatch.setattr(mod._ui, "changes", boom)
+    srv, _tok, th = _start_server(mod, screens_repo, host="127.0.0.1")
+    try:
+        for _ in range(300):
+            code, _h, body = _req(srv.bound_port, "GET", "/api/state")
+            s = json.loads(body).get("screens") or {} if code == 200 else {}
+            if s.get("error"):
+                break
+            time.sleep(0.05)
+        assert "RuntimeError: cannot list" in s["error"] and s["merged"] == []
+    finally:
+        _stop_server(srv, th)

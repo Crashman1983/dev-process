@@ -16,6 +16,7 @@ an SSH/WireGuard tunnel. Never embed the token in URLs or share it with untruste
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import http.server
 import ipaddress
@@ -32,6 +33,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +44,7 @@ import check_review as _review  # noqa: E402
 import dispatch as _dispatch  # noqa: E402
 import process_git  # noqa: E402
 import tower as _tower  # noqa: E402
+import ui_evidence as _ui  # noqa: E402
 from process_context import _scope  # noqa: E402
 
 DEFAULT_HOST = "127.0.0.1"
@@ -88,6 +91,14 @@ _ROW_KINDS = _FAILED_KINDS | _STALE_KINDS | frozenset({
 # findings whose text quotes the worker's screen — log content, kept behind the token
 _SCREEN_KINDS = frozenset({"permission-prompt", "prompt", "question-unrouted"})
 LEFTOVER_HOURS = 6
+# screens (v2.118): the visible before/after pairs, read from git by blob ID
+SCREENS_SECONDS = 30.0  # how often the job looks at the ref and the branch tips
+SCREENS_DAYS = 7
+THUMB_CACHE_ENTRIES = 256
+THUMB_QUEUE_MAX = 512
+MAX_FULL_IMAGE_BYTES = 8 * 1024 * 1024
+IMAGE_CACHE_CONTROL = "private, max-age=86400, immutable"  # the ID is content-addressed
+_BLOB_ID_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
 _URGENCY = {
     "prompt": 0,
@@ -104,7 +115,8 @@ _CSP_HTML = (
     "default-src 'none'; "
     "style-src 'unsafe-inline'; "
     "script-src 'unsafe-inline'; "
-    "connect-src 'self'"
+    "connect-src 'self'; "
+    "img-src blob:"
 )
 
 
@@ -1282,6 +1294,37 @@ _HTML_PAGE = r"""<!DOCTYPE html>
     .link-btn { background: none; border: 0; color: var(--accent); padding: 0; font-size: 12px; cursor: pointer; }
     .link-btn:hover { text-decoration: underline; }
     .token-box { display: flex; align-items: center; gap: 6px; }
+    /* screens (v2.118): AFTER large, BEFORE beside it; phone first */
+    .shot-group { padding: 10px 12px; border-top: 1px solid var(--border); }
+    .shot-group:first-child { border-top: 0; }
+    .shot-group.wip { border-left: 3px solid var(--warn); }
+    .shot-group-head { font-weight: 600; font-size: 12px; margin-bottom: 6px; }
+    .shot-group.wip .shot-group-head { color: var(--warn); }
+    .shot-story { margin: 8px 0 4px; font-size: 13px; overflow-wrap: anywhere; }
+    .shot-card { margin: 6px 0 12px; }
+    .shot-pair { display: grid; grid-template-columns: 3fr 2fr; gap: 6px; align-items: start; }
+    @media (max-width: 480px) { .shot-pair { grid-template-columns: 1fr 1fr; } }
+    .shot-btn {
+      position: relative; display: block; width: 100%; min-height: 44px; padding: 0; margin: 0;
+      background: var(--sub); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; overflow: hidden;
+    }
+    .shot-label {
+      display: block; font-size: 11px; line-height: 1.4; padding: 2px 6px; text-align: left;
+      background: var(--card); color: var(--muted); border-bottom: 1px solid var(--border);
+    }
+    /* the picture and its outline share one box, so the outline sits on the image */
+    .shot-img { position: relative; display: block; line-height: 0; }
+    .shot-img img { display: block; width: 100%; height: auto; }
+    .shot-bbox { position: absolute; border: 2px solid var(--err); pointer-events: none; }
+    .shot-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; overflow-wrap: anywhere; }
+    .shot-more { min-height: 44px; }
+    .shot-overlay {
+      position: fixed; inset: 0; background: var(--bg); z-index: 10; overflow: auto;
+      display: flex; flex-direction: column; gap: 8px; padding: 10px;
+    }
+    .shot-overlay[hidden] { display: none; }
+    .shot-overlay img { width: 100%; height: auto; }
+    .shot-overlay .btn { min-height: 44px; min-width: 44px; }
   </style>
 </head>
 <body>
@@ -1307,6 +1350,21 @@ _HTML_PAGE = r"""<!DOCTYPE html>
       </div>
       <div id="waiting-box" class="box"><div class="empty">Loading…</div></div>
     </section>
+
+    <section class="sec" id="screens-sec" hidden>
+      <details id="screens-details">
+        <summary class="sec-head"><h2 id="screens-heading">Screens changed</h2></summary>
+        <div id="screens-box" class="box"></div>
+      </details>
+    </section>
+    <div id="shot-overlay" class="shot-overlay" hidden>
+      <div class="row-bar">
+        <button id="shot-toggle" class="btn">after ⇄ before</button>
+        <button id="shot-close" class="btn">Close</button>
+        <span id="shot-caption" class="xs mono muted"></span>
+      </div>
+      <img id="shot-full" alt="screenshot" />
+    </div>
 
     <section class="sec">
       <div class="sec-head">
@@ -1417,6 +1475,252 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         return h;
       };
 
+      // screens (v2.118): images by blob ID, at most 2 fetches at a time, each tried at most 3
+      // times; blob: URLs are revoked when the list changes or on Lock
+      const MAX_IMG_FETCHES = 2;
+      const MAX_IMG_TRIES = 3;
+      const MAX_IMG_QUEUE = 64;
+      const STORY_FIRST = 6;
+      let screensRev = null;
+      let imgEpoch = 0;
+      let imgActive = 0;
+      const imgQueue = [];
+      const imgQueued = new Set();
+      const imgTries = new Map();
+      const blobUrls = new Map();
+      const imgWaiters = new Map();
+      let overlayPair = null;
+      let overlaySide = "after";
+      const shotObserver = ("IntersectionObserver" in window) ? new IntersectionObserver((entries) => {
+        for (const e of entries) {
+          if (e.isIntersecting) {
+            shotObserver.unobserve(e.target);
+            wantImage(e.target);
+          }
+        }
+      }, { rootMargin: "200px" }) : null;
+
+      function enqueueImage(key) {
+        if (imgQueued.has(key) || imgQueue.length >= MAX_IMG_QUEUE) return;
+        imgQueued.add(key);
+        imgQueue.push(key);
+        pumpImages();
+      }
+
+      function wantImage(img) {
+        const key = img.dataset.key;
+        if (!key) return;
+        if (blobUrls.has(key)) {
+          img.src = blobUrls.get(key);
+          return;
+        }
+        if (!imgWaiters.has(key)) imgWaiters.set(key, new Set());
+        imgWaiters.get(key).add(img);
+        enqueueImage(key);
+      }
+
+      function pumpImages() {
+        while (imgActive < MAX_IMG_FETCHES && imgQueue.length) {
+          const key = imgQueue.shift();
+          const epoch = imgEpoch;
+          imgActive += 1;
+          loadImage(key, epoch).finally(() => {
+            if (epoch !== imgEpoch) return;
+            imgActive -= 1;
+            pumpImages();
+          });
+        }
+      }
+
+      async function loadImage(key, epoch) {
+        const parts = key.split(":");
+        let res = null;
+        try {
+          res = await fetch("/api/ui-image?id=" + encodeURIComponent(parts[0]) + "&size=" + parts[1], {
+            headers: authHeaders(false)
+          });
+          if (epoch !== imgEpoch) return;
+          if (res.ok) {
+            const blob = await res.blob();
+            if (epoch !== imgEpoch) return;
+            const url = URL.createObjectURL(blob);
+            blobUrls.set(key, url);
+            imgQueued.delete(key);
+            // an image re-pointed meanwhile (the overlay toggled) keeps its new picture
+            for (const img of imgWaiters.get(key) || []) if (img.dataset.key === key) img.src = url;
+            imgWaiters.delete(key);
+            return;
+          }
+        } catch (e) {
+          res = null;
+        }
+        if (epoch !== imgEpoch) return;
+        imgQueued.delete(key);
+        const tries = (imgTries.get(key) || 0) + 1;
+        imgTries.set(key, tries);
+        if (tries < MAX_IMG_TRIES && (!res || res.status === 503)) {
+          const wait = res ? retryAfter(res) : 2;
+          setTimeout(() => { if (epoch === imgEpoch) enqueueImage(key); }, wait * 1000);
+          return;
+        }
+        for (const img of imgWaiters.get(key) || []) img.alt = img.alt + " (unavailable)";
+        imgWaiters.delete(key);
+      }
+
+      function dropImages() {
+        imgEpoch += 1;
+        imgActive = 0;
+        imgQueue.length = 0;
+        imgQueued.clear();
+        imgTries.clear();
+        imgWaiters.clear();
+        for (const url of blobUrls.values()) URL.revokeObjectURL(url);
+        blobUrls.clear();
+        if (shotObserver) shotObserver.disconnect();
+        screensRev = null;
+        closeOverlay();
+        document.getElementById("screens-box").textContent = "";
+        document.getElementById("screens-sec").hidden = true;
+      }
+
+      function shotFigure(pair, side) {
+        const id = pair[side];
+        const btn = el("button", "shot-btn");
+        btn.type = "button";
+        btn.setAttribute("aria-label", "open the " + side + " picture of " + pair.rest);
+        btn.appendChild(el("span", "shot-label", side));  // above the picture, never over it
+        const frame = el("span", "shot-img");
+        const img = el("img");
+        img.alt = side;
+        img.dataset.key = id + ":" + (pair.thumb ? "thumb" : "full");
+        frame.appendChild(img);
+        if (side === "after" && Array.isArray(pair.bbox) && pair.w && pair.h) {
+          // a margin of 1 % around the change, clamped so the whole outline stays inside
+          const pct = (v, total) => Math.min(100, Math.max(0, 100 * v / total));
+          const x0 = Math.max(0, pct(pair.bbox[0], pair.w) - 1);
+          const y0 = Math.max(0, pct(pair.bbox[1], pair.h) - 1);
+          const x1 = Math.min(100, pct(pair.bbox[2] + 1, pair.w) + 1);
+          const y1 = Math.min(100, pct(pair.bbox[3] + 1, pair.h) + 1);
+          const b = el("span", "shot-bbox");
+          b.style.left = x0 + "%";
+          b.style.top = y0 + "%";
+          b.style.width = (x1 - x0) + "%";
+          b.style.height = (y1 - y0) + "%";
+          frame.appendChild(b);
+        }
+        btn.appendChild(frame);
+        btn.onclick = () => openOverlay(pair, side);
+        if (shotObserver) shotObserver.observe(img);
+        else wantImage(img);
+        return btn;
+      }
+
+      function shotCard(pair) {
+        const card = el("div", "shot-card");
+        const grid = el("div", "shot-pair");
+        if (pair.after) grid.appendChild(shotFigure(pair, "after"));
+        if (pair.before) grid.appendChild(shotFigure(pair, "before"));
+        card.appendChild(grid);
+        const meta = el("div", "shot-meta xs mono muted");
+        meta.appendChild(el("span", "", pair.rest + (pair.after ? "" : " · removed") + (pair.before ? "" : " · new")
+          + (pair.measured ? "" : " · not measured")));
+        const files = el("details", "xs");
+        files.appendChild(el("summary", "", "files"));
+        for (const p of [pair.after_path, pair.before_path]) if (p) files.appendChild(el("div", "mono", p));
+        meta.appendChild(files);
+        card.appendChild(meta);
+        return card;
+      }
+
+      function shotStories(group, pairs, label) {
+        const stories = new Map();
+        for (const p of pairs) {
+          const k = label(p);
+          if (!stories.has(k)) stories.set(k, []);
+          stories.get(k).push(p);
+        }
+        for (const [name, list] of stories) {
+          group.appendChild(el("div", "shot-story", name));
+          const shown = list.slice(0, STORY_FIRST);
+          for (const p of shown) group.appendChild(shotCard(p));
+          if (list.length > STORY_FIRST) {
+            const more = el("button", "btn shot-more", "+" + (list.length - STORY_FIRST) + " more");
+            more.type = "button";
+            more.onclick = () => {
+              for (const p of list.slice(STORY_FIRST)) group.insertBefore(shotCard(p), more);
+              more.remove();
+            };
+            group.appendChild(more);
+          }
+        }
+      }
+
+      function renderScreens() {
+        const s = (latest && latest.screens) || {};
+        const open = Array.isArray(s.in_progress) ? s.in_progress : [];
+        const merged = Array.isArray(s.merged) ? s.merged : [];
+        const n = open.length + merged.length;
+        document.getElementById("screens-sec").hidden = n === 0;
+        document.getElementById("screens-heading").textContent = "Screens changed (" + n + ")";
+        if ((s.rev || "") === screensRev) return;  // unchanged: keep the DOM and the loaded images
+        screensRev = s.rev || "";
+        const keep = new Set();
+        for (const p of open.concat(merged)) for (const side of ["after", "before"]) if (p[side]) {
+          keep.add(p[side] + ":thumb");
+          keep.add(p[side] + ":full");
+        }
+        for (const [k, url] of [...blobUrls]) if (!keep.has(k)) { URL.revokeObjectURL(url); blobUrls.delete(k); }
+        if (shotObserver) shotObserver.disconnect();
+        const details = document.getElementById("screens-details");
+        if (!details.dataset.touched) details.open = n > 0 && n <= 6;
+        const box = document.getElementById("screens-box");
+        box.textContent = "";
+        if (open.length) {
+          const g = el("div", "shot-group wip");
+          g.appendChild(el("div", "shot-group-head", "In Arbeit (" + open.length + ")"));
+          shotStories(g, open, p => (p.branch || "?") + " · " + p.story);
+          box.appendChild(g);
+        }
+        const days = new Map();
+        for (const p of merged) {
+          if (!days.has(p.day)) days.set(p.day, []);
+          days.get(p.day).push(p);
+        }
+        for (const [day, list] of days) {
+          const g = el("div", "shot-group");
+          g.appendChild(el("div", "shot-group-head", day + " (" + list.length + ")"));
+          shotStories(g, list, p => p.story);
+          box.appendChild(g);
+        }
+      }
+
+      function showOverlay() {
+        const pair = overlayPair;
+        if (!pair) return;
+        const img = document.getElementById("shot-full");
+        img.removeAttribute("src");
+        img.alt = overlaySide;
+        img.dataset.key = pair[overlaySide] + ":full";
+        document.getElementById("shot-caption").textContent = overlaySide + " · " + pair.rest;
+        document.getElementById("shot-toggle").disabled = !(pair.after && pair.before);
+        wantImage(img);
+      }
+
+      function openOverlay(pair, side) {
+        overlayPair = pair;
+        overlaySide = side;
+        document.getElementById("shot-overlay").hidden = false;
+        showOverlay();
+      }
+
+      function closeOverlay() {
+        overlayPair = null;
+        const img = document.getElementById("shot-full");
+        img.removeAttribute("src");
+        delete img.dataset.key;
+        document.getElementById("shot-overlay").hidden = true;
+      }
+
       function stopFollow(msg) {
         followBranch = null;
         logEpoch += 1;
@@ -1437,6 +1741,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         stopFollow("");
         logCache.clear();
         openLogs.clear();
+        dropImages();
         for (const boxId of [...SECTIONS.map(s => s[3]), "attention-box", "queue-box"]) {
           const box = document.getElementById(boxId);
           box.textContent = "";
@@ -1846,6 +2151,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         });
 
         document.getElementById("repo-name").textContent = latest.repo || "tower";
+        renderScreens();
         const meta = [latest.integration_ref || "no-integration", latest.generated || ""].filter(Boolean).join(" · ");
         document.getElementById("meta-line").textContent = meta;
         renderFresh();
@@ -1974,6 +2280,15 @@ _HTML_PAGE = r"""<!DOCTYPE html>
       }
 
       document.getElementById("btn-refresh").onclick = () => fetchState(true);
+      document.getElementById("shot-close").onclick = () => closeOverlay();
+      document.getElementById("shot-toggle").onclick = () => {
+        overlaySide = overlaySide === "after" ? "before" : "after";
+        showOverlay();
+      };
+      // the owner's own open/close wins over the automatic one (a toggle event fires for both)
+      document.querySelector("#screens-details > summary").addEventListener("click", () => {
+        document.getElementById("screens-details").dataset.touched = "1";
+      });
       document.getElementById("btn-drain").onclick = () => runAction({ action: "drain" });
       document.getElementById("btn-autopilot").onclick = () => runAction({ action: "autopilot" });
       document.addEventListener("visibilitychange", () => {
@@ -2055,6 +2370,18 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
         self._conn_lock = threading.Lock()
         self._conns_by_ip: dict[str, int] = {}
         self._reserve_ips: set[str] = set()
+        # screens (v2.118): a job on its own clock; images only by allow-listed blob ID
+        self._screens: dict[str, Any] = {"in_progress": [], "merged": [], "rev": ""}
+        self._screens_key: str | None = None
+        self._screens_at = 0.0
+        self._screens_running = False
+        self._allow: dict[str, bool] = {}  # blob ID -> a thumbnail can be made
+        self._thumb_lock = threading.Lock()
+        self._thumbs: OrderedDict[str, bytes] = OrderedDict()
+        self._no_thumb: set[str] = set()
+        self._thumb_q: deque[str] = deque()
+        self._thumb_pending: set[str] = set()
+        self._thumb_running = False
         super().__init__(server_address, _Handler)
         self.bound_port = int(self.server_address[1])
         self.allowed_hosts = _build_allowed_hosts(
@@ -2109,6 +2436,117 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
             table["findings"] = list(table.get("findings") or []) + list(slow.get("findings") or [])
             table["slow_age_seconds"] = int(time.monotonic() - at)
 
+    def _screens_view(self, table: dict[str, Any]) -> dict[str, Any]:
+        """The last screens snapshot; refresh it in the background on its own clock.
+        Decoding never runs here or in a request (#489)."""
+        with self._cond:
+            due = not self._screens_running and (
+                self._screens_at == 0.0 or time.monotonic() - self._screens_at >= SCREENS_SECONDS)
+            if due and not self._closing:
+                self._screens_running = True
+            else:
+                due = False
+            screens = self._screens
+        if due:
+            branches = sorted({str(w.get("branch")) for w in (table.get("worktrees") or [])
+                               if w.get("branch") and str(w.get("branch")) not in ("detached", "?")})
+            threading.Thread(target=self._screens_job, args=(branches,), name="tower-ui-screens",
+                             daemon=True).start()
+        return screens
+
+    def _screens_job(self, branches: list[str]) -> None:
+        got: tuple[str, list[dict], list[dict]] | None = None
+        error = None
+        key = ""
+        try:
+            ref = _ui.integration_ref(self.root)
+            tips = _ui._git(self.root, "rev-parse", ref, *branches)
+            key = tips.decode("ascii", "replace") if tips else ""
+            if not key or key != self._screens_key:
+                cache = _ui.Cache(self.root)
+                merged = _ui.changes(self.root, ref, SCREENS_DAYS, cache)
+                open_ = [r for r in _ui.in_progress(self.root, ref, branches, cache)
+                         if r.get("branch") not in (ref, ref.split("/", 1)[-1])]
+                got = (key, merged, open_)
+        except Exception as exc:  # noqa: BLE001 — the screens cost a note, never the view
+            error = _scrub(f"{type(exc).__name__}: {exc}", [str(self.root)])[:300]
+        queue: list[str] = []
+        with self._cond:
+            if got is not None:
+                key, merged, open_ = got
+                view = {"in_progress": [_screen_pair(r) for r in open_],
+                        "merged": [_screen_pair(r) for r in merged],
+                        "rev": hashlib.sha1((key + repr(len(merged)) + repr(len(open_))).encode()).hexdigest()[:12]}
+                allow: dict[str, bool] = {}
+                for pair in view["in_progress"] + view["merged"]:
+                    for side in ("after", "before"):
+                        if pair[side]:
+                            allow[pair[side]] = pair["thumb"]
+                            if pair["thumb"]:
+                                queue.append(pair[side])
+                # a surrogate-escaped file name must not break /api/state's JSON
+                self._screens, self._allow, self._screens_key = _sanitize(view), allow, key
+            elif error is not None:
+                self._screens = {**self._screens, "error": error}
+            self._screens_at = time.monotonic()
+            self._screens_running = False
+        if queue:
+            self.queue_thumbs(queue)
+
+    def allowed_image(self, blob: str) -> bool | None:
+        """None: not a listed screenshot (never served); else whether a thumbnail is possible."""
+        with self._cond:
+            return self._allow.get(blob)
+
+    def queue_thumbs(self, blobs: list[str]) -> None:
+        with self._thumb_lock:
+            for b in blobs:
+                if b in self._thumbs or b in self._thumb_pending or b in self._no_thumb:
+                    continue
+                if len(self._thumb_q) >= THUMB_QUEUE_MAX:
+                    break
+                self._thumb_q.append(b)
+                self._thumb_pending.add(b)
+            start = bool(self._thumb_q) and not self._thumb_running and not self._closing
+            if start:
+                self._thumb_running = True
+        if start:
+            threading.Thread(target=self._thumb_loop, name="tower-ui-thumbs", daemon=True).start()
+
+    def _thumb_loop(self) -> None:
+        while True:
+            with self._thumb_lock:
+                if self._closing or not self._thumb_q:
+                    self._thumb_running = False
+                    return
+                blob = self._thumb_q.popleft()
+            thumb = None
+            try:
+                data = _ui.blobs(self.root, [blob], limit=MAX_FULL_IMAGE_BYTES).get(blob)
+                thumb = _ui.thumbnail(data) if data else None
+            except Exception:  # noqa: BLE001 — a bad image gets no thumbnail, the page uses the full one
+                thumb = None
+            with self._thumb_lock:
+                self._thumb_pending.discard(blob)
+                if thumb is None:
+                    self._no_thumb.add(blob)
+                else:
+                    self._thumbs[blob] = thumb
+                    self._thumbs.move_to_end(blob)
+                    while len(self._thumbs) > THUMB_CACHE_ENTRIES:
+                        self._thumbs.popitem(last=False)
+
+    def thumb(self, blob: str) -> bytes | str | None:
+        """The thumbnail, "pending" (queued; ask again), or None (none can be made)."""
+        with self._thumb_lock:
+            if blob in self._thumbs:
+                self._thumbs.move_to_end(blob)
+                return self._thumbs[blob]
+            if blob in self._no_thumb:
+                return None
+        self.queue_thumbs([blob])
+        return "pending"
+
     def _build_once(self) -> tuple[dict[bool, dict[str, Any]], dict[str, Any] | None]:
         now = time.monotonic()
         do_remote = self.remote and (self._remote_at == 0.0
@@ -2128,8 +2566,10 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
                 redact_screen=redact, table=table, memo=memo)
             for redact in (False, True)
         }
+        screens = self._screens_view(table)
         for v in views.values():
             v["slow_age_seconds"] = table.get("slow_age_seconds")
+            v["screens"] = screens
         return views, remote_out
 
     def _build_loop(self) -> None:
@@ -2208,6 +2648,8 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
         with self._cond:
             self._closing = True
             self._cond.notify_all()
+        with self._thumb_lock:
+            self._thumb_q.clear()
         super().server_close()
 
     def is_valid_bearer(self, auth_header: str | None) -> bool:
@@ -2243,6 +2685,16 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
                 )
                 self._auth_failures_by_ip.pop(oldest_ip, None)
             return False, 401
+
+
+def _screen_pair(r: dict[str, Any]) -> dict[str, Any]:
+    """One listed pair for /api/state: IDs and geometry, never bytes."""
+    v = r.get("verdict") or {}
+    return {"day": r.get("day"), "story": r.get("story"), "rest": r.get("rest"), "branch": r.get("branch"),
+            "after": r.get("after_blob"), "before": r.get("before_blob"),
+            "after_path": r.get("after"), "before_path": r.get("before"),
+            "measured": bool(v.get("measured")), "bbox": v.get("bbox"), "w": v.get("w"), "h": v.get("h"),
+            "thumb": bool(v.get("measured"))}
 
 
 def _log_record(root: Path, branch: str) -> dict[str, Any] | None:
@@ -2399,21 +2851,21 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         addr = getattr(self, "client_address", None)
         return str(addr[0]) if addr else "unknown"
 
-    def _sec_headers(self, *, is_html: bool = False) -> None:
+    def _sec_headers(self, *, is_html: bool = False, cache_control: str = "no-store") -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         if is_html:
             self.send_header("Content-Security-Policy", _CSP_HTML)
 
     def _send_bytes(self, code: int, body: bytes, content_type: str, *,
                     is_html: bool = False, extra_headers: dict[str, str] | None = None,
-                    head_only: bool | None = None) -> None:
+                    head_only: bool | None = None, cache_control: str = "no-store") -> None:
         omit_body = self._is_head() if head_only is None else head_only
         self.close_connection = True
         self.send_response(code)
-        self._sec_headers(is_html=is_html)
+        self._sec_headers(is_html=is_html, cache_control=cache_control)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
@@ -2524,6 +2976,56 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return None, False
         return body, True
 
+    def _serve_ui_image(self, query: dict[str, list[str]], client_ip: str) -> None:
+        """A listed screenshot by blob ID (v2.118). Open like /api/state; token-gated only
+        under --auth-all. An ID outside the current list is never read (404)."""
+        if self.server.auth_all:
+            ok, code = self.server.check_bearer(self.headers.get("Authorization"), client_ip)
+            if not ok:
+                extra = {"Retry-After": str(int(AUTH_WINDOW_SECONDS))} if code == 429 else None
+                self._send_json(code, {"ok": False, "error": "authentication required"}, extra_headers=extra)
+                return
+        ids, sizes = query.get("id", []), query.get("size", ["thumb"])
+        blob = ids[0] if len(ids) == 1 and _BLOB_ID_RE.match(ids[0]) else None
+        size = sizes[0] if len(sizes) == 1 else None
+        if blob is None or size not in ("thumb", "full"):
+            self._send_json(404, {"ok": False, "error": "no such image"})
+            return
+        thumbable = self.server.allowed_image(blob)
+        if thumbable is None:
+            self._send_json(404, {"ok": False, "error": "no such image"})
+            return
+        # under --auth-all a gated image stays out of every cache; else it is content-addressed
+        cache_control = "no-store" if self.server.auth_all else IMAGE_CACHE_CONTROL
+        if size == "thumb":
+            got = self.server.thumb(blob) if thumbable else None
+            if got == "pending":
+                self._send_json(503, {"ok": False, "error": "thumbnail is being made"},
+                                extra_headers={"Retry-After": str(COLD_RETRY_AFTER_SECONDS)})
+                return
+            if not isinstance(got, bytes):
+                self._send_json(404, {"ok": False, "error": "no thumbnail; ask for size=full"})
+                return
+            self._send_bytes(200, got, "image/png", cache_control=cache_control)
+            return
+        raw = _ui._git(self.server.root, "cat-file", "-s", blob)
+        try:
+            n = int(raw or b"-1")
+        except ValueError:
+            n = -1
+        if n < 0:
+            self._send_json(404, {"ok": False, "error": "no such image"})
+            return
+        if n > MAX_FULL_IMAGE_BYTES:
+            self._send_json(413, {"ok": False, "error": "image too large to serve"})
+            return
+        data = _ui.blobs(self.server.root, [blob], limit=MAX_FULL_IMAGE_BYTES).get(blob)
+        kind = _ui.image_kind(data or b"")
+        if data is None or kind is None:
+            self._send_json(415, {"ok": False, "error": "not an image"})
+            return
+        self._send_bytes(200, data, _ui.CONTENT_TYPES[kind], cache_control=cache_control)
+
     def _dispatch_request(self, method: str) -> None:
         try:
             host_port = self._check_host()
@@ -2570,6 +3072,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                         extra_headers={"Retry-After": str(COLD_RETRY_AFTER_SECONDS)})
                         return
                     self._send_json(200, snap)
+                    return
+                if path == "/api/ui-image":
+                    self._serve_ui_image(query, client_ip)
                     return
                 if path == "/api/log":
                     if (not self.server.is_loopback) or self.server.auth_all:

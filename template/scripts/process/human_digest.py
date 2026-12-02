@@ -30,10 +30,12 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import hashlib
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 sys.dont_write_bytecode = True  # the reader must not dirty the tree
 
@@ -230,7 +232,7 @@ def section_clusters(root: Path) -> list[str]:
     return body.splitlines() if body else ["(cluster reader returned nothing)"]
 
 
-def build(root: Path, days: int) -> str:
+def build(root: Path, days: int, out_dir: Path | None = None) -> str:
     lines: list[str] = []
     lines.append(f"# Owner digest — {_dt.date.today().isoformat()}")
     lines.append("")
@@ -268,7 +270,7 @@ def build(root: Path, days: int) -> str:
     lines.append("")
     lines.append("## 6 · What changed on screen (screenshots to open)")
     lines.append("")
-    lines += section_ui_evidence(root, days)
+    lines += section_ui_evidence(root, days, out_dir)
     checks = section_ui_checks(root)
     if checks:
         lines.append("")
@@ -356,7 +358,6 @@ def section_residue(root: Path) -> list[str]:
     return lines
 
 
-IMAGE_RE = re.compile(r"\.(png|jpe?g|webp|gif)$", re.IGNORECASE)
 
 
 def section_ui_checks(root: Path) -> list[str]:
@@ -374,47 +375,113 @@ def section_ui_checks(root: Path) -> list[str]:
         return [f"(ui-check summary unreadable: {exc})"]
 
 
-def section_ui_evidence(root: Path, days: int) -> list[str]:
-    """The owner's success check for UI work: the screenshots the window
-    added or changed, grouped by where they live — the before/after pairs
-    under .process-work/reviews/<slug>/ first, pixel baselines after. Paths,
-    not pictures: a digest cannot carry pixels, but it can say exactly what
-    to open."""
-    # -z: without it a screenshot under a non-ASCII path is printed quoted,
-    # and the owner opens a path that does not exist
-    proc = subprocess.run(["git", "-C", str(root), "log", "-z", f"--since={days} days ago",
-                           "--name-status", "--format=", "--diff-filter=AM", "--",
-                           "*.png", "*.jpg", "*.jpeg", "*.webp", "*.gif"],
-                          capture_output=True)
-    if proc.returncode != 0:
-        return ["(no git history to read screenshots from)"]
-    seen: dict[str, str] = {}
-    fields = iter(proc.stdout.decode(errors="surrogateescape").split("\0"))
-    for letter in fields:
-        letter = letter.lstrip("\n")  # git may separate commits by an empty line
-        if not letter:
+def _shot_url(root: Path, rel: str, out_dir: Path | None) -> str:
+    """Where the owner opens a screenshot: the blob view on GitHub in CI, the
+    path relative to the written digest with `-o`, else the repository path."""
+    server, repo, sha = (os.environ.get(k) for k in ("GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_SHA"))
+    if server and repo and sha:
+        return f"{server.rstrip('/')}/{repo}/blob/{sha}/{quote(rel)}"
+    if out_dir is not None:
+        return quote(os.path.relpath(root / rel, out_dir).replace(os.sep, "/"))
+    return quote(rel)
+
+
+def _na_reasons(root: Path, ref: str, days: int) -> list[str]:
+    """Every reasoned `ui-check: n/a` of the window: commit messages on `ref`
+    and the archived plans dated in the window."""
+    import ui_evidence  # noqa: PLC0415
+
+    reasons: list[str] = []
+    proc = subprocess.run(["git", "-C", str(root), "log", f"--since={days} days ago",
+                           "--format=%B%x00", ref, "--"], capture_output=True)
+    texts = proc.stdout.decode("utf-8", "replace").split("\0") if proc.returncode == 0 else []
+    cutoff = _dt.date.today() - _dt.timedelta(days=days)
+    adir = root / PLANS_ARCHIVE
+    for p in sorted(adir.glob("*.md")) if adir.is_dir() else []:
+        m = DATE_PREFIX.match(p.name)
+        try:
+            if m and _dt.date.fromisoformat(m.group(1)) >= cutoff:
+                texts.append(_read(p))
+        except ValueError:
             continue
-        path = next(fields, "")
-        if IMAGE_RE.search(path):
-            seen.setdefault(path, letter[0])
-    if not seen:
-        return [f"(no screenshot added or changed in the last {days} days — for "
-                f"merged UI stories that is itself worth a question: DoD D8 asks "
-                f"for a before/after pair)"]
-    evidence = {p: s for p, s in seen.items() if p.startswith(".process-work/reviews/")}
-    baselines = {p: s for p, s in seen.items() if p not in evidence}
+    for text in texts:
+        for m in ui_evidence._NA_LINE.finditer(text):
+            reason = (m.group("reason") or "").strip()
+            if re.search(r"\w", reason) and reason not in reasons:
+                reasons.append(reason)
+    return reasons
+
+
+def _baselines(root: Path, days: int) -> dict[str, int]:
+    """{directory: count} of images outside `.process-work/reviews/` added or
+    changed in the window — what the visual tests now accept as correct."""
+    import ui_evidence  # noqa: PLC0415
+
+    # -z: without it a screenshot under a non-ASCII path is printed quoted
+    proc = subprocess.run(["git", "-C", str(root), "log", "-z", f"--since={days} days ago",
+                           "--name-only", "--format=", "--diff-filter=AM", "--",
+                           "*.png", "*.jpg", "*.jpeg", "*.webp", "*.gif"], capture_output=True)
+    by_dir: dict[str, int] = {}
+    seen: set[str] = set()
+    for path in proc.stdout.decode(errors="surrogateescape").split("\0"):
+        path = path.strip("\n")
+        if not path or path in seen or not ui_evidence.IMAGE_RE.search(path):
+            continue
+        seen.add(path)
+        if path.startswith(ui_evidence.EVIDENCE_DIR + "/"):
+            continue
+        by_dir[str(Path(path).parent)] = by_dir.get(str(Path(path).parent), 0) + 1
+    return by_dir
+
+
+def section_ui_evidence(root: Path, days: int, out_dir: Path | None = None) -> list[str]:
+    """The owner's success check for UI work: every before/after pair whose
+    pixels changed, first seen on the integration ref in the window, by day
+    and story; then the `n/a` reasons and the pixel baselines. Pairs with no
+    visible change are left out (the owner's rule, #495). Never stops the digest."""
+    try:
+        import ui_evidence  # noqa: PLC0415
+
+        ref = ui_evidence.integration_ref(root)
+        rows = ui_evidence.changes(root, ref, days)
+        reasons = _na_reasons(root, ref, days)
+        baselines = _baselines(root, days)
+    except Exception as exc:  # noqa: BLE001 — a digest never stops on one section
+        if type(exc).__name__ == "GitFailed":
+            return ["(no git history to read screenshots from)"]
+        return [f"(screenshots unreadable: {type(exc).__name__}: {exc})"]
     out: list[str] = []
-    if evidence:
-        out.append(f"**Before/after evidence ({len(evidence)} file(s))** — the pairs "
-                   f"the stories claim as their result; open the AFTER ones:")
-        out += [f"- {s} {p}" for p, s in sorted(evidence.items())[:40]]
+    if rows:
+        out.append(f"**{len(rows)} screen(s) changed visibly** — open the AFTER picture; "
+                   f"the BEFORE is beside it:")
+        day = story = None
+        for r in rows:
+            if r["day"] != day:
+                day, story = r["day"], None
+                out += ["", f"**{day}**"]
+            if r["story"] != story:
+                story = r["story"]
+                out.append(f"- {story}")
+            links = []
+            for side in ("after", "before"):
+                if r[side]:
+                    links.append(f"[{side}]({_shot_url(root, r[side], out_dir)})")
+            note = "" if r["verdict"].get("measured") else " (not measured)"
+            line = f"  - **{r['rest']}**{note} — {' · '.join(links)}"
+            if out_dir is not None and r["after"]:
+                line += f" ![after]({_shot_url(root, r['after'], out_dir)})"
+            out.append(line)
+    else:
+        out.append(f"(no visible screen change in the last {days} days — for merged UI "
+                   f"stories that is itself worth a question: DoD D8 asks for a "
+                   f"before/after pair)")
+    if reasons:
+        out += ["", "UI touched without screenshots (the `n/a` reasons — yours to question):"]
+        out += [f"- {r}" for r in reasons[:20]]
     if baselines:
-        by_dir: dict[str, int] = {}
-        for p in baselines:
-            by_dir[str(Path(p).parent)] = by_dir.get(str(Path(p).parent), 0) + 1
-        out.append(f"**Pixel baselines changed ({len(baselines)} file(s))** — what "
-                   f"the visual tests now accept as correct, by directory:")
-        out += [f"- {n} in {d}/" for d, n in sorted(by_dir.items(), key=lambda kv: -kv[1])[:12]]
+        out += ["", f"**Pixel baselines changed ({sum(baselines.values())} file(s))** — what "
+                    f"the visual tests now accept as correct, by directory:"]
+        out += [f"- {n} in {d}/" for d, n in sorted(baselines.items(), key=lambda kv: -kv[1])[:12]]
     return out
 
 
@@ -424,7 +491,8 @@ def main() -> int:
     ap.add_argument("-o", dest="out")
     ap.add_argument("root", nargs="?", default=str(ROOT))
     args = ap.parse_args()
-    digest = build(Path(args.root).resolve(), args.days)
+    out_dir = Path(args.out).resolve().parent if args.out else None
+    digest = build(Path(args.root).resolve(), args.days, out_dir)
     if args.out:
         Path(args.out).write_text(digest, encoding="utf-8")
         print(f"digest written to {args.out}")

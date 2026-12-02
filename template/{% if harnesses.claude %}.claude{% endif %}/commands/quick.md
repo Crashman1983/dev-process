@@ -15,3 +15,8 @@ terminal state of any data the change writes or transforms. Escalate to
 `/plan` the moment persistence, auth, contracts, external integrations, or
 anything another component depends on come into scope — and when the fix needs
 a choice between valid designs, or the work needs parallel subagents.
+A change to UI (DoD D8, any tier) commits a before/after screenshot pair
+under `.process-work/reviews/<branch-leaf>/` (`fix/812-button-color` →
+`reviews/812-button-color/`, `before-`/`after-<story>-<viewport>-<theme>.png`),
+or a commit line `ui-check: n/a — <reason>` when nothing visible changed;
+`uv run scripts/process/ui_evidence.py check` shows what the merge will ask.

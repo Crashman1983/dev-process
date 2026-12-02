@@ -37,6 +37,8 @@ Host-local residue runs via `dispatch.py autopilot --tidy`. Once daily run `uv r
 
 Daily: run `gate_modes.py sentinel` (commit/merge any relock immediately). Only where the optimization module is installed (`modules.optimization`): follow `docs/process/optimization.md` within `docs/process/optimization.local.json` — daily `optimize.py status` and `optimize.py check`; weekly: run `improvement-weekly.md` (ends with `NEWS.md` via `docs/process/news.md`); monthly: fresh session runs `improvement-monthly.md`. Use `process_kpis.py` (`flow`, `losses`, `nodes`, `outcomes`, `rounds`, `clusters`) and `.process-work/gate-triage.jsonl` to open records (`optimize.py new`), coordinate piloted trials, track spend, and adopt/roll back within `steward_may` (never lower floors or widen mandates yourself).
 
+Screens: on each round, run `uv run scripts/process/ui_evidence.py today --mark --url <tower URL>`; send a non-empty line to the owner as it is (at most one a day; it says how many screens changed, merged and in progress, and links the tower).
+
 ## Hosts
 
 Read `tower.py --remote` so remote branches and synced reports (`report.py --sync`) are visible; never treat an `elsewhere` worktree as idle.

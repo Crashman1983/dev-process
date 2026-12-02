@@ -48,7 +48,7 @@ def mods(render, tmp_path):
 
 # --- grants (#491) -------------------------------------------------------------------------
 
-_SCRIPT = re.compile(r"(?:(python3|python|uv run) )?(?:scripts/process/)?([a-z_]+\.py)(?: (policy|new))?")
+_SCRIPT = re.compile(r"(?:(python3|python|uv run) )?(?:scripts/process/)?([a-z_]+\.py)(?: (policy|new|check))?")
 _SKILL_KEY = {"brainstorm": "brainstorm", "plan": "plan", "execute": "execute", "quick": "execute",
               "review": "review"}
 
