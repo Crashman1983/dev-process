@@ -223,12 +223,10 @@ def _raw_entries(out: bytes) -> list[tuple[str, str, str]] | None:
         tokens.pop()
     entries, i = [], 0
     while i < len(tokens):
-        head = tokens[i]
-        if head == "":
-            i += 1  # a separator before the next header, never in place of a path
-            continue
+        head = tokens[i]  # only the trailing empty token is dropped: an empty one here is malformed
         parts = head[1:].split(" ") if head.startswith(":") and not head.startswith("::") else []
-        if len(parts) != 5 or parts[4][:1] in ("R", "C") or i + 1 >= len(tokens) or not tokens[i + 1]:
+        if (len(parts) != 5 or not parts[4] or parts[4][:1] in ("R", "C")
+                or i + 1 >= len(tokens) or not tokens[i + 1]):
             return None
         entries.append((parts[0], parts[1], tokens[i + 1]))
         i += 2

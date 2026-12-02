@@ -154,6 +154,28 @@ def test_stamp_clean_parses_status_nul(project, tmp_path):
     assert run() == "(None, 2)"
 
 
+def _call(out, tmp_path, expr: str) -> str:
+    code = ("import sys; sys.path.insert(0, 'scripts/process'); from pathlib import Path; "
+            f"import pre_push; print({expr})")
+    return subprocess.run([sys.executable, "-c", code], cwd=out, capture_output=True, text=True,
+                          env=_env(tmp_path)).stdout.strip()
+
+
+def test_raw_entries_parses_and_rejects(project, tmp_path):
+    """Code review r1: only the trailing NUL is dropped; every malformed record is None."""
+    out, bare, git = project
+    z = "0" * 40
+    ok = f":100644 100644 {z} {z} M\\0a.md\\0:000000 100644 {z} {z} A\\0b.md\\0"
+    assert _call(out, tmp_path, f"pre_push._raw_entries(b'{ok}')") == \
+        "[('100644', '100644', 'a.md'), ('000000', '100644', 'b.md')]"
+    assert _call(out, tmp_path, "pre_push._raw_entries(b'')") == "[]"
+    for bad in ("\\0", "\\0\\0", f"::100644 100644 100644 {z} {z} {z} MM\\0a.md\\0",
+                f":100644 100644 {z} {z} R100\\0a.md\\0b.md\\0", f":100644 100644 {z} {z} M\\0\\0",
+                f":100644 100644 {z} {z} M\\0", f":100644 100644 {z} M\\0a.md\\0",
+                f":100644 100644 {z} {z} \\0a.md\\0", f"\\0:100644 100644 {z} {z} M\\0a.md\\0"):
+        assert _call(out, tmp_path, f"pre_push._raw_entries(b'{bad}')") == "None", bad
+
+
 def test_a_note_that_made_the_gates_green_leaves_no_sha_stamp(project, tmp_path):
     """L18 (refute r1 attack 3): the gates read the working tree, so a stamp written
     with a note left aside must not let the same commit skip them later."""
@@ -234,6 +256,18 @@ def test_a_gitlink_bump_and_revert_during_the_run_void_the_stamp(project, tmp_pa
     r = _push(git, "origin", "feature")
     assert r.returncode == 0 and "no stamp — HEAD or the tree moved during the run (vendor/lib)" in r.stderr, \
         r.stderr
+
+
+def test_an_amend_during_the_run_voids_the_stamp(project, tmp_path):
+    """Code review r1: HEAD moved to a commit that does not descend from the pushed one
+    (a note amended in) — the evidence tree is equal, the ancestry guard refuses."""
+    out, bare, git = project
+    _run_during(out, git, "import os; os.makedirs('.process-work', exist_ok=True)\n"
+                          "open('.process-work/r.md', 'w').write('n')\n"
+                          "g('add', '.process-work/r.md'); g('commit', '-q', '--amend', '--no-edit')")
+    r = _push(git, "origin", "feature")
+    assert r.returncode == 0 and "no stamp — HEAD or the tree moved during the run (to a commit that does not " \
+        "descend from" in r.stderr, r.stderr
 
 
 def test_a_notes_commit_during_the_gates_leaves_no_sha_stamp_for_the_unjudged_head(project, tmp_path):
@@ -550,8 +584,7 @@ def test_a_path_that_became_a_test_input_breaks_the_chain(project, tmp_path):
     data["stacks"]["app"]["pins"] = {"docs/notes/a.md": ["app_tests"]}
     _commit(out, git, {CFG: json.dumps(data)}, "pin")
     git("push", "-q", "--no-verify", "origin", "main")
-    git("checkout", "-q", "feature")
-    git("merge", "-q", "--no-edit", "main")
+    git("checkout", "-q", "feature")  # the pin lives on origin/main only: `proved` stays equal
     _commit(out, git, {"docs/notes/b.md": "b\n"}, "b")
     r = _push(git, "origin", "feature")
     assert r.returncode == 0 and "t app_tests" in _probe(tmp_path), r.stderr

@@ -297,8 +297,8 @@ code. A project supplies data; the template owns the sequence:
   tree (HEAD's tree without `.process-work/`) → the gates only; and on a
   branch push, the newest ancestor (up to 200 back) whose `reach` line
   matches — the same configuration, lane and code paths since the fork,
-  written only after that push's own green selection run, never on a tree
-  or certificate hit — when the change since it is bookkeeping and inert
+  written only after that push's own green selection run, never on a tree,
+  delta or certificate hit — when the change since it is bookkeeping and inert
   paths only (`quiet.py`; listed with submodules shown, a link or gitlink
   is never quiet) → the gates only (`<head> differs from <ancestor> only in
   bookkeeping and inert paths — passed before, no tests to run`). A merge
