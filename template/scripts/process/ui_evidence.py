@@ -855,7 +855,8 @@ def ui_fixture_at(root: Path, trees: list[str]) -> dict | None:
     an excused base's raw `ui_fixture` still counts. None: undeclared."""
     found: list[dict] = []
     sources, _notes = _config_sources(root, trees)
-    for tree, cfg, excused in sources:
+    # oldest to newest — base, tip, then the work tree — so the newest generator runs (N4)
+    for tree, cfg, excused in [*sources[1:], *sources[:1]]:
         if excused:
             raw = _raw_fixture(root, tree)
             if raw is not None:
@@ -1038,9 +1039,11 @@ def _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matc
     shown = ", ".join(f"`{p}`" for p in ui[:5]) + (" …" if len(ui) > 5 else "")
     owing: list[tuple[str, str, int]] = []
     exempt = 0
+    moved: set[str] = set()
     for rel, (status, src) in sorted(check_review.plan_moves(root, frm, to).items()):
         if not check_review._judged_plan_path(rel):
             continue
+        moved.add(rel)
         if rel.startswith(check_review.PLANS_ARCHIVE + "/") and src and src.startswith(check_review.PLANS_ARCHIVE + "/"):
             continue  # history edited in place reopens nothing
         raw = _show(root, to, rel)
@@ -1058,7 +1061,20 @@ def _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matc
             continue  # a stale n/a: the plan is not this push's, the planless rule decides
         owing.append((rel, raw, _plan_tier(raw)))
     out: list[str] = []
-    commits = _Commits(root, frm, to, set(ui))
+    # a Tier 2+ plan already on main whose pass this leg records judges its own pairs (R2),
+    # whatever else the leg carries (code review r1: before every early return)
+    reviewed, unresolved = _reviewed_plans(root, frm, to, check_review)
+    out += [f"D8 ({label}): a REVIEW line of tier ≥ 2 for `{w}` is added here, but no plan at the tip is "
+            f"that work's — its usability verdict cannot be read, and unknown is no pass" for w in unresolved]
+    for rel, text, tier in reviewed:
+        if rel in moved:
+            continue  # the plan moves in this leg: plan_moves above decided it
+        blocks, opt_outs = check_ui.parse_blocks(check_ui._readable(text))
+        if opt_outs and not blocks and not check_ui.declared_contracts(check_ui._readable(text), list(regs.values())) \
+                and any(re.search(r"\w", r) for _l, r in opt_outs):
+            continue  # its UI is only carried along (main's own n/a): the planless rule decides
+        owing.append((rel, text, max(tier, _plan_tier(text))))
+    commits = _Commits(root, frm, to, set(ui), train=label.startswith("train merge"))
     for rel, raw, tier in owing:
         dirs = [f"{EVIDENCE_DIR}/{s}" for s in plan_slugs(rel)]
         ok, why = _qualifying_pairs(root, tip_entries, dirs, base_blobs, void, allow_identical=tier >= 2,
@@ -1077,7 +1093,7 @@ def _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matc
             out += [f"D8 ({label}): `{rel}` — usability verdict: {p}" for p in problems[:6]]
         else:
             out += [f"D8 ({label}): `{rel}` (tier {tier}) — {p}" for p in commits.verdict_problems(pairs)]
-    if owing or exempt:
+    if owing or exempt or unresolved:
         return out
     judged = judged_pairs(root, to, None, base_blobs, void, tip_entries)
     commits.judged_after = {p.after_path for p in judged}
@@ -1096,21 +1112,8 @@ def _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matc
                    + ", or a commit line `ui-check: n/a — <reason>` at or after the last UI change if "
                      "nothing visible changed")
         return out
-    # a Tier 2+ plan already on main whose pass this leg records judges its own pairs (R2)
-    reviewed, unresolved = _reviewed_plans(root, frm, to, check_review)
-    out += [f"D8 ({label}): a REVIEW line of tier ≥ 2 for `{w}` is added here, but no plan at the tip is "
-            f"that work's — its usability verdict cannot be read, and unknown is no pass" for w in unresolved]
-    covered: set[str] = set()
-    for rel, text in reviewed:
-        dirs = [f"{EVIDENCE_DIR}/{s}" for s in plan_slugs(rel)]
-        covered |= set(dirs)
-        pairs = [p for p in judged if p.dir in dirs]
-        if pairs:
-            _texts, problems = decisive(root, rel, frm, to, pairs=pairs, fresh_against=base_blobs, plan_text=text)
-            out += [f"D8 ({label}): `{rel}` — usability verdict: {p}" for p in problems[:6]]
-    rest = [p for p in judged if p.dir not in covered]
-    if rest:
-        out += [f"D8 ({label}): UI changed ({shown}) — {p}" for p in commits.verdict_problems(rest)]
+    if judged:
+        out += [f"D8 ({label}): UI changed ({shown}) — {p}" for p in commits.verdict_problems(judged)]
     return out
 
 
@@ -1119,13 +1122,31 @@ class _Commits:
     cover the leg's final UI state: commit C covers it when `C..to` changes none of the
     leg's UI paths and no judged AFTER — on diamonds and on merge commits that edit UI too
     (v2.119 R4). Only the leg's own UI paths count: in a train leg `C..M` also holds the
-    earlier passengers' changes, which are not this leg's."""
+    earlier passengers' changes, which are not this leg's. On a train merge leg `M^1..M` a
+    passenger commit is measured against the passenger tip `M^2` plus what the merge itself
+    resolved beyond git's clean merge (code review r1: a file two passengers share is no
+    later change). The changed paths are cached per commit, the comparison is not: the
+    judged AFTERs grow per plan."""
 
-    def __init__(self, root: Path, frm: str, to: str, leg_ui: set[str]) -> None:
+    def __init__(self, root: Path, frm: str, to: str, leg_ui: set[str], *, train: bool = False) -> None:
         self.root, self.frm, self.to, self.leg_ui = root, frm, to, leg_ui
         self.judged_after: set[str] = set()
         self._bodies: list[tuple[str, str]] | None = None
-        self._covers: dict[str, bool] = {}
+        self._later: dict[str, set[str]] = {}
+        self._side: tuple[str, set[str]] | None = self._train_side() if train else None
+
+    def _train_side(self) -> tuple[str, set[str]] | None:
+        """(M^2, the paths M changes beyond git's clean merge of M^1 and M^2), or None when
+        that cannot be computed (then `C..M` decides, as on any leg)."""
+        side = _git(self.root, "rev-parse", "--verify", "-q", f"{self.to}^2")
+        tree = _git(self.root, "merge-tree", "--write-tree", "-z", f"{self.to}^1", f"{self.to}^2")
+        if side is None or tree is None:
+            return None
+        oid = tree.decode("utf-8", "replace").split("\0", 1)[0].strip()
+        resolved = _git(self.root, "diff", "--name-only", "--no-renames", "-z", oid, self.to)
+        if resolved is None:
+            return None
+        return side.decode().strip(), {p for p in resolved.decode("utf-8", "surrogateescape").split("\0") if p}
 
     def bodies(self) -> list[tuple[str, str]]:
         if self._bodies is None:
@@ -1137,10 +1158,13 @@ class _Commits:
         return self._bodies
 
     def covers(self, sha: str) -> bool:
-        if sha not in self._covers:
-            later = _changed(self.root, sha, self.to)
-            self._covers[sha] = not any(p in self.leg_ui or p in self.judged_after for p in later)
-        return self._covers[sha]
+        if sha not in self._later:
+            if self._side is not None and sha != self.to:
+                side, resolved = self._side
+                self._later[sha] = set(_changed(self.root, sha, side)) | resolved
+            else:
+                self._later[sha] = set(_changed(self.root, sha, self.to))
+        return not any(p in self.leg_ui or p in self.judged_after for p in self._later[sha])
 
     def _verdict_lines(self, body: str) -> list[str]:
         return [m.group("rest").strip() for ln in body.splitlines() if (m := _COMMIT_VERDICT.match(ln))]
@@ -1160,6 +1184,9 @@ class _Commits:
         `usability:` line decides (its last line); `limited` passes beside a steward's
         `usability-limited after=…` line in that commit or a later one."""
         self.judged_after |= {p.after_path for p in pairs}
+        worst = self.not_usable()
+        if worst:  # in any covering commit, whatever a later line says (owner: not usable always blocks)
+            return [f"`usability: not usable` in {worst[:10]} — the screen blocks until it is fixed"]
         deciding = None
         for i, (sha, body) in enumerate(self.bodies()):
             lines = self._verdict_lines(body)
@@ -1188,27 +1215,31 @@ class _Commits:
         return [f"`usability: not usable` in {sha[:10]} — the screen blocks until it is fixed"]
 
 
-def _reviewed_plans(root: Path, frm: str, to: str, check_review) -> tuple[list[tuple[str, str]], list[str]]:
-    """([(plan, text)], unresolved works) of the Tier 2+ REVIEW lines this leg adds to the
-    journal: a plan already on main whose pass the leg records is judged by its reports."""
+def _reviewed_plans(root: Path, frm: str, to: str, check_review) -> tuple[list[tuple[str, str, int]], list[str]]:
+    """([(plan, text, tier)], unresolved works) of the Tier 2+ REVIEW lines this leg adds to
+    the journal: a plan already on main whose pass the leg records is judged by its reports.
+    A plan review (`work=<id>-plan`) judges no screen and is skipped."""
     shards = [(p, p) for m, _s, p in tree_entries(root, to, check_review.JOURNAL_DIR)
               if p.endswith(".md") and m in REGULAR_MODES]
     added = added_lines(root, frm, to, shards)
-    works = []
+    works: dict[str, int] = {}
     for _ln, f in check_review.parse_review_lines("\n".join(added))[0]:
+        if f.get("work", "").endswith("-plan"):
+            continue
         try:
-            if int(f.get("tier", "0")) >= 2:
-                works.append(f["work"])
+            t = int(f.get("tier", "0"))
         except ValueError:
             continue
+        if t >= 2:
+            works[f["work"]] = max(t, works.get(f["work"], 0))
     if not works:
         return [], []
     plans = check_review.record_texts(root, check_review.PLAN_KINDS + ("plan-archive",), ref=to)
     if plans is None:
         raise GitFailed(f"the plans at {to}")
-    found: dict[str, str] = {}
+    found: dict[str, tuple[str, int]] = {}
     unresolved: list[str] = []
-    for w in dict.fromkeys(works):
+    for w, t in works.items():
         key = check_review.work_key(w)
         hits = [(rel, text) for rel, text in plans
                 if key in {check_review.work_key(i) for i in check_review._plan_work_ids(
@@ -1216,8 +1247,8 @@ def _reviewed_plans(root: Path, frm: str, to: str, check_review) -> tuple[list[t
         if not hits:
             unresolved.append(w)
         for rel, text in hits:
-            found[rel] = text
-    return sorted(found.items()), unresolved
+            found[rel] = (text, max(t, found.get(rel, ("", 0))[1]))
+    return [(rel, text, t) for rel, (text, t) in sorted(found.items())], unresolved
 
 
 def gate(root: Path) -> tuple[list[str], list[str]]:
@@ -1267,7 +1298,7 @@ NO_FIXTURE_NOTE = ("D8: UI is declared but no stress fixture (`ui_fixture` in te
                    "what real lengths and volumes break")
 FIXTURE_MAX_OUT = 64 * 1024
 _SEP = r"[ \t]*(?:—|–|-|:)[ \t]*"
-_LINE_LEAD = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?[*_]*")
+_LINE_LEAD = re.compile(r"^[ \t]*(?:#{1,6}[ \t]+)?(?:[-*+][ \t]+)?[*_]*")
 _UX = re.compile(r"^UX[ \t]+(?P<key>[\w-]+)[*_]*[ \t]*:[*_]*[ \t]*(?P<rest>.*)$", re.IGNORECASE)
 _UX_VALUE = re.compile(r"^[*_]*(?P<val>ok|issue|n/a)[*_]*" + _SEP + r"(?P<reason>.*)$", re.IGNORECASE)
 _SHOT = re.compile(r"^(?P<kind>SCREEN|DELTA)[ \t]+(?P<rest>.+?)\s+@(?P<id>[0-9a-f]{7,40})\s*[*_]*:[*_]*"
@@ -1309,9 +1340,10 @@ def judged_pairs(root: Path, tree: str, dirs: list[str] | None, base_blobs: set[
                  entries: list[tuple[str, str, str]] | None = None) -> list[Pair]:
     """The pairs that owe a usability verdict at `tree`, in `dirs` (None: anywhere under
     reviews/): the AFTER is a regular file, fresh (not in `base_blobs`, the fork point's
-    or the leg's base tree) and no known void state; the BEFORE is optional and must not be
-    a void state either. Blob-based, no decode: an identical or a pixel-equal pair is
-    judged too (`DELTA … none`), and so are shared-blob twins (VOID only for the D8 duty)."""
+    or the leg's base tree) and no known void state; the BEFORE is optional — a void-state one counts as
+    absent. Blob-based, no decode: an identical or a pixel-equal pair is
+    judged too (`DELTA … none`), and so are shared-blob twins (VOID only for the D8 duty).
+    A void-state BEFORE drops only the BEFORE, never the fresh AFTER (code review r1, R3)."""
     entries = tree_entries(root, tree) if entries is None else entries
     out: list[Pair] = []
     for (d, rest), pair in sorted(pairs_at(entries).items()):
@@ -1320,9 +1352,7 @@ def judged_pairs(root: Path, tree: str, dirs: list[str] | None, base_blobs: set[
         a, b = pair["after"], pair["before"]
         if not a or a[0] not in REGULAR_MODES or a[1] in base_blobs or a[1] in void:
             continue
-        if b and b[1] in void:
-            continue
-        b = b if b and b[0] in REGULAR_MODES else None
+        b = b if b and b[0] in REGULAR_MODES and b[1] not in void else None  # a void BEFORE is no BEFORE
         out.append(Pair(d, rest, a[2], b[2] if b else None, a[1], b[1] if b else None))
     return out
 
@@ -1468,7 +1498,8 @@ def steward_line_ok(line: str, pairs: list[Pair], work_ids: set | None) -> bool:
     prefixes = tokens["after"].split(",")
     if not prefixes or any(not re.fullmatch(r"[0-9a-f]{7,40}", p) for p in prefixes):
         return False
-    return all(any(blob.startswith(p) for p in prefixes) for _r, blob in _expected(pairs))
+    expected = _expected(pairs)
+    return bool(expected) and all(any(blob.startswith(p) for p in prefixes) for _r, blob in expected)
 
 
 def added_lines(root: Path, frm: str, to: str, paths: list[tuple[str, str | None]]) -> list[str]:
@@ -1523,7 +1554,9 @@ def plan_reports(root: Path, plan_rel: str, text: str, fresh_against: set[str], 
                and e[0] in REGULAR_MODES and e[1] not in fresh_against]
     data = blobs(root, [sha for _m, sha, _p in entries], strict=True)
     candidates = [(p, data.get(sha, b"").decode("utf-8", "replace")) for _m, sha, p in entries]
-    candidates += [(p, t) for p, t in extra]
+    candidates += [(p, t) for p, t in extra
+                   if p.endswith(".md") and not p.endswith(".bundle.md")
+                   and _blob_id(t.encode("utf-8")) not in fresh_against]
     for rel, body in candidates:
         if not check_review.report_matches_work(rel, body, slugs, issues, siblings):
             continue
@@ -1531,6 +1564,10 @@ def plan_reports(root: Path, plan_rel: str, text: str, fresh_against: set[str], 
             continue
         found[rel] = body
     return sorted(found.items())
+
+
+def _blob_id(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
 def _round_of(text: str) -> int | None:
@@ -1606,7 +1643,6 @@ def decisive(root: Path, plan_rel: str, fork: str, tip: str, extra=(), *, pairs:
     ids = check_review._plan_work_ids(check_review.plan_stem(plan_rel), check_review._unfenced(text),
                                       include_dedated=True)
     lines = added_lines(root, fork, tip, steward_paths(root, plan_rel, fork, tip))
-    lines += [ln for _p, body in extra for ln in _readable(body).splitlines()]
     limited_ok = any(steward_line_ok(ln, pairs, ids) for ln in lines)
     verdicts = set()
     for rel, body in live:
@@ -1755,7 +1791,7 @@ def _run_generator(argv: list[str], root: Path, timeout: float) -> tuple[bytes |
                 why = f"the generator timed out after {timeout:g} s"
     finally:
         sel.close()
-        if why:
+        if why or proc.poll() is None:  # an interrupt leaves no generator behind
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:

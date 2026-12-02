@@ -2094,3 +2094,139 @@ def test_fixture_cli_refused_dir_leaves_foreign_file(project, d):
     assert r.returncode == 1, r.stdout + r.stderr
     assert target.read_text() == "foreign\n"
     assert (target.parent / "ui-fixture.json.partial").read_text() == "foreign\n"
+
+
+# --- code review round 1 ------------------------------------------------------------------
+
+REVIEW3 = ("REVIEW work=btn tier=3 reviewer=fresh model=cross independence=bundle,non-implementing,"
+           "cross-model verdict=pass round=1")
+
+
+def _btn_on_main(project, tier=3):
+    _tier2(project, tier=tier)
+    _git(project, "push", "-q", "origin", "feature:main")
+    _git(project, "fetch", "-q", "origin")
+
+
+def _swapped():
+    return _pair("btn", after=img(block=(8, 8, 6, (250, 0, 250, 255))))
+
+
+def test_r2_carried_tier1_plan_does_not_skip_plan_on_main(project):
+    _btn_on_main(project)
+    other = _pair("other", after=img(block=(2, 2, 4, (0, 0, 255, 255))))
+    _commit(project, _usable_commit(), **{".process-work/journal/2026-12-02.md": REVIEW3 + "\n",
+                                          "app/ui/button.tsx": "swapped\n", **_swapped(), **other,
+                                          ".process-work/plans/2026-12-02-other.md": PLAN.format(tier=1, body="")})
+    r = _check(project)
+    assert r.returncode == 1 and "2026-12-01-btn.md" in r.stdout and _usab(r), r.stdout
+
+
+def test_r2_covering_na_does_not_skip_plan_on_main(project):
+    _btn_on_main(project)
+    _commit(project, "fix\n\nui-check: n/a — nothing visible",
+            **{".process-work/journal/2026-12-02.md": REVIEW3 + "\n", "app/ui/button.tsx": "swapped\n",
+               **_swapped()})
+    r = _check(project)
+    assert r.returncode == 1 and "2026-12-01-btn.md" in r.stdout, r.stdout
+
+
+def test_r2_foreign_dir_pair_does_not_skip_plan_on_main(project):
+    _btn_on_main(project)
+    other = _pair("other", after=img(block=(2, 2, 4, (0, 0, 255, 255))))
+    _commit(project, _usable_commit(), **{".process-work/journal/2026-12-02.md": REVIEW3 + "\n",
+                                          "app/ui/button.tsx": "swapped\n", **other})
+    r = _check(project)
+    assert r.returncode == 1 and "2026-12-01-btn.md" in r.stdout, r.stdout
+
+
+def test_r2_identical_pair_not_falsely_blocked(project):
+    _btn_on_main(project, tier=2)
+    same = img(block=(3, 3, 3, (0, 200, 0, 255)))
+    files = _pair("btn", before=same, after=same, rest="y-375-light")
+    _commit(project, **{".process-work/journal/2026-12-02.md": REVIEW3.replace("tier=3", "tier=2") + "\n",
+                        "app/ui/button.tsx": "refactor\n", **files,
+                        **_usable_report("btn", files, rnd=2)})
+    r = _check(project)
+    assert r.returncode == 0, r.stdout
+
+
+def test_r2_plan_review_line_not_falsely_blocked(project):
+    line = REVIEW3.replace("work=btn", "work=btn-plan")
+    _commit(project, _usable_commit(), **{".process-work/journal/2026-12-02.md": line + "\n",
+                                          "app/ui/button.tsx": "new\n", **_pair("button")})
+    r = _check(project)
+    assert r.returncode == 0, r.stdout
+
+
+def test_tier1_not_usable_not_overridden_by_later_usable(project):
+    _commit(project, _usable_commit("not usable"), **{"app/ui/button.tsx": "new\n", **_pair("btn"),
+                                                      ".process-work/plans/2026-12-01-btn.md": PLAN.format(tier=1, body="")})
+    _commit(project, _usable_commit(), **{"server/api.py": "v2\n"})
+    r = _check(project)
+    assert r.returncode == 1 and "not usable" in r.stdout, r.stdout
+
+
+def test_two_tier1_plans_rerender_of_second_after_blocks(project):
+    _commit(project, _usable_commit(), **{"app/ui/button.tsx": "new\n", **_pair("aaa"), **_pair("zzz"),
+                                          ".process-work/plans/2026-12-01-aaa.md": PLAN.format(tier=1, body=""),
+                                          ".process-work/plans/2026-12-01-zzz.md": PLAN.format(tier=1, body="")})
+    assert _check(project).returncode == 0
+    _commit(project, "re-render", **_pair("zzz", after=img(block=(4, 4, 5, (0, 90, 90, 255)))))
+    r = _check(project)
+    assert r.returncode == 1 and "zzz" in r.stdout, r.stdout
+
+
+def test_void_before_keeps_fresh_after_judged(project):
+    void = img(colour=(9, 9, 9, 255))
+    good = _pair("btn")
+    main = _pair("btn", before=void, after=img(block=(6, 6, 4, (10, 10, 200, 255))), rest="main-375-light")
+    _commit(project, **{"docs/process/void-evidence/loading.png": void, "app/ui/button.tsx": "new\n",
+                        ".process-work/plans/2026-12-01-btn.md": PLAN.format(tier=2, body=UI_BLOCK),
+                        **good, **main, **_usable_report("btn", good)})
+    r = _check(project)
+    assert r.returncode == 1 and "main-375-light" in r.stdout, r.stdout
+
+
+def test_heading_not_usable_blocks(project):
+    files = _tier2(project)
+    _commit(project, "lens", **_usable_report("btn", files, name="btn-lens-r1",
+                                              body="### Usability: not usable — the tree duplicates the list"))
+    r = _check(project)
+    assert r.returncode == 1 and _usab(r), r.stdout
+
+
+def test_train_passengers_sharing_a_ui_file_pass(project):
+    base = "\n".join(f"line {i}" for i in range(20)) + "\n"
+    _git(project, "checkout", "-q", "main")
+    _commit(project, "s.css", **{"app/ui/s.css": base})
+    _git(project, "push", "-q", "origin", "main")
+    for name, n, colour in (("p1", 1, (255, 0, 0, 255)), ("p2", 15, (0, 0, 255, 255))):
+        _git(project, "checkout", "-q", "-b", name, "origin/main")
+        _commit(project, _usable_commit(), **{"app/ui/s.css": base.replace(f"line {n}\n", f"{name}\n"),
+                                              **_pair(name, after=img(block=(2, 2, 3, colour)))})
+    _train(project, ["p1", "p2"])
+    r = _check(project)
+    assert r.returncode == 0, r.stdout
+
+
+def test_fixture_work_tree_generator_beats_head(project):
+    _commit(project, "cfg", **_cfg({"generator": ["python3", "old.py"], "min_longest": 10}))
+    _write(project, *next(iter(_cfg({"generator": ["python3", "new.py"], "min_longest": 10}).items())))
+    assert ue.ui_fixture_at(project, ["HEAD"])["generator"] == ["python3", "new.py"]
+
+
+def test_plan_reports_filters_extra_like_the_tree(project):
+    files = _tier2(project, report=False)
+    rel, body = next(iter(_usable_report("btn", files).items()))
+    plan = ".process-work/plans/2026-12-01-btn.md"
+    text = (project / plan).read_text()
+    assert ue.plan_reports(project, plan, text, set(), "HEAD", extra=[(rel, body)])
+    assert not ue.plan_reports(project, plan, text, set(), "HEAD",
+                               extra=[(rel.replace(".md", ".bundle.md"), body)])
+    assert not ue.plan_reports(project, plan, text, {_blob(body.encode())}, "HEAD", extra=[(rel, body)])
+
+
+def test_steward_line_ok_false_on_no_pairs():
+    line = "DECISION 2026-12-02 steward: usability-limited work=btn after=abcdef1 — the owner accepts it"
+    assert ue.steward_line_ok(line, [], None) is False
