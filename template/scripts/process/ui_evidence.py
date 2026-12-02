@@ -776,7 +776,7 @@ def legs(root: Path, base: str, tip: str = "HEAD") -> list[tuple[str, str, str]]
         rec = rec.strip("\n")
         if not rec:
             continue
-        sha, parents_s, subject = (rec.split("\x01") + ["", ""])[:3]
+        sha, parents_s, subject = (rec.split("\x01", 2) + ["", ""])[:3]
         parents = parents_s.split()
         # only a real merge commit on the first-parent line, written by the train
         train = len(parents) >= 2 and bool(_TRAIN_MERGE.match(subject))

@@ -709,7 +709,7 @@ def test_unknown_range_d8_not_silent(project):
     assert r.returncode == 1 and "the pushed range is unknown" in r.stdout, r.stdout
 
 
-def test_contract_plan_na_blocks(render, tmp_path):
+def _contract_repo(render, tmp_path):
     out = render(tmp_path / "c", {"project_name": "d", "modules": {"design_contracts": True}})
     _write(out, "docs/process/design-contracts/web.json", json.dumps(
         {"surface": "web", "contract": "docs/design/web.md", "status": "draft", "pin": "x",
@@ -721,10 +721,41 @@ def test_contract_plan_na_blocks(render, tmp_path):
     _git(out, "remote", "add", "origin", str(tmp_path / "c.git"))
     _git(out, "push", "-q", "-u", "origin", "main")
     _git(out, "checkout", "-q", "-b", "feature")
+    return out
+
+
+def test_contract_plan_na_blocks(render, tmp_path):
+    out = _contract_repo(render, tmp_path)
     _commit(out, **{"web/page.tsx": "new\n", ".process-work/plans/2026-12-01-web.md":
                     PLAN.format(tier=2, body="design-contract: web\n\nui-check: n/a — no time")})
     r = _check(out)
     assert r.returncode == 1 and "2026-12-01-web.md" in r.stdout, r.stdout
+
+
+def test_all_forged_train_chain_green(render, tmp_path):
+    # R15, pinned as accepted: forged `train: merge` commits on the pusher's own branch
+    # split the plan change from its UI change, and each leg passes alone. The fake
+    # merges stay visible in history; a signal from train.py could be forged as easily.
+    out = _contract_repo(render, tmp_path)
+    plan = PLAN.format(tier=2, body="design-contract: web\n")
+    for name, msg, files in (("a", "plan", {".process-work/plans/2026-12-01-web.md": plan}),
+                             ("b", "ui\n\nui-check: n/a — copy tweak", {"web/page.tsx": "new\n"})):
+        _git(out, "checkout", "-q", "-b", name, "feature")
+        _commit(out, msg, **files)
+        _git(out, "checkout", "-q", "feature")
+        _git(out, "merge", "-q", "--no-ff", "-m", f"train: merge {name}", name)
+    r = _check(out)
+    assert r.returncode == 0, r.stdout
+
+
+def test_train_subject_with_control_byte_is_not_truncated(project):
+    base = _git(project, "rev-parse", "origin/main").strip()
+    _git(project, "checkout", "-q", "-b", "side", "origin/main")
+    _commit(project, **{"server/s.py": "x\n"})
+    _git(project, "checkout", "-q", "-b", "staging", "origin/main")
+    # cut at the control byte, the subject would read `train: merge side`
+    _git(project, "merge", "-q", "--no-ff", "-m", "train: merge side\x01 and more", "side")
+    assert ue.legs(project, base) == [(base, "HEAD", "this push")]
 
 
 def _main_moves(project, msg="feat: on main\n\nui-check: n/a — main's own reason", **files):
