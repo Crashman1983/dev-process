@@ -19,8 +19,15 @@ over); a project with its own hook calls it the same way
   5. the stamp: the same commit, class and scope passed before → done; the
      same evidence tree (a bookkeeping commit on a green tree) → gates only;
   6. the process gates (`gate_runner.py`, local gates with path triggers);
-  7. the tests (`test_select.py run`): one lane hold, certificates honoured;
-  8. a stamp, when nothing was skipped and the worktree is clean.
+  7. the delta rule (a branch push only, #499): the newest stamped ancestor
+     with the same `reach` (configuration, lane, code paths since the fork)
+     and a quiet change since it → no tests; else the tests
+     (`test_select.py run`): one lane hold, certificates honoured;
+  8. a stamp, when nothing was skipped and the worktree is clean but for
+     notes (prose or media under `.process-work/`, also committed during the
+     run). After notes were left aside or HEAD moved, no `sha` line: the gates
+     read the working tree, so only routes that run them again may reuse it.
+     A `reach` line only after this push's own green selection run.
 
 Skipping is the owner's, never an agent's: `PROCESS_SKIP=gates` is the
 guard's bypass (logged, and on a push to main the standing block goes with
@@ -50,10 +57,14 @@ import testing_config  # noqa: E402
 from check_review import PUSH_TARGETS_ENV, integration_targets  # noqa: E402
 
 import quiet  # noqa: E402
+from check_review import BOOKKEEPING  # noqa: E402
 from process_git import drop_local_env, git_environment, pushed_commit_problem, run_isolated  # noqa: E402
 
 STAMP = "process-push-ok"
 STAMPS_KEPT = 400
+STAMP_WALK = 200  # ancestors the delta rule looks back for a stamped head (#499)
+FILE_MODES = frozenset({"000000", "100644", "100755"})  # gitlinks, symlinks, trees: never quiet
+NOTE_STATUS = frozenset({"??", " M", "M ", "MM", "A ", " D", "D "})
 GATES_TIMEOUT_S = 3600
 
 
@@ -166,6 +177,115 @@ def _fingerprint(root: Path) -> tuple[str, str | None]:
     return _git_out(root, "rev-parse", "HEAD"), certificate.evidence_tree(root)
 
 
+def _is_note(rel: str) -> bool:
+    """Bookkeeping prose or media: no script, no config (#499, owner 2026-12-02)."""
+    return rel.startswith(BOOKKEEPING) and quiet.inert_type(rel)
+
+
+def _stamp_clean(root: Path) -> tuple[str | None, int]:
+    """Why the worktree is no clean image of HEAD for a stamp, and how many notes
+    were left aside. Only a note in plain form is: untracked, modified or deleted,
+    a regular file — never a rename, copy, unmerged entry, symlink or submodule."""
+    r = certificate._git(root, "status", "--porcelain", "-z", "--untracked-files=all",
+                         "--ignore-submodules=none")
+    if r.returncode != 0:
+        return f"git status failed: {r.stderr.decode(errors='replace').strip() or r.returncode}", 0
+    tokens = r.stdout.decode("utf-8", "surrogateescape").split("\0")
+    if tokens and tokens[-1] == "":
+        tokens.pop()
+    ignored, blocking, i = 0, [], 0
+    while i < len(tokens):
+        tok = tokens[i]
+        i += 1
+        if len(tok) < 4 or tok[2] != " ":
+            return f"git status cannot be read ({tok!r})", 0
+        xy, rel = tok[:2], tok[3:]
+        if "R" in xy or "C" in xy:
+            i += 1  # the original path
+            blocking.append(rel)
+            continue
+        path = root / rel
+        plain = "D" in xy or (not path.is_symlink() and path.is_file())
+        if xy in NOTE_STATUS and _is_note(rel) and plain:
+            ignored += 1
+        else:
+            blocking.append(rel)
+    if blocking:
+        shown = ", ".join(blocking[:3]) + (", …" if len(blocking) > 3 else "")
+        return f"the worktree is not clean ({shown})", ignored
+    return None, ignored
+
+
+def _raw_entries(out: bytes) -> list[tuple[str, str, str]] | None:
+    """(old mode, new mode, path) of `--raw -z --no-renames` output; None when malformed."""
+    tokens = out.decode("utf-8", "surrogateescape").split("\0")
+    if tokens and tokens[-1] == "":
+        tokens.pop()
+    entries, i = [], 0
+    while i < len(tokens):
+        head = tokens[i]  # only the trailing empty token is dropped: an empty one here is malformed
+        parts = head[1:].split(" ") if head.startswith(":") and not head.startswith("::") else []
+        if (len(parts) != 5 or not parts[4] or parts[4][:1] in ("R", "C")
+                or i + 1 >= len(tokens) or not tokens[i + 1]):
+            return None
+        entries.append((parts[0], parts[1], tokens[i + 1]))
+        i += 2
+    return entries
+
+
+def _plain(old: str, new: str) -> bool:
+    return old in FILE_MODES and new in FILE_MODES and not old == new == "000000"
+
+
+def _moved(root: Path, head: str, tree: str | None) -> tuple[str | None, bool]:
+    """Why the run's keys no longer name the checkout, and whether HEAD moved. A
+    move is fine only through notes: every entry of every commit since `head`."""
+    now = _git_out(root, "rev-parse", "HEAD")
+    moved = bool(now) and now != head
+    after = certificate.evidence_tree(root)
+    what = "HEAD or the tree moved during the run"
+    if not head or not now or tree is None or after != tree:
+        return what, moved
+    if not moved:
+        return None, False
+    if certificate._git(root, "merge-base", "--is-ancestor", head, now).returncode != 0:
+        return f"{what} (to a commit that does not descend from {head[:10]})", True
+    for args in (("log", "--diff-merges=separate", "--raw", "--no-abbrev", "--no-renames",
+                  "--ignore-submodules=none", "-z", "--format=", f"{head}..{now}"),
+                 ("diff-tree", "-r", "--raw", "--no-renames", "--ignore-submodules=none", "-z", head, now)):
+        r = certificate._git(root, *args)
+        entries = _raw_entries(r.stdout) if r.returncode == 0 else None
+        if entries is None:
+            return f"{what} (git cannot list it)", True
+        bad = next((p for old, new, p in entries if not (_plain(old, new) and _is_note(p))), None)
+        if bad:
+            return f"{what} ({bad})", True
+    return None, True
+
+
+def _delta_hit(root: Path, head: str, stamps: set[str], scope: str,
+               reach: str) -> tuple[str, dict[str, str]] | None:
+    """The newest ancestor of `head` stamped with this `reach`, when the change since
+    it is quiet (#499): listed here, submodules shown, links and gitlinks never quiet."""
+    wanted = {parts[1] for parts in (line.split(" ") for line in stamps)
+              if len(parts) == 5 and parts[0] == "reach" and parts[2:] == ["branch", scope, reach]}
+    if not wanted:
+        return None
+    r = certificate._git(root, "rev-list", "--skip=1", f"--max-count={STAMP_WALK}", head)
+    if r.returncode != 0:
+        return None
+    base = next((c for c in r.stdout.decode().split() if c in wanted), None)
+    if base is None:
+        return None
+    r = certificate._git(root, "diff-tree", "-r", "--raw", "--no-renames", "--ignore-submodules=none",
+                         "-z", base, head)
+    entries = _raw_entries(r.stdout) if r.returncode == 0 else None
+    if not entries or not all(_plain(old, new) for old, new, _ in entries):
+        return None
+    classes = quiet.classify(root, {p for _, _, p in entries}, tip=head)
+    return (base, classes) if quiet.is_quiet(classes) else None
+
+
 def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     skips = merge_route.process_skips(env)
     rc = merge_route.guard(root, lines, [], env, merge_route._skipped_gates(env))
@@ -226,6 +346,12 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     proved = certificate.evidence_hash(json.dumps(cfg, sort_keys=True) + (suffix or "")) if cfg else "none"
     sha_key = f"sha {head} {klass} {scope} {proved}"
     tree_key = f"tree {tree} {klass} {scope} {proved}" if tree else ""
+    # #499: what a green selection run of this push proved — the configuration and
+    # lane (`proved`) and the code paths since the fork. Only a branch push writes it
+    reach = None
+    if klass == "branch" and changed is not None and head:
+        code_paths = sorted(p for p, c in classes.items() if c not in (quiet.BOOKKEEPING_CLASS, quiet.INERT_CLASS))
+        reach = certificate.evidence_hash(proved + "\0" + "\0".join(code_paths))
     stamps = _stamps(root) if not skips and suffix is not None else set()
     if head and sha_key in stamps:
         _say(f"{head[:10]} passed this push before ({klass}, {scope}) — nothing to run")
@@ -238,31 +364,54 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
             return 1
     testable = bool(cfg) and bool(cfg["stacks"] or (klass == "merge" and cfg["merge_suite"]))
     owed: list[str] = []
+    selected = False  # this push ran its own selection, green, with no certificate hit
+    wants_tests = testable and scope == "code" and "tests" not in skips
+    delta = (_delta_hit(root, head, stamps, scope, reach)
+             if wants_tests and not tree_hit and stamps and reach and klass == "branch" else None)
     if tree_hit:
         _say(f"tree {tree[:12]} passed this push before ({klass}, {scope}) — gates only")
-    elif testable and scope == "code" and "tests" not in skips:
+    elif delta:
+        base, delta_classes = delta
+        for line in quiet.report(delta_classes):
+            _say(line)
+        _say(f"{head[:10]} differs from {base[:10]} only in bookkeeping and inert paths — "
+             "passed before, no tests to run")
+    elif wants_tests:
+        hits: list[str] = []
         try:
-            rc = test_select.run(root, cfg, changed or set(), klass, certify=False, owed=owed, tree=tree)
+            rc = test_select.run(root, cfg, changed or set(), klass, certify=False, owed=owed, tree=tree,
+                                 hits=hits)
         except test_select.Unjudgeable as exc:
             _say(f"cannot select tests: {exc}")
             return 2
         if rc:
             return rc
+        selected = not hits
     if owed:
         # a stack this host could not run passed nothing: no stamp, the next push asks again
         _say(f"no stamp — owed on the gate host: {', '.join(owed)}")
     elif not skips:
         after = lane.evidence_suffix(root) if cfg else ""
-        problem = (certificate.clean_tree_problem(root)
+        unclean, notes = _stamp_clean(root)
+        # the keys were made before the run: a stamp names the fingerprint the run used
+        moved_problem, moved = _moved(root, head, tree)
+        problem = (unclean
                    or certificate.env_problem(cfg["certificate_env"] if cfg else ())
-                   or ("HEAD or the tree moved during the run" if _fingerprint(root) != (head, tree) else None)
-                   # the keys were made before the run: a stamp names the fingerprint the run used
+                   or moved_problem
                    or ("the remote lane's fingerprint is unknown" if suffix is None or after is None else None)
                    or ("the remote lane's fingerprint changed during the run" if after != suffix else None))
         if problem:
             _say(f"no stamp — {problem}")
         else:
-            _write_stamps(root, [k for k in (sha_key, tree_key) if k])
+            # the gates read the working tree: after notes left aside or a moved HEAD only
+            # the routes that run them again (tree, delta) may reuse this run
+            keys = [sha_key] if head and not notes and not moved else []
+            keys += [tree_key] if tree_key else []
+            if selected and not owed and reach and scope == "code" and klass == "branch":
+                keys.append(f"reach {head} branch {scope} {reach}")
+            _write_stamps(root, keys)
+            if notes:
+                _say(f"stamp written — uncommitted notes left aside ({notes} file(s))")
     return 0
 
 
