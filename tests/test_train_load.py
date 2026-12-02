@@ -150,7 +150,7 @@ def test_stage_record_carries_load_and_clears_environment_on_green(render, tmp_p
 # --- T4: the rule in the red path ------------------------------------------------------------
 
 def test_the_trigger_trace_mix_then_load_red_retry_then_quiet_full_rerun_merges(render, tmp_path, monkeypatch):
-    """#3174 traced: the first run is a mix (today's retry, no wait), the retry is load-red at
+    """The trigger of #501 traced: the first run is a mix (today's retry, no wait), the retry is load-red at
     1.6/CPU, the third run is `retry_load` — the whole suite, never `--retry` again — green."""
     r = _aborting(render, tmp_path, monkeypatch, n=1, retry="make retry",
                   sh=lambda sub, cmd, nth: {1: MIX, 2: TIMEOUT}.get(nth, "green") if sub else "green",
