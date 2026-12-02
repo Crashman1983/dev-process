@@ -14,7 +14,9 @@ named `before-<rest>` and `after-<rest>`. This module owns:
     CLI (`check`, `today`).
 
 The gate never decodes pixels: it checks presence, freshness and structure from the git
-trees, never the work tree. Decoding runs in the digest, the bundle and tower_ui's
+trees, never the work tree. Only what counts as UI also reads work trees: `areas.ui` is
+the union of the base and tip trees, this checkout's `testing.local.json` and, in a linked
+worktree, the main checkout's (`ui_globs_at`). Decoding runs in the digest, the bundle and tower_ui's
 background job, and its verdicts are cached in the git directory. Python stdlib only.
 
     ui_evidence.py check [--base REF]       D8 for this branch (exit 1 on a finding)
@@ -729,41 +731,74 @@ def mark_told(root: Path, when: str | None = None) -> None:
 # --- the D8 gate ---------------------------------------------------------------------
 
 def _strict_config(root: Path, tree: str | None) -> dict | None:
-    """The config at `tree` (None: the work tree), read strictly: malformed raises."""
+    """The config at `tree` (None: the work tree at `root`), read strictly: malformed
+    raises ValueError with a message that does not repeat the file's path."""
     import testing_config  # noqa: PLC0415
 
     if tree is None:
-        return testing_config.load(root)
+        try:
+            return testing_config.load(root)
+        except testing_config.ConfigError as exc:
+            raise ValueError(str(exc).removeprefix(f"{CONFIG}: ")) from None
     raw = _git(root, "show", f"{tree}:{CONFIG}")
     if raw is None:
         return None
     return testing_config.parse(json.loads(raw.decode("utf-8")))
 
 
-def ui_globs_at(root: Path, trees: list[str]) -> tuple[list[str], bool]:
-    """(the UI globs, whether UI was declared) as the union over the work tree's
-    `testing.local.json` and `trees`, read strictly: a malformed one raises (a finding,
-    never silence). The work tree counts as in `check_ui.ui_globs`, so a config kept out
-    of git arms D8 as it arms ui-check; the registries are read from `trees` only."""
+def _main_checkout(root: Path) -> Path | None:
+    """The main work tree when `root` is a linked worktree (a train staging or a worker
+    worktree): the parent of the common git directory. None in the main checkout, in a
+    bare repository or a submodule, or when git cannot say."""
+    common = _git(root, "rev-parse", "--git-common-dir")
+    if common is None:
+        return None
+    path = Path(common.decode("utf-8", "surrogateescape").strip())
+    path = (path if path.is_absolute() else root / path).resolve()
+    if path.name != ".git" or not path.parent.is_dir():
+        return None
+    main = path.parent
+    return None if main == root.resolve() else main
+
+
+def ui_globs_at(root: Path, trees: list[str]) -> tuple[list[str], bool, list[str]]:
+    """(the UI globs, whether UI was declared, notes): the union of `areas.ui` over the
+    work tree's `testing.local.json`, the main checkout's when `root` is a linked worktree
+    (the train's staging, a worker's), and the trees — `trees` is `[base, tip]` or `[tip]`
+    — plus the design-contract `paths` of the trees. A union only arms more, never less.
+    Read strictly: a malformed file in a work tree or the tip raises (a finding, never
+    silence). A base that cannot be read while the trees after it read fine counts as
+    absent, with a note: a branch that repairs main's config could never merge otherwise."""
     import check_ui  # noqa: PLC0415 — check_ui imports check_review at its top
 
     globs: list[str] = []
     declared = False
-    for t in [None, *trees]:
+    notes: list[str] = []
+    main = _main_checkout(root)
+    sources: list[tuple[Path, str | None, str]] = [(root, None, "in the work tree")]
+    if main is not None:
+        sources.append((main, None, "in the main checkout"))
+    sources += [(root, t, f"at {t}") for t in trees]
+    for where, tree, label in sources:
         try:
-            cfg = _strict_config(root, t)
+            cfg = _strict_config(where, tree)
         except ValueError as exc:  # json, ConfigError
-            raise ValueError(f"{CONFIG} at {t or 'the work tree'}: {exc}") from None
+            if tree is not None and len(trees) > 1 and tree == trees[0]:
+                notes.append(f"{CONFIG} at the base ({tree[:12]}) cannot be read ({exc}); the branch's own "
+                             f"counts — it repairs the file")
+                cfg = None
+            else:
+                    raise ValueError(f"{CONFIG} {label}: {exc}") from None
         if cfg is not None and "ui" in cfg["areas"]:
             declared = True
             globs += cfg["areas"]["ui"]
-        if t is None:
+        if tree is None:
             continue
-        for reg in check_ui.registries(root, ref=t):
+        for reg in check_ui.registries(root, ref=tree):
             if reg["paths"]:
                 declared = True
                 globs += reg["paths"]
-    return sorted(set(globs)), declared
+    return sorted(set(globs)), declared, notes
 
 
 def legs(root: Path, base: str, tip: str = "HEAD") -> list[tuple[str, str, str]]:
@@ -878,7 +913,7 @@ def _plan_tier(text: str) -> int:
 
 def d8_findings(root: Path, base: str, tip: str = "HEAD") -> tuple[list[str], list[str]]:
     """(findings, notes) of DoD D8 on the pushed range `base..tip`, read from git trees
-    (what counts as UI also from the work tree's config, see `ui_globs_at`).
+    (what counts as UI also from the work trees' config, see `ui_globs_at`).
     Each finding is a presence finding: the caller makes it hard on the merge push."""
     import check_review  # noqa: PLC0415
     import check_ui  # noqa: PLC0415
@@ -886,21 +921,21 @@ def d8_findings(root: Path, base: str, tip: str = "HEAD") -> tuple[list[str], li
 
     findings: list[str] = []
     try:
-        globs, declared = ui_globs_at(root, [base, tip])
+        globs, declared, notes = ui_globs_at(root, [base, tip])
     except ValueError as exc:
         return [f"D8: cannot read what is UI — {exc}"], []
     if not declared:
-        return [], ["D8 unarmed: no UI declared (`areas.ui` in testing.local.json, or a design "
-                    "contract's `paths`); `\"ui\": []` says there is none"]
+        return [], [*notes, "D8 unarmed: no UI declared (`areas.ui` in testing.local.json, or a design "
+                            "contract's `paths`); `\"ui\": []` says there is none"]
     if not globs:
-        return [], []
+        return [], notes
     try:
         leg_list = legs(root, base, tip)
         for frm, to, label in leg_list:
             findings += _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matches)
     except GitFailed as exc:
-        return [f"D8: cannot read the pushed range ({exc}) — unknown is no pass"], []
-    return findings, []
+        return [f"D8: cannot read the pushed range ({exc}) — unknown is no pass"], notes
+    return findings, notes
 
 
 def _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matches) -> list[str]:
@@ -1016,7 +1051,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         import check_review  # noqa: PLC0415
         base = a.base or check_review.merge_base(root)
-        globs, declared = ui_globs_at(root, [t for t in (base, "HEAD") if t])
+        globs, declared, _notes = ui_globs_at(root, [t for t in (base, "HEAD") if t])
     except Exception as exc:  # noqa: BLE001
         print(f"D8: cannot read what is UI — {exc}")
         return 1

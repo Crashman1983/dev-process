@@ -702,26 +702,89 @@ def test_trailer_outside_pushed_range_ignored(project):
     assert _check(project).returncode == 1  # the n/a lives on main already: not this push's
 
 
+def _untrack_config(project: Path) -> None:
+    """main keeps `testing.local.json` out of git (`.git/info/exclude`); feature restarts there."""
+    _git(project, "checkout", "-q", "main")
+    _git(project, "rm", "-q", "--cached", "docs/process/testing.local.json")
+    with (project / ".git/info/exclude").open("a") as f:
+        f.write("docs/process/testing.local.json\n")
+    _git(project, "commit", "-qm", "chore: keep the test config local")
+    _git(project, "push", "-q", "origin", "main")
+    _git(project, "checkout", "-q", "-B", "feature", "main")
+    assert "testing.local.json" not in _git(project, "ls-files", "docs/process")
+    assert (project / "docs/process/testing.local.json").is_file()
+
+
 @pytest.mark.parametrize("tracked", [False, True])
 def test_merge_push_reads_the_work_tree_config_too(project, tracked):
     """integration refute 1: a `testing.local.json` kept out of git (`.git/info/exclude`)
     still arms D8, as it arms ui-check — the same union of work tree and trees."""
     if not tracked:
-        _git(project, "checkout", "-q", "main")
-        _git(project, "rm", "-q", "--cached", "docs/process/testing.local.json")
-        with (project / ".git/info/exclude").open("a") as f:
-            f.write("docs/process/testing.local.json\n")
-        _git(project, "commit", "-qm", "chore: keep the test config local")
-        _git(project, "push", "-q", "origin", "main")
-        _git(project, "checkout", "-q", "-B", "feature", "main")
-        assert "testing.local.json" not in _git(project, "ls-files", "docs/process")
-        assert (project / "docs/process/testing.local.json").is_file()
+        _untrack_config(project)
     _commit(project, **{"app/ui/button.tsx": "new\n"})
     r = _review_gate(project, merge=True)
     assert r.returncode == 1, r.stdout
     assert "D8 (this push)" in r.stdout and "unarmed" not in r.stdout and "note only" not in r.stdout, r.stdout
     c = _check(project)  # D8 alone (the fixture's archived plan also reds the review gate)
     assert c.returncode == 1 and "FAILED: D8" in c.stdout, c.stdout
+
+
+def test_train_staging_worktree_reads_the_main_checkouts_config(project, tmp_path):
+    """integration refute round 2, attack 1: the train runs the gates in a fresh linked
+    worktree, where an untracked config does not exist; D8 reads the main checkout's."""
+    _untrack_config(project)
+    _commit(project, "feat: button", **{"app/ui/button.tsx": "new\n"})
+    stage = tmp_path / "stage"
+    _git(project, "worktree", "add", "-q", "-b", "staging", str(stage), "main")
+    assert not (stage / "docs/process/testing.local.json").exists()
+    _git(stage, "merge", "-q", "--no-ff", "feature", "-m", "train: merge feature")
+    r = _review_gate(stage, merge=True)
+    assert "without a fresh before/after pair" in r.stdout and "unarmed" not in r.stdout, r.stdout
+    assert r.returncode == 1 and "note only" not in r.stdout, r.stdout
+
+
+def test_worker_worktree_reads_the_main_checkouts_config(project, tmp_path):
+    _untrack_config(project)
+    w = tmp_path / "w"
+    _git(project, "worktree", "add", "-q", "-b", "w2", str(w), "main")
+    _commit(w, "feat: button", **{"app/ui/button.tsx": "new\n"})
+    r = _check(w)
+    assert r.returncode == 1 and "FAILED: D8" in r.stdout and "unarmed" not in r.stdout, r.stdout
+
+
+def test_broken_base_config_does_not_block_its_repair(project):
+    """refute round 2, note 1: main's config is malformed; a branch that repairs it counts
+    its tip's (with a note), or it could never merge."""
+    _commit(project, **{"docs/process/testing.local.json": json.dumps({"areas": {"ui": ["app/ui/**"]},
+                                                                      "no_such_key": 1})})
+    _git(project, "push", "-q", "origin", "feature:main")
+    _git(project, "fetch", "-q", "origin")
+    _git(project, "checkout", "-q", "-b", "repair", "origin/main")
+    _commit(project, "fix: config", **{"docs/process/testing.local.json":
+                                       json.dumps({"areas": {"ui": ["app/ui/**"]}})})
+    r = _check(project)
+    assert r.returncode == 0 and "cannot read what is UI" not in r.stdout, r.stdout
+    assert "note:" in r.stdout and "at the base" in r.stdout and "D8: armed" in r.stdout, r.stdout
+    _commit(project, "feat: button", **{"app/ui/button.tsx": "new\n"})
+    r = _check(project)  # the tip's globs count: still armed
+    assert r.returncode == 1 and "FAILED: D8 (this push)" in r.stdout, r.stdout
+
+
+def test_untracked_malformed_config_fails_closed(project):
+    _untrack_config(project)
+    (project / "docs/process/testing.local.json").write_text("{broken")
+    _commit(project, "fix: api", **{"server/api.py": "y\n"})
+    r = _check(project)
+    assert r.returncode == 1 and "cannot read what is UI" in r.stdout, r.stdout
+    line = next(ln for ln in r.stdout.splitlines() if "cannot read what is UI" in ln)
+    assert line.count("testing.local.json") == 1, line  # the path once (Neon round 2, 4.3)
+
+
+def test_work_tree_edit_clearing_ui_still_blocks(project):
+    _commit(project, "feat: button", **{"app/ui/button.tsx": "new\n"})
+    (project / "docs/process/testing.local.json").write_text(json.dumps({"areas": {"ui": []}}))
+    r = _check(project)
+    assert r.returncode == 1 and "FAILED: D8 (this push)" in r.stdout, r.stdout
 
 
 def test_unknown_range_d8_not_silent(project):

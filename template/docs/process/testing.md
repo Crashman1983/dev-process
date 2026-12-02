@@ -554,7 +554,12 @@ shadow mode until armed) and the D8 arm of `review` (`check_review.py` with
 `ui_evidence.py`), which is hard on the merge push as soon as UI is declared —
 a UI change without a fresh before/after pair or a `ui-check: n/a — <reason>`
 line blocks the merge (DoD D8). Both read the working tree's
-`testing.local.json` too, so an untracked one arms them alike.
+`testing.local.json` beside the committed one, so an untracked file arms them.
+D8 also reads the main checkout's file when it runs in a linked worktree (the
+train's staging run, a worker's worktree), where an untracked file does not
+exist; ui-check reads only the checkout it runs in. The union only arms more,
+a malformed file in any of them is a finding, and a base whose file cannot be
+read does not block the branch that repairs it (a note says so).
 
 ### Component-based UI hygiene & blast radius (opt-in)
 

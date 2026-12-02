@@ -415,3 +415,6 @@ def test_a_leftover_steward_overlay_is_named_not_silently_dropped(render, tmp_pa
         sys.modules.pop("rehydrate", None)
     old.unlink()
     assert "steward.local.md" not in _run(out).stdout
+    # integration review round 2 (neon 2): a missing retired file is not stamped either
+    s = _run(out, "--stamp", str(old))
+    assert s.returncode == 1 and "stamped" not in s.stdout and not old.exists(), s.stdout + s.stderr

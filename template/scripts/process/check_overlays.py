@@ -249,8 +249,8 @@ def stamp(root: Path, overlay: Path) -> list[str]:
     gate checks, whose lines all parse, is stamped. A RETIRED name never is: the move
     comes first, or the stamp would bless a file nothing reads."""
     gone = {old for old in RETIRED if (root / old).resolve() == overlay.resolve()}
-    if gone:
-        return retired(root, gone)
+    if gone and (msgs := retired(root, gone)):
+        return msgs  # a missing one falls through to "not an overlay the gate checks"
     if overlay.resolve() not in {p.resolve() for p in overlays(root)}:
         return [f"{overlay}: not an overlay the gate checks (docs/process/**/*.local.md with `overlay-of:`)"]
     problems = [p for p in check_one(root, overlay)
