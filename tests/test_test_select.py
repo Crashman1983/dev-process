@@ -493,6 +493,24 @@ def test_a_malformed_red_ids_is_a_broken_configuration(bad, says):
         tc.parse(bad)
 
 
+# --- v2.119 T (#501): timeout_signatures — literal texts the train reads as a timeout ------
+
+def test_timeout_signatures_parse_as_literal_texts():
+    tc = _testing_config()
+    assert tc.parse({})["timeout_signatures"] == []
+    got = tc.parse({"timeout_signatures": ["Unable to find an element by", "("]})
+    assert got["timeout_signatures"] == ["Unable to find an element by", "("]  # literal: "(" is fine
+
+
+@pytest.mark.parametrize("bad", [
+    "Unable to find", [""], [3], ["x"] * 21, ["x" * 201], [None],
+])
+def test_a_malformed_timeout_signatures_is_a_broken_configuration(bad):
+    tc = _testing_config()
+    with pytest.raises(tc.ConfigError, match=r"timeout_signatures must be"):
+        tc.parse({"timeout_signatures": bad})
+
+
 # --- v2.89 (#386): preboard — a check of seconds per candidate before it boards ------
 
 def test_preboard_parses_with_its_timeout_and_defaults():
