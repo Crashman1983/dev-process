@@ -336,8 +336,9 @@ path runs. Red at 2.0/CPU or more, or the budget spent: `load-stop`
 next train. A passenger SHA stopped twice in a row (the ledger
 `process-flakes.jsonl`) is measured whatever the load (the backstop). A stage
 on a remote lane is not judged (its host's load is unknown). Without a merge
-suite a preboard check red under load waits and repeats once; red under load
-again, the candidate stays off this train unreported. Literal texts in
+suite a preboard check red under load waits and repeats once; only a green
+repeat boards, any other end but a measured red keeps the candidate off this
+train unreported (a `stopped` load line counts it for the backstop). Literal texts in
 `timeout_signatures` (testing.md) add the project's disguised timeouts;
 `python3 scripts/process/flakes.py timeouts <file|->` shows what the train
 reads from a captured red run.

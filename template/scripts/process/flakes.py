@@ -1334,14 +1334,21 @@ def load_line(v: LoadVerdict) -> str:
 
 def load_stops(root: Path, sha: str) -> int:
     """The `load-stop`s in a row for a passenger SHA: the train's load lines naming it,
-    newest first, counted until one with another outcome."""
+    newest first, counted until one with another outcome. A train counts once, by its
+    last line: its own `measured-red` before a stop never resets the count."""
     n = 0
+    trains: set = set()
     for e in reversed(ledger(root)):
         if e.get("event") != "environment" or e.get("cause") != "load" or e.get("run") != "train":
             continue
         shas = e.get("shas")
         if not isinstance(shas, list) or sha not in shas:
             continue
+        stamp = e.get("stamp")
+        if isinstance(stamp, str) and stamp:
+            if stamp in trains:
+                continue
+            trains.add(stamp)
         if e.get("outcome") != "stopped":
             break
         n += 1

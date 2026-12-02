@@ -2676,11 +2676,13 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
     base no longer green: nobody dropped; the preflight red: `EnvironmentRed`, nobody
     blamed. `shas`: the SHAs the candidates boarded with, merged as `build_train`
     merges them (#391).
-    `load` (v2.119 T, #501): `{"suite", "signatures", "wait", "backstop"}` from the run. A
-    probe red under host load says nothing about the candidate: with a merge suite set it
-    boards unchecked (#386); without one (`judge` would merge it untested, round 2 A2) it
-    waits, runs once more quietly — green boards, red below LOAD_AGAIN is red as today, red
-    under load again leaves it off this train without a report (`checks["load"]`)."""
+    `load` (v2.119 T, #501): `{"suite", "signatures", "wait", "backstop", "held"}` from the
+    run. A probe red under host load says nothing about the candidate: with a merge suite
+    set it boards unchecked (#386); without one (`judge` would merge it untested, round 2
+    A2) it waits, runs once more quietly — only green boards, red below LOAD_AGAIN (or with
+    the backstop active) is red as today, any other state leaves it off this train without
+    a report (`checks["load"]`, a `stopped` load line through `held`), also when the base
+    recheck turns red (code review r1)."""
     wt = _preboard_worktree(root)
     probe_stamp = f"{stamp}{PREBOARD_SUFFIX}"
     checks = {} if checks is None else checks  # the caller's: it reaches the row on any exit
@@ -2754,11 +2756,16 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
                 load["wait"](v, "preboard")
                 log(f"preboard red under load with {b} — once more, quietly, on a rebuilt tree")
                 state = probe([b], fresh_tree=True)
-                if state == "red" and load_red(True) is not None and not load["backstop"]():
+                quiet = load_red(True) if state == "red" else None
+                measured = state == "red" and (quiet is None or load["backstop"]())
+                if state != "green" and not measured:
+                    # only a green quiet repeat boards: nothing else judges it (code review r1)
                     checks.setdefault("load", []).append(b)
-                    log(f"preboard red under load twice with {b} — not boarded, nobody blamed; it rides the next train")
-                    print(f"train: {b} did not board — its preboard check was red under host load twice; "
-                          "nobody is blamed, it rides the next train", file=sys.stderr)
+                    load.get("held", lambda *_a: None)(quiet or v, b)
+                    log(f"preboard red under load with {b}, its quiet repeat {state} — not boarded, nobody "
+                        "blamed; it rides the next train")
+                    print(f"train: {b} did not board — its preboard check was red under host load and its quiet "
+                          f"repeat {state}; nobody is blamed, it rides the next train", file=sys.stderr)
                     continue
             elif state == "red":
                 log(f"preboard red with {b} — once more on a rebuilt tree")
@@ -2784,7 +2791,8 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
                 print(f"train: {checks['reason']}; nobody held back", file=sys.stderr)
                 checks["unchecked"] += len(checks["dropped"])
                 checks["dropped"] = []
-                return list(aboard), checks
+                held = checks.get("load") or []
+                return [b for b in aboard if b not in held], checks  # a load hold stays off (code review r1)
             if preflight:
                 # a preflight red on ENOSPC is the disk's, not the environment's (DeepSeek F4)
                 _halt_if_disk_full(wt, log)
@@ -3136,9 +3144,10 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 {"kind": kind, "peak": round(v.peak or 0.0, 2), "mean": round(v.mean or 0.0, 2), "cpus": v.cpus,
                  "outcome": outcome, **extra})
 
-    def _load_ledger(v: flakes.LoadVerdict, outcome: str) -> None:
-        """One `environment` line per train-level load outcome; best effort, but said."""
-        board = sorted(shas.get(b, b) for b in aboard)
+    def _load_ledger(v: flakes.LoadVerdict, outcome: str, members: list[str] | None = None) -> None:
+        """One `environment` line per train-level load outcome; best effort, but said.
+        `members`: the branches it names (a preboard hold names its candidate only)."""
+        board = sorted(shas.get(b, b) for b in (aboard if members is None else members))
         entry = {"event": "environment", "cause": "load", "run": "train", "stamp": stamp,
                  "board": hashlib.sha256(" ".join([base, *board]).encode()).hexdigest()[:16], "shas": board,
                  "peak": round(v.peak or 0.0, 2), "mean": round(v.mean or 0.0, 2), "cpus": v.cpus,
@@ -3363,7 +3372,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         checks: dict = {}
         try:
             preboard_load = {"suite": bool(suite), "signatures": signatures, "wait": _load_wait,
-                             "backstop": _backstop}
+                             "backstop": _backstop,
+                             "held": lambda v, b: _load_ledger(v, "stopped", [b])}
             kept, _c = timed("preboard", lambda *a: pre_board(*a, shas=shas, load=preboard_load), root, base,
                              aboard, stamp, preboard, preboard_timeout, log, preflight, preflight_timeout, checks)
         except EnvironmentRed:

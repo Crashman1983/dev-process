@@ -1086,6 +1086,21 @@ def test_load_stops_counts_consecutive_stops_per_sha(repo):
     assert f.load_stops(repo, "ddd") == 0
 
 
+def test_load_stops_ignores_measured_red_of_the_stopped_train(repo):
+    """Code review r1 (refute 3): a train that measured a real red and then stopped for load
+    counts as a stop — its own `measured-red` line never resets the count."""
+    f = _flakes()
+
+    def line(outcome, stamp, t):
+        return {"event": "environment", "cause": "load", "run": "train", "outcome": outcome, "shas": ["aaa"],
+                "stamp": stamp, "t": t}
+    assert f.record(repo, [line("measured-red", "s1", 1), line("stopped", "s1", 2),
+                           line("measured-red", "s2", 3), line("stopped", "s2", 4)])
+    assert f.load_stops(repo, "aaa") == 2
+    assert f.record(repo, [line("measured-red", "s3", 5)])  # a train that ended on its real red
+    assert f.load_stops(repo, "aaa") == 0
+
+
 def test_timeouts_cli_reads_stdin_and_says_signatures(tmp_path):
     cli = [sys.executable, str(PROC / "flakes.py"), "timeouts"]
     r = subprocess.run([*cli, "-"], input=(FIX / "vitest-retry-timeout.txt").read_text(),

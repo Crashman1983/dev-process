@@ -548,6 +548,82 @@ def test_preboard_red_under_load_without_a_suite_never_merges_unchecked(render, 
     assert "rides the next train" in err
 
 
+def _preboard_scripted(render, tmp_path, monkeypatch, decide):
+    """Code review r1: `decide(who, nth)` gives the load each preboard probe samples and an
+    optional state it ends in (`who` is "base", "alpha" or "beta"; nth counts per who)."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    _branch(out, "beta", {"src/b.py": "b\n"})
+    train = _load_train(out)
+    load = [LOW]
+    monkeypatch.setattr(train, "_load_sample", lambda: load[0])
+    monkeypatch.setattr(train.os, "getloadavg", lambda: (1.0, 0.0, 0.0), raising=False)
+    monkeypatch.setattr(train.os, "sched_getaffinity", lambda pid: {0, 1, 2, 3}, raising=False)
+    writes: list = []
+    monkeypatch.setattr(train, "_write", lambda root, state, note, worker: writes.append((state, worker)))
+    seen: dict = {}
+    real = train._marked_sh
+
+    def scripted(root, stamp, cwd, cmd, log, *a, **kw):
+        if "observe" not in kw:
+            return real(root, stamp, cwd, cmd, log, *a, **kw)
+        who = "alpha" if (Path(cwd) / "src/a.py").exists() else "beta" if (Path(cwd) / "src/b.py").exists() else "base"
+        seen[who] = seen.get(who, 0) + 1
+        load[0], state = decide(who, seen[who])
+        got = real(root, stamp, cwd, cmd, log, *a, **kw)
+        return (state, got[1]) if state else got
+
+    monkeypatch.setattr(train, "_marked_sh", scripted)
+    check = f"if test -f src/a.py; then {TIMEOUT}; fi"
+    rc = train.run(out, suite=None, deploy=None, push=False, min_candidates=1, max_wait_hours=0, force=True,
+                   keep_branches=True, dry_run=False, preboard=check)
+    return out, rc, writes, train
+
+
+@pytest.mark.parametrize("quiet", ["undefined", "aborted", "not built"])
+def test_preboard_red_under_load_without_a_suite_quiet_repeat_undefined_never_merges(
+        render, tmp_path, monkeypatch, capsys, quiet):
+    """Code review r1 (BLOCK): only an explicit green quiet repeat boards; any other state
+    holds the candidate, nobody blamed — it never merges untested."""
+    out, rc, writes, _t = _preboard_scripted(
+        render, tmp_path, monkeypatch,
+        lambda who, nth: (HIGH, None) if who == "alpha" and nth == 1 else
+        (LOW, quiet) if who == "alpha" else (LOW, None))
+    err = capsys.readouterr().err
+    assert writes == [], err
+    row = _phases(out)[-1]
+    assert row["branches"] == ["beta"], (row, err)
+    assert row["preboard_checks"]["load"] == ["alpha"], row
+
+
+def test_preboard_base_recheck_red_keeps_load_held_off(render, tmp_path, monkeypatch, capsys):
+    """Code review r1 (refute 2): beta red twice brings the base recheck; a red base lets the
+    dropped board unchecked as before, never the load-held alpha."""
+    out, rc, writes, _t = _preboard_scripted(
+        render, tmp_path, monkeypatch,
+        lambda who, nth: (HIGH, None) if who == "alpha" else
+        (LOW, "red") if who == "beta" or (who == "base" and nth == 2) else (LOW, None))
+    err = capsys.readouterr().err
+    row = _phases(out)[-1]
+    assert "alpha" not in row["branches"], (row, err)
+    assert row["preboard_checks"]["load"] == ["alpha"], row
+
+
+def test_preboard_load_hold_writes_ledger(render, tmp_path, monkeypatch, capsys):
+    """Code review r1 (Neon 2 / refute 4): the hold is a `stopped` load line for the held
+    SHA only — the backstop counts it, the Tower sees it."""
+    out, rc, writes, train = _preboard_scripted(
+        render, tmp_path, monkeypatch, lambda who, nth: (HIGH, None) if who == "alpha" else (LOW, None))
+    capsys.readouterr()
+    fl = sys.modules["flakes"]
+    alpha = train._out(out, "rev-parse", "alpha").strip()
+    beta = train._out(out, "rev-parse", "beta").strip()
+    lines = [e for e in fl.ledger(out) if e.get("event") == "environment" and e.get("cause") == "load"]
+    assert [(e["outcome"], e["shas"]) for e in lines] == [("stopped", [alpha])], lines
+    assert fl.load_stops(out, alpha) == 1 and fl.load_stops(out, beta) == 0
+
+
 # --- T2: the key reaches the train ------------------------------------------------------
 
 def test_timeout_signatures_reach_the_train_and_the_preboard(render, tmp_path, monkeypatch):
