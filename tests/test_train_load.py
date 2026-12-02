@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from test_train import (_UNIT_STAGE, _aborting, _branch, _load_train, _phases, _repo, _shape)
+from test_train import (_UNIT_STAGE, _aborting, _branch, _git, _load_train, _phases, _repo, _shape, _with_origin)
 
 FIX = Path(__file__).resolve().parent / "fixtures" / "timeouts"
 TIMEOUT = f"cat {FIX / 'vitest-retry-timeout.txt'}; exit 1"   # all timeouts, parsed: red set known
@@ -548,12 +548,14 @@ def test_preboard_red_under_load_without_a_suite_never_merges_unchecked(render, 
     assert "rides the next train" in err
 
 
-def _preboard_scripted(render, tmp_path, monkeypatch, decide):
+def _preboard_scripted(render, tmp_path, monkeypatch, decide, *, suite=None, alpha="src/a.py", setup=None):
     """Code review r1: `decide(who, nth)` gives the load each preboard probe samples and an
     optional state it ends in (`who` is "base", "alpha" or "beta"; nth counts per who)."""
     out = render(tmp_path, {"project_name": "d", "modules": {}})
     _repo(out)
-    _branch(out, "alpha", {"src/a.py": "a\n"})
+    if setup is not None:
+        setup(out)
+    _branch(out, "alpha", {alpha: "a\n"})
     _branch(out, "beta", {"src/b.py": "b\n"})
     train = _load_train(out)
     load = [LOW]
@@ -568,15 +570,15 @@ def _preboard_scripted(render, tmp_path, monkeypatch, decide):
     def scripted(root, stamp, cwd, cmd, log, *a, **kw):
         if "observe" not in kw:
             return real(root, stamp, cwd, cmd, log, *a, **kw)
-        who = "alpha" if (Path(cwd) / "src/a.py").exists() else "beta" if (Path(cwd) / "src/b.py").exists() else "base"
+        who = "alpha" if (Path(cwd) / alpha).exists() else "beta" if (Path(cwd) / "src/b.py").exists() else "base"
         seen[who] = seen.get(who, 0) + 1
         load[0], state = decide(who, seen[who])
         got = real(root, stamp, cwd, cmd, log, *a, **kw)
         return (state, got[1]) if state else got
 
     monkeypatch.setattr(train, "_marked_sh", scripted)
-    check = f"if test -f src/a.py; then {TIMEOUT}; fi"
-    rc = train.run(out, suite=None, deploy=None, push=False, min_candidates=1, max_wait_hours=0, force=True,
+    check = f"if test -f {alpha}; then {TIMEOUT}; fi"
+    rc = train.run(out, suite=suite, deploy=None, push=False, min_candidates=1, max_wait_hours=0, force=True,
                    keep_branches=True, dry_run=False, preboard=check)
     return out, rc, writes, train
 
@@ -595,6 +597,30 @@ def test_preboard_red_under_load_without_a_suite_quiet_repeat_undefined_never_me
     row = _phases(out)[-1]
     assert row["branches"] == ["beta"], (row, err)
     assert row["preboard_checks"]["load"] == ["alpha"], row
+
+
+def test_preboard_red_under_load_quiet_range_with_suite_waits_and_repeats(render, tmp_path, monkeypatch, capsys):
+    """Code review r2 (refute A1): a merge suite is set, but alpha's range is quiet, so the
+    suite never judges it — its preboard red under load waits and repeats like the no-suite
+    case; red under load again, it stays off this train, nobody blamed."""
+    marker = tmp_path / "suite-ran"
+    suite = f"{sys.executable} -c \"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran')\""
+
+    def setup(out):
+        (out / "docs/process/testing.local.json").write_text(json.dumps({"areas": {"inert": "default"}}))
+        _git(out, "add", "-A")
+        _git(out, "commit", "-q", "-m", "inert docs")
+        _with_origin(out, tmp_path)
+
+    out, rc, writes, _t = _preboard_scripted(
+        render, tmp_path / "w", monkeypatch, lambda who, nth: (HIGH, None) if who == "alpha" else (LOW, None),
+        suite=suite, alpha="docs/guide.md", setup=setup)
+    err = capsys.readouterr().err
+    assert writes == [], err
+    row = _phases(out)[-1]
+    assert "alpha" not in row["branches"], (row, err)
+    assert row["preboard_checks"]["load"] == ["alpha"], row
+    assert "its quiet repeat red" in err, err  # the suite runs for beta (code), never judged alpha
 
 
 def test_preboard_base_recheck_red_keeps_load_held_off(render, tmp_path, monkeypatch, capsys):

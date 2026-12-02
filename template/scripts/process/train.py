@@ -2678,8 +2678,8 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
     merges them (#391).
     `load` (v2.119 T, #501): `{"suite", "signatures", "wait", "backstop", "held"}` from the
     run. A probe red under host load says nothing about the candidate: with a merge suite
-    set it boards unchecked (#386); without one (`judge` would merge it untested, round 2
-    A2) it waits, runs once more quietly — only green boards, red below LOAD_AGAIN (or with
+    set it boards unchecked (#386), unless its range is quiet (`judge` skips the suite
+    there, code review r2); without one (`judge` would merge it untested, round 2 A2) it waits, runs once more quietly — only green boards, red below LOAD_AGAIN (or with
     the backstop active) is red as today, any other state leaves it off this train without
     a report (`checks["load"]`, a `stopped` load line through `held`), also when the base
     recheck turns red (code review r1)."""
@@ -2714,6 +2714,17 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
                                  loaded=flakes.LOAD_AGAIN if quiet else flakes.LOAD_LOADED, marked=False)
         log(f"preboard: {flakes.load_line(v)}")
         return v if v.load else None
+
+    def suite_skips() -> bool:
+        """The probe tree's range is quiet: `judge` skips the merge suite for it, so the
+        suite would not judge an unchecked candidate (code review r2, refute A1). Every
+        doubt is code: the suite judges."""
+        try:
+            import quiet as _quiet  # noqa: PLC0415
+            paths = _review.paths_in_flight(wt, base=base, no_renames=True)
+            return bool(paths) and _quiet.is_quiet(_quiet.classify(wt, paths))
+        except Exception:  # noqa: BLE001
+            return False
 
     def probe(subset: list[str], *, fresh_tree: bool = False) -> str:
         """green, red, undefined — or "conflict", "not built", "aborted": not judged. A
@@ -2750,7 +2761,7 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
             log(f"preboard `{cmd}` on base+{b}")
             state = probe([b])
             v = load_red(False) if state == "red" else None
-            if v is not None and load.get("suite"):
+            if v is not None and load.get("suite") and not suite_skips():
                 state = f"undefined (environment: load, peak {v.peak:.1f}/CPU — the merge suite judges it)"
             elif v is not None:
                 load["wait"](v, "preboard")
