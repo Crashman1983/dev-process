@@ -16,3 +16,7 @@ reviews/**/*.txt
 reviews/**/*.gz
 reviews/**/*.patch
 reviews/**/*.diff
+reviews/**/*.partial
+# the stress-fixture manifest beside UI screenshots (ui_evidence.py fixture, DoD D8) is
+# evidence the gate reads at the pushed tip: tracked
+!reviews/**/ui-fixture.json
