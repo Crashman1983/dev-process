@@ -55,6 +55,16 @@ drop = os.environ.get("FAKESSH_DROP")
 if drop and "--remote-dir" in command:
     proc = subprocess.Popen(["sh", "-c", command], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT)
+
+    def feed():  # the caller's stdin (the run's nonce, then EOF) reaches the host side
+        try:
+            while chunk := os.read(0, 65536):
+                proc.stdin.write(chunk)
+                proc.stdin.flush()
+        except (OSError, ValueError):
+            return
+
+    threading.Thread(target=feed, daemon=True).start()
     for raw in proc.stdout:
         sys.stdout.buffer.write(raw)
         sys.stdout.flush()

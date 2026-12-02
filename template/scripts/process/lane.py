@@ -58,11 +58,13 @@ import contextlib
 import datetime as _dt
 import fnmatch
 import hashlib
+import hmac
 import io
 import json
 import os
 import posixpath
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -593,10 +595,28 @@ def _ssh_argv() -> list[str]:
 # (the deadline only) and exits 75 — whatever happens on the way. Any other thread that
 # finds the latch taken waits for that exit and never reaches a report of its own.
 _LIVE: dict = {"lock": threading.Lock(), "proc": None, "procs": set(), "ending": None, "ender": None,
-               "here": False, "phase": "start", "leftovers": []}
+               "here": False, "phase": "start", "phase_t": None, "phases": {}, "leftovers": []}
 _REAP_LOCK = threading.Lock()
 _SUBREAPER = {"on": False}
 _ENVS: dict = {"probe": None}           # on the host: the environment of every probe (`_sh`)
+
+
+def _phase(name: str) -> None:
+    """Enter the wrapper's phase `name`; the time of the one it leaves is added to
+    `phases` (G2: what each step costs — `report.json`'s `phases`)."""
+    now = time.monotonic()
+    prev, since = _LIVE["phase"], _LIVE["phase_t"]
+    if since is not None:
+        _LIVE["phases"][prev] = _LIVE["phases"].get(prev, 0.0) + now - since
+    _LIVE["phase"], _LIVE["phase_t"] = name, now
+
+
+def _phases() -> dict:
+    """The phase times so far, the running phase included, in seconds."""
+    out = dict(_LIVE["phases"])
+    if _LIVE["phase_t"] is not None:
+        out[_LIVE["phase"]] = out.get(_LIVE["phase"], 0.0) + time.monotonic() - _LIVE["phase_t"]
+    return {k: round(v, 1) for k, v in out.items()}
 
 
 def _take_latch(kind: str) -> bool:
@@ -987,6 +1007,13 @@ def _covered(rel: str, declared: list[str]) -> bool:
 
 LANE_JSON = ".lane.json"
 _OUTCOME: dict = {}  # the last remote run's measured outcome (`--out`'s `.lane.json`)
+# G2: the last remote run's phase times, seconds — the `lane: timing` line and `.lane.json`'s
+# `timing`; the host's phases arrive in its report (`_HOST_PHASES`: report name → ours)
+_TIMING: dict = {}
+_HOST_PHASES = {"clone": "clone", "queue": "host_queue", "checks": "checks", "setup": "setup",
+                "command": "command", "re-probe": "reprobe", "collect": "collect"}
+TIMING_ORDER = ("queue", "push", "clone", "host_queue", "checks", "setup", "command", "reprobe", "collect",
+                "ssh", "fetch", "cleanup")
 
 
 def _is_lane_json(rel: str) -> bool:
@@ -1130,18 +1157,22 @@ def _manifest(rdir: Path) -> dict[str, str]:
     return out
 
 
-def _verify(work: Path, run_id: str) -> tuple[dict | None, str | None]:
+def _verify(work: Path, run_id: str, nonce: str | None = None) -> tuple[dict | None, str | None]:
     """The fetched run, checked before anything is installed or cleaned up: this run's
-    report, and exactly the files its manifest names, byte for byte. (report, None),
-    or (None, why it is not measured)."""
+    report — its id and the nonce only the wrapper was told (over the ssh stdin, G4) —
+    and exactly the files its manifest names, byte for byte. (report, None), or (None,
+    why it is not measured). A report nested past the parser's depth is none (G1)."""
     try:
         report = json.loads((work / "report.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         report = None
     if not isinstance(report, dict):
         return None, "lost at run: no report"
     if report.get("id") != run_id:
         return None, "not measured: the report is not this run's"
+    if nonce is not None and not (isinstance(report.get("nonce"), str)
+                                  and hmac.compare_digest(report["nonce"].encode(), nonce.encode())):
+        return None, "not measured: the report does not carry this run's nonce (not the wrapper's)"
     manifest = report.get("manifest", None if report.get("state") == "ran" else {})
     if not (isinstance(manifest, dict) and all(isinstance(k, str) and isinstance(v, str)
                                                for k, v in manifest.items())):
@@ -1596,6 +1627,7 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
         if left <= 0:
             return _remote_abort(lane, host, "deadline: spent before the push", settings)
         push_timeout = min(push_timeout, left)
+    started = time.monotonic()
     try:
         pushed = subprocess.run(["git", "-C", str(root), "push", "-q", "--no-verify", url, *refs],
                                 env=push_env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
@@ -1603,6 +1635,7 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
         push_problem = None if pushed.returncode == 0 else (pushed.stderr.strip().splitlines() or ["?"])[-1]
     except (OSError, subprocess.TimeoutExpired) as exc:
         push_problem = str(exc)
+    _TIMING["push"] = round(time.monotonic() - started, 1)
     if push_problem:
         left = _left(run_deadline)
         if left is not None and left <= 0:
@@ -1627,10 +1660,11 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
     script = "; ".join([
         "t0=$(date +%s)", "set -e", f"cd {q(rroot)}", f"mkdir -p {q(rdir)}/art {q(rdir)}/gitdir",
         f"printf %s {q(blob)} | base64 -d > {q(rdir)}/policy.json",
-        f"git clone -q --shared --no-checkout repo.git {q(clone)} 2>/dev/null",
+        # stdin is the caller's: its first line is the nonce, for the wrapper only (G4)
+        f"git clone -q --shared --no-checkout repo.git {q(clone)} 2>/dev/null </dev/null",
         f"cd {q(clone)}",
-        *([f"git update-ref {q('refs/remotes/origin/' + base[0])} {base[1]}"] if base else []),
-        f"git -c advice.detachedHead=false checkout -q --detach {sha}",
+        *([f"git update-ref {q('refs/remotes/origin/' + base[0])} {base[1]} </dev/null"] if base else []),
+        f"git -c advice.detachedHead=false checkout -q --detach {sha} </dev/null",
         f"cd {q(rel)}",
         f"exec {_exec_env_words()} "
         f"{HERE_ENV}=1 {DIR_ENV}={q(rroot + '/lanes')} {POLICY_ENV}={q(rdir + '/policy.json')} "
@@ -1643,6 +1677,13 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
         proc = subprocess.Popen([*_ssh_argv(), host, script], stdin=subprocess.PIPE, start_new_session=True)
     except OSError as exc:  # e.g. E2BIG: the policy rides in one argument (128 KiB on Linux)
         return _remote_abort(lane, host, f"lost at run: ssh cannot start ({exc})", settings)
+    # G4: a nonce per run, only on the ssh stdin (never argv or env): the wrapper puts it
+    # into its report; the command never sees it, so a report it plants does not count
+    nonce = secrets.token_hex(16)
+    with contextlib.suppress(OSError):
+        proc.stdin.write(f"{nonce}\n".encode("ascii"))
+        proc.stdin.flush()
+    started = time.monotonic()
     stopped: list[int] = []
 
     def _stop(signum, _frame):
@@ -1678,8 +1719,15 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
             proc.stdin.close()
         for s, handler in previous.items():
             signal.signal(s, handler)
+    _TIMING["ssh"] = round(time.monotonic() - started, 1)
+    ssh_rc = proc.returncode
     if stopped:
-        # cancelled: no fetch — the host's wrapper is still stopping; its prune cleans up
+        # cancelled: no fetch — the host's wrapper is still stopping; the run is owed, so
+        # the next run removes its clone once the wrapper let go of it (G3)
+        try:
+            _ledger_update(root, lane, spec, lambda rec: rec["owed"].append(run_id))
+        except Exception as exc:  # noqa: BLE001 — clean-up news never replaces the exit
+            print(f"⚠ lane {lane}: the clean-up ledger could not be updated ({exc!r})", file=sys.stderr, flush=True)
         return 128 + stopped[0]
     if fired:
         return _remote_abort(lane, host, f"deadline: link — no answer {LINK_GRACE_S:g} s past the run deadline",
@@ -1692,6 +1740,7 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
         fetch_timeout, capped = suite_left, True
     if fetch_timeout <= 0:
         return _remote_abort(lane, host, "lost at fetch: deadline", settings)
+    started = time.monotonic()
     try:
         fetched = subprocess.run([*_ssh_argv(), host, fetch], stdin=subprocess.DEVNULL, capture_output=True,
                                  timeout=fetch_timeout)
@@ -1702,6 +1751,7 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
         fetch_rc, data = -1, str(exc).encode()
     except OSError as exc:
         fetch_rc, data = -1, str(exc).encode()
+    _TIMING["fetch"] = round(time.monotonic() - started, 1)
     if fetch_rc == 3:
         return _remote_abort(lane, host, "lost at run: no report", settings)
     if fetch_rc != 0:
@@ -1717,9 +1767,21 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
         problem = _extract(data, work)
         if problem:
             return _remote_abort(lane, host, f"lost at fetch: {problem}", settings)
-        report, problem = _verify(work, run_id)
+        report, problem = _verify(work, run_id, nonce)
         if problem:
             return _remote_abort(lane, host, problem, settings)
+        # G4: the wrapper's own end — the command's exit for `ran`, else 75; a session that
+        # ended otherwise (the wrapper killed, the link cut) did not end with this report
+        state = report.get("state")
+        want = report["exit"] % 256 if state == "ran" and type(report.get("exit")) is int else EX_TEMPFAIL
+        if ssh_rc != want:
+            return _remote_abort(lane, host, f"not measured: the session ended with exit {ssh_rc}, "
+                                 f"not the report's {want}", settings)
+        phases = report.get("phases")
+        if isinstance(phases, dict):
+            for key, name in _HOST_PHASES.items():
+                if isinstance(phases.get(key), (int, float)) and not isinstance(phases[key], bool):
+                    _TIMING[name] = max(0.0, round(float(phases[key]), 1))
         verified = True  # the host's copy goes once this is settled (kept when the install fails)
         state = report.get("state")
         try:
@@ -1755,11 +1817,13 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
     finally:
         shutil.rmtree(work, ignore_errors=True)
         if verified:
+            started = time.monotonic()
             try:
                 _settle_cleanup(root, lane, spec, run_id)
             except Exception as exc:  # noqa: BLE001 — a failed clean-up never voids the verdict (owner)
                 print(f"⚠ lane {lane}: remote {host} clean-up failed ({exc!r}) — not the verdict",
                       file=sys.stderr, flush=True)
+            _TIMING["cleanup"] = round(time.monotonic() - started, 1)
 
 
 def _note_host_findings(root: Path, lane: str, spec: dict, report: dict) -> None:
@@ -2106,7 +2170,7 @@ def _host_checks(root: Path, spec: dict, cfg: dict | None, policy: dict, run_env
             if rc:
                 return f"{what} {shlex.join(argv)} exited {rc}"
     if spec.get("setup"):
-        _LIVE["phase"] = "setup"
+        _phase("setup")
         try:
             rc, _ = _spawn(spec["setup"], cwd=root, timeout=SETUP_TIMEOUT_S, env=run_env)
         except OSError as exc:
@@ -2196,7 +2260,15 @@ def _snapshot(root: Path, spec: dict, cfg: dict | None, heal: str | None = None)
 
 def _collect(root: Path, spec: dict, cfg: dict | None, rdir: Path, before: dict, heal: str | None = None) -> None:
     """Copy what this run wrote — new, or changed since `before` (CR1 Neon 4: no clock
-    window that sweeps in the checkout's own files)."""
+    window that sweeps in the checkout's own files). The run's output area is emptied
+    first: what the command planted there itself is never manifested (G4)."""
+    for top in ("art", "gitdir"):
+        area = rdir / top
+        if area.is_symlink() or (os.path.lexists(area) and not area.is_dir()):
+            area.unlink()
+        elif area.is_dir():
+            shutil.rmtree(area)
+        area.mkdir()
     for p, name in _candidates(root, spec, cfg, heal).items():
         if p in before and before[p] == _stat_key(p):
             continue
@@ -2252,21 +2324,46 @@ def _stray(root: Path, spec: dict, cfg: dict | None, marker: Path) -> list[str]:
     return sorted(p for p in out.decode("utf-8", "replace").split("\0") if p) if rc in (0, 1) else []
 
 
+_NONCE = re.compile(r"[0-9a-f]{32,128}")
+
+
+def _read_nonce() -> str | None:
+    """The caller's first stdin line (G4): read byte by byte, so nothing after it is
+    taken from the stdin watcher; None at an early EOF or a malformed line."""
+    buf = b""
+    while not buf.endswith(b"\n") and len(buf) <= 130:
+        try:
+            chunk = os.read(0, 1)
+        except OSError:
+            return None
+        if not chunk:
+            return None
+        buf += chunk
+    text = buf.decode("ascii", "replace").strip()
+    return text if _NONCE.fullmatch(text) else None
+
+
 def _here_remote(args, settings: dict, cmd: list[str]) -> int:
     """The host's side (`--remote-dir`): a subreaper, watch the caller's connection and the
     run deadline, take this host's lock, check the profile under the allowlisted
     environment, run, kill what the run left, measure again, report."""
     subreaper = _set_subreaper() and _proc_table() is not None
     _LIVE["here"] = True
+    nonce = _read_nonce()
+    if nonce is None:  # the caller is gone (or is not a lane caller): nothing ran, nothing to report
+        return EX_TEMPFAIL
     rdir = Path(args.remote_dir)
     policy = json.loads((rdir / "policy.json").read_text(encoding="utf-8"))
     run_id = policy["id"]
     rroot = rdir.parent.parent
     t0 = args.t0 if args.t0 is not None else time.time()
+    if args.t0 is not None:  # the session's script started at t0 (whole seconds): clone and checkout
+        _LIVE["phases"]["clone"] = max(0.0, time.time() - t0)
     where: dict = {"root": None}
 
     def _write(fields: dict) -> None:
-        process_git.atomic_write_json(rdir / "report.json", {"id": run_id, "root": where["root"], **fields})
+        process_git.atomic_write_json(rdir / "report.json", {"id": run_id, "root": where["root"], "nonce": nonce,
+                                                             "phases": _phases(), **fields})
 
     def report(**fields) -> None:
         if not _take_latch("report"):
@@ -2313,9 +2410,9 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
     where["root"] = os.path.realpath(root) if root else None  # round 1 M5.4: resolved, for `.lane.json`
     extra: dict = {} if subreaper else {"kill": "group"}
     try:
-        _LIVE["phase"] = "queue"
+        _phase("queue")
         with hold(lane, wait=args.wait, label=args.label or " ".join(cmd)[:80], settings=settings):
-            _LIVE["phase"] = "checks"
+            _phase("checks")
             leftovers_alive = _host_sweep_leftovers(rroot) if subreaper else []
             for rec in leftovers_alive:
                 print(f"lane: ⚠ {lane}: leftover of run {rec.get('id')} still alive on this host "
@@ -2342,7 +2439,7 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
             if problem:
                 report(state="env", reason=problem, **extra)
                 return EX_TEMPFAIL
-            _LIVE["phase"] = "checks"
+            _phase("checks")
             fp, outputs = _tools(spec)
             problem = _runner_uid_problem(spec, outputs, os.getuid())
             if problem:
@@ -2376,13 +2473,13 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
                 past = time.time() - 2.0  # round 2 M1: `-newer` misses writes in the marker's second
                 os.utime(marker, (past, past))
             full = [*(spec.get("runner") or []), *cmd]
-            _LIVE["phase"] = "command"
+            _phase("command")
             try:
                 rc, _ = _spawn(full if args.no_nice else niced(settings, lane, full), env=cmd_env)
             except OSError as exc:
                 report(state="env", reason=f"cannot start {shlex.join(cmd)} ({exc})", **extra)
                 return EX_TEMPFAIL
-            _LIVE["phase"] = "re-probe"
+            _phase("re-probe")
             leftovers = list(_LIVE["leftovers"])
             _record_leftovers(rroot, run_id, leftovers)
             extra["leftovers"] = leftovers
@@ -2393,7 +2490,7 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
             if problem:
                 report(state="notmeasured", reason=f"after the run: {problem}", fp=fp, busy_window=window, **extra)
                 return EX_TEMPFAIL
-            _LIVE["phase"] = "collect"
+            _phase("collect")
             stray = _stray(root, spec, cfg, marker)
             if stray:
                 extra.update(stray=stray[:STRAY_MAX], stray_count=len(stray))
@@ -2451,6 +2548,8 @@ def cmd_run(args, settings: dict) -> int:
                 return _remote_abort(args.lane, spec["host"], spent, settings)
             wait = min(wait, left)
     deadline = time.monotonic() + wait
+    queued = time.monotonic()
+    _TIMING.clear()
     argv = cmd if args.no_nice else niced(settings, args.lane, cmd)
     proc = None
 
@@ -2469,15 +2568,29 @@ def cmd_run(args, settings: dict) -> int:
             if spec is not None:
                 # remote even under a pass-through hold: the host's lock is the heavy run's queue
                 _OUTCOME.clear()
-                rc = _run_remote(args, settings, cmd, spec, deadline, wait, run_deadline)
-                if out is not None:
+                _TIMING["queue"] = round(time.monotonic() - queued, 1)
+                try:
+                    rc = _run_remote(args, settings, cmd, spec, deadline, wait, run_deadline)
+                    timing = {k: _TIMING[k] for k in TIMING_ORDER if k in _TIMING}
                     if _OUTCOME:
-                        _out_record(out_root, args.out, {"root": _OUTCOME["root"], "lane": args.lane,
-                                                         "host": spec["host"], "id": _OUTCOME["id"],
-                                                         "fp": _OUTCOME["fp"], "exit": _OUTCOME["exit"]})
-                    else:  # 75: nothing measured — the directory stays empty
-                        _out_clear(out_root, args.out)
-                return rc
+                        # G2: its own line — `lane: remote …` stays as flakes.LANE_LINE reads it
+                        print(f"lane: timing lane={args.lane} id={_OUTCOME['id']} "
+                              + " ".join(f"{k}={v:g}" for k, v in timing.items()), file=sys.stderr, flush=True)
+                    if out is not None:
+                        if _OUTCOME:
+                            _out_record(out_root, args.out, {"root": _OUTCOME["root"], "lane": args.lane,
+                                                             "host": spec["host"], "id": _OUTCOME["id"],
+                                                             "fp": _OUTCOME["fp"], "exit": _OUTCOME["exit"],
+                                                             "timing": timing})
+                        else:  # 75: nothing measured — the directory stays empty
+                            _out_clear(out_root, args.out)
+                    return rc
+                except Exception as exc:  # noqa: BLE001 — G1: uncertain is 75 (aborted), never a red traceback
+                    if out is not None:
+                        with contextlib.suppress(Exception):
+                            _out_clear(out_root, args.out)
+                    _drop_lane_json(out_root, args.out)
+                    return _remote_abort(args.lane, spec["host"], f"not measured: {exc!r}", settings)
             for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)):
                 if sig is not None:
                     signal.signal(sig, _forward)
