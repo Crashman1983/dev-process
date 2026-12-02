@@ -317,6 +317,32 @@ fails again is a deterministic red — no `--retry`, the search starts. Any othe
 rejection puts the first run's stage markers back and takes `"failed"`
 (`--retry`) or `"full"` (a rebuild), as without opted-in units.
 
+**Load: a timeout under host load is the environment (v2.119, #501).** Every
+suite run samples the host's one-minute load (start, end, every 10 s) and
+reads the runner's own failure sections (pytest, vitest; jest and Playwright
+provisionally) — never noise outside them. A red run whose failures are all
+timeouts while every red stage peaked at 1.0 load/CPU or more is red **under
+load**: the train waits until the load falls below the CPUs (all waits of one
+train share 30 min, the phase `load_wait`, one line per minute), then runs
+once more, quietly, with the configured workers. The first run's retry is
+that quiet re-run (red set unknown — the thread banner, a kill at the suite
+timeout: always the whole suite on a rebuilt tree, never `--retry`); a retry,
+probe or base run red under load gets one quiet repeat. Green merges and says
+`environment: load — red under load, green at quiet load`, never FLAKY; the
+certificate carries `reason: load`, the load and `retried` (ids, `stage:<name>`
+or `suite`). A quiet re-run red under 2.0 load/CPU is a measurement: the normal
+path runs. Red at 2.0/CPU or more, or the budget spent: `load-stop`
+(`environment`), nobody is blamed, nothing merges, the candidates ride the
+next train. A passenger SHA stopped twice in a row (the ledger
+`process-flakes.jsonl`) is measured whatever the load (the backstop). A stage
+on a remote lane is not judged (its host's load is unknown). Without a merge
+suite (or for a quiet range, which skips it) a preboard check red under load waits and repeats once; only a green
+repeat boards, any other end but a measured red keeps the candidate off this
+train unreported (a `stopped` load line counts it for the backstop). Literal texts in
+`timeout_signatures` (testing.md) add the project's disguised timeouts;
+`python3 scripts/process/flakes.py timeouts <file|->` shows what the train
+reads from a captured red run.
+
 **Full disk guard:** the train and `dispatch.py start` check worktree and temp
 disks against `PROCESS_DISK_FLOOR_GB` (default `2` GiB free; `0` disables) and
 `PROCESS_DISK_LIMIT_PCT` (default `90%` used). Over the percentage limit with

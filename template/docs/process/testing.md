@@ -268,7 +268,10 @@ code. A project supplies data; the template owns the sequence:
   the train for all of them together, chained into one check), `preboard`
   (an argv the train runs per candidate before the combined build, seconds
   long; `preboard_timeout`, default 120 s — `train.md`), `red_ids` ("Red
-  tests" below), `lanes`, `lane_dir`,
+  tests" below), `timeout_signatures` (literal texts — never regexes — the
+  train also reads as a timeout in a red run's failures, e.g.
+  `"Unable to find an element by"`; at most 20, each ≤ 200 characters;
+  train.md, "Load"), `lanes`, `lane_dir`,
   `certificate_env`, and `areas` (what a change contains — "Areas" below).
   No file: the gates run, no tests.
   A malformed file refuses the push — a typo in a map must not skip tests.
@@ -523,6 +526,10 @@ certifies that tree — also for the merge.
   `PROCESS_TEST_WORKERS=<n>` to every certifying run and half of it to the
   repeat after a memory kill — read it in your runner (`pytest -n
   "${PROCESS_TEST_WORKERS:-4}"`).
+- **Timeouts under host load** (train only, v2.119): a red run whose failures
+  are timeouts on a loaded host waits and re-runs once, quietly; a narrowed
+  re-run after that wait is recorded with `"load": true` and never counts
+  towards `flaky` (train.md, "Load").
 
 ## Areas — gates by what a change contains
 

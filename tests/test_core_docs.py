@@ -132,11 +132,15 @@ def test_canonical_process_docs_own_their_contracts(render_ro):
         assert token in testing, token
     for token in ('"unit"', "memory-host", "memory-exit"):
         assert token in train, token
+    # v2.119 T (#501): a timeout under host load is the environment
+    for token in ("timeout_signatures", "load-stop", "load_wait", "flakes.py timeouts"):
+        assert token in train, token
+    assert "timeout_signatures" in testing and "never regexes" in testing
     cert = _read(out, "scripts/process/certificate.py")
     assert "`retried`" in cert and "`lane_suffix`" in cert  # A4: the contract in the docstring
 
     tower = _read(out, "docs/process/tower.md")
-    for token in ("leftover-tmp", "tmp-in-ram", "`flaky`"):
+    for token in ("leftover-tmp", "tmp-in-ram", "`flaky`", "`environment-load`"):
         assert token in tower, token
     for token in ("track_refs", "## Minimal LAN view (`tower_ui.py`)",
                   "dispatch.py queue move", "dispatch.py queue drop",
