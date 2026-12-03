@@ -303,6 +303,10 @@ def test_usability_verdict_docs_v2119(render_ro):
         assert "write the UX block the bundle's USABILITY section asks for — whole screen before delta" \
             in flat(rel), rel
     testing = flat("docs/process/testing.md")
+    # v2.120 S (#378): the opt-in selection in the train and its net
+    for needle in ("`train_select`", "test_select.py nightly", "PROCESS_TEST_SELECT", "`full_paths`",
+                   "in more than one stack", "--escape regex", "switches selection off"):
+        assert needle in testing, needle
     assert '`ui_fixture` — the stress data of UI screenshots' in testing
     assert '{"synthetic": true, "entries": <int>, "longest": <int>, "empty": <bool>}' in testing
     assert "never reads production or customer data" in testing
