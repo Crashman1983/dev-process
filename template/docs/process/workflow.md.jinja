@@ -8,7 +8,7 @@ The development cycle, described harness-neutrally. Each phase names what enters
 
 ## Brainstorm
 
-{% if modules.speckit %}Owned by the Spec Kit path for Tier 2+ work: `/speckit-specify` +
+{% if modules.speckit %}Owned by the Spec Kit path for Tier 2+ work whose *what* is still open (an issue that already states gradable acceptance criteria takes a plain plan with `spec-waived: #N …`, `docs/process/modules/speckit.md`, "Spec Kit or a plain plan"): `/speckit-specify` +
 `/speckit-clarify` produce `specs/<feature>/spec.md` (prioritized,
 independently testable user stories; EARS acceptance with the DoR-R2 twins;
 measurable Success Criteria; `[NEEDS CLARIFICATION]` markers instead of
@@ -28,7 +28,7 @@ remains the harness-neutral statement of WHAT the phase must achieve.
 
 ## Plan
 
-{% if modules.speckit %}Owned by the Spec Kit path for Tier 2+ work: `/speckit-plan` +
+{% if modules.speckit %}Owned by the Spec Kit path for Tier 2+ work that went through specify (otherwise a plain plan with `spec-waived:`, see Brainstorm): `/speckit-plan` +
 `/speckit-tasks` produce `specs/<feature>/plan.md` (carrying the `tier:` and
 `issue:` lines the gates key on) and `tasks.md` — story-grouped,
 independently deliverable slices, P1 first, one task per behaviour with
