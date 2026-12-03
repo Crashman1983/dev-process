@@ -549,6 +549,8 @@ def write(root: Path, kind: str, evidence: str, *, before_tree: str | None, writ
     under host load — refused without `retried` (fails closed: never a plain-looking green)."""
     if (reason or load) and not retried:
         return False, "a load reason needs the retried ids or stages"
+    if os.environ.get(SELECT_ENV):
+        return False, f"{SELECT_ENV} is set — a selected run certifies only through the train's selection evidence"
     tree = evidence_tree(root)
     if not tree or not before_tree:
         return False, "git cannot name the tree"

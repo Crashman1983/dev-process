@@ -223,6 +223,31 @@ def test_certificate_refuses_a_load_reason_without_retried(repo):
     assert c.find(repo, ("merge",), {"merge": "make test-merge"}) is None
 
 
+def test_no_certificate_while_a_selection_is_set(repo, monkeypatch):
+    """v2.120 L-1: a run under the train's selection never writes a plain certificate."""
+    c = _cert()
+    monkeypatch.setenv(c.SELECT_ENV, "v1.x")
+    ok, why = _write(c, repo, kind="merge", evidence="make test-merge")
+    assert not ok and c.SELECT_ENV in why, why
+    assert c.find(repo, ("merge",), {"merge": "make test-merge"}) is None
+    monkeypatch.delenv(c.SELECT_ENV)
+    ok, why = _write(c, repo, kind="merge", evidence="make test-merge")
+    assert ok, why
+
+
+def test_flakes_strips_the_same_selection_name_certificate_owns():
+    """v2.120: flakes keeps its own literal (it imports certificate lazily); the name is one."""
+    import importlib.util as iu
+    sys.path.insert(0, str(PROC))
+    try:
+        spec = iu.spec_from_file_location("flakes_t", PROC / "flakes.py")
+        fl = iu.module_from_spec(spec)
+        spec.loader.exec_module(fl)
+    finally:
+        sys.path.remove(str(PROC))
+    assert fl.SELECT_ENV == _cert().SELECT_ENV
+
+
 def test_an_old_record_without_the_new_fields_is_still_found_and_described(repo):
     c = _cert()
     assert _write(c, repo)[0]

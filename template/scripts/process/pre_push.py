@@ -370,6 +370,7 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     testable = bool(cfg) and bool(cfg["stacks"] or (klass == "merge" and cfg["merge_suite"]))
     owed: list[str] = []
     selected = False  # this push ran its own selection, green, with no certificate hit
+    select_hit = False  # the run was spared by the train's selection certificate (v2.120 R11)
     wants_tests = testable and scope == "code" and "tests" not in skips
     delta = (_delta_hit(root, head, stamps, scope, reach)
              if wants_tests and not tree_hit and stamps and reach and klass == "branch" else None)
@@ -392,9 +393,11 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
         if rc:
             return rc
         selected = not hits
-    if owed:
+        select_hit = "merge-select" in hits
+    if owed or select_hit:
         # a stack this host could not run passed nothing: no stamp, the next push asks again
-        _say(f"no stamp — owed on the gate host: {', '.join(owed)}")
+        _say(f"no stamp — owed on the gate host: {', '.join(owed)}" if owed
+             else "no stamp — a selection certificate is no full pass")
     elif not skips:
         after = lane.evidence_suffix(root) if cfg else ""
         unclean, notes = _stamp_clean(root)

@@ -669,7 +669,7 @@ def heal_env(base: dict, folder: Path, phase: str, attempt: str, *, ids: Path | 
 
 # the train's selection (S, v2.120 I-4): a suite sees it only as the train passes it for
 # that run — never inherited (a nested run, an outer train, a shell that exported it)
-SELECT_ENV = "PROCESS_TEST_SELECT"
+SELECT_ENV = "PROCESS_TEST_SELECT"  # == certificate.SELECT_ENV (the owner); flakes imports certificate lazily
 
 
 def clean_env(env: dict) -> dict:
