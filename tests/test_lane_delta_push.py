@@ -604,7 +604,8 @@ def test_a_held_maintenance_lock_skips_maintenance(tmp_path):
 def test_maintenance_problems_are_warnings_not_the_verdict(tmp_path, monkeypatch, case):
     mod = _lane_mod()
     rroot, _repo_ = _maintainable(tmp_path)
-    shim, log = _logging_shim(tmp_path, repack="sleep 5" if case.startswith("timeout") else "",
+    pidfile = tmp_path / "repack.pid"
+    shim, log = _logging_shim(tmp_path, repack=f"echo $$ > {pidfile}; sleep 5" if case.startswith("timeout") else "",
                               version="2.31.0" if case == "old-git" else "")
     monkeypatch.setenv("PATH", f"{shim}{os.pathsep}{os.environ['PATH']}")
     evicted = []
@@ -630,9 +631,10 @@ def test_maintenance_problems_are_warnings_not_the_verdict(tmp_path, monkeypatch
         assert mod._host_maintain(rroot, "full", None, None) is None
         assert not log.exists()
     assert len(evicted) == 1
-    if case.startswith("timeout"):
-        out = subprocess.run(["pgrep", "-f", "sleep 5"], capture_output=True, text=True).stdout
-        assert not out.strip() or all(not Path(f"/proc/{p}/cwd").exists() for p in out.split())
+    if case.startswith("timeout"):  # the repack's whole session is gone (its shell and the sleep)
+        sid = pidfile.read_text().strip()
+        out = subprocess.run(["pgrep", "-s", sid], capture_output=True, text=True).stdout
+        assert not out.strip(), out
 
 
 def test_a_failing_repack_on_the_host_warns_and_measures(tmp_path):
