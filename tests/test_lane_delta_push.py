@@ -3,6 +3,7 @@ clone and lane (`refs/lane-keep/`), self-healing after a damaged host repo, evic
 last use, a bounded geometric repack, and doctor's host-repo lines. Against the fake
 host of `test_lane_remote` (`fixtures/fakessh.py`); no real host is contacted."""
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -205,9 +206,13 @@ def test_cleanup_prune_and_owed_cleanup_never_touch_kept_refs(tmp_path):
                             "refs/lane-keep/0123456789ab/full/head"], left
 
 
-def test_concurrent_callers_both_measured_and_kept_head_is_one_of_theirs(tmp_path):
-    rig = Rig(tmp_path)
+@pytest.mark.parametrize("slots", [1, 2])
+def test_concurrent_callers_both_measured_and_kept_head_is_one_of_theirs(tmp_path, slots):
+    """Two worktrees of one clone (one pair), distinct heads and distinct bases: with
+    `slots: 2` both `_host_keep` calls race on the host; each kept ref is one of theirs."""
+    rig = Rig(tmp_path, lane={"slots": slots})
     first = _head(rig.proj)
+    base_a = _git(rig.proj, "rev-parse", "origin/main").stdout.strip()
     wt = tmp_path / "wt"
     _git(rig.proj, "worktree", "add", "-q", "-b", "other", str(wt))
     (wt / "w.txt").write_text("w\n")
@@ -216,6 +221,11 @@ def test_concurrent_callers_both_measured_and_kept_head_is_one_of_theirs(tmp_pat
     second = _head(wt)
     a = subprocess.Popen(rig.lane_argv(*_py("import time; time.sleep(2)")), cwd=rig.proj, env=rig.env(),
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + 60
+    while not [r for r in rig.lane_refs() if r.endswith("/base")]:  # a pushed its base: move origin
+        assert time.monotonic() < deadline and a.poll() is None, "run a never pushed"
+        time.sleep(0.05)
+    _git(rig.proj, "update-ref", "refs/remotes/origin/main", second)  # worktrees share it: b's base
     b = subprocess.Popen([sys.executable, str(wt / "scripts/process/lane.py"), "run", "--lane", "full", "--",
                           "true"], cwd=wt, env=rig.env(PROCESS_LANE_DIR=str(tmp_path / "lanes-b")),
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -224,7 +234,9 @@ def test_concurrent_callers_both_measured_and_kept_head_is_one_of_theirs(tmp_pat
     assert a.returncode == 0, err_a
     assert b.returncode == 0, err_b
     heads = [v for r, v in _keep(rig).items() if r.endswith("/full/head")]
+    bases = [v for r, v in _keep(rig).items() if r.endswith("/full/base")]
     assert len(heads) == 1 and heads[0] in (first, second), _keep(rig)
+    assert len(bases) == 1 and bases[0] in (base_a, second), _keep(rig)
 
 
 def test_a_locked_kept_ref_never_changes_the_verdict(tmp_path):
@@ -338,6 +350,37 @@ def _base_damaged(tmp_path, what: str):
     return rig
 
 
+def test_a_rejected_push_heals_under_a_german_locale(tmp_path):
+    """The push runs in the C locale: the rejection markers and the `lost at push` text
+    are git's English, whatever the caller's locale (Neon F5)."""
+    if "de_DE.utf8" not in subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout:
+        pytest.skip("no de_DE locale on this machine")
+    rig = _damaged(tmp_path, "commit")
+    r = rig.run("true", LC_ALL="de_DE.UTF-8", LANGUAGE="de", LANG="de_DE.UTF-8")
+    assert r.returncode == 75 and "lost at push" in r.stderr and "failed to push" in r.stderr, r.stderr
+    assert _keep(rig) == {}
+
+
+def test_a_push_failure_without_a_rejection_keeps_the_kept_refs(tmp_path):
+    """Decision 3: only an answer of the host's receive-pack drops; a link that fails
+    (ssh exit 255) proves nothing about the host repo."""
+    rig = Rig(tmp_path)
+    assert rig.run("true").returncode == 0
+    kept = _keep(rig)
+    assert kept
+    ssh = tmp_path / "ssh-no-push"
+    ssh.write_text(f"#!/bin/sh\ncase \"$*\" in *git-receive-pack*) echo 'Connection closed' >&2; exit 255;; esac\n"
+                   f"exec {sys.executable} {Path(__file__).parent / 'fixtures/fakessh.py'} \"$@\"\n")
+    ssh.chmod(0o755)
+    _change(rig)
+    seen = len(rig.calls())
+    r = rig.run("true", PROCESS_LANE_SSH=str(ssh))
+    assert r.returncode == 75 and "lost at push" in r.stderr, r.stderr
+    assert _keep(rig) == kept
+    log = rig.calls()[seen:]
+    assert not [c for c in log if "update-ref -d" in (c.get("command") or "")], log
+
+
 @pytest.mark.parametrize("what", ["blob", "history"])
 def test_a_lost_object_outside_the_head_tree_heals(tmp_path, what):
     rig = _base_damaged(tmp_path, what)
@@ -347,6 +390,43 @@ def test_a_lost_object_outside_the_head_tree_heals(tmp_path, what):
     r = rig.run("sh", "-c", "git show origin/main:old.txt")
     assert r.returncode == 0 and "old" in r.stdout, r.stderr
     assert [x for x in _keep(rig) if x.endswith("/base")]
+
+
+def test_completeness_fails_on_a_dangling_base_ref_and_a_foreign_id(tmp_path):
+    mod = _lane_mod()
+    repo = _bare(tmp_path)
+    sha = Src(tmp_path, repo).pack(1)
+    rid = "0123456789ab-20260101000000-1"
+    _git(repo, "update-ref", f"refs/lane/{rid}/head", sha)
+    assert mod._host_complete(repo, rid) is None  # no base pushed: skipped
+    _git(repo, "update-ref", f"refs/lane/{rid}/base", sha)
+    assert mod._host_complete(repo, rid) is None
+    (repo / f"refs/lane/{rid}/base").write_text("1" * 40 + "\n")  # the ref is there, its commit is not
+    assert "base" in mod._host_complete(repo, rid)
+    for bad in ("../x", "keep", None):
+        assert mod._host_complete(repo, bad)
+
+
+def test_the_script_drop_clears_a_stale_lock_and_this_runs_refs(tmp_path):
+    mod = _lane_mod()
+    rroot = tmp_path / "root"
+    rroot.mkdir()
+    repo = rroot / "repo.git"
+    _git(tmp_path, "init", "-q", "--bare", str(repo))
+    sha = Src(tmp_path, repo).pack(1)
+    rid, other = "0123456789ab-20260101000000-1", "0123456789ab-20260101000000-2"
+    keep = [f"refs/lane-keep/{c}/full/head" for c in ("aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc")]
+    for ref in [*keep, f"refs/lane/{rid}/head", f"refs/lane/{other}/head"]:
+        _git(repo, "update-ref", ref, sha)
+    fresh, stale = repo / (keep[0] + ".lock"), repo / (keep[2] + ".lock")
+    fresh.write_text("")
+    stale.write_text("")
+    os.utime(stale, (time.time() - 25 * 3600, time.time() - 25 * 3600))
+    r = subprocess.run(["sh", "-c", mod._keep_drop_sh(str(rroot), rid)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    left = sorted(_git(repo, "for-each-ref", "--format=%(refname)").stdout.split())
+    assert left == sorted(["refs/heads/k1", keep[0], f"refs/lane/{other}/head"]), left
+    assert fresh.exists() and not stale.exists()
 
 
 def test_the_drop_survives_a_locked_ref_of_another_pair(tmp_path):
@@ -569,6 +649,7 @@ def test_duplicate_full_packs_are_left_for_the_host_step(tmp_path, monkeypatch):
     before = _packs(repo)
     assert len(before) == 2
     monkeypatch.setattr(mod, "MAINTAIN_ROLL_MAX_BYTES", 100)
+    assert mod._repack_plan(mod._pack_inventory(repo)["packs"], 0, 0) == "size"
     assert mod._host_maintain(rroot, "full", None, None) is None
     assert _packs(repo) == before
 
@@ -664,10 +745,16 @@ def test_maintenance_problems_are_warnings_not_the_verdict(tmp_path, monkeypatch
         assert mod._host_maintain(rroot, "full", None, None) is None
         assert not log.exists()
     assert len(evicted) == 1
-    if case.startswith("timeout"):  # the repack's whole session is gone (its shell and the sleep)
+    if case.startswith("timeout"):  # the repack's whole session is dead (a zombie is: Z/X)
         sid = pidfile.read_text().strip()
-        out = subprocess.run(["pgrep", "-s", sid], capture_output=True, text=True).stdout
-        assert not out.strip(), out
+        deadline = time.monotonic() + 2.0
+        while True:
+            out = subprocess.run(["ps", "-o", "pid=,stat=", "-s", sid], capture_output=True, text=True).stdout
+            alive = [ln for ln in out.splitlines() if ln.split()[1][0] not in "ZX"]
+            if not alive or time.monotonic() > deadline:
+                break
+            time.sleep(0.1)
+        assert not alive, out
 
 
 def test_a_failing_repack_on_the_host_warns_and_measures(tmp_path):
@@ -682,12 +769,16 @@ def test_a_failing_repack_on_the_host_warns_and_measures(tmp_path):
 
 
 def test_timing_has_the_maintain_phase(tmp_path):
-    rig = Rig(tmp_path)
-    r = rig.run("true")
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    argv = rig.lane_argv("true")
+    argv[argv.index("--"):argv.index("--")] = ["--out", "out/run"]
+    r = subprocess.run(argv, cwd=rig.proj, env=rig.env(), capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stderr
     line = next(x for x in r.stderr.splitlines() if x.startswith("lane: timing "))
     fields = dict(w.split("=", 1) for w in line.split()[2:])
     assert float(fields["maintain"]) >= 0
+    meta = json.loads((rig.proj / "out/run/.lane.json").read_text())
+    assert meta["timing"]["maintain"] >= 0, meta
 
 
 def test_busy_window_defer_does_no_maintenance(tmp_path):
@@ -763,6 +854,38 @@ def test_doctor_hint_follows_the_plan(tmp_path, monkeypatch, capsys):
     _git(_repo(rig), "repack", "-d", "-q", "--geometric=2")
     rc, out = _doctor_inproc(rig, monkeypatch, capsys, mod)
     assert "needs one compaction" not in out, out
+
+
+def test_doctor_gives_no_hint_on_a_geometric_progression(tmp_path, monkeypatch, capsys):
+    """Plan D2, scaled 1003/433/123: git rolls nothing, so doctor names no step."""
+    mod = _lane_mod("lane_doctor_geo_t")
+    rig = Rig(tmp_path)
+    _git(_repo(rig), "config", "receive.unpackLimit", "1")
+    src = Src(tmp_path, _repo(rig))
+    for files in (100, 41, 10):
+        src.pack(files)
+    assert len(_packs(_repo(rig))) == 3
+    monkeypatch.setattr(mod, "MAINTAIN_ROLL_MAX_BYTES", 100)
+    rc, out = _doctor_inproc(rig, monkeypatch, capsys, mod)
+    assert "· host repo: 3 pack(s)" in out and "needs one compaction" not in out, out
+
+
+@pytest.mark.parametrize("out", [
+    '{"inventory": {"packs": [], "apart": []}, "loose": 0, "loose_bytes": 0, "pairs": [], "backoff_age": null}\n'
+    "Warning: Permanently added 'h' to the list of known hosts.",
+    '{"inventory": {"packs": [["p", "x", 1]], "apart": []}, "loose": 0, "loose_bytes": 0, "pairs": [], '
+    '"backoff_age": null}',
+    '{"inventory": {}, "loose": 0}',
+    '{"loose": "3"}',
+    "[1, 2]",
+    "not json",
+    "",
+])
+def test_doctor_repo_lines_never_raise(out):
+    mod = _lane_mod()
+    lines = mod._repo_lines(0, out, "/r/repo.git", "git version 2.47.3")
+    assert lines and all(x.startswith("· host repo") for x in lines), lines
+    assert ("0 pack(s)" in lines[0]) == out.startswith('{"inventory": {"packs": [], ')
 
 
 def test_doctor_hint_without_geometric_names_gc(tmp_path, monkeypatch, capsys):

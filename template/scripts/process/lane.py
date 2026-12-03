@@ -1641,7 +1641,9 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
               "owed": _owed_to_send(root, lane, spec)}
     url = f"{host}:{rroot}/repo.git"
     refs = [f"{sha}:refs/lane/{run_id}/head"] + ([f"{base[1]}:refs/lane/{run_id}/base"] if base else [])
-    push_env = {**os.environ, "GIT_SSH_COMMAND": os.environ.get(SSH_ENV) or DEFAULT_SSH}
+    # the C locale: the rejection markers `_remote_rejected` reads are git's English text
+    push_env = {**{k: v for k, v in os.environ.items() if k != "LANGUAGE"},
+                "GIT_SSH_COMMAND": os.environ.get(SSH_ENV) or DEFAULT_SSH, "LC_ALL": "C"}
     push_timeout = PUSH_TIMEOUT_S
     if wait > 0:  # one deadline (R2 #8); an explicit --wait 0 is try-once and keeps the fixed cap
         rem = deadline - time.monotonic()
@@ -1663,14 +1665,15 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
     except (OSError, subprocess.TimeoutExpired) as exc:
         push_problem, pushed_err = str(exc), ""
     _TIMING["push"] = round(time.monotonic() - started, 1)
-    if push_problem and _remote_rejected(pushed_err):
-        # the host answered and refused (a lost commit behind a kept ref: `missing
-        # necessary objects`): drop the kept refs there, so the next push is full (r2 refute 2)
-        _push_drop(host, rroot, run_id, _left(run_deadline))
     if push_problem:
         left = _left(run_deadline)
         if left is not None and left <= 0:
             return _remote_abort(lane, host, "deadline: push", settings)
+        if _remote_rejected(pushed_err):
+            # the host answered and refused (a lost commit behind a kept ref: `missing
+            # necessary objects`): drop the kept refs there, so the next push is full (r2
+            # refute 2); the verdict stays `lost at push`, whatever the drop costs
+            _push_drop(host, rroot, run_id, left)
         return _remote_abort(lane, host, f"lost at push: {push_problem}", settings)
     remaining = max(0.0, deadline - time.monotonic())
     if wait > 0 and remaining <= 0:
@@ -2227,14 +2230,20 @@ def _host_complete(repo: Path, run_id: str) -> str | None:
     refute). `_measure` sees only HEAD's tree; a lost object of the base, of the merge
     base or of an older history commit is advertised by the kept refs and never sent
     again. Checks: every object of head, base and merge base, and the commit walk of
-    head and base. Blobs of older intermediate states are not covered (residual R13)."""
+    head and base. Blobs of older intermediate states are not covered (residual R13).
+    Only a base ref that does not exist is skipped; one that names no commit fails."""
+    if not (isinstance(run_id, str) and _RUN_ID.fullmatch(run_id)):
+        return "not a run id"
     tips = []
     for part in ("head", "base"):
-        rc, oid = _hgit(repo, "rev-parse", "--verify", "--quiet", f"refs/lane/{run_id}/{part}^{{commit}}")
+        ref = f"refs/lane/{run_id}/{part}"
+        rc, oid = _hgit(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
         if rc == 0 and _OID.fullmatch(oid):
             tips.append(oid)
-        elif part == "head":
-            return "no head ref"
+            continue
+        if part == "base" and _hgit(repo, "show-ref", "--verify", "--quiet", ref)[0] == 1:
+            continue  # no base pushed (no origin/<default>)
+        return f"the {part} ref names no commit here"
     if len(tips) == 2:
         rc, mb = _hgit(repo, "merge-base", *tips)
         if rc == 0 and _OID.fullmatch(mb):
@@ -2274,10 +2283,13 @@ def _keep_drop_all(repo: Path) -> None:
 def _keep_drop_sh(rroot: str, run_id: str) -> str:
     """The same drop as shell, for the ssh script and the caller: every kept ref and this
     run's own refs (no report, so no caller clean-up), the repo by its absolute path."""
-    repo = shlex.quote(rroot.rstrip("/") + "/repo.git")
-    return (f"git -C {repo} for-each-ref '--format=%(refname) %(objectname)' {KEEP_NS} refs/lane/{run_id}/ "
-            f"</dev/null 2>/dev/null | while read -r r o; do git -C {repo} update-ref -d \"$r\" \"$o\" "
-            f"</dev/null >/dev/null 2>&1 || true; done")
+    q = shlex.quote
+    repo = rroot.rstrip("/") + "/repo.git"
+    return (f"find {q(repo + '/' + KEEP_NS)} -name '*.lock' -mmin +{int(PRUNE_AGE_S // 60)} -type f "
+            f"-exec rm -f {{}} + </dev/null >/dev/null 2>&1; "  # a crash's lock older than a day
+            f"git -C {q(repo)} for-each-ref '--format=%(refname) %(objectname)' {q(KEEP_NS)} "
+            f"{q(f'refs/lane/{run_id}/')} </dev/null 2>/dev/null | while read -r r o; do "
+            f"git -C {q(repo)} update-ref -d \"$r\" \"$o\" </dev/null >/dev/null 2>&1 || true; done")
 
 
 def _keep_evict(repo: Path, keep_dir: Path, protect: str | None) -> None:
@@ -2976,7 +2988,7 @@ def g(*a):
     return p.stdout
 loose = dict(ln.split(": ", 1) for ln in g("count-objects", "-v").splitlines() if ": " in ln)
 pairs = sorted({x[len("refs/lane-keep/"):].rpartition("/")[0]
-                for x in g("for-each-ref", "--format=%(refname)", "refs/lane-keep/").split()})
+                for x in g("for-each-ref", "--format=%(refname)", "refs/lane-keep/").split()} - {""})
 try:
     age = time.time() - os.stat(os.path.join(r, "repo.maintain.backoff")).st_mtime
 except OSError:
@@ -2999,16 +3011,34 @@ def _size(n: int) -> str:
     return f"{n:.1f} GiB"
 
 
+def _peek_ok(peek) -> bool:
+    """The peek's JSON has the shape doctor reads (never a KeyError or TypeError)."""
+    def num(v):
+        return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+    def entries(v):
+        return isinstance(v, list) and all(isinstance(e, list) and len(e) == 3 and isinstance(e[0], str)
+                                           and num(e[1]) and num(e[2]) for e in v)
+    if not isinstance(peek, dict) or not num(peek.get("loose")) or not num(peek.get("loose_bytes")):
+        return False
+    if not isinstance(peek.get("pairs"), list) or not isinstance(peek.get("backoff_age"), (int, float, type(None))):
+        return False
+    inv = peek.get("inventory", False)
+    return inv is None or (isinstance(inv, dict) and entries(inv.get("packs")) and entries(inv.get("apart")))
+
+
 def _repo_lines(peek_rc: int, peek_out: str, repo: str, git_out: str | None) -> list[str]:
     """Doctor's host-repo lines, all `·` (none is a measurement problem)."""
-    try:
-        peek = json.loads(peek_out.splitlines()[-1]) if peek_rc == 0 else None
-    except (ValueError, IndexError):
-        peek = None
-    if not isinstance(peek, dict):
+    peek = None
+    for ln in reversed(peek_out.splitlines() if peek_rc == 0 else []):  # ssh may add stderr lines after it
+        if ln.startswith("{"):
+            with contextlib.suppress(ValueError):
+                peek = json.loads(ln)
+            break
+    if not _peek_ok(peek):
         return [f"· host repo: not readable ({peek_out[-200:].strip() or f'exit {peek_rc}'})"]
-    inv = peek.get("inventory")
-    if not isinstance(inv, dict):
+    inv = peek["inventory"]
+    if inv is None:
         return ["· host repo: not readable (a pack without its index, or an index git did not write)"]
     packs = [*inv["packs"], *inv["apart"]]
     lines = [f"· host repo: {len(packs)} pack(s), {_size(sum(p[2] for p in packs))}, {peek['loose']} loose, "
