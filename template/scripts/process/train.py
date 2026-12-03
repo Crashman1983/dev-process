@@ -2495,6 +2495,89 @@ def _on_base(node_id: str, rootdir: str, board: dict[str, str], base: dict[str, 
     return False if _defines(new, name) and not _defines(old, name) else "unknown"
 
 
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+# a removed test definition in a candidate's diff: a rename or a move (refute r3-1)
+_REMOVED_TEST = re.compile(r"^-[ \t]*(?:async[ \t]+)?def[ \t]+test\w*[ \t]*\(", re.MULTILINE)
+
+
+def _resolve_id(wt: Path, rootkey, node_id: str) -> tuple[str, str] | None:
+    """#378 rule 1: `(path in the tree, function name)` of a red id, the path from its
+    pytest session's rootdir (the sidecar's `key[0]`): an absolute path, or a remote lane's
+    tagged `["clone", "", rel]`. None — unknown — for a class or parameter id, a name that
+    is no identifier, a path that leaves the tree, or a file the combined tree lacks or that
+    does not define the name there."""
+    part, sep, name = node_id.partition("::")
+    if not sep or not part or "::" in name or not _IDENT.match(name):
+        return None
+    if isinstance(rootkey, list):
+        if len(rootkey) != 3 or rootkey[:2] != ["clone", ""] or not isinstance(rootkey[2], str):
+            return None
+        rootdir = rootkey[2]
+    elif isinstance(rootkey, str) and os.path.isabs(rootkey):
+        rootdir = os.path.relpath(os.path.realpath(rootkey), os.path.realpath(wt)).replace(os.sep, "/")
+    else:
+        return None
+    rel = posixpath.normpath(posixpath.join(rootdir, part))
+    if rel.startswith(("/", "../")) or rel in ("..", "."):
+        return None
+    raw = _git_bytes(wt, "cat-file", "blob", f"HEAD:{rel}")
+    if raw is None or not _defines(raw.decode("utf-8", "replace"), name):
+        return None
+    return rel, name
+
+
+def _attribute_new(root: Path, base: str, wt: Path, aboard: list[str], shas: dict[str, str],
+                   plan, ids: list[str]) -> tuple[str | None, str]:
+    """#378 rule 1 (v2.120): the passenger that adds every red test, or None and why not.
+    A red id is new when its function is defined nowhere on the base (`git grep` exit 1;
+    any other exit is unknown), and exactly one candidate's tip defines it in the id's
+    file. Off for stacked candidates (and when git cannot tell), and for a candidate whose
+    diff removes a test definition (a rename reads as new, refute r3-1). A red main cannot
+    be red on a test main does not have: no probe, no base check."""
+    if not ids:
+        return None, "no red ids"
+    where: list[tuple[str, str]] = []
+    for tid in ids:
+        n = next((i for i, k in enumerate(plan.keep) if k and tid in k), None)
+        key = (plan.first[n].get("key") or [None]) if n is not None else [None]
+        hit = _resolve_id(wt, key[0] if key else None, tid)
+        if hit is None:
+            return None, f"{tid}: file or function unknown"
+        where.append(hit)
+    for name in sorted({n for _p, n in where}):
+        r = _git(root, "grep", "-q", "-E", f"def[[:space:]]+{name}[[:space:]]*\\(", base)
+        if r.returncode == 0:
+            return None, f"{name} is defined on the base"
+        if r.returncode != 1:
+            return None, f"git grep for {name} failed ({r.returncode})"
+    tips = {b: shas.get(b, b) for b in aboard}
+    owner: str | None = None
+    for path, name in where:
+        have = []
+        for b, tip in tips.items():
+            raw = _git_bytes(root, "cat-file", "blob", f"{tip}:{path}")
+            if raw is not None and _defines(raw.decode("utf-8", "replace"), name):
+                have.append(b)
+        if len(have) != 1 or (owner is not None and have[0] != owner):
+            return None, f"{path}::{name} is defined by {len(have)} candidate(s) or by another than the rest"
+        owner = have[0]
+    for a in tips:
+        for b in tips:
+            if a == b:
+                continue
+            rc = _git(root, "merge-base", "--is-ancestor", tips[a], tips[b]).returncode
+            if rc == 0:
+                return None, f"{b} contains {a} (stacked)"
+            if rc != 1:
+                return None, f"git cannot tell whether {b} contains {a} ({rc})"
+    diff = _git(root, "diff", "--no-renames", "-U0", f"{base}...{tips[owner]}")
+    if diff.returncode != 0:
+        return None, f"the diff of {owner} cannot be read"
+    if _REMOVED_TEST.search(diff.stdout):
+        return None, f"{owner} removes or renames a test"
+    return owner, ", ".join(f"{p}::{n}" for p, n in where)
+
+
 def red_tests(wt: Path, base: str, entries: list[dict], cache: dict) -> dict:
     """The red tests of the suite-red run just finished in `wt`: its red stages (from the
     markers; without a `stages` file the stage `suite`), and per `red_ids` entry the ids
@@ -2863,7 +2946,8 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
         red_ids: list[dict] | None = None, preboard: str | None = None,
         preboard_timeout: float | None = None,
         suite_timeout: float | None = None, deploy_timeout: float | None = None,
-        test_workers: int | None = None, timeout_signatures: list[str] | None = None) -> int:
+        test_workers: int | None = None, timeout_signatures: list[str] | None = None,
+        config_check: bool = False, cfg_sha: str | None = None) -> int:
     local = local_integration(root)
     if local is None:
         print("train: no local main/master branch", file=sys.stderr)
@@ -2891,6 +2975,23 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
     if not p["ready"] and not force:
         _stay(root, f"train: holding — {p['why']} (--force departs now; planning took {planned:.1f} s)", behind)
         return 0
+    if config_check:
+        # #506: before the departure line, the dry-run exit and the lock — nothing boards
+        base_sha = p.get("base_sha") or p["base"]
+        ours = cfg_sha or "HEAD"
+        keys, note = _config_drift(root, ours, base_sha)
+        if keys:
+            print(f"train: the train checkout's testing config differs from {p['base']}'s "
+                  f"({', '.join(keys)}) — {_drift_reason(keys)}; fast-forward the checkout "
+                  f"(`git merge --ff-only {p['base']}`) or push its commits first; nothing boarded",
+                  file=sys.stderr)
+            return 2
+        if note:
+            print(f"train: {note}", file=sys.stderr)
+        lag = _out(root, "rev-list", "--count", f"{ours}..{base_sha}") or "0"
+        if lag.isdigit() and int(lag) > 0:
+            print(f"train: the train checkout is {lag} commit(s) behind {p['base']}: its Makefile, "
+                  "`--retry` and `--deploy` are older than the tree it merges", file=sys.stderr)
     stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M")
     logfile = _train_dir(root) / f"{stamp}.log"
     print(f"train {stamp}: departing with {', '.join(aboard)} ({p['why']})")
@@ -2923,6 +3024,13 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
         print(f"train: {busy} — another train run is active; exiting 75 without touching worktrees",
               file=sys.stderr)
         return 75
+    if config_check and cfg_sha and _out(root, "rev-parse", "HEAD") != cfg_sha:
+        # refute r2-1: the config compared is the one loaded; a checkout that moved since
+        # (another train's fast-forward) runs again with its new config
+        train_lock.__exit__(None, None, None)
+        print("train: the checkout moved while the train planned (another train or a fast-forward) — "
+              "run it again; nothing boarded", file=sys.stderr)
+        return 2
     prev_sigterm = None
     in_main_thread = threading.current_thread() is threading.main_thread()
     if in_main_thread and hasattr(signal, "SIGTERM"):
@@ -2943,7 +3051,8 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
                         outcome=outcome, stages=stages, merge_scope=merge_scope, measure=measure,
                         red_ids=red_ids, preboard=preboard, preboard_timeout=preboard_timeout,
                         suite_timeout=eff_suite_timeout, deploy_timeout=eff_deploy_timeout,
-                        test_workers=test_workers, timeout_signatures=timeout_signatures)
+                        test_workers=test_workers, timeout_signatures=timeout_signatures,
+                        config_sha=cfg_sha if config_check else None)
         # a result the batch names itself (preboard: nobody left to build) stands
         result = outcome.get("result") or ("green" if rc == 0 else "red")
         return rc
@@ -3016,7 +3125,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                measure: dict | None = None, red_ids: list[dict] | None = None,
                preboard: str | None = None, preboard_timeout: float | None = None,
                suite_timeout: float | None = None, deploy_timeout: float | None = None,
-               test_workers: int | None = None, timeout_signatures: list[str] | None = None) -> int:
+               test_workers: int | None = None, timeout_signatures: list[str] | None = None,
+               config_sha: str | None = None) -> int:
     def log(line: str) -> None:
         _append_log(logfile, line)
 
@@ -3274,10 +3384,11 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                            before_suffix=suite_heal[wt]["suffix"], **_ctx_fields(wt))
         return state
 
-    def _heal_units(wt: Path, plan) -> tuple[str, str, bool]:
+    def _heal_units(wt: Path, plan) -> tuple[str, str, bool, list]:
         """`how == "unit"` (#490, REPLAN v2): the suite once more on the same tree, each
         first-run pytest session narrowed to its failed ids (`plan`, `flakes.plan_narrow`),
-        everything else whole. `("green" | "red" | "aborted", abort reason, failed again)`;
+        everything else whole. `("green" | "red" | "aborted", abort reason, failed again,
+        the re-run's sidecars)`;
         green only on the tool's proof (`flakes.rerun_proves`), the tree unchanged, every
         stage freshly green and each remote unit bound to its first run (A7) — then
         certified with `retried` and the ledger written. A rejection puts the first
@@ -3291,11 +3402,11 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             ids = flakes.write_ids(folder, plan)
         except OSError as exc:
             log(f"narrowed re-run: the ids file cannot be written ({exc}) — red")
-            return "red", "", False
+            return "red", "", False, []
         if not saved or not certificate.clear_run(wt, keep=folder.name):
             flakes.restore_markers(wt, folder / "markers", folder.name)
             log("narrowed re-run: the first run's markers cannot be set aside — red")
-            return "red", "", False
+            return "red", "", False, []
         suffix1 = certificate.lane_suffix(wt)
         keep: list[str] = []
         start = time.time()
@@ -3303,13 +3414,14 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                       flakes.heal_env(dict(os.environ), folder, "rerun", attempt, ids=ids), keep)
         if state == "aborted":
             flakes.restore_markers(wt, folder / "markers", folder.name)
-            return "aborted", last_abort, False
+            return "aborted", last_abort, False, []
         if state == "red":
             # classified before any restore: the re-run's own markers (round 2, F1)
             heal_v = _load_after_red("retry_unit", quiet=load_ctx is not None)
         rejected = None if state == "green" else f"the re-run is {state}"
         again = False
         sidecars, why = flakes.read_sidecars(folder / "rerun", attempt, start)
+        proof_sidecars = [] if why else list(sidecars or [])
         if why:
             rejected = rejected or why
         else:
@@ -3337,7 +3449,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         if rejected:
             flakes.restore_markers(wt, folder / "markers", folder.name)
             log(f"narrowed re-run: red — {rejected}")
-            return "red", "", again
+            return "red", "", again, proof_sidecars
         tree = certificate.evidence_tree(wt)
         if not flakes.record(root, [{"event": "healed", "id": tid, "unit": plan.unit_of.get(tid), "tree": tree,
                                      "run": "train", "narrowed": True,
@@ -3346,7 +3458,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                                     for tid in plan.retried]):
             flakes.restore_markers(wt, folder / "markers", folder.name)
             log("narrowed re-run: green, but the flake ledger cannot be written — red")
-            return "red", "", False
+            return "red", "", False, []
         _collect_stage_times(wt, stages, stage_seen, log)
         for tid in plan.retried:
             if load_ctx is not None:  # after a load wait: the load, never FLAKY (m3)
@@ -3359,7 +3471,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         _certify_merge(wt, suite, suite_before.get(wt), certificate_env or [], log, merge_scope,
                        retried=list(plan.retried), first_log=first_log, first_log_error=log_error,
                        before_suffix=heal["suffix"], **loaded)
-        return "green", "", False
+        return "green", "", False, []
 
     # what boarding judged (#391): every run builds the SHAs on the base's SHA, so a
     # commit or a fetch after it changes no tree of this train. Without them (a caller
@@ -3499,6 +3611,28 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             return "green"
         return full_suite(wt, key, kind)
 
+    drift_said = False
+
+    def _note_passenger_drift(wt: Path) -> None:
+        """#506 case (b), LQ7: a passenger changes the train keys — no stale checkout, so
+        no refusal; one note per train, when both sides parse."""
+        nonlocal drift_said
+        drift_said = True
+        import testing_config  # noqa: PLC0415
+        tree_cfg, ours = testing_config.config_at(wt, "HEAD"), testing_config.config_at(root, config_sha)
+        if tree_cfg is None or ours is None:
+            return
+        keys = [k for k in train_config_keys() if tree_cfg.get(k) != ours.get(k)
+                and not (k == "merge_suite" and suite == tree_cfg.get(k))]
+        if not keys:
+            return
+        hint = (f"; to run its suite here: --suite '{tree_cfg.get('merge_suite')}' --suite-differs-ok"
+                if "merge_suite" in keys else "")
+        line = (f"a passenger changes the testing config ({', '.join(keys)}) — the push runs the "
+                f"tree's suite again{hint}")
+        log(line)
+        print(f"train: {line}", file=sys.stderr)
+
     def attempt(subset: list[str], *, memo: bool = True, fresh: bool = False,
                 kind: str, fresh_tree: bool = False) -> tuple[str, list[str], str]:
         """One build and judge of `subset` — the state as `judge` reads it, "aborted"
@@ -3510,6 +3644,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 root, base, subset, stamp, log, shas=shas,
                 **({"fresh_tree": True} if fresh_tree else {}))
             last_wt = wt
+            if kind == "first" and merged and config_sha and not drift_said:
+                _note_passenger_drift(wt)
             for d in dropped:
                 if d not in conflicted:
                     conflicted.append(d)
@@ -3723,6 +3859,28 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         retried = False  # a new combination earns its own flake re-run
         return True
 
+    def _new_test_offender(state: str, ran: str | None, again: bool, heal, rerun: list
+                           ) -> tuple[str, list[str]] | None:
+        """Rule 1's preconditions (plan Z, Decisions #378), then `_attribute_new`."""
+        if state != "red" or ran != "unit" or not again or heal is None or last_wt is None:
+            return None
+        if heal_v is not None and heal_v.load:
+            return None  # a load red of the re-run is no verdict on a test (Neon r2-2)
+        import testing_config  # noqa: PLC0415
+        tree_cfg = testing_config.config_at(last_wt, "HEAD")
+        ours = testing_config.config_at(root, config_sha or "HEAD")
+        if tree_cfg is None or ours is None or tree_cfg.get("red_ids") != ours.get("red_ids"):
+            log("rule 1 off: the tree's red_ids differ from the train's (a passenger changes the opt-in)")
+            return None
+        ids = flakes.red_again(heal, rerun)
+        if not ids:
+            return None
+        owner, why = _attribute_new(root, base, last_wt, aboard, shas, heal, ids)
+        if owner is None:
+            log(f"rule 1: no new-test offender — {why}")
+            return None
+        return owner, ids
+
     def check_base() -> str:
         nonlocal base_state
         if not base_state:
@@ -3765,6 +3923,9 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             # a round: the first run, and each one after a drop
             rounds.append({"red_path": None, "runs": {}})
             load_ctx = hit_ctx = None
+            # what the retry below ran and proved is this round's only (refute r3-3): a round
+            # whose retry is skipped (the abort rule counted it red) reads nothing stale
+            ran, again, heal, rerun = None, False, None, []
             state, merged, branch = run_judged(aboard, kind="first")
             aboard = merged
             if state == "green" or not aboard:
@@ -3846,7 +4007,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                     if quiet:
                         load_ctx = _ctx(first_v, list(heal.retried))
                     with counted("retry_unit"):
-                        state, unit_abort, again = _heal_units(last_wt, heal)
+                        state, unit_abort, again, rerun = _heal_units(last_wt, heal)
                     if state == "aborted":
                         # the repeat rebuilds the tree and runs the whole suite (#490, as `--retry`)
                         last_abort, ran = unit_abort, "full"
@@ -4005,6 +4166,22 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                     if held_during_run():
                         continue
                     break
+            # #378 rule 1 (v2.120): a red test that exactly one passenger adds is that
+            # passenger's — no probe, no base check. Only on the proof of this round's unit
+            # re-run that failed again, not under load, not superseded by a later retry
+            new = _new_test_offender(state, ran, again, heal, rerun)
+            if new is not None:
+                offender, ids = new
+                blamed.append(offender)
+                retried = False
+                searching = ""
+                rounds[-1]["offender"] = {"rule": "new-test", "candidate": offender, "ids": ids}
+                log(f"red with {offender} aboard — it adds the red test(s) {', '.join(ids)}; dropped "
+                    "without a search, rebuilding")
+                print(f"train: red with {offender} aboard — it adds the red test(s); dropping it and rebuilding")
+                aboard = [b for b in aboard if b != offender]
+                _end_round(measure, f"dropped:{offender}")
+                continue
             # before blaming anybody: is the base itself red (a broken main)?
             # Then no candidate is the offender.
             searching = "bisect"
@@ -4045,6 +4222,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                     return _red_base()
             offender = aboard[lo - 1]
             blamed.append(offender)
+            rounds[-1]["offender"] = {"rule": "bisect", "candidate": offender}
             # the rest is a new combination: it earns its own flake re-run (the
             # base does not change — its verdict is kept)
             retried = False
@@ -4453,6 +4631,39 @@ def render_plan(p: dict) -> str:
     return "\n".join(lines)
 
 
+# #506: the keys of the testing config the train's certificates and heal read. The
+# push hook reads the pushed tree's committed file, so a launching checkout whose
+# committed config differs from the base's certifies under evidence the hook never
+# looks up (S's selection keys join where S ships, I-5)
+TRAIN_CONFIG_KEYS = ("merge_suite", "merge_scope", "certificate_env", "red_ids")
+_DRIFT_HOOK = "the push hook reads the tree's, so the merge certificate would not match"
+_DRIFT_WHY = {"red_ids": "the train would heal by a list the tree no longer has"}
+
+
+def train_config_keys() -> tuple[str, ...]:
+    import testing_config  # noqa: PLC0415
+    extra = tuple(k for k in getattr(testing_config, "SELECTION_KEYS", ()) if k not in TRAIN_CONFIG_KEYS)
+    return TRAIN_CONFIG_KEYS + extra
+
+
+def _config_drift(root: Path, ours: str, theirs: str) -> tuple[list[str], str | None]:
+    """The train keys whose committed values differ between `ours` and `theirs` (each
+    read with `.get`: absent on both is equal), or `([], note)` when a side cannot be
+    read — a broken config may be fixed by a passenger, the hook judges the tree."""
+    import testing_config  # noqa: PLC0415
+    mine, base = testing_config.config_at(root, ours), testing_config.config_at(root, theirs)
+    if mine is None or base is None:
+        side = f"{ours[:12]}'s" if mine is None else f"{theirs[:12]}'s"
+        return [], (f"{side} committed testing config cannot be read — not compared with the "
+                    "train's (#506); the push hook judges the tree's")
+    return [k for k in train_config_keys() if mine.get(k) != base.get(k)], None
+
+
+def _drift_reason(keys: list[str]) -> str:
+    whys = [_DRIFT_WHY.get(k, _DRIFT_HOOK) for k in keys]
+    return "; ".join(dict.fromkeys(whys))
+
+
 def resolve_suite(cli: str | None, merge_suite: str | None, *,
                   differs_ok: bool) -> tuple[str | None, str | None, str | None]:
     """(suite to run, refusal, note to log) for `run --suite`. With `merge_suite`
@@ -4524,6 +4735,8 @@ def main(argv: list[str]) -> int:
         return 0
     import testing_config  # noqa: PLC0415
 
+    # #506, refute r2-1: the commit whose config the train loads — compared, not a later HEAD
+    cfg_sha = _out(root, "rev-parse", "HEAD")
     try:
         cfg = testing_config.load(root)
     except testing_config.ConfigError as exc:
@@ -4559,7 +4772,8 @@ def main(argv: list[str]) -> int:
                preboard=preboard if preboard.strip() else None,
                preboard_timeout=cfg["preboard_timeout"] if cfg else testing_config.DEFAULT_PREBOARD_TIMEOUT,
                suite_timeout=cfg.get("merge_suite_timeout") if cfg else None,
-               deploy_timeout=cfg.get("deploy_timeout") if cfg else None)
+               deploy_timeout=cfg.get("deploy_timeout") if cfg else None,
+               config_check=True, cfg_sha=cfg_sha or None)
 
 
 if __name__ == "__main__":

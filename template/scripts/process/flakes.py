@@ -953,6 +953,31 @@ def rerun_proves(plan: NarrowPlan, again: list) -> tuple[str | None, bool]:
     return None, False
 
 
+def red_again(plan: NarrowPlan, again: list) -> list[str]:
+    """#378 rule 1 (v2.120): the retried ids that failed again in the narrowed re-run —
+    the round's confirmed red. Counted only from a session at a first-run place with that
+    place's key and stage, `known`, and exactly the asked selection; a failure anywhere
+    else (another command, a whole session, an id not asked, a session that did not end)
+    gives `[]`: `rerun_proves` says "failed again" before it checks any of that."""
+    ids: set[str] = set()
+    for n, rec in enumerate(again):
+        if rec is None:
+            return []
+        failed = rec.get("failed") or []
+        if not failed:
+            continue
+        if n >= len(plan.first):
+            return []
+        place, want = plan.first[n], plan.keep[n]
+        if want is None or rec.get("key") != place.get("key") or rec.get("stage") != place.get("stage") \
+                or not rec.get("known") or rec.get("select") != want:
+            return []
+        if any(i not in want for i in failed):
+            return []
+        ids.update(i for i in failed if i in plan.retried)
+    return sorted(ids)
+
+
 def save_markers(root: Path, dest: Path) -> bool:
     """The first run's `stages` and `*.time`, kept to put back after a rejection."""
     import certificate  # noqa: PLC0415
