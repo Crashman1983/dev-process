@@ -2539,7 +2539,11 @@ def _attribute_new(root: Path, base: str, wt: Path, aboard: list[str], shas: dic
         return None, "no red ids"
     where: list[tuple[str, str]] = []
     for tid in ids:
-        n = next((i for i, k in enumerate(plan.keep) if k and tid in k), None)
+        sessions = [i for i, k in enumerate(plan.keep) if k and tid in k]
+        if len(sessions) > 1:
+            # two sessions share the relative id: which one failed again is unknown (Neon cr1-7)
+            return None, f"{tid}: in {len(sessions)} pytest sessions"
+        n = sessions[0] if sessions else None
         key = (plan.first[n].get("key") or [None]) if n is not None else [None]
         hit = _resolve_id(wt, key[0] if key else None, tid)
         if hit is None:
@@ -2703,6 +2707,14 @@ def _certify_merge(wt: Path, suite: str, before: str | None, env_names: list[str
     if evidence is None:
         log("suite green, but the scope of the run is unknown — no merge certificate")
         return False, None
+    # the names the hook refuses a certificate under are the tree's as well as the train's:
+    # a passenger that adds one must not see this run certify (refute cr1-2)
+    import testing_config  # noqa: PLC0415
+    tree_cfg = testing_config.config_at(wt, "HEAD")
+    if tree_cfg is None:
+        log("suite green, but the tree's testing config cannot be read — no merge certificate")
+        return False, None
+    env_names = list(dict.fromkeys([*env_names, *(tree_cfg.get("certificate_env") or [])]))
     if sel is not None:
         evidence = sel.certify_evidence(evidence) if sel.evidence is not None else None
         if evidence is None:
@@ -3035,7 +3047,12 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
         print(f"train: {busy} — another train run is active; exiting 75 without touching worktrees",
               file=sys.stderr)
         return 75
-    if config_check and cfg_sha and _out(root, "rev-parse", "HEAD") != cfg_sha:
+    try:
+        moved = config_check and cfg_sha and _out(root, "rev-parse", "HEAD") != cfg_sha
+    except BaseException:
+        train_lock.__exit__(None, None, None)
+        raise
+    if moved:
         # refute r2-1: the config compared is the one loaded; a checkout that moved since
         # (another train's fast-forward) runs again with its new config
         train_lock.__exit__(None, None, None)
@@ -3626,11 +3643,15 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
     def _record_base_red() -> None:
         """I-7b (Neon r3-2): the base check just ran the whole suite — no Selection — and the
         suite, not the gates, was red: main is red there, selection goes off."""
-        if red_in != "suite" or last_suite.get("kind") != "base" or last_suite.get("state") != "red" \
+        # every caller has just judged the base — its first run or the repeat of an abort
+        # (`retry_abort`, refute cr1-1): `judge` empties `last_suite`, a rebound run has `sel`
+        if red_in != "suite" or last_suite.get("state") != "red" \
                 or last_suite.get("sel") is not None or last_suite.get("wt") != last_wt:
             return
-        _record_full(suite_before.get(last_wt), None, "red",
-                     head=_out(root, "rev-parse", f"{base}^{{commit}}") or None)
+        # a red verdict needs no clean tree, only a certificate does (refute cr1-1)
+        _record_full(certificate.evidence_tree(last_wt), certificate.run_evidence(last_wt, suite, merge_scope),
+                     "red", head=_out(root, "rev-parse", f"{base}^{{commit}}") or None, ref=p["base"],
+                     started=last_suite.get("started"))
 
     def merge_target(wt: Path) -> str | None:
         """Where this tree's merge goes, for the gates (v2.94 C2) — only when the
@@ -3707,7 +3728,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             if key in load_greens:
                 hit_ctx = load_greens[key]  # that green came from a quiet re-run (refute 2, B4)
             return "green"
-        if not fresh:
+        if not fresh and rebound is None:
+            # a rebound base or probe localizes by running, never by a certificate (R14, Neon cr1-4)
             import test_select as _select  # noqa: PLC0415
             ev = _select.merge_certificate_evidence(wt, {"merge_suite": suite, "merge_scope": merge_scope})
             if ev is not None:
@@ -3746,10 +3768,9 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 and not (k == "merge_suite" and suite == tree_cfg.get(k))]
         if not keys:
             return
-        hint = (f"; to run its suite here: --suite '{tree_cfg.get('merge_suite')}' --suite-differs-ok"
-                if "merge_suite" in keys else "")
-        line = (f"a passenger changes the testing config ({', '.join(keys)}) — the push runs the "
-                f"tree's suite again{hint}")
+        hint = (f"; to run its suite here: --suite {shlex.quote(tree_cfg['merge_suite'])} --suite-differs-ok"
+                if "merge_suite" in keys and tree_cfg.get("merge_suite") else "")
+        line = f"a passenger changes the testing config ({', '.join(keys)}) — {_passenger_effect(keys)}{hint}"
         log(line)
         print(f"train: {line}", file=sys.stderr)
 
@@ -4806,7 +4827,19 @@ def render_plan(p: dict) -> str:
 # looks up (S's selection keys join where S ships, I-5)
 TRAIN_CONFIG_KEYS = ("merge_suite", "merge_scope", "certificate_env", "red_ids")
 _DRIFT_HOOK = "the push hook reads the tree's, so the merge certificate would not match"
-_DRIFT_WHY = {"red_ids": "the train would heal by a list the tree no longer has"}
+_DRIFT_WHY = {"red_ids": "the train would heal by a list the tree no longer has",
+              "certificate_env": "the train would certify under names the tree no longer lists"}
+# what a passenger's own change of a key means for this train (LQ7, a note; refute cr1-2)
+_PASSENGER_EFFECT = {
+    "merge_suite": "the push runs the tree's suite again",
+    "merge_scope": "the push runs the tree's suite again",
+    "certificate_env": "the train certifies under the tree's names as well",
+    "red_ids": "this train heals by its own red_ids; rule 1 is off",
+}
+
+
+def _passenger_effect(keys: list[str]) -> str:
+    return "; ".join(dict.fromkeys(_PASSENGER_EFFECT.get(k, "the push reads the tree's config") for k in keys))
 
 
 def train_config_keys() -> tuple[str, ...]:
@@ -4861,6 +4894,7 @@ def main(argv: list[str]) -> int:
     # a parent's marker is no run of this train: no selector, check or other child of
     # the train inherits it — the suite runs get their own (`_marked_sh`)
     os.environ.pop(SUITE_ABORT_ENV, None)
+    os.environ.pop(flakes.SELECT_ENV, None)  # only the train's own runs carry one (I-4)
     p = argparse.ArgumentParser(prog="train.py", description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="command", required=True)
     for name in ("plan", "run"):
