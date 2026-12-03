@@ -2222,6 +2222,34 @@ def _host_keep(rroot: Path, rdir: Path, run_id, lane) -> str | None:
     return pair
 
 
+def _host_complete(repo: Path, run_id: str) -> str | None:
+    """Why the host repo cannot hold this run's whole history, or None (code review r1
+    refute). `_measure` sees only HEAD's tree; a lost object of the base, of the merge
+    base or of an older history commit is advertised by the kept refs and never sent
+    again. Checks: every object of head, base and merge base, and the commit walk of
+    head and base. Blobs of older intermediate states are not covered (residual R13)."""
+    tips = []
+    for part in ("head", "base"):
+        rc, oid = _hgit(repo, "rev-parse", "--verify", "--quiet", f"refs/lane/{run_id}/{part}^{{commit}}")
+        if rc == 0 and _OID.fullmatch(oid):
+            tips.append(oid)
+        elif part == "head":
+            return "no head ref"
+    if len(tips) == 2:
+        rc, mb = _hgit(repo, "merge-base", *tips)
+        if rc == 0 and _OID.fullmatch(mb):
+            tips.append(mb)
+        elif rc != 1:
+            return f"merge-base exited {rc}"
+    rc, _ = _hgit(repo, "rev-list", "--objects", "--no-walk", "--quiet", *tips)
+    if rc != 0:
+        return f"rev-list --objects exited {rc}"
+    rc, _ = _hgit(repo, "rev-list", "--count", *tips[:2])
+    if rc != 0:
+        return f"rev-list --count exited {rc}"
+    return None
+
+
 def _keep_list(repo: Path) -> list[tuple[str, str]]:
     """Every kept ref with its object id (also one whose object is lost)."""
     rc, out = _hgit(repo, "for-each-ref", "--format=%(refname) %(objectname)", KEEP_NS)
@@ -2699,6 +2727,13 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
                 # so the next push is full and heals the repo (v2.120 Decision 3)
                 _keep_drop_all(rroot / "repo.git")
                 report(state="notmeasured", reason=f"before the run: {problem}", **extra)
+                return EX_TEMPFAIL
+            missing = _host_complete(rroot / "repo.git", run_id)
+            if missing:  # the kept refs hide the loss from the push: drop them, the next push is full
+                _keep_drop_all(rroot / "repo.git")
+                report(state="notmeasured", reason=f"before the run: the host repo misses objects of the "
+                                                   f"pushed history ({missing}) — the next push is full",
+                       **extra)
                 return EX_TEMPFAIL
             pair = _host_keep(rroot, rdir, run_id, lane)
             window = in_busy_window(spec, clock)

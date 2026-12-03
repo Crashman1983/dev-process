@@ -316,6 +316,39 @@ def test_a_lost_kept_commit_heals_through_the_push_path(tmp_path):
     assert r.returncode == 0, r.stderr
 
 
+def _base_damaged(tmp_path, what: str):
+    """Code review r1 refute: origin/main holds `old.txt`, the branch removed it; run 1
+    keeps the pair (objects loose: the back-off stops the repack), then the host loses an
+    object outside the HEAD tree — the old blob, or a history commit — and B follows."""
+    rig = Rig(tmp_path)
+    _backoff(rig)
+    (rig.proj / "old.txt").write_text("old\n")
+    rig.commit("old")
+    mid = _head(rig.proj)
+    (rig.proj / "mid.txt").write_text("mid\n")
+    rig.commit("mid")
+    _git(rig.proj, "update-ref", "refs/remotes/origin/main", "HEAD")
+    blob = _git(rig.proj, "rev-parse", "HEAD:old.txt").stdout.strip()
+    _git(rig.proj, "rm", "-q", "old.txt")
+    rig.commit("drop old")
+    assert rig.run("true").returncode == 0
+    assert [r for r in _keep(rig) if r.endswith("/base")]
+    _loose_path(_repo(rig), {"blob": blob, "history": mid}[what]).unlink()
+    _change(rig)
+    return rig
+
+
+@pytest.mark.parametrize("what", ["blob", "history"])
+def test_a_lost_object_outside_the_head_tree_heals(tmp_path, what):
+    rig = _base_damaged(tmp_path, what)
+    r = rig.run("sh", "-c", "git show origin/main:old.txt")
+    assert r.returncode == 75 and "misses objects" in r.stderr, r.stderr
+    assert _keep(rig) == {}
+    r = rig.run("sh", "-c", "git show origin/main:old.txt")
+    assert r.returncode == 0 and "old" in r.stdout, r.stderr
+    assert [x for x in _keep(rig) if x.endswith("/base")]
+
+
 def test_the_drop_survives_a_locked_ref_of_another_pair(tmp_path):
     mod = _lane_mod()
     repo = _bare(tmp_path)
