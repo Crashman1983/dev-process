@@ -545,8 +545,10 @@ certifies that tree — also for the merge.
   setup, call and teardown with the same parameters; every stage has a fresh
   green marker; the tree is unchanged; a remote unit shows the same lane, host
   and fingerprint in `lane.py`'s summary line in both runs. A retried test that
-  fails again is a deterministic red (the train blames without `--retry`); any
-  other rejection puts the first run's markers back and falls back as before.
+  fails again is a deterministic red (the train blames without `--retry`; a
+  failing test that only one passenger adds drops that passenger at once,
+  `train.md`, "Rule 1"); any other rejection puts the first run's markers back
+  and falls back as before.
 - **A recipe that hides the plugin** (its own `PYTHONPATH`): pytest stops with
   `Error importing plugin "pytest_heal"`; the run repeats once without the
   plugin, and for 30 days the plugin is not loaded in this repository

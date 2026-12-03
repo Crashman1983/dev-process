@@ -2306,7 +2306,7 @@ def test_every_merge_certificate_carries_the_lane_host_seen_before_its_run(rende
     monkeypatch.delenv("MAKEFLAGS", raising=False)
     out = render(tmp_path / "probe", {"project_name": "d", "modules": {}})
     train_mod = _load_train(out)
-    monkeypatch.setattr(train_mod, "_certify_merge", lambda *a, **k: calls.append(k))
+    monkeypatch.setattr(train_mod, "_certify_merge", lambda *a, **k: (calls.append(k), (False, None))[1])
     monkeypatch.setattr(train_mod.certificate, "clean_tree_problem", lambda wt: None)
     monkeypatch.setattr(train_mod, "_every_stage_green", lambda wt: True)
     monkeypatch.setattr(train_mod.certificate, "healed_complete", lambda wt, since: True)
@@ -2706,6 +2706,24 @@ def test_train_phases_counts_too_many_red_ids_as_undetermined(render, tmp_path):
     out = _train_phases(render, tmp_path, rows)
     assert "offender rounds (dropped, base-red, none-survived): 1 — capable 0, not capable 0, undetermined 1" in out, out
     assert "flake rounds (flaky, gate-flaky): 1, ids readable 0 — capable 0, not capable 0, undetermined 1" in out, out
+
+
+def test_train_phases_counts_rounds_by_offender_rule(render, tmp_path):
+    """v2.120 (#378): how each offender was found — rule 1 (`new-test`) or the bisect."""
+    rows = [{"stamp": "a", "result": "green", "rounds": [
+        {"red_path": "dropped:b1", "runs": {}, "offender": {"rule": "new-test", "candidate": "b1", "ids": ["t"]}},
+        {"red_path": "dropped:b2", "runs": {}, "offender": {"rule": "bisect", "candidate": "b2"}},
+        {"red_path": "green", "runs": {}}]},
+        {"stamp": "b", "result": "green", "rounds": [
+            {"red_path": "dropped:b3", "runs": {}, "offender": {"rule": "bisect", "candidate": "b3"}},
+            {"red_path": "dropped:b4", "runs": {}, "offender": "torn"}]}]
+    out = _train_phases(render, tmp_path, rows)
+    assert "offenders by rule: bisect 2, new-test 1" in out, out
+    junk = [{"stamp": "j", "result": "red", "rounds": [{"red_path": "dropped:x", "offender": o}
+                                                         for o in ({}, {"rule": None}, {"rule": 1}, {"rule": ""})]}]
+    assert "offenders by rule" not in _train_phases(render, tmp_path / "junk", junk)  # Neon cr1-6
+    assert "offenders by rule" not in _train_phases(render, tmp_path / "none", [{"stamp": "c", "result": "green",
+                                                                                "rounds": [{"red_path": "green"}]}])
 
 
 def test_train_phases_reads_rows_without_or_with_broken_rounds(render, tmp_path):
@@ -4779,7 +4797,8 @@ _TREES = (("one", {"a.txt": "a\n"}),
 
 def _aborting(render, tmp_path, monkeypatch, *, sh, n=2, retry=None, red_ids=None, seen=False, gates=None,
               load=(0.0, 0.0, 0.0), via_run=False, preflight=None, conflicts=(), on_build=None,
-              test_workers=None, run_load=None, wait_load=None, timeout_signatures=None):
+              test_workers=None, run_load=None, wait_load=None, timeout_signatures=None, cfg=None,
+              on_train=None, push=False, merge_scope=None):
     """b1..bn judged on real trees — main, one = [b1], both = [b1, b2], three — with a suite
     that answers `sh(subset, cmd, nth)`: green, red, undefined, abort or a command of its own,
     run by the real `_sh` (the preflight `preflight` too). The passengers in `conflicts` never
@@ -4788,7 +4807,9 @@ def _aborting(render, tmp_path, monkeypatch, *, sh, n=2, retry=None, red_ids=Non
     namespace: the rounds, the `_sh` calls, the log, rc, the EnvironmentRed raised, the
     `blocked` reports, the phases and what went to stderr.
     v2.119 T: `run_load(subset, nth)` is the load the run's watch samples (4 CPUs), `wait_load(clock)`
-    the load a wait for it reads; `certs` collects what `_certify_merge` was asked to record."""
+    the load a wait for it reads; `certs` collects what `_certify_merge` was asked to record.
+    v2.120: `cfg` is the testing config the train loaded; `on_train(train, out)` runs once the
+    train is loaded (a fake `test_select`); `push` pushes (the caller fakes the git of it)."""
     import io
     from types import SimpleNamespace
     out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
@@ -4798,6 +4819,8 @@ def _aborting(render, tmp_path, monkeypatch, *, sh, n=2, retry=None, red_ids=Non
     train = _load_train(out)
     if seen:
         train._remember_green_suite(out, train._suite_key(out, "s"))
+    if on_train is not None:
+        on_train(train, out)
     for name, files in _TREES:
         _git(out, "checkout", "-q", "-b", name, "main")
         for rel, text in files.items():
@@ -4856,14 +4879,15 @@ def _aborting(render, tmp_path, monkeypatch, *, sh, n=2, retry=None, red_ids=Non
     try:
         if via_run:
             monkeypatch.setattr(train, "plan", lambda root, **kw: p)
-            rc = train.run(out, suite="s", deploy=None, push=False, min_candidates=1, max_wait_hours=0,
+            rc = train.run(out, suite="s", deploy=None, push=push, min_candidates=1, max_wait_hours=0,
                            force=True, keep_branches=True, dry_run=False, retry=retry, red_ids=red_ids,
-                           test_workers=test_workers, timeout_signatures=timeout_signatures)
+                           test_workers=test_workers, timeout_signatures=timeout_signatures, cfg=cfg)
         else:
             rc = train._run_batch(out, "main", p, list(branches), "x", tmp_path / "t.log", suite="s",
-                                  deploy=None, push=False, keep_branches=True, retry=retry, measure=measure,
+                                  deploy=None, push=push, keep_branches=True, retry=retry, measure=measure,
                                   red_ids=red_ids, phases=phases, preflight=preflight,
-                                  test_workers=test_workers, timeout_signatures=timeout_signatures)
+                                  test_workers=test_workers, timeout_signatures=timeout_signatures, cfg=cfg,
+                                  merge_scope=merge_scope)
     except SystemExit:
         rc = None  # the stub train/x cannot be fast-forwarded: the judging is done
     except train.EnvironmentRed as exc:
@@ -6531,3 +6555,235 @@ def test_a_retry_logs_the_stage_times_of_its_own_run(render, tmp_path, monkeypat
     _builds, runs, log = _retry_batch(render, tmp_path, monkeypatch, retry="make retry", sh=sh)
     assert runs[:2] == ["suite", "make retry"], runs
     assert "stage a: green 10 s" in log, log
+
+
+# --- v2.120 Z T1 (#506): the train checkout's testing config against the base's ----------------
+
+def _commit_config(out: Path, cfg: dict | None, msg: str = "chore: testing config") -> str:
+    """The committed testing config on `main` (None: the file removed); the new SHA."""
+    f = out / "docs/process/testing.local.json"
+    if cfg is None:
+        f.unlink(missing_ok=True)
+    else:
+        f.write_text(json.dumps(cfg))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "--allow-empty", "-m", msg)
+    return _git(out, "rev-parse", "HEAD").stdout.strip()
+
+
+def _base_moves_config(out: Path, tmp: Path, cfg: dict | None) -> str:
+    """origin/main gets `cfg` (a steward elsewhere); the checkout stays one commit behind."""
+    _with_origin(out, tmp)
+    sha = _commit_config(out, cfg, "chore: testing config on origin")
+    _git(out, "push", "-q", "origin", "main")
+    _git(out, "reset", "-q", "--hard", "HEAD~1")
+    _git(out, "fetch", "-q", "origin")
+    return sha
+
+
+def _no_trace_of_a_departure(out: Path) -> None:
+    assert not [b for b in _git(out, "branch", "--list", "train/*").stdout.split() if b != "*"]
+    assert not (out.parent / f"{out.name}-train").exists()
+    assert not list((out / ".git/process-train").glob("*.log")) if (out / ".git/process-train").exists() else True
+
+
+def test_a_checkout_behind_base_with_another_merge_suite_is_refused_before_boarding(render, tmp_path, capsys):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    (out / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": "true"}))
+    _repo(out)
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    _base_moves_config(out, tmp_path, {"merge_suite": "make test-merge"})
+    train = _load_train(out)
+    capsys.readouterr()
+    rc = train.main(["run", "--force", "--root", str(out)])
+    said = capsys.readouterr()
+    assert rc == 2, said.out + said.err
+    assert "testing config differs from" in said.err and "merge_suite" in said.err, said.err
+    assert "git merge --ff-only" in said.err and "nothing boarded" in said.err
+    assert "departing" not in said.out
+    _no_trace_of_a_departure(out)
+
+
+@pytest.mark.parametrize("key,value", [("merge_scope", ["echo", "scope"]), ("certificate_env", ["FOO"]),
+                                       ("red_ids", [{"lastfailed": ".pytest_cache/v/cache/lastfailed"}])])
+def test_a_changed_merge_scope_certificate_env_or_red_ids_is_refused(render, tmp_path, capsys, key, value):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    (out / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": "true"}))
+    _repo(out)
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    _base_moves_config(out, tmp_path, {"merge_suite": "true", key: value})
+    train = _load_train(out)
+    capsys.readouterr()
+    rc = train.main(["run", "--force", "--root", str(out)])
+    said = capsys.readouterr()
+    assert rc == 2 and key in said.err, said.out + said.err
+    why = {"red_ids": "the train would heal by a list the tree no longer has",
+           "certificate_env": "the train would certify under names the tree no longer lists"}.get(
+        key, "the merge certificate would not match")
+    assert why in said.err, said.err
+    _no_trace_of_a_departure(out)
+
+
+def test_a_dry_run_refuses_a_differing_config_too(render, tmp_path, capsys):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    (out / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": "true"}))
+    _repo(out)
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    _base_moves_config(out, tmp_path, {"merge_suite": "make test-merge"})
+    train = _load_train(out)
+    capsys.readouterr()
+    assert train.main(["run", "--force", "--dry-run", "--root", str(out)]) == 2
+    assert "dry run" not in capsys.readouterr().out
+
+
+def test_an_excluded_untracked_config_is_compared_by_its_committed_side(render, tmp_path, capsys):
+    """Anlass #506.6: the checkout's file is untracked and excluded — the hook never sees it,
+    so the committed sides (none on both) are compared, and the train departs."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    _commit_config(out, None, "chore: no committed config")
+    _with_origin(out, tmp_path)
+    (out / ".git/info/exclude").open("a").write("docs/process/testing.local.json\n")
+    (out / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": "true"}))
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    train = _load_train(out)
+    capsys.readouterr()
+    rc = train.main(["run", "--force", "--root", str(out)])
+    said = capsys.readouterr()
+    assert rc == 0, said.out + said.err
+    assert "testing config differs" not in said.err
+
+
+def test_an_unreadable_base_config_is_a_note_not_a_refusal(render, tmp_path, capsys):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    (out / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": "true"}))
+    _repo(out)
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    _with_origin(out, tmp_path)
+    (out / "docs/process/testing.local.json").write_text("{not json")
+    _git(out, "commit", "-qam", "chore: broken config on origin")
+    _git(out, "push", "-q", "origin", "main")
+    _git(out, "reset", "-q", "--hard", "HEAD~1")
+    _git(out, "fetch", "-q", "origin")
+    train = _load_train(out)
+    capsys.readouterr()
+    train.main(["run", "--force", "--root", str(out)])
+    said = capsys.readouterr()
+    # it departs: the broken config is the tree's to judge (its gates), never a #506 refusal
+    assert "departing" in said.out and "differs from" not in said.err, said.out + said.err
+    assert "cannot be read — not compared" in said.err, said.err
+
+
+def test_a_checkout_behind_with_an_equal_config_departs_with_a_note(render, tmp_path, capsys):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    (out / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": "true"}))
+    _repo(out)
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    _with_origin(out, tmp_path)
+    (out / "docs/later.md").write_text("later\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "docs: later on origin")
+    _git(out, "push", "-q", "origin", "main")
+    _git(out, "reset", "-q", "--hard", "HEAD~1")
+    _git(out, "fetch", "-q", "origin")
+    train = _load_train(out)
+    capsys.readouterr()
+    rc = train.main(["run", "--force", "--root", str(out)])
+    said = capsys.readouterr()
+    assert rc == 0, said.out + said.err
+    assert "the train checkout is 1 commit(s) behind" in said.err, said.err
+
+
+def test_t1_compares_the_config_the_train_loaded(render, tmp_path, capsys, monkeypatch):
+    """Refute r2-1: the checkout is fast-forwarded between `testing_config.load` and `plan()`
+    (another train ended): the config the train runs with is the old one — it is compared,
+    and refused, though HEAD now equals the base."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    (out / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": "true"}))
+    _repo(out)
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    new = _base_moves_config(out, tmp_path, {"merge_suite": "make test-merge"})
+    train = _load_train(out)
+    real_plan = train.plan
+
+    def plan_after_a_fast_forward(root, **kw):
+        _git(out, "merge", "-q", "--ff-only", new)
+        return real_plan(root, **kw)
+
+    monkeypatch.setattr(train, "plan", plan_after_a_fast_forward)
+    capsys.readouterr()
+    rc = train.main(["run", "--force", "--root", str(out)])
+    said = capsys.readouterr()
+    assert rc == 2 and "merge_suite" in said.err, said.out + said.err
+
+
+def test_a_checkout_moved_before_the_lock_is_refused(render, tmp_path, capsys, monkeypatch):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    (out / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": "true"}))
+    _repo(out)
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    _with_origin(out, tmp_path)
+    train = _load_train(out)
+    real_lock = train._TrainLock
+
+    class MovingLock(real_lock):
+        def __enter__(self):
+            got = super().__enter__()
+            _commit_config(out, {"merge_suite": "true"}, "chore: a commit while the train planned")
+            return got
+
+    monkeypatch.setattr(train, "_TrainLock", MovingLock)
+    capsys.readouterr()
+    rc = train.main(["run", "--force", "--root", str(out)])
+    said = capsys.readouterr()
+    assert rc == 2, said.out + said.err
+    assert "checkout moved while the train planned" in said.err, said.err
+    assert not [b for b in _git(out, "branch", "--list", "train/*").stdout.split() if b != "*"]
+    # the lock is free again: the next run is not refused as busy
+    monkeypatch.setattr(train, "_TrainLock", real_lock)
+    assert train.main(["run", "--force", "--root", str(out)]) != 75
+
+
+@pytest.mark.parametrize("key,value,names_ok,effect", [
+    ("merge_suite", "true && true", True, "the push runs the tree's suite again"),
+    ("merge_suite", None, False, "the push runs the tree's suite again"),  # removed: no `--suite 'None'`
+    ("merge_scope", ["echo", "scope"], False, "the push runs the tree's suite again"),
+    ("certificate_env", ["FOO"], False, "the train certifies under the tree's names as well"),
+    ("red_ids", [{"lastfailed": ".pytest_cache/v/cache/lastfailed"}], False,
+     "this train heals by its own red_ids; rule 1 is off")])
+def test_a_passenger_changing_the_keys_departs_with_one_note(render, tmp_path, capsys, key, value, names_ok,
+                                                              effect):
+    """#506 case (b), LQ7: a passenger that changes the keys is no stale checkout — a note,
+    once, naming `--suite-differs-ok` only for a `merge_suite` it sets, with each key's own
+    consequence (Neon cr1-5, refute cr1-2)."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    (out / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": "true"}))
+    _repo(out)
+    theirs = {"merge_suite": "true", key: value}
+    _branch(out, "alpha", {"docs/process/testing.local.json": json.dumps(
+        {k: v for k, v in theirs.items() if v is not None})})
+    _branch(out, "beta", {"src/b.py": "b\n"})
+    _with_origin(out, tmp_path)
+    train = _load_train(out)
+    capsys.readouterr()
+    rc = train.main(["run", "--force", "--root", str(out)])
+    said = capsys.readouterr()
+    assert rc == 0, said.out + said.err
+    assert said.err.count("a passenger changes the testing config") == 1, said.err
+    assert key in said.err and effect in said.err, said.err
+    assert ("--suite-differs-ok" in said.err) is names_ok, said.err
+    assert "'None'" not in said.err
+
+
+def test_suite_differs_ok_matching_the_tree_leaves_merge_suite_out_of_the_note(render, tmp_path, capsys):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    (out / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": "true"}))
+    _repo(out)
+    _branch(out, "alpha", {"docs/process/testing.local.json": json.dumps({"merge_suite": "true && true"})})
+    _with_origin(out, tmp_path)
+    train = _load_train(out)
+    capsys.readouterr()
+    rc = train.main(["run", "--force", "--suite", "true && true", "--suite-differs-ok", "--root", str(out)])
+    said = capsys.readouterr()
+    assert rc == 0, said.out + said.err
+    assert "a passenger changes the testing config" not in said.err, said.err
