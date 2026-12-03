@@ -1411,7 +1411,7 @@ _BARE_MENTION = re.compile(r"\b" + _AC + r"(?!\w)")
 # project's, and a plan is read without it: a token with a digit or a hyphen (`US12`,
 # `nav-us-003`), never after `/` or `.` — a URL anchor (`spec#AC4`, `x.md#AC4`) is no
 # story. A list `STORY-1#AC2,AC3` is one ref, and so is the shorthand that continues it
-# right after a qualified item (#423, Kenni #2918): `` `NAV-US-001#AC4`, `#AC5` ``,
+# right after a qualified item (#423, downstream #2918): `` `NAV-US-001#AC4`, `#AC5` ``,
 # `NAV-US-001#AC41/AC73`. A free-standing `#AC4` may be a Markdown anchor: it stays
 _REGISTRY_ITEM = r"AC[1-9]\d*(?![\w-])"
 _REGISTRY_REF = re.compile(r"(?<![\w/.-])(?=[A-Za-z][\w-]*[\d-][\w-]*#)[A-Za-z][\w-]*#" + _REGISTRY_ITEM

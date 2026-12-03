@@ -4485,7 +4485,7 @@ def say(root: Path, branch: str, text: str) -> int:
         screen = _screen(window)
         line = _input_line(screen, pattern)
         if line is None:
-            # never a success: delivery is what `say` checks (Kenni #2405)
+            # never a success: delivery is what `say` checks (downstream #2405)
             print(f"dispatch: {branch} — input line unreadable — set `say_prompt` in "
                   f"model-policy.local.json; the text may be unsent: {text[:80]}", file=sys.stderr)
             return 6

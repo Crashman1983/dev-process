@@ -3,7 +3,7 @@
 (refuse), the review gate (presence) and the review bundle (list) alike.
 
 A rule that only printed a warning was a rule nobody had to follow: downstream
-(Kenni, dev-process #277 step 0), seven of twenty findings where a check never
+(dev-process #277 step 0), seven of twenty findings where a check never
 took effect were rules that existed in prose — refute from Tier 3, a root cause
 after a fix streak, an owner's word behind `review-waived:` — while the
 mechanics printed text. For gate code attest already had the right shape: the
