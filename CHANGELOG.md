@@ -10,6 +10,49 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.120.0 — A faster merge train: delta push to remote lanes, one testing config for train and push, and a new red test blames its author · 2026-12-03
+
+**Why.** A green downstream train takes about 21–28 minutes. The goal is 10–15 minutes without new hardware.
+- **Lane push (#505).** A routed stage spent about 30–35 s pushing to its remote lane. Clean-up and prune removed every ref from the host repo, so each push resent the whole history and added a duplicate pack. Measured locally on a 1.25 GiB pack: 71.3 s without a kept ref, 0.9 s with one.
+- **Stale checkout config (#506).** A train whose checkout was behind the base ran another `merge_suite` than the push checks. Every certificate missed, and the push ran the suite again: about 25 minutes more per affected train.
+- **Red test attribution (#378).** A red test that one passenger adds cost a probe and a base run before that passenger was dropped. A red train can cost up to 72 minutes of bisect.
+
+**What changes.**
+
+*Lane push (#505)*
+
+- [recommended] **A push sends only the delta** (`lane.py`). The host keeps one ref pair per clone and lane (`refs/lane-keep/…`), which clean-up and prune never touch. It keeps at most 32 pairs; the least recently used go first. A push now sends only the objects the host lacks.
+- [optional] **The host repo stays small.** Each remote run merges the host repo's small packs (phase `maintain` in `lane: timing`). It never prunes, and it only rolls a small input (the packs git's geometric split would roll, at most 128 MiB). A damaged host repo drops the kept refs, so the next push heals it. A failed or slow repack prints one `lane: ⚠ … host repo maintenance …` line, never changes the verdict, and is not retried for a day.
+- [optional] **`lane.py doctor` shows the host repo**: packs, size and kept pairs. When it holds big duplicate packs from earlier versions, it prints the one-time command that compacts them.
+
+*Stale checkout config (#506)*
+
+- [recommended] **The train's config is the base's** (`train.py`). Before anything boards, the train compares the testing config it loaded with the base's committed one on `merge_suite`, `merge_scope`, `certificate_env` and `red_ids`. A difference is refused with exit 2 ("nothing boarded"), and so is a checkout that moved before the lock. A behind checkout with equal keys and an unreadable base config are notes. A passenger that changes the keys gets one note per train.
+- [recommended] **The train certifies under both configs' `certificate_env` names**: its own and the combined tree's. A tree whose config cannot be read gets no certificate. A passenger that adds a name no longer sees the train certify a run with it set.
+
+*Red test attribution (#378)*
+
+- [recommended] **Rule 1: a new red test is its author's** (`train.py`, `flakes.py`). A red test that failed again in the round's narrowed re-run, is defined nowhere on the base, and is defined by exactly one unstacked passenger whose diff removes no test is that passenger's. The passenger is dropped without a probe or a base run. Every doubt falls back to the base check and the bisection.
+- [recommended] Each dropping round records `offender` (`rule`: `new-test` or `bisect`); `process_kpis.py train-phases` counts them.
+
+**Effect.** The expected saving per lever on a downstream train; the measured result follows after the update.
+- **Lane push:** about 35 s per routed stage becomes a few seconds, and the host repo no longer grows by a full history per run.
+- **Stale checkout:** the extra full suite at the push, about 25 minutes per affected train, goes away.
+- **Red test:** a new red test drops its author in one round, without a probe or a base run. Other red trains still bisect, as before (up to 72 minutes).
+- **The boundary stage stays.** The full boundary stage, about 17 minutes, is unchanged: only test selection shortens it, and that follows in a later release. This release alone does not reach the 10–15 minute goal.
+
+**Changed sections.**
+- `scripts/process/lane.py` (kept refs, host repo maintenance, `doctor`), `scripts/process/train.py` (config check, Rule 1, `certificate_env`), `scripts/process/flakes.py` (the narrowed re-run's confirmed red), `scripts/process/process_kpis.py` (`train-phases`)
+- `docs/process/testing.md` (Remote lanes, Remote lanes after v2.118: "Delta push"; Healing a red run)
+- `docs/process/train.md` (intro: "The train's config is the base's"; The run: step 3; Red, undefined, aborted: "Rule 1")
+- `docs/process/modules/speckit.md` (The Tier 2+ flow: "Spec Kit or a plain plan"), `docs/process/workflow.md` (Brainstorm, Plan), `docs/process/journal-state-plans.md` (the `spec-waived:` paragraph): when a plain plan with `spec-waived: #N` replaces Spec Kit; docs only, the gate is unchanged
+
+**Update.** `template_update.py` as usual. No project steps are required.
+- Optional, for a host used with v2.117–v2.119: after the first run of each clone on this version, run `git -C <remote_root>/repo.git repack -d --geometric=2` once on the host. `lane.py doctor --lane <lane>` then shows no compaction hint.
+- A train refused with "testing config differs from" wants `git merge --ff-only` of the checkout, then the same command again.
+
+Details: [Plan](docs/analysis/2026-12-03-v2.120.md) with its parts [lane](docs/analysis/2026-12-03-v2.120-lane.md), [train](docs/analysis/2026-12-03-v2.120-train.md); #505, #506, #378
+
 ## v2.119.0 — Host load no longer blames a candidate, attest pushes reuse a passed run, and a UI change must be usable · 2026-12-02
 
 **Why.**

@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.120.0 — A faster merge train: delta push to remote lanes, one testing config for train and push, and a new red test blames its author
+
+This release makes the merge train faster. When tests run on a remote machine, the code is sent there in seconds instead of half a minute, because only the changes travel, and the remote machine no longer fills up with copies. A train started from an out-of-date copy of the project whose test settings differ now stops at once and says how to fix it, instead of running all tests a second time at the push. When a change adds a test that fails, the train removes that change right away, without a long search for the culprit. The train still runs all tests every time; letting it run only the tests a change touches comes in a later release. No project has to do anything after the update.
+
 ## v2.119.0 — Host load no longer blames a candidate, attest pushes reuse a passed run, and a UI change must be usable
 
 When tests fail only because the machine was busy, the merge train no longer throws out a good change or blames anyone. It waits for a quiet moment, runs the tests once more and merges, or tries again with the next train. A push that only adds review notes or a sign-off after a passing run no longer runs the tests again, so it takes seconds and cannot fail because the machine is busy. A screen change now has to be usable, not only correct: the reviewer judges each screenshot as a first-time user would, and a screen judged not usable cannot be merged. The steward gives its own view and a proposed fix with every screen question, and the owner sees a before and after before anything departs from the agreed design. Screenshots can be made with realistic but invented data, so long names and full lists show up in review without any customer data. Each project re-checks its open screen changes once after the update.

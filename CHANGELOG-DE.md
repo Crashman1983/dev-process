@@ -9,6 +9,49 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.120.0 — Ein schnellerer Merge-Train: Delta-Push zu Remote-Lanes, eine Testkonfiguration für Train und Push, und ein neuer roter Test belastet seinen Autor · 2026-12-03
+
+**Warum.** Ein grüner Train downstream dauert etwa 21–28 Minuten. Ziel sind 10–15 Minuten ohne neue Hardware.
+- **Lane-Push (#505).** Eine geroutete Stage brauchte etwa 30–35 s für den Push zu ihrer Remote-Lane. Aufräumen und Prune entfernten jede Ref aus dem Host-Repo, also schickte jeder Push die ganze Historie neu und legte ein doppeltes Pack an. Lokal gemessen an einem Pack von 1,25 GiB: 71,3 s ohne gehaltene Ref, 0,9 s mit einer.
+- **Veraltete Checkout-Konfiguration (#506).** Ein Train, dessen Checkout hinter der Basis lag, ließ eine andere `merge_suite` laufen, als der Push prüft. Kein Zertifikat passte, und der Push ließ die Suite noch einmal laufen: etwa 25 Minuten mehr je betroffenem Train.
+- **Zuordnung roter Tests (#378).** Ein roter Test, den ein Passagier hinzufügt, kostete eine Probe und einen Basislauf, bevor dieser Passagier hinausfiel. Ein roter Train kann bis zu 72 Minuten Bisektion kosten.
+
+**Was sich ändert.**
+
+*Lane-Push (#505)*
+
+- [recommended] **Ein Push schickt nur das Delta** (`lane.py`). Der Host hält je Klon und Lane ein Ref-Paar (`refs/lane-keep/…`), das Aufräumen und Prune nie anfassen. Er hält höchstens 32 Paare; die am längsten ungenutzten fallen zuerst. Ein Push schickt jetzt nur die Objekte, die dem Host fehlen.
+- [optional] **Das Host-Repo bleibt klein.** Jeder Remote-Lauf führt die kleinen Packs des Host-Repos zusammen (Phase `maintain` in `lane: timing`). Er macht nie Prune und rollt nur eine kleine Eingabe (die Packs, die gits geometrische Aufteilung rollen würde, höchstens 128 MiB). Ein beschädigtes Host-Repo verwirft die gehaltenen Refs, sodass der nächste Push es heilt. Ein gescheitertes oder langsames Repack gibt eine Zeile `lane: ⚠ … host repo maintenance …` aus, ändert nie das Urteil und wird einen Tag lang nicht wiederholt.
+- [optional] **`lane.py doctor` zeigt das Host-Repo**: Packs, Größe und gehaltene Paare. Hält es große doppelte Packs aus früheren Versionen, gibt er den einmaligen Befehl aus, der sie verdichtet.
+
+*Veraltete Checkout-Konfiguration (#506)*
+
+- [recommended] **Die Konfiguration des Trains ist die der Basis** (`train.py`). Bevor etwas einsteigt, vergleicht der Train die geladene Testkonfiguration mit der committeten der Basis, bei `merge_suite`, `merge_scope`, `certificate_env` und `red_ids`. Ein Unterschied wird mit Exit 2 abgelehnt („nothing boarded“), ebenso ein Checkout, der sich vor dem Lock bewegt hat. Ein zurückliegender Checkout mit gleichen Schlüsseln und eine unlesbare Basiskonfiguration sind Hinweise. Ein Passagier, der die Schlüssel ändert, bekommt einen Hinweis je Train.
+- [recommended] **Der Train zertifiziert unter den `certificate_env`-Namen beider Konfigurationen**: seiner eigenen und der des kombinierten Baums. Ein Baum, dessen Konfiguration sich nicht lesen lässt, bekommt kein Zertifikat. Ein Passagier, der einen Namen hinzufügt, sieht den Train also keinen Lauf mehr zertifizieren, in dem dieser Name gesetzt ist.
+
+*Zuordnung roter Tests (#378)*
+
+- [recommended] **Regel 1: Ein neuer roter Test gehört seinem Autor** (`train.py`, `flakes.py`). Ein roter Test, der im eingeengten Re-Run der Runde wieder scheiterte, auf der Basis nirgends definiert ist und von genau einem nicht gestapelten Passagier definiert wird, dessen Diff keinen Test entfernt, gehört diesem Passagier. Der Passagier fällt ohne Probe und ohne Basislauf hinaus. Bei jedem Zweifel gilt wie bisher die Basisprüfung mit Bisektion.
+- [recommended] Jede Runde, die jemanden hinauswirft, hält `offender` fest (`rule`: `new-test` oder `bisect`); `process_kpis.py train-phases` zählt sie.
+
+**Wirkung.** Die erwartete Einsparung je Hebel in einem Train downstream; das gemessene Ergebnis folgt nach dem Update.
+- **Lane-Push:** Aus etwa 35 s je gerouteter Stage werden wenige Sekunden, und das Host-Repo wächst nicht mehr je Lauf um eine ganze Historie.
+- **Veralteter Checkout:** Die zusätzliche volle Suite beim Push, etwa 25 Minuten je betroffenem Train, entfällt.
+- **Roter Test:** Ein neuer roter Test wirft seinen Autor in einer Runde hinaus, ohne Probe und ohne Basislauf. Andere rote Trains durchlaufen wie bisher die Bisektion (bis zu 72 Minuten).
+- **Die Boundary-Stage bleibt.** Die volle Boundary-Stage, etwa 17 Minuten, bleibt unverändert: Nur eine Testauswahl verkürzt sie, und die folgt in einem späteren Release. Dieses Release allein erreicht das Ziel von 10–15 Minuten nicht.
+
+**Geänderte Abschnitte.**
+- `scripts/process/lane.py` (gehaltene Refs, Wartung des Host-Repos, `doctor`), `scripts/process/train.py` (Konfigurationsvergleich, Regel 1, `certificate_env`), `scripts/process/flakes.py` (das bestätigte Rot des eingeengten Re-Runs), `scripts/process/process_kpis.py` (`train-phases`)
+- `docs/process/testing.md` (Remote lanes, Remote lanes after v2.118: "Delta push"; Healing a red run)
+- `docs/process/train.md` (Einleitung: "The train's config is the base's"; The run: Schritt 3; Red, undefined, aborted: "Rule 1")
+- `docs/process/modules/speckit.md` (The Tier 2+ flow: "Spec Kit or a plain plan"), `docs/process/workflow.md` (Brainstorm, Plan), `docs/process/journal-state-plans.md` (der Absatz zu `spec-waived:`): wann ein schlichter Plan mit `spec-waived: #N` Spec Kit ersetzt; nur Doku, das Gate bleibt unverändert
+
+**Update.** `template_update.py` wie gewohnt. Projektschritte sind nicht nötig.
+- Freiwillig, für einen Host, der mit v2.117–v2.119 lief: Nach dem ersten Lauf jedes Klons auf dieser Version einmal auf dem Host `git -C <remote_root>/repo.git repack -d --geometric=2` ausführen. `lane.py doctor --lane <lane>` zeigt danach keinen Hinweis zum Verdichten mehr.
+- Ein Train, der mit „testing config differs from“ abgelehnt wird, braucht ein `git merge --ff-only` des Checkouts, danach denselben Befehl noch einmal.
+
+Details: [Plan](docs/analysis/2026-12-03-v2.120.md) mit den Teilen [lane](docs/analysis/2026-12-03-v2.120-lane.md), [train](docs/analysis/2026-12-03-v2.120-train.md); #505, #506, #378
+
 ## v2.119.0 — Hostlast belastet keinen Kandidaten mehr, Attest-Pushes nutzen einen bestandenen Lauf, und eine UI-Änderung muss benutzbar sein · 2026-12-02
 
 **Warum.**
