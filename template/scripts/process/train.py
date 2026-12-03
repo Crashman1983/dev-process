@@ -3595,6 +3595,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
     round_base_memo = False        # … and it came from a memo or a certificate, not a run
     sel_off_said = False
 
+    # inert in this release: the Selection hooks wait for the selection plan (v2.121)
     def _selection_for(wt: Path):
         """The Selection of the combined tree `wt` (S: `test_select.train_selection`),
         once per tree; None — the full suite. Only for the configured `merge_suite`

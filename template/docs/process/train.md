@@ -27,8 +27,7 @@ Without either the train runs the process gates only and says so.
 **The train's config is the base's (#506).** Before anything boards the
 train compares its testing config — the one it loaded, from the checkout's
 HEAD — with the base's committed one on the keys a merge depends on
-(`merge_suite`, `merge_scope`, `certificate_env`, `red_ids`, and the
-selection keys). A difference is refused (exit 2, nothing boarded): the
+(`merge_suite`, `merge_scope`, `certificate_env`, `red_ids`). A difference is refused (exit 2, nothing boarded): the
 checkout is behind, and its certificate would not match or it would heal by
 a list the tree no longer has — fast-forward the checkout and run it again.
 A checkout that moves while the train plans is refused after the lock the
@@ -347,21 +346,6 @@ renamed or moved test is not new). Then that passenger is dropped as the
 offender, without a probe or a base run. Any doubt — a git error, a
 parametrized id, two authors — and the base check and the bisection run as
 before; the log names why.
-
-**A Selection on the train (v2.120, `test_select`).** With `train_select`
-configured and the train running `merge_suite` itself, the combined tree
-asks `test_select` which tests its changes need, before any certificate is
-looked up; the run gets that Selection through `PROCESS_TEST_SELECT` (only
-the train sets it — an inherited one is dropped). A full certificate of the
-tree covers a Selection; a selected green certifies the selection's own
-evidence, is never remembered as a full green, and `--retry` is not used
-under it. When such a round is red, the base check and the probes run the
-same Selection rebound to their tree; they never certify, and the base
-verdict they give holds for that round only — a full round never reads it,
-while a full base verdict of an earlier round serves a Selection round.
-After a pushed tree whose whole suite ran green and certified in this
-train, and after a full base check whose suite is red, the train writes
-`test_select`'s full-run record (writer `train`); a refusal is a log line.
 
 **Load: a timeout under host load is the environment (v2.119, #501).** Every
 suite run samples the host's one-minute load (start, end, every 10 s) and
