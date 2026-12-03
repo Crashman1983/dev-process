@@ -912,8 +912,9 @@ def _train_plan(wt: Path, cfg: dict, changed: set[str], nonquiet: set[str], trac
     dirs = _dir_ancestors(tracked)
     full: set[str] = set()
     if any(posixpath.basename(p) == "conftest.py" for p in changed):
-        # a fixture reaches tests in any stack below it: no per-directory reach, all full
-        full.update(s["name"] for s in stacks if any(_is_test(s, t) for t in tracked))
+        # a fixture reaches tests in any stack below it, and `tests` is optional:
+        # no per-directory reach, no "has tests" filter — every stack runs full
+        full.update(s["name"] for s in stacks)
     for p in nonquiet:
         for s in stacks:
             if _owners([s], p) and _is_test(s, p):

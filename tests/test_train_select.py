@@ -1274,3 +1274,23 @@ def test_nightly_on_a_frozen_legacy_branch_is_refused(repo):
     _git(repo, "checkout", "-q", "--detach", old)
     assert ts.nightly(repo, _cfgof(repo), ref="origin/master", status=False) == 2
     assert ts.read_record(repo) is None
+
+
+# --- code review round 5 ---------------------------------------------------------------------------
+
+def test_a_conftest_makes_a_stack_without_a_tests_glob_full(repo, tmp_path):
+    """Refute r5-1: `tests` is optional, so "has tests" cannot come from the globs; a
+    foreign conftest.py makes every stack full."""
+    _write(repo, "tests/conftest.py")
+    _write(repo, "tests/api/test_api.py")
+    _write(repo, "api/x.py")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "api")
+    _set_config(repo, stacks={"app": {**APP, "paths": ["app/", "tests/"], "exclude": ["tests/api/"]},
+                              "api": {"paths": ["api/", "tests/api/"], "cwd": ".", "runner": RUNNER,
+                                      "full": RUNNER},
+                              "web": WEB})
+    _green_nightly(repo)
+    wt = _branch(repo, tmp_path, "f", "tests/conftest.py")
+    sel = _sel(repo, wt)
+    assert sel is None or sel.selected["api"] == "full"
