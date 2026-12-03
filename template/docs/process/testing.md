@@ -343,7 +343,8 @@ code. A project supplies data; the template owns the sequence:
 - **Remote lanes** (`lane.py`, v2.117) — a lane with `host` and
   `remote_root` runs `lane.py run --lane <name> -- …` on that host over ssh
   (`PROCESS_LANE_SSH`, default `ssh -o BatchMode=yes …`): the exact HEAD
-  goes to `<remote_root>/repo.git` with your `origin/<default>`; a fresh run
+  goes to `<remote_root>/repo.git` (only the objects the host lacks) with
+  your `origin/<default>`; a fresh run
   clone, the host's own lock (its queue), the host profile — the template's
   checks (git identity, a temp dir not in RAM), `require`, `match_local`
   (outputs equal to this gate host's, e.g. the Python build and the kernel),
@@ -443,6 +444,13 @@ code. A project supplies data; the template owns the sequence:
     Ignored files the command writes outside `artifacts`/`--out` stay on the
     host and are named once per run — declare them, or list a cache in the
     lane's `scratch` (`fnmatch` names, `.coverage*`).
+  - **Delta push (v2.120).** The host keeps `refs/lane-keep/<clone>/<lane>/`
+    `{head,base}` (32 pairs, by last use), so a push sends only what is new.
+    Each run rolls small packs with git's geometric repack (`maintain` in
+    `lane: timing`) and never prunes; a damaged host repo drops the kept
+    refs, so the next push is full. Doctor shows the repo and a one-time
+    compaction. Never run `git gc --prune=now` or `git prune` on a host repo
+    while runs may be live.
 - **`sim_pool.py`** (macOS, optional `modules.sim_pool: true`) — reuses a bounded pool of
   named `dp-pool-*` iOS simulators (default 3 slots on lane `ios-sim`)
   instead of running `xcrun simctl create` per issue or worktree. Agents
