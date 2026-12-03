@@ -24,6 +24,21 @@ certificate would never match, and the push would run the suite again. A
 changes `merge_suite` itself; the train log records it.
 Without either the train runs the process gates only and says so.
 
+**The train's config is the base's (#506).** Before anything boards the
+train compares its testing config — the one it loaded, from the checkout's
+HEAD — with the base's committed one on the keys a merge depends on
+(`merge_suite`, `merge_scope`, `certificate_env`, `red_ids`). A difference is refused (exit 2, nothing boarded): the
+checkout is behind, and its certificate would not match or it would heal by
+a list the tree no longer has — fast-forward the checkout and run it again.
+A checkout that moves while the train plans is refused after the lock the
+same way. A behind checkout with equal keys departs with a note; a base
+config that cannot be read is a note, not a refusal. A passenger that
+changes those keys itself departs with one note per train, naming what the
+change means for this train (a new `merge_suite` or `merge_scope`: the push
+runs the tree's suite again). A train certifies under the `certificate_env`
+names of its own config and of the combined tree's; a tree whose config
+cannot be read gets no certificate.
+
 `--preflight "<cmd>"` checks the environment — tools, logins, disk — on the
 first combined tree, before any gate; without it the train takes the
 `preflight` of `testing.local.json` followed by every stack's own
@@ -257,10 +272,14 @@ planning section as one JSON line on stderr.
    A run that left anything git sees in the worktree (a snapshot baseline
    it generated, a rewritten lockfile) gets the rebuilt tree instead: the
    retry would pass on that residue — keep the suite's own output
-   gitignored. Red twice: the base is checked once (a red main blames nobody
+   gitignored. Red twice: a red test that exactly one passenger adds is that
+   passenger's (rule 1, #378, below) — dropped without a probe or a base run.
+   Otherwise the base is checked once (a red main blames nobody
    and aborts; its suite runs fresh before blaming a passenger), then bisection
    over boarding-order prefixes drops the first offender (with a `blocked`
-   report) and rebuilds the rest. A suite that does not exist on a tree reads
+   report) and rebuilds the rest. Each such round records how its offender
+   was found: `offender` = `{"rule": "new-test" | "bisect", "candidate", …}`
+   (`process_kpis.py train-phases` counts the rounds by rule). A suite that does not exist on a tree reads
    *undefined* (not comparable; if present on base, a passenger broke it ->
    red); exit 0 is green; `train.py:decide()` classifies red vs. undefined vs.
    aborted (run with `LC_ALL=C` for GNU make; every red logs load average).
@@ -316,6 +335,17 @@ on the tool's proof; the certificate carries `retried`. A retried test that
 fails again is a deterministic red — no `--retry`, the search starts. Any other
 rejection puts the first run's stage markers back and takes `"failed"`
 (`--retry`) or `"full"` (a rebuild), as without opted-in units.
+
+**Rule 1: a new red test is its author's (#378).** When this round's
+narrowed re-run proved that tests failed again — not under load, and with
+the tree's `red_ids` equal to the train's — each such test id
+(`file::name`, a plain name) is looked up: defined nowhere on the base
+(`git grep`), defined by exactly one passenger's tip, that passenger stacked
+on no other, and its diff against the base removes no `def test…(` (a
+renamed or moved test is not new). Then that passenger is dropped as the
+offender, without a probe or a base run. Any doubt — a git error, a
+parametrized id, two authors — and the base check and the bisection run as
+before; the log names why.
 
 **Load: a timeout under host load is the environment (v2.119, #501).** Every
 suite run samples the host's one-minute load (start, end, every 10 s) and

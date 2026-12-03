@@ -2371,6 +2371,12 @@ def _red_path_lines(rows: list[dict]) -> list[str]:
             if (isinstance(n, int) and not isinstance(n, bool) and n > 0
                     and isinstance(suite, (int, float)) and not isinstance(suite, bool)):
                 runs.setdefault(kind, []).append((n, float(suite)))
+    # v2.120 (#378): how each dropped offender was found — the `offender` rule of its round
+    rules = [o["rule"] for o in (r.get("offender") for r in rounds)
+             if isinstance(o, dict) and isinstance(o.get("rule"), str) and o["rule"]]
+    if rules:
+        lines.append("  offenders by rule: " + ", ".join(
+            f"{rule} {rules.count(rule)}" for rule in sorted({str(x) for x in rules})))
     for kind in [*_RED_PATH_KINDS, *sorted(set(runs) - set(_RED_PATH_KINDS))]:
         if kind in runs:
             n = sum(e[0] for e in runs[kind])

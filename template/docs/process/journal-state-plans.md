@@ -190,7 +190,10 @@ a leftover as a note.
 With the `speckit` module on, an active Tier 2+ plan also either references
 its `specs/NNN-…` directory or carries a `spec-waived: <reason>` line — the
 spec interrogation comes before planning, and skipping it is a recorded
-decision, never a silent one (the `speckit` gate enforces this).
+decision, never a silent one (the `speckit` gate enforces this). The waiver
+fits when the issue already states what to build, with gradable acceptance
+criteria; the reason names that issue (the speckit module doc, "Spec Kit or a
+plain plan").
 
 A waiver is an honest degradation — and a degradation without an owner
 becomes the new normal. `review-waived:` and `spec-waived:` lines should name

@@ -74,6 +74,21 @@ unchanged, forever if needed.
 
 ## The Tier 2+ flow
 
+**Spec Kit or a plain plan.** Spec Kit is for work where *what* to build is
+still open: a new capability, several user stories, often across several
+surfaces. There the specify/clarify interrogation is the point. A plain plan
+in `.process-work/plans/` with `spec-waived: <reason>` is the path when the
+issue already says what to build, with gradable acceptance criteria (EARS)
+in the issue. Typical cases are a bug fix, process, test or template work,
+and a narrowly cut change. The reason names that issue (`#N`), so the issue
+is the specification the plan builds on. Rule of thumb: specify when the
+*what* must be clarified first; plan directly when the issue already states
+it. When an issue's criteria turn out incomplete while planning, the work
+goes back to brainstorm, and with it to Spec Kit, instead of growing the
+criteria inside the plan. Downstream, both paths have run side by side for
+months: Spec Kit for features with several stories, plain plans for fixes
+and process work. Until now the rule was written nowhere.
+
 1. `/brainstorm` → runs `/speckit-specify` (+ `/speckit-clarify` until no
    `[NEEDS CLARIFICATION]` marker survives — the clarification gate blocks
    markers from reaching plan/tasks). The wrapper carries the kernel duties

@@ -115,7 +115,7 @@ def test_canonical_process_docs_own_their_contracts(render_ro):
 
     train = _read(out, "docs/process/train.md")
     for token in ("PROCESS_SUITE_ABORT", "PROCESS_DISK_FLOOR_GB", "merge_route.py",
-                  "PROCESS_TRAIN_PUSH_TIMEOUT_SECONDS"):
+                  "PROCESS_TRAIN_PUSH_TIMEOUT_SECONDS", "offender", "new-test"):
         assert token in train, token
 
     testing = _read(out, "docs/process/testing.md")
