@@ -49,7 +49,7 @@ def _world(render, tmp_path, monkeypatch, passengers, *, main_app=APP, cfg_red_i
     return out, train
 
 
-def _ride(out, train, tmp_path, monkeypatch, order, capsys=None):
+def _ride(out, train, tmp_path, monkeypatch, order, capsys=None, cfg=None, red_ids=(UNIT,)):
     """One train over `order` (boarding order), with the real plan, builds and suite."""
     written: list = []
     monkeypatch.setattr(train, "_write", lambda root, state, note, worker: written.append((state, worker)))
@@ -62,7 +62,7 @@ def _ride(out, train, tmp_path, monkeypatch, order, capsys=None):
         return p
     monkeypatch.setattr(train, "plan", plan)
     rc = train.run(out, suite=_stage(tmp_path), deploy=None, push=False, min_candidates=1, max_wait_hours=0,
-                   force=True, keep_branches=False, dry_run=False, red_ids=[dict(UNIT)])
+                   force=True, keep_branches=False, dry_run=False, red_ids=[dict(e) for e in red_ids], cfg=cfg)
     row = json.loads((out / ".git/process-train/phases.jsonl").read_text().splitlines()[-1])
     logs = sorted((out / ".git/process-train").glob("*.log"))
     return rc, row, written, logs[-1].read_text() if logs else ""
@@ -190,7 +190,6 @@ def test_a_passenger_dropping_the_narrow_opt_in_turns_rule1_off(render, tmp_path
 
 def test_a_session_in_a_subdirectory_resolves_its_rootdir_from_the_sidecar(tmp_path):
     """Neon B3 / r2-3: the id is relative to its session's rootdir, never the tree's root."""
-    from test_train import _load_train as load
     repo = tmp_path / "r"
     (repo / "backend/tests").mkdir(parents=True)
     (repo / "backend/tests/test_x.py").write_text("def test_x():\n    pass\n")
@@ -201,7 +200,6 @@ def test_a_session_in_a_subdirectory_resolves_its_rootdir_from_the_sidecar(tmp_p
     assert train._resolve_id(repo, str(repo / "backend"), "tests/test_x.py::test_x") == \
         ("backend/tests/test_x.py", "test_x")
     assert train._resolve_id(repo, str(repo), "tests/test_x.py::test_x") is None  # not at the root
-    assert load is not None
 
 
 def test_resolve_id_accepts_a_tagged_clone_rootdir(tmp_path):
@@ -284,3 +282,99 @@ def test_a_load_red_unit_rerun_gives_no_red_ids_and_no_rule1(render, tmp_path, m
                   run_load=lambda sub, nth: HIGH if nth == 2 else LOW, wait_load=QUIET)
     assert "retry_load" in r.measure["rounds"][0]["runs"], (r.measure, r.log)
     assert "rule 1" not in r.log, r.log
+
+
+def test_a_session_id_in_two_sessions_is_not_attributed(tmp_path):
+    """Neon cr1-7: two sessions share the relative id — which one failed again is unknown."""
+    from types import SimpleNamespace
+    train = _proc_train()
+    tid = "tests/test_x.py::test_new"
+    plan = SimpleNamespace(keep=[[tid], [tid]], first=[{"key": [str(tmp_path / "a")]}, {"key": [str(tmp_path / "b")]}])
+    assert train._attribute_new(tmp_path, "main", tmp_path, ["p1", "p2"], {}, plan, [tid]) == \
+        (None, f"{tid}: in 2 pytest sessions")
+
+
+# --- rule 1 and the heal under a Selection (T5 with T3, Neon cr1-1) ---------------------------
+
+FLAKY = ("import os\nfrom pathlib import Path\n\n\ndef test_flaky():\n"
+         "    p = Path(os.environ['HEAL_STATE']) / 'FLAKE'\n    if p.exists():\n"
+         "        p.unlink()\n        raise AssertionError('flaky')\n")
+
+
+def _selecting(train, monkeypatch):
+    """A fake S: every combined tree selects (`PROCESS_TEST_SELECT=board`), with evidence."""
+    from test_train_select_wiring import FakeSel
+    import test_select
+    calls: list = []
+    monkeypatch.setattr(test_select, "train_selection", lambda root, wt, base, cfg, log=None: (
+        calls.append(wt), FakeSel({"unit": ["t"]}, {"PROCESS_TEST_SELECT": "board"}, "sel-evidence"))[1],
+        raising=False)
+    monkeypatch.setattr(test_select, "record_full_run", lambda *a, **k: calls.append(("record", a, k)) or True,
+                        raising=False)
+    certs: list = []
+    real = train._certify_merge
+
+    def certify(*a, **k):
+        res = real(*a, **k)
+        certs.append((k.get("sel"), res))
+        return res
+    monkeypatch.setattr(train, "_certify_merge", certify)
+    return calls, certs
+
+
+CFG = {"merge_suite": None, "train_select": {"full_paths": []}}
+
+
+def test_rule1_under_a_selection_drops_without_a_base_run(render, tmp_path, monkeypatch):
+    out, train = _world(render, tmp_path, monkeypatch, [
+        ("alpha", {"tests_app/test_new.py": NEW_RED}, "main"), ("beta", {"src/b.py": "b\n"}, "main")])
+    calls, _certs = _selecting(train, monkeypatch)
+    rc, row, written, log = _ride(out, train, tmp_path, monkeypatch, ["alpha", "beta"],
+                                  cfg={**CFG, "merge_suite": _stage(tmp_path)})
+    assert row["rounds"][0]["offender"]["rule"] == "new-test", (row["rounds"], log)
+    assert _kinds(row) == ["first", "retry_unit"], row["rounds"][0]  # no rebound base, no probe
+    assert [c for c in calls if not isinstance(c, tuple)], log  # the board tree selected
+    assert ("blocked", "alpha") in written
+
+
+def test_a_healed_selection_run_certifies_selection_evidence_never_full(render, tmp_path, monkeypatch):
+    """The narrowed re-run of a Selection certifies the Selection's writer evidence."""
+    out, train = _world(render, tmp_path, monkeypatch, [("alpha", {"tests_app/test_flaky.py": FLAKY}, "main")])
+    (tmp_path / "heal-state").mkdir(exist_ok=True)
+    (tmp_path / "heal-state" / "FLAKE").write_text("x")
+    calls, certs = _selecting(train, monkeypatch)
+    rc, row, written, log = _ride(out, train, tmp_path, monkeypatch, ["alpha"],
+                                  cfg={**CFG, "merge_suite": _stage(tmp_path)})
+    assert row["rounds"][0]["red_path"] == "flaky", (row["rounds"], log)
+    assert "retry_unit" in row["rounds"][0]["runs"], row["rounds"][0]
+    assert certs and all(sel is not None for sel, _res in certs), certs
+    written_ev = [res[1] for _sel, res in certs if res[0]]
+    assert written_ev and all(ev.endswith("\nselect=fake") for ev in written_ev), (certs, log)
+    assert not [c for c in calls if isinstance(c, tuple) and c[0] == "record"], calls
+
+
+def test_red_ids_are_the_rerun_failures_not_the_first_runs(render, tmp_path, monkeypatch):
+    """T2: the first run fails a flaky test and the new red one; the unit re-run fails only
+    the new one — rule 1 reads the re-run, drops its author, and the flaky one's stays."""
+    out, train = _world(render, tmp_path, monkeypatch, [
+        ("alpha", {"tests_app/test_new.py": NEW_RED}, "main"),
+        ("beta", {"tests_app/test_flaky.py": FLAKY}, "main")])
+    (tmp_path / "heal-state").mkdir(exist_ok=True)
+    (tmp_path / "heal-state" / "FLAKE").write_text("x")
+    rc, row, written, log = _ride(out, train, tmp_path, monkeypatch, ["beta", "alpha"])
+    first = row["rounds"][0]
+    assert first.get("offender") == {"rule": "new-test", "candidate": "alpha",
+                                     "ids": ["tests_app/test_new.py::test_new"]}, (row["rounds"], log)
+    assert ("blocked", "beta") not in written
+
+
+def test_a_full_retry_gives_no_red_ids(render, tmp_path, monkeypatch):
+    """T2: no narrowed re-run (the unit has no `narrow`) — the retry runs whole, rule 1 never
+    reads anything, the bisection finds the offender."""
+    plain = {"stage": "unit"}
+    out, train = _world(render, tmp_path, monkeypatch, [
+        ("alpha", {"tests_app/test_new.py": NEW_RED}, "main"), ("beta", {"src/b.py": "b\n"}, "main")],
+        cfg_red_ids=(plain,))
+    rc, row, written, log = _ride(out, train, tmp_path, monkeypatch, ["alpha", "beta"], red_ids=(plain,))
+    assert row["rounds"][0]["offender"] == {"rule": "bisect", "candidate": "alpha"}, (row["rounds"], log)
+    assert "retry_unit" not in row["rounds"][0]["runs"] and "rule 1" not in log, log

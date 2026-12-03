@@ -2719,6 +2719,9 @@ def test_train_phases_counts_rounds_by_offender_rule(render, tmp_path):
             {"red_path": "dropped:b4", "runs": {}, "offender": "torn"}]}]
     out = _train_phases(render, tmp_path, rows)
     assert "offenders by rule: bisect 2, new-test 1" in out, out
+    junk = [{"stamp": "j", "result": "red", "rounds": [{"red_path": "dropped:x", "offender": o}
+                                                         for o in ({}, {"rule": None}, {"rule": 1}, {"rule": ""})]}]
+    assert "offenders by rule" not in _train_phases(render, tmp_path / "junk", junk)  # Neon cr1-6
     assert "offenders by rule" not in _train_phases(render, tmp_path / "none", [{"stamp": "c", "result": "green",
                                                                                 "rounds": [{"red_path": "green"}]}])
 
@@ -6613,8 +6616,9 @@ def test_a_changed_merge_scope_certificate_env_or_red_ids_is_refused(render, tmp
     rc = train.main(["run", "--force", "--root", str(out)])
     said = capsys.readouterr()
     assert rc == 2 and key in said.err, said.out + said.err
-    why = "the train would heal by a list the tree no longer has" if key == "red_ids" else \
-        "the merge certificate would not match"
+    why = {"red_ids": "the train would heal by a list the tree no longer has",
+           "certificate_env": "the train would certify under names the tree no longer lists"}.get(
+        key, "the merge certificate would not match")
     assert why in said.err, said.err
     _no_trace_of_a_departure(out)
 
@@ -6739,15 +6743,24 @@ def test_a_checkout_moved_before_the_lock_is_refused(render, tmp_path, capsys, m
     assert train.main(["run", "--force", "--root", str(out)]) != 75
 
 
-@pytest.mark.parametrize("key,value,names_ok", [("merge_suite", "true && true", True),
-                                                ("merge_scope", ["echo", "scope"], False)])
-def test_a_passenger_changing_the_keys_departs_with_one_note(render, tmp_path, capsys, key, value, names_ok):
+@pytest.mark.parametrize("key,value,names_ok,effect", [
+    ("merge_suite", "true && true", True, "the push runs the tree's suite again"),
+    ("merge_suite", None, False, "the push runs the tree's suite again"),  # removed: no `--suite 'None'`
+    ("merge_scope", ["echo", "scope"], False, "the push runs the tree's suite again"),
+    ("certificate_env", ["FOO"], False, "the train certifies under the tree's names as well"),
+    ("red_ids", [{"lastfailed": ".pytest_cache/v/cache/lastfailed"}], False,
+     "this train heals by its own red_ids; rule 1 is off")])
+def test_a_passenger_changing_the_keys_departs_with_one_note(render, tmp_path, capsys, key, value, names_ok,
+                                                              effect):
     """#506 case (b), LQ7: a passenger that changes the keys is no stale checkout — a note,
-    once, naming `--suite-differs-ok` only for `merge_suite`."""
+    once, naming `--suite-differs-ok` only for a `merge_suite` it sets, with each key's own
+    consequence (Neon cr1-5, refute cr1-2)."""
     out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
     (out / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": "true"}))
     _repo(out)
-    _branch(out, "alpha", {"docs/process/testing.local.json": json.dumps({"merge_suite": "true", key: value})})
+    theirs = {"merge_suite": "true", key: value}
+    _branch(out, "alpha", {"docs/process/testing.local.json": json.dumps(
+        {k: v for k, v in theirs.items() if v is not None})})
     _branch(out, "beta", {"src/b.py": "b\n"})
     _with_origin(out, tmp_path)
     train = _load_train(out)
@@ -6756,8 +6769,9 @@ def test_a_passenger_changing_the_keys_departs_with_one_note(render, tmp_path, c
     said = capsys.readouterr()
     assert rc == 0, said.out + said.err
     assert said.err.count("a passenger changes the testing config") == 1, said.err
-    assert key in said.err
+    assert key in said.err and effect in said.err, said.err
     assert ("--suite-differs-ok" in said.err) is names_ok, said.err
+    assert "'None'" not in said.err
 
 
 def test_suite_differs_ok_matching_the_tree_leaves_merge_suite_out_of_the_note(render, tmp_path, capsys):

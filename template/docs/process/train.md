@@ -34,8 +34,11 @@ a list the tree no longer has — fast-forward the checkout and run it again.
 A checkout that moves while the train plans is refused after the lock the
 same way. A behind checkout with equal keys departs with a note; a base
 config that cannot be read is a note, not a refusal. A passenger that
-changes those keys itself departs with one note per train: the push then
-runs the tree's suite again.
+changes those keys itself departs with one note per train, naming what the
+change means for this train (a new `merge_suite` or `merge_scope`: the push
+runs the tree's suite again). A train certifies under the `certificate_env`
+names of its own config and of the combined tree's; a tree whose config
+cannot be read gets no certificate.
 
 `--preflight "<cmd>"` checks the environment — tools, logins, disk — on the
 first combined tree, before any gate; without it the train takes the

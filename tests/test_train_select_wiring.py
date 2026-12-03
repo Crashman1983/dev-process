@@ -7,8 +7,11 @@ S's module is not imported from its branch: a fake `train_selection` / `record_f
 is installed on whatever `test_select` the train imports (the API of S's plan doc)."""
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+
+import pytest
 
 from test_train import _aborting, _git
 
@@ -105,6 +108,19 @@ def test_selection_env_reaches_the_board_run_and_the_leaked_variable_none(render
     assert "leaked" not in rec.read_text()
 
 
+@pytest.mark.parametrize("via_run", [False, True])
+def test_a_leaked_select_variable_never_reaches_a_full_run(render, tmp_path, monkeypatch, via_run):
+    """I-4 (Neon cr1-3): no Selection — the inherited variable is stripped (`flakes.clean_env`),
+    and `run()` drops it from its own environment."""
+    monkeypatch.setenv(SELECT, "leaked")
+    rec = tmp_path / "rec"
+    fake = Fake(trees=())
+    r = _aborting(render, tmp_path, monkeypatch, n=1, cfg=CFG, via_run=via_run, on_train=fake.install(monkeypatch),
+                  sh=lambda sub, cmd, nth: _cmd(rec, sub, full="green", board="green"))
+    assert _runs(rec) == ["1:full"], (_runs(rec), r.log)
+    assert (SELECT not in os.environ) is via_run
+
+
 def test_selection_none_runs_the_full_suite_and_logs_why(render, tmp_path, monkeypatch):
     rec = tmp_path / "rec"
     fake = Fake(trees=())
@@ -150,6 +166,11 @@ def test_a_selection_certifies_the_writer_evidence_of_what_ran(render, tmp_path,
                   sh=lambda sub, cmd, nth: _cmd(rec, sub, full="green", board="green"))
     assert [c.get("sel") is not None for c in r.certs] == [True], r.certs
     assert "merge certificate written (selection)" in r.log, r.log
+    cert = r.train.certificate
+    full = cert.run_evidence(r.out, "s", None)
+    assert full and cert.find(r.out, ("merge",), {"merge": full + "\nselect=fake"}) is not None
+    assert cert.find(r.out, ("merge",), {"merge": full}) is None
+    assert cert.find(r.out, ("merge",), {"merge": "sel-evidence"}) is None
     assert not r.train._suite_seen_green(r.out, r.train._suite_key(r.out, "s"))
 
 
@@ -250,7 +271,9 @@ def test_a_suite_red_full_base_records_red(render, tmp_path, monkeypatch):
     r = _aborting(render, tmp_path, monkeypatch, n=1, cfg=CFG, on_train=fake.install(monkeypatch),
                   sh=lambda sub, cmd, nth: _cmd(rec, sub, full="red"))
     assert r.measure["rounds"][-1]["red_path"] == "base-red", r.log
-    assert [(v, e, kw.get("writer")) for _t, e, v, kw in fake.records] == [("red", None, "train")], fake.records
+    assert [(v, kw.get("writer"), kw.get("ref")) for _t, _e, v, kw in fake.records] == [("red", "train", "main")], \
+        fake.records
+    assert fake.records[0][1] == r.train.certificate.run_evidence(r.out, "s", None)  # the run's evidence
     assert fake.records[0][3]["head"] == _git(r.out, "rev-parse", "main").stdout.strip()
 
 
@@ -406,7 +429,6 @@ def test_a_changed_selection_key_is_refused_like_merge_suite(render, tmp_path, c
     `merge_suite` (rc 2, nothing boarded). Runs once S's `SELECTION_KEYS` is merged."""
     import json
 
-    import pytest
     from test_train import _base_moves_config, _branch, _load_train, _no_trace_of_a_departure, _repo
     out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
     (out / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": "true"}))
@@ -422,3 +444,194 @@ def test_a_changed_selection_key_is_refused_like_merge_suite(render, tmp_path, c
     said = capsys.readouterr()
     assert rc == 2 and "train_select" in said.err, said.out + said.err
     _no_trace_of_a_departure(out)
+
+
+def test_the_selection_keys_join_the_compared_keys(render, tmp_path, monkeypatch):
+    """I-5 (Neon cr1-3): with S's `SELECTION_KEYS`, a differing `train_select` is drift."""
+    from test_train import _load_train
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    train = _load_train(out)
+    import testing_config
+    monkeypatch.setattr(testing_config, "SELECTION_KEYS", ("train_select",), raising=False)
+    assert train.train_config_keys()[-1] == "train_select"
+    sides = {"ours": {"merge_suite": "s"}, "theirs": {"merge_suite": "s", "train_select": {"full_paths": []}}}
+    monkeypatch.setattr(testing_config, "config_at", lambda root, ref: sides[ref])
+    assert train._config_drift(out, "ours", "theirs") == (["train_select"], None)
+
+
+# --- the paths Neon cr1-1 named untested ------------------------------------------------------
+
+def test_a_full_certificate_satisfies_a_selected_tree(render, tmp_path, monkeypatch):
+    """LQ2: a full certificate of the board tree is green for its Selection — nothing runs,
+    and a hit records no full run (it is no run of this train)."""
+    rec = tmp_path / "rec"
+    fake = Fake(trees=("one",))
+    install = fake.install(monkeypatch)
+
+    def on_train(train, out):
+        install(train, out)
+        _fake_push(train, monkeypatch)
+        real = train.certificate.find
+
+        def find(root, kinds, evidence, **k):
+            ev = evidence.get("merge", "")
+            if "select" not in ev and ev != "sel-evidence":
+                return {"kind": "merge", "tree": "t", "writer": "train", "time": 1.0, "evidence": ev}
+            return real(root, kinds, evidence, **k)
+        monkeypatch.setattr(train.certificate, "find", find)
+    r = _aborting(render, tmp_path, monkeypatch, n=1, cfg=CFG, on_train=on_train, push=True,
+                  sh=lambda sub, cmd, nth: _cmd(rec, sub, full="red", board="red"))
+    assert _runs(rec) == [] and fake.calls == ["one"], (_runs(rec), r.log)
+    assert "— not run again" in r.log and "(selection)" not in r.log, r.log
+    assert fake.records == []
+
+
+def test_a_selection_certificate_hit_is_green_and_records_nothing(render, tmp_path, monkeypatch):
+    rec = tmp_path / "rec"
+    fake = Fake(trees=("one",))
+    install = fake.install(monkeypatch)
+
+    def on_train(train, out):
+        install(train, out)
+        _fake_push(train, monkeypatch)
+        real = train.certificate.find
+
+        def find(root, kinds, evidence, **k):
+            if evidence.get("merge") == "sel-evidence":
+                return {"kind": "merge", "tree": "t", "writer": "train", "time": 1.0, "evidence": "sel-evidence"}
+            return real(root, kinds, evidence, **k)
+        monkeypatch.setattr(train.certificate, "find", find)
+    r = _aborting(render, tmp_path, monkeypatch, n=1, cfg=CFG, on_train=on_train, push=True,
+                  sh=lambda sub, cmd, nth: _cmd(rec, sub, full="red", board="red"))
+    assert _runs(rec) == [], (_runs(rec), r.log)
+    assert "(selection) — not run again" in r.log, r.log
+    assert fake.records == []
+
+
+_PLUGIN_RED = 'echo \'Error importing plugin "pytest_heal": x\'; exit 1'
+ENTRY = {"stage": "unit", "rootdir": ".", "lastfailed": None, "stack": None, "lane": None, "narrow": True}
+
+
+def test_a_plugin_unloaded_rerun_keeps_the_selection(render, tmp_path, monkeypatch):
+    """Neon r2-5 / cr1-1: the run once more without the plugin is the same Selection."""
+    rec = tmp_path / "rec"
+    fake = Fake(trees=("one",))
+
+    def sh(sub, cmd, nth):
+        log = f'echo "{len(sub)}:${{{SELECT}:-full}}" >> {rec}; '
+        return log + _PLUGIN_RED if nth == 1 else _cmd(rec, sub, full="red", board="green")
+    r = _aborting(render, tmp_path, monkeypatch, n=1, cfg=CFG, red_ids=[ENTRY], on_train=fake.install(monkeypatch),
+                  sh=sh)
+    assert "cannot load in this suite" in r.log, r.log
+    assert _runs(rec) == ["1:board", "1:board"], (_runs(rec), r.log)
+    assert [c["sel"].reason for c in r.certs] == ["fake: 1 target"], r.certs
+
+
+def test_a_plugin_unloaded_rebound_base_stays_rebound_and_never_certifies(render, tmp_path, monkeypatch):
+    rec = tmp_path / "rec"
+    fake = Fake(trees=("both",))
+    seen: list[int] = []
+
+    def sh(sub, cmd, nth):
+        if not sub and not seen:
+            seen.append(nth)
+            return f'echo "0:${{{SELECT}:-full}}" >> {rec}; ' + _PLUGIN_RED
+        return _cmd(rec, sub, full="red", board="red", rebound="green" if not sub else "red")
+    r = _aborting(render, tmp_path, monkeypatch, n=2, cfg=CFG, red_ids=[ENTRY], on_train=fake.install(monkeypatch),
+                  sh=sh)
+    assert "cannot load in this suite" in r.log, r.log
+    # round 1's base: the plugin run and its repeat, both rebound (a later full round runs its own)
+    assert [x for x in _runs(rec) if x.startswith("0:")][:2] == ["0:rebound", "0:rebound"], (_runs(rec), r.log)
+    assert all(c["sel"] is not None and c["sel"].reason != "rebound" for c in r.certs), r.certs
+
+
+def test_a_selection_that_cannot_rebind_stops_the_train(render, tmp_path, monkeypatch):
+    rec = tmp_path / "rec"
+    fake = Fake(trees=("both",))
+    monkeypatch.setattr(FakeSel, "rebind", lambda self, wt, cfg: (_ for _ in ()).throw(OSError("no tree")))
+    r = _aborting(render, tmp_path, monkeypatch, n=2, cfg=CFG, on_train=fake.install(monkeypatch),
+                  sh=lambda sub, cmd, nth: _cmd(rec, sub, full="green", board="red"))
+    assert r.raised is not None and "cannot be rebound" in str(r.raised), (r.raised, r.log)
+    assert ("blocked", "b1") not in r.written and ("blocked", "b2") not in r.written
+
+
+# --- code review round 1: the red record, rebound lookups, the tree's certificate_env ---------
+
+def test_a_base_red_on_the_repeat_of_an_abort_records_red(render, tmp_path, monkeypatch):
+    """Refute cr1-1 / Neon cr1-2: the base's run aborts, its repeat (`retry_abort`) is red —
+    main is red, the record says so, with the run's evidence, the ref and its start."""
+    rec = tmp_path / "rec"
+    fake = Fake(trees=())
+    base_runs: list[int] = []
+
+    def sh(sub, cmd, nth):
+        if sub:
+            return _cmd(rec, sub, full="red")
+        base_runs.append(nth)
+        return "abort" if len(base_runs) == 1 else _cmd(rec, sub, full="red")
+    r = _aborting(render, tmp_path, monkeypatch, n=1, cfg=CFG, on_train=fake.install(monkeypatch), sh=sh)
+    assert r.measure["rounds"][-1]["red_path"] == "base-red", r.log
+    assert len(base_runs) == 2, r.log
+    assert [x[2] for x in fake.records] == ["red"], (fake.records, r.log)
+    tree, evidence, _v, kw = fake.records[0]
+    assert tree and evidence and kw["ref"] == "main" and isinstance(kw["started"], float), fake.records
+
+
+def test_a_dirty_base_red_still_records_red(render, tmp_path, monkeypatch):
+    """Refute cr1-1: a red verdict needs no clean tree — only a certificate does."""
+    rec = tmp_path / "rec"
+    fake = Fake(trees=())
+    install = fake.install(monkeypatch)
+
+    def on_train(train, out):
+        install(train, out)
+        real = train.certificate.clean_tree_problem
+        monkeypatch.setattr(train.certificate, "clean_tree_problem",
+                            lambda wt: "an untracked file" if _tree_of(Path(wt)) == "main" else real(wt))
+    r = _aborting(render, tmp_path, monkeypatch, n=1, cfg=CFG, on_train=on_train,
+                  sh=lambda sub, cmd, nth: _cmd(rec, sub, full="red"))
+    assert r.measure["rounds"][-1]["red_path"] == "base-red", r.log
+    assert [x[2] for x in fake.records] == ["red"], (fake.records, r.log)
+
+
+def test_a_rebound_base_runs_even_with_a_full_certificate(render, tmp_path, monkeypatch):
+    """Neon cr1-4 (R14): a rebound base never reads a certificate — else the `lo == 1` guard
+    reads the same certificate again and blames the first passenger on a red main."""
+    rec = tmp_path / "rec"
+    fake = Fake(trees=("one",))
+    install = fake.install(monkeypatch)
+
+    def on_train(train, out):
+        install(train, out)
+        real = train.certificate.find
+
+        def find(root, kinds, evidence, **k):
+            if _tree_of(Path(root)) == "main" and "select" not in evidence.get("merge", ""):
+                return {"kind": "merge", "tree": "t", "writer": "train", "time": 1.0, "evidence": "x"}
+            return real(root, kinds, evidence, **k)
+        monkeypatch.setattr(train.certificate, "find", find)
+    r = _aborting(render, tmp_path, monkeypatch, n=1, cfg=CFG, on_train=on_train,
+                  sh=lambda sub, cmd, nth: _cmd(rec, sub, full="green", board="red", rebound="red"))
+    assert "0:rebound" in _runs(rec), (_runs(rec), r.log)
+    assert r.measure["rounds"][-1]["red_path"] == "base-red", r.log
+    assert ("blocked", "b1") not in r.written
+
+
+def test_a_passenger_adding_a_certificate_env_name_gets_no_certificate(render, tmp_path, monkeypatch):
+    """Refute cr1-2: the tree lists `SKIP_SLOW`, the train's shell has it set — the train's own
+    config does not list it, yet the run certifies nothing (all four certify sites share
+    `_certify_merge`)."""
+    rec = tmp_path / "rec"
+    monkeypatch.setenv("SKIP_SLOW", "1")
+    fake = Fake(trees=())
+    install = fake.install(monkeypatch)
+
+    def on_train(train, out):
+        install(train, out)
+        import testing_config
+        real = testing_config.config_at
+        monkeypatch.setattr(testing_config, "config_at", lambda root, ref: {"certificate_env": ["SKIP_SLOW"]}
+                            if ref == "HEAD" and _tree_of(Path(root)) == "one" else real(root, ref))
+    r = _aborting(render, tmp_path, monkeypatch, n=1, cfg=CFG, on_train=on_train,
+                  sh=lambda sub, cmd, nth: _cmd(rec, sub, full="green"))
+    assert "SKIP_SLOW" in r.log and "merge certificate written" not in r.log, r.log
