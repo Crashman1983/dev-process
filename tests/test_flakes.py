@@ -1141,3 +1141,45 @@ def test_environment_load_finding_severity_window_and_newest(repo):
     f.record(repo, [line("stopped", now - 10)])
     (hit,) = f.flaky_findings(repo, now=now)
     assert hit["severity"] == "medium", hit
+
+
+# --- v2.120 Z (#378 rule 1): the ids that failed again in the narrowed re-run -------------------
+
+def _narrow_plan(f, keeps, keys=None):
+    first = [{"key": (keys or [["k", n]] * len(keeps))[n], "stage": "unit"} for n in range(len(keeps))]
+    retried = sorted({i for k in keeps for i in (k or [])})
+    return f.NarrowPlan(None, first, list(keeps), retried, ["unit"], {})
+
+
+def _again(plan, n, failed, **over):
+    rec = {"key": plan.first[n]["key"], "stage": "unit", "known": True, "select": plan.keep[n],
+           "failed": list(failed)}
+    rec.update(over)
+    return rec
+
+
+def test_red_again_keeps_only_ids_failing_in_the_rerun():
+    f = _flakes()
+    plan = _narrow_plan(f, [["t.py::a", "t.py::b"], ["u.py::c"]], keys=[["k", 0], ["k", 1]])
+    again = [_again(plan, 0, ["t.py::b"]), _again(plan, 1, [])]
+    assert f.red_again(plan, again) == ["t.py::b"]  # `a` was a flake of the first run
+    assert f.red_again(plan, [_again(plan, 0, []), _again(plan, 1, [])]) == []
+
+
+@pytest.mark.parametrize("over", [{"key": ["other"]}, {"stage": "lint"}, {"known": False},
+                                  {"select": None}, {"select": ["t.py::a"]}])
+def test_red_again_is_empty_when_a_failing_session_has_another_key_or_selection(over):
+    f = _flakes()
+    plan = _narrow_plan(f, [["t.py::a", "t.py::b"]])
+    assert f.red_again(plan, [_again(plan, 0, ["t.py::b"], **over)]) == []
+
+
+def test_red_again_is_empty_for_a_failed_id_outside_keep_or_beyond_the_first_run():
+    f = _flakes()
+    plan = _narrow_plan(f, [["t.py::a"]])
+    assert f.red_again(plan, [_again(plan, 0, ["t.py::a", "t.py::z"])]) == []
+    beyond = {"key": ["k", 9], "stage": "unit", "known": False, "select": None, "failed": ["v.py::x"]}
+    assert f.red_again(plan, [_again(plan, 0, ["t.py::a"]), beyond]) == []
+    assert f.red_again(plan, [None]) == []
+    whole = _narrow_plan(f, [None])  # a session that ran whole is no narrowed proof
+    assert f.red_again(whole, [_again(whole, 0, ["t.py::a"])]) == []

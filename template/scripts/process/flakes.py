@@ -667,9 +667,15 @@ def heal_env(base: dict, folder: Path, phase: str, attempt: str, *, ids: Path | 
     return env
 
 
+# the train's selection (S, v2.120 I-4): a suite sees it only as the train passes it for
+# that run — never inherited (a nested run, an outer train, a shell that exported it)
+SELECT_ENV = "PROCESS_TEST_SELECT"
+
+
 def clean_env(env: dict) -> dict:
-    """`env` without any heal variable it inherited (a nested run, an outer attempt)."""
-    return {k: v for k, v in env.items() if k not in HEAL_ENV}
+    """`env` without any heal variable or selection it inherited (a nested run, an outer
+    attempt)."""
+    return {k: v for k, v in env.items() if k not in HEAL_ENV and k != SELECT_ENV}
 
 
 def plugin_unloaded(ran_failed: bool, folder: Path | None) -> bool:
@@ -951,6 +957,31 @@ def rerun_proves(plan: NarrowPlan, again: list) -> tuple[str | None, bool]:
             if missing:
                 return f"re-run session {n} left {len(missing)} item(s) without a report", False
     return None, False
+
+
+def red_again(plan: NarrowPlan, again: list) -> list[str]:
+    """#378 rule 1 (v2.120): the retried ids that failed again in the narrowed re-run —
+    the round's confirmed red. Counted only from a session at a first-run place with that
+    place's key and stage, `known`, and exactly the asked selection; a failure anywhere
+    else (another command, a whole session, an id not asked, a session that did not end)
+    gives `[]`: `rerun_proves` says "failed again" before it checks any of that."""
+    ids: set[str] = set()
+    for n, rec in enumerate(again):
+        if rec is None:
+            return []
+        failed = rec.get("failed") or []
+        if not failed:
+            continue
+        if n >= len(plan.first):
+            return []
+        place, want = plan.first[n], plan.keep[n]
+        if want is None or rec.get("key") != place.get("key") or rec.get("stage") != place.get("stage") \
+                or not rec.get("known") or rec.get("select") != want:
+            return []
+        if any(i not in want for i in failed):
+            return []
+        ids.update(i for i in failed if i in plan.retried)
+    return sorted(ids)
 
 
 def save_markers(root: Path, dest: Path) -> bool:
