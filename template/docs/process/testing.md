@@ -186,8 +186,9 @@ registration and fixtures, the suite's build files, and every helper a
 selector imports. In the train any path the map cannot assign makes its stack
 full whatever the stack's `select` answers (prose inside a stack counts unless
 excluded and inert); only a file a test-file pattern (`test_*.py`,
-`*.test.ts`) matches is a target, so a helper or a `__init__.py`-only folder
-is none, and a deleted test path makes its stack full. One stack may run full
+`*.test.ts`) matches is a target, never `conftest.py` or `__init__.py`, and a
+folder holding only those is none; a changed helper or a deleted test path
+makes its stack full. One stack may run full
 while another runs selected tests; a stack with `select` and no map always runs
 full. A selector must answer the same for the same tree and paths.
 
@@ -212,8 +213,8 @@ busy). Once the suite started, only a run that certified records green; every
 other end records red or unjudged, which switches selection off. A full,
 certified, pushed train run records green too, and a red full base check red;
 an older run never overwrites a newer record, and a certificate older than
-the last failed run never clears it. `nightly` runs only on the first integration
-ref that resolves (`origin/main` before `main`). `nightly --status` reports the
+the last failed run never clears it. `nightly` refuses a tip that a remote integration
+ref has moved past (a stale local `main`); a lagging second remote is skipped. `nightly --status` reports the
 record's health. The template schedules nothing — e.g. a cron line
 `30 2 * * * cd <checkout> && git pull --ff-only && python3 scripts/process/test_select.py nightly`.
 
