@@ -30,8 +30,23 @@ def _repo(rig) -> Path:
     return rig.rroot / "repo.git"
 
 
+def _no_autogc(repo: Path) -> Path:
+    """No `gc --auto` / auto maintenance after a receive: newer git (2.5x) compacts packs
+    on its own after a push, which would rewrite the pack sets these tests build."""
+    for k, v in (("receive.autogc", "false"), ("gc.auto", "0"), ("gc.autoPackLimit", "0"),
+                 ("maintenance.auto", "false")):
+        _git(repo, "config", k, v)
+    return repo
+
+
+def _init_bare(tmp_path: Path, repo: Path) -> Path:
+    _git(tmp_path, "init", "-q", "--bare", str(repo))
+    return _no_autogc(repo)
+
+
 def _hook(rig) -> None:
     """Every push arrives as one pack; the hook logs how many objects crossed the wire."""
+    _no_autogc(_repo(rig))
     _git(_repo(rig), "config", "receive.unpackLimit", "1")
     hook = _repo(rig) / "hooks/pre-receive"
     hook.write_text(HOOK)
@@ -94,7 +109,7 @@ def _shim(tmp_path: Path, body: str) -> Path:
 
 def _bare(tmp_path: Path, name="h.git") -> Path:
     repo = tmp_path / name
-    _git(tmp_path, "init", "-q", "--bare", str(repo))
+    _init_bare(tmp_path, repo)
     _git(repo, "config", "receive.unpackLimit", "1")
     return repo
 
@@ -192,7 +207,7 @@ def test_cleanup_prune_and_owed_cleanup_never_touch_kept_refs(tmp_path):
     runs = rroot / "runs"
     runs.mkdir(parents=True)
     repo = rroot / "repo.git"
-    _git(tmp_path, "init", "-q", "--bare", str(repo))
+    _init_bare(tmp_path, repo)
     src = Src(tmp_path, repo)
     sha = src.pack(2)
     old = "0123456789ab-20200101000000-1"
@@ -261,7 +276,7 @@ def test_a_foreign_run_id_or_lane_keeps_nothing(tmp_path):
     rroot = tmp_path / "root"
     (rroot / "runs").mkdir(parents=True)
     repo = rroot / "repo.git"
-    _git(tmp_path, "init", "-q", "--bare", str(repo))
+    _init_bare(tmp_path, repo)
     sha = Src(tmp_path, repo).pack(1)
     good = "0123456789ab-20260101000000-1"
     other = "0123456789ab-20260101000000-2"
@@ -287,6 +302,7 @@ def _damaged(tmp_path, what: str):
     """Run 1 at A (its objects kept loose: the back-off stops the repack), then lose one
     object of A on the host and commit B on top of A."""
     rig = Rig(tmp_path)
+    _no_autogc(_repo(rig))  # run 1's objects stay loose
     _backoff(rig)
     (rig.proj / "sub").mkdir()
     (rig.proj / "sub/s.txt").write_text("s\n")
@@ -333,6 +349,7 @@ def _base_damaged(tmp_path, what: str):
     keeps the pair (objects loose: the back-off stops the repack), then the host loses an
     object outside the HEAD tree — the old blob, or a history commit — and B follows."""
     rig = Rig(tmp_path)
+    _no_autogc(_repo(rig))
     _backoff(rig)
     (rig.proj / "old.txt").write_text("old\n")
     rig.commit("old")
@@ -412,7 +429,7 @@ def test_the_script_drop_clears_a_stale_lock_and_this_runs_refs(tmp_path):
     rroot = tmp_path / "root"
     rroot.mkdir()
     repo = rroot / "repo.git"
-    _git(tmp_path, "init", "-q", "--bare", str(repo))
+    _init_bare(tmp_path, repo)
     sha = Src(tmp_path, repo).pack(1)
     rid, other = "0123456789ab-20260101000000-1", "0123456789ab-20260101000000-2"
     keep = [f"refs/lane-keep/{c}/full/head" for c in ("aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc")]
@@ -534,11 +551,12 @@ def test_small_packs_are_merged_and_nothing_is_dropped(tmp_path):
         sha = _change(rig, name, name)
         _git(rig.proj, "push", "-q", str(repo), f"{sha}:refs/lane/x/head")
         _git(repo, "update-ref", "-d", "refs/lane/x/head")
+    branch = _git(rig.proj, "branch", "--show-current").stdout.strip()  # no init.defaultBranch on CI
     _git(rig.proj, "checkout", "-q", "-b", "c")
     lost = _change(rig, "c.txt", "c")
     _git(rig.proj, "push", "-q", str(repo), f"{lost}:refs/lane/z/head")
     _git(repo, "update-ref", "-d", "refs/lane/z/head")
-    _git(rig.proj, "checkout", "-q", "main")
+    _git(rig.proj, "checkout", "-q", branch)
     assert len(_packs(repo)) >= 3
     assert _count(repo)["in-pack"] > _distinct(repo) or len(_packs(repo)) >= 3
     r = rig.run("true")
@@ -635,7 +653,7 @@ def test_duplicate_full_packs_are_left_for_the_host_step(tmp_path, monkeypatch):
     rroot = tmp_path / "root"
     rroot.mkdir()
     repo = rroot / "repo.git"
-    _git(tmp_path, "init", "-q", "--bare", str(repo))
+    _init_bare(tmp_path, repo)
     _git(repo, "config", "receive.unpackLimit", "1")
     src = Src(tmp_path, repo)
     src.pack(30, keep_ref=False)
@@ -666,7 +684,7 @@ def _maintainable(tmp_path):
     rroot = tmp_path / "root"
     rroot.mkdir()
     repo = rroot / "repo.git"
-    _git(tmp_path, "init", "-q", "--bare", str(repo))
+    _init_bare(tmp_path, repo)
     _git(repo, "config", "receive.unpackLimit", "1")
     src = Src(tmp_path, repo)
     src.pack(20)
@@ -832,7 +850,7 @@ def _doctor_inproc(rig, monkeypatch, capsys, mod):
 
 
 def _dup_packs(rig):
-    repo = _repo(rig)
+    repo = _no_autogc(_repo(rig))
     _git(repo, "config", "receive.unpackLimit", "1")
     for ref in ("refs/lane/d1/head", "refs/lane/d2/head"):
         _git(rig.proj, "push", "-q", str(repo), f"HEAD:{ref}")
@@ -860,7 +878,7 @@ def test_doctor_gives_no_hint_on_a_geometric_progression(tmp_path, monkeypatch, 
     """Plan D2, scaled 1003/433/123: git rolls nothing, so doctor names no step."""
     mod = _lane_mod("lane_doctor_geo_t")
     rig = Rig(tmp_path)
-    _git(_repo(rig), "config", "receive.unpackLimit", "1")
+    _git(_no_autogc(_repo(rig)), "config", "receive.unpackLimit", "1")
     src = Src(tmp_path, _repo(rig))
     for files in (100, 41, 10):
         src.pack(files)
