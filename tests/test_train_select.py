@@ -946,6 +946,9 @@ def test_deleting_a_guarded_runner_file_triggers(repo, tmp_path):
     ("tests/app/[a-z]*.py", False), ("tests/app/**/[!_]*.py", False), ("tests/app/", False),
     ("tests/**/*.py", False), ("tests/app/test_x.py", True), ("tests/app/**/*test*.py", False),
     ("tests/app/**/*_test.py", True), ("web/**/*.test.ts", True), ("tests/app/**/?test?.py", False),
+    ("tests/app/**/test*.py", False), ("tests/app/**/*test.py", False), ("src/**/*-test.js", True),
+    ("src/**/*Test.java", True), ("src/**/*Spec.scala", True), ("web/tests/**/*.test.*", False),
+    ("tests/app/**/test_*", False), ("web/**/*.test.{ts,tsx}", True),
 ])
 def test_test_file_pattern(glob, expect):
     assert ts._test_file_pattern(glob) is expect
@@ -956,7 +959,8 @@ def test_character_class_tests_glob_makes_conftest_no_target(repo, tmp_path):
     _set_config(repo, stacks={"app": {**APP, "tests": ["tests/app/**/[!_]*.py"]}, "web": WEB})
     _green_nightly(repo)
     wt = _branch(repo, tmp_path, "f", "tests/app/conftest.py", "web/src/a/a.ts")
-    assert _sel(repo, wt).selected["app"] == "full"
+    sel = _sel(repo, wt)  # a conftest makes every stack with tests full (round 4)
+    assert sel is None or sel.selected["app"] == "full"
 
 
 def test_a_target_folder_with_a_trailing_slash_is_kept(repo, tmp_path):
@@ -1089,16 +1093,19 @@ def test_a_changed_conftest_makes_its_stack_full_whatever_the_glob(repo, tmp_pat
     _set_config(repo, stacks={"app": GLOB_WITH_TEST, "web": WEB})
     _green_nightly(repo)
     wt = _branch(repo, tmp_path, "f", "app/pay/x.py", "tests/app/conftest.py", "web/src/a/a.ts")
-    assert _sel(repo, wt).selected["app"] == "full"
+    sel = _sel(repo, wt)  # a conftest makes every stack with tests full (round 4)
+    assert sel is None or sel.selected["app"] == "full"
 
 
-def test_a_folder_with_only_a_conftest_holds_no_test(repo, tmp_path):
-    """Refute r2-1: a map target holding only conftest.py loses to the broader fallback."""
+def test_a_folder_with_only_a_helper_holds_no_test(repo, tmp_path):
+    """Refute r2-1: a map target holding only a helper (here `__init__.py`, which the
+    valid `__*.py` matches) loses to the broader fallback."""
     _write(repo, "app/zed/x.py")
-    _write(repo, "tests/app/zed/conftest.py")
+    _write(repo, "tests/app/zed/__init__.py")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "zed")
-    _set_config(repo, stacks={"app": GLOB_WITH_TEST, "web": WEB})
+    _set_config(repo, stacks={"app": {**APP, "tests": ["tests/app/**/test_*.py", "tests/app/**/__*.py"]},
+                              "web": WEB})
     _green_nightly(repo)
     wt = _branch(repo, tmp_path, "f", "app/zed/x.py")
     assert _sel(repo, wt).selected["app"] == ["tests/app"]
@@ -1156,7 +1163,8 @@ def test_a_conftest_beside_the_source_makes_its_stack_full(repo, tmp_path):
     _git(repo, "commit", "-qm", "fixture")
     _green_nightly(repo)
     wt = _branch(repo, tmp_path, "f", "app/pay/conftest.py", "web/src/a/a.ts")
-    assert _sel(repo, wt).selected["app"] == "full"
+    sel = _sel(repo, wt)  # a conftest makes every stack with tests full (round 4)
+    assert sel is None or sel.selected["app"] == "full"
 
 
 def test_a_source_package_init_still_selects(repo, tmp_path):
@@ -1192,14 +1200,77 @@ def test_a_selector_naming_a_helper_makes_its_stack_full(repo, tmp_path):
     assert _sel(repo, wt).selected["app"] == "full"
 
 
-def test_a_release_merge_into_another_default_never_blocks_the_tip(repo):
-    """Refute r3, regression: with `develop` the default, `origin/main` (an alias)
-    holding the tip after a --no-ff release merge is no newer tip of develop."""
+def test_a_release_merge_into_another_default_refuses_the_nightly(repo):
+    """Residual (plan, round 4): with `develop` the default, `origin/main` holding the
+    tip after a --no-ff release merge refuses the nightly until develop moves on. Safe
+    and visible: the trains run full meanwhile. Narrowing the comparison to the same
+    branch name let stale tips through (round-4 attacks 3 and 4)."""
     tip = _main(repo)
     merge = _git(repo, "commit-tree", certificate.evidence_tree(repo), "-p", tip, "-m", "release")
     _git(repo, "update-ref", "refs/remotes/origin/develop", tip)
     _git(repo, "update-ref", "refs/remotes/origin/main", merge)
     _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop")
-    assert ts.nightly(repo, _cfgof(repo), ref=None, status=False) == 0
-    assert ts.nightly(repo, _cfgof(repo), ref="origin/develop", status=False) == 0
-    assert ts.read_record(repo)["head"] == tip
+    assert ts.nightly(repo, _cfgof(repo), ref=None, status=False) == 2
+    assert ts.nightly(repo, _cfgof(repo), ref="origin/develop", status=False) == 2
+    assert ts.read_record(repo) is None
+
+
+# --- code review round 4 (conservative) ------------------------------------------------------------
+
+def test_a_conftest_anywhere_makes_every_stack_with_tests_full(repo, tmp_path):
+    """Refute r4-1: a conftest reaches the tests of a stack that does not own it."""
+    _set_config(repo, stacks={"app": {**APP, "paths": ["app/", "tests/"], "exclude": ["tests/web/"]},
+                              "web": {**WEB, "paths": ["web/", "tests/web/"]}})
+    _write(repo, "tests/conftest.py")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "root fixture")
+    _green_nightly(repo)
+    for kind, extra in (("changed", {}), ("deleted", {"delete": ["tests/conftest.py"]})):
+        wt = _branch(repo, tmp_path, kind, *([] if extra else ["tests/conftest.py"]), "app/pay/x.py", **extra)
+        sel = _sel(repo, wt)
+        assert sel is None or sel.selected == {"app": "full", "web": "full"}, kind
+
+
+def test_a_one_sided_test_glob_makes_helpers_no_target(repo, tmp_path):
+    """Refute r4-2: `test*.py` matches testutils.py; no word boundary, no test-file pattern."""
+    _write(repo, "tests/app/testutils.py")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "utils")
+    _set_config(repo, stacks={"app": {**APP, "tests": ["tests/app/**/test*.py"]}, "web": WEB})
+    _green_nightly(repo)
+    wt = _branch(repo, tmp_path, "f", "tests/app/testutils.py", "app/pay/x.py", "web/src/a/a.ts")
+    assert _sel(repo, wt).selected["app"] == "full"
+
+
+def test_a_snapshot_under_a_wildcard_extension_is_no_target(repo, tmp_path):
+    """Refute r4-2 note: `*.test.*` matches `b.test.ts.snap`; the stack runs full."""
+    _write(repo, "web/tests/a/__snapshots__/b.test.ts.snap", "snap\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "snap")
+    _set_config(repo, stacks={"app": APP, "web": {**WEB, "tests": ["web/tests/**/*.test.*"]}})
+    _green_nightly(repo)
+    wt = _branch(repo, tmp_path, "f", "web/tests/a/__snapshots__/b.test.ts.snap", "app/pay/x.py")
+    assert _sel(repo, wt).selected["web"] == "full"
+
+
+def test_nightly_on_a_stale_local_branch_with_a_slash_is_refused(repo):
+    """Refute r4-3: default `release/1.x`, the local branch one commit behind."""
+    old = _main(repo)
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "newer")
+    _git(repo, "update-ref", "refs/remotes/origin/release/1.x", _main(repo))
+    _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release/1.x")
+    _git(repo, "checkout", "-q", "-b", "release/1.x", old)
+    assert ts.nightly(repo, _cfgof(repo), ref="release/1.x", status=False) == 2
+    assert ts.read_record(repo) is None
+
+
+def test_nightly_on_a_frozen_legacy_branch_is_refused(repo):
+    """Refute r4-4: the default moved to `main`, `origin/master` stayed behind."""
+    old = _main(repo)
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "newer")
+    _git(repo, "update-ref", "refs/remotes/origin/main", _main(repo))
+    _git(repo, "update-ref", "refs/remotes/origin/master", old)
+    _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    _git(repo, "checkout", "-q", "--detach", old)
+    assert ts.nightly(repo, _cfgof(repo), ref="origin/master", status=False) == 2
+    assert ts.read_record(repo) is None

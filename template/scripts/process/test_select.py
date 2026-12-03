@@ -825,17 +825,31 @@ def _helper(path: str) -> bool:
 
 def _test_file_pattern(glob: str) -> bool:
     """A `tests` pattern that names test files the runner collects (`test_*.py`,
-    `*.test.ts`), not a folder of tests and helpers (`tests/app/`, `tests/**/*.py`)."""
+    `*.test.ts`), not a folder of tests and helpers (`tests/app/`, `tests/**/*.py`).
+    Conservative: a literal extension, and one wildcard end with a word boundary to
+    the literal; anything else is no test-file pattern and its stack runs full."""
     if glob.endswith("/"):
         return False
     last = glob.rsplit("/", 1)[-1]
-    stem = last.rsplit(".", 1)[0] if "." in last.lstrip(".") else last
-    # a literal part must remain once braces, classes and wildcards go: `[!_]*.py`
-    # and `{name}.py` match conftest.py and helpers as well
+    if "." not in last.lstrip("."):
+        return False  # `test_*` names data files too: a test file has a literal extension
+    stem, ext = last.rsplit(".", 1)
+    if any(c in ext for c in "*?["):
+        return False  # `*.test.*` matches `b.test.ts.snap`
     core = re.sub(r"\{[^}]*\}|\[[^\]]*\]", "", stem)
-    if core[:1] in ("*", "?") and core[-1:] in ("*", "?"):
-        return False  # `*test*` matches testutils.py too: anchored at one end only
-    return bool(re.sub(r"[*?]", "", core))
+    lit = core.strip("*?")
+    if not lit or "*" in lit or "?" in lit:
+        return False  # `[!_]*`, `{name}`, `*`: nothing literal left; a wildcard inside: no judgement
+    lead, trail = core[:1] in ("*", "?"), core[-1:] in ("*", "?")
+    if lead and trail:
+        return False  # `*test*` matches testutils.py
+    # a word boundary between the literal and the wildcard: `test_*`, `*_test`,
+    # `*.test`, `*-test`, `*Test`; never `test*` or `*test` (testutils.py, contest.py)
+    if lead and not (lit[0] in "_.-" or lit[0].isupper()):
+        return False
+    if trail and lit[-1] not in "_.-":
+        return False
+    return True
 
 
 def _owners(stacks: list[dict], path: str) -> list[str]:
@@ -897,10 +911,11 @@ def _train_plan(wt: Path, cfg: dict, changed: set[str], nonquiet: set[str], trac
     stacks = cfg["stacks"]
     dirs = _dir_ancestors(tracked)
     full: set[str] = set()
+    if any(posixpath.basename(p) == "conftest.py" for p in changed):
+        # a fixture reaches tests in any stack below it: no per-directory reach, all full
+        full.update(s["name"] for s in stacks if any(_is_test(s, t) for t in tracked))
     for p in nonquiet:
         for s in stacks:
-            if _owners([s], p) and posixpath.basename(p) == "conftest.py":
-                full.add(s["name"])  # a fixture reaches every test below it, wherever it lies
             if _owners([s], p) and _is_test(s, p):
                 if p not in tracked or _helper(p) or not any(
                         path_matches(g, p) for g in s["tests"] if _test_file_pattern(g)):
@@ -1195,19 +1210,12 @@ def _resolve(root: Path, name: str) -> str | None:
     return out.decode().strip() if out else None
 
 
-def _branch_name(ref: str) -> str:
-    """`origin/main` → `main`; a local integration name (`main`) stays."""
-    return ref.split("/", 1)[1] if "/" in ref else ref
-
-
-def _overtaken_by(root: Path, tip: str, ref: str) -> str | None:
-    """A remote integration ref (`integration_refs`) of the same branch name as `ref`
-    that holds `tip` as a strict ancestor: a stale local branch or a lagging mirror is
-    no tip. Another branch (`main` holding `develop` after a release merge) is not."""
-    branch = _branch_name(ref)
+def _overtaken_by(root: Path, tip: str) -> str | None:
+    """A remote integration ref (`integration_refs`) that holds `tip` as a strict
+    ancestor: a stale local branch, a lagging mirror or a frozen legacy branch is no
+    tip. Residual: a release merge of `develop` into `origin/main` refuses until
+    develop moves on (the trains run full meanwhile)."""
     for name in integration_refs(root):
-        if "/" not in name or _branch_name(name) != branch:
-            continue
         there = _resolve(root, f"refs/remotes/{name}")
         if there and there != tip and _is_ancestor(root, tip, there):
             return name
@@ -1226,7 +1234,7 @@ def _integration_tip(root: Path, ref: str | None = None) -> tuple[str | None, st
             continue
         if first[1] is None:
             first = (name, commit)
-        if _overtaken_by(root, commit, name) is None:
+        if _overtaken_by(root, commit) is None:
             return name, commit
     return first
 
@@ -1328,7 +1336,7 @@ def nightly(root: Path, cfg: dict | None, *, ref: str | None, status: bool) -> i
     head = _git_bytes(root, "rev-parse", "HEAD")
     if tip is None or head is None or head.decode().strip() != tip:
         return refuse(f"HEAD is not the commit of {ref} — run it in a clean checkout of the tip")
-    ahead = _overtaken_by(root, tip, ref)
+    ahead = _overtaken_by(root, tip)
     if ahead:
         # a stale branch is no tip: a green on it would stand for commits it never ran
         return refuse(f"{ahead} is ahead of {ref} — fetch and fast-forward first")
