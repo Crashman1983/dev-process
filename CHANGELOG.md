@@ -35,11 +35,7 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 - [recommended] **Rule 1: a new red test is its author's** (`train.py`, `flakes.py`). A red test that failed again in the round's narrowed re-run, is defined nowhere on the base, and is defined by exactly one unstacked passenger whose diff removes no test is that passenger's. The passenger is dropped without a probe or a base run. Every doubt falls back to the base check and the bisection.
 - [recommended] Each dropping round records `offender` (`rule`: `new-test` or `bisect`); `process_kpis.py train-phases` counts them.
 
-**Effect.** The expected saving per lever on a downstream train; the measured result follows after the update.
-- **Lane push:** about 35 s per routed stage becomes a few seconds, and the host repo no longer grows by a full history per run.
-- **Stale checkout:** the extra full suite at the push, about 25 minutes per affected train, goes away.
-- **Red test:** a new red test drops its author in one round, without a probe or a base run. Other red trains still bisect, as before (up to 72 minutes).
-- **The boundary stage stays.** The full boundary stage, about 17 minutes, is unchanged: only test selection shortens it, and that follows in a later release. This release alone does not reach the 10–15 minute goal.
+**Effect.** The expected saving per lever on a downstream train; the measured result follows after the update. **Lane push:** about 35 s per routed stage becomes a few seconds, and the host repo no longer grows by a full history per run. **Stale checkout:** the extra full suite at the push, about 25 minutes per affected train, goes away. **Red test:** a new red test drops its author in one round, without a probe or a base run. Other red trains still bisect, as before (up to 72 minutes). **The boundary stage stays.** The full boundary stage, about 17 minutes, is unchanged: only test selection shortens it, and that follows in a later release. This release alone does not reach the 10–15 minute goal.
 
 **Changed sections.**
 - `scripts/process/lane.py` (kept refs, host repo maintenance, `doctor`), `scripts/process/train.py` (config check, Rule 1, `certificate_env`), `scripts/process/flakes.py` (the narrowed re-run's confirmed red), `scripts/process/process_kpis.py` (`train-phases`)
