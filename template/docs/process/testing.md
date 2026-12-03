@@ -192,7 +192,8 @@ while another runs selected tests; a stack with `select` and no map always runs
 full. A selector must answer the same for the same tree and paths.
 
 A stage recipe narrows itself:
-`python3 scripts/process/test_select.py exec --stack <name> --all <words> -- <cmd with {paths}>`.
+`python3 scripts/process/test_select.py exec --stack <name> [--all <word>]… -- <cmd with {paths}>`
+(one word per `--all`).
 Without `PROCESS_TEST_SELECT` (its value is encoded; recipes never parse it),
 for another tree or a full stack, `{paths}` becomes the `--all` words; an empty
 selection skips the stage with exit 0. The runner must take each target
@@ -210,7 +211,9 @@ the integration tip and records it (exit 0 green, 1 red, 2 cannot judge, 75
 busy). Once the suite started, only a run that certified records green; every
 other end records red or unjudged, which switches selection off. A full,
 certified, pushed train run records green too, and a red full base check red;
-an older run never overwrites a newer record. `nightly --status` reports the
+an older run never overwrites a newer record, and a certificate older than
+the last failed run never clears it. `nightly` runs only on the first integration
+ref that resolves (`origin/main` before `main`). `nightly --status` reports the
 record's health. The template schedules nothing — e.g. a cron line
 `30 2 * * * cd <checkout> && git pull --ff-only && python3 scripts/process/test_select.py nightly`.
 
