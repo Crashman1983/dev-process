@@ -9,6 +9,73 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.120.0 — Ein schnellerer Merge-Train: Delta-Push zu Remote-Lanes, eine Testkonfiguration für Train und Push, ein neuer roter Test belastet seinen Autor, und Testauswahl im Train als Opt-in · 2026-12-03
+
+**Warum.** Ein grüner Train downstream dauert etwa 21–28 Minuten. Ziel sind 10–15 Minuten ohne neue Hardware.
+- **Lane-Push (#505).** Eine geroutete Stage brauchte etwa 30–35 s für den Push zu ihrer Remote-Lane. Aufräumen und Prune entfernten jede Ref aus dem Host-Repo, also schickte jeder Push die ganze Historie neu und legte ein doppeltes Pack an. Lokal gemessen an einem Pack von 1,25 GiB: 71,3 s ohne gehaltene Ref, 0,9 s mit einer.
+- **Veraltete Checkout-Konfiguration (#506).** Ein Train, dessen Checkout hinter der Basis lag, ließ eine andere `merge_suite` laufen, als der Push prüft. Kein Zertifikat passte, und der Push ließ die Suite noch einmal laufen: etwa 25 Minuten mehr je betroffenem Train.
+- **Zuordnung roter Tests (#378).** Ein roter Test, den ein Passagier hinzufügt, kostete eine Probe und einen Basislauf, bevor dieser Passagier hinausfiel. Ein roter Train kann bis zu 72 Minuten Bisektion kosten.
+- **Auswahl im Train (#378, Opt-in).** Die Boundary-Stage allein braucht etwa 17 der Minuten des Trains, und der Train ließ immer die volle Suite laufen. Der Owner hat entschieden: Der Train darf nur die Tests laufen lassen, die die geänderten Dateien erreichen, und die volle Suite läuft einmal pro Nacht auf dem Integrationsbranch. In der Vorlage ist das ein Opt-in je Projekt; der Standard bleibt die volle Suite.
+
+**Was sich ändert.**
+
+*Lane-Push (#505)*
+
+- [recommended] **Ein Push schickt nur das Delta** (`lane.py`). Der Host hält je Klon und Lane ein Ref-Paar (`refs/lane-keep/…`), das Aufräumen und Prune nie anfassen. Er hält höchstens 32 Paare; die am längsten ungenutzten fallen zuerst. Ein Push schickt jetzt nur die Objekte, die dem Host fehlen.
+- [optional] **Das Host-Repo bleibt klein.** Jeder Remote-Lauf führt die kleinen Packs des Host-Repos zusammen (Phase `maintain` in `lane: timing`). Er macht nie Prune und rollt nur eine kleine Eingabe (die Packs, die gits geometrische Aufteilung rollen würde, höchstens 128 MiB). Ein beschädigtes Host-Repo verwirft die gehaltenen Refs, sodass der nächste Push es heilt. Ein gescheitertes oder langsames Repack gibt eine Zeile `lane: ⚠ … host repo maintenance …` aus, ändert nie das Urteil und wird einen Tag lang nicht wiederholt.
+- [optional] **`lane.py doctor` zeigt das Host-Repo**: Packs, Größe und gehaltene Paare. Hält es große doppelte Packs aus früheren Versionen, gibt er den einmaligen Befehl aus, der sie verdichtet.
+
+*Veraltete Checkout-Konfiguration (#506)*
+
+- [recommended] **Die Konfiguration des Trains ist die der Basis** (`train.py`). Bevor etwas einsteigt, vergleicht der Train die geladene Testkonfiguration mit der committeten der Basis, bei `merge_suite`, `merge_scope`, `certificate_env`, `red_ids` und den Auswahl-Schlüsseln. Ein Unterschied wird mit Exit 2 abgelehnt („nothing boarded“), ebenso ein Checkout, der sich vor dem Lock bewegt hat. Ein zurückliegender Checkout mit gleichen Schlüsseln und eine unlesbare Basiskonfiguration sind Hinweise. Ein Passagier, der die Schlüssel ändert, bekommt einen Hinweis je Train.
+- [recommended] **Der Train zertifiziert unter den `certificate_env`-Namen beider Konfigurationen**: seiner eigenen und der des kombinierten Baums. Ein Baum, dessen Konfiguration sich nicht lesen lässt, bekommt kein Zertifikat. Ein Passagier, der einen Namen hinzufügt, sieht den Train also keinen Lauf mehr zertifizieren, in dem dieser Name gesetzt ist.
+
+*Zuordnung roter Tests (#378)*
+
+- [recommended] **Regel 1: Ein neuer roter Test gehört seinem Autor** (`train.py`). Ein roter Test, der im eingeengten Re-Run der Runde wieder scheiterte, auf der Basis nirgends definiert ist und von genau einem nicht gestapelten Passagier definiert wird, dessen Diff keinen Test entfernt, gehört diesem Passagier. Der Passagier fällt ohne Probe und ohne Basislauf hinaus. Bei jedem Zweifel gilt wie bisher die Basisprüfung mit Bisektion.
+- [recommended] Jede Runde, die jemanden hinauswirft, hält `offender` fest (`rule`: `new-test` oder `bisect`); `process_kpis.py train-phases` zählt sie.
+
+*Auswahl im Train (#378, Opt-in)*
+
+- [optional] **`train_select`** in `docs/process/testing.local.json` (`full_paths` Pflicht, `max_age_hours` Standard 26). Ohne den Schlüssel ändert sich nichts: Der Train lässt die volle Suite laufen. Mit ihm lässt der Train die Tests laufen, die der kombinierte Diff erreicht, solange ein grüner voller Lauf derselben Suite verzeichnet und frisch ist.
+  - Die ganze Suite läuft bei: der Konfiguration, dem Selektor, den Rezeptdateien, `full_paths` und Pfaden in keinem oder in zwei Stacks. Jeder Pfad, den die Map nicht zuordnen kann, lässt seinen Stack voll laufen, egal was ein Stack-Selektor antwortet.
+  - Nur eine gesammelte Testdatei ist ein Ziel, nie `conftest.py` oder `__init__.py`. Eine geänderte `conftest.py` irgendwo lässt jeden Stack voll laufen. Ein `tests`-Glob zählt nur mit wörtlicher Endung und Wortgrenze; `test*`, `*test*` und `*.test.*` sparen also nichts.
+  - Basisprüfung und Proben lassen die Auswahl auf ihren Baum umgebunden laufen und zertifizieren nie; ihr Basisurteil gilt nur für diese Runde. Ein gepushter Baum, dessen ganze Suite grün lief und zertifiziert wurde, schreibt den Eintrag des vollen Laufs (grün); eine volle Basisprüfung mit roter Suite schreibt ihn rot.
+- [optional] **`test_select.py exec --stack <name> [--all <wort>]… [--escape regex] -- <Befehl mit {paths}>`.** Ein Stage-Rezept engt sich selbst auf die Auswahl des Trains ein (`PROCESS_TEST_SELECT`, kodiert). Ohne sie läuft die Stage wie bisher. Der Runner muss Ziele wörtlich nehmen.
+- [optional] **`test_select.py nightly`** lässt `merge_suite` auf der Spitze des Integrationsbranchs laufen und hält das Ergebnis fest.
+  - Sobald die Suite gestartet ist, hält nur ein zertifiziertes Grün als grün fest; jedes andere Ende schaltet die Auswahl ab.
+  - Ein älterer Lauf überschreibt nie einen neueren Eintrag, ebenso wenig ein Zertifikat, das älter ist als der letzte gescheiterte Lauf.
+  - Er lehnt eine Spitze ab, an der eine entfernte Integrations-Ref schon vorbei ist. Nach einem Release-Merge von `develop` in `origin/main` lehnt er ab, bis `develop` weitergeht.
+  - Auch ein voller grüner Train-Lauf schaltet die Auswahl wieder ein; eine rote volle Basisprüfung schaltet sie ab. `nightly --status` meldet den Zustand des Eintrags.
+- [recommended] **Ein Auswahl-Zertifikat ist nie ein voller Lauf** (`certificate.py`, `pre_push.py`).
+  - Ein Auswahl-Zertifikat (`merge`-Evidenz plus `select=`) erfüllt nie eine Suche nach dem vollen Lauf. Der Push des Trains liest es (`hits` = `merge-select`).
+  - `certificate.write` zertifiziert nicht, solange `PROCESS_TEST_SELECT` gesetzt ist; außerhalb des Trains entsteht für einen ausgewählten Lauf also kein Zertifikat.
+  - Ein Push, dem ein Auswahl-Zertifikat des Trains den Lauf erspart, schreibt keinen Stempel für einen vollen Lauf (`no stamp — a selection certificate is no full pass`).
+
+**Wirkung.** Die erwartete Einsparung je Hebel in einem Train downstream; das gemessene Ergebnis folgt nach dem Update.
+- **Lane-Push:** Aus etwa 35 s je gerouteter Stage werden wenige Sekunden, und das Host-Repo wächst nicht mehr je Lauf um eine ganze Historie.
+- **Veralteter Checkout:** Die zusätzliche volle Suite beim Push, etwa 25 Minuten je betroffenem Train, entfällt.
+- **Roter Test:** Ein neuer roter Test wirft seinen Autor in einer Runde hinaus, ohne Probe und ohne Basislauf. Andere rote Trains durchlaufen wie bisher die Bisektion (bis zu 72 Minuten).
+- **Auswahl:** Nur die Auswahl verkürzt die Boundary-Stage von etwa 17 Minuten; wie stark, hängt davon ab, was der Diff erreicht. Einen Fehler, den nur der volle Lauf findet, findet der nächste nächtliche Lauf. Eine Auswahl-Runde belastet später keine Passagiere aufgrund eines schmalen Basisurteils.
+- Projekte ohne `train_select` behalten die volle Suite im Train.
+
+**Geänderte Abschnitte.**
+- `scripts/process/lane.py` (gehaltene Refs, Wartung des Host-Repos, `doctor`), `scripts/process/train.py` (Konfigurationsvergleich, Regel 1, `certificate_env`, Auswahl), `scripts/process/flakes.py` (das bestätigte Rot des eingeengten Re-Runs, die Auswahl wird nie geerbt), `scripts/process/test_select.py` (`train_selection`, `exec`, `nightly`), `scripts/process/certificate.py` (Auswahl-Evidenz, kein Zertifikat unter einer Auswahl), `scripts/process/testing_config.py` (`train_select`), `scripts/process/pre_push.py` (kein Stempel bei einem Auswahl-Treffer), `scripts/process/process_kpis.py` (`train-phases`)
+- `docs/process/testing.md` (Remote lanes, Remote lanes after v2.118, Test economy — scoped inner loop, full merge boundary: die Leiter, "Selection in the train (opt-in)", "Stages & `red_ids`"; Healing a red run)
+- `docs/process/train.md` (Einleitung: "The train's config is the base's"; The run: Schritt 3; Red, undefined, aborted: "Rule 1", "A Selection on the train")
+- `docs/process/modules/speckit.md` (The Tier 2+ flow: "Spec Kit or a plain plan"), `docs/process/workflow.md` (Brainstorm, Plan), `docs/process/journal-state-plans.md` (der Absatz zu `spec-waived:`): wann ein schlichter Plan mit `spec-waived: #N` Spec Kit ersetzt; nur Doku, das Gate bleibt unverändert
+
+**Update.** `template_update.py` wie gewohnt. Projektschritte sind nicht nötig.
+- Freiwillig, für einen Host, der mit v2.117–v2.119 lief: Nach dem ersten Lauf jedes Klons auf dieser Version einmal auf dem Host `git -C <remote_root>/repo.git repack -d --geometric=2` ausführen. `lane.py doctor --lane <lane>` zeigt danach keinen Hinweis zum Verdichten mehr.
+- Ein Train, der mit „testing config differs from“ abgelehnt wird, braucht ein `git merge --ff-only` des Checkouts, danach denselben Befehl noch einmal.
+- Freiwillig, für das Opt-in der Auswahl, in dieser Reihenfolge:
+  1. Die Testbefehle der Stages mit `test_select.py exec` umhüllen und eine Stage mit einer Auswahl prüfen, die einen Pfad mit eckigen Klammern enthält.
+  2. Schritte, die einen Baum zertifizieren, so absichern, dass sie bei gesetztem `PROCESS_TEST_SELECT` nicht zertifizieren.
+  3. `PROCESS_TEST_SELECT` im `env` der Remote-Lanes aufführen und `test_select.py nightly` einplanen.
+  4. `train_select` eintragen und `docs/process/testing.local.json` committen.
+
+Details: [Plan](docs/analysis/2026-12-03-v2.120.md) mit den Teilen [lane](docs/analysis/2026-12-03-v2.120-lane.md), [train](docs/analysis/2026-12-03-v2.120-train.md), [select](docs/analysis/2026-12-03-v2.120-select.md); #505, #506, #378
+
 ## v2.119.0 — Hostlast belastet keinen Kandidaten mehr, Attest-Pushes nutzen einen bestandenen Lauf, und eine UI-Änderung muss benutzbar sein · 2026-12-02
 
 **Warum.**

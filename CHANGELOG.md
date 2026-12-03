@@ -10,6 +10,73 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.120.0 — A faster merge train: delta push to remote lanes, one testing config for train and push, a new red test blames its author, and opt-in test selection in the train · 2026-12-03
+
+**Why.** A green downstream train takes about 21–28 minutes. The goal is 10–15 minutes without new hardware.
+- **Lane push (#505).** A routed stage spent about 30–35 s pushing to its remote lane. Clean-up and prune removed every ref from the host repo, so each push resent the whole history and added a duplicate pack. Measured locally on a 1.25 GiB pack: 71.3 s without a kept ref, 0.9 s with one.
+- **Stale checkout config (#506).** A train whose checkout was behind the base ran another `merge_suite` than the push checks. Every certificate missed, and the push ran the suite again: about 25 minutes more per affected train.
+- **Red test attribution (#378).** A red test that one passenger adds cost a probe and a base run before that passenger was dropped. A red train can cost up to 72 minutes of bisect.
+- **Selection in the train (#378, opt-in).** The boundary stage alone takes about 17 of the train's minutes, and the train always ran the full suite. The owner decided that the train may run only the tests the changed files reach, with the full suite once a night on the integration branch. In the template this is opt-in per project; the default stays the full suite.
+
+**What changes.**
+
+*Lane push (#505)*
+
+- [recommended] **A push sends only the delta** (`lane.py`). The host keeps one ref pair per clone and lane (`refs/lane-keep/…`), which clean-up and prune never touch. It keeps at most 32 pairs; the least recently used go first. A push now sends only the objects the host lacks.
+- [optional] **The host repo stays small.** Each remote run merges the host repo's small packs (phase `maintain` in `lane: timing`). It never prunes, and it only rolls a small input (the packs git's geometric split would roll, at most 128 MiB). A damaged host repo drops the kept refs, so the next push heals it. A failed or slow repack prints one `lane: ⚠ … host repo maintenance …` line, never changes the verdict, and is not retried for a day.
+- [optional] **`lane.py doctor` shows the host repo**: packs, size and kept pairs. When it holds big duplicate packs from earlier versions, it prints the one-time command that compacts them.
+
+*Stale checkout config (#506)*
+
+- [recommended] **The train's config is the base's** (`train.py`). Before anything boards, the train compares the testing config it loaded with the base's committed one on `merge_suite`, `merge_scope`, `certificate_env`, `red_ids` and the selection keys. A difference is refused with exit 2 ("nothing boarded"), and so is a checkout that moved before the lock. A behind checkout with equal keys and an unreadable base config are notes. A passenger that changes the keys gets one note per train.
+- [recommended] **The train certifies under both configs' `certificate_env` names**: its own and the combined tree's. A tree whose config cannot be read gets no certificate. A passenger that adds a name no longer sees the train certify a run with it set.
+
+*Red test attribution (#378)*
+
+- [recommended] **Rule 1: a new red test is its author's** (`train.py`). A red test that failed again in the round's narrowed re-run, is defined nowhere on the base, and is defined by exactly one unstacked passenger whose diff removes no test is that passenger's. The passenger is dropped without a probe or a base run. Every doubt falls back to the base check and the bisection.
+- [recommended] Each dropping round records `offender` (`rule`: `new-test` or `bisect`); `process_kpis.py train-phases` counts them.
+
+*Selection in the train (#378, opt-in)*
+
+- [optional] **`train_select`** in `docs/process/testing.local.json` (`full_paths` required, `max_age_hours` default 26). Without the key nothing changes: the train runs the full suite. With it, while a green full run of the same suite is on record and fresh, the train runs the tests the combined diff reaches.
+  - The whole suite runs for: the config, the selector, the recipe files, `full_paths`, and paths in no stack or in two stacks. Any path the map cannot assign makes its stack full, whatever a stack selector answers.
+  - Only a collected test file is a target, never `conftest.py` or `__init__.py`. A changed `conftest.py` anywhere runs every stack full. A `tests` glob counts only with a literal extension and a word boundary, so `test*`, `*test*` and `*.test.*` give no saving.
+  - The base check and the probes run the selection rebound to their tree and never certify; their base verdict holds for that round only. A pushed tree whose whole suite ran green and certified writes the full-run record (green); a full base check with a red suite writes it red.
+- [optional] **`test_select.py exec --stack <name> [--all <word>]… [--escape regex] -- <cmd with {paths}>`.** A stage recipe narrows itself to the train's selection (`PROCESS_TEST_SELECT`, encoded). Without it, the stage runs as before. The runner must take targets literally.
+- [optional] **`test_select.py nightly`** runs `merge_suite` on the integration tip and records it.
+  - Once the suite started, only a certified green records green; every other end switches selection off.
+  - An older run never overwrites a newer record, nor does a certificate older than the last failed run.
+  - It refuses a tip that any remote integration ref has moved past. After a release merge of `develop` into `origin/main`, it refuses until `develop` moves on.
+  - A full green train run also re-enables selection; a red full base check disables it. `nightly --status` reports the record's health.
+- [recommended] **A selection certificate is never a full pass** (`certificate.py`, `pre_push.py`).
+  - A selection certificate (`merge` evidence plus `select=`) never satisfies a full lookup. The train's push reads it (`hits` = `merge-select`).
+  - `certificate.write` refuses to certify while `PROCESS_TEST_SELECT` is set, so no certificate is written for a selected run outside the train.
+  - A push spared by a train selection certificate writes no full-pass stamp (`no stamp — a selection certificate is no full pass`).
+
+**Effect.** The expected saving per lever on a downstream train; the measured result follows after the update.
+- **Lane push:** about 35 s per routed stage becomes a few seconds, and the host repo no longer grows by a full history per run.
+- **Stale checkout:** the extra full suite at the push, about 25 minutes per affected train, goes away.
+- **Red test:** a new red test drops its author in one round, without a probe or a base run. Other red trains still bisect, as before (up to 72 minutes).
+- **Selection:** only selection shortens the boundary stage of about 17 minutes; how much depends on what the diff reaches. A fault only the full run finds is found by the next nightly run. A Selection round never blames passengers on a narrow base verdict later.
+- Projects without `train_select` keep the full suite in the train.
+
+**Changed sections.**
+- `scripts/process/lane.py` (kept refs, host repo maintenance, `doctor`), `scripts/process/train.py` (config check, Rule 1, `certificate_env`, Selection), `scripts/process/flakes.py` (the narrowed re-run's confirmed red, the selection never inherited), `scripts/process/test_select.py` (`train_selection`, `exec`, `nightly`), `scripts/process/certificate.py` (selection evidence, no certificate under a selection), `scripts/process/testing_config.py` (`train_select`), `scripts/process/pre_push.py` (no stamp on a selection hit), `scripts/process/process_kpis.py` (`train-phases`)
+- `docs/process/testing.md` (Remote lanes, Remote lanes after v2.118, Test economy — scoped inner loop, full merge boundary: the ladder, "Selection in the train (opt-in)", "Stages & `red_ids`"; Healing a red run)
+- `docs/process/train.md` (intro: "The train's config is the base's"; The run: step 3; Red, undefined, aborted: "Rule 1", "A Selection on the train")
+- `docs/process/modules/speckit.md` (The Tier 2+ flow: "Spec Kit or a plain plan"), `docs/process/workflow.md` (Brainstorm, Plan), `docs/process/journal-state-plans.md` (the `spec-waived:` paragraph): when a plain plan with `spec-waived: #N` replaces Spec Kit; docs only, the gate is unchanged
+
+**Update.** `template_update.py` as usual. No project steps are required.
+- Optional, for a host used with v2.117–v2.119: after the first run of each clone on this version, run `git -C <remote_root>/repo.git repack -d --geometric=2` once on the host. `lane.py doctor --lane <lane>` then shows no compaction hint.
+- A train refused with "testing config differs from" wants `git merge --ff-only` of the checkout, then the same command again.
+- Optional, to opt in to selection, in this order:
+  1. Wrap the stage test commands with `test_select.py exec`, and check one stage with a selection that holds a path with brackets.
+  2. Guard steps that certify a tree on `PROCESS_TEST_SELECT`.
+  3. List `PROCESS_TEST_SELECT` in the remote lanes' `env`, and schedule `test_select.py nightly`.
+  4. Add `train_select` and commit `docs/process/testing.local.json`.
+
+Details: [Plan](docs/analysis/2026-12-03-v2.120.md) with its parts [lane](docs/analysis/2026-12-03-v2.120-lane.md), [train](docs/analysis/2026-12-03-v2.120-train.md), [select](docs/analysis/2026-12-03-v2.120-select.md); #505, #506, #378
+
 ## v2.119.0 — Host load no longer blames a candidate, attest pushes reuse a passed run, and a UI change must be usable · 2026-12-02
 
 **Why.**
