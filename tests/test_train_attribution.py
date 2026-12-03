@@ -104,8 +104,9 @@ def test_a_red_test_two_stacked_passengers_define_is_bisected(render, tmp_path, 
     assert "rule 1: no new-test offender" in log
 
 
+@pytest.mark.parametrize("color", [False, True])
 @pytest.mark.parametrize("order", [["alpha", "beta"], ["beta", "alpha"]])
-def test_a_renamed_test_is_not_new(render, tmp_path, monkeypatch, order):
+def test_a_renamed_test_is_not_new(render, tmp_path, monkeypatch, order, color):
     """Refute r3-1: beta renames `test_pay` to `test_payment`, alpha breaks `pay()`. The red
     test is defined nowhere on the base and only by beta — but beta's diff removes a test
     definition, so rule 1 stays off and the search drops the real offender, alpha."""
@@ -113,6 +114,9 @@ def test_a_renamed_test_is_not_new(render, tmp_path, monkeypatch, order):
     out, train = _world(render, tmp_path, monkeypatch, [
         ("alpha", {"app.py": "def pay():\n    return 2\n"}, "main"),
         ("beta", {"tests_app/test_base.py": renamed}, "main")])
+    if color:  # the user's git config must not hide the removed line (Neon cr2-1)
+        _git(out, "config", "color.ui", "always")
+        _git(out, "config", "color.diff", "always")
     rc, row, written, log = _ride(out, train, tmp_path, monkeypatch, order)
     assert row["rounds"][0]["red_path"] == "dropped:alpha", (row["rounds"], log)
     assert row["rounds"][0]["offender"]["rule"] == "bisect"
@@ -378,3 +382,33 @@ def test_a_full_retry_gives_no_red_ids(render, tmp_path, monkeypatch):
     rc, row, written, log = _ride(out, train, tmp_path, monkeypatch, ["alpha", "beta"], red_ids=(plain,))
     assert row["rounds"][0]["offender"] == {"rule": "bisect", "candidate": "alpha"}, (row["rounds"], log)
     assert "retry_unit" not in row["rounds"][0]["runs"] and "rule 1" not in log, log
+
+
+def test_a_healed_full_green_with_push_records_no_full_run(render, tmp_path, monkeypatch):
+    """Neon cr2-5 (L-5): a narrowed re-run's green is no whole-suite green — pushed, it still
+    writes no full-run record (only `full_suite`'s own certified green does)."""
+    out, train = _world(render, tmp_path, monkeypatch, [("alpha", {"tests_app/test_flaky.py": FLAKY}, "main")])
+    (tmp_path / "heal-state").mkdir(exist_ok=True)
+    (tmp_path / "heal-state" / "FLAKE").write_text("x")
+    import test_select
+    records: list = []
+    monkeypatch.setattr(test_select, "train_selection", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(test_select, "record_full_run", lambda *a, **k: records.append((a, k)) or True,
+                        raising=False)
+    real = train._git
+
+    def git(cwd, *args, **kw):
+        from types import SimpleNamespace
+        if args[:1] == ("push",):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return real(cwd, *args, **kw)
+    monkeypatch.setattr(train, "_git", git)
+    monkeypatch.setattr(train, "_write", lambda *a, **k: None)
+    rc = train.run(out, suite=_stage(tmp_path), deploy=None, push=True, min_candidates=1, max_wait_hours=0,
+                   force=True, keep_branches=False, dry_run=False, red_ids=[dict(UNIT)],
+                   cfg={**CFG, "merge_suite": _stage(tmp_path)})
+    log = sorted((out / ".git/process-train").glob("*.log"))[-1].read_text()
+    row = json.loads((out / ".git/process-train/phases.jsonl").read_text().splitlines()[-1])
+    assert row["rounds"][0]["red_path"] == "flaky", (row["rounds"], log)
+    assert rc == 0 and "pushed" in log, (rc, log)
+    assert records == [], records

@@ -2550,7 +2550,7 @@ def _attribute_new(root: Path, base: str, wt: Path, aboard: list[str], shas: dic
             return None, f"{tid}: file or function unknown"
         where.append(hit)
     for name in sorted({n for _p, n in where}):
-        r = _git(root, "grep", "-q", "-E", f"def[[:space:]]+{name}[[:space:]]*\\(", base)
+        r = _git(root, "grep", "-q", "-E", f"def[[:space:]]+{name}[[:space:]]*\\(", base, "--")
         if r.returncode == 0:
             return None, f"{name} is defined on the base"
         if r.returncode != 1:
@@ -2575,7 +2575,9 @@ def _attribute_new(root: Path, base: str, wt: Path, aboard: list[str], shas: dic
                 return None, f"{b} contains {a} (stacked)"
             if rc != 1:
                 return None, f"git cannot tell whether {b} contains {a} ({rc})"
-    diff = _git(root, "diff", "--no-renames", "-U0", f"{base}...{tips[owner]}")
+    # patch text a regex reads: no user color, external diff or textconv (Neon cr2-1)
+    diff = _git(root, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--text", "--no-renames", "-U0",
+                f"{base}...{tips[owner]}", "--")
     if diff.returncode != 0:
         return None, f"the diff of {owner} cannot be read"
     if _REMOVED_TEST.search(diff.stdout):
@@ -3649,8 +3651,14 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 or last_suite.get("sel") is not None or last_suite.get("wt") != last_wt:
             return
         # a red verdict needs no clean tree, only a certificate does (refute cr1-1)
-        _record_full(certificate.evidence_tree(last_wt), certificate.run_evidence(last_wt, suite, merge_scope),
-                     "red", head=_out(root, "rev-parse", f"{base}^{{commit}}") or None, ref=p["base"],
+        # red before the run wrote its `stages` (merge_scope set): the predicted scope, the
+        # reader's form as `judge` looks it up — a writer never recomputes (Neon cr2-2)
+        evidence = certificate.run_evidence(last_wt, suite, merge_scope)
+        if evidence is None:
+            import test_select as _select  # noqa: PLC0415
+            evidence = _select.merge_certificate_evidence(last_wt, {"merge_suite": suite,
+                                                                    "merge_scope": merge_scope})
+        _record_full(certificate.evidence_tree(last_wt), evidence, "red", head=_out(root, "rev-parse", f"{base}^{{commit}}") or None, ref=p["base"],
                      started=last_suite.get("started"))
 
     def merge_target(wt: Path) -> str | None:
@@ -3718,6 +3726,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 rebound = search_sel.rebind(wt, cfg)
             except Exception as exc:  # noqa: BLE001 — S says it never raises; a doubt is no blame
                 raise EnvironmentRed(f"the round's selection cannot be rebound to the {kind} tree ({exc})") from exc
+            if rebound is None:  # never a silent full, certifying run in a Selection round (Neon cr2-3)
+                raise EnvironmentRed(f"the round's selection gave none when rebound to the {kind} tree")
         key = _suite_key(wt, suite, merge_scope)
         if key and key in green_here and not fresh:
             # a bisection probe went green on this very tree minutes ago; the
@@ -4392,7 +4402,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                     base_from_memo, round_base_memo = kept, False
                 if round_base == "red":
                     return _red_base()
-            elif lo == 1 and base_from_memo:
+            elif lo == 1 and search_sel is None and base_from_memo:
                 # every prefix red and the base green only by the memo: main may
                 # have turned red outside the tree (a host or dependency upgrade,
                 # a date) — run the base for real before the first passenger is

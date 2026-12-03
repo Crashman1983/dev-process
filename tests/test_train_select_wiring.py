@@ -431,10 +431,13 @@ def test_a_changed_selection_key_is_refused_like_merge_suite(render, tmp_path, c
 
     from test_train import _base_moves_config, _branch, _load_train, _no_trace_of_a_departure, _repo
     out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
-    (out / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": "true"}))
+    # one stack on both sides: S's parser wants a stack to select in (refute cr2 hint 1)
+    stack = {"app": {"paths": ["src/"], "cwd": ".", "runner": ["true", "{paths}"], "tests": ["tests/**/test_*.py"],
+                     "unmapped": "skip"}}
+    (out / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": "true", "stacks": stack}))
     _repo(out)
     _branch(out, "alpha", {"src/a.py": "a\n"})
-    _base_moves_config(out, tmp_path, {"merge_suite": "true", "train_select": {"full_paths": []}})
+    _base_moves_config(out, tmp_path, {"merge_suite": "true", "stacks": stack, "train_select": {"full_paths": []}})
     train = _load_train(out)
     import testing_config
     if "train_select" not in getattr(testing_config, "SELECTION_KEYS", ()):
@@ -635,3 +638,46 @@ def test_a_passenger_adding_a_certificate_env_name_gets_no_certificate(render, t
     r = _aborting(render, tmp_path, monkeypatch, n=1, cfg=CFG, on_train=on_train,
                   sh=lambda sub, cmd, nth: _cmd(rec, sub, full="green"))
     assert "SKIP_SLOW" in r.log and "merge certificate written" not in r.log, r.log
+
+
+# --- code review round 2 -----------------------------------------------------------------------
+
+def test_a_base_red_before_its_stages_records_the_predicted_scope(render, tmp_path, monkeypatch):
+    """Neon cr2-2: `merge_scope` set and the base red before it wrote `stages` — the run's own
+    evidence is unknown, the red record carries the predicted one (never None)."""
+    rec = tmp_path / "rec"
+    fake = Fake(trees=())
+    r = _aborting(render, tmp_path, monkeypatch, n=1, cfg=CFG, on_train=fake.install(monkeypatch),
+                  merge_scope=["echo", "unit"], sh=lambda sub, cmd, nth: _cmd(rec, sub, full="red"))
+    assert r.measure["rounds"][-1]["red_path"] == "base-red", r.log
+    assert [x[2] for x in fake.records] == ["red"], (fake.records, r.log)
+    assert fake.records[0][1] == "s\nscope=unit", fake.records
+
+
+def test_a_selection_that_rebinds_to_none_stops_the_train(render, tmp_path, monkeypatch):
+    """Neon cr2-3: `rebind` giving None is no full, certifying probe in a Selection round."""
+    rec = tmp_path / "rec"
+    fake = Fake(trees=("both",))
+    monkeypatch.setattr(FakeSel, "rebind", lambda self, wt, cfg: None)
+    r = _aborting(render, tmp_path, monkeypatch, n=2, cfg=CFG, on_train=fake.install(monkeypatch),
+                  sh=lambda sub, cmd, nth: _cmd(rec, sub, full="green", board="red"))
+    assert r.raised is not None and "gave none when rebound" in str(r.raised), (r.raised, r.log)
+    assert [x for x in _runs(rec) if not x.endswith(":board")] == [], _runs(rec)
+
+
+def test_an_unreadable_tree_config_certifies_nothing(render, tmp_path, monkeypatch):
+    """Neon cr2-5 (refute cr1-2): the tree's `certificate_env` is unknown — no certificate."""
+    rec = tmp_path / "rec"
+    fake = Fake(trees=())
+    install = fake.install(monkeypatch)
+
+    def on_train(train, out):
+        install(train, out)
+        import testing_config
+        real = testing_config.config_at
+        monkeypatch.setattr(testing_config, "config_at", lambda root, ref: None
+                            if ref == "HEAD" and _tree_of(Path(root)) == "one" else real(root, ref))
+    r = _aborting(render, tmp_path, monkeypatch, n=1, cfg=CFG, on_train=on_train,
+                  sh=lambda sub, cmd, nth: _cmd(rec, sub, full="green"))
+    assert "the tree's testing config cannot be read — no merge certificate" in r.log, r.log
+    assert "merge certificate written" not in r.log

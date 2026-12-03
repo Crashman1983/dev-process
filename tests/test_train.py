@@ -4798,7 +4798,7 @@ _TREES = (("one", {"a.txt": "a\n"}),
 def _aborting(render, tmp_path, monkeypatch, *, sh, n=2, retry=None, red_ids=None, seen=False, gates=None,
               load=(0.0, 0.0, 0.0), via_run=False, preflight=None, conflicts=(), on_build=None,
               test_workers=None, run_load=None, wait_load=None, timeout_signatures=None, cfg=None,
-              on_train=None, push=False):
+              on_train=None, push=False, merge_scope=None):
     """b1..bn judged on real trees — main, one = [b1], both = [b1, b2], three — with a suite
     that answers `sh(subset, cmd, nth)`: green, red, undefined, abort or a command of its own,
     run by the real `_sh` (the preflight `preflight` too). The passengers in `conflicts` never
@@ -4886,7 +4886,8 @@ def _aborting(render, tmp_path, monkeypatch, *, sh, n=2, retry=None, red_ids=Non
             rc = train._run_batch(out, "main", p, list(branches), "x", tmp_path / "t.log", suite="s",
                                   deploy=None, push=push, keep_branches=True, retry=retry, measure=measure,
                                   red_ids=red_ids, phases=phases, preflight=preflight,
-                                  test_workers=test_workers, timeout_signatures=timeout_signatures, cfg=cfg)
+                                  test_workers=test_workers, timeout_signatures=timeout_signatures, cfg=cfg,
+                                  merge_scope=merge_scope)
     except SystemExit:
         rc = None  # the stub train/x cannot be fast-forwarded: the judging is done
     except train.EnvironmentRed as exc:
