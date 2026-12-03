@@ -4779,7 +4779,8 @@ _TREES = (("one", {"a.txt": "a\n"}),
 
 def _aborting(render, tmp_path, monkeypatch, *, sh, n=2, retry=None, red_ids=None, seen=False, gates=None,
               load=(0.0, 0.0, 0.0), via_run=False, preflight=None, conflicts=(), on_build=None,
-              test_workers=None, run_load=None, wait_load=None, timeout_signatures=None):
+              test_workers=None, run_load=None, wait_load=None, timeout_signatures=None, cfg=None,
+              on_train=None, push=False):
     """b1..bn judged on real trees — main, one = [b1], both = [b1, b2], three — with a suite
     that answers `sh(subset, cmd, nth)`: green, red, undefined, abort or a command of its own,
     run by the real `_sh` (the preflight `preflight` too). The passengers in `conflicts` never
@@ -4788,7 +4789,9 @@ def _aborting(render, tmp_path, monkeypatch, *, sh, n=2, retry=None, red_ids=Non
     namespace: the rounds, the `_sh` calls, the log, rc, the EnvironmentRed raised, the
     `blocked` reports, the phases and what went to stderr.
     v2.119 T: `run_load(subset, nth)` is the load the run's watch samples (4 CPUs), `wait_load(clock)`
-    the load a wait for it reads; `certs` collects what `_certify_merge` was asked to record."""
+    the load a wait for it reads; `certs` collects what `_certify_merge` was asked to record.
+    v2.120: `cfg` is the testing config the train loaded; `on_train(train, out)` runs once the
+    train is loaded (a fake `test_select`); `push` pushes (the caller fakes the git of it)."""
     import io
     from types import SimpleNamespace
     out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
@@ -4798,6 +4801,8 @@ def _aborting(render, tmp_path, monkeypatch, *, sh, n=2, retry=None, red_ids=Non
     train = _load_train(out)
     if seen:
         train._remember_green_suite(out, train._suite_key(out, "s"))
+    if on_train is not None:
+        on_train(train, out)
     for name, files in _TREES:
         _git(out, "checkout", "-q", "-b", name, "main")
         for rel, text in files.items():
@@ -4856,14 +4861,14 @@ def _aborting(render, tmp_path, monkeypatch, *, sh, n=2, retry=None, red_ids=Non
     try:
         if via_run:
             monkeypatch.setattr(train, "plan", lambda root, **kw: p)
-            rc = train.run(out, suite="s", deploy=None, push=False, min_candidates=1, max_wait_hours=0,
+            rc = train.run(out, suite="s", deploy=None, push=push, min_candidates=1, max_wait_hours=0,
                            force=True, keep_branches=True, dry_run=False, retry=retry, red_ids=red_ids,
-                           test_workers=test_workers, timeout_signatures=timeout_signatures)
+                           test_workers=test_workers, timeout_signatures=timeout_signatures, cfg=cfg)
         else:
             rc = train._run_batch(out, "main", p, list(branches), "x", tmp_path / "t.log", suite="s",
-                                  deploy=None, push=False, keep_branches=True, retry=retry, measure=measure,
+                                  deploy=None, push=push, keep_branches=True, retry=retry, measure=measure,
                                   red_ids=red_ids, phases=phases, preflight=preflight,
-                                  test_workers=test_workers, timeout_signatures=timeout_signatures)
+                                  test_workers=test_workers, timeout_signatures=timeout_signatures, cfg=cfg)
     except SystemExit:
         rc = None  # the stub train/x cannot be fast-forwarded: the judging is done
     except train.EnvironmentRed as exc:

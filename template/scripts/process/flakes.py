@@ -667,9 +667,15 @@ def heal_env(base: dict, folder: Path, phase: str, attempt: str, *, ids: Path | 
     return env
 
 
+# the train's selection (S, v2.120 I-4): a suite sees it only as the train passes it for
+# that run — never inherited (a nested run, an outer train, a shell that exported it)
+SELECT_ENV = "PROCESS_TEST_SELECT"
+
+
 def clean_env(env: dict) -> dict:
-    """`env` without any heal variable it inherited (a nested run, an outer attempt)."""
-    return {k: v for k, v in env.items() if k not in HEAL_ENV}
+    """`env` without any heal variable or selection it inherited (a nested run, an outer
+    attempt)."""
+    return {k: v for k, v in env.items() if k not in HEAL_ENV and k != SELECT_ENV}
 
 
 def plugin_unloaded(ran_failed: bool, folder: Path | None) -> bool:
