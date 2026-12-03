@@ -149,7 +149,7 @@ def test_hung_link_past_deadline_is_75(tmp_path, monkeypatch):
 
 def test_slow_cleanup_near_the_suite_deadline_keeps_the_verdict(tmp_path, monkeypatch, capsys):
     rig = Rig(tmp_path)
-    mod, run = _in_process(rig, monkeypatch, "true", FAKESSH_STALL="update-ref -d",
+    mod, run = _in_process(rig, monkeypatch, "true", FAKESSH_STALL="update-ref -d refs/lane/",
                            PROCESS_SUITE_DEADLINE=repr(time.time() + 3600))
     monkeypatch.setattr(mod, "CLEANUP_TIMEOUT_S", 1.0)
     started = time.monotonic()
@@ -196,7 +196,7 @@ def test_unwritable_ledger_keeps_the_verdict(tmp_path, monkeypatch, capsys):
     """Owner rule: a clean-up whose ledger cannot be written still returns the command's
     own exit, with a warning."""
     rig = Rig(tmp_path)
-    mod, run = _in_process(rig, monkeypatch, "sh", "-c", "exit 3", FAKESSH_STALL="update-ref -d")
+    mod, run = _in_process(rig, monkeypatch, "sh", "-c", "exit 3", FAKESSH_STALL="update-ref -d refs/lane/")
     monkeypatch.setattr(mod, "CLEANUP_TIMEOUT_S", 1.0)
 
     def broken(*_a, **_k):
