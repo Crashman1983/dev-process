@@ -2708,6 +2708,21 @@ def test_train_phases_counts_too_many_red_ids_as_undetermined(render, tmp_path):
     assert "flake rounds (flaky, gate-flaky): 1, ids readable 0 — capable 0, not capable 0, undetermined 1" in out, out
 
 
+def test_train_phases_counts_rounds_by_offender_rule(render, tmp_path):
+    """v2.120 (#378): how each offender was found — rule 1 (`new-test`) or the bisect."""
+    rows = [{"stamp": "a", "result": "green", "rounds": [
+        {"red_path": "dropped:b1", "runs": {}, "offender": {"rule": "new-test", "candidate": "b1", "ids": ["t"]}},
+        {"red_path": "dropped:b2", "runs": {}, "offender": {"rule": "bisect", "candidate": "b2"}},
+        {"red_path": "green", "runs": {}}]},
+        {"stamp": "b", "result": "green", "rounds": [
+            {"red_path": "dropped:b3", "runs": {}, "offender": {"rule": "bisect", "candidate": "b3"}},
+            {"red_path": "dropped:b4", "runs": {}, "offender": "torn"}]}]
+    out = _train_phases(render, tmp_path, rows)
+    assert "offenders by rule: bisect 2, new-test 1" in out, out
+    assert "offenders by rule" not in _train_phases(render, tmp_path / "none", [{"stamp": "c", "result": "green",
+                                                                                "rounds": [{"red_path": "green"}]}])
+
+
 def test_train_phases_reads_rows_without_or_with_broken_rounds(render, tmp_path):
     """v2.88 M3: alte Zeilen ohne `rounds` und kaputte Einträge kosten nichts als ihre eigene Zählung."""
     old = [{"stamp": f"s{i}", "result": "green", "suite": 100.0} for i in range(2)]
