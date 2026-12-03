@@ -412,7 +412,7 @@ def test_a_changed_selection_key_is_refused_like_merge_suite(render, tmp_path, c
     (out / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": "true"}))
     _repo(out)
     _branch(out, "alpha", {"src/a.py": "a\n"})
-    _base_moves_config(out, tmp_path, {"merge_suite": "true", "train_select": {"max_age_hours": 30}})
+    _base_moves_config(out, tmp_path, {"merge_suite": "true", "train_select": {"full_paths": []}})
     train = _load_train(out)
     import testing_config
     if "train_select" not in getattr(testing_config, "SELECTION_KEYS", ()):

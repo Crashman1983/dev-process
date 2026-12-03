@@ -3693,7 +3693,10 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         if board and not fresh:
             sel = round_sel = _selection_for(wt)
         elif search_sel is not None and not fresh:
-            rebound = search_sel.rebind(wt, cfg)
+            try:
+                rebound = search_sel.rebind(wt, cfg)
+            except Exception as exc:  # noqa: BLE001 — S says it never raises; a doubt is no blame
+                raise EnvironmentRed(f"the round's selection cannot be rebound to the {kind} tree ({exc})") from exc
         key = _suite_key(wt, suite, merge_scope)
         if key and key in green_here and not fresh:
             # a bisection probe went green on this very tree minutes ago; the

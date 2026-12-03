@@ -2306,7 +2306,7 @@ def test_every_merge_certificate_carries_the_lane_host_seen_before_its_run(rende
     monkeypatch.delenv("MAKEFLAGS", raising=False)
     out = render(tmp_path / "probe", {"project_name": "d", "modules": {}})
     train_mod = _load_train(out)
-    monkeypatch.setattr(train_mod, "_certify_merge", lambda *a, **k: calls.append(k))
+    monkeypatch.setattr(train_mod, "_certify_merge", lambda *a, **k: (calls.append(k), (False, None))[1])
     monkeypatch.setattr(train_mod.certificate, "clean_tree_problem", lambda wt: None)
     monkeypatch.setattr(train_mod, "_every_stage_green", lambda wt: True)
     monkeypatch.setattr(train_mod.certificate, "healed_complete", lambda wt, since: True)
