@@ -611,3 +611,51 @@ def test_ui_fixture_manifest_is_a_note_but_other_json_is_not(render, tmp_path):
         sys.path.remove(str(out / "scripts/process"))
         for m in ("pre_push", "quiet", "certificate"):
             sys.modules.pop(m, None)
+
+
+# --- v2.120 R11: a train's selection certificate is no full pass --------------------------
+
+def _py(out, tmp_path, code: str) -> str:
+    """`code` in the checkout with the process scripts importable; its stdout."""
+    head = ("import sys; sys.path.insert(0, 'scripts/process'); from pathlib import Path; "
+            "import certificate, test_select, testing_config; root = Path('.'); "
+            "cfg = testing_config.load(root)\n")
+    r = subprocess.run([sys.executable, "-c", head + code], cwd=out, capture_output=True, text=True,
+                       env=_env(tmp_path))
+    assert r.returncode == 0, r.stderr
+    return r.stdout.strip()
+
+
+def test_a_selection_certificate_spares_the_merge_suite_but_writes_no_stamp(project, tmp_path):
+    """R11: a merge push spared by the train's selection certificate (`merge-select`)
+    passes, says so, and leaves no full-pass stamp."""
+    out, bare, git = project
+    git("checkout", "-q", "main")
+    _write(out, CFG, json.dumps(_cfg(out, train_select={"full_paths": ["Makefile"]})))
+    git("commit", "-qam", "train_select")
+    git("push", "-q", "--no-verify", "origin", "main")
+    # a green full run of main on record: its merge certificate, then the record
+    _py(out, tmp_path, "ev = test_select.merge_certificate_evidence(root, cfg)\n"
+                       "tree = certificate.evidence_tree(root)\n"
+                       "ok, why = certificate.write(root, 'merge', ev, before_tree=tree, writer='nightly')\n"
+                       "assert ok, why\n"
+                       "assert test_select.record_full_run(root, tree, ev, 'green')\n")
+    git("checkout", "-q", "feature")
+    git("merge", "-q", "--no-edit", "main")
+    # the train's selection of this tree, certified as the train certifies it
+    selected = _py(out, tmp_path,
+                   "base = test_select.merge_base(root, 'HEAD')\n"
+                   "sel = test_select.train_selection(root, root, base, cfg, log=print)\n"
+                   "assert sel is not None and sel.evidence\n"
+                   "ok, why = certificate.write(root, 'merge', sel.evidence,\n"
+                   "                            before_tree=certificate.evidence_tree(root), writer='train')\n"
+                   "assert ok, why\n"
+                   "print(sel.selected)\n")
+    assert "'app': ['app_tests']" in selected, selected
+    _probe(tmp_path)
+    before = _stamps(out, git)
+    r = _push(git, "origin", "HEAD:main", env=ROUTE)
+    assert r.returncode == 0, r.stderr
+    assert "no stamp — a selection certificate is no full pass" in r.stderr, r.stderr
+    assert "m" not in _probe(tmp_path)  # spared: the merge suite did not run
+    assert _stamps(out, git) == before
