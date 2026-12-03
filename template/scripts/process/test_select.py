@@ -45,6 +45,7 @@ import argparse
 import base64
 import binascii
 import json
+import math
 import os
 import posixpath
 import re
@@ -813,6 +814,15 @@ class Selection:
                        reason=f"rebound: {self.reason}")
 
 
+# files a runner loads beside the tests and never collects as tests: whatever
+# `tests` glob matches them, a change to one runs its stack full
+HELPER_NAMES = frozenset({"conftest.py", "__init__.py"})
+
+
+def _helper(path: str) -> bool:
+    return posixpath.basename(path) in HELPER_NAMES
+
+
 def _test_file_pattern(glob: str) -> bool:
     """A `tests` pattern that names test files the runner collects (`test_*.py`,
     `*.test.ts`), not a folder of tests and helpers (`tests/app/`, `tests/**/*.py`)."""
@@ -887,11 +897,14 @@ def _train_plan(wt: Path, cfg: dict, changed: set[str], nonquiet: set[str], trac
     for p in nonquiet:
         for s in stacks:
             if _owners([s], p) and _is_test(s, p):
-                if p not in tracked or not any(path_matches(g, p) for g in s["tests"] if _test_file_pattern(g)):
+                if p not in tracked or _helper(p) or not any(
+                        path_matches(g, p) for g in s["tests"] if _test_file_pattern(g)):
                     full.add(s["name"])  # a deleted test path, or a helper beside the tests
     copies = [{**s, "unmapped": "full", "include_docs": True, "select": None,
                "tests": [g for g in s["tests"] if _test_file_pattern(g)]} for s in stacks]
-    steps = {st["name"]: st for st in plan(wt, {**cfg, "stacks": copies}, nonquiet, "branch", tracked=tracked)}
+    # a folder holding only helpers holds no test: plan() never sees them as test files
+    collected = {p for p in tracked if not _helper(p)}
+    steps = {st["name"]: st for st in plan(wt, {**cfg, "stacks": copies}, nonquiet, "branch", tracked=collected)}
     pins = _pinned(stacks, changed)
     out: dict = {}
     for s in stacks:
@@ -906,7 +919,7 @@ def _train_plan(wt: Path, cfg: dict, changed: set[str], nonquiet: set[str], trac
         if s["select"] and mine:
             say(f"selection: asking the selector of {name} (timeout {SELECT_TIMEOUT_S} s)")
             answer = _local_select(wt, s, mine)
-            if any(not _present(t, tracked, dirs) for t in answer):
+            if any(not _present(t, tracked, dirs) or _helper(t) for t in answer):
                 out[name] = "full"
                 continue
             targets += answer
@@ -1024,7 +1037,15 @@ def read_record(root: Path) -> dict | None:
         return None
     if not isinstance(rec, dict) or rec.get("result") not in VERDICTS:
         return None
-    return rec if all(_fields_ok(r) for r in (rec, rec.get("baseline") or {})) else None
+    base = rec.get("baseline")
+    if not _fields_ok(rec) or (base is not None and not _fields_ok(base)):
+        return None
+    return rec
+
+
+def _finite(x: object) -> bool:
+    """A usable time: a finite int or float, never a bool, NaN or infinity."""
+    return not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(x)
 
 
 def _fields_ok(rec: object) -> bool:
@@ -1032,8 +1053,8 @@ def _fields_ok(rec: object) -> bool:
     record is no record, never a crash and never a green."""
     if not isinstance(rec, dict):
         return False
-    head, stages = rec.get("head"), rec.get("stages")
-    return (head is None or isinstance(head, str)) and (
+    head, stages, ended = rec.get("head"), rec.get("stages"), rec.get("ended")
+    return (head is None or isinstance(head, str)) and (ended is None or _finite(ended)) and (
         stages is None or (isinstance(stages, list) and all(isinstance(x, str) for x in stages)))
 
 
@@ -1073,7 +1094,7 @@ def _green_refusal(root: Path, base: dict | None, head: str, stages: list[str] |
     if not (head == bhead or _is_ancestor(root, bhead, head) or not _reachable(root, bhead)):
         return f"an older run never overwrites a newer record ({str(bhead)[:12]})"
     bended = base.get("ended")
-    if base.get("result") != "green" and isinstance(bended, (int, float)) and cert_time <= bended:
+    if base.get("result") != "green" and _finite(bended) and cert_time <= bended:
         return "a certificate older than the last failed full run does not clear it"
     if writer == NIGHTLY_WRITER:
         return None  # it ran the whole suite on the tip; the train's subset check guards
@@ -1146,7 +1167,7 @@ def record_full_run(root: Path, tree: str, evidence: str | None, verdict: str, *
             if "\nselect=" in evidence:
                 return no("a selected run is no full run")
             cert = certificate.find(root, ("merge",), {"merge": evidence}, tree=tree)
-            if cert is None or not isinstance(cert.get("time"), (int, float)):
+            if cert is None or not _finite(cert.get("time")):
                 return no("no merge certificate of this tree under this evidence")
             why = _green_refusal(root, base, head, stages, writer, float(cert["time"]))
             if why:
@@ -1164,13 +1185,36 @@ def _max_age_s(cfg: dict) -> float:
     return float(ts.get("max_age_hours", testing_config.DEFAULT_MAX_AGE_HOURS)) * 3600
 
 
+def _resolve(root: Path, name: str) -> str | None:
+    out = _git_bytes(root, "rev-parse", "--verify", "-q", f"{name}^{{commit}}")
+    return out.decode().strip() if out else None
+
+
+def _overtaken_by(root: Path, tip: str) -> str | None:
+    """A remote integration ref (`integration_refs`) that holds `tip` as a strict
+    ancestor: a stale local branch or a lagging mirror is no tip."""
+    for name in integration_refs(root):
+        there = _resolve(root, f"refs/remotes/{name}")
+        if there and there != tip and _is_ancestor(root, tip, there):
+            return name
+    return None
+
+
 def _integration_tip(root: Path, ref: str | None = None) -> tuple[str | None, str | None]:
-    """(ref, commit) of `ref` or the first integration ref that resolves."""
-    for name in ([ref] if ref else integration_refs(root)):
-        out = _git_bytes(root, "rev-parse", "--verify", "-q", f"{name}^{{commit}}")
-        if out is not None:
-            return name, out.decode().strip()
-    return ref, None
+    """(ref, commit) of `ref`, or of the first integration ref that resolves and that
+    no remote integration ref has overtaken (a second remote that lags is skipped)."""
+    if ref:
+        return ref, _resolve(root, ref)
+    first: tuple[str | None, str | None] = (None, None)
+    for name in integration_refs(root):
+        commit = _resolve(root, name)
+        if commit is None:
+            continue
+        if first[1] is None:
+            first = (name, commit)
+        if _overtaken_by(root, commit) is None:
+            return name, commit
+    return first
 
 
 def nightly_problem(root: Path, cfg: dict, *, wt: Path | None = None, base: str | None = None,
@@ -1202,7 +1246,7 @@ def _record_health(root: Path, cfg: dict, *, wt: Path | None, base: str | None,
         return f"the last full run is {rec['result']}", rec
     now = time.time() if now is None else now
     ended = rec.get("ended")
-    if isinstance(ended, bool) or not isinstance(ended, (int, float)) or ended != ended:
+    if not _finite(ended):
         return "the record has no end time", rec
     if ended > now + FUTURE_SKEW_S:
         return "the record is dated in the future", rec
@@ -1267,13 +1311,13 @@ def nightly(root: Path, cfg: dict | None, *, ref: str | None, status: bool) -> i
     if ref is not None and ref not in refs:
         return refuse(f"{ref} is no integration ref ({', '.join(refs)})")
     ref, tip = _integration_tip(root, ref)
-    first, first_tip = _integration_tip(root)
     head = _git_bytes(root, "rev-parse", "HEAD")
     if tip is None or head is None or head.decode().strip() != tip:
         return refuse(f"HEAD is not the commit of {ref} — run it in a clean checkout of the tip")
-    if first_tip != tip:
-        # a stale local branch is no tip: a green on it would stand for commits it never ran
-        return refuse(f"{ref} is not where {first} is — fetch and fast-forward first")
+    ahead = _overtaken_by(root, tip)
+    if ahead:
+        # a stale branch is no tip: a green on it would stand for commits it never ran
+        return refuse(f"{ahead} is ahead of {ref} — fetch and fast-forward first")
     problem = (certificate.clean_tree_problem(root) or certificate.noop_problem()
                or certificate.env_problem(cfg["certificate_env"]))
     if problem:
@@ -1292,7 +1336,7 @@ def nightly(root: Path, cfg: dict | None, *, ref: str | None, status: bool) -> i
             return refuse("the running record cannot be written")
     except OSError as exc:
         return refuse(f"the running record cannot be written ({exc})")
-    verdict, evidence, rc = "unjudged", None, EX_CANNOT_JUDGE
+    verdict, evidence, rc, wrote = "unjudged", None, EX_CANNOT_JUDGE, False
     try:
         out: list[str] = []
         rc = run(root, cfg, set(), "merge", certify=True, lookup=False, certified=out,
@@ -1304,10 +1348,12 @@ def nightly(root: Path, cfg: dict | None, *, ref: str | None, status: bool) -> i
             evidence = certificate.run_evidence(root, cfg["merge_suite"], cfg.get("merge_scope"))
     finally:
         if verdict != "green":  # red always records; unjudged only over this run's own `running`
-            record_full_run(root, tree, evidence, verdict, head=tip, ref=ref, started=started,
-                            if_running=started if verdict == "unjudged" else None)
+            wrote = record_full_run(root, tree, evidence, verdict, head=tip, ref=ref, started=started,
+                                    if_running=started if verdict == "unjudged" else None)
     if verdict != "green":
-        print(f"test_select: nightly — {verdict}, recorded: trains run the full suite", file=sys.stderr)
+        said = ("recorded: trains run the full suite" if wrote
+                else "not recorded: another writer recorded since this run started")
+        print(f"test_select: nightly — {verdict}, {said}", file=sys.stderr)
         return 1 if verdict == "red" else (rc if rc == EX_TEMPFAIL else EX_CANNOT_JUDGE)
     if not record_full_run(root, tree, evidence, "green", head=tip, ref=ref, started=started):
         record_full_run(root, tree, None, "unjudged", head=tip, ref=ref, started=started, if_running=started)

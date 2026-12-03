@@ -868,7 +868,7 @@ def _train_green_meanwhile(repo, rc_override=None):
 
 
 @pytest.mark.parametrize("rc_override, rc", [(None, 2), (75, 75)])
-def test_refused_green_or_unjudged_never_clobbers_a_newer_record(repo, monkeypatch, rc_override, rc):
+def test_refused_green_or_unjudged_never_clobbers_a_newer_record(repo, monkeypatch, capsys, rc_override, rc):
     """Neon 3: a nightly that ends refused or unjudged while a full train recorded a
     green on a newer tip leaves that green (sibling sites: the refused-green path and
     the `finally` unjudged path)."""
@@ -877,6 +877,8 @@ def test_refused_green_or_unjudged_never_clobbers_a_newer_record(repo, monkeypat
     assert _nightly(repo) == rc
     rec = ts.read_record(repo)
     assert rec["result"] == "green" and rec["head"] == _main(repo) and rec["writer"] == "train"
+    err = capsys.readouterr().err
+    assert "recorded: trains run the full suite" not in err  # Neon r2-2: nothing was recorded
 
 
 def test_merge_scope_runs_once_and_after_the_triggers(repo, tmp_path, monkeypatch):
@@ -1074,3 +1076,69 @@ def test_merge_scope_record_cycle(repo, tmp_path):
         assert _sel(repo, wt) is None and "lacks stages c" in LOG[-1]
     finally:
         os.environ.pop("SEL_SCOPE")
+
+
+# --- code review round 2 ---------------------------------------------------------------------------
+
+GLOB_WITH_TEST = {**APP, "tests": ["tests/app/**/*test*.py"]}
+
+
+def test_a_changed_conftest_makes_its_stack_full_whatever_the_glob(repo, tmp_path):
+    """Refute r2-1: `*test*.py` matches conftest.py; a helper is never a target."""
+    _set_config(repo, stacks={"app": GLOB_WITH_TEST, "web": WEB})
+    _green_nightly(repo)
+    wt = _branch(repo, tmp_path, "f", "app/pay/x.py", "tests/app/conftest.py", "web/src/a/a.ts")
+    assert _sel(repo, wt).selected["app"] == "full"
+
+
+def test_a_folder_with_only_a_conftest_holds_no_test(repo, tmp_path):
+    """Refute r2-1: a map target holding only conftest.py loses to the broader fallback."""
+    _write(repo, "app/zed/x.py")
+    _write(repo, "tests/app/zed/conftest.py")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "zed")
+    _set_config(repo, stacks={"app": GLOB_WITH_TEST, "web": WEB})
+    _green_nightly(repo)
+    wt = _branch(repo, tmp_path, "f", "app/zed/x.py")
+    assert _sel(repo, wt).selected["app"] == ["tests/app"]
+
+
+def test_nightly_with_a_lagging_second_remote(repo):
+    """Refute r2-2: a mirror remote sorted first never makes the real tip unrunnable,
+    and its stale commit is never recorded."""
+    old = _main(repo)
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "newer")
+    new = _main(repo)
+    _git(repo, "update-ref", "refs/remotes/origin/main", new)
+    _git(repo, "update-ref", "refs/remotes/backup/main", old)
+    _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    _git(repo, "symbolic-ref", "refs/remotes/backup/HEAD", "refs/remotes/backup/main")
+    assert ts.nightly(repo, _cfgof(repo), ref=None, status=False) == 0
+    assert ts.read_record(repo)["head"] == new
+    assert ts.nightly(repo, _cfgof(repo), ref="origin/main", status=False) == 0
+    _git(repo, "reset", "-q", "--hard", old)
+    assert ts.nightly(repo, _cfgof(repo), ref=None, status=False) == 2
+    assert ts.nightly(repo, _cfgof(repo), ref="backup/main", status=False) == 2
+    assert ts.read_record(repo)["head"] == new
+
+
+@pytest.mark.parametrize("baseline", [[], "", 0, False, {"result": "red", "ended": "x"},
+                                      {"result": "red", "ended": True}])
+def test_a_malformed_baseline_is_no_record(repo, baseline):
+    """Neon r2-1: a falsy or ill-typed baseline is an unreadable record, so a train's
+    scoped green cannot clear it."""
+    head = _main(repo)
+    tree = certificate.evidence_tree(repo)
+    ts.record_full_run(repo, tree, None, "red", head=head)
+    path = certificate._common(repo) / ts.NIGHTLY_DIR / "full.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "result": "running", "baseline": baseline}))
+    assert ts.read_record(repo) is None
+    time.sleep(0.01)
+    _certify_full(repo, "S\nscope=x")
+    assert ts.record_full_run(repo, tree, "S\nscope=x", "green", head=head, writer="train") is False
+
+
+@pytest.mark.parametrize("value, ok", [(1.0, True), (3, True), (True, False), (float("nan"), False),
+                                       (float("inf"), False), ("1", False), (None, False)])
+def test_finite_time(value, ok):
+    assert ts._finite(value) is ok
