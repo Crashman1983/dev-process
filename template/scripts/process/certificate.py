@@ -656,3 +656,41 @@ def _rotate(store: Path) -> list[str | None]:
             p.unlink()
             dropped.append(log)
     return dropped
+
+
+# --- v2.120 S (#378): the train's selection evidence ---------------------------------------
+
+SELECT_ENV = "PROCESS_TEST_SELECT"  # the train's selection, encoded (test_select.py exec)
+
+
+def selection_evidence(base: str | None, selected, policy) -> str | None:
+    """The evidence of a run that ran only `selected` (stack → sorted targets, or "full"):
+    the full evidence `base` (`merge_evidence` for a reader, `run_evidence` for a writer)
+    plus one `select=` line, so a selected run is never a full one (#226) and the train
+    and the hook build the same string (#506). None when `base` is unknown."""
+    if base is None:
+        return None
+    stacks: dict = {}
+    for name, value in selected.items():
+        if isinstance(value, str):
+            if value != "full":
+                raise ValueError(f"stack {name}: a selection is a list of targets or \"full\", not {value!r}")
+            stacks[name] = "full"
+        else:
+            stacks[name] = sorted(set(value))
+    canonical = json.dumps({"stacks": stacks, "policy": policy}, sort_keys=True, separators=(",", ":"))
+    return f"{base}\nselect={hashlib.sha256(canonical.encode('utf-8', 'surrogateescape')).hexdigest()}"
+
+
+def split_scope(evidence: str) -> tuple[str, frozenset[str] | None]:
+    """The evidence without its `scope=` line, and the stages that line names (None
+    without one) — the one place outside `merge_evidence` that reads the line."""
+    lines = evidence.split("\n")
+    stages = None
+    rest = []
+    for line in lines:
+        if line.startswith("scope=") and stages is None and rest:
+            stages = frozenset(line[len("scope="):].split())
+            continue
+        rest.append(line)
+    return "\n".join(rest), stages
