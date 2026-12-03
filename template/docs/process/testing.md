@@ -163,8 +163,67 @@ completeness runs near the merge.** The ladder:
   whole batch of changes a branch or stage carries — this is where several
   changes share one full run and the economics work. `finish.py` names the
   step; a stage-gate task is its speckit twin. Selection is never the last
-  net before a merge. "Full" means every stack: a boundary command that runs
-  only the backend leaves the frontend proven by selection alone.
+  net before a merge — except opted in with `train_select` (below, owner
+  decision 2026-12-03): then the train runs the tests the combined diff
+  reaches while a green full run of the same suite on the integration
+  branch is on record and younger than `max_age_hours`; that nightly full
+  run is the net, red, stale or missing means full, and a fault only the
+  full run finds reaches main and is found by the next nightly. "Full" means
+  every stack: a boundary command that runs only the backend leaves the
+  frontend proven by selection alone.
+
+**Selection in the train (opt-in).** `"train_select": {"full_paths": [globs],
+"max_age_hours": 26}` (1–168; `full_paths` required, `[]` says none) lets the
+train run per stack only what its combined diff reaches. The whole suite runs
+when the full-run record is not a fresh green of the same suite and lane host
+(and, with `merge_scope`, of every stage this tree would run), or when a
+non-quiet changed path is `testing.local.json`, under `scripts/process/`, a
+file a stack's `select`, `runner` or `merge_scope` names as its own word,
+matched by `full_paths`, in no stack, or in more than one stack — and when a
+`select` or `merge_scope` names no repository file as its own word. List in
+`full_paths` the config, tokens/theme, global styles, schema/migrations, DI
+registration and fixtures, the suite's build files, and every helper a
+selector imports. In the train any path the map cannot assign makes its stack
+full whatever the stack's `select` answers (prose inside a stack counts unless
+excluded and inert); only a file a test-file pattern (`test_*.py`,
+`*.test.ts`) matches is a target, never `conftest.py` or `__init__.py`, and a
+folder holding only those is none; a changed helper or a deleted test path
+makes its stack full, and a changed, added or deleted `conftest.py` anywhere
+makes every stack full. A test-file pattern needs a literal
+extension and a word boundary between its literal and its one wildcard end
+(`test_*`, `*_test`, `*.test`, `*-test`, `*Test`); `test*`, `*test`,
+`*test*` and `*.test.*` also match helpers or snapshots, so they name no
+test file, and a stack with only such globs saves nothing in the train. One stack may run full
+while another runs selected tests; a stack with `select` and no map always runs
+full. A selector must answer the same for the same tree and paths.
+
+A stage recipe narrows itself:
+`python3 scripts/process/test_select.py exec --stack <name> [--all <word>]… -- <cmd with {paths}>`
+(one word per `--all`).
+Without `PROCESS_TEST_SELECT` (its value is encoded; recipes never parse it),
+for another tree or a full stack, `{paths}` becomes the `--all` words; an empty
+selection skips the stage with exit 0. The runner must take each target
+literally and fail on a target that matches nothing (`jest --runTestsByPath`,
+pytest paths); for a runner that reads a regex add `--escape regex`. List
+`PROCESS_TEST_SELECT` in a remote lane's `env`, or that stage runs full. A step
+that records the tree as fully tested (a coverage memo, a tree certificate) or
+fails on a subset (a coverage threshold) runs only while `PROCESS_TEST_SELECT`
+is empty; no certificate is written while it is set. A selection certificate
+is a `merge` certificate whose evidence ends in `select=`; only the train's
+push reads it, and only under a fresh green record.
+
+The record: `test_select.py nightly` runs `merge_suite` in a clean checkout of
+the integration tip and records it (exit 0 green, 1 red, 2 cannot judge, 75
+busy). Once the suite started, only a run that certified records green; every
+other end records red or unjudged, which switches selection off. A full,
+certified, pushed train run records green too, and a red full base check red;
+an older run never overwrites a newer record, and a certificate older than
+the last failed run never clears it. `nightly` refuses a tip that any remote integration
+ref has moved past (a stale local branch, a frozen `origin/master`); a lagging
+second remote is skipped. After a release merge of `develop` into
+`origin/main` it refuses until `develop` moves on, and trains run full meanwhile. `nightly --status` reports the
+record's health. The template schedules nothing — e.g. a cron line
+`30 2 * * * cd <checkout> && git pull --ff-only && python3 scripts/process/test_select.py nightly`.
 
 Why the ladder is safe: selection fails exactly where dependencies bypass
 the import graph — and those categories are enumerated as full-run
@@ -491,7 +550,8 @@ and `process_kpis.py train-phases` when tuning.
 per-stage `<start> <end> <exit>` timings to `<stage>.time`. With `merge_scope`
 configured, the merge certificate records `scope=<stages>` from that run (and
 any project skipping stages via `merge_scope` must also run an unattended
-daily full suite across all stacks on the integration branch). Optional
+daily full suite across all stacks on the integration branch —
+`test_select.py nightly`; its `merge_scope` must name every stage on the tip). Optional
 `"red_ids": [{"stage": "…", "rootdir": "…", "lastfailed": "…"}]` lets
 `train-phases` classify red rounds from pytest's `lastfailed` cache without
 changing what runs. An entry with `"narrow": true` opts its unit into the

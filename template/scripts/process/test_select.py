@@ -5,6 +5,8 @@
     test_select.py plan  [--base REF] [--class branch|merge] [--json]
     test_select.py run   [--base REF] [--class branch|merge] [--certify]
     test_select.py check
+    test_select.py exec --stack NAME [--all WORD]… [--escape regex] -- ARGV-with-{paths}
+    test_select.py nightly [--ref REF] [--status]
 
 The data is `docs/process/testing.local.json` (`testing_config`): per stack
 its path prefixes, a map from source paths to test targets with a fallback
@@ -31,15 +33,28 @@ test and is the host's failure, never a red test.
 Exit: 0 green or nothing to run, 1 red, 2 cannot judge (no base, a broken
 configuration, a selector that failed to answer, a red preflight), 75 the
 lane stayed busy.
+
+Opted in with `train_select` (v2.120 S, #378), the train runs only the tests
+the combined diff reaches (`train_selection`) while a green full run of the
+same suite is on record (`nightly`, `record_full_run`); a stage recipe narrows
+itself with `exec`. Every doubt runs the full suite.
 """
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import json
+import math
+import os
+import posixpath
+import re
 import shlex
 import subprocess
 import sys
 import time
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -279,10 +294,11 @@ def plan(root: Path, cfg: dict, changed: set[str], klass: str,
 
 
 def _dedupe(targets: list[str]) -> list[str]:
-    """Each target once; a file a selected directory holds is dropped."""
-    uniq = sorted(set(targets))
-    dirs = [t.rstrip("/") + "/" for t in uniq if not Path(t).suffix]
-    return [t for t in uniq if not any(t != d.rstrip("/") and t.startswith(d) for d in dirs)]
+    """Each target once, a folder without its trailing slash; a file a selected
+    directory holds is dropped."""
+    uniq = sorted({t.rstrip("/") for t in targets if t.rstrip("/")})
+    dirs = [t + "/" for t in uniq if not Path(t).suffix]
+    return [t for t in uniq if not any(t.startswith(d) for d in dirs)]
 
 
 def _argv(stack: dict, targets: list[str]) -> list[str]:
@@ -436,9 +452,13 @@ def merge_certificate_evidence(root: Path, cfg: dict) -> str | None:
 
 
 def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
-        owed: list[str] | None = None, tree: str | None = None, hits: list[str] | None = None) -> int:
+        owed: list[str] | None = None, tree: str | None = None, hits: list[str] | None = None,
+        lookup: bool = True, certified: list[str] | None = None, timeout: float | None = None) -> int:
     """`owed`, when given, receives the stacks this branch push left to the gate host;
-    `hits`, when given, the kind of the certificate that spared the run (no test ran)."""
+    `hits`, when given, the kind of the certificate that spared the run (no test ran):
+    `merge-select` for the train's selection certificate (v2.120 S). `lookup=False`
+    runs although a certificate exists (the nightly); `certified` receives the evidence
+    of the merge certificate this run wrote; `timeout` bounds the `merge_suite`."""
     import lane  # noqa: PLC0415 — fcntl only where tests run
 
     # P4.1 (v2.105 M3): check local certificate before running stack preflights — a merge
@@ -447,10 +467,15 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
     # stack preflights on `train --push`. On `branch`, check the `push` cert lazily before
     # invoking `merge_scope` for a fallback `merge` certificate.
     hit = None
-    if klass == "merge":
+    if not lookup:
+        pass
+    elif klass == "merge":
         wanted = merge_certificate_evidence(root, cfg) if cfg["merge_suite"] else None
         if wanted:
             hit = certificate.find(root, ("merge",), {"merge": wanted}, tree=tree)
+        if hit is None and not certify and "train_select" in cfg and cfg["merge_suite"]:
+            # the train's push (v2.120 S): its selection certificate, never the reverse
+            hit = _selection_hit(root, cfg, tree)
     else:
         pushed = push_evidence(cfg, root)
         hit = certificate.find(root, ("push",), {"push": pushed}, tree=tree) if pushed else None
@@ -514,8 +539,9 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
     work: list[tuple[list[str], str, float, str, str | None]] = []  # argv, cwd, timeout, label, stack
     if klass == "merge":
         if cfg["merge_suite"]:
-            work.append((["sh", "-c", cfg["merge_suite"]], ".", max(s["timeout"] for s in cfg["stacks"])
-                         if cfg["stacks"] else 3600.0, "merge_suite", None))
+            limit = timeout if timeout is not None else (max(s["timeout"] for s in cfg["stacks"])
+                                                         if cfg["stacks"] else 3600.0)
+            work.append((["sh", "-c", cfg["merge_suite"]], ".", limit, "merge_suite", None))
         else:
             for stack in cfg["stacks"]:
                 if stack["full"] is None:
@@ -573,7 +599,7 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
     print(f"test_select: green in {int(time.monotonic() - started)} s"
           + (f" — owed on the gate host: {', '.join(deferred)}" if deferred else ""))
     return _certify(root, cfg, certify and not deferred, before, klass=klass, healed=healed,
-                    before_suffix=before_suffix)
+                    before_suffix=before_suffix, certified=certified)
 
 
 def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
@@ -594,7 +620,9 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
     for argv, cwd, timeout, label, stack in work:
         print(f"test_select: $ {shlex.join(argv)}   # {label}", flush=True)
         try:
-            result = flakes.certifying_run(root, argv, env=git_environment(), red_ids=red_ids, run="test_select",
+            # a selection reaches a suite only from the train (`extra`), never by a leak
+            env = {k: v for k, v in git_environment().items() if k != certificate.SELECT_ENV}
+            result = flakes.certifying_run(root, argv, env=env, red_ids=red_ids, run="test_select",
                                            before_tree=before, workers=cfg.get("test_workers"), certify=certify,
                                            host_lanes=host_lanes, timeout=timeout, cwd=root / cwd,
                                            unit=("stack", stack) if stack else None,
@@ -639,7 +667,7 @@ class _no_hold:
 
 
 def _certify(root: Path, cfg: dict, certify: bool, before: str | None, *, klass: str = "branch",
-             healed=None, before_suffix=certificate._UNSET) -> int:
+             healed=None, before_suffix=certificate._UNSET, certified: list[str] | None = None) -> int:
     extra: dict = {} if before_suffix is certificate._UNSET else {"before_suffix": before_suffix}
     if healed is not None and healed.retried:
         extra.update({"retried": list(healed.retried), "first_log": healed.first_log,
@@ -659,6 +687,8 @@ def _certify(root: Path, cfg: dict, certify: bool, before: str | None, *, klass:
                                         writer="test_select --class merge --certify",
                                         env_names=cfg["certificate_env"], **extra)
             print(f"test_select: {'merge certificate written' if ok else 'no merge certificate — ' + why}")
+            if ok and certified is not None:
+                certified.append(ev)
             return 0
         pushed = push_evidence(cfg, root)
         if pushed is None:
@@ -702,7 +732,763 @@ def touched_stacks(root: Path, cfg: dict, changed: set[str]) -> list[str]:
     return sorted(s["name"] for s in steps if s["action"] in ("run", "full", "owed") or s["unmapped"])
 
 
+# --- v2.120 S (#378): selection in the train under a fresh green full run ----------------
+
+SELECT_MAX_BYTES = 24 * 1024  # the encoded value; a lane packs it into one ssh argv word
+FUTURE_SKEW_S = 300.0
+NIGHTLY_DIR = "process-nightly"
+NIGHTLY_WRITER = "test_select nightly"
+VERDICTS = ("green", "red", "unjudged", "running")
+
+
+def encode_selection(tree: str, selected: dict) -> str:
+    """`v1.` + base64url of the canonical JSON: no `/` in the value, so a remote lane's
+    path check never reads a target such as `[id]/+page.test.ts` as a host path."""
+    raw = json.dumps({"v": 1, "tree": tree, "stacks": selected}, sort_keys=True, separators=(",", ":"))
+    return "v1." + base64.urlsafe_b64encode(raw.encode("utf-8", "surrogateescape")).decode("ascii")
+
+
+def decode_selection(value: str) -> dict:
+    """The selection a train passed, validated; ValueError says why it is not one."""
+    if not value.startswith("v1."):
+        raise ValueError("not a v1 selection")
+    try:
+        data = json.loads(base64.urlsafe_b64decode(value[3:].encode("ascii")).decode("utf-8", "surrogateescape"))
+    except (binascii.Error, ValueError, UnicodeError) as exc:
+        raise ValueError(f"cannot decode it ({exc})") from exc
+    if not isinstance(data, dict) or type(data.get("v")) is not int or data["v"] != 1:
+        raise ValueError("unknown version")
+    tree = data.get("tree")
+    if not isinstance(tree, str) or not tree:
+        raise ValueError("no tree")
+    stacks = data.get("stacks")
+    if not isinstance(stacks, dict):
+        raise ValueError("no stacks")
+    for name, val in stacks.items():
+        if val == "full":
+            continue
+        if not isinstance(val, list) or not all(isinstance(x, str) and x for x in val):
+            raise ValueError(f"stack {name}: neither targets nor \"full\"")
+        for x in val:
+            if x.startswith("/") or ".." in x.split("/"):
+                raise ValueError(f"stack {name}: target {x} leaves the checkout")
+            if "\x00" in x or "\\" in x:
+                raise ValueError(f"stack {name}: target {x!r} is no repository path")
+    return data
+
+
+def _policy(cfg: dict) -> dict:
+    return {"stacks": cfg["stacks"], "train_select": cfg.get("train_select")}
+
+
+def _present(target: str, tracked: set[str], dirs: set[str]) -> bool:
+    return target in tracked or target.rstrip("/") in dirs
+
+
+@dataclass(frozen=True)
+class Selection:
+    """What a train's combined tree runs: every stack → sorted targets or "full"."""
+    selected: dict
+    env: dict
+    evidence: str | None  # reader form; None: no memo, no lookup, no certificate
+    policy: dict
+    reason: str
+    tree: str = ""
+
+    def certify_evidence(self, run_evidence: str | None) -> str | None:
+        """The writer form: the run's own evidence plus the same `select=` line."""
+        return certificate.selection_evidence(run_evidence, self.selected, self.policy)
+
+    def rebind(self, wt: Path, cfg: dict) -> Selection:
+        """The same targets on another tree (a base check, a bisect probe): a target not
+        present there is dropped, "full" stays. A rebound run never certifies."""
+        tracked = _tracked(wt)
+        dirs = _dir_ancestors(tracked)
+        selected = {name: v if v == "full" else [t for t in v if _present(t, tracked, dirs)]
+                    for name, v in self.selected.items()}
+        tree = certificate.evidence_tree(wt) or ""
+        evidence = (certificate.selection_evidence(merge_certificate_evidence(wt, cfg), selected, self.policy)
+                    if tree else None)
+        return replace(self, selected=selected, tree=tree, evidence=evidence,
+                       env={certificate.SELECT_ENV: encode_selection(tree, selected)} if tree else {},
+                       reason=f"rebound: {self.reason}")
+
+
+# files a runner loads beside the tests and never collects as tests: whatever
+# `tests` glob matches them, a change to one runs its stack full
+HELPER_NAMES = frozenset({"conftest.py", "__init__.py"})
+
+
+def _helper(path: str) -> bool:
+    return posixpath.basename(path) in HELPER_NAMES
+
+
+def _test_file_pattern(glob: str) -> bool:
+    """A `tests` pattern that names test files the runner collects (`test_*.py`,
+    `*.test.ts`), not a folder of tests and helpers (`tests/app/`, `tests/**/*.py`).
+    Conservative: a literal extension, and one wildcard end with a word boundary to
+    the literal; anything else is no test-file pattern and its stack runs full."""
+    if glob.endswith("/"):
+        return False
+    last = glob.rsplit("/", 1)[-1]
+    if "." not in last.lstrip("."):
+        return False  # `test_*` names data files too: a test file has a literal extension
+    stem, ext = last.rsplit(".", 1)
+    if any(c in ext for c in "*?["):
+        return False  # `*.test.*` matches `b.test.ts.snap`
+    core = re.sub(r"\{[^}]*\}|\[[^\]]*\]", "", stem)
+    lit = core.strip("*?")
+    if not lit or "*" in lit or "?" in lit:
+        return False  # `[!_]*`, `{name}`, `*`: nothing literal left; a wildcard inside: no judgement
+    lead, trail = core[:1] in ("*", "?"), core[-1:] in ("*", "?")
+    if lead and trail:
+        return False  # `*test*` matches testutils.py
+    # a word boundary between the literal and the wildcard: `test_*`, `*_test`,
+    # `*.test`, `*-test`, `*Test`; never `test*` or `*test` (testutils.py, contest.py)
+    if lead and not (lit[0] in "_.-" or lit[0].isupper()):
+        return False
+    if trail and lit[-1] not in "_.-":
+        return False
+    return True
+
+
+def _owners(stacks: list[dict], path: str) -> list[str]:
+    return [s["name"] for s in stacks
+            if any(path_matches(p, path) for p in s["paths"])
+            and not any(path_matches(ex, path) for ex in s.get("exclude", ()))]
+
+
+def _argv_files(words: list[str] | None, cwd: str, tracked: set[str]) -> set[str]:
+    out = set()
+    for w in words or ():
+        if w.startswith("-") or w.startswith("/"):
+            continue
+        rel = posixpath.normpath(posixpath.join(cwd, w)) if cwd not in ("", ".") else posixpath.normpath(w)
+        if rel in tracked:
+            out.add(rel)
+    return out
+
+
+def _train_triggers(cfg: dict, changed: set[str], tracked: set[str]) -> str | None:
+    """Why this diff runs the whole suite (D-S point 4, 4b), or None. Rule 4b asks
+    the tree (`tracked`); a guarded file is also one the diff deletes (`changed`)."""
+    stacks = cfg["stacks"]
+    known = tracked | changed
+    guarded: dict[str, str] = {}
+    for s in stacks:
+        if s["select"]:
+            if not _argv_files(s["select"], ".", tracked):
+                return f"stack {s['name']}: its select command names no repository file as its own word"
+            guarded.update({f: f"the selector of {s['name']}" for f in _argv_files(s["select"], ".", known)})
+        guarded.update({f: f"the runner of {s['name']}" for f in _argv_files(s["runner"], s["cwd"], known)})
+    if cfg.get("merge_scope"):
+        if not _argv_files(cfg["merge_scope"], ".", tracked):
+            return "merge_scope names no repository file as its own word"
+        guarded.update({f: "merge_scope" for f in _argv_files(cfg["merge_scope"], ".", known)})
+    full_paths = cfg["train_select"]["full_paths"]
+    for p in sorted(changed):
+        if p == testing_config.CONFIG:
+            return f"{p} changes the test map"
+        if p.startswith("scripts/process/"):
+            return f"{p} changes the process gates"
+        if p in guarded:
+            return f"{p} is {guarded[p]}"
+        if any(p == g or path_matches(g, p) for g in full_paths):
+            return f"{p} is in train_select.full_paths"
+        owners = _owners(stacks, p)
+        if not owners:
+            return f"{p} is in no stack"
+        if len(owners) > 1:
+            return f"{p} is in more than one stack ({', '.join(owners)})"
+    return None
+
+
+def _train_plan(wt: Path, cfg: dict, changed: set[str], nonquiet: set[str], tracked: set[str],
+                say: Callable[[str], None]) -> dict:
+    """stack → sorted targets or "full". Any path the map cannot assign makes its stack
+    full whatever a selector says; only a collected test file is a target; a selector
+    is asked only for a stack that is not full already (two passes, `plan()` unchanged)."""
+    stacks = cfg["stacks"]
+    dirs = _dir_ancestors(tracked)
+    full: set[str] = set()
+    if any(posixpath.basename(p) == "conftest.py" for p in changed):
+        # a fixture reaches tests in any stack below it, and `tests` is optional:
+        # no per-directory reach, no "has tests" filter — every stack runs full
+        full.update(s["name"] for s in stacks)
+    for p in nonquiet:
+        for s in stacks:
+            if _owners([s], p) and _is_test(s, p):
+                if p not in tracked or _helper(p) or not any(
+                        path_matches(g, p) for g in s["tests"] if _test_file_pattern(g)):
+                    full.add(s["name"])  # a deleted test path, or a helper beside the tests
+    copies = [{**s, "unmapped": "full", "include_docs": True, "select": None,
+               "tests": [g for g in s["tests"] if _test_file_pattern(g)]} for s in stacks]
+    # a folder holding only helpers holds no test: plan() never sees them as test files
+    collected = {p for p in tracked if not _helper(p)}
+    steps = {st["name"]: st for st in plan(wt, {**cfg, "stacks": copies}, nonquiet, "branch", tracked=collected)}
+    pins = _pinned(stacks, changed)
+    out: dict = {}
+    for s in stacks:
+        name = s["name"]
+        st = steps[name]
+        pinned = sorted(pins.get(name, set()))
+        if name in full or st["unmapped"] or any(not _present(t, tracked, dirs) for t in pinned):
+            out[name] = "full"
+            continue
+        targets = [*st["targets"], *pinned]
+        mine = sorted(p for p in nonquiet if _owners([s], p))
+        if s["select"] and mine:
+            say(f"selection: asking the selector of {name} (timeout {SELECT_TIMEOUT_S} s)")
+            answer = _local_select(wt, s, mine)
+            if any(not _present(t, tracked, dirs) or _helper(t) for t in answer):
+                out[name] = "full"
+                continue
+            targets += answer
+        picked = _dedupe(targets)
+        # a stack with changes and nothing to run there is no selection, it is a gap
+        out[name] = "full" if mine and not picked else picked
+    return out
+
+
+def _config_problem(wt: Path, cfg: dict) -> str | None:
+    """Rule 5a: the launching checkout's test map against the combined tree's."""
+    if _git_bytes(wt, "cat-file", "-e", f"HEAD:{testing_config.CONFIG}") is None:
+        return "the test map is not committed — commit testing.local.json"
+    there = testing_config.config_at(wt, "HEAD")
+    if there is None:
+        return "cannot read testing.local.json on HEAD"
+    if there.get("stacks") != cfg["stacks"] or any(there.get(k) != cfg.get(k)
+                                                   for k in testing_config.SELECTION_KEYS):
+        return "the train checkout is behind in its test map — fast-forward it"
+    return None
+
+
+def train_selection(root: Path, wt: Path, base: str, cfg: dict, *,
+                    log: Callable[[str], None] | None = None) -> Selection | None:
+    """The selection of the combined tree `wt` against `base`, or None: the full suite
+    (the reason goes to `log`). Never raises for git or a selector: every doubt is full."""
+    if "train_select" not in cfg:
+        return None
+    say = log or (lambda _m: None)
+    try:
+        sel, why = _train_selection(root, wt, base, cfg, say)
+    except (Unjudgeable, GitReadError, OSError) as exc:
+        sel, why = None, str(exc)
+    if sel is None:
+        say(f"selection: off — {why}; the full suite runs")
+    else:
+        say(f"selection: {sel.reason}")
+    return sel
+
+
+def _train_selection(root: Path, wt: Path, base: str, cfg: dict, say) -> tuple[Selection | None, str]:
+    problem, rec = _record_health(root, cfg, wt=wt, base=base)
+    if problem:
+        return None, problem
+    problem = _config_problem(wt, cfg)
+    if problem:
+        return None, problem
+    changed = paths_in_flight(wt, base=base, no_renames=True)
+    if changed is None:
+        return None, f"git cannot list the changes since {base[:12]}"
+    if not changed:
+        return None, "the combined diff is empty"
+    import quiet  # noqa: PLC0415 — only where a train selects
+
+    classes = quiet.classify(wt, changed)
+    nonquiet = {p for p in changed if classes.get(p) not in (quiet.BOOKKEEPING_CLASS, quiet.INERT_CLASS)}
+    tracked = _tracked(wt)
+    problem = _train_triggers(cfg, nonquiet, tracked)
+    if problem:
+        return None, problem
+    now_ev = merge_certificate_evidence(wt, cfg)  # the one merge_scope run, after 5a and the triggers
+    problem = _evidence_problem(cfg, rec, now_ev)
+    if problem:
+        return None, problem
+    selected = _train_plan(wt, cfg, changed, nonquiet, tracked, say)
+    values = list(selected.values())
+    if all(v == "full" for v in values):
+        return None, "every stack needs its full run"
+    if all(v == [] for v in values):
+        return None, "nothing is selected for a change that is not quiet"
+    tree = certificate.evidence_tree(wt)
+    if not tree:
+        return None, "git cannot name the tree"
+    value = encode_selection(tree, selected)
+    if len(value) > SELECT_MAX_BYTES:
+        return None, f"the selection is {len(value)} bytes encoded (over {SELECT_MAX_BYTES})"
+    policy = _policy(cfg)
+    evidence = certificate.selection_evidence(now_ev, selected, policy)
+    shown = ", ".join(f"{k}: {'full' if v == 'full' else len(v)}" for k, v in sorted(selected.items()))
+    return Selection(selected, {certificate.SELECT_ENV: value}, evidence, policy,
+                     f"{shown} (targets per stack)", tree), ""
+
+
+def _selection_hit(root: Path, cfg: dict, tree: str | None) -> dict | None:
+    """The hook's lookup of the train's selection certificate, with the same selector
+    and evidence function the train wrote it with; it never runs a selection itself."""
+    try:
+        base = merge_base(root, "HEAD")
+    except GitReadError:
+        return None
+    if not base:
+        return None
+    sel = train_selection(root, root, base, cfg,
+                          log=lambda m: print(f"test_select: {m}", file=sys.stderr, flush=True))
+    if sel is None or not sel.evidence:
+        return None
+    hit = certificate.find(root, ("merge",), {"merge": sel.evidence}, tree=tree)
+    return {**hit, "kind": "merge-select"} if hit else None
+
+
+# --- the full-run record ------------------------------------------------------------------
+
+def _record_dir(root: Path) -> Path | None:
+    common = certificate._common(root)
+    return None if common is None else common / NIGHTLY_DIR
+
+
+def read_record(root: Path) -> dict | None:
+    d = _record_dir(root)
+    if d is None:
+        return None
+    try:
+        rec = json.loads((d / "full.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rec, dict) or rec.get("result") not in VERDICTS:
+        return None
+    base = rec.get("baseline")
+    if not _fields_ok(rec) or (base is not None and not _fields_ok(base)):
+        return None
+    return rec
+
+
+def _finite(x: object) -> bool:
+    """A usable time: a finite int or float, never a bool, NaN or infinity."""
+    return not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(x)
+
+
+def _fields_ok(rec: object) -> bool:
+    """`head` a commit name or None, `stages` None or names: a hand-edited or torn
+    record is no record, never a crash and never a green."""
+    if not isinstance(rec, dict):
+        return False
+    head, stages, ended = rec.get("head"), rec.get("stages"), rec.get("ended")
+    return (head is None or isinstance(head, str)) and (ended is None or _finite(ended)) and (
+        stages is None or (isinstance(stages, list) and all(isinstance(x, str) for x in stages)))
+
+
+def _rev(name: object) -> bool:
+    return isinstance(name, str) and bool(name) and not name.startswith("-")
+
+
+def _is_ancestor(root: Path, old: str | None, new: str | None) -> bool:
+    return _rev(old) and _rev(new) and _git_bytes(root, "merge-base", "--is-ancestor", old, new) is not None
+
+
+def _reachable(root: Path, head: str | None) -> bool:
+    """Whether an integration ref still contains `head` (False after a reset)."""
+    for ref in integration_refs(root):
+        if _git_bytes(root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}") is not None \
+                and _is_ancestor(root, head, ref):
+            return True
+    return False
+
+
+def _baseline(old: dict | None) -> dict | None:
+    """The last finished run: a `running` record carries it, a finished one is it."""
+    if not old:
+        return None
+    if old.get("result") == "running":
+        base = old.get("baseline")
+        return base if isinstance(base, dict) else None
+    return {"result": old.get("result"), "head": old.get("head"), "stages": old.get("stages"),
+            "ended": old.get("ended")}
+
+
+def _green_refusal(root: Path, base: dict | None, head: str, stages: list[str] | None,
+                   writer: str, cert_time: float) -> str | None:
+    if base is None:
+        return None
+    bhead = base.get("head")
+    if not (head == bhead or _is_ancestor(root, bhead, head) or not _reachable(root, bhead)):
+        return f"an older run never overwrites a newer record ({str(bhead)[:12]})"
+    bended = base.get("ended")
+    if base.get("result") != "green" and _finite(bended) and cert_time <= bended:
+        return "a certificate older than the last failed full run does not clear it"
+    if writer == NIGHTLY_WRITER:
+        return None  # it ran the whole suite on the tip; the train's subset check guards
+    bstages = base.get("stages")
+    if bstages is not None:
+        if stages is not None and not set(stages) >= set(bstages):
+            return f"a narrower green does not clear stages {' '.join(sorted(set(bstages) - set(stages)))}"
+    elif base.get("result") != "green" and stages is not None:
+        return "the last full run's stages are unknown — only a nightly clears it"
+    return None
+
+
+def record_full_run(root: Path, tree: str, evidence: str | None, verdict: str, *,
+                    head: str | None = None, ref: str | None = None, started: float | None = None,
+                    writer: str = NIGHTLY_WRITER, if_running: float | None = None) -> bool:
+    """The one writer of the full-run record (D-S6). A non-green verdict is always
+    written (it only switches selection off); a green needs its merge certificate, whose
+    time becomes `ended`, and passes the baseline of the last finished run: the head
+    does not go back, and a train's green covers the stages the baseline names.
+    `if_running`: write only over this run's own `running` record (started then), so
+    an unjudged end never replaces what another writer recorded meanwhile.
+    False (and why on stderr) when refused; OSError when it cannot be written."""
+    if verdict not in VERDICTS:
+        raise ValueError(f"unknown verdict {verdict!r}")
+    import fcntl  # noqa: PLC0415 — POSIX only, like the lanes
+
+    def no(why: str) -> bool:
+        print(f"test_select: full-run record not written — {why}", file=sys.stderr)
+        return False
+
+    d = _record_dir(root)
+    if d is None:
+        raise OSError("git cannot name the common dir")
+    if head is None:
+        out = _git_bytes(root, "rev-parse", "HEAD")
+        head = out.decode().strip() if out else None
+    if not head:
+        raise OSError("git cannot name HEAD")
+    stages = None
+    if evidence is not None:
+        found = certificate.split_scope(evidence)[1]
+        stages = sorted(found) if found is not None else None
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        old = read_record(root)
+        base = _baseline(old)
+        if old is None and (d / "full.json").exists():
+            base = {"result": "unjudged", "head": None, "stages": None, "ended": None}  # unreadable
+        if if_running is not None and not (old and old["result"] == "running" and old.get("started") == if_running):
+            return no("another writer recorded since this run started")
+        now = time.time()
+        rec = {"v": 1, "result": verdict, "ref": ref, "head": head, "tree": tree, "started": started,
+               "ended": now, "writer": writer, "evidence": evidence, "stages": stages}
+        if verdict == "running":
+            rec.update(ended=None, evidence=None, stages=base.get("stages") if base else None, baseline=base)
+        elif verdict != "green":
+            bhead = base.get("head") if base else None
+            if bhead and bhead != head and _is_ancestor(root, head, bhead) and _reachable(root, bhead):
+                rec["head"] = bhead  # a red on an older head never lowers the baseline
+            old_stages = base.get("stages") if base else None
+            if base and base.get("result") != "green" and old_stages is None:
+                rec["stages"] = None  # a failed run of unknown stages stays unknown: a partial red never narrows it
+            elif stages is not None or old_stages is not None:
+                rec["stages"] = sorted(set(stages or ()) | set(old_stages or ()))
+            rec["baseline"] = {"result": verdict, "head": rec["head"], "stages": rec["stages"], "ended": now}
+        else:
+            if evidence is None:
+                return no("a green needs the evidence it certified")
+            if "\nselect=" in evidence:
+                return no("a selected run is no full run")
+            cert = certificate.find(root, ("merge",), {"merge": evidence}, tree=tree)
+            if cert is None or not _finite(cert.get("time")):
+                return no("no merge certificate of this tree under this evidence")
+            why = _green_refusal(root, base, head, stages, writer, float(cert["time"]))
+            if why:
+                return no(why)
+            rec["ended"] = float(cert["time"])
+            rec["baseline"] = {"result": "green", "head": head, "stages": stages, "ended": rec["ended"]}
+        tmp = d / f".full.json.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(rec, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, d / "full.json")
+    return True
+
+
+def _max_age_s(cfg: dict) -> float:
+    ts = cfg.get("train_select") or {}
+    return float(ts.get("max_age_hours", testing_config.DEFAULT_MAX_AGE_HOURS)) * 3600
+
+
+def _resolve(root: Path, name: str) -> str | None:
+    out = _git_bytes(root, "rev-parse", "--verify", "-q", f"{name}^{{commit}}")
+    return out.decode().strip() if out else None
+
+
+def _overtaken_by(root: Path, tip: str) -> str | None:
+    """A remote integration ref (`integration_refs`) that holds `tip` as a strict
+    ancestor: a stale local branch, a lagging mirror or a frozen legacy branch is no
+    tip. Residual: a release merge of `develop` into `origin/main` refuses until
+    develop moves on (the trains run full meanwhile)."""
+    for name in integration_refs(root):
+        there = _resolve(root, f"refs/remotes/{name}")
+        if there and there != tip and _is_ancestor(root, tip, there):
+            return name
+    return None
+
+
+def _integration_tip(root: Path, ref: str | None = None) -> tuple[str | None, str | None]:
+    """(ref, commit) of `ref`, or of the first integration ref that resolves and that
+    no remote integration ref has overtaken (a second remote that lags is skipped)."""
+    if ref:
+        return ref, _resolve(root, ref)
+    first: tuple[str | None, str | None] = (None, None)
+    for name in integration_refs(root):
+        commit = _resolve(root, name)
+        if commit is None:
+            continue
+        if first[1] is None:
+            first = (name, commit)
+        if _overtaken_by(root, commit) is None:
+            return name, commit
+    return first
+
+
+def nightly_problem(root: Path, cfg: dict, *, wt: Path | None = None, base: str | None = None,
+                    now: float | None = None) -> str | None:
+    """Why the record does not let a train select now, or None. With `wt` (a train's
+    combined tree) its suite and stages are compared; without, the record's health
+    against today's suite and the integration tip (`nightly --status`)."""
+    problem, rec = _record_health(root, cfg, wt=wt, base=base, now=now)
+    if problem:
+        return problem
+    if wt is not None:
+        return _evidence_problem(cfg, rec, merge_certificate_evidence(wt, cfg))
+    now_suite = certificate.merge_evidence(root, cfg["merge_suite"], None)
+    if now_suite is None:
+        return "the lane host is unknown (`lane.py doctor`)"
+    return _evidence_problem(cfg, rec, now_suite, compare_stages=False)
+
+
+def _record_health(root: Path, cfg: dict, *, wt: Path | None, base: str | None,
+                   now: float | None = None) -> tuple[str | None, dict]:
+    """The record alone: green, fresh, an ancestor of `base`, with evidence. It runs
+    no merge_scope (the train asks that once, after its cheaper refusals)."""
+    if not cfg.get("merge_suite"):
+        return "there is no merge_suite", {}
+    rec = read_record(root)
+    if rec is None:
+        return "no full run on record (`test_select.py nightly`)", {}
+    if rec["result"] != "green":
+        return f"the last full run is {rec['result']}", rec
+    now = time.time() if now is None else now
+    ended = rec.get("ended")
+    if not _finite(ended):
+        return "the record has no end time", rec
+    if ended > now + FUTURE_SKEW_S:
+        return "the record is dated in the future", rec
+    if now - ended > _max_age_s(cfg):
+        return f"the last green full run is {(now - ended) / 3600:.1f} h old", rec
+    if base is None:
+        base = _integration_tip(root)[1]
+    if not base or not _is_ancestor(wt or root, rec.get("head"), base):
+        return "the recorded head is not an ancestor of the integration branch here", rec
+    if not isinstance(rec.get("evidence"), str):
+        return "the record has no evidence", rec
+    return None, rec
+
+
+def _evidence_problem(cfg: dict, rec: dict, now_ev: str | None, *, compare_stages: bool = True) -> str | None:
+    """The record's suite against this tree's: the same suite and lane host, and its
+    stages — none for a suite without merge_scope, a superset of this tree's with it."""
+    if now_ev is None:
+        return "the evidence of this tree is unknown (a lane host, or merge_scope)"
+    rec_suite, rec_stages = certificate.split_scope(rec["evidence"])
+    now_suite, now_stages = certificate.split_scope(now_ev)
+    if rec_suite != now_suite:
+        return "the recorded run is of another suite or lane host"
+    if not cfg.get("merge_scope"):
+        if rec_stages is not None:
+            return "the recorded run was scoped to stages, not the full suite"
+        return None
+    if not rec_stages:
+        return "the record names no stage"
+    if compare_stages and not (now_stages or set()) <= rec_stages:
+        return f"the record lacks stages {' '.join(sorted(set(now_stages or ()) - rec_stages))}"
+    return None
+
+
+def nightly(root: Path, cfg: dict | None, *, ref: str | None, status: bool) -> int:
+    """`test_select.py nightly`: the full `merge_suite` on the integration tip, recorded.
+    Once the suite has started, only a certified green records green; every other end
+    records red or unjudged, which switches selection off."""
+    if status:
+        if cfg is None:
+            print("test_select: nightly — no test configuration", file=sys.stderr)
+            return 1
+        problem = nightly_problem(root, cfg)
+        rec = read_record(root) or {}
+        print(f"test_select: nightly record — {rec.get('result', 'none')}, head "
+              f"{str(rec.get('head'))[:12]}, writer {rec.get('writer')}")
+        if problem:
+            print(f"test_select: nightly — {problem}", file=sys.stderr)
+            return 1
+        print("test_select: nightly — healthy")
+        return 0
+
+    def refuse(why: str) -> int:
+        print(f"test_select: nightly — {why}; nothing ran, nothing recorded", file=sys.stderr)
+        return EX_CANNOT_JUDGE
+
+    if cfg is None:
+        return refuse("no test configuration (docs/process/testing.local.json)")
+    if not cfg["merge_suite"]:
+        return refuse("there is no merge_suite")
+    refs = integration_refs(root)
+    if ref is not None and ref not in refs:
+        return refuse(f"{ref} is no integration ref ({', '.join(refs)})")
+    ref, tip = _integration_tip(root, ref)
+    head = _git_bytes(root, "rev-parse", "HEAD")
+    if tip is None or head is None or head.decode().strip() != tip:
+        return refuse(f"HEAD is not the commit of {ref} — run it in a clean checkout of the tip")
+    ahead = _overtaken_by(root, tip)
+    if ahead:
+        # a stale branch is no tip: a green on it would stand for commits it never ran
+        return refuse(f"{ahead} is ahead of {ref} — fetch and fast-forward first")
+    problem = (certificate.clean_tree_problem(root) or certificate.noop_problem()
+               or certificate.env_problem(cfg["certificate_env"]))
+    if problem:
+        return refuse(problem)
+    if certificate.lane_suffix(root) is None:
+        return refuse("the remote lane host is unknown (`lane.py doctor`)")
+    if cfg.get("merge_scope") and merge_certificate_evidence(root, cfg) is None:
+        return refuse("merge_scope names no stage on the integration tip — it must name every stage there")
+    tree = certificate.evidence_tree(root)
+    if not tree:
+        return refuse("git cannot name the tree")
+    os.environ.pop(certificate.SELECT_ENV, None)
+    started = time.time()
+    try:
+        if not record_full_run(root, tree, None, "running", head=tip, ref=ref, started=started):
+            return refuse("the running record cannot be written")
+    except OSError as exc:
+        return refuse(f"the running record cannot be written ({exc})")
+    verdict, evidence, rc, wrote = "unjudged", None, EX_CANNOT_JUDGE, False
+    try:
+        out: list[str] = []
+        rc = run(root, cfg, set(), "merge", certify=True, lookup=False, certified=out,
+                 timeout=cfg.get("merge_suite_timeout"))
+        if rc == 0 and out and (certificate.run_stages(root) is None or certificate.healed_complete(root, started)):
+            verdict, evidence = "green", out[-1]
+        elif rc == 1:
+            verdict = "red"
+            evidence = certificate.run_evidence(root, cfg["merge_suite"], cfg.get("merge_scope"))
+    finally:
+        if verdict != "green":  # red always records; unjudged only over this run's own `running`
+            wrote = record_full_run(root, tree, evidence, verdict, head=tip, ref=ref, started=started,
+                                    if_running=started if verdict == "unjudged" else None)
+    if verdict != "green":
+        said = ("recorded: trains run the full suite" if wrote
+                else "not recorded: another writer recorded since this run started")
+        print(f"test_select: nightly — {verdict}, {said}", file=sys.stderr)
+        return 1 if verdict == "red" else (rc if rc == EX_TEMPFAIL else EX_CANNOT_JUDGE)
+    if not record_full_run(root, tree, evidence, "green", head=tip, ref=ref, started=started):
+        record_full_run(root, tree, None, "unjudged", head=tip, ref=ref, started=started, if_running=started)
+        return EX_CANNOT_JUDGE
+    print("test_select: nightly — green, recorded")
+    return 0
+
+
+# --- exec: a stage recipe narrows itself to the train's selection ---------------------------
+
+_REGEX_CHARS = re.compile(r"([\\^$.|?*+()\[\]{}])")
+
+
+def exec_main(argv: list[str]) -> int:
+    """`exec --stack NAME [--all WORD]… [--escape regex] -- ARGV`: `{paths}` (once) becomes
+    the stack's selected targets (relative to the cwd), or the `--all` words when there is
+    no valid selection for this tree. Never retries, never certifies."""
+    if "--" not in argv:
+        print("test_select exec: the command follows `--`", file=sys.stderr)
+        return EX_CANNOT_JUDGE
+    cut = argv.index("--")
+    opts, cmd = argv[:cut], argv[cut + 1:]
+    stack, all_words, escape = None, [], None
+    i = 0
+    while i < len(opts):
+        if opts[i] in ("--stack", "--all", "--escape") and i + 1 < len(opts):
+            if opts[i] == "--stack":
+                stack = opts[i + 1]
+            elif opts[i] == "--all":
+                all_words.append(opts[i + 1])
+            else:
+                escape = opts[i + 1]
+            i += 2
+            continue
+        print(f"test_select exec: unknown option {opts[i]}", file=sys.stderr)
+        return EX_CANNOT_JUDGE
+    if not stack or escape not in (None, "regex"):
+        print("test_select exec: needs --stack NAME (and --escape only as `regex`)", file=sys.stderr)
+        return EX_CANNOT_JUDGE
+    if cmd.count("{paths}") != 1:
+        print("test_select exec: the command must hold the word {paths} exactly once", file=sys.stderr)
+        return EX_CANNOT_JUDGE
+    words = all_words
+    value = os.environ.get(certificate.SELECT_ENV, "")
+    if value:
+        words = _selected_words(stack, value, all_words)
+        if words is None:
+            print(f"test_select: {stack}: no test selected for this tree — skipped")
+            return 0
+    if escape == "regex" and words is not all_words:
+        words = [_REGEX_CHARS.sub(r"\\\1", w) for w in words]
+    at = cmd.index("{paths}")
+    final = [*cmd[:at], *words, *cmd[at + 1:]]
+    if not final:
+        print("test_select exec: nothing to run", file=sys.stderr)
+        return EX_CANNOT_JUDGE
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        os.execvp(final[0], final)
+    except OSError as exc:
+        print(f"test_select exec: cannot start {final[0]} ({exc})", file=sys.stderr)
+        return 127
+    return 0  # not reached
+
+
+def _selected_words(stack: str, value: str, all_words: list[str]) -> list[str] | None:
+    """The targets for `stack`; `all_words` for anything but a valid selection of this
+    tree (wider, never narrower); None for an empty selection (the stage is skipped)."""
+    try:
+        data = decode_selection(value)
+        root = repo_root()
+    except (ValueError, Unjudgeable) as exc:
+        print(f"test_select: warning — {certificate.SELECT_ENV} ignored ({exc}); {stack} runs in full",
+              file=sys.stderr)
+        return all_words
+    if data["tree"] != certificate.evidence_tree(root):
+        print(f"test_select: warning — the selection is of another tree; {stack} runs in full", file=sys.stderr)
+        return all_words
+    val = data["stacks"].get(stack, "full")
+    if val == "full":
+        print(f"test_select: {stack}: the train runs this stack in full")
+        return all_words
+    if not val:
+        return None
+    here = Path.cwd().resolve()
+    top = root.resolve()
+    out = []
+    for t in val:
+        rel = os.path.relpath(top / t, here)
+        out.append("./" + rel if rel.startswith("-") else rel)
+    return out
+
+
+def check_selection(root: Path, cfg: dict) -> tuple[list[str], list[str]]:
+    """(findings, hints) for `train_select`: a stale `full_paths` glob is a finding; a
+    remote lane that does not carry the selection is a hint (its stage then runs full)."""
+    if "train_select" not in cfg:
+        return [], []
+    tracked = _tracked(root)
+    findings = [f"train_select.full_paths: {g} matches no tracked path"
+                for g in cfg["train_select"]["full_paths"]
+                if not any(path_matches(g, p) or p == g for p in tracked)]
+    hints = [f"lane {name} does not list {certificate.SELECT_ENV} in its env — its stages run in full"
+             for name, spec in sorted(cfg["lanes"].items())
+             if spec.get("host") and certificate.SELECT_ENV not in (spec.get("env") or [])]
+    return findings, hints
+
+
 def main(argv: list[str]) -> int:
+    if argv[:1] == ["exec"]:
+        return exec_main(argv[1:])  # before the config: a stage runs without one
     p = argparse.ArgumentParser(prog="test_select.py", description=(__doc__ or "").split("\n\n")[0])
     sub = p.add_subparsers(dest="command", required=True)
     for name in ("plan", "run"):
@@ -716,18 +1502,26 @@ def main(argv: list[str]) -> int:
     sc = sub.add_parser("scope", help="print sorted stack names touched since --base (for merge_scope)")
     sc.add_argument("--base", default=None, help="the fork point (default: from the integration branch)")
     sub.add_parser("check")
+    ng = sub.add_parser("nightly", help="run merge_suite on the integration tip and record it")
+    ng.add_argument("--ref", default=None, help="the integration ref (default: the first that resolves)")
+    ng.add_argument("--status", action="store_true", help="the record's health only")
     args = p.parse_args(argv)
     try:
         root = repo_root()
         cfg = testing_config.load(root)
+        if args.command == "nightly":
+            return nightly(root, cfg, ref=args.ref, status=args.status)
         if cfg is None:
             if args.command != "scope":
                 print("test_select: no test configuration (docs/process/testing.local.json) — nothing selected")
             return 0
         if args.command == "check":
-            findings = check(root, cfg)
+            more, hints = check_selection(root, cfg)
+            findings = check(root, cfg) + more
             for f in findings:
                 print(f"test_select: stale — {f}", file=sys.stderr)
+            for h in hints:
+                print(f"test_select: hint — {h}")
             return 1 if findings else 0
         if args.command == "scope":
             changed = changed_paths(root, args.base)

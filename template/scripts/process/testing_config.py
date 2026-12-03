@@ -465,7 +465,7 @@ def parse(data) -> dict:
     known = {"lane_dir", "lanes", "certificate_env", "merge_suite", "merge_scope", "preflight",
              "preflight_timeout", "preboard", "preboard_timeout", "stacks", "areas", "red_ids",
              "worktree_disposable_ignored", "parcels", "merge_suite_timeout", "deploy_timeout",
-             "test_workers", "timeout_signatures", "ui_fixture"}
+             "test_workers", "timeout_signatures", "ui_fixture", "train_select"}
     unknown = sorted(set(data) - known)
     if unknown:
         raise ConfigError(f"unknown key(s): {', '.join(unknown)} (known: {', '.join(sorted(known))})")
@@ -534,6 +534,8 @@ def parse(data) -> dict:
             parsed[key] = float(val)
     if "ui_fixture" in data:
         parsed["ui_fixture"] = _ui_fixture(data["ui_fixture"])
+    if "train_select" in data:
+        parsed["train_select"] = _train_select(data["train_select"], parsed)
     return parsed
 
 
@@ -678,3 +680,37 @@ def _ui_fixture(raw) -> dict:
         raise ConfigError(f"{where}.timeout must be finite seconds > 0")
     out["timeout"] = float(timeout)
     return out
+
+
+# --- v2.120 S (#378): the train runs only the tests the combined diff reaches -------------
+
+# the keys a train compares between its launching checkout and the combined tree (#506);
+# `stacks` is deliberately not here: a project without `train_select` keeps today's train
+SELECTION_KEYS = ("train_select",)
+TRAIN_SELECT_KEYS = ("max_age_hours", "full_paths")
+DEFAULT_MAX_AGE_HOURS = 26.0
+
+
+def _train_select(raw, parsed: dict) -> dict:
+    """`train_select` (opt-in): `{"max_age_hours": 1..168 (26), "full_paths": [globs]}`.
+    `full_paths` is required — an empty list is a statement. The train and the nightly
+    run `merge_suite`, and selection needs a stack to select in."""
+    where = "train_select"
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where} must be an object {{full_paths, max_age_hours}}")
+    unknown = sorted(set(raw) - set(TRAIN_SELECT_KEYS))
+    if unknown:
+        raise ConfigError(f"{where}: unknown key(s) {', '.join(unknown)} (known: {', '.join(TRAIN_SELECT_KEYS)})")
+    if not parsed.get("merge_suite"):
+        raise ConfigError(f"{where} needs merge_suite: the train and the nightly run it")
+    if not parsed.get("stacks"):
+        raise ConfigError(f"{where} needs at least one stack to select in")
+    if "full_paths" not in raw:
+        raise ConfigError(f"{where}.full_paths is required (a list of globs; [] says none)")
+    full_paths = raw["full_paths"]
+    if not isinstance(full_paths, list) or not all(isinstance(g, str) and g.strip() for g in full_paths):
+        raise ConfigError(f"{where}.full_paths must be a list of non-empty globs")
+    age = raw.get("max_age_hours", DEFAULT_MAX_AGE_HOURS)
+    if isinstance(age, bool) or not isinstance(age, (int, float)) or not _finite(age) or not 1 <= age <= 168:
+        raise ConfigError(f"{where}.max_age_hours must be finite hours, 1 to 168")
+    return {"max_age_hours": float(age), "full_paths": list(full_paths)}
