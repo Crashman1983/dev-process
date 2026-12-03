@@ -484,6 +484,16 @@ DEFAULT_HOST_PATH = "/usr/local/bin:/usr/bin:/bin"
 OUT_ENV = "PROCESS_LANE_OUT"            # `run --out REL`: the absolute REL where the command runs
 LANE_ROOT_ENV = "PROCESS_LANE_ROOT"     # … and that checkout's root
 _RUN_ID = re.compile(r"[0-9a-f]{12}-[0-9]{14}-[0-9]+\Z")
+_OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
+# v2.120 #505 — the delta push: kept refs per caller clone and lane, and the host repo's
+# bounded growth (plan L, Decisions 3–5). Module constants, no config key (Decision 7).
+KEEP_NS = "refs/lane-keep/"
+KEEP_MAX = 32                           # kept pairs per host repo, evicted by last use
+MAINTAIN_ROLL_MAX_BYTES = 128 << 20     # a run's repack rolls at most this much
+MAINTAIN_TIMEOUT_S = 60.0               # the repack's cap without a run deadline
+MAINTAIN_MIN_BUDGET_S = 5.0             # below this budget no repack is tried
+MAINTAIN_DEADLINE_MARGIN_S = 30.0       # the repack ends this far before the run deadline
+GEOMETRIC_GIT = (2, 32)                 # `repack --geometric` exists since git 2.32
 
 
 def remote_spec(settings: dict, lane: str) -> dict | None:
@@ -1010,10 +1020,10 @@ _OUTCOME: dict = {}  # the last remote run's measured outcome (`--out`'s `.lane.
 # G2: the last remote run's phase times, seconds — the `lane: timing` line and `.lane.json`'s
 # `timing`; the host's phases arrive in its report (`_HOST_PHASES`: report name → ours)
 _TIMING: dict = {}
-_HOST_PHASES = {"clone": "clone", "queue": "host_queue", "checks": "checks", "setup": "setup",
-                "command": "command", "re-probe": "reprobe", "collect": "collect"}
-TIMING_ORDER = ("queue", "push", "clone", "host_queue", "checks", "setup", "command", "reprobe", "collect",
-                "ssh", "fetch", "cleanup")
+_HOST_PHASES = {"clone": "clone", "queue": "host_queue", "checks": "checks", "maintain": "maintain",
+                "setup": "setup", "command": "command", "re-probe": "reprobe", "collect": "collect"}
+TIMING_ORDER = ("queue", "push", "clone", "host_queue", "checks", "maintain", "setup", "command", "reprobe",
+                "collect", "ssh", "fetch", "cleanup")
 
 
 def _is_lane_json(rel: str) -> bool:
@@ -1558,6 +1568,22 @@ def _suite_left(margin: float) -> float | None:
     return None if suite is None else suite - time.time() - margin
 
 
+def _remote_rejected(stderr: str) -> bool:
+    """The push reached the host and its receive-pack refused (not a cut link or a
+    timeout: those prove nothing about the host repo)."""
+    return "[remote rejected]" in stderr or "remote unpack failed" in stderr
+
+
+def _push_drop(host: str, rroot: str, run_id: str, left: float | None) -> None:
+    """One bounded ssh call with the kept-ref drop; every failure is swallowed."""
+    timeout = CLEANUP_TIMEOUT_S if left is None else min(CLEANUP_TIMEOUT_S, left)
+    if timeout <= 0:
+        return
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        subprocess.run([*_ssh_argv(), host, _keep_drop_sh(rroot, run_id)], stdin=subprocess.DEVNULL,
+                       capture_output=True, timeout=timeout)
+
+
 def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: float, wait: float,
                 run_deadline: float | None = None) -> int:
     """The caller's side of a remote run, inside its local hold: push, one streaming ssh
@@ -1633,9 +1659,14 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
                                 env=push_env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                 errors="replace", timeout=push_timeout)
         push_problem = None if pushed.returncode == 0 else (pushed.stderr.strip().splitlines() or ["?"])[-1]
+        pushed_err = pushed.stderr or ""
     except (OSError, subprocess.TimeoutExpired) as exc:
-        push_problem = str(exc)
+        push_problem, pushed_err = str(exc), ""
     _TIMING["push"] = round(time.monotonic() - started, 1)
+    if push_problem and _remote_rejected(pushed_err):
+        # the host answered and refused (a lost commit behind a kept ref: `missing
+        # necessary objects`): drop the kept refs there, so the next push is full (r2 refute 2)
+        _push_drop(host, rroot, run_id, _left(run_deadline))
     if push_problem:
         left = _left(run_deadline)
         if left is not None and left <= 0:
@@ -1653,6 +1684,7 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
     q = shlex.quote
     rdir, clone = f"{rroot}/runs/{run_id}.lane", f"{rroot}/runs/{run_id}"
     blob = base64.b64encode(json.dumps(policy).encode("utf-8")).decode("ascii")
+    drop = _keep_drop_sh(rroot, run_id)
     label = args.label or " ".join(cmd)[:80]
     # the host's clock starts at the script's first line: clone, checkout and the wrapper's
     # start count against the run deadline, not against the link grace (round 1 B2.2)
@@ -1661,10 +1693,13 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
         "t0=$(date +%s)", "set -e", f"cd {q(rroot)}", f"mkdir -p {q(rdir)}/art {q(rdir)}/gitdir",
         f"printf %s {q(blob)} | base64 -d > {q(rdir)}/policy.json",
         # stdin is the caller's: its first line is the nonce, for the wrapper only (G4)
-        f"git clone -q --shared --no-checkout repo.git {q(clone)} 2>/dev/null </dev/null",
+        # a clone, base or checkout failure may be a lost host object behind a kept ref:
+        # drop the kept refs and this run's own (v2.120 Decision 3), then fail as before
+        f"git clone -q --shared --no-checkout repo.git {q(clone)} 2>/dev/null </dev/null || {{ {drop}; exit 1; }}",
         f"cd {q(clone)}",
-        *([f"git update-ref {q('refs/remotes/origin/' + base[0])} {base[1]} </dev/null"] if base else []),
-        f"git -c advice.detachedHead=false checkout -q --detach {sha} </dev/null",
+        *([f"git update-ref {q('refs/remotes/origin/' + base[0])} {base[1]} </dev/null || {{ {drop}; exit 1; }}"]
+          if base else []),
+        f"git -c advice.detachedHead=false checkout -q --detach {sha} </dev/null || {{ {drop}; exit 1; }}",
         f"cd {q(rel)}",
         f"exec {_exec_env_words()} "
         f"{HERE_ENV}=1 {DIR_ENV}={q(rroot + '/lanes')} {POLICY_ENV}={q(rdir + '/policy.json')} "
@@ -2138,6 +2173,241 @@ def _prune_refs(runs: Path, now: float) -> None:
         _git_rc(repo, "update-ref", "-d", ref)
 
 
+# ---------------------------------------------------------------- kept refs, host repo maintenance (v2.120 #505)
+#
+# The push sends only objects the host lacks when the host advertises a commit the
+# caller has: `refs/lane-keep/<clone>/<lane>/{head,base}`, the last measured run's refs
+# of that caller clone (the run id's 12-hex prefix). Outside `refs/lane/`, so the run
+# clean-up and both prunes never see them; `clone --shared` never copies them. Every
+# kept ref is a hint: a failed update or delete never changes a verdict.
+
+
+def _hgit(repo: Path | None, *args: str, timeout: float = CHECK_TIMEOUT_S) -> tuple[int, str]:
+    """A host git call under the probes' environment (the git doctor probes): (rc,
+    stdout); (-1, "") when it cannot run."""
+    argv = ["git", *(["-C", str(repo)] if repo is not None else []), *args]
+    try:
+        rc, out, _err = _registered(argv, timeout=timeout, env=_ENVS["probe"])
+    except (OSError, subprocess.TimeoutExpired):
+        return -1, ""
+    return rc, out.decode("utf-8", "replace").strip()
+
+
+def _lane_name_ok(lane) -> bool:
+    """`testing_config`'s lane name rule: letters, digits, - and _ (ASCII)."""
+    return (isinstance(lane, str) and lane.isascii()
+            and lane.replace("-", "").replace("_", "").isalnum())
+
+
+def _host_keep(rroot: Path, rdir: Path, run_id, lane) -> str | None:
+    """Copy this run's refs to its kept pair and stamp the pair's last use; the pair
+    (`<clone>/<lane>`), or None when the run is not one of this root's own or has no head.
+    Called under the lane hold, after the first `_measure` passed (Decision 3)."""
+    if not (isinstance(run_id, str) and _RUN_ID.fullmatch(run_id) and _lane_name_ok(lane)
+            and rdir.name == f"{run_id}.lane" and rdir.parent == rroot / "runs"):
+        return None
+    repo = rroot / "repo.git"
+    pair = f"{run_id[:12]}/{lane}"
+    for part in ("head", "base"):
+        rc, oid = _hgit(repo, "rev-parse", "--verify", "--quiet", f"refs/lane/{run_id}/{part}^{{commit}}")
+        if rc != 0 or not _OID.fullmatch(oid):
+            if part == "head":
+                return None
+            continue
+        _hgit(repo, "update-ref", f"{KEEP_NS}{pair}/{part}", oid)  # git's ref lock: one writer wins
+    with contextlib.suppress(OSError):
+        stamp = _ensure(rroot / "keep") / f"{run_id[:12]}-{lane}"
+        stamp.touch()
+        os.utime(stamp)
+    return pair
+
+
+def _keep_list(repo: Path) -> list[tuple[str, str]]:
+    """Every kept ref with its object id (also one whose object is lost)."""
+    rc, out = _hgit(repo, "for-each-ref", "--format=%(refname) %(objectname)", KEEP_NS)
+    if rc != 0:
+        return []
+    return [(ref, oid) for ref, _, oid in (ln.partition(" ") for ln in out.splitlines()) if oid]
+
+
+def _keep_drop_all(repo: Path) -> None:
+    """Drop every kept ref, one compare-and-delete each (one locked or moved ref keeps
+    only itself); a kept-ref `.lock` older than a day (a crash) goes first."""
+    now = time.time()
+    with contextlib.suppress(OSError):
+        for lock in (repo / KEEP_NS).rglob("*.lock"):
+            with contextlib.suppress(OSError):
+                if now - lock.stat().st_mtime >= PRUNE_AGE_S:
+                    lock.unlink()
+    for ref, oid in _keep_list(repo):
+        _hgit(repo, "update-ref", "-d", ref, oid)
+
+
+def _keep_drop_sh(rroot: str, run_id: str) -> str:
+    """The same drop as shell, for the ssh script and the caller: every kept ref and this
+    run's own refs (no report, so no caller clean-up), the repo by its absolute path."""
+    repo = shlex.quote(rroot.rstrip("/") + "/repo.git")
+    return (f"git -C {repo} for-each-ref '--format=%(refname) %(objectname)' {KEEP_NS} refs/lane/{run_id}/ "
+            f"</dev/null 2>/dev/null | while read -r r o; do git -C {repo} update-ref -d \"$r\" \"$o\" "
+            f"</dev/null >/dev/null 2>&1 || true; done")
+
+
+def _keep_evict(repo: Path, keep_dir: Path, protect: str | None) -> None:
+    """Keep at most `KEEP_MAX` pairs, the most recently used (the stamp's mtime; none: 0);
+    `protect`, the running pair, is never evicted and counts inside the cap. Per ref
+    compare-and-delete; a pair's stamp goes only when all its refs went (Decision 4)."""
+    pairs: dict[str, list[tuple[str, str]]] = {}
+    for ref, oid in _keep_list(repo):
+        pair = ref[len(KEEP_NS):].rpartition("/")[0]
+        if pair:
+            pairs.setdefault(pair, []).append((ref, oid))
+
+    def used(pair: str) -> float:
+        try:
+            return (keep_dir / pair.replace("/", "-")).stat().st_mtime
+        except OSError:
+            return 0.0
+
+    room = KEEP_MAX - (1 if protect in pairs else 0)
+    others = sorted((p for p in pairs if p != protect), key=used, reverse=True)
+    for pair in others[max(0, room):]:
+        rcs = [_hgit(repo, "update-ref", "-d", ref, oid)[0] for ref, oid in pairs[pair]]
+        if not any(rcs):
+            with contextlib.suppress(OSError):
+                (keep_dir / pair.replace("/", "-")).unlink()
+
+
+def _pack_inventory(repo):
+    """The packs of `repo` as {"packs": [[name, objects, bytes], ...], "apart": [...]}
+    (`apart`: packs with a .keep or .mtimes file, which a geometric repack never rolls);
+    None when an .idx lacks its .pack or the reverse, or an .idx is not version 2. No git
+    call; doctor's read-only peek runs this very source on the host (`_REPO_PEEK`), so it
+    stays self-contained and plain."""
+    import os  # noqa: PLC0415 — self-contained for the peek
+    d = os.path.join(str(repo), "objects", "pack")
+    try:
+        names = set(os.listdir(d))
+    except FileNotFoundError:
+        return {"packs": [], "apart": []}
+    except OSError:
+        return None
+    idx = {n[:-4] for n in names if n.startswith("pack-") and n.endswith(".idx")}
+    if idx != {n[:-5] for n in names if n.startswith("pack-") and n.endswith(".pack")}:
+        return None
+    out = {"packs": [], "apart": []}
+    for stem in sorted(idx):
+        try:
+            with open(os.path.join(d, stem + ".idx"), "rb") as fh:
+                head = fh.read(1032)
+            size = os.stat(os.path.join(d, stem + ".pack")).st_size
+        except OSError:
+            return None
+        if len(head) < 1032 or head[:8] != b"\xfftOc\x00\x00\x00\x02":
+            return None
+        entry = [stem, int.from_bytes(head[1028:1032], "big"), size]
+        apart = stem + ".keep" in names or stem + ".mtimes" in names
+        out["apart" if apart else "packs"].append(entry)
+    return out
+
+
+def _geometric_split(packs: list, factor: int = 2) -> list:
+    """The packs `git repack --geometric=<factor>` rolls into one: git's own
+    `split_pack_geometry` (packs by object count; pass 1 from the largest down to the
+    first pair that breaks the factor, pass 2 back up while the next pack is lighter
+    than factor × the rolled total)."""
+    w = sorted(packs, key=lambda p: p[1])
+    i = len(w) - 1
+    while i > 0 and not w[i][1] < factor * w[i - 1][1]:
+        i -= 1
+    split = i + 1 if i > 0 else 0
+    total = sum(p[1] for p in w[:split])
+    while split < len(w) and w[split][1] < factor * total:
+        total += w[split][1]
+        split += 1
+    return w[:split]
+
+
+def _repack_plan(packs: list, loose_count: int, loose_bytes: int) -> str:
+    """`nothing` (no loose object, at most one pack rolled), `roll` (within
+    `MAINTAIN_ROLL_MAX_BYTES`, counted over the rolled packs and the loose objects) or
+    `size` (above it: doctor's one-time host step)."""
+    rolled = _geometric_split(packs)
+    if not loose_count and len(rolled) < 2:
+        return "nothing"
+    return "roll" if sum(p[2] for p in rolled) + loose_bytes <= MAINTAIN_ROLL_MAX_BYTES else "size"
+
+
+def _git_version(text: str) -> tuple[int, int] | None:
+    m = re.search(r"git version (\d+)\.(\d+)", text or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _loose(text: str) -> tuple[int, int] | None:
+    """`git count-objects -v` → (loose objects, their bytes)."""
+    vals = dict(ln.split(": ", 1) for ln in (text or "").splitlines() if ": " in ln)
+    try:
+        return int(vals["count"]), int(vals["size"]) * 1024
+    except (KeyError, ValueError):
+        return None
+
+
+def _host_maintain(rroot: Path, lane: str, protect: str | None, left: float | None) -> str | None:
+    """Under a non-blocking `<remote_root>/repo.maintain.lock`: evict kept pairs, then
+    one geometric repack when its plan is `roll`, the host git has it, no back-off is
+    running and the budget allows (Decision 5). Never prunes. The problem in words when
+    the repack failed (a warning, never the verdict), else None."""
+    fcntl = _fcntl()
+    if fcntl is None:
+        return None
+    repo = rroot / "repo.git"
+    try:
+        fh = open(rroot / "repo.maintain.lock", "a+")  # noqa: SIM115 — closed below
+    except OSError:
+        return None
+    with fh:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return None  # another lane maintains this repo now
+        _keep_evict(repo, rroot / "keep", protect)
+        backoff = rroot / "repo.maintain.backoff"
+        with contextlib.suppress(OSError):
+            if time.time() - backoff.stat().st_mtime < PRUNE_AGE_S:
+                return None
+        budget = MAINTAIN_TIMEOUT_S if left is None else min(MAINTAIN_TIMEOUT_S, left - MAINTAIN_DEADLINE_MARGIN_S)
+        if budget < MAINTAIN_MIN_BUDGET_S:
+            return None
+        inventory = _pack_inventory(repo)
+        rc, out = _hgit(repo, "count-objects", "-v")
+        loose = _loose(out) if rc == 0 else None
+        if inventory is None or loose is None or _repack_plan(inventory["packs"], *loose) != "roll":
+            return None
+        version = _git_version(_hgit(None, "--version")[1])
+        if version is None or version < GEOMETRIC_GIT:
+            return None
+
+        def back_off() -> None:
+            with contextlib.suppress(OSError):
+                backoff.touch()
+                os.utime(backoff)
+
+        try:
+            rc, _out, err = _registered(["git", "-C", str(repo), "repack", "-d", "-q", "--geometric=2"],
+                                        timeout=budget, env=_ENVS["probe"])
+        except subprocess.TimeoutExpired:
+            if budget >= MAINTAIN_TIMEOUT_S:  # a deadline-shortened budget proves no slow host
+                back_off()
+            return f"timed out after {budget:g} s"
+        except OSError as exc:
+            back_off()
+            return f"cannot start ({exc})"
+        if rc != 0:
+            back_off()
+            last = (err.decode("utf-8", "replace").strip().splitlines() or [""])[-1][:200]
+            return f"exited {rc}" + (f" ({last})" if last else "")
+    return None
+
+
 def _host_checks(root: Path, spec: dict, cfg: dict | None, policy: dict, run_env: dict | None = None) -> str | None:
     """The host profile, on the host, in the run clone: the template's checks, `require`,
     `match_local` against the gate host's outputs, the project's preflights (they come
@@ -2425,12 +2695,26 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
                 return EX_TEMPFAIL
             problem = _measure(root, policy["sha"], policy["tree"])
             if problem:
+                # a lost host object behind a kept ref is never sent again: drop them all,
+                # so the next push is full and heals the repo (v2.120 Decision 3)
+                _keep_drop_all(rroot / "repo.git")
                 report(state="notmeasured", reason=f"before the run: {problem}", **extra)
                 return EX_TEMPFAIL
+            pair = _host_keep(rroot, rdir, run_id, lane)
             window = in_busy_window(spec, clock)
             if window and spec["busy_window"]["policy"] == "defer":
                 report(state="busy", holder=f"busy window until {spec['busy_window']['to']}", **extra)
                 return EX_TEMPFAIL
+            _phase("maintain")
+            try:
+                trouble = _host_maintain(rroot, lane, pair, None if args.deadline_epoch is None
+                                         else args.deadline_epoch - time.time())
+            except Exception as exc:  # noqa: BLE001 — maintenance never decides the verdict
+                trouble = f"failed ({exc!r})"
+            if trouble:
+                print(f"lane: ⚠ {lane}: host repo maintenance {trouble} — not the verdict; "
+                      f"lane.py doctor shows the repo", file=sys.stderr, flush=True)
+            _phase("checks")
             if window:
                 print(f"lane: {lane} runs in the host's busy window "
                       f"({spec['busy_window']['from']}–{spec['busy_window']['to']}) — slower, not wrong",
@@ -2643,6 +2927,72 @@ _LEFTOVER_PEEK = ("import glob,json,os,sys\n"
                   "    try: st=open('/proc/%d/stat'%e['pid']).read().rsplit(')',1)[1].split()\n"
                   "    except Exception: continue\n"
                   "    if st[0] not in 'ZX' and st[19]==str(e.get('starttime')): print(rec.get('id'),e['pid'])\n")
+# doctor, read-only (v2.120 Decision 6): the host repo's packs, loose objects, kept pairs
+# and the maintenance back-off as one JSON line; git without optional locks writes nothing
+_REPO_PEEK_MAIN = """
+import json, os, subprocess, sys, time
+r = sys.argv[1]
+repo = os.path.join(r, "repo.git")
+def g(*a):
+    p = subprocess.run(["git", "--no-optional-locks", "-C", repo] + list(a), stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+    if p.returncode:
+        sys.exit("git %s exited %d" % (a[0], p.returncode))
+    return p.stdout
+loose = dict(ln.split(": ", 1) for ln in g("count-objects", "-v").splitlines() if ": " in ln)
+pairs = sorted({x[len("refs/lane-keep/"):].rpartition("/")[0]
+                for x in g("for-each-ref", "--format=%(refname)", "refs/lane-keep/").split()})
+try:
+    age = time.time() - os.stat(os.path.join(r, "repo.maintain.backoff")).st_mtime
+except OSError:
+    age = None
+print(json.dumps({"inventory": _pack_inventory(repo), "loose": int(loose.get("count", 0)),
+                  "loose_bytes": int(loose.get("size", 0)) * 1024, "pairs": pairs, "backoff_age": age}))
+"""
+
+
+def _repo_peek() -> str:
+    import inspect  # noqa: PLC0415 — doctor only
+    return inspect.getsource(_pack_inventory) + _REPO_PEEK_MAIN
+
+
+def _size(n: int) -> str:
+    for unit in ("B", "KiB", "MiB"):
+        if n < 1024:
+            return f"{n:g} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GiB"
+
+
+def _repo_lines(peek_rc: int, peek_out: str, repo: str, git_out: str | None) -> list[str]:
+    """Doctor's host-repo lines, all `·` (none is a measurement problem)."""
+    try:
+        peek = json.loads(peek_out.splitlines()[-1]) if peek_rc == 0 else None
+    except (ValueError, IndexError):
+        peek = None
+    if not isinstance(peek, dict):
+        return [f"· host repo: not readable ({peek_out[-200:].strip() or f'exit {peek_rc}'})"]
+    inv = peek.get("inventory")
+    if not isinstance(inv, dict):
+        return ["· host repo: not readable (a pack without its index, or an index git did not write)"]
+    packs = [*inv["packs"], *inv["apart"]]
+    lines = [f"· host repo: {len(packs)} pack(s), {_size(sum(p[2] for p in packs))}, {peek['loose']} loose, "
+             f"{len(peek['pairs'])} kept pair(s)"]
+    version = _git_version(git_out or "")
+    geometric = version is None or version >= GEOMETRIC_GIT
+    if _repack_plan(inv["packs"], peek["loose"], peek["loose_bytes"]) == "size":
+        lines.append(f"· host repo needs one compaction outside a run: git -C {repo} "
+                     + ("repack -d --geometric=2" if geometric else "gc"))
+    if not geometric:
+        shown = (git_out or "").split("git version", 1)[-1].strip().split()[0]
+        lines.append(f"· host git {shown} has no repack --geometric: runs do not compact the host repo")
+    age = peek.get("backoff_age")
+    if isinstance(age, (int, float)) and age < PRUNE_AGE_S:
+        until = time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() - age + PRUNE_AGE_S))
+        lines.append(f"· host repo maintenance backs off until {until} (last attempt failed)")
+    return lines
+
+
 DEFAULT_MERGE_SUITE_TIMEOUT_S = 3600.0  # train.DEFAULT_SUITE_TIMEOUT: an omitted merge_suite_timeout (M4.2)
 
 
@@ -2723,6 +3073,11 @@ def cmd_doctor(args, settings: dict) -> int:
             line(False, f"tool `{probe}` — ssh failed: {out[-200:]}")
         else:
             print(f"· tool `{probe}`: {out.splitlines()[0] if out else rc}")
+    if bare:
+        git_out = next((o.split(":", 1)[1] for p, o in outputs if p == "git --version" and o.startswith("0:")), None)
+        rc, out = ssh(f"{prefix} {_here_python()} -c {q(_repo_peek())} {q(rroot)}")
+        for text in _repo_lines(rc, out, f"{rroot}/repo.git", git_out):
+            print(text)
     if spec.get("runner"):
         rc, me = ssh("id -u")
         want = int(me.strip()) if rc == 0 and me.strip().isdigit() else -1
