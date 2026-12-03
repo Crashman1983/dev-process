@@ -189,7 +189,7 @@ excluded and inert); only a file a test-file pattern (`test_*.py`,
 `*.test.ts`) matches is a target, never `conftest.py` or `__init__.py`, and a
 folder holding only those is none; a changed helper or a deleted test path
 makes its stack full, and a changed, added or deleted `conftest.py` anywhere
-makes every stack with tests full. A test-file pattern needs a literal
+makes every stack full. A test-file pattern needs a literal
 extension and a word boundary between its literal and its one wildcard end
 (`test_*`, `*_test`, `*.test`, `*-test`, `*Test`); `test*`, `*test`,
 `*test*` and `*.test.*` also match helpers or snapshots, so they name no
