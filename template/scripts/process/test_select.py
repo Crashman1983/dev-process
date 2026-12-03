@@ -293,10 +293,11 @@ def plan(root: Path, cfg: dict, changed: set[str], klass: str,
 
 
 def _dedupe(targets: list[str]) -> list[str]:
-    """Each target once; a file a selected directory holds is dropped."""
-    uniq = sorted(set(targets))
-    dirs = [t.rstrip("/") + "/" for t in uniq if not Path(t).suffix]
-    return [t for t in uniq if not any(t != d.rstrip("/") and t.startswith(d) for d in dirs)]
+    """Each target once, a folder without its trailing slash; a file a selected
+    directory holds is dropped."""
+    uniq = sorted({t.rstrip("/") for t in targets if t.rstrip("/")})
+    dirs = [t + "/" for t in uniq if not Path(t).suffix]
+    return [t for t in uniq if not any(t.startswith(d) for d in dirs)]
 
 
 def _argv(stack: dict, targets: list[str]) -> list[str]:
@@ -770,6 +771,8 @@ def decode_selection(value: str) -> dict:
         for x in val:
             if x.startswith("/") or ".." in x.split("/"):
                 raise ValueError(f"stack {name}: target {x} leaves the checkout")
+            if "\x00" in x or "\\" in x:
+                raise ValueError(f"stack {name}: target {x!r} is no repository path")
     return data
 
 
@@ -815,9 +818,11 @@ def _test_file_pattern(glob: str) -> bool:
     `*.test.ts`), not a folder of tests and helpers (`tests/app/`, `tests/**/*.py`)."""
     if glob.endswith("/"):
         return False
-    last = re.sub(r"\{[^}]*\}", "", glob.rsplit("/", 1)[-1])
+    last = glob.rsplit("/", 1)[-1]
     stem = last.rsplit(".", 1)[0] if "." in last.lstrip(".") else last
-    return bool(re.sub(r"[*?\[\]!]", "", stem))
+    # a literal part must remain once braces, classes and wildcards go: `[!_]*.py`
+    # and `{name}.py` match conftest.py and helpers as well
+    return bool(re.sub(r"\{[^}]*\}|\[[^\]]*\]|[*?]", "", stem))
 
 
 def _owners(stacks: list[dict], path: str) -> list[str]:
@@ -838,21 +843,21 @@ def _argv_files(words: list[str] | None, cwd: str, tracked: set[str]) -> set[str
 
 
 def _train_triggers(cfg: dict, changed: set[str], tracked: set[str]) -> str | None:
-    """Why this diff runs the whole suite (D-S point 4, 4b), or None."""
+    """Why this diff runs the whole suite (D-S point 4, 4b), or None. Rule 4b asks
+    the tree (`tracked`); a guarded file is also one the diff deletes (`changed`)."""
     stacks = cfg["stacks"]
+    known = tracked | changed
     guarded: dict[str, str] = {}
     for s in stacks:
         if s["select"]:
-            files = _argv_files(s["select"], ".", tracked)
-            if not files:
+            if not _argv_files(s["select"], ".", tracked):
                 return f"stack {s['name']}: its select command names no repository file as its own word"
-            guarded.update({f: f"the selector of {s['name']}" for f in files})
-        guarded.update({f: f"the runner of {s['name']}" for f in _argv_files(s["runner"], s["cwd"], tracked)})
+            guarded.update({f: f"the selector of {s['name']}" for f in _argv_files(s["select"], ".", known)})
+        guarded.update({f: f"the runner of {s['name']}" for f in _argv_files(s["runner"], s["cwd"], known)})
     if cfg.get("merge_scope"):
-        files = _argv_files(cfg["merge_scope"], ".", tracked)
-        if not files:
+        if not _argv_files(cfg["merge_scope"], ".", tracked):
             return "merge_scope names no repository file as its own word"
-        guarded.update({f: "merge_scope" for f in files})
+        guarded.update({f: "merge_scope" for f in _argv_files(cfg["merge_scope"], ".", known)})
     full_paths = cfg["train_select"]["full_paths"]
     for p in sorted(changed):
         if p == testing_config.CONFIG:
@@ -861,7 +866,7 @@ def _train_triggers(cfg: dict, changed: set[str], tracked: set[str]) -> str | No
             return f"{p} changes the process gates"
         if p in guarded:
             return f"{p} is {guarded[p]}"
-        if any(path_matches(g, p) for g in full_paths):
+        if any(p == g or path_matches(g, p) for g in full_paths):
             return f"{p} is in train_select.full_paths"
         owners = _owners(stacks, p)
         if not owners:
@@ -905,7 +910,9 @@ def _train_plan(wt: Path, cfg: dict, changed: set[str], nonquiet: set[str], trac
                 out[name] = "full"
                 continue
             targets += answer
-        out[name] = _dedupe(targets)
+        picked = _dedupe(targets)
+        # a stack with changes and nothing to run there is no selection, it is a gap
+        out[name] = "full" if mine and not picked else picked
     return out
 
 
@@ -941,7 +948,7 @@ def train_selection(root: Path, wt: Path, base: str, cfg: dict, *,
 
 
 def _train_selection(root: Path, wt: Path, base: str, cfg: dict, say) -> tuple[Selection | None, str]:
-    problem = nightly_problem(root, cfg, wt=wt, base=base)
+    problem, rec = _record_health(root, cfg, wt=wt, base=base)
     if problem:
         return None, problem
     problem = _config_problem(wt, cfg)
@@ -960,6 +967,10 @@ def _train_selection(root: Path, wt: Path, base: str, cfg: dict, say) -> tuple[S
     problem = _train_triggers(cfg, nonquiet, tracked)
     if problem:
         return None, problem
+    now_ev = merge_certificate_evidence(wt, cfg)  # the one merge_scope run, after 5a and the triggers
+    problem = _evidence_problem(cfg, rec, now_ev)
+    if problem:
+        return None, problem
     selected = _train_plan(wt, cfg, changed, nonquiet, tracked, say)
     values = list(selected.values())
     if all(v == "full" for v in values):
@@ -973,7 +984,7 @@ def _train_selection(root: Path, wt: Path, base: str, cfg: dict, say) -> tuple[S
     if len(value) > SELECT_MAX_BYTES:
         return None, f"the selection is {len(value)} bytes encoded (over {SELECT_MAX_BYTES})"
     policy = _policy(cfg)
-    evidence = certificate.selection_evidence(merge_certificate_evidence(wt, cfg), selected, policy)
+    evidence = certificate.selection_evidence(now_ev, selected, policy)
     shown = ", ".join(f"{k}: {'full' if v == 'full' else len(v)}" for k, v in sorted(selected.items()))
     return Selection(selected, {certificate.SELECT_ENV: value}, evidence, policy,
                      f"{shown} (targets per stack)", tree), ""
@@ -1011,11 +1022,27 @@ def read_record(root: Path) -> dict | None:
         rec = json.loads((d / "full.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return rec if isinstance(rec, dict) and rec.get("result") in VERDICTS else None
+    if not isinstance(rec, dict) or rec.get("result") not in VERDICTS:
+        return None
+    return rec if all(_fields_ok(r) for r in (rec, rec.get("baseline") or {})) else None
+
+
+def _fields_ok(rec: object) -> bool:
+    """`head` a commit name or None, `stages` None or names: a hand-edited or torn
+    record is no record, never a crash and never a green."""
+    if not isinstance(rec, dict):
+        return False
+    head, stages = rec.get("head"), rec.get("stages")
+    return (head is None or isinstance(head, str)) and (
+        stages is None or (isinstance(stages, list) and all(isinstance(x, str) for x in stages)))
+
+
+def _rev(name: object) -> bool:
+    return isinstance(name, str) and bool(name) and not name.startswith("-")
 
 
 def _is_ancestor(root: Path, old: str | None, new: str | None) -> bool:
-    return bool(old and new) and _git_bytes(root, "merge-base", "--is-ancestor", old, new) is not None
+    return _rev(old) and _rev(new) and _git_bytes(root, "merge-base", "--is-ancestor", old, new) is not None
 
 
 def _reachable(root: Path, head: str | None) -> bool:
@@ -1034,16 +1061,20 @@ def _baseline(old: dict | None) -> dict | None:
     if old.get("result") == "running":
         base = old.get("baseline")
         return base if isinstance(base, dict) else None
-    return {"result": old.get("result"), "head": old.get("head"), "stages": old.get("stages")}
+    return {"result": old.get("result"), "head": old.get("head"), "stages": old.get("stages"),
+            "ended": old.get("ended")}
 
 
 def _green_refusal(root: Path, base: dict | None, head: str, stages: list[str] | None,
-                   writer: str) -> str | None:
+                   writer: str, cert_time: float) -> str | None:
     if base is None:
         return None
     bhead = base.get("head")
     if not (head == bhead or _is_ancestor(root, bhead, head) or not _reachable(root, bhead)):
         return f"an older run never overwrites a newer record ({str(bhead)[:12]})"
+    bended = base.get("ended")
+    if base.get("result") != "green" and isinstance(bended, (int, float)) and cert_time <= bended:
+        return "a certificate older than the last failed full run does not clear it"
     if writer == NIGHTLY_WRITER:
         return None  # it ran the whole suite on the tip; the train's subset check guards
     bstages = base.get("stages")
@@ -1057,11 +1088,13 @@ def _green_refusal(root: Path, base: dict | None, head: str, stages: list[str] |
 
 def record_full_run(root: Path, tree: str, evidence: str | None, verdict: str, *,
                     head: str | None = None, ref: str | None = None, started: float | None = None,
-                    writer: str = NIGHTLY_WRITER) -> bool:
+                    writer: str = NIGHTLY_WRITER, if_running: float | None = None) -> bool:
     """The one writer of the full-run record (D-S6). A non-green verdict is always
     written (it only switches selection off); a green needs its merge certificate, whose
     time becomes `ended`, and passes the baseline of the last finished run: the head
     does not go back, and a train's green covers the stages the baseline names.
+    `if_running`: write only over this run's own `running` record (started then), so
+    an unjudged end never replaces what another writer recorded meanwhile.
     False (and why on stderr) when refused; OSError when it cannot be written."""
     if verdict not in VERDICTS:
         raise ValueError(f"unknown verdict {verdict!r}")
@@ -1088,6 +1121,10 @@ def record_full_run(root: Path, tree: str, evidence: str | None, verdict: str, *
         fcntl.flock(lock, fcntl.LOCK_EX)
         old = read_record(root)
         base = _baseline(old)
+        if old is None and (d / "full.json").exists():
+            base = {"result": "unjudged", "head": None, "stages": None, "ended": None}  # unreadable
+        if if_running is not None and not (old and old["result"] == "running" and old.get("started") == if_running):
+            return no("another writer recorded since this run started")
         now = time.time()
         rec = {"v": 1, "result": verdict, "ref": ref, "head": head, "tree": tree, "started": started,
                "ended": now, "writer": writer, "evidence": evidence, "stages": stages}
@@ -1098,9 +1135,11 @@ def record_full_run(root: Path, tree: str, evidence: str | None, verdict: str, *
             if bhead and bhead != head and _is_ancestor(root, head, bhead) and _reachable(root, bhead):
                 rec["head"] = bhead  # a red on an older head never lowers the baseline
             old_stages = base.get("stages") if base else None
-            if stages is not None or old_stages is not None:
+            if base and base.get("result") != "green" and old_stages is None:
+                rec["stages"] = None  # a failed run of unknown stages stays unknown: a partial red never narrows it
+            elif stages is not None or old_stages is not None:
                 rec["stages"] = sorted(set(stages or ()) | set(old_stages or ()))
-            rec["baseline"] = {"result": verdict, "head": rec["head"], "stages": rec["stages"]}
+            rec["baseline"] = {"result": verdict, "head": rec["head"], "stages": rec["stages"], "ended": now}
         else:
             if evidence is None:
                 return no("a green needs the evidence it certified")
@@ -1109,11 +1148,11 @@ def record_full_run(root: Path, tree: str, evidence: str | None, verdict: str, *
             cert = certificate.find(root, ("merge",), {"merge": evidence}, tree=tree)
             if cert is None or not isinstance(cert.get("time"), (int, float)):
                 return no("no merge certificate of this tree under this evidence")
-            why = _green_refusal(root, base, head, stages, writer)
+            why = _green_refusal(root, base, head, stages, writer, float(cert["time"]))
             if why:
                 return no(why)
             rec["ended"] = float(cert["time"])
-            rec["baseline"] = {"result": "green", "head": head, "stages": stages}
+            rec["baseline"] = {"result": "green", "head": head, "stages": stages, "ended": rec["ended"]}
         tmp = d / f".full.json.{os.getpid()}.tmp"
         tmp.write_text(json.dumps(rec, sort_keys=True), encoding="utf-8")
         os.replace(tmp, d / "full.json")
@@ -1139,46 +1178,62 @@ def nightly_problem(root: Path, cfg: dict, *, wt: Path | None = None, base: str 
     """Why the record does not let a train select now, or None. With `wt` (a train's
     combined tree) its suite and stages are compared; without, the record's health
     against today's suite and the integration tip (`nightly --status`)."""
+    problem, rec = _record_health(root, cfg, wt=wt, base=base, now=now)
+    if problem:
+        return problem
+    if wt is not None:
+        return _evidence_problem(cfg, rec, merge_certificate_evidence(wt, cfg))
+    now_suite = certificate.merge_evidence(root, cfg["merge_suite"], None)
+    if now_suite is None:
+        return "the lane host is unknown (`lane.py doctor`)"
+    return _evidence_problem(cfg, rec, now_suite, compare_stages=False)
+
+
+def _record_health(root: Path, cfg: dict, *, wt: Path | None, base: str | None,
+                   now: float | None = None) -> tuple[str | None, dict]:
+    """The record alone: green, fresh, an ancestor of `base`, with evidence. It runs
+    no merge_scope (the train asks that once, after its cheaper refusals)."""
     if not cfg.get("merge_suite"):
-        return "there is no merge_suite"
+        return "there is no merge_suite", {}
     rec = read_record(root)
     if rec is None:
-        return "no full run on record (`test_select.py nightly`)"
+        return "no full run on record (`test_select.py nightly`)", {}
     if rec["result"] != "green":
-        return f"the last full run is {rec['result']}"
+        return f"the last full run is {rec['result']}", rec
     now = time.time() if now is None else now
     ended = rec.get("ended")
     if isinstance(ended, bool) or not isinstance(ended, (int, float)) or ended != ended:
-        return "the record has no end time"
+        return "the record has no end time", rec
     if ended > now + FUTURE_SKEW_S:
-        return "the record is dated in the future"
+        return "the record is dated in the future", rec
     if now - ended > _max_age_s(cfg):
-        return f"the last green full run is {(now - ended) / 3600:.1f} h old"
+        return f"the last green full run is {(now - ended) / 3600:.1f} h old", rec
     if base is None:
         base = _integration_tip(root)[1]
     if not base or not _is_ancestor(wt or root, rec.get("head"), base):
-        return "the recorded head is not an ancestor of the integration branch here"
-    evidence = rec.get("evidence")
-    if not isinstance(evidence, str):
-        return "the record has no evidence"
-    rec_suite, rec_stages = certificate.split_scope(evidence)
-    if wt is not None:
-        now_ev = merge_certificate_evidence(wt, cfg)
-        if now_ev is None:
-            return "the evidence of this tree is unknown (a lane host, or merge_scope)"
-        now_suite, now_stages = certificate.split_scope(now_ev)
-    else:
-        now_suite = certificate.merge_evidence(root, cfg["merge_suite"], None)
-        now_stages = None
-        if now_suite is None:
-            return "the lane host is unknown (`lane.py doctor`)"
+        return "the recorded head is not an ancestor of the integration branch here", rec
+    if not isinstance(rec.get("evidence"), str):
+        return "the record has no evidence", rec
+    return None, rec
+
+
+def _evidence_problem(cfg: dict, rec: dict, now_ev: str | None, *, compare_stages: bool = True) -> str | None:
+    """The record's suite against this tree's: the same suite and lane host, and its
+    stages — none for a suite without merge_scope, a superset of this tree's with it."""
+    if now_ev is None:
+        return "the evidence of this tree is unknown (a lane host, or merge_scope)"
+    rec_suite, rec_stages = certificate.split_scope(rec["evidence"])
+    now_suite, now_stages = certificate.split_scope(now_ev)
     if rec_suite != now_suite:
         return "the recorded run is of another suite or lane host"
-    if cfg.get("merge_scope"):
-        if not rec_stages:
-            return "the record names no stage"
-        if wt is not None and not (now_stages or set()) <= rec_stages:
-            return f"the record lacks stages {' '.join(sorted(set(now_stages) - rec_stages))}"
+    if not cfg.get("merge_scope"):
+        if rec_stages is not None:
+            return "the recorded run was scoped to stages, not the full suite"
+        return None
+    if not rec_stages:
+        return "the record names no stage"
+    if compare_stages and not (now_stages or set()) <= rec_stages:
+        return f"the record lacks stages {' '.join(sorted(set(now_stages or ()) - rec_stages))}"
     return None
 
 
@@ -1212,9 +1267,13 @@ def nightly(root: Path, cfg: dict | None, *, ref: str | None, status: bool) -> i
     if ref is not None and ref not in refs:
         return refuse(f"{ref} is no integration ref ({', '.join(refs)})")
     ref, tip = _integration_tip(root, ref)
+    first, first_tip = _integration_tip(root)
     head = _git_bytes(root, "rev-parse", "HEAD")
     if tip is None or head is None or head.decode().strip() != tip:
         return refuse(f"HEAD is not the commit of {ref} — run it in a clean checkout of the tip")
+    if first_tip != tip:
+        # a stale local branch is no tip: a green on it would stand for commits it never ran
+        return refuse(f"{ref} is not where {first} is — fetch and fast-forward first")
     problem = (certificate.clean_tree_problem(root) or certificate.noop_problem()
                or certificate.env_problem(cfg["certificate_env"]))
     if problem:
@@ -1244,13 +1303,14 @@ def nightly(root: Path, cfg: dict | None, *, ref: str | None, status: bool) -> i
             verdict = "red"
             evidence = certificate.run_evidence(root, cfg["merge_suite"], cfg.get("merge_scope"))
     finally:
-        if verdict != "green":
-            record_full_run(root, tree, evidence, verdict, head=tip, ref=ref, started=started)
+        if verdict != "green":  # red always records; unjudged only over this run's own `running`
+            record_full_run(root, tree, evidence, verdict, head=tip, ref=ref, started=started,
+                            if_running=started if verdict == "unjudged" else None)
     if verdict != "green":
         print(f"test_select: nightly — {verdict}, recorded: trains run the full suite", file=sys.stderr)
         return 1 if verdict == "red" else (rc if rc == EX_TEMPFAIL else EX_CANNOT_JUDGE)
     if not record_full_run(root, tree, evidence, "green", head=tip, ref=ref, started=started):
-        record_full_run(root, tree, None, "unjudged", head=tip, ref=ref, started=started)
+        record_full_run(root, tree, None, "unjudged", head=tip, ref=ref, started=started, if_running=started)
         return EX_CANNOT_JUDGE
     print("test_select: nightly — green, recorded")
     return 0

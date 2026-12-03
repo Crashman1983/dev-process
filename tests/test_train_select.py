@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -531,7 +532,7 @@ def test_green_writes_record_and_merge_certificate(repo):
     rec = ts.read_record(repo)
     cert = certificate.find(repo, ("merge",), {"merge": rec["evidence"]})
     assert cert is not None and rec["ended"] == cert["time"] and rec["writer"] == ts.NIGHTLY_WRITER
-    assert rec["baseline"] == {"result": "green", "head": _main(repo), "stages": None}
+    assert rec["baseline"] == {"result": "green", "head": _main(repo), "stages": None, "ended": rec["ended"]}
 
 
 def test_runs_even_with_a_certificate(repo, tmp_path):
@@ -652,10 +653,12 @@ def _certify_full(root, evidence):
 def test_green_needs_stage_superset_for_a_train(repo):
     head = _main(repo)
     tree = _certify_full(repo, "S\nscope=x y")
-    assert ts.record_full_run(repo, tree, None, "red", head=head) is True
-    ts.record_full_run(repo, tree, "S\nscope=x y", "red", head=head)
+    # a red of known stages (a red of unknown stages only a nightly clears: Neon 1)
+    assert ts.record_full_run(repo, tree, "S\nscope=x y", "red", head=head) is True
+    time.sleep(0.01)
     _certify_full(repo, "S\nscope=y")
     assert ts.record_full_run(repo, tree, "S\nscope=y", "green", head=head, writer="train") is False
+    _certify_full(repo, "S\nscope=x y")  # certified after the reds (refute 4)
     assert ts.record_full_run(repo, tree, "S\nscope=x y", "green", head=head, writer="train") is True
 
 
@@ -671,8 +674,10 @@ def test_partial_stage_red_keeps_union(repo):
 
 def test_null_stage_red_is_cleared_by_a_train_only_without_merge_scope(repo):
     head = _main(repo)
-    tree = _certify_full(repo, "S")
+    tree = certificate.evidence_tree(repo)
     ts.record_full_run(repo, tree, None, "red", head=head)
+    time.sleep(0.01)
+    _certify_full(repo, "S")
     assert ts.record_full_run(repo, tree, "S", "green", head=head, writer="train") is True
     ts.record_full_run(repo, tree, None, "red", head=head)
     _certify_full(repo, "S\nscope=x")
@@ -817,3 +822,255 @@ def test_check_names_stale_full_paths_and_hints_lanes(repo):
     assert hints and certificate.SELECT_ENV in hints[0]
     cfg.pop("train_select")
     assert ts.check_selection(repo, cfg) == ([], [])
+
+
+# --- code review round 1 ---------------------------------------------------------------------------
+
+def test_partial_red_keeps_unknown_stages_of_a_nonGreen_baseline(repo):
+    """Neon 1: red(stages unknown) then red(scope=x) must not let a train green on x clear it."""
+    head = _main(repo)
+    tree = certificate.evidence_tree(repo)
+    ts.record_full_run(repo, tree, None, "red", head=head)
+    ts.record_full_run(repo, tree, "S\nscope=x", "red", head=head)
+    assert ts.read_record(repo)["stages"] is None
+    time.sleep(0.01)
+    _certify_full(repo, "S\nscope=x")  # newer than both reds: only the stage rule refuses
+    assert ts.record_full_run(repo, tree, "S\nscope=x", "green", head=head, writer="train") is False
+
+
+def test_scoped_record_never_satisfies_an_unscoped_suite(repo):
+    """Neon 2: a record of `scope=x` is no full run of a suite without merge_scope."""
+    head = _main(repo)
+    tree = certificate.evidence_tree(repo)
+    ev = f"{SUITE}\nscope=x"
+    _certify_full(repo, ev)
+    assert ts.record_full_run(repo, tree, ev, "green", head=head) is True
+    assert "scoped" in ts.nightly_problem(repo, _cfgof(repo))
+
+
+def _train_green_meanwhile(repo, rc_override=None):
+    """A `run` that, while the nightly's suite runs, lets a full train record green on a
+    newer integration tip (an empty commit on the same tree)."""
+    real_run = ts.run
+
+    def fake(*a, **k):
+        rc = real_run(*a, **k) if rc_override is None else rc_override
+        tree = certificate.evidence_tree(repo)
+        newer = _git(repo, "commit-tree", tree, "-p", _main(repo), "-m", "newer")
+        _git(repo, "update-ref", "refs/heads/main", newer)
+        ev = k["certified"][-1] if k["certified"] else SUITE
+        if not k["certified"]:
+            _certify_full(repo, ev)
+        assert ts.record_full_run(repo, tree, ev, "green", head=newer, writer="train") is True
+        return rc
+
+    return fake
+
+
+@pytest.mark.parametrize("rc_override, rc", [(None, 2), (75, 75)])
+def test_refused_green_or_unjudged_never_clobbers_a_newer_record(repo, monkeypatch, rc_override, rc):
+    """Neon 3: a nightly that ends refused or unjudged while a full train recorded a
+    green on a newer tip leaves that green (sibling sites: the refused-green path and
+    the `finally` unjudged path)."""
+    _green_nightly(repo)
+    monkeypatch.setattr(ts, "run", _train_green_meanwhile(repo, rc_override))
+    assert _nightly(repo) == rc
+    rec = ts.read_record(repo)
+    assert rec["result"] == "green" and rec["head"] == _main(repo) and rec["writer"] == "train"
+
+
+def test_merge_scope_runs_once_and_after_the_triggers(repo, tmp_path, monkeypatch):
+    """Neon 4: no merge_scope before the config check and the triggers; once per selection."""
+    _green_nightly(repo)
+    wt = _branch(repo, tmp_path, "f", "app/pay/x.py", "Makefile.full")
+    calls = []
+    real = ts.merge_certificate_evidence
+    monkeypatch.setattr(ts, "merge_certificate_evidence", lambda *a: calls.append(1) or real(*a))
+    assert _sel(repo, wt) is None and calls == []
+    wt2 = _branch(repo, tmp_path, "g", "app/pay/x.py")
+    assert _sel(repo, wt2) is not None and len(calls) == 1
+
+
+def test_full_paths_literal_with_brackets(repo, tmp_path):
+    """Neon 5 / refute 2: `[id]` in full_paths is the literal path too."""
+    _write(repo, "web/src/[id]/layout.ts")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "route")
+    _set_config(repo, train_select={"full_paths": ["web/src/[id]/layout.ts"]})
+    _green_nightly(repo)
+    wt = _branch(repo, tmp_path, "f", "web/src/[id]/layout.ts")
+    assert _sel(repo, wt) is None and "full_paths" in LOG[-1]
+
+
+def test_deleting_a_real_test_file_makes_its_stack_full(repo, tmp_path):
+    """Neon 6.2: the deleted-test guard, not only `unmapped`."""
+    _green_nightly(repo)
+    wt = _branch(repo, tmp_path, "f", "web/src/a/a.ts", delete=["tests/app/pay/test_pay.py"])
+    assert _sel(repo, wt).selected["app"] == "full"
+
+
+def test_malformed_record_fields_are_off_not_a_crash(repo, tmp_path):
+    """Neon 7: a corrupt record is no green and never crashes the train."""
+    _green_nightly(repo)
+    wt = _branch(repo, tmp_path, "f", "app/pay/x.py")
+    path = certificate._common(repo) / ts.NIGHTLY_DIR / "full.json"
+    for bad in ({"head": 123}, {"head": "--all"}, {"stages": "xy"}, {"ended": "x"}):
+        rec = {**json.loads(path.read_text()), **bad}
+        path.write_text(json.dumps(rec))
+        assert _sel(repo, wt) is None
+        assert ts.record_full_run(repo, certificate.evidence_tree(repo), None, "red") is True
+        _green_nightly(repo)
+
+
+@pytest.mark.parametrize("target", ["a\x00b", "a\\b"])
+def test_decode_rejects_nul_and_backslash(target):
+    with pytest.raises(ValueError):
+        ts.decode_selection(ts.encode_selection("t", {"app": [target]}))
+
+
+def test_deleting_a_guarded_runner_file_triggers(repo, tmp_path):
+    """Neon 8: a deleted runner script is still the runner's file."""
+    _write(repo, "run_app.py", "")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "runner")
+    _set_config(repo, stacks={"app": {**APP, "runner": [sys.executable, "run_app.py", "{paths}"]}, "web": WEB})
+    _green_nightly(repo)
+    wt = _branch(repo, tmp_path, "f", "app/pay/x.py", delete=["run_app.py"])
+    assert _sel(repo, wt) is None and "runner of app" in LOG[-1]
+
+
+@pytest.mark.parametrize("glob, expect", [
+    ("tests/app/**/test_*.py", True), ("web/**/*.test.ts", True), ("tests/app/{name}.py", False),
+    ("tests/app/[a-z]*.py", False), ("tests/app/**/[!_]*.py", False), ("tests/app/", False),
+    ("tests/**/*.py", False), ("tests/app/test_x.py", True),
+])
+def test_test_file_pattern(glob, expect):
+    assert ts._test_file_pattern(glob) is expect
+
+
+def test_character_class_tests_glob_makes_conftest_no_target(repo, tmp_path):
+    """Refute 5: `[!_]*.py` matches conftest.py; it is no test-file pattern."""
+    _set_config(repo, stacks={"app": {**APP, "tests": ["tests/app/**/[!_]*.py"]}, "web": WEB})
+    _green_nightly(repo)
+    wt = _branch(repo, tmp_path, "f", "tests/app/conftest.py", "web/src/a/a.ts")
+    assert _sel(repo, wt).selected["app"] == "full"
+
+
+def test_a_target_folder_with_a_trailing_slash_is_kept(repo, tmp_path):
+    """Refute 1: `tests/app/{m}/` deduped to nothing skipped the stage green."""
+    _set_config(repo, stacks={"app": {**APP, "map": [{"from": "app/{m}/**", "to": ["tests/app/{m}/"]}],
+                                      "pins": {"app/core/": ["tests/app/core/"]}}, "web": WEB})
+    _green_nightly(repo)
+    wt = _branch(repo, tmp_path, "f", "app/pay/x.py", "app/core/y.py", "web/src/a/a.ts")
+    assert _sel(repo, wt).selected["app"] == ["tests/app/core", "tests/app/pay"]
+    assert ts._dedupe(["tests/app/", "tests/app/x/test_a.py"]) == ["tests/app"]
+
+
+def test_a_stack_with_changes_and_no_target_runs_full(repo, tmp_path, monkeypatch):
+    """Refute 1, the net: changed paths in a stack and nothing selected there is full."""
+    _green_nightly(repo)
+    wt = _branch(repo, tmp_path, "f", "app/pay/x.py", "web/src/a/a.ts")
+    monkeypatch.setattr(ts, "_dedupe", lambda targets: [])
+    assert _sel(repo, wt) is None or _sel(repo, wt).selected["app"] == "full"
+
+
+def test_nightly_on_a_stale_local_ref_is_refused(repo):
+    """Refute 3: HEAD must be the tip of the first integration ref, whatever --ref names."""
+    h3 = _main(repo)
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "H5")
+    _git(repo, "update-ref", "refs/remotes/origin/main", _main(repo))
+    _git(repo, "reset", "-q", "--hard", h3)
+    _git(repo, "update-ref", "refs/heads/main", h3)
+    assert ts.nightly(repo, _cfgof(repo), ref="main", status=False) == 2 and ts.read_record(repo) is None
+
+
+def test_an_older_certificate_never_clears_a_newer_red(repo):
+    """Refute 4: same head, a green from a certificate older than the red end is refused."""
+    head = _main(repo)
+    tree = _certify_full(repo, "S")
+    time.sleep(0.01)
+    ts.record_full_run(repo, tree, None, "red", head=head)
+    assert ts.record_full_run(repo, tree, "S", "green", head=head, writer="train") is False
+    time.sleep(0.01)
+    _certify_full(repo, "S")
+    assert ts.record_full_run(repo, tree, "S", "green", head=head, writer="train") is True
+
+
+# --- the deferred edge tests -----------------------------------------------------------------------
+
+def test_runner_word_relative_to_stack_cwd_triggers(repo, tmp_path):
+    _write(repo, "scripts/run_web.py", "")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "runner")
+    _set_config(repo, stacks={"app": APP, "web": {**WEB, "cwd": "web",
+                                                  "runner": [sys.executable, "../scripts/run_web.py", "{paths}"]}})
+    _green_nightly(repo)
+    wt = _branch(repo, tmp_path, "f", "scripts/run_web.py", "app/pay/x.py")
+    assert _sel(repo, wt) is None and "runner of web" in LOG[-1]
+
+
+def test_selector_timeout_is_none(repo, tmp_path, monkeypatch):
+    _write(repo, "sel.py", "import time; time.sleep(5)\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "sel")
+    _set_config(repo, stacks={"app": APP, "web": {**WEB, "select": [sys.executable, "sel.py"]}})
+    _green_nightly(repo)
+    monkeypatch.setattr(ts, "SELECT_TIMEOUT_S", 0.5)
+    wt = _branch(repo, tmp_path, "f", "web/src/a/a.ts")
+    assert _sel(repo, wt) is None and "did not answer" in LOG[-1]
+
+
+def test_another_lane_suffix_is_none(repo, tmp_path, monkeypatch):
+    _green_nightly(repo)
+    wt = _branch(repo, tmp_path, "f", "app/pay/x.py")
+    monkeypatch.setattr(certificate, "lane_suffix", lambda root: "\nlanes=vm@h:new")
+    assert _sel(repo, wt) is None and "another suite" in LOG[-1]
+
+
+def test_inert_readme_excluded_from_a_stack_is_quiet(repo, tmp_path):
+    _set_config(repo, stacks={"app": {**APP, "exclude": ["app/README.md"]}, "web": WEB},
+                areas={"inert": ["**/*.md"]})
+    _green_nightly(repo)
+    wt = _branch(repo, tmp_path, "f", "app/README.md", "app/pay/x.py")
+    assert _sel(repo, wt).selected == {"app": ["tests/app/pay"], "web": []}
+
+
+def test_exec_relativizes_from_a_symlinked_cwd(repo, tmp_path):
+    link = tmp_path / "link"
+    link.symlink_to(repo)
+    out = tmp_path / "out"
+    value = ts.encode_selection(certificate.evidence_tree(repo), {"app": ["tests/app/pay"]})
+    r = _exec(repo, out, "--stack", "app", cwd=link / "app", value=value)
+    assert r.returncode == 0 and out.read_text() == "../tests/app/pay", r.stderr
+
+
+def test_branch_push_never_reads_a_selection_certificate(repo, tmp_path):
+    wt = _train_push_state(repo, tmp_path)
+    hits: list[str] = []
+    ts.run(wt, _cfgof(wt), {"app/pay/x.py"}, "branch", certify=False, hits=hits)
+    assert "merge-select" not in hits
+
+
+def test_merge_scope_record_cycle(repo, tmp_path):
+    """Neon 6.1: merge_scope end to end — refusal on an empty tip scope, stage markers, coverage."""
+    _write(repo, "scope.py", "import os,sys; print(os.environ.get('SEL_SCOPE', 'a b'))\n")
+    stages = 'd=$(git rev-parse --absolute-git-dir)/merge-suite; mkdir -p "$d"; echo "a b" > "$d/stages"; ' \
+             'for s in a b; do echo "1 2 0" > "$d/$s.time"; done; test ! -e "$SEL_RED"'
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "scope")
+    _set_config(repo, merge_suite=stages, merge_scope=[sys.executable, "scope.py"])
+    os.environ["SEL_SCOPE"] = ""
+    try:
+        assert _nightly(repo) == 2 and ts.read_record(repo) is None  # no stage on the tip
+    finally:
+        os.environ.pop("SEL_SCOPE")
+    assert _nightly(repo) == 0
+    rec = ts.read_record(repo)
+    assert rec["stages"] == ["a", "b"] and ts.nightly_problem(repo, _cfgof(repo)) is None
+    wt = _branch(repo, tmp_path, "f", "app/pay/x.py")
+    assert _sel(repo, wt) is not None
+    os.environ["SEL_SCOPE"] = "a c"
+    try:
+        assert _sel(repo, wt) is None and "lacks stages c" in LOG[-1]
+    finally:
+        os.environ.pop("SEL_SCOPE")
