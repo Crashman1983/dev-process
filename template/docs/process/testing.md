@@ -187,11 +187,13 @@ selector imports. In the train any path the map cannot assign makes its stack
 full whatever the stack's `select` answers (prose inside a stack counts unless
 excluded and inert); only a file a test-file pattern (`test_*.py`,
 `*.test.ts`) matches is a target, never `conftest.py` or `__init__.py`, and a
-folder holding only those is none; a changed helper, any changed `conftest.py`
-of the stack, or a deleted test path makes its stack full. A pattern with a
-wildcard at both ends (`*test*.py`) also matches helpers such as
-`testutils.py`, so it names no test file: a stack with only such a glob
-saves nothing in the train. One stack may run full
+folder holding only those is none; a changed helper or a deleted test path
+makes its stack full, and a changed, added or deleted `conftest.py` anywhere
+makes every stack with tests full. A test-file pattern needs a literal
+extension and a word boundary between its literal and its one wildcard end
+(`test_*`, `*_test`, `*.test`, `*-test`, `*Test`); `test*`, `*test`,
+`*test*` and `*.test.*` also match helpers or snapshots, so they name no
+test file, and a stack with only such globs saves nothing in the train. One stack may run full
 while another runs selected tests; a stack with `select` and no map always runs
 full. A selector must answer the same for the same tree and paths.
 
@@ -216,9 +218,10 @@ busy). Once the suite started, only a run that certified records green; every
 other end records red or unjudged, which switches selection off. A full,
 certified, pushed train run records green too, and a red full base check red;
 an older run never overwrites a newer record, and a certificate older than
-the last failed run never clears it. `nightly` refuses a tip that a remote integration
-ref of the same branch has moved past (a stale local `main`); a lagging
-second remote is skipped. `nightly --status` reports the
+the last failed run never clears it. `nightly` refuses a tip that any remote integration
+ref has moved past (a stale local branch, a frozen `origin/master`); a lagging
+second remote is skipped. After a release merge of `develop` into
+`origin/main` it refuses until `develop` moves on, and trains run full meanwhile. `nightly --status` reports the
 record's health. The template schedules nothing — e.g. a cron line
 `30 2 * * * cd <checkout> && git pull --ff-only && python3 scripts/process/test_select.py nightly`.
 
