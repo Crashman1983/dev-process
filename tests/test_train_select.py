@@ -944,7 +944,8 @@ def test_deleting_a_guarded_runner_file_triggers(repo, tmp_path):
 @pytest.mark.parametrize("glob, expect", [
     ("tests/app/**/test_*.py", True), ("web/**/*.test.ts", True), ("tests/app/{name}.py", False),
     ("tests/app/[a-z]*.py", False), ("tests/app/**/[!_]*.py", False), ("tests/app/", False),
-    ("tests/**/*.py", False), ("tests/app/test_x.py", True),
+    ("tests/**/*.py", False), ("tests/app/test_x.py", True), ("tests/app/**/*test*.py", False),
+    ("tests/app/**/*_test.py", True), ("web/**/*.test.ts", True), ("tests/app/**/?test?.py", False),
 ])
 def test_test_file_pattern(glob, expect):
     assert ts._test_file_pattern(glob) is expect
@@ -1080,7 +1081,7 @@ def test_merge_scope_record_cycle(repo, tmp_path):
 
 # --- code review round 2 ---------------------------------------------------------------------------
 
-GLOB_WITH_TEST = {**APP, "tests": ["tests/app/**/*test*.py"]}
+GLOB_WITH_TEST = {**APP, "tests": ["tests/app/**/test_*.py", "tests/app/**/*test.py"]}  # *test.py: conftest.py
 
 
 def test_a_changed_conftest_makes_its_stack_full_whatever_the_glob(repo, tmp_path):
@@ -1115,6 +1116,7 @@ def test_nightly_with_a_lagging_second_remote(repo):
     _git(repo, "symbolic-ref", "refs/remotes/backup/HEAD", "refs/remotes/backup/main")
     assert ts.nightly(repo, _cfgof(repo), ref=None, status=False) == 0
     assert ts.read_record(repo)["head"] == new
+    assert ts.nightly(repo, _cfgof(repo), ref=None, status=True) == 0  # Neon r3-2: _record_health's base
     assert ts.nightly(repo, _cfgof(repo), ref="origin/main", status=False) == 0
     _git(repo, "reset", "-q", "--hard", old)
     assert ts.nightly(repo, _cfgof(repo), ref=None, status=False) == 2
@@ -1142,3 +1144,62 @@ def test_a_malformed_baseline_is_no_record(repo, baseline):
                                        (float("inf"), False), ("1", False), (None, False)])
 def test_finite_time(value, ok):
     assert ts._finite(value) is ok
+
+
+# --- code review round 3 ---------------------------------------------------------------------------
+
+def test_a_conftest_beside_the_source_makes_its_stack_full(repo, tmp_path):
+    """Refute r3-1: a conftest.py no `tests` glob matches is mapped like source, yet a
+    fixture reaches every test below it."""
+    _write(repo, "app/pay/conftest.py")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "fixture")
+    _green_nightly(repo)
+    wt = _branch(repo, tmp_path, "f", "app/pay/conftest.py", "web/src/a/a.ts")
+    assert _sel(repo, wt).selected["app"] == "full"
+
+
+def test_a_source_package_init_still_selects(repo, tmp_path):
+    """Refute r3-1: __init__.py stays tied to the tests globs; a source one is source."""
+    _write(repo, "app/pay/__init__.py")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "pkg")
+    _green_nightly(repo)
+    wt = _branch(repo, tmp_path, "f", "app/pay/__init__.py")
+    assert _sel(repo, wt).selected["app"] == ["tests/app/pay"]
+
+
+def test_a_both_ends_wildcard_glob_makes_helpers_no_target(repo, tmp_path):
+    """Refute r3-2: `*test*.py` matches testutils.py, which pytest never collects."""
+    _write(repo, "tests/app/testutils.py")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "utils")
+    _set_config(repo, stacks={"app": {**APP, "tests": ["tests/app/**/*test*.py"]}, "web": WEB})
+    _green_nightly(repo)
+    wt = _branch(repo, tmp_path, "f", "tests/app/testutils.py", "app/pay/x.py", "web/src/a/a.ts")
+    assert _sel(repo, wt).selected["app"] == "full"
+
+
+def test_a_selector_naming_a_helper_makes_its_stack_full(repo, tmp_path):
+    """Neon r3-1: the third sibling site of the helper rule."""
+    _write(repo, "tests/app/conftest.py")
+    _write(repo, "sel.py", "print('tests/app/conftest.py')\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "sel")
+    _set_config(repo, stacks={"app": {**APP, "select": [sys.executable, "sel.py"]}, "web": WEB})
+    _green_nightly(repo)
+    wt = _branch(repo, tmp_path, "f", "app/pay/x.py", "web/src/a/a.ts")
+    assert _sel(repo, wt).selected["app"] == "full"
+
+
+def test_a_release_merge_into_another_default_never_blocks_the_tip(repo):
+    """Refute r3, regression: with `develop` the default, `origin/main` (an alias)
+    holding the tip after a --no-ff release merge is no newer tip of develop."""
+    tip = _main(repo)
+    merge = _git(repo, "commit-tree", certificate.evidence_tree(repo), "-p", tip, "-m", "release")
+    _git(repo, "update-ref", "refs/remotes/origin/develop", tip)
+    _git(repo, "update-ref", "refs/remotes/origin/main", merge)
+    _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop")
+    assert ts.nightly(repo, _cfgof(repo), ref=None, status=False) == 0
+    assert ts.nightly(repo, _cfgof(repo), ref="origin/develop", status=False) == 0
+    assert ts.read_record(repo)["head"] == tip

@@ -832,7 +832,10 @@ def _test_file_pattern(glob: str) -> bool:
     stem = last.rsplit(".", 1)[0] if "." in last.lstrip(".") else last
     # a literal part must remain once braces, classes and wildcards go: `[!_]*.py`
     # and `{name}.py` match conftest.py and helpers as well
-    return bool(re.sub(r"\{[^}]*\}|\[[^\]]*\]|[*?]", "", stem))
+    core = re.sub(r"\{[^}]*\}|\[[^\]]*\]", "", stem)
+    if core[:1] in ("*", "?") and core[-1:] in ("*", "?"):
+        return False  # `*test*` matches testutils.py too: anchored at one end only
+    return bool(re.sub(r"[*?]", "", core))
 
 
 def _owners(stacks: list[dict], path: str) -> list[str]:
@@ -896,6 +899,8 @@ def _train_plan(wt: Path, cfg: dict, changed: set[str], nonquiet: set[str], trac
     full: set[str] = set()
     for p in nonquiet:
         for s in stacks:
+            if _owners([s], p) and posixpath.basename(p) == "conftest.py":
+                full.add(s["name"])  # a fixture reaches every test below it, wherever it lies
             if _owners([s], p) and _is_test(s, p):
                 if p not in tracked or _helper(p) or not any(
                         path_matches(g, p) for g in s["tests"] if _test_file_pattern(g)):
@@ -1190,10 +1195,19 @@ def _resolve(root: Path, name: str) -> str | None:
     return out.decode().strip() if out else None
 
 
-def _overtaken_by(root: Path, tip: str) -> str | None:
-    """A remote integration ref (`integration_refs`) that holds `tip` as a strict
-    ancestor: a stale local branch or a lagging mirror is no tip."""
+def _branch_name(ref: str) -> str:
+    """`origin/main` → `main`; a local integration name (`main`) stays."""
+    return ref.split("/", 1)[1] if "/" in ref else ref
+
+
+def _overtaken_by(root: Path, tip: str, ref: str) -> str | None:
+    """A remote integration ref (`integration_refs`) of the same branch name as `ref`
+    that holds `tip` as a strict ancestor: a stale local branch or a lagging mirror is
+    no tip. Another branch (`main` holding `develop` after a release merge) is not."""
+    branch = _branch_name(ref)
     for name in integration_refs(root):
+        if "/" not in name or _branch_name(name) != branch:
+            continue
         there = _resolve(root, f"refs/remotes/{name}")
         if there and there != tip and _is_ancestor(root, tip, there):
             return name
@@ -1212,7 +1226,7 @@ def _integration_tip(root: Path, ref: str | None = None) -> tuple[str | None, st
             continue
         if first[1] is None:
             first = (name, commit)
-        if _overtaken_by(root, commit) is None:
+        if _overtaken_by(root, commit, name) is None:
             return name, commit
     return first
 
@@ -1314,7 +1328,7 @@ def nightly(root: Path, cfg: dict | None, *, ref: str | None, status: bool) -> i
     head = _git_bytes(root, "rev-parse", "HEAD")
     if tip is None or head is None or head.decode().strip() != tip:
         return refuse(f"HEAD is not the commit of {ref} — run it in a clean checkout of the tip")
-    ahead = _overtaken_by(root, tip)
+    ahead = _overtaken_by(root, tip, ref)
     if ahead:
         # a stale branch is no tip: a green on it would stand for commits it never ran
         return refuse(f"{ahead} is ahead of {ref} — fetch and fast-forward first")
