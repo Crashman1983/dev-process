@@ -608,8 +608,8 @@ HTML/CSS/JS, stdlib only.
     blob. `--auth-all` gates it with the rest.
 - **The steward's daily line:**
   With live acceptance enabled on integration, run
-  `uv run scripts/process/ui_evidence.py today --url <tower URL>` on each
-  round, including when Tower UI is off. Send successful, non-empty output
+  `uv run scripts/process/ui_evidence.py today [--url <tower URL>]` on each
+  round. Omit `--url` when Tower UI is off. Send successful, non-empty output
   to the owner, then run `uv run scripts/process/ui_evidence.py today --mark`
   to acknowledge the printed batch. The daily line includes pending live
   acceptances from git history. An unacknowledged batch is offered again.

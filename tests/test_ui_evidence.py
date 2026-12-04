@@ -2481,6 +2481,28 @@ def test_d8_live_acceptance_bound_to_review(project, change):
         assert "LIVE-ACCEPT" in "\n".join(findings), result.stdout
 
 
+@pytest.mark.parametrize("old_key", ["btn", "#7"])
+def test_d8_live_veto_follows_renamed_plan(project, old_key):
+    _enable_live(project)
+    files = _tier2(project, _pair("gadget"), report=False)
+    old_text = (project / LIVE_PLAN).read_text().rstrip()
+    bad = ".process-work/reviews/btn-r1.md"
+    _commit(project, "docs: record initial issue and veto", **{
+        LIVE_PLAN: old_text + "\n\nissue: #7\n",
+        bad: f"work: {old_key}\nround: 1\nUsability: not usable — confirmed defect\n",
+    })
+    current = LIVE_PLAN.replace("btn", "gadget")
+    _git(project, "mv", LIVE_PLAN, current)
+    _commit(project, "docs: rename plan and change issue", **{current: old_text + "\n\nissue: #9\n"})
+    _live_accept(project, rel=current, files=files)
+    _record_live_pass(project, work="gadget")
+    result = _review_gate(project, merge=True)
+    assert result.returncode != 0 and any(
+        "D8" in line and current in line and f"`{bad}` has a usability veto" in line
+        for line in result.stdout.splitlines()
+    ), result.stdout
+
+
 @pytest.mark.parametrize("replace", [False, True])
 def test_d8_train_live_acceptance_checks_own_leg_then_pushed_tip(project, replace):
     _enable_live(project)

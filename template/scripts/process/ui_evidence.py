@@ -37,6 +37,7 @@ import sys
 import tempfile
 import zlib
 from dataclasses import dataclass, replace
+from functools import cache
 from pathlib import Path
 from typing import NamedTuple
 
@@ -1520,27 +1521,22 @@ def _plan_blob(root: Path, tree: str, rel: str) -> str | None:
     return _must(_git(root, "cat-file", "blob", entry[1]), f"{rel} at {tree}").decode("utf-8", "replace")
 
 
-def _adding_commit(root: Path, base: str, tip: str, plan_rel: str,
-                   line: str) -> tuple[str, str, list[str]] | None:
-    """Find the earliest introduction of a visible line, following plan renames per parent."""
+def _plan_ancestry(root: Path, base: str, tip: str, plan_rel: str):
+    """Walk the plan backwards, following renames separately against each parent."""
     import check_review
 
     history = _must(_git(root, "rev-list", "--topo-order", "--parents", f"{base}..{tip}"), "plan history")
     tracked = {tip: {plan_rel}}
-    texts: dict[tuple[str, str], str | None] = {}
 
+    @cache
     def text(commit: str, rel: str) -> str | None:
-        key = commit, rel
-        if key not in texts:
-            texts[key] = _plan_blob(root, commit, rel)
-        return texts[key]
+        return _plan_blob(root, commit, rel)
 
-    original = None
     for row in history.decode().splitlines():
         commit, *parents = row.split()
         for rel in sorted(tracked.get(commit, ())):
             now = text(commit, rel)
-            inherited = False
+            previous = []
             for parent in parents:
                 src = rel
                 before = text(parent, src)
@@ -1550,9 +1546,19 @@ def _adding_commit(root: Path, base: str, tip: str, plan_rel: str,
                         src = renamed_from
                         before = text(parent, src)
                 tracked.setdefault(parent, set()).add(src)
-                inherited |= before is not None and line in _readable(before).splitlines()
-            if now is not None and not inherited and line in _readable(now).splitlines():
-                original = commit, rel, parents
+                previous.append((parent, src, before))
+            yield commit, rel, now, previous
+
+
+def _adding_commit(root: Path, base: str, tip: str, plan_rel: str,
+                   line: str) -> tuple[str, str, list[str]] | None:
+    """Find the earliest introduction of a visible line in the plan's ancestry."""
+    original = None
+    for commit, rel, now, previous in _plan_ancestry(root, base, tip, plan_rel):
+        inherited = any(before is not None and line in _readable(before).splitlines()
+                        for _, _, before in previous)
+        if now is not None and not inherited and line in _readable(now).splitlines():
+            original = commit, rel, [parent for parent, _, _ in previous]
     return original
 
 
@@ -2041,11 +2047,12 @@ def _verdict_lines(text: str):
             yield raw, verdict, bool(value and _reasoned(value.group("reason")))
 
 
-def _report_history(root: Path, fork: str, tip: str) -> list[tuple[str, str]]:
+def _report_history(root: Path, fork: str, *tips: str) -> list[tuple[str, str]]:
     """Full report blobs for paths in the range, including merge results and deleted paths."""
+    revs = [f"^{fork}^{{commit}}", *(f"{tip}^{{commit}}" for tip in dict.fromkeys(tips))]
     history = _must(_git(root, "log", "-m", "--full-history", "--no-renames", "--no-show-signature",
                          "--no-abbrev", "--format=",
-                         "--raw", "-z", "--end-of-options", f"{fork}..{tip}^{{commit}}", "--", EVIDENCE_DIR),
+                         "--raw", "-z", "--end-of-options", *revs, "--", EVIDENCE_DIR),
                     "review report history")
     fields = history.decode("utf-8", "surrogateescape").split("\0")
     entries = {}
@@ -2062,38 +2069,87 @@ def _report_history(root: Path, fork: str, tip: str) -> list[tuple[str, str]]:
     return [(path, data[sha].decode("utf-8", "replace")) for path, sha in entries]
 
 
+def _plan_versions(root: Path, fork: str, reviewed: str, rel: str,
+                   later: str) -> set[tuple[str, str]]:
+    """Collect plan versions at the reviewed commit and along the history of either tip."""
+    import check_review
+
+    tracked: dict[str, set[str]] = {}
+    versions: set[tuple[str, str]] = set()
+
+    def remember(commit: str, path: str, body: str | None) -> None:
+        if body is not None:
+            versions.add((path, body))
+            tracked.setdefault(commit, set()).add(path)
+
+    for commit, path, body, previous in _plan_ancestry(root, fork, reviewed, rel):
+        remember(commit, path, body)
+        for parent, source, before in previous:
+            remember(parent, source, before)
+
+    if later != reviewed:
+        # The checkout or pushed tip may have renamed or edited the plan after
+        # review or on a divergent leg. Start from the ancestors already identified.
+        history = _must(_git(root, "rev-list", "--topo-order", "--reverse", "--parents",
+                             f"{fork}..{later}"), "later plan history")
+        for row in history.decode().splitlines():
+            commit, *parents = row.split()
+            for parent in parents:
+                paths = tracked.get(parent, set())
+                missing = set()
+                for path in paths - tracked.get(commit, set()):
+                    body = _plan_blob(root, commit, path)
+                    if body is None:
+                        missing.add(path)
+                    else:
+                        remember(commit, path, body)
+                if missing:
+                    for dest, (kind, source) in check_review.plan_moves(root, parent, commit).items():
+                        if kind.startswith("R") and source in missing:
+                            remember(commit, dest, _plan_blob(root, commit, dest))
+    return versions
+
+
 def live_vetoes(root: Path, plan_rel: str, text: str, fork: str, tip: str, history_tip: str,
-                riding: list[tuple[str, str]], pairs: list[Pair], *, pass_bound: bool = False) -> list[str]:
+                riding: list[tuple[str, str]], pairs: list[Pair], *, pass_bound: bool = False,
+                checkout_tip: str | None = None) -> list[str]:
     import check_review
 
     slugs, issues, siblings, ids = _plan_keys(root, plan_rel, text, tip)
+    reviewed = tip if pass_bound else history_tip
+    later = checkout_tip or history_tip
+    veto_slugs, veto_issues = set(slugs), set(issues)
+    for path, body in _plan_versions(root, fork, reviewed, plan_rel, later):
+        old_slugs, old_issues = check_review.plan_report_keys(path, body)
+        veto_slugs.update(old_slugs)
+        veto_issues.update(old_issues)
     decision_tip = history_tip if pass_bound else tip
     limited_ok = any(steward_line_ok(line, pairs, ids) for line in
                      added_lines(root, fork, decision_tip, steward_paths(root, plan_rel, fork, decision_tip)))
     base_reports = {sha for mode, sha, path in tree_entries(root, fork)
                     if mode in REGULAR_MODES and path.endswith(".md")}
-    historic = _report_history(root, fork, history_tip)
+    historic = _report_history(root, fork, history_tip, later)
     clearing_reports = set(plan_reports(root, plan_rel, text, base_reports, tip, () if pass_bound else riding))
     vetoes: list[tuple[int | None, str]] = []
-    fresh_riding = [r for r in riding if _blob_id(r[1].encode("utf-8")) not in base_reports]
-    riding_set = set(fresh_riding)
+    riding_set = set(riding)
     usable_round = 0
-    for path, body in dict.fromkeys([*historic, *fresh_riding]):
+    for path, body in dict.fromkeys([*historic, *riding]):
         header = check_review.report_header(body)
+        is_riding = (path, body) in riding_set
         # A specific work slug in this version wins over a filename from another
         # phase. Shared issue headers still use the normal sibling attribution.
-        phase_siblings = () if any(w in slugs for w in header.get("work", [])) else siblings
-        own = check_review.report_matches_work(path, body, slugs, issues, phase_siblings)
-        if not own and (path, body) not in riding_set:
-            continue
-        if any(phase.lower() == "plan" for phase in header.get("phase", [])):
-            continue
+        phase_siblings = () if veto_slugs.intersection(header.get("work", [])) else siblings
+        if not is_riding:
+            if any(phase.lower() == "plan" for phase in header.get("phase", [])):
+                continue
+            if not check_review.report_matches_work(path, body, veto_slugs, veto_issues, phase_siblings):
+                continue
         rnd = _round_of(body)
         lines = list(_verdict_lines(body))
         blocked = [raw for raw, verdict, reason in lines
                    if not (reason and (verdict == "usable" or (verdict == "limited" and limited_ok)))]
         vetoes += [(rnd, f"`{path}` has a usability veto (`{raw.strip()}`)") for raw in blocked]
-        if (own and (path, body) in clearing_reports
+        if ((path, body) in clearing_reports
                 and rnd is not None and lines
                 and all(verdict == "usable" and reason for _, verdict, reason in lines)
                 and carries_block(body) and not usability_problems(body, pairs)):
@@ -2186,7 +2242,7 @@ def steward_paths(root: Path, plan_rel: str, frm: str, tip: str) -> list[tuple[s
 def decisive(root: Path, plan_rel: str, fork: str, tip: str, extra=(), *, pairs: list[Pair],
              fresh_against: set[str] | None = None, plan_text: str | None = None,
              elsewhere=(), live: LiveAcceptance | None = None,
-             history_tip: str | None = None) -> tuple[list[str], list[str]]:
+             history_tip: str | None = None, checkout_tip: str | None = None) -> tuple[list[str], list[str]]:
     """(the deciding reports' texts, problems) of a plan with judged `pairs` — the one owner
     for attest and the D8 arm. The plan's reports at `tip` new against `fork` (`plan_reports`,
     plus `extra`) each carry one positive `round:`; the highest round decides. Within it a
@@ -2201,7 +2257,8 @@ def decisive(root: Path, plan_rel: str, fork: str, tip: str, extra=(), *, pairs:
     if text is None:
         raise GitFailed(f"{plan_rel} at {tip}")
     if live and live.counts:
-        return [], live_vetoes(root, plan_rel, text, fork, tip, history_tip or tip, list(extra), pairs)
+        return [], live_vetoes(root, plan_rel, text, fork, tip, history_tip or tip, list(extra), pairs,
+                               checkout_tip=checkout_tip)
     texts, problems = _report_verdict(root, plan_rel, fork, tip, extra, pairs, fresh_against, text, elsewhere)
     if problems and live and live.line:
         problems.append(f"the `LIVE-ACCEPT` line in `{plan_rel}` does not count: {'; '.join(live.reasons)}")

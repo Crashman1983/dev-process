@@ -1470,7 +1470,11 @@ def _judging_block(root: Path, base_ref: str | None, plans: list[Path], found_an
 
     def acceptance_lines(rel: str) -> list[str]:
         record = live[rel]
-        return [record.line, f"Acceptance commit `{record.commit}`.",
+        slugs, _ = _review_gate.plan_report_keys(rel, "")
+        lines = [record.line, f"Acceptance commit `{record.commit}`."]
+        if slugs:
+            lines.append(f"Use `work: {_shown(slugs[0])}` in the code report's work headers and omit `phase: plan`.")
+        return [*lines,
                 "Owner accepted live — no usability block owed. Judge the invisible side and question "
                 "whether this acceptance reflects the owner's words. Any `Usability:` line other than "
                 "`usable — <reason>` still blocks, subject to the dated steward decision for `limited`."]

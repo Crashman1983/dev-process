@@ -385,9 +385,12 @@ def test_maintaining_doc_exists_and_is_german():
 def test_tower_live_digest_is_acknowledged_after_sending(render_ro):
     out = render_ro({"project_name": "demo", "harness": "claude+antigravity",
                      "harnesses": {"claude": True, "agents_md": True, "copilot": True}})
-    for rel in (".claude/commands/tower.md", ".agents/skills/tower/SKILL.md"):
-        text = _read(out, rel)
-        live = next((line for line in text.splitlines() if "ui_evidence.py today --url <tower URL>" in line), "")
-        assert "`ui_live_acceptance`" in live and "tower_ui" not in live, rel
-        assert re.search(r"today --url <tower URL>`.*send.*to the owner.*today --mark`", live), rel
+    for rel in (".claude/commands/tower.md", ".agents/skills/tower/SKILL.md", "docs/process/tower.md"):
+        text = " ".join(_read(out, rel).split())
+        assert re.search(
+            r"With (?:`ui_live_acceptance`|live acceptance) enabled on integration, run "
+            r"`uv run scripts/process/ui_evidence\.py today \[--url <tower URL>\]`[^.]*\. "
+            r"Omit `--url` when Tower UI is off\. (?:On success, send|Send successful,).*?"
+            r"to the owner, then run `uv run scripts/process/ui_evidence\.py today --mark`", text,
+        ), rel
         assert "ui_evidence.py today --mark --url <tower URL>" in text, rel

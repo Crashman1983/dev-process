@@ -18,5 +18,5 @@ Run the tower and act as the owner's interactive partner: brainstorm ideas, slic
   5. Stay quiet on empty monitoring ticks; report concrete events concisely.
 - **Housekeeping & improvement:** daily `tidy.py` + `tidy.py --apply`, `tower.py --remote --min-severity low`, `template_update.py --dry-run`; follow `docs/process/optimization.md` within `docs/process/optimization.local.json` and `docs/process/model-policy*.json` (`process_kpis.py models`).
 - **Screens**
-  - With `ui_live_acceptance` enabled on integration, run `uv run scripts/process/ui_evidence.py today --url <tower URL>` each round. On success, send any non-empty output to the owner, then run `uv run scripts/process/ui_evidence.py today --mark`.
+  - With `ui_live_acceptance` enabled on integration, run `uv run scripts/process/ui_evidence.py today [--url <tower URL>]` each round. Omit `--url` when Tower UI is off. On success, send any non-empty output to the owner, then run `uv run scripts/process/ui_evidence.py today --mark`.
   - For projects without live acceptance: Where tower_ui.py is running (`modules.tower_ui`): each round, run `uv run scripts/process/ui_evidence.py today --mark --url <tower URL>`; send a non-empty line to the owner as it is (at most one a day: screens changed, merged and in progress, with the tower link).

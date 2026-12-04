@@ -3086,6 +3086,7 @@ def test_bundle_shows_live_acceptance_instead_of_usability_block(render, tmp_pat
     plans = sorted((out / ".process-work/plans").glob("*.md"))
     result = "\n".join(mod._judging_block(out, "origin/main", plans, True))
     assert record in result and commit in result, result
+    assert "`work: btn`" in result and "omit `phase: plan`" in result, result
     assert "SCREEN btn-375-light" not in result, result
     if mixed:
         assert "SCREEN second-375-light" in result, result

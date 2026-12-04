@@ -25,7 +25,7 @@ Run `uv run scripts/process/dispatch.py autopilot --tidy` on a schedule or hook 
 4. Dispatch: start Ready issues (DoR, `docs/process/definition-of-ready-and-done.md`) with `uv run scripts/process/dispatch.py start --issue N --phase plan --tier T [--track <name>]` (`--track` required once `steering.tracks` is set; respect WIP limits and `plan_drift.py`; `--over-wip "<reason>"` needs an owner `DECISION`). Transition phases immediately on `planned`/`pushed` without making workers wait.
 5. Stay silent on empty monitoring ticks; report events concisely (departures, dropped offenders, failures, overlaps, owner decisions). In dialogue, engage freely as a partner.
 6. Screens
-   - With `ui_live_acceptance` enabled on integration, run `uv run scripts/process/ui_evidence.py today --url <tower URL>` each round. On success, send any non-empty output to the owner, then run `uv run scripts/process/ui_evidence.py today --mark`.
+   - With `ui_live_acceptance` enabled on integration, run `uv run scripts/process/ui_evidence.py today [--url <tower URL>]` each round. Omit `--url` when Tower UI is off. On success, send any non-empty output to the owner, then run `uv run scripts/process/ui_evidence.py today --mark`.
    - For projects without live acceptance: Where tower_ui.py is running (`modules.tower_ui`): each round, run `uv run scripts/process/ui_evidence.py today --mark --url <tower URL>`; send a non-empty line to the owner as it is (at most one a day; it says how many screens changed, merged and in progress, and links the tower).
 
 ## Issues
