@@ -487,8 +487,12 @@ class Cache:
 
     def __init__(self, root: Path):
         self.dir = git_common_dir(root)
-        self.data: dict = {"verdicts": {}, "seen": {}, "seeded": {}}
+        self.data = self._empty()
         self._read()
+
+    @staticmethod
+    def _empty() -> dict:
+        return {"verdicts": {}, "seen": {}, "seeded": {}, "told_accept": {}, "today": {}}
 
     @property
     def path(self) -> Path | None:
@@ -524,7 +528,7 @@ class Cache:
         if where not in rec or when < rec[where]:
             rec[where] = when
 
-    def save(self) -> bool:
+    def save(self, *, today: dict | None = None, told_accept: list[str] | None = None) -> bool:
         if self.path is None:
             return False
         lock = None
@@ -533,10 +537,13 @@ class Cache:
                 lock = open(self.dir / (CACHE_FILE + ".lock"), "a")
                 fcntl.flock(lock, fcntl.LOCK_EX)
             disk = Cache.__new__(Cache)
-            disk.dir, disk.data = self.dir, {"verdicts": {}, "seen": {}, "seeded": {}}
+            disk.dir, disk.data = self.dir, self._empty()
             disk._read()
             disk.data["verdicts"].update(self.data["verdicts"])
             disk.data["seeded"].update(self.data["seeded"])
+            if today is not None:
+                disk.data["today"] = today
+                disk.data["told_accept"].update(dict.fromkeys(told_accept or (), True))
             for blob, rec in self.data["seen"].items():
                 for where, when in rec.items():
                     disk.stamp(blob, where, when)
@@ -693,28 +700,31 @@ def _told_path(root: Path) -> Path | None:
     return d / TOLD_FILE if d else None
 
 
-def today_line(root: Path, branches: list[str], url: str, *, mark: bool = False) -> str:
-    """One line for the owner, or "" — at most once a day. It counts the visible changes
-    first seen since the last told line, merged and in progress; marking happens only
-    after a line was produced, so an untold change carries over."""
+def _last_told(root: Path) -> str:
     p = _told_path(root)
-    last = ""
     if p is not None:
         try:
-            last = p.read_text(encoding="utf-8").strip()
+            return p.read_text(encoding="utf-8").strip()
         except OSError:
-            last = ""
-    now = _now()
-    if last[:10] == now[:10]:
-        return ""
-    cache = Cache(root)
+            pass
+    return ""
+
+
+def _screen_line(root: Path, branches: list[str], url: str, last: str, cache: Cache) -> str:
     merged = [r for r in changes(root, None, 3650, cache) if r["seen"] > last]
     open_ = [r for r in in_progress(root, None, branches, cache) if r["seen"] > last]
     n = len(merged) + len(open_)
-    if not n:
+    return f"{n} screens changed ({len(merged)} merged, {len(open_)} in progress): {url}" if n else ""
+
+
+def today_line(root: Path, branches: list[str], url: str, *, mark: bool = False) -> str:
+    """The screen-only line for projects without live acceptance."""
+    last = _last_told(root)
+    now = _now()
+    if last[:10] == now[:10]:
         return ""
-    line = f"{n} screens changed ({len(merged)} merged, {len(open_)} in progress): {url}"
-    if mark:
+    line = _screen_line(root, branches, url, last, Cache(root))
+    if line and mark:
         mark_told(root, now)
     return line
 
@@ -728,6 +738,84 @@ def mark_told(root: Path, when: str | None = None) -> None:
         p.write_text((when or _now()) + "\n", encoding="utf-8")
     except OSError:
         pass
+
+
+def live_accepts(root: Path, refs: list[str]) -> list[dict]:
+    """Read acceptance records from plan history, including transient side-branch records."""
+    import check_review
+
+    raw = _must(_git(root, "log", "-m", "--full-history", "--no-renames", "--no-show-signature",
+                     "--reverse", "--topo-order",
+                     "--format=%x00%H", "--name-only", "-z", "-GLIVE-ACCEPT", *refs,
+                     "--branches", "--remotes", "--", check_review.PLANS_ACTIVE, check_review.SPECS_DIR),
+                "live acceptance history")
+    rows = {}
+    seen = set()
+    commit = ""
+    for field in raw.decode("utf-8", "surrogateescape").split("\0"):
+        field = field.lstrip("\n")
+        if re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", field):
+            commit = field
+            continue
+        if (not commit or not check_review._judged_plan_path(field)
+                or (commit, field) in seen):
+            continue
+        seen.add((commit, field))
+        entry = _entry(root, commit, field)
+        if entry is None or entry[0] not in REGULAR_MODES:
+            continue
+        work = check_review.plan_stem(field)
+        text = _must(_git(root, "cat-file", "blob", entry[1]), f"{field} at {commit}")
+        for line in _readable(text.decode("utf-8", "replace")).splitlines():
+            if not LIVE_ACCEPT.fullmatch(line):
+                continue
+            try:
+                date, head, _, words = _live_fields(line)
+            except ValueError:
+                continue
+            ident = hashlib.sha1(f"{work}\0{line}".encode()).hexdigest()
+            rows.setdefault(ident, dict(id=ident, date=date, work=work, head=head[:7], words=words, commit=commit))
+    return list(rows.values())
+
+
+def _print_today(line: str) -> None:
+    if sys.stdout is None:
+        raise OSError("no stdout for the daily line")
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+def _live_today(root: Path, ref: str, url: str, *, mark: bool) -> int:
+    directory = git_common_dir(root)
+    if directory is None or fcntl is None:
+        raise OSError("cannot lock the live acceptance digest")
+    with (directory / "today.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cache = Cache(root)
+        state = cache.data["today"]
+        pending = state.get("pending")
+        now = _now()
+        if mark:
+            if pending and not cache.save(today={"last": pending["when"], "day": now[:10]},
+                                          told_accept=pending["ids"]):
+                raise OSError("cannot acknowledge the live acceptance digest")
+            return 0
+        if pending:
+            _print_today(pending["line"])
+            return 0
+        if state.get("day") == now[:10]:
+            return 0
+        rows = [r for r in live_accepts(root, [ref]) if r["id"] not in cache.data["told_accept"]]
+        screen = _screen_line(root, _worktree_branches(root), url, state.get("last") or _last_told(root), cache)
+        if not rows and not screen:
+            return 0
+        lines = [screen or "0 screens changed"]
+        lines += [f'live acceptance: {r["date"]} {r["work"]} {r["head"]} "{r["words"]}"' for r in rows]
+        line = "\n".join(lines)
+        _print_today(line)
+        if not cache.save(today={**state, "pending": {"line": line, "when": now, "ids": [r["id"] for r in rows]}}):
+            raise OSError("cannot save the pending live acceptance digest")
+    return 0
 
 
 # --- the D8 gate ---------------------------------------------------------------------
@@ -2395,6 +2483,13 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "fixture":
         return fixture_cli(root, a.dir)
     if a.cmd == "today":
+        ref = integration_ref(root)
+        if live_acceptance_on(root, ref):
+            try:
+                return _live_today(root, ref, a.url, mark=a.mark)
+            except (GitFailed, OSError) as exc:
+                print(f"ui evidence: {exc}", file=sys.stderr)
+                return 1
         line = today_line(root, _worktree_branches(root), a.url)
         if line:
             if sys.stdout is None:  # no stdout at all: print() would drop the line silently

@@ -2503,6 +2503,51 @@ def test_d8_train_live_acceptance_checks_own_leg_then_pushed_tip(project, replac
         assert "pushed tip" in "\n".join(findings)
 
 
+def _today_cli(project, *args):
+    return subprocess.run([sys.executable, str(project / "scripts/process/ui_evidence.py"), "today", *args],
+                          cwd=project, capture_output=True, text=True, env=_env())
+
+
+def test_today_line_lists_acceptance_from_history(project):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _git(project, "checkout", "-qb", "side")
+    _live_accept(project)
+    _git(project, "revert", "--no-edit", "HEAD")
+    _git(project, "checkout", "-q", "feature")
+    _git(project, "merge", "--no-ff", "-qm", "merge transient acceptance", "side")
+    _git(project, "branch", "-D", "side")
+    assert _today_cli(project).stdout.count("live acceptance:") == 1
+
+
+def test_today_line_lists_each_acceptance_once(project):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _live_accept(project)
+    first = _today_cli(project)
+    assert first.stdout.count("live acceptance:") == 1
+    assert _today_cli(project).stdout == first.stdout
+    assert ue.Cache(project).save()
+    acks = [subprocess.Popen([sys.executable, str(project / "scripts/process/ui_evidence.py"), "today", "--mark"],
+                             cwd=project, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_env())
+            for _ in range(2)]
+    for ack in acks:
+        assert ack.communicate(timeout=10) == (b"", b"")
+        assert ack.returncode == 0
+    assert _today_cli(project).stdout == ""
+    assert len(ue.Cache(project).data["told_accept"]) == 1
+
+
+def test_today_line_without_key_is_unchanged(project, monkeypatch, capsys):
+    _tier2(project, report=False)
+    _live_accept(project)
+    def unexpected_scan(*args):
+        pytest.fail("the history reader ran without the integration opt-in")
+
+    monkeypatch.setattr(ue, "live_accepts", unexpected_scan)
+    assert ue.main(["--root", str(project), "today"]) == 0
+    output = capsys.readouterr().out
+    assert output.startswith("1 screens changed") and "live acceptance:" not in output
 
 
 @pytest.mark.parametrize("lead", ["", "- ", "12. ", "### ", "  + ", "1) **", "### - __"])
@@ -2516,6 +2561,57 @@ def test_live_veto_scan_covers_normal_verdict_reader(lead, suffix):
     assert [found for _, found, _ in ue._verdict_lines("> > " + line)] == [verdict]
 
 
+@pytest.mark.parametrize("failure", ["pending", "ack"])
+def test_today_live_cache_save_failure_retries_without_losing_ids(project, monkeypatch, capsys, failure):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _live_accept(project)
+    save = ue.Cache.save
+    ref = "origin/main"
+    if failure == "ack":
+        assert ue._live_today(project, ref, "http://t/", mark=False) == 0
+        capsys.readouterr()
+
+    def fail_today(self, **kwargs):
+        return False if "today" in kwargs else save(self, **kwargs)
+
+    monkeypatch.setattr(ue.Cache, "save", fail_today)
+    with pytest.raises(OSError, match="digest"):
+        ue._live_today(project, ref, "http://t/", mark=(failure == "ack"))
+    assert not ue.Cache(project).data["told_accept"]
+    monkeypatch.setattr(ue.Cache, "save", save)
+    capsys.readouterr()
+    assert ue._live_today(project, ref, "http://t/", mark=False) == 0
+    assert capsys.readouterr().out.count("live acceptance:") == 1
+
+
+def test_today_live_archive_and_cherry_pick_deduplicate(project):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _git(project, "branch", "rebased")
+    commit, _ = _live_accept(project)
+    archive = LIVE_PLAN.replace("/plans/", "/plans/archive/")
+    _git(project, "mv", LIVE_PLAN, archive)
+    _git(project, "commit", "-qm", "docs: archive plan")
+    _git(project, "checkout", "-q", "rebased")
+    _commit(project, "fix: backend", **{"server/api.py": "new"})
+    _git(project, "cherry-pick", commit)
+    rows = ue.live_accepts(project, ["origin/main"])
+    assert len(rows) == 1 and rows[0]["work"] == "2026-12-01-btn", rows
+
+
+def test_today_live_ack_only_marks_the_printed_batch(project):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _live_accept(project)
+    first = _today_cli(project).stdout
+    assert first.count("live acceptance:") == 1
+    _live_accept(project, words='"approved another render"')
+    assert _today_cli(project).stdout == first
+    assert _today_cli(project, "--mark").returncode == 0
+    cache = ue.Cache(project)
+    assert len(cache.data["told_accept"]) == 1
+    assert len(ue.live_accepts(project, ["origin/main"])) == 2
 
 
 def test_d8_merge_cannot_rebind_the_original_clearing_pass(project):
