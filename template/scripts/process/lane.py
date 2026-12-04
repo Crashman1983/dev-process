@@ -3096,27 +3096,77 @@ _LEFTOVER_PEEK = ("import glob,json,os,sys\n"
                   "    try: st=open('/proc/%d/stat'%e['pid']).read().rsplit(')',1)[1].split()\n"
                   "    except Exception: continue\n"
                   "    if st[0] not in 'ZX' and st[19]==str(e.get('starttime')): print(rec.get('id'),e['pid'])\n")
-# doctor, read-only (v2.120 Decision 6): the host repo's packs, loose objects, kept pairs
-# and the maintenance back-off as one JSON line; git without optional locks writes nothing
+# Read-only host repo facts. Each Git probe can fail without hiding filesystem facts.
+DOCTOR_PACK_THRESHOLD = 16
+MANUAL_REPACK_GIT = (2, 20)
 _REPO_PEEK_MAIN = """
-import json, os, subprocess, sys, time
+import json, os, stat, subprocess, sys, time
 r = sys.argv[1]
 repo = os.path.join(r, "repo.git")
-def g(*a):
-    p = subprocess.run(["git", "--no-optional-locks", "-C", repo] + list(a), stdin=subprocess.DEVNULL,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
-    if p.returncode:
-        sys.exit("git %s exited %d" % (a[0], p.returncode))
-    return p.stdout
-loose = dict(ln.split(": ", 1) for ln in g("count-objects", "-v").splitlines() if ": " in ln)
-pairs = sorted({x[len("refs/lane-keep/"):].rpartition("/")[0]
-                for x in g("for-each-ref", "--format=%(refname)", "refs/lane-keep/").split()} - {""})
+pack_dir = os.path.join(repo, "objects", "pack")
+# The maintenance lock stays under remote_root even when repo.git is a symlink.
+peek = {"repo": os.path.realpath(repo),
+        "lock": os.path.realpath(os.path.join(r, "repo.maintain.lock"))}
+
+def git(*args):
+    try:
+        p = subprocess.run(["git", "--no-optional-locks", "-C", repo, *args], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, errors="replace", timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+def read_record(name):
+    try:
+        fd = os.open(os.path.join(r, name), os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            if stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return json.loads(f.read(8192))
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
 try:
-    age = time.time() - os.stat(os.path.join(r, "repo.maintain.backoff")).st_mtime
+    fs = os.statvfs(pack_dir)
+    peek.update(free=fs.f_bavail * fs.f_frsize, fs_bytes=fs.f_blocks * fs.f_frsize)
 except OSError:
-    age = None
-print(json.dumps({"inventory": _pack_inventory(repo), "loose": int(loose.get("count", 0)),
-                  "loose_bytes": int(loose.get("size", 0)) * 1024, "pairs": pairs, "backoff_age": age}))
+    pass
+peek.update(record=read_record("repo.compact.json"), skip=read_record("repo.compact.skip"))
+try:
+    peek["backoff_age"] = time.time() - os.stat(os.path.join(r, "repo.maintain.backoff")).st_mtime
+except OSError:
+    pass
+
+try:
+    names = set(os.listdir(pack_dir))
+except OSError:
+    names = set()
+peek["unpaired"] = sorted(n for n in names if n.startswith("pack-") and (
+    (n.endswith(".idx") and n[:-4] + ".pack" not in names)
+    or (n.endswith(".pack") and n[:-5] + ".idx" not in names)))
+leftover_sizes = []
+for n in names:
+    if n.startswith((".tmp-", "tmp_pack_")):
+        try:
+            entry = os.stat(os.path.join(pack_dir, n), follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISREG(entry.st_mode):
+            leftover_sizes.append(entry.st_size)
+peek["leftover"] = {"count": len(leftover_sizes), "bytes": sum(leftover_sizes)}
+peek["inventory"] = _pack_inventory(repo)
+
+out = git("count-objects", "-v")
+if out is not None:
+    loose = dict(ln.split(": ", 1) for ln in out.splitlines() if ": " in ln)
+    try:
+        peek.update(loose=int(loose["count"]), loose_bytes=int(loose["size"]) * 1024)
+    except (KeyError, ValueError):
+        pass
+out = git("for-each-ref", "--format=%(refname)", "refs/lane-keep/")
+if out is not None:
+    peek["pairs"] = sorted({x[len("refs/lane-keep/"):].rpartition("/")[0] for x in out.split()} - {""})
+print(json.dumps(peek))
 """
 
 
@@ -3133,50 +3183,123 @@ def _size(n: int) -> str:
     return f"{n:.1f} GiB"
 
 
-def _peek_ok(peek) -> bool:
-    """The peek's JSON has the shape doctor reads (never a KeyError or TypeError)."""
-    def num(v):
-        return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+def _peek_size(value) -> bool:
+    """Non-negative filesystem and Git counters from the host."""
+    return type(value) is int and 0 <= value < 1 << 64
 
+
+def _peek_inventory_ok(inv) -> bool:
     def entries(v):
         return isinstance(v, list) and all(isinstance(e, list) and len(e) == 3 and isinstance(e[0], str)
-                                           and num(e[1]) and num(e[2]) for e in v)
-    if not isinstance(peek, dict) or not num(peek.get("loose")) or not num(peek.get("loose_bytes")):
-        return False
-    if not isinstance(peek.get("pairs"), list) or not isinstance(peek.get("backoff_age"), (int, float, type(None))):
-        return False
-    inv = peek.get("inventory", False)
-    return inv is None or (isinstance(inv, dict) and entries(inv.get("packs")) and entries(inv.get("apart")))
+                                           and _peek_size(e[1]) and _peek_size(e[2]) for e in v)
+    return isinstance(inv, dict) and entries(inv.get("packs")) and entries(inv.get("apart"))
+
+
+def _peek_text(value) -> bool:
+    return isinstance(value, str) and value.isprintable()
+
+
+def _peek_time(value) -> str | None:
+    if type(value) in (int, float) and 0 <= value < 1 << 53:
+        with contextlib.suppress(ValueError, OSError, OverflowError):
+            return time.strftime("%Y-%m-%d %H:%M", time.localtime(value))
+    return None
+
+
+def _repo_record_lines(record, skip) -> list[str]:
+    lines = []
+    start = None
+    if isinstance(record, dict):
+        shown = _peek_time(record.get("start"))
+        result, packs, size = (record.get(k) for k in ("result", "packs", "bytes"))
+        duration = record.get("duration")
+        if (shown and _peek_text(result) and _peek_size(packs) and _peek_size(size)
+                and (duration is None or (type(duration) in (int, float) and 0 <= duration < 1 << 53))):
+            start = record["start"]
+            elapsed = "?" if duration is None else f"{duration:g} s"
+            lines.append(f"· host repo compacted: {shown} {elapsed} {result} {packs} packs {_size(size)}")
+        died = record.get("died_in_row")
+        if result == "died" and _peek_size(died) and died >= 2:
+            lines.append("⚠ compaction died twice in a row: a session manager may kill detached processes "
+                         "(KillUserProcesses); run loginctl enable-linger <user>, or start lane runs under "
+                         "systemd-run --user")
+    if isinstance(skip, dict):
+        shown = _peek_time(skip.get("time"))
+        why = skip.get("why")
+        if shown and _peek_text(why) and (start is None or skip["time"] > start):
+            lines.append(f"· host repo skipped: {shown} {why}")
+    return lines
 
 
 def _repo_lines(peek_rc: int, peek_out: str, repo: str, git_out: str | None) -> list[str]:
-    """Doctor's host-repo lines, all `·` (none is a measurement problem)."""
+    """Informational host repo lines. A warning does not change doctor's exit."""
     peek = None
     for ln in reversed(peek_out.splitlines() if peek_rc == 0 else []):  # ssh may add stderr lines after it
         if ln.startswith("{"):
-            with contextlib.suppress(ValueError):
+            with contextlib.suppress(ValueError, RecursionError):
                 peek = json.loads(ln)
             break
-    if not _peek_ok(peek):
+    if not isinstance(peek, dict):
         return [f"· host repo: not readable ({peek_out[-200:].strip() or f'exit {peek_rc}'})"]
-    inv = peek["inventory"]
-    if inv is None:
-        return ["· host repo: not readable (a pack without its index, or an index git did not write)"]
-    packs = [*inv["packs"], *inv["apart"]]
-    lines = [f"· host repo: {len(packs)} pack(s), {_size(sum(p[2] for p in packs))}, {peek['loose']} loose, "
-             f"{len(peek['pairs'])} kept pair(s)"]
+
+    inv, loose, loose_bytes, pairs = (peek.get(k) for k in ("inventory", "loose", "loose_bytes", "pairs"))
+    names = peek.get("unpaired")
+    unpaired = []
+    if isinstance(names, list):
+        unpaired = [n for n in names if isinstance(n, str) and n.endswith((".pack", ".idx"))]
+    inventory_known = _peek_inventory_ok(inv) and not unpaired
+    if inventory_known:
+        packs = [*inv["packs"], *inv["apart"]]
+        size = _size(sum(p[2] for p in packs))
+        loose_shown = loose if _peek_size(loose) else "unknown"
+        pairs_shown = len(pairs) if isinstance(pairs, list) else "unknown"
+        lines = [f"· host repo: {len(packs)} pack(s), {size}, {loose_shown} loose, {pairs_shown} kept pair(s)"]
+    else:
+        lines = ["· host repo: not readable (pack inventory unavailable)"]
+    free, fs_bytes = peek.get("free"), peek.get("fs_bytes")
+    if _peek_size(free) and _peek_size(fs_bytes):
+        lines.append(f"· host repo disk: free {_size(free)} of {_size(fs_bytes)} at objects/pack")
+    lines.extend(_repo_record_lines(peek.get("record"), peek.get("skip")))
+
     version = _git_version(git_out or "")
-    geometric = version is None or version >= GEOMETRIC_GIT
-    if _repack_plan(inv["packs"], peek["loose"], peek["loose_bytes"]) == "size":
-        lines.append(f"· host repo needs one compaction outside a run: git -C {repo} "
-                     + ("repack -d --geometric=2" if geometric else "gc"))
-    if not geometric:
+    if not inventory_known or not (_peek_size(loose) and _peek_size(loose_bytes)):
+        lines.append("· host repo threshold: unknown (pack inventory or loose object count unavailable)")
+    else:
+        reasons = []
+        if len(inv["packs"]) > DOCTOR_PACK_THRESHOLD:
+            reasons.append(f"more than {DOCTOR_PACK_THRESHOLD} packs eligible for a geometric roll")
+        if _repack_plan(inv["packs"], loose, loose_bytes) == "size":
+            reasons.append(f"geometric roll would exceed {_size(MAINTAIN_ROLL_MAX_BYTES)}")
+        if reasons:
+            lines.append(f"⚠ host repo above threshold ({len(packs)} packs, {size}): " + ", ".join(reasons))
+            if version is not None and version < MANUAL_REPACK_GIT:
+                minimum = ".".join(map(str, MANUAL_REPACK_GIT))
+                lines.append(f"· host repo manual repack needs git {minimum} or newer")
+            resolved_repo, lock = peek.get("repo"), peek.get("lock")
+            if all(_peek_text(p) and p.startswith("/") for p in (resolved_repo, lock)):
+                command = shlex.join(["flock", lock, "git", "-C", resolved_repo, "repack", "-a", "-d",
+                                      "--keep-unreachable", "--write-bitmap-index"])
+                lines.append(f"· host repo manual repack (quiet window on the host): `{command}`")
+            else:
+                lines.append(f"· host repo manual repack needs resolved host paths for {repo!r}")
+
+    for name in unpaired:
+        tool = "git index-pack" if name.endswith(".pack") else "git fsck"
+        lines.append(f"⚠ unpaired {name!r}: keep the file, run `{tool}` in a quiet window, "
+                     "and ask before any removal")
+    leftover = peek.get("leftover")
+    if isinstance(leftover, dict):
+        count, size_bytes = leftover.get("count"), leftover.get("bytes")
+        if _peek_size(count) and count and _peek_size(size_bytes):
+            lines.append(f"⚠ {count} leftover temp files ({_size(size_bytes)})")
+    if version is not None and version < GEOMETRIC_GIT:
         shown = (git_out or "").split("git version", 1)[-1].strip().split()[0]
         lines.append(f"· host git {shown} has no repack --geometric: runs do not compact the host repo")
     age = peek.get("backoff_age")
-    if isinstance(age, (int, float)) and age < PRUNE_AGE_S:
-        until = time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() - age + PRUNE_AGE_S))
-        lines.append(f"· host repo maintenance backs off until {until} (last attempt failed)")
+    if type(age) in (int, float) and -(1 << 53) < age < PRUNE_AGE_S:
+        until = _peek_time(time.time() - age + PRUNE_AGE_S)
+        if until:
+            lines.append(f"· host repo maintenance backs off until {until} (last attempt failed)")
     return lines
 
 
