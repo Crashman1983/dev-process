@@ -194,8 +194,6 @@ def _check(root: Path, work: str, rel: str, reviewed: str, expected_line: str) -
             raise Refusal(reason or "the record does not count")
         raise InvalidRecord(reason)
     if record.line != expected_line:
-        if _formatted_line(record.line) is None:
-            raise Refusal("the committed record is not a formatted line")
         raise InvalidRecord("the committed record differs from the formatted line")
     if match is None:
         raise InvalidRecord("the expected record is not a formatted line")

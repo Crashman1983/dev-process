@@ -329,12 +329,16 @@ def test_check_read_error_does_not_suggest_revert(project, monkeypatch, capsys, 
     ("extra-blank", "exact insertion"), ("later-commit", "not the checked commit"),
     ("ignored-gitlink", "exact insertion"),
     ("bad-expected", "not a formatted line"),
+    ("hook-noncanonical", "differs from the formatted line"),
 ])
 def test_accept_commit_shape(project, change, reason):
     _work(project)
     line = _record(project)
     if change == "hook-line":
         _hook(project, f"sed s/whole/entire/ '{REL}' > '{REL}.tmp' &&\n"
+              f"mv '{REL}.tmp' '{REL}' && git add -- '{REL}'\n")
+    if change == "hook-noncanonical":
+        _hook(project, f"sed 's/^- LIVE-ACCEPT/* LIVE-ACCEPT/' '{REL}' > '{REL}.tmp' &&\n"
               f"mv '{REL}.tmp' '{REL}' && git add -- '{REL}'\n")
     if change == "extra-blank":
         with (project / REL).open("ab") as fh:
