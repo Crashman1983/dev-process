@@ -48,8 +48,10 @@ try:  # the event log's one writer; without it nothing is recorded, every verdic
     import gate_events  # noqa: E402
 except Exception:  # noqa: BLE001
     gate_events = None
+from flakes import abort_lines  # noqa: E402
 from gate_invoke import child_argv, hook_wiring_findings, uv_launch_failure  # noqa: E402
 from process_git import (  # noqa: E402
+    SUITE_ABORT_ENV,
     GitUnavailable,
     git_environment,
     path_matches,
@@ -724,21 +726,28 @@ def _stamp_write(store: Path, key: str, head: str, branch: str, mode_label: str,
 
 
 def _run_gate_process(argv: list[str], root: Path,
-                      env: dict[str, str]) -> tuple[str, object, float, float]:
+                      env: dict[str, str]) -> tuple[str, object, float, float, str | None]:
     """Run one gate subprocess in a worker thread; reads module-global
     `GATE_TIMEOUT_S` dynamically and captures exact start/end monotonic times.
     Isolates the child in its own process group so timeouts never leave orphans
     holding stdout/stderr open."""
     import process_git  # noqa: PLC0415
 
-    started = time.monotonic()
-    try:
-        proc = process_git.run_isolated(argv, cwd=root, env=env,
-                                        timeout=GATE_TIMEOUT_S, capture_output=True,
-                                        text=True, encoding="utf-8", errors="replace")
-        return "ok", proc, started, time.monotonic()
-    except subprocess.TimeoutExpired as exc:
-        return "timeout", exc, started, time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="process-gate-") as directory:
+        marker = Path(directory).resolve() / "abort"
+        marker.touch()
+        child = {**env, SUITE_ABORT_ENV: str(marker)}
+        started = time.monotonic()
+        try:
+            result = process_git.run_isolated(argv, cwd=root, env=child,
+                                              timeout=GATE_TIMEOUT_S, capture_output=True,
+                                              text=True, encoding="utf-8", errors="replace")
+            status, payload = "ok", result
+        except subprocess.TimeoutExpired as exc:
+            status, payload = "timeout", exc
+        finished = time.monotonic()
+        reason = next((line for line in abort_lines(marker) if line.startswith("lane-busy ")), None)
+        return status, payload, started, finished, reason
 
 
 def main() -> int:
@@ -861,6 +870,8 @@ def main() -> int:
     skipped: list[str] = []
     shadow_failed: list[str] = []
     not_run: list[str] = []  # off, or not sampled this commit
+    aborted: list[str] = []
+    blocking_abort = False
 
     # P3.1: perform all pre-checks and shared-state mutations (`in_flight`) on the
     # main thread in `active` order, then evaluate clean-HEAD stamp over `runnable_names`
@@ -928,7 +939,7 @@ def main() -> int:
                       file=sys.stderr)
             return 0
 
-    results: dict[int, tuple[str, object, float, float]] = {}
+    results: dict[int, tuple[str, object, float, float, str | None]] = {}
     if jobs > 1 and len(runnable_indices) > 1:
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=min(jobs, len(runnable_indices))
@@ -1010,7 +1021,7 @@ def main() -> int:
             print(f"gate-runner: note: {name}: area(s) {', '.join(fresh)} not on the "
                   f"integration branch yet, or unreadable here — the gate runs")
         print(f"== running {name} ==")
-        status, payload, started, finished = results[idx]
+        status, payload, started, finished, abort = results[idx]
         if status == "ok":
             proc = payload
             rc = proc.returncode
@@ -1025,20 +1036,24 @@ def main() -> int:
                 # in the gate's own section: the summary alone said only "FAILED"
                 print(f"gate-runner: {name}: {launch}")
                 reasons[name] = "likely a launch problem (see its section)"
-            _record_event(events, context, name, mode=mode, outcome="pass" if rc == 0 else "fail",
-                          rc=rc, duration_s=finished - started)
         else:
-            exc = payload
-            killed_at = finished
-            print(f"gate-runner: {name} exceeded {GATE_TIMEOUT_S}s and was killed "
-                  f"— a hanging gate is a failure, not a wait", file=sys.stderr)
-            why = timeout_reason(exc.stderr, killed_at)
-            if why:
-                print(f"gate-runner: {name}: {why}", file=sys.stderr)
-                reasons[name] = f"exceeded {GATE_TIMEOUT_S}s: {why}"
-            rc = 1
-            _record_event(events, context, name, mode=mode, outcome="timeout", rc=None,
-                          duration_s=killed_at - started, reason=reasons.get(name))
+            print(f"gate-runner: {name} exceeded {GATE_TIMEOUT_S}s and was killed", file=sys.stderr)
+            rc = None
+            if not abort:
+                why = timeout_reason(payload.stderr, finished)
+                if why:
+                    print(f"gate-runner: {name}: {why}", file=sys.stderr)
+                    reasons[name] = f"exceeded {GATE_TIMEOUT_S}s: {why}"
+        if abort:
+            aborted.append(name)
+            blocking_abort |= mode == "block"
+            print(f"gate-runner: {name} aborted: {abort}", file=sys.stderr)
+            _record_event(events, context, name, mode=mode, outcome="aborted", rc=rc,
+                          duration_s=finished - started, reason=abort)
+            continue
+        outcome = "timeout" if rc is None else "pass" if rc == 0 else "fail"
+        _record_event(events, context, name, mode=mode, outcome=outcome, rc=rc,
+                      duration_s=finished - started, reason=reasons.get(name) if rc is None else None)
         if rc != 0 and node_mode in ("shadow", "sampled"):
             shadow_failed.append(name)
             arm = (f"observing a new gate — `gate_modes.py restore {name}` arms it" if node.get("observe")
@@ -1053,10 +1068,12 @@ def main() -> int:
               f"run — not repeated (--all-notes shows them)")
     import datetime as _dt
     today = _dt.date.today().isoformat()
-    red = _read_red(red_path)
-    for name in list(red):
-        if name not in failed:
-            del red[name]  # green again: the clock stops
+    red = {}
+    for name, (day, reason) in _read_red_entries(red_path).items():
+        if name in failed or name in aborted:
+            red[name] = day
+        if name in aborted:
+            reasons[name] = reason  # an abort does not clear an earlier red gate
     for name in failed:
         red.setdefault(name, today)
     _write_red(red_path, red, reasons)
@@ -1072,9 +1089,12 @@ def main() -> int:
                   "and the finding behind it stops being true or false. Fix it, or "
                   "waive it with a named owner, today.")
         return 1
+    if blocking_abort:
+        print(f"ABORTED gates: {', '.join(aborted)}")
+        return 75
     # Write clean-HEAD stamp after verifying the worktree and HEAD stayed unchanged
     # throughout the run; shadow_failed names are stored and replayed on cache hit.
-    if stamp_ctx is not None:
+    if stamp_ctx is not None and not aborted:
         try:
             import certificate  # noqa: PLC0415
             store, key, s_head, s_branch, s_mode = stamp_ctx
@@ -1084,8 +1104,8 @@ def main() -> int:
         except Exception:  # noqa: BLE001
             pass
     # never claim a check that did not run, or did not pass, as passed
-    if skipped or shadow_failed or not_run:
-        passed = len(active) - len(skipped) - len(shadow_failed) - len(not_run)
+    if skipped or shadow_failed or not_run or aborted:
+        passed = len(active) - len(skipped) - len(shadow_failed) - len(not_run) - len(aborted)
         parts = [f"{passed} passed"]
         if skipped:
             parts.append(f"{len(skipped)} skipped (not in this change: {', '.join(skipped)})")
@@ -1093,6 +1113,8 @@ def main() -> int:
             parts.append(f"{len(not_run)} not run by mode ({', '.join(not_run)})")
         if shadow_failed:
             parts.append(f"{len(shadow_failed)} failed without blocking ({', '.join(shadow_failed)})")
+        if aborted:
+            parts.append(f"{len(aborted)} aborted without blocking ({', '.join(aborted)})")
         summary = f"{len(active)} active gate(s): " + ", ".join(parts)
     else:
         summary = f"all {len(active)} active gate(s) passed"

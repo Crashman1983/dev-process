@@ -5,9 +5,12 @@ ledger as `review <day>`: indistinguishable from a review finding, and the
 merge train held for hours on it."""
 import datetime
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 _SLOW_GATE = """import sys, time
 def mark(name, kind):
@@ -26,7 +29,7 @@ def _project(render, tmp_path: Path) -> Path:
     return out
 
 
-def _run_with_timeout(out: Path, seconds: int) -> subprocess.CompletedProcess[str]:
+def _run_with_timeout(out: Path, seconds: int, *args: str) -> subprocess.CompletedProcess[str]:
     """The rendered runner with a short GATE_TIMEOUT_S: the real 600 s is not a test."""
     runner = out / "scripts/process/gate_runner.py"
     code = ("import importlib.util, sys\n"
@@ -35,7 +38,56 @@ def _run_with_timeout(out: Path, seconds: int) -> subprocess.CompletedProcess[st
             "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
             f"m.GATE_TIMEOUT_S = {seconds}\n"
             "sys.exit(m.main())\n")
-    return subprocess.run([sys.executable, "-c", code], cwd=out, capture_output=True, text=True)
+    return subprocess.run([sys.executable, "-c", code, *args], cwd=out, capture_output=True, text=True)
+
+
+_MARK_BUSY = (
+    "import os\n"
+    "from pathlib import Path\n"
+    "marker = os.environ.get('PROCESS_SUITE_ABORT')\n"
+    "if marker and Path(marker).is_file():\n"
+    "    with open(marker, 'a', encoding='utf-8') as f:\n"
+    "        f.write('lane-busy full held by another run\\n')\n"
+)
+
+
+def _gate(name: str, *argv: str) -> dict:
+    return {name: {"module": None, "exec": list(argv)}}
+
+
+@pytest.mark.parametrize("with_failure", [False, True])
+def test_lane_busy_gate_under_make_aborts_with_red_gate_precedence(render, tmp_path, with_failure):
+    if not shutil.which("make"):
+        pytest.skip("needs make")
+    out = _project(render, tmp_path)
+    (out / "busy.py").write_text(_MARK_BUSY + "raise SystemExit(75)\n", encoding="utf-8")
+    (out / "Makefile").write_text(f'busy:\n\t"{sys.executable}" busy.py\n', encoding="utf-8")
+    gates = _gate("busy", "make", "busy")
+    if with_failure:
+        gates.update(_gate("red", sys.executable, "-c", "raise SystemExit(2)"))
+    (out / "docs/process/gates.local.json").write_text(json.dumps(gates), encoding="utf-8")
+
+    r = _run_with_timeout(out, 10, "--jobs=2")
+
+    assert r.returncode == (1 if with_failure else 75), r.stdout + r.stderr
+    assert "Error 75" in r.stderr
+    assert "busy aborted: lane-busy full held by another run" in r.stderr
+    red = (out / ".git/process-red-ledger").read_text(encoding="utf-8")
+    assert "busy " not in red
+    assert ("red " in red) == with_failure
+
+
+def test_a_gate_killed_after_a_lane_busy_marker_aborts(render, tmp_path):
+    out = _project(render, tmp_path)
+    (out / "busy.py").write_text(_MARK_BUSY + "import time\ntime.sleep(60)\n", encoding="utf-8")
+    gates = _gate("busy", sys.executable, "busy.py")
+    (out / "docs/process/gates.local.json").write_text(json.dumps(gates), encoding="utf-8")
+
+    r = _run_with_timeout(out, 2)
+
+    assert r.returncode == 75, r.stdout + r.stderr
+    assert "was killed" in r.stderr and "lane-busy full" in r.stderr
+    assert "FAILED gates:" not in r.stdout
 
 
 def test_a_killed_gate_names_its_slow_phase_in_output_and_red_ledger(render, tmp_path):

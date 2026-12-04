@@ -1893,12 +1893,18 @@ def _run_gates(wt: Path, log, target: str | None = None) -> bool:
     `sys.executable` cannot resolve the runner's PEP-723 dependencies, and the
     crash read as a red main (observed downstream). `target` (a full ref name)
     tells the gates where the merge goes, as the push hook does: the merge-only
-    checks are hard here, before the push (v2.94)."""
+    checks are hard here, before the push (v2.94). An aborted gate run stops
+    the train through the suite-aborted path before it can assign blame."""
     if not (wt / GATE_RUNNER_REL).is_file():
         return True
     argv = gate_runner_argv(wt)
     env = {_review.PUSH_TARGETS_ENV: target} if target else None
-    return argv is not None and _sh(wt, shlex.join(argv), log, env=env) == "green"
+    if argv is None:
+        return False
+    state = _sh(wt, shlex.join(argv), log, env=env)
+    if state == "aborted":
+        raise SuiteAborted("the process gates aborted")
+    return state == "green"
 
 
 

@@ -390,10 +390,12 @@ code. A project supplies data; the template owns the sequence:
   and local evidence. A custom remote lane running here can block
   session starts like other custom local lanes.
 
-  Project gates that call a wrapper such as `make`, which can map a lane
-  refusal to exit 2, should create their own marker file before running the
-  wrapper and set `PROCESS_SUITE_ABORT` to its path. A `lane-busy` line in
-  that file means “not measured”. The wrapper must preserve the variable.
+  The gate runner creates a fresh `PROCESS_SUITE_ABORT` marker for every
+  gate. Wrappers such as `make` must pass the variable through to
+  `lane.py`. A `lane-busy` line marks that gate aborted, even if a wrapper
+  maps the lane's exit 75 to 2 or the runner kills the gate after the line
+  was written. The runner exits 75 when an abort is the only blocking
+  result. A failed blocking gate still takes precedence.
 
 - **Remote lanes after v2.118** (#497) — what a routed suite can rely on:
   - **Route stages, not the suite.** Put `lane.py run --lane <remote>` into
