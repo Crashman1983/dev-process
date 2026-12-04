@@ -1,6 +1,7 @@
 """Round-cap R-m: read-only host repo diagnostics through the fake SSH host."""
 import json
 import os
+import re
 import shlex
 
 import pytest
@@ -28,12 +29,14 @@ def test_doctor_warns_above_the_compaction_threshold(tmp_path):
     keep.unlink()
     before = _packs(target)
     result = rig.doctor()
-    command = shlex.join(["flock", str(rig.rroot / "repo.maintain.lock"), "git", "-C", str(target),
+    command = shlex.join(["flock", str((rig.rroot / "repo.maintain.lock").resolve()),
+                          "git", "-C", str(target.resolve()),
                           "repack", "-a", "-d", "--keep-unreachable", "--write-bitmap-index"])
     assert result.returncode == 0, result.stdout + result.stderr
     assert "⚠ host repo above threshold (17 packs," in result.stdout
-    assert "quiet window" in result.stdout
-    assert f"`{command}`" in result.stdout
+    advice, = [line for line in result.stdout.splitlines() if f"`{command}`" in line]
+    assert "quiet window on the host" in advice
+    assert "as the lane user who owns the remote root" in advice
     assert _packs(target) == before
     assert not (rig.rroot / "repo.maintain.lock").exists()
 
@@ -105,6 +108,8 @@ def test_doctor_names_leftover_temp_files(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     line, = [line for line in result.stdout.splitlines() if "leftover temp files" in line]
     assert line == "⚠ 2 leftover temp files (6 B)"
+    assert "-delete" not in result.stdout and "tmp_pack_" not in result.stdout
+    assert not re.search(r"\b(?:rm|rmdir|unlink)\s", result.stdout)
     assert old.read_bytes() == b"old"
     assert (pack_dir / "tmp_pack_new").read_bytes() == b"new"
 
@@ -119,3 +124,20 @@ def test_doctor_drops_only_malformed_facts():
     assert any("host repo skipped:" in line for line in lines)
     assert "⚠ 2 leftover temp files (32 B)" in lines
     assert all("host repo disk:" not in line and "host repo compacted:" not in line for line in lines)
+
+
+@pytest.mark.parametrize("why", ["", "   "])
+def test_doctor_ignores_blank_skip_reasons(why):
+    """AC-20: malformed skip reasons produce no status line."""
+    peek = {"skip": {"time": 1700000300, "why": why}}
+    lines = _lane_mod()._repo_lines(0, json.dumps(peek), "/r/repo.git", None)
+    assert all("host repo skipped:" not in line for line in lines)
+
+
+def test_doctor_ignores_skip_older_than_compaction():
+    """AC-20: the newer compaction supersedes an earlier skip."""
+    peek = {"record": {"start": 1700000300, "result": "ok", "packs": 1, "bytes": 128, "duration": 2},
+            "skip": {"time": 1700000000, "why": "lock held"}}
+    lines = _lane_mod()._repo_lines(0, json.dumps(peek), "/r/repo.git", None)
+    assert any("host repo compacted:" in line for line in lines)
+    assert all("host repo skipped:" not in line for line in lines)

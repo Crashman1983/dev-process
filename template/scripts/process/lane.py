@@ -3196,7 +3196,7 @@ def _peek_inventory_ok(inv) -> bool:
 
 
 def _peek_text(value) -> bool:
-    return isinstance(value, str) and value.isprintable()
+    return isinstance(value, str) and bool(value.strip()) and value.isprintable()
 
 
 def _peek_time(value) -> str | None:
@@ -3272,14 +3272,15 @@ def _repo_lines(peek_rc: int, peek_out: str, repo: str, git_out: str | None) -> 
             reasons.append(f"geometric roll would exceed {_size(MAINTAIN_ROLL_MAX_BYTES)}")
         if reasons:
             lines.append(f"⚠ host repo above threshold ({len(packs)} packs, {size}): " + ", ".join(reasons))
+            resolved_repo, lock = peek.get("repo"), peek.get("lock")
             if version is not None and version < MANUAL_REPACK_GIT:
                 minimum = ".".join(map(str, MANUAL_REPACK_GIT))
                 lines.append(f"· host repo manual repack needs git {minimum} or newer")
-            resolved_repo, lock = peek.get("repo"), peek.get("lock")
-            if all(_peek_text(p) and p.startswith("/") for p in (resolved_repo, lock)):
+            elif all(_peek_text(p) and p.startswith("/") for p in (resolved_repo, lock)):
                 command = shlex.join(["flock", lock, "git", "-C", resolved_repo, "repack", "-a", "-d",
                                       "--keep-unreachable", "--write-bitmap-index"])
-                lines.append(f"· host repo manual repack (quiet window on the host): `{command}`")
+                lines.append("· host repo manual repack (quiet window on the host as the lane user "
+                             f"who owns the remote root): `{command}`")
             else:
                 lines.append(f"· host repo manual repack needs resolved host paths for {repo!r}")
 
