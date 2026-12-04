@@ -618,6 +618,23 @@ certifies that tree — also for the merge.
   re-run after that wait is recorded with `"load": true` and never counts
   towards `flaky` (train.md, "Load").
 
+**Trial test selection.** With `select_shadow` in
+`docs/process/testing.local.json`, the train runs its full suite and the
+selection decides nothing. Set `select_stacks` to the stacks to observe and
+`full_paths` to the paths or globs that require a full run (`[]` is allowed).
+Optional `config_files` maps stack names to literal runner configuration
+basenames. A stack with its own `select` runs full in the observation.
+Configure `red_ids` to compare observed red tests with the predicted targets.
+After a departure, round jobs and the result store live under
+`<git-common-dir>/process-train/` in `shadow-jobs/` and
+`select-shadow.jsonl`. Run `python3 scripts/process/test_select.py shadow-report`
+in the checkout the train runs from. Pending, unfinished and unrecorded rounds
+show gaps in the evidence. The worker shares the train's disk. When load or
+free space prevents work, a later departure can try the pending jobs. The worker reads the launch commit with `git archive`. An `export-ignore` rule on the
+scripts folder prevents that worker from starting. Opt in with its own commit
+after the template update reaches the integration branch and every train and
+gate checkout. Arming requires owner approval and a separate plan.
+
 ## Areas — gates by what a change contains
 
 A project's own gates apply to what a change contains: a UI lint has nothing to
