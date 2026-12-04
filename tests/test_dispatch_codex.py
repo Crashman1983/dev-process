@@ -1298,3 +1298,130 @@ def test_criteria_ux_lines_rendered_verbatim(mods):
     text = codex._report_text(rec, result, work="7", plan_review=False, refute_round=None, review_round=2)
     assert all(f"\n{line}\n" in text for line in block), text
     assert "round: 2" in text.split("\n\n", 1)[0]
+
+
+def test_prepare_review_passes_work_and_plan(review_repo, tmp_path):
+    out, _d, codex = review_repo(PASS)
+    review = codex.prepare_review(out, tmp_path / "reviews", tier=2, plan_review=False, plan_paths=[], work="7")
+    assert review["work"] == "7"
+    assert review["plan"] == ".process-work/plans/2026-10-15-widget.md"
+    assert "This review is for work `7`" in Path(review["binding"]["bundle"]).read_text()
+    prompt = codex.review_prompt(review)
+    assert "criterion of the plan `.process-work/plans/2026-10-15-widget.md` (work `7`) only" in prompt
+    plan_review = codex.prepare_review(out, tmp_path / "reviews", tier=2, plan_review=True,
+                                       plan_paths=[review["plan"]], work="7")
+    assert "This review is for work" not in Path(plan_review["binding"]["bundle"]).read_text()
+
+
+def test_prepare_review_cleans_dir_on_binding_failure(review_repo, tmp_path, monkeypatch):
+    out, _d, codex = review_repo(PASS)
+    parent = tmp_path / "reviews"
+
+    def bad_binding(_cwd, bundle):
+        assert bundle.is_file()
+        raise ValueError("fixture binding failure")
+
+    monkeypatch.setattr(codex, "binding", bad_binding)
+    with pytest.raises(ValueError, match="fixture binding failure"):
+        codex.prepare_review(out, parent, tier=2, plan_review=False, plan_paths=[])
+    assert list(parent.iterdir()) == []
+
+
+@pytest.mark.parametrize("work", ["", "-h", "--skip-preflight"])
+def test_prepare_review_rejects_invalid_work_before_subprocess(review_repo, tmp_path, monkeypatch, work):
+    out, _d, codex = review_repo(PASS)
+    parent = tmp_path / "reviews"
+    monkeypatch.setattr(codex.subprocess, "run", lambda *_, **_kw: pytest.fail("bundle runner called"))
+    with pytest.raises(ValueError, match="work must be a non-empty ID"):
+        codex.prepare_review(out, parent, tier=2, plan_review=False, plan_paths=[], work=work)
+    assert not parent.exists()
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_review_work_once_before_bundle(review_repo, tmp_path, monkeypatch, capsys, moved):
+    out, d, codex = review_repo(PASS)
+    calls = []
+    head = _git(out, "rev-parse", "HEAD").strip()
+    directory = tmp_path / "review"
+    directory.mkdir()
+    schema = directory / "schema.json"
+    rec = {"schema": str(schema), "result": str(directory / "result.json"), "plan_paths": [],
+           "binding": {"head": "f" * 40 if moved else head}}
+
+    def review_work(*args):
+        calls.append("review_work")
+        return "widget"
+
+    def prepare(*args, **kwargs):
+        calls.append("prepare_review")
+        assert kwargs.get("work") == "widget"
+        return rec
+
+    def launch(*args, **kwargs):
+        calls.append("launch")
+        assert args[4]["work"] == "widget"
+        raise ValueError("fixture launch intercepted")
+
+    monkeypatch.setattr(d, "review_work", review_work)
+    monkeypatch.setattr(codex, "prepare_review", prepare)
+    monkeypatch.setattr(codex, "review_prompt", lambda _: "prompt")
+    monkeypatch.setattr(codex, "launch", launch)
+    assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None,
+                   dry_run=False, harness="codex") == 3
+    assert calls == ["review_work", "prepare_review"] + ([] if moved else ["launch"])
+    assert not directory.exists()
+    assert ("worktree moved" in capsys.readouterr().err) == moved
+
+
+def test_supervised_shared_issue_keeps_grouped_bundle(review_repo):
+    out, d, codex = review_repo(PASS)
+    sibling = out / ".process-work/plans/2026-10-16-beta.md"
+    sibling.write_text(PLAN)
+    for name in ("widget", "beta"):
+        screens = out / ".process-work/reviews" / name
+        screens.mkdir(parents=True)
+        (screens / f"after-{name}-375-light.png").write_bytes(name.encode())
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "feat: carry both works")
+    _git(out, "push", "-q", "origin", "7-widget")
+    rec = _run_review(out, d, codex)
+    body = Path(rec["binding"]["bundle"]).read_text()
+    assert rec["work"] == "7"
+    assert "--work <full stem>" in body and "This review is for work" not in body
+    assert "SCREEN widget-375-light" in body and "SCREEN beta-375-light" in body
+
+
+def test_two_works_get_two_bundles(review_repo, tmp_path):
+    out, _d, codex = review_repo(PASS)
+    (out / ".process-work/plans/2026-10-16-beta.md").write_text(PLAN.replace("#7", "#8"))
+    for name in ("widget", "beta"):
+        screens = out / ".process-work/reviews" / name
+        screens.mkdir(parents=True)
+        (screens / f"after-{name}-375-light.png").write_bytes(name.encode())
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "feat: carry two independent works")
+    states = []
+    for work, own, other in (("7", "widget", "beta"), ("8", "beta", "widget")):
+        rec = codex.prepare_review(out, tmp_path / "reviews", tier=2, plan_review=False, plan_paths=[], work=work)
+        body = Path(rec["binding"]["bundle"]).read_text()
+        assert f"SCREEN {own}-375-light" in body and f"SCREEN {other}-375-light" not in body
+        states.append(rec["binding"]["bundle_sha256"])
+    assert states[0] != states[1]
+
+
+def test_handoff_ac_lines_of_selected_plan(review_repo):
+    out, d, codex = review_repo(PASS)
+    beta = PLAN.replace("#7", "#8").replace(
+        "\n\n## Acceptance → tests",
+        "\n- AC-2: When called, beta shall do something distinct.\n\n## Acceptance → tests",
+    )
+    (out / ".process-work/plans/2026-10-16-beta.md").write_text(
+        beta + "AC-2: tests/test_beta.py::test_beta\n")
+    (out / "tests/test_beta.py").write_text("def test_beta():\n    assert True\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "feat: carry another plan with its own AC-1")
+    _git(out, "push", "-q", "origin", "7-widget")
+    assert _run_review(out, d, codex)["plan"].endswith("-widget.md")
+    assert d.handoff(out, "7-widget") == 0
+    journal = "\n".join(p.read_text() for p in (out / ".process-work/journal").glob("**/*.md"))
+    assert "REVIEW work=7 tier=2" in journal and "verdict=pass" in journal

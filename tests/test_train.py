@@ -383,6 +383,30 @@ def test_a_passenger_with_an_open_task_is_dropped_at_the_gates_not_at_the_push(r
     assert "src/a.py" in files and "src/b.py" not in files
 
 
+@pytest.mark.parametrize("first_exit", [75, 1])
+def test_gate_exit_75_stops_the_train_without_blaming_a_passenger(render, tmp_path, first_exit):
+    out = render(tmp_path / "project", {"project_name": "d", "modules": {}})
+    _repo(out)
+    called = tmp_path / "gate-called"
+    runner = ("from pathlib import Path\n"
+              f"called = Path({str(called)!r})\n"
+              "if not Path('src/a.py').exists():\n"
+              "    raise SystemExit(0)\n"
+              f"rc = 75 if called.exists() else {first_exit}\n"
+              "called.touch()\nraise SystemExit(rc)\n")
+    _main_commit(out, {"scripts/process/gate_runner.py": runner}, "test: gate exit fixture")
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    before = _git(out, "rev-parse", "main").stdout
+
+    r = _train(out, "run", "--force", "--suite", "true")
+
+    assert "nobody is blamed, nothing merged" in r.stderr, r.stdout + r.stderr
+    assert "dropped" not in r.stdout
+    assert _git(out, "rev-parse", "main").stdout == before
+    row = _phases(out)[-1]
+    assert row["rounds"][-1]["red_path"] == "suite-aborted", row
+
+
 def test_an_open_task_on_main_leaves_base_and_train_green(render, tmp_path):
     # the base runs without a target, the combined tree with one: a plan main
     # already carries is not this range's (`_bound`), so neither is red

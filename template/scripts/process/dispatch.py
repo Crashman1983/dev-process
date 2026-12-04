@@ -73,10 +73,11 @@ a stop; an empty branch marks an issue the train merged). `stop` acts only on wh
 recorded process is the recorded one (pid + start time; never pid 0), and
 refuses while the worktree has uncommitted or untracked work unless
 `--force` — a plan not committed dies with the process. `max_workers`
-caps live children on this host; a held full or scoped lane blocks no
-start (a session's own test runs queue on the lane, the session does
-not), an unknown held lane blocks every phase, and a remote phase sees
-neither cap nor lane. A
+caps live children on this host. A held full, scoped or remote-host lane
+allows session starts, and each session's tests queue on the lane. An
+unknown held lane blocks every phase, including a custom remote lane
+using local fallback. A remote phase skips the host's session and lane
+limits. A
 local start also refuses while the filesystem holding the worktrees has
 less than 2 GiB free (`PROCESS_DISK_FLOOR_GB`) and names `tidy.py
 --apply`: each worktree carries its own venv/node_modules (downstream:
@@ -3252,12 +3253,26 @@ def last_output(rec: dict, lines: int = 1) -> tuple[str, int | None]:
 _LANE_HELD = re.compile(r"^(\S+): held by", re.MULTILINE)
 
 
-def held_lanes(root: Path) -> set[str]:
-    """Names of the lanes `lane.py status` reports as held (one line per lane;
-    `testing_config.lane_status` owns where they come from)."""
+_LANE_LOCAL_FALLBACK = re.compile(
+    r"^(\S+): (?:held by pid (?:\d+|\?)|\d+/\d+ slots busy) \[local fallback\] — ", re.MULTILINE,
+)
+
+
+def _lane_holds(root: Path) -> tuple[set[str], set[str]]:
+    """Read held lanes and local fallback holds from the same status snapshot."""
     import testing_config  # noqa: PLC0415
 
-    return set(_LANE_HELD.findall("\n".join(testing_config.lane_status(root, env=git_environment()))))
+    status = "\n".join(testing_config.lane_status(root, env=git_environment()))
+    local_fallback = set(_LANE_LOCAL_FALLBACK.findall(status))
+    return set(_LANE_HELD.findall(status)) | local_fallback, local_fallback
+
+
+def held_lanes(root: Path) -> set[str]:
+    """Names of the lanes `lane.py status` reports as held."""
+    return _lane_holds(root)[0]
+
+
+_DEFAULT_HELD_LANES = held_lanes
 
 
 # lanes whose holder is a test run: no session start waits on them — a
@@ -3269,12 +3284,23 @@ def held_lanes(root: Path) -> set[str]:
 TEST_LANES = frozenset({"full", "scoped"})
 
 
-def lane_verdict(held: set[str], phase: str) -> str | None:
-    """None = start allowed, else why not. Known test lanes never refuse a
-    start; an unknown held lane fails closed."""
-    if held <= TEST_LANES:
+def remote_lanes(root: Path) -> frozenset[str]:
+    """Names of the test lanes configured with a remote host."""
+    import testing_config  # noqa: PLC0415
+
+    try:
+        cfg = testing_config.load(root) or {}
+    except testing_config.ConfigError:
+        return frozenset()
+    return frozenset(name for name, spec in cfg.get("lanes", {}).items() if spec.get("host"))
+
+
+def lane_verdict(held: set[str], phase: str, remote: frozenset[str] = frozenset()) -> str | None:
+    """None = start allowed. Known test lanes and remote lanes allow starts."""
+    blocked = held - TEST_LANES - remote
+    if not blocked:
         return None
-    names = ", ".join(sorted(held))
+    names = ", ".join(sorted(blocked))
     return f"lane {names} is held — no free CPU for a new session (phase {phase}); retry when lane-status says free"
 
 
@@ -3650,7 +3676,14 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if not remote and len(busy) >= cap:
         print(f"dispatch: {len(busy)} live sessions, policy max_workers={cap} — not starting", file=sys.stderr)
         return 3
-    refusal = None if remote else lane_verdict(held_lanes(root), phase)
+    if remote:
+        held, local_fallback = set(), set()
+    elif held_lanes is _DEFAULT_HELD_LANES:
+        held, local_fallback = _lane_holds(root)
+    else:
+        held, local_fallback = held_lanes(root), set()
+    remote_test_lanes = frozenset() if remote else remote_lanes(root) - local_fallback
+    refusal = lane_verdict(held, phase, remote_test_lanes)
     if refusal:
         print(f"dispatch: lane rule refused — {refusal}", file=sys.stderr)
         return 3
@@ -3808,9 +3841,13 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if dry_run:
         if codex:
             print("dispatch: UNVERIFIED Codex argv preview — the provider catalog was not asked, no worker started")
-        held = sorted(held_lanes(root)) if not remote else []
-        print(f"dispatch: lane rule allowed — held: {', '.join(held) or 'none'}, phase {phase}"
-              + (" (remote: local lanes do not apply)" if remote else ""))
+        remote_note = ""
+        if remote:
+            remote_note = " (remote: local lanes do not apply)"
+        elif remote_test_lanes:
+            remote_note = f" (remote: {', '.join(sorted(remote_test_lanes))})"
+        print(f"dispatch: lane rule allowed — held: {', '.join(sorted(held)) or 'none'}, phase {phase}"
+              + remote_note)
         shown = [a if a != prompt else f"<prompt {len(prompt)} chars>" for a in argv]
         print(f"dispatch: would start {phase} for #{issue} on {branch} with {label} "
               f"({'remote, ' if remote else ''}{runner}):\n  {shown}")
@@ -3909,10 +3946,15 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         rec["harness"] = "codex" if codex else "antigravity"
         try:
             if phase == "review":
+                head0 = _out(wt, "rev-parse", "HEAD")
+                work = review_work(root, head0, branch, issue, plan_paths)
                 review = codex_run.prepare_review(wt, _records_dir(root) / "codex", tier=tier,
-                                                  plan_review=plan_review, plan_paths=plan_paths)
+                                                  plan_review=plan_review, plan_paths=plan_paths,
+                                                  work=None if plan_review else work)
                 rec.update(review)
-                rec["work"] = review_work(root, review["binding"]["head"], branch, issue, review["plan_paths"])
+                if review["binding"]["head"] != head0:
+                    raise ValueError("the worktree moved while the bundle was built")
+                rec["work"] = work
                 if codex:
                     argv = [*argv[:-1], "--output-schema", review["schema"], "-o", review["result"],
                             codex_run.review_prompt(review)]
@@ -4485,7 +4527,7 @@ def say(root: Path, branch: str, text: str) -> int:
         screen = _screen(window)
         line = _input_line(screen, pattern)
         if line is None:
-            # never a success: delivery is what `say` checks (Kenni #2405)
+            # never a success: delivery is what `say` checks (downstream #2405)
             print(f"dispatch: {branch} — input line unreadable — set `say_prompt` in "
                   f"model-policy.local.json; the text may be unsent: {text[:80]}", file=sys.stderr)
             return 6

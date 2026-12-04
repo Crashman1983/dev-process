@@ -5,9 +5,13 @@ ledger as `review <day>`: indistinguishable from a review finding, and the
 merge train held for hours on it."""
 import datetime
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import quote
+
+import pytest
 
 _SLOW_GATE = """import sys, time
 def mark(name, kind):
@@ -26,7 +30,7 @@ def _project(render, tmp_path: Path) -> Path:
     return out
 
 
-def _run_with_timeout(out: Path, seconds: int) -> subprocess.CompletedProcess[str]:
+def _run_with_timeout(out: Path, seconds: int, *args: str) -> subprocess.CompletedProcess[str]:
     """The rendered runner with a short GATE_TIMEOUT_S: the real 600 s is not a test."""
     runner = out / "scripts/process/gate_runner.py"
     code = ("import importlib.util, sys\n"
@@ -35,7 +39,134 @@ def _run_with_timeout(out: Path, seconds: int) -> subprocess.CompletedProcess[st
             "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
             f"m.GATE_TIMEOUT_S = {seconds}\n"
             "sys.exit(m.main())\n")
-    return subprocess.run([sys.executable, "-c", code], cwd=out, capture_output=True, text=True)
+    return subprocess.run([sys.executable, "-c", code, *args], cwd=out, capture_output=True, text=True)
+
+
+_MARK_BUSY = (
+    "import os\n"
+    "from pathlib import Path\n"
+    "marker = os.environ.get('PROCESS_SUITE_ABORT')\n"
+    "if marker and Path(marker).is_file():\n"
+    "    with open(marker, 'a', encoding='utf-8') as f:\n"
+    "        f.write('lane-busy full held by another run\\n')\n"
+)
+
+
+def _gate(name: str, *argv: str) -> dict:
+    return {name: {"module": None, "exec": list(argv)}}
+
+
+@pytest.mark.parametrize("with_failure", [False, True])
+def test_lane_busy_gate_under_make_aborts_with_red_gate_precedence(render, tmp_path, with_failure):
+    if not shutil.which("make"):
+        pytest.skip("needs make")
+    out = _project(render, tmp_path)
+    (out / "busy.py").write_text(_MARK_BUSY + "raise SystemExit(75)\n", encoding="utf-8")
+    (out / "Makefile").write_text(f'busy:\n\t"{sys.executable}" busy.py\n', encoding="utf-8")
+    gates = _gate("busy", "make", "busy")
+    if with_failure:
+        gates.update(_gate("red", sys.executable, "-c", "raise SystemExit(2)"))
+    (out / "docs/process/gates.local.json").write_text(json.dumps(gates), encoding="utf-8")
+
+    r = _run_with_timeout(out, 10, "--jobs=2")
+
+    assert r.returncode == (1 if with_failure else 75), r.stdout + r.stderr
+    assert "Error 75" in r.stderr
+    assert "busy aborted: lane-busy full held by another run" in r.stderr
+    red = (out / ".git/process-red-ledger").read_text(encoding="utf-8")
+    assert "busy " not in red
+    assert ("red " in red) == with_failure
+
+
+def test_a_gate_killed_after_a_lane_busy_marker_aborts(render, tmp_path):
+    out = _project(render, tmp_path)
+    (out / "busy.py").write_text(_MARK_BUSY + "import time\ntime.sleep(60)\n", encoding="utf-8")
+    gates = _gate("busy", sys.executable, "busy.py")
+    (out / "docs/process/gates.local.json").write_text(json.dumps(gates), encoding="utf-8")
+
+    r = _run_with_timeout(out, 2)
+
+    assert r.returncode == 75, r.stdout + r.stderr
+    assert "was killed" in r.stderr and "lane-busy full" in r.stderr
+    assert "FAILED gates:" not in r.stdout
+
+
+@pytest.mark.parametrize("directory", ["foreign", "project", None])
+def test_gate_counts_only_its_project_lane_busy_markers(render, tmp_path, monkeypatch, directory):
+    out = _project(render, tmp_path)
+    lanes = tmp_path / "project lanes"
+    monkeypatch.setenv("PROCESS_LANE_DIR", str(lanes))
+    named = {"foreign": tmp_path / "test lanes", "project": lanes}.get(directory)
+    scope = f" dir={quote(str(named.resolve()), safe='/')}" if named is not None else ""
+    script = _MARK_BUSY.replace("lane-busy full held", f"lane-busy full{scope} held")
+    (out / "probe.py").write_text(script, encoding="utf-8")
+    gates = _gate("probe", sys.executable, "probe.py")
+    (out / "docs/process/gates.local.json").write_text(json.dumps(gates), encoding="utf-8")
+
+    r = _run_with_timeout(out, 10)
+
+    expected_abort = directory != "foreign"
+    assert r.returncode == (75 if expected_abort else 0), r.stdout + r.stderr
+    assert ("probe aborted: lane-busy full" in r.stderr) == expected_abort
+
+
+def test_a_relative_lane_dir_counts_when_the_runner_starts_in_a_subdirectory(render, tmp_path, monkeypatch):
+    """v2.121 integration review: the gate runs in the repo root, the runner may not; a
+    relative PROCESS_LANE_DIR must name the same directory for the gate and the reader."""
+    out = _project(render, tmp_path)
+    (out / "sub").mkdir()
+    monkeypatch.setenv("PROCESS_LANE_DIR", ".lanes")
+    script = _MARK_BUSY.replace(
+        "        f.write('lane-busy full held by another run\\n')\n",
+        "        f.write(f\"lane-busy full dir={Path(os.environ['PROCESS_LANE_DIR']).resolve()} held\\n\")\n")
+    assert "dir=" in script
+    (out / "probe.py").write_text(script, encoding="utf-8")
+    (out / "docs/process/gates.local.json").write_text(json.dumps(_gate("probe", sys.executable, "probe.py")),
+                                                       encoding="utf-8")
+    runner = out / "scripts/process/gate_runner.py"
+    code = ("import importlib.util, sys\n"
+            "sys.dont_write_bytecode = True\n"
+            f"spec = importlib.util.spec_from_file_location('gr', {str(runner)!r})\n"
+            "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+            "m.GATE_TIMEOUT_S = 10\n"
+            "sys.exit(m.main())\n")
+    r = subprocess.run([sys.executable, "-c", code], cwd=out / "sub", capture_output=True, text=True)
+    assert r.returncode == 75, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("route", ["remote", "local", "wait"])
+def test_a_gate_lane_wait_gives_up_before_the_runner_kills_it(render, tmp_path, monkeypatch, route):
+    fcntl = pytest.importorskip("fcntl")
+    out = _project(render, tmp_path)
+    lanes = tmp_path / "lanes"
+    lanes.mkdir()
+    monkeypatch.setenv("PROCESS_LANE_DIR", str(lanes))
+    for key in ("PROCESS_LANE_HELD", "PROCESS_LANE_HERE", "PROCESS_SUITE_DEADLINE"):
+        monkeypatch.delenv(key, raising=False)
+    full = {"wait": 30}
+    if route == "remote":
+        full.update(host="unused", remote_root="/srv/lane")
+    cfg = {"lanes": {"full": full}}
+    (out / "docs/process/testing.local.json").write_text(json.dumps(cfg), encoding="utf-8")
+    # Keep the real deadline calculation and queue, with a shorter lane reserve for the test.
+    args = ["wait", "--lane", "full"] if route == "wait" else ["run", "--lane", "full", "--", "true"]
+    launcher = ("import os, sys, time\nsys.path.insert(0, 'scripts/process')\n"
+                "import lane\nlane.RESERVE_S = 0.25\n"
+                f"rc = lane.main({args!r})\n"
+                "assert time.time() < float(os.environ['PROCESS_SUITE_DEADLINE'])\n"
+                "print(f'lane returned {rc}')\nraise SystemExit(rc)\n")
+    (out / "queued.py").write_text(launcher, encoding="utf-8")
+    gates = _gate("queued", sys.executable, "queued.py")
+    (out / "docs/process/gates.local.json").write_text(json.dumps(gates), encoding="utf-8")
+
+    with (lanes / "test-lane-full.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        r = _run_with_timeout(out, 3)
+
+    assert r.returncode == 75, r.stdout + r.stderr
+    assert "lane returned 75" in r.stdout
+    assert "queued aborted: lane-busy full" in r.stderr
+    assert "was killed" not in r.stderr
 
 
 def test_a_killed_gate_names_its_slow_phase_in_output_and_red_ledger(render, tmp_path):

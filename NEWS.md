@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.121.0 — Remote lane foundations, review fixes for two works on one branch, and gate aborts that blame nobody
+
+Test runs on a remote machine no longer hold up the start of other work, can be given a time limit on the remote machine, and say what to do when the machine is busy. When two pieces of work share one branch, each now gets its own review, and an old review can no longer vouch for screens it did not judge. When a check gives up because the test machine is busy, the train no longer blames the change that was waiting; it stops, and the next train can take the change again. Letting the train run only the tests a change touches was planned for this release but needs one more fix, so it comes in the next one. No project has to do anything after the update.
+
 ## v2.120.0 — A faster merge train: delta push to remote lanes, one testing config for train and push, and a new red test blames its author
 
 This release makes the merge train faster. When tests run on a remote machine, the code is sent there in seconds instead of half a minute, because only the changes travel, and the remote machine no longer fills up with copies. A train started from an out-of-date copy of the project whose test settings differ now stops at once and says how to fix it, instead of running all tests a second time at the push. When a change adds a test that fails, the train removes that change right away, without a long search for the culprit. The train still runs all tests every time; letting it run only the tests a change touches comes in a later release. No project has to do anything after the update.

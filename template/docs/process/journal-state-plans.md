@@ -311,6 +311,23 @@ are hard findings. Partial artifact metadata (`base`/`head`) is malformed.
 - **Never two efforts on one owner:** declare *phase-of* or *supersede*
   (mandatory rule 4) instead of racing on the same behavior.
 
+**Several plans, one release (optional pattern, no tooling).** Use it when a
+goal or deadline spans a few largely independent topics; tightly coupled
+features keep sequential cuts.
+- **Umbrella plan.** One plan holds the table of plans, the file ownership,
+  the interfaces between the plans and the merge order. A file outside a
+  plan's list goes through the lead before anyone edits it.
+- **Each plan as usual.** Each plan has its own branch, tier, plan review,
+  refute and code review. Questions about the interfaces go to the lead, who
+  answers them in the umbrella plan. Owner questions are asked in one round
+  for all plans.
+- **Round cap.** Set the rule up front: a plan that is not ready at the cap
+  rolls to the next release, and the others ship without it. Interfaces are
+  built so a missing plan leaves only an inert hook.
+- **Integration.** Merge in the agreed order, run one integration review on
+  the merged state, then the full suite. One owner approval covers the
+  release.
+
 Not gate-protected across parallel efforts until merge: duplicate Story IDs
 (renumber on rebase), conflicting `PRODUCT.md` goals (caught in review), and
 simultaneous campaign parent issue creation (`publish_review.sh`).

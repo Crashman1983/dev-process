@@ -3,7 +3,7 @@
 when the plan is written instead of by a plan-review round (#278).
 
 Seven of twenty findings where a check never took effect (dev-process #277,
-step 0 on Kenni's history) were rules about a plan's structure that existed
+step 0 on a downstream history) were rules about a plan's structure that existed
 only as prose: required sections, criteria nobody could test, tasks left open
 at the merge. A plan reviewer re-found them by reading. This gate reads them:
 

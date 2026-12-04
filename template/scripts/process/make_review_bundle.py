@@ -27,7 +27,7 @@ Sources that cannot be read are named in place, never silently skipped.
 
 Usage:
     make_review_bundle.py [--skip-preflight] [--base REF] [--plan SLUG]
-        [--plan-review] [--tier N] [--since REF] [-o FILE]
+        [--plan-review] [--work ID] [--tier N] [--since REF] [-o FILE]
 
 The plans under review are the plans the branch touches (`BASE...HEAD`):
 active, archived or `specs/<dir>/plan.md` — never every plan in the repo.
@@ -38,7 +38,8 @@ carries `phase: plan`); --plan alone also serves a code review whose plans
 detection misses. A plan review runs neither the merge-conflict check nor the
 preflight gates: its reviewer reads no code, and the plan's own push runs the
 gates (plan.md runs them after the plan commit, before the bundle).
---skip-preflight skips the preflight of a code bundle.
+--work binds a code bundle's judging block to the work's plan when its report
+keys are unique. --skip-preflight skips the preflight of a code bundle.
 
 --tier asserts the caller's tier — a floor, never a discount: where a bundled
 plan declares a higher one, that one wins. --since shows the reviewer only
@@ -1035,15 +1036,44 @@ def _regression_pin_note(touches: list[str]) -> str | None:
 
 def build(root: Path, base: str | None, plan_filter: str | None = None,
           since: str | None = None, plans: list[Path] | None = None,
-          declared_tier: int | None = None, plan_review: bool = False) -> str:
+          declared_tier: int | None = None, plan_review: bool = False, *, work: str | None = None) -> str:
+    text, _ = _build(root, base, plan_filter, since, plans, declared_tier, plan_review, work=work)
+    return text
+
+
+def _build(root: Path, base: str | None, plan_filter: str | None, since: str | None,
+           plans: list[Path] | None, declared_tier: int | None, plan_review: bool, *,
+           work: str | None) -> tuple[str, list[Path]]:
     out: list[str] = []
     add = out.append
     resolved = _resolve_base(root, base)
-    # main() passes the selection in, so the summary it prints cannot
-    # disagree with what the bundle carries
     if plans is None:
         plans = _plans_under_review(root, resolved, plan_filter)
     plan_texts = {plan: _read_plan(plan) for plan in plans}
+    work_rel = None
+    work_note = None
+    state = None
+    prior_work = None
+    shared = []
+    if work is not None:
+        import attest_evidence
+
+        state, rel, shared = attest_evidence.work_plan_scope(root, work, "HEAD")
+        if state == "ok":
+            work_rel = rel
+            if root / rel not in plan_texts:
+                raw = _review_gate._git_bytes(root, "show", f"HEAD:{rel}")
+                if raw is not None:
+                    plans = [*plans, root / rel]
+                    plan_texts[root / rel] = raw.decode("utf-8", "replace")
+        else:
+            labels = ", ".join(_shown(path) for path in [rel, *shared] if path)
+            work_note = (f"*(--work {_shown(work)}: {state} at HEAD"
+                         + (f" ({labels})" if labels else "")
+                         + f" — {_ui.MANUAL_REVIEW})*")
+        if work_rel or (shared and not isinstance(_review_gate.work_key(work), tuple)
+                        and all(set(_ui.plan_slugs(other)).isdisjoint(_ui.plan_slugs(rel)) for other in shared)):
+            prior_work = rel
     plan_tier = _declared_tier([text for plan, text in plan_texts.items()
                                   if not plan.name.startswith(_review_gate.DESIGN_DOC_PREFIX)
                                   and not _review_gate.review_waived(text)])
@@ -1101,11 +1131,12 @@ def build(root: Path, base: str | None, plan_filter: str | None = None,
                 add(parcel_line)
 
     bundled = _bundled_work(root, plan_filter, plan_texts)
-    cap_warn = _round_cap_warning(root, bundled, plan_review)
+    round_work = {work} if prior_work else bundled
+    cap_warn = _round_cap_warning(root, round_work, plan_review)
     if cap_warn:
         add(cap_warn)
     if since and not plan_review:
-        rec_warn = _fix_round_record_warning(root, resolved, bundled, tier)
+        rec_warn = _fix_round_record_warning(root, resolved, round_work, tier)
         if rec_warn:
             add(rec_warn)
 
@@ -1230,10 +1261,23 @@ def build(root: Path, base: str | None, plan_filter: str | None = None,
         # the gate's rule: the report as committed, never one the fix brought
         sha = (_git(root, "rev-parse", "--verify", "--quiet", f"{since}^{{commit}}") or "").strip()
         head = (_git(root, "rev-parse", "HEAD") or "").strip()
-        slugs, issues = _review_gate.expand_work(root, bundled, ref=head or None)[1]
+        prior_ids = bundled
+        if prior_work:
+            prior_text = plan_texts.get(root / prior_work)
+            if prior_text is None:
+                raw = _review_gate._git_bytes(root, "show", f"{head}:{prior_work}")
+                prior_text = raw.decode("utf-8", "replace") if raw is not None else ""
+            prior_ids = _plan_ids(prior_work, prior_text)
+        slugs, issues = _review_gate.expand_work(root, prior_ids, ref=head or None)[1]
+        if prior_work and shared:
+            issues = ()  # a numeric report cannot supply findings for either phase
+        if state == "ambiguous" and not prior_work:
+            slugs, issues = (), ()  # the selected report identity cannot be distinguished
         # #345: another plan of the same issue (a stacked phase) lends its slug to
         # expand_work's work, but its reports are not this plan's previous round
-        own = set(_review_gate.work_keys(bundled)[0])
+        own = set(_review_gate.work_keys(prior_ids)[0])
+        if prior_work:
+            own = set(_ui.plan_slugs(prior_work))
         siblings = tuple(s for s in slugs if own and s not in own)
         slugs = tuple(s for s in slugs if s not in siblings)
         found = (_review_gate.prior_report(root, slugs, issues, sha, head, siblings)
@@ -1352,13 +1396,16 @@ def build(root: Path, base: str | None, plan_filter: str | None = None,
 
     if not plan_review:
         add("## UI evidence (open the files — a bundle cannot carry pixels)\n")
-        add(_ui_evidence(root, resolved, plans) + "\n")
+        add(_ui_evidence(root, resolved, plans, work_rel=work_rel, work_note=work_note) + "\n")
 
     add("## Required output grammar\n")
-    review_round, lens = _review_round(root, bundled, plan_review,
+    if work_rel:
+        add(f"This review is for work `{_shown(work)}`: plan `{_label(root, root / work_rel)}`. "
+            "Write the AC lines and the usability block for this plan only.\n")
+    review_round, lens = _review_round(root, round_work, plan_review,
                                        head=artifact.head if artifact else None)
     add(_grammar_section(plan_review=plan_review, review_round=review_round, lens=lens) + "\n")
-    return "\n".join(out)
+    return "\n".join(out), plans
 
 
 # Who judges the pixels of a judged pair (v2.118 T4, measured): "reviewer" — the
@@ -1368,7 +1415,8 @@ def build(root: Path, base: str | None, plan_filter: str | None = None,
 VISUAL_ROUTE = "reviewer"
 
 
-def _judging_block(root: Path, base_ref: str | None, plans: list[Path], found_any: bool) -> list[str]:
+def _judging_block(root: Path, base_ref: str | None, plans: list[Path], found_any: bool, *,
+                   work_rel: str | None = None) -> list[str]:
     """The usability judging block (v2.119 U, #498): the pairs the gate will ask a verdict
     for — `ui_evidence.judged_pairs` at HEAD against the fork point, read from git, never
     the work tree — with the six keys, one SCREEN/DELTA prompt per pair (bound to the AFTER
@@ -1378,8 +1426,9 @@ def _judging_block(root: Path, base_ref: str | None, plans: list[Path], found_an
         return ["*(no base ref: the screenshots that owe a usability verdict cannot be listed — no "
                 "judging block; name the base with `--base <ref>`)*"] if found_any else []
     fork = _fork(root, base_ref)
-    rels = [_rel(root, p) for p in plans]
-    dirs = [f"{_ui.EVIDENCE_DIR}/{s}" for r in rels for s in _ui.plan_slugs(r)] if plans else None
+    rels = [work_rel] if work_rel else [_rel(root, p) for p in plans]
+    dirs_by_plan = {rel: {f"{_ui.EVIDENCE_DIR}/{s}" for s in _ui.plan_slugs(rel)} for rel in rels}
+    dirs = sorted(set().union(*dirs_by_plan.values())) if rels else None
     try:
         fresh = {sha for _m, sha, _p in _ui.tree_entries(root, fork, None)}
         void = _ui._void_blobs(root, [fork, "HEAD"])
@@ -1400,8 +1449,72 @@ def _judging_block(root: Path, base_ref: str | None, plans: list[Path], found_an
            "you look at the BEFORE.",
            "- One line per key, each with a reason (`ok`, `issue` or `n/a`):"]
     out += [f"  - `UX {k}: ok|issue|n/a — <reason>` — {_ui.UX_MEANING[k]}" for k in _ui.UX_KEYS]
-    out.append("- Per judged pair, the SCREEN line above its DELTA line (the `@<id>` binds your verdict "
-               "to these pixels):")
+    pair_rule = ("- Per judged pair, the SCREEN line above its DELTA line (the `@<id>` binds your verdict "
+                 "to these pixels):")
+    verdict_rule = [
+        "- Then exactly one `Usability: usable|limited|not usable — <reasons>`; `usable` beside any "
+        "`UX … issue` is malformed.",
+        "- `limited` or `not usable` is a blocking review: write the FINDING with a fix. Where the fix "
+        "departs from the reference board, say so; the owner decides. `limited` blocks unless a "
+        "steward's `usability-limited` line covers the current AFTERs; `not usable` always blocks.",
+    ]
+    groups = [(rel, [p for p in pairs if p.dir in prefixes]) for rel, prefixes in dirs_by_plan.items()]
+    groups = [(rel, judged) for rel, judged in groups if judged]
+    if len(groups) < 2:
+        out.append(pair_rule)
+        out += _pair_prompts(pairs, data) + verdict_rule
+        out += _fixture_lines(root, fork, pairs, entries)
+        out += _steward_lines(root, fork, rels, pairs)
+        out += _stale_pixel_lines(root, fork, pairs)
+        return out
+    out += [("- a review report speaks for one work (its `work:` header): write the AC lines and the block "
+             "of that work only; for a `--since` round rebuild with `--work <gid> --since <head>`"),
+            pair_rule, *verdict_rule]
+    head = (_git(root, "rev-parse", "HEAD") or "").strip() or None
+    try:
+        plan_texts = _ui.regular_plans(root, head) if head else None
+    except _ui.GitFailed:
+        plan_texts = None
+    for rel, judged in groups:
+        scoped = plan_texts
+        if head and plan_texts is not None and rel not in plan_texts and _review_gate.record_kind(rel) == "plan-archive":
+            try:
+                scoped = _ui.regular_plans(root, head, own_rel=rel)
+            except _ui.GitFailed:
+                scoped = None
+        gid, note = _group_work(root, rel, head, scoped)
+        rnd, _ = _review_round(root, {gid}, False, head)
+        report_round = str(rnd) if rnd is not None else f"see attest.py --dry-run --work {_shown(gid)}"
+        out += [f"work `{_shown(gid)}` (plan {_label(root, root / rel)}; report header "
+                f"`round: {report_round}`){note}:"]
+        out += _pair_prompts(judged, data)
+        out += _fixture_lines(root, fork, judged, entries)
+        out += _steward_lines(root, fork, [rel], judged)
+        out += _stale_pixel_lines(root, fork, judged)
+    return out
+
+
+def _group_work(root: Path, rel: str, head: str | None, plans: dict[str, str] | None) -> tuple[str, str]:
+    from attest_evidence import work_plan
+
+    stem = _review_gate.plan_stem(rel)
+    if not head or plans is None or rel not in plans:
+        return stem, " (attest resolves no single plan for it)"
+    slugs, issues = _review_gate.plan_report_keys(rel, plans[rel])
+    shared = _ui.shared_plan_keys(rel, plans)
+    candidates = [str(n) for _repo, n in issues] + list(slugs) + [stem]
+    if shared:
+        # A shared issue cannot name either phase. Date collisions need full stems.
+        slug_shared = any(set(slugs) & set(_ui.plan_slugs(other)) for other in shared)
+        candidates = [stem] if slug_shared else list(slugs) + [stem]
+    for candidate in dict.fromkeys(candidates):
+        if work_plan(root, candidate, head) == ("ok", rel):
+            return candidate, f" ({_ui.MANUAL_REVIEW})" if shared else ""
+    return stem, " (attest resolves no single plan for it)"
+
+
+def _pair_prompts(pairs: list[_ui.Pair], data: dict[str, bytes]) -> list[str]:
+    out: list[str] = []
     seen: set[tuple[str, str]] = set()
     for p in pairs:
         if (p.rest, p.after_blob) in seen:
@@ -1422,14 +1535,6 @@ def _judging_block(root: Path, base_ref: str | None, plans: list[Path], found_an
         out.append(f"    `SCREEN {p.rest} @{p.after_blob[:7]}: <the whole AFTER screen: what the eye meets "
                    f"first, what each region is for, what is wrong>`")
         out.append(f"    `DELTA {p.rest} @{p.after_blob[:7]}: {delta}`")
-    out += ["- Then exactly one `Usability: usable|limited|not usable — <reasons>`; `usable` beside any "
-            "`UX … issue` is malformed.",
-            "- `limited` or `not usable` is a blocking review: write the FINDING with a fix. Where the fix "
-            "departs from the reference board, say so; the owner decides. `limited` blocks unless a "
-            "steward's `usability-limited` line covers the current AFTERs; `not usable` always blocks."]
-    out += _fixture_lines(root, fork, pairs, entries)
-    out += _steward_lines(root, fork, rels, pairs)
-    out += _stale_pixel_lines(root, fork, pairs)
     return out
 
 
@@ -1517,7 +1622,8 @@ def _stale_pixel_lines(root: Path, fork: str, pairs) -> list[str]:
     return out
 
 
-def _ui_evidence(root: Path, base_ref: str | None, plans: list[Path]) -> str:
+def _ui_evidence(root: Path, base_ref: str | None, plans: list[Path], *,
+                 work_rel: str | None = None, work_note: str | None = None) -> str:
     """The screenshots this change carries: the before/after evidence pair the
     DoD asks for (D8: `.process-work/reviews/<slug>/`) and every image the
     diff adds or changes (pixel baselines). A reviewer judges a UI story
@@ -1557,7 +1663,8 @@ def _ui_evidence(root: Path, base_ref: str | None, plans: list[Path]) -> str:
         if invisible:
             lines.append("**No pixel changed — a finding when the plan promises a visible change:**")
             lines += invisible
-    lines += _judging_block(root, base_ref, plans, bool(found))
+    judging_start = len(lines)
+    lines += _judging_block(root, base_ref, plans, bool(found), work_rel=work_rel)
     changed = [f"- {letter} {_shown(path)}" for letter, _source, path in entries if _ui.IMAGE_RE.search(path)]
     if changed:
         lines.append(f"Images added/modified/deleted by the diff ({len(changed)}):")
@@ -1575,9 +1682,11 @@ def _ui_evidence(root: Path, base_ref: str | None, plans: list[Path]) -> str:
     extra = "\n\n".join(part for part in (checks_text, hygiene_text) if part)
     if not lines and not contracts:
         # the D8 hint stands whatever the plans say about their UI
-        return ("*(no screenshots: no evidence directory for the plan and no image "
-                "in the diff — for a change with a UI surface this is a finding, "
-                "not a pass; DoD D8)*") + (f"\n\n{extra}" if extra else "")
+        hint = ("*(no screenshots: no evidence directory for the plan and no image "
+                "in the diff — for a change with a UI surface this is a finding, not a pass; DoD D8)*")
+        return "\n\n".join(part for part in (work_note, hint, extra) if part)
+    if work_note:
+        lines.insert(judging_start, work_note)
     if checks_text:
         lines.append(checks_text)
     if hygiene_text:
@@ -1632,7 +1741,7 @@ def _design_contracts(root: Path, plans: list[Path]) -> list[str]:
 
 
 USAGE = ("usage: make_review_bundle.py [--skip-preflight] [--base REF] [--plan SLUG] "
-         "[--plan-review] [--tier N] [--since REF] [--strict-records] [-o FILE] — "
+         "[--plan-review] [--work ID] [--tier N] [--since REF] [--strict-records] [-o FILE] — "
          "--plan-review runs no preflight")
 
 
@@ -1663,12 +1772,16 @@ def _untracked_bundle_note(root: Path, target: Path) -> str | None:
 
 
 def main(argv: list[str]) -> int:
-    if "-h" in argv or "--help" in argv:
+    # Validate the raw work value before a switch can be interpreted as help or
+    # removed from argv. Keep stale output cleanup on the usage error path.
+    work_indices = [i + 1 for i, arg in enumerate(argv) if arg == "--work"]
+    invalid_values = {i for i in work_indices if i == len(argv) or not argv[i] or argv[i].startswith("-")}
+    duplicate_work = len(work_indices) > 1
+    if not (invalid_values or duplicate_work) and ("-h" in argv or "--help" in argv):
         print(USAGE)
         return 0
-    skip_preflight = "--skip-preflight" in argv
-    argv = [arg for arg in argv if arg != "--skip-preflight"]
-    out_file = _opt(argv, "-o")
+    output_args = [arg for i, arg in enumerate(argv) if i not in invalid_values]
+    out_file = _opt(output_args, "-o")
     # a stale output is unsafe whatever fails next (a bad flag, a red preflight):
     # the caller could hand the previous bundle — an old head — to a
     # reviewer. Remove it before anything is validated (observed downstream).
@@ -1677,8 +1790,17 @@ def main(argv: list[str]) -> int:
     if target is not None and partial is not None:
         target.unlink(missing_ok=True)
         partial.unlink(missing_ok=True)
+    if duplicate_work:
+        print(f"{USAGE} — --work may be given only once", file=sys.stderr)
+        return 2
+    if invalid_values:
+        print(f"{USAGE} — --work needs a non-empty ID that does not start with '-'", file=sys.stderr)
+        return 2
+    skip_preflight = "--skip-preflight" in argv
+    argv = [arg for arg in argv if arg != "--skip-preflight"]
     base = _opt(argv, "--base")
     plan_filter = _opt(argv, "--plan")
+    work = _opt(argv, "--work")
     since = _opt(argv, "--since")
     tier_opt = _opt(argv, "--tier")
     if tier_opt is not None and not (tier_opt.isascii() and tier_opt.isdigit()):
@@ -1690,7 +1812,10 @@ def main(argv: list[str]) -> int:
     argv = [a for a in argv if a != "--strict-records"]
     # an unknown flag must be a hard error, not silently ignored — a typo'd
     # --base would hand the reviewer a bundle diffed against the wrong ref
-    known = {"--base", "-o", "--plan", "--since", "--tier"}
+    if work is not None and plan_review:
+        print(f"{USAGE} — --work requires a code review", file=sys.stderr)
+        return 2
+    known = {"--base", "-o", "--plan", "--work", "--since", "--tier"}
     consumed = {i for f in known if f in argv
                 for i in (argv.index(f), argv.index(f) + 1)}
     extra = [a for i, a in enumerate(argv) if i not in consumed]
@@ -1713,8 +1838,7 @@ def main(argv: list[str]) -> int:
         if not ok:
             print(detail, file=sys.stderr)
             return status
-    included = _plans_under_review(root, _resolve_base(root, base), plan_filter)
-    text = build(root, base, plan_filter, since, included, declared_tier, plan_review)
+    text, included = _build(root, base, plan_filter, since, None, declared_tier, plan_review, work=work)
     if merge_note:  # the reviewer reads the bundle, not this stderr (refute v2.87)
         head, sep, rest = text.partition("\n")
         text = f"{head}{sep}\n**MERGE WARNING:** {merge_note}\n{sep}{rest}"

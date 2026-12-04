@@ -28,6 +28,7 @@ checked by a fresh process before it counts (below 80 of 100, a residual) (`docs
 when the rounds stop"). To dispatch a fresh or cross-model
 reviewer, assemble its complete input with
 `python scripts/process/make_review_bundle.py -o /tmp/bundle.md`
-(`docs/process/verification-independence.md`). Push only your own branch,
+(add `--work <id>` for one work on a branch carrying several). See
+`docs/process/verification-independence.md`. Push only your own branch,
 never main: the merge belongs to the train or `finish.py`, and the pre-push
 hook refuses a push to main from a review session (`docs/process/train.md`).

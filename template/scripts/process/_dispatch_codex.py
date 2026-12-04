@@ -601,31 +601,46 @@ def _schema(*, plan_review: bool, gate: bool) -> dict:
 
 
 def prepare_review(cwd: Path, parent: Path, *, tier: int | None, plan_review: bool,
-                   plan_paths: list[str]) -> dict:
+                   plan_paths: list[str], work: str | None = None) -> dict:
     """A fresh bundle of what is due (the plan by its own name for a plan review, #204),
     its binding, whether it is gate code, and the output schema."""
     import check_review  # noqa: PLC0415
 
+    if not plan_review and work is not None and (not work or work.startswith("-")):
+        raise ValueError("work must be a non-empty ID that does not start with '-'")
     directory = parent / uuid.uuid4().hex
     directory.mkdir(parents=True)
-    bundle = directory / "bundle.md"
-    argv = [sys.executable, str(Path(__file__).with_name("make_review_bundle.py")), "-o", str(bundle)]
-    if tier is not None:
-        argv += ["--tier", str(tier)]
-    if plan_review:
-        if len(plan_paths) != 1:
-            raise ValueError("a Codex plan review binds exactly one due plan")
-        rel = plan_paths[0]
-        argv += ["--plan", rel if check_review.record_kind(rel) == "spec-plan" else Path(rel).name, "--plan-review"]
-    r = subprocess.run(argv, cwd=cwd, capture_output=True, check=False, timeout=600, env=git_environment())
-    if r.returncode:
-        raise ValueError("the review bundle was refused: " + r.stderr.decode(errors="replace")[-500:])
-    artifact = binding(cwd, bundle)
-    gate = not plan_review and gate_code(cwd, artifact["base"], artifact["head"])
-    schema = directory / "schema.json"
-    atomic_json(schema, _schema(plan_review=plan_review, gate=gate))
-    return {"binding": artifact, "schema": str(schema), "result": str(directory / "result.json"),
-            "gate_code": gate, "plan_paths": list(plan_paths)}
+    try:
+        bundle = directory / "bundle.md"
+        argv = [sys.executable, str(Path(__file__).with_name("make_review_bundle.py")), "-o", str(bundle)]
+        if tier is not None:
+            argv += ["--tier", str(tier)]
+        if plan_review:
+            if len(plan_paths) != 1:
+                raise ValueError("a Codex plan review binds exactly one due plan")
+            rel = plan_paths[0]
+            argv += ["--plan", rel if check_review.record_kind(rel) == "spec-plan" else Path(rel).name, "--plan-review"]
+        elif work is not None:
+            argv += ["--work", work]
+        r = subprocess.run(argv, cwd=cwd, capture_output=True, check=False, timeout=600, env=git_environment())
+        if r.returncode:
+            raise ValueError("the review bundle was refused: " + r.stderr.decode(errors="replace")[-500:])
+        artifact = binding(cwd, bundle)
+        plan = ""
+        if not plan_review and work is not None:
+            from attest_evidence import work_plan_scope
+
+            state, rel, _ = work_plan_scope(cwd, work, artifact["head"])
+            if state == "ok":
+                plan = rel
+        gate = not plan_review and gate_code(cwd, artifact["base"], artifact["head"])
+        schema = directory / "schema.json"
+        atomic_json(schema, _schema(plan_review=plan_review, gate=gate))
+        return {"binding": artifact, "schema": str(schema), "result": str(directory / "result.json"),
+                "gate_code": gate, "plan_paths": list(plan_paths), "work": work, "plan": plan}
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
 
 
 def review_prompt(review: dict) -> str:
@@ -640,10 +655,11 @@ def review_prompt(review: dict) -> str:
     if plan_review:
         text += "`criteria` and `refute` empty. "
     else:
-        text += ("`criteria`: one line per acceptance criterion of the plan — `AC-<id>: <path>::<test>` naming the "
-                 "test that goes red when it breaks, `AC-<id>: unproven`, or `AC-<id>: struck` for one the plan "
-                 "strikes; when the bundle's UI section asks for `UX`/`SCREEN`/`DELTA`/`Usability` lines, put "
-                 "them in `criteria` after the AC lines; ")
+        plan = f" `{review['plan']}` (work `{review['work']}`) only" if review.get("plan") else ""
+        text += (f"`criteria`: one line per acceptance criterion of the plan{plan} — "
+                 "`AC-<id>: <path>::<test>` naming the test that goes red when it breaks, `AC-<id>: unproven`, "
+                 "or `AC-<id>: struck` for one the plan strikes. When the bundle's UI section asks for "
+                 "`UX`/`SCREEN`/`DELTA`/`Usability` lines, put them in `criteria` after the AC lines. ")
         text += ("`refute`: this diff touches gate code — attack it per docs/process/refute.md and give each "
                  "attempt as one line (`survives: <attack>` or the defect it found). " if review.get("gate_code")
                  else "`refute` empty. ")

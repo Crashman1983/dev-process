@@ -66,6 +66,18 @@ the `FINDING` line's owner is the github-issues report gate and its tokens are
 pinned to that gate by a template test. Sources it cannot read are named in
 place.
 
+On a branch carrying several works, build the code-review bundle with
+`--work <id>` and attest with the same id. When the report key is unique, the
+bundle asks for that plan's acceptance criteria and usability lines and uses
+the selected work's review round. A shared issue or de-dated slug keeps the
+judging block grouped. For manual recovery, use `--work <full stem>` and take
+only that plan's lines from the group.
+
+An older mixed report may include a fresh, exact SCREEN or DELTA reference to
+another plan with separate report keys. Only the selected plan's lines cover
+its judged screenshots. A shared acceptance-criterion id or a re-rendered
+foreign screen calls for a fresh report.
+
 A code-review bundle is refused before its gate preflight when the branch does
 not merge cleanly into the integration ref (`check_review.integration_conflict`,
 #379): the refusal names the conflicting paths and the fix — merge main, then

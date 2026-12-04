@@ -330,6 +330,19 @@ def test_lane_suffix_is_empty_without_a_host_lane_and_with_here(repo, monkeypatc
     assert c.lane_suffix(repo) == ""
 
 
+def test_lane_suffix_counts_only_an_explicit_here(repo, monkeypatch):
+    """G3 in the certificate reader: only 1/true/yes mean "ran here"; any other
+    non-empty value is unknown and certifies nothing (never silently local)."""
+    c = _cert()
+    monkeypatch.setattr(c, "_remote_lanes", lambda root: {"testlane": {"host": "vm", "remote_root": "/srv"}})
+    for value in ("true", "yes"):
+        monkeypatch.setenv("PROCESS_LANE_HERE", value)
+        assert c.lane_suffix(repo) == "", value
+    for value in ("0", "false", "no", "2"):
+        monkeypatch.setenv("PROCESS_LANE_HERE", value)
+        assert c.lane_suffix(repo) is None, value
+
+
 def test_lane_suffix_reads_a_matching_cache_and_refuses_a_mismatch(repo, monkeypatch):
     c = _cert()
     spec = {"host": "vm", "remote_root": "/srv", "tools": ["python3 --version"]}

@@ -313,6 +313,10 @@ non-zero; top-level exit `75` (`EX_TEMPFAIL`) also signals an abort. Nested
 test runs and tests that intentionally provoke aborts must unset
 `PROCESS_SUITE_ABORT` in their test environment.
 
+Project gates have their own abort markers. If the gate runner returns 75,
+including on a gate retry or a base check, the train stops with
+`suite-aborted` before assigning blame or merging anything.
+
 **Retry rule:** an aborted run waits until host load drops below CPU count (or
 600 s) and retries once (`abort_wait`). If it aborts again, the train runs a
 fresh base check: green base -> one final retry (a third abort counts red,

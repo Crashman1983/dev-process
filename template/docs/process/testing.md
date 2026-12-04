@@ -369,8 +369,46 @@ code. A project supplies data; the template owns the sequence:
   goes remote — a suite whose heavy commands do not run through it stays
   here. `lane.py doctor --lane <name>` checks the host read-only and caches
   its fingerprint: **run it after every (re-)provisioning** — that is what
-  retires certificates of the old tools. `PROCESS_LANE_HERE=1` runs a remote
-  lane here (keyed as local).
+  retires certificates of the old tools. Set `PROCESS_LANE_HERE` to `1`,
+  `true`, or `yes` to run a remote lane here (keyed as local). Other
+  non-empty values, including `0`, make `lane.py run` exit 2. Unset the
+  variable to use the configured routing.
+- **Every test run on a remote lane.** In project recipes for full targets,
+  E2E targets or single tests, use
+  `lane.py run --lane <remote> [--out out/<x>] [--timeout S] -- <cmd>`.
+  Commit what the host should test and provision services on the host.
+  Every configured stack preflight must pass on the remote host. Setup,
+  preflights and the command receive the host's `PROCESS_LANE_HELD` mark.
+  When the lane uses multiple slots or names resources, they also receive
+  `PROCESS_LANE_SLOT` and, when configured, `PROCESS_LANE_RESOURCE`.
+  Drain callers and the host, commit the new `slots` or `resources`, and
+  update every checkout before resuming after a capacity change. Doctor
+  reports the number of holders and checks whether it can cache the host's
+  fingerprint. A run whose fingerprint cannot be recorded returns 75
+  before publishing artifacts. Nested calls to the same lane reuse its
+  hold. A nested call to another remote lane exits 2. A held remote lane
+  allows session starts, and an explicit
+  `PROCESS_LANE_HERE=1` prints a notice that the run uses the caller's CPU
+  and local evidence. A custom remote lane running here can block
+  session starts like other custom local lanes.
+
+- **Lanes inside gates.** The gate runner creates a fresh `PROCESS_SUITE_ABORT` marker for every
+  gate. Wrappers such as `make` must pass the variable through to
+  `lane.py`. A `lane-busy` line marks the gate aborted if it names the
+  project's lane directory or omits `dir=`. This applies even if a wrapper
+  maps the lane's exit 75 to 2 or the runner kills the gate after the line
+  was written. The runner exits 75 when an abort is the only blocking
+  result. A failed blocking gate still takes precedence.
+  The runner exports `PROCESS_SUITE_DEADLINE` five seconds before its
+  600-second kill time, preserving any earlier inherited deadline.
+  Local and remote lane waits use that deadline to give up in time to
+  write the marker. Remote runs also use it to cap execution time.
+  A nested run (`test_select.py run`, the flake runner) passes the
+  counted `lane-busy` lines of its own marker on to the gate's marker.
+  Known limit: a local lane obtained just before the deadline is not
+  capped while its command runs; when the runner kills that gate, no
+  marker line exists and the gate counts as failed.
+
 - **Remote lanes after v2.118** (#497) — what a routed suite can rely on:
   - **Route stages, not the suite.** Put `lane.py run --lane <remote>` into
     each heavy stage's recipe; the suite itself (markers, retry, stores under
@@ -384,14 +422,20 @@ code. A project supplies data; the template owns the sequence:
     error before anything is pushed (a foreign path, a bad `--out`, a
     malformed `PROCESS_SUITE_DEADLINE`). 75 for everything that is no
     measurement, `deadline: <phase>` among them.
-  - **Deadline.** A run ends at the earlier of `run_timeout` (lane key,
-    seconds, counted from the ssh script's first line on the host) and
-    `PROCESS_SUITE_DEADLINE` − 120 s (the train and the heal export it from
-    their suite timeout). Past it the host kills the tree and reports
-    `deadline`; a host that does not answer 45 s later is cut off here. Both
-    end 75, so the suite reads aborted, never red. Without either a manual
-    run has no deadline. Doctor: ✗ when `run_timeout` ≥ `merge_suite_timeout`
-    (default 3600 s) − 120 s.
+  - **Deadline.** Pass `--timeout SECONDS` for a per-run budget that
+    starts at the first line of the remote SSH script. Local runs and caller
+    runs using HERE print a notice when they ignore `--timeout`. Nested runs
+    on the remote host report that the outer run controls the deadline.
+    The lane's `run_timeout` applies from before the caller queues when the
+    option is omitted. With either budget, the caller's absolute
+    `PROCESS_SUITE_DEADLINE` minus 120 s can end the run sooner. With
+    `--timeout`, the local queue and push spend only the suite deadline and
+    their usual wait/transport budgets. When the run deadline expires the
+    host kills the tree and reports `deadline`. The caller cuts off an
+    unresponsive host after a 45 s grace and returns 75. Without a timeout
+    or suite deadline, a manual run has no run deadline. Doctor flags
+    `run_timeout` values at or above `merge_suite_timeout` (default 3600 s)
+    minus 120 s.
   - **Kill path.** The host's wrapper is a subreaper: after the command it
     kills every descendant (TERM, 5 s, KILL), `setsid`/double-forked ones
     too; a survivor is recorded and killed by the next run. `setup` and the
@@ -402,10 +446,11 @@ code. A project supplies data; the template owns the sequence:
     key, an argv such as a pid-namespace wrapper) wraps only the command and
     must keep the wrapper's uid (checked in the fingerprint; another uid is
     `env`, 75: tests that skip as root would pass unseen).
-  - **Environment.** The run, its checks, `setup` and doctor's probes see
-    only `HOME USER LOGNAME SHELL TMPDIR`, `PATH=/usr/local/bin:/usr/bin:/bin`
-    and the lane's `host_env` (`~/` expanded on the host), plus the caller's
-    `env` names — never the host's login profile. Put what the host needs
+  - **Environment.** The allowlisted environment starts with
+    `HOME USER LOGNAME SHELL TMPDIR`, `PATH=/usr/local/bin:/usr/bin:/bin`
+    and the lane's `host_env` (`~/` expanded on the host). The run also
+    receives the caller's `env` names and the host's lane variables.
+    Fingerprint probes use the host profile. Put what the host needs
     (a toolchain `PATH`, a cache dir) into `host_env`. Re-run doctor after the
     update: the fingerprint is probed under this environment now.
   - **Foreign paths.** Every path token in the command — inside a word too

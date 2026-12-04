@@ -9,6 +9,45 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.121.0 — Grundlagen der Remote-Lanes, Review-Korrekturen für zwei Arbeiten auf einem Branch, und Gate-Abbrüche belasten niemanden · 2026-12-04
+
+**Warum.**
+- **Remote-Lanes (#511, #513).** Eine gehaltene Remote-Lane blockierte Session-Starts. Ein Lauf hatte kein Budget, das auf dem Host beginnt. Belegte Hosts und gescheiterte Pushes gaben keinen Hinweis, wie es weitergeht.
+- **Zwei Arbeiten auf einem Branch (#510).** Ein Review-Bundle fasste jeden Plan des Branches zusammen, und ein älterer gemischter Bericht konnte dem geprüften Plan Screenshot- oder AC-Belege eines anderen Plans leihen. Übergaben downstream blieben hängen.
+- **Gate-Abbrüche (downstream #3204).** Gab eine Lane innerhalb eines Projekt-Gates auf (ein Rezept hinter `make`), zählte das als rotes Gate und belastete den Passagier.
+
+**Was sich ändert.**
+
+*Remote-Lanes (#511, #513)*
+
+- [recommended] **Eine gehaltene Remote-Lane blockiert keine Session-Starts mehr.** Host-Setup, Vorprüfungen und Befehle erhalten die Halte- und Slot-Identität, und verschachtelte Rezepte derselben Lane nutzen den Halt mit.
+- [optional] **`lane.py run --timeout SEKUNDEN`** setzt ein Budget, das auf dem Host beginnt. Das bestehende `run_timeout` behält seine Grenze beim Aufrufer.
+- [recommended] Belegte Hosts und gescheiterte Pushes nennen einen Ausweg. `doctor` meldet Kapazität und Fehler im Fingerprint-Cache. Ein Lauf, dessen Fingerprint sich nicht speichern lässt, endet mit 75, bevor er Artefakte veröffentlicht, und ein gescheitertes Veröffentlichen stellt den vorigen Fingerprint wieder her.
+
+*Review-Korrekturen für zwei Arbeiten auf einem Branch (#510)*
+
+- [recommended] **Ein Review-Bundle nimmt `--work <id>`** und fragt nur die Kriterien und Screenshot-Belege dieses Plans ab, wenn seine Berichtsschlüssel eindeutig sind. Überwachte Codex- und Antigravity-Reviews reichen die Arbeit weiter. Bundles mit geteilten Berichtsschlüsseln bleiben zusammen und nennen den manuellen Weg.
+- [recommended] **Attest löst einen ausdrücklichen Slug auf seinen eigenen Plan auf**, auch auf einen archivierten Plan neben einem aktiven zum selben Issue.
+- [recommended] **Ein älterer Bericht leiht keine Belege mehr, die er nicht mehr trägt.** Ein gemischter Bericht darf ein SCREEN- oder DELTA-Paar eines anderen Plans nur nennen, wenn es exakt und frisch ist. Ein begleitender Bericht liefert AC-Zeilen nur, solange seine Screens am geprüften Head noch beurteilt sind.
+
+*Gate-Abbrüche (downstream #3204)*
+
+- [recommended] **Gibt eine Lane in einem Gate auf, gilt das Gate als abgebrochen, nicht als rot** (`gate_runner.py`, `train.py`). Jedes Gate bekommt eine eigene Abbruch-Markierung; eine `lane-busy`-Zeile übersteht Wrapper, die Exit 75 auf 2 umbiegen, und zählt auch dann, wenn der Runner das Gate nach dieser Zeile beendet. Der Runner endet mit 75, wenn ein Abbruch der einzige Grund für ein nicht grünes Ergebnis ist, und der Train hält sofort mit `suite-aborted` an, ohne einen Passagier zu belasten (anders als ein Gate-Abbruch wird ein Suite-Abbruch erst wiederholt). Ein verschachtelter Lauf reicht seine gezählten `lane-busy`-Zeilen an die Markierung des Gates weiter.
+- [recommended] Jedes Gate erhält `PROCESS_SUITE_DEADLINE` fünf Sekunden vor der 600-Sekunden-Grenze des Runners, sodass ein Warten auf eine lokale oder entfernte Lane mit der Abbruch-Markierung endet, bevor das Gate beendet wird. Eine `lane-busy`-Zeile, die das temporäre Lane-Verzeichnis eines Tests nennt, zählt nicht.
+- [recommended] **`PROCESS_LANE_HERE` zählt nur bei `1`, `true` oder `yes`.** Jeder andere nicht leere Wert, auch `0`, stoppt `lane.py run` mit Exit 2, und ein Zertifikat unter diesem Wert bescheinigt nichts.
+
+**Wirkung.** **Remote-Lanes:** Session-Starts warten nicht mehr auf eine gehaltene Lane. **Reviews:** Zwei Arbeiten auf einem Branch bekommen getrennte Bundles und keine geliehenen Belege. **Gate-Abbrüche:** Eine belegte Lane in einem Gate wirft keinen guten Passagier mehr hinaus.
+
+**Geänderte Abschnitte.**
+- `scripts/process/train.py` (Gate-Abbrüche), `gate_runner.py` (Abbruch-Markierungen, Frist), `lane.py` (Halte, `--timeout`, Hinweise, `PROCESS_LANE_HERE`), `certificate.py`, `testing_config.py`, `dispatch.py`, `_dispatch_codex.py`, `make_review_bundle.py`, `attest_evidence.py`, `ui_evidence.py`, `check_review.py`
+- `docs/process/testing.md` (Remote lanes), `docs/process/train.md` (abgebrochene Gates), `docs/process/journal-state-plans.md`, `docs/process/verification-independence.md`, `docs/process/tower.md`, Review-Befehl und -Skill
+
+**Update.** `template_update.py` wie gewohnt. Projekte müssen nichts tun.
+- Ein Projekt, das `PROCESS_LANE_HERE=0` oder einen anderen Wert setzt, entfernt die Variable oder nutzt `1`.
+- Bei einer hängenden Review-Übergabe: die Übergabe wiederholen, die der Branch-Record wählt; nennt das Bundle geteilte Berichtsschlüssel, ein manuelles Review mit dem vollen Plan-Stamm.
+
+Details: [Plan](docs/analysis/2026-12-04-v2.121.md) mit den Teilen [remote](docs/analysis/2026-12-04-v2.121-remote.md), [review](docs/analysis/2026-12-04-v2.121-review.md); #510, #511, #513. Verschoben auf v2.122: die Testauswahl im Train (#378; das Gesamt-Review fand einen ausgelassenen Test, siehe Plan), #509, #512.
+
 ## v2.120.0 — Ein schnellerer Merge-Train: Delta-Push zu Remote-Lanes, eine Testkonfiguration für Train und Push, und ein neuer roter Test belastet seinen Autor · 2026-12-03
 
 **Warum.** Ein grüner Train downstream dauert etwa 21–28 Minuten. Ziel sind 10–15 Minuten ohne neue Hardware.

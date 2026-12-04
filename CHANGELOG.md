@@ -10,6 +10,45 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.121.0 — Remote lane foundations, review fixes for two works on one branch, and gate aborts that blame nobody · 2026-12-04
+
+**Why.**
+- **Remote lanes (#511, #513).** A held remote lane blocked session starts. A run had no budget that started on the host. Busy hosts and failed pushes gave no recovery hint.
+- **Two works on one branch (#510).** A review bundle grouped every plan on the branch, and an older mixed report could lend another plan's screenshot or AC evidence to the plan under review. Downstream handoffs got stuck.
+- **Gate aborts (downstream #3204).** A lane give-up inside a project gate (a recipe behind `make`) counted as a failed gate and blamed the passenger.
+
+**What changes.**
+
+*Remote lanes (#511, #513)*
+
+- [recommended] **A held remote lane no longer blocks session starts.** Host setup, preflights and commands receive the hold and slot identity, and nested same-lane recipes reuse the hold.
+- [optional] **`lane.py run --timeout SECONDS`** sets a budget that starts on the host. The existing `run_timeout` keeps its caller-side cutoff.
+- [recommended] Busy hosts and failed pushes print recovery hints. `doctor` reports capacity and fingerprint cache failures. A run whose fingerprint cannot be recorded returns 75 before it publishes artifacts, and a failed publish restores the previous fingerprint.
+
+*Review fixes for two works on one branch (#510)*
+
+- [recommended] **A review bundle can take `--work <id>`** and asks only for that plan's criteria and screenshot evidence when its report keys are unique. Supervised Codex and antigravity reviews pass the work on. Bundles with shared report keys stay grouped and name the manual route.
+- [recommended] **Attest resolves an explicit slug to its own plan**, including an archived plan beside an active one on the same issue.
+- [recommended] **An older report lends no evidence it no longer backs.** A mixed report may name another plan's SCREEN or DELTA pair only when it is exact and fresh. An accompanying report supplies AC lines only while its screens are still judged at the reviewed head.
+
+*Gate aborts (downstream #3204)*
+
+- [recommended] **A lane give-up inside a gate counts as aborted, not failed** (`gate_runner.py`, `train.py`). Each gate gets a private abort marker; a `lane-busy` line survives wrappers that map exit 75 to 2, and counts even when the runner kills the gate after the line was written. The runner exits 75 when an abort is the only reason it is not green, and the train stops at once with `suite-aborted`, without blaming a passenger (a suite abort, unlike a gate abort, is retried first). A nested run passes its counted `lane-busy` lines on to the gate's marker.
+- [recommended] Each gate receives `PROCESS_SUITE_DEADLINE` five seconds before the runner's 600-second cutoff, so a lane wait, local or remote, ends with the abort marker before the kill. A `lane-busy` line that names a test's own temporary lane directory is ignored.
+- [recommended] **`PROCESS_LANE_HERE` counts only `1`, `true` or `yes`.** Any other non-empty value, including `0`, stops `lane.py run` with exit 2, and a certificate taken under it certifies nothing.
+
+**Effect.** **Remote lanes:** session starts no longer wait for a held lane. **Reviews:** two works on one branch get separate bundles and no borrowed evidence. **Gate aborts:** a busy lane inside a gate no longer drops a good passenger.
+
+**Changed sections.**
+- `scripts/process/train.py` (gate aborts), `gate_runner.py` (abort markers, deadline), `lane.py` (holds, `--timeout`, hints, `PROCESS_LANE_HERE`), `certificate.py`, `testing_config.py`, `dispatch.py`, `_dispatch_codex.py`, `make_review_bundle.py`, `attest_evidence.py`, `ui_evidence.py`, `check_review.py`
+- `docs/process/testing.md` (Remote lanes), `docs/process/train.md` (aborted gates), `docs/process/journal-state-plans.md`, `docs/process/verification-independence.md`, `docs/process/tower.md`, the review command and skill
+
+**Update.** `template_update.py` as usual. No project steps are required.
+- A project that sets `PROCESS_LANE_HERE=0` or another value unsets it or uses `1`.
+- For a stuck review handoff: retry the handoff the branch record selects; use a manual review with the full plan stem when the bundle names shared report keys.
+
+Details: [Plan](docs/analysis/2026-12-04-v2.121.md) with its parts [remote](docs/analysis/2026-12-04-v2.121-remote.md), [review](docs/analysis/2026-12-04-v2.121-review.md); #510, #511, #513. Deferred to v2.122: test selection in the train (#378; the integration review found a missed test, see the plan), #509, #512.
+
 ## v2.120.0 — A faster merge train: delta push to remote lanes, one testing config for train and push, and a new red test blames its author · 2026-12-03
 
 **Why.** A green downstream train takes about 21–28 minutes. The goal is 10–15 minutes without new hardware.

@@ -1470,7 +1470,7 @@ def _lagging(root: Path, holding: Callable[[], list[str]]) -> Callable[..., bool
     lags when it is an ancestor of one of them with its own branch name (`main`
     behind `origin/main`), a remote ref (`remote=True`, a non-primary remote) when it
     is an ancestor of any of them. Such a ref bounds nothing: the tip is integrated,
-    and the stale ref would reopen main's history as the branch's range (Kenni #3042).
+    and the stale ref would reopen main's history as the branch's range (downstream #3042).
     A ref ahead of the remote or diverged from it still decides — it may carry what
     is not integrated (`forged-master`, `ff-main`).
 
@@ -2505,7 +2505,7 @@ def _reviewed_merge(root: Path, base: str, heads: list[str]) -> tuple[str, froze
     heads = list(dict.fromkeys(heads))
     # a head another reviewed head contains adds nothing — merging it first
     # would fix its conflicts with main in place before the later review
-    # that resolved them (Kenni shadow run: a later round reviewed the merge
+    # that resolved them (downstream shadow run: a later round reviewed the merge
     # of main, the first round's head conflicted with main)
     latest = [h for h in heads if not any(o != h and _is_ancestor(root, h, o) for o in heads)]
     for head in latest:
@@ -2547,7 +2547,7 @@ def _unreviewed_at(root: Path, head: str, head_base: str, judged: str, integ: st
     partial: set[tuple[str, str]] = set()  # reviews that vouch for their own range only
     for base in met:
         # the commits the judged tip adds over this base: one walk, not one
-        # question per review (Kenni: hundreds of reviews per run)
+        # question per review (downstream: hundreds of reviews per run)
         above = _git_pure(root, (judged, base), "rev-list", judged, f"^{base}")
         if above is None:
             return None
@@ -2572,7 +2572,7 @@ def _unreviewed_at(root: Path, head: str, head_base: str, judged: str, integ: st
                 partial.add((other_base, other))
         # a review whose base lies above main counts whole when that base is
         # itself reviewed content: what the whole reviews below it merge to,
-        # bookkeeping aside (Kenni shadow run: a work that reviewed its merge
+        # bookkeeping aside (downstream shadow run: a work that reviewed its merge
         # of main recorded the previous work's attest commit as its base)
         promoted = True
         while promoted:
@@ -2693,7 +2693,7 @@ def _history(root: Path, head: str, tip: str = "HEAD",
 
     So a rebase or a merge of main that applies cleanly keeps the review
     (#158), and several reviewed works git merges cleanly are reviewed
-    together (Kenni: three works on one branch, each editing the feature
+    together (downstream: three works on one branch, each editing the feature
     registry). Everything else is unreviewed: later commits — also one that
     sets a file back to main's version (refutation of step B: a partial
     revert of the reviewed change), any conflict resolution, a merge that
@@ -2710,7 +2710,7 @@ def _history(root: Path, head: str, tip: str = "HEAD",
     at its own branch tip, and every train merge must be git's own merge:
     what a train merge adds is the carrier's code (`late`) or another
     passenger's (`fellow`). Any git failure is stale (fail closed), never a
-    weaker answer (Kenni #2439)."""
+    weaker answer (downstream #2439)."""
     error = History(git_error=True)
     head_id = _commit_id(root, head)
     if not head_id:

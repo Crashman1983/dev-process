@@ -243,11 +243,23 @@ def test_held_pass_through_still_goes_remote(tmp_path):
     assert r.returncode == 0 and str(rig.home) in r.stdout, r.stderr
 
 
-def test_lane_here_ignores_host(tmp_path):
-    """The recursion guard, and the escape hatch: with PROCESS_LANE_HERE the lane is local."""
+@pytest.mark.parametrize("here", ["1", "true", "yes"])
+def test_lane_here_ignores_host(tmp_path, here):
+    """The recursion guard and the explicit local override."""
     rig = Rig(tmp_path)
-    r = rig.run(*_py("import os; print(os.environ['HOME'])"), PROCESS_LANE_HERE="1")
+    r = rig.run(*_py("import os; print(os.environ['HOME'])"), PROCESS_LANE_HERE=here)
     assert r.returncode == 0 and str(rig.home) not in r.stdout and not rig.calls()
+
+
+def test_lane_here_zero_is_refused_before_running_any_command(tmp_path, monkeypatch):
+    rig = Rig(tmp_path)
+    r = rig.run("echo", "command-ran", PROCESS_LANE_HERE="0")
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "PROCESS_LANE_HERE" in r.stderr and "1, true, yes" in r.stderr
+    assert "command-ran" not in r.stdout and not rig.calls()
+
+    monkeypatch.setenv("PROCESS_LANE_HERE", "0")
+    assert _lane_mod().evidence_suffix(rig.proj) is None
 
 
 @pytest.mark.parametrize("form", ["flag", "bare", "resolved"])
@@ -412,14 +424,14 @@ def test_setup_runs_in_run_clone(tmp_path):
 
 # ------------------------------------------------------------------ deadline, cancel, abort (T5)
 
-def _hold_host_lock(rig, seconds=60):
-    """A process on the "host" holding its `full` lock."""
+def _hold_host_lock(rig, seconds=60, *, lane="full"):
+    """A process on the "host" holding the lane lock."""
     (rig.rroot / "lanes").mkdir(parents=True, exist_ok=True)
     env = {**rig.env(), "PROCESS_LANE_DIR": str(rig.rroot / "lanes"), "PROCESS_LANE_HERE": "1"}
-    proc = subprocess.Popen([sys.executable, str(PROC / "lane.py"), "run", "--lane", "full", "--label",
+    proc = subprocess.Popen([sys.executable, str(PROC / "lane.py"), "run", "--lane", lane, "--label",
                              "host holder", "--", "sleep", str(seconds)], cwd=rig.proj, env=env)
     for _ in range(200):
-        if (rig.rroot / "lanes/test-lane-full.status").exists():
+        if (rig.rroot / f"lanes/test-lane-{lane}.status").exists():
             return proc
         time.sleep(0.05)
     proc.kill()
@@ -443,13 +455,13 @@ def test_remote_busy_gives_up_locally(tmp_path):
     assert "host holder" in line
 
 
-def _hold_local_lock(rig, seconds):
-    """A local holder of `full` (this machine's queue), for `seconds`."""
+def _hold_local_lock(rig, seconds, *, lane="full"):
+    """A local holder of the lane (this machine's queue), for `seconds`."""
     env = {**rig.env(), "PROCESS_LANE_HERE": "1"}
-    proc = subprocess.Popen([sys.executable, str(PROC / "lane.py"), "run", "--lane", "full", "--label",
+    proc = subprocess.Popen([sys.executable, str(PROC / "lane.py"), "run", "--lane", lane, "--label",
                              "local holder", "--", "sleep", str(seconds)], cwd=rig.proj, env=env)
     for _ in range(200):
-        if (rig.local_lanes / "test-lane-full.status").exists():
+        if (rig.local_lanes / f"test-lane-{lane}.status").exists():
             return proc
         time.sleep(0.05)
     proc.kill()
@@ -782,6 +794,28 @@ def test_no_remote_lane_suffix_is_empty(tmp_path):
     del rig.cfg["lanes"]["full"]["host"], rig.cfg["lanes"]["full"]["remote_root"]
     rig.write_cfg()
     assert mod.evidence_suffix(rig.proj) == ""
+
+
+def test_lane_suffix_parity_under_here_values(tmp_path, monkeypatch):
+    """v2.121 G3 + A1: an invalid PROCESS_LANE_HERE certifies nothing in BOTH readers,
+    with or without a remote lane; a valid one is "" in both."""
+    sys.path.insert(0, str(PROC))
+    try:
+        spec = importlib.util.spec_from_file_location("certificate_parity_h", PROC / "certificate.py")
+        cert = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cert)
+    finally:
+        sys.path.remove(str(PROC))
+    mod = _lane_mod()
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    subprocess.run(["git", "init", "-q", str(plain)], check=True)
+    rig = Rig(tmp_path / "rig")
+    assert rig.run("true").returncode == 0
+    for root in (plain, rig.proj):
+        for value, want in (("0", None), ("false", None), ("1", ""), ("yes", "")):
+            monkeypatch.setenv("PROCESS_LANE_HERE", value)
+            assert cert.lane_suffix(root) == mod.evidence_suffix(root) == want, (root, value)
 
 
 def test_lane_suffix_parity_with_certificate(tmp_path):
