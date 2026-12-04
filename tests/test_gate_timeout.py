@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 
@@ -90,7 +91,27 @@ def test_a_gate_killed_after_a_lane_busy_marker_aborts(render, tmp_path):
     assert "FAILED gates:" not in r.stdout
 
 
-def test_a_gate_lane_wait_gives_up_before_the_runner_kills_it(render, tmp_path, monkeypatch):
+@pytest.mark.parametrize("directory", ["foreign", "project", None])
+def test_gate_counts_only_its_project_lane_busy_markers(render, tmp_path, monkeypatch, directory):
+    out = _project(render, tmp_path)
+    lanes = tmp_path / "project lanes"
+    monkeypatch.setenv("PROCESS_LANE_DIR", str(lanes))
+    named = {"foreign": tmp_path / "test lanes", "project": lanes}.get(directory)
+    scope = f" dir={quote(str(named.resolve()), safe='/')}" if named is not None else ""
+    script = _MARK_BUSY.replace("lane-busy full held", f"lane-busy full{scope} held")
+    (out / "probe.py").write_text(script, encoding="utf-8")
+    gates = _gate("probe", sys.executable, "probe.py")
+    (out / "docs/process/gates.local.json").write_text(json.dumps(gates), encoding="utf-8")
+
+    r = _run_with_timeout(out, 10)
+
+    expected_abort = directory != "foreign"
+    assert r.returncode == (75 if expected_abort else 0), r.stdout + r.stderr
+    assert ("probe aborted: lane-busy full" in r.stderr) == expected_abort
+
+
+@pytest.mark.parametrize("route", ["remote", "local", "wait"])
+def test_a_gate_lane_wait_gives_up_before_the_runner_kills_it(render, tmp_path, monkeypatch, route):
     fcntl = pytest.importorskip("fcntl")
     out = _project(render, tmp_path)
     lanes = tmp_path / "lanes"
@@ -98,12 +119,17 @@ def test_a_gate_lane_wait_gives_up_before_the_runner_kills_it(render, tmp_path, 
     monkeypatch.setenv("PROCESS_LANE_DIR", str(lanes))
     for key in ("PROCESS_LANE_HELD", "PROCESS_LANE_HERE", "PROCESS_SUITE_DEADLINE"):
         monkeypatch.delenv(key, raising=False)
-    cfg = {"lanes": {"full": {"host": "unused", "remote_root": "/srv/lane", "wait": 30}}}
+    full = {"wait": 30}
+    if route == "remote":
+        full.update(host="unused", remote_root="/srv/lane")
+    cfg = {"lanes": {"full": full}}
     (out / "docs/process/testing.local.json").write_text(json.dumps(cfg), encoding="utf-8")
     # Keep the real deadline calculation and queue, with a shorter lane reserve for the test.
-    launcher = ("import sys\nsys.path.insert(0, 'scripts/process')\n"
+    args = ["wait", "--lane", "full"] if route == "wait" else ["run", "--lane", "full", "--", "true"]
+    launcher = ("import os, sys, time\nsys.path.insert(0, 'scripts/process')\n"
                 "import lane\nlane.RESERVE_S = 0.25\n"
-                "rc = lane.main(['run', '--lane', 'full', '--', 'true'])\n"
+                f"rc = lane.main({args!r})\n"
+                "assert time.time() < float(os.environ['PROCESS_SUITE_DEADLINE'])\n"
                 "print(f'lane returned {rc}')\nraise SystemExit(rc)\n")
     (out / "queued.py").write_text(launcher, encoding="utf-8")
     gates = _gate("queued", sys.executable, "queued.py")

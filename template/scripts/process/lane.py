@@ -90,10 +90,15 @@ HELD_ENV = "PROCESS_LANE_HELD"
 DIR_ENV = "PROCESS_LANE_DIR"
 POLL_S = 2.0
 NOTE_EVERY_S = 60.0
+QUEUE_RESERVE_S = 1.0  # time to report a busy lane before the caller's suite deadline
 
 
 class LaneBusy(RuntimeError):
     """The wait budget ran out; nothing ran. `str()` names the holder."""
+
+    def __init__(self, message: str, *, wait: float | None = None):
+        super().__init__(message)
+        self.wait = wait
 
 
 def _git(root: Path | None, *args: str) -> str:
@@ -297,8 +302,9 @@ def _write_status(where: Path, lane: str, label: str, *,
 def hold(lane: str, *, wait: float | None = None, label: str = "", quiet: bool = False,
          settings: dict | None = None, local_fallback: bool = False):
     """Hold `lane` (or one free slot of a multi-slot lane) for the body: wait up to
-    `wait` seconds (the lane's own budget by default), raise LaneBusy past it — and
-    write nothing: a caller that stops then calls `give_up`. A hold of a lane this
+    `wait` seconds (the lane's own budget by default), capped by the caller's suite
+    deadline. Raise LaneBusy past it and write nothing: a caller that stops then
+    calls `give_up`. A hold of a lane this
     process tree already holds passes through. Children inherit the mark (and for
     multi-slot lanes, `PROCESS_LANE_SLOT` / `PROCESS_LANE_RESOURCE`)."""
     settings = settings or config()
@@ -337,6 +343,9 @@ def hold(lane: str, *, wait: float | None = None, label: str = "", quiet: bool =
         return
     where.mkdir(parents=True, exist_ok=True)
     mark = _mark(where, lane)
+    suite_left = _suite_left(QUEUE_RESERVE_S)
+    if suite_left is not None:
+        budget = min(budget, max(0.0, suite_left))
     deadline = time.monotonic() + budget
     last_note = time.monotonic() - NOTE_EVERY_S
     fh = None
@@ -355,7 +364,7 @@ def hold(lane: str, *, wait: float | None = None, label: str = "", quiet: bool =
                     pass
                 now = time.monotonic()
                 if now >= deadline:
-                    raise LaneBusy(describe(where, lane, settings))
+                    raise LaneBusy(describe(where, lane, settings), wait=budget)
                 if not quiet and now - last_note >= NOTE_EVERY_S:
                     print(f"… lane {describe(where, lane, settings)} — waiting, "
                           f"{int(deadline - now) // 60} min budget left", file=sys.stderr, flush=True)
@@ -381,7 +390,7 @@ def hold(lane: str, *, wait: float | None = None, label: str = "", quiet: bool =
                     break
                 now = time.monotonic()
                 if now >= deadline:
-                    raise LaneBusy(describe(where, lane, settings))
+                    raise LaneBusy(describe(where, lane, settings), wait=budget)
                 if not quiet and now - last_note >= NOTE_EVERY_S:
                     print(f"… lane {describe(where, lane, settings)} — waiting, "
                           f"{int(deadline - now) // 60} min budget left", file=sys.stderr, flush=True)
@@ -437,6 +446,7 @@ def niced(settings: dict, lane: str, argv: list[str]) -> list[str]:
 
 
 def tempfail_message(busy: LaneBusy, wait: float) -> str:
+    wait = wait if busy.wait is None else busy.wait
     return (f"✗ lane {busy} — wait budget of {int(wait) // 60} min exhausted; nothing ran.\n"
             f"  Not a gate failure: `scripts/process/lane.py status` names the holder; push again "
             f"once it is free, or let a certificate carry the evidence (`test_select.py run --certify`).")

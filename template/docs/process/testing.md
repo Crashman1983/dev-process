@@ -392,16 +392,17 @@ code. A project supplies data; the template owns the sequence:
   and local evidence. A custom remote lane running here can block
   session starts like other custom local lanes.
 
-  The gate runner creates a fresh `PROCESS_SUITE_ABORT` marker for every
+- **Lanes inside gates.** The gate runner creates a fresh `PROCESS_SUITE_ABORT` marker for every
   gate. Wrappers such as `make` must pass the variable through to
-  `lane.py`. A `lane-busy` line marks that gate aborted, even if a wrapper
+  `lane.py`. A `lane-busy` line marks the gate aborted if it names the
+  project's lane directory or omits `dir=`. This applies even if a wrapper
   maps the lane's exit 75 to 2 or the runner kills the gate after the line
   was written. The runner exits 75 when an abort is the only blocking
   result. A failed blocking gate still takes precedence.
   The runner exports `PROCESS_SUITE_DEADLINE` five seconds before its
   600-second kill time, preserving any earlier inherited deadline.
-  The remote lane's queue and run use that deadline to give up in time
-  to write the marker.
+  Local and remote lane waits use that deadline to give up in time to
+  write the marker. Remote runs also use it to cap execution time.
 
 - **Remote lanes after v2.118** (#497) — what a routed suite can rely on:
   - **Route stages, not the suite.** Put `lane.py run --lane <remote>` into

@@ -49,7 +49,7 @@ try:  # the event log's one writer; without it nothing is recorded, every verdic
     import gate_events  # noqa: E402
 except Exception:  # noqa: BLE001
     gate_events = None
-from flakes import abort_lines  # noqa: E402
+import flakes  # noqa: E402
 from gate_invoke import child_argv, hook_wiring_findings, uv_launch_failure  # noqa: E402
 from process_git import (  # noqa: E402
     SUITE_ABORT_ENV,
@@ -750,7 +750,8 @@ def _run_gate_process(argv: list[str], root: Path,
         except subprocess.TimeoutExpired as exc:
             status, payload = "timeout", exc
         finished = time.monotonic()
-        reason = next((line for line in abort_lines(marker) if line.startswith("lane-busy ")), None)
+        lines = flakes.abort_lines(marker, flakes.lane_dir(root, env))
+        reason = next((line for line in lines if line.startswith("lane-busy ")), None)
         return status, payload, started, finished, reason
 
 
