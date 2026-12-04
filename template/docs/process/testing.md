@@ -497,7 +497,9 @@ code. A project supplies data; the template owns the sequence:
     holding `objects/pack`. It warns when there are more than 16 packs eligible
     for a geometric roll or the roll would exceed 128 MiB. Run the printed
     `flock … git -C … repack -a -d --keep-unreachable --write-bitmap-index`
-    command on the host in a quiet window. Doctor reports unpaired files and
+    command on the host as the lane user who owns the remote root, in a
+    quiet window without lane runs or pushes. On Git older than 2.20, doctor
+    reports the minimum version instead. Doctor reports unpaired files and
     leftover temporary files. Keep any unpaired file and inspect it in a quiet
     window with `git index-pack` or `git fsck`. Ask before any removal.
     Never run `git gc --prune=now` or `git prune` on a host repo while runs may
