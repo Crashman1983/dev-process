@@ -2069,8 +2069,7 @@ def live_vetoes(root: Path, plan_rel: str, text: str, fork: str, tip: str, histo
     base_reports = {sha for mode, sha, path in tree_entries(root, fork)
                     if mode in REGULAR_MODES and path.endswith(".md")}
     historic = _report_history(root, fork, history_tip)
-    clearing_reports = (set(plan_reports(root, plan_rel, text, base_reports, tip))
-                        if pass_bound else None)
+    clearing_reports = set(plan_reports(root, plan_rel, text, base_reports, tip, () if pass_bound else riding))
     vetoes: list[tuple[int | None, str]] = []
     fresh_riding = [r for r in riding if _blob_id(r[1].encode("utf-8")) not in base_reports]
     riding_set = set(fresh_riding)
@@ -2090,7 +2089,7 @@ def live_vetoes(root: Path, plan_rel: str, text: str, fork: str, tip: str, histo
         blocked = [raw for raw, verdict, reason in lines
                    if not (reason and (verdict == "usable" or (verdict == "limited" and limited_ok)))]
         vetoes += [(rnd, f"`{path}` has a usability veto (`{raw.strip()}`)") for raw in blocked]
-        if (own and (clearing_reports is None or (path, body) in clearing_reports)
+        if (own and (path, body) in clearing_reports
                 and rnd is not None and lines
                 and all(verdict == "usable" and reason for _, verdict, reason in lines)
                 and carries_block(body) and not usability_problems(body, pairs)):

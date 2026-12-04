@@ -2193,10 +2193,10 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
     usability: list[str] = []
     ac_ambiguous: tuple[tuple[str, str], ...] = ()
     if not plan_review and verdict == "pass" and tier >= 2 and snapshot is not None and state in {"ok", "differs"}:
+        own_acs = crit[0] | crit[1] | held_open(plan_read) | held_open(readable(spec))
         usability, other_plans = usability_problems(
             root, rel, head, snapshot, plan_text,
-            [(f.rel, f.data.decode("utf-8", errors="replace")) for f in report_files])
-        own_acs = crit[0] | crit[1] | held_open(plan_read) | held_open(readable(spec))
+            [(f.rel, f.data.decode("utf-8", errors="replace")) for f in report_files], own_acs=own_acs)
         ac_ambiguous = tuple((n, other) for other, declared in sorted(other_plans.items())
                              for n in sorted(own_acs & declared))
     claims = _claims(report_texts) if not plan_review else {}
@@ -2260,15 +2260,17 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
 
 
 def usability_problems(root: Path, rel: str, head: str, snapshot, plan_text: str,
-                       riding: list[tuple[str, str]]) -> tuple[list[str], dict[str, set[str]]]:
+                       riding: list[tuple[str, str]], *,
+                       own_acs: set[str]) -> tuple[list[str], dict[str, set[str]]]:
     """v2.119 U (#498): the usability verdict a Tier 2+ code pass owes for its plan's judged
     screenshots — the pairs at the reviewed head, fresh against the fork point
     (`check_review.merge_base`, whatever `--base` says). The usual verdict reads reports
-    at the snapshot's `T0`; live acceptance reads the reviewed commit and its history.
+    at the snapshot's `T0`; live acceptance is bound to the reviewed commit and scans
+    for vetoes up to the snapshot's original commit tip.
     Riding reports count in both (`ui_evidence.decisive`, also used by D8). A fork point git cannot
     name, or any read that fails, is a refusal — never "no judged pair"."""
     import ui_evidence  # noqa: PLC0415 — sibling; it imports check_review lazily
-    from check_review import GitReadError, merge_base  # noqa: PLC0415
+    from check_review import GitReadError, merge_base, report_matches_work  # noqa: PLC0415
 
     try:
         dirs = [f"{ui_evidence.EVIDENCE_DIR}/{s}" for s in ui_evidence.plan_slugs(rel)]
@@ -2294,13 +2296,22 @@ def usability_problems(root: Path, rel: str, head: str, snapshot, plan_text: str
         live = ui_evidence.live_acceptance(root, rel, head, base=fork)
         texts, problems = ui_evidence.decisive(root, rel, fork, snapshot.T0 or head, riding, pairs=pairs,
                                                fresh_against=fresh_against, plan_text=plan_text,
-                                               elsewhere=elsewhere, live=live, history_tip=head)
+                                               elsewhere=elsewhere, live=live, history_tip=snapshot.old or head)
         if problems and rel in plans and ui_evidence.shared_plan_keys(rel, plans):
             problems.insert(0, ui_evidence.SHARED_REPORT_KEY)
         judged = [*pairs, *elsewhere]
+        extra_claims = False
+        if live.counts and riding:
+            slugs, issues, siblings, _ = ui_evidence._plan_keys(root, rel, plan_text, head)
         for path, text in riding:
-            if (text not in texts and _claims([readable(text)])
-                    and ui_evidence.has_unbound_shots(text, judged)):
+            claims = _claims([readable(text)])
+            if not claims:
+                continue
+            if live.counts:
+                if not report_matches_work(path, text, slugs, issues, siblings):
+                    problems.append(f"`{path}` supplies AC lines but does not belong to the attested work")
+                extra_claims |= bool(claims.keys() - own_acs)
+            if text not in texts and ui_evidence.has_unbound_shots(text, judged):
                 problems.append(f"`{path}` lends AC lines but names screens not judged at this head — "
                                 "leave it out and write the AC lines in the new report")
         # All riding reports can supply AC claims, including those outside the
@@ -2308,7 +2319,7 @@ def usability_problems(root: Path, rel: str, head: str, snapshot, plan_text: str
         other_acs = {}
         named = set().union(*(ui_evidence.foreign_named(text, pairs, elsewhere)
                               for text in [*texts, *(text for _, text in riding)])) if elsewhere else set()
-        if named:
+        if named or extra_claims:
             candidates = {p: plans[p] for p in ui_evidence.plans_naming(plans, named)}
             candidates.update(ui_evidence.plans_in_range(root, fork, head))
             for other, raw in candidates.items():

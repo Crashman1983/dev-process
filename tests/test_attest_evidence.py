@@ -2929,7 +2929,7 @@ def test_git_failure_is_refusal_not_crash(ev_mod, tmp_path):
     from types import SimpleNamespace
     mod, _out = ev_mod
     got, _ = mod.usability_problems(tmp_path, ".process-work/plans/2026-10-14-widget.md", "HEAD",
-                                 SimpleNamespace(T0=None), PLAN, [])
+                                    SimpleNamespace(T0=None), PLAN, [], own_acs=set())
     assert got and "unknown is no pass" in got[0], got
 
 
@@ -3310,9 +3310,9 @@ def test_ac_ambiguity_range_unreadable_refuses(ui_project, ev_mod, monkeypatch):
         raise check_review.GitReadError("comparison claims unavailable")
 
     monkeypatch.setattr(check_review, "issue_refs_in_range", unreadable)
-    problems, _ = mod.usability_problems(ui_project, rel, "HEAD", SimpleNamespace(T0="HEAD"),
+    problems, _ = mod.usability_problems(ui_project, rel, "HEAD", SimpleNamespace(T0="HEAD", old=None),
                                          (ui_project / rel).read_text(),
-                                         [(report, (ui_project / report).read_text())])
+                                         [(report, (ui_project / report).read_text())], own_acs={"1"})
     assert any("comparison claims unavailable" in p and "unknown is no pass" in p for p in problems), problems
 
 
@@ -3531,3 +3531,54 @@ def test_live_acceptance_stale_mixed_report_cannot_lend_ac(ui_project):  # noqa:
     result = _attest(ui_project, "--with", report, work=work)
     assert result.returncode == 1 and f"`{report}` lends AC lines" in result.stderr, result.stderr
     assert "names screens not judged at this head" in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("history", ["above-reviewed", "deleted-clearing", "replaced-clearing"])
+def test_live_acceptance_veto_survives_report_history(ui_project, history):  # noqa: F811
+    from test_ui_evidence import _block, _commit, _enable_live, _live_accept, _pair, _tier2, _write
+
+    _enable_live(ui_project)
+    files = _pair("widget")
+    rel = ".process-work/plans/2026-12-01-widget.md"
+    _tier2(ui_project, files, report=False, slug="widget",
+           **{rel: PLAN, "tests/test_widget.py": PY_T.replace("test_x", "test_widget")})
+    reviewed, _ = _live_accept(ui_project, rel=rel, files=files)
+    _commit(ui_project, "docs: veto usability", **{
+        ".process-work/reviews/widget-r1.md": "work: widget\nround: 1\nUsability: not usable — confirmed defect\n"})
+    if history != "above-reviewed":
+        clearing = ".process-work/reviews/widget-r2.md"
+        _commit(ui_project, "docs: clear usability veto", **{
+            clearing: "work: widget\nround: 2\n\n" + _block(files)})
+        if history == "deleted-clearing":
+            _git(ui_project, "rm", "-q", clearing)
+            _git(ui_project, "commit", "-qm", "docs: remove clearing report")
+        else:
+            _commit(ui_project, "docs: replace clearing report", **{clearing: "work: widget\nround: 2\n"})
+    report = ".process-work/reviews/widget-r3.md"
+    _write(ui_project, report, "work: widget\nround: 3\n\n" + AC_LINE)
+    head_arg = ("--head", reviewed) if history == "above-reviewed" else ()
+    result = _attest(ui_project, "--with", report, *head_arg, "--commit")
+    assert result.returncode == 1 and "usability veto" in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize(("header", "extra", "reason"), [
+    ("beta", "", "does not belong to the attested work"),
+    ("alpha", "AC-2: tests/test_beta.py::test_x\n", "cannot be told apart"),
+    ("alpha", "", None),
+])
+def test_live_acceptance_scopes_ac_reports_without_screens(ui_project, header, extra, reason):  # noqa: F811
+    from test_ui_evidence import _enable_live, _live_accept, _pair, _write
+
+    _enable_live(ui_project)
+    work, mixed = _mixed_ui_report(ui_project, "shared-ac")
+    (ui_project / mixed).unlink()
+    _live_accept(ui_project, rel=".process-work/plans/2026-12-01-alpha.md",
+                 files=_pair("alpha", rest="alpha-375-light"))
+    report = ".process-work/reviews/beta-r1.md" if reason else mixed
+    test = "beta" if reason else "alpha"
+    _write(ui_project, report, f"work: {header}\nround: 1\n\nAC-1: tests/test_{test}.py::test_x\n{extra}")
+    result = _attest(ui_project, "--with", report, "--commit", work=work)
+    if reason:
+        assert result.returncode == 1 and reason in result.stderr, result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
