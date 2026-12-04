@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from test_lane_host_v2118 import _in_process
 from test_lane_remote import PROC, Rig, _hold_host_lock, _hold_local_lock, _lane_mod, _wait_for
 
 
@@ -102,7 +103,7 @@ def _nested(lane, *cmd):
 
 
 def test_nested_same_lane_passes_through(tmp_path):
-    rig = Rig(tmp_path, lane={"wait": 3600, "run_timeout": 8, "artifacts": ["out"]})
+    rig = Rig(tmp_path, lane={"wait": 3600, "run_timeout": 60, "artifacts": ["out"]})
     r = _run(rig, *_nested("full", "python3", "-c",
                            "import json, os, pathlib; pathlib.Path('out').mkdir(); "
                            "pathlib.Path('out/where.json').write_text(json.dumps(os.getcwd()))"))
@@ -148,23 +149,53 @@ def test_an_unrelated_host_preflight_refusal_is_75(tmp_path):
 
 def test_run_timeout_starts_at_the_host(tmp_path):
     rig = Rig(tmp_path, lane={"run_timeout": 2})
-    holder = _hold_local_lock(rig, 4)
+    holder = _hold_local_lock(rig, 15)
     try:
-        r = _run(rig, "echo", "measured", options=_timeout(3), FAKESSH_PUSH_DELAY="4")
+        # Both caller phases outlast the host budget, with separate headroom
+        # for the host's clone, checks, command, and collection.
+        r = _run(rig, "echo", "measured", wait=60, options=_timeout(12),
+                 FAKESSH_PUSH_DELAY="14", timeout_s=65)
     finally:
         holder.kill()
         holder.wait()
     assert r.returncode == 0 and "measured" in r.stdout, r.stderr
 
 
-@pytest.mark.parametrize("timeout,status", [(10, 0), (3.5, 75)])
+@pytest.mark.parametrize("timeout,status", [(25, 0), (12, 75)])
 def test_timeout_option_sets_this_calls_budget(tmp_path, timeout, status):
     rig = Rig(tmp_path, lane={"run_timeout": 2})
-    r = _run(rig, "sh", "-c", "echo started; sleep 5", options=_timeout(timeout))
+    r = _run(rig, "sh", "-c", "echo started; sleep 15", options=_timeout(timeout), timeout_s=40)
     assert r.returncode == status, r.stderr
     assert "started" in r.stdout
     if status == 75:
         assert "deadline: command" in r.stderr
+
+
+def test_explicit_timeout_arms_watchdog_on_a_hung_link(tmp_path, monkeypatch, capsys):
+    rig = Rig(tmp_path)
+    mod, _ = _in_process(rig, monkeypatch, FAKESSH_STALL="--remote-dir")
+    monkeypatch.setattr(mod, "LINK_GRACE_S", 1.0)
+    popen = subprocess.Popen
+
+    def bounded_popen(argv, *args, **kwargs):
+        proc = popen(argv, *args, **kwargs)
+        if "--remote-dir" in argv[-1]:
+            wait = proc.wait
+
+            def bounded_wait(timeout=None):
+                try:
+                    return wait(timeout=10 if timeout is None else timeout)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    wait()
+                    raise
+
+            proc.wait = bounded_wait
+        return proc
+
+    monkeypatch.setattr(mod.subprocess, "Popen", bounded_popen)
+    assert mod.main(["run", "--lane", "full", "--timeout", "1.5", "--", "true"]) == 75
+    assert "deadline: link — no answer 1 s" in capsys.readouterr().err
 
 
 def test_fractional_timeout_counts_host_bootstrap(tmp_path):
@@ -190,17 +221,17 @@ def test_timeout_is_accepted_on_local_runs(tmp_path, lane, here):
     r = _run(rig, "echo", "local", options=(*_timeout(0.01), "--lane", lane), PROCESS_LANE_HERE=here)
     assert r.returncode == 0 and "local" in r.stdout, r.stderr
     assert rig.calls() == []
-
     assert "only applies to remote execution" in r.stderr
 
 
 @pytest.mark.parametrize("queued", [True, False])
 def test_suite_deadline_still_caps_queue_and_run(tmp_path, queued):
     rig = Rig(tmp_path)
-    holder = _hold_local_lock(rig, 20) if queued else None
+    holder = _hold_local_lock(rig, 30) if queued else None
+    budget = 8 if queued else 15
     try:
-        r = _run(rig, "sh", "-c", "echo entered; sleep 25", options=_timeout(3600),
-                 PROCESS_SUITE_DEADLINE=str(time.time() + 124))
+        r = _run(rig, "sh", "-c", "echo entered; sleep 35", options=_timeout(3600),
+                 PROCESS_SUITE_DEADLINE=str(time.time() + _lane_mod().RESERVE_S + budget))
     finally:
         if holder:
             holder.kill()
@@ -215,8 +246,8 @@ def test_suite_deadline_still_caps_queue_and_run(tmp_path, queued):
 
 def test_suite_deadline_caps_push_with_explicit_timeout(tmp_path):
     rig = Rig(tmp_path)
-    r = _run(rig, "true", wait=0, options=_timeout(3600), FAKESSH_PUSH_DELAY="20",
-             PROCESS_SUITE_DEADLINE=str(time.time() + 123))
+    r = _run(rig, "true", wait=0, options=_timeout(3600), FAKESSH_PUSH_DELAY="30",
+             PROCESS_SUITE_DEADLINE=str(time.time() + _lane_mod().RESERVE_S + 10))
     assert r.returncode == 75 and "deadline: push" in r.stderr, r.stderr
     assert not any("--remote-dir" in call["command"] for call in rig.calls())
 
