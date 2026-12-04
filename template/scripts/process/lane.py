@@ -506,11 +506,22 @@ MAINTAIN_DEADLINE_MARGIN_S = 30.0       # the repack ends this far before the ru
 GEOMETRIC_GIT = (2, 32)                 # `repack --geometric` exists since git 2.32
 
 
+def _lane_here() -> bool:
+    value = os.environ.get(HERE_ENV)
+    if not value:
+        return False
+    if value in ("1", "true", "yes"):
+        return True
+    raise testing_config.ConfigError(f"{HERE_ENV}={value!r} is invalid; use 1, true, yes or unset it")
+
+
 def remote_spec(settings: dict, lane: str) -> dict | None:
     """The lane's spec when `lane.py run` on it goes to a host; None for a local lane and
     on the host itself (`PROCESS_LANE_HERE`, the recursion guard)."""
+    if _lane_here():
+        return None
     spec = settings["lanes"].get(lane) or {}
-    return spec if spec.get("host") and not os.environ.get(HERE_ENV) else None
+    return spec if spec.get("host") else None
 
 
 def profile(spec: dict) -> str:
@@ -568,9 +579,9 @@ def evidence_suffix(root: Path) -> str | None:
     `<lane>@<host>:<fp>` joined by spaces; None when a remote lane's fingerprint is
     unknown (no cache, or one of another host, root or profile) — nothing is reused or
     written then. `certificate.lane_suffix` must return the identical string (plan A1)."""
-    if os.environ.get(HERE_ENV):
-        return ""
     try:
+        if _lane_here():
+            return ""
         cfg = testing_config.load(root)
     except testing_config.ConfigError:
         return None
@@ -2933,6 +2944,11 @@ def cmd_run(args, settings: dict) -> int:
     if not cmd:
         print("lane: nothing to run (give the command after --)", file=sys.stderr)
         return 2
+    try:
+        spec = remote_spec(settings, args.lane)
+    except testing_config.ConfigError as exc:
+        print(f"lane: {exc}", file=sys.stderr)
+        return 2
     wait = settings["lanes"][args.lane]["wait"] if args.wait is None else args.wait
     if getattr(args, "remote_dir", None):
         return _here_remote(args, settings, cmd)
@@ -2942,7 +2958,6 @@ def cmd_run(args, settings: dict) -> int:
         print(f"lane: {args.lane} is a remote lane, and this command already runs on remote lane "
               f"{remote_run} — route the recipe through one lane", file=sys.stderr)
         return 2
-    spec = remote_spec(settings, args.lane)
     out_root = None
     if args.out:
         out_root = _root()
@@ -2953,7 +2968,7 @@ def cmd_run(args, settings: dict) -> int:
         if problem:
             print(f"lane: {problem}", file=sys.stderr)
             return 2
-    local_fallback = bool(host and os.environ.get(HERE_ENV) and not remote_run)
+    local_fallback = bool(host and spec is None and not remote_run)
     if local_fallback:
         print(f"lane: {HERE_ENV}=1 — remote lane {args.lane} ({host}) runs here, on this host's CPU; "
               "evidence is keyed as local", file=sys.stderr, flush=True)

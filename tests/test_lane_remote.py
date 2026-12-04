@@ -243,11 +243,23 @@ def test_held_pass_through_still_goes_remote(tmp_path):
     assert r.returncode == 0 and str(rig.home) in r.stdout, r.stderr
 
 
-def test_lane_here_ignores_host(tmp_path):
-    """The recursion guard, and the escape hatch: with PROCESS_LANE_HERE the lane is local."""
+@pytest.mark.parametrize("here", ["1", "true", "yes"])
+def test_lane_here_ignores_host(tmp_path, here):
+    """The recursion guard and the explicit local override."""
     rig = Rig(tmp_path)
-    r = rig.run(*_py("import os; print(os.environ['HOME'])"), PROCESS_LANE_HERE="1")
+    r = rig.run(*_py("import os; print(os.environ['HOME'])"), PROCESS_LANE_HERE=here)
     assert r.returncode == 0 and str(rig.home) not in r.stdout and not rig.calls()
+
+
+def test_lane_here_zero_is_refused_before_running_any_command(tmp_path, monkeypatch):
+    rig = Rig(tmp_path)
+    r = rig.run("echo", "command-ran", PROCESS_LANE_HERE="0")
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "PROCESS_LANE_HERE" in r.stderr and "1, true, yes" in r.stderr
+    assert "command-ran" not in r.stdout and not rig.calls()
+
+    monkeypatch.setenv("PROCESS_LANE_HERE", "0")
+    assert _lane_mod().evidence_suffix(rig.proj) is None
 
 
 @pytest.mark.parametrize("form", ["flag", "bare", "resolved"])
