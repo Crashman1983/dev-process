@@ -213,7 +213,8 @@ def _format_holder(h: dict) -> str:
     started = float(h.get("started") or 0)
     mins = int((time.time() - started) // 60) if started else 0
     since = _dt.datetime.fromtimestamp(started).strftime("%H:%M") if started else "?"
-    return (f"held by pid {h.get('pid') or '?'} — {h.get('label') or 'unlabelled'} "
+    mode = " [local fallback]" if h.get("local_fallback") else ""
+    return (f"held by pid {h.get('pid') or '?'}{mode} — {h.get('label') or 'unlabelled'} "
             f"({h.get('branch') or h.get('cwd') or '?'}) since {since} ({mins} min)")
 
 
@@ -228,6 +229,7 @@ def describe(where: Path, lane: str, settings: dict | None = None) -> str:
         return f"{lane}: {_format_holder(h)}"
     parts: list[str] = []
     busy = 0
+    local_fallback = False
     for i in range(slots):
         h = holder(where, lane, slot=i)
         tag = f"slot {i}" + (f" ({resources[i]})" if resources and i < len(resources) else "")
@@ -235,10 +237,12 @@ def describe(where: Path, lane: str, settings: dict | None = None) -> str:
             parts.append(f"{tag}: free")
         else:
             busy += 1
+            local_fallback |= bool(h.get("local_fallback"))
             parts.append(f"{tag}: {_format_holder(h)}")
     if busy == 0:
         return f"{lane}: free ({slots} slots)"
-    return f"{lane}: {busy}/{slots} slots busy — " + "; ".join(parts)
+    mode = " [local fallback]" if local_fallback else ""
+    return f"{lane}: {busy}/{slots} slots busy{mode} — " + "; ".join(parts)
 
 
 def _held_marks() -> list[str]:
@@ -276,7 +280,7 @@ def give_up(lane: str, holder: str, *, settings: dict | None = None,
 
 
 def _write_status(where: Path, lane: str, label: str, *,
-                  slot: int | None = None, resource: str | None = None) -> None:
+                  slot: int | None = None, resource: str | None = None, local_fallback: bool = False) -> None:
     _lock, status = _slot_paths(where, lane, slot)
     record: dict = {"lane": lane, "label": label, "pid": os.getpid(), "started": time.time(),
                     "cwd": os.getcwd(), "branch": _git(None, "rev-parse", "--abbrev-ref", "HEAD")}
@@ -284,12 +288,14 @@ def _write_status(where: Path, lane: str, label: str, *,
         record["slot"] = slot
     if resource is not None:
         record["resource"] = resource
+    if local_fallback:
+        record["local_fallback"] = True
     process_git.atomic_write_json(status, record, indent=None, trailing_newline=False)
 
 
 @contextlib.contextmanager
 def hold(lane: str, *, wait: float | None = None, label: str = "", quiet: bool = False,
-         settings: dict | None = None):
+         settings: dict | None = None, local_fallback: bool = False):
     """Hold `lane` (or one free slot of a multi-slot lane) for the body: wait up to
     `wait` seconds (the lane's own budget by default), raise LaneBusy past it — and
     write nothing: a caller that stops then calls `give_up`. A hold of a lane this
@@ -385,7 +391,8 @@ def hold(lane: str, *, wait: float | None = None, label: str = "", quiet: bool =
         chosen_resource = (resources[chosen_slot]
                            if (resources is not None and chosen_slot is not None and chosen_slot < len(resources))
                            else None)
-        _write_status(where, lane, label or "lane hold", slot=chosen_slot, resource=chosen_resource)
+        _write_status(where, lane, label or "lane hold", slot=chosen_slot, resource=chosen_resource,
+                      local_fallback=local_fallback)
         previous = os.environ.get(HELD_ENV)
         prev_slot = os.environ.get(SLOT_ENV)
         prev_res = os.environ.get(RESOURCE_ENV)
@@ -2936,9 +2943,6 @@ def cmd_run(args, settings: dict) -> int:
               f"{remote_run} — route the recipe through one lane", file=sys.stderr)
         return 2
     spec = remote_spec(settings, args.lane)
-    if host and os.environ.get(HERE_ENV) and not remote_run:
-        print(f"lane: {HERE_ENV}=1 — remote lane {args.lane} ({host}) runs here, on this host's CPU; "
-              "evidence is keyed as local", file=sys.stderr, flush=True)
     out_root = None
     if args.out:
         out_root = _root()
@@ -2949,6 +2953,12 @@ def cmd_run(args, settings: dict) -> int:
         if problem:
             print(f"lane: {problem}", file=sys.stderr)
             return 2
+    local_fallback = bool(host and os.environ.get(HERE_ENV) and not remote_run)
+    if local_fallback:
+        print(f"lane: {HERE_ENV}=1 — remote lane {args.lane} ({host}) runs here, on this host's CPU; "
+              "evidence is keyed as local", file=sys.stderr, flush=True)
+    if spec is None and args.timeout is not None:
+        print("lane: --timeout only applies to remote execution", file=sys.stderr)
     run_deadline = None
     if spec is not None:
         if testing_config.suite_deadline_malformed(os.environ):
@@ -2978,7 +2988,8 @@ def cmd_run(args, settings: dict) -> int:
                     proc.send_signal(signum)
 
     try:
-        with hold(args.lane, wait=wait, label=args.label or " ".join(cmd)[:80], settings=settings):
+        with hold(args.lane, wait=wait, label=args.label or " ".join(cmd)[:80], settings=settings,
+                  local_fallback=local_fallback):
             out = _out_clear(out_root, args.out) if out_root is not None else None
             if spec is not None:
                 # remote even under a pass-through hold: the host's lock is the heavy run's queue

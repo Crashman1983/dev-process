@@ -73,10 +73,11 @@ a stop; an empty branch marks an issue the train merged). `stop` acts only on wh
 recorded process is the recorded one (pid + start time; never pid 0), and
 refuses while the worktree has uncommitted or untracked work unless
 `--force` — a plan not committed dies with the process. `max_workers`
-caps live children on this host; a held full or scoped lane blocks no
-start (a session's own test runs queue on the lane, the session does
-not), an unknown held lane blocks every phase, and a remote phase sees
-neither cap nor lane. A
+caps live children on this host. A held full, scoped or remote-host lane
+allows session starts, and each session's tests queue on the lane. An
+unknown held lane blocks every phase, including a custom remote lane
+using local fallback. A remote phase skips the host's session and lane
+limits. A
 local start also refuses while the filesystem holding the worktrees has
 less than 2 GiB free (`PROCESS_DISK_FLOOR_GB`) and names `tidy.py
 --apply`: each worktree carries its own venv/node_modules (downstream:
@@ -3252,12 +3253,23 @@ def last_output(rec: dict, lines: int = 1) -> tuple[str, int | None]:
 _LANE_HELD = re.compile(r"^(\S+): held by", re.MULTILINE)
 
 
-def held_lanes(root: Path) -> set[str]:
-    """Names of the lanes `lane.py status` reports as held (one line per lane;
-    `testing_config.lane_status` owns where they come from)."""
+_LANE_LOCAL_FALLBACK = re.compile(
+    r"^(\S+): (?:held by pid (?:\d+|\?)|\d+/\d+ slots busy) \[local fallback\] — ", re.MULTILINE,
+)
+
+
+def _lane_holds(root: Path) -> tuple[set[str], set[str]]:
+    """Read held lanes and local fallback holds from the same status snapshot."""
     import testing_config  # noqa: PLC0415
 
-    return set(_LANE_HELD.findall("\n".join(testing_config.lane_status(root, env=git_environment()))))
+    status = "\n".join(testing_config.lane_status(root, env=git_environment()))
+    local_fallback = set(_LANE_LOCAL_FALLBACK.findall(status))
+    return set(_LANE_HELD.findall(status)) | local_fallback, local_fallback
+
+
+def held_lanes(root: Path) -> set[str]:
+    """Names of the lanes `lane.py status` reports as held."""
+    return _lane_holds(root)[0]
 
 
 # lanes whose holder is a test run: no session start waits on them — a
@@ -3661,8 +3673,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if not remote and len(busy) >= cap:
         print(f"dispatch: {len(busy)} live sessions, policy max_workers={cap} — not starting", file=sys.stderr)
         return 3
-    held = set() if remote else held_lanes(root)
-    remote_test_lanes = frozenset() if remote else remote_lanes(root)
+    held, local_fallback = (set(), set()) if remote else _lane_holds(root)
+    remote_test_lanes = frozenset() if remote else remote_lanes(root) - local_fallback
     refusal = lane_verdict(held, phase, remote_test_lanes)
     if refusal:
         print(f"dispatch: lane rule refused — {refusal}", file=sys.stderr)

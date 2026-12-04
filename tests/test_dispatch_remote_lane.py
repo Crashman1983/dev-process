@@ -1,12 +1,14 @@
 """Remote test lanes and the session-start rule."""
+import ast
 import json
+import os
 import subprocess
 import sys
 
 import pytest
 
 from test_dispatch import _dispatch, _fake_command, _fake_lane, _load_dispatch, _repo
-from test_lane_remote import _wait_for
+from test_lane_remote import PROC, _wait_for
 
 
 @pytest.mark.parametrize("phase", ["plan", "execute", "review", "brainstorm"])
@@ -104,3 +106,32 @@ def test_a_project_lane_script_lane_not_in_config_refuses(render, tmp_path):
     _fake_lane(out, "custom: held by pid 123 — a project lock")
     r = _start(out, dry=True)
     assert r.returncode == 3 and "lane rule refused" in r.stderr and "custom" in r.stderr
+
+
+
+def test_lane_policy_module_docstring_names_remote_holds():
+    doc = ast.get_docstring(ast.parse((PROC / "dispatch.py").read_text()))
+    assert "remote-host lane" in doc
+    assert "local fallback" in doc
+
+
+@pytest.mark.parametrize("slots", [1, 2])
+def test_here_holder_of_custom_remote_lane_refuses_start(render, tmp_path, monkeypatch, slots):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    _fake_command(out, "sleep 30\n")
+    lanes = tmp_path / "locks"
+    _config(out, {"vm": {"host": "vm", "remote_root": "/srv/lane", "slots": slots}})
+    monkeypatch.setenv("PROCESS_LANE_DIR", str(lanes))
+    child = subprocess.Popen(
+        [sys.executable, "scripts/process/lane.py", "run", "--lane", "vm", "--", "sleep", "60"],
+        cwd=out, env={**os.environ, "PROCESS_LANE_HERE": "1"},
+    )
+    status = lanes / ("test-lane-vm.status" if slots == 1 else "test-lane-vm-slot-0.status")
+    try:
+        assert _wait_for(status.exists)
+        r = _start(out, dry=True)
+        assert r.returncode == 3 and "lane rule refused" in r.stderr and "vm" in r.stderr
+    finally:
+        child.terminate()
+        child.wait(timeout=10)

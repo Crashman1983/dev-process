@@ -387,7 +387,8 @@ code. A project supplies data; the template owns the sequence:
   hold. A nested call to another remote lane exits 2. A held remote lane
   allows session starts, and an explicit
   `PROCESS_LANE_HERE=1` prints a notice that the run uses the caller's CPU
-  and local evidence.
+  and local evidence. A custom remote lane running here can block
+  session starts like other custom local lanes.
 
   Project gates that call a wrapper such as `make`, which can map a lane
   refusal to exit 2, should create their own marker file before running the
@@ -408,9 +409,10 @@ code. A project supplies data; the template owns the sequence:
     malformed `PROCESS_SUITE_DEADLINE`). 75 for everything that is no
     measurement, `deadline: <phase>` among them.
   - **Deadline.** Pass `--timeout SECONDS` for a per-run budget that
-    starts at the first line of the remote SSH script. The lane's
-    `run_timeout` still applies from before the caller queues when the
-    option is omitted. With either budget, the caller's absolute
+    starts at the first line of the remote SSH script. Local and HERE
+    commands accept `--timeout` and print a notice that it applies only to
+    remote execution. The lane's `run_timeout` applies from before the
+    caller queues when the option is omitted. With either budget, the caller's absolute
     `PROCESS_SUITE_DEADLINE` minus 120 s can end the run sooner. With
     `--timeout`, the local queue and push spend only the suite deadline and
     their usual wait/transport budgets. When the run deadline expires the

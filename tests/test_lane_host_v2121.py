@@ -191,6 +191,8 @@ def test_timeout_is_accepted_on_local_runs(tmp_path, lane, here):
     assert r.returncode == 0 and "local" in r.stdout, r.stderr
     assert rig.calls() == []
 
+    assert "only applies to remote execution" in r.stderr
+
 
 @pytest.mark.parametrize("queued", [True, False])
 def test_suite_deadline_still_caps_queue_and_run(tmp_path, queued):
@@ -255,6 +257,14 @@ def test_here_prints_one_notice(tmp_path):
     assert r.stderr.count(_NOTICE) == 1
     assert "evidence is keyed as local" in r.stderr
     assert rig.calls() == []
+
+
+def test_invalid_here_output_does_not_announce_a_run(tmp_path):
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    r = _run(rig, "echo", "not-reached", options=("--out", "undeclared"), PROCESS_LANE_HERE="1")
+    assert r.returncode == 2 and "--out" in r.stderr, r.stderr
+    assert _NOTICE not in r.stderr
+    assert "not-reached" not in r.stdout and rig.calls() == []
 
 
 @pytest.mark.parametrize("old_cache", [False, True])
