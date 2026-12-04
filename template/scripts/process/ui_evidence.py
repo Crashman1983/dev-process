@@ -409,9 +409,10 @@ def _must(out: bytes | None, what: str) -> bytes:
     return out
 
 
-def tree_entries(root: Path, tree: str, prefix: str | None = EVIDENCE_DIR) -> list[tuple[str, str, str]]:
-    """[(mode, sha, path)] of the blobs under `prefix` at `tree` (the whole tree for None)."""
-    args = ["ls-tree", "-r", "-z", "--full-tree", tree]
+def tree_entries(root: Path, tree: str, prefix: str | None = EVIDENCE_DIR, *,
+                 recursive: bool = True) -> list[tuple[str, str, str]]:
+    """[(mode, sha, path)] under `prefix` at `tree`. A nonrecursive read can return tree entries."""
+    args = ["ls-tree", *(["-r"] if recursive else []), "-z", "--full-tree", tree]
     if prefix:
         args += ["--", prefix]
     out = _must(_git(root, *args), f"git ls-tree {tree}")
@@ -1077,6 +1078,7 @@ def _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matc
         owing.append((rel, text, max(tier, _plan_tier(text))))
     commits = _Commits(root, frm, to, set(ui), train=label.startswith("train merge"))
     claimed: set[str] = set()
+    plans = None
     for rel, raw, tier in owing:
         dirs = [f"{EVIDENCE_DIR}/{s}" for s in plan_slugs(rel)]
         claimed |= set(dirs)
@@ -1092,7 +1094,22 @@ def _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matc
         if not pairs:
             continue
         if tier >= 2:
-            _texts, problems = decisive(root, rel, frm, to, pairs=pairs, fresh_against=base_blobs, plan_text=raw)
+            if plans is None:
+                try:
+                    plans = regular_plans(root, to, fork=frm)
+                except GitFailed:
+                    plans = {}  # keep the own-pair verdict and refuse foreign lines
+            scoped = plans
+            if rel not in plans and check_review.record_kind(rel) == "plan-archive":
+                try:
+                    scoped = regular_plans(root, to, fork=frm, own_rel=rel)
+                except GitFailed:
+                    scoped = {}
+            elsewhere = foreign_pairs(root, to, dirs, base_blobs, void, tip_entries, own_rel=rel, plans=scoped)
+            _texts, problems = decisive(root, rel, frm, to, pairs=pairs, fresh_against=base_blobs,
+                                        plan_text=raw, elsewhere=elsewhere)
+            if problems and rel in scoped and shared_plan_keys(rel, scoped):
+                problems.insert(0, SHARED_REPORT_KEY)
             out += [f"D8 ({label}): `{rel}` — usability verdict: {p}" for p in problems[:6]]
         else:
             out += [f"D8 ({label}): `{rel}` (tier {tier}) — {p}" for p in commits.verdict_problems(pairs)]
@@ -1367,6 +1384,93 @@ def judged_pairs(root: Path, tree: str, dirs: list[str] | None, base_blobs: set[
     return out
 
 
+MANUAL_REVIEW = "review manually with `--work <full stem>`"
+SHARED_REPORT_KEY = f"several plans share a report key — {MANUAL_REVIEW}"
+
+
+def regular_plans(root: Path, tree: str, *, fork: str | None = None,
+                  own_rel: str | None = None) -> dict[str, str]:
+    """Regular active and Spec Kit plans, changed archives, and the selected plan.
+
+    With no resolvable fork, keep every archive so uncertainty cannot relax the gate.
+    Compare committed entries at the same path so new, moved and mode-changed archives
+    count, and a failed git read cannot look like an empty diff.
+    """
+    import check_review
+
+    if fork is None:
+        try:
+            fork = check_review.merge_base(root, tree)
+        except check_review.GitReadError:
+            fork = None
+    inherited = {entry for entry in tree_entries(root, fork, check_review.PLANS_ACTIVE)
+                 if check_review.record_kind(entry[2]) == "plan-archive"} if fork else set()
+    entries = [entry for home in (check_review.PLANS_ACTIVE, check_review.SPECS_DIR)
+               for entry in tree_entries(root, tree, home)
+               if entry[0] in REGULAR_MODES and not Path(entry[2]).name.startswith(check_review.DESIGN_DOC_PREFIX)
+               and check_review.record_kind(entry[2]) in (*check_review.PLAN_KINDS, "plan-archive")
+               and (entry not in inherited or entry[2] == own_rel)]
+    texts = blobs(root, [sha for _, sha, _ in entries], strict=True)
+    if any(sha not in texts for _, sha, _ in entries):
+        raise GitFailed(f"the plan blobs at {tree}")
+    return {rel: texts[sha].decode("utf-8", "replace") for _, sha, rel in entries}
+
+
+def shared_plan_keys(rel: str, plans: dict[str, str]) -> list[str]:
+    """Other plans whose work ids or report keys overlap this plan at the same tree."""
+    import check_review as review
+
+    def keys(path: str, text: str) -> set:
+        ids = review._plan_work_ids(review.plan_stem(path), review._unfenced(text), include_dedated=True)
+        slugs, issues = review.plan_report_keys(path, text)
+        return {review.work_key(i) for i in ids} | set(slugs) | set(issues)
+
+    own = keys(rel, plans[rel])
+    return [path for path, text in plans.items() if path != rel and own & keys(path, text)]
+
+
+def foreign_pairs(root: Path, tree: str, own_dirs: list[str], base_blobs: set[str], void: set[str],
+                  entries: list[tuple[str, str, str]], *, own_rel: str | None = None,
+                  plans: dict[str, str] | None = None) -> list[Pair]:
+    """Judged pairs of other plans, when the own plan has unshared report keys."""
+    try:
+        plans = regular_plans(root, tree, own_rel=own_rel) if plans is None else plans
+    except GitFailed:
+        return []
+    dirs = {rel: {f"{EVIDENCE_DIR}/{slug}" for slug in plan_slugs(rel)} for rel in plans}
+    if own_rel is None:
+        owners = [rel for rel, prefixes in dirs.items() if prefixes == set(own_dirs)]
+        own_rel = owners[0] if len(owners) == 1 else None
+    if own_rel not in plans or shared_plan_keys(own_rel, plans):
+        return []
+    foreign = set().union(*(prefixes for rel, prefixes in dirs.items() if rel != own_rel))
+    return judged_pairs(root, tree, sorted(foreign - set(own_dirs)), base_blobs, void, entries)
+
+
+def _foreign_hits(pairs, rest: str, ident: str) -> list[Pair]:
+    return [p for p in pairs if p.rest == rest and p.after_blob.startswith(ident)]
+
+
+def has_unbound_shots(text: str, pairs: list[Pair]) -> bool:
+    """Whether a SCREEN or DELTA reference lacks a judged pair at this head."""
+    for _, line in _block_lines(text):
+        if m := _SHOT.match(line):
+            if not _foreign_hits(pairs, m.group("rest").strip(), m.group("id").lower()):
+                return True
+    return False
+
+
+def foreign_named(text: str, pairs: list[Pair], elsewhere) -> set[str]:
+    """Directories named by accepted foreign lines, after matching own pairs first."""
+    named: set[str] = set()
+    for _, line in _block_lines(text):
+        if m := _SHOT.match(line):
+            rest, ident = m.group("rest").strip(), m.group("id").lower()
+            if not _foreign_hits(pairs, rest, ident):
+                named.update(p.dir for p in _foreign_hits(elsewhere, rest, ident))
+    return named
+
+
 def _expected(pairs: list[Pair]) -> list[tuple[str, str]]:
     """The judged keys `(rest, after_blob)`, once each (a pair in the slug and the stem
     directory is one screen)."""
@@ -1404,7 +1508,8 @@ def report_ids(text: str) -> list[str]:
     return [m.group("id").lower() for _i, line in _block_lines(text) if (m := _SHOT.match(line))]
 
 
-def usability_problems(text: str, pairs: list[Pair], *, limited_ok: bool = False) -> list[str]:
+def usability_problems(text: str, pairs: list[Pair], *, limited_ok: bool = False,
+                       elsewhere=()) -> list[str]:
     """Why one report's judging block does not stand for `pairs` ([] when it does): the
     six `UX` keys once each with a reason, a SCREEN line above a DELTA line for each judged
     `(rest, AFTER blob)` and none for another, exactly one `Usability:` line that agrees
@@ -1440,6 +1545,13 @@ def usability_problems(text: str, pairs: list[Pair], *, limited_ok: bool = False
             kind, rest, ident = m.group("kind").upper(), m.group("rest").strip(), m.group("id").lower()
             hit = [k for k in expected if k[0] == rest and k[1].startswith(ident)]
             if not hit:
+                if _foreign_hits(elsewhere, rest, ident):
+                    continue
+                old = next((p for p in elsewhere if p.rest == rest), None)
+                if old:
+                    out.append(f"`{kind} {rest} @{ident}:` names `{old.dir}`'s screen at an older render — "
+                               "another work re-rendered since this report: a new review round")
+                    continue
                 out.append(f"`{kind} {rest} @{ident}:` names no judged pair — the AFTER at the tip "
                            f"is another image, or the pair is not judged here")
                 continue
@@ -1605,7 +1717,8 @@ def steward_paths(root: Path, plan_rel: str, frm: str, tip: str) -> list[tuple[s
 
 
 def decisive(root: Path, plan_rel: str, fork: str, tip: str, extra=(), *, pairs: list[Pair],
-             fresh_against: set[str] | None = None, plan_text: str | None = None) -> tuple[list[str], list[str]]:
+             fresh_against: set[str] | None = None, plan_text: str | None = None,
+             elsewhere=()) -> tuple[list[str], list[str]]:
     """(the deciding reports' texts, problems) of a plan with judged `pairs` — the one owner
     for attest and the D8 arm. The plan's reports at `tip` new against `fork` (`plan_reports`,
     plus `extra`) each carry one positive `round:`; the highest round decides. Within it a
@@ -1656,7 +1769,7 @@ def decisive(root: Path, plan_rel: str, fork: str, tip: str, extra=(), *, pairs:
     limited_ok = any(steward_line_ok(ln, pairs, ids) for ln in lines)
     verdicts = set()
     for rel, body in live:
-        problems += [f"`{rel}`: {p}" for p in usability_problems(body, pairs, limited_ok=limited_ok)]
+        problems += [f"`{rel}`: {p}" for p in usability_problems(body, pairs, limited_ok=limited_ok, elsewhere=elsewhere)]
         verdicts.add(report_verdict(body))
     if len(verdicts) > 1:
         problems.append(f"the reports of round {top} disagree on the verdict "

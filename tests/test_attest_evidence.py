@@ -2928,6 +2928,325 @@ def test_fix_round_records_unaffected(ev_mod, repo):
 def test_git_failure_is_refusal_not_crash(ev_mod, tmp_path):
     from types import SimpleNamespace
     mod, _out = ev_mod
-    got = mod.usability_problems(tmp_path, ".process-work/plans/2026-10-14-widget.md", "HEAD",
+    got, _ = mod.usability_problems(tmp_path, ".process-work/plans/2026-10-14-widget.md", "HEAD",
                                  SimpleNamespace(T0=None), PLAN, [])
     assert got and "unknown is no pass" in got[0], got
+
+
+@pytest.mark.parametrize("change", ["none", "record", "content"])
+def test_slug_selects_archived_plan_before_snapshot_checks(ev_mod, repo, change):
+    mod, _ = ev_mod
+    rel = ".process-work/plans/archive/2026-10-15-beta.md"
+    _fix(repo, rel, PLAN)
+    head = _git(repo, "rev-parse", "HEAD")
+    record = "\nREFUTE work=beta round=1: survives: checked both branches\n"
+    if change != "none":
+        (repo / rel).write_text(PLAN + (record if change == "record" else "\nNew requirement.\n"))
+    snap = mod.snapshot(repo, repo, [repo / rel] if change != "none" else [], None, head)
+    state, selected, _, appended = mod._plan(repo, {mod.work_key("7"), "beta"}, head, snap, work="beta")
+    assert selected == rel
+    assert state == ("differs" if change == "content" else "ok")
+    if change == "record":
+        assert appended == record
+    assert mod.work_plan(repo, "beta", head) == ("ok", rel)
+    assert mod.work_plan(repo, "7", head) == ("ok", ".process-work/plans/2026-10-14-widget.md")
+
+
+def test_numeric_work_keeps_issue_rule(ev_mod, repo):
+    mod, _ = ev_mod
+    _fix(repo, ".process-work/plans/archive/7.md", PLAN)
+    assert mod.work_plan(repo, "7", "HEAD") == ("ok", ".process-work/plans/2026-10-14-widget.md")
+
+
+def test_work_plan_unreadable_tree(ev_mod, repo):
+    mod, _ = ev_mod
+    plans = repo / ".process-work/plans"
+    plans.rename(repo / "elsewhere")
+    plans.symlink_to("../elsewhere")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: symlink plan home")
+    assert mod.work_plan(repo, "widget", "HEAD") == ("unreadable", "")
+
+
+def _mixed_ui_report(project, scenario, *, beta_rest="beta-375-light"):
+    from test_ui_evidence import UI_BLOCK, _block, _commit, _pair, _write, img
+
+    same_issue = scenario == "shared-issue"
+    same_slug = scenario == "same-slug"
+    slug = "alpha" if same_slug else ("design-beta" if scenario == "design-doc" else "beta")
+    stem = slug if scenario == "design-doc" else f"2026-12-02-{slug}"
+    alpha = _pair("2026-12-01-alpha" if same_slug else "alpha", rest="alpha-375-light")
+    beta = _pair(stem if same_slug else slug, rest=beta_rest, after=img(block=(1, 1, 6, (0, 0, 255, 255))))
+    fields = {"app/ui/button.tsx": "new\n", **alpha, **beta, "tests/test_alpha.py": PY_T,
+              "tests/test_beta.py": PY_T, "tests/test_gamma.py": PY_T}
+    for name, issue, ac in (("2026-12-01-alpha", 7, 1), (stem, 7 if same_issue else 8, 2)):
+        fields[f".process-work/plans/{name}.md"] = (
+            f"# Plan\n\ntier: 2\nissue: #{issue}\n\n- AC-{ac}: When opened, this view shall answer.\n\n{UI_BLOCK}")
+    beta_rel = f".process-work/plans/{stem}.md"
+    if scenario in {"symlink", "planless"}:
+        fields.pop(beta_rel)
+    if scenario == "symlink":
+        (project / beta_rel).symlink_to("2026-12-01-alpha.md")
+    if scenario in {"shared-ac", "held-open", "narrow"}:
+        fields[beta_rel] += "\n- AC-1: When opened, beta shall respond.\n"
+    if scenario == "held-open":
+        fields[beta_rel] += "\nDoD-deviation: open AC-1 — the rest follows\n"
+    if scenario == "third-plan":
+        fields[".process-work/plans/2026-12-03-gamma.md"] = (
+            "# Plan\n\ntier: 2\nissue: #9\n\n- AC-1: When opened, gamma shall respond.\n")
+    _git(project, "branch", "-m", "7-beta" if same_issue else "7-feature")
+    _commit(project, "feat: two UI works", **fields)
+
+    work = "7" if same_issue else ("2026-12-01-alpha" if same_slug else "alpha")
+    ac1 = {"shared-issue": "unproven", "third-plan": "tests/test_gamma.py::test_x",
+           "shared-ac": "tests/test_beta.py::test_x", "held-open": "tests/test_beta.py::test_x"
+           }.get(scenario, "tests/test_alpha.py::test_x")
+    files = alpha if scenario == "narrow" else {**alpha, **beta}
+    report = f".process-work/reviews/{work}-r1.md"
+    _write(project, report, f"review: {work}\nwork: {work}\nround: 1\n\nAC-1: {ac1}\n"
+           f"AC-2: tests/test_beta.py::test_x\n\n{_block(files)}\n")
+    return work, report
+
+
+# Reuse the UI-enabled repository and its real D8 gate.
+from test_ui_evidence import project as ui_project  # noqa: E402, F401
+
+
+@pytest.mark.parametrize("scenario", ["distinct", "narrow", "shared-ac", "third-plan", "held-open",
+                                      "shared-issue", "same-slug", "symlink", "planless", "design-doc"])
+def test_old_mixed_report(ui_project, scenario):  # noqa: F811
+    from test_ui_evidence import _review_gate
+
+    project = ui_project
+
+    work, report = _mixed_ui_report(project, scenario)
+    head = _git(project, "rev-parse", "HEAD")
+    r = _attest(project, "--with", report, "--commit", work=work)
+    if scenario in {"distinct", "narrow"}:
+        assert r.returncode == 0, r.stderr
+        # The migration check reads the committed journal addition, bound to this review head.
+        patch = _git(project, "show", "HEAD", "--format=", "--", ".process-work/journal")
+        assert any(line.startswith(f"+REVIEW work={work} ") and f" head={head} " in line
+                   and " verdict=pass" in line for line in patch.splitlines()), patch
+        gate = _review_gate(project, merge=True)
+        assert not any("D8" in line and "alpha.md" in line for line in gate.stdout.splitlines()), gate.stdout
+    elif scenario in {"shared-issue", "same-slug"}:
+        assert r.returncode != 0 and "--work <full stem>" in r.stderr, r.stderr
+        assert _git(project, "rev-parse", "HEAD") == head
+        if scenario == "shared-issue":
+            _git(project, "add", report)
+            _git(project, "commit", "-qm", "test: mixed report on a shared issue")
+            gate = _review_gate(project, merge=True)
+            assert gate.returncode != 0 and any(
+                "D8" in line and "names no judged pair" in line for line in gate.stdout.splitlines()
+            ), gate.stdout
+    elif scenario in {"symlink", "planless", "design-doc"}:
+        assert r.returncode != 0, r.stdout
+        _git(project, "add", report)
+        _git(project, "commit", "-qm", "test: mixed report")
+        gate = _review_gate(project, merge=True)
+        assert gate.returncode != 0 and "names no judged pair" in gate.stdout, gate.stdout
+    else:
+        assert r.returncode != 0 and "AC-1" in r.stderr and "cannot be told apart" in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize(("historical_issue", "changed"), [(7, False), (100, False), (7, True)])
+def test_mixed_report_scopes_archives_to_branch(ui_project, historical_issue, changed):  # noqa: F811
+    from test_ui_evidence import _commit, _review_gate
+
+    _git(ui_project, "checkout", "-q", "main")
+    rel = ".process-work/plans/archive/2026-01-01-ancient.md"
+    _commit(ui_project, "docs: historical plan", **{
+        rel: f"# Historical\n\ntier: 2\nissue: #{historical_issue}\n\n- AC-1: Ancient criterion.\n"})
+    _git(ui_project, "push", "-q", "origin", "main")
+    _git(ui_project, "checkout", "-q", "-B", "feature", "main")
+    if changed:
+        _commit(ui_project, "docs: revise archived plan", **{rel: (ui_project / rel).read_text() + "\nRevised.\n"})
+    work, report = _mixed_ui_report(ui_project, "distinct")
+    r = _attest(ui_project, "--with", report, "--commit", work=work)
+    if changed:
+        assert r.returncode != 0 and "several plans share a report key" in r.stderr, r.stderr
+        return
+    assert r.returncode == 0, r.stderr
+    gate = _review_gate(ui_project, merge=True)
+    assert not any("D8" in line and "alpha.md" in line for line in gate.stdout.splitlines()), gate.stdout
+
+
+@pytest.mark.parametrize("mode", ["symlink", "directory"])
+def test_mixed_report_refuses_nonregular_foreign_spec(ui_project, mode):  # noqa: F811
+    from test_ui_evidence import _commit
+
+    spec = ui_project / "specs/009-gamma/spec.md"
+    spec.parent.mkdir(parents=True)
+    if mode == "symlink":
+        spec.symlink_to("../../external-spec.md")
+    else:
+        spec.mkdir()
+        (spec / "child.md").write_text("- AC-1: Gamma responds.\n")
+    _commit(ui_project, "feat: add foreign Spec Kit plan", **{
+        "specs/009-gamma/plan.md": "# Gamma\n\ntier: 2\nissue: #9\n",
+        "external-spec.md": "- AC-1: Gamma responds.\n"})
+    work, report = _mixed_ui_report(ui_project, "distinct")
+    r = _attest(ui_project, "--with", report, "--commit", work=work)
+    assert r.returncode != 0 and "unknown is no pass" in r.stderr and "not a regular file" in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("riding_report", ["older-round", "foreign-work", "superseded"])
+def test_mixed_report_cannot_lend_ac_alongside_decisive_report(ui_project, riding_report):  # noqa: F811
+    from test_ui_evidence import _block, _pair, _write, img
+
+    work, report = _mixed_ui_report(ui_project, "shared-ac")
+    alpha = _pair("alpha", rest="alpha-375-light")
+    beta = _pair("beta", rest="beta-375-light", after=img(block=(1, 1, 6, (0, 0, 255, 255))))
+    if riding_report == "foreign-work":
+        mixed = (ui_project / report).read_text().replace("review: alpha\nwork: alpha", "review: beta\nwork: beta")
+        (ui_project / report).unlink()
+        report = ".process-work/reviews/beta-r1.md"
+        _write(ui_project, report, mixed)
+    elif riding_report == "superseded":
+        _write(ui_project, report, "review: alpha\nwork: alpha\nround: 1\n\n"
+               f"AC-1: tests/test_beta.py::test_x\n\n{_block(beta)}\n")
+    rnd = 2 if riding_report == "older-round" else 1
+    own = f".process-work/reviews/alpha-own-r{rnd}.md"
+    _write(ui_project, own, f"review: alpha\nwork: alpha\nround: {rnd}\n\n{_block(alpha)}\n")
+    head = _git(ui_project, "rev-parse", "HEAD")
+    r = _attest(ui_project, "--with", report, "--with", own, "--commit", work=work)
+    assert r.returncode != 0 and "AC-1" in r.stderr and "cannot be told apart" in r.stderr, r.stderr
+    assert _git(ui_project, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("change", ["rerender", "rename", "remove", "shared-rest", "integrated",
+                                   "no-claims"])
+def test_stale_mixed_report_cannot_lend_ac(ui_project, change):  # noqa: F811
+    from test_ui_evidence import _block, _commit, _pair, _write, img
+
+    rest = "alpha-375-light" if change == "shared-rest" else "beta-375-light"
+    work, report = _mixed_ui_report(ui_project, "shared-ac", beta_rest=rest)
+    mixed = (ui_project / report).read_text()
+    (ui_project / report).unlink()
+    _git(ui_project, "rm", "-q", "tests/test_alpha.py")
+    blue = img(block=(1, 1, 6, (0, 0, 255, 255)))
+    beta = _pair("beta", rest=rest, after=blue)
+    if change == "integrated":
+        active = ".process-work/plans/2026-12-02-beta.md"
+        archive = ".process-work/plans/archive/2026-12-02-beta.md"
+        plan = (ui_project / active).read_text()
+        test = (ui_project / "tests/test_beta.py").read_text()
+        _git(ui_project, "rm", "-q", active)
+        _git(ui_project, "commit", "-qm", "test: drop integrated beta plan")
+        branch = _git(ui_project, "branch", "--show-current").strip()
+        _git(ui_project, "checkout", "-q", "main")
+        _commit(ui_project, "feat: integrate beta", **{archive: plan, "tests/test_beta.py": test, **beta})
+        _git(ui_project, "push", "-q", "origin", "main")
+        _git(ui_project, "checkout", "-q", branch)
+        _git(ui_project, "merge", "--no-edit", "main")
+    else:
+        if change in {"rename", "remove"}:
+            _git(ui_project, "rm", "-q", *beta)
+        if change == "remove":
+            files = {}
+        elif change == "rename":
+            files = _pair("beta", rest="beta-new-375-light", after=blue)
+        else:
+            files = _pair("beta", rest=rest, after=img(block=(1, 1, 6, (0, 255, 0, 255))))
+        _commit(ui_project, f"feat: change beta screens ({change})", **files)
+
+    alpha = _pair("alpha", rest="alpha-375-light")
+    own = ".process-work/reviews/alpha-own-r2.md"
+    claim = ""
+    if change == "no-claims":
+        _commit(ui_project, "test: restore alpha evidence", **{"tests/test_alpha.py": PY_T})
+        claim = "AC-1: tests/test_alpha.py::test_x\n\n"
+        mixed = "\n".join(line for line in mixed.splitlines() if not line.startswith("AC-")) + "\n"
+    _write(ui_project, report, mixed)
+    _write(ui_project, own, f"review: alpha\nwork: alpha\nround: 2\n\n{claim}{_block(alpha)}\n")
+    head = _git(ui_project, "rev-parse", "HEAD")
+    if change != "no-claims":
+        without_mixed = _attest(ui_project, "--with", own, "--commit", work=work)
+        assert without_mixed.returncode != 0 and "AC-1 has no line" in without_mixed.stderr, without_mixed.stderr
+    r = _attest(ui_project, "--with", report, "--with", own, "--commit", work=work)
+    if change == "no-claims":
+        assert r.returncode == 0, r.stderr
+    else:
+        assert r.returncode != 0 and f"`{report}` lends AC lines" in r.stderr, r.stderr
+        assert "names screens not judged at this head" in r.stderr, r.stderr
+        assert _git(ui_project, "rev-parse", "HEAD") == head
+
+
+def test_sibling_rerender_between_head_and_T0(ui_project):  # noqa: F811
+    from test_ui_evidence import _commit, _pair, _review_gate, img
+
+    work, report = _mixed_ui_report(ui_project, "distinct")
+    head = _git(ui_project, "rev-parse", "HEAD")
+    rerender = _pair("beta", rest="beta-375-light", after=img(block=(1, 1, 6, (0, 255, 0, 255))))
+    _commit(ui_project, "feat: re-render sibling", **rerender)
+    r = _attest_head(ui_project, head, "--with", report, "--commit", work=work)
+    assert r.returncode == 0, r.stderr
+    gate = _review_gate(ui_project, merge=True)
+    assert gate.returncode != 0 and "another work re-rendered" in gate.stdout, gate.stdout
+
+
+def test_dated_report_collision_refuses_at_attest_and_d8(ui_project):  # noqa: F811
+    from test_ui_evidence import _block, _commit, _pair, _review_gate, _usable_report, _write, img
+
+    work, report = _mixed_ui_report(ui_project, "same-slug")
+    alpha = _pair(work, rest="alpha-375-light")
+    beta = _pair("2026-12-02-alpha", rest="beta-375-light", after=img(block=(1, 1, 6, (0, 0, 255, 255))))
+    _write(ui_project, report, f"review: {work}\nwork: {work}\nround: 1\n\n"
+           f"AC-1: tests/test_alpha.py::test_x\n\n{_block(alpha)}\n")
+    _commit(ui_project, "review: sibling round two", **_usable_report("2026-12-02-alpha", beta, rnd=2))
+    r = _attest(ui_project, "--with", report, "--commit", work=work)
+    assert r.returncode != 0 and "no report of round 2" in r.stderr and "--work <full stem>" in r.stderr, r.stderr
+    gate = _review_gate(ui_project, merge=True)
+    assert gate.returncode != 0
+    assert "no report of round 2" in gate.stdout and "--work <full stem>" in gate.stdout, gate.stdout
+
+
+@pytest.mark.parametrize(("work", "layout", "state"), [
+    ("7", "default", "ok"), ("widget", "default", "ok"), ("7", "named-branch", "ok"),
+    ("7", "unnamed-branch", "ambiguous"), ("beta", "archived", "ok"),
+    ("007-beta", "spec-kit", "ok"), ("absent", "default", "missing"),
+    ("widget", "retry", "ok"),
+])
+def test_work_plan_matches_attest(ev_mod, repo, work, layout, state):
+    from argparse import Namespace
+
+    mod, _ = ev_mod
+    from attest import round_ids
+
+    widget = ".process-work/plans/2026-10-14-widget.md"
+    beta = ".process-work/plans/2026-10-15-beta.md"
+    riding = []
+    expected = widget
+    if layout in {"named-branch", "unnamed-branch", "archived", "spec-kit"}:
+        if layout == "unnamed-branch":
+            _git(repo, "branch", "-m", "7-feature")
+        if layout == "archived":
+            beta = ".process-work/plans/archive/2026-10-15-beta.md"
+        if layout == "spec-kit":
+            beta = "specs/007-beta/plan.md"
+        _fix(repo, beta, PLAN)
+        if layout in {"archived", "spec-kit"}:
+            expected = beta
+    elif layout == "retry":
+        (repo / widget).write_text(PLAN + "\nREFUTE work=widget round=1: survives: checked both branches\n")
+        riding = [repo / widget]
+    base, head = _range(repo)
+    snap = mod.snapshot(repo, repo, riding, None, head)
+    ids = round_ids(Namespace(work=work), repo, snap.records_T0)
+    ev = mod.gather(repo, work=work, ids=ids, tier=2, verdict="block",
+                    independence="bundle,non-implementing,cross-model", base=base, head=head,
+                    plan_review=False, model="gpt-6-sol", reports=[], snapshot=snap)
+    resolved = mod.work_plan(repo, work, head)
+    assert resolved == (ev.plan_state, ev.plan_rel)
+    assert resolved[0] == state
+    if state == "ok":
+        assert resolved[1] == expected
+
+
+def test_attest_work_beta_judges_beta_screens(repo):
+    widget_blob = _ui_commit(repo)
+    _fix(repo, ".process-work/plans/archive/2026-10-15-beta.md", PLAN)
+    _fix(repo, ".process-work/reviews/beta/after-beta-375-light.png", "beta screen")
+    r = _attest(repo, "--with", _ui_report(repo, _ui_block(widget_blob)), work="beta")
+    assert r.returncode != 0 and "usability verdict" in r.stderr and "2026-10-15-beta.md" in r.stderr, r.stderr
