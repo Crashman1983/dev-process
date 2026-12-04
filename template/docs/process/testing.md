@@ -493,9 +493,15 @@ code. A project supplies data; the template owns the sequence:
     `{head,base}` (32 pairs, by last use), so a push sends only what is new.
     Each run rolls small packs with git's geometric repack (`maintain` in
     `lane: timing`) and never prunes; a damaged host repo drops the kept
-    refs, so the next push is full. Doctor shows the repo and a one-time
-    compaction. Never run `git gc --prune=now` or `git prune` on a host repo
-    while runs may be live.
+    refs, so the next push is full. Doctor shows free space on the filesystem
+    holding `objects/pack`. It warns when there are more than 16 packs eligible
+    for a geometric roll or the roll would exceed 128 MiB. Run the printed
+    `flock … git -C … repack -a -d --keep-unreachable --write-bitmap-index`
+    command on the host in a quiet window. Doctor reports unpaired files and
+    leftover temporary files. Keep any unpaired file and inspect it in a quiet
+    window with `git index-pack` or `git fsck`. Ask before any removal.
+    Never run `git gc --prune=now` or `git prune` on a host repo while runs may
+    be live.
 - **`sim_pool.py`** (macOS, optional `modules.sim_pool: true`) — reuses a bounded pool of
   named `dp-pool-*` iOS simulators (default 3 slots on lane `ios-sim`)
   instead of running `xcrun simctl create` per issue or worktree. Agents
