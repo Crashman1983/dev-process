@@ -2739,3 +2739,214 @@ def test_bundle_warns_after_older_than_last_ui_commit(render, tmp_path):
     t = _run(out, "--base", "main").stdout
     assert "WARNING: `.process-work/reviews/panel/after-p-375-light.png` was last rendered before" in t
 
+
+
+@pytest.mark.parametrize("kind", ["planless", "plan", "design"])
+def test_judging_block_golden_unchanged(render, tmp_path, kind):
+    """To regenerate, run block() with git show 411c942a:template/scripts/process/make_review_bundle.py
+    in the rendered fixture, and write its normalized judging section to the golden file.
+    """
+    out = _visual_repo(render, tmp_path)
+    plans = out / ".process-work/plans"
+    (plans / "2026-07-09-widget.md").unlink()
+    panel = plans / "2026-09-07-panel.md"
+    if kind == "planless":
+        panel.unlink()
+        (out / ".process-work/reviews/panel").rename(out / ".process-work/reviews/feat")
+    else:
+        panel.write_text(panel.read_text() + "issue: #12\n")
+        if kind == "design":
+            (plans / "design-panel.md").write_text("# Design\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "test: select golden fixture")
+
+    def block(*args):
+        r = _run(out, "--base", "main", "--skip-preflight", *args)
+        assert r.returncode == 0, r.stderr
+        body = r.stdout[r.stdout.index("USABILITY —"):r.stdout.index("\nImages added/modified/deleted")] + "\n"
+        return re.sub(r"(SCREEN|DELTA) (\S+) @[0-9a-f]{7}", r"\1 \2 <after:\2>", body)
+
+    fixture = Path(__file__).parent / "fixtures" / "bundle_judging" / f"{kind}.txt"
+    assert block() == fixture.read_text()
+    if kind != "planless":
+        assert block("--work", "12") == fixture.read_text()
+
+
+def _two_visual_plans(render, tmp_path, *, shared_issue=False, same_slug=False):
+    out = _visual_repo(render, tmp_path)
+    plans = out / ".process-work/plans"
+    panel = plans / "2026-09-07-panel.md"
+    panel.write_text(panel.read_text() + "issue: #9\n" if shared_issue else panel.read_text() + "issue: #12\n")
+    if same_slug:
+        (plans / "2026-07-09-widget.md").rename(plans / "2026-07-09-panel.md")
+        dirs = (out / ".process-work/reviews")
+        (dirs / "panel").rename(dirs / "2026-09-07-panel")
+        other = dirs / "2026-07-09-panel"
+    else:
+        other = out / ".process-work/reviews/widget"
+    other.mkdir()
+    (other / "after-widget-375-light.png").write_bytes(b"new widget screen")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "feat: two UI works")
+    return out
+
+
+def test_work_narrows_judging_block_to_its_plan(render, tmp_path):
+    out = _two_visual_plans(render, tmp_path)
+    r = _run(out, "--base", "main", "--work", "9", "--skip-preflight")
+    assert r.returncode == 0, r.stderr
+    assert {rest for rest, _ in _screens(r.stdout)} == {"widget-375-light"}
+    assert "This review is for work `9`" in r.stdout
+    assert "Build the widget." in r.stdout and "2026-09-07-panel" in r.stdout
+
+
+def test_two_plans_grouped(render, tmp_path):
+    out = _two_visual_plans(render, tmp_path)
+    body = _run(out, "--base", "main", "--skip-preflight").stdout
+    assert "a review report speaks for one work" in body
+    sections = re.split(r"work `(?:9|12)` \(plan ", body.split("USABILITY —")[1])
+    assert len(sections) == 3
+    assert {frozenset(rest for rest, _ in _screens(s)) for s in sections[1:]} == {
+        frozenset({"p-375-light", "same-375-light"}), frozenset({"widget-375-light"})}
+
+
+@pytest.mark.parametrize("work", ["missing", "9"])
+def test_work_ambiguous_or_missing_names_it_and_groups(render, tmp_path, work):
+    out = _two_visual_plans(render, tmp_path, shared_issue=True)
+    r = _run(out, "--base", "main", "--work", work, "--skip-preflight")
+    assert r.returncode == 0, r.stderr
+    assert f"--work {work}:" in r.stdout and "--work <full stem>" in r.stdout
+    assert len(_screens(r.stdout)) == 3
+
+
+def test_group_id_falls_back_to_stem(render, tmp_path):
+    out = _two_visual_plans(render, tmp_path, same_slug=True)
+    r = _run(out, "--base", "main", "--work", "2026-09-07-panel", "--skip-preflight")
+    assert r.returncode == 0, r.stderr
+    assert "ambiguous" in r.stdout and "--work <full stem>" in r.stdout
+    for stem in ("2026-09-07-panel", "2026-07-09-panel"):
+        assert f"work `{stem}` (plan " in r.stdout
+    assert len(_screens(r.stdout)) == 3
+
+
+def test_work_with_plan_review_is_usage_error(render, tmp_path):
+    out = _visual_repo(render, tmp_path)
+    r = _run(out, "--work", "9", "--plan-review")
+    assert r.returncode == 2 and "--work requires a code review" in r.stderr
+
+
+def test_one_issue_two_works_since_and_strict(render, tmp_path):
+    out = _two_visual_plans(render, tmp_path, shared_issue=True)
+    _git(out, "branch", "-m", "9-panel")
+    reports = out / ".process-work/reviews"
+    for work in ("widget", "panel"):
+        (reports / f"{work}-r1.md").write_text(f"review: {work}\nwork: {work}\nround: 1\n\n"
+                                               f"FINDING {work} asked for this change\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "review: both phases")
+    r1 = _git(out, "rev-parse", "HEAD").stdout.strip()
+    (out / ".process-work/journal/review.md").write_text(_block("widget", 1))
+    (out / "widget.py").write_text("def widget():\n    return 43\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "fix: widget changed")
+    by_work = {}
+    for work in ("panel", "widget"):
+        by_work[work] = _run(out, "--base", "main", "--skip-preflight", "--work", work)
+        assert by_work[work].returncode == 0, by_work[work].stderr
+    assert _round_note(by_work["widget"].stdout) == "2"
+    assert _round_note(by_work["panel"].stdout) == "1"
+    assert "work `widget` (plan 2026-07-09-widget.md; report header `round: 2`)" in by_work["panel"].stdout
+    assert "work `panel` (plan 2026-09-07-panel.md; report header `round: 1`)" in by_work["panel"].stdout
+    args = ("--base", "main", "--skip-preflight", "--since", r1, "--strict-records")
+    panel = _run(out, *args, "--work", "panel")
+    assert panel.returncode == 0, panel.stderr
+    assert "panel asked" in _findings(panel.stdout) and "widget asked" not in _findings(panel.stdout)
+    widget = _run(out, *args, "--work", "widget")
+    assert widget.returncode == 1 and "missing fix-round" in widget.stderr
+    (out / ".process-work/journal/review.md").write_text("".join(_block("widget", n) for n in (1, 2, 3)))
+    for work in ("panel", "widget"):
+        r = _run(out, "--base", "main", "--skip-preflight", "--work", work)
+        assert r.returncode == 0, r.stderr
+        assert ("**ROUND-CAP WARNING:**" in r.stdout) == (work == "widget")
+
+
+
+def test_resolved_plan_absent_from_diff_is_bundled(render, tmp_path):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _seed_repo(out)
+    _git(out, "checkout", "-q", "main")
+    plan = out / ".process-work/plans/2026-07-09-carried.md"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text("# Carried\n\ntier: 3\nissue: #99\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "docs: carried plan on main")
+    _git(out, "checkout", "-qb", "feature-from-main")
+    (out / "change.py").write_text("x = 1\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "feat: change with no issue claim")
+    normal = _run(out, "--base", "main", "--skip-preflight")
+    scoped = _run(out, "--base", "main", "--skip-preflight", "--work", "carried")
+    assert scoped.returncode == normal.returncode == 0, scoped.stderr
+    assert "# Carried" not in _plans_section(normal.stdout)
+    assert "# Carried" in _plans_section(scoped.stdout)
+    assert "plans included: .process-work/plans/2026-07-09-carried.md" in scoped.stderr
+    assert "Tier 3" in scoped.stdout
+
+
+def test_shared_dir_pair_in_both_groups(render, tmp_path):
+    out = _two_visual_plans(render, tmp_path, same_slug=True)
+    shared = out / ".process-work/reviews/panel"
+    shared.mkdir()
+    (shared / "after-shared-375-light.png").write_bytes(b"shared plan evidence")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "test: add shared screenshot directory")
+    r = _run(out, "--base", "main", "--skip-preflight")
+    assert r.returncode == 0, r.stderr
+    assert len(re.findall(r"`SCREEN shared-375-light @", r.stdout)) == 2
+
+
+def test_bound_pair_check_includes_stem_dir_and_excludes_inherited_after(render, tmp_path):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _seed_repo(out)
+    reviews = out / ".process-work/reviews"
+    _git(out, "checkout", "-q", "main")
+    inherited = reviews / "widget" / "after-inherited-375-light.png"
+    inherited.parent.mkdir(parents=True)
+    inherited.write_bytes(b"screen already on main")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "docs: inherited screen")
+    _git(out, "checkout", "-qb", "fresh-work")
+    _git(out, "cherry-pick", "feat")
+    stem = reviews / "2026-07-09-widget"
+    stem.mkdir()
+    fresh = stem / "after-fresh-375-light.png"
+    fresh.write_bytes(b"new screen in stem directory")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "feat: render fresh screen")
+    bundle = reviews / "widget.bundle.md"
+    r = _run(out, "--base", "main", "--work", "widget", "--skip-preflight", "-o", str(bundle))
+    assert r.returncode == 0, r.stderr
+    plan = (Path(__file__).parents[1] / "docs/analysis/2026-12-04-v2.121-review.md").read_text()
+    recipe = plan.split("uv run python - \"$bundle\" \"$plan\" <<'PY'\n", 1)[1].split("\nPY", 1)[0]
+    checked = subprocess.run([sys.executable, "-", str(bundle), ".process-work/plans/2026-07-09-widget.md"],
+                             cwd=out, input=recipe, capture_output=True, text=True)
+    assert checked.returncode == 0, checked.stderr
+    assert "fresh-375-light" in checked.stdout and "inherited-375-light" not in checked.stdout
+
+
+def test_dated_collision_does_not_take_a_siblings_findings(render, tmp_path):
+    out = _two_visual_plans(render, tmp_path, same_slug=True)
+    reports = out / ".process-work/reviews"
+    for work, rnd in (("2026-07-09-panel", 1), ("2026-09-07-panel", 2)):
+        (reports / f"{work}-r{rnd}.md").write_text(f"review: {work}\nwork: {work}\nround: {rnd}\n\n"
+                                                  f"FINDING from {work}\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "review: report identities collide")
+    r1 = _git(out, "rev-parse", "HEAD").stdout.strip()
+    (out / "widget.py").write_text("def widget():\n    return 43\n")
+    _git(out, "commit", "-qam", "fix: one phase")
+    result = _run(out, "--base", "main", "--skip-preflight", "--since", r1,
+                  "--work", "2026-07-09-panel", "--strict-records")
+    assert result.returncode == 0, result.stderr
+    assert "FINDING from" not in _findings(result.stdout)
+    assert "--work <full stem>" in result.stdout
