@@ -23,6 +23,8 @@ and tower_ui's background job, and its verdicts are cached in the git directory.
     ui_evidence.py today [--mark] [--url U] one line for the owner, at most once a day
     ui_evidence.py fixture --dir D          run the stress-data generator, write D/ui-fixture.json
 """
+from __future__ import annotations
+
 import argparse
 import datetime as _dt
 import hashlib
@@ -1104,7 +1106,7 @@ def d8_findings(root: Path, base: str, tip: str = "HEAD") -> tuple[list[str], li
     except ValueError as exc:
         return [f"D8: cannot read what is UI — {exc}"], notes
     touched: list[str] = []
-    accepted: list[tuple[str, str, str, str, list["Pair"], dict[str, tuple[str, str, str]]]] = []
+    accepted: list[tuple[str, str, str, str, str, list[Pair], dict[str, tuple[str, str, str]]]] = []
     try:
         leg_list = legs(root, base, tip)
         for frm, to, label in leg_list:
@@ -1113,12 +1115,11 @@ def d8_findings(root: Path, base: str, tip: str = "HEAD") -> tuple[list[str], li
                                       touched=touched, accepted=accepted)
         if accepted:
             final = {p: (mode, sha, p) for mode, sha, p in tree_entries(root, tip)}
-            for label, rel, raw, passed, pairs, tracked in accepted:
+            for label, rel, raw, fork, passed, pairs, tracked in accepted:
                 if any(final.get(p) != entry for p, entry in tracked.items()):
                     findings.append(f"D8 ({label}): `{rel}` — usability verdict: LIVE-ACCEPT's after blobs "
                                     "or reports changed at the pushed tip")
                     continue
-                fork = _must(_git(root, "merge-base", base, passed), "review fork point").decode().strip()
                 fresh = {sha for _, sha, _ in tree_entries(root, fork)}
                 reports = _report_entries(root, rel, raw, fresh, tip)
                 if any(p not in tracked or tracked[p] != e for p, e in reports.items()):
@@ -1223,7 +1224,7 @@ def _leg_findings(root, frm, to, label, globs, check_review, check_ui, *,
             if live.counts and passed and fork:
                 problems = live_vetoes(root, rel, raw, fork, passed, to, [], pairs, pass_bound=True)
                 if not problems and accepted is not None:
-                    accepted.append((label, rel, raw, passed, pairs, tracked))
+                    accepted.append((label, rel, raw, fork, passed, pairs, tracked))
             else:
                 _texts, problems = decisive(root, rel, frm, to, pairs=pairs, fresh_against=base_blobs,
                                             plan_text=raw, elsewhere=elsewhere, live=live)
@@ -1326,7 +1327,7 @@ class _Commits:
     def covering_na(self, after: set[str] | frozenset[str] = frozenset()) -> bool:
         return any(_has_reasoned_na(body) and self.covers(sha, after) for sha, body in self.bodies())
 
-    def verdict_problems(self, pairs: list["Pair"]) -> list[str]:
+    def verdict_problems(self, pairs: list[Pair]) -> list[str]:
         """The implementer's verdict at Tier 0–1: the newest covering commit with a
         `usability:` line decides (its last line); `limited` passes beside a steward's
         `usability-limited after=…` line in that commit or a later one."""
@@ -1630,9 +1631,8 @@ def live_acceptance(root: Path, plan_rel: str, reviewed: str, *, base: str) -> L
         if any(at_head.get(p.after_path, (None, None))[0] not in REGULAR_MODES
                or at_head[p.after_path][1] != p.after_blob for p in pairs):
             return refuse("the record is stale or incomplete because the judged after blobs did not stand at head=")
-        committed, declared, _ = ui_globs_at(root, [base, head], committed_only=True)
-        extra, _, _ = ui_globs_at(root, [base, reviewed])
-        globs = sorted(set(committed) | set(extra))
+        _, declared, _ = ui_globs_at(root, [base], committed_only=True)
+        globs, _, _ = ui_globs_at(root, [base, head, reviewed])
         after = {p.after_path for p in pairs}
         for changed in _changed(root, head, reviewed):
             if changed in after or (
@@ -2133,7 +2133,7 @@ def _live_leg(root: Path, rel: str, text: str, tier: int, pairs: list[Pair], com
     history = _must(_git(root, "rev-list", "--full-history", "--topo-order", f"{base}..{side}",
                          "--", check_review.JOURNAL_DIR), "clearing REVIEW history")
     anchors = []
-    for sha, fields, _ in _pass_commits(root, history.decode().splitlines(), keys):
+    for sha, fields, _ in _pass_commits(root, history.decode().splitlines(), keys, all_passes=True):
         if fields not in clearing:
             continue
         parents = _must(_git(root, "rev-list", "--parents", "-n", "1", sha),

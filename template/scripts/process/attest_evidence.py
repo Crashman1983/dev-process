@@ -1668,14 +1668,15 @@ def _commit_blobs(root: Path, c: str) -> dict[str, str] | None:
 
 def _pass_commits(root: Path, commits: list[str], keys: set, *, tier: int | None = None,
                   round_: int | None = None, rel: str | None = None, jrel: str = "",
-                  any_review: bool = False) -> list[tuple[str, dict, dict[str, str]]]:
+                  any_review: bool = False, all_passes: bool = False) -> list[tuple[str, dict, dict[str, str]]]:
     """(commit, pass line fields, {path: blob} it touched) of each commit that adds a REVIEW
     `verdict=pass` line of the work (`keys`) — of that tier and round when given — and,
     with `rel`, touches `rel`. The journal's shards (the default home and `jrel`) are read
     whole at the commit and its parent, so a fence or comment opened earlier holds; a pass
     beside a REVIEW-EXCEPTION of its work and round is the owner's, no pass (Neon 5).
     `any_review`: every REVIEW line of the work counts — any verdict, an exception's too
-    (what reviewed a report, for `spent_reports`; the filters choose a carry anchor only)."""
+    (what reviewed a report, for `spent_reports`; the filters choose a carry anchor only).
+    `all_passes` yields each matching line instead of just the first match per commit."""
     homes = [h for h in (JOURNAL_DIR, jrel) if h]
     out = []
     for c in commits:
@@ -1689,7 +1690,6 @@ def _pass_commits(root: Path, commits: list[str], keys: set, *, tier: int | None
             had = [tuple(sorted(f.items())) for _ln, f in parse_review_lines(before)[0]]
             excepted = {(work_key(m.group("work")), m.group("round"))
                         for m in REVIEW_EXCEPTION_LINE.finditer(now)}
-            hit = None
             for _ln, f in parse_review_lines(now)[0]:
                 t = tuple(sorted(f.items()))
                 if t in had:
@@ -1700,11 +1700,12 @@ def _pass_commits(root: Path, commits: list[str], keys: set, *, tier: int | None
                         and (tier is None or f.get("tier") == str(tier))
                         and (round_ is None or f.get("round") == str(round_))
                         and (work_key(f["work"]), f.get("round")) not in excepted)):
-                    hit = f
-                    break
-            if hit:
-                out.append((c, hit, touched))
-                break
+                    out.append((c, f, touched))
+                    if not all_passes:
+                        break
+            else:
+                continue
+            break
     return out
 
 

@@ -4,6 +4,7 @@ The owner sees every visible UI change; a change with no visible difference show
 nothing. A merge that changes UI without a fresh before/after pair is blocked."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -13,9 +14,12 @@ from pathlib import Path
 
 import pytest
 
-from _helpers import TEMPLATE_SCRIPTS, load_script
+from _helpers import TEMPLATE_SCRIPTS
 
-ue = load_script(TEMPLATE_SCRIPTS / "ui_evidence.py")
+_spec = importlib.util.spec_from_file_location("_test_ui_evidence", TEMPLATE_SCRIPTS / "ui_evidence.py")
+ue = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = ue  # Dataclasses resolve postponed annotations through their module.
+_spec.loader.exec_module(ue)
 
 
 # --- fixtures: images from the stdlib writer -----------------------------------------
@@ -2628,3 +2632,55 @@ def test_d8_merge_cannot_rebind_the_original_clearing_pass(project):
     result = _review_gate(project, merge=True)
     assert any("D8" in line and "reports changed since the clearing REVIEW pass" in line
                for line in result.stdout.splitlines()), result.stdout
+
+
+def test_d8_live_acceptance_finds_all_passes_in_one_commit(project):
+    _enable_live(project)
+    _git(project, "checkout", "-q", "main")
+    _commit(project, "docs: require an own-family pass", **{
+        "docs/process/model-policy.local.json": '{"review_evidence": {"own_family_from_tier": 3}}'})
+    _git(project, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(project, "checkout", "-q", "-B", "feature", "main")
+    _tier2(project, tier=3, report=False)
+    head, _ = _live_accept(project)
+    base = _git(project, "rev-parse", "main").strip()
+    _commit(project, "docs: record both review passes", **{
+        ".process-work/reviews/btn-r1.md": "work: btn\nround: 1\n\nAC-1: reviewed\n",
+        ".process-work/journal/2026-12-04.md": (
+            "REVIEW work=btn tier=2 reviewer=codex model=gpt-5.3-codex "
+            f"independence=bundle,non-implementing,cross-model verdict=pass round=1 base={base} head={head}\n"
+            "REVIEW work=btn tier=3 reviewer=claude model=claude-opus-5 "
+            f"independence=bundle,non-implementing verdict=pass round=1 base={base} head={head}\n")})
+    findings, _ = ue.d8_findings(project, base)
+    assert not findings, findings
+
+
+def test_d8_live_acceptance_preserves_stacked_passenger_fork(project):
+    _enable_live(project)
+    first = _pair("first", after=img(block=(2, 2, 7, (0, 0, 255, 255))))
+    _tier2(project, first, slug="first", report=False, **{
+        ".process-work/reviews/issue-1-r1.md": "work: #1\nround: 1\n\n" + _block(first)})
+    _git(project, "checkout", "-qb", "second")
+    files = _tier2(project, report=False)
+    _live_accept(project, files=files)
+    _record_live_pass(project)
+    _git(project, "checkout", "-qb", "staging", "main")
+    _git(project, "merge", "--no-ff", "-qm", "train: merge feature", "feature")
+    _git(project, "merge", "--no-ff", "-qm", "train: merge second", "second")
+    findings, _ = ue.d8_findings(project, "main")
+    assert not findings, findings
+
+
+def test_live_evidence_postpones_annotations():
+    assert ue._Commits.verdict_problems.__annotations__["pairs"] == "list[Pair]"
+
+
+def test_live_acceptance_branch_cannot_disable_ui_fallback(project):
+    _enable_live(project, areas={})
+    _commit(project, "docs: declare an empty UI area on the branch", **{
+        ue.CONFIG: json.dumps({"ui_live_acceptance": True, "areas": {"ui": []}})})
+    _tier2(project, report=False)
+    _live_accept(project)
+    _commit(project, "feat: change undeclared UI", **{"app/ui/button.tsx": "revised"})
+    found = ue.live_acceptance(project, LIVE_PLAN, "HEAD", base="origin/main")
+    assert not found.counts and "stale" in " ".join(found.reasons), found
