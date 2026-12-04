@@ -61,6 +61,7 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import posixpath
 import re
@@ -75,6 +76,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from collections.abc import Callable
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -211,7 +213,8 @@ def _format_holder(h: dict) -> str:
     started = float(h.get("started") or 0)
     mins = int((time.time() - started) // 60) if started else 0
     since = _dt.datetime.fromtimestamp(started).strftime("%H:%M") if started else "?"
-    return (f"held by pid {h.get('pid') or '?'} — {h.get('label') or 'unlabelled'} "
+    mode = " [local fallback]" if h.get("local_fallback") else ""
+    return (f"held by pid {h.get('pid') or '?'}{mode} — {h.get('label') or 'unlabelled'} "
             f"({h.get('branch') or h.get('cwd') or '?'}) since {since} ({mins} min)")
 
 
@@ -226,6 +229,7 @@ def describe(where: Path, lane: str, settings: dict | None = None) -> str:
         return f"{lane}: {_format_holder(h)}"
     parts: list[str] = []
     busy = 0
+    local_fallback = False
     for i in range(slots):
         h = holder(where, lane, slot=i)
         tag = f"slot {i}" + (f" ({resources[i]})" if resources and i < len(resources) else "")
@@ -233,10 +237,12 @@ def describe(where: Path, lane: str, settings: dict | None = None) -> str:
             parts.append(f"{tag}: free")
         else:
             busy += 1
+            local_fallback |= bool(h.get("local_fallback"))
             parts.append(f"{tag}: {_format_holder(h)}")
     if busy == 0:
         return f"{lane}: free ({slots} slots)"
-    return f"{lane}: {busy}/{slots} slots busy — " + "; ".join(parts)
+    mode = " [local fallback]" if local_fallback else ""
+    return f"{lane}: {busy}/{slots} slots busy{mode} — " + "; ".join(parts)
 
 
 def _held_marks() -> list[str]:
@@ -274,7 +280,7 @@ def give_up(lane: str, holder: str, *, settings: dict | None = None,
 
 
 def _write_status(where: Path, lane: str, label: str, *,
-                  slot: int | None = None, resource: str | None = None) -> None:
+                  slot: int | None = None, resource: str | None = None, local_fallback: bool = False) -> None:
     _lock, status = _slot_paths(where, lane, slot)
     record: dict = {"lane": lane, "label": label, "pid": os.getpid(), "started": time.time(),
                     "cwd": os.getcwd(), "branch": _git(None, "rev-parse", "--abbrev-ref", "HEAD")}
@@ -282,12 +288,14 @@ def _write_status(where: Path, lane: str, label: str, *,
         record["slot"] = slot
     if resource is not None:
         record["resource"] = resource
+    if local_fallback:
+        record["local_fallback"] = True
     process_git.atomic_write_json(status, record, indent=None, trailing_newline=False)
 
 
 @contextlib.contextmanager
 def hold(lane: str, *, wait: float | None = None, label: str = "", quiet: bool = False,
-         settings: dict | None = None):
+         settings: dict | None = None, local_fallback: bool = False):
     """Hold `lane` (or one free slot of a multi-slot lane) for the body: wait up to
     `wait` seconds (the lane's own budget by default), raise LaneBusy past it — and
     write nothing: a caller that stops then calls `give_up`. A hold of a lane this
@@ -383,7 +391,8 @@ def hold(lane: str, *, wait: float | None = None, label: str = "", quiet: bool =
         chosen_resource = (resources[chosen_slot]
                            if (resources is not None and chosen_slot is not None and chosen_slot < len(resources))
                            else None)
-        _write_status(where, lane, label or "lane hold", slot=chosen_slot, resource=chosen_resource)
+        _write_status(where, lane, label or "lane hold", slot=chosen_slot, resource=chosen_resource,
+                      local_fallback=local_fallback)
         previous = os.environ.get(HELD_ENV)
         prev_slot = os.environ.get(SLOT_ENV)
         prev_res = os.environ.get(RESOURCE_ENV)
@@ -445,6 +454,7 @@ def tempfail_message(busy: LaneBusy, wait: float) -> str:
 # abort line — never a green, never red (`docs/process/testing.md`, "Remote lanes").
 
 HERE_ENV = "PROCESS_LANE_HERE"          # set on the host (and the owner's "run here anyway")
+REMOTE_RUN_ENV = "PROCESS_LANE_REMOTE_RUN"
 POLICY_ENV = "PROCESS_LANE_POLICY"      # the caller's test policy, on the host
 SSH_ENV = "PROCESS_LANE_SSH"            # the ssh command (tests: a local shim); also the push's
 CLOCK_ENV = "PROCESS_LANE_CLOCK"        # HH:MM — the host clock for the busy window (tests)
@@ -530,15 +540,26 @@ def cache_path(root: Path, lane: str) -> Path | None:
     return common / "process-lanes" / "remote" / f"{lane}.json" if common else None
 
 
-def _write_cache(root: Path, lane: str, spec: dict, fp: str, outputs: list) -> None:
+@contextlib.contextmanager
+def _locked_cache(root: Path, lane: str):
+    """Serialize a result's cache update and rollback with other runs and doctor."""
     path = cache_path(root, lane)
     if path is None:
-        return
-    with contextlib.suppress(OSError):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        process_git.atomic_write_json(path, {"host": spec["host"], "remote_root": spec["remote_root"],
-                                             "profile": profile(spec), "fp": fp, "tools": outputs,
-                                             "time": time.time()})
+        raise OSError("Git cannot name the common directory")
+    with process_git.FileLock(path.with_suffix(".lock")):
+        yield path
+
+
+def _write_cache(root: Path, lane: str, spec: dict, fp: str, outputs: list) -> bool:
+    """Record the fingerprint. False if Git cannot name the cache, or raise on I/O failure."""
+    path = cache_path(root, lane)
+    if path is None:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    process_git.atomic_write_json(path, {"host": spec["host"], "remote_root": spec["remote_root"],
+                                         "profile": profile(spec), "fp": fp, "tools": outputs,
+                                         "time": time.time()})
+    return True
 
 
 def evidence_suffix(root: Path) -> str | None:
@@ -1094,12 +1115,14 @@ def _out_env(env: dict, out: Path | None, root: Path | None) -> dict:
     return env
 
 
-def _remote_abort(lane: str, host: str, reason: str, settings: dict) -> int:
+def _remote_abort(lane: str, host: str, reason: str, settings: dict, *, hint: str | None = None) -> int:
     """Nothing was measured: the train reads it aborted (its own lane directory in the
     line), every caller sees 75 — never a green, never red."""
     text = f"{lane}: remote {host} {reason}"
     give_up(lane, text, settings=settings)
     print(f"✗ lane {text} — nothing measured (not a test result)", file=sys.stderr, flush=True)
+    if hint:
+        print(f"  → {hint}", file=sys.stderr, flush=True)
     return EX_TEMPFAIL
 
 
@@ -1216,19 +1239,51 @@ def _link_below(root: Path, dest: Path) -> Path | None:
     return None
 
 
-def _install(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str | None = None) -> str | None:
-    """Install what the run brought back — all or nothing. Every file is checked first
-    (declared; untracked and git-ignored here; no symlink on its way; git-dir files
-    only `merge-suite/stages` and `merge-suite/*.time`), then staged next to its
-    destination, then put in place with `os.replace` — a failure there rolls back what
-    was replaced. The stages file is a union, under a lock. Any OSError: the problem."""
+def _install(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str | None = None,
+             *, publish: Callable[[Callable[[], None]], str | None] | None = None) -> str | None:
+    """Validate every artifact before staging and publishing the set."""
     try:
-        return _install_all(root, spec, cfg, got, heal)
-    except (OSError, ValueError) as exc:  # ValueError: a stages file that is no text (CR2 N8)
+        return _install_all(root, spec, cfg, got, heal, publish=publish)
+    except (OSError, ValueError) as exc:
         return f"install failed ({exc})"
 
 
-def _install_all(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str | None = None) -> str | None:
+def _install_remote_result(root: Path, lane: str, spec: dict, cfg: dict | None, got: Path,
+                           heal: str | None, fp: str, outputs: list) -> str | None:
+    """Record the fingerprint after validation and before staging any artifacts."""
+    def record_and_publish(publish_artifacts: Callable[[], None]) -> str | None:
+        try:
+            with tempfile.TemporaryDirectory(prefix=f".{cache.name}-", dir=cache.parent) as backup:
+                previous = Path(backup) / "previous"
+                with contextlib.suppress(FileNotFoundError):
+                    shutil.copy2(cache, previous)
+                if not _write_cache(root, lane, spec, fp, outputs):
+                    raise OSError("Git cannot name the common directory")
+                installed = False
+                try:
+                    publish_artifacts()
+                    installed = True
+                except (OSError, ValueError) as exc:
+                    return f"install failed ({exc})"
+                finally:
+                    if not installed:
+                        if previous.exists():
+                            os.replace(previous, cache)
+                        else:
+                            cache.unlink(missing_ok=True)
+        except OSError as exc:
+            return f"the fingerprint cache cannot be written ({exc})"
+        return None
+
+    try:
+        with _locked_cache(root, lane) as cache:
+            return _install(root, spec, cfg, got, heal, publish=record_and_publish)
+    except OSError as exc:
+        return f"the fingerprint cache cannot be written ({exc})"
+
+
+def _install_all(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str | None = None,
+                 *, publish: Callable[[Callable[[], None]], str | None] | None = None) -> str | None:
     declared = _declared(spec, cfg)
     art, gitdir = got / "art", got / "gitdir"
     files = sorted(p for p in art.rglob("*") if p.is_file() or p.is_symlink()) if art.is_dir() else []
@@ -1284,8 +1339,17 @@ def _install_all(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str 
                 return f"heal sidecar {rel} would overwrite another session's"
             plan.append((p, dest))
             fresh.add(dest)
+    if publish is not None:
+        return publish(lambda: _publish_install(plan, marks, local, fresh))
+    _publish_install(plan, marks, local, fresh)
+    return None
+
+
+def _publish_install(plan: list[tuple[Path, Path]], marks: list[Path], local: Path | None,
+                     fresh: set[Path]) -> None:
+    """Stage next to each destination and roll back replacements on a publishing error."""
     if not plan and not marks:
-        return None
+        return
     lock = None
     tag = f".lane-{os.getpid()}-{threading.get_ident()}"
     staged: list[tuple[Path, Path]] = []
@@ -1347,7 +1411,6 @@ def _install_all(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str 
                 tmp.unlink()
         if lock is not None:
             lock.close()
-    return None
 
 
 _BOUND = r"""\s'"<>;|&,(){}`"""  # what ends a path token inside a word (round 1 A4)
@@ -1543,13 +1606,13 @@ def _heal_env(root: Path, heal: dict | None, pythonpath: str | None = None) -> d
     return env
 
 
-def _run_deadline(spec: dict, now: float | None = None) -> tuple[float | None, str]:
+def _run_deadline(run_timeout: float | None, now: float | None = None) -> tuple[float | None, str]:
     """(the run deadline as epoch seconds or None, what a spent one is called): the
     earlier of `start + run_timeout` and `PROCESS_SUITE_DEADLINE − RESERVE_S` (#497 point 1)."""
     now = time.time() if now is None else now
     bounds = []
-    if spec.get("run_timeout"):
-        bounds.append((now + float(spec["run_timeout"]), "deadline: spent before the push"))
+    if run_timeout is not None:
+        bounds.append((now + run_timeout, "deadline: spent before the push"))
     suite = testing_config.suite_deadline(os.environ)
     if suite is not None:
         bounds.append((suite - RESERVE_S, f"deadline: the caller's budget ({max(0.0, suite - now):.0f} s left) is "
@@ -1674,7 +1737,9 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
             # necessary objects`): drop the kept refs there, so the next push is full (r2
             # refute 2); the verdict stays `lost at push`, whatever the drop costs
             _push_drop(host, rroot, run_id, left)
-        return _remote_abort(lane, host, f"lost at push: {push_problem}", settings)
+        return _remote_abort(lane, host, f"lost at push: {push_problem}", settings,
+                             hint=f"check the host with `lane.py doctor --lane {lane}`, then run again; "
+                                  "the next push is full when the kept refs were dropped")
     remaining = max(0.0, deadline - time.monotonic())
     if wait > 0 and remaining <= 0:
         # the pushed refs go with the host's prune (they carry the run's time)
@@ -1691,9 +1756,19 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
     label = args.label or " ".join(cmd)[:80]
     # the host's clock starts at the script's first line: clone, checkout and the wrapper's
     # start count against the run deadline, not against the link grace (round 1 B2.2)
-    timing = " --t0=$t0" + (f" --deadline-epoch=$((t0 + {int(left)}))" if left is not None else "")
+    clock = "t0=$(date +%s)"
+    timing = " --t0=$t0"
+    link_deadline = run_deadline
+    if args.timeout is not None:
+        host_budget = args.timeout if left is None else min(args.timeout, left)
+        # Python is already required on the host. Use its clock for fractional budgets.
+        clock = f"t0=$({_here_python()} -c 'import time; print(time.time())') || exit 1"
+        timing += f" --timeout={host_budget!r}"
+        link_deadline = time.time() + host_budget
+    elif left is not None:
+        timing += f" --deadline-epoch=$((t0 + {int(left)}))"
     script = "; ".join([
-        "t0=$(date +%s)", "set -e", f"cd {q(rroot)}", f"mkdir -p {q(rdir)}/art {q(rdir)}/gitdir",
+        clock, "set -e", f"cd {q(rroot)}", f"mkdir -p {q(rdir)}/art {q(rdir)}/gitdir",
         f"printf %s {q(blob)} | base64 -d > {q(rdir)}/policy.json",
         # stdin is the caller's: its first line is the nonce, for the wrapper only (G4)
         # a clone, base or checkout failure may be a lost host object behind a kept ref:
@@ -1735,7 +1810,7 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
     previous = {s: signal.signal(s, _stop) for s in sigs}
     fired: list[bool] = []
     dog = None
-    if run_deadline is not None:
+    if link_deadline is not None:
         def _dog():  # a host that never answers past the run deadline (a hung link)
             fired.append(True)
             with contextlib.suppress(OSError):
@@ -1745,7 +1820,8 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
                     os.killpg(proc.pid, sig)
                 if sig == signal.SIGTERM:
                     time.sleep(KILL_GRACE_S)
-        dog = threading.Timer(max(0.0, run_deadline + LINK_GRACE_S - time.time()), _dog)
+        dog = threading.Timer(min(threading.TIMEOUT_MAX,
+                                  max(0.0, link_deadline + LINK_GRACE_S - time.time())), _dog)
         dog.daemon = True
         dog.start()
     try:
@@ -1830,10 +1906,9 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
             return _remote_abort(lane, host, f"deadline: {report.get('phase') or '?'} after "
                                  f"{report.get('after', '?')} s", settings)
         if state == "busy":
-            give_up(lane, f"{lane}: remote {host} {report.get('holder') or 'busy'}", settings=settings)
-            print(f"✗ lane {lane}: remote {host} {report.get('holder') or 'busy'} — nothing ran",
-                  file=sys.stderr, flush=True)
-            return EX_TEMPFAIL
+            return _remote_abort(lane, host, report.get("holder") or "busy", settings,
+                                 hint="the host's own queue is held; `lane.py status` here shows only this gate "
+                                      f"host — run again later, or {HERE_ENV}=1 to run here on this CPU")
         if state == "env":
             return _remote_abort(lane, host, f"env: {report.get('reason')}", settings)
         fp = report.get("fp")
@@ -1842,11 +1917,11 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
                   f"busy_window={1 if report.get('busy_window') else 0}", file=sys.stderr, flush=True)
         if state != "ran" or type(report.get("exit")) is not int or not (isinstance(fp, str) and fp):
             return _remote_abort(lane, host, f"not measured: {report.get('reason') or state}", settings)
-        problem = _install(root, spec, cfg, work, (policy.get("heal") or {}).get("dir"))
+        problem = _install_remote_result(root, lane, spec, cfg, work, (policy.get("heal") or {}).get("dir"),
+                                         fp, report.get("tools") or [])
         if problem:
             verified = False  # nothing installed: the host keeps the run's files for a day
             return _remote_abort(lane, host, f"not measured: {problem}", settings)
-        _write_cache(root, lane, spec, fp, report.get("tools") or [])
         _OUTCOME.update(root=report.get("root"), id=run_id, fp=fp, exit=report["exit"])
         return report["exit"]
     except OSError as exc:
@@ -2667,7 +2742,8 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
     run_id = policy["id"]
     rroot = rdir.parent.parent
     t0 = args.t0 if args.t0 is not None else time.time()
-    if args.t0 is not None:  # the session's script started at t0 (whole seconds): clone and checkout
+    deadline_epoch = t0 + args.timeout if args.timeout is not None else args.deadline_epoch
+    if args.t0 is not None:  # the session's script started at t0: clone and checkout
         _LIVE["phases"]["clone"] = max(0.0, time.time() - t0)
     where: dict = {"root": None}
 
@@ -2689,11 +2765,11 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
         _end("cancel", _left_writer(rroot, run_id))
 
     threading.Thread(target=_watch, daemon=True).start()
-    if args.deadline_epoch is not None:
+    if deadline_epoch is not None:
         def _fire():
             _end("deadline", _left_writer(rroot, run_id, lambda left: _write(
                 {"state": "deadline", "phase": _LIVE["phase"], "after": round(time.time() - t0), "leftovers": left})))
-        timer = threading.Timer(max(0.0, args.deadline_epoch - time.time()), _fire)
+        timer = threading.Timer(min(threading.TIMEOUT_MAX, max(0.0, deadline_epoch - time.time())), _fire)
         timer.daemon = True
         timer.start()
     lane = args.lane
@@ -2722,6 +2798,13 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
     try:
         _phase("queue")
         with hold(lane, wait=args.wait, label=args.label or " ".join(cmd)[:80], settings=settings):
+            run_env[REMOTE_RUN_ENV] = lane
+            run_env[HELD_ENV] = json.dumps(_held_marks())
+            slots, resources = _slot_spec(settings, lane)
+            for name in (SLOT_ENV, RESOURCE_ENV):
+                run_env.pop(name, None)
+                if (slots > 1 or resources is not None) and name in os.environ:
+                    run_env[name] = os.environ[name]
             _phase("checks")
             leftovers_alive = _host_sweep_leftovers(rroot) if subreaper else []
             for rec in leftovers_alive:
@@ -2754,8 +2837,7 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
                 return EX_TEMPFAIL
             _phase("maintain")
             try:
-                trouble = _host_maintain(rroot, lane, pair, None if args.deadline_epoch is None
-                                         else args.deadline_epoch - time.time())
+                trouble = _host_maintain(rroot, lane, pair, _left(deadline_epoch))
             except Exception as exc:  # noqa: BLE001 — maintenance never decides the verdict
                 trouble = f"failed ({exc!r})"
             if trouble:
@@ -2854,6 +2936,12 @@ def cmd_run(args, settings: dict) -> int:
     wait = settings["lanes"][args.lane]["wait"] if args.wait is None else args.wait
     if getattr(args, "remote_dir", None):
         return _here_remote(args, settings, cmd)
+    host = settings["lanes"][args.lane].get("host")
+    remote_run = os.environ.get(REMOTE_RUN_ENV)
+    if host and remote_run and remote_run != args.lane:
+        print(f"lane: {args.lane} is a remote lane, and this command already runs on remote lane "
+              f"{remote_run} — route the recipe through one lane", file=sys.stderr)
+        return 2
     spec = remote_spec(settings, args.lane)
     out_root = None
     if args.out:
@@ -2865,13 +2953,21 @@ def cmd_run(args, settings: dict) -> int:
         if problem:
             print(f"lane: {problem}", file=sys.stderr)
             return 2
+    local_fallback = bool(host and os.environ.get(HERE_ENV) and not remote_run)
+    if local_fallback:
+        print(f"lane: {HERE_ENV}=1 — remote lane {args.lane} ({host}) runs here, on this host's CPU; "
+              "evidence is keyed as local", file=sys.stderr, flush=True)
+    if spec is None and args.timeout is not None:
+        note = ("--timeout is ignored on a nested run (the outer remote run controls the deadline)"
+                if remote_run else "--timeout only applies to remote execution")
+        print(f"lane: {note}", file=sys.stderr)
     run_deadline = None
     if spec is not None:
         if testing_config.suite_deadline_malformed(os.environ):
             print(f"lane: {testing_config.SUITE_DEADLINE_ENV}="
                   f"{os.environ.get(testing_config.SUITE_DEADLINE_ENV)!r} is not epoch seconds", file=sys.stderr)
             return 2
-        run_deadline, spent = _run_deadline(spec)
+        run_deadline, spent = _run_deadline(spec.get("run_timeout") if args.timeout is None else None)
         if run_deadline is not None:
             left = run_deadline - time.time()
             if left <= 0:  # before the hold and the probes: nothing is pushed (round 1 M4.3/M4.4)
@@ -2894,7 +2990,8 @@ def cmd_run(args, settings: dict) -> int:
                     proc.send_signal(signum)
 
     try:
-        with hold(args.lane, wait=wait, label=args.label or " ".join(cmd)[:80], settings=settings):
+        with hold(args.lane, wait=wait, label=args.label or " ".join(cmd)[:80], settings=settings,
+                  local_fallback=local_fallback):
             out = _out_clear(out_root, args.out) if out_root is not None else None
             if spec is not None:
                 # remote even under a pass-through hold: the host's lock is the heavy run's queue
@@ -3156,6 +3253,7 @@ def cmd_doctor(args, settings: dict) -> int:
         line(ok, f"match_local `{probe}`" + ("" if ok else f" — host {rc}:{out!r}, gate host {here!r} "
                                              "(both must exit 0 with equal output)"))
     slots, resources = _slot_spec(settings, lane)
+    line(None, f"holders: {slots} (default 1) — change slots or resources only after draining the lane")
     for slot in [None] if slots == 1 and resources is None else range(slots):  # as `hold` names them
         name = f"test-lane-{lane}.lock" if slot is None else f"test-lane-{lane}-slot-{slot}.lock"
         rc, out = ssh(f"{prefix} {_here_python()} -c {q(_PEEK)} {q(rroot + '/lanes/' + name)}")
@@ -3186,6 +3284,8 @@ def cmd_doctor(args, settings: dict) -> int:
             cfg = testing_config.load(root)
         except testing_config.ConfigError:
             cfg = None
+        if cfg and cfg.get("lane_dir") and not Path(cfg["lane_dir"]).expanduser().is_absolute():
+            line(None, "lane_dir is relative — a train and a push in other checkouts queue in different directories")
         for rel in spec.get("artifacts") or []:
             try:
                 listed = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--", rel], capture_output=True,
@@ -3227,10 +3327,26 @@ def cmd_doctor(args, settings: dict) -> int:
             print("· hint: PROCESS_TEST_WORKERS is not in `env` — a repeat's halved worker count stays here")
         if failed == 0:
             fp = fingerprint(profile(spec), outputs)
-            _write_cache(root, lane, spec, fp, outputs)
-            print(f"· fingerprint {fp} cached")
+            try:
+                with _locked_cache(root, lane):
+                    if not _write_cache(root, lane, spec, fp, outputs):
+                        raise OSError("Git cannot name the common directory")
+            except OSError as exc:
+                line(False, f"fingerprint not cached: {exc}")
+            else:
+                line(None, f"fingerprint {fp} cached")
     print("· preflights and setup need a checkout: checked at the first run")
     return 1 if failed else 0
+
+
+def _positive_timeout(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = 0.0
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("expected positive finite seconds")
+    return seconds
 
 
 def main(argv: list[str]) -> int:
@@ -3245,6 +3361,8 @@ def main(argv: list[str]) -> int:
     run = sub.add_parser("run", help="hold a lane while CMD runs")
     run.add_argument("--lane", choices=names, default=names[0])
     run.add_argument("--wait", type=float, default=None, help="seconds to queue (default: the lane's)")
+    run.add_argument("--timeout", type=_positive_timeout, metavar="SECONDS",
+                     help="run budget from remote host start (overrides the lane's run_timeout)")
     run.add_argument("--label", default="")
     run.add_argument("--no-nice", action="store_true", help="do not nice the command")
     run.add_argument("cmd", nargs=argparse.REMAINDER)

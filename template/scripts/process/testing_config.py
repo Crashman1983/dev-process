@@ -110,6 +110,7 @@ _HHMM = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]\Z")
 # set by the wrapper itself, or local only: never sent from the caller's environment
 RESERVED_ENV = ("PROCESS_LANE_HERE", "PROCESS_LANE_DIR", "PROCESS_LANE_POLICY", "PROCESS_SUITE_ABORT",
                 "PROCESS_LANE_HELD", "PROCESS_LANE_SLOT", "PROCESS_LANE_RESOURCE", "PROCESS_LANE_CLOCK",
+                "PROCESS_LANE_REMOTE_RUN",
                 "MAKEFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "MFLAGS",
                 # v2.118 #497: set by `lane.py run --out` and by the suite's caller
                 "PROCESS_LANE_OUT", "PROCESS_LANE_ROOT", "PROCESS_SUITE_DEADLINE")
