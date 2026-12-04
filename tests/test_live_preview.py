@@ -1,0 +1,308 @@
+"""V-a accepts only evidence bound to attest's plan and exact record commit."""
+import datetime as dt
+from pathlib import Path
+
+import pytest
+
+from _helpers import commit, git, git_out, run_py, write
+from test_attest_evidence import AC_LINE, PLAN, PY_T, _attest
+from test_ui_evidence import _commit, _enable_live, _pair, _tier2, ue
+
+REL = ".process-work/plans/2026-12-01-widget.md"
+WORDS = 'The owner said "ready" after checking the whole screen.'
+FILES = _pair("widget", rest="main-375-light")
+AFTER = next(path for path in FILES if "/after-" in path)
+
+
+@pytest.fixture
+def project(render_git, tmp_path):
+    out = render_git(tmp_path / "project", {"project_name": "d", "modules": {"live_preview": True}})
+    _enable_live(out)
+    return out
+
+
+def _work(root, files=None, plan=PLAN):
+    _tier2(root, FILES if files is None else files, report=False, slug="widget",
+           **{REL: plan, "tests/test_widget.py": PY_T.replace("test_x", "test_widget")})
+
+
+def _accept(root, *args, work="widget", rel=REL, words=WORDS):
+    return run_py(root / "scripts/process/live.py", "accept", "--work", work, "--plan", rel,
+                  "--words", words, *args, cwd=root)
+
+
+def _line(root, *, words=WORDS, date=None, head="HEAD"):
+    return ue.live_acceptance_line(date or dt.date.today().isoformat(),
+                                   git_out(root, "rev-parse", head),
+                                   [git_out(root, "rev-parse", f"{head}:{AFTER}")[:7]], words)
+
+
+def _record(root):
+    result = _accept(root)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.rstrip("\n")
+
+
+def _commit_record(root):
+    return git(root, "commit", "-qm", "docs(plan): live acceptance", "--only", "--", REL)
+
+
+def _check(root, line, *args):
+    return run_py(root / "scripts/process/live.py", "accept", "--check", "--work", "widget",
+                  "--plan", REL, "--expected-line", line, *args, cwd=root)
+
+
+def _refused(root, why, *args, code=1, **kw):
+    before = git_out(root, "rev-parse", "HEAD")
+    status = git_out(root, "status", "--porcelain", "--untracked-files=all")
+    path = root / kw.get("rel", REL)
+    raw = path.read_bytes() if path.is_file() else None
+    result = _accept(root, *args, **kw)
+    assert result.returncode == code and why in result.stderr, result.stderr
+    assert git_out(root, "rev-parse", "HEAD") == before
+    assert git_out(root, "status", "--porcelain", "--untracked-files=all") == status
+    if raw is not None:
+        assert path.read_bytes() == raw
+    return result.stderr
+
+
+@pytest.mark.parametrize("plan,old,new", [
+    (PLAN, PLAN, PLAN + "\n## Decisions\n\n{line}\n"),
+    (PLAN + "\n## Decisions ###\n\n- An earlier decision.\n\n## Next\n",
+     "- An earlier decision.\n", "- An earlier decision.\n{line}\n"),
+    (PLAN.replace("\n", "\r\n") + "\r\n## Decisions\r\n\r\n- Keep these bytes.\r\n",
+     "- Keep these bytes.\r\n", "- Keep these bytes.\r\n{line}\r\n"),
+])
+def test_accept_round_trips_through_attest(project, plan, old, new):
+    _work(project, plan=plan)
+    head = git_out(project, "rev-parse", "HEAD")
+    expect = _line(project)
+    result = _accept(project)
+    assert result.returncode == 0, result.stderr
+    line = result.stdout.rstrip("\n")
+    assert line == expect
+    match = ue.LIVE_ACCEPT.fullmatch(line)
+    assert match["head"] == head
+    assert match["shots"] == "@" + git_out(project, "rev-parse", f"HEAD:{AFTER}")[:7]
+    assert match["w2"] == WORDS
+    assert f"git commit --only -- {REL}" in result.stderr
+    assert git_out(project, "rev-parse", "HEAD") == head
+    assert (project / REL).read_bytes() == plan.replace(old, new.format(line=line)).encode()
+    _commit_record(project)
+    checked = _check(project, line)
+    assert checked.returncode == 0, checked.stderr
+
+
+def test_accept_adds_a_missing_final_newline_without_removing_bytes(project):
+    plan = PLAN.rstrip("\n")
+    _work(project, plan=plan)
+    line = _record(project)
+    assert (project / REL).read_bytes() == (plan + "\n\n## Decisions\n\n" + line + "\n").encode()
+
+
+def test_accept_refuses_ambiguous_shot_ids(project):
+    duplicate = _pair("widget", rest="other-375-light")
+    _work(project, files=FILES | duplicate)
+    path = next(path for path in duplicate if "/after-" in path)
+    diagnostic = _refused(project, "matches several judged pairs")
+    assert AFTER in diagnostic and path in diagnostic
+
+
+@pytest.mark.parametrize("scenario", ["unstaged", "untracked", "staged", "detached", "merge"])
+def test_accept_needs_a_clean_worktree(project, scenario):
+    _work(project)
+    reason = "clean worktree"
+    if scenario == "detached":
+        git(project, "checkout", "--detach")
+        reason = "detached"
+    elif scenario == "merge":
+        ours = git_out(project, "rev-parse", "HEAD")
+        git(project, "checkout", "-qb", "side")
+        side = commit(project, "docs/side.md", "side\n", "side work")
+        git(project, "checkout", "feature")
+        git(project, "merge", "--no-ff", "--no-commit", side)
+        git(project, "restore", "--source", ours, "--staged", "--worktree", "--", "docs/side.md")
+        reason = "merge in progress"
+    elif scenario in {"unstaged", "staged"}:
+        write(project, REL, PLAN + "\nUncommitted edits\n")
+        if scenario == "staged":
+            git(project, "add", "--", REL)
+    else:
+        write(project, "unknown.txt", "untracked")
+    _refused(project, reason)
+
+
+def test_accept_requires_an_integration_fork(project):
+    _work(project)
+    git(project, "branch", "-D", "main")
+    git(project, "update-ref", "-d", "refs/remotes/origin/main")
+    _refused(project, "no fork point")
+
+
+def test_accept_diagnoses_fork_scoped_opt_in(project):
+    pre_optin = git_out(project, "rev-parse", "main^")
+    git(project, "branch", "-f", "main", pre_optin)
+    git(project, "update-ref", "refs/remotes/origin/main", pre_optin)
+    _work(project)
+    _refused(project, f"ui_live_acceptance is not on at fork {pre_optin}")
+
+
+@pytest.mark.parametrize(("scenario", "why"), [
+    ("symlink", "tracked regular plan"),
+    ("untracked", "tracked regular plan"),
+    ("outside", "recognised plan"),
+    ("duplicate-heading", "more than one"),
+    ("wrong-plan", "does not match"),
+    ("ambiguous", "ambiguous"),
+    ("hidden", "readable"),
+])
+def test_accept_refuses_unsafe_plan_files(project, scenario, why):
+    rel, work = REL, "widget"
+    _work(project)
+    if scenario == "symlink":
+        target = write(project, "docs/target.md", PLAN)
+        (project / rel).unlink()
+        (project / rel).symlink_to(target)
+    elif scenario == "untracked":
+        rel = rel.replace("widget", "absent")
+        with (project / ".git/info/exclude").open("a", encoding="utf-8") as fh:
+            fh.write(f"\n/{rel}\n")
+        write(project, rel, PLAN)
+    elif scenario == "outside":
+        rel = "docs/plan.md"
+        write(project, rel, PLAN)
+    elif scenario == "duplicate-heading":
+        write(project, rel, PLAN + "\n## Decisions\n\n## Decisions ##\n")
+    elif scenario == "wrong-plan":
+        rel = rel.replace("widget", "other")
+        write(project, rel, PLAN.replace("#7", "#8"))
+    elif scenario == "ambiguous":
+        work = "7"
+        write(project, rel.replace("widget", "other"), PLAN)
+    elif scenario == "hidden":
+        write(project, rel, PLAN + "\n## Decisions\n\n<!-- open comment\n")
+    if git_out(project, "status", "--porcelain"):
+        git(project, "add", "-A")
+        git(project, "commit", "-qm", "plan fixture")
+    _refused(project, why, work=work, rel=rel)
+
+
+@pytest.mark.parametrize("scenario", ["foreign", "inherited", "void"])
+def test_accept_ignores_foreign_and_inherited_shots(project, scenario):
+    if scenario == "inherited":
+        files = FILES
+        git(project, "checkout", "main")
+        _commit(project, "docs: inherited screen", **files)
+        git(project, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(project, "checkout", "-B", "feature", "main")
+    files = _pair("other") if scenario == "foreign" else FILES
+    if scenario == "void":
+        files = files | {f"{ue.VOID_DIR}/placeholder.png": FILES[AFTER]}
+    _work(project, files=files)
+    _refused(project, "no fresh judged pairs")
+
+
+@pytest.mark.parametrize("words", ["", "TODO", "owner words\nbroken"])
+def test_accept_refuses_placeholder_words(project, words):
+    _work(project)
+    _refused(project, "owner's words", words=words, code=2)
+
+
+def test_accept_commit_counts_at_attest(project):
+    _work(project)
+    line = _record(project)
+    _commit_record(project)
+    assert _check(project, line).returncode == 0
+    report = ".process-work/reviews/widget-r1.md"
+    write(project, report, "work: widget\nround: 1\n" + AC_LINE)
+    result = _attest(project, "--with", report)
+    assert result.returncode == 0, result.stderr
+    commit(project, report, "work: widget\nround: 1\nUsability: not usable — confirmed defect\n",
+           "docs: report usability defect")
+    report = ".process-work/reviews/widget-r2.md"
+    write(project, report, "work: widget\nround: 2\n" + AC_LINE)
+    result = _attest(project, "--with", report)
+    assert result.returncode == 1 and "veto" in result.stderr, result.stderr
+
+
+def _hook(project, body):
+    path = write(project, ".git/hooks/pre-commit", "#!/bin/sh\n" + body)
+    path.chmod(0o755)
+    git(project, "config", "core.hooksPath", str(path.parent))
+
+
+def test_rejected_hook_leaves_only_the_uncommitted_record(project):
+    _work(project)
+    _hook(project, "exit 1\n")
+    head = git_out(project, "rev-parse", "HEAD")
+    line = _record(project)
+    raw = (project / REL).read_bytes()
+    result = git(project, "commit", "-qm", "docs: accept", "--only", "--", REL, check=False)
+    assert result.returncode != 0
+    assert git_out(project, "rev-parse", "HEAD") == head
+    assert git(project, "status", "--porcelain").stdout == f" M {REL}\n"
+    assert (project / REL).read_bytes() == raw and (line + "\n").encode() in raw
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ("other-file", "own commit"), ("hook-line", "differs from the formatted line"),
+    ("extra-blank", "exact insertion"), ("later-commit", "not the checked commit"),
+    ("ignored-gitlink", "exact insertion"),
+    ("bad-expected", "formatted line"),
+])
+def test_accept_commit_shape(project, change, reason):
+    _work(project)
+    line = _record(project)
+    if change == "hook-line":
+        _hook(project, f"sed s/whole/entire/ '{REL}' > '{REL}.tmp' &&\n"
+              f"mv '{REL}.tmp' '{REL}' && git add -- '{REL}'\n")
+    if change == "extra-blank":
+        with (project / REL).open("ab") as fh:
+            fh.write(b"\n")
+    if change == "other-file":
+        commit(project, "docs/extra.md", "extra\n", "docs: acceptance plus another file")
+    elif change == "ignored-gitlink":
+        head = git_out(project, "rev-parse", "HEAD")
+        git(project, "config", "diff.ignoreSubmodules", "all")
+        git(project, "add", "--", REL)
+        git(project, "update-index", "--add", "--cacheinfo", f"160000,{head},added-module")
+        git(project, "commit", "-qm", "docs: acceptance plus a gitlink")
+    else:
+        _commit_record(project)
+    if change == "later-commit":
+        commit(project, "docs/later.md", "later\n", "docs: update after acceptance")
+    if change == "bad-expected":
+        line += " "
+    checked = git_out(project, "rev-parse", "HEAD")
+    before = (project / REL).read_bytes()
+    result = _check(project, line)
+    assert result.returncode == 1 and reason in result.stderr, result.stderr
+    assert checked in result.stderr and f"git revert {checked}" in result.stderr
+    assert git_out(project, "rev-parse", "HEAD") == checked
+    assert (project / REL).read_bytes() == before
+
+
+def test_ui_commit_after_accept_goes_stale(project):
+    _work(project)
+    line = _record(project)
+    _commit_record(project)
+    checked = git_out(project, "rev-parse", "HEAD")
+    commit(project, "app/ui/button.tsx", "changed\n", "fix: change visible UI")
+    result = _check(project, line)
+    assert result.returncode == 1 and "stale" in result.stderr, result.stderr
+    historical = _check(project, line, "--commit", checked)
+    assert historical.returncode == 0, historical.stderr
+
+
+def test_unsupported_subcommand_points_to_project_commands(project):
+    result = run_py(project / "scripts/process/live.py", "start", cwd=project)
+    assert result.returncode == 2
+    assert "use the project's own commands" in result.stderr
+    assert "docs/process/modules/live-preview.md" in result.stderr
+
+
+def test_accept_can_run_from_a_project_subdirectory(project):
+    _work(project)
+    result = run_py(project / "scripts/process/live.py", "accept", "--work", "widget", "--plan", REL,
+                    "--words", WORDS, cwd=Path(project, "docs"))
+    assert result.returncode == 0, result.stderr
