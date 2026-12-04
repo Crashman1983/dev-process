@@ -2958,7 +2958,9 @@ def cmd_run(args, settings: dict) -> int:
         print(f"lane: {HERE_ENV}=1 — remote lane {args.lane} ({host}) runs here, on this host's CPU; "
               "evidence is keyed as local", file=sys.stderr, flush=True)
     if spec is None and args.timeout is not None:
-        print("lane: --timeout only applies to remote execution", file=sys.stderr)
+        note = ("--timeout is ignored on a nested run (the outer remote run controls the deadline)"
+                if remote_run else "--timeout only applies to remote execution")
+        print(f"lane: {note}", file=sys.stderr)
     run_deadline = None
     if spec is not None:
         if testing_config.suite_deadline_malformed(os.environ):

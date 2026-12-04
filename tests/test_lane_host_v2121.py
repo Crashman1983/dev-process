@@ -113,6 +113,15 @@ def test_nested_same_lane_passes_through(tmp_path):
     assert _NOTICE not in r.stderr
 
 
+def test_nested_same_lane_timeout_uses_the_outer_remote_deadline(tmp_path):
+    rig = Rig(tmp_path)
+    r = _run(rig, "python3", "scripts/process/lane.py", "run", "--lane", "full",
+             *_timeout(0.01), "--", "echo", "nested-on-host", options=_timeout(60))
+    assert r.returncode == 0 and "nested-on-host" in r.stdout, r.stderr
+    assert "the outer remote run controls the deadline" in r.stderr
+    assert "only applies to remote execution" not in r.stderr
+
+
 def test_nested_other_remote_lane_is_refused(tmp_path):
     rig = Rig(tmp_path, lane={"artifacts": ["out"]})
     rig.cfg["lanes"]["gpu"] = {"host": "other", "remote_root": "/srv/gpu", "require": ["false"]}

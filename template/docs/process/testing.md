@@ -409,10 +409,11 @@ code. A project supplies data; the template owns the sequence:
     malformed `PROCESS_SUITE_DEADLINE`). 75 for everything that is no
     measurement, `deadline: <phase>` among them.
   - **Deadline.** Pass `--timeout SECONDS` for a per-run budget that
-    starts at the first line of the remote SSH script. Local and HERE
-    commands accept `--timeout` and print a notice that it applies only to
-    remote execution. The lane's `run_timeout` applies from before the
-    caller queues when the option is omitted. With either budget, the caller's absolute
+    starts at the first line of the remote SSH script. Local runs and caller
+    runs using HERE print a notice when they ignore `--timeout`. Nested runs
+    on the remote host report that the outer run controls the deadline.
+    The lane's `run_timeout` applies from before the caller queues when the
+    option is omitted. With either budget, the caller's absolute
     `PROCESS_SUITE_DEADLINE` minus 120 s can end the run sooner. With
     `--timeout`, the local queue and push spend only the suite deadline and
     their usual wait/transport budgets. When the run deadline expires the
