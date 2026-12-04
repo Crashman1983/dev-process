@@ -35,11 +35,18 @@ lane stayed busy.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
+import os
+import posixpath
+import re
 import shlex
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Iterable
+from configparser import ConfigParser, Error as ConfigParserError
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -47,6 +54,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import certificate  # noqa: E402
 import flakes  # noqa: E402  (the one retry rule, #490)
+import quiet  # noqa: E402
 import testing_config  # noqa: E402
 from check_review import GitReadError, _git_bytes, integration_refs, merge_base, paths_in_flight  # noqa: E402
 from process_git import git_environment, path_captures, path_matches, run_isolated  # noqa: E402
@@ -187,7 +195,8 @@ def _local_select(root: Path, stack: dict, paths: list[str]) -> list[str]:
 
 def plan(root: Path, cfg: dict, changed: set[str], klass: str,
          owed: frozenset[str] = frozenset(), *,
-         tracked: set[str] | None = None) -> list[dict]:
+         tracked: set[str] | None = None,
+         owner: dict[str, str] | None = None) -> list[dict]:
     """Per stack: {name, action (run/skip/full/none/owed), targets, fallbacks, unmapped, pins}.
     An `owed` stack is not selected at all — its own selector may not run on this host."""
     tracked = _tracked(root) if tracked is None else tracked
@@ -196,9 +205,13 @@ def plan(root: Path, cfg: dict, changed: set[str], klass: str,
     pins = _pinned(stacks, changed)
     by_stack: dict[str, list[str]] = {}
     for p in sorted(changed):
-        owner = _stack_of(stacks, p)
-        if owner is not None:
-            by_stack.setdefault(owner["name"], []).append(p)
+        if owner is None:
+            stack = _stack_of(stacks, p)
+            name = stack["name"] if stack is not None else None
+        else:
+            name = owner.get(p)
+        if name is not None:
+            by_stack.setdefault(name, []).append(p)
     result = []
     for stack in stacks:
         if stack["name"] in owed:
@@ -700,6 +713,731 @@ def touched_stacks(root: Path, cfg: dict, changed: set[str]) -> list[str]:
     """Sorted stack names that have work for `changed` — ready to plug into `merge_scope`."""
     steps = plan(root, cfg, changed, "branch")
     return sorted(s["name"] for s in steps if s["action"] in ("run", "full", "owed") or s["unmapped"])
+
+
+# --- Selection in shadow mode (#378) ---
+# Keep train_selection and record_full_run undefined. The train arms on those names.
+
+
+def _selection_words(words: list[str] | None, cwd: str) -> set[str]:
+    return {posixpath.normpath(posixpath.join(cwd, word)) for word in words or ()
+            if word and not word.startswith(("-", "/"))}
+
+
+def _shadow_inputs(cfg: dict, settings: dict) -> tuple[frozenset[str], tuple[str, ...]]:
+    """Literal command words and full-run globs shared by quiet and selection."""
+    globs = tuple(settings["full_paths"])
+    try:
+        lexer = shlex.shlex(cfg.get("merge_suite") or "", posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        suite = list(lexer)
+    except ValueError:
+        # Without a known shell command, a selection input cannot be ruled out.
+        return frozenset(), ("**",)
+    words = _selection_words(suite, ".") | _selection_words(cfg.get("merge_scope"), ".")
+    for stack in cfg["stacks"]:
+        words |= _selection_words(stack["select"], ".")
+        words |= _selection_words(stack["runner"], stack["cwd"])
+    return frozenset(words), globs
+
+
+def _present(target: str, tracked: set[str], dirs: set[str]) -> bool:
+    return target in tracked or target.rstrip("/") in dirs
+
+
+# files a runner loads beside the tests and never collects as tests: whatever
+# `tests` glob matches them, a change to one runs its stack full
+HELPER_NAMES = frozenset({"conftest.py", "__init__.py"})
+
+
+def _helper(path: str) -> bool:
+    return posixpath.basename(path) in HELPER_NAMES
+
+
+def _test_file_pattern(glob: str) -> bool:
+    """A `tests` pattern that names test files the runner collects (`test_*.py`,
+    `*.test.ts`), not a folder of tests and helpers (`tests/app/`, `tests/**/*.py`).
+    Conservative: a literal extension, and one wildcard end with a word boundary to
+    the literal; anything else is no test-file pattern and its stack runs full."""
+    if glob.endswith("/"):
+        return False
+    last = glob.rsplit("/", 1)[-1]
+    if "." not in last.lstrip("."):
+        return False  # `test_*` names data files too: a test file has a literal extension
+    stem, ext = last.rsplit(".", 1)
+    if any(c in ext for c in "*?["):
+        return False  # `*.test.*` matches `b.test.ts.snap`
+    core = re.sub(r"\{[^}]*\}|\[[^\]]*\]", "", stem)
+    lit = core.strip("*?")
+    if not lit or "*" in lit or "?" in lit:
+        return False  # `[!_]*`, `{name}`, `*`: nothing literal left; a wildcard inside: no judgement
+    lead, trail = core[:1] in ("*", "?"), core[-1:] in ("*", "?")
+    if lead and trail:
+        return False  # `*test*` matches testutils.py
+    # a word boundary between the literal and the wildcard: `test_*`, `*_test`,
+    # `*.test`, `*-test`, `*Test`; never `test*` or `*test` (testutils.py, contest.py)
+    if lead and not (lit[0] in "_.-" or lit[0].isupper()):
+        return False
+    if trail and lit[-1] not in "_.-":
+        return False
+    return True
+
+
+def _bounded_test_pattern(glob: str) -> bool:
+    return bool(quiet._fixed_prefix(glob)) and _test_file_pattern(glob)
+
+
+def _owners(stacks: list[dict], path: str) -> list[str]:
+    return [s["name"] for s in stacks
+            if any(path_matches(p, path) for p in s["paths"])
+            and not any(path_matches(ex, path) for ex in s.get("exclude", ()))]
+
+
+def _under_pattern(path: str, pattern: str) -> bool:
+    return path == pattern or path_matches(pattern, path) or quiet._under(path, quiet._fixed_prefix(pattern))
+
+
+def _test_area(stack: dict, path: str) -> bool:
+    return any(_under_pattern(path, pattern) for pattern in stack["tests"])
+
+
+def _excluded_by(stack: dict, path: str) -> bool:
+    return (any(path_matches(pattern, path) for pattern in stack.get("exclude", ()))
+            and any(path == pattern or path_matches(pattern, path) for pattern in stack["paths"]))
+
+
+def _train_owner_map(stacks: list[dict], paths: set[str]) -> dict[str, list[str]]:
+    """Use the declared test inputs as well as each stack's source paths."""
+    owners = {}
+    for path in paths:
+        owners[path] = sorted(
+            stack["name"] for stack in stacks
+            if (any(path == pattern or path_matches(pattern, path) for pattern in stack["paths"])
+                and not _excluded_by(stack, path))
+            or _test_area(stack, path)
+            or any(path == entry["from"] or path_captures(entry["from"], path) is not None
+                   or any(_under_pattern(path, target) for target in entry["to"])
+                   for entry in stack["map"])
+        )
+    return owners
+
+
+def _argv_files(words: list[str] | None, cwd: str, tracked: set[str]) -> set[str]:
+    return _selection_words(words, cwd) & tracked
+
+
+def _train_triggers(cfg: dict, settings: dict, changed: set[str], nonquiet: set[str], tracked: set[str],
+                    owners: dict[str, list[str]]) -> str | None:
+    """Why this diff runs the whole suite (D-S point 4, 4b), or None. Rule 4b asks
+    the tree (`tracked`); a guarded file is also one the diff deletes (`changed`)."""
+    stacks = cfg["stacks"]
+    known = tracked | changed
+    guarded: dict[str, str] = {}
+    for s in stacks:
+        if s["select"]:
+            guarded.update({f: f"the selector of {s['name']}" for f in _argv_files(s["select"], ".", known)})
+        guarded.update({f: f"the runner of {s['name']}" for f in _argv_files(s["runner"], s["cwd"], known)})
+    if cfg.get("merge_scope"):
+        if not _argv_files(cfg["merge_scope"], ".", tracked):
+            return "merge_scope names no repository file as its own word"
+        guarded.update({f: "merge_scope" for f in _argv_files(cfg["merge_scope"], ".", known)})
+    words, full_paths = _shadow_inputs(cfg, settings)
+    for p in sorted(changed):
+        if p == testing_config.CONFIG:
+            return f"{p} changes the test map"
+        if p.startswith("scripts/process/"):
+            return f"{p} changes the process gates"
+        if p in words:
+            return f"{p} is {guarded.get(p, 'a command word of merge_suite')}"
+        if any(p == g or path_matches(g, p) for g in full_paths):
+            return f"{p} is in select_shadow.full_paths"
+    for p in sorted(nonquiet):
+        names = owners[p]
+        if not names:
+            return f"{p} is in no stack"
+        if len(names) > 1:
+            return f"{p} is in more than one stack ({', '.join(names)})"
+    return None
+
+
+MENTION_CAP = 200
+MENTION_CHUNK = 50
+INDEX_STEMS = frozenset({"__init__", "index", "main", "mod", "__main__"})
+IMPORT_SUFFIXES = frozenset({".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"})
+CODE_SUFFIXES = IMPORT_SUFFIXES | {
+    ".pyi", ".vue", ".svelte", ".sh", ".bash", ".go", ".rs", ".java", ".kt", ".kts",
+    ".swift", ".rb", ".php", ".cs", ".c", ".h", ".cc", ".cpp", ".hpp", ".m", ".mm",
+    ".scala", ".pl", ".lua", ".sql", ".graphql", ".proto",
+}
+CONVENTION_GLOBS = (
+    "setup.py",
+    "package.json", "tsconfig*.json", "jsconfig.json", "*.config.*", "Makefile", "*.mk",
+    "Dockerfile*", "docker-compose*", "compose*.y*ml", ".env", ".env.*",
+)
+PYTEST_CONFIG_FILES = frozenset({
+    "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml",
+    "pyproject.toml", "tox.ini", "setup.cfg", "conftest.py",
+})
+
+
+def _tree_entries(wt: Path, commit: str) -> dict[str, tuple[bytes, bytes]]:
+    out = _git_bytes(wt, "ls-tree", "-r", "-z", commit)
+    if out is None:
+        raise Unjudgeable("git cannot list the committed tree")
+    entries = {}
+    for entry in out.split(b"\0")[:-1]:
+        meta, path = entry.split(b"\t", 1)
+        mode, _, oid = meta.split()
+        entries[os.fsdecode(path)] = (mode, oid)
+    return entries
+
+
+def _committed_blobs(wt: Path, objects: dict[str, bytes], *, timeout: float) -> dict[str, bytes]:
+    if not objects:
+        return {}
+    try:
+        proc = subprocess.run(
+            ["git", "cat-file", "--batch"], cwd=wt, env=git_environment(),
+            input=b"\n".join(objects.values()) + b"\n", capture_output=True,
+            check=True, timeout=timeout,
+        )
+        offset = 0
+        blobs = {}
+        for path, oid in objects.items():
+            end = proc.stdout.index(b"\n", offset)
+            actual, kind, size = proc.stdout[offset:end].split()
+            offset = end + 1
+            end = offset + int(size)
+            if actual != oid or kind != b"blob" or proc.stdout[end:end + 1] != b"\n":
+                raise ValueError("unexpected batch record")
+            blobs[path] = proc.stdout[offset:end]
+            offset = end + 1
+        if offset != len(proc.stdout):
+            raise ValueError("trailing batch data")
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+        raise Unjudgeable(f"git cat-file cannot read the committed blobs: {exc}") from exc
+    return blobs
+
+
+def _word_pattern(key: str) -> str:
+    return rf"(?<![A-Za-z0-9_]){re.escape(key)}(?![A-Za-z0-9_])"
+
+
+def _mention_keys(path: str) -> set[str]:
+    stem = Path(path).stem
+    names = {stem}
+    if stem in INDEX_STEMS:
+        names.add(posixpath.basename(posixpath.dirname(path)))
+    return {key for key in names if key}
+
+
+def _grep_words(wt: Path, commit: str, keys: set[str]) -> dict[str, set[str]]:
+    """Read Git's tree search output, keeping no matches distinct from an error."""
+    args = [
+        "git", "-c", "grep.threads=1", "-c", "core.quotePath=false", "-c", "color.grep=never", "-c", "color.ui=never",
+        "-c", "grep.column=false", "-c", "grep.lineNumber=true", "-c", "grep.fullName=true",
+        "-c", "grep.patternType=fixed", "grep", "--no-color", "--no-column",
+        "-z", "-n", "-a", "-w", "-F", "--full-name",
+    ]
+    deadline = time.monotonic() + 60
+    words = sorted(keys)
+    prefix = commit.encode("ascii") + b":"
+    hits: dict[str, set[str]] = {}
+    for start in range(0, len(words), MENTION_CHUNK):
+        patterns = [arg for word in words[start:start + MENTION_CHUNK] for arg in ("-e", word)]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Unjudgeable("git grep exceeded the mention search time limit")
+        try:
+            proc = subprocess.run(
+                [*args, *patterns, commit, "--"], cwd=wt, capture_output=True,
+                env={**git_environment(), "LC_ALL": "C"}, timeout=remaining, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise Unjudgeable(f"git grep failed: {exc}") from exc
+        if proc.returncode == 1:
+            continue
+        if proc.returncode != 0:
+            raise Unjudgeable(f"git grep exited {proc.returncode}")
+        if not proc.stdout.endswith(b"\n"):
+            raise Unjudgeable("cannot parse git grep output")
+        for record in proc.stdout[:-1].split(b"\n"):
+            fields = record.split(b"\0", 2)
+            if len(fields) != 3 or not fields[0].startswith(prefix) or not fields[1].isdigit():
+                raise Unjudgeable("cannot parse git grep output")
+            path = os.fsdecode(fields[0][len(prefix):])
+            hits.setdefault(path, set()).add(fields[2].decode("utf-8", "surrogateescape"))
+    return hits
+
+
+def _symlink_hits(wt: Path, entries: dict, changed: set[str]) -> set[str]:
+    links = {path: oid for path, (mode, oid) in entries.items() if mode == b"120000"}
+    blobs = _committed_blobs(wt, links, timeout=60)
+    targets = {link: posixpath.normpath(posixpath.join(posixpath.dirname(link), os.fsdecode(value)))
+               for link, value in blobs.items()}
+    ancestors = {link: _dir_ancestors({target}) for link, target in targets.items()}
+    ranked = changed | _dir_ancestors(changed) | ({"."} if changed else set())
+    # Widen through chains of tracked links as well as direct aliases.
+    hits: set[str] = set()
+    while fresh := {link for link, target in targets.items()
+                    if link not in hits and (target in ranked or ancestors[link] & hits)}:
+        hits.update(fresh)
+        ranked.update(fresh | _dir_ancestors(fresh))
+    return hits
+
+
+def _convention_file(path: str) -> bool:
+    name = posixpath.basename(path)
+    if name.startswith(".env.") and name.endswith((".example", ".sample", ".template")):
+        return False
+    return name in PYTEST_CONFIG_FILES or any(fnmatchcase(name, pattern) for pattern in CONVENTION_GLOBS)
+
+
+def _qualified_mention(lines: set[str], keys: set[str], suffix: str) -> bool:
+    expressions = [rf"[./]{re.escape(key)}(?![A-Za-z0-9_])" for key in keys]
+    if suffix:
+        expressions.extend(_word_pattern(key + suffix) for key in keys)
+    return any(re.search(expr, line) for expr in expressions for line in lines)
+
+
+def _module_collisions(tracked: Iterable[str]) -> tuple[set[str], set[Path]]:
+    # Index importable names and the directories that put them on sys.path.
+    names: Counter[str] = Counter()
+    by_directory: dict[Path, set[str]] = {}
+    for path in tracked:
+        file = Path(path)
+        suffix = file.suffix.lower()
+        directory = file.parent
+        if file.name == "__init__.py":
+            name, directory = directory.name, directory.parent
+        elif suffix in IMPORT_SUFFIXES or suffix in (".pyw", ".pyc"):
+            name = file.stem
+        elif suffix in (".so", ".pyd"):
+            name = file.name.split(".", 1)[0]
+        else:
+            continue
+        names[name] += 1
+        by_directory.setdefault(directory, set()).add(name)
+    duplicates = {name for name, count in names.items() if count > 1}
+    return duplicates, {directory for directory, contents in by_directory.items() if duplicates & contents}
+
+
+def _test_import_collision(file: Path, tracked: dict, duplicates: set[str],
+                           collision_roots: set[Path], *, new: bool) -> bool:
+    if new and file.stem in duplicates:
+        return True
+    if file.suffix.lower() != ".py":
+        return False
+    # Pytest prepends the first non-package directory for both new and edited tests.
+    # That exposes its immediate helpers even when the test's own name is unique.
+    root = file.parent
+    while root.parts and (root / "__init__.py").as_posix() in tracked:
+        if new and root.name in duplicates:
+            return True
+        root = root.parent
+    return root in collision_roots
+
+
+def _mention_widen(wt: Path, commit: str, cfg: dict, settings: dict, changed: set[str], base: set[str],
+                   owners: dict[str, list[str]], *, entries: dict, nonquiet: set[str]
+                   ) -> tuple[str | None, set[str], dict[str, set[str]]]:
+    stacks = cfg["stacks"]
+    by_name = {stack["name"]: stack for stack in stacks}
+    inputs = {path for path in changed if not path.startswith(quiet.BOOKKEEPING)}
+    keys_by_path = {path: _mention_keys(path) for path in inputs}
+    all_keys = set().union(*keys_by_path.values())
+    hits = {path: lines for path, lines in _grep_words(wt, commit, all_keys).items()
+            if not path.startswith(quiet.BOOKKEEPING)}
+    if hits.keys() - entries.keys():
+        return "cannot parse git grep output (untracked path)", set(), {}
+    aliases = _symlink_hits(wt, entries, changed)
+    owners = {**owners, **_train_owner_map(stacks, set(hits) | aliases)}
+    guarded, _ = _shadow_inputs(cfg, settings)
+    duplicates, collision_roots = _module_collisions(entries)
+    full: set[str] = set()
+    added: dict[str, set[str]] = {}
+    by_key: dict[str, dict[str, set[str]]] = {}
+    for mentioner, lines in hits.items():
+        for line in lines:
+            for word in set(re.findall(r"[A-Za-z0-9_]+", line)) & all_keys:
+                by_key.setdefault(word, {}).setdefault(mentioner, set()).add(line)
+    for word in all_keys:
+        if not re.fullmatch(r"[A-Za-z0-9_]+", word):
+            pattern = re.compile(_word_pattern(word))
+            by_key[word] = {path: {line for line in lines if pattern.search(line)}
+                            for path, lines in hits.items() if any(pattern.search(line) for line in lines)}
+    for alias in aliases:
+        names = owners[alias]
+        if not names or alias in guarded:
+            return f"symlink {alias} reaches a changed path", full, added
+        full.update(names)
+    for path in sorted(inputs):
+        names = owners.get(path, [])
+        source = names[0] if len(names) == 1 else None
+        test = bool(source and _is_test(by_name[source], path) and not _helper(path))
+        suffix = Path(path).suffix.lower()
+        if test and (aliases or suffix not in IMPORT_SUFFIXES or _test_import_collision(
+                Path(path), entries, duplicates, collision_roots, new=path not in base)):
+            full.add(source)
+        mentions: dict[str, set[str]] = {}
+        keys = keys_by_path[path]
+        for key in keys:
+            for mentioner, lines in by_key.get(key, {}).items():
+                mentions.setdefault(mentioner, set()).update(lines)
+        counted = 0
+        for mentioner, lines in sorted(mentions.items()):
+            if mentioner == path or mentioner == testing_config.CONFIG:
+                continue
+            if mentioner in guarded:
+                return f"{path} is named by a selection input ({mentioner})", full, added
+            owned = owners[mentioner]
+            area = any(_test_area(stack, mentioner) for stack in stacks)
+            convention = _convention_file(mentioner) or any(_runner_config(stack, mentioner) for stack in stacks)
+            code = Path(mentioner).suffix.lower() in CODE_SUFFIXES
+            if convention and not code and not area and not test and not _qualified_mention(lines, keys, suffix):
+                continue
+            if not area and not convention and (quiet.inert_type(mentioner) or (not code and not test)):
+                continue
+            counted += 1
+            if counted > MENTION_CAP:
+                return f"{path} is mentioned by more than {MENTION_CAP} files", full, added
+            if not owned and (convention or test or path not in nonquiet):
+                return f"{path} is named by {mentioner}, which is in no stack", full, added
+            if test:
+                full.add(source)
+                full.update(owned)
+                continue
+            for name in owned:
+                stack = by_name[name]
+                if name != source or convention or path not in nonquiet:
+                    full.add(name)
+                elif _is_test(stack, mentioner) and not _helper(mentioner):
+                    added.setdefault(name, set()).add(mentioner)
+                elif _test_area(stack, mentioner) or suffix not in CODE_SUFFIXES:
+                    full.add(name)
+    return None, full, added
+
+
+def _test_inventory(stack: dict, tracked: set[str]) -> tuple[set[str], set[str]]:
+    files = {path for path in tracked if not _helper(path) and _is_test(stack, path)}
+    return files, _dir_ancestors(files)
+
+
+def _train_map_targets(stack: dict, path: str, base_tracked: set[str], tracked: set[str], *,
+                       inventories: tuple | None = None, tracked_dirs: set[str] | None = None
+                       ) -> list[str] | None:
+    if not stack["map"]:
+        return None
+
+    def first(inventory: tuple[set[str], set[str]]) -> str | None:
+        files, dirs = inventory
+        for entry in stack["map"]:
+            captures = path_captures(entry["from"], path)
+            if captures is None:
+                continue
+            for template in entry["to"]:
+                target = _fill(template, captures)
+                if _holds_test(stack, target, tracked, test_files=files, test_dirs=dirs):
+                    return target
+        return None
+
+    inventories = inventories or (_test_inventory(stack, base_tracked), _test_inventory(stack, tracked))
+    before, after = map(first, inventories)
+    dirs = tracked_dirs if tracked_dirs is not None else _dir_ancestors(tracked)
+    targets = [target for target in (before, after) if target and _present(target, tracked, dirs)]
+    return _shadow_dedupe(targets) or None
+
+
+PYTEST_SIMPLE_FLAGS = frozenset({
+    "-q", "-qq", "-v", "-vv", "-x", "--disable-warnings", "--strict-config", "--strict-markers",
+})
+# Unknown config keys can be supplied by plugins and can enforce session-wide
+# thresholds. Only options with known behavior qualify for the proof.
+PYTEST_SELECTION_INI = frozenset({
+    "testpaths", "python_files", "python_classes", "python_functions", "pythonpath",
+    "norecursedirs", "minversion", "markers", "usefixtures", "filterwarnings",
+    "strict", "strict_config", "strict_markers", "strict_parametrization_ids", "strict_xfail", "xfail_strict",
+    "empty_parameter_set_mark", "faulthandler_timeout", "faulthandler_exit_on_timeout",
+    "cache_dir", "console_output_style", "doctest_encoding", "doctest_optionflags",
+    "assertion_text_diff_style", "truncation_limit_lines", "truncation_limit_chars",
+    "log_level", "log_format", "log_date_format", "log_auto_indent",
+    "timeout", "timeout_method", "timeout_func_only",
+    "asyncio_mode", "asyncio_default_fixture_loop_scope", "asyncio_default_test_loop_scope",
+})
+
+
+def _pytest_args(argv: list[str] | None) -> list[str] | None:
+    if argv and Path(argv[0]).name in ("pytest", "py.test"):
+        return argv[1:]
+    if (argv and argv[1:3] == ["-m", "pytest"]
+            and re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?(?:\.exe)?", Path(argv[0]).name)):
+        return argv[3:]
+    return None
+
+
+def _uses_pytest(stack: dict) -> bool:
+    return any("pytest" in word or "py.test" in word
+               for argv in (stack["runner"], stack["full"]) for word in argv or ())
+
+
+def _dir_contains(parent: str, child: str) -> bool:
+    return parent == "." or quiet._under(child, parent)
+
+
+def _in_scope_conftest(path: str, roots: list[str]) -> bool:
+    if posixpath.basename(path) != "conftest.py":
+        return False
+    directory = posixpath.dirname(path) or "."
+    return any(_dir_contains(root, directory) or _dir_contains(directory, root) for root in roots)
+
+
+def _pytest_collection_problem(wt: Path, commit: str, stack: dict, entries: dict) -> str | None:
+    """Prove the simple pytest invocation's collection against the committed tree."""
+    if not _uses_pytest(stack):
+        return None
+    runner = _pytest_args(stack["runner"])
+    full = _pytest_args(stack["full"])
+    doubt = "pytest collection is not bounded by the stack's tests globs"
+    if runner is None or full is None or os.environ.get("PYTEST_ADDOPTS") or os.environ.get("PYTEST_PLUGINS"):
+        return doubt
+    cwd = posixpath.normpath(stack["cwd"])
+    config = posixpath.join(cwd, "pytest.ini").removeprefix("./")
+    if config not in entries or entries[config][0] not in (b"100644", b"100755"):
+        return doubt
+    if any(posixpath.join(cwd, name).removeprefix("./") in entries for name in PYTEST_CONFIG_FILES - {"pytest.ini"}):
+        return doubt
+
+    def positionals(args: list[str]) -> list[str]:
+        rest = iter(args)
+        result = []
+        for word in rest:
+            if word == "-c" and next(rest, None) == "pytest.ini":
+                continue
+            if word not in PYTEST_SIMPLE_FLAGS:
+                result.append(word)
+        return result
+
+    if positionals(runner) != ["{paths}"]:
+        return doubt
+    parser = ConfigParser(interpolation=None)
+    try:
+        blobs = _committed_blobs(wt, {config: entries[config][1]}, timeout=60)
+        parser.read_string(blobs[config].decode("utf-8"))
+        options = parser["pytest"]
+        paths = shlex.split(options.get("testpaths", ""))
+        patterns = shlex.split(options.get("python_files", "test_*.py *_test.py"))
+    except (ConfigParserError, KeyError, ValueError):
+        return doubt
+    if unsupported := options.keys() - PYTEST_SELECTION_INI:
+        return f"pytest.ini has options outside the selection proof: {', '.join(sorted(unsupported))}"
+    if not paths:
+        return doubt
+    if positionals(full) not in ([], paths):
+        return doubt
+    if any(path.startswith(("/", "-")) or any(part in path for part in ("..", "*", "?", "[", ":"))
+           for path in paths):
+        return doubt
+    roots = [posixpath.normpath(posixpath.join(cwd, path)) for path in paths]
+
+    def in_collection(path: str) -> bool:
+        return any(_dir_contains(root, path) for root in roots)
+
+    if set(patterns) != {posixpath.basename(glob) for glob in stack["tests"]}:
+        return doubt
+    if any(not in_collection(quiet._fixed_prefix(glob)) for glob in stack["tests"]):
+        return doubt
+    collected_patterns = [*patterns, "test*.txt"]
+    for path, (mode, _) in entries.items():
+        name = posixpath.basename(path)
+        # A collection hook can add tests even when its own name matches no
+        # test glob. Include the conftest chain above the collection roots.
+        if _in_scope_conftest(path, roots):
+            return doubt
+        if in_collection(path) and (mode == b"120000" or (
+                any(fnmatchcase(name, pattern) for pattern in collected_patterns) and not _is_test(stack, path))):
+            return doubt
+    if any(in_collection(path) and Path(path).suffix.lower() in (".py", ".pyw")
+           for path in _grep_words(wt, commit, {"pytest_plugins"})):
+        return doubt
+    return None
+
+
+def _runner_config(stack: dict, path: str) -> bool:
+    name = posixpath.basename(path)
+    if name in PYTEST_CONFIG_FILES and ("config_files" not in stack or _uses_pytest(stack)):
+        return True
+    if "config_files" in stack:
+        return name in stack["config_files"]
+    return any(fnmatchcase(name, pattern) for pattern in ("*.config.*", ".*rc*", "package.json"))
+
+
+def _opaque_runner(stack: dict) -> bool:
+    return "config_files" not in stack and not _uses_pytest(stack)
+
+
+def _nested_runner_config(stack: dict, targets: list[str], paths: set[str], tracked: set[str]) -> str | None:
+    if not targets:
+        return None
+    root = posixpath.normpath(stack["cwd"])
+    opaque = _opaque_runner(stack)
+    directories = [posixpath.dirname(target) or "." if target in tracked else target for target in targets]
+    inside_cwd = all(_dir_contains(root, target) for target in targets)
+    for path in sorted(paths):
+        folder = posixpath.dirname(path) or "."
+        if not _runner_config(stack, path):
+            continue
+        if folder == root:
+            # A simple pytest command has already proved its cwd configuration.
+            if opaque and posixpath.basename(path) in PYTEST_CONFIG_FILES:
+                return path
+            continue
+        if inside_cwd and _dir_contains(folder, root):
+            continue
+        if any(_dir_contains(folder, directory) or _dir_contains(directory, folder) for directory in directories):
+            return path
+    return None
+
+
+def _train_plan(wt: Path, cfg: dict, settings: dict, changed: set[str], nonquiet: set[str], tracked: set[str],
+                owners: dict[str, list[str]], say: Callable[[str], None], *,
+                commit: str, entries: dict, base_tracked: set[str]) -> tuple[dict, dict]:
+    """Place paths on committed test targets, with selector stacks always full."""
+    stacks = cfg["stacks"]
+    dirs = _dir_ancestors(tracked)
+    listed = set(settings["select_stacks"])
+    notes = {s["name"]: "selector-not-run" for s in stacks if s["select"]}
+    full = set(notes) | {stack["name"] for stack in stacks if stack["name"] not in listed}
+    if any(posixpath.basename(p) == "conftest.py" for p in changed):
+        # a fixture reaches tests in any stack below it, and `tests` is optional:
+        # no per-directory reach, no "has tests" filter — every stack runs full
+        full.update(s["name"] for s in stacks)
+    for stack in stacks:
+        if stack["name"] in full:
+            continue
+        if problem := _pytest_collection_problem(wt, commit, stack, entries):
+            say(f"selection: {stack['name']} full — {problem}")
+            full.add(stack["name"])
+            continue
+        if _opaque_runner(stack):
+            roots = [quiet._fixed_prefix(pattern) for pattern in stack["tests"]]
+            if any(_in_scope_conftest(path, roots) for path in tracked):
+                say(f"selection: {stack['name']} full — opaque runner with an in-scope conftest.py")
+                full.add(stack["name"])
+                continue
+        for pattern in stack["tests"]:
+            if not _bounded_test_pattern(pattern):
+                reason = "is no test-file pattern" if quiet._fixed_prefix(pattern) else "has no fixed prefix"
+                say(f"selection: {stack['name']} full — tests glob {pattern} {reason}")
+                full.add(stack["name"])
+                break
+    owner = {p: owners[p][0] for p in nonquiet}
+    for path, name in owner.items():
+        for stack in stacks:
+            if _excluded_by(stack, path):
+                full.add(stack["name"])
+            if stack["name"] == name and (_convention_file(path) or _runner_config(stack, path)):
+                full.add(name)
+            if stack["name"] == name and _test_area(stack, path):
+                if path not in tracked or _helper(path) or not any(
+                        path_matches(g, path) for g in stack["tests"] if _test_file_pattern(g)):
+                    full.add(name)
+    copies = [{**s, "unmapped": "full", "include_docs": True, "select": None,
+               "tests": [g for g in s["tests"] if _test_file_pattern(g)]} for s in stacks]
+    # a folder holding only helpers holds no test: plan() never sees them as test files
+    collected = {p for p in tracked if not _helper(p)}
+    steps = {st["name"]: st for st in plan(
+        wt, {**cfg, "stacks": copies}, nonquiet, "branch", tracked=collected, owner=owner,
+    )}
+    reason, widened, added = _mention_widen(
+        wt, commit, cfg, settings, changed, base_tracked, owners, entries=entries, nonquiet=nonquiet,
+    )
+    if reason:
+        raise Unjudgeable(reason)
+    full.update(widened)
+    pins = _pinned(stacks, changed)
+    out: dict = {}
+    for s, filtered in zip(stacks, copies, strict=True):
+        name = s["name"]
+        st = steps[name]
+        pinned = sorted(pins.get(name, set()))
+        if name in full or st["unmapped"] or any(not _present(t, tracked, dirs) for t in pinned):
+            out[name] = "full"
+            continue
+        targets = [*st["targets"], *pinned, *added.get(name, ())]
+        mine = sorted(p for p, stack_name in owner.items() if stack_name == name)
+        if mine and filtered["map"]:
+            inventories = _test_inventory(filtered, base_tracked), _test_inventory(filtered, collected)
+            for path in mine:
+                targets.extend(_train_map_targets(filtered, path, base_tracked, collected,
+                                                  inventories=inventories, tracked_dirs=dirs) or ())
+        picked = _shadow_dedupe(targets)
+        if nested := _nested_runner_config(s, picked, tracked | changed, tracked):
+            say(f"selection: {name} full — runner configuration can affect narrowed targets: {nested}")
+            out[name] = "full"
+            continue
+        # a stack with changes and nothing to run there is no selection, it is a gap
+        out[name] = "full" if mine and not picked else picked
+    return out, notes
+
+
+def _config_problem(wt: Path, cfg: dict, settings: dict, commit: str) -> str | None:
+    """Rule 5a: the launching checkout's test map against the combined tree's."""
+    if _git_bytes(wt, "cat-file", "-e", f"{commit}:{testing_config.CONFIG}") is None:
+        return "the test map is not committed — commit testing.local.json"
+    there = testing_config.config_at(wt, commit)
+    if there is None:
+        return "cannot read testing.local.json on HEAD"
+    if there.get("stacks") != cfg["stacks"] or testing_config.shadow_settings_at(wt, commit) != settings:
+        return "the train checkout is behind in its test map — fast-forward it"
+    return None
+
+
+def _shadow_dedupe(targets: list[str]) -> list[str]:
+    """Each target once, a folder without its trailing slash; a file a selected
+    directory holds is dropped."""
+    uniq = sorted({t.rstrip("/") for t in targets if t.rstrip("/")})
+    dirs = [t + "/" for t in uniq if not Path(t).suffix]
+    return [t for t in uniq if not any(t.startswith(d) for d in dirs)]
+
+
+def shadow_selection(root: Path, commit: str, base: str, cfg: dict,
+                     settings: dict, *, say=lambda m: None) -> tuple[dict | None, str, dict]:
+    """Compute an observation from the two captured commits."""
+    try:
+        changed = paths_in_flight(root, commit, base=base, no_renames=True)
+        if changed is None:
+            return None, f"git cannot list the changes since {base[:12]}", {}
+        if not changed:
+            return None, "the combined diff is empty", {}
+        if testing_config.CONFIG in changed:
+            return None, f"{testing_config.CONFIG} changes the test map", {}
+        if problem := _config_problem(root, cfg, settings, commit):
+            return None, problem, {}
+        cfg = {**cfg, "stacks": [
+            {**stack, "config_files": settings["config_files"][stack["name"]]}
+            if stack["name"] in settings["config_files"] else stack for stack in cfg["stacks"]
+        ]}
+        classes = quiet.classify(root, changed, commit)
+        nonquiet = {p for p in changed if classes.get(p) not in (quiet.BOOKKEEPING_CLASS, quiet.INERT_CLASS)}
+        entries = _tree_entries(root, commit)
+        tracked = set(entries)
+        owners = _train_owner_map(cfg["stacks"], nonquiet)
+        if problem := _train_triggers(cfg, settings, changed, nonquiet, tracked, owners):
+            return None, problem, {}
+        base_files = _git_bytes(root, "ls-tree", "-r", "-z", "--name-only", base)
+        if base_files is None:
+            return None, "git cannot list the base tree", {}
+        base_tracked = {os.fsdecode(p) for p in base_files.split(b"\0") if p and not _helper(os.fsdecode(p))}
+        selected, notes = _train_plan(root, cfg, settings, changed, nonquiet, tracked, owners, say,
+                                      commit=commit, entries=entries, base_tracked=base_tracked)
+        if all(value == "full" for value in selected.values()):
+            return None, "every stack needs its full run", notes
+        if all(value == [] for value in selected.values()):
+            return None, "nothing is selected for a change that is not quiet", notes
+        return selected, "", notes
+    except (Unjudgeable, GitReadError, OSError) as exc:
+        return None, str(exc), {}
 
 
 def main(argv: list[str]) -> int:
