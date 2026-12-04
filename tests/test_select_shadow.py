@@ -1,0 +1,457 @@
+"""Shadow configuration, comparison and worker evidence (#378)."""
+import pytest
+import datetime as dt
+import fcntl
+import subprocess
+import sys
+import time
+import json
+import os
+from pathlib import Path
+
+from test_select_shadow_policy import APP, WEB, _branch, _cfg, _commit_files, _git, _set_config, _write, testing_config, ts
+
+import train
+from test_select_shadow_policy import repo as repo
+
+NOW = dt.datetime.now(dt.timezone.utc)
+
+
+@pytest.mark.parametrize("block", [None, [], {"select_stacks": ["app"], "full_paths": []}])
+def test_parse_drops_the_shadow_key(block):
+    raw = _cfg()
+    del raw["select_shadow"]
+    assert testing_config.parse({**raw, "select_shadow": block}) == testing_config.parse(raw)
+
+
+@pytest.mark.parametrize("block", [
+    None, [], {}, {"unknown": True}, {"select_stacks": [[]], "full_paths": []},
+    {"select_stacks": ["app", "app"], "full_paths": []},
+    {"select_stacks": ["app"], "full_paths": [4]},
+    {"select_stacks": ["unknown"], "full_paths": []},
+    {"select_stacks": ["app"], "full_paths": [], "config_files": {"app": ["x/y"]}},
+])
+def test_shadow_settings_never_raises(block):
+    read = getattr(testing_config, "shadow_settings", lambda _: {})
+    assert read(_cfg(select_shadow=block)).get("error")
+
+
+def test_the_live_hook_names_stay_absent():
+    assert not hasattr(ts, "train_selection")
+    assert not hasattr(ts, "record_full_run")
+
+
+def test_the_live_config_key_stays_unknown():
+    assert not hasattr(testing_config, "SELECTION_KEYS")
+    with pytest.raises(testing_config.ConfigError, match="train_select"):
+        testing_config.parse({"train_select": {}})
+
+
+def _red_sources(*ids):
+    return {"stages": ["suite"], "sources": [{"stage": "suite", "rootdir": ".", "ids": list(ids)}]}
+
+
+def _comparison(selected, red, red_path="none-survived", cut=False):
+    compare = getattr(ts, "shadow_compare", lambda *args: {})
+    return compare(selected, testing_config.parse(_cfg())["stacks"], set(), red, red_path, cut)
+
+
+def test_red_ids_under_targets_or_full_stacks_are_held():
+    result = _comparison({"app": ["tests/app/pay"], "web": "full"},
+                         _red_sources("tests/app/pay/test_pay.py::test_it[x]", "web/tests/a/a.test.ts::fails"))
+    assert result.get("held") == 2
+    assert result["red"]["n_narrowed"] == 1
+
+
+@pytest.mark.parametrize(("path", "classification"), [
+    ("dropped:feature", "confirmed"), ("none-survived", "confirmed"), ("flaky", "flake"),
+    ("green", "flake"), ("load-stop", "load"), ("aborted", "unconfirmed"),
+])
+def test_a_missed_red_id_is_classified_by_red_path(path, classification):
+    result = _comparison({"app": ["tests/app/pay"]}, _red_sources("tests/app/core/test_core.py::test_it"), path)
+    assert result.get("missed_by_class") == {classification: 1}
+
+
+def test_an_unowned_red_id_is_a_missed_unowned_entry():
+    result = _comparison({"app": "full"}, _red_sources("elsewhere/test_it.py::test_it"))
+    assert result.get("unowned_n") == 1 and result["missed"][0]["unowned"]
+
+
+@pytest.mark.parametrize("coverage", ["empty", "missing", "same-stage", "marker", "stale", "cut"])
+def test_partial_coverage_counts_misses_as_a_lower_bound(coverage):
+    red = _red_sources("tests/app/core/test_core.py::test_core")
+    if coverage in {"empty", "missing"}:
+        red["stages"].append("another")
+        if coverage == "empty":
+            red["sources"].append({"stage": "another", "ids": []})
+    elif coverage == "same-stage":
+        red["sources"].append({"stage": "suite", "reason": "missing lastfailed"})
+    elif coverage == "marker":
+        red["reason"] = "unreadable stage marker"
+    elif coverage == "stale":
+        red["sources"][0]["reason"] = "stale lastfailed"
+    result = _comparison({"app": ["tests/app/pay"]}, red, cut=coverage == "cut")
+    assert result.get("missed_n") == 1 and result["red"]["known"] is False
+
+
+def test_class_counters_are_uncapped():
+    result = _comparison({"app": []}, _red_sources(*(f"tests/app/core/test_core.py::test_{i}" for i in range(60))))
+    assert result.get("missed_by_class") == {"confirmed": 60}
+    assert len(result["missed"]) == 50
+
+
+def _time(offset=0):
+    return (NOW + dt.timedelta(seconds=offset)).isoformat()
+
+
+def _job(root, ident="job", **fields):
+    folder = root / ".git/process-train/shadow-jobs"
+    folder.mkdir(parents=True, exist_ok=True)
+    job = {"v": 1, "id": ident, "kind": "job", "run": "run", "departure_id": ident,
+           "t": dt.datetime.now(dt.timezone.utc).isoformat(), "round": 1, "suite_ran": False, "settings": {},
+           **fields}
+    (folder / f"{ident}.json").write_text(json.dumps(job))
+    return job
+
+
+def _result(ident, **fields):
+    return {"v": 1, "kind": "result", "id": ident, "t": _time(-60),
+            "selection": "on", "red": {"known": True, "n_narrowed": 1}, "red_path": "none-survived",
+            **fields}
+
+
+def _summary(jobs=(), rows=(), phases=()):
+    return getattr(ts, "shadow_summary", lambda *args: {})(jobs, rows, phases, NOW, 30)
+
+
+def test_item_one_needs_a_narrowed_red_id():
+    summary = _summary(rows=[_result("a", red={"known": True, "n_narrowed": 0}), _result("b")])
+    assert summary.get("arming", [{}])[0].get("have") == 1
+
+
+def test_report_aggregates_classes_over_rows():
+    rows = [_result("a", missed_by_class={"confirmed": 60, "load": 1}),
+            _result("b", missed_by_class={"load": 20, "flake": 4}),
+            _result("a", missed_by_class={"confirmed": 60})]
+    assert _summary(rows=rows).get("missed_by_class") == {"confirmed": 60, "load": 21, "flake": 4, "unconfirmed": 0}
+
+
+@pytest.mark.parametrize(("rounds", "jobs", "missing"), [
+    ([(1, 4)], [(1, 1), (1, 2), (1, 3)], 1),
+    ([(1, 3)], [(1, 1), (1, 3)], 1),
+    ([(1, 1), (2, 1)], [(1, 1)], 1),
+    ([(1, 1)], [(1, 1)], 0),
+])
+def test_unrecorded_trains_mark_a_partial_window(rounds, jobs, missing):
+    phases = [{"shadow": True, "stamp": "same minute", "departure_id": str(dep), "ended": _time(-60),
+               "rounds": [{"runs": {"first": {"n": 1}}}] * n} for dep, n in rounds]
+    jobs = [{"id": f"{dep}-{i}", "departure_id": str(dep), "round": i, "t": _time(-60)}
+            for dep, i in jobs]
+    summary = _summary(jobs=jobs, phases=phases)
+    assert summary.get("unrecorded_rounds") == missing
+    assert summary["pending"] == len(jobs)
+    assert summary["arming"][4]["partial"]
+
+
+def test_shadow_report_prints_counts_window_and_arming_items(repo, monkeypatch, capsys):
+    monkeypatch.chdir(repo)
+    report = getattr(ts, "shadow_report", lambda _: 2)
+    assert report([]) == 0
+    printed = capsys.readouterr().out
+    for label in ("config", "oldest", "pending", "pending (stale)", "unfinished",
+                  "unrecorded_rounds", "confirmed", "arming item 7"):
+        assert label in printed
+
+
+def _store_rows(root):
+    path = root / ".git/process-train/select-shadow.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def _compute(root):
+    return getattr(ts, "shadow_compute", lambda _: 2)(root)
+
+
+def test_an_exception_in_one_job_is_an_error_row(repo, monkeypatch):
+    _job(repo, "a", suite_ran=True, commit="bad", base="base", cfg={})
+    _job(repo, "b")
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("job failed")
+
+    monkeypatch.setattr(ts, "shadow_selection", fail)
+    ts._shadow_work(repo, repo / ".git/process-train")
+    rows = {r["id"]: r for r in _store_rows(repo)}
+    assert rows.get("a", {}).get("why") == "job failed"
+    assert rows["b"]["selection"] == "skipped"
+
+
+def test_a_short_write_is_a_failure(repo, monkeypatch):
+    _job(repo)
+    original = os.write
+
+    def short(fd, data):
+        return original(fd, data[:-1])
+
+    monkeypatch.setattr(os, "write", short)
+    ts._shadow_work(repo, repo / ".git/process-train")
+    assert (repo / ".git/process-train/shadow-state/job").exists()
+    assert _store_rows(repo) == []
+
+
+def test_the_age_trim_keeps_the_boundary(repo):
+    old = _job(repo, "old", t=_time(-90 * 86400 - 60))
+    young = _job(repo, "young", t=_time(-90 * 86400 + 60))
+    path = repo / ".git/process-train/select-shadow.jsonl"
+    path.write_text("".join(json.dumps(_result(j["id"], t=j["t"])) + "\n" for j in (old, young)))
+    _compute(repo)
+    assert {r["id"] for r in _store_rows(repo)} == {"young"}
+    assert sorted(p.stem for p in (path.parent / "shadow-jobs").glob("*.json")) == ["young"]
+
+
+def _narrowed_job(repo, tmp_path):
+    wt = _branch(repo, tmp_path, "feature", "app/pay/x.py")
+    raw = _cfg()
+    _job(repo, suite_ran=True, commit=_git(wt, "rev-parse", "HEAD"), base=_git(repo, "rev-parse", "HEAD"),
+         cfg=testing_config.parse(raw), settings=testing_config.shadow_settings(raw), suite_s=10)
+    return wt
+
+
+def test_mention_widen_runs_in_the_worker(repo, tmp_path):
+    _narrowed_job(repo, tmp_path)
+    assert _compute(repo) == 0
+    row, = _store_rows(repo)
+    assert row["kind"] == "result" and row["selection"] == "on"
+    assert row["stacks"]["app"]["value"] == "targets"
+
+
+def test_the_worker_runs_git_reads_only(repo, tmp_path):
+    wt = _narrowed_job(repo, tmp_path)
+    files = [repo / ".git/index", Path(_git(wt, "rev-parse", "--absolute-git-dir")) / "index"]
+    before = [f.read_bytes() for f in files]
+    statuses = [_git(path, "status", "--porcelain") for path in (repo, wt)]
+    assert _compute(repo) == 0
+    assert [f.read_bytes() for f in files] == before
+    assert [_git(path, "status", "--porcelain") for path in (repo, wt)] == statuses
+
+
+def test_a_selector_stack_is_full_and_never_run(repo, tmp_path):
+    sentinel = tmp_path / "ran"
+    _set_config(repo, stacks={"app": APP, "web": {**WEB, "select": ["touch", str(sentinel)],
+                                                "pins": {"app/pay/x.py": ["web/tests/a"]}}})
+    wt = _branch(repo, tmp_path, "feature", "app/pay/x.py")
+    raw = json.loads((repo / testing_config.CONFIG).read_text())
+    selected, _, notes = ts.shadow_selection(repo, _git(wt, "rev-parse", "HEAD"),
+                                             _git(repo, "rev-parse", "HEAD"), testing_config.parse(raw),
+                                             testing_config.shadow_settings(raw))
+    assert selected == {"app": ["tests/app/pay"], "web": "full"}
+    assert notes == {"web": "selector-not-run"} and not sentinel.exists()
+
+
+RUN = "20261204-1200-1780000000-4242"
+
+
+def _boot(repo, *, run=RUN, cap=2, prelude="", launch=None):
+    if launch is None:
+        launch = _git(repo, "rev-parse", "HEAD")
+    source = getattr(train, "SHADOW_BOOT", "")
+    return subprocess.Popen([sys.executable, "-I", "-c",
+                             "import os\nos.getloadavg = lambda: (0, 0, 0)\n" + prelude + source,
+                             str(repo), str(repo / ".git"), launch, "scripts/process", run, str(cap), "100", "0"],
+                            start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def _assert_boot_exit(process):
+    out, err = process.communicate(timeout=5)
+    assert process.returncode == 0, (out, err)
+
+
+@pytest.mark.parametrize("stage", ["archive", "child-start", "grandchild"])
+def test_the_wall_cap_kills_the_worker_group(repo, tmp_path, stage):
+    marker = tmp_path / "pid"
+    if stage == "archive":
+        _commit_files(repo, {"scripts/process/keep": "keep"})
+        prelude = (
+            "import subprocess, sys\n"
+            "_popen = subprocess.Popen\n"
+            "def spawn(argv, *a, **kw):\n"
+            "    if 'archive' in argv:\n"
+            f"        argv = [sys.executable, '-c', {f'from pathlib import Path; import os,time; Path({str(marker)!r}).write_text(str(os.getpid())); time.sleep(20)'!r}]\n"
+            "    return _popen(argv, *a, **kw)\n"
+            "subprocess.Popen = spawn\n"
+        )
+    else:
+        child = f"import time,os,pathlib;pathlib.Path({str(marker)!r}).write_text(str(os.getpid()));time.sleep(20)"
+        script = child if stage == "child-start" else f"import subprocess,sys\nsubprocess.run([sys.executable, '-c', {child!r}])"
+        _commit_files(repo, {"scripts/process/test_select.py": script})
+        prelude = ""
+        if stage == "child-start":
+            prelude = (
+                "import subprocess, time\n"
+                "_popen = subprocess.Popen\n"
+                "def delayed_popen(argv, *a, **kw):\n"
+                "    child = _popen(argv, *a, **kw)\n"
+                "    if 'shadow-compute' in argv: time.sleep(3.2)\n"
+                "    return child\n"
+                "subprocess.Popen = delayed_popen\n"
+            )
+    before = time.monotonic()
+    p = _boot(repo, prelude=prelude)
+    _assert_boot_exit(p)
+    assert time.monotonic() - before < 3 and marker.exists()
+    stat_path = Path("/proc") / marker.read_text() / "stat"
+    for _ in range(10):
+        if not stat_path.exists() or stat_path.read_text().split()[2] == "Z":
+            break
+        time.sleep(0.03)
+    else:
+        pytest.fail("the capped worker left a live process")
+
+
+def test_a_busy_lease_leaves_jobs_pending(repo, tmp_path):
+    marker = tmp_path / "ran"
+    _commit_files(repo, {"scripts/process/test_select.py": f"open({str(marker)!r}, 'w').close()"})
+    _job(repo)
+    with (repo / ".git/process-train/shadow-worker.lock").open("a") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        _assert_boot_exit(_boot(repo))
+        direct = subprocess.run([sys.executable, ts.__file__, "shadow-compute", "--root", str(repo)],
+                                capture_output=True, timeout=5)
+        assert direct.returncode == 0, direct.stderr
+    assert not marker.exists() and not _store_rows(repo)
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_cleanup_never_leaves_the_code_root(repo, tmp_path, symlink):
+    sentinel = tmp_path / "sentinel"
+    sentinel.mkdir()
+    (sentinel / "sentinel").touch()
+    folder = repo / ".git/process-train"
+    folder.mkdir()
+    if symlink:
+        (folder / "shadow-code").symlink_to(sentinel, target_is_directory=True)
+    _assert_boot_exit(_boot(repo, run=RUN if symlink else "../sentinel"))
+    assert (sentinel / "sentinel").exists()
+    assert not (folder / "shadow-worker.lock").exists()
+
+
+def test_a_non_regular_archive_member_aborts(repo, tmp_path):
+    marker = tmp_path / "ran"
+    _commit_files(repo, {"scripts/process/test_select.py": f"open({str(marker)!r}, 'w').close()"})
+    (repo / "scripts/process/link").symlink_to(tmp_path)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "link")
+    _assert_boot_exit(_boot(repo))
+    code = repo / ".git/process-train/shadow-code"
+    assert code.is_dir() and not list(code.iterdir()) and not marker.exists()
+
+
+@pytest.mark.parametrize(("initial", "during", "started", "finished"), [
+    (0.49, 0.79, True, True), (0.5, 0, False, False), (0.49, 0.8, True, False),
+])
+def test_the_load_gate_edges(repo, tmp_path, initial, during, started, finished):
+    begin, end = tmp_path / "begin", tmp_path / "end"
+    _commit_files(repo, {"scripts/process/test_select.py":
+                          f"import time\nopen({str(begin)!r}, 'w').close()\ntime.sleep(2.4)\n"
+                          f"open({str(end)!r}, 'w').close()\n"})
+    prelude = ("os.sched_getaffinity = lambda _: {0}\n"
+               f"_load = iter([{initial}, {initial}, {during}])\n"
+               f"os.getloadavg = lambda: (next(_load, {during}), 0, 0)\n")
+    _assert_boot_exit(_boot(repo, cap=4, prelude=prelude))
+    assert begin.exists() is started and end.exists() is finished
+
+
+def test_compute_keeps_its_own_cap_and_lease(repo, tmp_path):
+    marker = tmp_path / "worker"
+    scripts = Path(ts.__file__).parent
+    for script in scripts.glob("*.py"):
+        _write(repo, f"scripts/process/{script.name}", script.read_text())
+    target = repo / "scripts/process/test_select.py"
+    source = target.read_text()
+    target.write_text(source.replace(
+        "    if argv[:1] == [\"shadow-compute\"]",
+        f"    if argv[:1] == ['shadow-compute']:\n"
+        f"        globals()['_shadow_observe'] = lambda *a: (Path({str(marker)!r}).write_text(str(os.getpid())), "
+        f"time.sleep(20))[1]\n"
+        f"    if argv[:1] == [\"shadow-compute\"]", 1))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "launch code")
+    _job(repo)
+    boot = _boot(repo, cap=3)
+    try:
+        until = time.monotonic() + 2
+        while not marker.exists() and time.monotonic() < until:
+            time.sleep(0.02)
+        assert marker.exists()
+        boot.kill()
+        boot.wait(timeout=1)
+        with (repo / ".git/process-train/shadow-worker.lock").open("a") as lease:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            until = time.monotonic() + 4
+            while time.monotonic() < until:
+                try:
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    time.sleep(0.05)
+                else:
+                    break
+            else:
+                pytest.fail("compute did not release its inherited lease at the cap")
+    finally:
+        if boot.poll() is None:
+            boot.kill()
+            boot.wait()
+
+
+def test_an_oversized_archive_is_refused(repo):
+    ident = f"{RUN}-r1"
+    _job(repo, ident, run=RUN)
+    with (repo / "scripts-big").open("wb") as file:
+        file.truncate(65 << 20)
+    (repo / "scripts/process").mkdir(parents=True)
+    (repo / "scripts-big").rename(repo / "scripts/process/big")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "large archive")
+    _assert_boot_exit(_boot(repo, cap=8))
+    folder = repo / ".git/process-train"
+    assert (folder / "shadow-state" / ident).read_text() == "unfinished: archive too large"
+    assert not list((folder / "shadow-code").iterdir())
+
+
+def test_red_coverage_checks_every_marker_and_cache(tmp_path):
+    gitdir = tmp_path / "git"
+    markers = gitdir / "merge-suite"
+    markers.mkdir(parents=True)
+    (markers / "stages").write_text("suite other\n")
+    (markers / "suite.time").write_text("1 2 1\n")
+    (markers / "other.time").write_text("garbage\n")
+    fresh, stale = tmp_path / "fresh", tmp_path / "stale"
+    fresh.touch()
+    stale.touch()
+    start = time.time() - 3
+    os.utime(stale, (start - 1, start - 1))
+    red = {"stages": ["suite"], "sources": [
+        {"stage": "suite", "lastfailed": name, "ids": {"tests/app/core/test_core.py::test_it": True}}
+        for name in ("fresh", "stale")
+    ]}
+    measured = train._shadow_red_coverage(tmp_path, gitdir, red, start)
+    assert measured["reason"] == "unreadable stage marker"
+    assert measured["sources"][1]["reason"] == "stale lastfailed"
+    serial, cut = train._shadow_job_red(measured)
+    comparison = _comparison({"app": ["tests/app/pay"]}, serial, cut=cut)
+    assert comparison["red"]["known"] is False and comparison["missed_n"] == 2
+
+
+def test_plan_without_owner_matches_main(repo):
+    raw = _cfg()
+    del raw["select_shadow"]
+    steps = ts.plan(repo, testing_config.parse(raw), {"app/pay/x.py"}, "branch")
+    assert steps[0]["action"] == "run" and steps[0]["targets"] == ["tests/app/pay"]
+    assert steps[1]["action"] == "none" and steps[1]["targets"] == []
+
+
+def test_parametrized_id_keeps_brackets_in_its_file_path():
+    path = "tests/app/[route]/test_pay.py"
+    result = _comparison({"app": ["tests/app/[route]"]}, _red_sources(path + "::test_it[one]"))
+    assert result.get("held") == 1 and not result["missed"]
