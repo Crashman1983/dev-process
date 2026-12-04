@@ -1,13 +1,15 @@
 """Remote lane handoff, deadlines and caller verdicts over the fake SSH host."""
+import errno
 import json
 import shlex
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
-from test_lane_remote import Rig, _hold_host_lock, _hold_local_lock, _wait_for
+from test_lane_remote import Rig, _hold_host_lock, _hold_local_lock, _lane_mod, _wait_for
 
 
 def _run(rig, *cmd, wait=None, options=(), timeout_s=30, **env):
@@ -253,6 +255,62 @@ def test_here_prints_one_notice(tmp_path):
     assert r.stderr.count(_NOTICE) == 1
     assert "evidence is keyed as local" in r.stderr
     assert rig.calls() == []
+
+
+@pytest.mark.parametrize("old_cache", [False, True])
+def test_install_rollback_uses_only_a_local_backup(tmp_path, monkeypatch, old_cache):
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    mod = _lane_mod()
+    cache = mod.cache_path(rig.proj, "full")
+    cache.parent.mkdir(parents=True)
+    before = b'{"fp":"before"}\n'
+    if old_cache:
+        cache.write_bytes(before)
+
+    got = tmp_path / "fetched"
+    (got / "art/out").mkdir(parents=True)
+    (got / "art/out/file").write_text("remote")
+    (got / "previous-fingerprint").write_text("unmanifested archive content")
+    replace = mod.os.replace
+
+    def replace_on_same_filesystem(src, dst):
+        if old_cache and dst == cache and got in Path(src).parents:
+            raise OSError(errno.EXDEV, "cross-device rename")
+        if dst == rig.proj / "out/file":
+            raise OSError("artifacts cannot be published")
+        return replace(src, dst)
+
+    monkeypatch.setattr(mod.os, "replace", replace_on_same_filesystem)
+    problem = mod._install_remote_result(rig.proj, "full", rig.cfg["lanes"]["full"], None, got,
+                                         None, "new-fingerprint", [])
+    assert problem and "artifacts cannot be published" in problem
+    if old_cache:
+        assert cache.read_bytes() == before
+    else:
+        assert not cache.exists()
+
+
+def test_artifact_validation_precedes_fingerprint_publication(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    mod = _lane_mod()
+    spec = rig.cfg["lanes"]["full"]
+    assert mod._write_cache(rig.proj, "full", spec, "previous", [])
+    got = tmp_path / "fetched"
+    (got / "art/out").mkdir(parents=True)
+    (got / "art/out/file").write_text("remote")
+    (rig.proj / "out/file").mkdir(parents=True)
+    observed = []
+    git_rc = mod._git_rc
+
+    def observe_validation(*args):
+        observed.append(rig.cache()["fp"])
+        return git_rc(*args)
+
+    monkeypatch.setattr(mod, "_git_rc", observe_validation)
+    problem = mod._install_remote_result(rig.proj, "full", spec, None, got, None, "new-fp", [])
+    assert problem == "out/file would land on a directory"
+    assert observed and set(observed) == {"previous"}
+    assert rig.cache()["fp"] == "previous"
 
 
 def _block_cache(rig):

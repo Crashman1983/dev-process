@@ -76,6 +76,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from collections.abc import Callable
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -1231,44 +1232,51 @@ def _link_below(root: Path, dest: Path) -> Path | None:
     return None
 
 
-def _install(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str | None = None) -> str | None:
-    """Install what the run brought back — all or nothing. Every file is checked first
-    (declared; untracked and git-ignored here; no symlink on its way; git-dir files
-    only `merge-suite/stages` and `merge-suite/*.time`), then staged next to its
-    destination, then put in place with `os.replace` — a failure there rolls back what
-    was replaced. The stages file is a union, under a lock. Any OSError: the problem."""
+def _install(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str | None = None,
+             *, publish: Callable[[Callable[[], None]], str | None] | None = None) -> str | None:
+    """Validate every artifact before staging and publishing the set."""
     try:
-        return _install_all(root, spec, cfg, got, heal)
-    except (OSError, ValueError) as exc:  # ValueError: a stages file that is no text (CR2 N8)
+        return _install_all(root, spec, cfg, got, heal, publish=publish)
+    except (OSError, ValueError) as exc:
         return f"install failed ({exc})"
 
 
 def _install_remote_result(root: Path, lane: str, spec: dict, cfg: dict | None, got: Path,
                            heal: str | None, fp: str, outputs: list) -> str | None:
-    """Record the fingerprint before publishing. Retain the prior cache if installation fails."""
+    """Record the fingerprint after validation and before staging any artifacts."""
+    def record_and_publish(publish_artifacts: Callable[[], None]) -> str | None:
+        try:
+            with tempfile.TemporaryDirectory(prefix=f".{cache.name}-", dir=cache.parent) as backup:
+                previous = Path(backup) / "previous"
+                with contextlib.suppress(FileNotFoundError):
+                    shutil.copy2(cache, previous)
+                if not _write_cache(root, lane, spec, fp, outputs):
+                    raise OSError("Git cannot name the common directory")
+                installed = False
+                try:
+                    publish_artifacts()
+                    installed = True
+                except (OSError, ValueError) as exc:
+                    return f"install failed ({exc})"
+                finally:
+                    if not installed:
+                        if previous.exists():
+                            os.replace(previous, cache)
+                        else:
+                            cache.unlink(missing_ok=True)
+        except OSError as exc:
+            return f"the fingerprint cache cannot be written ({exc})"
+        return None
+
     try:
         with _locked_cache(root, lane) as cache:
-            previous = got / "previous-fingerprint"
-            with contextlib.suppress(FileNotFoundError):
-                shutil.copy2(cache, previous)
-            if not _write_cache(root, lane, spec, fp, outputs):
-                raise OSError("Git cannot name the common directory")
-            installed = False
-            try:
-                problem = _install(root, spec, cfg, got, heal)
-                installed = problem is None
-                return problem
-            finally:
-                if not installed:
-                    if previous.exists():
-                        os.replace(previous, cache)
-                    else:
-                        cache.unlink(missing_ok=True)
+            return _install(root, spec, cfg, got, heal, publish=record_and_publish)
     except OSError as exc:
         return f"the fingerprint cache cannot be written ({exc})"
 
 
-def _install_all(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str | None = None) -> str | None:
+def _install_all(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str | None = None,
+                 *, publish: Callable[[Callable[[], None]], str | None] | None = None) -> str | None:
     declared = _declared(spec, cfg)
     art, gitdir = got / "art", got / "gitdir"
     files = sorted(p for p in art.rglob("*") if p.is_file() or p.is_symlink()) if art.is_dir() else []
@@ -1324,8 +1332,17 @@ def _install_all(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str 
                 return f"heal sidecar {rel} would overwrite another session's"
             plan.append((p, dest))
             fresh.add(dest)
+    if publish is not None:
+        return publish(lambda: _publish_install(plan, marks, local, fresh))
+    _publish_install(plan, marks, local, fresh)
+    return None
+
+
+def _publish_install(plan: list[tuple[Path, Path]], marks: list[Path], local: Path | None,
+                     fresh: set[Path]) -> None:
+    """Stage next to each destination and roll back replacements on a publishing error."""
     if not plan and not marks:
-        return None
+        return
     lock = None
     tag = f".lane-{os.getpid()}-{threading.get_ident()}"
     staged: list[tuple[Path, Path]] = []
@@ -1387,7 +1404,6 @@ def _install_all(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str 
                 tmp.unlink()
         if lock is not None:
             lock.close()
-    return None
 
 
 _BOUND = r"""\s'"<>;|&,(){}`"""  # what ends a path token inside a word (round 1 A4)
