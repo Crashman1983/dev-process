@@ -122,7 +122,7 @@ def test_accept_mid_file_preserves_a_missing_final_newline(project):
     assert checked.returncode == 0, checked.stderr
 
 
-@pytest.mark.parametrize("separator", ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
+@pytest.mark.parametrize("separator", ["\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
 def test_accept_refuses_odd_line_endings(project, separator):
     _work(project, plan=PLAN + f"One{separator}Two\n\n## Decisions\n\n## Next\n")
     _refused(project, "unsupported line ending")
@@ -278,13 +278,27 @@ def test_rejected_hook_leaves_only_the_uncommitted_record(project):
 @pytest.mark.parametrize(("option", "value", "reason"), [
     ("--work", "widgte", "is missing"),
     ("--plan", REL.replace("widget", "widgte"), "does not match"),
+    ("--expected-line", "", "pass the exact line accept printed"),
+    ("--expected-line", "truncated", "pass the exact line accept printed"),
 ])
 def test_check_refuses_typo_without_revert_advice(project, option, value, reason):
     _work(project)
     line = _record(project)
     _commit_record(project)
-    result = _check(project, line, option, value)
+    if value == "truncated":
+        value = line[:-1]
+    result = _check(project, line, f"{option}={value}")
     assert result.returncode == 1 and reason in result.stderr, result.stderr
+    assert "git revert" not in result.stderr
+
+
+def test_check_refuses_an_amended_ui_commit_without_revert_advice(project):
+    _work(project)
+    line = _record(project)
+    git(project, "commit", "--amend", "--no-edit", "--only", "--", REL)
+    result = _check(project, line)
+    assert result.returncode == 1 and "own commit" in result.stderr, result.stderr
+    assert "split the record into its own commit" in result.stderr.lower()
     assert "git revert" not in result.stderr
 
 
@@ -353,6 +367,9 @@ def test_accept_commit_shape(project, change, reason):
     assert checked in result.stderr
     if change == "later-commit":
         assert record_commit in result.stderr and "git revert" not in result.stderr
+    elif change in {"other-file", "ignored-gitlink"}:
+        assert "split the record into its own commit" in result.stderr.lower()
+        assert "git revert" not in result.stderr
     else:
         assert f"git revert {checked}" in result.stderr
     assert git_out(project, "rev-parse", "HEAD") == checked

@@ -92,8 +92,11 @@ Report any leftover listener and leave it running.
    ```
 
    If the commit fails, address the hook failure before checking. Use the
-   check's diagnostic to resolve any problem. The check suggests a revert
-   when it finds an invalid record introduced by the checked commit.
+   check's diagnostic to resolve any problem. If the saved line is empty
+   or truncated, pass the exact line `accept` printed. For an invalid
+   record, the check suggests a revert only when the checked commit changes
+   just the plan. If the commit also changes other files, split the record
+   into its own commit.
    Git cannot verify that the owner said the words.
 7. Run the refute where the tier requires it. Build the review bundle at the
    reviewed head, run one cross-family code review, attest and use the

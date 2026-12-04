@@ -153,6 +153,8 @@ def test_doc_daily_digest_sends_before_marking(installed):
 @pytest.mark.parametrize("needle", [
     '--expected-line="$expected_line"',
     'git commit --only -m "docs(plan): live acceptance" -- "$plan"',
+    "only when the checked commit changes just the plan",
+    "split the record into its own commit",
     "PROCESS_LANE_HERE=1 uv run scripts/process/lane.py run --lane full --",
     "Always run the instance on the host where you performed the checklist.",
 ])

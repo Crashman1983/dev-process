@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import re
 import shlex
 import sys
 import tempfile
@@ -58,7 +59,7 @@ def _fork(root: Path, head: str) -> str:
 
 def _decision_section(before: bytes) -> tuple[int, int | None] | None:
     text = before.decode("utf-8")
-    odd = markdown_read.ODD_LINE_ENDS.search(text)
+    odd = markdown_read.ODD_LINE_ENDS.search(text) or re.search(r"\r(?!\n)", text)
     if odd:
         raise Refusal(f"the plan contains an unsupported line ending (U+{ord(odd.group()):04X})")
     headings = markdown_read.headings(text)
@@ -86,7 +87,7 @@ def _record_bytes(before: bytes, line: str, section: tuple[int, int | None] | No
         while end > start and not rows[end - 1].strip():
             end -= 1
         prefix, suffix = b"".join(rows[:end]), b"".join(rows[end:])
-    if not suffix and prefix and not prefix.endswith(b"\n"):
+    if prefix and not prefix.endswith(b"\n"):
         raise Refusal("commit the missing final newline before the owner's last look")
     updated = prefix + record + suffix
     if check_review.readable(updated.decode("utf-8")).splitlines().count(line) != 1:
@@ -155,6 +156,25 @@ def _accept(root: Path, work: str, rel: str, date: str, words: str) -> None:
     print(f'git commit --only -m "docs(plan): live acceptance" -- {shlex.quote(rel)}', file=sys.stderr)
 
 
+def _formatted_line(line: str | None) -> re.Match[str] | None:
+    match = ui_evidence.LIVE_ACCEPT.fullmatch(line) if line is not None else None
+    if match is None:
+        return None
+    date, parent, shots = match.group("date", "head", "shots")
+    words = next(match[k] for k in ("w1", "w2", "w3") if match[k] is not None)
+    try:
+        formatted = ui_evidence.live_acceptance_line(date, parent, shots.split(","), words)
+    except ValueError:
+        return None
+    return match if line == formatted else None
+
+
+def _changed_paths(root: Path, reviewed: str) -> bytes | None:
+    # Compare against the actual parent. A merge yields no single-parent diff.
+    return git_bytes(root, "diff-tree", "-r", "--no-commit-id", "--no-renames", "--diff-merges=off",
+                     "--ignore-submodules=none", "--name-only", "-z", reviewed)
+
+
 def _check(root: Path, work: str, rel: str, reviewed: str, expected_line: str) -> None:
     _plan_path(rel)
     _resolve_plan(root, work, rel, reviewed)
@@ -164,6 +184,9 @@ def _check(root: Path, work: str, rel: str, reviewed: str, expected_line: str) -
         if record.commit is not None:
             reasons += (f"the record was added by {record.commit}, not the checked commit",)
         raise Refusal("; ".join(reasons) or "the record has no adding commit")
+    match = _formatted_line(expected_line)
+    if record.line != expected_line and match is None:
+        raise Refusal("pass the exact line accept printed")
     if not record.counts:
         reason = "; ".join(record.reasons)
         # A's reader can retain the origin even if a subsequent Git read fails.
@@ -171,16 +194,15 @@ def _check(root: Path, work: str, rel: str, reviewed: str, expected_line: str) -
             raise Refusal(reason or "the record does not count")
         raise InvalidRecord(reason)
     if record.line != expected_line:
+        if _formatted_line(record.line) is None:
+            raise Refusal("the committed record is not a formatted line")
         raise InvalidRecord("the committed record differs from the formatted line")
-    match = ui_evidence.LIVE_ACCEPT.fullmatch(expected_line)
     if match is None:
         raise InvalidRecord("the expected record is not a formatted line")
-    date, parent, shots = match.group("date", "head", "shots")
-    words = next(match[k] for k in ("w1", "w2", "w3") if match[k] is not None)
-    if expected_line != ui_evidence.live_acceptance_line(date, parent, shots.split(","), words):
-        raise InvalidRecord("the expected record is not a formatted line")
-    changed = _bytes(root, "diff-tree", "-r", "--no-commit-id", "--no-renames", "--name-only",
-                     "-z", parent, reviewed)
+    parent = match["head"]
+    changed = _changed_paths(root, reviewed)
+    if changed is None:
+        raise Refusal("git diff-tree could not read the record inputs")
     before = _bytes(root, "cat-file", "blob", f"{parent}:{rel}")
     after = _bytes(root, "cat-file", "blob", f"{reviewed}:{rel}")
     if (changed != rel.encode("utf-8") + b"\0"
@@ -242,8 +264,12 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, OSError, check_review.GitReadError, ui_evidence.GitFailed) as exc:
         where = f" at {reviewed}" if reviewed is not None else ""
         print(f"live.py{where}: {exc}", file=sys.stderr)
-        if isinstance(exc, InvalidRecord):
-            print(f"To undo that commit, run git revert {reviewed}.", file=sys.stderr)
+        if isinstance(exc, InvalidRecord) and reviewed is not None:
+            changed = _changed_paths(root, reviewed)
+            if changed == args.plan.encode("utf-8") + b"\0":
+                print(f"To undo that commit, run git revert {reviewed}.", file=sys.stderr)
+            elif changed is not None:
+                print("Split the record into its own commit.", file=sys.stderr)
         return 1
     return 0
 
