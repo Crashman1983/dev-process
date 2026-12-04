@@ -23,8 +23,6 @@ and tower_ui's background job, and its verdicts are cached in the git directory.
     ui_evidence.py today [--mark] [--url U] one line for the owner, at most once a day
     ui_evidence.py fixture --dir D          run the stress-data generator, write D/ui-fixture.json
 """
-from __future__ import annotations
-
 import argparse
 import datetime as _dt
 import hashlib
@@ -36,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import zlib
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NamedTuple
 
@@ -789,7 +788,8 @@ def _tip_reads(root: Path, tip: str) -> bool:
     return True
 
 
-def _config_sources(root: Path, trees: list[str]) -> tuple[list[tuple[str | None, dict | None, bool]], list[str]]:
+def _config_sources(root: Path, trees: list[str], *,
+                    committed_only: bool = False) -> tuple[list[tuple[str | None, dict | None, bool]], list[str]]:
     """([(tree, cfg, excused)], notes) of the config sources D8 reads — this checkout's
     work tree (tree None), then `trees` (`[base, tip]` or `[tip]`) — the one reader of
     `areas.ui` and `ui_fixture`, so its notes are said once. Read strictly: a malformed
@@ -797,10 +797,11 @@ def _config_sources(root: Path, trees: list[str]) -> tuple[list[tuple[str | None
     read is excused (cfg None, excused True), with a note, only when the tip has the file
     and it reads cleanly — a branch that repairs main's config could never merge otherwise."""
     notes: list[str] = []
-    if trees and _uncommitted(root, trees[-1]):
+    if not committed_only and trees and _uncommitted(root, trees[-1]):
         notes.append(f"D8: {CONFIG} is not committed — linked worktrees and the merge train do not see it; "
                      f"commit it")
-    sources: list[tuple[Path, str | None, str, bool]] = [(root, None, "in the work tree", False)]
+    sources: list[tuple[Path, str | None, str, bool]] = ([] if committed_only else
+                                                        [(root, None, "in the work tree", False)])
     sources += [(root, t, f"at {t}", i == 0 and len(trees) > 1) for i, t in enumerate(trees)]
     out: list[tuple[str | None, dict | None, bool]] = []
     for where, tree, label, is_base in sources:
@@ -817,7 +818,7 @@ def _config_sources(root: Path, trees: list[str]) -> tuple[list[tuple[str | None
     return out, notes
 
 
-def ui_globs_at(root: Path, trees: list[str]) -> tuple[list[str], bool, list[str]]:
+def ui_globs_at(root: Path, trees: list[str], *, committed_only: bool = False) -> tuple[list[str], bool, list[str]]:
     """(the UI globs, whether UI was declared, notes): the union of `areas.ui` over the
     current work tree's `testing.local.json` and the trees — `trees` is `[base, tip]` or
     `[tip]` — plus the design-contract `paths` of the trees, as ui-check reads them in this
@@ -830,7 +831,7 @@ def ui_globs_at(root: Path, trees: list[str]) -> tuple[list[str], bool, list[str
 
     globs: list[str] = []
     declared = False
-    sources, notes = _config_sources(root, trees)
+    sources, notes = _config_sources(root, trees, committed_only=committed_only)
     for tree, cfg, excused in sources:
         if excused:
             raw_ui = _raw_ui(root, tree)
@@ -847,6 +848,13 @@ def ui_globs_at(root: Path, trees: list[str]) -> tuple[list[str], bool, list[str
                 declared = True
                 globs += reg["paths"]
     return sorted(set(globs)), declared, notes
+
+
+def _is_ui_path(globs: list[str], path: str) -> bool:
+    from check_ui import _is_non_ui_path
+    from process_git import path_matches
+
+    return not _is_non_ui_path(path) and any(path_matches(glob, path) for glob in globs)
 
 
 def ui_fixture_at(root: Path, trees: list[str]) -> dict | None:
@@ -992,7 +1000,6 @@ def d8_findings(root: Path, base: str, tip: str = "HEAD") -> tuple[list[str], li
     Each finding is a presence finding: the caller makes it hard on the merge push."""
     import check_review  # noqa: PLC0415
     import check_ui  # noqa: PLC0415
-    from process_git import path_matches  # noqa: PLC0415
 
     findings: list[str] = []
     try:
@@ -1009,23 +1016,41 @@ def d8_findings(root: Path, base: str, tip: str = "HEAD") -> tuple[list[str], li
     except ValueError as exc:
         return [f"D8: cannot read what is UI — {exc}"], notes
     touched: list[str] = []
+    accepted: list[tuple[str, str, str, str, list["Pair"], dict[str, tuple[str, str, str]]]] = []
     try:
         leg_list = legs(root, base, tip)
         for frm, to, label in leg_list:
-            findings += _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matches,
+            findings += _leg_findings(root, frm, to, label, globs, check_review, check_ui,
                                       fixture=fixture if fixture and "generator" in fixture else None,
-                                      touched=touched)
-    except GitFailed as exc:
+                                      touched=touched, accepted=accepted)
+        if accepted:
+            final = {p: (mode, sha, p) for mode, sha, p in tree_entries(root, tip)}
+            for label, rel, raw, passed, pairs, tracked in accepted:
+                if any(final.get(p) != entry for p, entry in tracked.items()):
+                    findings.append(f"D8 ({label}): `{rel}` — usability verdict: LIVE-ACCEPT's after blobs "
+                                    "or reports changed at the pushed tip")
+                    continue
+                fork = _must(_git(root, "merge-base", base, passed), "review fork point").decode().strip()
+                fresh = {sha for _, sha, _ in tree_entries(root, fork)}
+                reports = _report_entries(root, rel, raw, fresh, tip)
+                if any(p not in tracked or tracked[p] != e for p, e in reports.items()):
+                    findings.append(f"D8 ({label}): `{rel}` — usability verdict: LIVE-ACCEPT's reports "
+                                    "changed at the pushed tip")
+                    continue
+                findings += [f"D8 ({label}): `{rel}` — usability verdict: {problem}" for problem in
+                             live_vetoes(root, rel, raw, fork, passed, tip, [], pairs, pass_bound=True)]
+    except (GitFailed, check_review.GitReadError) as exc:
         return [f"D8: cannot read the pushed range ({exc}) — unknown is no pass"], notes
     if touched and fixture is None:
         notes.append(NO_FIXTURE_NOTE)
     return findings, notes
 
 
-def _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matches, *,
-                  fixture: dict | None = None, touched: list | None = None) -> list[str]:
+def _leg_findings(root, frm, to, label, globs, check_review, check_ui, *,
+                  fixture: dict | None = None, touched: list | None = None,
+                  accepted: list | None = None) -> list[str]:
     def is_ui(p: str) -> bool:
-        return not check_ui._is_non_ui_path(p) and any(path_matches(g, p) for g in globs)
+        return _is_ui_path(globs, p)
 
     paths = _changed(root, frm, to)
     ui = [p for p in paths if is_ui(p)]
@@ -1106,8 +1131,14 @@ def _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matc
                 except GitFailed:
                     scoped = {}
             elsewhere = foreign_pairs(root, to, dirs, base_blobs, void, tip_entries, own_rel=rel, plans=scoped)
-            _texts, problems = decisive(root, rel, frm, to, pairs=pairs, fresh_against=base_blobs,
-                                        plan_text=raw, elsewhere=elsewhere)
+            live, passed, fork, tracked = _live_leg(root, rel, raw, tier, pairs, commits, globs)
+            if live.counts and passed and fork:
+                problems = live_vetoes(root, rel, raw, fork, passed, to, [], pairs, pass_bound=True)
+                if not problems and accepted is not None:
+                    accepted.append((label, rel, raw, passed, pairs, tracked))
+            else:
+                _texts, problems = decisive(root, rel, frm, to, pairs=pairs, fresh_against=base_blobs,
+                                            plan_text=raw, elsewhere=elsewhere, live=live)
             if problems and rel in scoped and shared_plan_keys(rel, scoped):
                 problems.insert(0, SHARED_REPORT_KEY)
             out += [f"D8 ({label}): `{rel}` — usability verdict: {p}" for p in problems[:6]]
@@ -1207,7 +1238,7 @@ class _Commits:
     def covering_na(self, after: set[str] | frozenset[str] = frozenset()) -> bool:
         return any(_has_reasoned_na(body) and self.covers(sha, after) for sha, body in self.bodies())
 
-    def verdict_problems(self, pairs: list[Pair]) -> list[str]:
+    def verdict_problems(self, pairs: list["Pair"]) -> list[str]:
         """The implementer's verdict at Tier 0–1: the newest covering commit with a
         `usability:` line decides (its last line); `limited` passes beside a steward's
         `usability-limited after=…` line in that commit or a later one."""
@@ -1339,6 +1370,193 @@ _STEWARD = re.compile(r"^ {0,3}(?:(?:[-*+]|\d+[.)])[ \t]+)?[*_]*DECISION[*_]*[ \
 _TOKEN = re.compile(r"^(?P<key>work|after)=(?P<val>\S*)$")
 # read after `_LINE_LEAD` (list, numbered, heading and emphasis leads), as the report lines are
 _COMMIT_VERDICT = re.compile(r"^usability[*_]*[ \t]*:[*_]*[ \t]*(?P<rest>.*)$", re.IGNORECASE)
+_LIVE_LEAD = r"^ {0,3}(?:(?:[-*+]|\d+[.)])[ \t]+)?LIVE-ACCEPT[ \t]+"
+LIVE_ACCEPT = re.compile(
+    _LIVE_LEAD + r"(?P<date>\d{4}-\d{2}-\d{2})[ \t]+owner[ \t]+"
+    r"head=(?P<head>[0-9a-f]{40}|[0-9a-f]{64})[ \t]+shots=(?P<shots>@[0-9a-f]{7,64}(?:,@[0-9a-f]{7,64})*)"
+    r'[ \t]*:[ \t]*(?:"(?P<w1>[^"]*\w[^"]*)"|“(?P<w2>[^”]*\w[^”]*)”|„(?P<w3>[^“”]*\w[^“”]*)[“”])[ \t]*$'
+)
+
+
+@dataclass(frozen=True)
+class LiveAcceptance:
+    counts: bool
+    line: str | None = None
+    commit: str | None = None
+    reasons: tuple[str, ...] = ()
+
+
+def _live_fields(line: str) -> tuple[str, str, list[str], str]:
+    match = LIVE_ACCEPT.fullmatch(line)
+    if match is None or any(c in line for c in ("\r", "\n")):
+        raise ValueError("use the LIVE-ACCEPT grammar with quoted owner words")
+    date, head, shots = match.group("date", "head", "shots")
+    _dt.date.fromisoformat(date)
+    words = next(match[k] for k in ("w1", "w2", "w3") if match[k] is not None)
+    if not _reasoned(words):
+        raise ValueError("quote the owner's words (three word characters, no placeholder)")
+    return date, head, shots[1:].split(",@"), words
+
+
+def live_acceptance_line(date: str, head: str, shots: list[str], words: str) -> str:
+    """Format the one plan record the live session commits directly on head."""
+    identifiers = [shot.removeprefix("@") for shot in shots]
+    quoted = f'“{words}”' if '"' in words else f'"{words}"'
+    line = f"- LIVE-ACCEPT {date} owner head={head} shots=@{',@'.join(identifiers)}: {quoted}"
+    if len(line.splitlines()) != 1 or _live_fields(line) != (date, head, identifiers, words):
+        raise ValueError("the LIVE-ACCEPT fields do not round-trip")
+    return line
+
+
+def live_acceptance_on(root: Path, ref: str) -> bool:
+    import testing_config
+
+    return (testing_config.config_at(root, ref) or {}).get("ui_live_acceptance") is True
+
+
+def _entry(root: Path, tree: str, rel: str) -> tuple[str, str, str] | None:
+    return next((row for row in tree_entries(root, tree, f":(literal){rel}", recursive=False)
+                 if row[2] == rel), None)
+
+
+def _plan_blob(root: Path, tree: str, rel: str) -> str | None:
+    entry = _entry(root, tree, rel)
+    if entry is None:
+        return None
+    if entry[0] not in REGULAR_MODES:
+        raise GitFailed(f"{rel} at {tree} is not a regular plan")
+    return _must(_git(root, "cat-file", "blob", entry[1]), f"{rel} at {tree}").decode("utf-8", "replace")
+
+
+def _adding_commit(root: Path, base: str, tip: str, plan_rel: str,
+                   line: str) -> tuple[str, str, list[str]] | None:
+    """Find the earliest introduction of a visible line, following plan renames per parent."""
+    import check_review
+
+    history = _must(_git(root, "rev-list", "--topo-order", "--parents", f"{base}..{tip}"), "plan history")
+    tracked = {tip: {plan_rel}}
+    texts: dict[tuple[str, str], str | None] = {}
+
+    def text(commit: str, rel: str) -> str | None:
+        key = commit, rel
+        if key not in texts:
+            texts[key] = _plan_blob(root, commit, rel)
+        return texts[key]
+
+    original = None
+    for row in history.decode().splitlines():
+        commit, *parents = row.split()
+        for rel in sorted(tracked.get(commit, ())):
+            now = text(commit, rel)
+            inherited = False
+            for parent in parents:
+                src = rel
+                before = text(parent, src)
+                if now is not None and before is None:
+                    mode, renamed_from = check_review.plan_moves(root, parent, commit).get(rel, ("", None))
+                    if mode.startswith("R") and renamed_from:
+                        src = renamed_from
+                        before = text(parent, src)
+                tracked.setdefault(parent, set()).add(src)
+                inherited |= before is not None and line in _readable(before).splitlines()
+            if now is not None and not inherited and line in _readable(now).splitlines():
+                original = commit, rel, parents
+    return original
+
+
+def _insert_only(root: Path, parent: str, commit: str, path: str, line: str) -> bool:
+    if _changed(root, parent, commit) != [path]:
+        return False
+    before, after = _entry(root, parent, path), _entry(root, commit, path)
+    if before is None or after is None or before[0] != after[0]:
+        return False
+    patch = _must(_git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U0",
+                       parent, commit, "--", f":(literal){path}"), "acceptance patch")
+    added: list[str] = []
+    in_hunk = False
+    for row in patch.decode("utf-8", "replace").splitlines():
+        if row.startswith("@@"):
+            in_hunk = True
+        elif in_hunk and row.startswith("-"):
+            return False
+        elif in_hunk and row.startswith("+"):
+            added.append(row[1:])
+    extra = [row for row in added if row.strip() and row != line]
+    return added.count(line) == 1 and extra in ([], ["## Decisions"])
+
+
+def live_acceptance(root: Path, plan_rel: str, reviewed: str, *, base: str) -> LiveAcceptance:
+    """Bind the plan's record to its own commit, fresh after blobs and reviewed UI."""
+    import check_review
+
+    line = commit = None
+
+    def refuse(reason: str) -> LiveAcceptance:
+        return LiveAcceptance(False, line, commit, (reason,))
+
+    try:
+        if not check_review._judged_plan_path(plan_rel):
+            return refuse("the record must stand in the work's plan")
+        reviewed = _must(_git(root, "rev-parse", "--verify", "--end-of-options", f"{reviewed}^{{commit}}"),
+                         "reviewed head").decode().strip()
+        base = _must(_git(root, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}"),
+                     "review fork point").decode().strip()
+        # The range comparison maps an archive back to where the plan stood at base.
+        _, src = check_review.plan_moves(root, base, reviewed).get(plan_rel, ("M", plan_rel))
+        lines = added_lines(root, base, reviewed, [(plan_rel, src)])
+        line = next((ln for ln in reversed(lines) if LIVE_ACCEPT.fullmatch(ln)), None)
+        if line is None:
+            line = next((ln for ln in reversed(lines) if re.match(_LIVE_LEAD, ln)), None)
+        if line is None:
+            return refuse("no LIVE-ACCEPT line added in the work's plan")
+        if not live_acceptance_on(root, base):
+            return refuse("ui_live_acceptance is not on at the fork point")
+        _, head, shots, _ = _live_fields(line)
+        origin = _adding_commit(root, base, reviewed, plan_rel, line)
+        if origin is None:
+            return refuse("no adding commit in the reviewed range")
+        commit, path, parents = origin
+        if len(parents) != 1 or not _insert_only(root, parents[0], commit, path, line):
+            return refuse("the record needs its own commit inserting only the acceptance line")
+        if head != parents[0] or not check_review._is_ancestor(root, base, head):
+            return refuse("head= must be the record commit's parent on the reviewed fork")
+
+        dirs = [f"{EVIDENCE_DIR}/{slug}" for slug in plan_slugs(plan_rel)]
+        fresh = {sha for _, sha, _ in tree_entries(root, base, None)}
+        pairs = judged_pairs(root, reviewed, dirs, fresh, _void_blobs(root, [base, reviewed]))
+        expected = _expected(pairs)
+        at_head = {p: (mode, sha) for mode, sha, p in tree_entries(root, head)}
+        covered = set()
+        for ident in shots:
+            matches = [pair for pair in expected if pair[1].startswith(ident)]
+            if not matches:
+                replaced = next((p.after_path for p in pairs if p.after_path in at_head
+                                 and at_head[p.after_path][1].startswith(ident)), None)
+                if replaced is not None:
+                    return refuse(f"the record is stale because the judged after blob at `{replaced}` changed")
+            if len(matches) != 1 or matches[0] in covered:
+                return refuse("shots must match exactly one judged pair each")
+            covered.add(matches[0])
+        if covered != set(expected):
+            return refuse("shots must cover every judged pair")
+        if any(at_head.get(p.after_path, (None, None))[0] not in REGULAR_MODES
+               or at_head[p.after_path][1] != p.after_blob for p in pairs):
+            return refuse("the record is stale or incomplete because the judged after blobs did not stand at head=")
+        committed, declared, _ = ui_globs_at(root, [base, head], committed_only=True)
+        extra, _, _ = ui_globs_at(root, [base, reviewed])
+        globs = sorted(set(committed) | set(extra))
+        after = {p.after_path for p in pairs}
+        for changed in _changed(root, head, reviewed):
+            if changed in after or (
+                changed != plan_rel and changed != path
+                and not any(changed.startswith(directory + "/") for directory in dirs)
+                and (_is_ui_path(globs, changed)
+                     or (not declared and not changed.startswith((".process-work/", "docs/"))))
+            ):
+                return refuse(f"the record is stale because `{changed}` changed since head=")
+        return LiveAcceptance(True, line, commit)
+    except (GitFailed, check_review.GitReadError, OSError, ValueError) as exc:
+        return refuse(f"the record cannot be read ({exc})")
 
 
 class Pair(NamedTuple):
@@ -1719,6 +1937,146 @@ def _round_of(text: str) -> int | None:
     return int(vals[0])
 
 
+def _verdict_lines(text: str):
+    """Every report verdict with the normal reader's syntax, including block quotes."""
+    for raw in _readable(text).splitlines():
+        quote = raw.lstrip()
+        while quote.startswith(">"):
+            quote = quote[1:].lstrip()
+        line = _LINE_LEAD.sub("", quote, count=1)
+        if match := _VERDICT.match(line):
+            value = _VERDICT_VALUE.match(match.group("rest").strip())
+            verdict = report_verdict(quote) if value else None
+            yield raw, verdict, bool(value and _reasoned(value.group("reason")))
+
+
+def _report_history(root: Path, fork: str, tip: str) -> list[tuple[str, str]]:
+    """Full report blobs for paths in the range, including merge results and deleted paths."""
+    history = _must(_git(root, "log", "-m", "--full-history", "--no-renames", "--no-show-signature",
+                         "--no-abbrev", "--format=",
+                         "--raw", "-z", f"{fork}..{tip}^{{commit}}", "--", EVIDENCE_DIR), "review report history")
+    fields = history.decode("utf-8", "surrogateescape").split("\0")
+    entries = {}
+    for meta, path in zip(fields[::2], fields[1::2]):
+        parts = meta.split()
+        if len(parts) != 5:
+            raise GitFailed("malformed history of review reports")
+        _, mode, _, sha, _ = parts
+        if mode in REGULAR_MODES and path.endswith(".md") and not path.endswith(".bundle.md"):
+            entries[path, sha] = None
+    data = blobs(root, [sha for _, sha in entries], strict=True)
+    if any(sha not in data for _, sha in entries):
+        raise GitFailed("historical review report blobs")
+    return [(path, data[sha].decode("utf-8", "replace")) for path, sha in entries]
+
+
+def live_vetoes(root: Path, plan_rel: str, text: str, fork: str, tip: str, history_tip: str,
+                riding: list[tuple[str, str]], pairs: list[Pair], *, pass_bound: bool = False) -> list[str]:
+    import check_review
+
+    slugs, issues, siblings, ids = _plan_keys(root, plan_rel, text, tip)
+    decision_tip = history_tip if pass_bound else tip
+    limited_ok = any(steward_line_ok(line, pairs, ids) for line in
+                     added_lines(root, fork, decision_tip, steward_paths(root, plan_rel, fork, decision_tip)))
+    base_reports = {sha for mode, sha, path in tree_entries(root, fork)
+                    if mode in REGULAR_MODES and path.endswith(".md")}
+    historic = _report_history(root, fork, history_tip)
+    clearing_reports = (set(plan_reports(root, plan_rel, text, base_reports, tip))
+                        if pass_bound else None)
+    vetoes: list[tuple[int | None, str]] = []
+    fresh_riding = [r for r in riding if _blob_id(r[1].encode("utf-8")) not in base_reports]
+    riding_set = set(fresh_riding)
+    usable_round = 0
+    for path, body in dict.fromkeys([*historic, *fresh_riding]):
+        header = check_review.report_header(body)
+        # A specific work slug in this version wins over a filename from another
+        # phase. Shared issue headers still use the normal sibling attribution.
+        phase_siblings = () if any(w in slugs for w in header.get("work", [])) else siblings
+        own = check_review.report_matches_work(path, body, slugs, issues, phase_siblings)
+        if not own and (path, body) not in riding_set:
+            continue
+        if any(phase.lower() == "plan" for phase in header.get("phase", [])):
+            continue
+        rnd = _round_of(body)
+        lines = list(_verdict_lines(body))
+        blocked = [raw for raw, verdict, reason in lines
+                   if not (reason and (verdict == "usable" or (verdict == "limited" and limited_ok)))]
+        vetoes += [(rnd, f"`{path}` has a usability veto (`{raw.strip()}`)") for raw in blocked]
+        if (own and (clearing_reports is None or (path, body) in clearing_reports)
+                and rnd is not None and lines
+                and all(verdict == "usable" and reason for _, verdict, reason in lines)
+                and carries_block(body) and not usability_problems(body, pairs)):
+            usable_round = max(usable_round, rnd)
+    return list(dict.fromkeys(problem for rnd, problem in vetoes if rnd is None or rnd >= usable_round))
+
+
+def _report_entries(root: Path, rel: str, text: str, fresh: set[str],
+                    tip: str) -> dict[str, tuple[str, str, str]]:
+    reports = {path for path, _ in plan_reports(root, rel, text, fresh, tip)}
+    return {entry[2]: entry for entry in tree_entries(root, tip) if entry[2] in reports}
+
+
+def _live_leg(root: Path, rel: str, text: str, tier: int, pairs: list[Pair], commits: _Commits,
+              globs: list[str]) -> tuple[LiveAcceptance, str | None, str | None, dict]:
+    """Find the work's clearing pass and freeze the reports and pixels at that pass."""
+    import check_review
+    from attest_evidence import _pass_commits
+
+    if "LIVE-ACCEPT" not in text:
+        return LiveAcceptance(False), None, None, {}
+    side, resolved = commits._side or (commits.to, set())
+    base = _must(_git(root, "merge-base", commits.frm, side), "review fork point").decode().strip()
+    live = live_acceptance(root, rel, side, base=base)
+
+    def refuse(reason: str):
+        return replace(live, counts=False, reasons=(reason,)), None, None, {}
+
+    if not live.counts:
+        return live, None, None, {}
+    after = {pair.after_path for pair in pairs}
+    if any(p in after or _is_ui_path(globs, p) for p in resolved):
+        return refuse("the record is stale because the train merge changed UI or after images")
+    _, _, _, ids = _plan_keys(root, rel, text, side)
+    keys = {check_review.work_key(w) for w in ids}
+    records = check_review.range_records(root, base, side).added
+    clearing = check_review.clearing_passes(root, check_review.valid_passes(root, records, side), tier, base)
+    clearing = [r for r in clearing if check_review.work_key(r["work"]) in keys and int(r["tier"]) >= min(tier, 3)]
+    if not clearing:
+        return refuse("the record must precede the work's clearing REVIEW pass")
+    history = _must(_git(root, "rev-list", "--full-history", "--topo-order", f"{base}..{side}",
+                         "--", check_review.JOURNAL_DIR), "clearing REVIEW history")
+    anchors = []
+    for sha, fields, _ in _pass_commits(root, history.decode().splitlines(), keys):
+        if fields not in clearing:
+            continue
+        parents = _must(_git(root, "rev-list", "--parents", "-n", "1", sha),
+                        "clearing REVIEW commit parents").decode().split()[1:]
+        # _pass_commits compares with the first parent. A merge can carry an
+        # existing pass from another parent and replace its report at the same time.
+        if any(fields in check_review.range_records(root, base, p).added for p in parents[1:]):
+            continue
+        anchors.append((sha, fields))
+    latest = max(anchors, key=lambda anchor: int(anchor[1]["round"]), default=None)
+    if latest is None:
+        return refuse("cannot find the commit of the work's clearing REVIEW pass")
+    passed, fields = latest
+    reviewed = fields.get("head")
+    if (not reviewed or not live.commit or not check_review._is_ancestor(root, live.commit, reviewed)
+            or not check_review._is_ancestor(root, reviewed, passed)):
+        return refuse("the record must precede the work's clearing REVIEW pass and be at its reviewed head")
+    fresh = {sha for _, sha, _ in tree_entries(root, base)}
+    reports = plan_reports(root, rel, text, fresh, passed)
+    if max((_round_of(body) or 0 for _, body in reports), default=0) != int(fields["round"]):
+        return refuse("the clearing REVIEW pass must have the work's report for its round")
+    tracked = {p: entry for entry in tree_entries(root, passed) if (p := entry[2]) in after}
+    if any(pair.after_path not in tracked or tracked[pair.after_path][1] != pair.after_blob for pair in pairs):
+        return refuse("the judged after blobs changed since the clearing REVIEW pass")
+    pass_reports = _report_entries(root, rel, text, fresh, passed)
+    if _report_entries(root, rel, text, fresh, commits.to) != pass_reports:
+        return refuse("the work's reports changed since the clearing REVIEW pass")
+    return live, passed, base, tracked | pass_reports
+
+
 def steward_paths(root: Path, plan_rel: str, frm: str, tip: str) -> list[tuple[str, str | None]]:
     """Where a steward's `usability-limited` line counts: the plan at `tip` (an archive move
     compares its source at `frm`, `plan_moves`) and the journal shards."""
@@ -1736,7 +2094,8 @@ def steward_paths(root: Path, plan_rel: str, frm: str, tip: str) -> list[tuple[s
 
 def decisive(root: Path, plan_rel: str, fork: str, tip: str, extra=(), *, pairs: list[Pair],
              fresh_against: set[str] | None = None, plan_text: str | None = None,
-             elsewhere=()) -> tuple[list[str], list[str]]:
+             elsewhere=(), live: LiveAcceptance | None = None,
+             history_tip: str | None = None) -> tuple[list[str], list[str]]:
     """(the deciding reports' texts, problems) of a plan with judged `pairs` — the one owner
     for attest and the D8 arm. The plan's reports at `tip` new against `fork` (`plan_reports`,
     plus `extra`) each carry one positive `round:`; the highest round decides. Within it a
@@ -1750,6 +2109,16 @@ def decisive(root: Path, plan_rel: str, fork: str, tip: str, extra=(), *, pairs:
     text = plan_text if plan_text is not None else _show(root, tip, plan_rel)
     if text is None:
         raise GitFailed(f"{plan_rel} at {tip}")
+    if live and live.counts:
+        return [], live_vetoes(root, plan_rel, text, fork, tip, history_tip or tip, list(extra), pairs)
+    texts, problems = _report_verdict(root, plan_rel, fork, tip, extra, pairs, fresh_against, text, elsewhere)
+    if problems and live and live.line:
+        problems.append(f"the `LIVE-ACCEPT` line in `{plan_rel}` does not count: {'; '.join(live.reasons)}")
+    return texts, problems
+
+
+def _report_verdict(root, plan_rel, fork, tip, extra, pairs, fresh_against, text,
+                    elsewhere) -> tuple[list[str], list[str]]:
     reports = plan_reports(root, plan_rel, text, fresh_against, tip, extra)
     problems: list[str] = []
     rounds: list[tuple[int, str, str]] = []

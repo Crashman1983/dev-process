@@ -3067,3 +3067,21 @@ def test_dated_collision_does_not_take_a_siblings_findings(render, tmp_path):
     assert result.returncode == 0, result.stderr
     assert "FINDING from" not in _findings(result.stdout)
     assert "--work <full stem>" in result.stdout
+
+
+def test_bundle_shows_live_acceptance_instead_of_usability_block(render, tmp_path):
+    from test_ui_evidence import _enable_live, _live_accept, _pair, _tier2, project
+
+    # Use the same rendered project and fork policy as the gate tests.
+    out = project.__wrapped__(render, tmp_path)
+    _enable_live(out)
+    files = _tier2(out, _pair("btn", rest="btn-375-light"), report=False)
+    _tier2(out, _pair("second", rest="second-375-light"), slug="second", report=False)
+    commit, record = _live_accept(out, files=files)
+    from _helpers import load_script
+
+    mod = load_script(out / "scripts/process/make_review_bundle.py")
+    plans = sorted((out / ".process-work/plans").glob("*.md"))
+    result = "\n".join(mod._judging_block(out, "origin/main", plans, True))
+    assert record in result and commit in result, result
+    assert "SCREEN second-375-light" in result and "SCREEN btn-375-light" not in result, result

@@ -340,6 +340,13 @@ never the stylesheet.
   images as VOID; a project puts screenshots of its known void states (a
   loading placeholder) under `docs/process/void-evidence/`, and any
   evidence image identical to one is void too.
+- **When the bundle shows `LIVE-ACCEPT`.** The owner judged the listed pixels
+  live. Skip the usability block for that work and judge the invisible side.
+  Question whether the record reflects the owner's words and whether its
+  insert-only commit sits directly on `head=`. Write a blocking FINDING for
+  a visible defect. Any `Usability:` line other than `usable — <reason>`
+  still blocks, subject to the dated steward decision for `limited`.
+  Only a higher round with a complete usable block lifts a review veto.
 - **Judge usability, do not only describe** (DoD D9). For each pair the
   bundle's **USABILITY** block lists, open the AFTER first and read it as a
   user who has never seen it, top to bottom — the whole screen before the

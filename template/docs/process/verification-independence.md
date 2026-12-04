@@ -81,6 +81,9 @@ The ambiguity check compares criteria of the plans whose screens the report
 names and the plans the reviewed range touches or claims by issue, including
 claimed archives.
 
+The acceptance record is written only on the owner's real words in this
+session. Git proves which screens it covers and that it stands in a commit
+of its own; git cannot prove that the owner said it.
 
 A code-review bundle is refused before its gate preflight when the branch does
 not merge cleanly into the integration ref (`check_review.integration_conflict`,

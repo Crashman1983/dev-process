@@ -288,6 +288,10 @@ code. A project supplies data; the template owns the sequence:
   the D8 gate checks that manifest, never runs the generator. That the
   pictures were rendered from that data, and that it holds no customer data,
   is the reviewer's and the project's to check.
+  `ui_live_acceptance` (optional JSON boolean) allows an owner's committed
+  `LIVE-ACCEPT` to cover Tier 2+ usability when it is `true` at the work's
+  fork point. A UI path or judged after image changed since acceptance
+  requires fresh acceptance or the reviewer's judging block.
   No file: the gates run, no tests.
   A malformed file refuses the push — a typo in a map must not skip tests.
 - **`scripts/process/test_select.py plan|run|check`** — the one selection

@@ -2371,3 +2371,164 @@ def test_foreign_only_report_superseded(project):
     elsewhere = ue.judged_pairs(project, "HEAD", [f"{ue.EVIDENCE_DIR}/beta"], set(), set())
     texts, problems = ue.decisive(project, rel, fork, "HEAD", pairs=pairs, elsewhere=elsewhere)
     assert not texts and any("no report of round 1" in p for p in problems)
+
+
+LIVE_PLAN = ".process-work/plans/2026-12-01-btn.md"
+LIVE_WORDS = "passt so, abgenommen"
+
+
+def _enable_live(project, areas=None):
+    _git(project, "checkout", "-q", "main")
+    cfg = {"ui_live_acceptance": True, "areas": {"ui": ["app/ui/**"]} if areas is None else areas}
+    _commit(project, "docs: opt in to live acceptance", **{ue.CONFIG: json.dumps(cfg)})
+    _git(project, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(project, "checkout", "-q", "-B", "feature", "main")
+
+
+def _live_accept(project, *, rel=LIVE_PLAN, files=None, head=None, ids=None,
+                 words=f'"{LIVE_WORDS}"', wrapper="{}", changes=None):
+    head = head or _git(project, "rev-parse", "HEAD").strip()
+    ids = ids if ids is not None else [_git(project, "rev-parse", f"HEAD:{p}")[:7]
+                                       for p in (files or _pair("btn")) if "/after-" in p]
+    line = f"- LIVE-ACCEPT 2026-12-04 owner head={head} shots={','.join('@' + i for i in ids)}: {words}"
+    path = project / rel
+    raw = path.read_text() if path.exists() else ""
+    _commit(project, "docs: record acceptance", **{rel: raw + "\n## Decisions\n\n" + wrapper.format(line) + "\n",
+                                                  **(changes or {})})
+    return _git(project, "rev-parse", "HEAD").strip(), line
+
+
+def test_live_acceptance_key_must_be_boolean():
+    import testing_config
+
+    for value in (1, "true", None, {}):
+        with pytest.raises(testing_config.ConfigError, match="ui_live_acceptance must be true or false"):
+            testing_config.parse({"ui_live_acceptance": value})
+    assert testing_config.parse({"ui_live_acceptance": True})["ui_live_acceptance"] is True
+
+
+@pytest.mark.parametrize("words", [LIVE_WORDS, 'owner said "ready"'])
+def test_live_acceptance_line_round_trip(words):
+    line = ue.live_acceptance_line("2026-12-04", "a" * 40, ["1234567", "b" * 64], words)
+    fields = ue.LIVE_ACCEPT.fullmatch(line).groupdict()
+    assert fields["head"] == "a" * 40
+    assert fields["date"] == "2026-12-04"
+    assert fields["shots"] == "@1234567,@" + "b" * 64
+    assert next(fields[k] for k in ("w1", "w2", "w3") if fields[k]) == words
+    with pytest.raises(ValueError):
+        ue.live_acceptance_line("2026-02-31", "a" * 40, ["1234567"], words)
+
+
+def test_live_acceptance_survives_archive_move(project):
+    _enable_live(project)
+    _tier2(project, report=False)
+    commit, line = _live_accept(project)
+    archive = LIVE_PLAN.replace("/plans/", "/plans/archive/")
+    _git(project, "mv", LIVE_PLAN, archive)
+    _git(project, "commit", "-qm", "docs: archive plan")
+    found = ue.live_acceptance(project, archive, "HEAD", base="origin/main")
+    assert found.counts and found.commit == commit and found.line == line, found
+
+
+@pytest.mark.parametrize("local_ui", [False, True])
+def test_live_acceptance_ui_fallback_uses_committed_policy(project, local_ui):
+    _enable_live(project, areas={})
+    _tier2(project, report=False)
+    _live_accept(project)
+    _commit(project, "feat: change undeclared UI", **{"app/ui/button.tsx": "revised"})
+    if local_ui:
+        _write(project, ue.CONFIG, json.dumps({"areas": {"ui": []}}))
+    found = ue.live_acceptance(project, LIVE_PLAN, "HEAD", base="origin/main")
+    assert not found.counts and "stale" in " ".join(found.reasons), found
+
+
+def _record_live_pass(project, *, work="btn", body="AC-1: reviewed\n"):
+    base = _git(project, "merge-base", "origin/main", "HEAD").strip()
+    head = _git(project, "rev-parse", "HEAD").strip()
+    report = f".process-work/reviews/{work}-r1.md"
+    journal = ".process-work/journal/2026-12-04.md"
+    old = (project / journal).read_text() if (project / journal).exists() else ""
+    _commit(project, "docs: attest live review", **{
+        report: f"work: {work}\nround: 1\n\n{body}",
+        journal: old + f"REVIEW work={work} tier=2 reviewer=codex model=gpt-5.3-codex "
+        f"independence=bundle,non-implementing,cross-model verdict=pass round=1 base={base} head={head}\n"})
+    return report
+
+
+@pytest.mark.parametrize("change", ["valid", "after", "report", "record-after-pass"])
+def test_d8_live_acceptance_bound_to_review(project, change):
+    _enable_live(project)
+    files = _tier2(project, report=False)
+    if change != "record-after-pass":
+        _live_accept(project)
+    report = _record_live_pass(project)
+    if change == "after":
+        _commit(project, "docs: replace image", **{p: img(block=(3, 3, 8, (0, 0, 255, 255)))
+                                                  for p in files if "/after-" in p})
+    elif change == "report":
+        _commit(project, "docs: replace report", **{report: "work: btn\nround: 2\n"})
+    elif change == "record-after-pass":
+        _live_accept(project)
+        _commit(project, "docs: newer report without pass", **{report: "work: btn\nround: 2\n"})
+    result = _review_gate(project, merge=True)
+    findings = [line for line in result.stdout.splitlines() if "D8" in line and "usability verdict" in line]
+    assert bool(findings) == (change != "valid"), result.stdout
+    if change != "valid":
+        assert "LIVE-ACCEPT" in "\n".join(findings), result.stdout
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_d8_train_live_acceptance_checks_own_leg_then_pushed_tip(project, replace):
+    _enable_live(project)
+    _git(project, "branch", "second")
+    first = _pair("first", after=img(block=(2, 2, 7, (0, 0, 255, 255))))
+    _tier2(project, first, slug="first")
+    _git(project, "checkout", "-q", "second")
+    files = _pair("btn")
+    _commit(project, "feat: second UI", **{
+        "app/ui/second.tsx": "second", LIVE_PLAN: PLAN.format(tier=2, body=UI_BLOCK).replace("#1", "#2"),
+        **files})
+    _live_accept(project, files=files)
+    _record_live_pass(project)
+    _git(project, "checkout", "-qb", "staging", "main")
+    _git(project, "merge", "--no-ff", "-qm", "train: merge feature", "feature")
+    _git(project, "merge", "--no-ff", "-qm", "train: merge second", "second")
+    if replace:
+        _commit(project, "docs: replace pushed image", **{p: img(block=(4, 4, 8, (0, 0, 255, 255)))
+                                                         for p in files if "/after-" in p})
+    result = _review_gate(project, merge=True)
+    findings = [line for line in result.stdout.splitlines() if "D8" in line and "btn" in line and "usability" in line]
+    assert bool(findings) == replace, result.stdout
+    if replace:
+        assert "pushed tip" in "\n".join(findings)
+
+
+
+
+@pytest.mark.parametrize("lead", ["", "- ", "12. ", "### ", "  + ", "1) **", "### - __"])
+@pytest.mark.parametrize("suffix", ["Usability: usable — reason here", "USABILITY:** limited - reason here",
+                                    "Usability__: NOT USABLE : reason here"])
+def test_live_veto_scan_covers_normal_verdict_reader(lead, suffix):
+    line = lead + suffix
+    verdict = ue.report_verdict(line)
+    assert verdict is not None, line
+    assert [(raw, found) for raw, found, _ in ue._verdict_lines(line)] == [(line, verdict)]
+    assert [found for _, found, _ in ue._verdict_lines("> > " + line)] == [verdict]
+
+
+
+
+def test_d8_merge_cannot_rebind_the_original_clearing_pass(project):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _live_accept(project)
+    _git(project, "branch", "merge-result")
+    report = _record_live_pass(project)
+    _git(project, "checkout", "-q", "merge-result")
+    _commit(project, "fix: backend on parallel branch", **{"server/api.py": "parallel fix"})
+    _git(project, "merge", "--no-ff", "--no-commit", "feature")
+    _commit(project, "merge: replace report while preserving the old pass", **{
+        report: "work: btn\nround: 1\n\nAC-1: replaced review\n"})
+    result = _review_gate(project, merge=True)
+    assert any("D8" in line and "reports changed since the clearing REVIEW pass" in line
+               for line in result.stdout.splitlines()), result.stdout

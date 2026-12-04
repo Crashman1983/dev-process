@@ -2263,9 +2263,9 @@ def usability_problems(root: Path, rel: str, head: str, snapshot, plan_text: str
                        riding: list[tuple[str, str]]) -> tuple[list[str], dict[str, set[str]]]:
     """v2.119 U (#498): the usability verdict a Tier 2+ code pass owes for its plan's judged
     screenshots — the pairs at the reviewed head, fresh against the fork point
-    (`check_review.merge_base`, whatever `--base` says), and the plan's reports read at the
-    snapshot's `T0` (a lens committed above the head counts) plus the riding ones
-    (`ui_evidence.decisive`, the one owner the D8 arm calls too). A fork point git cannot
+    (`check_review.merge_base`, whatever `--base` says). The usual verdict reads reports
+    at the snapshot's `T0`; live acceptance reads the reviewed commit and its history.
+    Riding reports count in both (`ui_evidence.decisive`, also used by D8). A fork point git cannot
     name, or any read that fails, is a refusal — never "no judged pair"."""
     import ui_evidence  # noqa: PLC0415 — sibling; it imports check_review lazily
     from check_review import GitReadError, merge_base  # noqa: PLC0415
@@ -2291,9 +2291,10 @@ def usability_problems(root: Path, rel: str, head: str, snapshot, plan_text: str
             plans = {}  # no foreign line can confer a pass without a complete listing
         elsewhere = ui_evidence.foreign_pairs(root, head, dirs, fresh_against, void, entries,
                                               own_rel=rel, plans=plans)
+        live = ui_evidence.live_acceptance(root, rel, head, base=fork)
         texts, problems = ui_evidence.decisive(root, rel, fork, snapshot.T0 or head, riding, pairs=pairs,
                                                fresh_against=fresh_against, plan_text=plan_text,
-                                               elsewhere=elsewhere)
+                                               elsewhere=elsewhere, live=live, history_tip=head)
         if problems and rel in plans and ui_evidence.shared_plan_keys(rel, plans):
             problems.insert(0, ui_evidence.SHARED_REPORT_KEY)
         judged = [*pairs, *elsewhere]
