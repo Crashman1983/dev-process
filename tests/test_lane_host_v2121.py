@@ -273,6 +273,24 @@ def test_a_failed_cache_write_is_not_measured_and_installs_nothing(tmp_path):
     assert not list(old.parent.rglob(".lane.json"))
 
 
+def test_install_failure_keeps_the_previous_fingerprint(tmp_path):
+    rig = Rig(tmp_path, lane={"artifacts": ["out"], "tools": ['cat "$HOME/version"']})
+    version = rig.home / "version"
+    version.write_text("before\n")
+    doctor = rig.doctor()
+    assert doctor.returncode == 0, doctor.stdout + doctor.stderr
+    before = rig.cache()
+    version.write_text("after\n")
+    blocked = rig.proj / "out/blocked"
+    blocked.mkdir(parents=True)
+
+    r = _run(rig, "sh", "-c", "mkdir -p out; echo remote > out/blocked")
+
+    assert r.returncode == 75 and "would land" in r.stderr, r.stderr
+    assert blocked.is_dir()
+    assert rig.cache() == before
+
+
 def test_doctor_reports_a_failed_cache_write(tmp_path):
     rig = Rig(tmp_path)
     _block_cache(rig)

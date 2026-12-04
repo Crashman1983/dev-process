@@ -532,6 +532,16 @@ def cache_path(root: Path, lane: str) -> Path | None:
     return common / "process-lanes" / "remote" / f"{lane}.json" if common else None
 
 
+@contextlib.contextmanager
+def _locked_cache(root: Path, lane: str):
+    """Serialize a result's cache update and rollback with other runs and doctor."""
+    path = cache_path(root, lane)
+    if path is None:
+        raise OSError("Git cannot name the common directory")
+    with process_git.FileLock(path.with_suffix(".lock")):
+        yield path
+
+
 def _write_cache(root: Path, lane: str, spec: dict, fp: str, outputs: list) -> bool:
     """Record the fingerprint. False if Git cannot name the cache, or raise on I/O failure."""
     path = cache_path(root, lane)
@@ -1233,6 +1243,31 @@ def _install(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str | No
         return f"install failed ({exc})"
 
 
+def _install_remote_result(root: Path, lane: str, spec: dict, cfg: dict | None, got: Path,
+                           heal: str | None, fp: str, outputs: list) -> str | None:
+    """Record the fingerprint before publishing. Retain the prior cache if installation fails."""
+    try:
+        with _locked_cache(root, lane) as cache:
+            previous = got / "previous-fingerprint"
+            with contextlib.suppress(FileNotFoundError):
+                shutil.copy2(cache, previous)
+            if not _write_cache(root, lane, spec, fp, outputs):
+                raise OSError("Git cannot name the common directory")
+            installed = False
+            try:
+                problem = _install(root, spec, cfg, got, heal)
+                installed = problem is None
+                return problem
+            finally:
+                if not installed:
+                    if previous.exists():
+                        os.replace(previous, cache)
+                    else:
+                        cache.unlink(missing_ok=True)
+    except OSError as exc:
+        return f"the fingerprint cache cannot be written ({exc})"
+
+
 def _install_all(root: Path, spec: dict, cfg: dict | None, got: Path, heal: str | None = None) -> str | None:
     declared = _declared(spec, cfg)
     art, gitdir = got / "art", got / "gitdir"
@@ -1859,14 +1894,8 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
                   f"busy_window={1 if report.get('busy_window') else 0}", file=sys.stderr, flush=True)
         if state != "ran" or type(report.get("exit")) is not int or not (isinstance(fp, str) and fp):
             return _remote_abort(lane, host, f"not measured: {report.get('reason') or state}", settings)
-        try:
-            if not _write_cache(root, lane, spec, fp, report.get("tools") or []):
-                raise OSError("Git cannot name the common directory")
-        except OSError as exc:
-            verified = False
-            return _remote_abort(lane, host, f"not measured: the fingerprint cache cannot be written ({exc})",
-                                 settings)
-        problem = _install(root, spec, cfg, work, (policy.get("heal") or {}).get("dir"))
+        problem = _install_remote_result(root, lane, spec, cfg, work, (policy.get("heal") or {}).get("dir"),
+                                         fp, report.get("tools") or [])
         if problem:
             verified = False  # nothing installed: the host keeps the run's files for a day
             return _remote_abort(lane, host, f"not measured: {problem}", settings)
@@ -3270,8 +3299,9 @@ def cmd_doctor(args, settings: dict) -> int:
         if failed == 0:
             fp = fingerprint(profile(spec), outputs)
             try:
-                if not _write_cache(root, lane, spec, fp, outputs):
-                    raise OSError("Git cannot name the common directory")
+                with _locked_cache(root, lane):
+                    if not _write_cache(root, lane, spec, fp, outputs):
+                        raise OSError("Git cannot name the common directory")
             except OSError as exc:
                 line(False, f"fingerprint not cached: {exc}")
             else:
