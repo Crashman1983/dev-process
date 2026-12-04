@@ -1451,6 +1451,15 @@ def _foreign_hits(pairs, rest: str, ident: str) -> list[Pair]:
     return [p for p in pairs if p.rest == rest and p.after_blob.startswith(ident)]
 
 
+def has_unbound_shots(text: str, pairs: list[Pair]) -> bool:
+    """Whether a SCREEN or DELTA reference lacks a judged pair at this head."""
+    for _, line in _block_lines(text):
+        if m := _SHOT.match(line):
+            if not _foreign_hits(pairs, m.group("rest").strip(), m.group("id").lower()):
+                return True
+    return False
+
+
 def foreign_named(text: str, pairs: list[Pair], elsewhere) -> set[str]:
     """Directories named by accepted foreign lines, after matching own pairs first."""
     named: set[str] = set()

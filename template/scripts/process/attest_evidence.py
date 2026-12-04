@@ -2293,6 +2293,12 @@ def usability_problems(root: Path, rel: str, head: str, snapshot, plan_text: str
                                                elsewhere=elsewhere)
         if problems and rel in plans and ui_evidence.shared_plan_keys(rel, plans):
             problems.insert(0, ui_evidence.SHARED_REPORT_KEY)
+        judged = [*pairs, *elsewhere]
+        for path, text in riding:
+            if (text not in texts and _claims([readable(text)])
+                    and ui_evidence.has_unbound_shots(text, judged)):
+                problems.append(f"`{path}` lends AC lines but names screens not judged at this head — "
+                                "leave it out and write the AC lines in the new report")
         # All riding reports can supply AC claims, including those outside the
         # deciding UI round. A plan without judged screenshots can also share an AC.
         other_acs = {}

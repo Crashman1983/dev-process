@@ -2968,7 +2968,7 @@ def test_work_plan_unreadable_tree(ev_mod, repo):
     assert mod.work_plan(repo, "widget", "HEAD") == ("unreadable", "")
 
 
-def _mixed_ui_report(project, scenario):
+def _mixed_ui_report(project, scenario, *, beta_rest="beta-375-light"):
     from test_ui_evidence import UI_BLOCK, _block, _commit, _pair, _write, img
 
     same_issue = scenario == "shared-issue"
@@ -2976,7 +2976,7 @@ def _mixed_ui_report(project, scenario):
     slug = "alpha" if same_slug else ("design-beta" if scenario == "design-doc" else "beta")
     stem = slug if scenario == "design-doc" else f"2026-12-02-{slug}"
     alpha = _pair("2026-12-01-alpha" if same_slug else "alpha", rest="alpha-375-light")
-    beta = _pair(stem if same_slug else slug, rest="beta-375-light", after=img(block=(1, 1, 6, (0, 0, 255, 255))))
+    beta = _pair(stem if same_slug else slug, rest=beta_rest, after=img(block=(1, 1, 6, (0, 0, 255, 255))))
     fields = {"app/ui/button.tsx": "new\n", **alpha, **beta, "tests/test_alpha.py": PY_T,
               "tests/test_beta.py": PY_T, "tests/test_gamma.py": PY_T}
     for name, issue, ac in (("2026-12-01-alpha", 7, 1), (stem, 7 if same_issue else 8, 2)):
@@ -3113,6 +3113,64 @@ def test_mixed_report_cannot_lend_ac_alongside_decisive_report(ui_project, ridin
     r = _attest(ui_project, "--with", report, "--with", own, "--commit", work=work)
     assert r.returncode != 0 and "AC-1" in r.stderr and "cannot be told apart" in r.stderr, r.stderr
     assert _git(ui_project, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("change", ["rerender", "rename", "remove", "shared-rest", "integrated",
+                                   "no-claims"])
+def test_stale_mixed_report_cannot_lend_ac(ui_project, change):  # noqa: F811
+    from test_ui_evidence import _block, _commit, _pair, _write, img
+
+    rest = "alpha-375-light" if change == "shared-rest" else "beta-375-light"
+    work, report = _mixed_ui_report(ui_project, "shared-ac", beta_rest=rest)
+    mixed = (ui_project / report).read_text()
+    (ui_project / report).unlink()
+    _git(ui_project, "rm", "-q", "tests/test_alpha.py")
+    blue = img(block=(1, 1, 6, (0, 0, 255, 255)))
+    beta = _pair("beta", rest=rest, after=blue)
+    if change == "integrated":
+        active = ".process-work/plans/2026-12-02-beta.md"
+        archive = ".process-work/plans/archive/2026-12-02-beta.md"
+        plan = (ui_project / active).read_text()
+        test = (ui_project / "tests/test_beta.py").read_text()
+        _git(ui_project, "rm", "-q", active)
+        _git(ui_project, "commit", "-qm", "test: drop integrated beta plan")
+        branch = _git(ui_project, "branch", "--show-current").strip()
+        _git(ui_project, "checkout", "-q", "main")
+        _commit(ui_project, "feat: integrate beta", **{archive: plan, "tests/test_beta.py": test, **beta})
+        _git(ui_project, "push", "-q", "origin", "main")
+        _git(ui_project, "checkout", "-q", branch)
+        _git(ui_project, "merge", "--no-edit", "main")
+    else:
+        if change in {"rename", "remove"}:
+            _git(ui_project, "rm", "-q", *beta)
+        if change == "remove":
+            files = {}
+        elif change == "rename":
+            files = _pair("beta", rest="beta-new-375-light", after=blue)
+        else:
+            files = _pair("beta", rest=rest, after=img(block=(1, 1, 6, (0, 255, 0, 255))))
+        _commit(ui_project, f"feat: change beta screens ({change})", **files)
+
+    alpha = _pair("alpha", rest="alpha-375-light")
+    own = ".process-work/reviews/alpha-own-r2.md"
+    claim = ""
+    if change == "no-claims":
+        _commit(ui_project, "test: restore alpha evidence", **{"tests/test_alpha.py": PY_T})
+        claim = "AC-1: tests/test_alpha.py::test_x\n\n"
+        mixed = "\n".join(line for line in mixed.splitlines() if not line.startswith("AC-")) + "\n"
+    _write(ui_project, report, mixed)
+    _write(ui_project, own, f"review: alpha\nwork: alpha\nround: 2\n\n{claim}{_block(alpha)}\n")
+    head = _git(ui_project, "rev-parse", "HEAD")
+    if change != "no-claims":
+        without_mixed = _attest(ui_project, "--with", own, "--commit", work=work)
+        assert without_mixed.returncode != 0 and "AC-1 has no line" in without_mixed.stderr, without_mixed.stderr
+    r = _attest(ui_project, "--with", report, "--with", own, "--commit", work=work)
+    if change == "no-claims":
+        assert r.returncode == 0, r.stderr
+    else:
+        assert r.returncode != 0 and f"`{report}` lends AC lines" in r.stderr, r.stderr
+        assert "names screens not judged at this head" in r.stderr, r.stderr
+        assert _git(ui_project, "rev-parse", "HEAD") == head
 
 
 def test_sibling_rerender_between_head_and_T0(ui_project):  # noqa: F811
