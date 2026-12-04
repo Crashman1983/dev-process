@@ -3909,10 +3909,15 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         rec["harness"] = "codex" if codex else "antigravity"
         try:
             if phase == "review":
+                head0 = _out(wt, "rev-parse", "HEAD")
+                work = review_work(root, head0, branch, issue, plan_paths)
                 review = codex_run.prepare_review(wt, _records_dir(root) / "codex", tier=tier,
-                                                  plan_review=plan_review, plan_paths=plan_paths)
+                                                  plan_review=plan_review, plan_paths=plan_paths,
+                                                  work=None if plan_review else work)
                 rec.update(review)
-                rec["work"] = review_work(root, review["binding"]["head"], branch, issue, review["plan_paths"])
+                if review["binding"]["head"] != head0:
+                    raise ValueError("the worktree moved while the bundle was built")
+                rec["work"] = work
                 if codex:
                     argv = [*argv[:-1], "--output-schema", review["schema"], "-o", review["result"],
                             codex_run.review_prompt(review)]
