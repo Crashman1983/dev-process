@@ -7,6 +7,10 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.121.0 — Grundlagen der Remote-Lanes, Review-Korrekturen für zwei Arbeiten auf einem Branch, und Gate-Abbrüche belasten niemanden
+
+Testläufe auf einer entfernten Maschine halten den Start anderer Arbeit nicht mehr auf, lassen sich dort zeitlich begrenzen und sagen, was zu tun ist, wenn die Maschine belegt ist. Teilen sich zwei Arbeiten einen Branch, bekommt jede ihr eigenes Review, und ein altes Review kann nicht mehr für Screens bürgen, die es nicht beurteilt hat. Gibt eine Prüfung auf, weil die Testmaschine belegt ist, belastet der Train die wartende Änderung nicht mehr, sondern versucht es einfach später noch einmal. Dass der Train nur die Tests laufen lässt, die eine Änderung berührt, war für dieses Release geplant, braucht aber noch eine Korrektur und kommt im nächsten. Kein Projekt muss nach dem Update etwas tun.
+
 ## v2.120.0 — Ein schnellerer Merge-Train: Delta-Push zu Remote-Lanes, eine Testkonfiguration für Train und Push, und ein neuer roter Test belastet seinen Autor
 
 Dieses Release macht den Merge-Train schneller. Laufen Tests auf einer entfernten Maschine, ist der Code in Sekunden statt in einer halben Minute dort, weil nur die Änderungen übertragen werden, und die entfernte Maschine füllt sich nicht mehr mit Kopien. Ein Train, der von einer veralteten Kopie des Projekts mit abweichenden Testeinstellungen startet, hält jetzt sofort an und sagt, wie man das behebt, statt beim Push alle Tests ein zweites Mal laufen zu lassen. Fügt eine Änderung einen Test hinzu, der scheitert, nimmt der Train diese Änderung sofort heraus, ohne lange Suche nach dem Verursacher. Der Train lässt weiterhin jedes Mal alle Tests laufen; dass er nur die Tests laufen lässt, die eine Änderung berührt, kommt in einem späteren Release. Kein Projekt muss nach dem Update etwas tun.
