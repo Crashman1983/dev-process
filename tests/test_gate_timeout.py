@@ -90,6 +90,35 @@ def test_a_gate_killed_after_a_lane_busy_marker_aborts(render, tmp_path):
     assert "FAILED gates:" not in r.stdout
 
 
+def test_a_gate_lane_wait_gives_up_before_the_runner_kills_it(render, tmp_path, monkeypatch):
+    fcntl = pytest.importorskip("fcntl")
+    out = _project(render, tmp_path)
+    lanes = tmp_path / "lanes"
+    lanes.mkdir()
+    monkeypatch.setenv("PROCESS_LANE_DIR", str(lanes))
+    for key in ("PROCESS_LANE_HELD", "PROCESS_LANE_HERE", "PROCESS_SUITE_DEADLINE"):
+        monkeypatch.delenv(key, raising=False)
+    cfg = {"lanes": {"full": {"host": "unused", "remote_root": "/srv/lane", "wait": 30}}}
+    (out / "docs/process/testing.local.json").write_text(json.dumps(cfg), encoding="utf-8")
+    # Keep the real deadline calculation and queue, with a shorter lane reserve for the test.
+    launcher = ("import sys\nsys.path.insert(0, 'scripts/process')\n"
+                "import lane\nlane.RESERVE_S = 0.25\n"
+                "rc = lane.main(['run', '--lane', 'full', '--', 'true'])\n"
+                "print(f'lane returned {rc}')\nraise SystemExit(rc)\n")
+    (out / "queued.py").write_text(launcher, encoding="utf-8")
+    gates = _gate("queued", sys.executable, "queued.py")
+    (out / "docs/process/gates.local.json").write_text(json.dumps(gates), encoding="utf-8")
+
+    with (lanes / "test-lane-full.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        r = _run_with_timeout(out, 3)
+
+    assert r.returncode == 75, r.stdout + r.stderr
+    assert "lane returned 75" in r.stdout
+    assert "queued aborted: lane-busy full" in r.stderr
+    assert "was killed" not in r.stderr
+
+
 def test_a_killed_gate_names_its_slow_phase_in_output_and_red_ledger(render, tmp_path):
     out = _project(render, tmp_path)
     (out / "scripts/slow_gate.py").write_text(_SLOW_GATE, encoding="utf-8")

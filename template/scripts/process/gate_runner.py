@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 
 GATE_TIMEOUT_S = 600  # a wedged gate (e.g. pathological regex) must fail, not hang CI
+GATE_DEADLINE_RESERVE_S = 5.0  # time for a lane to write its marker and the wrapper to exit
 STAMP_STORE = "process-gates-ok"
 STAMP_TTL_S = 1800
 STAMP_MAX = 64
@@ -58,6 +59,7 @@ from process_git import (  # noqa: E402
     pushed_commit_problem,
     repo_probe,
 )
+from testing_config import export_suite_deadline  # noqa: E402
 
 # gate-name -> (module answer key, command relative to repo root).
 # A module key of None marks a *core* gate: it ships in core and always runs,
@@ -737,6 +739,8 @@ def _run_gate_process(argv: list[str], root: Path,
         marker = Path(directory).resolve() / "abort"
         marker.touch()
         child = {**env, SUITE_ABORT_ENV: str(marker)}
+        reserve = min(GATE_DEADLINE_RESERVE_S, GATE_TIMEOUT_S / 2)
+        child = export_suite_deadline(child, GATE_TIMEOUT_S - reserve)
         started = time.monotonic()
         try:
             result = process_git.run_isolated(argv, cwd=root, env=child,
