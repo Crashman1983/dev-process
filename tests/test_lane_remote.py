@@ -412,14 +412,14 @@ def test_setup_runs_in_run_clone(tmp_path):
 
 # ------------------------------------------------------------------ deadline, cancel, abort (T5)
 
-def _hold_host_lock(rig, seconds=60):
-    """A process on the "host" holding its `full` lock."""
+def _hold_host_lock(rig, seconds=60, *, lane="full"):
+    """A process on the "host" holding the lane lock."""
     (rig.rroot / "lanes").mkdir(parents=True, exist_ok=True)
     env = {**rig.env(), "PROCESS_LANE_DIR": str(rig.rroot / "lanes"), "PROCESS_LANE_HERE": "1"}
-    proc = subprocess.Popen([sys.executable, str(PROC / "lane.py"), "run", "--lane", "full", "--label",
+    proc = subprocess.Popen([sys.executable, str(PROC / "lane.py"), "run", "--lane", lane, "--label",
                              "host holder", "--", "sleep", str(seconds)], cwd=rig.proj, env=env)
     for _ in range(200):
-        if (rig.rroot / "lanes/test-lane-full.status").exists():
+        if (rig.rroot / f"lanes/test-lane-{lane}.status").exists():
             return proc
         time.sleep(0.05)
     proc.kill()
@@ -443,13 +443,13 @@ def test_remote_busy_gives_up_locally(tmp_path):
     assert "host holder" in line
 
 
-def _hold_local_lock(rig, seconds):
-    """A local holder of `full` (this machine's queue), for `seconds`."""
+def _hold_local_lock(rig, seconds, *, lane="full"):
+    """A local holder of the lane (this machine's queue), for `seconds`."""
     env = {**rig.env(), "PROCESS_LANE_HERE": "1"}
-    proc = subprocess.Popen([sys.executable, str(PROC / "lane.py"), "run", "--lane", "full", "--label",
+    proc = subprocess.Popen([sys.executable, str(PROC / "lane.py"), "run", "--lane", lane, "--label",
                              "local holder", "--", "sleep", str(seconds)], cwd=rig.proj, env=env)
     for _ in range(200):
-        if (rig.local_lanes / "test-lane-full.status").exists():
+        if (rig.local_lanes / f"test-lane-{lane}.status").exists():
             return proc
         time.sleep(0.05)
     proc.kill()
