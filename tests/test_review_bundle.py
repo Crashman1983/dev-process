@@ -2810,6 +2810,37 @@ def test_two_plans_grouped(render, tmp_path):
         frozenset({"p-375-light", "same-375-light"}), frozenset({"widget-375-light"})}
 
 
+@pytest.mark.parametrize("kind", ["design-doc", "symlink"])
+def test_grouped_work_keys_ignore_nonplans(render, tmp_path, kind):
+    out = _two_visual_plans(render, tmp_path)
+    if kind == "design-doc":
+        (out / _PLANS / "design-widget.md").write_text("# Design\n\ntier: 2\nissue: #9\n")
+    else:
+        # A symlink blob can contain a valid issue header; its mode still excludes it.
+        (out / _PLANS / "2026-07-10-link.md").symlink_to("issue: #9")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "docs: add a non-plan record")
+    r = _run(out, "--base", "main", "--skip-preflight")
+    assert r.returncode == 0, r.stderr
+    block = r.stdout.split("USABILITY —", 1)[1]
+    if kind == "design-doc":
+        assert re.search(r"work `widget` \(plan 2026-07-09-widget.md; report header `round: [^`]+`\):", block)
+    else:
+        assert "attest resolves no single plan for it" in block
+    assert "--work <full stem>" not in block
+
+
+def test_grouped_fallback_round_escapes_work(render, tmp_path, monkeypatch):
+    out = _two_visual_plans(render, tmp_path)
+    mod = _module(out)
+    plans = sorted((out / _PLANS).glob("*.md"))
+    monkeypatch.setattr(mod, "_group_work", lambda *_: ("work\nbreak", ""))
+    monkeypatch.setattr(mod, "_review_round", lambda *_: (None, None))
+    lines = mod._judging_block(out, "main", plans, True)
+    assert any("round: see attest.py --dry-run --work work\\nbreak`" in line for line in lines), lines
+    assert all("work\nbreak" not in line for line in lines)
+
+
 @pytest.mark.parametrize("work", ["missing", "9"])
 def test_work_ambiguous_or_missing_names_it_and_groups(render, tmp_path, work):
     out = _two_visual_plans(render, tmp_path, shared_issue=True)
@@ -2833,6 +2864,78 @@ def test_work_with_plan_review_is_usage_error(render, tmp_path):
     out = _visual_repo(render, tmp_path)
     r = _run(out, "--work", "9", "--plan-review")
     assert r.returncode == 2 and "--work requires a code review" in r.stderr
+
+
+@pytest.mark.parametrize("work", [None, "", "-h", "--help", "-o", "--skip-preflight", "--plan-review",
+                                  "--strict-records"])
+def test_invalid_work_option_is_refused_before_global_flags(render, tmp_path, work):
+    out = _visual_repo(render, tmp_path)
+    bundle = tmp_path / "bundle.md"
+    bundle.write_text("stale bundle")
+    r = _run(out, "-o", str(bundle), "--work", *([] if work is None else [work]))
+    assert r.returncode == 2 and "--work needs" in r.stderr, (r.returncode, r.stdout, r.stderr)
+    assert not bundle.exists()
+
+
+def test_phased_delta_ignores_untouched_archive(render, tmp_path):
+    out = _two_visual_plans(render, tmp_path)
+    tip = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _git(out, "checkout", "-q", "main")
+    archive = out / _PLANS / "archive/2026-01-01-widget-phase1.md"
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    archive.write_text("# Old phase\n\ntier: 2\nissue: #9\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "docs: archive phase one")
+    _git(out, "checkout", "-qb", "phased")
+    assert _git(out, "cherry-pick", f"main~1..{tip}").returncode == 0
+    report = out / ".process-work/reviews/9-r1.md"
+    report.write_text("review: 9\nwork: 9\nround: 1\n\nFINDING phase two needs a fix\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "review: phase two")
+    r1 = _git(out, "rev-parse", "HEAD").stdout.strip()
+    (out / "widget.py").write_text("def widget():\n    return 43\n")
+    _git(out, "commit", "-qam", "fix: widget changed")
+    r = _run(out, "--base", "main", "--skip-preflight", "--work", "9", "--since", r1)
+    assert r.returncode == 0, r.stderr
+    assert "FINDING phase two needs a fix" in _findings(r.stdout)
+    assert {rest for rest, _ in _screens(r.stdout)} == {"widget-375-light"}
+
+    archived_screen = out / ".process-work/reviews/widget-phase1/after-old-375-light.png"
+    archived_screen.parent.mkdir()
+    archived_screen.write_bytes(b"fresh screenshot for an explicitly selected archived plan")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "test: review the archived work explicitly")
+    grouped = _run(out, "--base", "main", "--skip-preflight", "--plan", "widget")
+    assert grouped.returncode == 0, grouped.stderr
+    block = grouped.stdout.split("USABILITY —", 1)[1]
+    assert "work `widget-phase1` (plan 2026-01-01-widget-phase1.md;" in block
+    assert "work `9` (plan 2026-07-09-widget.md;" in block
+
+
+def test_carried_plan_delta_excludes_shared_issue_sibling(render, tmp_path):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _seed_repo(out)
+    _git(out, "checkout", "-q", "main")
+    plans = out / _PLANS
+    plans.mkdir(parents=True, exist_ok=True)
+    (plans / "2026-07-09-carried.md").write_text("# Carried\n\ntier: 2\nissue: #99\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "docs: carried plan on main")
+    _git(out, "checkout", "-qb", "feature-from-main")
+    (plans / "2026-07-10-carried-sibling.md").write_text("# Sibling\n\ntier: 2\nissue: #99\n")
+    reports = out / ".process-work/reviews"
+    reports.mkdir(parents=True, exist_ok=True)
+    (reports / "carried-r1.md").write_text("review: carried\nwork: carried\nround: 1\n\nFINDING own prior finding\n")
+    (reports / "carried-sibling-r1.md").write_text("round: 1\n\nFINDING sibling prior finding\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "review: findings for both phases")
+    r1 = _git(out, "rev-parse", "HEAD").stdout.strip()
+    (out / "change.py").write_text("x = 1\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "fix: change carried work")
+    r = _run(out, "--base", "main", "--skip-preflight", "--work", "carried", "--since", r1)
+    assert r.returncode == 0, r.stderr
+    assert "own prior finding" in _findings(r.stdout) and "sibling prior finding" not in _findings(r.stdout)
 
 
 def test_one_issue_two_works_since_and_strict(render, tmp_path):

@@ -606,6 +606,8 @@ def prepare_review(cwd: Path, parent: Path, *, tier: int | None, plan_review: bo
     its binding, whether it is gate code, and the output schema."""
     import check_review  # noqa: PLC0415
 
+    if not plan_review and work is not None and (not work or work.startswith("-")):
+        raise ValueError("work must be a non-empty ID that does not start with '-'")
     directory = parent / uuid.uuid4().hex
     directory.mkdir(parents=True)
     try:

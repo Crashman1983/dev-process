@@ -1327,6 +1327,16 @@ def test_prepare_review_cleans_dir_on_binding_failure(review_repo, tmp_path, mon
     assert list(parent.iterdir()) == []
 
 
+@pytest.mark.parametrize("work", ["", "-h", "--skip-preflight"])
+def test_prepare_review_rejects_invalid_work_before_subprocess(review_repo, tmp_path, monkeypatch, work):
+    out, _d, codex = review_repo(PASS)
+    parent = tmp_path / "reviews"
+    monkeypatch.setattr(codex.subprocess, "run", lambda *_, **_kw: pytest.fail("bundle runner called"))
+    with pytest.raises(ValueError, match="work must be a non-empty ID"):
+        codex.prepare_review(out, parent, tier=2, plan_review=False, plan_paths=[], work=work)
+    assert not parent.exists()
+
+
 @pytest.mark.parametrize("moved", [False, True])
 def test_review_work_once_before_bundle(review_repo, tmp_path, monkeypatch, capsys, moved):
     out, d, codex = review_repo(PASS)

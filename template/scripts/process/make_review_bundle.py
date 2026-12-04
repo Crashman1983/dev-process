@@ -1261,8 +1261,13 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
         # the gate's rule: the report as committed, never one the fix brought
         sha = (_git(root, "rev-parse", "--verify", "--quiet", f"{since}^{{commit}}") or "").strip()
         head = (_git(root, "rev-parse", "HEAD") or "").strip()
-        prior_ids = (_plan_ids(prior_work, plan_texts.get(root / prior_work, ""))
-                     if prior_work else bundled)
+        prior_ids = bundled
+        if prior_work:
+            prior_text = plan_texts.get(root / prior_work)
+            if prior_text is None:
+                raw = _review_gate._git_bytes(root, "show", f"{head}:{prior_work}")
+                prior_text = raw.decode("utf-8", "replace") if raw is not None else ""
+            prior_ids = _plan_ids(prior_work, prior_text)
         slugs, issues = _review_gate.expand_work(root, prior_ids, ref=head or None)[1]
         if prior_work and shared:
             issues = ()  # a numeric report cannot supply findings for either phase
@@ -1466,11 +1471,20 @@ def _judging_block(root: Path, base_ref: str | None, plans: list[Path], found_an
              "of that work only; for a `--since` round rebuild with `--work <gid> --since <head>`"),
             pair_rule, *verdict_rule]
     head = (_git(root, "rev-parse", "HEAD") or "").strip() or None
-    plan_texts = _plans_at(root, head) if head else None
+    try:
+        plan_texts = _ui.regular_plans(root, head) if head else None
+    except _ui.GitFailed:
+        plan_texts = None
     for rel, judged in groups:
-        gid, note = _group_work(root, rel, head, plan_texts)
+        scoped = plan_texts
+        if head and plan_texts is not None and rel not in plan_texts and _review_gate.record_kind(rel) == "plan-archive":
+            try:
+                scoped = _ui.regular_plans(root, head, own_rel=rel)
+            except _ui.GitFailed:
+                scoped = None
+        gid, note = _group_work(root, rel, head, scoped)
         rnd, _ = _review_round(root, {gid}, False, head)
-        report_round = str(rnd) if rnd is not None else f"see attest.py --dry-run --work {gid}"
+        report_round = str(rnd) if rnd is not None else f"see attest.py --dry-run --work {_shown(gid)}"
         out += [f"work `{_shown(gid)}` (plan {_label(root, root / rel)}; report header "
                 f"`round: {report_round}`){note}:"]
         out += _pair_prompts(judged, data)
@@ -1758,12 +1772,16 @@ def _untracked_bundle_note(root: Path, target: Path) -> str | None:
 
 
 def main(argv: list[str]) -> int:
-    if "-h" in argv or "--help" in argv:
+    # Validate the raw work value before a switch can be interpreted as help or
+    # removed from argv. Keep stale output cleanup on the usage error path.
+    work_index = argv.index("--work") + 1 if "--work" in argv else None
+    work_value = argv[work_index] if work_index is not None and work_index < len(argv) else ""
+    invalid_work = work_index is not None and (not work_value or work_value.startswith("-"))
+    if not invalid_work and ("-h" in argv or "--help" in argv):
         print(USAGE)
         return 0
-    skip_preflight = "--skip-preflight" in argv
-    argv = [arg for arg in argv if arg != "--skip-preflight"]
-    out_file = _opt(argv, "-o")
+    output_args = argv if not invalid_work else [arg for i, arg in enumerate(argv) if i != work_index]
+    out_file = _opt(output_args, "-o")
     # a stale output is unsafe whatever fails next (a bad flag, a red preflight):
     # the caller could hand the previous bundle — an old head — to a
     # reviewer. Remove it before anything is validated (observed downstream).
@@ -1772,6 +1790,11 @@ def main(argv: list[str]) -> int:
     if target is not None and partial is not None:
         target.unlink(missing_ok=True)
         partial.unlink(missing_ok=True)
+    if invalid_work:
+        print(f"{USAGE} — --work needs a non-empty ID that does not start with '-'", file=sys.stderr)
+        return 2
+    skip_preflight = "--skip-preflight" in argv
+    argv = [arg for arg in argv if arg != "--skip-preflight"]
     base = _opt(argv, "--base")
     plan_filter = _opt(argv, "--plan")
     work = _opt(argv, "--work")
