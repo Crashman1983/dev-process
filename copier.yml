@@ -56,9 +56,10 @@ modules:
   type: yaml
   help: >-
     The process modules, as a mapping (the answers file records it; keep it
-    as it is unless you switch a module on or off).
+    as it is unless you switch a module on or off). Set live_preview to true
+    for the optional live UI acceptance procedure.
   when: "{{ modules is defined }}"
-  default: "{speckit: true, doc_drift_gate: true, arch_onboarding: true, feature_registry: true, github_issues: true, git_hooks: true, sbom: true, telemetry: true, design_contracts: true, sim_pool: false, tower_ui: false, optimization: false, inventories: false}"
+  default: "{speckit: true, doc_drift_gate: true, arch_onboarding: true, feature_registry: true, github_issues: true, git_hooks: true, sbom: true, telemetry: true, design_contracts: true, sim_pool: false, tower_ui: false, optimization: false, inventories: false, live_preview: false}"
 
 ci:
   type: yaml

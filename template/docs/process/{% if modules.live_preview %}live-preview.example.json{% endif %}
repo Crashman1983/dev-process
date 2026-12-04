@@ -1,0 +1,24 @@
+{
+  "_note": "No script reads this file in this release. Use it with the pre-start checklist in docs/process/modules/live-preview.md.",
+  "processes": {
+    "backend": {
+      "start": ["./dev-backend", "--host", "127.0.0.1", "--port", "{port}"],
+      "port": 18080,
+      "bind": "127.0.0.1"
+    },
+    "frontend": {
+      "start": ["./dev-frontend", "--host", "0.0.0.0", "--port", "{port}"],
+      "port": 15173,
+      "bind": "0.0.0.0",
+      "lan": true
+    }
+  },
+  "stop": null,
+  "data_dir": ".process-work/live/data-synthetic",
+  "seed": ["./seed-dev-data"],
+  "forbidden_ports": [],
+  "forbidden_paths": [],
+  "forbidden_env": [],
+  "login": {"route": "/login"},
+  "deadline_minutes": 120
+}
