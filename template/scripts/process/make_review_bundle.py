@@ -1774,13 +1774,13 @@ def _untracked_bundle_note(root: Path, target: Path) -> str | None:
 def main(argv: list[str]) -> int:
     # Validate the raw work value before a switch can be interpreted as help or
     # removed from argv. Keep stale output cleanup on the usage error path.
-    work_index = argv.index("--work") + 1 if "--work" in argv else None
-    work_value = argv[work_index] if work_index is not None and work_index < len(argv) else ""
-    invalid_work = work_index is not None and (not work_value or work_value.startswith("-"))
-    if not invalid_work and ("-h" in argv or "--help" in argv):
+    work_indices = [i + 1 for i, arg in enumerate(argv) if arg == "--work"]
+    invalid_values = {i for i in work_indices if i == len(argv) or not argv[i] or argv[i].startswith("-")}
+    duplicate_work = len(work_indices) > 1
+    if not (invalid_values or duplicate_work) and ("-h" in argv or "--help" in argv):
         print(USAGE)
         return 0
-    output_args = argv if not invalid_work else [arg for i, arg in enumerate(argv) if i != work_index]
+    output_args = [arg for i, arg in enumerate(argv) if i not in invalid_values]
     out_file = _opt(output_args, "-o")
     # a stale output is unsafe whatever fails next (a bad flag, a red preflight):
     # the caller could hand the previous bundle — an old head — to a
@@ -1790,7 +1790,10 @@ def main(argv: list[str]) -> int:
     if target is not None and partial is not None:
         target.unlink(missing_ok=True)
         partial.unlink(missing_ok=True)
-    if invalid_work:
+    if duplicate_work:
+        print(f"{USAGE} — --work may be given only once", file=sys.stderr)
+        return 2
+    if invalid_values:
         print(f"{USAGE} — --work needs a non-empty ID that does not start with '-'", file=sys.stderr)
         return 2
     skip_preflight = "--skip-preflight" in argv

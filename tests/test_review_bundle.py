@@ -2877,6 +2877,20 @@ def test_invalid_work_option_is_refused_before_global_flags(render, tmp_path, wo
     assert not bundle.exists()
 
 
+@pytest.mark.parametrize("duplicate", [["-h"], [""], [], ["beta"]])
+def test_duplicate_work_option_is_refused_before_help(render, tmp_path, duplicate):
+    out = _visual_repo(render, tmp_path)
+    bundle = tmp_path / "bundle.md"
+    partial = tmp_path / "bundle.md.partial"
+    bundle.write_text("stale bundle")
+    partial.write_text("stale partial bundle")
+    # Keep the second work flag last to exercise a genuinely missing value.
+    help_args = [] if duplicate == ["-h"] else ["--help"]
+    r = _run(out, "-o", str(bundle), *help_args, "--work", "alpha", "--work", *duplicate)
+    assert r.returncode == 2 and "--work" in r.stderr, (r.returncode, r.stdout, r.stderr)
+    assert not bundle.exists() and not partial.exists()
+
+
 def test_phased_delta_ignores_untouched_archive(render, tmp_path):
     out = _two_visual_plans(render, tmp_path)
     tip = _git(out, "rev-parse", "HEAD").stdout.strip()
