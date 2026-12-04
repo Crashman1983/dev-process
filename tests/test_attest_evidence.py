@@ -3436,6 +3436,8 @@ def test_live_acceptance_attest_binding(ui_project, scenario, reason):  # noqa: 
     ("1. **Usability:** not usable — confirmed defect", True),
     ("### Usability: not usable — confirmed defect", True),
     ("> > - **Usability:** not usable — confirmed defect", True),
+    ("```markdown\nUsability: not usable — confirmed defect\n```", True),
+    ("- [x] > **Usability:** not usable — confirmed defect", True),
     ("Usability: limited — long names overflow", True),
     ("Usability notes: later", False),
     ("Usability: usable — owner checked", False),

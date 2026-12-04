@@ -411,6 +411,11 @@ def _must(out: bytes | None, what: str) -> bytes:
     return out
 
 
+def _commit_id(root: Path, ref: str, what: str) -> str:
+    return _must(_git(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"),
+                 what).decode().strip()
+
+
 def tree_entries(root: Path, tree: str, prefix: str | None = EVIDENCE_DIR, *,
                  recursive: bool = True) -> list[tuple[str, str, str]]:
     """[(mode, sha, path)] under `prefix` at `tree`. A nonrecursive read can return tree entries."""
@@ -1135,7 +1140,7 @@ def d8_findings(root: Path, base: str, tip: str = "HEAD") -> tuple[list[str], li
     except ValueError as exc:
         return [f"D8: cannot read what is UI — {exc}"], notes
     touched: list[str] = []
-    accepted: list[tuple[str, str, str, str, str, list[Pair], dict[str, tuple[str, str, str]]]] = []
+    accepted: list[tuple[str, str, str, str, str, str, list[Pair], dict[str, tuple[str, str, str]]]] = []
     try:
         leg_list = legs(root, base, tip)
         for frm, to, label in leg_list:
@@ -1144,7 +1149,7 @@ def d8_findings(root: Path, base: str, tip: str = "HEAD") -> tuple[list[str], li
                                       touched=touched, accepted=accepted)
         if accepted:
             final = {p: (mode, sha, p) for mode, sha, p in tree_entries(root, tip)}
-            for label, rel, raw, fork, passed, pairs, tracked in accepted:
+            for label, rel, raw, fork, passed, to, pairs, tracked in accepted:
                 if any(final.get(p) != entry for p, entry in tracked.items()):
                     findings.append(f"D8 ({label}): `{rel}` — usability verdict: LIVE-ACCEPT's after blobs "
                                     "or reports changed at the pushed tip")
@@ -1156,7 +1161,8 @@ def d8_findings(root: Path, base: str, tip: str = "HEAD") -> tuple[list[str], li
                                     "changed at the pushed tip")
                     continue
                 findings += [f"D8 ({label}): `{rel}` — usability verdict: {problem}" for problem in
-                             live_vetoes(root, rel, raw, fork, passed, tip, [], pairs, pass_bound=True)]
+                             live_vetoes(root, rel, raw, fork, passed, tip, [], pairs,
+                                         pass_bound=True, plan_tip=to)]
     except (GitFailed, check_review.GitReadError) as exc:
         return [f"D8: cannot read the pushed range ({exc}) — unknown is no pass"], notes
     if touched and fixture is None:
@@ -1251,9 +1257,9 @@ def _leg_findings(root, frm, to, label, globs, check_review, check_ui, *,
             elsewhere = foreign_pairs(root, to, dirs, base_blobs, void, tip_entries, own_rel=rel, plans=scoped)
             live, passed, fork, tracked = _live_leg(root, rel, raw, tier, pairs, commits, globs)
             if live.counts and passed and fork:
-                problems = live_vetoes(root, rel, raw, fork, passed, to, [], pairs, pass_bound=True)
+                problems = live_vetoes(root, rel, raw, fork, passed, to, [], pairs, pass_bound=True, plan_tip=to)
                 if not problems and accepted is not None:
-                    accepted.append((label, rel, raw, fork, passed, pairs, tracked))
+                    accepted.append((label, rel, raw, fork, passed, to, pairs, tracked))
             else:
                 _texts, problems = decisive(root, rel, frm, to, pairs=pairs, fresh_against=base_blobs,
                                             plan_text=raw, elsewhere=elsewhere, live=live)
@@ -1474,6 +1480,7 @@ NO_FIXTURE_NOTE = ("D8: UI is declared but no stress fixture (`ui_fixture` in te
 FIXTURE_MAX_OUT = 64 * 1024
 _SEP = r"[ \t]*(?:—|–|-|:)[ \t]*"
 _LINE_LEAD = re.compile(r"^[ \t]*(?:#{1,6}[ \t]+)?(?:(?:[-*+]|\d{1,3}[.)])[ \t]+)?[*_]*")
+_VETO_LEAD = re.compile(r"^(?:>[ \t]*|\[[ xX]\][ \t]+)")
 _UX = re.compile(r"^UX[ \t]+(?P<key>[\w-]+)[*_]*[ \t]*:[*_]*[ \t]*(?P<rest>.*)$", re.IGNORECASE)
 _UX_VALUE = re.compile(r"^[*_]*(?P<val>ok|issue|n/a)[*_]*" + _SEP + r"(?P<reason>.*)$", re.IGNORECASE)
 _SHOT = re.compile(r"^(?P<kind>SCREEN|DELTA)[ \t]+(?P<rest>.+?)\s+@(?P<id>[0-9a-f]{7,40})\s*[*_]*:[*_]*"
@@ -1550,7 +1557,10 @@ def _plan_ancestry(root: Path, base: str, tip: str, plan_rel: str):
     """Walk the plan backwards, following renames separately against each parent."""
     import check_review
 
-    history = _must(_git(root, "rev-list", "--topo-order", "--parents", f"{base}..{tip}"), "plan history")
+    base = _commit_id(root, base, "plan history base")
+    tip = _commit_id(root, tip, "plan history tip")
+    history = _must(_git(root, "rev-list", "--topo-order", "--parents", "--end-of-options", f"{base}..{tip}"),
+                    "plan history")
     tracked = {tip: {plan_rel}}
 
     @cache
@@ -1620,10 +1630,8 @@ def live_acceptance(root: Path, plan_rel: str, reviewed: str, *, base: str) -> L
     try:
         if not check_review._judged_plan_path(plan_rel):
             return refuse("the record must stand in the work's plan")
-        reviewed = _must(_git(root, "rev-parse", "--verify", "--end-of-options", f"{reviewed}^{{commit}}"),
-                         "reviewed head").decode().strip()
-        base = _must(_git(root, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}"),
-                     "review fork point").decode().strip()
+        reviewed = _commit_id(root, reviewed, "reviewed head")
+        base = _commit_id(root, base, "review fork point")
         # The range comparison maps an archive back to where the plan stood at base.
         _, src = check_review.plan_moves(root, base, reviewed).get(plan_rel, ("M", plan_rel))
         lines = added_lines(root, base, reviewed, [(plan_rel, src)])
@@ -2060,15 +2068,17 @@ def _round_of(text: str) -> int | None:
 
 
 def _verdict_lines(text: str):
-    """Every report verdict with the normal reader's syntax, including block quotes."""
-    for raw in _readable(text).splitlines():
-        quote = raw.lstrip()
-        while quote.startswith(">"):
-            quote = quote[1:].lstrip()
-        line = _LINE_LEAD.sub("", quote, count=1)
+    """Scan raw lines for vetoes, including fenced, quoted and task-list verdicts."""
+    for raw in text.splitlines():
+        line = raw
+        while True:
+            unwrapped = _VETO_LEAD.sub("", _LINE_LEAD.sub("", line, count=1), count=1)
+            if unwrapped == line:
+                break
+            line = unwrapped
         if match := _VERDICT.match(line):
             value = _VERDICT_VALUE.match(match.group("rest").strip())
-            verdict = report_verdict(quote) if value else None
+            verdict = report_verdict(line) if value else None
             yield raw, verdict, bool(value and _reasoned(value.group("reason")))
 
 
@@ -2094,11 +2104,14 @@ def _report_history(root: Path, fork: str, *tips: str) -> list[tuple[str, str]]:
     return [(path, data[sha].decode("utf-8", "replace")) for path, sha in entries]
 
 
-def _plan_versions(root: Path, fork: str, reviewed: str, rel: str,
+def _plan_versions(root: Path, fork: str, plan_tip: str, rel: str,
                    later: str) -> set[tuple[str, str]]:
-    """Collect plan versions at the reviewed commit and along the history of either tip."""
+    """Collect versions starting at the tree that holds the plan at `rel`."""
     import check_review
 
+    fork = _commit_id(root, fork, "plan version fork")
+    plan_tip = _commit_id(root, plan_tip, "plan version tip")
+    later = _commit_id(root, later, "later plan version tip")
     tracked: dict[str, set[str]] = {}
     versions: set[tuple[str, str]] = set()
 
@@ -2107,15 +2120,15 @@ def _plan_versions(root: Path, fork: str, reviewed: str, rel: str,
             versions.add((path, body))
             tracked.setdefault(commit, set()).add(path)
 
-    for commit, path, body, previous in _plan_ancestry(root, fork, reviewed, rel):
+    for commit, path, body, previous in _plan_ancestry(root, fork, plan_tip, rel):
         remember(commit, path, body)
         for parent, source, before in previous:
             remember(parent, source, before)
 
-    if later != reviewed:
+    if later != plan_tip:
         # The checkout or pushed tip may have renamed or edited the plan after
         # review or on a divergent leg. Start from the ancestors already identified.
-        history = _must(_git(root, "rev-list", "--topo-order", "--reverse", "--parents",
+        history = _must(_git(root, "rev-list", "--topo-order", "--reverse", "--parents", "--end-of-options",
                              f"{fork}..{later}"), "later plan history")
         for row in history.decode().splitlines():
             commit, *parents = row.split()
@@ -2137,14 +2150,13 @@ def _plan_versions(root: Path, fork: str, reviewed: str, rel: str,
 
 def live_vetoes(root: Path, plan_rel: str, text: str, fork: str, tip: str, history_tip: str,
                 riding: list[tuple[str, str]], pairs: list[Pair], *, pass_bound: bool = False,
-                checkout_tip: str | None = None) -> list[str]:
+                checkout_tip: str | None = None, plan_tip: str | None = None) -> list[str]:
     import check_review
 
     slugs, issues, siblings, ids = _plan_keys(root, plan_rel, text, tip)
-    reviewed = tip if pass_bound else history_tip
     later = checkout_tip or history_tip
     veto_slugs, veto_issues = set(slugs), set(issues)
-    for path, body in _plan_versions(root, fork, reviewed, plan_rel, later):
+    for path, body in _plan_versions(root, fork, plan_tip or history_tip, plan_rel, later):
         old_slugs, old_issues = check_review.plan_report_keys(path, body)
         veto_slugs.update(old_slugs)
         veto_issues.update(old_issues)
@@ -2197,7 +2209,8 @@ def _live_leg(root: Path, rel: str, text: str, tier: int, pairs: list[Pair], com
     if "LIVE-ACCEPT" not in text:
         return LiveAcceptance(False), None, None, {}
     side, resolved = commits._side or (commits.to, set())
-    base = _must(_git(root, "merge-base", commits.frm, side), "review fork point").decode().strip()
+    base = _must(_git(root, "merge-base", "--end-of-options", commits.frm, side),
+                 "review fork point").decode().strip()
     live = live_acceptance(root, rel, side, base=base)
 
     def refuse(reason: str):
@@ -2205,6 +2218,8 @@ def _live_leg(root: Path, rel: str, text: str, tier: int, pairs: list[Pair], com
 
     if not live.counts:
         return live, None, None, {}
+    if not live_acceptance_on(root, commits.frm):
+        return refuse("ui_live_acceptance is off on the integration side")
     after = {pair.after_path for pair in pairs}
     if any(p in after or _is_ui_path(globs, p) for p in resolved):
         return refuse("the record is stale because the train merge changed UI or after images")
@@ -2215,13 +2230,13 @@ def _live_leg(root: Path, rel: str, text: str, tier: int, pairs: list[Pair], com
     clearing = [r for r in clearing if check_review.work_key(r["work"]) in keys and int(r["tier"]) >= min(tier, 3)]
     if not clearing:
         return refuse("the record must precede the work's clearing REVIEW pass")
-    history = _must(_git(root, "rev-list", "--full-history", "--topo-order", f"{base}..{side}",
+    history = _must(_git(root, "rev-list", "--full-history", "--topo-order", "--end-of-options", f"{base}..{side}",
                          "--", check_review.JOURNAL_DIR), "clearing REVIEW history")
     anchors = []
     for sha, fields, _ in _pass_commits(root, history.decode().splitlines(), keys, all_passes=True):
         if fields not in clearing:
             continue
-        parents = _must(_git(root, "rev-list", "--parents", "-n", "1", sha),
+        parents = _must(_git(root, "rev-list", "--parents", "-n", "1", "--end-of-options", sha),
                         "clearing REVIEW commit parents").decode().split()[1:]
         # _pass_commits compares with the first parent. A merge can carry an
         # existing pass from another parent and replace its report at the same time.

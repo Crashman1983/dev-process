@@ -2489,26 +2489,115 @@ def test_d8_live_acceptance_bound_to_review(project, change):
         assert "LIVE-ACCEPT" in "\n".join(findings), result.stdout
 
 
-@pytest.mark.parametrize("old_key", ["btn", "#7"])
-def test_d8_live_veto_follows_renamed_plan(project, old_key):
+def _renamed_live_plan(project, old_key=None):
     _enable_live(project)
     files = _tier2(project, _pair("gadget"), report=False)
     old_text = (project / LIVE_PLAN).read_text().rstrip()
     bad = ".process-work/reviews/btn-r1.md"
     _commit(project, "docs: record initial issue and veto", **{
         LIVE_PLAN: old_text + "\n\nissue: #7\n",
-        bad: f"work: {old_key}\nround: 1\nUsability: not usable — confirmed defect\n",
+        **({bad: f"work: {old_key}\nround: 1\nUsability: not usable — confirmed defect\n"} if old_key else {}),
     })
     current = LIVE_PLAN.replace("btn", "gadget")
     _git(project, "mv", LIVE_PLAN, current)
     _commit(project, "docs: rename plan and change issue", **{current: old_text + "\n\nissue: #9\n"})
     _live_accept(project, rel=current, files=files)
     _record_live_pass(project, work="gadget")
+    return current, bad
+
+
+@pytest.mark.parametrize("old_key", ["btn", "#7"])
+@pytest.mark.parametrize("archive", [False, True])
+def test_d8_live_veto_follows_renamed_plan(project, old_key, archive):
+    current, bad = _renamed_live_plan(project, old_key)
+    if archive:
+        archived = current.replace("/plans/", "/plans/archive/")
+        _git(project, "mv", current, archived)
+        _git(project, "commit", "-qm", "docs: archive finished plan")
+        current = archived
     result = _review_gate(project, merge=True)
     assert result.returncode != 0 and any(
         "D8" in line and current in line and f"`{bad}` has a usability veto" in line
         for line in result.stdout.splitlines()
     ), result.stdout
+
+
+def test_decisive_follows_renamed_plan_with_symbolic_tip(project):
+    current, bad = _renamed_live_plan(project, "btn")
+    base = "origin/main"
+    live = ue.live_acceptance(project, current, "HEAD", base=base)
+    assert live.counts, live
+    pairs = ue.judged_pairs(project, "HEAD", [f"{ue.EVIDENCE_DIR}/gadget"], set(), set())
+    _, problems = ue.decisive(project, current, base, "HEAD", pairs=pairs, live=live)
+    assert any(f"`{bad}` has a usability veto" in problem for problem in problems), problems
+
+
+def test_d8_pushed_tip_veto_uses_archived_plan_history(project):
+    current, bad = _renamed_live_plan(project)
+    archived = current.replace("/plans/", "/plans/archive/")
+    _git(project, "mv", current, archived)
+    _git(project, "commit", "-qm", "docs: archive finished plan")
+    _git(project, "checkout", "-qb", "staging", "main")
+    _git(project, "merge", "--no-ff", "-qm", "train: merge feature", "feature")
+    assert ue.d8_findings(project, "main")[0] == []
+    _commit(project, "docs: record usability veto under the old slug", **{
+        bad: "work: btn\nround: 1\nUsability: not usable — confirmed defect\n",
+    })
+    _git(project, "rm", "-q", bad)
+    _git(project, "commit", "-qm", "docs: remove veto report")
+    findings, _ = ue.d8_findings(project, "main")
+    assert any(f"`{bad}` has a usability veto" in problem for problem in findings), findings
+
+
+def test_live_history_git_revision_arguments_follow_end_of_options(project, monkeypatch):
+    _renamed_live_plan(project)
+    _git(project, "checkout", "-qb", "staging", "main")
+    _git(project, "merge", "--no-ff", "-qm", "train: merge feature", "feature")
+    _commit(project, "docs: update after train", **{"docs/train.txt": "complete"})
+    read_git = ue._git
+    revision_calls = []
+
+    def trace_git(root, *args, **kwargs):
+        if args[0] in {"rev-list", "merge-base"}:
+            revision_calls.append(args)
+        return read_git(root, *args, **kwargs)
+
+    monkeypatch.setattr(ue, "_git", trace_git)
+    assert ue.d8_findings(project, "main")[0] == []
+    assert any(args[0] == "merge-base" for args in revision_calls)
+    assert any("--reverse" in args for args in revision_calls)
+    assert all("--end-of-options" in args for args in revision_calls), revision_calls
+
+
+@pytest.mark.parametrize("body", [
+    "```markdown\nUsability: not usable — confirmed defect\n```",
+    "- [ ] Usability: not usable — confirmed defect",
+    "- > [X] **Usability:** not usable — confirmed defect",
+    "- [x] > **Usability:** not usable — confirmed defect",
+    "- > Usability: not usable — confirmed defect",
+])
+def test_d8_live_acceptance_reports_wrapped_veto(project, body):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _live_accept(project)
+    report = _record_live_pass(project, body=body)
+    findings, _ = ue.d8_findings(project, "origin/main")
+    assert any(f"`{report}` has a usability veto" in problem for problem in findings), findings
+
+
+def test_d8_train_live_acceptance_requires_integration_opt_in(project):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _live_accept(project)
+    _record_live_pass(project)
+    _git(project, "checkout", "-q", "main")
+    _commit(project, "docs: turn off live acceptance", **{
+        ue.CONFIG: json.dumps({"ui_live_acceptance": False, "areas": {"ui": ["app/ui/**"]}}),
+    })
+    _git(project, "checkout", "-qb", "staging")
+    _git(project, "merge", "--no-ff", "-qm", "train: merge feature", "feature")
+    findings, _ = ue.d8_findings(project, "main")
+    assert any("ui_live_acceptance is off on the integration side" in problem for problem in findings), findings
 
 
 @pytest.mark.parametrize("replace", [False, True])
