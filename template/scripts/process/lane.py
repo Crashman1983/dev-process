@@ -2466,7 +2466,7 @@ def _geometric_split(packs: list, factor: int = 2) -> list:
 def _repack_plan(packs: list, loose_count: int, loose_bytes: int) -> str:
     """`nothing` (no loose object, at most one pack rolled), `roll` (within
     `MAINTAIN_ROLL_MAX_BYTES`, counted over the rolled packs and the loose objects) or
-    `size` (above it: doctor's one-time host step)."""
+    `size` (above it: doctor warns and prints the manual repack command)."""
     rolled = _geometric_split(packs)
     if not loose_count and len(rolled) < 2:
         return "nothing"
