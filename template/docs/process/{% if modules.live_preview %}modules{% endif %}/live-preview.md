@@ -24,6 +24,8 @@ request as authenticated just because it comes from loopback.
 
 ## Before
 
+Always run the instance on the host where you performed the checklist.
+
 1. Have a plan at any tier. Use the project's
    `docs/process/live-preview.local.json` for the checks below.
 2. Check both server ports against `forbidden_ports`. The backend binds
@@ -43,7 +45,7 @@ request as authenticated just because it comes from loopback.
    the configured route as the synthetic user. The frontend command may
    warm its routes. To hold a slot in the `full` lane while the backend
    runs in the foreground, use
-   `uv run scripts/process/lane.py run --lane full -- <project start command>`.
+   `PROCESS_LANE_HERE=1 uv run scripts/process/lane.py run --lane full -- <project start command>`.
    Heavy suites, trains and merge pushes that need the held slot wait until
    the command ends. You can also stop heavy suites by hand.
 
@@ -71,9 +73,9 @@ Report any leftover listener and leave it running.
 2. Answer the parallel plan review. Give each finding a disposition.
 3. Finish the UI work and commit it, including red proofs, lint and type
    fixes, frontend tests and visual baselines. Merge the integration
-   branch now if the work needs a newer fork point. If the plan lacks a
-   final newline, add it in this step so Git's acceptance diff can show
-   a pure insertion.
+   branch now if the work needs a newer fork point. If the record would go
+   at the end of a plan that lacks a final newline, add and commit the
+   newline in this step.
 4. Commit the final pairs with their D8 names and the stress fixture.
 5. For the last look, start the instance on this head, let the owner look,
    and stop the instance.
@@ -85,13 +87,14 @@ Report any leftover listener and leave it running.
 
    ```sh
    expected_line=$(uv run scripts/process/live.py accept --work "$work" --plan "$plan" --words="$words") &&
-     git commit --only -- "$plan" &&
-     uv run scripts/process/live.py accept --check --work "$work" --plan "$plan" --expected-line "$expected_line"
+     git commit --only -m "docs(plan): live acceptance" -- "$plan" &&
+     uv run scripts/process/live.py accept --check --work "$work" --plan "$plan" --expected-line="$expected_line"
    ```
 
-   If the commit fails, address the hook failure before checking. If the
-   check fails for a committed record, follow its diagnostic and resolve or
-   revert the invalid record. Git cannot verify that the owner said the words.
+   If the commit fails, address the hook failure before checking. Use the
+   check's diagnostic to resolve any problem. The check suggests a revert
+   when it finds an invalid record introduced by the checked commit.
+   Git cannot verify that the owner said the words.
 7. Run the refute where the tier requires it. Build the review bundle at the
    reviewed head, run one cross-family code review, attest and use the
    normal merge route. The reviewer judges only the invisible side when
@@ -133,8 +136,10 @@ Without a declared design contract, everything outside `.process-work/` and `doc
 - In its own commit on the integration branch, set
   `"ui_live_acceptance": true` in `docs/process/testing.local.json`. A work's
   fork point must contain that opt-in. With the key on, the steward runs
-  `uv run scripts/process/ui_evidence.py today --mark` daily so the owner
-  sees every acceptance.
+  `uv run scripts/process/ui_evidence.py today` daily, adding
+  `--url <tower URL>` when Tower UI runs. Send any non-empty output to the owner.
+  Only after sending, run `uv run scripts/process/ui_evidence.py today --mark`
+  to acknowledge the batch.
 
 For a stacked branch, wait until the base merges before final review, then
 repeat steps 3–6 (#520).

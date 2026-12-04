@@ -131,11 +131,34 @@ def test_doc_states_the_procedure_rules(installed):
         "The acceptance record is written only on the owner's real word in this session, "
         "the same rule as `DECISION … owner:` lines. An agent never writes it from a summary, "
         "an earlier session or its own reading of a screenshot.",
-        "today --mark", "git check-ignore", "rebase or cherry-pick",
+        "git check-ignore", "rebase or cherry-pick",
         "Without a declared design contract, everything outside `.process-work/` and `docs/` counts as UI.",
     ):
         assert rule in plain, rule
     assert doc.index("storage targets") < doc.index("Run the seed") < doc.index("synthetic.json")
+
+
+def test_doc_daily_digest_sends_before_marking(installed):
+    doc = " ".join((installed / DOC).read_text(encoding="utf-8").split())
+    steps = (
+        "`uv run scripts/process/ui_evidence.py today`",
+        "`--url <tower URL>` when Tower UI runs",
+        "Send any non-empty output to the owner.",
+        "Only after sending, run `uv run scripts/process/ui_evidence.py today --mark`",
+    )
+    offsets = [doc.index(step) for step in steps]
+    assert offsets == sorted(offsets)
+
+
+@pytest.mark.parametrize("needle", [
+    '--expected-line="$expected_line"',
+    'git commit --only -m "docs(plan): live acceptance" -- "$plan"',
+    "PROCESS_LANE_HERE=1 uv run scripts/process/lane.py run --lane full --",
+    "Always run the instance on the host where you performed the checklist.",
+])
+def test_doc_command_recipe(installed, needle):
+    doc = " ".join((installed / DOC).read_text(encoding="utf-8").split())
+    assert needle in doc
 
 
 def test_module_stays_generic(installed):
