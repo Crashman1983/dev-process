@@ -4,6 +4,7 @@ import json
 import shlex
 import subprocess
 import sys
+import textwrap
 import time
 from pathlib import Path
 
@@ -354,9 +355,12 @@ def test_artifact_validation_precedes_fingerprint_publication(tmp_path, monkeypa
     assert rig.cache()["fp"] == "previous"
 
 
-def test_migration_capacity_probe_reads_only_holder_records():
+@pytest.mark.parametrize("as_indented", [False, True])
+@pytest.mark.parametrize("mode,exit_code", [("overlap", 0), ("same-resource", 1), ("sequential", 1)])
+def test_migration_capacity_probe_reads_only_holder_records(as_indented, mode, exit_code, monkeypatch):
     plan = (PROC.parents[2] / "docs/analysis/2026-12-04-v2.121-remote.md").read_text()
     recipe = plan.split("2. **Several holders (R-a).**", 1)[1].split("```sh", 1)[1].split("```", 1)[0]
+    monkeypatch.setenv("PROBE_MODE", mode)
     fake_lane = """
     python3() {
         if [ "$2" = doctor ]; then
@@ -369,10 +373,17 @@ def test_migration_capacity_probe_reads_only_holder_records():
                 resource=b
             fi
             date() {
-                if mkdir "$check/start-$resource" 2>/dev/null; then echo 10; else echo 20; fi
+                offset=0
+                if [ "$PROBE_MODE" = sequential ] && [ "$resource" = b ]; then offset=20; fi
+                if mkdir "$check/start-$resource" 2>/dev/null; then
+                    echo $((10 + offset))
+                else
+                    echo $((20 + offset))
+                fi
             }
             sleep() { :; }
             PROCESS_LANE_RESOURCE=$resource
+            if [ "$PROBE_MODE" = same-resource ]; then PROCESS_LANE_RESOURCE=a; fi
             export PROCESS_LANE_RESOURCE
             eval "$8"
             echo 'transport emits another line'
@@ -380,8 +391,10 @@ def test_migration_capacity_probe_reads_only_holder_records():
     }
     lane=full
     """
-    r = subprocess.run(["bash", "-c", fake_lane + recipe], capture_output=True, text=True, timeout=10)
-    assert r.returncode == 0, r.stderr
+    script = fake_lane + (recipe if as_indented else textwrap.dedent(recipe))
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
+    assert r.returncode == exit_code, r.stderr
+    assert r.stderr == ""
 
 
 def _block_cache(rig):
