@@ -1434,7 +1434,7 @@ def foreign_pairs(root: Path, tree: str, own_dirs: list[str], base_blobs: set[st
                   plans: dict[str, str] | None = None) -> list[Pair]:
     """Judged pairs of other plans, when the own plan has unshared report keys."""
     try:
-        plans = regular_plans(root, tree) if plans is None else plans
+        plans = regular_plans(root, tree, own_rel=own_rel) if plans is None else plans
     except GitFailed:
         return []
     dirs = {rel: {f"{EVIDENCE_DIR}/{slug}" for slug in plan_slugs(rel)} for rel in plans}

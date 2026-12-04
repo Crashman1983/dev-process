@@ -2350,6 +2350,16 @@ def test_foreign_listing_failure_refuses(project, monkeypatch):
     assert any("no judged pair" in problem for problem in ue.usability_problems(block, own, elsewhere=elsewhere))
 
 
+def test_foreign_pairs_keeps_selected_inherited_archive(project):
+    own = ".process-work/plans/archive/2026-10-01-old.md"
+    other = ".process-work/plans/2026-12-02-beta.md"
+    _commit(project, **{other: "issue: #8\n", **_pair("beta", rest="beta-375-light")})
+    assert own not in ue.regular_plans(project, "HEAD")
+    args = (project, "HEAD", [f"{ue.EVIDENCE_DIR}/old"], set(), set(), ue.tree_entries(project, "HEAD"))
+    pairs = ue.foreign_pairs(*args, own_rel=own)
+    assert [(p.dir, p.rest) for p in pairs] == [(f"{ue.EVIDENCE_DIR}/beta", "beta-375-light")]
+
+
 def test_foreign_only_report_superseded(project):
     own = _pair("alpha", rest="alpha-375-light")
     other = _pair("beta", rest="beta-375-light", after=img(block=(1, 1, 6, (0, 0, 255, 255))))
