@@ -41,6 +41,7 @@ a named test tests its criterion is the reviewer's judgment; the
 """
 from __future__ import annotations
 
+import argparse
 import ast
 import fnmatch
 import hashlib
@@ -57,6 +58,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 from check_review import (  # noqa: E402  (sibling import; the guard above keeps it clean)
+    DATE_PREFIX,
     OWNER_DECISION,
     PLACEHOLDER,
     PLAN_KINDS,
@@ -219,6 +221,7 @@ class Evidence:
     # v2.119 U (#498): why the usability verdict for the plan's judged screenshots does not
     # stand (`ui_evidence.decisive`); () when no pair is judged or it stands
     usability: tuple = ()
+    ac_ambiguous: tuple[tuple[str, str], ...] = ()
 
 
 # --- git -------------------------------------------------------------------------
@@ -1238,7 +1241,7 @@ def _class_tests_open(root: Path, head: str, rounds: list[int], texts: list[str]
     return tuple(out)
 
 
-def _plan(root: Path, ids: set, head: str, snapshot: Snapshot | None = None
+def _plan(root: Path, ids: set, head: str, snapshot: Snapshot | None = None, *, work: str | None = None
           ) -> tuple[str, str, str, str]:
     """(state, path, text at head, records appended since) of the work's plan —
     active or Spec Kit, else archived (a late lens attests after the plan's own archive
@@ -1254,10 +1257,14 @@ def _plan(root: Path, ids: set, head: str, snapshot: Snapshot | None = None
     found = [(rel, text) for rel, text in records
              if ids & {work_key(i) for i in _plan_work_ids(plan_stem(rel), _unfenced(text),
                                                             include_dedated=True)}]
-    active = [f for f in found if record_kind(f[0]) != "plan-archive"]
-    found = active or found
-    if len(found) > 1:
-        found = [f for f in found if work_key(plan_stem(f[0])) in ids] or found
+    exact = [f for f in found if work in (plan_stem(f[0]), DATE_PREFIX.sub("", plan_stem(f[0])))]
+    if work is not None and not isinstance(work_key(work), tuple) and len(exact) == 1:
+        found = exact
+    else:
+        active = [f for f in found if record_kind(f[0]) != "plan-archive"]
+        found = active or found
+        if len(found) > 1:
+            found = [f for f in found if work_key(plan_stem(f[0])) in ids] or found
     if not found:
         return "missing", "", "", ""
     if len(found) > 1:
@@ -1277,6 +1284,35 @@ def _plan(root: Path, ids: set, head: str, snapshot: Snapshot | None = None
     added = now[len(text):] if now.startswith(text) else "\n".join(
         ln for ln in now.splitlines() if ln not in set(text.splitlines()))
     return "ok", rel, text, added
+
+
+def work_plan(root: Path, work: str, head: str) -> tuple[str, str]:
+    """Resolve a bundle work by the same plan records and branch leaf as attest."""
+    from attest import round_ids  # late: attest imports this module
+
+    records = _records_at(root, head, PLAN_KINDS + ("plan-archive",), "")
+    if records is None:
+        return "unreadable", ""
+    ids = round_ids(argparse.Namespace(work=work), root, records)
+    state, rel, _, _ = _plan(root, {work_key(i) for i in ids}, head, work=work)
+    return state, rel
+
+
+def work_plan_scope(root: Path, work: str, head: str) -> tuple[str, str, list[str]]:
+    """Check that the resolved plan's report keys are exclusive before narrowing."""
+    import ui_evidence
+
+    state, rel = work_plan(root, work, head)
+    if state != "ok":
+        return state, rel, []
+    try:
+        plans = ui_evidence.regular_plans(root, head)
+        if rel not in plans:
+            return "unreadable", rel, []
+        shared = ui_evidence.shared_plan_keys(rel, plans)
+    except ui_evidence.GitFailed:
+        return "unreadable", rel, []
+    return ("ambiguous" if shared else "ok"), rel, shared
 
 
 def _archived_as(root: Path, rel: str) -> str:
@@ -2085,7 +2121,8 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
     if problem:
         return Evidence(work, tier, verdict, plan_review, model, policy_problem=problem)
     keys = {work_key(i) for i in ids}
-    state, rel, plan_text, appended = _plan(root, keys, head, snapshot)
+    plain = work.removesuffix("-plan") if plan_review else work
+    state, rel, plan_text, appended = _plan(root, keys, head, snapshot, work=plain)
     # the plan's own lines, as the bundle's refute check reads them; records appended
     # after it count only when they ride this attestation (`--with` the plan)
     own = readable(plan_text) + ("\n" + readable(appended) if appended else "")
@@ -2150,11 +2187,15 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
                 root, carrier=f.rel, carried=target[0], keys=lens, tier=tier, round_=round_,
                 base=base, head=head, plan_rel=rel, policy=policy, artifact=report_artifact(f.data),
                 plan_riding=appended, jrel=snapshot.jrel)
-    usability: tuple = ()
-    if not plan_review and verdict == "pass" and tier >= 2 and snapshot is not None and rel:
-        usability = tuple(usability_problems(
+    usability: list[str] = []
+    ac_ambiguous: tuple[tuple[str, str], ...] = ()
+    if not plan_review and verdict == "pass" and tier >= 2 and snapshot is not None and state in {"ok", "differs"}:
+        usability, other_plans = usability_problems(
             root, rel, head, snapshot, plan_text,
-            [(f.rel, f.data.decode("utf-8", errors="replace")) for f in report_files]))
+            [(f.rel, f.data.decode("utf-8", errors="replace")) for f in report_files])
+        own_acs = crit[0] | crit[1] | held_open(plan_read) | held_open(readable(spec))
+        ac_ambiguous = tuple((n, other) for other, declared in sorted(other_plans.items())
+                             for n in sorted(own_acs & declared))
     claims = _claims(report_texts) if not plan_review else {}
     for n, bodies in carried_claims.items():
         claims.setdefault(n, bodies)  # the new report's own line wins
@@ -2212,11 +2253,11 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         plan_text=plan_text, plan_ids=frozenset(plan_ids), skip_ids=frozenset(skip_ids),
         journal_keys=journal_keys, reviewer_family=reviewer, author_families=tuple(authors),
         relation=relation(reviewer, authors), panel=panel, tree=tree, carry_problems=tuple(carry_problems),
-        usability=usability)
+        usability=tuple(usability), ac_ambiguous=ac_ambiguous)
 
 
 def usability_problems(root: Path, rel: str, head: str, snapshot, plan_text: str,
-                       riding: list[tuple[str, str]]) -> list[str]:
+                       riding: list[tuple[str, str]]) -> tuple[list[str], dict[str, set[str]]]:
     """v2.119 U (#498): the usability verdict a Tier 2+ code pass owes for its plan's judged
     screenshots — the pairs at the reviewed head, fresh against the fork point
     (`check_review.merge_base`, whatever `--base` says), and the plan's reports read at the
@@ -2231,22 +2272,49 @@ def usability_problems(root: Path, rel: str, head: str, snapshot, plan_text: str
         entries = ui_evidence.tree_entries(root, head)
         if not any(p.rpartition("/")[0] in dirs and ui_evidence.pair_key(p.rpartition("/")[2])
                    for _m, _s, p in entries):
-            return []  # no screenshot of the plan at the head: nothing can be judged
+            return [], {}  # no screenshot of the plan at the head: nothing can be judged
         fork = merge_base(root, head)
         if fork is None:
             return [f"the usability verdict for {rel}'s screenshots cannot be bound: no fork point with "
-                    f"the integration ref — unknown is no pass"]
+                    f"the integration ref — unknown is no pass"], {}
         fresh_against = {sha for _m, sha, _p in ui_evidence.tree_entries(root, fork, None)}
         void = ui_evidence._void_blobs(root, [fork, head])
         pairs = ui_evidence.judged_pairs(root, head, dirs, fresh_against, void, entries)
         if not pairs:
-            return []
-        _texts, problems = ui_evidence.decisive(root, rel, fork, snapshot.T0 or head, riding, pairs=pairs,
-                                                fresh_against=fresh_against, plan_text=plan_text)
+            return [], {}
+        try:
+            plans = ui_evidence.regular_plans(root, head)
+        except ui_evidence.GitFailed:
+            plans = {}  # no foreign line can confer a pass without a complete listing
+        elsewhere = ui_evidence.foreign_pairs(root, head, dirs, fresh_against, void, entries,
+                                              own_rel=rel, plans=plans)
+        texts, problems = ui_evidence.decisive(root, rel, fork, snapshot.T0 or head, riding, pairs=pairs,
+                                               fresh_against=fresh_against, plan_text=plan_text,
+                                               elsewhere=elsewhere)
+        if problems and rel in plans and ui_evidence.shared_plan_keys(rel, plans):
+            problems.insert(0, ui_evidence.SHARED_REPORT_KEY)
+        # A foreign line lifts the old screen refusal. Any plan at head could have
+        # lent its AC lines to that report, even a plan without judged screenshots.
+        other_acs = {}
+        if elsewhere and any(ui_evidence.foreign_named(text, pairs, elsewhere) for text in texts):
+            for other, raw in plans.items():
+                if other == rel:
+                    continue
+                spec = ""
+                if record_kind(other) == "spec-plan":
+                    path = other.rsplit("/", 1)[0] + "/spec.md"
+                    entries_at_spec = ui_evidence.tree_entries(root, head, path)
+                    if entries_at_spec:
+                        spec = _show(root, head, path)
+                        if spec is None:
+                            raise ui_evidence.GitFailed(f"{path} at {head}")
+                plan, spec = readable(raw), readable(spec)
+                ids, gone, _, _ = _criteria(plan, spec)
+                other_acs[other] = set(ids | gone | held_open(plan) | held_open(spec))
     except (GitReadError, ui_evidence.GitFailed, OSError, ValueError) as exc:
-        return [f"the usability verdict for {rel}'s screenshots cannot be read ({exc}) — unknown is no pass"]
+        return [f"the usability verdict for {rel}'s screenshots cannot be read ({exc}) — unknown is no pass"], {}
     return [f"usability verdict ({rel}): {p} — the review report carries the `UX`/`SCREEN`/`DELTA`/"
-            f"`Usability:` block the bundle asks for" for p in problems]
+            f"`Usability:` block the bundle asks for" for p in problems], other_acs
 
 
 # --- the decision table ----------------------------------------------------------
@@ -2265,7 +2333,7 @@ def _plan_problem(ev: Evidence) -> str | None:
         return (f"no plan of work {plain} at head — commit the plan, or attest a work "
                 f"without one with --exception")
     if ev.plan_state == "ambiguous":
-        return f"several plans of work {plain} at head ({ev.plan_rel}) — attest with --work <plan slug>"
+        return f"several plans of work {plain} at head ({ev.plan_rel}) — attest with --work <full stem>"
     return (f"{ev.plan_rel} holds more than records appended after its last line, compared with "
             f"the attested head — commit the plan first, then rebuild the bundle and attest at the "
             f"new head (record lines — REFUTE, ROOT-CAUSE, REPLAN, DECISION, skips — may ride the "
@@ -2391,6 +2459,9 @@ def _decide_code(ev: Evidence) -> list[str]:
         out += _cross_model(ev, f"a pass at tier {ev.tier}")
     out += _owed_records(ev)
     out += list(ev.usability)  # before the ac-trace return: that skip waives no verdict (v2.119)
+    out += [f"AC-{n}: the report includes another plan's screens and `{other}` also declares AC-{n} — "
+            "its AC lines cannot be told apart; write a new report from a `make_review_bundle.py --work <id>` bundle"
+            for n, other in ev.ac_ambiguous]
     if "ac-trace" in ev.skips:
         return out
     if not ev.has_reports:

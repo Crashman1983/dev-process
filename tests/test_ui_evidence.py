@@ -2296,3 +2296,65 @@ def test_r2_real_slug_ending_in_plan_judged(project):
                                           **_pair("seating-plan", after=img(block=(8, 8, 6, (250, 0, 250, 255))))})
     r = _check(project)
     assert r.returncode == 1 and "seating-plan.md" in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("case", ["exact", "own-missing", "own-collision", "stale", "unknown"])
+def test_foreign_pair_lines(case):
+    own = _p()
+    foreign = _p("other-375-light", "c" * 40, ".process-work/reviews/other")
+    ident = {"stale": "deadbee", "unknown": "deadbee"}.get(case, foreign.after_blob[:7])
+    rest = "unknown" if case == "unknown" else foreign.rest
+    other_lines = f"SCREEN {rest} @{ident}: the whole other screen\nDELTA {rest} @{ident}: none"
+    if case == "own-collision":
+        foreign = _p(d=foreign.dir)
+        other_lines = ""
+    mine = "" if case == "own-missing" else f"{_S}\n{_D}"
+    report = f"{_ux()}\n{mine}\n{other_lines}\nUsability: usable — both screens read clearly"
+    got = ue.usability_problems(report, [own], elsewhere=[foreign])
+    named = ue.foreign_named(report, [own], [foreign])
+    if case in {"exact", "own-missing"}:
+        assert named == {foreign.dir}
+        assert bool(got) == (case == "own-missing")
+        if got:
+            assert all("missing or repeated" in problem for problem in got)
+    elif case == "own-collision":
+        assert got == [] and named == set()
+    else:
+        assert len(got) == 2 and not named
+        assert all(("re-rendered" if case == "stale" else "no judged pair") in problem for problem in got)
+
+
+def test_foreign_listing_failure_refuses(project, monkeypatch):
+    first = ".process-work/plans/2026-12-01-alpha.md"
+    second = ".process-work/plans/2026-12-02-beta.md"
+    theirs = _pair("beta", rest="beta-375-light")
+    ours = _pair("alpha", rest="alpha-375-light", after=img(block=(1, 1, 6, (0, 0, 255, 255))))
+    _commit(project, **{first: "issue: #1\n", second: "issue: #2\n", **theirs, **ours})
+    entries = ue.tree_entries(project, "HEAD")
+    dirs = [f"{ue.EVIDENCE_DIR}/alpha"]
+    args = (project, "HEAD", dirs, set(), set(), entries)
+    own = ue.judged_pairs(*args)
+    assert ue.foreign_pairs(*args, own_rel=first)
+    original = ue.tree_entries
+
+    def missing_plans(root, tree, prefix=ue.EVIDENCE_DIR):
+        if prefix == ".process-work/plans":
+            raise ue.GitFailed("fixture plan listing failure")
+        return original(root, tree, prefix)
+
+    monkeypatch.setattr(ue, "tree_entries", missing_plans)
+    assert ue.foreign_pairs(*args, own_rel=first) == []
+    assert any("no judged pair" in problem for problem in ue.usability_problems(_block({**ours, **theirs}), own))
+
+
+def test_foreign_only_report_superseded(project):
+    own = _pair("alpha", rest="alpha-375-light")
+    other = _pair("beta", rest="beta-375-light", after=img(block=(1, 1, 6, (0, 0, 255, 255))))
+    rel = ".process-work/plans/2026-12-01-alpha.md"
+    _commit(project, **{rel: "issue: #1\n", **own, **other, **_usable_report("alpha", other)})
+    fork = _git(project, "merge-base", "main", "HEAD").strip()
+    dirs = [f"{ue.EVIDENCE_DIR}/alpha"]
+    pairs = ue.judged_pairs(project, "HEAD", dirs, set(), set())
+    elsewhere = ue.judged_pairs(project, "HEAD", [f"{ue.EVIDENCE_DIR}/beta"], set(), set())
+    texts, problems = ue.decisive(project, rel, fork, "HEAD", pairs=pairs, elsewhere=elsewhere)
+    assert not texts and any("no report of round 1" in p for p in problems)
