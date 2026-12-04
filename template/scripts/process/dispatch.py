@@ -3269,12 +3269,23 @@ def held_lanes(root: Path) -> set[str]:
 TEST_LANES = frozenset({"full", "scoped"})
 
 
-def lane_verdict(held: set[str], phase: str) -> str | None:
-    """None = start allowed, else why not. Known test lanes never refuse a
-    start; an unknown held lane fails closed."""
-    if held <= TEST_LANES:
+def remote_lanes(root: Path) -> frozenset[str]:
+    """Names of the test lanes configured with a remote host."""
+    import testing_config  # noqa: PLC0415
+
+    try:
+        cfg = testing_config.load(root) or {}
+    except testing_config.ConfigError:
+        return frozenset()
+    return frozenset(name for name, spec in cfg.get("lanes", {}).items() if spec.get("host"))
+
+
+def lane_verdict(held: set[str], phase: str, remote: frozenset[str] = frozenset()) -> str | None:
+    """None = start allowed. Known test lanes and remote lanes allow starts."""
+    blocked = held - TEST_LANES - remote
+    if not blocked:
         return None
-    names = ", ".join(sorted(held))
+    names = ", ".join(sorted(blocked))
     return f"lane {names} is held — no free CPU for a new session (phase {phase}); retry when lane-status says free"
 
 
@@ -3650,7 +3661,9 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if not remote and len(busy) >= cap:
         print(f"dispatch: {len(busy)} live sessions, policy max_workers={cap} — not starting", file=sys.stderr)
         return 3
-    refusal = None if remote else lane_verdict(held_lanes(root), phase)
+    held = set() if remote else held_lanes(root)
+    remote_test_lanes = frozenset() if remote else remote_lanes(root)
+    refusal = lane_verdict(held, phase, remote_test_lanes)
     if refusal:
         print(f"dispatch: lane rule refused — {refusal}", file=sys.stderr)
         return 3
@@ -3808,9 +3821,13 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if dry_run:
         if codex:
             print("dispatch: UNVERIFIED Codex argv preview — the provider catalog was not asked, no worker started")
-        held = sorted(held_lanes(root)) if not remote else []
-        print(f"dispatch: lane rule allowed — held: {', '.join(held) or 'none'}, phase {phase}"
-              + (" (remote: local lanes do not apply)" if remote else ""))
+        remote_note = ""
+        if remote:
+            remote_note = " (remote: local lanes do not apply)"
+        elif remote_test_lanes:
+            remote_note = f" (remote: {', '.join(sorted(remote_test_lanes))})"
+        print(f"dispatch: lane rule allowed — held: {', '.join(sorted(held)) or 'none'}, phase {phase}"
+              + remote_note)
         shown = [a if a != prompt else f"<prompt {len(prompt)} chars>" for a in argv]
         print(f"dispatch: would start {phase} for #{issue} on {branch} with {label} "
               f"({'remote, ' if remote else ''}{runner}):\n  {shown}")

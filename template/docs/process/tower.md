@@ -134,7 +134,8 @@ types into an idle prompt and exits non-zero if blocked or unreadable,
 `dispatch.py stop <branch>` stops only verified dispatch-owned processes and
 refuses dirty worktrees). `max_workers` caps live sessions per host (sessions
 that already reported their final phase hold no slot); held `full`/`scoped`
-test lanes do not block starts (unknown held lanes do). Local starts refuse
+test lanes and lanes configured with a remote host allow starts. Other held
+lanes block starts. Local starts refuse
 below `PROCESS_DISK_FLOOR_GB` (2 GiB free) and warn at `PROCESS_DISK_LIMIT_PCT`
 (90% used; see `train.md`), strip `CLAUDECODE`/`CLAUDE_CODE_*`, and run under
 `worker_nice` (default 10).
