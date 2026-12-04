@@ -413,11 +413,11 @@ def lane_suffix(root: Path) -> str | None:
     lanes = _remote_lanes(root)
     if lanes is None:
         return None
-    if not lanes:
-        return ""
     here = os.environ.get("PROCESS_LANE_HERE")
     if here:  # G3: only an explicit truthy value means "ran here"; anything else is unknown
         return "" if here in ("1", "true", "yes") else None
+    if not lanes:
+        return ""
     common = _common(root)
     if common is None:
         return None

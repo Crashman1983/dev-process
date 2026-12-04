@@ -110,6 +110,30 @@ def test_gate_counts_only_its_project_lane_busy_markers(render, tmp_path, monkey
     assert ("probe aborted: lane-busy full" in r.stderr) == expected_abort
 
 
+def test_a_relative_lane_dir_counts_when_the_runner_starts_in_a_subdirectory(render, tmp_path, monkeypatch):
+    """v2.121 integration review: the gate runs in the repo root, the runner may not; a
+    relative PROCESS_LANE_DIR must name the same directory for the gate and the reader."""
+    out = _project(render, tmp_path)
+    (out / "sub").mkdir()
+    monkeypatch.setenv("PROCESS_LANE_DIR", ".lanes")
+    script = _MARK_BUSY.replace(
+        "        f.write('lane-busy full held by another run\\n')\n",
+        "        f.write(f\"lane-busy full dir={Path(os.environ['PROCESS_LANE_DIR']).resolve()} held\\n\")\n")
+    assert "dir=" in script
+    (out / "probe.py").write_text(script, encoding="utf-8")
+    (out / "docs/process/gates.local.json").write_text(json.dumps(_gate("probe", sys.executable, "probe.py")),
+                                                       encoding="utf-8")
+    runner = out / "scripts/process/gate_runner.py"
+    code = ("import importlib.util, sys\n"
+            "sys.dont_write_bytecode = True\n"
+            f"spec = importlib.util.spec_from_file_location('gr', {str(runner)!r})\n"
+            "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+            "m.GATE_TIMEOUT_S = 10\n"
+            "sys.exit(m.main())\n")
+    r = subprocess.run([sys.executable, "-c", code], cwd=out / "sub", capture_output=True, text=True)
+    assert r.returncode == 75, r.stdout + r.stderr
+
+
 @pytest.mark.parametrize("route", ["remote", "local", "wait"])
 def test_a_gate_lane_wait_gives_up_before_the_runner_kills_it(render, tmp_path, monkeypatch, route):
     fcntl = pytest.importorskip("fcntl")

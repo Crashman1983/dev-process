@@ -589,10 +589,10 @@ def evidence_suffix(root: Path) -> str | None:
     `<lane>@<host>:<fp>` joined by spaces; None when a remote lane's fingerprint is
     unknown (no cache, or one of another host, root or profile) — nothing is reused or
     written then. `certificate.lane_suffix` must return the identical string (plan A1)."""
-    try:
+    try:  # the config first, as `certificate.lane_suffix` reads it (A1 parity)
+        cfg = testing_config.load(root)
         if _lane_here():
             return ""
-        cfg = testing_config.load(root)
     except testing_config.ConfigError:
         return None
     remote = {n: s for n, s in (cfg["lanes"] if cfg else {}).items() if s.get("host")}
@@ -2980,7 +2980,7 @@ def cmd_run(args, settings: dict) -> int:
             return 2
     local_fallback = bool(host and spec is None and not remote_run)
     if local_fallback:
-        print(f"lane: {HERE_ENV}=1 — remote lane {args.lane} ({host}) runs here, on this host's CPU; "
+        print(f"lane: {HERE_ENV}={os.environ.get(HERE_ENV)} — remote lane {args.lane} ({host}) runs here, on this host's CPU; "
               "evidence is keyed as local", file=sys.stderr, flush=True)
     if spec is None and args.timeout is not None:
         note = ("--timeout is ignored on a nested run (the outer remote run controls the deadline)"

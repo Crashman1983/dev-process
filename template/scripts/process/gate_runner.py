@@ -739,6 +739,11 @@ def _run_gate_process(argv: list[str], root: Path,
         marker = Path(directory).resolve() / "abort"
         marker.touch()
         child = {**env, SUITE_ABORT_ENV: str(marker)}
+        lanes = flakes.lane_dir(root, env)
+        if env.get(flakes.LANE_DIR_ENV) and lanes is not None:
+            # one absolute lane dir for the gate and this reader: a relative one resolved
+            # against another cwd would drop the project's own `lane-busy` line
+            child[flakes.LANE_DIR_ENV] = str(lanes)
         reserve = min(GATE_DEADLINE_RESERVE_S, GATE_TIMEOUT_S / 2)
         child = export_suite_deadline(child, GATE_TIMEOUT_S - reserve)
         started = time.monotonic()
@@ -750,7 +755,7 @@ def _run_gate_process(argv: list[str], root: Path,
         except subprocess.TimeoutExpired as exc:
             status, payload = "timeout", exc
         finished = time.monotonic()
-        lines = flakes.abort_lines(marker, flakes.lane_dir(root, env))
+        lines = flakes.abort_lines(marker, lanes)
         reason = next((line for line in lines if line.startswith("lane-busy ")), None)
         return status, payload, started, finished, reason
 

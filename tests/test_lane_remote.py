@@ -796,6 +796,28 @@ def test_no_remote_lane_suffix_is_empty(tmp_path):
     assert mod.evidence_suffix(rig.proj) == ""
 
 
+def test_lane_suffix_parity_under_here_values(tmp_path, monkeypatch):
+    """v2.121 G3 + A1: an invalid PROCESS_LANE_HERE certifies nothing in BOTH readers,
+    with or without a remote lane; a valid one is "" in both."""
+    sys.path.insert(0, str(PROC))
+    try:
+        spec = importlib.util.spec_from_file_location("certificate_parity_h", PROC / "certificate.py")
+        cert = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cert)
+    finally:
+        sys.path.remove(str(PROC))
+    mod = _lane_mod()
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    subprocess.run(["git", "init", "-q", str(plain)], check=True)
+    rig = Rig(tmp_path / "rig")
+    assert rig.run("true").returncode == 0
+    for root in (plain, rig.proj):
+        for value, want in (("0", None), ("false", None), ("1", ""), ("yes", "")):
+            monkeypatch.setenv("PROCESS_LANE_HERE", value)
+            assert cert.lane_suffix(root) == mod.evidence_suffix(root) == want, (root, value)
+
+
 def test_lane_suffix_parity_with_certificate(tmp_path):
     """Plan A1: `certificate.lane_suffix` and `lane.evidence_suffix` name the same string."""
     sys.path.insert(0, str(PROC))
