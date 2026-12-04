@@ -21,6 +21,10 @@ class Refusal(ValueError):
     """The record cannot be written or verified."""
 
 
+class InvalidRecord(Refusal):
+    """The checked commit introduced a record that failed verification."""
+
+
 def _bytes(root: Path, *args: str) -> bytes:
     data = git_bytes(root, *args)
     if data is None:
@@ -53,7 +57,11 @@ def _fork(root: Path, head: str) -> str:
 
 
 def _decision_section(before: bytes) -> tuple[int, int | None] | None:
-    headings = markdown_read.headings(before.decode("utf-8"))
+    text = before.decode("utf-8")
+    odd = markdown_read.ODD_LINE_ENDS.search(text)
+    if odd:
+        raise Refusal(f"the plan contains an unsupported line ending (U+{ord(odd.group()):04X})")
+    headings = markdown_read.headings(text)
     decisions = [h for h in headings if h.level == 2 and h.text == "Decisions"]
     if len(decisions) > 1:
         raise Refusal("the plan has more than one readable ## Decisions heading")
@@ -67,18 +75,20 @@ def _decision_section(before: bytes) -> tuple[int, int | None] | None:
 def _record_bytes(before: bytes, line: str, section: tuple[int, int | None] | None) -> bytes:
     first_break = before.find(b"\n")
     eol = b"\r\n" if first_break > 0 and before[first_break - 1:first_break] == b"\r" else b"\n"
-    if before and not before.endswith(b"\n"):
-        before += eol
     record = line.encode("utf-8") + eol
-    if section is not None:
+    if section is None:
+        prefix, suffix = before, b""
+        record = eol + b"## Decisions" + eol * 2 + record
+    else:
         start, end = section
         rows = before.splitlines(keepends=True)
         end = len(rows) if end is None else end
         while end > start and not rows[end - 1].strip():
             end -= 1
-        updated = b"".join(rows[:end]) + record + b"".join(rows[end:])
-    else:
-        updated = before + eol + b"## Decisions" + eol * 2 + record
+        prefix, suffix = b"".join(rows[:end]), b"".join(rows[end:])
+    if not suffix and prefix and not prefix.endswith(b"\n"):
+        raise Refusal("commit the missing final newline before the owner's last look")
+    updated = prefix + record + suffix
     if check_review.readable(updated.decode("utf-8")).splitlines().count(line) != 1:
         raise Refusal("the inserted record must be a single readable line")
     return updated
@@ -142,33 +152,40 @@ def _accept(root: Path, work: str, rel: str, date: str, words: str) -> None:
     finally:
         temp.unlink(missing_ok=True)
     print(line)
-    print(f"git commit --only -- {shlex.quote(rel)}", file=sys.stderr)
+    print(f'git commit --only -m "docs(plan): live acceptance" -- {shlex.quote(rel)}', file=sys.stderr)
 
 
 def _check(root: Path, work: str, rel: str, reviewed: str, expected_line: str) -> None:
     _plan_path(rel)
     _resolve_plan(root, work, rel, reviewed)
     record = ui_evidence.live_acceptance(root, rel, reviewed, base=_fork(root, reviewed))
-    if not record.counts:
-        raise Refusal("; ".join(record.reasons))
-    if record.line != expected_line:
-        raise Refusal("the committed record differs from the formatted line")
     if record.commit != reviewed:
-        raise Refusal(f"the record was added by {record.commit}, not the checked commit")
+        reasons = record.reasons
+        if record.commit is not None:
+            reasons += (f"the record was added by {record.commit}, not the checked commit",)
+        raise Refusal("; ".join(reasons) or "the record has no adding commit")
+    if not record.counts:
+        reason = "; ".join(record.reasons)
+        # A's reader can retain the origin even if a subsequent Git read fails.
+        if not reason or reason.startswith("the record cannot be read"):
+            raise Refusal(reason or "the record does not count")
+        raise InvalidRecord(reason)
+    if record.line != expected_line:
+        raise InvalidRecord("the committed record differs from the formatted line")
     match = ui_evidence.LIVE_ACCEPT.fullmatch(expected_line)
     if match is None:
-        raise Refusal("the expected record is not a formatted line")
+        raise InvalidRecord("the expected record is not a formatted line")
     date, parent, shots = match.group("date", "head", "shots")
     words = next(match[k] for k in ("w1", "w2", "w3") if match[k] is not None)
     if expected_line != ui_evidence.live_acceptance_line(date, parent, shots.split(","), words):
-        raise Refusal("the expected record is not a formatted line")
+        raise InvalidRecord("the expected record is not a formatted line")
     changed = _bytes(root, "diff-tree", "-r", "--no-commit-id", "--no-renames", "--name-only",
                      "-z", parent, reviewed)
     before = _bytes(root, "cat-file", "blob", f"{parent}:{rel}")
     after = _bytes(root, "cat-file", "blob", f"{reviewed}:{rel}")
     if (changed != rel.encode("utf-8") + b"\0"
             or after != _record_bytes(before, expected_line, _decision_section(before))):
-        raise Refusal("the checked commit must contain the exact insertion into the plan")
+        raise InvalidRecord("the checked commit must contain the exact insertion into the plan")
     print(f"Live acceptance verified at {reviewed}")
 
 
@@ -225,7 +242,7 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, OSError, check_review.GitReadError, ui_evidence.GitFailed) as exc:
         where = f" at {reviewed}" if reviewed is not None else ""
         print(f"live.py{where}: {exc}", file=sys.stderr)
-        if reviewed is not None:
+        if isinstance(exc, InvalidRecord):
             print(f"To undo that commit, run git revert {reviewed}.", file=sys.stderr)
         return 1
     return 0

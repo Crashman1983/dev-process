@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from _helpers import commit, git, git_out, run_py, write
+from _helpers import commit, git, git_out, load_script, run_py, write
 from test_attest_evidence import AC_LINE, PLAN, PY_T, _attest
 from test_ui_evidence import _commit, _enable_live, _pair, _tier2, ue
 
@@ -85,7 +85,6 @@ def test_accept_round_trips_through_attest(project, plan, old, new):
     assert match["head"] == head
     assert match["shots"] == "@" + git_out(project, "rev-parse", f"HEAD:{AFTER}")[:7]
     assert match["w2"] == WORDS
-    assert f"git commit --only -- {REL}" in result.stderr
     assert git_out(project, "rev-parse", "HEAD") == head
     assert (project / REL).read_bytes() == plan.replace(old, new.format(line=line)).encode()
     _commit_record(project)
@@ -93,11 +92,40 @@ def test_accept_round_trips_through_attest(project, plan, old, new):
     assert checked.returncode == 0, checked.stderr
 
 
-def test_accept_adds_a_missing_final_newline_without_removing_bytes(project):
-    plan = PLAN.rstrip("\n")
+def test_accept_prints_an_explicit_plan_commit_command(project):
+    _work(project)
+    result = _accept(project)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.strip() == f'git commit --only -m "docs(plan): live acceptance" -- {REL}'
+
+
+@pytest.mark.parametrize("section", ["", "\n## Decisions\n\n- Earlier decision."])
+def test_accept_at_eof_requires_a_committed_final_newline(project, section):
+    plan = (PLAN + section).rstrip("\n")
     _work(project, plan=plan)
+    _refused(project, "commit the missing final newline before the owner's last look")
+    commit(project, REL, plan + "\n", "docs: add the plan's final newline")
     line = _record(project)
-    assert (project / REL).read_bytes() == (plan + "\n\n## Decisions\n\n" + line + "\n").encode()
+    _commit_record(project)
+    checked = _check(project, line)
+    assert checked.returncode == 0, checked.stderr
+
+
+def test_accept_mid_file_preserves_a_missing_final_newline(project):
+    prefix = PLAN + "\n## Decisions\n\n- Earlier decision.\n"
+    suffix = "\n## Next\nlast line"
+    _work(project, plan=prefix + suffix)
+    line = _record(project)
+    assert (project / REL).read_bytes() == (prefix + line + "\n" + suffix).encode()
+    _commit_record(project)
+    checked = _check(project, line)
+    assert checked.returncode == 0, checked.stderr
+
+
+@pytest.mark.parametrize("separator", ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
+def test_accept_refuses_odd_line_endings(project, separator):
+    _work(project, plan=PLAN + f"One{separator}Two\n\n## Decisions\n\n## Next\n")
+    _refused(project, "unsupported line ending")
 
 
 def test_accept_refuses_ambiguous_shot_ids(project):
@@ -242,13 +270,51 @@ def test_rejected_hook_leaves_only_the_uncommitted_record(project):
     assert git_out(project, "rev-parse", "HEAD") == head
     assert git(project, "status", "--porcelain").stdout == f" M {REL}\n"
     assert (project / REL).read_bytes() == raw and (line + "\n").encode() in raw
+    checked = _check(project, line)
+    assert checked.returncode == 1 and "no LIVE-ACCEPT line" in checked.stderr, checked.stderr
+    assert "git revert" not in checked.stderr
+
+
+@pytest.mark.parametrize(("option", "value", "reason"), [
+    ("--work", "widgte", "is missing"),
+    ("--plan", REL.replace("widget", "widgte"), "does not match"),
+])
+def test_check_refuses_typo_without_revert_advice(project, option, value, reason):
+    _work(project)
+    line = _record(project)
+    _commit_record(project)
+    result = _check(project, line, option, value)
+    assert result.returncode == 1 and reason in result.stderr, result.stderr
+    assert "git revert" not in result.stderr
+
+
+@pytest.mark.parametrize("site", ["reader", "exact-diff"])
+def test_check_read_error_does_not_suggest_revert(project, monkeypatch, capsys, site):
+    _work(project)
+    line = _record(project)
+    _commit_record(project)
+    live = load_script(project / "scripts/process/live.py")
+    monkeypatch.chdir(project)
+
+    def unreadable(*args):
+        raise live.ui_evidence.GitFailed("test evidence read failed")
+
+    if site == "reader":
+        monkeypatch.setattr(live.ui_evidence, "_void_blobs", unreadable)
+    else:
+        monkeypatch.setattr(live, "git_bytes", lambda *args: None)
+    assert live.main(["accept", "--check", "--work", "widget", "--plan", REL,
+                      f"--expected-line={line}"]) == 1
+    error = capsys.readouterr().err
+    assert "could not read" in error or "cannot be read" in error
+    assert "git revert" not in error
 
 
 @pytest.mark.parametrize(("change", "reason"), [
     ("other-file", "own commit"), ("hook-line", "differs from the formatted line"),
     ("extra-blank", "exact insertion"), ("later-commit", "not the checked commit"),
     ("ignored-gitlink", "exact insertion"),
-    ("bad-expected", "formatted line"),
+    ("bad-expected", "not a formatted line"),
 ])
 def test_accept_commit_shape(project, change, reason):
     _work(project)
@@ -259,6 +325,11 @@ def test_accept_commit_shape(project, change, reason):
     if change == "extra-blank":
         with (project / REL).open("ab") as fh:
             fh.write(b"\n")
+    if change == "bad-expected":
+        alternate = "* " + line.removeprefix("- ")
+        plan = (project / REL).read_bytes()
+        write(project, REL, plan.replace(line.encode(), alternate.encode(), 1))
+        line = alternate
     if change == "other-file":
         commit(project, "docs/extra.md", "extra\n", "docs: acceptance plus another file")
     elif change == "ignored-gitlink":
@@ -269,15 +340,21 @@ def test_accept_commit_shape(project, change, reason):
         git(project, "commit", "-qm", "docs: acceptance plus a gitlink")
     else:
         _commit_record(project)
+    record_commit = git_out(project, "rev-parse", "HEAD")
+    if change == "bad-expected":
+        record = ue.live_acceptance(project, REL, record_commit, base="main")
+        assert record.counts and record.line == line, record.reasons
     if change == "later-commit":
         commit(project, "docs/later.md", "later\n", "docs: update after acceptance")
-    if change == "bad-expected":
-        line += " "
     checked = git_out(project, "rev-parse", "HEAD")
     before = (project / REL).read_bytes()
     result = _check(project, line)
     assert result.returncode == 1 and reason in result.stderr, result.stderr
-    assert checked in result.stderr and f"git revert {checked}" in result.stderr
+    assert checked in result.stderr
+    if change == "later-commit":
+        assert record_commit in result.stderr and "git revert" not in result.stderr
+    else:
+        assert f"git revert {checked}" in result.stderr
     assert git_out(project, "rev-parse", "HEAD") == checked
     assert (project / REL).read_bytes() == before
 
@@ -290,6 +367,7 @@ def test_ui_commit_after_accept_goes_stale(project):
     commit(project, "app/ui/button.tsx", "changed\n", "fix: change visible UI")
     result = _check(project, line)
     assert result.returncode == 1 and "stale" in result.stderr, result.stderr
+    assert checked in result.stderr and "git revert" not in result.stderr
     historical = _check(project, line, "--commit", checked)
     assert historical.returncode == 0, historical.stderr
 
