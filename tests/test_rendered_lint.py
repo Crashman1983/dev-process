@@ -15,6 +15,7 @@ ALL_MODULES = {
     "feature_registry": True, "github_issues": True, "git_hooks": True,
     "sbom": True, "telemetry": True, "design_contracts": True,
     "sim_pool": True, "tower_ui": True, "optimization": True, "inventories": True,
+    "live_preview": True,
 }
 
 
@@ -33,6 +34,6 @@ def test_rendered_process_scripts_are_valid_python(render_ro):
     # compile check even where ruff is absent: every rendered script must parse
     out = render_ro({"project_name": "demo", "modules": ALL_MODULES})
     scripts = sorted((out / "scripts" / "process").glob("*.py"))
-    assert scripts, "no rendered process scripts to compile"
+    assert out / "scripts/process/live.py" in scripts, "live preview must render in the all-module check"
     for p in scripts:
         compile(p.read_text(encoding="utf-8"), str(p), "exec")
