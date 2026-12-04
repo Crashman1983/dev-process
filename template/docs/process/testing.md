@@ -403,6 +403,11 @@ code. A project supplies data; the template owns the sequence:
   600-second kill time, preserving any earlier inherited deadline.
   Local and remote lane waits use that deadline to give up in time to
   write the marker. Remote runs also use it to cap execution time.
+  A nested run (`test_select.py run`, the flake runner) passes the
+  counted `lane-busy` lines of its own marker on to the gate's marker.
+  Known limit: a local lane obtained just before the deadline is not
+  capped while its command runs; when the runner kills that gate, no
+  marker line exists and the gate counts as failed.
 
 - **Remote lanes after v2.118** (#497) — what a routed suite can rely on:
   - **Route stages, not the suite.** Put `lane.py run --lane <remote>` into

@@ -33,7 +33,7 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 
 *Gate aborts (downstream #3204)*
 
-- [recommended] **A lane give-up inside a gate counts as aborted, not failed** (`gate_runner.py`, `train.py`). Each gate gets a private abort marker; a `lane-busy` line survives wrappers that map exit 75 to 2, and counts even when the runner kills the gate after the line was written. The runner exits 75 when an abort is the only reason it is not green, and the train stops as for a suite abort, without blaming a passenger.
+- [recommended] **A lane give-up inside a gate counts as aborted, not failed** (`gate_runner.py`, `train.py`). Each gate gets a private abort marker; a `lane-busy` line survives wrappers that map exit 75 to 2, and counts even when the runner kills the gate after the line was written. The runner exits 75 when an abort is the only reason it is not green, and the train stops at once with `suite-aborted`, without blaming a passenger (a suite abort, unlike a gate abort, is retried first). A nested run passes its counted `lane-busy` lines on to the gate's marker.
 - [recommended] Each gate receives `PROCESS_SUITE_DEADLINE` five seconds before the runner's 600-second cutoff, so a lane wait, local or remote, ends with the abort marker before the kill. A `lane-busy` line that names a test's own temporary lane directory is ignored.
 - [recommended] **`PROCESS_LANE_HERE` counts only `1`, `true` or `yes`.** Any other non-empty value, including `0`, stops `lane.py run` with exit 2, and a certificate taken under it certifies nothing.
 

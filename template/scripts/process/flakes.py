@@ -533,6 +533,26 @@ def _tee(argv: list[str], cwd: Path, env: dict, out, timeout: float | None = Non
     return rc, text, False
 
 
+def _pass_on(outer: str | None, lines: tuple[str, ...]) -> None:
+    """v2.121 G: hand the counted `lane-busy` lines of a nested run's own marker to the
+    caller's marker (a gate's, the train's), which `run_once` replaced for the child — else
+    a lane given up two levels down ends as a bare 75 the gate runner reads as failed.
+    Append only, never creating the file, never following a link; a failure changes nothing."""
+    busy = [ln for ln in lines if ln.startswith("lane-busy ")]
+    if not outer or not busy:
+        return
+    try:
+        fd = os.open(outer, os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except (OSError, ValueError):
+        return
+    try:
+        os.write(fd, "".join(f"{ln}\n" for ln in busy).encode("utf-8", "replace"))
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def run_once(root: Path, argv: list[str], *, env: dict, out=print, timeout: float | None = None,
              cwd: Path | None = None) -> Ran:
     """One run of `argv` with its own fresh abort marker (A5: read like the train reads
@@ -563,6 +583,7 @@ def run_once(root: Path, argv: list[str], *, env: dict, out=print, timeout: floa
                 lines = ()
             with contextlib.suppress(OSError):
                 marker.unlink()
+    _pass_on(env.get(SUITE_ABORT_ENV), lines)
     lanes = "\n".join(k for k in keep if _KEEP_LINE.match(k))
     failed = rc != 0 and any(_PLUGIN_LINE.match(k) for k in keep)
     made = tuple(make_failed_targets("\n".join(keep)))

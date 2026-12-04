@@ -326,6 +326,26 @@ def test_a_lane_busy_line_from_a_foreign_lane_dir_does_not_abort(repo, tmp_path)
     assert r.cause == "marker", r
 
 
+def test_a_counted_lane_busy_line_reaches_the_callers_marker(repo, tmp_path):
+    """v2.121 G: a gate's marker (the caller's PROCESS_SUITE_ABORT) learns of a lane
+    given up in a nested run (`test_select.py run` → flakes.run_once with its own marker);
+    a foreign directory's line is not passed on."""
+    f = _flakes()
+    own = tmp_path / "lanes"
+    own.mkdir()
+    outer = tmp_path / "outer-abort"
+    outer.touch()
+    env = {**os.environ, "PROCESS_LANE_DIR": str(own), "PROCESS_SUITE_ABORT": str(outer)}
+    script = ("import os\nopen(os.environ['PROCESS_SUITE_ABORT'],'a').write("
+              f"'lane-busy full dir={tmp_path}/other pid=1\\n')\nraise SystemExit(75)\n")
+    f.run_once(repo, [sys.executable, "-c", script], env=env, out=lambda *a, **k: None)
+    assert outer.read_text() == ""
+    r = f.run_once(repo, [sys.executable, "-c", script.replace(f"{tmp_path}/other", str(own))], env=env,
+                   out=lambda *a, **k: None)
+    assert r.cause == "marker", r
+    assert outer.read_text().splitlines() == [f"lane-busy full dir={own} pid=1"]
+
+
 def test_the_abort_marker_is_read_bounded_and_without_control_characters(repo):
     f = _flakes()
     script = ("import os\nopen(os.environ['PROCESS_SUITE_ABORT'],'a').write("
