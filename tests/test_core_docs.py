@@ -380,3 +380,14 @@ def test_template_spine_answers_and_process_work(render_ro):
 def test_maintaining_doc_exists_and_is_german():
     text = (REPO / "MAINTAINING.md").read_text(encoding="utf-8")
     assert "Pflege von dev-process" in text and "generisch" in text
+
+
+def test_tower_live_digest_is_acknowledged_after_sending(render_ro):
+    out = render_ro({"project_name": "demo", "harness": "claude+antigravity",
+                     "harnesses": {"claude": True, "agents_md": True, "copilot": True}})
+    for rel in (".claude/commands/tower.md", ".agents/skills/tower/SKILL.md"):
+        text = _read(out, rel)
+        live = next((line for line in text.splitlines() if "ui_evidence.py today --url <tower URL>" in line), "")
+        assert "`ui_live_acceptance`" in live and "tower_ui" not in live, rel
+        assert re.search(r"today --url <tower URL>`.*send.*to the owner.*today --mark`", live), rel
+        assert "ui_evidence.py today --mark --url <tower URL>" in text, rel

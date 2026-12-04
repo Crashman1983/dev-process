@@ -748,8 +748,9 @@ def live_accepts(root: Path, refs: list[str]) -> list[dict]:
 
     raw = _must(_git(root, "log", "-m", "--full-history", "--no-renames", "--no-show-signature",
                      "--reverse", "--topo-order",
-                     "--format=%x00%H", "--name-only", "-z", "-GLIVE-ACCEPT", *refs,
-                     "--branches", "--remotes", "--", check_review.PLANS_ACTIVE, check_review.SPECS_DIR),
+                     "--format=%x00%H", "--name-only", "-z", "-GLIVE-ACCEPT",
+                     "--branches", "--remotes", "--end-of-options", *refs,
+                     "--", check_review.PLANS_ACTIVE, check_review.SPECS_DIR),
                 "live acceptance history")
     rows = {}
     seen = set()
@@ -796,27 +797,29 @@ def _live_today(root: Path, ref: str, url: str, *, mark: bool) -> int:
         cache = Cache(root)
         state = cache.data["today"]
         pending = state.get("pending")
-        now = _now()
-        if mark:
-            if pending and not cache.save(today={"last": pending["when"], "day": now[:10]},
-                                          told_accept=pending["ids"]):
-                raise OSError("cannot acknowledge the live acceptance digest")
-            return 0
         if pending:
-            _print_today(pending["line"])
+            if mark:
+                if not cache.save(today={"last": pending["when"], "day": pending["when"][:10]},
+                                  told_accept=pending["ids"]):
+                    raise OSError("cannot acknowledge the live acceptance digest")
+            else:
+                _print_today(pending["line"])
             return 0
-        if state.get("day") == now[:10]:
+        if not mark and state.get("day") == _now()[:10]:
             return 0
         rows = [r for r in live_accepts(root, [ref]) if r["id"] not in cache.data["told_accept"]]
         screen = _screen_line(root, _worktree_branches(root), url, state.get("last") or _last_told(root), cache)
         if not rows and not screen:
             return 0
+        if mark:
+            raise OSError("no pending live acceptance digest to acknowledge; run today and send its output first")
         lines = [screen or "0 screens changed"]
         lines += [f'live acceptance: {r["date"]} {r["work"]} {r["head"]} "{r["words"]}"' for r in rows]
         line = "\n".join(lines)
-        _print_today(line)
-        if not cache.save(today={**state, "pending": {"line": line, "when": now, "ids": [r["id"] for r in rows]}}):
+        batch = {"line": line, "when": _now(), "ids": [r["id"] for r in rows]}
+        if not cache.save(today={**state, "pending": batch}):
             raise OSError("cannot save the pending live acceptance digest")
+        _print_today(line)
     return 0
 
 
@@ -2042,7 +2045,8 @@ def _report_history(root: Path, fork: str, tip: str) -> list[tuple[str, str]]:
     """Full report blobs for paths in the range, including merge results and deleted paths."""
     history = _must(_git(root, "log", "-m", "--full-history", "--no-renames", "--no-show-signature",
                          "--no-abbrev", "--format=",
-                         "--raw", "-z", f"{fork}..{tip}^{{commit}}", "--", EVIDENCE_DIR), "review report history")
+                         "--raw", "-z", "--end-of-options", f"{fork}..{tip}^{{commit}}", "--", EVIDENCE_DIR),
+                    "review report history")
     fields = history.decode("utf-8", "surrogateescape").split("\0")
     entries = {}
     for meta, path in zip(fields[::2], fields[1::2]):
@@ -2475,7 +2479,7 @@ def main(argv: list[str] | None = None) -> int:
     fx.add_argument("--dir", required=True, help=".process-work/reviews/<story>/")
     t = sub.add_parser("today", help="one line for the owner, at most once a day")
     t.add_argument("--mark", action="store_true", help="remember that the line was sent")
-    t.add_argument("--url", default="http://127.0.0.1:8765/")
+    t.add_argument("--url")
     ap.add_argument("--root", default=".")
     a = ap.parse_args(argv)
     root = Path(a.root).resolve()
@@ -2483,13 +2487,16 @@ def main(argv: list[str] | None = None) -> int:
         return fixture_cli(root, a.dir)
     if a.cmd == "today":
         ref = integration_ref(root)
+        url = a.url if a.url is not None else "http://127.0.0.1:8765/"
         if live_acceptance_on(root, ref):
+            if a.mark and a.url is not None:
+                t.error("--mark cannot be combined with --url when live acceptance is enabled")
             try:
-                return _live_today(root, ref, a.url, mark=a.mark)
+                return _live_today(root, ref, url, mark=a.mark)
             except (GitFailed, OSError) as exc:
                 print(f"ui evidence: {exc}", file=sys.stderr)
                 return 1
-        line = today_line(root, _worktree_branches(root), a.url)
+        line = today_line(root, _worktree_branches(root), url)
         if line:
             if sys.stdout is None:  # no stdout at all: print() would drop the line silently
                 return 1

@@ -2580,8 +2580,10 @@ def test_today_live_cache_save_failure_retries_without_losing_ids(project, monke
         return False if "today" in kwargs else save(self, **kwargs)
 
     monkeypatch.setattr(ue.Cache, "save", fail_today)
-    with pytest.raises(OSError, match="digest"):
-        ue._live_today(project, ref, "http://t/", mark=(failure == "ack"))
+    args = ["--root", str(project), "today"]
+    assert ue.main(args + (["--mark"] if failure == "ack" else [])) == 1
+    failed = capsys.readouterr()
+    assert not failed.out and "digest" in failed.err
     assert not ue.Cache(project).data["told_accept"]
     monkeypatch.setattr(ue.Cache, "save", save)
     capsys.readouterr()
@@ -2671,8 +2673,72 @@ def test_d8_live_acceptance_preserves_stacked_passenger_fork(project):
     assert not findings, findings
 
 
+def test_live_acceptance_history_ref_cannot_be_a_log_option(project):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _live_accept(project)
+    assert len(ue.live_accepts(project, ["main"])) == 1
+    with pytest.raises(ue.GitFailed, match="live acceptance history"):
+        ue.live_accepts(project, ["-n0"])
+
+
+def test_today_live_ack_records_the_day_the_batch_was_created(project, monkeypatch, capsys):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _live_accept(project)
+    monkeypatch.setattr(ue, "_now", lambda: "2026-12-04T23:59:00Z")
+    assert ue.main(["--root", str(project), "today"]) == 0
+    assert "live acceptance:" in capsys.readouterr().out
+    monkeypatch.setattr(ue, "_now", lambda: "2026-12-05T00:01:00Z")
+    assert ue.main(["--root", str(project), "today", "--mark"]) == 0
+    assert ue.Cache(project).data["today"]["day"] == "2026-12-04"
+    _live_accept(project, words='"approved another render"')
+    assert ue.main(["--root", str(project), "today"]) == 0
+    assert "approved another render" in capsys.readouterr().out
+
+
+def test_today_live_ack_covers_screens_first_seen_while_preparing_batch(project, monkeypatch, capsys):
+    _enable_live(project)
+    cache = ue.Cache(project)
+    cache.data["seeded"]["branch:feature"] = True
+    assert cache.save()
+    _tier2(project, report=False)
+    ticks = iter(range(60))
+    monkeypatch.setattr(ue, "_now", lambda: f"2026-12-04T20:00:{next(ticks):02}Z")
+    args = ["--root", str(project), "today"]
+    assert ue.main(args) == 0
+    assert capsys.readouterr().out.startswith("1 screens changed")
+    assert ue.main([*args, "--mark"]) == 0
+    assert ue.main([*args, "--mark"]) == 0
+    assert capsys.readouterr() == ("", "")
+
+
 def test_live_evidence_postpones_annotations():
     assert ue._Commits.verdict_problems.__annotations__["pairs"] == "list[Pair]"
+
+
+@pytest.mark.parametrize("open_item", ["acceptance", "screen"])
+def test_today_live_ack_requires_a_prepared_batch(project, open_item):
+    _enable_live(project)
+    _tier2(project, report=False)
+    if open_item == "acceptance":
+        _live_accept(project)
+    result = _today_cli(project, "--mark")
+    assert result.returncode == 1 and "no pending" in result.stderr, result
+    assert not result.stdout
+    assert not ue.Cache(project).data["told_accept"]
+
+
+def test_today_live_ack_refuses_url_even_with_pending_batch(project):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _live_accept(project)
+    batch = _today_cli(project).stdout
+    assert "live acceptance:" in batch
+    result = _today_cli(project, "--mark", "--url", "http://tower/")
+    assert result.returncode != 0 and "--url" in result.stderr, result
+    assert not ue.Cache(project).data["told_accept"]
+    assert _today_cli(project).stdout == batch
 
 
 def test_live_acceptance_branch_cannot_disable_ui_fallback(project):
