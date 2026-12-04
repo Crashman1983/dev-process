@@ -483,6 +483,21 @@ def _now() -> str:
     return _dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+_NEVER = _dt.datetime.min.replace(tzinfo=_dt.timezone.utc)
+
+
+def _instant(stamp: str | None) -> _dt.datetime:
+    if not stamp:
+        return _NEVER
+    try:
+        when = _dt.datetime.fromisoformat(stamp)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=_dt.timezone.utc)
+        return when.astimezone(_dt.timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        return _NEVER
+
+
 class Cache:
     """Verdicts keyed by version, thresholds and both blobs; first-seen stamps per blob
     (`ref`: on the integration ref, `branch`: on an open branch). Writes merge with what
@@ -528,7 +543,8 @@ class Cache:
 
     def stamp(self, blob: str, where: str, when: str) -> None:
         rec = self.data["seen"].setdefault(blob, {})
-        if where not in rec or when < rec[where]:
+        existing = _instant(rec.get(where))
+        if existing == _NEVER or _NEVER < _instant(when) < existing:
             rec[where] = when
 
     def save(self, *, today: dict | None = None, told_accept: list[str] | None = None) -> bool:
@@ -713,11 +729,14 @@ def _last_told(root: Path) -> str:
     return ""
 
 
-def _screen_line(root: Path, branches: list[str], url: str, last: str, cache: Cache) -> str:
-    merged = [r for r in changes(root, None, 3650, cache) if r["seen"] > last]
-    open_ = [r for r in in_progress(root, None, branches, cache) if r["seen"] > last]
+def _screen_line(root: Path, branches: list[str], url: str, last: str,
+                 cache: Cache) -> tuple[str, _dt.datetime]:
+    after = _instant(last)
+    merged = [seen for r in changes(root, None, 3650, cache) if (seen := _instant(r["seen"])) > after]
+    open_ = [seen for r in in_progress(root, None, branches, cache) if (seen := _instant(r["seen"])) > after]
     n = len(merged) + len(open_)
-    return f"{n} screens changed ({len(merged)} merged, {len(open_)} in progress): {url}" if n else ""
+    line = f"{n} screens changed ({len(merged)} merged, {len(open_)} in progress): {url}" if n else ""
+    return line, max((*merged, *open_), default=_NEVER)
 
 
 def today_line(root: Path, branches: list[str], url: str, *, mark: bool = False) -> str:
@@ -726,7 +745,7 @@ def today_line(root: Path, branches: list[str], url: str, *, mark: bool = False)
     now = _now()
     if last[:10] == now[:10]:
         return ""
-    line = _screen_line(root, branches, url, last, Cache(root))
+    line, _ = _screen_line(root, branches, url, last, Cache(root))
     if line and mark:
         mark_told(root, now)
     return line
@@ -800,16 +819,20 @@ def _live_today(root: Path, ref: str, url: str, *, mark: bool) -> int:
         pending = state.get("pending")
         if pending:
             if mark:
-                if not cache.save(today={"last": pending["when"], "day": pending["when"][:10]},
+                if not cache.save(today={"last": pending["when"],
+                                         "day": pending.get("day", pending["when"][:10])},
                                   told_accept=pending["ids"]):
                     raise OSError("cannot acknowledge the live acceptance digest")
             else:
                 _print_today(pending["line"])
             return 0
+        if mark and state.get("last"):
+            return 0
         if not mark and state.get("day") == _now()[:10]:
             return 0
         rows = [r for r in live_accepts(root, [ref]) if r["id"] not in cache.data["told_accept"]]
-        screen = _screen_line(root, _worktree_branches(root), url, state.get("last") or _last_told(root), cache)
+        screen, newest = _screen_line(root, _worktree_branches(root), url,
+                                      state.get("last") or _last_told(root), cache)
         if not rows and not screen:
             return 0
         if mark:
@@ -817,7 +840,9 @@ def _live_today(root: Path, ref: str, url: str, *, mark: bool) -> int:
         lines = [screen or "0 screens changed"]
         lines += [f'live acceptance: {r["date"]} {r["work"]} {r["head"]} "{r["words"]}"' for r in rows]
         line = "\n".join(lines)
-        batch = {"line": line, "when": _now(), "ids": [r["id"] for r in rows]}
+        now = _now()
+        batch = {"line": line, "when": max(_instant(now), newest).isoformat(),
+                 "day": now[:10], "ids": [r["id"] for r in rows]}
         if not cache.save(today={**state, "pending": batch}):
             raise OSError("cannot save the pending live acceptance digest")
         _print_today(line)

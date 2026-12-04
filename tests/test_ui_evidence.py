@@ -651,6 +651,14 @@ def test_cache_concurrent_writers_keep_last_told_and_first_seen(project):
     assert ue.TOLD_FILE != ue.CACHE_FILE  # last_told lives in its own file
 
 
+def test_cache_first_seen_compares_instants(project):
+    a, b = ue.Cache(project), ue.Cache(project)
+    a.stamp("blob", "ref", "2026-12-04T20:00:00Z")
+    b.stamp("blob", "ref", "2026-12-04T21:59:59+02:00")
+    assert a.save() and b.save()
+    assert ue.Cache(project).seen("blob", "ref") == "2026-12-04T21:59:59+02:00"
+
+
 # --- T5b: the steward's line ------------------------------------------------------------
 
 def test_today_empty_prints_nothing_and_mark_skipped(project):
@@ -2732,6 +2740,44 @@ def test_today_live_ack_covers_screens_first_seen_while_preparing_batch(project,
     assert capsys.readouterr().out.startswith("1 screens changed")
     assert ue.main([*args, "--mark"]) == 0
     assert ue.main([*args, "--mark"]) == 0
+    assert capsys.readouterr() == ("", "")
+
+
+def test_today_live_repeated_ack_does_not_scan(project, monkeypatch, capsys):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _live_accept(project)
+    args = ["--root", str(project), "today"]
+    assert ue.main(args) == 0
+    assert "live acceptance:" in capsys.readouterr().out
+    assert ue.main([*args, "--mark"]) == 0
+
+    def unexpected_scan(*args):
+        pytest.fail("the history reader ran after the batch was acknowledged")
+
+    monkeypatch.setattr(ue, "live_accepts", unexpected_scan)
+    assert ue.main([*args, "--mark"]) == 0
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("commit_date", [
+    "2026-12-04T23:59:00Z",
+    "2026-12-05T01:59:00+02:00",
+    "2026-12-06T02:00:00+02:00",
+])
+def test_today_live_ack_does_not_repeat_screens_with_offset_or_clock_skew(project, monkeypatch, capsys, commit_date):
+    _enable_live(project)
+    _tier2(project, report=False)
+    subprocess.run(["git", "commit", "--amend", "--no-edit", "--date", commit_date], cwd=project,
+                   check=True, capture_output=True, env=_env(GIT_COMMITTER_DATE=commit_date))
+    args = ["--root", str(project), "today"]
+    monkeypatch.setattr(ue, "_now", lambda: "2026-12-04T23:59:00+00:00")
+    assert ue.main(args) == 0
+    assert capsys.readouterr().out.startswith("1 screens changed")
+    assert ue.main([*args, "--mark"]) == 0
+    assert ue.Cache(project).data["today"]["day"] == "2026-12-04"
+    monkeypatch.setattr(ue, "_now", lambda: "2026-12-05T00:01:00+00:00")
+    assert ue.main(args) == 0
     assert capsys.readouterr() == ("", "")
 
 
