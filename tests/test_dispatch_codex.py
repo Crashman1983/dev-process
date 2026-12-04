@@ -1401,8 +1401,13 @@ def test_two_works_get_two_bundles(review_repo, tmp_path):
 
 def test_handoff_ac_lines_of_selected_plan(review_repo):
     out, d, codex = review_repo(PASS)
+    beta = PLAN.replace("#7", "#8").replace(
+        "\n\n## Acceptance → tests",
+        "\n- AC-2: When called, beta shall do something distinct.\n\n## Acceptance → tests",
+    )
     (out / ".process-work/plans/2026-10-16-beta.md").write_text(
-        PLAN.replace("#7", "#8") + "\n- AC-2: When called, beta shall do something distinct.\n")
+        beta + "AC-2: tests/test_beta.py::test_beta\n")
+    (out / "tests/test_beta.py").write_text("def test_beta():\n    assert True\n")
     _git(out, "add", "-A")
     _git(out, "commit", "-qm", "feat: carry another plan with its own AC-1")
     _git(out, "push", "-q", "origin", "7-widget")
