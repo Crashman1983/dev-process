@@ -3033,6 +3033,13 @@ def test_old_mixed_report(ui_project, scenario):  # noqa: F811
     elif scenario in {"shared-issue", "same-slug"}:
         assert r.returncode != 0 and "--work <full stem>" in r.stderr, r.stderr
         assert _git(project, "rev-parse", "HEAD") == head
+        if scenario == "shared-issue":
+            _git(project, "add", report)
+            _git(project, "commit", "-qm", "test: mixed report on a shared issue")
+            gate = _review_gate(project, merge=True)
+            assert gate.returncode != 0 and any(
+                "D8" in line and "names no judged pair" in line for line in gate.stdout.splitlines()
+            ), gate.stdout
     elif scenario in {"symlink", "planless", "design-doc"}:
         assert r.returncode != 0, r.stdout
         _git(project, "add", report)
@@ -3041,6 +3048,71 @@ def test_old_mixed_report(ui_project, scenario):  # noqa: F811
         assert gate.returncode != 0 and "names no judged pair" in gate.stdout, gate.stdout
     else:
         assert r.returncode != 0 and "AC-1" in r.stderr and "cannot be told apart" in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize(("historical_issue", "changed"), [(7, False), (100, False), (7, True)])
+def test_mixed_report_scopes_archives_to_branch(ui_project, historical_issue, changed):  # noqa: F811
+    from test_ui_evidence import _commit, _review_gate
+
+    _git(ui_project, "checkout", "-q", "main")
+    rel = ".process-work/plans/archive/2026-01-01-ancient.md"
+    _commit(ui_project, "docs: historical plan", **{
+        rel: f"# Historical\n\ntier: 2\nissue: #{historical_issue}\n\n- AC-1: Ancient criterion.\n"})
+    _git(ui_project, "push", "-q", "origin", "main")
+    _git(ui_project, "checkout", "-q", "-B", "feature", "main")
+    if changed:
+        _commit(ui_project, "docs: revise archived plan", **{rel: (ui_project / rel).read_text() + "\nRevised.\n"})
+    work, report = _mixed_ui_report(ui_project, "distinct")
+    r = _attest(ui_project, "--with", report, "--commit", work=work)
+    if changed:
+        assert r.returncode != 0 and "several plans share a report key" in r.stderr, r.stderr
+        return
+    assert r.returncode == 0, r.stderr
+    gate = _review_gate(ui_project, merge=True)
+    assert not any("D8" in line and "alpha.md" in line for line in gate.stdout.splitlines()), gate.stdout
+
+
+@pytest.mark.parametrize("mode", ["symlink", "directory"])
+def test_mixed_report_refuses_nonregular_foreign_spec(ui_project, mode):  # noqa: F811
+    from test_ui_evidence import _commit
+
+    spec = ui_project / "specs/009-gamma/spec.md"
+    spec.parent.mkdir(parents=True)
+    if mode == "symlink":
+        spec.symlink_to("../../external-spec.md")
+    else:
+        spec.mkdir()
+        (spec / "child.md").write_text("- AC-1: Gamma responds.\n")
+    _commit(ui_project, "feat: add foreign Spec Kit plan", **{
+        "specs/009-gamma/plan.md": "# Gamma\n\ntier: 2\nissue: #9\n",
+        "external-spec.md": "- AC-1: Gamma responds.\n"})
+    work, report = _mixed_ui_report(ui_project, "distinct")
+    r = _attest(ui_project, "--with", report, "--commit", work=work)
+    assert r.returncode != 0 and "unknown is no pass" in r.stderr and "not a regular file" in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("riding_report", ["older-round", "foreign-work", "superseded"])
+def test_mixed_report_cannot_lend_ac_alongside_decisive_report(ui_project, riding_report):  # noqa: F811
+    from test_ui_evidence import _block, _pair, _write, img
+
+    work, report = _mixed_ui_report(ui_project, "shared-ac")
+    alpha = _pair("alpha", rest="alpha-375-light")
+    beta = _pair("beta", rest="beta-375-light", after=img(block=(1, 1, 6, (0, 0, 255, 255))))
+    if riding_report == "foreign-work":
+        mixed = (ui_project / report).read_text().replace("review: alpha\nwork: alpha", "review: beta\nwork: beta")
+        (ui_project / report).unlink()
+        report = ".process-work/reviews/beta-r1.md"
+        _write(ui_project, report, mixed)
+    elif riding_report == "superseded":
+        _write(ui_project, report, "review: alpha\nwork: alpha\nround: 1\n\n"
+               f"AC-1: tests/test_beta.py::test_x\n\n{_block(beta)}\n")
+    rnd = 2 if riding_report == "older-round" else 1
+    own = f".process-work/reviews/alpha-own-r{rnd}.md"
+    _write(ui_project, own, f"review: alpha\nwork: alpha\nround: {rnd}\n\n{_block(alpha)}\n")
+    head = _git(ui_project, "rev-parse", "HEAD")
+    r = _attest(ui_project, "--with", report, "--with", own, "--commit", work=work)
+    assert r.returncode != 0 and "AC-1" in r.stderr and "cannot be told apart" in r.stderr, r.stderr
+    assert _git(ui_project, "rev-parse", "HEAD") == head
 
 
 def test_sibling_rerender_between_head_and_T0(ui_project):  # noqa: F811

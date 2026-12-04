@@ -2334,7 +2334,9 @@ def test_foreign_listing_failure_refuses(project, monkeypatch):
     dirs = [f"{ue.EVIDENCE_DIR}/alpha"]
     args = (project, "HEAD", dirs, set(), set(), entries)
     own = ue.judged_pairs(*args)
-    assert ue.foreign_pairs(*args, own_rel=first)
+    block = _block({**ours, **theirs})
+    elsewhere = ue.foreign_pairs(*args, own_rel=first)
+    assert elsewhere and ue.usability_problems(block, own, elsewhere=elsewhere) == []
     original = ue.tree_entries
 
     def missing_plans(root, tree, prefix=ue.EVIDENCE_DIR):
@@ -2343,8 +2345,9 @@ def test_foreign_listing_failure_refuses(project, monkeypatch):
         return original(root, tree, prefix)
 
     monkeypatch.setattr(ue, "tree_entries", missing_plans)
-    assert ue.foreign_pairs(*args, own_rel=first) == []
-    assert any("no judged pair" in problem for problem in ue.usability_problems(_block({**ours, **theirs}), own))
+    elsewhere = ue.foreign_pairs(*args, own_rel=first)
+    assert elsewhere == []
+    assert any("no judged pair" in problem for problem in ue.usability_problems(block, own, elsewhere=elsewhere))
 
 
 def test_foreign_only_report_superseded(project):

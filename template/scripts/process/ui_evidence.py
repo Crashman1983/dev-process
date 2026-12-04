@@ -409,9 +409,10 @@ def _must(out: bytes | None, what: str) -> bytes:
     return out
 
 
-def tree_entries(root: Path, tree: str, prefix: str | None = EVIDENCE_DIR) -> list[tuple[str, str, str]]:
-    """[(mode, sha, path)] of the blobs under `prefix` at `tree` (the whole tree for None)."""
-    args = ["ls-tree", "-r", "-z", "--full-tree", tree]
+def tree_entries(root: Path, tree: str, prefix: str | None = EVIDENCE_DIR, *,
+                 recursive: bool = True) -> list[tuple[str, str, str]]:
+    """[(mode, sha, path)] under `prefix` at `tree`. A nonrecursive read can return tree entries."""
+    args = ["ls-tree", *(["-r"] if recursive else []), "-z", "--full-tree", tree]
     if prefix:
         args += ["--", prefix]
     out = _must(_git(root, *args), f"git ls-tree {tree}")
@@ -1095,13 +1096,19 @@ def _leg_findings(root, frm, to, label, globs, check_review, check_ui, path_matc
         if tier >= 2:
             if plans is None:
                 try:
-                    plans = regular_plans(root, to)
+                    plans = regular_plans(root, to, fork=frm)
                 except GitFailed:
                     plans = {}  # keep the own-pair verdict and refuse foreign lines
-            elsewhere = foreign_pairs(root, to, dirs, base_blobs, void, tip_entries, own_rel=rel, plans=plans)
+            scoped = plans
+            if rel not in plans and check_review.record_kind(rel) == "plan-archive":
+                try:
+                    scoped = regular_plans(root, to, fork=frm, own_rel=rel)
+                except GitFailed:
+                    scoped = {}
+            elsewhere = foreign_pairs(root, to, dirs, base_blobs, void, tip_entries, own_rel=rel, plans=scoped)
             _texts, problems = decisive(root, rel, frm, to, pairs=pairs, fresh_against=base_blobs,
                                         plan_text=raw, elsewhere=elsewhere)
-            if problems and rel in plans and shared_plan_keys(rel, plans):
+            if problems and rel in scoped and shared_plan_keys(rel, scoped):
                 problems.insert(0, SHARED_REPORT_KEY)
             out += [f"D8 ({label}): `{rel}` — usability verdict: {p}" for p in problems[:6]]
         else:
@@ -1381,14 +1388,28 @@ MANUAL_REVIEW = "review manually with `--work <full stem>`"
 SHARED_REPORT_KEY = f"several plans share a report key — {MANUAL_REVIEW}"
 
 
-def regular_plans(root: Path, tree: str) -> dict[str, str]:
-    """Plan text from regular blobs at the tree, with the same record kinds as attest."""
+def regular_plans(root: Path, tree: str, *, fork: str | None = None,
+                  own_rel: str | None = None) -> dict[str, str]:
+    """Regular active and Spec Kit plans, changed archives, and the selected plan.
+
+    With no resolvable fork, keep every archive so uncertainty cannot relax the gate.
+    Compare committed entries at the same path so new, moved and mode-changed archives
+    count, and a failed git read cannot look like an empty diff.
+    """
     import check_review
 
+    if fork is None:
+        try:
+            fork = check_review.merge_base(root, tree)
+        except check_review.GitReadError:
+            fork = None
+    inherited = {entry for entry in tree_entries(root, fork, check_review.PLANS_ACTIVE)
+                 if check_review.record_kind(entry[2]) == "plan-archive"} if fork else set()
     entries = [entry for home in (check_review.PLANS_ACTIVE, check_review.SPECS_DIR)
                for entry in tree_entries(root, tree, home)
                if entry[0] in REGULAR_MODES and not Path(entry[2]).name.startswith(check_review.DESIGN_DOC_PREFIX)
-               and check_review.record_kind(entry[2]) in (*check_review.PLAN_KINDS, "plan-archive")]
+               and check_review.record_kind(entry[2]) in (*check_review.PLAN_KINDS, "plan-archive")
+               and (entry not in inherited or entry[2] == own_rel)]
     texts = blobs(root, [sha for _, sha, _ in entries], strict=True)
     if any(sha not in texts for _, sha, _ in entries):
         raise GitFailed(f"the plan blobs at {tree}")

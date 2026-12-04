@@ -1306,7 +1306,7 @@ def work_plan_scope(root: Path, work: str, head: str) -> tuple[str, str, list[st
     if state != "ok":
         return state, rel, []
     try:
-        plans = ui_evidence.regular_plans(root, head)
+        plans = ui_evidence.regular_plans(root, head, own_rel=rel)
         if rel not in plans:
             return "unreadable", rel, []
         shared = ui_evidence.shared_plan_keys(rel, plans)
@@ -2283,7 +2283,7 @@ def usability_problems(root: Path, rel: str, head: str, snapshot, plan_text: str
         if not pairs:
             return [], {}
         try:
-            plans = ui_evidence.regular_plans(root, head)
+            plans = ui_evidence.regular_plans(root, head, fork=fork, own_rel=rel)
         except ui_evidence.GitFailed:
             plans = {}  # no foreign line can confer a pass without a complete listing
         elsewhere = ui_evidence.foreign_pairs(root, head, dirs, fresh_against, void, entries,
@@ -2293,18 +2293,22 @@ def usability_problems(root: Path, rel: str, head: str, snapshot, plan_text: str
                                                elsewhere=elsewhere)
         if problems and rel in plans and ui_evidence.shared_plan_keys(rel, plans):
             problems.insert(0, ui_evidence.SHARED_REPORT_KEY)
-        # A foreign line lifts the old screen refusal. Any plan at head could have
-        # lent its AC lines to that report, even a plan without judged screenshots.
+        # All riding reports can supply AC claims, including those outside the
+        # deciding UI round. A plan without judged screenshots can also share an AC.
         other_acs = {}
-        if elsewhere and any(ui_evidence.foreign_named(text, pairs, elsewhere) for text in texts):
+        if elsewhere and any(ui_evidence.foreign_named(text, pairs, elsewhere)
+                             for text in [*texts, *(text for _, text in riding)]):
             for other, raw in plans.items():
                 if other == rel:
                     continue
                 spec = ""
                 if record_kind(other) == "spec-plan":
                     path = other.rsplit("/", 1)[0] + "/spec.md"
-                    entries_at_spec = ui_evidence.tree_entries(root, head, path)
+                    entries_at_spec = ui_evidence.tree_entries(root, head, path, recursive=False)
                     if entries_at_spec:
+                        if (len(entries_at_spec) != 1 or entries_at_spec[0][0] not in ui_evidence.REGULAR_MODES
+                                or entries_at_spec[0][2] != path):
+                            raise ui_evidence.GitFailed(f"{path} at {head} is not a regular file")
                         spec = _show(root, head, path)
                         if spec is None:
                             raise ui_evidence.GitFailed(f"{path} at {head}")
