@@ -108,6 +108,15 @@ def test_a_project_lane_script_lane_not_in_config_refuses(render, tmp_path):
     assert r.returncode == 3 and "lane rule refused" in r.stderr and "custom" in r.stderr
 
 
+def test_start_respects_held_lanes_override(render, tmp_path, monkeypatch):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    _fake_command(out, "exit 0\n")
+    dispatch = _load_dispatch(out)
+    _fake_lane(out, "custom: held by pid 123 — an ambient lock")
+    monkeypatch.setattr(dispatch, "held_lanes", lambda _: set())
+    assert dispatch.start(out, issue=8, phase="plan", tier=2, branch="b8", title=None, dry_run=True) == 0
+
 
 def test_lane_policy_module_docstring_names_remote_holds():
     doc = ast.get_docstring(ast.parse((PROC / "dispatch.py").read_text()))

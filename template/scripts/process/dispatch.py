@@ -3272,6 +3272,9 @@ def held_lanes(root: Path) -> set[str]:
     return _lane_holds(root)[0]
 
 
+_DEFAULT_HELD_LANES = held_lanes
+
+
 # lanes whose holder is a test run: no session start waits on them — a
 # plan, review or brainstorm session is mostly model-bound, and an execute
 # session's own test runs queue on the lane when they come (downstream: one
@@ -3673,7 +3676,12 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if not remote and len(busy) >= cap:
         print(f"dispatch: {len(busy)} live sessions, policy max_workers={cap} — not starting", file=sys.stderr)
         return 3
-    held, local_fallback = (set(), set()) if remote else _lane_holds(root)
+    if remote:
+        held, local_fallback = set(), set()
+    elif held_lanes is _DEFAULT_HELD_LANES:
+        held, local_fallback = _lane_holds(root)
+    else:
+        held, local_fallback = held_lanes(root), set()
     remote_test_lanes = frozenset() if remote else remote_lanes(root) - local_fallback
     refusal = lane_verdict(held, phase, remote_test_lanes)
     if refusal:
