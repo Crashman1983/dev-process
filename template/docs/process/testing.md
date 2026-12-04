@@ -369,8 +369,10 @@ code. A project supplies data; the template owns the sequence:
   goes remote — a suite whose heavy commands do not run through it stays
   here. `lane.py doctor --lane <name>` checks the host read-only and caches
   its fingerprint: **run it after every (re-)provisioning** — that is what
-  retires certificates of the old tools. `PROCESS_LANE_HERE=1` runs a remote
-  lane here (keyed as local).
+  retires certificates of the old tools. Set `PROCESS_LANE_HERE` to `1`,
+  `true`, or `yes` to run a remote lane here (keyed as local). Other
+  non-empty values, including `0`, make `lane.py run` exit 2. Unset the
+  variable to use the configured routing.
 - **Every test run on a remote lane.** In project recipes for full targets,
   E2E targets or single tests, use
   `lane.py run --lane <remote> [--out out/<x>] [--timeout S] -- <cmd>`.
@@ -396,6 +398,10 @@ code. A project supplies data; the template owns the sequence:
   maps the lane's exit 75 to 2 or the runner kills the gate after the line
   was written. The runner exits 75 when an abort is the only blocking
   result. A failed blocking gate still takes precedence.
+  The runner exports `PROCESS_SUITE_DEADLINE` five seconds before its
+  600-second kill time, preserving any earlier inherited deadline.
+  The remote lane's queue and run use that deadline to give up in time
+  to write the marker.
 
 - **Remote lanes after v2.118** (#497) — what a routed suite can rely on:
   - **Route stages, not the suite.** Put `lane.py run --lane <remote>` into
