@@ -91,6 +91,21 @@ def test_handoff_dedupe_ignores_a_train_drop(review_session, monkeypatch):
     assert hold and hold["note"] == "Codex block attested (review.md)"
 
 
+def test_handoff_dedupes_a_session_blocked_followed_by_a_train_drop(review_session, monkeypatch):
+    out, dispatch, _tower, rec = review_session
+    import _dispatch_codex as codex
+
+    _report(out, rec["branch"], rec["issue"], "blocked", note="Codex block attested (review.md)")
+    _train_drop(out, rec)
+    before = dispatch._report.read_reports(out)
+    monkeypatch.setattr(codex, "handoff", lambda *args, **kwargs: {
+        "state": "attested", "verdict": "block", "report": "review.md", "pushed": True,
+    })
+
+    assert dispatch.handoff(out, rec["branch"], suppress_duplicate_block=True) == 0
+    assert dispatch._report.read_reports(out) == before
+
+
 @pytest.mark.parametrize("with_train_drop", [False, True])
 def test_a_genuine_session_blocked_still_suppresses_a_duplicate(review_session, with_train_drop):
     out, dispatch, tower, rec = review_session

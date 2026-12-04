@@ -34,13 +34,17 @@ def _run_until_failed_hold_check(train, out):
         _run_in_process(train, out, push=True, suite=suite, retry=suite)
 
 
+def _blocked_reports(train, out):
+    return [row for row in _states_of(train, out) if row[1] == "blocked"]
+
+
 def test_a_failed_hold_check_still_reports_the_offender(train_with_failed_hold_check):
     train, out, _origin = train_with_failed_hold_check
 
     _run_until_failed_hold_check(train, out)
 
     stamp = _phases(out)[-1]["stamp"]
-    blocked = [row for row in _states_of(train, out) if row[1] == "blocked"]
+    blocked = _blocked_reports(train, out)
     assert blocked == [("alpha", "blocked", f"dropped from train {stamp}: red with it aboard")]
 
 
@@ -53,3 +57,34 @@ def test_a_failed_hold_check_pushes_nothing(train_with_failed_hold_check):
 
     assert _git(origin, "rev-parse", "refs/heads/main").stdout == origin_before
     assert _git(out, "rev-parse", "refs/heads/main").stdout == local_before
+
+
+def test_a_failed_hold_check_reports_no_conflicted_passenger(train_with_failed_hold_check):
+    train, out, _origin = train_with_failed_hold_check
+    _branch(out, "gamma", {"src/b.py": "conflicts with beta\n"})
+
+    _run_until_failed_hold_check(train, out)
+
+    stamp = _phases(out)[-1]["stamp"]
+    log = (out / f".git/process-train/{stamp}.log").read_text(encoding="utf-8")
+    assert "conflict: gamma dropped" in log
+    blocked = _blocked_reports(train, out)
+    assert blocked == [("alpha", "blocked", f"dropped from train {stamp}: red with it aboard")]
+
+
+def test_an_environment_red_hold_check_reports_the_offender_once(train_with_failed_hold_check, monkeypatch):
+    train, out, _origin = train_with_failed_hold_check
+
+    def fail_hold_check(root, seen):
+        raise train.EnvironmentRed("hold check failed")
+
+    monkeypatch.setattr(train._tower, "held_since", fail_hold_check)
+
+    suite = "test ! -e src/BROKEN"
+    assert _run_in_process(train, out, push=True, suite=suite, retry=suite) == 1
+
+    phase = _phases(out)[-1]
+    assert phase["result"] == "environment"
+    stamp = phase["stamp"]
+    blocked = _blocked_reports(train, out)
+    assert blocked == [("alpha", "blocked", f"dropped from train {stamp}: red with it aboard")]
