@@ -20,21 +20,21 @@ English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 
 *Remote-Lanes (#511, #513)*
 
-- [empfohlen] **Eine gehaltene Remote-Lane blockiert keine Session-Starts mehr.** Host-Setup, Vorprüfungen und Befehle erhalten die Halte- und Slot-Identität, und verschachtelte Rezepte derselben Lane nutzen den Halt mit.
+- [recommended] **Eine gehaltene Remote-Lane blockiert keine Session-Starts mehr.** Host-Setup, Vorprüfungen und Befehle erhalten die Halte- und Slot-Identität, und verschachtelte Rezepte derselben Lane nutzen den Halt mit.
 - [optional] **`lane.py run --timeout SEKUNDEN`** setzt ein Budget, das auf dem Host beginnt. Das bestehende `run_timeout` behält seine Grenze beim Aufrufer.
-- [empfohlen] Belegte Hosts und gescheiterte Pushes nennen einen Ausweg. `doctor` meldet Kapazität und Fehler im Fingerprint-Cache. Ein Lauf, dessen Fingerprint sich nicht speichern lässt, endet mit 75, bevor er Artefakte veröffentlicht, und ein gescheitertes Veröffentlichen stellt den vorigen Fingerprint wieder her.
+- [recommended] Belegte Hosts und gescheiterte Pushes nennen einen Ausweg. `doctor` meldet Kapazität und Fehler im Fingerprint-Cache. Ein Lauf, dessen Fingerprint sich nicht speichern lässt, endet mit 75, bevor er Artefakte veröffentlicht, und ein gescheitertes Veröffentlichen stellt den vorigen Fingerprint wieder her.
 
 *Review-Korrekturen für zwei Arbeiten auf einem Branch (#510)*
 
-- [empfohlen] **Ein Review-Bundle nimmt `--work <id>`** und fragt nur die Kriterien und Screenshot-Belege dieses Plans ab, wenn seine Berichtsschlüssel eindeutig sind. Überwachte Codex- und Antigravity-Reviews reichen die Arbeit weiter. Bundles mit geteilten Berichtsschlüsseln bleiben zusammen und nennen den manuellen Weg.
-- [empfohlen] **Attest löst einen ausdrücklichen Slug auf seinen eigenen Plan auf**, auch auf einen archivierten Plan neben einem aktiven zum selben Issue.
-- [empfohlen] **Ein älterer Bericht leiht keine Belege mehr, die er nicht mehr trägt.** Ein gemischter Bericht darf ein SCREEN- oder DELTA-Paar eines anderen Plans nur nennen, wenn es exakt und frisch ist. Ein begleitender Bericht liefert AC-Zeilen nur, solange seine Screens am geprüften Head noch beurteilt sind.
+- [recommended] **Ein Review-Bundle nimmt `--work <id>`** und fragt nur die Kriterien und Screenshot-Belege dieses Plans ab, wenn seine Berichtsschlüssel eindeutig sind. Überwachte Codex- und Antigravity-Reviews reichen die Arbeit weiter. Bundles mit geteilten Berichtsschlüsseln bleiben zusammen und nennen den manuellen Weg.
+- [recommended] **Attest löst einen ausdrücklichen Slug auf seinen eigenen Plan auf**, auch auf einen archivierten Plan neben einem aktiven zum selben Issue.
+- [recommended] **Ein älterer Bericht leiht keine Belege mehr, die er nicht mehr trägt.** Ein gemischter Bericht darf ein SCREEN- oder DELTA-Paar eines anderen Plans nur nennen, wenn es exakt und frisch ist. Ein begleitender Bericht liefert AC-Zeilen nur, solange seine Screens am geprüften Head noch beurteilt sind.
 
 *Gate-Abbrüche (downstream #3204)*
 
-- [empfohlen] **Gibt eine Lane in einem Gate auf, gilt das Gate als abgebrochen, nicht als rot** (`gate_runner.py`, `train.py`). Jedes Gate bekommt eine eigene Abbruch-Markierung; eine `lane-busy`-Zeile übersteht Wrapper, die Exit 75 auf 2 umbiegen, und zählt auch dann, wenn der Runner das Gate nach dieser Zeile beendet. Der Runner endet mit 75, wenn ein Abbruch der einzige Grund für ein nicht grünes Ergebnis ist, und der Train hält sofort mit `suite-aborted` an, ohne einen Passagier zu belasten (anders als ein Gate-Abbruch wird ein Suite-Abbruch erst wiederholt). Ein verschachtelter Lauf reicht seine gezählten `lane-busy`-Zeilen an die Markierung des Gates weiter.
-- [empfohlen] Jedes Gate erhält `PROCESS_SUITE_DEADLINE` fünf Sekunden vor der 600-Sekunden-Grenze des Runners, sodass ein Warten auf eine lokale oder entfernte Lane mit der Abbruch-Markierung endet, bevor das Gate beendet wird. Eine `lane-busy`-Zeile, die das temporäre Lane-Verzeichnis eines Tests nennt, zählt nicht.
-- [empfohlen] **`PROCESS_LANE_HERE` zählt nur bei `1`, `true` oder `yes`.** Jeder andere nicht leere Wert, auch `0`, stoppt `lane.py run` mit Exit 2, und ein Zertifikat unter diesem Wert bescheinigt nichts.
+- [recommended] **Gibt eine Lane in einem Gate auf, gilt das Gate als abgebrochen, nicht als rot** (`gate_runner.py`, `train.py`). Jedes Gate bekommt eine eigene Abbruch-Markierung; eine `lane-busy`-Zeile übersteht Wrapper, die Exit 75 auf 2 umbiegen, und zählt auch dann, wenn der Runner das Gate nach dieser Zeile beendet. Der Runner endet mit 75, wenn ein Abbruch der einzige Grund für ein nicht grünes Ergebnis ist, und der Train hält sofort mit `suite-aborted` an, ohne einen Passagier zu belasten (anders als ein Gate-Abbruch wird ein Suite-Abbruch erst wiederholt). Ein verschachtelter Lauf reicht seine gezählten `lane-busy`-Zeilen an die Markierung des Gates weiter.
+- [recommended] Jedes Gate erhält `PROCESS_SUITE_DEADLINE` fünf Sekunden vor der 600-Sekunden-Grenze des Runners, sodass ein Warten auf eine lokale oder entfernte Lane mit der Abbruch-Markierung endet, bevor das Gate beendet wird. Eine `lane-busy`-Zeile, die das temporäre Lane-Verzeichnis eines Tests nennt, zählt nicht.
+- [recommended] **`PROCESS_LANE_HERE` zählt nur bei `1`, `true` oder `yes`.** Jeder andere nicht leere Wert, auch `0`, stoppt `lane.py run` mit Exit 2, und ein Zertifikat unter diesem Wert bescheinigt nichts.
 
 **Wirkung.** **Remote-Lanes:** Session-Starts warten nicht mehr auf eine gehaltene Lane. **Reviews:** Zwei Arbeiten auf einem Branch bekommen getrennte Bundles und keine geliehenen Belege. **Gate-Abbrüche:** Eine belegte Lane in einem Gate wirft keinen guten Passagier mehr hinaus.
 
