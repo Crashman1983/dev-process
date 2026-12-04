@@ -406,15 +406,18 @@ def lane_profile(spec: dict) -> str:
 
 def lane_suffix(root: Path) -> str | None:
     """The evidence part a remote test lane adds (A1): "" with no host lane or with
-    `PROCESS_LANE_HERE` set; else `\nlanes=` and the sorted `<lane>@<host>:<fp>` read
+    `PROCESS_LANE_HERE` set to 1/true/yes (None for any other non-empty value); else `\nlanes=` and the sorted `<lane>@<host>:<fp>` read
     from the lane's cache (`<common>/process-lanes/remote/<lane>.json`), valid only when
     its host, remote root and profile match the configuration. None when any is missing
     or stale: the host is unknown, and unknown evidence certifies nothing."""
     lanes = _remote_lanes(root)
     if lanes is None:
         return None
-    if not lanes or os.environ.get("PROCESS_LANE_HERE"):
+    if not lanes:
         return ""
+    here = os.environ.get("PROCESS_LANE_HERE")
+    if here:  # G3: only an explicit truthy value means "ran here"; anything else is unknown
+        return "" if here in ("1", "true", "yes") else None
     common = _common(root)
     if common is None:
         return None
