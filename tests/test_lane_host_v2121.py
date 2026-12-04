@@ -366,7 +366,7 @@ def test_artifact_validation_precedes_fingerprint_publication(tmp_path, monkeypa
 
 @pytest.mark.parametrize("as_indented", [False, True])
 @pytest.mark.parametrize("mode,exit_code", [("overlap", 0), ("same-resource", 1), ("sequential", 1)])
-def test_migration_capacity_probe_reads_only_holder_records(as_indented, mode, exit_code, monkeypatch):
+def test_migration_capacity_probe_reads_only_holder_records(as_indented, mode, exit_code, monkeypatch, tmp_path):
     plan = (PROC.parents[2] / "docs/analysis/2026-12-04-v2.121-remote.md").read_text()
     recipe = plan.split("2. **Several holders (R-a).**", 1)[1].split("```sh", 1)[1].split("```", 1)[0]
     monkeypatch.setenv("PROBE_MODE", mode)
@@ -401,8 +401,11 @@ def test_migration_capacity_probe_reads_only_holder_records(as_indented, mode, e
     lane=full
     """
     script = fake_lane + (recipe if as_indented else textwrap.dedent(recipe))
-    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
-    assert r.returncode == exit_code, r.stderr
+    trace = tmp_path / "xtrace"
+    # the trace goes to its own fd: stderr stays the recipe's (#515 — a CI-only exit 1 said nothing)
+    traced = f'exec 9>"{trace}"\nBASH_XTRACEFD=9\nset -x\n' + script
+    r = subprocess.run(["bash", "-c", traced], capture_output=True, text=True, timeout=10)
+    assert r.returncode == exit_code, (r.stderr, trace.read_text()[-4000:] if trace.exists() else "")
     assert r.stderr == ""
 
 
