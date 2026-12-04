@@ -611,3 +611,32 @@ def test_ui_fixture_manifest_is_a_note_but_other_json_is_not(render, tmp_path):
         sys.path.remove(str(out / "scripts/process"))
         for m in ("pre_push", "quiet", "certificate"):
             sys.modules.pop(m, None)
+
+
+def test_a_shadow_key_keeps_the_push_stamp(project, tmp_path):
+    out, bare, git = project
+    git("rm", "-q", "--cached", CFG)
+    (out / ".git/info/exclude").write_text(CFG + "\n")
+    git("commit", "-qm", "ignore local test config")
+    assert _push(git, "origin", "feature").returncode == 0
+    before = _stamps(out, git)
+    assert any(line.startswith(f"sha {_head(git)} branch ") for line in before)
+    (tmp_path / "probe").unlink(missing_ok=True)
+    _write(out, CFG, json.dumps(_cfg(out, select_shadow={"select_stacks": ["app"], "full_paths": []})))
+    r = _push(git, "origin", "feature:refs/heads/copy")
+    assert r.returncode == 0 and _remote(bare, "copy") == _head(git), r.stderr
+    assert _probe(tmp_path) == []
+    assert _stamps(out, git) == before
+
+
+def test_a_committed_opt_in_is_an_ordinary_config_change(project, tmp_path):
+    out, _, git = project
+    _stamped(out, git, tmp_path)
+    before = _stamps(out, git)
+    data = _cfg(out, select_shadow={"select_stacks": ["app"], "full_paths": []})
+    head = _commit(out, git, {CFG: json.dumps(data)}, "opt into shadow")
+    r = _push(git, "origin", "feature")
+    assert r.returncode == 0 and "t app_tests" in _probe(tmp_path), r.stderr
+    old_sha = next(row for row in before if row.startswith("sha "))
+    _, _, klass, scope, proved = old_sha.split()
+    assert f"sha {head} {klass} {scope} {proved}" in _stamps(out, git)
