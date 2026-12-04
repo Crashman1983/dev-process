@@ -993,3 +993,25 @@ def test_a_plan_that_reads_two_ways_is_hard(render, tmp_path):
         _plan(out, GOOD + "\n" + tail)
         r = _run(out)
         assert r.returncode == 1 and f"2026-10-21-7-editor.md: {needle}" in r.stdout, r.stdout
+
+
+def test_moved_to_issue_passes_the_gate(render, tmp_path):
+    out = _repo(render(tmp_path, {"project_name": "demo"}))
+    _plan(out, GOOD + "\n- AC-7: moved to #12\n")
+    result = _run(out, merge=True)
+    assert result.returncode == 0, result.stdout
+
+
+def test_zero_shall_finding_prints_ac_forms(render, tmp_path):
+    out = _repo(render(tmp_path, {"project_name": "demo"}))
+    _plan(out, GOOD + "\n- AC-7: moved to #12.\n")
+    result = _run(out, merge=True)
+    assert result.returncode == 1 and "0 × `shall`" in result.stdout, result.stdout
+    assert "accepted AC forms" in result.stdout and "DoD-deviation: open AC-<id>" in result.stdout
+
+
+def test_transitions_cell_does_not_take_moved(render, tmp_path):
+    out = _repo(render(tmp_path, {"project_name": "demo"}))
+    _plan(out, GOOD + TABLE.replace("`tests/test_order.py::test_submit_starts_review`", "moved to #12") + INV)
+    result = _run(out, merge=True)
+    assert result.returncode == 1 and "transitions row names no test" in result.stdout, result.stdout

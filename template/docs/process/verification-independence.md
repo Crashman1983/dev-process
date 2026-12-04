@@ -77,6 +77,10 @@ An older mixed report may include a fresh, exact SCREEN or DELTA reference to
 another plan with separate report keys. Only the selected plan's lines cover
 its judged screenshots. A shared acceptance-criterion id or a re-rendered
 foreign screen calls for a fresh report.
+The ambiguity check compares criteria of the plans whose screens the report
+names and the plans the reviewed range touches or claims by issue, including
+claimed archives.
+
 
 A code-review bundle is refused before its gate preflight when the branch does
 not merge cleanly into the integration ref (`check_review.integration_conflict`,

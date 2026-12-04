@@ -3250,3 +3250,67 @@ def test_attest_work_beta_judges_beta_screens(repo):
     _fix(repo, ".process-work/reviews/beta/after-beta-375-light.png", "beta screen")
     r = _attest(repo, "--with", _ui_report(repo, _ui_block(widget_blob)), work="beta")
     assert r.returncode != 0 and "usability verdict" in r.stderr and "2026-10-15-beta.md" in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("move", ["moved to #12", "moved: org/repo#12 — owner approved", "moved to #12 - deferred"])
+def test_moved_criterion_is_struck(ev_mod, move):
+    mod, _ = ev_mod
+    assert mod.struck_criteria(f"- AC-7: {move}\n", "") == {"7"}
+    assert not mod.required_criteria(f"- AC-7: {move}\n", "")
+
+
+@pytest.mark.parametrize("move", ["moved to #12 later", "moved to #12/AC-7", "moved to #12.", "moved to #", "Moved to #12"])
+def test_moved_near_misses_stay_required(ev_mod, move):
+    mod, _ = ev_mod
+    assert mod.required_criteria(f"- AC-7: {move}\n", "") == {"7"}
+
+
+def test_moved_criterion_report_confirmation(repo):
+    _passed(repo, plan=PLAN2 + "- AC-3: moved to #12\n", extra="- AC-3: moved: #12\n")
+
+
+def test_ac_ambiguity_ignores_unrelated_plan(ui_project):  # noqa: F811
+    from test_ui_evidence import _commit
+
+    _git(ui_project, "checkout", "-q", "main")
+    _commit(ui_project, "docs: unrelated plan", **{
+        ".process-work/plans/2026-01-01-other.md": "tier: 2\nissue: #99\nAC-1: Other work.\n"})
+    _git(ui_project, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(ui_project, "checkout", "-q", "-B", "feature", "main")
+    work, report = _mixed_ui_report(ui_project, "distinct")
+    result = _attest(ui_project, "--with", report, work=work)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("home", ["plans", "plans/archive"])
+def test_ac_ambiguity_counts_claimed_plan_and_archive(ui_project, home):  # noqa: F811
+    from test_ui_evidence import _commit
+
+    _git(ui_project, "checkout", "-q", "main")
+    rel = f".process-work/{home}/2026-01-01-other.md"
+    _commit(ui_project, "docs: historical plan", **{rel: "tier: 2\nissue: #99\nAC-1: Other work.\n"})
+    _git(ui_project, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(ui_project, "checkout", "-q", "-B", "feature", "main")
+    work, report = _mixed_ui_report(ui_project, "distinct")
+    _git(ui_project, "commit", "-q", "--allow-empty", "-m", "docs: follow up (#99)")
+    result = _attest(ui_project, "--with", report, work=work)
+    assert result.returncode == 1 and rel in result.stderr and "cannot be told apart" in result.stderr, result.stderr
+
+
+def test_ac_ambiguity_range_unreadable_refuses(ui_project, ev_mod, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+
+    import check_review
+
+    mod, _ = ev_mod
+    _, report = _mixed_ui_report(ui_project, "distinct")
+    rel = ".process-work/plans/2026-12-01-alpha.md"
+
+    def unreadable(*args, **kwargs):
+        raise check_review.GitReadError("comparison claims unavailable")
+
+    monkeypatch.setattr(check_review, "issue_refs_in_range", unreadable)
+    problems, _ = mod.usability_problems(ui_project, rel, "HEAD", SimpleNamespace(T0="HEAD"),
+                                         (ui_project / rel).read_text(),
+                                         [(report, (ui_project / report).read_text())])
+    assert any("comparison claims unavailable" in p and "unknown is no pass" in p for p in problems), problems

@@ -1389,7 +1389,7 @@ SHARED_REPORT_KEY = f"several plans share a report key — {MANUAL_REVIEW}"
 
 
 def regular_plans(root: Path, tree: str, *, fork: str | None = None,
-                  own_rel: str | None = None) -> dict[str, str]:
+                  own_rel: str | None = None, archives: str = "changed") -> dict[str, str]:
     """Regular active and Spec Kit plans, changed archives, and the selected plan.
 
     With no resolvable fork, keep every archive so uncertainty cannot relax the gate.
@@ -1398,13 +1398,13 @@ def regular_plans(root: Path, tree: str, *, fork: str | None = None,
     """
     import check_review
 
-    if fork is None:
+    if fork is None and archives != "all":
         try:
             fork = check_review.merge_base(root, tree)
         except check_review.GitReadError:
             fork = None
     inherited = {entry for entry in tree_entries(root, fork, check_review.PLANS_ACTIVE)
-                 if check_review.record_kind(entry[2]) == "plan-archive"} if fork else set()
+                 if check_review.record_kind(entry[2]) == "plan-archive"} if fork and archives != "all" else set()
     entries = [entry for home in (check_review.PLANS_ACTIVE, check_review.SPECS_DIR)
                for entry in tree_entries(root, tree, home)
                if entry[0] in REGULAR_MODES and not Path(entry[2]).name.startswith(check_review.DESIGN_DOC_PREFIX)
@@ -1414,6 +1414,24 @@ def regular_plans(root: Path, tree: str, *, fork: str | None = None,
     if any(sha not in texts for _, sha, _ in entries):
         raise GitFailed(f"the plan blobs at {tree}")
     return {rel: texts[sha].decode("utf-8", "replace") for _, sha, rel in entries}
+
+
+def plans_naming(plans: dict[str, str], dirs: set[str]) -> set[str]:
+    return {rel for rel in plans if any(f"{EVIDENCE_DIR}/{slug}" in dirs for slug in plan_slugs(rel))}
+
+
+def plans_in_range(root: Path, fork: str, head: str) -> dict[str, str]:
+    """Plans the reviewed range touches or whose issues its commits claim."""
+    import check_review
+
+    touched = check_review.paths_in_flight(root, head, base=fork, strict=True, no_renames=True)
+    claimed = check_review.issue_refs_in_range(root, head, base=fork, strict=True)
+    if touched is None or claimed is None:
+        raise GitFailed(f"the paths or issue claims of {fork}..{head}")
+    specs = {"/".join(p.split("/")[:2]) for p in touched if p.startswith("specs/") and p.count("/") >= 2}
+    return {rel: text for rel, text in regular_plans(root, head, archives="all").items()
+            if rel in touched or rel.rpartition("/")[0] in specs
+            or claimed & check_review._plan_issue_numbers(_readable(text))}
 
 
 def shared_plan_keys(rel: str, plans: dict[str, str]) -> list[str]:

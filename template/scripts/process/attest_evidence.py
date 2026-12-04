@@ -1365,20 +1365,23 @@ def _planned_model(root: Path, issues: set[int]) -> tuple[str | None, bool]:
 
 
 # a criterion struck on purpose, with its reason (#234): `AC-3: struck — <reason>`
-# or `dropped`; listed, boxed or bold like a criterion line; a bare strike-through
+# or `dropped`. A terminal `moved to #N` or `moved: #N` names the follow-up issue.
+# Listed, boxed or bold like a criterion line; a bare strike-through
 # (`~~AC-3~~`) names no reason and strikes nothing. The mark is lower case and a
 # hyphen separates only with spaces around it: `AC-3: Dropped: When the socket
 # drops …` and `AC-3: Dropped-connection retry` are criteria (plan review, refute)
 _STRUCK_MARK = r"(?:struck|dropped)(?:[ \t]*[—–:]|[ \t]+--?[ \t])"
+_MOVED = (r"moved(?:[ \t]+to[ \t]+|[ \t]*:[ \t]*)(?:[\w.-]+/[\w.-]+)?#\d+(?![\w/])"
+          r"(?:[ \t]*(?:—|–|--?)[ \t]+[^\s][^\n]*?)?[ \t]*$")
 STRUCK_LINE = re.compile(
     r"^[ \t]*(?:[-*+][ \t]+)?(?:\[[ xX]\][ \t]+)?(?:\*\*)?" + _AC
-    + r"(?:\*\*)?[ \t]*:(?:\*\*)?[ \t]*" + _STRUCK_MARK + r"[ \t]*"
-    + PLACEHOLDER + r"\S*\w",
+    + r"(?:\*\*)?[ \t]*:(?:\*\*)?[ \t]*(?:" + _STRUCK_MARK + r"[ \t]*"
+    + PLACEHOLDER + r"\S*\w|" + _MOVED + ")",
     re.MULTILINE)
 # a test a line names: a file with its extension, then `::` (prose like `std::vector` is none)
 _NAMES_A_TEST = re.compile(r"[\w./-]+\.\w+::\w")
 # the report's confirmation of a strike: the same mark, the reason optional
-_STRUCK_CONFIRMED = re.compile(r"(?:struck|dropped)(?:[ \t]*[—–:]|[ \t]+--?[ \t]|[ \t]*$)")
+_STRUCK_CONFIRMED = re.compile(r"(?:struck|dropped)(?:[ \t]*[—–:]|[ \t]+--?[ \t]|[ \t]*$)|" + _MOVED)
 
 
 def struck(text: str) -> set[str]:
@@ -2302,9 +2305,12 @@ def usability_problems(root: Path, rel: str, head: str, snapshot, plan_text: str
         # All riding reports can supply AC claims, including those outside the
         # deciding UI round. A plan without judged screenshots can also share an AC.
         other_acs = {}
-        if elsewhere and any(ui_evidence.foreign_named(text, pairs, elsewhere)
-                             for text in [*texts, *(text for _, text in riding)]):
-            for other, raw in plans.items():
+        named = set().union(*(ui_evidence.foreign_named(text, pairs, elsewhere)
+                              for text in [*texts, *(text for _, text in riding)])) if elsewhere else set()
+        if named:
+            candidates = {p: plans[p] for p in ui_evidence.plans_naming(plans, named)}
+            candidates.update(ui_evidence.plans_in_range(root, fork, head))
+            for other, raw in candidates.items():
                 if other == rel:
                     continue
                 spec = ""
