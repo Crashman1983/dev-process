@@ -366,8 +366,10 @@ HELD_PARENT = (
 
 def tip_contains(root: Path, tip: str, parent_tip: str) -> bool | None:
     """Whether tip contains parent_tip, with a third answer for an unreadable range."""
+    if not tip or not parent_tip or tip.startswith("-") or parent_tip.startswith("-"):
+        return None
     try:
-        result = _git(root, "merge-base", "--is-ancestor", parent_tip, tip)
+        result = _git(root, "merge-base", "--is-ancestor", "--", parent_tip, tip)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return {0: True, 1: False}.get(result.returncode)
@@ -454,14 +456,17 @@ def _fresh_pass(root: Path, base_sha: str, tip: str) -> Freshness | str:
 
 def _pinned_invalid(root: Path, base_sha: str, tip: str, records: list[dict]) -> dict[int, str]:
     """Validate full rounds carried by tip against boarding's pinned base."""
+    if not base_sha or not tip or base_sha.startswith("-") or tip.startswith("-"):
+        raise _review.GitReadError("invalid boarding revision")
+
     def read(*args: str) -> str:
         result = _git(root, *args)
         if result.returncode:
             raise _review.GitReadError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
         return result.stdout.strip()
 
-    resolved = read("rev-parse", "--verify", f"{tip}^{{commit}}")
-    in_range = set(read("rev-list", resolved, "--not", base_sha).split())
+    resolved = read("rev-parse", "--verify", "--end-of-options", f"{tip}^{{commit}}")
+    in_range = set(read("rev-list", resolved, "--not", base_sha, "--").split())
     forks: dict[str, str] = {}
     invalid = {}
     for record in records:
@@ -469,7 +474,10 @@ def _pinned_invalid(root: Path, base_sha: str, tip: str, records: list[dict]) ->
         if not base or head not in in_range:
             continue
         if head not in forks:
-            forks[head] = read("merge-base", base_sha, head)
+            bases = read("merge-base", "--all", "--", base_sha, head).split()
+            if len(bases) != 1:
+                raise _review.GitReadError(f"expected one fork point for {head[:12]} from {base_sha[:12]}")
+            forks[head] = bases[0]
         if base != forks[head]:
             invalid[id(record)] = f"base {base[:12]} is not the fork point {forks[head][:12]}"
     return invalid
@@ -504,16 +512,13 @@ def _standing_blocks(root: Path, base_sha: str, tip: str, fr: Freshness) -> list
                         if r["verdict"] == "block"}
         if not blocked_keys:
             return []
-        # A base pass can only change a standing verdict for a work with a block.
-        # Passes of unrelated merged work need no repeat of the hook's validation.
-        base_passes = [r for r in compared.at_base
-                       if r["verdict"] == "pass" and _review._verdict_key(r["work"]) in blocked_keys]
-        verdicts = at_tip + _review._history_blocks(compared._replace(at_base=base_passes), root, tip)
-        standing = _review._blocks([
-            (loc, r) for loc, r in verdicts
-            if r["verdict"] == "block"
-            or (_review._verdict_key(r["work"]) in blocked_keys and id(r) not in bad and not fr.plan_review(r))
-        ], canonical=True)
+        # Use the pinned validation for base passes. The history helper's
+        # pass validation would consult integration refs again.
+        history_blocks = _review._history_blocks(compared._replace(at_base=[]), root, tip)
+        base_passes = [("base", r) for r in compared.at_base
+                       if r["verdict"] == "pass" and _review._verdict_key(r["work"]) in blocked_keys
+                       and id(r) not in bad]
+        standing = _review._blocks(at_tip + history_blocks + base_passes, canonical=True)
         if not standing:
             return []
         in_flight = _review.paths_in_flight(root, tip, base=base_sha, strict=True)
@@ -606,7 +611,8 @@ def _snapshot(root: Path, base: str, local: str | None = None) -> Snapshot:
     never swapped (its tip feeds the archive and the base's passes)."""
     refs = _listed_refs(root, "refs/heads/", "refs/remotes/")
     seen = {name.removeprefix("refs/heads/"): sha for name, sha in refs.items() if name.startswith("refs/heads/")}
-    origin = {name.removeprefix(ORIGIN_REFS): sha for name, sha in refs.items() if name.startswith(ORIGIN_REFS)}
+    origin = {name.removeprefix(ORIGIN_REFS): sha for name, sha in refs.items()
+              if name.startswith(ORIGIN_REFS) and name != f"{ORIGIN_REFS}HEAD"}
     base_sha = (refs.get(f"refs/heads/{base}") or refs.get(f"refs/remotes/{base}")
                 or _out(root, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}") or base)
     tips = dict(seen)
@@ -1126,12 +1132,12 @@ def _covers(root: Path, passes: list[dict], ids: set[str], tier: int, tip: str,
     if fresh is not None:
         deciding = [r for r in deciding if fresh(r)]
     reviewed = _review._reviewed_heads(deciding, tier, _review._known_work(root, ref=tip))
-    if fresh is not None and not reviewed:
+    if fresh is not None and not reviewed and tip and not tip.startswith("-"):
         # For a single-parent attestation commit, every possible integration
         # fork is at or below the reviewed parent. With no supporting heads the
         # expected tree is that parent's tree, regardless of the integration ref.
         try:
-            parent = _out(root, "rev-list", "--parents", "-n", "1", tip).split()
+            parent = _out(root, "rev-list", "--parents", "-n", "1", tip, "--").split()
         except (OSError, subprocess.TimeoutExpired):
             parent = []  # the general coverage check can still establish the answer
         if len(parent) == 2:
