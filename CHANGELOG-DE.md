@@ -9,6 +9,40 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.123.0 — Ein Train, der richtig urteilt: Der Basiswächter lässt die Basis laufen, und strenge Aufnahme über Worker-Berichte · 2026-12-05
+
+**Warum.**
+- **Basiswächter (#524).** Bevor der Train einen Passagier beschuldigt, sollte er prüfen, ob die Integrationsbasis grün ist. Ein gemerktes Grün aus einem früheren Lauf (ein Merge-Zertifikat, das Suite-Memo oder ein schon grün gesehener Baum) erfüllte diese Prüfung, ohne dass etwas lief. War main außerhalb des Baums rot geworden (ein Datum, ein Host- oder Abhängigkeits-Upgrade), beschuldigte der Train einen unschuldigen Passagier.
+- **Aufnahme über Worker-Berichte (#521, #523).** Ein `review-pass`-Bericht ließ einen Branch auch dann an Bord, wenn nach dem Pass ein REVIEW-Block committet war oder der Pass von einem früheren, schon gemergten Review stammte. Ein auf einem gehaltenen Branch gestapelter Branch brachte dessen Commits mit.
+- **Wackelige Tests (#515).** Zwei Tests schlugen gelegentlich fehl: der Kapazitätstest der Migration, bei dem beide simulierten Jobs dieselbe Ressource wählen konnten, und der Zeitlimit-Test des Shadow-Workers, der mit `/proc` um die Wette lief.
+
+**Was sich ändert.**
+
+*Basiswächter (#524)*
+
+- [required] **Bevor der Train auf Grundlage einer nur gemerkten grünen Basis jemanden beschuldigt, lässt er die Basis wirklich laufen.** Das gilt für eine Basis, die per Zertifikat, Memo oder schon grün gesehenem Baum beantwortet wurde, und auch für ein Präfix, das ohne Lauf als grün galt. Ist die echte Basis rot, stoppt der Train als `base-red`; liest ihre Suite undefiniert (etwa nach einem Host-Upgrade), stoppt er als Umgebungsproblem. In beiden Fällen beschuldigt er niemanden. Ein Abwurf hinter einem Präfix, das wirklich grün lief, ist durch diesen Lauf belegt und wird wie bisher gemeldet. Die Kosten: Wenn der Wächter greift, ein echter Basislauf pro Train.
+
+*Strenge Aufnahme über Worker-Berichte (#521, #523)*
+
+- [required] **Ein `review-pass`-Bericht bringt einen Branch nur mit einem frischen Code-Review an Bord.** Der abdeckende Pass muss einer sein, den der Branch gegenüber der Basis hinzufügt, sein Head darf nicht schon in der Basis liegen, und er muss ein Code-Review sein, kein Plan-Review (`work=<id>-plan`, solange der Plan `<id>` existiert). Jede geänderte Prüfung behält die heutige Bedingung und fügt die neue hinzu; die Aufnahme kann also nur strenger werden.
+- [required] **Ein stehender REVIEW-Block verhindert die Aufnahme.** Er wird gegen die festgehaltene Basis und den Branch beurteilt, mit denselben Schlüsseln und derselben Rangfolge wie im Push-Gate: die Arbeit des Branches, Issues, die seine Commits beanspruchen, und Plan-IDs beanspruchter Issues. Ein späterer Pass hebt einen Block mit demselben Schlüssel auf; ein Plan-Block mit anschließendem Plan-Pass kommt also weiter an Bord.
+- [required] **Ein Branch, der den Head eines gehaltenen Branches enthält, kommt nicht an Bord** (`HELD_PARENT`). Die Prüfung nutzt die Abstammung außerhalb der Integrationsbasis; der Integrationsbranch selbst ist nie ein gehaltener Elternteil. Die Meldung nennt den gehaltenen Branch und den Ausweg (`report.py pushed --worker <branch>` oder ein Rebase mit `--onto`).
+- [recommended] Schlägt ein Lesezugriff fehl, wird nur der betroffene Kandidat abgelehnt, mit einem Grund, der beide festgehaltenen SHAs nennt. Ein nach dem Review rebaster Branch, dessen geprüfter Commit im Train-Checkout fehlt, wird mit der SHA dieses Commits abgelehnt: den Commit holen oder den rebasten Branch erneut prüfen und attestieren.
+
+*Tests*
+
+- [optional] Die simulierten Jobs des Kapazitätstests wählen ihre Ressource anhand ihrer eigenen stdout-Datei, und der Zeitlimit-Test wertet einen Prozess, der zwischen zwei Lesezugriffen verschwand, als beendet.
+
+**Wirkung.** **Basiswächter:** Ein rotes main kostet keinen unschuldigen Passagier mehr einen `blocked`-Bericht. **Aufnahme:** Ein Branch mit stehendem Block, veraltetem Pass oder gehaltenem Elternteil wartet, statt den Push rot zu machen.
+
+**Geänderte Abschnitte.**
+- `scripts/process/train.py` (Basiswächter, Aufnahme)
+- `docs/process/train.md`
+
+**Update.** `template_update.py` wie gewohnt. Projektschritte sind nicht nötig. Nach dem Update wird ein Branch, der über einen alten oder schon gemergten Pass an Bord kam oder die Commits eines gehaltenen Branches trägt, mit einem Grund abgelehnt, der den Ausweg nennt.
+
+Details: [Plan](docs/analysis/2026-12-05-v2.123.md) mit den Teilen [guard](docs/analysis/2026-12-05-v2.123-guard.md) und [boarding](docs/analysis/2026-12-05-v2.123-boarding.md); #515, #521, #523, #524. Verschoben auf v2.124: Holds und Freigaben aus dem Haupt-Checkout für einen Train im eigenen Klon (#509; Plan C hat nicht konvergiert und beginnt neu mit der Frage, ob der Klon nötig ist), der Live-Modus (#522, #520) und das Push-Gate auf der Remote-Lane (#512).
+
 ## v2.122.0 — Testauswahl im Probebetrieb, die Live-Abnahme des Owners als Usability-Urteil, ein Live-Preview-Modul, und Korrekturen an Train und Lanes · 2026-12-05
 
 **Warum.**

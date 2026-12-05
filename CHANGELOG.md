@@ -10,6 +10,40 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.123.0 — A train that judges right: the base guard runs the base, and strict boarding from worker reports · 2026-12-05
+
+**Why.**
+- **Base guard (#524).** Before it blamed a passenger, the train meant to check that the integration base was green. A green remembered from an earlier run (a merge certificate, the suite memo, or a tree seen green) satisfied that check without running anything. When main had turned red outside the tree (a date, a host or dependency upgrade), the train blamed an innocent passenger.
+- **Boarding from worker reports (#521, #523).** A `review-pass` report let a branch board even when a REVIEW block was committed after the pass, or when the pass came from an earlier, already merged review. A branch stacked on a held branch rode in with the held branch's commits.
+- **Flaky tests (#515).** Two tests failed now and then: the migration capacity probe, where both fake jobs could pick the same resource, and the shadow worker's wall-cap test, which raced against `/proc`.
+
+**What changes.**
+
+*Base guard (#524)*
+
+- [required] **Before a blame that rests on a remembered green base, the train runs the base for real.** That covers a base answered by a certificate, by the memo or by a tree seen green, and also a prefix judged green without a run. If the real base is red, the train stops as `base-red`; if its suite reads undefined (for example after a host upgrade), it stops as an environment problem. In both cases it blames nobody. A drop behind a prefix that really ran green is confirmed by that run and is reported as before. The cost: when it fires, one real base run per train.
+
+*Strict boarding from worker reports (#521, #523)*
+
+- [required] **A `review-pass` report boards a branch only with a fresh code review.** The covering pass must be one the branch adds over the base, its head must not already be in the base, and it must be a code review, not a plan review (`work=<id>-plan` while plan `<id>` exists). Each changed check keeps today's condition and adds the new one, so boarding can only get stricter.
+- [required] **A standing REVIEW block refuses boarding.** It is judged against the pinned base and the branch with the same keys and ranking as the push gate: the branch's work, issues its commits claim, and plan ids of claimed issues. A later pass clears a block under the same key, so a plan block followed by a plan pass still boards.
+- [required] **A branch that contains a held branch's head does not board** (`HELD_PARENT`). The check uses ancestry, outside the integration base; the integration branch itself is never a held parent. The refusal names the held branch and the way out (`report.py pushed --worker <branch>`, or rebase with `--onto`).
+- [recommended] A read that fails refuses only the affected candidate, with a reason that names both pinned SHAs. A branch rebased after its review, whose reviewed commit is missing from the train checkout, is refused with that commit's SHA: fetch it, or review and attest the rebased branch again.
+
+*Tests*
+
+- [optional] The migration capacity probe's fake jobs pick their resource by their own stdout file, and the wall-cap test counts a process that vanished between two reads as reaped.
+
+**Effect.** **Base guard:** a red main no longer costs an innocent passenger a `blocked` report. **Boarding:** a branch with a standing block, a stale pass or a held parent waits instead of turning the push red.
+
+**Changed sections.**
+- `scripts/process/train.py` (base guard, boarding)
+- `docs/process/train.md`
+
+**Update.** `template_update.py` as usual. No project steps are required. After the update, a branch that boarded through an old or merged pass, or that carries a held branch's commits, is refused with a reason that names the fix.
+
+Details: [Plan](docs/analysis/2026-12-05-v2.123.md) with its parts [guard](docs/analysis/2026-12-05-v2.123-guard.md) and [boarding](docs/analysis/2026-12-05-v2.123-boarding.md); #515, #521, #523, #524. Deferred to v2.124: holds and approvals from the main checkout for a train in its own clone (#509; plan C did not converge and starts again from whether the clone is needed), the live mode (#522, #520), and the push gate on the remote lane (#512).
+
 ## v2.122.0 — Test selection on trial, owner live acceptance as the usability verdict, a live preview module, and train and lane fixes · 2026-12-05
 
 **Why.**

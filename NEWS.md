@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.123.0 — A train that judges right: the base guard runs the base, and strict boarding from worker reports
+
+When tests fail because the main line itself broke, for example after a date change or a machine upgrade, the merge train no longer blames a change that was waiting in line: before it blames anyone, it now really tests the main line, and if that is broken it stops and names the real cause. A change that reached the train only through a worker's report now needs a fresh code review of its own; an old or already merged review, a review still standing on "block", or a branch built on top of a held change keeps it waiting, with a message that says what to do. Two tests that failed now and then are fixed. Letting a train in its own copy of the project see the holds and approvals of the main copy did not settle in review and comes back in a later release with a simpler approach. No project has to do anything after the update.
+
 ## v2.122.0 — Test selection on trial, owner live acceptance as the usability verdict, a live preview module, and train and lane fixes
 
 A project can now let the merge train try out running only the tests a change can reach: the train still runs every test, but it notes each time whether the shorter list would have caught every failure. Once that has held long enough, the owner can decide to switch it on and make trains faster. When the owner has looked at a screen change in a running instance and accepted it, that acceptance can now replace the separate usability round in the code review; a review that found the screen not usable still blocks. A new optional module describes how to start such a live check and writes the acceptance into the plan. A train no longer hides a review session that is waiting for help, and the test machine warns when its storage needs tidying. No project has to do anything after the update; the new trial and the live acceptance are switched on per project, each in its own commit.
