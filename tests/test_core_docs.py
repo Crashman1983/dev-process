@@ -121,7 +121,8 @@ def test_canonical_process_docs_own_their_contracts(render_ro):
     testing = _read(out, "docs/process/testing.md")
     for token in ("Test lanes are a shared resource", "PYTEST_XDIST_WORKER",
                   "docs/process/ui-hygiene.local.json", "gate_modes.py restore ui-check",
-                  "quiet.py", "PROCESS_SUITE_ABORT"):
+                  "quiet.py", "PROCESS_SUITE_ABORT", "select_shadow", "shadow-report", "decides nothing",
+                  "its own commit", "export-ignore"):
         assert token in testing, token
 
     # v2.117 (#490, #493): the healing contract and "Temp space" have their owner here

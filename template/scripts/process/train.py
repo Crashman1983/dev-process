@@ -120,6 +120,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Callable, NamedTuple
 
@@ -2686,6 +2687,8 @@ def _record_phases(root: Path, stamp: str, phases: dict[str, float], result: str
            "deployed": outcome.get("deployed"),
            "ended": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
            "rounds": _rounded_rounds((measure or {}).get("rounds") or [])}
+    if departure_id := ((measure or {}).get("shadow") or {}).get("departure_id"):
+        row.update(shadow=True, departure_id=departure_id)
     if "preboard_checks" in outcome:
         row["preboard_checks"] = outcome["preboard_checks"]
     try:
@@ -2694,6 +2697,484 @@ def _record_phases(root: Path, stamp: str, phases: dict[str, float], result: str
     except OSError as exc:
         # a lost timing line costs a KPI, never the merge — but it is said (v2.98: a full disk)
         print(f"train: the phases row of {stamp} ({result}) is not written — {exc}", file=sys.stderr)
+
+
+SHADOW_CAPTURE_BUDGET_S = 2.0
+SHADOW_MAX_ROUNDS = 3
+SHADOW_IDS_MAX = 500
+SHADOW_WORKER_CAP_S = 120
+SHADOW_KEEP_DAYS = 90
+SHADOW_CODE_DAYS = 1
+SHADOW_JOBS = "shadow-jobs"
+SHADOW_MAX_JOBS = 500
+SHADOW_JOB_BYTES = 1 << 20
+
+# Standalone boot code: it remains the launcher's code after a fast-forward.
+SHADOW_BOOT = r"""
+import contextlib
+import fcntl
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path, PurePosixPath
+
+ARCHIVE_BYTES = 64 << 20
+RUN = r"[0-9]{8}-[0-9]{4}-[0-9]+-[0-9]+(?:-[a-f0-9]{32})?"
+CHILD = None
+STARTING = None
+
+
+def cap_expired(_signum, _frame):
+    stop_child()
+    os._exit(0)
+
+
+def stop_child():
+    pid = CHILD.pid if CHILD is not None else None
+    if pid is None and STARTING is not None:
+        with contextlib.suppress(BlockingIOError, ValueError):
+            pid = int(os.read(STARTING, 32))
+    if pid is not None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, signal.SIGKILL)
+
+
+def spawn(argv, *, pass_fds=(), **kwargs):
+    global CHILD, STARTING
+    # This boot process has one thread. Publish the session leader's pid before
+    # exec so the alarm can reach the group even while Popen is still starting.
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    STARTING = read_fd
+    boot_pid = os.getpid()
+
+    def announce():
+        os.close(read_fd)
+        if os.getppid() != boot_pid:
+            os._exit(0)
+        os.write(write_fd, str(os.getpid()).encode("ascii"))
+        os.close(write_fd)
+
+    try:
+        CHILD = subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, preexec_fn=announce,
+                                 pass_fds=(*pass_fds, write_fd), **kwargs)
+    finally:
+        STARTING = None
+        os.close(read_fd)
+        os.close(write_fd)
+    return CHILD
+
+
+def real_directory(path, *, create=False):
+    if create:
+        path.mkdir(exist_ok=True)
+    return stat.S_ISDIR(path.lstat().st_mode)
+
+
+def load_per_cpu():
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    return os.getloadavg()[0] / (cpus or 1)
+
+
+class ArchiveTooLarge(Exception):
+    pass
+
+
+class ArchiveReader:
+    def __init__(self, stream):
+        self.stream = stream
+        self.left = ARCHIVE_BYTES
+
+    def read(self, size):
+        data = self.stream.read(min(size, self.left + 1))
+        self.left -= len(data)
+        if self.left < 0:
+            raise ArchiveTooLarge
+        return data
+
+
+def extract(stream, dest):
+    reader = ArchiveReader(stream)
+    with tarfile.open(fileobj=reader, mode="r|") as archive:
+        for member in archive:
+            relative = PurePosixPath(member.name)
+            if relative.is_absolute() or ".." in relative.parts:
+                raise ValueError("archive path escapes the code directory")
+            target = dest.joinpath(*relative.parts)
+            if member.type == tarfile.DIRTYPE:
+                target.mkdir(parents=True, exist_ok=True)
+            elif member.type in {tarfile.REGTYPE, tarfile.AREGTYPE}:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.extractfile(member) as source, target.open("xb") as output:
+                    shutil.copyfileobj(source, output, length=1 << 16)
+            else:
+                raise ValueError("non-regular archive member")
+        while reader.read(1 << 16):
+            pass
+
+
+def mark_oversized(folder, run):
+    state = folder / "shadow-state"
+    if not real_directory(state, create=True):
+        return
+    for job in (folder / "shadow-jobs").glob(run + "-r[1-3].json"):
+        path = state / job.stem
+        with contextlib.suppress(FileExistsError):
+            with path.open("x", encoding="utf-8") as handle:
+                handle.write("unfinished: archive too large")
+
+
+def clean_code(code_root, dest):
+    for path in code_root.iterdir():
+        if not re.fullmatch(RUN + r"-[a-z0-9_]+", path.name):
+            continue
+        with contextlib.suppress(OSError):
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode) and (path == dest or info.st_mtime < time.time() - 86400):
+                shutil.rmtree(path)
+
+
+def read_marker(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as marker:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular shadow marker")
+        return marker.read(256)
+
+
+def retry_interrupted_job(folder, active):
+    with contextlib.suppress(OSError):
+        current = read_marker(active).decode("ascii", errors="replace")
+        state_dir = folder / "shadow-state"
+        if re.fullmatch(r"[A-Za-z0-9_-]+", current) and real_directory(state_dir):
+            state = state_dir / current
+            if read_marker(state) == b"started":
+                state.unlink()
+
+
+def boot():
+    global CHILD
+    root, common, launch, scripts, run, cap_arg, pct, floor = sys.argv[1:]
+    cap = min(int(cap_arg), 120)
+    if cap <= 0 or not re.fullmatch(RUN, run) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", launch):
+        return
+    rel = PurePosixPath(scripts)
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+        return
+    with contextlib.suppress(OSError):
+        os.nice(19)
+    deadline = time.monotonic() + cap
+    signal.signal(signal.SIGALRM, cap_expired)
+    signal.alarm(cap)
+    common = Path(common)
+    folder = common / "process-train"
+    code_root = folder / "shadow-code"
+    if not real_directory(common) or not real_directory(folder, create=True):
+        return
+    if code_root.is_symlink() or load_per_cpu() >= 0.5:
+        return
+    fd = os.open(folder / "shadow-worker.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "r+b") as lease:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not real_directory(code_root, create=True):
+            return
+        _, used, free = shutil.disk_usage(code_root)
+        available = used + free
+        if (free < float(floor) * (1 << 30) + ARCHIVE_BYTES or available <= 0
+                or (used + ARCHIVE_BYTES) * 100 >= float(pct) * available):
+            return
+        dest = Path(tempfile.mkdtemp(prefix=run + "-", dir=code_root))
+        active = dest / ".active"
+        env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
+        try:
+            archive = spawn(["git", "-C", root, "archive", "--format=tar", launch, "--", scripts],
+                            env=env, stdout=subprocess.PIPE)
+            with archive.stdout:
+                try:
+                    extract(archive.stdout, dest)
+                except ArchiveTooLarge:
+                    stop_child()
+                    mark_oversized(folder, run)
+                    return
+            if archive.wait(timeout=max(0, deadline - time.monotonic())) != 0:
+                return
+            CHILD = None
+            program = dest / rel / "test_select.py"
+            if not program.is_file() or load_per_cpu() >= 0.5:
+                return
+            env.update(_PROCESS_SHADOW_LEASE_FD=str(lease.fileno()), _PROCESS_SHADOW_DEADLINE=str(deadline),
+                       _PROCESS_SHADOW_ACTIVE=str(active))
+            worker = spawn([sys.executable, "-I", str(program), "shadow-compute", "--root", root],
+                           env=env, pass_fds=(fd,), stdout=subprocess.DEVNULL)
+            while True:
+                try:
+                    worker.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    if load_per_cpu() < 0.8:
+                        continue
+                    stop_child()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        worker.wait(timeout=min(1, max(0, deadline - time.monotonic())))
+                    retry_interrupted_job(folder, active)
+                break
+        finally:
+            if CHILD is not None:
+                if CHILD.returncode is None:
+                    stop_child()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        CHILD.wait(timeout=max(0, deadline - time.monotonic()))
+                CHILD = None
+            clean_code(code_root, dest)
+
+
+try:
+    boot()
+except Exception:
+    pass
+"""
+
+
+def _shadow_capture(root: Path, shadow: dict, *args: str) -> list[str]:
+    started = time.monotonic()
+    if shadow["left"] <= 0:
+        raise TimeoutError("shadow capture budget spent")
+    try:
+        proc = subprocess.run(["git", "-C", str(root), "rev-parse", *args], capture_output=True,
+                              timeout=shadow["left"], env=process_git.git_environment(), check=True)
+        return os.fsdecode(proc.stdout).splitlines()
+    finally:
+        shadow["left"] -= time.monotonic() - started
+
+
+def _shadow_small_file(path: Path) -> bytes | None:
+    """Read stage metadata without following symlinks or blocking on a FIFO."""
+    import stat  # noqa: PLC0415
+
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular marker")
+        raw = os.read(fd, 4097)
+        if len(raw) > 4096:
+            raise OSError("oversized marker")
+        return raw
+    finally:
+        os.close(fd)
+
+
+def _shadow_cache_problem(path: Path, started: float) -> str | None:
+    import stat  # noqa: PLC0415
+
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return "unreadable lastfailed"
+        # Coarse filesystem clocks can conservatively mark a fresh cache stale.
+        if info.st_mtime < started:
+            return "stale lastfailed"
+    except OSError:
+        return "unreadable lastfailed"
+    return None
+
+
+def _shadow_red_stages(gitdir: Path) -> tuple[list[str], bool]:
+    folder = gitdir / "merge-suite"
+    names = _shadow_small_file(folder / "stages")
+    red = []
+    complete = True
+    for stage in names.decode().split() if names is not None else ():
+        try:
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", stage):
+                raise ValueError("invalid stage")
+            marker = _shadow_small_file(folder / f"{stage}.time")
+            began, ended, verdict = (marker or b"").split()[:3]
+            if not float(began) <= float(ended):
+                raise ValueError("invalid stage interval")
+            if int(verdict) != 0:
+                red.append(stage)
+        except (OSError, ValueError):
+            complete = False
+    return red or [IMPLICIT_STAGE], complete
+
+
+def _shadow_red_coverage(wt: Path, gitdir: Path, red: dict, started: float) -> dict:
+    """Annotate the train's existing measurement while the attempt still exists."""
+    sources = []
+    for source in red.get("sources", []):
+        src = dict(source)
+        if "reason" not in src and src.get("stage") in red.get("stages", []) and src.get("lastfailed"):
+            if problem := _shadow_cache_problem(wt / src["lastfailed"], started):
+                src["reason"] = problem
+        sources.append(src)
+    coverage = {**red, "sources": sources}
+    try:
+        _, complete = _shadow_red_stages(gitdir)
+    except (OSError, ValueError):
+        complete = False
+    if not complete:
+        coverage["reason"] = "unreadable stage marker"
+    return coverage
+
+
+def _shadow_retry_red(wt: Path, gitdir: Path, entries: list[dict], started: float) -> dict | None:
+    """Read retry IDs without the tree and blob lookups used for attribution."""
+    stages, complete = _shadow_red_stages(gitdir)
+    sources = []
+    for entry in entries:
+        stage = entry.get("stage") or IMPLICIT_STAGE
+        if entry.get("stack") is not None or stage not in stages:
+            continue
+        src = {"stage": stage, "rootdir": entry.get("rootdir") or "."}
+        sources.append(src)
+        filename = entry.get("lastfailed")
+        if not filename:
+            src["reason"] = "no lastfailed"
+            continue
+        cache = wt / filename
+        if problem := _shadow_cache_problem(cache, started):
+            src["reason"] = problem
+            continue
+        try:
+            ids = _lastfailed_ids(cache)
+        except _Unread as exc:
+            src["reason"] = str(exc)
+            continue
+        if len(ids) > RED_IDS_MAX:
+            src["reason"] = "too_many"
+        else:
+            src["ids"] = dict.fromkeys(ids)
+    if not any(src.get("ids") for src in sources):
+        return None
+    red = {"stages": stages, "sources": sources}
+    if not complete:
+        red["reason"] = "unreadable stage marker"
+    return red
+
+
+def _shadow_job_red(red_tests):
+    if not isinstance(red_tests, dict):
+        return red_tests, False
+    left = SHADOW_IDS_MAX
+    cut = False
+    sources = []
+    for source in red_tests.get("sources", []):
+        src = dict(source)
+        if isinstance(src.get("ids"), dict):
+            ids = sorted(src["ids"])
+            cut |= len(ids) > left
+            src["ids"] = ids[:left]
+            left -= len(src["ids"])
+        sources.append(src)
+    return {**red_tests, "sources": sources}, cut
+
+
+def _shadow_publish(folder: Path, slots: Path, ident: str, data: str) -> bool:
+    """Reserve one slot without waiting, then publish the whole job by rename."""
+    for number in range(SHADOW_MAX_JOBS):
+        slot = slots / str(number)
+        try:
+            handle = slot.open("x", encoding="utf-8")
+        except FileExistsError:
+            continue
+        temp = folder / f".{ident}.json.tmp"
+        published = False
+        try:
+            with handle:
+                handle.write(data)
+            os.link(slot, temp)
+            os.replace(temp, folder / f"{ident}.json")
+            published = True
+            return True
+        finally:
+            temp.unlink(missing_ok=True)
+            if not published:
+                slot.unlink(missing_ok=True)
+    return False
+
+
+def _shadow_flush(root: Path, stamp: str, measure: dict, log) -> None:
+    try:
+        shadow = measure.get("shadow") or {}
+        if sys.exc_info()[1] is not None:
+            if shadow:
+                log(f"shadow: skipped — the train is ending on {sys.exc_info()[0].__name__}")
+            return
+        if not (notes := shadow.get("notes")):
+            return
+        common, launch = shadow["common"], shadow["launch"]
+        now = time.time()
+        folder = common / TRAIN_DIR / SHADOW_JOBS
+        if folder.is_symlink() or folder.parent.is_symlink():
+            return
+        slots = common / TRAIN_DIR / "shadow-state" / "slots"
+        if slots.is_symlink() or slots.parent.is_symlink():
+            return
+        slots.mkdir(parents=True, exist_ok=True)
+        folder.mkdir(parents=True, exist_ok=True)
+        run = f"{stamp}-{int(now)}-{os.getpid()}-{shadow['departure_id']}"
+        written = 0
+        for note in notes:
+            index = note["round_index"]
+            round_info = measure["rounds"][index]
+            ident = f"{run}-r{index + 1}"
+            red, cut = _shadow_job_red(note.get("red_tests", round_info.get("red_tests", "no red_ids")))
+            row = {"v": 1, "kind": "job", "id": ident, "run": run, "departure_id": shadow["departure_id"],
+                   "stamp": stamp, "t": _dt.datetime.fromtimestamp(now, _dt.timezone.utc).isoformat(),
+                   "round": index + 1, "launch": launch, "commit": note["commit"], "base": shadow["base"],
+                   "suite_ran": note["suite_ran"], "red_path": round_info.get("red_path"),
+                   "suite_s": round_info.get("runs", {}).get("first", {}).get("suite_s", 0),
+                   "red_tests": red, "ids_cut": cut, "cfg": shadow["cfg"], "settings": shadow["settings"]}
+            blob = json.dumps(row, default=str)
+            if len(blob) > SHADOW_JOB_BYTES:
+                log(f"shadow: round {index + 1} unrecorded — the job is too large")
+                continue
+            if not _shadow_publish(folder, slots, ident, blob):
+                log("shadow: unrecorded rounds — the job directory is full")
+                break
+            written += 1
+        if not written and not any(folder.glob("*.json")):
+            return
+        try:
+            scripts = Path(__file__).resolve().parent.relative_to(root.resolve())
+        except ValueError:
+            log("shadow: worker not started (scripts outside the repo)")
+            return
+        subprocess.Popen([sys.executable, "-I", "-c", SHADOW_BOOT, str(root), str(common), launch, str(scripts), run,
+                          str(SHADOW_WORKER_CAP_S), str(process_git.DISK_LIMIT_PCT), str(process_git.DISK_FLOOR_GB)],
+                         cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True,
+                         env=process_git.git_environment(flakes.clean_env(dict(os.environ))))
+        log(f"shadow: {written} job(s) recorded, worker started")
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            log(f"shadow: {type(exc).__name__}: {exc}")
+
+
+def _load_train_config(root: Path) -> tuple[dict | None, dict | None]:
+    """Decode the launch file once and keep the raw block outside the gate projection."""
+    import testing_config  # noqa: PLC0415
+
+    path = root / testing_config.CONFIG
+    if not path.exists():
+        return None, None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw, testing_config.parse(raw)
+    except (OSError, ValueError, testing_config.ConfigError) as exc:
+        raise testing_config.ConfigError(f"{testing_config.CONFIG}: {exc}") from exc
 
 
 def _certify_merge(wt: Path, suite: str, before: str | None, env_names: list[str], log,
@@ -2976,7 +3457,8 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
         preboard_timeout: float | None = None,
         suite_timeout: float | None = None, deploy_timeout: float | None = None,
         test_workers: int | None = None, timeout_signatures: list[str] | None = None,
-        config_check: bool = False, cfg_sha: str | None = None, cfg: dict | None = None) -> int:
+        config_check: bool = False, cfg_sha: str | None = None, cfg: dict | None = None,
+        shadow_raw: dict | None = None) -> int:
     # v2.120 I-4: a selection reaches a suite only as the train passes it for that run
     os.environ.pop(flakes.SELECT_ENV, None)
     local = local_integration(root)
@@ -3041,6 +3523,10 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
     outcome: dict = {}
     stages: dict[str, dict] = {}
     measure: dict = {}  # the red path's rounds (v2.88): filled by _run_batch, ended here too
+    if shadow_raw is not None and "select_shadow" in shadow_raw:
+        with contextlib.suppress(Exception):
+            measure["shadow"] = {"departure_id": uuid.uuid4().hex, "raw": shadow_raw,
+                                 "left": SHADOW_CAPTURE_BUDGET_S, "notes": []}
     rc = 1
     result = "red"
     eff_suite_timeout = _timeout_from_env(SUITE_TIMEOUT_ENV, suite_timeout if suite_timeout is not None else DEFAULT_SUITE_TIMEOUT)
@@ -3150,6 +3636,8 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
                            outcome, stages, measure)
         finally:
             train_lock.__exit__(None, None, None)
+        with contextlib.suppress(Exception):
+            _shadow_flush(root, stamp, measure, lambda line: _append_log(logfile, line))
 
 
 def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, logfile: Path, *,
@@ -3668,6 +4156,50 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         _record_full(certificate.evidence_tree(last_wt), evidence, "red", head=_out(root, "rev-parse", f"{base}^{{commit}}") or None, ref=p["base"],
                      started=last_suite.get("started"))
 
+    def _shadow_note(t0: float) -> None:
+        shadow = measure.get("shadow")
+        if not shadow or len(rounds) > SHADOW_MAX_ROUNDS or last_wt is None:
+            return
+        try:
+            if "settings" not in shadow:
+                import testing_config  # noqa: PLC0415
+
+                shadow["settings"] = testing_config.shadow_settings(shadow["raw"])
+                shadow["cfg"] = cfg
+            if "common" not in shadow:
+                common, launch, pinned_base = _shadow_capture(root, shadow, "--git-common-dir", "HEAD",
+                                                              f"{base}^{{commit}}")
+                shadow.update(common=root / common, launch=launch, base=pinned_base)
+            commit, gitdir = _shadow_capture(last_wt, shadow, "HEAD", "--absolute-git-dir")
+            suite_ran = bool(suite and suite == (cfg or {}).get("merge_suite")
+                             and last_suite.get("wt") == last_wt and last_suite.get("started", 0) >= t0)
+            shadow["notes"].append({"round_index": len(rounds) - 1, "commit": commit,
+                                    "suite_ran": suite_ran, "gitdir": last_wt / gitdir,
+                                    "suite_started": last_suite.get("started")})
+        except Exception:
+            log(f"shadow: round {len(rounds)} not captured")
+
+    def _shadow_note_retry(ran: str) -> None:
+        shadow = measure.get("shadow") or {}
+        notes = shadow.get("notes")
+        if not notes or notes[-1]["round_index"] != len(rounds) - 1 or not notes[-1]["suite_ran"]:
+            return
+        note = notes[-1]
+        note["red_tests"] = {"reason": "red set is from the first run only"}
+        # Only a full red retry with fresh markers can replace the observation.
+        if (ran != "full" or red_in != "suite" or not red_ids or last_wt is None
+                or last_suite.get("wt") != last_wt or last_suite.get("state") != "red"
+                or last_suite["started"] <= note["suite_started"]
+                or not suite_started.get(last_wt, (None, False))[1]):
+            return
+        # A rebuild can assign new merge commit IDs to the same tree.
+        retry_tree, first_tree, gitdir = _shadow_capture(
+            last_wt, shadow, "HEAD^{tree}", f"{note['commit']}^{{tree}}", "--absolute-git-dir",
+        )
+        if retry_tree == first_tree:
+            if red := _shadow_retry_red(last_wt, last_wt / gitdir, red_ids, last_suite["started"]):
+                note["red_tests"] = red
+
     def merge_target(wt: Path) -> str | None:
         """Where this tree's merge goes, for the gates (v2.94 C2) — only when the
         tree differs from the base: with every passenger already contained the
@@ -4106,6 +4638,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         while aboard:
             # a round: the first run, and each one after a drop
             rounds.append({"red_path": None, "runs": {}})
+            shadow_t0 = time.time()
             load_ctx = hit_ctx = None
             # what the retry below ran and proved is this round's only (refute r3-3): a round
             # whose retry is skipped (the abort rule counted it red) reads nothing stale
@@ -4114,6 +4647,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             round_base_memo = False
             state, merged, branch = run_judged(aboard, kind="first")
             aboard = merged
+            with contextlib.suppress(Exception):
+                _shadow_note(shadow_t0)
             if state == "green" or not aboard:
                 _end_round(measure, "green" if state == "green" else "conflicts")
                 if state == "green" and hit_ctx is not None:
@@ -4130,6 +4665,15 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 # that run aborted too)
                 rounds[-1]["red_tests"] = "gates-red" if red_in == "gates" else \
                     red_tests(last_wt, base, red_ids, red_cache)
+                with contextlib.suppress(Exception):
+                    notes = (measure.get("shadow") or {}).get("notes")
+                    if notes and notes[-1]["round_index"] == len(rounds) - 1:
+                        red = rounds[-1]["red_tests"]
+                        if isinstance(red, dict) and notes[-1]["suite_ran"]:
+                            # An interrupted metadata read leaves the existing ids as a lower bound.
+                            notes[-1]["red_tests"] = {**red, "reason": "coverage metadata unavailable"}
+                            notes[-1]["red_tests"] = _shadow_red_coverage(
+                                last_wt, notes[-1]["gitdir"], red, last_suite["started"])
             if state == "undefined":
                 if check_base() == "undefined":
                     _end_round(measure, "undefined")
@@ -4296,6 +4840,9 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                             _load_ledger(v, "measured-red")
                     elif quiet:
                         _load_ledger(first_v, "measured-red")
+                    if state == "red":
+                        with contextlib.suppress(Exception):
+                            _shadow_note_retry(ran)
                 searching = ""
                 if state == "green" and quiet:
                     _end_round(measure, "load")
@@ -4964,7 +5511,7 @@ def main(argv: list[str]) -> int:
     # #506, refute r2-1: the commit whose config the train loads — compared, not a later HEAD
     cfg_sha = _out(root, "rev-parse", "HEAD")
     try:
-        cfg = testing_config.load(root)
+        raw_cfg, cfg = _load_train_config(root)
     except testing_config.ConfigError as exc:
         print(f"train: {exc} — fix it first; the suite and the certificates read it", file=sys.stderr)
         return 2
@@ -4999,7 +5546,7 @@ def main(argv: list[str]) -> int:
                preboard_timeout=cfg["preboard_timeout"] if cfg else testing_config.DEFAULT_PREBOARD_TIMEOUT,
                suite_timeout=cfg.get("merge_suite_timeout") if cfg else None,
                deploy_timeout=cfg.get("deploy_timeout") if cfg else None,
-               config_check=True, cfg_sha=cfg_sha or None, cfg=cfg)
+               config_check=True, cfg_sha=cfg_sha or None, cfg=cfg, shadow_raw=raw_cfg)
 
 
 if __name__ == "__main__":
