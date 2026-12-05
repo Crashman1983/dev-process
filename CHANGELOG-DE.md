@@ -9,6 +9,46 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.122.0 — Testauswahl im Probebetrieb, die Live-Abnahme des Owners als Usability-Urteil, ein Live-Preview-Modul, und Korrekturen an Train und Lanes · 2026-12-05
+
+**Warum.**
+- **Testauswahl (#378).** Ein Train soll 10–15 Minuten dauern, und dafür muss er nur die Tests laufen lassen, die eine Änderung erreichen kann. In v2.120 und v2.121 fand das Integrations-Review jeweils einen verpassten Test, deshalb darf die Auswahl noch nichts zertifizieren.
+- **Live-Abnahme (#519, #518; Pilot downstream #3210).** Hatte der Owner eine laufende Instanz schon live beurteilt, verlangte das Code-Review für dieselben Screens trotzdem einen vollständigen Usability-Block. AC-Zeilen in Prosaform entgingen dem Plan-Gate, und die AC-Mehrdeutigkeitsprüfung verglich mit jedem Plan des Branches.
+- **Train (L-D1, #509).** Ein Train-Drop konnte den eigenen `blocked`-Report einer Review-Session unterdrücken, und eine Hold-Prüfung, die vor dem Push mit einer Exception abbrach, meldete niemanden.
+- **Remote-Lanes (#516).** Pack-Dateien auf einem Remote-Lane-Host wuchsen ohne Warnung.
+
+**Was sich ändert.**
+
+*Testauswahl im Probebetrieb (#378)*
+
+- [optional] **`select_shadow` schaltet einen Probebetrieb der Testauswahl ein.** Jede Train-Runde berechnet die Auswahl neben der vollen Suite und hält fest, ob sie jeden rot gewordenen Test erfasst hätte. Die Auswahl ändert nie, welche Tests laufen, das Urteil, das Zertifikat, die Deadline oder einen Push. Die Arbeit läuft nach der Freigabe des Train-Locks in einem begrenzten Hintergrund-Worker (Lastgrenze, Zeitlimit, Speicherlimit, Plattenreserve). `python3 scripts/process/test_select.py shadow-report` zeigt das Ergebnis und ob die Kriterien zum Scharfschalten erfüllt sind; das Scharfschalten entscheidet später der Owner.
+
+*Live-Abnahme des Owners (#519, #518)*
+
+- [optional] **Mit `ui_live_acceptance: true` ersetzt eine protokollierte Live-Abnahme des Owners das Usability-Urteil** einer UI-Änderung ab Tier 2. Das Protokoll ist eine `LIVE-ACCEPT`-Zeile im Plan; sie zählt nur auf dem geprüften Head, vor dem freigebenden Pass und ohne spätere UI-Änderung. Ein `not usable` aus irgendeiner Review-Runde sperrt weiterhin, auch nach Plan-Umbenennung, Issue-Wechsel und Archivierung. Die tägliche Zeile des Stewards nennt jede Abnahme (`ui_evidence.py today [--url …]`, nach dem Senden mit `today --mark` bestätigt).
+- [recommended] Die AC-Mehrdeutigkeitsprüfung vergleicht nur noch mit Plänen, deren Screens der Report nennt oder die der geprüfte Bereich berührt. Ein in ein Folge-Issue verschobenes Kriterium wird mit `AC-<id>: moved to #<issue>` gestrichen; das Plan-Gate erkennt auch AC-Zeilen in Prosaform.
+
+*Live-Preview-Modul*
+
+- [optional] **Neues Copier-Modul `live_preview`**: ein Ablauf und eine Beispielkonfiguration, um die eigene Instanz des Projekts für eine Live-Prüfung durch den Owner zu starten, und `live.py accept`, das die `LIVE-ACCEPT`-Zeile aus git schreibt (Head und Screenshot-IDs). `accept --check` prüft das committete Protokoll.
+
+*Train und Remote-Lanes*
+
+- [recommended] Ein Train-Drop unterdrückt den `blocked`-Report einer Session nicht mehr, und eine Hold-Prüfung, die vor dem Push abbricht, meldet die ausgeschlossenen Passagiere und pusht nichts.
+- [optional] `lane.py doctor` warnt, wenn ein Remote-Lane-Host mehr als 16 Packs hat, zeigt den freien Speicher und gibt den manuellen, lock-geschützten Repack-Befehl aus, der als Lane-Benutzer in einem ruhigen Zeitfenster läuft.
+
+**Wirkung.** **Auswahl:** Die Belege für einen schnelleren Train sammeln sich, ohne ein Gate zu lockern. **Live-Abnahme:** Eine UI-Änderung, die der Owner schon live beurteilt hat, braucht keine zweite Usability-Runde. **Train:** Eine blockierte Session bleibt nach einem Train-Drop sichtbar.
+
+**Geänderte Abschnitte.**
+- `scripts/process/test_select.py`, `train.py`, `testing_config.py` (Probebetrieb), `ui_evidence.py`, `attest_evidence.py`, `make_review_bundle.py`, `check_plan_structure.py` (Live-Abnahme, AC-Prüfungen), `dispatch.py` (L-D1), `lane.py` (doctor), `gate_runner.py`, `live.py` (Modul)
+- `docs/process/testing.md`, `tower.md`, `journal-state-plans.md`, `definition-of-ready-and-done.md`, `review-checklist.md`, `verification-independence.md`, `modules/live-preview.md` (Modul), das Tower-Kommando und der Skill, die Agenten-Anweisungen (Modulliste)
+
+**Update.** `template_update.py` wie gewohnt. Projektschritte sind nicht nötig.
+- Ein neuer Schlüssel (`select_shadow`, `ui_live_acceptance`) kommt in einen eigenen Commit, sobald die aktualisierten Skripte auf dem Integrationsbranch und in jedem Train- oder Gate-Checkout liegen; nie in denselben Branch wie das Template-Update.
+- Mit `ui_live_acceptance`: Der Steward sendet die Ausgabe von `ui_evidence.py today` an den Owner und führt erst danach `today --mark` aus.
+
+Details: [Plan](docs/analysis/2026-12-04-v2.122.md) mit den Teilen [shadow](docs/analysis/2026-12-04-v2.122-shadow.md), [attest](docs/analysis/2026-12-04-v2.122-attest.md), [live](docs/analysis/2026-12-04-v2.122-live.md), [train](docs/analysis/2026-12-04-v2.122-train.md), [remote](docs/analysis/2026-12-04-v2.122-remote.md); #378, #516, #518, #519. Verschoben auf v2.123: Pass-Zweig und Report-Spiegel des Trains (#509), das Push-Gate auf der Remote-Lane (#512), das überwachte Starten und Stoppen der Live-Instanz (V-b) und der Base-Guard (#524).
+
 ## v2.121.0 — Grundlagen der Remote-Lanes, Review-Korrekturen für zwei Arbeiten auf einem Branch, und Gate-Abbrüche belasten niemanden · 2026-12-04
 
 **Warum.**

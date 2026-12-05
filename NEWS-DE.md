@@ -7,6 +7,10 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.122.0 — Testauswahl im Probebetrieb, die Live-Abnahme des Owners als Usability-Urteil, ein Live-Preview-Modul, und Korrekturen an Train und Lanes
+
+Ein Projekt kann den Merge-Train jetzt ausprobieren lassen, nur die Tests laufen zu lassen, die eine Änderung erreichen kann: Der Train lässt weiterhin alle Tests laufen, hält aber jedes Mal fest, ob die kürzere Liste jeden Fehler gefunden hätte. Hat das lange genug gehalten, kann der Owner entscheiden, es einzuschalten, und die Trains werden schneller. Hat der Owner eine Screen-Änderung in einer laufenden Instanz angesehen und abgenommen, kann diese Abnahme jetzt die eigene Usability-Runde im Code-Review ersetzen; ein Review, das den Screen für nicht benutzbar hielt, sperrt weiterhin. Ein neues optionales Modul beschreibt, wie man so eine Live-Prüfung startet, und trägt die Abnahme in den Plan ein. Ein Train verdeckt keine Review-Session mehr, die auf Hilfe wartet, und die Testmaschine warnt, wenn ihr Speicher aufgeräumt werden sollte. Kein Projekt muss nach dem Update etwas tun; der neue Probebetrieb und die Live-Abnahme werden pro Projekt eingeschaltet, jeweils in einem eigenen Commit.
+
 ## v2.121.0 — Grundlagen der Remote-Lanes, Review-Korrekturen für zwei Arbeiten auf einem Branch, und Gate-Abbrüche belasten niemanden
 
 Testläufe auf einer entfernten Maschine halten den Start anderer Arbeit nicht mehr auf, lassen sich dort zeitlich begrenzen und sagen, was zu tun ist, wenn die Maschine belegt ist. Teilen sich zwei Arbeiten einen Branch, bekommt jede ihr eigenes Review, und ein altes Review kann nicht mehr für Screens bürgen, die es nicht beurteilt hat. Gibt eine Prüfung auf, weil die Testmaschine belegt ist, belastet der Train die wartende Änderung nicht mehr; er hält an, und der nächste Train kann die Änderung wieder mitnehmen. Dass der Train nur die Tests laufen lässt, die eine Änderung berührt, war für dieses Release geplant, braucht aber noch eine Korrektur und kommt im nächsten. Kein Projekt muss nach dem Update etwas tun.

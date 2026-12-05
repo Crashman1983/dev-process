@@ -10,6 +10,46 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.122.0 — Test selection on trial, owner live acceptance as the usability verdict, a live preview module, and train and lane fixes · 2026-12-05
+
+**Why.**
+- **Test selection (#378).** A train should take 10–15 minutes, and that needs a train that runs only the tests a change can reach. In v2.120 and v2.121 the integration review found a missed test each time, so selection could not certify yet.
+- **Live acceptance (#519, #518; downstream pilot #3210).** When the owner had already judged a running instance live, the code review still owed a full usability block for the same screens. A plan's AC lines written as prose escaped the plan gate, and the AC ambiguity check compared against every plan on the branch.
+- **Train (L-D1, #509).** A train drop could suppress a review session's own `blocked` report, and a hold check that raised before the push reported nobody.
+- **Remote lanes (#516).** Pack files on a remote lane host grew without a warning.
+
+**What changes.**
+
+*Test selection on trial (#378)*
+
+- [optional] **`select_shadow` turns on a trial run of test selection.** Each train round computes the selection beside the full suite and records whether it would have held every test that went red. The selection never changes which tests run, the verdict, the certificate, the deadline or a push. The work runs after the train lock is released, in a bounded background worker (load gate, time cap, memory cap, disk floor). `python3 scripts/process/test_select.py shadow-report` shows the result and whether the arming criteria are met; arming selection is a later owner decision.
+
+*Owner live acceptance (#519, #518)*
+
+- [optional] **`ui_live_acceptance: true` lets a recorded owner live acceptance stand in for the usability verdict** of a Tier 2+ UI change. The record is a `LIVE-ACCEPT` line in the plan; it counts only on the reviewed head, before the clearing pass, with no UI change after it. A `not usable` verdict from any review round still blocks, also after plan renames, issue changes and the archive move. The steward's daily line lists each acceptance (`ui_evidence.py today [--url …]`, acknowledged with `today --mark` after it was sent).
+- [recommended] The AC ambiguity check compares only against plans whose screens the report names or that the reviewed range touches. A criterion moved to a follow-up issue is struck with `AC-<id>: moved to #<issue>`; the plan gate also catches AC lines written as prose.
+
+*Live preview module*
+
+- [optional] **New copier module `live_preview`**: a procedure and an example config for starting the project's own instance for an owner live check, and `live.py accept`, which writes the `LIVE-ACCEPT` line from git (head and screenshot ids). `accept --check` verifies the committed record.
+
+*Train and remote lanes*
+
+- [recommended] A train drop no longer suppresses a session's `blocked` report, and a hold check that raises before the push reports the dropped passengers and pushes nothing.
+- [optional] `lane.py doctor` warns when a remote lane host holds more than 16 packs, shows the free disk, and prints the manual, lock-protected repack command to run as the lane user in a quiet window.
+
+**Effect.** **Selection:** the evidence for a faster train builds up without loosening any gate. **Live acceptance:** a UI change the owner already judged live needs no second usability round. **Train:** a blocked session stays visible after a train drop.
+
+**Changed sections.**
+- `scripts/process/test_select.py`, `train.py`, `testing_config.py` (selection trial), `ui_evidence.py`, `attest_evidence.py`, `make_review_bundle.py`, `check_plan_structure.py` (live acceptance, AC checks), `dispatch.py` (L-D1), `lane.py` (doctor), `gate_runner.py`, `live.py` (module)
+- `docs/process/testing.md`, `tower.md`, `journal-state-plans.md`, `definition-of-ready-and-done.md`, `review-checklist.md`, `verification-independence.md`, `modules/live-preview.md` (module), the tower command and skill, the agent instruction files (module list)
+
+**Update.** `template_update.py` as usual. No project steps are required.
+- A new key (`select_shadow`, `ui_live_acceptance`) goes in its own commit, after the updated scripts are on the integration branch and in every train or gate checkout; never in the same branch as the template update.
+- With `ui_live_acceptance`: the steward sends the output of `ui_evidence.py today` to the owner and only then runs `today --mark`.
+
+Details: [Plan](docs/analysis/2026-12-04-v2.122.md) with its parts [shadow](docs/analysis/2026-12-04-v2.122-shadow.md), [attest](docs/analysis/2026-12-04-v2.122-attest.md), [live](docs/analysis/2026-12-04-v2.122-live.md), [train](docs/analysis/2026-12-04-v2.122-train.md), [remote](docs/analysis/2026-12-04-v2.122-remote.md); #378, #516, #518, #519. Deferred to v2.123: the train pass arm and report mirror (#509), the push gate on the remote lane (#512), supervised start and stop of the live instance (V-b), and the base guard (#524).
+
 ## v2.121.0 — Remote lane foundations, review fixes for two works on one branch, and gate aborts that blame nobody · 2026-12-04
 
 **Why.**
