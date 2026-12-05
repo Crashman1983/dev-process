@@ -407,7 +407,7 @@ def _check_migration_probe(tmp_path, mode, exit_code, *, as_indented=False, mkdi
     script = mkdir_shell + _PROBE_FAKE + (recipe if as_indented else textwrap.dedent(recipe))
     trace = tmp_path / "xtrace"
     # Keep the trace and the recipe's stderr separate (#515).
-    traced = f'exec 9>"{trace}"\nBASH_XTRACEFD=9\nset -x\n' + script
+    traced = f"exec 9>{shlex.quote(str(trace))}\nBASH_XTRACEFD=9\nset -x\n" + script
     result = subprocess.run(["bash", "-c", traced], capture_output=True, text=True, timeout=10)
     detail = trace.read_text()
     assert result.returncode == exit_code, (result.stderr, detail[-4000:])
