@@ -1,6 +1,7 @@
 """Shadow configuration, comparison and worker evidence (#378)."""
 import pytest
 import datetime as dt
+import errno
 import fcntl
 import subprocess
 import sys
@@ -153,6 +154,18 @@ def test_unrecorded_trains_mark_a_partial_window(rounds, jobs, missing):
     assert summary["arming"][4]["partial"]
 
 
+@pytest.mark.parametrize(("phase", "unreadable"), [
+    ({"stamp": "before opt-in"}, 0),
+    (None, 1),
+    ({"shadow": False, "ended": _time()}, 1),
+    ({"shadow": True, "ended": _time(), "rounds": [], "departure_id": ""}, 1),
+])
+def test_only_shadow_departures_require_shadow_metadata(phase, unreadable):
+    summary = _summary(rows=[_result("old", t=_time(-31 * 86400))], phases=[phase])
+    assert summary["unreadable_phases"] == unreadable
+    assert summary["arming"][4]["partial"] is bool(unreadable)
+
+
 def test_shadow_report_prints_counts_window_and_arming_items(repo, monkeypatch, capsys):
     monkeypatch.chdir(repo)
     report = getattr(ts, "shadow_report", lambda _: 2)
@@ -207,6 +220,95 @@ def test_the_age_trim_keeps_the_boundary(repo):
     _compute(repo)
     assert {r["id"] for r in _store_rows(repo)} == {"young"}
     assert sorted(p.stem for p in (path.parent / "shadow-jobs").glob("*.json")) == ["young"]
+
+
+def test_a_store_read_error_leaves_bytes_and_jobs_untouched(repo, monkeypatch):
+    _job(repo)
+    folder = repo / ".git/process-train"
+    store = folder / ts.SHADOW_STORE
+    before = ts._shadow_encode(_result("previous"))
+    store.write_bytes(before)
+    read = ts._shadow_reader
+
+    def fail_store(path):
+        if path == store:
+            raise OSError(errno.EIO, "injected store read failure")
+        return read(path)
+
+    monkeypatch.setattr(ts, "_shadow_reader", fail_store)
+    with pytest.raises(OSError, match="injected store read failure"):
+        ts._shadow_work(repo, folder)
+    with pytest.raises(OSError, match="injected store read failure"):
+        ts._shadow_trim_rows(store, NOW)
+    assert store.read_bytes() == before
+    assert ts._shadow_state(folder, "job") == ""
+
+
+@pytest.mark.parametrize("ending", [b"\n", b""])
+def test_a_corrupt_store_line_survives_a_worker_run(repo, ending):
+    _job(repo)
+    store = repo / ".git/process-train" / ts.SHADOW_STORE
+    corrupt = b"corrupt row" + ending
+    store.write_bytes(ts._shadow_encode(_result("expired", t=_time(-91 * 86400))) + corrupt)
+
+    assert _compute(repo) == 0
+    assert store.read_bytes().startswith(corrupt)
+    summary = _summary(rows=ts._shadow_lines(store))
+    assert summary["malformed_rows"] == 1
+    assert summary["results"] == 1
+
+
+def test_store_trim_does_not_replace_a_store_under_the_limits(tmp_path):
+    store = tmp_path / ts.SHADOW_STORE
+    store.write_bytes(ts._shadow_encode(_result("current")))
+    before = store.stat()
+    ts._shadow_trim_rows(store, NOW)
+    assert os.path.samestat(store.stat(), before)
+
+
+def test_store_byte_cap_drops_oldest_lines_first(tmp_path, monkeypatch):
+    store = tmp_path / ts.SHADOW_STORE
+    old = ts._shadow_encode(_result("older", t=_time(-120)))
+    newer = (json.dumps(_result("newer")) + "\n").encode()
+    corrupt = b"malformed\n"
+    store.write_bytes(old + newer + corrupt)
+    monkeypatch.setattr(ts, "SHADOW_STORE_BYTES", len(newer + corrupt))
+    ts._shadow_trim_rows(store, NOW)
+    assert store.read_bytes() == newer + corrupt
+
+
+def test_a_dangling_job_symlink_does_not_stop_the_worker(repo):
+    _job(repo)
+    link = repo / ".git/process-train/shadow-jobs/dangling.json"
+    link.symlink_to(link.with_suffix(".missing"))
+    assert _compute(repo) == 0
+    assert link.is_symlink()
+    assert any(row["id"] == "job" and row["kind"] == "result" for row in _store_rows(repo))
+
+
+def test_stranded_publish_files_expire_after_one_hour(repo):
+    _job(repo)
+    folder = repo / ".git/process-train"
+    jobs = folder / ts.SHADOW_JOBS
+    slots = folder / ts.SHADOW_STATE / "slots"
+    slots.mkdir(parents=True)
+    expired = jobs / ".expired.json.tmp"
+    expired.touch()
+    os.link(expired, slots / "0")
+    (slots / "1").touch()
+    unexpired = jobs / ".unexpired.json.tmp"
+    unexpired.touch()
+    os.link(jobs / "job.json", slots / "2")
+    for path in (expired, slots / "1", slots / "2"):
+        old = NOW.timestamp() - 3601
+        os.utime(path, (old, old))
+    recent = NOW.timestamp() - 3599
+    os.utime(unexpired, (recent, recent))
+
+    ts._shadow_trim(folder, NOW)
+    assert not expired.exists()
+    assert {path.name for path in slots.iterdir()} == {"2"}
+    assert unexpired.exists()
 
 
 def _narrowed_job(repo, tmp_path):

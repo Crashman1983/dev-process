@@ -1575,21 +1575,26 @@ def _shadow_reader(path: Path):
         raise
 
 
-def _shadow_lines(path: Path) -> list:
+def _shadow_lines(path: Path, *, strict=False, with_bytes=False) -> list:
     """Keep unreadable or malformed rows visible to the summary."""
     try:
-        with _shadow_reader(path) as stream:
+        try:
+            stream = _shadow_reader(path)
+        except FileNotFoundError:
+            return []
+        with stream:
             rows = []
             for line in stream:
                 try:
                     row = json.loads(line) if line.endswith(b"\n") else None
                 except (ValueError, RecursionError):
                     row = None
-                rows.append(row if isinstance(row, dict) else None)
+                parsed = row if isinstance(row, dict) else None
+                rows.append((line, parsed) if with_bytes else parsed)
             return rows
-    except FileNotFoundError:
-        return []
     except OSError:
+        if strict:
+            raise
         return [None]
 
 
@@ -1634,20 +1639,23 @@ def _shadow_append(folder: Path, row: dict) -> None:
     with _shadow_lock(folder / "select-shadow.lock"):
         path = folder / SHADOW_STORE
         payload = _shadow_encode(row)
-        if path.exists() and path.stat().st_size + len(payload) > SHADOW_STORE_BYTES:
-            _shadow_trim_rows(path, _shadow_now(), limit=SHADOW_STORE_BYTES - len(payload))
+        try:
+            existing = _shadow_reader(path)
+        except FileNotFoundError:
+            pass
+        else:
+            with existing:
+                end = existing.seek(0, os.SEEK_END)
+                separator = end > 0 and os.pread(existing.fileno(), 1, end - 1) != b"\n"
+            limit = SHADOW_STORE_BYTES - len(payload) - separator
+            if end > limit:
+                _shadow_trim_rows(path, _shadow_now(), limit=limit)
         fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             end = os.lseek(fd, 0, os.SEEK_END)
-            while end:
-                chunk = os.pread(fd, min(end, 4096), max(0, end - 4096))
-                found = chunk.rfind(b"\n")
-                if found >= 0:
-                    end = max(0, end - 4096) + found + 1
-                    break
-                end -= len(chunk)
-            os.ftruncate(fd, end)
-            os.lseek(fd, end, os.SEEK_SET)
+            if end and os.pread(fd, 1, end - 1) != b"\n":
+                # Preserve a torn line as reportable evidence and frame the new row.
+                payload = b"\n" + payload
             if os.write(fd, payload) != len(payload):
                 os.ftruncate(fd, end)
                 raise OSError("short shadow result write")
@@ -1655,45 +1663,57 @@ def _shadow_append(folder: Path, row: dict) -> None:
             os.close(fd)
 
 
-def _shadow_trim_rows(path: Path, now: dt.datetime, *, limit=SHADOW_STORE_BYTES) -> None:
-    if not path.exists():
-        return
+def _shadow_trim_rows(path: Path, now: dt.datetime, *, limit: int | None = None) -> None:
+    if limit is None:
+        limit = SHADOW_STORE_BYTES
     cutoff = now - dt.timedelta(days=SHADOW_KEEP_DAYS)
-    rows = (r for r in _shadow_lines(path) if r and (_shadow_time(r.get("t")) or now) >= cutoff)
-    encoded = [_shadow_encode(r) for r in rows]
-    total = sum(map(len, encoded))
+    lines = _shadow_lines(path, strict=True, with_bytes=True)
+    retained = [raw for raw, row in lines if (_shadow_time((row or {}).get("t")) or cutoff) >= cutoff]
+    total = sum(map(len, retained))
+    if total <= limit and len(retained) == len(lines):
+        return
     keep = 0
-    while total > limit and keep < len(encoded):
-        total -= len(encoded[keep])
+    while total > limit and keep < len(retained):
+        total -= len(retained[keep])
         keep += 1
     temp = path.with_suffix(".tmp")
-    with temp.open("wb") as stream:
-        stream.writelines(encoded[keep:])
-    os.replace(temp, path)
+    temp.unlink(missing_ok=True)
+    try:
+        with temp.open("xb") as stream:
+            stream.writelines(retained[keep:])
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _shadow_trim(folder: Path, now: dt.datetime) -> None:
     cutoff = now - dt.timedelta(days=SHADOW_KEEP_DAYS)
+    stranded_before = (now - dt.timedelta(hours=1)).timestamp()
     with _shadow_lock(folder / "select-shadow.lock"):
         _shadow_trim_rows(folder / SHADOW_STORE, now)
         for path in (folder / SHADOW_JOBS).glob("*.json"):
-            try:
-                stamp = _shadow_time(_shadow_job(path)["t"])
-            except (OSError, ValueError, RecursionError):
-                stamp = dt.datetime.fromtimestamp(path.stat().st_mtime, dt.timezone.utc)
-            if stamp < cutoff:
-                path.unlink(missing_ok=True)
-                (folder / SHADOW_STATE / path.stem).unlink(missing_ok=True)
+            with contextlib.suppress(FileNotFoundError):
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                try:
+                    stamp = _shadow_time(_shadow_job(path)["t"])
+                except (OSError, ValueError, RecursionError):
+                    stamp = dt.datetime.fromtimestamp(info.st_mtime, dt.timezone.utc)
+                if stamp < cutoff:
+                    path.unlink(missing_ok=True)
+                    (folder / SHADOW_STATE / path.stem).unlink(missing_ok=True)
         # A slot is a hard link to its job. Expire stranded temporaries before
         # freeing the corresponding slots, and never free a slot with a live job.
         for temp in (folder / SHADOW_JOBS).glob(".*.json.tmp"):
             with contextlib.suppress(FileNotFoundError):
-                if temp.lstat().st_mtime < cutoff.timestamp():
+                info = temp.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_mtime < stranded_before:
                     temp.unlink(missing_ok=True)
         for slot in (folder / SHADOW_STATE / "slots").glob("*"):
             with contextlib.suppress(FileNotFoundError):
                 info = slot.lstat()
-                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_mtime < cutoff.timestamp():
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_mtime < stranded_before:
                     slot.unlink(missing_ok=True)
 
 
@@ -1733,7 +1753,7 @@ def _shadow_observe(root: Path, job: dict, row: dict) -> dict:
 
 def _shadow_work(root: Path, folder: Path) -> int:
     with _shadow_lock(folder / "select-shadow.lock"):
-        seen = set(_shadow_results(_shadow_lines(folder / SHADOW_STORE)))
+        seen = set(_shadow_results(_shadow_lines(folder / SHADOW_STORE, strict=True)))
     if not (folder / SHADOW_JOBS).is_dir():
         return 0
     _shadow_trim(folder, _shadow_now())
@@ -1902,9 +1922,10 @@ def shadow_summary(jobs, rows, phases, now, days) -> dict:
         not isinstance(j, dict) or _shadow_time(j.get("t")) is None for j in jobs
     )
     unreadable_phases = sum(
-        not isinstance(p, dict) or _shadow_time(p.get("ended")) is None
-        or (p.get("shadow") is True and (not isinstance(p.get("rounds"), list)
-                                        or not isinstance(p.get("departure_id"), str)))
+        not isinstance(p, dict)
+        or ("shadow" in p and (_shadow_time(p.get("ended")) is None
+                               or not isinstance(p.get("rounds"), list)
+                               or not isinstance(p.get("departure_id"), str) or not p["departure_id"]))
         for p in phases
     )
     malformed_rows = sum(not _shadow_result_row(r) for r in rows)
