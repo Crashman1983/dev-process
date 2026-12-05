@@ -340,23 +340,23 @@ def test_a_short_write_is_a_failure(repo, monkeypatch):
 
 
 def test_worker_records_an_invalid_job_stem_and_continues(repo):
-    _job(repo, "..")
+    _job(repo, "x.y")  # same stem on every Python: "...json" changed its stem in 3.14
     _job(repo, "valid")
     folder = repo / ".git/process-train"
     assert ts._shadow_work(repo, folder) == 0
     rows = {r["id"]: r for r in _store_rows(repo)}
-    assert rows[".."]["kind"] == "error" and "invalid job stem" in rows[".."]["why"]
+    assert rows["x.y"]["kind"] == "error" and "invalid job stem" in rows["x.y"]["why"]
     assert rows["valid"]["kind"] == "result"
 
 
 def test_age_trim_does_not_use_invalid_stems_as_marker_paths(repo):
-    _job(repo, "..", t=_time(-91 * 86400))
+    _job(repo, "x.y", t=_time(-91 * 86400))
     _job(repo, "valid")
     folder = repo / ".git/process-train"
     (folder / ts.SHADOW_STATE).mkdir()
     assert ts._shadow_work(repo, folder) == 0
     assert (folder / ts.SHADOW_STATE).is_dir()
-    assert not (folder / ts.SHADOW_JOBS / "...json").exists()
+    assert not (folder / ts.SHADOW_JOBS / "x.y.json").exists()
     row, = _store_rows(repo)
     assert (row["id"], row["kind"]) == ("valid", "result")
 
@@ -377,8 +377,9 @@ def test_worker_refuses_to_write_through_a_marker_symlink(repo, tmp_path):
 
 
 def test_the_age_trim_keeps_the_boundary(repo):
-    old = _job(repo, "old", t=_time(-90 * 86400 - 60))
-    young = _job(repo, "young", t=_time(-90 * 86400 + 60))
+    now = dt.datetime.now(dt.timezone.utc)  # not NOW: a long suite run must not age the margin away
+    old = _job(repo, "old", t=(now - dt.timedelta(days=90, hours=1)).isoformat())
+    young = _job(repo, "young", t=(now - dt.timedelta(days=90) + dt.timedelta(hours=1)).isoformat())
     path = repo / ".git/process-train/select-shadow.jsonl"
     path.write_text("".join(json.dumps(_result(j["id"], t=j["t"])) + "\n" for j in (old, young)))
     _compute(repo)
