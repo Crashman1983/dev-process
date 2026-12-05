@@ -681,3 +681,101 @@ def test_an_unreadable_tree_config_certifies_nothing(render, tmp_path, monkeypat
                   sh=lambda sub, cmd, nth: _cmd(rec, sub, full="green"))
     assert "the tree's testing config cannot be read — no merge certificate" in r.log, r.log
     assert "merge certificate written" not in r.log
+
+
+def test_the_selection_guard_still_runs_the_rebound_base(render, tmp_path, monkeypatch):
+    rec = tmp_path / "rec"
+    fake = Fake(trees=("one",))
+    r = _aborting(render, tmp_path, monkeypatch, n=1, cfg=CFG, seen=True, on_train=fake.install(monkeypatch),
+                  sh=lambda sub, cmd, nth: _cmd(rec, sub, full="green", rebound="green"))
+    assert [run for run in _runs(rec) if run.startswith("0:")] == ["0:rebound"], r.log
+    assert "running the base (selection)" in r.log
+    assert ("blocked", "b1") in r.written
+    assert r.certs == [] and fake.records == []
+
+
+def test_a_selection_guard_behind_a_quiet_prefix_stops_on_an_undefined_rebound_base(render, tmp_path, monkeypatch):
+    """H-e: memo-backed base, a quiet [b1] at lo > 1, the rebound base reads undefined."""
+    rec = tmp_path / "rec"
+    fake = Fake(trees=("both",))
+    install = fake.install(monkeypatch)
+    certified = []
+
+    def on_train(train, out):
+        install(train, out)
+        import quiet
+        real = quiet.classify
+        monkeypatch.setattr(quiet, "classify", lambda wt, paths: {p: quiet.BOOKKEEPING_CLASS for p in paths}
+                            if _tree_of(Path(wt)) == "one" else real(wt, paths))
+        real_certify = train._certify_merge
+        monkeypatch.setattr(train, "_certify_merge",
+                            lambda wt, *a, **k: certified.append(_tree_of(Path(wt))) or real_certify(wt, *a, **k))
+
+    def sh(sub, cmd, nth):
+        if not sub:  # the base check is the memo's: the only base run is the guard's, rebound
+            return "nosuch-suite-command-xyz"  # exit 127 on the suite's own word: undefined
+        return f'echo "{len(sub)}:${{{SELECT}:-full}}" >> {rec}; exit 1'
+    r = _aborting(render, tmp_path, monkeypatch, n=2, cfg=CFG, seen=True, on_train=on_train, sh=sh)
+    assert isinstance(r.raised, r.train.EnvironmentRed), (r.raised, _runs(rec), r.log)
+    assert r.written == [] and fake.records == [] and "main" not in certified, (r.written, fake.records, certified)
+    assert [sub for sub, _c in r.calls].count(()) == 1, r.calls
+    assert "running the base (selection)" in r.log, r.log
+
+
+def _no_reuse(install, monkeypatch):
+    def on_train(train, out):
+        install(train, out)
+        real = train._suite_key
+        monkeypatch.setattr(train, "_suite_key", lambda wt, *a: real(wt, *a) if _tree_of(Path(wt)) == "main"
+                            else None)
+        monkeypatch.setattr(train, "_certify_merge", lambda *a, **k: (False, None))
+    return on_train
+
+
+def test_a_selection_drop_after_a_real_green_prefix_is_reported(render, tmp_path, monkeypatch):
+    """AC-20: b3 follows a real green Selection run; the next guard reads undefined."""
+    rec = tmp_path / "rec"
+    fake = Fake(trees=("both", "three"))
+    bases = []
+
+    def sh(sub, cmd, nth):
+        if not sub:
+            bases.append(nth)
+            return "nosuch-suite-command-xyz"
+        if len(sub) == 2 and not any(r.startswith("2:") for r in _runs(rec)):
+            return _cmd(rec, sub, full="green", rebound="green")  # round 1's probe [b1, b2]
+        return _cmd(rec, sub, full="red", board="red", rebound="red")
+    r = _aborting(render, tmp_path, monkeypatch, n=3, cfg=CFG, seen=True,
+                  on_train=_no_reuse(fake.install(monkeypatch), monkeypatch), sh=sh)
+    assert isinstance(r.raised, r.train.EnvironmentRed), (r.raised, _runs(rec), r.log)
+    assert len(bases) == 1, bases
+    assert r.written == [("blocked", "b3")], (r.written, r.log)
+    first = r.measure["rounds"][0]
+    assert first["red_path"] == "dropped:b3", r.log
+    assert first["offender"] == {"rule": "bisect", "candidate": "b3"}, r.log
+
+
+def test_a_drop_after_a_green_selection_guard_is_reported(render, tmp_path, monkeypatch):
+    """AC-21: b3 follows a real green prefix, b1 a green Selection guard.
+    The next full guard reads undefined. Both earlier drops are confirmed."""
+    rec = tmp_path / "rec"
+    fake = Fake(trees=("both",))
+    bases = []
+
+    def sh(sub, cmd, nth):
+        if len(sub) == 3:
+            return _cmd(rec, sub, full="red")
+        if len(sub) == 2:
+            return _cmd(rec, sub, full="green", board="red")
+        if len(sub) == 1:
+            return _cmd(rec, sub, full="red", rebound="red")
+        bases.append(nth)
+        return _cmd(rec, sub, full="green", rebound="green") if len(bases) == 1 else "nosuch-suite-command-xyz"
+    r = _aborting(render, tmp_path, monkeypatch, n=3, cfg=CFG, seen=True,
+                  on_train=_no_reuse(fake.install(monkeypatch), monkeypatch), sh=sh)
+    assert isinstance(r.raised, r.train.EnvironmentRed), (r.raised, _runs(rec), r.log)
+    assert "running the base (selection)" in r.log, r.log
+    assert r.written == [("blocked", "b3"), ("blocked", "b1")], (r.written, r.log)
+    for rnd, branch in zip(r.measure["rounds"][:2], ("b3", "b1"), strict=True):
+        assert rnd["red_path"] == f"dropped:{branch}", r.log
+        assert rnd["offender"] == {"rule": "bisect", "candidate": branch}, r.log
