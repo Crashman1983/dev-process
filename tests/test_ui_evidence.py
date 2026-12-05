@@ -2671,6 +2671,17 @@ def test_today_line_without_key_is_unchanged(project, monkeypatch, capsys):
     assert ue.main(["--root", str(project), "today"]) == 0
     output = capsys.readouterr().out
     assert output.startswith("1 screens changed") and "live acceptance:" not in output
+    assert output.rstrip().endswith(": http://127.0.0.1:8765/")
+
+
+@pytest.mark.parametrize("url", [None, "http://tower/"])
+def test_today_live_only_prints_explicit_url(project, url):
+    _enable_live(project)
+    _tier2(project, report=False)
+    result = _today_cli(project, *(["--url", url] if url else []))
+    suffix = f": {url}" if url else ""
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"1 screens changed (0 merged, 1 in progress){suffix}\n"
 
 
 @pytest.mark.parametrize("lead", ["", "- ", "12. ", "### ", "  + ", "1) **", "### - __"])
@@ -2868,6 +2879,30 @@ def test_today_live_ack_does_not_repeat_screens_with_offset_or_clock_skew(projec
     monkeypatch.setattr(ue, "_now", lambda: "2026-12-05T00:01:00+00:00")
     assert ue.main(args) == 0
     assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_today_live_reports_new_screen_after_future_dated_commit(project, monkeypatch, capsys, cached):
+    _enable_live(project)
+    files = _tier2(project, report=False)
+    future = "2026-12-12T02:00:00+02:00"
+    subprocess.run(["git", "commit", "--amend", "--no-edit"], cwd=project, check=True,
+                   capture_output=True, env=_env(GIT_COMMITTER_DATE=future))
+    if cached:
+        cache = ue.Cache(project)
+        for _, blob in _afters(files):
+            cache.stamp(blob, "branch", future)
+        assert cache.save()
+    args = ["--root", str(project), "today"]
+    monkeypatch.setattr(ue, "_now", lambda: "2026-12-04T23:59:00+00:00")
+    assert ue.main(args) == 0
+    assert capsys.readouterr().out.startswith("1 screens changed")
+    assert ue.main([*args, "--mark"]) == 0
+    _commit(project, "docs: add a new screen", **_pair(
+        "btn", after=img(block=(3, 3, 8, (0, 0, 255, 255))), rest="x-320-light"))
+    monkeypatch.setattr(ue, "_now", lambda: "2026-12-05T00:01:00+00:00")
+    assert ue.main(args) == 0
+    assert capsys.readouterr().out.startswith("1 screens changed")
 
 
 def test_live_evidence_postpones_annotations():

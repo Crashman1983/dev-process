@@ -662,16 +662,20 @@ def _listing(root: Path, tree: str, cache: Cache, where: str, *, exclude: set[st
     seeded = cache.data["seeded"].get(seed_key)
     dates = None
     for r in rows:
-        if cache.seen(r["key_blob"], where) is None:
+        now = _now()
+        seen = cache.seen(r["key_blob"], where)
+        if seen is None:
             if not seeded:
                 if dates is None:
                     dates = _commit_dates(root, tree)
-                when = dates.get(r["after"] or r["before"]) or _now()
+                seen = dates.get(r["after"] or r["before"]) or now
             else:
-                when = _now()
-            cache.stamp(r["key_blob"], where, when)
-        r["seen"] = cache.seen(r["key_blob"], where)
-        r["day"] = r["seen"][:10]
+                seen = now
+        if _instant(seen) > _instant(now):
+            seen = now
+        cache.stamp(r["key_blob"], where, seen)
+        r["seen"] = seen
+        r["day"] = seen[:10]
     cache.data["seeded"][seed_key] = True
     _verdicts(root, cache, rows)
     return [r for r in rows if r["verdict"]["visible"]]
@@ -740,7 +744,9 @@ def _screen_line(root: Path, branches: list[str], url: str, last: str,
     merged = [seen for r in changes(root, None, 3650, cache) if (seen := _instant(r["seen"])) > after]
     open_ = [seen for r in in_progress(root, None, branches, cache) if (seen := _instant(r["seen"])) > after]
     n = len(merged) + len(open_)
-    line = f"{n} screens changed ({len(merged)} merged, {len(open_)} in progress): {url}" if n else ""
+    line = f"{n} screens changed ({len(merged)} merged, {len(open_)} in progress)" if n else ""
+    if line and url:
+        line += f": {url}"
     return line, max((*merged, *open_), default=_NEVER)
 
 
@@ -2584,15 +2590,15 @@ def main(argv: list[str] | None = None) -> int:
         return fixture_cli(root, a.dir)
     if a.cmd == "today":
         ref = integration_ref(root)
-        url = a.url if a.url is not None else "http://127.0.0.1:8765/"
         if live_acceptance_on(root, ref):
             if a.mark and a.url is not None:
                 t.error("--mark cannot be combined with --url when live acceptance is enabled")
             try:
-                return _live_today(root, ref, url, mark=a.mark)
+                return _live_today(root, ref, a.url or "", mark=a.mark)
             except (GitFailed, OSError) as exc:
                 print(f"ui evidence: {exc}", file=sys.stderr)
                 return 1
+        url = a.url if a.url is not None else "http://127.0.0.1:8765/"
         line = today_line(root, _worktree_branches(root), url)
         if line:
             if sys.stdout is None:  # no stdout at all: print() would drop the line silently
