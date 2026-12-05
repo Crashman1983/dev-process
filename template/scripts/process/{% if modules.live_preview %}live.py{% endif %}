@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Write and verify a live UI acceptance in the work's plan."""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import re
+import shlex
+import sys
+import tempfile
+from pathlib import Path, PurePosixPath
+
+import check_review
+import markdown_read
+import ui_evidence
+from attest_evidence import work_plan_scope
+from process_git import git_bytes, git_out
+from testing_config import reasoned
+
+
+class Refusal(ValueError):
+    """The record cannot be written or verified."""
+
+
+class InvalidRecord(Refusal):
+    """The checked commit introduced a record that failed verification."""
+
+
+def _bytes(root: Path, *args: str) -> bytes:
+    data = git_bytes(root, *args)
+    if data is None:
+        raise Refusal(f"git {args[0]} could not read the record inputs")
+    return data
+
+
+def _plan_path(rel: str) -> str:
+    path = PurePosixPath(rel)
+    if (path.is_absolute() or path.as_posix() != rel or ".." in path.parts or "\\" in rel
+            or not check_review._judged_plan_path(rel)):
+        raise Refusal(f"{rel!r} is not a recognised plan path")
+    return f":(literal){rel}"
+
+
+def _resolve_plan(root: Path, work: str, rel: str, head: str) -> None:
+    state, resolved, shared = work_plan_scope(root, work, head)
+    if state != "ok":
+        details = ", ".join(shared) or resolved
+        raise Refusal(f"plan for work {work!r} is {state}" + (f" ({details})" if details else ""))
+    if rel != resolved:
+        raise Refusal(f"--plan {rel!r} does not match attest's plan {resolved!r} for {work!r}")
+
+
+def _fork(root: Path, head: str) -> str:
+    fork = check_review.merge_base(root, head)
+    if fork is None:
+        raise Refusal("no fork point with the integration branch")
+    return fork
+
+
+def _decision_section(before: bytes) -> tuple[int, int | None] | None:
+    text = before.decode("utf-8")
+    odd = markdown_read.ODD_LINE_ENDS.search(text) or re.search(r"\r(?!\n)", text)
+    if odd:
+        raise Refusal(f"the plan contains an unsupported line ending (U+{ord(odd.group()):04X})")
+    headings = markdown_read.headings(text)
+    decisions = [h for h in headings if h.level == 2 and h.text == "Decisions"]
+    if len(decisions) > 1:
+        raise Refusal("the plan has more than one readable ## Decisions heading")
+    if not decisions:
+        return None
+    start = decisions[0].lineno
+    end = next((h.lineno - 1 for h in headings if h.lineno > start and h.level <= 2), None)
+    return start, end
+
+
+def _record_bytes(before: bytes, line: str, section: tuple[int, int | None] | None) -> bytes:
+    first_break = before.find(b"\n")
+    eol = b"\r\n" if first_break > 0 and before[first_break - 1:first_break] == b"\r" else b"\n"
+    record = line.encode("utf-8") + eol
+    if section is None:
+        prefix, suffix = before, b""
+        record = eol + b"## Decisions" + eol * 2 + record
+    else:
+        start, end = section
+        rows = before.splitlines(keepends=True)
+        end = len(rows) if end is None else end
+        while end > start and not rows[end - 1].strip():
+            end -= 1
+        prefix, suffix = b"".join(rows[:end]), b"".join(rows[end:])
+    if prefix and not prefix.endswith(b"\n"):
+        raise Refusal("commit the missing final newline before the owner's last look")
+    updated = prefix + record + suffix
+    if check_review.readable(updated.decode("utf-8")).splitlines().count(line) != 1:
+        raise Refusal("the inserted record must be a single readable line")
+    return updated
+
+
+def _shot_ids(root: Path, rel: str, head: str, fork: str) -> list[str]:
+    dirs = [f"{ui_evidence.EVIDENCE_DIR}/{slug}" for slug in ui_evidence.plan_slugs(rel)]
+    fresh_against = {sha for _, sha, _ in ui_evidence.tree_entries(root, fork, None)}
+    void = ui_evidence._void_blobs(root, [fork, head])
+    pairs = ui_evidence.judged_pairs(root, head, dirs, fresh_against, void)
+    if not pairs:
+        raise Refusal("the plan has no fresh judged pairs")
+    by_id: dict[str, list[str]] = {}
+    for pair in pairs:
+        by_id.setdefault(pair.after_blob[:7], []).append(pair.after_path)
+    for ident, paths in by_id.items():
+        if len(paths) > 1:
+            raise Refusal(f"shot @{ident} matches several judged pairs: {', '.join(paths)}")
+    return list(by_id)
+
+
+def _accept(root: Path, work: str, rel: str, date: str, words: str) -> None:
+    if _bytes(root, "status", "--porcelain", "--untracked-files=all"):
+        raise Refusal("accept needs a clean worktree and index")
+    if git_out(root, "symbolic-ref", "-q", "HEAD") is None:
+        raise Refusal("accept needs a branch; HEAD is detached")
+    if git_out(root, "rev-parse", "--verify", "MERGE_HEAD") is not None:
+        raise Refusal("accept cannot write during a merge in progress")
+    head = git_out(root, "rev-parse", "--verify", "HEAD^{commit}")
+    if head is None:
+        raise Refusal("HEAD does not name a commit")
+
+    literal = _plan_path(rel)
+    path = root / rel
+    entries = ui_evidence.tree_entries(root, head, literal)
+    if (len(entries) != 1 or entries[0][0] != "100644" or entries[0][2] != rel
+            or _bytes(root, "ls-files", "-s", "-z", "--", literal)
+            != f"100644 {entries[0][1]} 0\t{rel}\0".encode("utf-8")
+            or path.resolve(strict=True) != path or not path.is_file()):
+        raise Refusal(f"{rel!r} must be a tracked regular plan at HEAD")
+    _resolve_plan(root, work, rel, head)
+    before = path.read_bytes()
+    section = _decision_section(before)
+    fork = _fork(root, head)
+    if not ui_evidence.live_acceptance_on(root, fork):
+        raise Refusal(f"the record would not count — ui_live_acceptance is not on at fork {fork}; "
+                      "merge the integration branch in first, or keep the usability block")
+    line = ui_evidence.live_acceptance_line(date, head, _shot_ids(root, rel, head, fork), words)
+    updated = _record_bytes(before, line, section)
+    # Keep the original file intact if writing fails before the replacement.
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staged:
+        temp = Path(staged.name)
+    try:
+        temp.write_bytes(updated)
+        temp.chmod(path.stat().st_mode & 0o777)
+        if path.resolve(strict=True) != path or path.read_bytes() != before or (
+            git_out(root, "rev-parse", "--verify", "HEAD^{commit}") != head
+        ):
+            raise Refusal("the plan or HEAD changed while preparing the record")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+    print(line)
+    print(f'git commit --only -m "docs(plan): live acceptance" -- {shlex.quote(rel)}', file=sys.stderr)
+
+
+def _formatted_line(line: str | None) -> re.Match[str] | None:
+    match = ui_evidence.LIVE_ACCEPT.fullmatch(line) if line is not None else None
+    if match is None:
+        return None
+    date, parent, shots = match.group("date", "head", "shots")
+    words = next(match[k] for k in ("w1", "w2", "w3") if match[k] is not None)
+    try:
+        formatted = ui_evidence.live_acceptance_line(date, parent, shots.split(","), words)
+    except ValueError:
+        return None
+    return match if line == formatted else None
+
+
+def _changed_paths(root: Path, reviewed: str) -> bytes | None:
+    # Compare against the actual parent. A merge yields no single-parent diff.
+    return git_bytes(root, "diff-tree", "-r", "--no-commit-id", "--no-renames", "--diff-merges=off",
+                     "--ignore-submodules=none", "--name-only", "-z", reviewed)
+
+
+def _check(root: Path, work: str, rel: str, reviewed: str, expected_line: str) -> None:
+    _plan_path(rel)
+    _resolve_plan(root, work, rel, reviewed)
+    record = ui_evidence.live_acceptance(root, rel, reviewed, base=_fork(root, reviewed))
+    if record.commit != reviewed:
+        reasons = record.reasons
+        if record.commit is not None:
+            reasons += (f"the record was added by {record.commit}, not the checked commit",)
+        raise Refusal("; ".join(reasons) or "the record has no adding commit")
+    match = _formatted_line(expected_line)
+    if record.line != expected_line and match is None:
+        raise Refusal("pass the exact line accept printed")
+    if not record.counts:
+        reason = "; ".join(record.reasons)
+        # A's reader can retain the origin even if a subsequent Git read fails.
+        if not reason or reason.startswith("the record cannot be read"):
+            raise Refusal(reason or "the record does not count")
+        raise InvalidRecord(reason)
+    if record.line != expected_line:
+        raise InvalidRecord("the committed record differs from the formatted line")
+    if match is None:
+        raise InvalidRecord("the expected record is not a formatted line")
+    parent = match["head"]
+    changed = _changed_paths(root, reviewed)
+    if changed is None:
+        raise Refusal("git diff-tree could not read the record inputs")
+    before = _bytes(root, "cat-file", "blob", f"{parent}:{rel}")
+    after = _bytes(root, "cat-file", "blob", f"{reviewed}:{rel}")
+    if (changed != rel.encode("utf-8") + b"\0"
+            or after != _record_bytes(before, expected_line, _decision_section(before))):
+        raise InvalidRecord("the checked commit must contain the exact insertion into the plan")
+    print(f"Live acceptance verified at {reviewed}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    parser = argparse.ArgumentParser(
+        description="Write or check a live acceptance. Git cannot verify that the owner said the words."
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    accept = commands.add_parser(
+        "accept", help="write or check the work's live acceptance",
+        description="Write or check the work's record. Git cannot verify that the owner said the words."
+    )
+    accept.add_argument("--work", required=True, help="attest work id")
+    accept.add_argument("--plan", required=True, help="repository-relative path to the work's plan")
+    accept.add_argument("--words", help="owner's verbatim words for the record")
+    accept.add_argument("--check", action="store_true", help="check the committed record")
+    accept.add_argument("--expected-line", help="exact line emitted by accept, required with --check")
+    accept.add_argument("--commit", help="record's commit to check (default HEAD)")
+    if argv and not argv[0].startswith("-") and argv[0] != "accept":
+        parser.error("start/stop come in a later release — use the project's own commands "
+                     "(docs/process/modules/live-preview.md)")
+    args = parser.parse_args(argv)
+    date = dt.date.today().isoformat()
+    if args.check:
+        if args.words is not None:
+            accept.error("--check uses the original --expected-line instead of --words")
+        if args.expected_line is None:
+            accept.error("--check requires the original --expected-line")
+    else:
+        if args.expected_line is not None or args.commit is not None:
+            accept.error("--expected-line and --commit require --check")
+        try:
+            if args.words is None or not reasoned(args.words):
+                raise ValueError("quote the owner's words without placeholders")
+            ui_evidence.live_acceptance_line(date, "0" * 40, ["0" * 7], args.words)
+        except ValueError as exc:
+            accept.error(f"the owner's words cannot be formatted ({exc})")
+
+    reviewed = None
+    try:
+        top = git_out(Path.cwd(), "rev-parse", "--show-toplevel")
+        if top is None:
+            raise Refusal("run live.py from the project worktree")
+        root = Path(top).resolve()
+        if args.check:
+            reviewed = git_out(root, "rev-parse", "--verify", "--end-of-options",
+                               f"{args.commit or 'HEAD'}^{{commit}}")
+            if reviewed is None:
+                raise Refusal(f"{args.commit or 'HEAD'} does not name a commit")
+            _check(root, args.work, args.plan, reviewed, args.expected_line)
+        else:
+            _accept(root, args.work, args.plan, date, args.words)
+    except (ValueError, OSError, check_review.GitReadError, ui_evidence.GitFailed) as exc:
+        where = f" at {reviewed}" if reviewed is not None else ""
+        print(f"live.py{where}: {exc}", file=sys.stderr)
+        if isinstance(exc, InvalidRecord) and reviewed is not None:
+            changed = _changed_paths(root, reviewed)
+            if changed == args.plan.encode("utf-8") + b"\0":
+                print(f"To undo that commit, run git revert {reviewed}.", file=sys.stderr)
+            elif changed is not None:
+                print("Split the record into its own commit.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
