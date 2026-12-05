@@ -4074,7 +4074,6 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
 
     base_from_memo = False  # the base check reused a green verdict
     green_how: str | None = None  # source of the last green without a suite run
-    provisional: dict[str, int] = {}  # bisect drops on a remembered base, indexed by round
     red_in = ""             # where the last judged tree went red: "gates" or "suite"
     last_wt: Path | None = None
     green_here: set[str] = set()  # trees whose suite this run saw green
@@ -4519,15 +4518,6 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             _write(root, "blocked", f"{_tower.TRAIN_DROP_NOTE} {stamp}: merge conflict — rebase onto {local}"
                    + (" (origin's branches were not fetched)" if unfetched else ""), b)
         for b in blamed:
-            if b in provisional and not (base_state == "green" and not base_from_memo):
-                log(f"{b} was dropped on a remembered base the train never ran green — not reported; "
-                    "it rides the next train")
-                if provisional[b] < len(rounds):
-                    rnd = rounds[provisional[b]]
-                    rnd.pop("offender", None)
-                    if rnd.get("red_path") == f"dropped:{b}":
-                        rnd["red_path"] = "base-red"
-                continue
             print(f"train: {b} was dropped as the offender — its worker owes a fix (report: blocked)")
             _write(root, "blocked", f"{_tower.TRAIN_DROP_NOTE} {stamp}: red with it aboard", b)
 
@@ -4972,6 +4962,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 else:
                     hi = mid
             offender = aboard[lo - 1]
+            # A real green prefix confirms the drop independently of the base's verdict.
             remembered = (round_base_memo if search_sel is not None and round_base is not None
                           else base_from_memo)
             if remembered and (lo == 1 or prefix_how is not None):
@@ -4998,8 +4989,6 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                     raise EnvironmentRed("the base's suite was remembered green; run now it reads "
                                          f"{guard_state} — nobody is blamed (the host or the suite's command changed)")
             blamed.append(offender)
-            if (round_base_memo if search_sel is not None and round_base is not None else base_from_memo):
-                provisional[offender] = len(rounds) - 1
             rounds[-1]["offender"] = {"rule": "bisect", "candidate": offender}
             # the rest is a new combination: it earns its own flake re-run (the
             # base does not change — its verdict is kept)

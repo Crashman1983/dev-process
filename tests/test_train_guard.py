@@ -237,15 +237,18 @@ def test_a_prefix_green_without_a_run_sends_the_base_to_the_guard(render, tmp_pa
             "on a remembered base — running the base") in r.log
 
 
-def test_drops_on_a_remembered_base_are_not_reported_when_the_guard_finds_it_red(render, tmp_path, monkeypatch):
-    """G-d: round 1 drops b2 at lo == 2 ([b1] ran green) on a certified base; round 2 everything
-    is red, the guard runs the base: red. b2's drop is logged, not reported."""
+def _assert_bisect_drop(rounds, written, branch, log):
+    assert ("blocked", branch) in written, (written, log)
+    assert rounds[0]["red_path"] == f"dropped:{branch}", log
+    assert rounds[0]["offender"] == {"rule": "bisect", "candidate": branch}, log
+
+
+def test_a_drop_after_a_real_green_prefix_survives_a_red_base_guard(render, tmp_path, monkeypatch):
+    """AC-7: [b1] ran green before b2's drop; the next round's guard finds main red."""
     r = _remembered_drop_then(render, tmp_path, monkeypatch, lambda sub: "red")
     assert r.measure["rounds"][-1]["red_path"] == "base-red", r.log
-    assert ("blocked", "b2") not in r.written and ("blocked", "b3") not in r.written, (r.written, r.log)
-    assert "b2 was dropped on a remembered base" in r.log, r.log
-    # H-b: the withdrawn drop's round loses its offender before the shadow flush reads it
-    assert r.measure["rounds"][0]["red_path"] == "base-red" and "offender" not in r.measure["rounds"][0]
+    assert r.written == [("blocked", "b2")], (r.written, r.log)
+    _assert_bisect_drop(r.measure["rounds"], r.written, "b2", r.log)
 
 
 def _remembered_drop_then(render, tmp_path, monkeypatch, round2, **kw):
@@ -266,23 +269,23 @@ def _remembered_drop_then(render, tmp_path, monkeypatch, round2, **kw):
                        ("b1", "b3"): {**A, "c.txt": "c\n"}}, cert=[()], **kw)
 
 
-def test_a_remembered_drop_is_not_reported_when_the_abort_rules_fresh_base_is_red(render, tmp_path, monkeypatch):
-    """H-a variant A: round 2's board aborts twice; the abort rule's fresh base is red (BaseRed)."""
+def test_a_drop_after_a_real_green_prefix_survives_an_abort_rules_red_base(render, tmp_path, monkeypatch):
+    """AC-7a: round 2 aborts twice; the abort rule's fresh base is red (BaseRed)."""
     r = _remembered_drop_then(render, tmp_path, monkeypatch, lambda sub: "red" if sub == () else "abort")
     assert r.measure["rounds"][-1]["red_path"] == "base-red", r.log
-    assert ("blocked", "b2") not in r.written, (r.written, r.log)
-    assert r.measure["rounds"][0]["red_path"] == "base-red" and "offender" not in r.measure["rounds"][0]
+    _assert_bisect_drop(r.measure["rounds"], r.written, "b2", r.log)
 
 
-def test_a_remembered_drop_is_not_reported_when_the_guard_stops_on_load(render, tmp_path, monkeypatch):
-    """H-a variant B: round 2 is red everywhere; the guard's base run is red under load twice (LoadRed)."""
+def test_a_drop_after_a_real_green_prefix_survives_a_load_red_guard(render, tmp_path, monkeypatch):
+    """AC-7b: round 2's guard base is red under load twice (LoadRed)."""
     r = _remembered_drop_then(render, tmp_path, monkeypatch, lambda sub: TIMEOUT if sub == () else "red",
                               run_load=lambda sub: HIGH if sub == () else LOW)
     assert isinstance(r.raised, r.train.LoadRed), (r.raised, r.log)
-    assert ("blocked", "b2") not in r.written, (r.written, r.log)
+    _assert_bisect_drop(r.measure["rounds"], r.written, "b2", r.log)
 
 
 def test_a_rule1_drop_is_reported_when_the_guard_finds_the_base_red(render, tmp_path, monkeypatch):
+    """AC-7c: both the earlier real-prefix drop and the Rule-1 drop survive a red base."""
     main_red = tmp_path / "heal-state/MAIN_RED"
     base_tests = "import os\nfrom pathlib import Path\n\n" + attribution.BASE_TEST + (
         '\n\ndef test_env():\n    assert not (Path(os.environ["HEAL_STATE"]) / "MAIN_RED").exists()\n'
@@ -331,19 +334,37 @@ def test_a_rule1_drop_is_reported_when_the_guard_finds_the_base_red(render, tmp_
     rounds = row["rounds"]
     assert rounds[1]["offender"]["rule"] == "new-test" and rounds[1]["red_path"] == "dropped:alpha", log
     assert rc == 1 and rounds[-1]["red_path"] == "base-red", log
-    assert rounds[0]["red_path"] == "base-red" and "offender" not in rounds[0], log
-    assert [b for state, b in written if state == "blocked"] == ["alpha"], log
+    _assert_bisect_drop(rounds, written, "b2", log)
+    assert [b for state, b in written if state == "blocked"] == ["b2", "alpha"], log
     assert len(base_calls) == 1, (base_calls, log)
 
 
-def test_a_remembered_drop_is_not_reported_when_holds_empty_the_board(render, tmp_path, monkeypatch):
-    """L-G2 (Sol r3 2): round 1 drops b2 at lo == 2 ([b1] ran green) on a certified base; round 2's
-    board [b1] is green, then b1 is held — nothing survives. b2's drop is withheld."""
+def test_a_drop_after_a_real_green_prefix_survives_holds_emptying_the_board(render, tmp_path, monkeypatch):
+    """AC-7d: [b1] ran green before b2's drop, then a hold empties the remaining board."""
     r = _rig(render, tmp_path, monkeypatch, branches=["b1", "b2"],
              sh=lambda sub, nth: "green" if sub == ("b1",) else "red",
              trees={("b1",): A, ("b1", "b2"): B}, cert=[()],
              held=lambda n: {"b1": {"state": "blocked", "note": "held"}})
     assert "b1 held during the run" in r.log, r.log
-    assert ("blocked", "b2") not in r.written, (r.written, r.log)
-    assert "b2 was dropped on a remembered base" in r.log, r.log
-    assert r.measure["rounds"][0]["red_path"] == "base-red" and "offender" not in r.measure["rounds"][0]
+    _assert_bisect_drop(r.measure["rounds"], r.written, "b2", r.log)
+
+
+def test_a_drop_after_a_real_green_prefix_is_reported_after_the_fast_forward(render, tmp_path, monkeypatch):
+    """L-G7: a real prefix suite confirms the drop before the surviving board lands."""
+    out, train = attribution._world(render, tmp_path, monkeypatch, [
+        ("good", {"src/good.py": "pass\n"}, "main"),
+        ("bad", {"app.py": "def pay():\n    return 2\n"}, "main"),
+    ])
+    evidence = train.certificate.merge_evidence(out, attribution._stage(tmp_path), None)
+    ok, detail = train.certificate.write(
+        out, "merge", evidence, before_tree=train.certificate.evidence_tree(out), writer="finish",
+    )
+    assert ok, detail
+
+    rc, row, written, log = attribution._ride(out, train, tmp_path, monkeypatch, ["good", "bad"])
+
+    assert rc == 0 and row["branches"] == ["good"], (row, log)
+    assert (out / "src/good.py").is_file() and (out / "app.py").read_text() == attribution.APP
+    assert row["rounds"][-1]["red_path"] == "green", log
+    assert "base: merge certificate" in log and "main fast-forwarded" in log, log
+    _assert_bisect_drop(row["rounds"], written, "bad", log)

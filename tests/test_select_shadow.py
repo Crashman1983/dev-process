@@ -727,8 +727,8 @@ def test_the_wall_cap_kills_the_worker_group(repo, tmp_path, monkeypatch, stage,
         stat_path = Path(f"/proc/{live_pid}/stat")
         exists, read_text = Path.exists, Path.read_text
 
-        def exists_until_read(path):
-            return path == stat_path or exists(path)
+        def exists_until_read(path, *args, **kwargs):
+            return path == stat_path or exists(path, *args, **kwargs)
 
         def vanished_on_read(path, *args, **kwargs):
             if path == stat_path:

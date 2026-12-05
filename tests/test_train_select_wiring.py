@@ -731,9 +731,8 @@ def _no_reuse(install, monkeypatch):
     return on_train
 
 
-def test_a_selection_drop_on_a_remembered_round_base_is_withheld(render, tmp_path, monkeypatch):
-    """L-G3 direction 1: round 1 is a Selection round whose base is the memo's (`round_base_memo`);
-    b3 is dropped behind a prefix that ran; round 2's selection guard reads undefined."""
+def test_a_selection_drop_after_a_real_green_prefix_is_reported(render, tmp_path, monkeypatch):
+    """AC-20: b3 follows a real green Selection run; the next guard reads undefined."""
     rec = tmp_path / "rec"
     fake = Fake(trees=("both", "three"))
     bases = []
@@ -748,14 +747,16 @@ def test_a_selection_drop_on_a_remembered_round_base_is_withheld(render, tmp_pat
     r = _aborting(render, tmp_path, monkeypatch, n=3, cfg=CFG, seen=True,
                   on_train=_no_reuse(fake.install(monkeypatch), monkeypatch), sh=sh)
     assert isinstance(r.raised, r.train.EnvironmentRed), (r.raised, _runs(rec), r.log)
-    assert ("blocked", "b3") not in r.written, (r.written, r.log)
-    assert "b3 was dropped on a remembered base" in r.log, r.log
     assert len(bases) == 1, bases
+    assert r.written == [("blocked", "b3")], (r.written, r.log)
+    first = r.measure["rounds"][0]
+    assert first["red_path"] == "dropped:b3", r.log
+    assert first["offender"] == {"rule": "bisect", "candidate": "b3"}, r.log
 
 
 def test_a_drop_after_a_green_selection_guard_is_reported(render, tmp_path, monkeypatch):
-    """L-G3 direction 2: round 2's selection guard runs the rebound base green and b1 is blamed;
-    round 3's full guard reads undefined. b1 is reported, b3 (round 1, remembered) is withheld."""
+    """AC-21: b3 follows a real green prefix, b1 a green Selection guard.
+    The next full guard reads undefined. Both earlier drops are confirmed."""
     rec = tmp_path / "rec"
     fake = Fake(trees=("both",))
     bases = []
@@ -773,5 +774,7 @@ def test_a_drop_after_a_green_selection_guard_is_reported(render, tmp_path, monk
                   on_train=_no_reuse(fake.install(monkeypatch), monkeypatch), sh=sh)
     assert isinstance(r.raised, r.train.EnvironmentRed), (r.raised, _runs(rec), r.log)
     assert "running the base (selection)" in r.log, r.log
-    assert ("blocked", "b1") in r.written, (r.written, r.log)
-    assert ("blocked", "b3") not in r.written, (r.written, r.log)
+    assert r.written == [("blocked", "b3"), ("blocked", "b1")], (r.written, r.log)
+    for rnd, branch in zip(r.measure["rounds"][:2], ("b3", "b1"), strict=True):
+        assert rnd["red_path"] == f"dropped:{branch}", r.log
+        assert rnd["offender"] == {"rule": "bisect", "candidate": branch}, r.log
