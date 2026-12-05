@@ -719,6 +719,7 @@ def test_a_selection_guard_behind_a_quiet_prefix_stops_on_an_undefined_rebound_b
     assert isinstance(r.raised, r.train.EnvironmentRed), (r.raised, _runs(rec), r.log)
     assert r.written == [] and fake.records == [] and "main" not in certified, (r.written, fake.records, certified)
     assert [sub for sub, _c in r.calls].count(()) == 1, r.calls
+    assert "running the base (selection)" in r.log, r.log
 
 
 def _no_reuse(install, monkeypatch):
