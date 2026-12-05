@@ -465,8 +465,11 @@ def _pinned_invalid(root: Path, base_sha: str, tip: str, records: list[dict]) ->
             raise _review.GitReadError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
         return result.stdout.strip()
 
-    resolved = read("rev-parse", "--verify", "--end-of-options", f"{tip}^{{commit}}")
-    in_range = set(read("rev-list", resolved, "--not", base_sha, "--").split())
+    resolved_base = read("rev-parse", "--verify", "--end-of-options", f"{base_sha}^{{commit}}")
+    resolved_tip = read("rev-parse", "--verify", "--end-of-options", f"{tip}^{{commit}}")
+    if not (_review.GIT_SHA.fullmatch(resolved_base) and _review.GIT_SHA.fullmatch(resolved_tip)):
+        raise _review.GitReadError("boarding revisions did not resolve to commit IDs")
+    in_range = set(read("rev-list", resolved_tip, "--not", resolved_base, "--").split())
     forks: dict[str, str] = {}
     invalid = {}
     for record in records:
@@ -474,7 +477,7 @@ def _pinned_invalid(root: Path, base_sha: str, tip: str, records: list[dict]) ->
         if not base or head not in in_range:
             continue
         if head not in forks:
-            bases = read("merge-base", "--all", "--", base_sha, head).split()
+            bases = read("merge-base", "--all", "--", resolved_base, head).split()
             if len(bases) != 1:
                 raise _review.GitReadError(f"expected one fork point for {head[:12]} from {base_sha[:12]}")
             forks[head] = bases[0]
@@ -964,8 +967,9 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None) 
         try:
             update = verify(root, base_sha, tip)
             template_findings = _review.template_review_findings(root, update, passes, tip=tip)
-            if isinstance(fr, Freshness) and update["update"] and not update["errors"] \
-                    and (update["project_delta"] or update["migration"]):
+            if (isinstance(fr, Freshness) and update["update"] and not update["errors"]
+                    and (update["project_delta"] or update["migration"])
+                    and not any(finding.startswith("template update: tier ") for finding in template_findings)):
                 fresh_passes = [r for r in passes if fr.fresh(r)]
                 extra_findings = _review.template_review_findings(root, update, fresh_passes, tip=tip)
                 template_findings += [f"{finding} ({bounds})" for finding in extra_findings
