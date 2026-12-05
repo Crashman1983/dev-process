@@ -4072,7 +4072,9 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
     conflicted: list[str] = []
     branch = ""
 
-    base_from_memo = False  # the base's green is the memo's, not a run's
+    base_from_memo = False  # the base check reused a green verdict
+    green_how: str | None = None  # source of the last green without a suite run
+    provisional: dict[str, int] = {}  # bisect drops on a remembered base, indexed by round
     red_in = ""             # where the last judged tree went red: "gates" or "suite"
     last_wt: Path | None = None
     green_here: set[str] = set()  # trees whose suite this run saw green
@@ -4213,12 +4215,13 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
     def judge(wt: Path, *, kind: str, bare_base: bool = False, memo: bool = True, fresh: bool = False,
               board: bool = False) -> str:
         """"green", "red", "undefined" (the suite does not exist on this tree) or
-        "aborted" (passed through from the suite run). The bare base skips the suite
-        when this train saw it green on that tree — provisionally: before the first
-        passenger is blamed it runs for real. `fresh` runs the suite whatever this
-        train or an earlier one saw on the tree (the abort rule's base, v2.95). A full disk
+        "aborted" (passed through from the suite run). With `memo=False`, the base guard
+        skips this train's green on the tree, merge certificates and earlier trains' green
+        memos. It keeps the Selection rebind. `fresh` also disables the rebind so the
+        abort rule's base runs the full suite. A full disk
         halts before the preflight and the gates: a gate red on ENOSPC is no red base."""
-        nonlocal base_from_memo, red_in, preflight_done, hit_ctx
+        nonlocal base_from_memo, red_in, preflight_done, hit_ctx, green_how
+        green_how = None
         last_suite.clear()  # what this judge ran, nothing older (a gate red runs no suite)
         _halt_if_disk_full(wt, log)
         if not preflight_done:
@@ -4245,6 +4248,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                             f"skipping merge suite (gates ran)")
                         _echo(f"train: {kind} is quiet ({len(paths)} bookkeeping/inert path(s)) — "
                               f"skipping merge suite")
+                        green_how = "quiet"
                         return "green"
                     code_paths = [p for p, c in sorted(classes.items())
                                   if c not in (_quiet.BOOKKEEPING_CLASS, _quiet.INERT_CLASS)]
@@ -4268,7 +4272,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             if rebound is None:  # never a silent full, certifying run in a Selection round (Neon cr2-3)
                 raise EnvironmentRed(f"the round's selection gave none when rebound to the {kind} tree")
         key = _suite_key(wt, suite, merge_scope)
-        if key and key in green_here and not fresh:
+        if key and key in green_here and memo and not fresh:
             # a bisection probe went green on this very tree minutes ago; the
             # rebuild after the drop is the same tree (downstream: ~25 minutes
             # paid twice for one tree). Only this run's verdicts: an earlier
@@ -4276,8 +4280,11 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             log(f"tree {key.split()[0][:12]}: suite green earlier in this train — not run again")
             if key in load_greens:
                 hit_ctx = load_greens[key]  # that green came from a quiet re-run (refute 2, B4)
+            if bare_base:
+                base_from_memo = True
+            green_how = "green_here"
             return "green"
-        if not fresh and rebound is None:
+        if memo and not fresh and rebound is None:
             # a rebound base or probe localizes by running, never by a certificate (R14, Neon cr1-4)
             import test_select as _select  # noqa: PLC0415
             ev = _select.merge_certificate_evidence(wt, {"merge_suite": suite, "merge_scope": merge_scope})
@@ -4287,16 +4294,19 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                     log(f"{kind}: {certificate.describe(hit)} — not run again")
                     if bare_base:
                         base_from_memo = True
+                    green_how = "certificate"
                     return "green"
             if sel is not None and sel.evidence is not None:
                 # LQ2: the full certificate above covers a selection; this one only the selection
                 hit = certificate.find(wt, ("merge",), {"merge": sel.evidence})
                 if hit is not None:
                     log(f"{kind}: {certificate.describe(hit)} (selection) — not run again")
+                    green_how = "certificate"
                     return "green"
         if bare_base and memo and not fresh and _suite_seen_green(root, key):
             log(f"base tree {key.split()[0][:12]}: suite green on an earlier train — not run again")
             base_from_memo = True
+            green_how = "memo"
             return "green"
         if rebound is not None:
             return full_suite(wt, key, kind, rebound, rebound=True)
@@ -4509,6 +4519,15 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             _write(root, "blocked", f"{_tower.TRAIN_DROP_NOTE} {stamp}: merge conflict — rebase onto {local}"
                    + (" (origin's branches were not fetched)" if unfetched else ""), b)
         for b in blamed:
+            if b in provisional and not (base_state == "green" and not base_from_memo):
+                log(f"{b} was dropped on a remembered base the train never ran green — not reported; "
+                    "it rides the next train")
+                if provisional[b] < len(rounds):
+                    rnd = rounds[provisional[b]]
+                    rnd.pop("offender", None)
+                    if rnd.get("red_path") == f"dropped:{b}":
+                        rnd["red_path"] = "base-red"
+                continue
             print(f"train: {b} was dropped as the offender — its worker owes a fix (report: blocked)")
             _write(root, "blocked", f"{_tower.TRAIN_DROP_NOTE} {stamp}: red with it aboard", b)
 
@@ -4939,6 +4958,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             # drop it, and try the rest. Order is boarding order, so "first red
             # prefix" names the offender, not whoever happened to board last.
             lo, hi = 1, len(aboard)
+            prefix_how = None  # source of the green without a suite run for aboard[:lo-1]
             while lo < hi:
                 mid = (lo + hi) // 2
                 pstate, pmerged, _br = judged_load(aboard[:mid], kind="probe")
@@ -4948,33 +4968,38 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 if (pstate == "green" or (pstate == "undefined" and bv == "undefined")) \
                         and len(pmerged) == mid:
                     lo = mid + 1
+                    prefix_how = green_how if pstate == "green" else None
                 else:
                     hi = mid
-            if lo == 1 and search_sel is not None and (round_base_memo if round_base is not None
-                                                       else base_from_memo):
-                # the same guard in a Selection round (Neon r3-1): the rebound base runs for real,
-                # round-local — it writes neither `base_state` nor the full memo flag
-                log("first passenger about to be blamed on a remembered base — running the base (selection)")
-                kept, base_from_memo = base_from_memo, False
-                try:
-                    round_base = judged_load([], kind="base", memo=False)[0]
-                finally:
-                    base_from_memo, round_base_memo = kept, False
-                if round_base == "red":
-                    return _red_base()
-            elif lo == 1 and search_sel is None and base_from_memo:
-                # every prefix red and the base green only by the memo: main may
-                # have turned red outside the tree (a host or dependency upgrade,
-                # a date) — run the base for real before the first passenger is
-                # blamed (refutation: otherwise each one is dropped in turn)
-                base_from_memo = False
-                log("first passenger about to be blamed on a remembered base — running the base")
-                base_state = judged_load([], kind="base", memo=False)[0]
-                if base_state == "red":
-                    _record_base_red()
-                    return _red_base()
             offender = aboard[lo - 1]
+            remembered = (round_base_memo if search_sel is not None and round_base is not None
+                          else base_from_memo)
+            if remembered and (lo == 1 or prefix_how is not None):
+                detail = ("first passenger about to be blamed" if lo == 1 else
+                          f"passenger {offender} about to be blamed after a prefix green without a run,")
+                suffix = " (selection)" if search_sel is not None else ""
+                log(f"{detail} on a remembered base — running the base{suffix}")
+                if search_sel is not None:
+                    # The rebound run decides only this Selection round (LQ3).
+                    kept, base_from_memo = base_from_memo, False
+                    try:
+                        round_base = guard_state = judged_load([], kind="base", memo=False)[0]
+                    finally:
+                        base_from_memo, round_base_memo = kept, False
+                else:
+                    # A stop inside the run leaves the full verdict remembered.
+                    base_state = guard_state = judged_load([], kind="base", memo=False)[0]
+                    base_from_memo = False
+                if guard_state == "red":
+                    if search_sel is None:
+                        _record_base_red()
+                    return _red_base()
+                if guard_state != "green":
+                    raise EnvironmentRed("the base's suite was remembered green; run now it reads "
+                                         f"{guard_state} — nobody is blamed (the host or the suite's command changed)")
             blamed.append(offender)
+            if (round_base_memo if search_sel is not None and round_base is not None else base_from_memo):
+                provisional[offender] = len(rounds) - 1
             rounds[-1]["offender"] = {"rule": "bisect", "candidate": offender}
             # the rest is a new combination: it earns its own flake re-run (the
             # base does not change — its verdict is kept)
