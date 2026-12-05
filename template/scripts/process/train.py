@@ -2888,8 +2888,10 @@ def boot():
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if not real_directory(code_root, create=True):
             return
-        total, used, free = shutil.disk_usage(code_root)
-        if free < float(floor) * (1 << 30) + ARCHIVE_BYTES or (used + ARCHIVE_BYTES) * 100 >= float(pct) * total:
+        _, used, free = shutil.disk_usage(code_root)
+        available = used + free
+        if (free < float(floor) * (1 << 30) + ARCHIVE_BYTES or available <= 0
+                or (used + ARCHIVE_BYTES) * 100 >= float(pct) * available):
             return
         dest = Path(tempfile.mkdtemp(prefix=run + "-", dir=code_root))
         active = dest / ".active"
@@ -2973,39 +2975,93 @@ def _shadow_small_file(path: Path) -> bytes | None:
         os.close(fd)
 
 
-def _shadow_red_coverage(wt: Path, gitdir: Path, red: dict, started: float) -> dict:
-    """Annotate the train's existing measurement while the attempt still exists."""
+def _shadow_cache_problem(path: Path, started: float) -> str | None:
     import stat  # noqa: PLC0415
 
-    sources = []
-    for source in red.get("sources", []):
-        src = dict(source)
-        if "reason" not in src and src.get("stage") in red.get("stages", []) and src.get("lastfailed"):
-            try:
-                info = (wt / src["lastfailed"]).lstat()
-                if not stat.S_ISREG(info.st_mode):
-                    src["reason"] = "unreadable lastfailed"
-                # Coarse filesystem clocks can conservatively mark a fresh cache stale.
-                elif info.st_mtime < started:
-                    src["reason"] = "stale lastfailed"
-            except OSError:
-                src["reason"] = "unreadable lastfailed"
-        sources.append(src)
-    coverage = {**red, "sources": sources}
     try:
-        folder = gitdir / "merge-suite"
-        names = _shadow_small_file(folder / "stages")
-        for stage in names.decode().split() if names is not None else ():
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return "unreadable lastfailed"
+        # Coarse filesystem clocks can conservatively mark a fresh cache stale.
+        if info.st_mtime < started:
+            return "stale lastfailed"
+    except OSError:
+        return "unreadable lastfailed"
+    return None
+
+
+def _shadow_red_stages(gitdir: Path) -> tuple[list[str], bool]:
+    folder = gitdir / "merge-suite"
+    names = _shadow_small_file(folder / "stages")
+    red = []
+    complete = True
+    for stage in names.decode().split() if names is not None else ():
+        try:
             if not re.fullmatch(r"[A-Za-z0-9_.-]+", stage):
                 raise ValueError("invalid stage")
             marker = _shadow_small_file(folder / f"{stage}.time")
             began, ended, verdict = (marker or b"").split()[:3]
             if not float(began) <= float(ended):
                 raise ValueError("invalid stage interval")
-            int(verdict)
+            if int(verdict) != 0:
+                red.append(stage)
+        except (OSError, ValueError):
+            complete = False
+    return red or [IMPLICIT_STAGE], complete
+
+
+def _shadow_red_coverage(wt: Path, gitdir: Path, red: dict, started: float) -> dict:
+    """Annotate the train's existing measurement while the attempt still exists."""
+    sources = []
+    for source in red.get("sources", []):
+        src = dict(source)
+        if "reason" not in src and src.get("stage") in red.get("stages", []) and src.get("lastfailed"):
+            if problem := _shadow_cache_problem(wt / src["lastfailed"], started):
+                src["reason"] = problem
+        sources.append(src)
+    coverage = {**red, "sources": sources}
+    try:
+        _, complete = _shadow_red_stages(gitdir)
     except (OSError, ValueError):
+        complete = False
+    if not complete:
         coverage["reason"] = "unreadable stage marker"
     return coverage
+
+
+def _shadow_retry_red(wt: Path, gitdir: Path, entries: list[dict], started: float) -> dict | None:
+    """Read retry IDs without the tree and blob lookups used for attribution."""
+    stages, complete = _shadow_red_stages(gitdir)
+    sources = []
+    for entry in entries:
+        stage = entry.get("stage") or IMPLICIT_STAGE
+        if entry.get("stack") is not None or stage not in stages:
+            continue
+        src = {"stage": stage, "rootdir": entry.get("rootdir") or "."}
+        sources.append(src)
+        filename = entry.get("lastfailed")
+        if not filename:
+            src["reason"] = "no lastfailed"
+            continue
+        cache = wt / filename
+        if problem := _shadow_cache_problem(cache, started):
+            src["reason"] = problem
+            continue
+        try:
+            ids = _lastfailed_ids(cache)
+        except _Unread as exc:
+            src["reason"] = str(exc)
+            continue
+        if len(ids) > RED_IDS_MAX:
+            src["reason"] = "too_many"
+        else:
+            src["ids"] = dict.fromkeys(ids)
+    if not any(src.get("ids") for src in sources):
+        return None
+    red = {"stages": stages, "sources": sources}
+    if not complete:
+        red["reason"] = "unreadable stage marker"
+    return red
 
 
 def _shadow_job_red(red_tests):
@@ -4118,9 +4174,31 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             suite_ran = bool(suite and suite == (cfg or {}).get("merge_suite")
                              and last_suite.get("wt") == last_wt and last_suite.get("started", 0) >= t0)
             shadow["notes"].append({"round_index": len(rounds) - 1, "commit": commit,
-                                    "suite_ran": suite_ran, "gitdir": last_wt / gitdir})
+                                    "suite_ran": suite_ran, "gitdir": last_wt / gitdir,
+                                    "suite_started": last_suite.get("started")})
         except Exception:
             log(f"shadow: round {len(rounds)} not captured")
+
+    def _shadow_note_retry(ran: str) -> None:
+        shadow = measure.get("shadow") or {}
+        notes = shadow.get("notes")
+        if not notes or notes[-1]["round_index"] != len(rounds) - 1 or not notes[-1]["suite_ran"]:
+            return
+        note = notes[-1]
+        note["red_tests"] = {"reason": "red set is from the first run only"}
+        # Only a full red retry with fresh markers can replace the observation.
+        if (ran != "full" or red_in != "suite" or not red_ids or last_wt is None
+                or last_suite.get("wt") != last_wt or last_suite.get("state") != "red"
+                or last_suite["started"] <= note["suite_started"]
+                or not suite_started.get(last_wt, (None, False))[1]):
+            return
+        # A rebuild can assign new merge commit IDs to the same tree.
+        retry_tree, first_tree, gitdir = _shadow_capture(
+            last_wt, shadow, "HEAD^{tree}", f"{note['commit']}^{{tree}}", "--absolute-git-dir",
+        )
+        if retry_tree == first_tree:
+            if red := _shadow_retry_red(last_wt, last_wt / gitdir, red_ids, last_suite["started"]):
+                note["red_tests"] = red
 
     def merge_target(wt: Path) -> str | None:
         """Where this tree's merge goes, for the gates (v2.94 C2) — only when the
@@ -4756,6 +4834,9 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                             _load_ledger(v, "measured-red")
                     elif quiet:
                         _load_ledger(first_v, "measured-red")
+                    if state == "red":
+                        with contextlib.suppress(Exception):
+                            _shadow_note_retry(ran)
                 searching = ""
                 if state == "green" and quiet:
                     _end_round(measure, "load")

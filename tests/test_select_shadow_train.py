@@ -502,3 +502,72 @@ def test_gate_red_is_the_same_with_and_without_shadow(pending_fixture, tmp_path,
     assert outcomes[0][0] != 0 and not outcomes[0][2]
     job, = _jobs(out)
     assert not job["suite_ran"]
+
+
+@pytest.mark.parametrize(("retry_ids", "missing_marker"), [(True, False), (False, False), (True, True)],
+                         ids=["fresh-ids", "missing-ids", "partial-markers"])
+def test_shadow_compares_the_final_red_retry(pending_fixture, tmp_path, retry_ids, missing_marker):
+    first = tmp_path / "first"
+    script = tmp_path / "suite.sh"
+    script.write_text(f"""test -e src/red.py || exit 0
+gitdir=$(git rev-parse --absolute-git-dir)
+mkdir -p "$gitdir/merge-suite"
+began=$(date +%s.%N)
+if test -e {shlex.quote(str(first))}; then
+    stage=s2
+    printf 's1\ns2\n' > "$gitdir/merge-suite/stages"
+    if test {int(missing_marker)} = 1; then
+        printf 's3\n' >> "$gitdir/merge-suite/stages"
+    fi
+    printf '%s %s 0\n' "$began" "$began" > "$gitdir/merge-suite/s1.time"
+else
+    touch {shlex.quote(str(first))}
+    stage=s1
+    printf 's1\n' > "$gitdir/merge-suite/stages"
+fi
+printf '%s %s 1\n' "$began" "$(date +%s.%N)" > "$gitdir/merge-suite/$stage.time"
+if test "$stage" = s1 || test {int(retry_ids)} = 1; then
+    printf '{{"tests/test_%s.py::test_red": true}}\n' "$stage" > "$stage.lastfailed"
+fi
+exit 1
+""")
+    out = pending_fixture(tmp_path, red=True, suite=f"sh {shlex.quote(str(script))}")
+    cfg = json.loads((out / CFG).read_bytes())
+    cfg["red_ids"] = [{"stage": stage, "lastfailed": f"{stage}.lastfailed"} for stage in ("s1", "s2")]
+    _main_commit(out, {CFG: json.dumps(cfg)}, "configure stage failure ids")
+
+    assert _run(_load_train(out), out) == 0
+    phase = _phases(out)[-1]["rounds"][0]
+    assert phase["red_path"].startswith("dropped:")
+    assert phase["red_tests"]["stages"] == ["s1"]
+    job = next(job for job in _jobs(out) if job["round"] == 1)
+    result = ts.shadow_compare({"py": ["tests/test_s1.py"]}, job["cfg"]["stacks"],
+                               {"tests/test_s1.py", "tests/test_s2.py"},
+                               job["red_tests"], job["red_path"], job["ids_cut"])
+    assert result["held"] == 0
+    assert result["red"]["known"] is (retry_ids and not missing_marker)
+    if retry_ids:
+        assert result["missed_by_class"] == {"confirmed": 1}
+        assert result["missed"][0]["id"] == "tests/test_s2.py::test_red"
+        if missing_marker:
+            assert result["red"]["reason"] == "unreadable stage marker"
+    else:
+        assert result["red"]["reason"] == "red set is from the first run only"
+
+
+def test_gate_flake_then_suite_drop_counts_as_skipped_and_unknown(pending_fixture, tmp_path, monkeypatch):
+    out = pending_fixture(tmp_path, red=True)
+    train = _load_train(out)
+    gates = iter([False])
+    monkeypatch.setattr(train, "_run_gates", lambda *a, **k: next(gates, True))
+
+    assert _run(train, out) == 0
+    departure = _phases(out)[-1]
+    assert departure["rounds"][0]["red_path"].startswith("dropped:")
+    job = next(job for job in _jobs(out) if job["round"] == 1)
+    assert job["suite_ran"] is False
+    row = ts._shadow_observe(out, job, {**job, "kind": "result"})
+    summary = ts.shadow_summary([], [row], [departure], dt.datetime.now(dt.timezone.utc), 30)
+    assert row["selection"] == "skipped"
+    assert summary["red_unknown"] == 1
+    assert summary["skipped"] == 1

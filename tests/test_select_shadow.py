@@ -558,13 +558,13 @@ def test_a_selector_stack_is_full_and_never_run(repo, tmp_path):
 RUN = "20261204-1200-1780000000-4242"
 
 
-def _boot(repo, *, run=RUN, cap=2, prelude="", launch=None, floor="0"):
+def _boot(repo, *, run=RUN, cap=2, prelude="", launch=None, floor="0", pct="100"):
     if launch is None:
         launch = _git(repo, "rev-parse", "HEAD")
     source = getattr(train, "SHADOW_BOOT", "")
     return subprocess.Popen([sys.executable, "-I", "-c",
                              "import os\nos.getloadavg = lambda: (0, 0, 0)\n" + prelude + source,
-                             str(repo), str(repo / ".git"), launch, "scripts/process", run, str(cap), "100", floor],
+                             str(repo), str(repo / ".git"), launch, "scripts/process", run, str(cap), pct, floor],
                             start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
@@ -914,3 +914,97 @@ def test_parametrized_id_keeps_brackets_in_its_file_path():
     path = "tests/app/[route]/test_pay.py"
     result = _comparison({"app": ["tests/app/[route]"]}, _red_sources(path + "::test_it[one]"))
     assert result.get("held") == 1 and not result["missed"]
+
+
+@pytest.mark.parametrize("runs", [{"first": {}}, {}], ids=["attempted", "stopped-before-first"])
+def test_environment_rounds_are_counted_without_requiring_jobs(runs):
+    phases = [{"shadow": True, "departure_id": "dep", "ended": _time(-60),
+               "rounds": [{"runs": runs, "red_path": path}
+                          for path in ("environment", "disk-full", "suite-aborted", "load")]}]
+    summary = _summary(rows=[_result("old", t=_time(-31 * 86400))], phases=phases)
+    assert summary["unrecorded_rounds"] == 0
+    assert summary["environment_rounds"] == 4
+    assert not summary["arming"][4]["partial"]
+
+
+def test_report_reads_phases_before_jobs_and_store(repo, monkeypatch, capsys):
+    _job(repo)
+    monkeypatch.chdir(repo)
+    reads = []
+    lines = ts._shadow_lines
+    job = ts._shadow_job
+
+    def read_lines(path, **kwargs):
+        reads.append(path.name)
+        return lines(path, **kwargs)
+
+    def read_job(path):
+        reads.append(path.parent.name)
+        return job(path)
+
+    monkeypatch.setattr(ts, "_shadow_lines", read_lines)
+    monkeypatch.setattr(ts, "_shadow_job", read_job)
+    assert ts.shadow_report(["--json"]) == 0
+    assert reads == ["phases.jsonl", ts.SHADOW_JOBS, ts.SHADOW_STORE]
+    assert json.loads(capsys.readouterr().out)["pending"] == 1
+
+
+@pytest.mark.parametrize("directory", ["shadow-jobs", "shadow-state", "shadow-state/slots"])
+@pytest.mark.parametrize("cleanup", ["retire", "trim", "work"])
+def test_worker_cleanup_stays_inside_real_directories(repo, tmp_path, directory, cleanup):
+    job = _job(repo, t=_time(-91 * 86400))
+    folder = repo / ".git/process-train"
+    path = folder / ts.SHADOW_JOBS / "job.json"
+    marker = folder / ts.SHADOW_STATE / "job"
+    slot = marker.parent / "slots/0"
+    slot.parent.mkdir(parents=True)
+    marker.write_text("started")
+    os.link(path, slot)
+    guarded = folder / directory
+    outside = tmp_path / "outside"
+    guarded.rename(outside)
+    guarded.symlink_to(outside, target_is_directory=True)
+    sentinel = outside / {"shadow-jobs": "job.json", "shadow-state": "job", "shadow-state/slots": "0"}[directory]
+    original = sentinel.read_bytes()
+    if cleanup == "retire":
+        ts._shadow_append(folder, _result("job"), job_path=path)
+    elif cleanup == "trim":
+        ts._shadow_trim(folder, NOW)
+    else:
+        ts._shadow_append(folder, _result("job", departure_id=job["departure_id"], round=job["round"]))
+        ts._shadow_work(repo, folder)
+    assert sentinel.read_bytes() == original
+
+
+def test_append_rejects_a_fifo_created_after_store_lookup(tmp_path, monkeypatch):
+    store = tmp_path / ts.SHADOW_STORE
+    original = ts._shadow_reader
+    file_open = os.open
+
+    def reader(path):
+        if path == store:
+            os.mkfifo(store)
+            raise FileNotFoundError(path)
+        return original(path)
+
+    def nonblocking_open(path, flags, *args):
+        if path == store:
+            assert flags & os.O_NONBLOCK
+        return file_open(path, flags, *args)
+
+    monkeypatch.setattr(ts, "_shadow_reader", reader)
+    monkeypatch.setattr(os, "open", nonblocking_open)
+    with pytest.raises(OSError, match="not a regular shadow"):
+        ts._shadow_append(tmp_path, _result("job"))
+
+
+def test_disk_percentage_excludes_reserved_blocks(repo, tmp_path):
+    marker = tmp_path / "ran"
+    _commit_files(repo, {"scripts/process/test_select.py": f"open({str(marker)!r}, 'w').close()"})
+    _job(repo)
+    prelude = (
+        "import shutil\n"
+        "shutil.disk_usage = lambda _: (100 << 30, 86 << 30, 9 << 30)\n"
+    )
+    _assert_boot_exit(_boot(repo, prelude=prelude, pct="90"))
+    assert not marker.exists()

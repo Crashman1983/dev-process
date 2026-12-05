@@ -1490,6 +1490,7 @@ SHADOW_STATE = "shadow-state"
 SHADOW_LEASE = "shadow-worker.lock"
 SHADOW_JOB_STEM = re.compile(r"[A-Za-z0-9_-]+")
 SHADOW_MISSES = ("confirmed", "flake", "load", "unconfirmed")
+SHADOW_ENVIRONMENT_PATHS = ("environment", "disk-full", "suite-aborted", "load")
 
 
 def _shadow_class(red_path: str | None) -> str:
@@ -1684,19 +1685,30 @@ def _shadow_encode(row: dict) -> bytes:
     return (json.dumps(row, separators=(",", ":"), ensure_ascii=True) + "\n").encode()
 
 
+def _shadow_real_dir(path: Path) -> bool:
+    try:
+        return stat.S_ISDIR(path.lstat().st_mode)
+    except FileNotFoundError:
+        return False
+
+
 def _shadow_retire_job(folder: Path, path: Path) -> None:
+    if not _shadow_real_dir(folder / SHADOW_JOBS):
+        return
     state_dir = folder / SHADOW_STATE
-    with contextlib.suppress(FileNotFoundError):
-        info = path.lstat()
-        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
-            for slot in (state_dir / "slots").iterdir():
-                with contextlib.suppress(FileNotFoundError):
-                    if os.path.samestat(info, slot.lstat()):
-                        # Release the slot first so an interruption leaves the job available for cleanup.
-                        slot.unlink()
-                        break
+    slots = state_dir / "slots"
+    if _shadow_real_dir(state_dir) and _shadow_real_dir(slots):
+        with contextlib.suppress(FileNotFoundError):
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                for slot in slots.iterdir():
+                    with contextlib.suppress(FileNotFoundError):
+                        if os.path.samestat(info, slot.lstat()):
+                            # Release the slot first so an interruption leaves the job available for cleanup.
+                            slot.unlink()
+                            break
     path.unlink(missing_ok=True)
-    if SHADOW_JOB_STEM.fullmatch(path.stem):
+    if SHADOW_JOB_STEM.fullmatch(path.stem) and _shadow_real_dir(state_dir):
         (state_dir / path.stem).unlink(missing_ok=True)
 
 
@@ -1715,8 +1727,10 @@ def _shadow_append(folder: Path, row: dict, *, job_path: Path | None = None) -> 
             limit = SHADOW_STORE_BYTES - len(payload) - separator
             if end > limit:
                 _shadow_trim_rows(path, _shadow_now(), limit=limit)
-        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("not a regular shadow store")
             end = os.lseek(fd, 0, os.SEEK_END)
             if end and os.pread(fd, 1, end - 1) != b"\n":
                 # Preserve a torn line as reportable evidence and frame the new row.
@@ -1765,7 +1779,10 @@ def _shadow_trim(folder: Path, now: dt.datetime) -> None:
     stranded_before = (now - dt.timedelta(hours=1)).timestamp()
     with _shadow_lock(folder / "select-shadow.lock"):
         _shadow_trim_rows(folder / SHADOW_STORE, now)
-        for path in (folder / SHADOW_JOBS).glob("*.json"):
+        jobs = folder / SHADOW_JOBS
+        if not _shadow_real_dir(jobs):
+            return
+        for path in jobs.glob("*.json"):
             with contextlib.suppress(FileNotFoundError):
                 info = path.lstat()
                 if not stat.S_ISREG(info.st_mode):
@@ -1778,12 +1795,16 @@ def _shadow_trim(folder: Path, now: dt.datetime) -> None:
                     _shadow_retire_job(folder, path)
         # A slot is a hard link to its job. Expire stranded temporaries before
         # freeing the corresponding slots, and never free a slot with a live job.
-        for temp in (folder / SHADOW_JOBS).glob(".*.json.tmp"):
+        for temp in jobs.glob(".*.json.tmp"):
             with contextlib.suppress(FileNotFoundError):
                 info = temp.lstat()
                 if stat.S_ISREG(info.st_mode) and info.st_mtime < stranded_before:
                     temp.unlink(missing_ok=True)
-        for slot in (folder / SHADOW_STATE / "slots").glob("*"):
+        state_dir = folder / SHADOW_STATE
+        slots = state_dir / "slots"
+        if not _shadow_real_dir(state_dir) or not _shadow_real_dir(slots):
+            return
+        for slot in slots.glob("*"):
             with contextlib.suppress(FileNotFoundError):
                 info = slot.lstat()
                 if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_mtime < stranded_before:
@@ -1829,6 +1850,13 @@ def _shadow_observe(root: Path, job: dict, row: dict) -> dict:
 
 def _shadow_work(root: Path, folder: Path) -> int:
     jobs = folder / SHADOW_JOBS
+    if not _shadow_real_dir(jobs):
+        return 0
+    state_dir = folder / SHADOW_STATE
+    with contextlib.suppress(FileExistsError):
+        state_dir.mkdir()
+    if not _shadow_real_dir(state_dir):
+        return 0
     with _shadow_lock(folder / "select-shadow.lock"):
         results = _shadow_results(_shadow_lines(folder / SHADOW_STORE, strict=True))
         # A kill after append can leave a completed job and its slot on disk.
@@ -1836,11 +1864,7 @@ def _shadow_work(root: Path, folder: Path) -> int:
             if _shadow_round_key(results.get(path.stem, {})) is not None:
                 _shadow_retire_job(folder, path)
     seen = set(results)
-    if not jobs.is_dir():
-        return 0
     _shadow_trim(folder, _shadow_now())
-    state_dir = folder / SHADOW_STATE
-    state_dir.mkdir(exist_ok=True)
     active_name = os.environ.get("_PROCESS_SHADOW_ACTIVE")
     active = Path(active_name) if active_name else None
     while path := next((p for p in sorted(jobs.glob("*.json")) if p.stem not in seen), None):
@@ -1984,10 +2008,12 @@ def shadow_summary(jobs, rows, phases, now, days) -> dict:
     all_pairs = {key for j in (*jobs, *completed.values())
                  if isinstance(j, dict) and (key := _shadow_round_key(j)) is not None}
     departures = [(stamp, p) for stamp, p in departures if stamp >= cutoff]
-    expected = {(p.get("departure_id"), i) for _, p in departures
-                if isinstance(p.get("departure_id"), str) and isinstance(p.get("rounds"), list)
-                for i, r in enumerate(p["rounds"], 1) if isinstance(r, dict)
-                and isinstance(r.get("runs"), dict) and "first" in r["runs"]}
+    phase_rounds = {(p["departure_id"], i): r for _, p in departures
+                    if isinstance(p.get("departure_id"), str) and isinstance(p.get("rounds"), list)
+                    for i, r in enumerate(p["rounds"], 1) if isinstance(r, dict)}
+    environment = {key for key, r in phase_rounds.items() if r.get("red_path") in SHADOW_ENVIRONMENT_PATHS}
+    expected = {key for key, r in phase_rounds.items()
+                if isinstance(r.get("runs"), dict) and "first" in r["runs"]} - environment
     missing = expected - all_pairs
     pending = set()
     stale_pending = set()
@@ -2010,10 +2036,14 @@ def shadow_summary(jobs, rows, phases, now, days) -> dict:
                    if (_shadow_time(r.get("t")) or _shadow_time(window.get(r["id"], {}).get("t")) or cutoff) >= cutoff]
     valid = [r for r in recent_rows if r["kind"] == "result"]
     measured = [r for r in valid if r.get("selection") == "on"]
-    red = [r for r in valid if isinstance(r.get("red"), dict)
+    skipped = [r for r in valid if r.get("selection") == "skipped"]
+    skipped_red = sum(_shadow_class(r.get("red_path")) == "confirmed" for r in skipped)
+    red = [r for r in valid if r.get("selection") != "skipped" and isinstance(r.get("red"), dict)
            and (r["red"].get("n") or r.get("red_path") not in {"green", None})]
     known = sum(bool(r["red"].get("known")) for r in red)
     unknown_reasons = Counter(str(r["red"].get("reason") or "unknown") for r in red if not r["red"].get("known"))
+    if skipped_red:
+        unknown_reasons["confirmed red in a skipped round"] += skipped_red
     misses = Counter(dict.fromkeys(SHADOW_MISSES, 0))
     missed_ids = []
     for r in sorted(valid, key=lambda row: str(row.get("t"))):
@@ -2077,10 +2107,12 @@ def shadow_summary(jobs, rows, phases, now, days) -> dict:
             "opted_in": opted_in.isoformat() if opted_in else None,
             "jobs": len(observed), "results": len(valid), "pending": len(pending), "pending_stale": len(stale_pending),
             "unfinished": len(unfinished), "unrecorded_rounds": len(missing), "errors": errors,
+            "environment_rounds": len(environment),
             "unfinished_reasons": dict(unfinished_reasons),
             "config_errors": sum(r.get("selection") == "config-error" for r in valid),
             "unreadable_jobs": unreadable_jobs, "unreadable_phases": unreadable_phases, "malformed_rows": malformed_rows,
-            "selection_on": len(measured), "red_known": known, "red_unknown": len(red) - known,
+            "selection_on": len(measured), "skipped": len(skipped), "red_known": known,
+            "red_unknown": len(red) - known + skipped_red,
             "red_unknown_reasons": dict(unknown_reasons), "held": held, "missed_by_class": dict(misses),
             "unowned": unowned, "last_missed": missed_ids[-20:],
             "compute_s_median": statistics.median(compute_times) if compute_times else None,
@@ -2100,6 +2132,7 @@ def shadow_report(argv: list[str]) -> int:
         root = repo_root()
         settings = testing_config.shadow_settings_at(root, "HEAD")
         folder = _shadow_dir(root)
+        phases = _shadow_lines(folder / "phases.jsonl")
         for path in sorted((folder / SHADOW_JOBS).glob("*.json")):
             try:
                 job = _shadow_job(path)
@@ -2117,7 +2150,6 @@ def shadow_report(argv: list[str]) -> int:
             except (OSError, ValueError, RecursionError):
                 jobs.append(None)
         rows = _shadow_lines(folder / SHADOW_STORE)
-        phases = _shadow_lines(folder / "phases.jsonl")
     except (OSError, Unjudgeable, subprocess.SubprocessError) as exc:
         settings = {"error": str(exc)}
     summary = shadow_summary(jobs, rows, phases, _shadow_now(), args.days)
@@ -2130,7 +2162,7 @@ def shadow_report(argv: list[str]) -> int:
         print(f"window: {summary['window_start']} to {summary['window_end']} | oldest: {summary['oldest']}")
         for key in ("jobs", "results", "pending", "pending_stale", "unfinished", "unfinished_reasons", "unrecorded_rounds",
                     "errors", "config_errors", "malformed_rows", "unreadable_phases", "unreadable_jobs",
-                    "selection_on", "red_known", "red_unknown", "red_unknown_reasons", "held",
+                    "environment_rounds", "selection_on", "skipped", "red_known", "red_unknown", "red_unknown_reasons", "held",
                     "missed_by_class", "unowned", "last_missed", "compute_s_median", "compute_s_max",
                     "saved_s_est_median"):
             print(f"{'pending (stale)' if key == 'pending_stale' else key}: {summary[key]}")
