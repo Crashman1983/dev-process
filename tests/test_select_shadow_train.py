@@ -336,20 +336,20 @@ def test_the_worker_runs_the_launch_version(render, tmp_path, monkeypatch):
     _main_commit(out, {rel: launch_code}, "launch marker")
     launch = _git(out, "rev-parse", "HEAD").stdout.strip()
     launch_blob = _git(out, "rev-parse", f"{launch}:{rel}").stdout.strip()
-    # Board a branch with a changed script, and replace the old blob separately.
-    _branch(out, "script", {rel: launch_code.replace("'launch'", "'passenger'")})
-    passenger = _git(out, "rev-parse", f"script:{rel}").stdout.strip()
-    _git(out, "replace", launch_blob, passenger)
+    passenger_code = launch_code.replace("'launch'", "'passenger'")
+    _main_commit(out, {rel: passenger_code}, "passenger marker")
+    root_sha = _git(out, "rev-parse", "HEAD").stdout.strip()
+    assert (out / rel).read_text() == passenger_code
+    assert root_sha != launch
+    passenger_blob = _git(out, "rev-parse", f"HEAD:{rel}").stdout.strip()
+    _git(out, "replace", launch_blob, passenger_blob)
     train = _load_train(out)
-    monkeypatch.setattr(train, "_run_gates", lambda *a, **k: True)
     source = getattr(train, "SHADOW_BOOT", "")
     monkeypatch.setattr(train, "SHADOW_BOOT", "import os\nos.getloadavg = lambda: (0,0,0)\n" + source, raising=False)
     monkeypatch.setattr(train.process_git, "DISK_LIMIT_PCT", 100)
     monkeypatch.setattr(train.process_git, "DISK_FLOOR_GB", 0)
-    # The script gates would normally refuse an artificial processor in this fixture.
-    root_sha = _git(out, "rev-parse", "main").stdout.strip()
     job = {"departure_id": "test", "common": out / ".git", "launch": launch, "base": root_sha,
-           "cfg": {}, "settings": {}, "notes": [{"round_index": 0, "commit": launch, "suite_ran": True}]}
+           "cfg": {}, "settings": {}, "notes": [{"round_index": 0, "commit": root_sha, "suite_ran": True}]}
     flush = getattr(train, "_shadow_flush", lambda *a: None)
     flush(out, STAMP, {"shadow": job, "rounds": [{}]}, print)
     _wait_for(marker)

@@ -2841,6 +2841,24 @@ def clean_code(code_root, dest):
             shutil.rmtree(path)
 
 
+def read_marker(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as marker:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular shadow marker")
+        return marker.read(256)
+
+
+def retry_interrupted_job(folder, active):
+    with contextlib.suppress(OSError):
+        current = read_marker(active).decode("ascii", errors="replace")
+        state_dir = folder / "shadow-state"
+        if re.fullmatch(r"[A-Za-z0-9_-]+", current) and real_directory(state_dir):
+            state = state_dir / current
+            if read_marker(state) == b"started":
+                state.unlink()
+
+
 def boot():
     global CHILD
     root, common, launch, scripts, run, cap_arg, pct, floor = sys.argv[1:]
@@ -2902,13 +2920,9 @@ def boot():
                     if load_per_cpu() < 0.8:
                         continue
                     stop_child()
-                    worker.wait(timeout=max(0, deadline - time.monotonic()))
-                    if active.is_file():
-                        current = active.read_text(encoding="utf-8")
-                        if re.fullmatch(r"[A-Za-z0-9_-]+", current):
-                            state = folder / "shadow-state" / current
-                            if state.read_text(encoding="utf-8") == "started":
-                                state.unlink()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        worker.wait(timeout=min(1, max(0, deadline - time.monotonic())))
+                    retry_interrupted_job(folder, active)
                 break
         finally:
             if CHILD is not None:
@@ -2959,12 +2973,17 @@ def _shadow_small_file(path: Path) -> bytes | None:
 
 def _shadow_red_coverage(wt: Path, gitdir: Path, red: dict, started: float) -> dict:
     """Annotate the train's existing measurement while the attempt still exists."""
+    import stat  # noqa: PLC0415
+
     sources = []
     for source in red.get("sources", []):
         src = dict(source)
-        if src.get("stage") in red.get("stages", []) and src.get("lastfailed"):
+        if "reason" not in src and src.get("stage") in red.get("stages", []) and src.get("lastfailed"):
             try:
-                if (wt / src["lastfailed"]).stat().st_mtime < started:
+                info = (wt / src["lastfailed"]).lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    src["reason"] = "unreadable lastfailed"
+                elif info.st_mtime < started:
                     src["reason"] = "stale lastfailed"
             except OSError:
                 src["reason"] = "unreadable lastfailed"

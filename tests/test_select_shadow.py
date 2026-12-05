@@ -353,13 +353,13 @@ def test_a_selector_stack_is_full_and_never_run(repo, tmp_path):
 RUN = "20261204-1200-1780000000-4242"
 
 
-def _boot(repo, *, run=RUN, cap=2, prelude="", launch=None):
+def _boot(repo, *, run=RUN, cap=2, prelude="", launch=None, floor="0"):
     if launch is None:
         launch = _git(repo, "rev-parse", "HEAD")
     source = getattr(train, "SHADOW_BOOT", "")
     return subprocess.Popen([sys.executable, "-I", "-c",
                              "import os\nos.getloadavg = lambda: (0, 0, 0)\n" + prelude + source,
-                             str(repo), str(repo / ".git"), launch, "scripts/process", run, str(cap), "100", "0"],
+                             str(repo), str(repo / ".git"), launch, "scripts/process", run, str(cap), "100", floor],
                             start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
@@ -448,19 +448,65 @@ def test_a_non_regular_archive_member_aborts(repo, tmp_path):
     assert code.is_dir() and not list(code.iterdir()) and not marker.exists()
 
 
-@pytest.mark.parametrize(("initial", "during", "started", "finished"), [
-    (0.49, 0.79, True, True), (0.5, 0, False, False), (0.49, 0.8, True, False),
+@pytest.mark.parametrize(("initial", "during", "started", "finished", "state_type"), [
+    (0.49, 0.79, True, True, "absent"),
+    (0.5, 0, False, False, "absent"),
+    (0.49, 0.8, True, False, "regular"),
+    (0.49, 0.8, True, False, "symlink"),
 ])
-def test_the_load_gate_edges(repo, tmp_path, initial, during, started, finished):
+def test_the_load_gate_edges(repo, tmp_path, initial, during, started, finished, state_type):
     begin, end = tmp_path / "begin", tmp_path / "end"
+    job = _job(repo)
+    folder = repo / ".git/process-train"
+    state = folder / ts.SHADOW_STATE / job["id"]
+    state.parent.mkdir()
+    external = tmp_path / "external"
+    external.write_text("started")
+    state_setup = {
+        "absent": "",
+        "regular": f"Path({str(state)!r}).write_text('started')\n",
+        "symlink": f"Path({str(state)!r}).symlink_to({str(external)!r})\n",
+    }
     _commit_files(repo, {"scripts/process/test_select.py":
-                          f"import time\nopen({str(begin)!r}, 'w').close()\ntime.sleep(2.4)\n"
+                          "import os, time\nfrom pathlib import Path\n"
+                          f"Path(os.environ['_PROCESS_SHADOW_ACTIVE']).write_text({job['id']!r})\n"
+                          + state_setup[state_type] +
+                          f"open({str(begin)!r}, 'w').close()\ntime.sleep(2.4)\n"
                           f"open({str(end)!r}, 'w').close()\n"})
     prelude = ("os.sched_getaffinity = lambda _: {0}\n"
                f"_load = iter([{initial}, {initial}, {during}])\n"
                f"os.getloadavg = lambda: (next(_load, {during}), 0, 0)\n")
+    if state_type == "regular":
+        prelude += (
+            "import subprocess\n"
+            "_wait = subprocess.Popen.wait\n"
+            "def wait(self, timeout=None):\n"
+            "    if 'shadow-compute' in self.args and timeout != 2 and not hasattr(self, '_test_timed_out'):\n"
+            "        self._test_timed_out = True\n"
+            "        raise subprocess.TimeoutExpired(self.args, timeout)\n"
+            "    return _wait(self, timeout=timeout)\n"
+            "subprocess.Popen.wait = wait\n"
+        )
     _assert_boot_exit(_boot(repo, cap=4, prelude=prelude))
     assert begin.exists() is started and end.exists() is finished
+    assert state.is_symlink() is (state_type == "symlink")
+    assert ts._shadow_state(folder, job["id"]) == ""
+    assert _summary(jobs=[job], rows=_store_rows(repo))["pending"] == 1
+
+
+def test_disk_floor_refusal_leaves_jobs_pending(repo, tmp_path):
+    marker = tmp_path / "ran"
+    _commit_files(repo, {"scripts/process/test_select.py": f"open({str(marker)!r}, 'w').close()"})
+    job = _job(repo)
+    prelude = (
+        "import shutil\n"
+        "shutil.disk_usage = lambda _: (10 << 30, 9 << 30, 1 << 30)\n"
+    )
+    _assert_boot_exit(_boot(repo, prelude=prelude, floor="1"))
+    folder = repo / ".git/process-train"
+    assert not marker.exists() and not list((folder / "shadow-code").iterdir())
+    assert ts._shadow_state(folder, job["id"]) == ""
+    assert _summary(jobs=[job], rows=_store_rows(repo))["pending"] == 1
 
 
 def test_compute_keeps_its_own_cap_and_lease(repo, tmp_path):
@@ -543,6 +589,18 @@ def test_red_coverage_checks_every_marker_and_cache(tmp_path):
     serial, cut = train._shadow_job_red(measured)
     comparison = _comparison({"app": ["tests/app/pay"]}, serial, cut=cut)
     assert comparison["red"]["known"] is False and comparison["missed_n"] == 2
+
+
+def test_red_coverage_preserves_source_reasons_and_refuses_symlinks(tmp_path):
+    cache = tmp_path / "cache"
+    cache.touch()
+    (tmp_path / "link").symlink_to(cache)
+    red = {"stages": ["suite"], "sources": [
+        {"stage": "suite", "lastfailed": "missing", "reason": "too_many"},
+        {"stage": "suite", "lastfailed": "link", "ids": {"tests/app/core/test_core.py::test_it": True}},
+    ]}
+    measured = train._shadow_red_coverage(tmp_path, tmp_path / "git", red, time.time() - 3)
+    assert [src.get("reason") for src in measured["sources"]] == ["too_many", "unreadable lastfailed"]
 
 
 def test_plan_without_owner_matches_main(repo):
