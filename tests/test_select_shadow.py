@@ -37,6 +37,15 @@ def test_shadow_settings_never_raises(block):
     assert read(_cfg(select_shadow=block)).get("error")
 
 
+@pytest.mark.parametrize("ref", ["", "--help"])
+def test_shadow_settings_rejects_invalid_refs(repo, monkeypatch, ref):
+    def unexpected_git(*args, **kwargs):
+        pytest.fail("invalid refs must be rejected before invoking Git")
+
+    monkeypatch.setattr(subprocess, "run", unexpected_git)
+    assert "invalid ref" in testing_config.shadow_settings_at(repo, ref)["error"]
+
+
 def test_the_live_hook_names_stay_absent():
     assert not hasattr(ts, "train_selection")
     assert not hasattr(ts, "record_full_run")

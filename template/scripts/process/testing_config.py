@@ -727,6 +727,9 @@ def shadow_settings_at(root: Path, ref: str | None) -> dict | None:
             except FileNotFoundError:
                 return None
         else:
+            if not isinstance(ref, str) or not ref or ref.startswith("-"):
+                return {"error": f"invalid ref {ref!r}"}
+
             def git(*args):
                 return subprocess.run(["git", *args], cwd=root, env=git_environment(),
                                       capture_output=True, timeout=10)
