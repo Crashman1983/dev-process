@@ -607,10 +607,12 @@ HTML/CSS/JS, stdlib only.
     serves only the blob IDs of listed pairs, never a path or another
     blob. `--auth-all` gates it with the rest.
 - **The steward's daily line:**
-  `uv run scripts/process/ui_evidence.py today --mark --url <tower URL>`
-  prints `N screens changed (M merged, K in progress): <URL>` at most once
-  a day, and nothing on a day without a new visible change. It marks the
-  day only after the line is out, so an unsent line is not lost. The
-  steward runs it on its rounds (the `/tower` command) and sends a
-  non-empty line to the owner.
+  With live acceptance enabled on integration, run
+  `uv run scripts/process/ui_evidence.py today [--url <tower URL>]` on each
+  round. Omit `--url` when Tower UI is off. Send successful, non-empty output
+  to the owner, then run `uv run scripts/process/ui_evidence.py today --mark`
+  to acknowledge the printed batch. The daily line includes pending live
+  acceptances from git history. An unacknowledged batch is offered again.
+  For projects without live acceptance, the screen-only command is
+  `uv run scripts/process/ui_evidence.py today --mark --url <tower URL>`.
 

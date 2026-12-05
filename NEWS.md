@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.122.0 — Test selection on trial, owner live acceptance as the usability verdict, a live preview module, and train and lane fixes
+
+A project can now let the merge train try out running only the tests a change can reach: the train still runs every test, but it notes each time whether the shorter list would have caught every failure. Once that has held long enough, the owner can decide to switch it on and make trains faster. When the owner has looked at a screen change in a running instance and accepted it, that acceptance can now replace the separate usability round in the code review; a review that found the screen not usable still blocks. A new optional module describes how to start such a live check and writes the acceptance into the plan. A train no longer hides a review session that is waiting for help, and the test machine warns when its storage needs tidying. No project has to do anything after the update; the new trial and the live acceptance are switched on per project, each in its own commit.
+
 ## v2.121.0 — Remote lane foundations, review fixes for two works on one branch, and gate aborts that blame nobody
 
 Test runs on a remote machine no longer hold up the start of other work, can be given a time limit on the remote machine, and say what to do when the machine is busy. When two pieces of work share one branch, each now gets its own review, and an old review can no longer vouch for screens it did not judge. When a check gives up because the test machine is busy, the train no longer blames the change that was waiting; it stops, and the next train can take the change again. Letting the train run only the tests a change touches was planned for this release but needs one more fix, so it comes in the next one. No project has to do anything after the update.

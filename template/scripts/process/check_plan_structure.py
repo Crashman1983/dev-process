@@ -164,6 +164,12 @@ def _is_proof(body: str) -> bool:
     return bool(_NAMES_A_TEST.search(body))
 
 
+AC_FORMS = ("accepted AC forms: `AC-<id>: When <trigger>, <system> shall <response>` with "
+            "`AC-<id>: <path>::<test>`; `AC-<id>: struck — <reason>`; `AC-<id>: moved to #<issue>`; "
+            "cite another issue's criterion as `#<issue>/AC-<id>` without an own AC line; "
+            "hold open with a separate `DoD-deviation: open AC-<id> — <reason>` line")
+
+
 def criteria_findings(rel: str, text: str, shall_words: list[str], *, need_tests: bool) -> list[str]:
     """The criterion and planned-test findings of one plan (unfenced text)."""
     out: list[str] = []
@@ -189,7 +195,8 @@ def criteria_findings(rel: str, text: str, shall_words: list[str], *, need_tests
         if n != 1:
             words = "/".join(shall_words)
             out.append(f"{rel}:{line}: AC-{key} has {n} × `{words}` — an EARS requirement states exactly "
-                       f"one (`When <trigger>, <system> shall <response>`); split it or name the response")
+                       f"one (`When <trigger>, <system> shall <response>`); split it or name the response"
+                       + (f"; {AC_FORMS}" if n == 0 else ""))
     if need_tests:
         for key, line in sorted(criteria.items(), key=lambda kv: kv[1]):
             if key not in proven and key not in struck:

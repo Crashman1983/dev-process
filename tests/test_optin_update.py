@@ -122,7 +122,7 @@ def test_a_plain_copier_update_keeps_the_modules_the_project_has(_template_src, 
     repo = _template_repo(_template_src, tmp_path)
     dst = tmp_path / "proj"
     mods = {**{k: True for k in CORE}, "git_hooks": False, "sim_pool": True, "tower_ui": True,
-            "optimization": False, "inventories": False}
+            "optimization": False, "inventories": False, "live_preview": False}
     copier.run_copy(str(repo), str(dst), vcs_ref="v9.0.0", defaults=True, unsafe=True, quiet=True,
                     data={"project_name": "d", "modules": mods})
     git = lambda *a: subprocess.run(["git", "-C", str(dst), *a], check=True,  # noqa: E731

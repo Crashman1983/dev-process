@@ -1365,20 +1365,23 @@ def _planned_model(root: Path, issues: set[int]) -> tuple[str | None, bool]:
 
 
 # a criterion struck on purpose, with its reason (#234): `AC-3: struck — <reason>`
-# or `dropped`; listed, boxed or bold like a criterion line; a bare strike-through
+# or `dropped`. A terminal `moved to #N` or `moved: #N` names the follow-up issue.
+# Listed, boxed or bold like a criterion line; a bare strike-through
 # (`~~AC-3~~`) names no reason and strikes nothing. The mark is lower case and a
 # hyphen separates only with spaces around it: `AC-3: Dropped: When the socket
 # drops …` and `AC-3: Dropped-connection retry` are criteria (plan review, refute)
 _STRUCK_MARK = r"(?:struck|dropped)(?:[ \t]*[—–:]|[ \t]+--?[ \t])"
+_MOVED = (r"moved(?:[ \t]+to[ \t]+|[ \t]*:[ \t]*)(?:[\w.-]+/[\w.-]+)?#\d+(?![\w/])"
+          r"(?:[ \t]*(?:—|–|--?)[ \t]+[^\s][^\n]*?)?[ \t]*$")
 STRUCK_LINE = re.compile(
     r"^[ \t]*(?:[-*+][ \t]+)?(?:\[[ xX]\][ \t]+)?(?:\*\*)?" + _AC
-    + r"(?:\*\*)?[ \t]*:(?:\*\*)?[ \t]*" + _STRUCK_MARK + r"[ \t]*"
-    + PLACEHOLDER + r"\S*\w",
+    + r"(?:\*\*)?[ \t]*:(?:\*\*)?[ \t]*(?:" + _STRUCK_MARK + r"[ \t]*"
+    + PLACEHOLDER + r"\S*\w|" + _MOVED + ")",
     re.MULTILINE)
 # a test a line names: a file with its extension, then `::` (prose like `std::vector` is none)
 _NAMES_A_TEST = re.compile(r"[\w./-]+\.\w+::\w")
 # the report's confirmation of a strike: the same mark, the reason optional
-_STRUCK_CONFIRMED = re.compile(r"(?:struck|dropped)(?:[ \t]*[—–:]|[ \t]+--?[ \t]|[ \t]*$)")
+_STRUCK_CONFIRMED = re.compile(r"(?:struck|dropped)(?:[ \t]*[—–:]|[ \t]+--?[ \t]|[ \t]*$)|" + _MOVED)
 
 
 def struck(text: str) -> set[str]:
@@ -1665,14 +1668,15 @@ def _commit_blobs(root: Path, c: str) -> dict[str, str] | None:
 
 def _pass_commits(root: Path, commits: list[str], keys: set, *, tier: int | None = None,
                   round_: int | None = None, rel: str | None = None, jrel: str = "",
-                  any_review: bool = False) -> list[tuple[str, dict, dict[str, str]]]:
+                  any_review: bool = False, all_passes: bool = False) -> list[tuple[str, dict, dict[str, str]]]:
     """(commit, pass line fields, {path: blob} it touched) of each commit that adds a REVIEW
     `verdict=pass` line of the work (`keys`) — of that tier and round when given — and,
     with `rel`, touches `rel`. The journal's shards (the default home and `jrel`) are read
     whole at the commit and its parent, so a fence or comment opened earlier holds; a pass
     beside a REVIEW-EXCEPTION of its work and round is the owner's, no pass (Neon 5).
     `any_review`: every REVIEW line of the work counts — any verdict, an exception's too
-    (what reviewed a report, for `spent_reports`; the filters choose a carry anchor only)."""
+    (what reviewed a report, for `spent_reports`; the filters choose a carry anchor only).
+    `all_passes` yields each matching line instead of just the first match per commit."""
     homes = [h for h in (JOURNAL_DIR, jrel) if h]
     out = []
     for c in commits:
@@ -1686,7 +1690,6 @@ def _pass_commits(root: Path, commits: list[str], keys: set, *, tier: int | None
             had = [tuple(sorted(f.items())) for _ln, f in parse_review_lines(before)[0]]
             excepted = {(work_key(m.group("work")), m.group("round"))
                         for m in REVIEW_EXCEPTION_LINE.finditer(now)}
-            hit = None
             for _ln, f in parse_review_lines(now)[0]:
                 t = tuple(sorted(f.items()))
                 if t in had:
@@ -1697,11 +1700,12 @@ def _pass_commits(root: Path, commits: list[str], keys: set, *, tier: int | None
                         and (tier is None or f.get("tier") == str(tier))
                         and (round_ is None or f.get("round") == str(round_))
                         and (work_key(f["work"]), f.get("round")) not in excepted)):
-                    hit = f
-                    break
-            if hit:
-                out.append((c, hit, touched))
-                break
+                    out.append((c, f, touched))
+                    if not all_passes:
+                        break
+            else:
+                continue
+            break
     return out
 
 
@@ -2190,10 +2194,12 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
     usability: list[str] = []
     ac_ambiguous: tuple[tuple[str, str], ...] = ()
     if not plan_review and verdict == "pass" and tier >= 2 and snapshot is not None and state in {"ok", "differs"}:
+        own_acs = crit[0] | crit[1] | held_open(plan_read) | held_open(readable(spec))
         usability, other_plans = usability_problems(
             root, rel, head, snapshot, plan_text,
-            [(f.rel, f.data.decode("utf-8", errors="replace")) for f in report_files])
-        own_acs = crit[0] | crit[1] | held_open(plan_read) | held_open(readable(spec))
+            [(f.rel, f.data.decode("utf-8", errors="replace")) for f in snapshot.files
+             if f.rel.startswith(REVIEW_REPORTS + "/") and f.data is not None], own_acs=own_acs,
+            spent=spent)
         ac_ambiguous = tuple((n, other) for other, declared in sorted(other_plans.items())
                              for n in sorted(own_acs & declared))
     claims = _claims(report_texts) if not plan_review else {}
@@ -2257,15 +2263,18 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
 
 
 def usability_problems(root: Path, rel: str, head: str, snapshot, plan_text: str,
-                       riding: list[tuple[str, str]]) -> tuple[list[str], dict[str, set[str]]]:
+                       riding: list[tuple[str, str]], *,
+                       own_acs: set[str], spent: set[str] | frozenset[str] = frozenset()
+                       ) -> tuple[list[str], dict[str, set[str]]]:
     """v2.119 U (#498): the usability verdict a Tier 2+ code pass owes for its plan's judged
     screenshots — the pairs at the reviewed head, fresh against the fork point
-    (`check_review.merge_base`, whatever `--base` says), and the plan's reports read at the
-    snapshot's `T0` (a lens committed above the head counts) plus the riding ones
-    (`ui_evidence.decisive`, the one owner the D8 arm calls too). A fork point git cannot
+    (`check_review.merge_base`, whatever `--base` says). The usual verdict reads reports
+    at the snapshot's `T0`; live acceptance is bound to the reviewed commit and scans
+    for vetoes in both its history and the snapshot's original commit history.
+    Riding reports count in both (`ui_evidence.decisive`, also used by D8). A fork point git cannot
     name, or any read that fails, is a refusal — never "no judged pair"."""
     import ui_evidence  # noqa: PLC0415 — sibling; it imports check_review lazily
-    from check_review import GitReadError, merge_base  # noqa: PLC0415
+    from check_review import GitReadError, merge_base, plan_report_keys, report_header  # noqa: PLC0415
 
     try:
         dirs = [f"{ui_evidence.EVIDENCE_DIR}/{s}" for s in ui_evidence.plan_slugs(rel)]
@@ -2288,23 +2297,44 @@ def usability_problems(root: Path, rel: str, head: str, snapshot, plan_text: str
             plans = {}  # no foreign line can confer a pass without a complete listing
         elsewhere = ui_evidence.foreign_pairs(root, head, dirs, fresh_against, void, entries,
                                               own_rel=rel, plans=plans)
-        texts, problems = ui_evidence.decisive(root, rel, fork, snapshot.T0 or head, riding, pairs=pairs,
+        live = ui_evidence.live_acceptance(root, rel, head, base=fork)
+        active = [(path, body) for path, body in riding if path not in spent]
+        texts, problems = ui_evidence.decisive(root, rel, fork, snapshot.T0 or head,
+                                               riding if live.counts else active, pairs=pairs,
                                                fresh_against=fresh_against, plan_text=plan_text,
-                                               elsewhere=elsewhere)
+                                               elsewhere=elsewhere, live=live, history_tip=head,
+                                               checkout_tip=snapshot.old)
         if problems and rel in plans and ui_evidence.shared_plan_keys(rel, plans):
             problems.insert(0, ui_evidence.SHARED_REPORT_KEY)
         judged = [*pairs, *elsewhere]
-        for path, text in riding:
-            if (text not in texts and _claims([readable(text)])
-                    and ui_evidence.has_unbound_shots(text, judged)):
+        extra_claims = False
+        slugs = set(plan_report_keys(rel, plan_text)[0]) if live.counts else set()
+        for path, text in riding if live.counts else active:
+            claims = _claims([readable(text)])
+            if live.counts and (claims or ui_evidence.carries_block(text)
+                                or any(ui_evidence._verdict_lines(text))):
+                header = report_header(text)
+                if set(header.get("work", [])) != slugs:
+                    problems.append(f"`{path}` does not belong to the attested work "
+                                    f"(every `work:` header must name {', '.join(sorted(slugs))})")
+                if any(phase.lower() == "plan" for phase in header.get("phase", [])):
+                    problems.append(f"`{path}` carries `phase: plan` in a code review")
+            if not claims or path in spent:
+                continue
+            if live.counts:
+                extra_claims |= bool(claims.keys() - own_acs)
+            if text not in texts and ui_evidence.has_unbound_shots(text, judged):
                 problems.append(f"`{path}` lends AC lines but names screens not judged at this head — "
                                 "leave it out and write the AC lines in the new report")
         # All riding reports can supply AC claims, including those outside the
         # deciding UI round. A plan without judged screenshots can also share an AC.
         other_acs = {}
-        if elsewhere and any(ui_evidence.foreign_named(text, pairs, elsewhere)
-                             for text in [*texts, *(text for _, text in riding)]):
-            for other, raw in plans.items():
+        named = set().union(*(ui_evidence.foreign_named(text, pairs, elsewhere)
+                              for text in [*texts, *(text for _, text in active)])) if elsewhere else set()
+        if named or extra_claims:
+            candidates = {p: plans[p] for p in ui_evidence.plans_naming(plans, named)}
+            candidates.update(ui_evidence.plans_in_range(root, fork, head))
+            for other, raw in candidates.items():
                 if other == rel:
                     continue
                 spec = ""

@@ -35,11 +35,24 @@ lane stayed busy.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import datetime as dt
+import math
+from collections import Counter
 import json
+import os
+import posixpath
+import re
 import shlex
+import signal
+import stat
+import statistics
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Iterable
+from configparser import ConfigParser, Error as ConfigParserError
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -47,6 +60,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import certificate  # noqa: E402
 import flakes  # noqa: E402  (the one retry rule, #490)
+import quiet  # noqa: E402
 import testing_config  # noqa: E402
 from check_review import GitReadError, _git_bytes, integration_refs, merge_base, paths_in_flight  # noqa: E402
 from process_git import git_environment, path_captures, path_matches, run_isolated  # noqa: E402
@@ -187,7 +201,8 @@ def _local_select(root: Path, stack: dict, paths: list[str]) -> list[str]:
 
 def plan(root: Path, cfg: dict, changed: set[str], klass: str,
          owed: frozenset[str] = frozenset(), *,
-         tracked: set[str] | None = None) -> list[dict]:
+         tracked: set[str] | None = None,
+         owner: dict[str, str] | None = None) -> list[dict]:
     """Per stack: {name, action (run/skip/full/none/owed), targets, fallbacks, unmapped, pins}.
     An `owed` stack is not selected at all — its own selector may not run on this host."""
     tracked = _tracked(root) if tracked is None else tracked
@@ -196,9 +211,13 @@ def plan(root: Path, cfg: dict, changed: set[str], klass: str,
     pins = _pinned(stacks, changed)
     by_stack: dict[str, list[str]] = {}
     for p in sorted(changed):
-        owner = _stack_of(stacks, p)
-        if owner is not None:
-            by_stack.setdefault(owner["name"], []).append(p)
+        if owner is None:
+            stack = _stack_of(stacks, p)
+            name = stack["name"] if stack is not None else None
+        else:
+            name = owner.get(p)
+        if name is not None:
+            by_stack.setdefault(name, []).append(p)
     result = []
     for stack in stacks:
         if stack["name"] in owed:
@@ -702,7 +721,1461 @@ def touched_stacks(root: Path, cfg: dict, changed: set[str]) -> list[str]:
     return sorted(s["name"] for s in steps if s["action"] in ("run", "full", "owed") or s["unmapped"])
 
 
+# --- Selection in shadow mode (#378) ---
+# Keep train_selection and record_full_run undefined. The train arms on those names.
+
+
+def _selection_words(words: list[str] | None, cwd: str) -> set[str]:
+    return {posixpath.normpath(posixpath.join(cwd, word)) for word in words or ()
+            if word and not word.startswith(("-", "/"))}
+
+
+def _shadow_inputs(cfg: dict, settings: dict) -> tuple[frozenset[str], tuple[str, ...]]:
+    """Literal command words and full-run globs shared by quiet and selection."""
+    globs = tuple(settings["full_paths"])
+    try:
+        lexer = shlex.shlex(cfg.get("merge_suite") or "", posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        suite = list(lexer)
+    except ValueError:
+        # Without a known shell command, a selection input cannot be ruled out.
+        return frozenset(), ("**",)
+    words = _selection_words(suite, ".") | _selection_words(cfg.get("merge_scope"), ".")
+    for stack in cfg["stacks"]:
+        words |= _selection_words(stack["select"], ".")
+        words |= _selection_words(stack["runner"], stack["cwd"])
+    return frozenset(words), globs
+
+
+def _present(target: str, tracked: set[str], dirs: set[str]) -> bool:
+    return target in tracked or target.rstrip("/") in dirs
+
+
+# files a runner loads beside the tests and never collects as tests: whatever
+# `tests` glob matches them, a change to one runs its stack full
+HELPER_NAMES = frozenset({"conftest.py", "__init__.py"})
+
+
+def _helper(path: str) -> bool:
+    return posixpath.basename(path) in HELPER_NAMES
+
+
+def _test_file_pattern(glob: str) -> bool:
+    """A `tests` pattern that names test files the runner collects (`test_*.py`,
+    `*.test.ts`), not a folder of tests and helpers (`tests/app/`, `tests/**/*.py`).
+    Conservative: a literal extension, and one wildcard end with a word boundary to
+    the literal; anything else is no test-file pattern and its stack runs full."""
+    if glob.endswith("/"):
+        return False
+    last = glob.rsplit("/", 1)[-1]
+    if "." not in last.lstrip("."):
+        return False  # `test_*` names data files too: a test file has a literal extension
+    stem, ext = last.rsplit(".", 1)
+    if any(c in ext for c in "*?["):
+        return False  # `*.test.*` matches `b.test.ts.snap`
+    core = re.sub(r"\{[^}]*\}|\[[^\]]*\]", "", stem)
+    lit = core.strip("*?")
+    if not lit or "*" in lit or "?" in lit:
+        return False  # `[!_]*`, `{name}`, `*`: nothing literal left; a wildcard inside: no judgement
+    lead, trail = core[:1] in ("*", "?"), core[-1:] in ("*", "?")
+    if lead and trail:
+        return False  # `*test*` matches testutils.py
+    # a word boundary between the literal and the wildcard: `test_*`, `*_test`,
+    # `*.test`, `*-test`, `*Test`; never `test*` or `*test` (testutils.py, contest.py)
+    if lead and not (lit[0] in "_.-" or lit[0].isupper()):
+        return False
+    if trail and lit[-1] not in "_.-":
+        return False
+    return True
+
+
+def _bounded_test_pattern(glob: str) -> bool:
+    return bool(quiet._fixed_prefix(glob)) and _test_file_pattern(glob)
+
+
+def _owners(stacks: list[dict], path: str) -> list[str]:
+    return [s["name"] for s in stacks
+            if any(path_matches(p, path) for p in s["paths"])
+            and not any(path_matches(ex, path) for ex in s.get("exclude", ()))]
+
+
+def _under_pattern(path: str, pattern: str) -> bool:
+    return path == pattern or path_matches(pattern, path) or quiet._under(path, quiet._fixed_prefix(pattern))
+
+
+def _test_area(stack: dict, path: str) -> bool:
+    return any(_under_pattern(path, pattern) for pattern in stack["tests"])
+
+
+def _excluded_by(stack: dict, path: str) -> bool:
+    return (any(path_matches(pattern, path) for pattern in stack.get("exclude", ()))
+            and any(path == pattern or path_matches(pattern, path) for pattern in stack["paths"]))
+
+
+def _train_owner_map(stacks: list[dict], paths: set[str]) -> dict[str, list[str]]:
+    """Use the declared test inputs as well as each stack's source paths."""
+    owners = {}
+    for path in paths:
+        owners[path] = sorted(
+            stack["name"] for stack in stacks
+            if (any(path == pattern or path_matches(pattern, path) for pattern in stack["paths"])
+                and not _excluded_by(stack, path))
+            or _test_area(stack, path)
+            or any(path == entry["from"] or path_captures(entry["from"], path) is not None
+                   or any(_under_pattern(path, target) for target in entry["to"])
+                   for entry in stack["map"])
+        )
+    return owners
+
+
+def _argv_files(words: list[str] | None, cwd: str, tracked: set[str]) -> set[str]:
+    return _selection_words(words, cwd) & tracked
+
+
+def _train_triggers(cfg: dict, settings: dict, changed: set[str], nonquiet: set[str], tracked: set[str],
+                    owners: dict[str, list[str]]) -> str | None:
+    """Why this diff runs the whole suite (D-S point 4, 4b), or None. Rule 4b asks
+    the tree (`tracked`); a guarded file is also one the diff deletes (`changed`)."""
+    stacks = cfg["stacks"]
+    known = tracked | changed
+    guarded: dict[str, str] = {}
+    for s in stacks:
+        if s["select"]:
+            guarded.update({f: f"the selector of {s['name']}" for f in _argv_files(s["select"], ".", known)})
+        guarded.update({f: f"the runner of {s['name']}" for f in _argv_files(s["runner"], s["cwd"], known)})
+    if cfg.get("merge_scope"):
+        if not _argv_files(cfg["merge_scope"], ".", tracked):
+            return "merge_scope names no repository file as its own word"
+        guarded.update({f: "merge_scope" for f in _argv_files(cfg["merge_scope"], ".", known)})
+    words, full_paths = _shadow_inputs(cfg, settings)
+    for p in sorted(changed):
+        if p == testing_config.CONFIG:
+            return f"{p} changes the test map"
+        if p.startswith("scripts/process/"):
+            return f"{p} changes the process gates"
+        if p in words:
+            return f"{p} is {guarded.get(p, 'a command word of merge_suite')}"
+        if any(p == g or path_matches(g, p) for g in full_paths):
+            return f"{p} is in select_shadow.full_paths"
+    for p in sorted(nonquiet):
+        names = owners[p]
+        if not names:
+            return f"{p} is in no stack"
+        if len(names) > 1:
+            return f"{p} is in more than one stack ({', '.join(names)})"
+    return None
+
+
+MENTION_CAP = 200
+MENTION_CHUNK = 50
+MENTION_OUTPUT_BYTES = 32 << 20
+INDEX_STEMS = frozenset({"__init__", "index", "main", "mod", "__main__"})
+IMPORT_SUFFIXES = frozenset({".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"})
+CODE_SUFFIXES = IMPORT_SUFFIXES | {
+    ".pyi", ".vue", ".svelte", ".sh", ".bash", ".go", ".rs", ".java", ".kt", ".kts",
+    ".swift", ".rb", ".php", ".cs", ".c", ".h", ".cc", ".cpp", ".hpp", ".m", ".mm",
+    ".scala", ".pl", ".lua", ".sql", ".graphql", ".proto",
+}
+CONVENTION_GLOBS = (
+    "setup.py",
+    "package.json", "tsconfig*.json", "jsconfig.json", "*.config.*", "Makefile", "*.mk",
+    "Dockerfile*", "docker-compose*", "compose*.y*ml", ".env", ".env.*",
+)
+PYTEST_CONFIG_FILES = frozenset({
+    "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml",
+    "pyproject.toml", "tox.ini", "setup.cfg", "conftest.py",
+})
+
+
+def _tree_entries(wt: Path, commit: str) -> dict[str, tuple[bytes, bytes]]:
+    out = _git_bytes(wt, "ls-tree", "-r", "-z", commit)
+    if out is None:
+        raise Unjudgeable("git cannot list the committed tree")
+    entries = {}
+    for entry in out.split(b"\0")[:-1]:
+        meta, path = entry.split(b"\t", 1)
+        mode, _, oid = meta.split()
+        entries[os.fsdecode(path)] = (mode, oid)
+    return entries
+
+
+def _committed_blobs(wt: Path, objects: dict[str, bytes], *, timeout: float) -> dict[str, bytes]:
+    if not objects:
+        return {}
+    try:
+        proc = subprocess.run(
+            ["git", "cat-file", "--batch"], cwd=wt, env=git_environment(),
+            input=b"\n".join(objects.values()) + b"\n", capture_output=True,
+            check=True, timeout=timeout,
+        )
+        offset = 0
+        blobs = {}
+        for path, oid in objects.items():
+            end = proc.stdout.index(b"\n", offset)
+            actual, kind, size = proc.stdout[offset:end].split()
+            offset = end + 1
+            end = offset + int(size)
+            if actual != oid or kind != b"blob" or proc.stdout[end:end + 1] != b"\n":
+                raise ValueError("unexpected batch record")
+            blobs[path] = proc.stdout[offset:end]
+            offset = end + 1
+        if offset != len(proc.stdout):
+            raise ValueError("trailing batch data")
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+        raise Unjudgeable(f"git cat-file cannot read the committed blobs: {exc}") from exc
+    return blobs
+
+
+def _word_pattern(key: str) -> str:
+    return rf"(?<![A-Za-z0-9_]){re.escape(key)}(?![A-Za-z0-9_])"
+
+
+def _mention_keys(path: str) -> set[str]:
+    stem = Path(path).stem
+    names = {stem}
+    if stem in INDEX_STEMS:
+        names.add(posixpath.basename(posixpath.dirname(path)))
+    return {key for key in names if key}
+
+
+def _grep_output(argv: list[str], cwd: Path, deadline: float, limit: int) -> tuple[int, bytearray]:
+    import selectors  # noqa: PLC0415
+
+    output = bytearray()
+    with subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          env={**git_environment(), "LC_ALL": "C"}) as proc:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise Unjudgeable("git grep exceeded the mention search time limit")
+                    block = os.read(proc.stdout.fileno(), min(64 << 10, limit - len(output) + 1))
+                    if not block:
+                        break
+                    if len(output) + len(block) > limit:
+                        raise Unjudgeable("mention search too large")
+                    output.extend(block)
+            return proc.wait(timeout=max(0, deadline - time.monotonic())), output
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def _grep_words(wt: Path, commit: str, keys: set[str]) -> dict[str, set[str]]:
+    """Read Git's tree search output, keeping no matches distinct from an error."""
+    import io  # noqa: PLC0415
+
+    args = [
+        "git", "-c", "grep.threads=1", "-c", "core.quotePath=false", "-c", "color.grep=never", "-c", "color.ui=never",
+        "-c", "grep.column=false", "-c", "grep.lineNumber=true", "-c", "grep.fullName=true",
+        "-c", "grep.patternType=fixed", "grep", "--no-color", "--no-column",
+        "-z", "-n", "-a", "-w", "-F", "--full-name",
+    ]
+    deadline = time.monotonic() + 60
+    words = sorted(keys)
+    prefix = commit.encode("ascii") + b":"
+    hits: dict[str, set[str]] = {}
+    limit = MENTION_OUTPUT_BYTES
+    for start in range(0, len(words), MENTION_CHUNK):
+        patterns = [arg for word in words[start:start + MENTION_CHUNK] for arg in ("-e", word)]
+        if time.monotonic() >= deadline:
+            raise Unjudgeable("git grep exceeded the mention search time limit")
+        try:
+            status, output = _grep_output([*args, *patterns, commit, "--"], wt, deadline, limit)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise Unjudgeable(f"git grep failed: {exc}") from exc
+        limit -= len(output)
+        if status == 1:
+            continue
+        if status != 0:
+            raise Unjudgeable(f"git grep exited {status}")
+        if not output.endswith(b"\n"):
+            raise Unjudgeable("cannot parse git grep output")
+        for record in io.BytesIO(output):
+            fields = record[:-1].split(b"\0", 2)
+            if len(fields) != 3 or not fields[0].startswith(prefix) or not fields[1].isdigit():
+                raise Unjudgeable("cannot parse git grep output")
+            path = os.fsdecode(fields[0][len(prefix):])
+            hits.setdefault(path, set()).add(fields[2].decode("utf-8", "surrogateescape"))
+    return hits
+
+
+def _symlink_hits(wt: Path, entries: dict, changed: set[str]) -> set[str]:
+    links = {path: oid for path, (mode, oid) in entries.items() if mode == b"120000"}
+    blobs = _committed_blobs(wt, links, timeout=60)
+    targets = {link: posixpath.normpath(posixpath.join(posixpath.dirname(link), os.fsdecode(value)))
+               for link, value in blobs.items()}
+    ancestors = {link: _dir_ancestors({target}) for link, target in targets.items()}
+    ranked = changed | _dir_ancestors(changed) | ({"."} if changed else set())
+    # Widen through chains of tracked links as well as direct aliases.
+    hits: set[str] = set()
+    while fresh := {link for link, target in targets.items()
+                    if link not in hits and (target in ranked or ancestors[link] & hits)}:
+        hits.update(fresh)
+        ranked.update(fresh | _dir_ancestors(fresh))
+    return hits
+
+
+def _convention_file(path: str) -> bool:
+    name = posixpath.basename(path)
+    if name.startswith(".env.") and name.endswith((".example", ".sample", ".template")):
+        return False
+    return name in PYTEST_CONFIG_FILES or any(fnmatchcase(name, pattern) for pattern in CONVENTION_GLOBS)
+
+
+def _qualified_mention(lines: set[str], keys: set[str], suffix: str) -> bool:
+    expressions = [rf"[./]{re.escape(key)}(?![A-Za-z0-9_])" for key in keys]
+    if suffix:
+        expressions.extend(_word_pattern(key + suffix) for key in keys)
+    return any(re.search(expr, line) for expr in expressions for line in lines)
+
+
+def _module_collisions(tracked: Iterable[str]) -> tuple[set[str], set[Path]]:
+    # Index importable names and the directories that put them on sys.path.
+    names: Counter[str] = Counter()
+    by_directory: dict[Path, set[str]] = {}
+    for path in tracked:
+        file = Path(path)
+        suffix = file.suffix.lower()
+        directory = file.parent
+        if file.name == "__init__.py":
+            name, directory = directory.name, directory.parent
+        elif suffix in IMPORT_SUFFIXES or suffix in (".pyw", ".pyc"):
+            name = file.stem
+        elif suffix in (".so", ".pyd"):
+            name = file.name.split(".", 1)[0]
+        else:
+            continue
+        names[name] += 1
+        by_directory.setdefault(directory, set()).add(name)
+    duplicates = {name for name, count in names.items() if count > 1}
+    return duplicates, {directory for directory, contents in by_directory.items() if duplicates & contents}
+
+
+def _test_import_collision(file: Path, tracked: dict, duplicates: set[str],
+                           collision_roots: set[Path], *, new: bool) -> bool:
+    if new and file.stem in duplicates:
+        return True
+    if file.suffix.lower() != ".py":
+        return False
+    # Pytest prepends the first non-package directory for both new and edited tests.
+    # That exposes its immediate helpers even when the test's own name is unique.
+    root = file.parent
+    while root.parts and (root / "__init__.py").as_posix() in tracked:
+        if new and root.name in duplicates:
+            return True
+        root = root.parent
+    return root in collision_roots
+
+
+def _mention_widen(wt: Path, commit: str, cfg: dict, settings: dict, changed: set[str], base: set[str],
+                   owners: dict[str, list[str]], *, entries: dict, nonquiet: set[str]
+                   ) -> tuple[str | None, set[str], dict[str, set[str]]]:
+    stacks = cfg["stacks"]
+    by_name = {stack["name"]: stack for stack in stacks}
+    inputs = {path for path in changed if not path.startswith(quiet.BOOKKEEPING)}
+    keys_by_path = {path: _mention_keys(path) for path in inputs}
+    all_keys = set().union(*keys_by_path.values())
+    hits = {path: lines for path, lines in _grep_words(wt, commit, all_keys).items()
+            if not path.startswith(quiet.BOOKKEEPING)}
+    if hits.keys() - entries.keys():
+        return "cannot parse git grep output (untracked path)", set(), {}
+    aliases = _symlink_hits(wt, entries, changed)
+    owners = {**owners, **_train_owner_map(stacks, set(hits) | aliases)}
+    guarded, _ = _shadow_inputs(cfg, settings)
+    duplicates, collision_roots = _module_collisions(entries)
+    full: set[str] = set()
+    added: dict[str, set[str]] = {}
+    by_key: dict[str, dict[str, set[str]]] = {}
+    for mentioner, lines in hits.items():
+        for line in lines:
+            for word in set(re.findall(r"[A-Za-z0-9_]+", line)) & all_keys:
+                by_key.setdefault(word, {}).setdefault(mentioner, set()).add(line)
+    for word in all_keys:
+        if not re.fullmatch(r"[A-Za-z0-9_]+", word):
+            pattern = re.compile(_word_pattern(word))
+            by_key[word] = {path: {line for line in lines if pattern.search(line)}
+                            for path, lines in hits.items() if any(pattern.search(line) for line in lines)}
+    for alias in aliases:
+        names = owners[alias]
+        if not names or alias in guarded:
+            return f"symlink {alias} reaches a changed path", full, added
+        full.update(names)
+    for path in sorted(inputs):
+        names = owners.get(path, [])
+        source = names[0] if len(names) == 1 else None
+        test = bool(source and _is_test(by_name[source], path) and not _helper(path))
+        suffix = Path(path).suffix.lower()
+        if test and (aliases or suffix not in IMPORT_SUFFIXES or _test_import_collision(
+                Path(path), entries, duplicates, collision_roots, new=path not in base)):
+            full.add(source)
+        mentions: dict[str, set[str]] = {}
+        keys = keys_by_path[path]
+        for key in keys:
+            for mentioner, lines in by_key.get(key, {}).items():
+                mentions.setdefault(mentioner, set()).update(lines)
+        counted = 0
+        for mentioner, lines in sorted(mentions.items()):
+            if mentioner == path or mentioner == testing_config.CONFIG:
+                continue
+            if mentioner in guarded:
+                return f"{path} is named by a selection input ({mentioner})", full, added
+            owned = owners[mentioner]
+            area = any(_test_area(stack, mentioner) for stack in stacks)
+            convention = _convention_file(mentioner) or any(_runner_config(stack, mentioner) for stack in stacks)
+            code = Path(mentioner).suffix.lower() in CODE_SUFFIXES
+            if convention and not code and not area and not test and not _qualified_mention(lines, keys, suffix):
+                continue
+            if not area and not convention and (quiet.inert_type(mentioner) or (not code and not test)):
+                continue
+            counted += 1
+            if counted > MENTION_CAP:
+                return f"{path} is mentioned by more than {MENTION_CAP} files", full, added
+            if not owned and (convention or test or path not in nonquiet):
+                return f"{path} is named by {mentioner}, which is in no stack", full, added
+            if test:
+                full.add(source)
+                full.update(owned)
+                continue
+            for name in owned:
+                stack = by_name[name]
+                if name != source or convention or path not in nonquiet:
+                    full.add(name)
+                elif _is_test(stack, mentioner) and not _helper(mentioner):
+                    added.setdefault(name, set()).add(mentioner)
+                elif _test_area(stack, mentioner) or suffix not in CODE_SUFFIXES:
+                    full.add(name)
+    return None, full, added
+
+
+def _test_inventory(stack: dict, tracked: set[str]) -> tuple[set[str], set[str]]:
+    files = {path for path in tracked if not _helper(path) and _is_test(stack, path)}
+    return files, _dir_ancestors(files)
+
+
+def _train_map_targets(stack: dict, path: str, base_tracked: set[str], tracked: set[str], *,
+                       inventories: tuple | None = None, tracked_dirs: set[str] | None = None
+                       ) -> list[str] | None:
+    if not stack["map"]:
+        return None
+
+    def first(inventory: tuple[set[str], set[str]]) -> str | None:
+        files, dirs = inventory
+        for entry in stack["map"]:
+            captures = path_captures(entry["from"], path)
+            if captures is None:
+                continue
+            for template in entry["to"]:
+                target = _fill(template, captures)
+                if _holds_test(stack, target, tracked, test_files=files, test_dirs=dirs):
+                    return target
+        return None
+
+    inventories = inventories or (_test_inventory(stack, base_tracked), _test_inventory(stack, tracked))
+    before, after = map(first, inventories)
+    dirs = tracked_dirs if tracked_dirs is not None else _dir_ancestors(tracked)
+    targets = [target for target in (before, after) if target and _present(target, tracked, dirs)]
+    return _shadow_dedupe(targets) or None
+
+
+PYTEST_SIMPLE_FLAGS = frozenset({
+    "-q", "-qq", "-v", "-vv", "-x", "--disable-warnings", "--strict-config", "--strict-markers",
+})
+# Unknown config keys can be supplied by plugins and can enforce session-wide
+# thresholds. Only options with known behavior qualify for the proof.
+PYTEST_SELECTION_INI = frozenset({
+    "testpaths", "python_files", "python_classes", "python_functions", "pythonpath",
+    "norecursedirs", "minversion", "markers", "usefixtures", "filterwarnings",
+    "strict", "strict_config", "strict_markers", "strict_parametrization_ids", "strict_xfail", "xfail_strict",
+    "empty_parameter_set_mark", "faulthandler_timeout", "faulthandler_exit_on_timeout",
+    "cache_dir", "console_output_style", "doctest_encoding", "doctest_optionflags",
+    "assertion_text_diff_style", "truncation_limit_lines", "truncation_limit_chars",
+    "log_level", "log_format", "log_date_format", "log_auto_indent",
+    "timeout", "timeout_method", "timeout_func_only",
+    "asyncio_mode", "asyncio_default_fixture_loop_scope", "asyncio_default_test_loop_scope",
+})
+
+
+def _pytest_args(argv: list[str] | None) -> list[str] | None:
+    if argv and Path(argv[0]).name in ("pytest", "py.test"):
+        return argv[1:]
+    if (argv and argv[1:3] == ["-m", "pytest"]
+            and re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?(?:\.exe)?", Path(argv[0]).name)):
+        return argv[3:]
+    return None
+
+
+def _uses_pytest(stack: dict) -> bool:
+    return any("pytest" in word or "py.test" in word
+               for argv in (stack["runner"], stack["full"]) for word in argv or ())
+
+
+def _dir_contains(parent: str, child: str) -> bool:
+    return parent == "." or quiet._under(child, parent)
+
+
+def _in_scope_conftest(path: str, roots: list[str]) -> bool:
+    if posixpath.basename(path) != "conftest.py":
+        return False
+    directory = posixpath.dirname(path) or "."
+    return any(_dir_contains(root, directory) or _dir_contains(directory, root) for root in roots)
+
+
+def _pytest_collection_problem(wt: Path, commit: str, stack: dict, entries: dict) -> str | None:
+    """Prove the simple pytest invocation's collection against the committed tree."""
+    if not _uses_pytest(stack):
+        return None
+    runner = _pytest_args(stack["runner"])
+    full = _pytest_args(stack["full"])
+    doubt = "pytest collection is not bounded by the stack's tests globs"
+    if runner is None or full is None or os.environ.get("PYTEST_ADDOPTS") or os.environ.get("PYTEST_PLUGINS"):
+        return doubt
+    cwd = posixpath.normpath(stack["cwd"])
+    config = posixpath.join(cwd, "pytest.ini").removeprefix("./")
+    if config not in entries or entries[config][0] not in (b"100644", b"100755"):
+        return doubt
+    if any(posixpath.join(cwd, name).removeprefix("./") in entries for name in PYTEST_CONFIG_FILES - {"pytest.ini"}):
+        return doubt
+
+    def positionals(args: list[str]) -> list[str]:
+        rest = iter(args)
+        result = []
+        for word in rest:
+            if word == "-c" and next(rest, None) == "pytest.ini":
+                continue
+            if word not in PYTEST_SIMPLE_FLAGS:
+                result.append(word)
+        return result
+
+    if positionals(runner) != ["{paths}"]:
+        return doubt
+    parser = ConfigParser(interpolation=None)
+    try:
+        blobs = _committed_blobs(wt, {config: entries[config][1]}, timeout=60)
+        parser.read_string(blobs[config].decode("utf-8"))
+        options = parser["pytest"]
+        paths = shlex.split(options.get("testpaths", ""))
+        patterns = shlex.split(options.get("python_files", "test_*.py *_test.py"))
+    except (ConfigParserError, KeyError, ValueError):
+        return doubt
+    if unsupported := options.keys() - PYTEST_SELECTION_INI:
+        return f"pytest.ini has options outside the selection proof: {', '.join(sorted(unsupported))}"
+    if not paths:
+        return doubt
+    if positionals(full) not in ([], paths):
+        return doubt
+    if any(path.startswith(("/", "-")) or any(part in path for part in ("..", "*", "?", "[", ":"))
+           for path in paths):
+        return doubt
+    roots = [posixpath.normpath(posixpath.join(cwd, path)) for path in paths]
+
+    def in_collection(path: str) -> bool:
+        return any(_dir_contains(root, path) for root in roots)
+
+    if set(patterns) != {posixpath.basename(glob) for glob in stack["tests"]}:
+        return doubt
+    if any(not in_collection(quiet._fixed_prefix(glob)) for glob in stack["tests"]):
+        return doubt
+    collected_patterns = [*patterns, "test*.txt"]
+    for path, (mode, _) in entries.items():
+        name = posixpath.basename(path)
+        # A collection hook can add tests even when its own name matches no
+        # test glob. Include the conftest chain above the collection roots.
+        if _in_scope_conftest(path, roots):
+            return doubt
+        if in_collection(path) and (mode == b"120000" or (
+                any(fnmatchcase(name, pattern) for pattern in collected_patterns) and not _is_test(stack, path))):
+            return doubt
+    if any(in_collection(path) and Path(path).suffix.lower() in (".py", ".pyw")
+           for path in _grep_words(wt, commit, {"pytest_plugins"})):
+        return doubt
+    return None
+
+
+def _runner_config(stack: dict, path: str) -> bool:
+    name = posixpath.basename(path)
+    if name in PYTEST_CONFIG_FILES and ("config_files" not in stack or _uses_pytest(stack)):
+        return True
+    if "config_files" in stack:
+        return name in stack["config_files"]
+    return any(fnmatchcase(name, pattern) for pattern in ("*.config.*", ".*rc*", "package.json"))
+
+
+def _opaque_runner(stack: dict) -> bool:
+    return "config_files" not in stack and not _uses_pytest(stack)
+
+
+def _nested_runner_config(stack: dict, targets: list[str], paths: set[str], tracked: set[str]) -> str | None:
+    if not targets:
+        return None
+    root = posixpath.normpath(stack["cwd"])
+    opaque = _opaque_runner(stack)
+    directories = [posixpath.dirname(target) or "." if target in tracked else target for target in targets]
+    inside_cwd = all(_dir_contains(root, target) for target in targets)
+    for path in sorted(paths):
+        folder = posixpath.dirname(path) or "."
+        if not _runner_config(stack, path):
+            continue
+        if folder == root:
+            # A simple pytest command has already proved its cwd configuration.
+            if opaque and posixpath.basename(path) in PYTEST_CONFIG_FILES:
+                return path
+            continue
+        if inside_cwd and _dir_contains(folder, root):
+            continue
+        if any(_dir_contains(folder, directory) or _dir_contains(directory, folder) for directory in directories):
+            return path
+    return None
+
+
+def _train_plan(wt: Path, cfg: dict, settings: dict, changed: set[str], nonquiet: set[str], tracked: set[str],
+                owners: dict[str, list[str]], say: Callable[[str], None], *,
+                commit: str, entries: dict, base_tracked: set[str]) -> tuple[dict, dict]:
+    """Place paths on committed test targets, with selector stacks always full."""
+    stacks = cfg["stacks"]
+    dirs = _dir_ancestors(tracked)
+    listed = set(settings["select_stacks"])
+    notes = {s["name"]: "selector-not-run" for s in stacks if s["select"]}
+    full = set(notes) | {stack["name"] for stack in stacks if stack["name"] not in listed}
+    if any(posixpath.basename(p) == "conftest.py" for p in changed):
+        # a fixture reaches tests in any stack below it, and `tests` is optional:
+        # no per-directory reach, no "has tests" filter — every stack runs full
+        full.update(s["name"] for s in stacks)
+    for stack in stacks:
+        if stack["name"] in full:
+            continue
+        if problem := _pytest_collection_problem(wt, commit, stack, entries):
+            say(f"selection: {stack['name']} full — {problem}")
+            full.add(stack["name"])
+            continue
+        if _opaque_runner(stack):
+            roots = [quiet._fixed_prefix(pattern) for pattern in stack["tests"]]
+            if any(_in_scope_conftest(path, roots) for path in tracked):
+                say(f"selection: {stack['name']} full — opaque runner with an in-scope conftest.py")
+                full.add(stack["name"])
+                continue
+        for pattern in stack["tests"]:
+            if not _bounded_test_pattern(pattern):
+                reason = "is no test-file pattern" if quiet._fixed_prefix(pattern) else "has no fixed prefix"
+                say(f"selection: {stack['name']} full — tests glob {pattern} {reason}")
+                full.add(stack["name"])
+                break
+    owner = {p: owners[p][0] for p in nonquiet}
+    for path, name in owner.items():
+        for stack in stacks:
+            if _excluded_by(stack, path):
+                full.add(stack["name"])
+            if stack["name"] == name and (_convention_file(path) or _runner_config(stack, path)):
+                full.add(name)
+            if stack["name"] == name and _test_area(stack, path):
+                if path not in tracked or _helper(path) or not any(
+                        path_matches(g, path) for g in stack["tests"] if _test_file_pattern(g)):
+                    full.add(name)
+    copies = [{**s, "unmapped": "full", "include_docs": True, "select": None,
+               "tests": [g for g in s["tests"] if _test_file_pattern(g)]} for s in stacks]
+    # a folder holding only helpers holds no test: plan() never sees them as test files
+    collected = {p for p in tracked if not _helper(p)}
+    steps = {st["name"]: st for st in plan(
+        wt, {**cfg, "stacks": copies}, nonquiet, "branch", tracked=collected, owner=owner,
+    )}
+    reason, widened, added = _mention_widen(
+        wt, commit, cfg, settings, changed, base_tracked, owners, entries=entries, nonquiet=nonquiet,
+    )
+    if reason:
+        raise Unjudgeable(reason)
+    full.update(widened)
+    pins = _pinned(stacks, changed)
+    out: dict = {}
+    for s, filtered in zip(stacks, copies, strict=True):
+        name = s["name"]
+        st = steps[name]
+        pinned = sorted(pins.get(name, set()))
+        if name in full or st["unmapped"] or any(not _present(t, tracked, dirs) for t in pinned):
+            out[name] = "full"
+            continue
+        targets = [*st["targets"], *pinned, *added.get(name, ())]
+        mine = sorted(p for p, stack_name in owner.items() if stack_name == name)
+        if mine and filtered["map"]:
+            inventories = _test_inventory(filtered, base_tracked), _test_inventory(filtered, collected)
+            for path in mine:
+                targets.extend(_train_map_targets(filtered, path, base_tracked, collected,
+                                                  inventories=inventories, tracked_dirs=dirs) or ())
+        picked = _shadow_dedupe(targets)
+        if nested := _nested_runner_config(s, picked, tracked | changed, tracked):
+            say(f"selection: {name} full — runner configuration can affect narrowed targets: {nested}")
+            out[name] = "full"
+            continue
+        # a stack with changes and nothing to run there is no selection, it is a gap
+        out[name] = "full" if mine and not picked else picked
+    return out, notes
+
+
+def _config_problem(wt: Path, cfg: dict, settings: dict, commit: str) -> str | None:
+    """Rule 5a: the launching checkout's test map against the combined tree's."""
+    if _git_bytes(wt, "cat-file", "-e", f"{commit}:{testing_config.CONFIG}") is None:
+        return "the test map is not committed — commit testing.local.json"
+    there = testing_config.config_at(wt, commit)
+    if there is None:
+        return "cannot read testing.local.json on HEAD"
+    if there.get("stacks") != cfg["stacks"] or testing_config.shadow_settings_at(wt, commit) != settings:
+        return "the train checkout is behind in its test map — fast-forward it"
+    return None
+
+
+def _shadow_dedupe(targets: list[str]) -> list[str]:
+    """Each target once, a folder without its trailing slash; a file a selected
+    directory holds is dropped."""
+    uniq = sorted({t.rstrip("/") for t in targets if t.rstrip("/")})
+    dirs = [t + "/" for t in uniq if not Path(t).suffix]
+    return [t for t in uniq if not any(t.startswith(d) for d in dirs)]
+
+
+def _shadow_valid_refs(commit, base) -> bool:
+    return all(isinstance(ref, str) and re.fullmatch(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", ref)
+               for ref in (commit, base))
+
+
+def shadow_selection(root: Path, commit: str, base: str, cfg: dict,
+                     settings: dict, *, say=lambda m: None) -> tuple[dict | None, str, dict]:
+    """Compute an observation from the two captured commits."""
+    if not _shadow_valid_refs(commit, base):
+        return None, "invalid commit/base ref", {}
+    try:
+        changed = paths_in_flight(root, commit, base=base, no_renames=True)
+        if changed is None:
+            return None, f"git cannot list the changes since {base[:12]}", {}
+        if not changed:
+            return None, "the combined diff is empty", {}
+        if testing_config.CONFIG in changed:
+            return None, f"{testing_config.CONFIG} changes the test map", {}
+        if problem := _config_problem(root, cfg, settings, commit):
+            return None, problem, {}
+        cfg = {**cfg, "stacks": [
+            {**stack, "config_files": settings["config_files"][stack["name"]]}
+            if stack["name"] in settings["config_files"] else stack for stack in cfg["stacks"]
+        ]}
+        classes = quiet.classify(root, changed, commit)
+        nonquiet = {p for p in changed if classes.get(p) not in (quiet.BOOKKEEPING_CLASS, quiet.INERT_CLASS)}
+        entries = _tree_entries(root, commit)
+        tracked = set(entries)
+        owners = _train_owner_map(cfg["stacks"], nonquiet)
+        if problem := _train_triggers(cfg, settings, changed, nonquiet, tracked, owners):
+            return None, problem, {}
+        base_files = _git_bytes(root, "ls-tree", "-r", "-z", "--name-only", base)
+        if base_files is None:
+            return None, "git cannot list the base tree", {}
+        base_tracked = {os.fsdecode(p) for p in base_files.split(b"\0") if p and not _helper(os.fsdecode(p))}
+        selected, notes = _train_plan(root, cfg, settings, changed, nonquiet, tracked, owners, say,
+                                      commit=commit, entries=entries, base_tracked=base_tracked)
+        if all(value == "full" for value in selected.values()):
+            return None, "every stack needs its full run", notes
+        if all(value == [] for value in selected.values()):
+            return None, "nothing is selected for a change that is not quiet", notes
+        return selected, "", notes
+    except (Unjudgeable, GitReadError, OSError) as exc:
+        return None, str(exc), {}
+
+
+SHADOW_WORKER_CAP_S = 120
+SHADOW_WORKER_AS_BYTES = 1 << 30
+SHADOW_KEEP_DAYS = 90
+SHADOW_CODE_DAYS = 1
+SHADOW_STORE_BYTES = 16 << 20
+SHADOW_STORE = "select-shadow.jsonl"
+SHADOW_JOBS = "shadow-jobs"
+SHADOW_STATE = "shadow-state"
+SHADOW_LEASE = "shadow-worker.lock"
+SHADOW_JOB_STEM = re.compile(r"[A-Za-z0-9_-]+")
+SHADOW_MISSES = ("confirmed", "flake", "load", "unconfirmed")
+SHADOW_ENVIRONMENT_PATHS = ("environment", "disk-full", "suite-aborted", "load")
+
+
+def _shadow_class(red_path: str | None) -> str:
+    if red_path == "none-survived" or (red_path or "").startswith("dropped:"):
+        return "confirmed"
+    if red_path in {"flaky", "gate-flaky", "green"}:
+        return "flake"
+    if red_path in {"load", "load-stop"}:
+        return "load"
+    return "unconfirmed"
+
+
+def _shadow_red_path(node: str, rootdir: str) -> str | None:
+    # Parametrization belongs to the test name after ::. Brackets in the file
+    # path can be literal directory names.
+    file, sep, _ = node.partition("::")
+    path = posixpath.normpath(posixpath.join(rootdir, file))
+    return path if sep and file and path not in {".", ".."} and not path.startswith(("/", "../")) else None
+
+
+def _shadow_coverage(red_tests, sources: list[dict], ids_cut: bool) -> str | None:
+    if isinstance(red_tests, str):
+        return red_tests
+    if not isinstance(red_tests, dict):
+        return "no red ids"
+    if reason := red_tests.get("reason"):
+        return reason
+    stages = red_tests.get("stages") or []
+    for stage in stages:
+        expected = [s for s in sources if s.get("stage") == stage]
+        if not expected:
+            return f"red stage {stage} has no id source"
+        for source in expected:
+            if source.get("reason"):
+                return f"red stage {stage}: {source['reason']}"
+            if not isinstance(source.get("ids"), list) or not source["ids"]:
+                return f"red stage {stage} has no ids"
+    if ids_cut:
+        return "ids cut"
+    return None if stages else "no red ids"
+
+
+def shadow_compare(selected, stacks, tracked, red_tests, red_path, ids_cut) -> dict:
+    """Compare every available red id, even when the observation is incomplete."""
+    sources = [s for s in red_tests.get("sources", []) if isinstance(s, dict)] if isinstance(red_tests, dict) else []
+    reason = _shadow_coverage(red_tests, sources, ids_cut)
+    tests = [(node, source.get("rootdir") or ".") for source in sources
+             if isinstance(source.get("ids"), list) for node in source["ids"] if isinstance(node, str)]
+    if not tests and reason is None:
+        reason = "no red ids"
+    classification = _shadow_class(red_path)
+    held = narrowed = unowned = missed_n = 0
+    missed = []
+    selected_stacks = selected or {}
+    targets = [target for value in selected_stacks.values() if isinstance(value, list) for target in value]
+    for node, rootdir in tests:
+        path = _shadow_red_path(node, rootdir)
+        owners = _train_owner_map(stacks, {path})[path] if path else []
+        test_owners = [s["name"] for s in stacks if path and _is_test(s, path)]
+        names = set(owners)
+        names.update(test_owners)
+        full_owners = test_owners or [
+            s["name"] for s in stacks
+            if path and any(path == p or path_matches(p, path) for p in s["paths"])
+            and not _excluded_by(s, path)
+        ]
+        if any(isinstance(selected_stacks.get(name), list) for name in names):
+            narrowed += 1
+        held_by_full = full_owners and all(selected_stacks.get(name) == "full" for name in full_owners)
+        if selected is None or held_by_full or (names and any(_dir_contains(target, path) for target in targets)):
+            held += 1
+            continue
+        if not names:
+            unowned += 1
+        missed_n += 1
+        if len(missed) < 50:
+            missed.append({"id": node, "path": path, "class": classification, "unowned": not names})
+    return {"red": {"known": reason is None, "reason": reason, "n": len(tests), "n_narrowed": narrowed},
+            "held": held, "missed_n": missed_n, "missed_by_class": {classification: missed_n} if missed_n else {},
+            "unowned_n": unowned, "missed": missed}
+
+
+def _shadow_dir(root: Path) -> Path:
+    result = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=root, env=git_environment(),
+                            capture_output=True, check=True, timeout=10)
+    return root / os.fsdecode(result.stdout.rstrip(b"\n")) / "process-train"
+
+
+def _shadow_lock(path: Path, *, nonblocking=False):
+    import fcntl  # noqa: PLC0415
+
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path.name} is not a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+        return os.fdopen(fd, "r+b")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _shadow_time(value) -> dt.datetime | None:
+    try:
+        stamp = dt.datetime.fromisoformat(value)
+        return stamp.astimezone(dt.timezone.utc) if stamp.tzinfo else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _shadow_now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def _shadow_reader(path: Path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path.name} is not a regular file")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _shadow_lines(path: Path, *, strict=False, with_bytes=False) -> list:
+    """Keep unreadable or malformed rows visible to the summary."""
+    try:
+        try:
+            stream = _shadow_reader(path)
+        except FileNotFoundError:
+            return []
+        with stream:
+            rows = []
+            for line in stream:
+                try:
+                    row = json.loads(line) if line.endswith(b"\n") else None
+                except (ValueError, RecursionError):
+                    row = None
+                parsed = row if isinstance(row, dict) else None
+                rows.append((line, parsed) if with_bytes else parsed)
+            return rows
+    except OSError:
+        if strict:
+            raise
+        return [None]
+
+
+def _shadow_job(path: Path) -> dict:
+    with _shadow_reader(path) as stream:
+        raw = json.loads(stream.read(SHADOW_STORE_BYTES))
+    if (not isinstance(raw, dict) or raw.get("id") != path.stem or raw.get("kind") != "job"
+            or raw.get("v") != 1 or _shadow_time(raw.get("t")) is None
+            or not isinstance(raw.get("departure_id"), str) or type(raw.get("round")) is not int
+            or not isinstance(raw.get("settings"), dict)):
+        raise ValueError("unreadable shadow job")
+    return raw
+
+
+def _shadow_state(folder: Path, ident: str) -> str:
+    try:
+        with _shadow_reader(folder / SHADOW_STATE / ident) as stream:
+            return stream.read(80).decode()
+    except (OSError, UnicodeError):
+        return ""
+
+
+def _shadow_write_state(path: Path, value: str) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular shadow marker")
+        os.ftruncate(fd, 0)
+        stream.write(value.encode("ascii"))
+
+
+def _shadow_result_row(row) -> bool:
+    return (isinstance(row, dict) and isinstance(row.get("id"), str)
+            and row.get("kind") in ("result", "error") and _shadow_time(row.get("t")) is not None
+            and (row.get("red_path") is None or isinstance(row.get("red_path"), str)))
+
+
+def _shadow_results(rows) -> dict:
+    results = {}
+    for row in rows:
+        if _shadow_result_row(row):
+            results.setdefault(row["id"], row)
+    return results
+
+
+def _shadow_encode(row: dict) -> bytes:
+    return (json.dumps(row, separators=(",", ":"), ensure_ascii=True) + "\n").encode()
+
+
+def _shadow_real_dir(path: Path) -> bool:
+    try:
+        return stat.S_ISDIR(path.lstat().st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def _shadow_retire_job(folder: Path, path: Path) -> None:
+    if not _shadow_real_dir(folder / SHADOW_JOBS):
+        return
+    state_dir = folder / SHADOW_STATE
+    slots = state_dir / "slots"
+    if _shadow_real_dir(state_dir) and _shadow_real_dir(slots):
+        with contextlib.suppress(FileNotFoundError):
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                for slot in slots.iterdir():
+                    with contextlib.suppress(FileNotFoundError):
+                        if os.path.samestat(info, slot.lstat()):
+                            # Release the slot first so an interruption leaves the job available for cleanup.
+                            slot.unlink()
+                            break
+    path.unlink(missing_ok=True)
+    if SHADOW_JOB_STEM.fullmatch(path.stem) and _shadow_real_dir(state_dir):
+        (state_dir / path.stem).unlink(missing_ok=True)
+
+
+def _shadow_append(folder: Path, row: dict, *, job_path: Path | None = None) -> None:
+    with _shadow_lock(folder / "select-shadow.lock"):
+        path = folder / SHADOW_STORE
+        payload = _shadow_encode(row)
+        try:
+            existing = _shadow_reader(path)
+        except FileNotFoundError:
+            pass
+        else:
+            with existing:
+                end = existing.seek(0, os.SEEK_END)
+                separator = end > 0 and os.pread(existing.fileno(), 1, end - 1) != b"\n"
+            limit = SHADOW_STORE_BYTES - len(payload) - separator
+            if end > limit:
+                _shadow_trim_rows(path, _shadow_now(), limit=limit)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("not a regular shadow store")
+            end = os.lseek(fd, 0, os.SEEK_END)
+            if end and os.pread(fd, 1, end - 1) != b"\n":
+                # Preserve a torn line as reportable evidence and frame the new row.
+                payload = b"\n" + payload
+            if os.write(fd, payload) != len(payload):
+                os.ftruncate(fd, end)
+                raise OSError("short shadow result write")
+        finally:
+            os.close(fd)
+        if job_path is not None:
+            with contextlib.suppress(OSError):
+                _shadow_retire_job(folder, job_path)
+
+
+def _shadow_trim_rows(path: Path, now: dt.datetime, *, limit: int | None = None) -> None:
+    if limit is None:
+        limit = SHADOW_STORE_BYTES
+    cutoff = now - dt.timedelta(days=SHADOW_KEEP_DAYS)
+    lines = _shadow_lines(path, strict=True, with_bytes=True)
+    retained = [(raw, row) for raw, row in lines if (_shadow_time((row or {}).get("t")) or cutoff) >= cutoff]
+    total = sum(len(raw) for raw, _ in retained)
+    if total <= limit and len(retained) == len(lines):
+        return
+    keep = 0
+    while total > limit and keep < len(retained):
+        total -= len(retained[keep][0])
+        keep += 1
+    temp = path.with_suffix(".tmp")
+    temp.unlink(missing_ok=True)
+    try:
+        with temp.open("xb") as stream:
+            stream.writelines(raw for raw, _ in retained[keep:])
+        # Retire jobs before publishing the byte eviction so an interrupted
+        # rewrite cannot leave an evicted job available for recomputation.
+        for _, row in retained[:keep]:
+            ident = (row or {}).get("id")
+            if isinstance(ident, str) and SHADOW_JOB_STEM.fullmatch(ident):
+                _shadow_retire_job(path.parent, path.parent / SHADOW_JOBS / f"{ident}.json")
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _shadow_trim(folder: Path, now: dt.datetime) -> None:
+    cutoff = now - dt.timedelta(days=SHADOW_KEEP_DAYS)
+    stranded_before = (now - dt.timedelta(hours=1)).timestamp()
+    with _shadow_lock(folder / "select-shadow.lock"):
+        _shadow_trim_rows(folder / SHADOW_STORE, now)
+        jobs = folder / SHADOW_JOBS
+        if not _shadow_real_dir(jobs):
+            return
+        for path in jobs.glob("*.json"):
+            with contextlib.suppress(FileNotFoundError):
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                try:
+                    stamp = _shadow_time(_shadow_job(path)["t"])
+                except (OSError, ValueError, RecursionError):
+                    stamp = dt.datetime.fromtimestamp(info.st_mtime, dt.timezone.utc)
+                if stamp < cutoff:
+                    _shadow_retire_job(folder, path)
+        # A slot is a hard link to its job. Expire stranded temporaries before
+        # freeing the corresponding slots, and never free a slot with a live job.
+        for temp in jobs.glob(".*.json.tmp"):
+            with contextlib.suppress(FileNotFoundError):
+                info = temp.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_mtime < stranded_before:
+                    temp.unlink(missing_ok=True)
+        state_dir = folder / SHADOW_STATE
+        slots = state_dir / "slots"
+        if not _shadow_real_dir(state_dir) or not _shadow_real_dir(slots):
+            return
+        for slot in slots.glob("*"):
+            with contextlib.suppress(FileNotFoundError):
+                info = slot.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_mtime < stranded_before:
+                    slot.unlink(missing_ok=True)
+
+
+def _shadow_observe(root: Path, job: dict, row: dict) -> dict:
+    start = time.monotonic()
+    commit, base = job.get("commit"), job.get("base")
+    if not _shadow_valid_refs(commit, base):
+        raise ValueError("invalid commit/base ref")
+    settings = job["settings"]
+    if "error" in settings:
+        return {**row, "selection": "config-error", "off_reason": str(settings["error"])[:300]}
+    if not job.get("suite_ran"):
+        return {**row, "selection": "skipped"}
+    cfg = job["cfg"]
+    selected, reason, notes = shadow_selection(root, commit, base, cfg, settings)
+    tracked = set(_tree_entries(root, commit))
+    stats = {}
+    test_files = selected_files = 0
+    for stack in cfg["stacks"]:
+        name = stack["name"]
+        files, _ = _test_inventory(stack, tracked)
+        value = selected[name] if selected is not None else "full"
+        if value == "full":
+            detail = {"value": "full", "why": notes.get(name, "policy-full" if selected else reason)}
+            count = len(files)
+        else:
+            count = sum(any(_dir_contains(target, file) for target in value) for file in files)
+            detail = {"value": "targets", "targets": len(value), "files": count}
+        stats[name] = {**detail, "test_files": len(files)}
+        selected_files += count
+        test_files += len(files)
+    suite_s = job.get("suite_s") or 0
+    return {**row, "selection": "on" if selected is not None else "off", "off_reason": reason or None,
+            "stacks": stats, "selected_files": selected_files, "test_files": test_files, "suite_s": suite_s,
+            "saved_s_est": round(suite_s * (1 - selected_files / test_files), 1) if selected is not None and test_files else 0,
+            "compute_s": round(time.monotonic() - start, 3),
+            **shadow_compare(selected, cfg["stacks"], tracked, job.get("red_tests"), job.get("red_path"),
+                             job.get("ids_cut", False))}
+
+
+def _shadow_work(root: Path, folder: Path) -> int:
+    jobs = folder / SHADOW_JOBS
+    if not _shadow_real_dir(jobs):
+        return 0
+    state_dir = folder / SHADOW_STATE
+    with contextlib.suppress(FileExistsError):
+        state_dir.mkdir()
+    if not _shadow_real_dir(state_dir):
+        return 0
+    with _shadow_lock(folder / "select-shadow.lock"):
+        results = _shadow_results(_shadow_lines(folder / SHADOW_STORE, strict=True))
+        # A kill after append can leave a completed job and its slot on disk.
+        for path in jobs.glob("*.json"):
+            if _shadow_round_key(results.get(path.stem, {})) is not None:
+                _shadow_retire_job(folder, path)
+    seen = set(results)
+    _shadow_trim(folder, _shadow_now())
+    active_name = os.environ.get("_PROCESS_SHADOW_ACTIVE")
+    active = Path(active_name) if active_name else None
+    while path := next((p for p in sorted(jobs.glob("*.json")) if p.stem not in seen), None):
+        ident = path.stem
+        seen.add(ident)
+        now = _shadow_now()
+        row = {"v": 1, "kind": "result", "id": ident, "t": now.isoformat(), "departure_id": None, "round": None}
+        started = None
+        job = None
+        try:
+            if not SHADOW_JOB_STEM.fullmatch(ident):
+                raise ValueError("invalid job stem")
+            state = state_dir / ident
+            previous = _shadow_state(folder, ident)
+            if previous.startswith("unfinished:") or previous == "unfinished, not retried":
+                continue
+            if previous == "started":
+                _shadow_write_state(state, "unfinished, not retried")
+                continue
+            job = _shadow_job(path)
+            row.update(t=job["t"], red_path=job.get("red_path"), departure_id=job["departure_id"],
+                       round=job["round"], run=job.get("run"))
+            # The boot can put its interrupted job back in pending on a load cut.
+            if active is not None:
+                active.write_text(ident, encoding="ascii")
+            _shadow_write_state(state, "started")
+            started = state
+            result = _shadow_observe(root, job, row)
+        except Exception as exc:
+            result = {**row, "kind": "error", "why": (str(exc) or type(exc).__name__)[:300]}
+        try:
+            _shadow_append(folder, result, job_path=path if job is not None else None)
+        except OSError:
+            if started is not None:
+                with contextlib.suppress(OSError):
+                    _shadow_write_state(started, "unfinished, not retried")
+        if active is not None:
+            active.unlink(missing_ok=True)
+    _shadow_trim(folder, _shadow_now())
+    return 0
+
+
+def _shadow_alarm(_signum, _frame):
+    os.killpg(os.getpgrp(), signal.SIGKILL)
+
+
+def _shadow_leased(root: Path, fd: int) -> int:
+    import fcntl  # noqa: PLC0415
+    import resource  # noqa: PLC0415
+
+    deadline = float(os.environ["_PROCESS_SHADOW_DEADLINE"])
+    remaining = min(SHADOW_WORKER_CAP_S, deadline - time.monotonic())
+    if not math.isfinite(remaining) or remaining <= 0 or os.getsid(0) != os.getpid():
+        return 0
+    signal.signal(signal.SIGALRM, _shadow_alarm)
+    signal.setitimer(signal.ITIMER_REAL, remaining)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+    try:
+        with os.fdopen(fd, "r+b") as lease:
+            soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+            limit = min(SHADOW_WORKER_AS_BYTES, hard) if hard != resource.RLIM_INFINITY else SHADOW_WORKER_AS_BYTES
+            soft = min(soft, limit) if soft != resource.RLIM_INFINITY else limit
+            resource.setrlimit(resource.RLIMIT_AS, (soft, limit))
+            # Keep Git's pack mappings and delta cache within the worker's address space.
+            limits = (("core.packedGitWindowSize", "32m"), ("core.packedGitLimit", "256m"),
+                      ("core.deltaBaseCacheLimit", "64m"))
+            count = int(os.environ.get("GIT_CONFIG_COUNT") or "0")
+            for index, (key, value) in enumerate(limits, start=count):
+                os.environ[f"GIT_CONFIG_KEY_{index}"] = key
+                os.environ[f"GIT_CONFIG_VALUE_{index}"] = value
+            os.environ["GIT_CONFIG_COUNT"] = str(count + len(limits))
+            if parameters := os.environ.get("GIT_CONFIG_PARAMETERS"):
+                # Git gives inherited -c arguments precedence over GIT_CONFIG_COUNT.
+                overrides = " ".join(f"'{key}'='{value}'" for key, value in limits)
+                os.environ["GIT_CONFIG_PARAMETERS"] = f"{parameters} {overrides}"
+            folder = _shadow_dir(root)
+            if not os.path.samestat(os.fstat(lease.fileno()), (folder / SHADOW_LEASE).lstat()):
+                return 0
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return _shadow_work(root, folder)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def shadow_compute(root: Path) -> int:
+    """Use the inherited lease, or run a direct invocation in its own session."""
+    try:
+        if inherited := os.environ.get("_PROCESS_SHADOW_LEASE_FD"):
+            return _shadow_leased(root, int(inherited))
+        folder = _shadow_dir(root)
+        folder.mkdir(exist_ok=True)
+        with _shadow_lock(folder / SHADOW_LEASE, nonblocking=True) as lease:
+            fd = lease.fileno()
+            env = git_environment()
+            env.update(_PROCESS_SHADOW_LEASE_FD=str(fd),
+                       _PROCESS_SHADOW_DEADLINE=str(time.monotonic() + SHADOW_WORKER_CAP_S))
+            env.pop("_PROCESS_SHADOW_ACTIVE", None)
+            with subprocess.Popen([sys.executable, "-I", __file__, "shadow-compute", "--root", str(root)],
+                                  env=env, pass_fds=(fd,), start_new_session=True) as child:
+                try:
+                    child.wait(timeout=SHADOW_WORKER_CAP_S)
+                finally:
+                    if child.poll() is None:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(child.pid, signal.SIGKILL)
+        return 0
+    except (ImportError, OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return 0
+
+
+def _shadow_compute_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="test_select.py shadow-compute")
+    parser.add_argument("--root", type=Path, required=True)
+    return shadow_compute(parser.parse_args(argv).root.resolve())
+
+
+def _shadow_round_key(row: dict) -> tuple[str, int] | None:
+    departure, number = row.get("departure_id"), row.get("round")
+    if isinstance(departure, str) and type(number) is int:
+        return departure, number
+    return None
+
+
+def shadow_summary(jobs, rows, phases, now, days) -> dict:
+    """Summarize the observation window and the coverage gaps visible in it."""
+    cutoff = now - dt.timedelta(days=days)
+    stale = now - dt.timedelta(hours=1)
+    job_times = [stamp for j in jobs if isinstance(j, dict) and (stamp := _shadow_time(j.get("t")))]
+    row_times = [stamp for r in rows if isinstance(r, dict) and (stamp := _shadow_time(r.get("t")))]
+    oldest = min(job_times + row_times, default=None)
+    departures = sorted(
+        ((stamp, p) for p in phases if isinstance(p, dict) and p.get("shadow") is True
+         and (stamp := _shadow_time(p.get("ended")))),
+        key=lambda pair: pair[0],
+    )
+    opted_in = departures[0][0] if departures else None
+    window = {j["id"]: j for j in jobs if isinstance(j, dict) and isinstance(j.get("id"), str)
+              and (_shadow_time(j.get("t")) or dt.datetime.min.replace(tzinfo=dt.timezone.utc)) >= cutoff}
+    results = _shadow_results(rows)
+    completed = {ident: row for ident, row in results.items() if _shadow_round_key(row) is not None}
+    all_pairs = {key for j in (*jobs, *completed.values())
+                 if isinstance(j, dict) and (key := _shadow_round_key(j)) is not None}
+    departures = [(stamp, p) for stamp, p in departures if stamp >= cutoff]
+    phase_rounds = {(p["departure_id"], i): r for _, p in departures
+                    if isinstance(p.get("departure_id"), str) and isinstance(p.get("rounds"), list)
+                    for i, r in enumerate(p["rounds"], 1) if isinstance(r, dict)}
+    environment = {key for key, r in phase_rounds.items() if r.get("red_path") in SHADOW_ENVIRONMENT_PATHS}
+    expected = {key for key, r in phase_rounds.items()
+                if isinstance(r.get("runs"), dict) and "first" in r["runs"]} - environment
+    missing = expected - all_pairs
+    pending = set()
+    stale_pending = set()
+    unfinished = set()
+    unfinished_reasons = Counter()
+    for ident, job in window.items():
+        state = job.get("state") or ""
+        if ident in results:
+            continue
+        if state.startswith("unfinished") or (state == "started" and
+                                               (_shadow_time(job.get("state_t")) or _shadow_time(job["t"])) < stale):
+            unfinished.add(ident)
+            unfinished_reasons[state if state != "started" else "started without a result"] += 1
+        else:
+            pending.add(ident)
+            if state != "started" and _shadow_time(job["t"]) < stale:
+                stale_pending.add(ident)
+
+    recent_rows = [r for r in results.values()
+                   if (_shadow_time(r.get("t")) or _shadow_time(window.get(r["id"], {}).get("t")) or cutoff) >= cutoff]
+    valid = [r for r in recent_rows if r["kind"] == "result"]
+    measured = [r for r in valid if r.get("selection") == "on"]
+    skipped = [r for r in valid if r.get("selection") == "skipped"]
+    skipped_red = sum(_shadow_class(r.get("red_path")) == "confirmed" for r in skipped)
+    red = [r for r in valid if r.get("selection") != "skipped" and isinstance(r.get("red"), dict)
+           and (r["red"].get("n") or r.get("red_path") not in {"green", None})]
+    known = sum(bool(r["red"].get("known")) for r in red)
+    unknown_reasons = Counter(str(r["red"].get("reason") or "unknown") for r in red if not r["red"].get("known"))
+    if skipped_red:
+        unknown_reasons["confirmed red in a skipped round"] += skipped_red
+    misses = Counter(dict.fromkeys(SHADOW_MISSES, 0))
+    missed_ids = []
+    for r in sorted(valid, key=lambda row: str(row.get("t"))):
+        counters = r.get("missed_by_class")
+        if isinstance(counters, dict):
+            misses.update({k: counters[k] for k in SHADOW_MISSES if type(counters.get(k)) is int})
+        if isinstance(r.get("missed"), list):
+            missed_ids.extend(r["missed"])
+    unowned = sum(r["unowned_n"] for r in valid if type(r.get("unowned_n")) is int)
+    held = sum(r["held"] for r in valid if type(r.get("held")) is int)
+    evidence = sum(
+        1 for r in measured if isinstance(r.get("red"), dict) and r["red"].get("known")
+        and type(r["red"].get("n_narrowed")) is int and r["red"]["n_narrowed"] >= 1
+        and _shadow_class(r.get("red_path")) == "confirmed"
+    )
+    errors = len(recent_rows) - len(valid)
+    unreadable_jobs = sum(
+        not isinstance(j, dict) or _shadow_time(j.get("t")) is None for j in jobs
+    )
+    unreadable_phases = sum(
+        not isinstance(p, dict)
+        or ("shadow" in p and (_shadow_time(p.get("ended")) is None
+                               or not isinstance(p.get("rounds"), list)
+                               or not isinstance(p.get("departure_id"), str) or not p["departure_id"]))
+        for p in phases
+    )
+    malformed_rows = sum(not _shadow_result_row(r) for r in rows)
+    partial = bool(oldest is None or oldest > cutoff or missing or pending or unfinished
+                   or unreadable_jobs or unreadable_phases or malformed_rows)
+    last_departures = {p["departure_id"] for _, p in departures[-50:] if isinstance(p.get("departure_id"), str)}
+    bad_departures = {d for d, _ in missing} | {window[j].get("departure_id") for j in unfinished}
+    bad_rate = len(bad_departures & last_departures) / max(1, len(last_departures))
+    observed = {**{ident: row for ident, row in completed.items() if _shadow_time(row["t"]) >= cutoff}, **window}
+    runs = {j.get("departure_id") or j.get("run") for j in observed.values()}
+    observed_days = (now - max(cutoff, oldest)).total_seconds() / 86400 if oldest else 0
+    compute_times = [r["compute_s"] for r in valid if type(r.get("compute_s")) in (int, float)]
+    green = [r for r in measured if r.get("red_path") == "green"]
+    saved = [r["saved_s_est"] for r in green if type(r.get("saved_s_est")) in (int, float)]
+    suites = [r["suite_s"] for r in green if type(r.get("suite_s")) in (int, float)]
+    saved_median = statistics.median(saved) if saved else None
+    required_savings = 0.2 * statistics.median(suites) if suites else None
+
+    def item(index, met, have, need):
+        return {"item": index, "met": met, "have": have, "need": need, "partial": partial and index != 7}
+
+    other_misses = sum(misses[k] for k in SHADOW_MISSES if k != "confirmed")
+    arming = [
+        item(1, evidence >= 20, evidence, 20),
+        item(2, not misses["confirmed"] and not unowned, {"confirmed": misses["confirmed"], "unowned": unowned}, 0),
+        item(3, None if other_misses else True, other_misses, "each explained"),
+        item(4, observed_days >= 14 and len(runs) >= 50, {"days": round(observed_days, 2), "trains": len(runs)},
+             {"days": 14, "trains": 50}),
+        item(5, not partial and not errors and len(last_departures) == 50 and bad_rate < 0.05,
+             {"errors": errors, "bad_rate": bad_rate, "departures": len(last_departures)}, "0 errors, <5% of 50"),
+        item(6, saved_median is not None and required_savings is not None and saved_median >= required_savings,
+             saved_median, required_savings),
+        item(7, None, None, "owner-approved fix"),
+    ]
+    return {"days": days, "window_start": cutoff.isoformat(), "window_end": now.isoformat(),
+            "oldest": oldest.isoformat() if oldest else None,
+            "opted_in": opted_in.isoformat() if opted_in else None,
+            "jobs": len(observed), "results": len(valid), "pending": len(pending), "pending_stale": len(stale_pending),
+            "unfinished": len(unfinished), "unrecorded_rounds": len(missing), "errors": errors,
+            "environment_rounds": len(environment),
+            "unfinished_reasons": dict(unfinished_reasons),
+            "config_errors": sum(r.get("selection") == "config-error" for r in valid),
+            "unreadable_jobs": unreadable_jobs, "unreadable_phases": unreadable_phases, "malformed_rows": malformed_rows,
+            "selection_on": len(measured), "skipped": len(skipped), "red_known": known,
+            "red_unknown": len(red) - known + skipped_red,
+            "red_unknown_reasons": dict(unknown_reasons), "held": held, "missed_by_class": dict(misses),
+            "unowned": unowned, "last_missed": missed_ids[-20:],
+            "compute_s_median": statistics.median(compute_times) if compute_times else None,
+            "compute_s_max": max(compute_times, default=None), "saved_s_est_median": saved_median,
+            "arming": arming}
+
+
+def shadow_report(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="test_select.py shadow-report")
+    parser.add_argument("--days", type=int, default=30)
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    if not 1 <= args.days <= 365:
+        parser.error("--days must be between 1 and 365")
+    jobs, rows, phases = [], [], []
+    try:
+        root = repo_root()
+        settings = testing_config.shadow_settings_at(root, "HEAD")
+        folder = _shadow_dir(root)
+        phases = _shadow_lines(folder / "phases.jsonl")
+        for path in sorted((folder / SHADOW_JOBS).glob("*.json")):
+            try:
+                job = _shadow_job(path)
+                status = folder / SHADOW_STATE / path.stem
+                job["state"] = _shadow_state(folder, path.stem)
+                if job["state"]:
+                    with contextlib.suppress(OSError):
+                        info = status.lstat()
+                        if stat.S_ISREG(info.st_mode):
+                            job["state_t"] = dt.datetime.fromtimestamp(info.st_mtime, dt.timezone.utc).isoformat()
+                jobs.append(job)
+            except FileNotFoundError:
+                # The worker may have retired the job before the store read below.
+                continue
+            except (OSError, ValueError, RecursionError):
+                jobs.append(None)
+        rows = _shadow_lines(folder / SHADOW_STORE)
+    except (OSError, Unjudgeable, subprocess.SubprocessError) as exc:
+        settings = {"error": str(exc)}
+    summary = shadow_summary(jobs, rows, phases, _shadow_now(), args.days)
+    status = "off" if settings is None else ("config error" if "error" in settings else "on")
+    summary.update(config=status, settings=settings)
+    if args.json:
+        print(json.dumps(summary, sort_keys=True))
+    else:
+        print(f"config: {status}")
+        print(f"window: {summary['window_start']} to {summary['window_end']} | oldest: {summary['oldest']}")
+        for key in ("jobs", "results", "pending", "pending_stale", "unfinished", "unfinished_reasons", "unrecorded_rounds",
+                    "errors", "config_errors", "malformed_rows", "unreadable_phases", "unreadable_jobs",
+                    "environment_rounds", "selection_on", "skipped", "red_known", "red_unknown", "red_unknown_reasons", "held",
+                    "missed_by_class", "unowned", "last_missed", "compute_s_median", "compute_s_max",
+                    "saved_s_est_median"):
+            print(f"{'pending (stale)' if key == 'pending_stale' else key}: {summary[key]}")
+        for item in summary["arming"]:
+            state = ("partial window" if item["partial"] else "manual" if item["met"] is None
+                     else "met" if item["met"] else "not met")
+            print(f"arming item {item['item']}: {state} ({item['have']} / {item['need']})")
+    return 0
+
+
 def main(argv: list[str]) -> int:
+    if argv[:1] == ["shadow-compute"]: return _shadow_compute_main(argv[1:])  # noqa: E701
+    if argv[:1] == ["shadow-report"]: return shadow_report(argv[1:])  # noqa: E701
     p = argparse.ArgumentParser(prog="test_select.py", description=(__doc__ or "").split("\n\n")[0])
     sub = p.add_subparsers(dest="command", required=True)
     for name in ("plan", "run"):

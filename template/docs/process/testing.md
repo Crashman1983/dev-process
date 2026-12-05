@@ -288,6 +288,10 @@ code. A project supplies data; the template owns the sequence:
   the D8 gate checks that manifest, never runs the generator. That the
   pictures were rendered from that data, and that it holds no customer data,
   is the reviewer's and the project's to check.
+  `ui_live_acceptance` (optional JSON boolean) allows an owner's committed
+  `LIVE-ACCEPT` to cover Tier 2+ usability when it is `true` at the work's
+  fork point. A UI path or judged after image changed since acceptance
+  requires fresh acceptance or the reviewer's judging block.
   No file: the gates run, no tests.
   A malformed file refuses the push — a typo in a map must not skip tests.
 - **`scripts/process/test_select.py plan|run|check`** — the one selection
@@ -493,9 +497,17 @@ code. A project supplies data; the template owns the sequence:
     `{head,base}` (32 pairs, by last use), so a push sends only what is new.
     Each run rolls small packs with git's geometric repack (`maintain` in
     `lane: timing`) and never prunes; a damaged host repo drops the kept
-    refs, so the next push is full. Doctor shows the repo and a one-time
-    compaction. Never run `git gc --prune=now` or `git prune` on a host repo
-    while runs may be live.
+    refs, so the next push is full. Doctor shows free space on the filesystem
+    holding `objects/pack`. It warns when there are more than 16 packs eligible
+    for a geometric roll or the roll would exceed 128 MiB. Run the printed
+    `flock … git -C … repack -a -d --keep-unreachable --write-bitmap-index`
+    command on the host as the lane user who owns the remote root, in a
+    quiet window without lane runs or pushes. On Git older than 2.20, doctor
+    reports the minimum version instead. Doctor reports unpaired files and
+    leftover temporary files. Keep any unpaired file and inspect it in a quiet
+    window with `git index-pack` or `git fsck`. Ask before any removal.
+    Never run `git gc --prune=now` or `git prune` on a host repo while runs may
+    be live.
 - **`sim_pool.py`** (macOS, optional `modules.sim_pool: true`) — reuses a bounded pool of
   named `dp-pool-*` iOS simulators (default 3 slots on lane `ios-sim`)
   instead of running `xcrun simctl create` per issue or worktree. Agents
@@ -617,6 +629,23 @@ certifies that tree — also for the merge.
   are timeouts on a loaded host waits and re-runs once, quietly; a narrowed
   re-run after that wait is recorded with `"load": true` and never counts
   towards `flaky` (train.md, "Load").
+
+**Trial test selection.** With `select_shadow` in
+`docs/process/testing.local.json`, the train runs its full suite and the
+selection decides nothing. Set `select_stacks` to the stacks to observe and
+`full_paths` to the paths or globs that require a full run (`[]` is allowed).
+Optional `config_files` maps stack names to literal runner configuration
+basenames. A stack with its own `select` runs full in the observation.
+Configure `red_ids` to compare observed red tests with the predicted targets.
+After a departure, round jobs and the result store live under
+`<git-common-dir>/process-train/` in `shadow-jobs/` and
+`select-shadow.jsonl`. Run `python3 scripts/process/test_select.py shadow-report`
+in the checkout the train runs from. Pending, unfinished and unrecorded rounds
+show gaps in the evidence. The worker shares the train's disk. When load or
+free space prevents work, a later departure can try the pending jobs. The worker reads the launch commit with `git archive`. An `export-ignore` rule on the
+scripts folder prevents that worker from starting. Opt in with its own commit
+after the template update reaches the integration branch and every train and
+gate checkout. Arming requires owner approval and a separate plan.
 
 ## Areas — gates by what a change contains
 

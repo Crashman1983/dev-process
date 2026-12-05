@@ -121,7 +121,8 @@ def test_canonical_process_docs_own_their_contracts(render_ro):
     testing = _read(out, "docs/process/testing.md")
     for token in ("Test lanes are a shared resource", "PYTEST_XDIST_WORKER",
                   "docs/process/ui-hygiene.local.json", "gate_modes.py restore ui-check",
-                  "quiet.py", "PROCESS_SUITE_ABORT"):
+                  "quiet.py", "PROCESS_SUITE_ABORT", "select_shadow", "shadow-report", "decides nothing",
+                  "its own commit", "export-ignore"):
         assert token in testing, token
 
     # v2.117 (#490, #493): the healing contract and "Temp space" have their owner here
@@ -380,3 +381,17 @@ def test_template_spine_answers_and_process_work(render_ro):
 def test_maintaining_doc_exists_and_is_german():
     text = (REPO / "MAINTAINING.md").read_text(encoding="utf-8")
     assert "Pflege von dev-process" in text and "generisch" in text
+
+
+def test_tower_live_digest_is_acknowledged_after_sending(render_ro):
+    out = render_ro({"project_name": "demo", "harness": "claude+antigravity",
+                     "harnesses": {"claude": True, "agents_md": True, "copilot": True}})
+    for rel in (".claude/commands/tower.md", ".agents/skills/tower/SKILL.md", "docs/process/tower.md"):
+        text = " ".join(_read(out, rel).split())
+        assert re.search(
+            r"With (?:`ui_live_acceptance`|live acceptance) enabled on integration, run "
+            r"`uv run scripts/process/ui_evidence\.py today \[--url <tower URL>\]`[^.]*\. "
+            r"Omit `--url` when Tower UI is off\. (?:On success, send|Send successful,).*?"
+            r"to the owner, then run `uv run scripts/process/ui_evidence\.py today --mark`", text,
+        ), rel
+        assert "ui_evidence.py today --mark --url <tower URL>" in text, rel

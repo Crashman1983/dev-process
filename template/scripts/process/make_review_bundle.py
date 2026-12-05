@@ -1460,7 +1460,40 @@ def _judging_block(root: Path, base_ref: str | None, plans: list[Path], found_an
     ]
     groups = [(rel, [p for p in pairs if p.dir in prefixes]) for rel, prefixes in dirs_by_plan.items()]
     groups = [(rel, judged) for rel, judged in groups if judged]
+    live = {}
+    needs_block = {}
+    if _ui.live_acceptance_on(root, fork):
+        for rel, judged in groups:
+            text = _ui._show(root, "HEAD", rel) or ""
+            if _ui._plan_tier(text) >= 2:
+                record = _ui.live_acceptance(root, rel, "HEAD", base=fork)
+                if record.counts:
+                    slugs, _ = _review_gate.plan_report_keys(rel, text)
+                    live[rel] = record, next(iter(slugs), None)
+                    try:
+                        if _ui.live_vetoes(root, rel, text, fork, "HEAD", "HEAD", [], judged):
+                            needs_block[rel] = "A full usable block from a higher round is required to lift the veto."
+                    except (_ui.GitFailed, _review_gate.GitReadError):
+                        needs_block[rel] = "Usability veto history could not be read. Write the full usability block."
+
+    def acceptance_lines(rel: str) -> list[str]:
+        record, slug = live[rel]
+        lines = [record.line, f"Acceptance commit `{record.commit}`."]
+        if slug:
+            lines.append(f"Use `work: {_shown(slug)}` in the code report's work headers and omit `phase: plan`.")
+        if rel in needs_block:
+            return [*lines, needs_block[rel]]
+        return [*lines,
+                "Owner accepted live — no usability block owed. Judge the invisible side and question "
+                "whether this acceptance reflects the owner's words. Any `Usability:` line other than "
+                "`usable — <reason>` still blocks, subject to the dated steward decision for `limited`."]
+
+    if groups and len(live) == len(groups) and not needs_block:
+        return [line for rel, _ in groups for line in
+                [f"Live acceptance for {_label(root, root / rel)}", *acceptance_lines(rel)]]
     if len(groups) < 2:
+        for rel in live:
+            out += [f"Live acceptance for {_label(root, root / rel)}", *acceptance_lines(rel)]
         out.append(pair_rule)
         out += _pair_prompts(pairs, data) + verdict_rule
         out += _fixture_lines(root, fork, pairs, entries)
@@ -1485,8 +1518,13 @@ def _judging_block(root: Path, base_ref: str | None, plans: list[Path], found_an
         gid, note = _group_work(root, rel, head, scoped)
         rnd, _ = _review_round(root, {gid}, False, head)
         report_round = str(rnd) if rnd is not None else f"see attest.py --dry-run --work {_shown(gid)}"
-        out += [f"work `{_shown(gid)}` (plan {_label(root, root / rel)}; report header "
+        slug = live[rel][1] if rel in live else None
+        out += [f"work `{_shown(slug or gid)}` (plan {_label(root, root / rel)}; report header "
                 f"`round: {report_round}`){note}:"]
+        if rel in live:
+            out += acceptance_lines(rel)
+            if rel not in needs_block:
+                continue
         out += _pair_prompts(judged, data)
         out += _fixture_lines(root, fork, judged, entries)
         out += _steward_lines(root, fork, [rel], judged)

@@ -466,7 +466,8 @@ def parse(data) -> dict:
     known = {"lane_dir", "lanes", "certificate_env", "merge_suite", "merge_scope", "preflight",
              "preflight_timeout", "preboard", "preboard_timeout", "stacks", "areas", "red_ids",
              "worktree_disposable_ignored", "parcels", "merge_suite_timeout", "deploy_timeout",
-             "test_workers", "timeout_signatures", "ui_fixture"}
+             "test_workers", "timeout_signatures", "ui_fixture", "ui_live_acceptance",
+             "select_shadow"}
     unknown = sorted(set(data) - known)
     if unknown:
         raise ConfigError(f"unknown key(s): {', '.join(unknown)} (known: {', '.join(sorted(known))})")
@@ -535,6 +536,10 @@ def parse(data) -> dict:
             parsed[key] = float(val)
     if "ui_fixture" in data:
         parsed["ui_fixture"] = _ui_fixture(data["ui_fixture"])
+    if "ui_live_acceptance" in data:
+        if type(data["ui_live_acceptance"]) is not bool:
+            raise ConfigError("ui_live_acceptance must be true or false")
+        parsed["ui_live_acceptance"] = data["ui_live_acceptance"]
     return parsed
 
 
@@ -679,3 +684,67 @@ def _ui_fixture(raw) -> dict:
         raise ConfigError(f"{where}.timeout must be finite seconds > 0")
     out["timeout"] = float(timeout)
     return out
+
+
+SELECT_SHADOW_KEYS = ("select_stacks", "full_paths", "config_files")
+
+
+def shadow_settings(data) -> dict | None:
+    """Validate the observation policy separately from the gate configuration."""
+    try:
+        if not isinstance(data, dict) or "select_shadow" not in data:
+            return None
+        raw = data["select_shadow"]
+        if not isinstance(raw, dict) or raw.keys() - set(SELECT_SHADOW_KEYS):
+            raise ConfigError("select_shadow must be an object with only known keys")
+        cfg = parse(data)
+        names = {stack["name"] for stack in cfg["stacks"]}
+        if not cfg["merge_suite"] or not names:
+            raise ConfigError("select_shadow needs a merge suite and at least one stack")
+        selected = _strings(raw.get("select_stacks"), "select_shadow.select_stacks")
+        if not selected or len(set(selected)) != len(selected) or set(selected) - names:
+            raise ConfigError("select_shadow.select_stacks must name distinct configured stacks")
+        full_paths = _strings(raw.get("full_paths"), "select_shadow.full_paths")
+        files = raw.get("config_files", {})
+        if not isinstance(files, dict) or files.keys() - names:
+            raise ConfigError("select_shadow.config_files must map configured stacks to basenames")
+        config_files = {}
+        for name, value in files.items():
+            basenames = _strings(value, f"select_shadow.config_files.{name}")
+            if any(s in (".", "..") or any(c in s for c in "/\\*?[]\0") for s in basenames):
+                raise ConfigError(f"select_shadow.config_files.{name} needs literal basenames")
+            config_files[name] = basenames
+        return {"select_stacks": selected, "full_paths": full_paths, "config_files": config_files}
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
+def shadow_settings_at(root: Path, ref: str | None) -> dict | None:
+    """Read policy from a commit or from the local configuration file."""
+    import subprocess  # noqa: PLC0415
+
+    try:
+        if ref is None:
+            try:
+                content = (root / CONFIG).read_bytes()
+            except FileNotFoundError:
+                return None
+        else:
+            if not isinstance(ref, str) or not ref or ref.startswith("-"):
+                return {"error": f"invalid ref {ref!r}"}
+
+            from process_git import git_environment  # noqa: PLC0415
+
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=root, env=git_environment(),
+                                      capture_output=True, timeout=10)
+            result = git("show", f"{ref}:{CONFIG}")
+            if result.returncode:
+                tree = git("ls-tree", "-z", ref, "--", CONFIG)
+                if tree.returncode == 0 and not tree.stdout:
+                    return None
+                return {"error": f"cannot read {CONFIG} at {ref}"}
+            content = result.stdout
+        return shadow_settings(json.loads(content))
+    except Exception as exc:
+        return {"error": str(exc)}

@@ -2929,7 +2929,7 @@ def test_git_failure_is_refusal_not_crash(ev_mod, tmp_path):
     from types import SimpleNamespace
     mod, _out = ev_mod
     got, _ = mod.usability_problems(tmp_path, ".process-work/plans/2026-10-14-widget.md", "HEAD",
-                                 SimpleNamespace(T0=None), PLAN, [])
+                                    SimpleNamespace(T0=None), PLAN, [], own_acs=set())
     assert got and "unknown is no pass" in got[0], got
 
 
@@ -3250,3 +3250,452 @@ def test_attest_work_beta_judges_beta_screens(repo):
     _fix(repo, ".process-work/reviews/beta/after-beta-375-light.png", "beta screen")
     r = _attest(repo, "--with", _ui_report(repo, _ui_block(widget_blob)), work="beta")
     assert r.returncode != 0 and "usability verdict" in r.stderr and "2026-10-15-beta.md" in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("move", ["moved to #12", "moved: org/repo#12 — owner approved", "moved to #12 - deferred"])
+def test_moved_criterion_is_struck(ev_mod, move):
+    mod, _ = ev_mod
+    assert mod.struck_criteria(f"- AC-7: {move}\n", "") == {"7"}
+    assert not mod.required_criteria(f"- AC-7: {move}\n", "")
+
+
+@pytest.mark.parametrize("move", ["moved to #12 later", "moved to #12/AC-7", "moved to #12.", "moved to #", "Moved to #12"])
+def test_moved_near_misses_stay_required(ev_mod, move):
+    mod, _ = ev_mod
+    assert mod.required_criteria(f"- AC-7: {move}\n", "") == {"7"}
+
+
+def test_moved_criterion_report_confirmation(repo):
+    _passed(repo, plan=PLAN2 + "- AC-3: moved to #12\n", extra="- AC-3: moved: #12\n")
+
+
+def test_ac_ambiguity_ignores_unrelated_plan(ui_project):  # noqa: F811
+    from test_ui_evidence import _commit
+
+    _git(ui_project, "checkout", "-q", "main")
+    _commit(ui_project, "docs: unrelated plan", **{
+        ".process-work/plans/2026-01-01-other.md": "tier: 2\nissue: #99\nAC-1: Other work.\n"})
+    _git(ui_project, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(ui_project, "checkout", "-q", "-B", "feature", "main")
+    work, report = _mixed_ui_report(ui_project, "distinct")
+    result = _attest(ui_project, "--with", report, work=work)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("home", ["plans", "plans/archive"])
+def test_ac_ambiguity_counts_claimed_plan_and_archive(ui_project, home):  # noqa: F811
+    from test_ui_evidence import _commit
+
+    _git(ui_project, "checkout", "-q", "main")
+    rel = f".process-work/{home}/2026-01-01-other.md"
+    _commit(ui_project, "docs: historical plan", **{rel: "tier: 2\nissue: #99\nAC-1: Other work.\n"})
+    _git(ui_project, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(ui_project, "checkout", "-q", "-B", "feature", "main")
+    work, report = _mixed_ui_report(ui_project, "distinct")
+    _git(ui_project, "commit", "-q", "--allow-empty", "-m", "docs: follow up (#99)")
+    result = _attest(ui_project, "--with", report, work=work)
+    assert result.returncode == 1 and rel in result.stderr and "cannot be told apart" in result.stderr, result.stderr
+
+
+def test_ac_ambiguity_range_unreadable_refuses(ui_project, ev_mod, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+
+    import check_review
+
+    mod, _ = ev_mod
+    _, report = _mixed_ui_report(ui_project, "distinct")
+    rel = ".process-work/plans/2026-12-01-alpha.md"
+
+    def unreadable(*args, **kwargs):
+        raise check_review.GitReadError("comparison claims unavailable")
+
+    monkeypatch.setattr(check_review, "issue_refs_in_range", unreadable)
+    problems, _ = mod.usability_problems(ui_project, rel, "HEAD", SimpleNamespace(T0="HEAD", old=None),
+                                         (ui_project / rel).read_text(),
+                                         [(report, (ui_project / report).read_text())], own_acs={"1"})
+    assert any("comparison claims unavailable" in p and "unknown is no pass" in p for p in problems), problems
+
+
+@pytest.mark.parametrize(("scenario", "reason"), [
+    ("valid", None),
+    ("backend", None),
+    ("key-on-branch", "ui_live_acceptance is not on at the fork point"),
+    ("after", "stale"),
+    ("ui", "stale"),
+    ("rename", "stale"),
+    ("missing-shot", "shots"),
+    ("unknown-shot", "shots"),
+    ("ambiguous-shot", "shots"),
+    ("other-file", "own commit"),
+    ("plan-edit", "own commit"),
+    ("merge-record", "own commit"),
+    ("older-head", "parent"),
+    ("unknown-head", "parent"),
+    ("rebase", "parent"),
+    ("cherry-pick", "parent"),
+    ("unquoted", "quoted"),
+    ("fence", "no report of round"),
+    ("comment", "no report of round"),
+    ("journal", "no report of round"),
+    ("above-reviewed", "no report of round"),
+    ("riding-plan", "no report of round"),
+    ("pixels-absent", "at head="),
+])
+def test_live_acceptance_attest_binding(ui_project, scenario, reason):  # noqa: F811
+    from test_ui_evidence import (_commit, _enable_live, _live_accept, _pair, _tier2, _write, img)
+
+    project = ui_project
+    if scenario != "key-on-branch":
+        _enable_live(project)
+    files = _pair("widget")
+    if scenario == "missing-shot":
+        files.update(_pair("widget", rest="second-375-light", after=img(block=(2, 2, 8, (0, 0, 255, 255)))))
+    if scenario == "ambiguous-shot":
+        files.update(_pair("widget", rest="second-375-light"))
+    rel = ".process-work/plans/2026-12-01-widget.md"
+    _tier2(project, files if scenario != "pixels-absent" else {}, report=False, slug="widget",
+           **{rel: PLAN, "tests/test_widget.py": PY_T.replace("test_x", "test_widget")})
+    if scenario == "key-on-branch":
+        _commit(project, "docs: try to opt in on branch", **{
+            "docs/process/testing.local.json": '{"ui_live_acceptance": true, "areas": {"ui": ["app/ui/**"]}}'})
+    before = _git(project, "rev-parse", "HEAD")
+    ids = [_git(project, "rev-parse", f"HEAD:{p}")[:7] for p in files if "/after-" in p
+           and scenario != "pixels-absent"]
+    kwargs = {"files": files}
+    if scenario == "missing-shot":
+        kwargs["ids"] = ids[:1]
+    if scenario == "unknown-shot":
+        kwargs["ids"] = ["0" * 7]
+    if scenario == "ambiguous-shot":
+        kwargs["ids"] = ids[:1]
+    if scenario == "other-file":
+        kwargs["changes"] = {"server/api.py": "changed along with the record"}
+    if scenario == "plan-edit":
+        kwargs["wrapper"] = "{}\nExtra edits in the record commit."
+    if scenario in {"older-head", "unknown-head"}:
+        kwargs["head"] = _git(project, "rev-parse", "HEAD^") if scenario == "older-head" else "0" * 40
+    if scenario == "unquoted":
+        kwargs["words"] = "owner accepts here"
+    if scenario == "fence":
+        kwargs["wrapper"] = "```\n{}\n```"
+    if scenario == "comment":
+        kwargs["wrapper"] = "<!--\n{}\n-->"
+    if scenario == "journal":
+        rel = ".process-work/journal/2026-12-04.md"
+    if scenario == "pixels-absent":
+        kwargs["ids"] = [__import__("hashlib").sha1(b"blob %d\0" % len(data) + data).hexdigest()[:7]
+                         for p, data in files.items() if "/after-" in p]
+    if scenario == "merge-record":
+        _git(project, "checkout", "-qb", "parallel-work")
+        _commit(project, "docs: parallel work", **{"docs/side.md": "side work"})
+        _git(project, "checkout", "-q", "feature")
+        _commit(project, "fix: backend before merge", **{"server/api.py": "backend fix"})
+        _git(project, "merge", "--no-ff", "--no-commit", "parallel-work")
+    acceptance, _ = _live_accept(project, rel=rel, **kwargs)
+    if scenario == "riding-plan":
+        _git(project, "reset", "--mixed", before)
+    if scenario in {"rebase", "cherry-pick"}:
+        _git(project, "checkout", "-qb", "reordered", before)
+        path = "server/api.py" if scenario == "rebase" else "app/ui/button.tsx"
+        _commit(project, "fix: new parent", **{path: "changed under record"})
+        if scenario == "rebase":
+            _git(project, "rebase", "reordered", "feature")
+        else:
+            _git(project, "cherry-pick", acceptance)
+    if scenario == "backend":
+        _commit(project, "fix: backend only", **{"server/api.py": "backend fix"})
+    if scenario == "ui":
+        _commit(project, "fix: UI change", **{"app/ui/button.tsx": "changed after acceptance"})
+    if scenario == "rename":
+        _git(project, "mv", "app/ui/button.tsx", "server/button.tsx")
+        _git(project, "commit", "-qm", "refactor: move UI path")
+    if scenario == "after":
+        _commit(project, "docs: replace image", **{p: img(block=(3, 3, 8, (0, 0, 255, 255)))
+                                                  for p in files if "/after-" in p})
+    if scenario == "pixels-absent":
+        _commit(project, "docs: add images after record", **files)
+    report = ".process-work/reviews/widget-r1.md"
+    _write(project, report, "work: widget\nround: 1\n" + AC_LINE)
+    reviewed = ("--head", before) if scenario == "above-reviewed" else ()
+    if scenario == "riding-plan":
+        reviewed = ("--with", rel)
+    result = _attest(project, "--with", report, *reviewed, work="widget")
+    if reason is None:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == 1 and reason in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize(("verdict", "veto"), [
+    ("Usability: not usable — confirmed defect", True),
+    ("Usability: usable — owner checked\nUsability: not usable — confirmed defect", True),
+    ("Usability: not-usable — confirmed defect", True),
+    ("Usability: unusable", True),
+    ("Usability: usable", True),
+    ("Usability: usable — TODO", True),
+    ("1. **Usability:** not usable — confirmed defect", True),
+    ("### Usability: not usable — confirmed defect", True),
+    ("> > - **Usability:** not usable — confirmed defect", True),
+    ("```markdown\nUsability: not usable — confirmed defect\n```", True),
+    ("- [x] > **Usability:** not usable — confirmed defect", True),
+    ("Usability: limited — long names overflow", True),
+    ("Usability notes: later", False),
+    ("Usability: usable — owner checked", False),
+])
+@pytest.mark.parametrize("history", ["deleted", "replaced-work", "riding", "merge-result"])
+def test_live_acceptance_does_not_override_not_usable(ui_project, verdict, veto, history):  # noqa: F811
+    from test_ui_evidence import _commit, _enable_live, _live_accept, _pair, _tier2, _write
+
+    project = ui_project
+    _enable_live(project)
+    files = _pair("widget")
+    rel = ".process-work/plans/2026-12-01-widget.md"
+    _tier2(project, files, report=False, slug="widget",
+           **{rel: PLAN, "tests/test_widget.py": PY_T.replace("test_x", "test_widget")})
+    bad = ".process-work/reviews/widget-r1.md"
+    body = f"work: widget\n\n{verdict}\n"
+    if history == "deleted":
+        _commit(project, "docs: review", **{bad: body})
+        _git(project, "rm", "-q", bad)
+        _git(project, "commit", "-qm", "docs: delete review")
+    if history == "replaced-work":
+        _commit(project, "docs: review", **{bad: body})
+        _commit(project, "docs: replace review", **{bad: "work: someone-else\nround: 1\n"})
+    if history == "merge-result":
+        _git(project, "branch", "other")
+        _commit(project, "fix: backend", **{"server/api.py": "fixed"})
+        _git(project, "checkout", "-q", "other")
+        _commit(project, "fix: docs", **{"docs/other.txt": "changed"})
+        _git(project, "checkout", "-q", "feature")
+        _git(project, "merge", "--no-ff", "--no-commit", "other")
+        _commit(project, "merge: write review in merge result", **{bad: body})
+    _live_accept(project, rel=rel, files=files)
+    report = ".process-work/reviews/widget-r2.md"
+    if history == "riding":
+        _write(project, report, body + f"\n{AC_LINE}")
+    else:
+        _write(project, report, "work: widget\nround: 2\n\n" + AC_LINE)
+    result = _attest(project, "--with", report, work="widget")
+    if veto:
+        assert result.returncode == 1 and "veto" in result.stderr, result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(("scenario", "should_pass"), [
+    ("higher-full", True), ("higher-bare", False), ("same-full", False),
+    ("limited-steward", True), ("higher-hidden-veto", False),
+])
+def test_live_acceptance_veto_clearing(ui_project, scenario, should_pass):  # noqa: F811
+    from test_ui_evidence import _block, _commit, _enable_live, _live_accept, _pair, _steward, _tier2, _write
+
+    project = ui_project
+    _enable_live(project)
+    files = _pair("widget")
+    rel = ".process-work/plans/2026-12-01-widget.md"
+    _tier2(project, files, report=False, slug="widget",
+           **{rel: PLAN, "tests/test_widget.py": PY_T.replace("test_x", "test_widget")})
+    _live_accept(project, rel=rel, files=files)
+    value = "limited" if scenario == "limited-steward" else "not usable"
+    _commit(project, "docs: initial review", **{
+        ".process-work/reviews/widget-r1.md": f"work: widget\nround: 1\nUsability: {value} — overflow observed\n"})
+    if scenario == "limited-steward":
+        _commit(project, "docs: steward accepts limitation", **{
+            rel: (project / rel).read_text() + "\n" + _steward(files, work="widget") + "\n"})
+        body = ""
+    elif scenario == "higher-bare":
+        body = "Usability: usable — accepted pixels\n"
+    else:
+        body = _block(files)
+        if scenario == "higher-hidden-veto":
+            body += "\n> Usability: not usable — confirmed defect\n"
+    report = ".process-work/reviews/widget-r2.md"
+    rnd = 1 if scenario == "same-full" else 2
+    _write(project, report, f"work: widget\nround: {rnd}\n\n{AC_LINE}\n{body}")
+    result = _attest(project, "--with", report, work="widget")
+    assert (result.returncode == 0) == should_pass, result.stderr
+    if not should_pass:
+        assert "veto" in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize(("issue", "work"), [("acme/shop#42", "42"), ("42", "acme/shop#42")])
+def test_live_veto_matches_review_work_key(ui_project, issue, work):  # noqa: F811
+    from test_ui_evidence import _block, _commit, _enable_live, _live_accept, _pair, _tier2, _write
+
+    project = ui_project
+    _enable_live(project)
+    files = _pair("widget")
+    rel = ".process-work/plans/2026-12-01-widget.md"
+    _tier2(project, files, report=False, slug="widget",
+           **{rel: PLAN.replace("#7", issue), "tests/test_widget.py": PY_T.replace("test_x", "test_widget")})
+    bad = ".process-work/reviews/widget-r1.md"
+    _commit(project, "docs: veto usability", **{
+        bad: f"work: {work}\nround: 1\nUsability: not usable — confirmed defect\n"})
+    _live_accept(project, rel=rel, files=files)
+    _commit(project, "docs: review under alternate issue form", **{
+        ".process-work/reviews/widget-r2.md": f"work: {work}\nround: 2\n\n" + _block(files)})
+    report = ".process-work/reviews/widget-r3.md"
+    _write(project, report, "work: widget\nround: 3\n\n" + AC_LINE)
+    result = _attest(project, "--with", report, work="widget")
+    assert result.returncode == 1 and f"`{bad}` has a usability veto" in result.stderr, result.stderr
+
+
+def test_live_acceptance_stale_mixed_report_cannot_lend_ac(ui_project):  # noqa: F811
+    from test_ui_evidence import _commit, _enable_live, _live_accept, _pair, _write, img
+
+    _enable_live(ui_project)
+    work, report = _mixed_ui_report(ui_project, "shared-ac")
+    mixed = (ui_project / report).read_text().replace("round: 1", "round: 2")
+    (ui_project / report).unlink()
+    _commit(ui_project, "feat: replace foreign after image", **_pair(
+        "beta", rest="beta-375-light", after=img(block=(1, 1, 6, (0, 255, 0, 255)))))
+    _live_accept(ui_project, rel=".process-work/plans/2026-12-01-alpha.md",
+                 files=_pair("alpha", rest="alpha-375-light"))
+    _write(ui_project, report, mixed)
+    result = _attest(ui_project, "--with", report, work=work)
+    assert result.returncode == 1 and f"`{report}` lends AC lines" in result.stderr, result.stderr
+    assert "names screens not judged at this head" in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("history", ["above-reviewed", "outside-checkout", "deleted-clearing", "replaced-clearing"])
+def test_live_acceptance_veto_survives_report_history(ui_project, history):  # noqa: F811
+    from test_ui_evidence import _block, _commit, _enable_live, _live_accept, _pair, _tier2, _write
+
+    _enable_live(ui_project)
+    files = _pair("widget")
+    rel = ".process-work/plans/2026-12-01-widget.md"
+    _tier2(ui_project, files, report=False, slug="widget",
+           **{rel: PLAN, "tests/test_widget.py": PY_T.replace("test_x", "test_widget")})
+    reviewed, _ = _live_accept(ui_project, rel=rel, files=files)
+    _commit(ui_project, "docs: veto usability", **{
+        ".process-work/reviews/widget-r1.md": "work: widget\nround: 1\nUsability: not usable — confirmed defect\n"})
+    head_arg = ()
+    if history == "above-reviewed":
+        head_arg = ("--head", reviewed)
+    if history == "outside-checkout":
+        head_arg = ("--head", _git(ui_project, "rev-parse", "HEAD"))
+        _git(ui_project, "checkout", "--detach", reviewed)
+    if history in {"deleted-clearing", "replaced-clearing"}:
+        clearing = ".process-work/reviews/widget-r2.md"
+        _commit(ui_project, "docs: clear usability veto", **{
+            clearing: "work: widget\nround: 2\n\n" + _block(files)})
+        if history == "deleted-clearing":
+            _git(ui_project, "rm", "-q", clearing)
+            _git(ui_project, "commit", "-qm", "docs: remove clearing report")
+        else:
+            _commit(ui_project, "docs: replace clearing report", **{clearing: "work: widget\nround: 2\n"})
+    report = ".process-work/reviews/widget-r3.md"
+    _write(ui_project, report, "work: widget\nround: 3\n\n" + AC_LINE)
+    result = _attest(ui_project, "--with", report, *head_arg, "--commit")
+    assert result.returncode == 1 and "usability veto" in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize(("header", "extra", "reason"), [
+    ("beta", "", "does not belong to the attested work"),
+    ("alpha", "AC-2: tests/test_beta.py::test_x\n", "cannot be told apart"),
+    ("alpha", "", None),
+])
+def test_live_acceptance_scopes_ac_reports_without_screens(ui_project, header, extra, reason):  # noqa: F811
+    from test_ui_evidence import _enable_live, _live_accept, _pair, _write
+
+    _enable_live(ui_project)
+    work, mixed = _mixed_ui_report(ui_project, "shared-ac")
+    (ui_project / mixed).unlink()
+    _live_accept(ui_project, rel=".process-work/plans/2026-12-01-alpha.md",
+                 files=_pair("alpha", rest="alpha-375-light"))
+    report = ".process-work/reviews/beta-r1.md" if reason else mixed
+    test = "beta" if reason else "alpha"
+    _write(ui_project, report, f"work: {header}\nround: 1\n\nAC-1: tests/test_{test}.py::test_x\n{extra}")
+    result = _attest(ui_project, "--with", report, "--commit", work=work)
+    if reason:
+        assert result.returncode == 1 and reason in result.stderr, result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(("old_key", "clearing_key", "veto"), [
+    ("widget", None, True),
+    ("#7", None, True),
+    ("widget", "widget", True),
+    ("widget", "gadget", False),
+])
+def test_live_veto_follows_plan_names_and_issue_versions(ui_project, old_key, clearing_key, veto):  # noqa: F811
+    from test_ui_evidence import _block, _commit, _enable_live, _live_accept, _pair, _tier2, _write
+
+    _enable_live(ui_project)
+    old = ".process-work/plans/2026-12-01-widget.md"
+    middle = old.replace("widget", "intermediate")
+    current = old.replace("widget", "gadget")
+    files = _pair("gadget")
+    _tier2(ui_project, files, report=False, slug="widget",
+           **{old: PLAN, "tests/test_widget.py": PY_T.replace("test_x", "test_widget")})
+    bad = ".process-work/reviews/widget-r1.md"
+    _commit(ui_project, "docs: veto usability", **{
+        bad: f"work: {old_key}\nround: 1\nUsability: not usable — confirmed defect\n"})
+    _git(ui_project, "mv", old, middle)
+    _commit(ui_project, "docs: rename and change the plan issue", **{middle: PLAN.replace("#7", "#8")})
+    _git(ui_project, "mv", middle, current)
+    _commit(ui_project, "docs: rename the plan again", **{current: PLAN.replace("#7", "#9")})
+    _live_accept(ui_project, rel=current, files=files)
+    if clearing_key:
+        _commit(ui_project, "docs: review repaired usability", **{
+            f".process-work/reviews/{clearing_key}-r2.md": f"work: {clearing_key}\nround: 2\n\n" + _block(files)})
+    report = ".process-work/reviews/gadget-r3.md"
+    _write(ui_project, report, "work: gadget\nround: 3\n\n" + AC_LINE)
+    result = _attest(ui_project, "--with", report, "--commit", work="gadget")
+    if veto:
+        assert result.returncode == 1 and f"`{bad}` has a usability veto" in result.stderr, result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+
+
+def test_live_veto_follows_checkout_rename_above_reviewed_head(ui_project):  # noqa: F811
+    from test_ui_evidence import _commit, _enable_live, _live_accept, _pair, _tier2, _write
+
+    _enable_live(ui_project)
+    rel = ".process-work/plans/2026-12-01-widget.md"
+    files = _pair("widget")
+    _tier2(ui_project, files, report=False, slug="widget",
+           **{rel: PLAN, "tests/test_widget.py": PY_T.replace("test_x", "test_widget")})
+    reviewed, _ = _live_accept(ui_project, rel=rel, files=files)
+    bad = ".process-work/reviews/gadget-r1.md"
+    _git(ui_project, "mv", rel, rel.replace("widget", "gadget"))
+    _commit(ui_project, "docs: rename and veto usability", **{
+        bad: "work: gadget\nround: 1\nUsability: not usable — confirmed defect\n"})
+    report = ".process-work/reviews/widget-r2.md"
+    _write(ui_project, report, "work: widget\nround: 2\n\n" + AC_LINE)
+    result = _attest(ui_project, "--with", report, "--head", reviewed)
+    assert result.returncode == 1 and f"`{bad}` has a usability veto" in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize(("headers", "body", "reason"), [
+    ("work: alpha\nphase: plan\n", "Usability: not usable — confirmed defect\n"
+     "AC-1: tests/test_beta.py::test_x\n", "phase: plan"),
+    ("work: alpha\nwork: beta\n", "AC-1: tests/test_beta.py::test_x\n", "does not belong"),
+    ("work: #10\n", "AC-1: tests/test_beta.py::test_x\n", "does not belong"),
+    ("review: alpha\n", "AC-1: tests/test_beta.py::test_x\n", "does not belong"),
+    ("work: beta\n", "Usability: usable — verified\n", "does not belong"),
+])
+def test_live_acceptance_requires_own_code_reports(ui_project, headers, body, reason):  # noqa: F811
+    from test_ui_evidence import _enable_live, _live_accept, _pair, _tier2, _write
+
+    _enable_live(ui_project)
+    files = _pair("alpha")
+    rel = ".process-work/plans/2026-12-01-alpha.md"
+    plan = PLAN.replace("#7", "#10")
+    _tier2(ui_project, files, report=False, slug="alpha", **{
+        rel: plan, ".process-work/plans/2026-12-02-beta.md": plan,
+        "tests/test_alpha.py": PY_T, "tests/test_beta.py": PY_T,
+    })
+    _live_accept(ui_project, rel=rel, files=files)
+    report = ".process-work/reviews/alpha-r1.md"
+    paths = ["--with", report]
+    if "AC-1:" not in body:
+        clean = ".process-work/reviews/alpha-code-r1.md"
+        _write(ui_project, clean, "work: alpha\nround: 1\n\nAC-1: tests/test_alpha.py::test_x\n")
+        paths += ["--with", clean]
+    _write(ui_project, report, f"{headers}round: 1\n\n{body}")
+    result = _attest(ui_project, *paths, "--commit", work="alpha")
+    assert result.returncode == 1 and f"`{report}`" in result.stderr and reason in result.stderr, result.stderr
+    if reason == "phase: plan":
+        assert f"`{report}` has a usability veto" in result.stderr, result.stderr

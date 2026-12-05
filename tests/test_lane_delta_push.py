@@ -826,8 +826,10 @@ def test_doctor_reports_the_host_repo_read_only(tmp_path):
 
     before = snapshot()
     r = rig.doctor()
-    assert r.returncode == 0, r.stdout
-    assert "1 kept pair(s)" in r.stdout and "needs one compaction" not in r.stdout, r.stdout
+    out = r.stdout
+    assert r.returncode == 0, out
+    assert "1 kept pair(s)" in out, out
+    assert "host repo above threshold" not in out and "repack -a" not in out, out
     assert snapshot() == before
 
 
@@ -867,11 +869,11 @@ def test_doctor_hint_follows_the_plan(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(mod, "MAINTAIN_ROLL_MAX_BYTES", 100)
     rc, out = _doctor_inproc(rig, monkeypatch, capsys, mod)
     assert rc == 0, out
-    assert "needs one compaction outside a run" in out and "repack -d --geometric=2" in out
-    assert str(_repo(rig)) in out
+    assert "⚠ host repo above threshold (2 packs," in out and "--keep-unreachable" in out
+    assert str(_repo(rig).resolve()) in out
     _git(_repo(rig), "repack", "-d", "-q", "--geometric=2")
     rc, out = _doctor_inproc(rig, monkeypatch, capsys, mod)
-    assert "needs one compaction" not in out, out
+    assert "host repo above threshold" not in out and "repack -a" not in out, out
 
 
 def test_doctor_gives_no_hint_on_a_geometric_progression(tmp_path, monkeypatch, capsys):
@@ -885,7 +887,8 @@ def test_doctor_gives_no_hint_on_a_geometric_progression(tmp_path, monkeypatch, 
     assert len(_packs(_repo(rig))) == 3
     monkeypatch.setattr(mod, "MAINTAIN_ROLL_MAX_BYTES", 100)
     rc, out = _doctor_inproc(rig, monkeypatch, capsys, mod)
-    assert "· host repo: 3 pack(s)" in out and "needs one compaction" not in out, out
+    assert "· host repo: 3 pack(s)" in out, out
+    assert "host repo above threshold" not in out and "repack -a" not in out, out
 
 
 @pytest.mark.parametrize("out", [
@@ -906,16 +909,23 @@ def test_doctor_repo_lines_never_raise(out):
     assert ("0 pack(s)" in lines[0]) == out.startswith('{"inventory": {"packs": [], ')
 
 
-def test_doctor_hint_without_geometric_names_gc(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("version", ["2.19.0", "2.20.0"])
+def test_doctor_manual_repack_requires_git_2_20(tmp_path, monkeypatch, capsys, version):
     mod = _lane_mod("lane_doctor_old_t")
-    shim, _log = _logging_shim(tmp_path, version="2.31.0")
+    shim, _log = _logging_shim(tmp_path, version=version)
     rig = Rig(tmp_path, lane={"host_env": {"PATH": f"{shim}:/usr/local/bin:/usr/bin:/bin"},
                               "host_paths": [str(tmp_path)]})
     _dup_packs(rig)
     monkeypatch.setattr(mod, "MAINTAIN_ROLL_MAX_BYTES", 100)
     _rc, out = _doctor_inproc(rig, monkeypatch, capsys, mod)
     assert "has no repack --geometric" in out, out
-    assert f"git -C {_repo(rig)} gc" in out and "--geometric=2" not in out.split("compaction")[1].splitlines()[0]
+    assert "host repo above threshold" in out, out
+    if version == "2.19.0":
+        assert "manual repack needs git 2.20 or newer" in out, out
+        assert "repack -a" not in out, out
+    else:
+        assert "manual repack needs git 2.20 or newer" not in out, out
+        assert f"git -C {_repo(rig).resolve()} repack -a -d --keep-unreachable --write-bitmap-index" in out, out
 
 
 def test_doctor_reports_an_active_back_off(tmp_path):
