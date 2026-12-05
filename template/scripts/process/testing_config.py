@@ -466,7 +466,7 @@ def parse(data) -> dict:
     known = {"lane_dir", "lanes", "certificate_env", "merge_suite", "merge_scope", "preflight",
              "preflight_timeout", "preboard", "preboard_timeout", "stacks", "areas", "red_ids",
              "worktree_disposable_ignored", "parcels", "merge_suite_timeout", "deploy_timeout",
-             "test_workers", "timeout_signatures", "ui_fixture"}
+             "test_workers", "timeout_signatures", "ui_fixture", "ui_live_acceptance"}
     unknown = sorted(set(data) - known)
     if unknown:
         raise ConfigError(f"unknown key(s): {', '.join(unknown)} (known: {', '.join(sorted(known))})")
@@ -535,6 +535,10 @@ def parse(data) -> dict:
             parsed[key] = float(val)
     if "ui_fixture" in data:
         parsed["ui_fixture"] = _ui_fixture(data["ui_fixture"])
+    if "ui_live_acceptance" in data:
+        if type(data["ui_live_acceptance"]) is not bool:
+            raise ConfigError("ui_live_acceptance must be true or false")
+        parsed["ui_live_acceptance"] = data["ui_live_acceptance"]
     return parsed
 
 

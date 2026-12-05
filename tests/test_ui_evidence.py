@@ -4,6 +4,7 @@ The owner sees every visible UI change; a change with no visible difference show
 nothing. A merge that changes UI without a fresh before/after pair is blocked."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -13,9 +14,12 @@ from pathlib import Path
 
 import pytest
 
-from _helpers import TEMPLATE_SCRIPTS, load_script
+from _helpers import TEMPLATE_SCRIPTS
 
-ue = load_script(TEMPLATE_SCRIPTS / "ui_evidence.py")
+_spec = importlib.util.spec_from_file_location("_test_ui_evidence", TEMPLATE_SCRIPTS / "ui_evidence.py")
+ue = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = ue  # Dataclasses resolve postponed annotations through their module.
+_spec.loader.exec_module(ue)
 
 
 # --- fixtures: images from the stdlib writer -----------------------------------------
@@ -645,6 +649,14 @@ def test_cache_concurrent_writers_keep_last_told_and_first_seen(project):
     c = ue.Cache(project)
     assert c.seen("blob1", "ref") and c.seen("blob2", "ref")
     assert ue.TOLD_FILE != ue.CACHE_FILE  # last_told lives in its own file
+
+
+def test_cache_first_seen_compares_instants(project):
+    a, b = ue.Cache(project), ue.Cache(project)
+    a.stamp("blob", "ref", "2026-12-04T20:00:00Z")
+    b.stamp("blob", "ref", "2026-12-04T21:59:59+02:00")
+    assert a.save() and b.save()
+    assert ue.Cache(project).seen("blob", "ref") == "2026-12-04T21:59:59+02:00"
 
 
 # --- T5b: the steward's line ------------------------------------------------------------
@@ -2371,3 +2383,607 @@ def test_foreign_only_report_superseded(project):
     elsewhere = ue.judged_pairs(project, "HEAD", [f"{ue.EVIDENCE_DIR}/beta"], set(), set())
     texts, problems = ue.decisive(project, rel, fork, "HEAD", pairs=pairs, elsewhere=elsewhere)
     assert not texts and any("no report of round 1" in p for p in problems)
+
+
+LIVE_PLAN = ".process-work/plans/2026-12-01-btn.md"
+LIVE_WORDS = "passt so, abgenommen"
+
+
+def _enable_live(project, areas=None):
+    _git(project, "checkout", "-q", "main")
+    cfg = {"ui_live_acceptance": True, "areas": {"ui": ["app/ui/**"]} if areas is None else areas}
+    _commit(project, "docs: opt in to live acceptance", **{ue.CONFIG: json.dumps(cfg)})
+    _git(project, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(project, "checkout", "-q", "-B", "feature", "main")
+
+
+def _live_accept(project, *, rel=LIVE_PLAN, files=None, head=None, ids=None,
+                 words=f'"{LIVE_WORDS}"', wrapper="{}", changes=None):
+    head = head or _git(project, "rev-parse", "HEAD").strip()
+    ids = ids if ids is not None else [_git(project, "rev-parse", f"HEAD:{p}")[:7]
+                                       for p in (files or _pair("btn")) if "/after-" in p]
+    line = f"- LIVE-ACCEPT 2026-12-04 owner head={head} shots={','.join('@' + i for i in ids)}: {words}"
+    path = project / rel
+    raw = path.read_text() if path.exists() else ""
+    _commit(project, "docs: record acceptance", **{rel: raw + "\n## Decisions\n\n" + wrapper.format(line) + "\n",
+                                                  **(changes or {})})
+    return _git(project, "rev-parse", "HEAD").strip(), line
+
+
+def test_live_acceptance_key_must_be_boolean():
+    import testing_config
+
+    for value in (1, "true", None, {}):
+        with pytest.raises(testing_config.ConfigError, match="ui_live_acceptance must be true or false"):
+            testing_config.parse({"ui_live_acceptance": value})
+    assert testing_config.parse({"ui_live_acceptance": True})["ui_live_acceptance"] is True
+
+
+@pytest.mark.parametrize("words", [LIVE_WORDS, 'owner said "ready"'])
+def test_live_acceptance_line_round_trip(words):
+    line = ue.live_acceptance_line("2026-12-04", "a" * 40, ["1234567", "b" * 64], words)
+    fields = ue.LIVE_ACCEPT.fullmatch(line).groupdict()
+    assert fields["head"] == "a" * 40
+    assert fields["date"] == "2026-12-04"
+    assert fields["shots"] == "@1234567,@" + "b" * 64
+    assert next(fields[k] for k in ("w1", "w2", "w3") if fields[k]) == words
+    with pytest.raises(ValueError):
+        ue.live_acceptance_line("2026-02-31", "a" * 40, ["1234567"], words)
+
+
+def test_live_acceptance_survives_archive_move(project):
+    _enable_live(project)
+    _tier2(project, report=False)
+    commit, line = _live_accept(project)
+    archive = LIVE_PLAN.replace("/plans/", "/plans/archive/")
+    _git(project, "mv", LIVE_PLAN, archive)
+    _git(project, "commit", "-qm", "docs: archive plan")
+    found = ue.live_acceptance(project, archive, "HEAD", base="origin/main")
+    assert found.counts and found.commit == commit and found.line == line, found
+
+
+@pytest.mark.parametrize("local_ui", [False, True])
+def test_live_acceptance_ui_fallback_uses_committed_policy(project, local_ui):
+    _enable_live(project, areas={})
+    _tier2(project, report=False)
+    _live_accept(project)
+    _commit(project, "feat: change undeclared UI", **{"app/ui/button.tsx": "revised"})
+    if local_ui:
+        _write(project, ue.CONFIG, json.dumps({"areas": {"ui": []}}))
+    found = ue.live_acceptance(project, LIVE_PLAN, "HEAD", base="origin/main")
+    assert not found.counts and "stale" in " ".join(found.reasons), found
+
+
+def _record_live_pass(project, *, work="btn", body="AC-1: reviewed\n"):
+    base = _git(project, "merge-base", "origin/main", "HEAD").strip()
+    head = _git(project, "rev-parse", "HEAD").strip()
+    report = f".process-work/reviews/{work}-r1.md"
+    journal = ".process-work/journal/2026-12-04.md"
+    old = (project / journal).read_text() if (project / journal).exists() else ""
+    _commit(project, "docs: attest live review", **{
+        report: f"work: {work}\nround: 1\n\n{body}",
+        journal: old + f"REVIEW work={work} tier=2 reviewer=codex model=gpt-5.3-codex "
+        f"independence=bundle,non-implementing,cross-model verdict=pass round=1 base={base} head={head}\n"})
+    return report
+
+
+@pytest.mark.parametrize("change", ["valid", "after", "report", "record-after-pass"])
+def test_d8_live_acceptance_bound_to_review(project, change):
+    _enable_live(project)
+    files = _tier2(project, report=False)
+    if change != "record-after-pass":
+        _live_accept(project)
+    report = _record_live_pass(project)
+    if change == "after":
+        _commit(project, "docs: replace image", **{p: img(block=(3, 3, 8, (0, 0, 255, 255)))
+                                                  for p in files if "/after-" in p})
+    elif change == "report":
+        _commit(project, "docs: replace report", **{report: "work: btn\nround: 2\n"})
+    elif change == "record-after-pass":
+        _live_accept(project)
+        _commit(project, "docs: newer report without pass", **{report: "work: btn\nround: 2\n"})
+    result = _review_gate(project, merge=True)
+    findings = [line for line in result.stdout.splitlines() if "D8" in line and "usability verdict" in line]
+    assert bool(findings) == (change != "valid"), result.stdout
+    if change != "valid":
+        assert "LIVE-ACCEPT" in "\n".join(findings), result.stdout
+
+
+def _renamed_live_plan(project, old_key=None):
+    _enable_live(project)
+    files = _tier2(project, _pair("gadget"), report=False)
+    old_text = (project / LIVE_PLAN).read_text().rstrip()
+    bad = ".process-work/reviews/btn-r1.md"
+    _commit(project, "docs: record initial issue and veto", **{
+        LIVE_PLAN: old_text + "\n\nissue: #7\n",
+        **({bad: f"work: {old_key}\nround: 1\nUsability: not usable — confirmed defect\n"} if old_key else {}),
+    })
+    current = LIVE_PLAN.replace("btn", "gadget")
+    _git(project, "mv", LIVE_PLAN, current)
+    _commit(project, "docs: rename plan and change issue", **{current: old_text + "\n\nissue: #9\n"})
+    _live_accept(project, rel=current, files=files)
+    _record_live_pass(project, work="gadget")
+    return current, bad
+
+
+@pytest.mark.parametrize("old_key", ["btn", "#7"])
+@pytest.mark.parametrize("archive", [False, True])
+def test_d8_live_veto_follows_renamed_plan(project, old_key, archive):
+    current, bad = _renamed_live_plan(project, old_key)
+    if archive:
+        archived = current.replace("/plans/", "/plans/archive/")
+        _git(project, "mv", current, archived)
+        _git(project, "commit", "-qm", "docs: archive finished plan")
+        current = archived
+    result = _review_gate(project, merge=True)
+    assert result.returncode != 0 and any(
+        "D8" in line and current in line and f"`{bad}` has a usability veto" in line
+        for line in result.stdout.splitlines()
+    ), result.stdout
+
+
+def test_decisive_follows_renamed_plan_with_symbolic_tip(project):
+    current, bad = _renamed_live_plan(project, "btn")
+    base = "origin/main"
+    live = ue.live_acceptance(project, current, "HEAD", base=base)
+    assert live.counts, live
+    pairs = ue.judged_pairs(project, "HEAD", [f"{ue.EVIDENCE_DIR}/gadget"], set(), set())
+    _, problems = ue.decisive(project, current, base, "HEAD", pairs=pairs, live=live)
+    assert any(f"`{bad}` has a usability veto" in problem for problem in problems), problems
+
+
+def test_d8_pushed_tip_veto_uses_archived_plan_history(project):
+    current, bad = _renamed_live_plan(project)
+    archived = current.replace("/plans/", "/plans/archive/")
+    _git(project, "mv", current, archived)
+    _git(project, "commit", "-qm", "docs: archive finished plan")
+    _git(project, "checkout", "-qb", "staging", "main")
+    _git(project, "merge", "--no-ff", "-qm", "train: merge feature", "feature")
+    assert ue.d8_findings(project, "main")[0] == []
+    _commit(project, "docs: record usability veto under the old slug", **{
+        bad: "work: btn\nround: 1\nUsability: not usable — confirmed defect\n",
+    })
+    _git(project, "rm", "-q", bad)
+    _git(project, "commit", "-qm", "docs: remove veto report")
+    findings, _ = ue.d8_findings(project, "main")
+    assert any(f"`{bad}` has a usability veto" in problem for problem in findings), findings
+
+
+def test_live_history_git_revision_arguments_follow_end_of_options(project, monkeypatch):
+    _renamed_live_plan(project)
+    _git(project, "checkout", "-qb", "staging", "main")
+    _git(project, "merge", "--no-ff", "-qm", "train: merge feature", "feature")
+    _commit(project, "docs: update after train", **{"docs/train.txt": "complete"})
+    read_git = ue._git
+    revision_calls = []
+
+    def trace_git(root, *args, **kwargs):
+        if args[0] in {"rev-list", "merge-base"}:
+            revision_calls.append(args)
+        return read_git(root, *args, **kwargs)
+
+    monkeypatch.setattr(ue, "_git", trace_git)
+    assert ue.d8_findings(project, "main")[0] == []
+    assert any(args[0] == "merge-base" for args in revision_calls)
+    assert any("--reverse" in args for args in revision_calls)
+    assert all("--end-of-options" in args for args in revision_calls), revision_calls
+
+
+@pytest.mark.parametrize("body", [
+    "```markdown\nUsability: not usable — confirmed defect\n```",
+    "- [ ] Usability: not usable — confirmed defect",
+    "- > [X] **Usability:** not usable — confirmed defect",
+    "- [x] > **Usability:** not usable — confirmed defect",
+    "- > Usability: not usable — confirmed defect",
+])
+def test_d8_live_acceptance_reports_wrapped_veto(project, body):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _live_accept(project)
+    report = _record_live_pass(project, body=body)
+    findings, _ = ue.d8_findings(project, "origin/main")
+    assert any(f"`{report}` has a usability veto" in problem for problem in findings), findings
+
+
+@pytest.mark.parametrize(("issue", "work"), [("acme/shop#42", "42"), ("42", "acme/shop#42")])
+def test_d8_live_veto_matches_review_work_key(project, issue, work):
+    _enable_live(project)
+    files = _tier2(project, report=False, **{
+        LIVE_PLAN: PLAN.format(tier=2, body=UI_BLOCK).replace("#1", issue)})
+    bad = ".process-work/reviews/btn-veto.md"
+    _commit(project, "docs: veto usability", **{
+        bad: f"work: {work}\nround: 1\nUsability: not usable — confirmed defect\n"})
+    _live_accept(project)
+    _commit(project, "docs: review under alternate issue form", **{
+        ".process-work/reviews/btn-r2.md": f"work: {work}\nround: 2\n\n" + _block(files)})
+    _record_live_pass(project)
+    findings, _ = ue.d8_findings(project, "origin/main")
+    assert any(f"`{bad}` has a usability veto" in problem for problem in findings), findings
+
+
+@pytest.mark.parametrize("order", [("first", "feature"), ("feature", "first")])
+@pytest.mark.parametrize("issue", ["#7", "acme/shop#7"])
+def test_d8_train_live_veto_ignores_sibling_passenger(project, order, issue):
+    _enable_live(project)
+    _git(project, "checkout", "-qb", "first")
+    files = _pair("7-a", after=img(block=(2, 2, 7, (0, 0, 255, 255))))
+    plan = PLAN.format(tier=2, body=UI_BLOCK).replace("#1", issue)
+    _commit(project, "feat: first UI", **{
+        "app/ui/first.tsx": "first", LIVE_PLAN.replace("btn", "7-a"): plan, **files})
+    _commit(project, "docs: veto first passenger", **{
+        ".process-work/reviews/7-a-r1.md": "work: #7\nround: 1\nUsability: not usable — confirmed defect\n"})
+    _commit(project, "docs: approve first passenger", **_usable_report("7-a", files, rnd=2))
+    _git(project, "checkout", "-q", "feature")
+    second = _pair("7-b")
+    rel = LIVE_PLAN.replace("btn", "7-b")
+    _commit(project, "feat: second UI", **{"app/ui/second.tsx": "second", rel: plan, **second})
+    _live_accept(project, rel=rel, files=second)
+    _record_live_pass(project, work="7-b")
+    _git(project, "checkout", "-qb", "staging", "main")
+    for branch in order:
+        _git(project, "merge", "--no-ff", "-qm", f"train: merge {branch}", branch)
+    findings, _ = ue.d8_findings(project, "main")
+    assert findings == []
+
+
+def test_d8_train_live_acceptance_requires_integration_opt_in(project):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _live_accept(project)
+    _record_live_pass(project)
+    _git(project, "checkout", "-q", "main")
+    _commit(project, "docs: turn off live acceptance", **{
+        ue.CONFIG: json.dumps({"ui_live_acceptance": False, "areas": {"ui": ["app/ui/**"]}}),
+    })
+    _git(project, "checkout", "-qb", "staging")
+    _git(project, "merge", "--no-ff", "-qm", "train: merge feature", "feature")
+    findings, _ = ue.d8_findings(project, "main")
+    assert any("ui_live_acceptance is off on the integration side" in problem for problem in findings), findings
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_d8_train_live_acceptance_checks_own_leg_then_pushed_tip(project, replace):
+    _enable_live(project)
+    _git(project, "branch", "second")
+    first = _pair("first", after=img(block=(2, 2, 7, (0, 0, 255, 255))))
+    _tier2(project, first, slug="first")
+    _git(project, "checkout", "-q", "second")
+    files = _pair("btn")
+    _commit(project, "feat: second UI", **{
+        "app/ui/second.tsx": "second", LIVE_PLAN: PLAN.format(tier=2, body=UI_BLOCK).replace("#1", "#2"),
+        **files})
+    _live_accept(project, files=files)
+    _record_live_pass(project)
+    _git(project, "checkout", "-qb", "staging", "main")
+    _git(project, "merge", "--no-ff", "-qm", "train: merge feature", "feature")
+    _git(project, "merge", "--no-ff", "-qm", "train: merge second", "second")
+    if replace:
+        _commit(project, "docs: replace pushed image", **{p: img(block=(4, 4, 8, (0, 0, 255, 255)))
+                                                         for p in files if "/after-" in p})
+    result = _review_gate(project, merge=True)
+    findings = [line for line in result.stdout.splitlines() if "D8" in line and "btn" in line and "usability" in line]
+    assert bool(findings) == replace, result.stdout
+    if replace:
+        assert "pushed tip" in "\n".join(findings)
+
+
+def _today_cli(project, *args):
+    return subprocess.run([sys.executable, str(project / "scripts/process/ui_evidence.py"), "today", *args],
+                          cwd=project, capture_output=True, text=True, env=_env())
+
+
+def test_today_line_lists_acceptance_from_history(project):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _git(project, "checkout", "-qb", "side")
+    _live_accept(project)
+    _git(project, "revert", "--no-edit", "HEAD")
+    _git(project, "checkout", "-q", "feature")
+    _git(project, "merge", "--no-ff", "-qm", "merge transient acceptance", "side")
+    _git(project, "branch", "-D", "side")
+    assert _today_cli(project).stdout.count("live acceptance:") == 1
+
+
+def test_today_line_lists_each_acceptance_once(project):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _live_accept(project)
+    first = _today_cli(project)
+    assert first.stdout.count("live acceptance:") == 1
+    assert _today_cli(project).stdout == first.stdout
+    assert ue.Cache(project).save()
+    acks = [subprocess.Popen([sys.executable, str(project / "scripts/process/ui_evidence.py"), "today", "--mark"],
+                             cwd=project, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_env())
+            for _ in range(2)]
+    for ack in acks:
+        assert ack.communicate(timeout=10) == (b"", b"")
+        assert ack.returncode == 0
+    assert _today_cli(project).stdout == ""
+    assert len(ue.Cache(project).data["told_accept"]) == 1
+
+
+def test_today_line_without_key_is_unchanged(project, monkeypatch, capsys):
+    _tier2(project, report=False)
+    _live_accept(project)
+    def unexpected_scan(*args):
+        pytest.fail("the history reader ran without the integration opt-in")
+
+    monkeypatch.setattr(ue, "live_accepts", unexpected_scan)
+    assert ue.main(["--root", str(project), "today"]) == 0
+    output = capsys.readouterr().out
+    assert output.startswith("1 screens changed") and "live acceptance:" not in output
+    assert output.rstrip().endswith(": http://127.0.0.1:8765/")
+
+
+@pytest.mark.parametrize("url", [None, "http://tower/"])
+def test_today_live_only_prints_explicit_url(project, url):
+    _enable_live(project)
+    _tier2(project, report=False)
+    result = _today_cli(project, *(["--url", url] if url else []))
+    suffix = f": {url}" if url else ""
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"1 screens changed (0 merged, 1 in progress){suffix}\n"
+
+
+@pytest.mark.parametrize("lead", [
+    "", "- ", "12. ", "### ", "  + ", "1) **", "### - __",
+    "- <!-- c --> ", "1. <!-- c --> ", "### <!-- c --> ", "**<!-- c -->",
+])
+@pytest.mark.parametrize("suffix", ["Usability: usable — reason here", "USABILITY:** limited - reason here",
+                                    "Usability__: NOT USABLE : reason here",
+                                    "Usability<!-- c -->: not usable — reason here"])
+def test_live_veto_scan_covers_normal_verdict_reader(lead, suffix):
+    line = lead + suffix
+    verdict = ue.report_verdict(line)
+    assert verdict is not None, line
+    assert [found for _, found, _ in ue._verdict_lines(line)] == [verdict]
+    assert [found for _, found, _ in ue._verdict_lines("> > " + line)] == [verdict]
+
+
+@pytest.mark.parametrize("failure", ["pending", "ack"])
+def test_today_live_cache_save_failure_retries_without_losing_ids(project, monkeypatch, capsys, failure):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _live_accept(project)
+    save = ue.Cache.save
+    ref = "origin/main"
+    if failure == "ack":
+        assert ue._live_today(project, ref, "http://t/", mark=False) == 0
+        capsys.readouterr()
+
+    def fail_today(self, **kwargs):
+        return False if "today" in kwargs else save(self, **kwargs)
+
+    monkeypatch.setattr(ue.Cache, "save", fail_today)
+    args = ["--root", str(project), "today"]
+    assert ue.main(args + (["--mark"] if failure == "ack" else [])) == 1
+    failed = capsys.readouterr()
+    assert not failed.out and "digest" in failed.err
+    assert not ue.Cache(project).data["told_accept"]
+    monkeypatch.setattr(ue.Cache, "save", save)
+    capsys.readouterr()
+    assert ue._live_today(project, ref, "http://t/", mark=False) == 0
+    assert capsys.readouterr().out.count("live acceptance:") == 1
+
+
+def test_today_live_archive_and_cherry_pick_deduplicate(project):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _git(project, "branch", "rebased")
+    commit, _ = _live_accept(project)
+    archive = LIVE_PLAN.replace("/plans/", "/plans/archive/")
+    _git(project, "mv", LIVE_PLAN, archive)
+    _git(project, "commit", "-qm", "docs: archive plan")
+    _git(project, "checkout", "-q", "rebased")
+    _commit(project, "fix: backend", **{"server/api.py": "new"})
+    _git(project, "cherry-pick", commit)
+    rows = ue.live_accepts(project, ["origin/main"])
+    assert len(rows) == 1 and rows[0]["work"] == "2026-12-01-btn", rows
+
+
+def test_today_live_ack_only_marks_the_printed_batch(project):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _live_accept(project)
+    first = _today_cli(project).stdout
+    assert first.count("live acceptance:") == 1
+    _live_accept(project, words='"approved another render"')
+    assert _today_cli(project).stdout == first
+    assert _today_cli(project, "--mark").returncode == 0
+    cache = ue.Cache(project)
+    assert len(cache.data["told_accept"]) == 1
+    assert len(ue.live_accepts(project, ["origin/main"])) == 2
+
+
+def test_d8_merge_cannot_rebind_the_original_clearing_pass(project):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _live_accept(project)
+    _git(project, "branch", "merge-result")
+    report = _record_live_pass(project)
+    _git(project, "checkout", "-q", "merge-result")
+    _commit(project, "fix: backend on parallel branch", **{"server/api.py": "parallel fix"})
+    _git(project, "merge", "--no-ff", "--no-commit", "feature")
+    _commit(project, "merge: replace report while preserving the old pass", **{
+        report: "work: btn\nround: 1\n\nAC-1: replaced review\n"})
+    result = _review_gate(project, merge=True)
+    assert any("D8" in line and "reports changed since the clearing REVIEW pass" in line
+               for line in result.stdout.splitlines()), result.stdout
+
+
+def test_d8_live_acceptance_finds_all_passes_in_one_commit(project):
+    _enable_live(project)
+    _git(project, "checkout", "-q", "main")
+    _commit(project, "docs: require an own-family pass", **{
+        "docs/process/model-policy.local.json": '{"review_evidence": {"own_family_from_tier": 3}}'})
+    _git(project, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(project, "checkout", "-q", "-B", "feature", "main")
+    _tier2(project, tier=3, report=False)
+    head, _ = _live_accept(project)
+    base = _git(project, "rev-parse", "main").strip()
+    _commit(project, "docs: record both review passes", **{
+        ".process-work/reviews/btn-r1.md": "work: btn\nround: 1\n\nAC-1: reviewed\n",
+        ".process-work/journal/2026-12-04.md": (
+            "REVIEW work=btn tier=2 reviewer=codex model=gpt-5.3-codex "
+            f"independence=bundle,non-implementing,cross-model verdict=pass round=1 base={base} head={head}\n"
+            "REVIEW work=btn tier=3 reviewer=claude model=claude-opus-5 "
+            f"independence=bundle,non-implementing verdict=pass round=1 base={base} head={head}\n")})
+    findings, _ = ue.d8_findings(project, base)
+    assert not findings, findings
+
+
+def test_d8_live_acceptance_preserves_stacked_passenger_fork(project):
+    _enable_live(project)
+    first = _pair("first", after=img(block=(2, 2, 7, (0, 0, 255, 255))))
+    _tier2(project, first, slug="first", report=False, **{
+        ".process-work/reviews/issue-1-r1.md": "work: #1\nround: 1\n\n" + _block(first)})
+    _git(project, "checkout", "-qb", "second")
+    files = _tier2(project, report=False)
+    _live_accept(project, files=files)
+    _record_live_pass(project)
+    _git(project, "checkout", "-qb", "staging", "main")
+    _git(project, "merge", "--no-ff", "-qm", "train: merge feature", "feature")
+    _git(project, "merge", "--no-ff", "-qm", "train: merge second", "second")
+    findings, _ = ue.d8_findings(project, "main")
+    assert not findings, findings
+
+
+def test_live_acceptance_history_ref_cannot_be_a_log_option(project):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _live_accept(project)
+    assert len(ue.live_accepts(project, ["main"])) == 1
+    with pytest.raises(ue.GitFailed, match="live acceptance history"):
+        ue.live_accepts(project, ["-n0"])
+
+
+def test_today_live_ack_records_the_day_the_batch_was_created(project, monkeypatch, capsys):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _live_accept(project)
+    monkeypatch.setattr(ue, "_now", lambda: "2026-12-04T23:59:00Z")
+    assert ue.main(["--root", str(project), "today"]) == 0
+    assert "live acceptance:" in capsys.readouterr().out
+    monkeypatch.setattr(ue, "_now", lambda: "2026-12-05T00:01:00Z")
+    assert ue.main(["--root", str(project), "today", "--mark"]) == 0
+    assert ue.Cache(project).data["today"]["day"] == "2026-12-04"
+    _live_accept(project, words='"approved another render"')
+    assert ue.main(["--root", str(project), "today"]) == 0
+    assert "approved another render" in capsys.readouterr().out
+
+
+def test_today_live_ack_covers_screens_first_seen_while_preparing_batch(project, monkeypatch, capsys):
+    _enable_live(project)
+    cache = ue.Cache(project)
+    cache.data["seeded"]["branch:feature"] = True
+    assert cache.save()
+    _tier2(project, report=False)
+    ticks = iter(range(60))
+    monkeypatch.setattr(ue, "_now", lambda: f"2026-12-04T20:00:{next(ticks):02}Z")
+    args = ["--root", str(project), "today"]
+    assert ue.main(args) == 0
+    assert capsys.readouterr().out.startswith("1 screens changed")
+    assert ue.main([*args, "--mark"]) == 0
+    assert ue.main([*args, "--mark"]) == 0
+    assert capsys.readouterr() == ("", "")
+
+
+def test_today_live_repeated_ack_does_not_scan(project, monkeypatch, capsys):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _live_accept(project)
+    args = ["--root", str(project), "today"]
+    assert ue.main(args) == 0
+    assert "live acceptance:" in capsys.readouterr().out
+    assert ue.main([*args, "--mark"]) == 0
+
+    def unexpected_scan(*args):
+        pytest.fail("the history reader ran after the batch was acknowledged")
+
+    monkeypatch.setattr(ue, "live_accepts", unexpected_scan)
+    assert ue.main([*args, "--mark"]) == 0
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("commit_date", [
+    "2026-12-04T23:59:00Z",
+    "2026-12-05T01:59:00+02:00",
+    "2026-12-06T02:00:00+02:00",
+])
+def test_today_live_ack_does_not_repeat_screens_with_offset_or_clock_skew(project, monkeypatch, capsys, commit_date):
+    _enable_live(project)
+    _tier2(project, report=False)
+    subprocess.run(["git", "commit", "--amend", "--no-edit", "--date", commit_date], cwd=project,
+                   check=True, capture_output=True, env=_env(GIT_COMMITTER_DATE=commit_date))
+    args = ["--root", str(project), "today"]
+    monkeypatch.setattr(ue, "_now", lambda: "2026-12-04T23:59:00+00:00")
+    assert ue.main(args) == 0
+    assert capsys.readouterr().out.startswith("1 screens changed")
+    assert ue.main([*args, "--mark"]) == 0
+    assert ue.Cache(project).data["today"]["day"] == "2026-12-04"
+    monkeypatch.setattr(ue, "_now", lambda: "2026-12-05T00:01:00+00:00")
+    assert ue.main(args) == 0
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_today_live_reports_new_screen_after_future_dated_commit(project, monkeypatch, capsys, cached):
+    _enable_live(project)
+    files = _tier2(project, report=False)
+    future = "2026-12-12T02:00:00+02:00"
+    subprocess.run(["git", "commit", "--amend", "--no-edit"], cwd=project, check=True,
+                   capture_output=True, env=_env(GIT_COMMITTER_DATE=future))
+    if cached:
+        cache = ue.Cache(project)
+        for _, blob in _afters(files):
+            cache.stamp(blob, "branch", future)
+        assert cache.save()
+    args = ["--root", str(project), "today"]
+    monkeypatch.setattr(ue, "_now", lambda: "2026-12-04T23:59:00+00:00")
+    assert ue.main(args) == 0
+    assert capsys.readouterr().out.startswith("1 screens changed")
+    assert ue.main([*args, "--mark"]) == 0
+    _commit(project, "docs: add a new screen", **_pair(
+        "btn", after=img(block=(3, 3, 8, (0, 0, 255, 255))), rest="x-320-light"))
+    monkeypatch.setattr(ue, "_now", lambda: "2026-12-05T00:01:00+00:00")
+    assert ue.main(args) == 0
+    assert capsys.readouterr().out.startswith("1 screens changed")
+
+
+def test_live_evidence_postpones_annotations():
+    assert ue._Commits.verdict_problems.__annotations__["pairs"] == "list[Pair]"
+
+
+@pytest.mark.parametrize("open_item", ["acceptance", "screen"])
+def test_today_live_ack_requires_a_prepared_batch(project, open_item):
+    _enable_live(project)
+    _tier2(project, report=False)
+    if open_item == "acceptance":
+        _live_accept(project)
+    result = _today_cli(project, "--mark")
+    assert result.returncode == 1 and "no pending" in result.stderr, result
+    assert not result.stdout
+    assert not ue.Cache(project).data["told_accept"]
+
+
+def test_today_live_ack_refuses_url_even_with_pending_batch(project):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _live_accept(project)
+    batch = _today_cli(project).stdout
+    assert "live acceptance:" in batch
+    result = _today_cli(project, "--mark", "--url", "http://tower/")
+    assert result.returncode != 0 and "--url" in result.stderr, result
+    assert not ue.Cache(project).data["told_accept"]
+    assert _today_cli(project).stdout == batch
+
+
+def test_live_acceptance_branch_cannot_disable_ui_fallback(project):
+    _enable_live(project, areas={})
+    _commit(project, "docs: declare an empty UI area on the branch", **{
+        ue.CONFIG: json.dumps({"ui_live_acceptance": True, "areas": {"ui": []}})})
+    _tier2(project, report=False)
+    _live_accept(project)
+    _commit(project, "feat: change undeclared UI", **{"app/ui/button.tsx": "revised"})
+    found = ue.live_acceptance(project, LIVE_PLAN, "HEAD", base="origin/main")
+    assert not found.counts and "stale" in " ".join(found.reasons), found

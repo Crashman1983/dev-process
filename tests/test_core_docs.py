@@ -380,3 +380,17 @@ def test_template_spine_answers_and_process_work(render_ro):
 def test_maintaining_doc_exists_and_is_german():
     text = (REPO / "MAINTAINING.md").read_text(encoding="utf-8")
     assert "Pflege von dev-process" in text and "generisch" in text
+
+
+def test_tower_live_digest_is_acknowledged_after_sending(render_ro):
+    out = render_ro({"project_name": "demo", "harness": "claude+antigravity",
+                     "harnesses": {"claude": True, "agents_md": True, "copilot": True}})
+    for rel in (".claude/commands/tower.md", ".agents/skills/tower/SKILL.md", "docs/process/tower.md"):
+        text = " ".join(_read(out, rel).split())
+        assert re.search(
+            r"With (?:`ui_live_acceptance`|live acceptance) enabled on integration, run "
+            r"`uv run scripts/process/ui_evidence\.py today \[--url <tower URL>\]`[^.]*\. "
+            r"Omit `--url` when Tower UI is off\. (?:On success, send|Send successful,).*?"
+            r"to the owner, then run `uv run scripts/process/ui_evidence\.py today --mark`", text,
+        ), rel
+        assert "ui_evidence.py today --mark --url <tower URL>" in text, rel

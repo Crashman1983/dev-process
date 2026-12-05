@@ -2639,8 +2639,8 @@ def _screens(text: str) -> set[tuple[str, str]]:
 
 
 def test_bundle_judged_set_equals_gate_set(render, tmp_path):
-    from _helpers import TEMPLATE_SCRIPTS, load_script
-    ue = load_script(TEMPLATE_SCRIPTS / "ui_evidence.py")
+    from test_ui_evidence import ue
+
     out = _visual_repo(render, tmp_path)
     ev = out / ".process-work/reviews/panel"
     (ev / "after-new-375-light.png").write_bytes(b"\x89PNG brand new")
@@ -3067,3 +3067,38 @@ def test_dated_collision_does_not_take_a_siblings_findings(render, tmp_path):
     assert result.returncode == 0, result.stderr
     assert "FINDING from" not in _findings(result.stdout)
     assert "--work <full stem>" in result.stdout
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("veto", [False, True])
+def test_bundle_shows_live_acceptance_instead_of_usability_block(render, tmp_path, mixed, veto):
+    from test_ui_evidence import LIVE_PLAN, PLAN, UI_BLOCK, _commit, _enable_live, _live_accept, _pair, _tier2, project
+
+    # Use the same rendered project and fork policy as the gate tests.
+    out = project.__wrapped__(render, tmp_path)
+    _enable_live(out)
+    files = _tier2(out, _pair("btn", rest="btn-375-light"), report=False)
+    if mixed:
+        rel = LIVE_PLAN.replace("btn", "second")
+        _tier2(out, _pair("second", rest="second-375-light"), slug="second", report=False,
+               **{rel: PLAN.format(tier=2, body=UI_BLOCK).replace("#1", "#2")})
+    commit, record = _live_accept(out, files=files)
+    if veto:
+        _commit(out, "docs: record a usability veto", **{
+            ".process-work/reviews/btn-r1.md": "work: btn\nround: 1\nUsability: not usable — confirmed defect\n",
+        })
+    from _helpers import load_script
+
+    mod = load_script(out / "scripts/process/make_review_bundle.py")
+    plans = sorted((out / ".process-work/plans").glob("*.md"))
+    result = "\n".join(mod._judging_block(out, "origin/main", plans, True))
+    assert record in result and commit in result, result
+    assert "`work: btn`" in result and "omit `phase: plan`" in result, result
+    assert ("SCREEN btn-375-light" in result) == veto, result
+    if veto:
+        assert "full usable block" in result and "lift the veto" in result, result
+    if mixed:
+        assert "work `btn` (plan" in result, result
+        assert "SCREEN second-375-light" in result, result
+    elif not veto:
+        assert result.startswith("Live acceptance for ") and "USABILITY —" not in result, result

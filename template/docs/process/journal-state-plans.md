@@ -87,7 +87,11 @@ the integration branch is history:
   with its origin (#287).
 - From the first push, each criterion names its planned test in the review
   report's own grammar: `AC-<id>: <path>::<test>` (the test may not exist
-  yet) or `AC-<id>: struck — <reason>` — attest knows no other proof. Owed
+  yet). Strike a criterion with `AC-<id>: struck — <reason>` or
+  `AC-<id>: moved to #<issue>` (also `moved: #<issue>` or a qualified
+  `owner/repo#<issue>`). A move may end with ` — <reason>`. The report
+  confirms the strike. To keep an AC open in attest, add a separate
+  `DoD-deviation: open AC-<id> — <reason>` line. The planned test was owed
   only at the merge, a missing test passed branch push and review and failed
   at main (#327). An archived plan the branch adds is read too: `/finish`
   archives before the merge push.
