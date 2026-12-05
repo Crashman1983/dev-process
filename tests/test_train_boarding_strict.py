@@ -388,7 +388,8 @@ def test_a_stale_supporting_pass_cannot_clear_code_in_the_attest_commit(root):
     _refuses(_candidates(root)["w"], base, "already on the base")
 
 
-def test_a_plan_review_does_not_meet_the_template_update_duty(root, _train_mod, monkeypatch):
+@pytest.mark.parametrize("base_moves", [False, True], ids=["AC-24", "AC-24-legacy-finding"])
+def test_a_plan_review_does_not_meet_the_template_update_duty(root, _train_mod, monkeypatch, base_moves):
     # AC-24: the verifier returns an acknowledged migration. Keep the
     # real update coverage judge and give it a Tier 3 plan pass plus a Tier 2 code pass.
     import template_verify
@@ -403,6 +404,10 @@ def test_a_plan_review_does_not_meet_the_template_update_duty(root, _train_mod, 
     _journal(root, "mixed", _line(root, "foo-plan", head, tier=3), _head_pass(root, "b", head))
     tip = _sha(root)
     _git(root, "checkout", "-q", "main")
+    if base_moves:
+        # The plan review saw the update, but main changed an update path since its fork.
+        base = _commit(root, "docs: advance the update path on main",
+                       {"docs/process/example.md": "main's example\n"})
     _report(root, "b")
 
     def verify(repo, pinned_base, pinned_tip):
@@ -412,7 +417,14 @@ def test_a_plan_review_does_not_meet_the_template_update_duty(root, _train_mod, 
 
     monkeypatch.setattr(template_verify, "verify", verify)
     row = _candidates(root, _train_mod)["b"]
-    _refuses(row, base, "tier 3 REVIEW", no_by=False)
+    if base_moves:
+        assert not row["eligible"], row
+        findings = [reason for reason in row["reasons"] if reason.startswith("template update: tier ")]
+        assert len(findings) == 1, findings
+        assert "the REVIEW of foo-plan" in findings[0]
+        assert "main changed docs/process/example.md" in findings[0]
+    else:
+        _refuses(row, base, "tier 3 REVIEW", no_by=False)
     assert "worker report review-pass" in row["by"]
 
 
@@ -439,7 +451,27 @@ def test_a_rebase_without_the_old_head_is_refused_and_named(root, tmp_path, _tra
     _refuses(_candidates(clone)["w"], _sha(clone), "not in this clone", head[:12])
 
 
-@pytest.mark.parametrize("query", ["tip", "range", "fork", "no-fork", "two-forks"],
+@pytest.mark.parametrize("off_fork", [True, False], ids=["AC-29-off-fork", "AC-29-at-fork"])
+def test_a_carried_block_requires_a_pass_at_its_fork(root, _train_mod, off_fork):
+    fork = _sha(root)
+    _git(root, "checkout", "-qb", "w")
+    intermediate = _commit(root, "feat: begin carried work (#42)", {"src/carried.py": "value = 1\n"})
+    _journal(root, "block", _line(root, "42", intermediate, base=fork, verdict="block"))
+    head = _commit(root, "feat: finish carried work", {"src/carried.py": "value = 2\n"})
+    tip = _journal(root, "passes", _line(root, "w", head, base=fork),
+                   _line(root, "42", head, base=intermediate if off_fork else fork, round_=2))
+    _git(root, "checkout", "-q", "main")
+    base = _commit(root, "chore: advance main", {"independent.txt": "advance\n"})
+    _report(root, "w")
+    row = _candidates(root, _train_mod)["w"]
+    assert row["sha"] == tip
+    if off_fork:
+        _refuses(row, base, "report review-pass, but the latest REVIEW", "work 42", "verdict=block")
+    else:
+        _boards(row)
+
+
+@pytest.mark.parametrize("query", ["base", "tip", "range", "fork", "no-fork", "two-forks"],
                          ids=lambda query: f"AC-29-{query}")
 def test_an_unvalidated_pass_clears_no_block(root, _train_mod, monkeypatch, query):
     fork = _sha(root)
@@ -451,6 +483,7 @@ def test_an_unvalidated_pass_clears_no_block(root, _train_mod, monkeypatch, quer
     _git(root, "checkout", "-q", "main")
     _boards(_candidates(root, _train_mod)["w"])
     target = {
+        "base": ("rev-parse", "--verify", "--end-of-options", f"{fork}^{{commit}}"),
         "tip": ("rev-parse", "--verify", "--end-of-options", f"{tip}^{{commit}}"),
         "range": ("rev-list", tip, "--not", fork, "--"),
     }.get(query, ("merge-base", "--all", "--", fork, b))
@@ -470,6 +503,12 @@ def test_an_unvalidated_pass_clears_no_block(root, _train_mod, monkeypatch, quer
     reason = "expected one fork point" if query in ("no-fork", "two-forks") else "injected validation failure"
     _refuses(_candidates(root, _train_mod)["w"], fork, "cannot judge the standing blocks", reason)
     assert calls == [target]
+
+
+def test_pinned_validation_rejects_a_negated_base_revision(root, _train_mod):
+    # AC-29-base-revision: rev-parse can preserve the negation on the peeled SHA.
+    with pytest.raises(_train_mod._review.GitReadError):
+        _train_mod._pinned_invalid(root, "^HEAD", _sha(root), [])
 
 
 @pytest.mark.parametrize("revision", ["", "--help"], ids=["empty", "option"])
