@@ -668,8 +668,27 @@ def test_compute_child_passes_git_pack_limits(repo, tmp_path, monkeypatch, confi
     }
 
 
-@pytest.mark.parametrize("stage", ["archive", "child-start", "grandchild"])
-def test_the_wall_cap_kills_the_worker_group(repo, tmp_path, stage):
+def _wait_reaped(pid: str, deadline_s: float = 2.0) -> None:
+    stat_path = Path(f"/proc/{pid}/stat")
+    deadline = time.monotonic() + deadline_s
+    while time.monotonic() < deadline:
+        if not stat_path.exists():
+            return
+        try:
+            stat = stat_path.read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            return
+        # The command name in parentheses can contain spaces.
+        if stat.rsplit(")", 1)[-1].split()[0] == "Z":
+            return
+        time.sleep(0.03)
+    pytest.fail("the capped worker left a live process")
+
+
+@pytest.mark.parametrize(("stage", "vanished"), [
+    ("archive", False), ("child-start", False), ("grandchild", False), ("archive", True),
+], ids=["archive", "child-start", "grandchild", "archive-vanished"])
+def test_the_wall_cap_kills_the_worker_group(repo, tmp_path, monkeypatch, stage, vanished):
     marker = tmp_path / "pid"
     if stage == "archive":
         _commit_files(repo, {"scripts/process/keep": "keep"})
@@ -700,14 +719,30 @@ def test_the_wall_cap_kills_the_worker_group(repo, tmp_path, stage):
     before = time.monotonic()
     p = _boot(repo, prelude=prelude)
     _assert_boot_exit(p)
-    assert time.monotonic() - before < 3 and marker.exists()
-    stat_path = Path("/proc") / marker.read_text() / "stat"
-    for _ in range(10):
-        if not stat_path.exists() or stat_path.read_text().split()[2] == "Z":
-            break
-        time.sleep(0.03)
-    else:
-        pytest.fail("the capped worker left a live process")
+    assert time.monotonic() - before < 3
+    assert marker.exists()
+    _wait_reaped(marker.read_text())
+    if vanished:
+        live_pid = str(os.getpid())
+        stat_path = Path(f"/proc/{live_pid}/stat")
+        exists, read_text = Path.exists, Path.read_text
+
+        def exists_until_read(path):
+            return path == stat_path or exists(path)
+
+        def vanished_on_read(path, *args, **kwargs):
+            if path == stat_path:
+                raise FileNotFoundError(path)
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "exists", exists_until_read)
+        monkeypatch.setattr(Path, "read_text", vanished_on_read)
+        _wait_reaped(live_pid)
+
+
+def test_wait_reaped_fails_on_a_live_process():
+    with pytest.raises(pytest.fail.Exception, match="the capped worker left a live process"):
+        _wait_reaped(str(os.getpid()), deadline_s=0.2)
 
 
 def test_a_busy_lease_leaves_jobs_pending(repo, tmp_path):

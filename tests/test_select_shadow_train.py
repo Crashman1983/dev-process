@@ -14,6 +14,7 @@ from threading import Barrier, Event, Thread
 import pytest
 from test_select_shadow_policy import ts
 from test_train import _branch, _find_merge_certificate, _git, _load_train, _main_commit, _phases, _repo, _train
+from test_train_guard import _cert_on
 
 STAMP = "20261204-1200"
 CFG = "docs/process/testing.local.json"
@@ -167,6 +168,22 @@ def test_a_shadowed_train_writes_its_job_files(pending_fixture, tmp_path):
     assert job["suite_ran"] and job["round"] == 1
     assert job["id"] == f'{job["run"]}-r1'
     assert departure["shadow"] is True and job["departure_id"] == departure["departure_id"]
+
+
+def test_a_guard_base_run_adds_no_shadow_job(pending_fixture, tmp_path, monkeypatch):
+    suite = "if test -e src/alpha.py; then sleep 0.2; else sleep 1.2; fi; exit 1"
+    out = pending_fixture(tmp_path, suite=suite)
+    train = _load_train(out)
+    main_tree = train.certificate.evidence_tree(out)
+    _cert_on(lambda: {main_tree}, train, monkeypatch)
+
+    _run(train, out)
+
+    job, = _jobs(out)
+    rnd, = _phases(out)[-1]["rounds"]
+    assert job["red_path"] == rnd["red_path"] == "base-red"
+    assert rnd["runs"]["base"]["suite_s"] > rnd["runs"]["first"]["suite_s"]
+    assert round(job["suite_s"], 1) == rnd["runs"]["first"]["suite_s"]
 
 
 def test_shadow_note_captures_only_the_first_three_of_four_rounds(pending_fixture, tmp_path, monkeypatch):

@@ -1,6 +1,7 @@
 """Remote lane handoff, deadlines and caller verdicts over the fake SSH host."""
 import errno
 import json
+import re
 import shlex
 import subprocess
 import sys
@@ -364,30 +365,28 @@ def test_artifact_validation_precedes_fingerprint_publication(tmp_path, monkeypa
     assert rig.cache()["fp"] == "previous"
 
 
-@pytest.mark.parametrize("as_indented", [False, True])
-@pytest.mark.parametrize("mode,exit_code", [("overlap", 0), ("same-resource", 1), ("sequential", 1)])
-def test_migration_capacity_probe_reads_only_holder_records(as_indented, mode, exit_code, monkeypatch, tmp_path):
-    plan = (PROC.parents[2] / "docs/analysis/2026-12-04-v2.121-remote.md").read_text()
-    recipe = plan.split("2. **Several holders (R-a).**", 1)[1].split("```sh", 1)[1].split("```", 1)[0]
-    monkeypatch.setenv("PROBE_MODE", mode)
-    fake_lane = """
+_PROBE_FAKE = r"""
     python3() {
         if [ "$2" = doctor ]; then
             echo 'holders: 2'
         else
             echo 'preflight logs to stdout'
-            if mkdir "$check/first" 2>/dev/null; then
+            if [ /dev/stdout -ef "$check/a" ]; then
                 resource=a
-            else
+            elif [ /dev/stdout -ef "$check/b" ]; then
                 resource=b
+            else
+                echo "fake python3: stdout is neither of the probe's output files" >&2
+                exit 97
             fi
             date() {
                 offset=0
                 if [ "$PROBE_MODE" = sequential ] && [ "$resource" = b ]; then offset=20; fi
-                if mkdir "$check/start-$resource" 2>/dev/null; then
-                    echo $((10 + offset))
-                else
+                if [ -e "$check/start-$resource" ]; then
                     echo $((20 + offset))
+                else
+                    : > "$check/start-$resource"
+                    echo $((10 + offset))
                 fi
             }
             sleep() { :; }
@@ -400,13 +399,46 @@ def test_migration_capacity_probe_reads_only_holder_records(as_indented, mode, e
     }
     lane=full
     """
-    script = fake_lane + (recipe if as_indented else textwrap.dedent(recipe))
+
+
+def _check_migration_probe(tmp_path, mode, exit_code, *, as_indented=False, mkdir_shell=""):
+    plan = (PROC.parents[2] / "docs/analysis/2026-12-04-v2.121-remote.md").read_text()
+    recipe = plan.split("2. **Several holders (R-a).**", 1)[1].split("```sh", 1)[1].split("```", 1)[0]
+    script = mkdir_shell + _PROBE_FAKE + (recipe if as_indented else textwrap.dedent(recipe))
     trace = tmp_path / "xtrace"
-    # the trace goes to its own fd: stderr stays the recipe's (#515 — a CI-only exit 1 said nothing)
+    # Keep the trace and the recipe's stderr separate (#515).
     traced = f'exec 9>"{trace}"\nBASH_XTRACEFD=9\nset -x\n' + script
-    r = subprocess.run(["bash", "-c", traced], capture_output=True, text=True, timeout=10)
-    assert r.returncode == exit_code, (r.stderr, trace.read_text()[-4000:] if trace.exists() else "")
-    assert r.stderr == ""
+    result = subprocess.run(["bash", "-c", traced], capture_output=True, text=True, timeout=10)
+    detail = trace.read_text()
+    assert result.returncode == exit_code, (result.stderr, detail[-4000:])
+    assert result.stderr == ""
+    if mode != "overlap":
+        predicate = {"same-resource": "test a '!=' a", "sequential": "test 30 -lt 20"}[mode]
+        tests = re.findall(r"^\++ (test .*)$", detail, re.MULTILINE)
+        assert tests and tests[-1] == predicate, detail[-4000:]
+
+
+@pytest.mark.parametrize("as_indented", [False, True])
+@pytest.mark.parametrize("mode,exit_code", [("overlap", 0), ("same-resource", 1), ("sequential", 1)])
+def test_migration_capacity_probe_reads_only_holder_records(as_indented, mode, exit_code, monkeypatch, tmp_path):
+    monkeypatch.setenv("PROBE_MODE", mode)
+    _check_migration_probe(tmp_path, mode, exit_code, as_indented=as_indented)
+
+
+@pytest.mark.parametrize("mode,exit_code", [("overlap", 0), ("same-resource", 1), ("sequential", 1)])
+def test_migration_capacity_probe_needs_no_mkdir_exclusion(mode, exit_code, monkeypatch, tmp_path):
+    monkeypatch.setenv("PROBE_MODE", mode)
+    _check_migration_probe(tmp_path, mode, exit_code, mkdir_shell='mkdir() { command mkdir -p "$@"; }\n')
+    assert "mkdir" not in _PROBE_FAKE
+
+
+def test_migration_capacity_probe_fake_refuses_an_unknown_job(monkeypatch, tmp_path):
+    monkeypatch.setenv("PROBE_MODE", "overlap")
+    script = _PROBE_FAKE + 'check="$1"\npython3 scripts/process/lane.py run --lane full -- sh -c true > "$check/c"'
+    result = subprocess.run(["bash", "-c", script, "probe", str(tmp_path)],
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 97
+    assert "fake python3: stdout is neither of the probe's output files" in result.stderr
 
 
 def _block_cache(rig):
