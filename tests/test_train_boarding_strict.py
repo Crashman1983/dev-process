@@ -1,0 +1,646 @@
+"""Report clearance and stacked holds at the train's pinned boarding range."""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from test_train import _branch, _git, _head_pass, _repo, _report, _train
+from test_train import _train_mod as _train_mod
+
+
+JOURNAL = ".process-work/journal"
+PLANS = ".process-work/plans"
+
+
+@pytest.fixture
+def root(render, tmp_path):
+    out = render(tmp_path / "project", {"project_name": "d", "modules": {}})
+    _repo(out)
+    return out
+
+
+def _sha(root, rev="HEAD"):
+    return _git(root, "rev-parse", rev).stdout.strip()
+
+
+def _commit(root, message, files):
+    for rel, text in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    if files:
+        _git(root, "add", "--", *files)
+    else:
+        _git(root, "add", "-A")
+    _git(root, "commit", "-qm", message)
+    return _sha(root)
+
+
+def _line(root, work, head, *, base=None, tier=2, verdict="pass", round_=1):
+    return (_head_pass(root, work, head, base).replace("tier=2", f"tier={tier}")
+            .replace("verdict=pass round=1", f"verdict={verdict} round={round_}"))
+
+
+def _journal(root, name, *lines):
+    return _commit(root, f"docs: attest {name}", {f"{JOURNAL}/{name}.md": "".join(lines)})
+
+
+def _plan_file(work):
+    return f"# {work}\n\ntier: 2\n\n## Decisions\n"
+
+
+def _headed(root, branch="w", *, start="main", message=None):
+    """Fork from start, commit code, then attest the code at its real fork from main."""
+    _git(root, "checkout", "-qb", branch, start)
+    head = _commit(root, message or f"feat: {branch}", {f"src/{branch}.py": "value = 1\n"})
+    _journal(root, f"{branch}-pass", _head_pass(root, branch, head))
+    _git(root, "checkout", "-q", "main")
+    _report(root, branch)
+    return head
+
+
+def _candidates(root, train=None, base="main"):
+    if train is None:
+        result = _train(root, "plan", "--json")
+        assert result.returncode == 0, result.stderr
+        rows = json.loads(result.stdout)["candidates"]
+    else:
+        rows = train.candidates(root, "main", base)
+    return {row["branch"]: row for row in rows}
+
+
+def _boards(row, arm="worker report review-pass"):
+    assert row["eligible"], row["reasons"]
+    assert arm in row["by"]
+
+
+def _refuses(row, base, *parts, no_by=True):
+    assert not row["eligible"], row
+    if no_by:
+        assert row["by"] is None
+    assert not row.get("skipped"), row
+    assert any(all(part in reason for part in (*parts, base[:12], row["sha"][:12]))
+               for reason in row["reasons"]), row["reasons"]
+
+
+@pytest.mark.parametrize("cleared", [False, True], ids=["AC-1", "AC-1b"])
+def test_a_committed_block_after_the_pass_keeps_a_reported_branch_out(root, cleared):
+    head = _headed(root)
+    _git(root, "checkout", "-q", "w")
+    _journal(root, "block", _line(root, "w", head, verdict="block", round_=2))
+    if cleared:
+        _journal(root, "cleared", _line(root, "w", head, round_=3))
+    _git(root, "checkout", "-q", "main")
+    row = _candidates(root)["w"]
+    if cleared:
+        _boards(row)
+    else:
+        _refuses(row, _sha(root), "latest REVIEW", "verdict=block", "work w")
+
+
+@pytest.mark.parametrize(("work", "clear", "part"), [
+    pytest.param("feat-x", False, "work feat-x", id="AC-1m"),
+    pytest.param("feat-x", True, None, id="AC-1n"),
+    pytest.param("42", False, "work 42", id="AC-1c"),
+    pytest.param("43", False, None, id="AC-1d"),
+    pytest.param(None, False, "(base): malformed REVIEW line", id="AC-1p"),
+])
+def test_review_verdicts_at_the_current_base_are_checked_for_a_lagging_branch(root, work, clear, part):
+    # The branch has a fresh pass and claims #42 only in its code commit.
+    # The verdicts below are on main after the fork, in a separate journal shard.
+    _headed(root, "feat-x", message="fix: widget (#42)")
+    if work is None:
+        _journal(root, "bad-base", "REVIEW work=99 tier=2 verdict=bogus round=x\n")
+    else:
+        record = f"REVIEW work={work} tier=2 reviewer=fresh model=cross independence=bundle,non-implementing"
+        _journal(root, "base-block", f"{record} verdict=block round=2\n")
+        if clear:
+            _journal(root, "base-clear", f"{record} verdict=pass round=3\n")
+    row = _candidates(root)["feat-x"]
+    if part is None:
+        _boards(row)
+    else:
+        _refuses(row, _sha(root), part)
+
+
+@pytest.mark.parametrize("merge", [
+    pytest.param("no-ff", id="AC-2"), pytest.param("rebase", id="AC-2r"),
+    pytest.param("squash", id="AC-2s"), pytest.param("new-pass", id="AC-2c"),
+    pytest.param("copied-pass", id="AC-5b"),
+])
+def test_a_merged_then_amended_branch_does_not_board_on_its_old_pass(root, merge):
+    head = _headed(root)
+    old_line = _head_pass(root, "w", head)
+    if merge == "rebase":
+        _commit(root, "chore: advance main", {"independent.txt": "advance\n"})
+        _git(root, "rebase", "-q", "main", "w")
+        _git(root, "checkout", "-q", "main")
+        _git(root, "merge", "-q", "--ff-only", "w")
+        assert _sha(root, "w~1") != head
+    elif merge == "squash":
+        _git(root, "merge", "-q", "--squash", "w")
+        _git(root, "commit", "-qm", "feat: squash w")
+    else:
+        _git(root, "merge", "-q", "--no-ff", "-m", "merge w", "w")
+    base = _sha(root)
+    _git(root, "checkout", "-q", "w")
+    after = _commit(root, "docs: changelog", {"CHANGELOG.md": "note\n"})
+    if merge == "new-pass":
+        _journal(root, "new-pass", _line(root, "w", after, round_=2))
+    elif merge == "copied-pass":
+        _journal(root, "copied-pass", old_line.replace("round=1", "round=2"))
+    _git(root, "checkout", "-q", "main")
+    row = _candidates(root)["w"]
+    if merge == "new-pass":
+        _boards(row)
+    else:
+        _refuses(row, base, "already on the base")
+
+
+def test_a_compacted_copy_revives_no_merged_pass(root, _train_mod):
+    # AC-2x: squash a headless pass, fold it on main, then merge main
+    # back. The two shard copies at the branch tip have the same identity.
+    _branch(root, "w", {"src/w.py": "value = 1\n"}, archive=False)
+    _report(root, "w")
+    _git(root, "merge", "-q", "--squash", "w")
+    _git(root, "commit", "-qm", "feat: squash w")
+    subprocess.run([sys.executable, "scripts/process/compact_journal.py", "--apply", "--weeks", "0"],
+                   cwd=root, check=True, capture_output=True)
+    base = _commit(root, "docs: compact main journal", {})
+    _git(root, "checkout", "-q", "w")
+    _git(root, "merge", "-q", "--no-edit", "main")
+    tip = _commit(root, "docs: changelog", {"CHANGELOG.md": "note\n"})
+    compared = _train_mod._review.range_records(root, base, tip)
+    assert any(record["work"] == "w" and record in compared.at_base for record in compared.added)
+    _git(root, "checkout", "-q", "main")
+    _refuses(_candidates(root)["w"], base, "already on the base")
+
+
+@pytest.mark.parametrize("merged", [True, False], ids=["AC-4", "AC-4c"])
+def test_touching_a_merged_journal_file_revives_no_headless_pass(root, merged):
+    _branch(root, "w", {"src/w.py": "value = 1\n"}, archive=False)
+    _report(root, "w")
+    if merged:
+        _git(root, "merge", "-q", "--no-ff", "-m", "merge w", "w")
+    base = _sha(root)
+    _git(root, "checkout", "-q", "w")
+    shard = f"{JOURNAL}/2026-09-20-w.md"
+    _commit(root, "docs: add a journal note", {
+        shard: (root / shard).read_text() + "\nA note.\n",
+        "CHANGELOG.md": "note\n",
+    })
+    _git(root, "checkout", "-q", "main")
+    row = _candidates(root)["w"]
+    if merged:
+        _refuses(row, base, "already on the base")
+    else:
+        _boards(row)
+
+
+@pytest.mark.parametrize(("reader", "reason"), [
+    pytest.param("record_texts", "cannot read the review records", id="AC-3"),
+    pytest.param("range_records", "git could not read the REVIEW records", id="AC-6"),
+])
+def test_unreadable_review_records_refuse_the_report_arm(root, _train_mod, monkeypatch, reader, reason):
+    _headed(root)
+    base, tip = _sha(root, "main"), _sha(root, "w")
+    read = getattr(_train_mod._review, reader)
+    calls = []
+
+    def fail(repo, *args, **kwargs):
+        if (reader == "record_texts" and kwargs.get("ref") == tip
+                and args == (_train_mod._review.RECORD_KINDS,)):
+            calls.append(tip)
+            return None
+        if reader == "range_records" and args == (base, tip):
+            calls.append(tip)
+            raise _train_mod._review.GitReadError("injected range read failure")
+        return read(repo, *args, **kwargs)
+
+    monkeypatch.setattr(_train_mod._review, reader, fail)
+    _refuses(_candidates(root, _train_mod)["w"], base, reason)
+    assert calls == [tip]
+
+
+@pytest.mark.parametrize("reader", [
+    pytest.param("range_records", id="AC-3r-range"), pytest.param("plans", id="AC-3r-plans"),
+    pytest.param("issue_refs_in_range", id="AC-3r-claims"),
+])
+def test_a_raising_read_refuses_only_its_candidate(root, _train_mod, monkeypatch, reader):
+    import attest_evidence
+
+    _headed(root, "a")
+    if reader == "issue_refs_in_range":
+        # A separate work stands blocked at the base but b has its own fresh
+        # primary pass. Keep the block standing so the hook's claim readers run.
+        _journal(root, "base-block", _head_pass(root, "42", _sha(root))
+                 .replace("verdict=pass round=1", "verdict=block round=2"))
+    b_head = _headed(root, "b", message="fix: widget (#42)")
+    base = _sha(root, "main")
+    if reader == "plans":
+        _git(root, "checkout", "-q", "b")
+        _journal(root, "plan-review", _head_pass(root, "foo-plan", b_head))
+        _git(root, "checkout", "-q", "main")
+    tip = _sha(root, "b")
+    module, attr = ((attest_evidence, "_records_at") if reader == "plans"
+                    else (_train_mod._review, reader))
+    read = getattr(module, attr)
+    calls = []
+
+    def fail(repo, *args, **kwargs):
+        if reader == "plans" and args[1:] == (("plan", "spec-plan", "plan-archive"), ""):
+            calls.append(args[0])
+            if args[0] == tip:
+                raise OSError("injected plan read failure")
+        if ((reader == "range_records" and args == (base, tip))
+                or (reader == "issue_refs_in_range" and args == (tip,)
+                    and kwargs == {"base": base, "strict": True})):
+            calls.append(tip)
+            raise OSError("injected reader failure")
+        return read(repo, *args, **kwargs)
+
+    monkeypatch.setattr(module, attr, fail)
+    rows = _candidates(root, _train_mod)
+    _boards(rows["a"])
+    if reader == "plans":
+        _boards(rows["b"])
+    elif reader == "range_records":
+        _refuses(rows["b"], base, "git could not read the REVIEW records", "injected reader failure")
+    else:
+        _refuses(rows["b"], base, "cannot judge the standing blocks", "injected reader failure")
+    assert calls == ([base, tip] if reader == "plans" else [tip])
+
+
+@pytest.mark.parametrize("location", [None, "base", "tip", "symlink", "gitlink"], ids=[
+    "AC-15c", "AC-15", "D10-tip", "AC-16-symlink", "AC-16-gitlink",
+])
+def test_a_plan_review_is_no_code_clearance_on_the_report_arm(root, location):
+    if location == "base":
+        _commit(root, "docs: plan foo", {f"{PLANS}/foo.md": _plan_file("foo")})
+    base = _sha(root)
+    _git(root, "checkout", "-qb", "b")
+    files = {f"{PLANS}/foo-plan.md": _plan_file("foo-plan"), "src/b.py": "value = 1\n"}
+    if location == "tip":
+        files[f"{PLANS}/foo.md"] = _plan_file("foo")
+    head = _commit(root, "feat: b", files)
+    if location == "symlink":
+        (root / "specs").mkdir(exist_ok=True)
+        (root / "specs/foo").symlink_to("../external-foo", target_is_directory=True)
+        _git(root, "add", "--", "specs/foo")
+        head = _commit(root, "docs: symlink spec home", {"external-foo/plan.md": _plan_file("foo")})
+    elif location == "gitlink":
+        _git(root, "update-index", "--add", "--cacheinfo", f"160000,{head},specs/foo")
+        _git(root, "commit", "-qm", "docs: gitlink spec home")
+        head = _sha(root)
+    _journal(root, "foo-plan", _head_pass(root, "foo-plan", head))
+    _git(root, "checkout", "-q", "main")
+    _report(root, "b")
+    row = _candidates(root)["b"]
+    if location is None:
+        _boards(row)
+    else:
+        _refuses(row, base, "only REVIEW pass is a plan review")
+
+
+@pytest.mark.parametrize(("path", "plan", "expected"), [
+    pytest.param("scripts/process/x.py", f"{PLANS}/foo-plan.md", "changes the gates' code", id="AC-17"),
+    pytest.param("src/b.py", "specs/foo-plan/plan.md", "spec plan without a clearing REVIEW", id="AC-18"),
+])
+def test_a_plan_review_does_not_clear_mandatory_code_review_on_the_report_route(root, path, plan, expected):
+    _commit(root, "docs: plan foo", {f"{PLANS}/foo.md": _plan_file("foo")})
+    base = _sha(root)
+    _git(root, "checkout", "-qb", "b")
+    head = _commit(root, "feat: b", {path: "value = 1\n", plan: _plan_file("foo-plan")})
+    _journal(root, "mixed", _head_pass(root, "foo-plan", head), _line(root, "b", head, tier=1))
+    _git(root, "checkout", "-q", "main")
+    _report(root, "b")
+    _refuses(_candidates(root)["b"], base, expected)
+
+
+@pytest.mark.parametrize("revert", [False, True], ids=["AC-19", "AC-23"])
+def test_a_stale_supporting_review_adds_no_coverage(root, revert):
+    # The unchanged x plan at the fork makes x a known supporting work, not
+    # w's own work. Its full pass covers commit B but also lives on main.
+    fork = _commit(root, "docs: plan x", {f"{PLANS}/x.md": _plan_file("x")})
+    _git(root, "checkout", "-qb", "w")
+    a = _commit(root, "feat: A", {"src/work.py": "value = 1\n"})
+    _journal(root, "w-pass", _head_pass(root, "w", a, fork))
+    b = _commit(root, "feat: B", {"src/work.py": "value = 2\n"})
+    supporting = _head_pass(root, "x", b, fork)
+    _journal(root, "x-branch", supporting)
+    if revert:
+        _commit(root, "revert: B", {"src/work.py": "value = 1\n"})
+    _git(root, "checkout", "-q", "main")
+    _journal(root, "x-base", supporting)
+    base = _commit(root, "chore: advance main", {"independent.txt": "advance\n"})
+    _report(root, "w")
+    row = _candidates(root)["w"]
+    if revert:
+        assert not row["eligible"] and row["by"] is None, row
+        assert any("no REVIEW pass for its own work" in reason for reason in row["reasons"])
+    else:
+        _refuses(row, base, "already on the base")
+
+
+def test_a_stale_supporting_pass_cannot_clear_code_in_the_attest_commit(root):
+    # AC-19 control for a direct reviewed parent. Commit B both records A's
+    # primary pass and changes its code. Only a separate, base-side pass saw B.
+    fork = _commit(root, "docs: plan x", {f"{PLANS}/x.md": _plan_file("x")})
+    _git(root, "checkout", "-qb", "w")
+    head = _commit(root, "feat: A", {"src/work.py": "value = 1\n"})
+    tip = _commit(root, "feat: B", {
+        "src/work.py": "value = 2\n",
+        f"{JOURNAL}/w-pass.md": _head_pass(root, "w", head, fork),
+    })
+    _git(root, "checkout", "-q", "main")
+    base = _journal(root, "x-base", _head_pass(root, "x", tip, fork))
+    _report(root, "w")
+    _refuses(_candidates(root)["w"], base, "already on the base")
+
+
+def test_a_plan_review_does_not_meet_the_template_update_duty(root, _train_mod, monkeypatch):
+    # AC-24: the verifier returns an acknowledged migration. Keep the
+    # real update coverage judge and give it a Tier 3 plan pass plus a Tier 2 code pass.
+    import template_verify
+
+    base = _commit(root, "docs: plan foo", {f"{PLANS}/foo.md": _plan_file("foo")})
+    _git(root, "checkout", "-qb", "b")
+    head = _commit(root, "chore: update template", {
+        ".copier-answers.yml": "_commit: update-fixture\n",
+        "docs/process/example.md": "migrated example\n",
+        f"{PLANS}/foo-plan.md": _plan_file("foo-plan"),
+    })
+    _journal(root, "mixed", _line(root, "foo-plan", head, tier=3), _head_pass(root, "b", head))
+    tip = _sha(root)
+    _git(root, "checkout", "-q", "main")
+    _report(root, "b")
+
+    def verify(repo, pinned_base, pinned_tip):
+        assert (repo, pinned_base, pinned_tip) == (root, base, tip)
+        return dict(base=base, head=head, update=True, identical=[".copier-answers.yml"],
+                    project_delta=["docs/process/example.md"], migration=True, errors=[], acknowledged=True)
+
+    monkeypatch.setattr(template_verify, "verify", verify)
+    row = _candidates(root, _train_mod)["b"]
+    _refuses(row, base, "tier 3 REVIEW", no_by=False)
+    assert "worker report review-pass" in row["by"]
+
+
+def test_a_rebase_without_the_old_head_is_refused_and_named(root, tmp_path, _train_mod):
+    # AC-20: a file-transport clone gets the rebased branch and main only.
+    # The original reviewed commit survives in the journal solely as a SHA and digest.
+    base = _sha(root)
+    _git(root, "checkout", "-qb", "w")
+    head = _commit(root, "feat: w", {"src/w.py": "value = 1\n"})
+    digest = _train_mod._review.canonical_diff_digest(root, base, head)
+    assert digest
+    _journal(root, "pass", _head_pass(root, "w", head).rstrip() + f" patch={digest}\n")
+    _git(root, "checkout", "-q", "main")
+    _commit(root, "chore: advance main", {"independent.txt": "advance\n"})
+    _git(root, "rebase", "-q", "main", "w")
+    _git(root, "checkout", "-q", "main")
+    clone = tmp_path / "fresh"
+    _git(tmp_path, "clone", "-q", root.as_uri(), str(clone))
+    _git(clone, "branch", "w", "origin/w")
+    missing = subprocess.run(["git", "cat-file", "-e", f"{head}^{{commit}}"], cwd=clone,
+                             capture_output=True, check=False)
+    assert missing.returncode != 0
+    _report(clone, "w")
+    _refuses(_candidates(clone)["w"], _sha(clone), "not in this clone", head[:12])
+
+
+@pytest.mark.parametrize("query", ["tip", "range", "fork"], ids=["AC-29-tip", "AC-29-range", "AC-29-fork"])
+def test_an_unvalidated_pass_clears_no_block(root, _train_mod, monkeypatch, query):
+    fork = _sha(root)
+    a = _headed(root)
+    _git(root, "checkout", "-q", "w")
+    _journal(root, "block", _line(root, "w", a, verdict="block", round_=2))
+    b = _commit(root, "feat: B", {"src/b.py": "value = 2\n"})
+    tip = _journal(root, "later", _line(root, "w", b, round_=3))
+    _git(root, "checkout", "-q", "main")
+    _boards(_candidates(root, _train_mod)["w"])
+    target = {
+        "tip": ("rev-parse", "--verify", f"{tip}^{{commit}}"),
+        "range": ("rev-list", tip, "--not", fork),
+        "fork": ("merge-base", fork, b),
+    }[query]
+    git = _train_mod._git
+    calls = []
+
+    def fail(repo, *args, **kwargs):
+        if repo == root and args == target:
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 128, "", "injected validation failure")
+        return git(repo, *args, **kwargs)
+
+    monkeypatch.setattr(_train_mod, "_git", fail)
+    _refuses(_candidates(root, _train_mod)["w"], fork, "cannot judge the standing blocks")
+    assert calls == [target]
+
+
+@pytest.mark.parametrize("location", ["base", "tip", "renamed"], ids=["AC-30-base", "AC-30-tip", "AC-30-control"])
+def test_a_plan_review_clears_no_block_in_s1(root, location):
+    if location != "tip":
+        _commit(root, "docs: plan foo", {f"{PLANS}/foo.md": _plan_file("foo")})
+    head = _headed(root, "87-work")
+    _git(root, "checkout", "-q", "87-work")
+    if location == "tip":
+        head = _commit(root, "docs: plan foo", {f"{PLANS}/foo.md": _plan_file("foo")})
+        _journal(root, "code", _line(root, "87-work", head, round_=2))
+    else:
+        # S1 must still identify the plan review when foo is only on the base.
+        # The control renames the plan on main as well.
+        _git(root, "mv", f"{PLANS}/foo.md", f"{PLANS}/bar.md")
+        head = _commit(root, "docs: rename foo on the branch", {})
+        _journal(root, "code", _line(root, "87-work", head, round_=2))
+    _journal(root, "verdicts", _line(root, "foo-plan", head, verdict="block"),
+             _line(root, "foo-plan", head, round_=2))
+    _git(root, "checkout", "-q", "main")
+    if location == "renamed":
+        _git(root, "mv", f"{PLANS}/foo.md", f"{PLANS}/bar.md")
+        _commit(root, "docs: rename foo on main", {})
+    row = _candidates(root)["87-work"]
+    if location == "renamed":
+        _boards(row)
+    else:
+        _refuses(row, _sha(root), "work foo-plan", "verdict=block")
+
+
+def _hold(root, branch):
+    _report(root, branch, None, "blocked", note="hold for the steward")
+
+
+def _add_branch(root, branch, *, start="main", archive=False):
+    if archive:
+        _branch(root, branch, {f"src/{branch}.py": "value = 1\n"}, start=start, reviewed=False)
+        _git(root, "checkout", "-q", branch)
+        _journal(root, f"{branch}-pass", _head_pass(root, f"2026-09-20-{branch}", _sha(root)))
+        _git(root, "checkout", "-q", "main")
+    else:
+        _headed(root, branch, start=start)
+
+
+@pytest.mark.parametrize("arm", ["report", "archived"], ids=["AC-8-report", "AC-8-archived"])
+def test_a_child_of_a_held_parent_does_not_board(root, arm):
+    _add_branch(root, "parent", archive=arm == "archived")
+    _add_branch(root, "child", start="parent", archive=arm == "archived")
+    boards_by = "archived plan + REVIEW pass" if arm == "archived" else "worker report review-pass"
+    _boards(_candidates(root)["child"], boards_by)
+    _hold(root, "parent")
+    row = _candidates(root)["child"]
+    _refuses(row, _sha(root), "carries parent's commits", _sha(root, "parent")[:12], no_by=False)
+    assert boards_by in row["by"]
+
+
+@pytest.mark.parametrize("topology", ["grandchild", "origin-only", "diverged", "rebase-merged", "same-head"],
+                         ids=["AC-8b", "AC-9", "AC-10d", "L-B1-stale-origin", "R8"])
+def test_each_held_head_in_a_candidate_range_holds_it(root, topology):
+    _headed(root, "parent")
+    parent = _sha(root, "parent")
+    _headed(root, "child", start="parent")
+    children = {"child": parent}
+    if topology == "grandchild":
+        _headed(root, "grandchild", start="child")
+        children["grandchild"] = parent
+    elif topology == "origin-only":
+        _git(root, "update-ref", "refs/remotes/origin/parent", parent)
+        _git(root, "branch", "-D", "parent")
+    elif topology == "diverged":
+        _branch(root, "other-parent", {"src/other.py": "value = 2\n"}, archive=False, reviewed=False)
+        other = _sha(root, "other-parent")
+        _git(root, "update-ref", "refs/remotes/origin/parent", other)
+        _headed(root, "other-child", start="other-parent")
+        children["other-child"] = other
+    elif topology == "rebase-merged":
+        _git(root, "update-ref", "refs/remotes/origin/parent", parent)
+        _commit(root, "chore: advance main", {"independent.txt": "advance\n"})
+        _git(root, "rebase", "-q", "main", "parent")
+        _git(root, "checkout", "-q", "main")
+        _git(root, "merge", "-q", "--ff-only", "parent")
+        # Give the old stack its own reviewed code and leave the old parent
+        # on origin. The stale origin head is still an ancestor of child.
+        assert _sha(root, "parent") != parent
+        assert _sha(root, "origin/parent") == parent
+        _git(root, "checkout", "-q", "child")
+        fresh_head = _commit(root, "feat: amend child", {"src/child.py": "value = 2\n"})
+        _journal(root, "child-new", _line(root, "child", fresh_head, round_=2))
+        _git(root, "checkout", "-q", "main")
+    elif topology == "same-head":
+        _git(root, "branch", "-D", "parent")
+        _git(root, "branch", "parent", "child")
+        children["child"] = _sha(root, "child")
+    _hold(root, "parent")
+    rows = _candidates(root)
+    for branch, held_head in children.items():
+        _refuses(rows[branch], _sha(root), "carries parent's commits", held_head[:12],
+                 "report.py pushed --worker parent", no_by=False)
+
+
+@pytest.mark.parametrize("raised", [False, True], ids=["AC-10", "AC-3r-held"])
+def test_an_unreadable_ancestry_with_a_hold_refuses(root, _train_mod, monkeypatch, raised):
+    _headed(root, "parent")
+    held = _sha(root, "parent")
+    _headed(root, "a")
+    _headed(root, "b", start="parent" if raised else "main")
+    base, tip = _sha(root, "main"), _sha(root, "b")
+    _boards(_candidates(root, _train_mod)["b"])
+    _hold(root, "parent")
+    if not raised:
+        _boards(_candidates(root, _train_mod)["b"])
+    git = _train_mod._git
+    calls = []
+
+    def fail(repo, *args, **kwargs):
+        if repo == root and args == ("merge-base", "--is-ancestor", held, tip):
+            calls.append(args)
+            if raised:
+                raise OSError("injected ancestry read failure")
+            return subprocess.CompletedProcess(args, 128, "", "injected ancestry read failure")
+        return git(repo, *args, **kwargs)
+
+    monkeypatch.setattr(_train_mod, "_git", fail)
+    rows = _candidates(root, _train_mod)
+    _boards(rows["a"])
+    _refuses(rows["b"], base, "git could not tell whether b contains a held branch's head", no_by=False)
+    assert calls == [("merge-base", "--is-ancestor", held, tip)]
+
+
+def test_tip_contains_answers_three_ways(root, _train_mod, monkeypatch):
+    # AC-10b: real ancestor, non-ancestor, unknown object, and failed spawn.
+    _headed(root, "left")
+    _headed(root, "right")
+    main, left, right = (_sha(root, ref) for ref in ("main", "left", "right"))
+    assert _train_mod.tip_contains(root, left, main) is True
+    assert _train_mod.tip_contains(root, left, right) is False
+    assert _train_mod.tip_contains(root, left, "0" * len(left)) is None
+    calls = []
+
+    def fail(repo, *args):
+        calls.append((repo, args))
+        raise OSError("injected spawn failure")
+
+    monkeypatch.setattr(_train_mod, "_git", fail)
+    assert _train_mod.tip_contains(root, left, main) is None
+    assert calls == [(root, ("merge-base", "--is-ancestor", main, left))]
+
+
+@pytest.mark.parametrize("topology", ["missing", "child", "sibling", "moved", "merged"],
+                         ids=["AC-11", "AC-12", "AC-13", "R1", "D4-merged-head"])
+def test_a_hold_outside_the_candidate_range_does_not_keep_it_out(root, topology):
+    if topology in ("sibling", "moved", "merged"):
+        _headed(root, "parent")
+    if topology == "merged":
+        _git(root, "merge", "-q", "--no-ff", "-m", "merge parent", "parent")
+    _headed(root, "free", start="parent" if topology in ("sibling", "moved") else "main")
+    held = "parent"
+    if topology == "missing":
+        held = "no-such-branch"
+        _git(root, "branch", held)
+    elif topology in ("child", "sibling"):
+        held = "other"
+        _headed(root, held, start="free" if topology == "child" else "parent")
+    elif topology == "moved":
+        _git(root, "checkout", "-q", "parent")
+        _commit(root, "feat: parent advances after free forks", {"src/later.py": "value = 2\n"})
+        _git(root, "checkout", "-q", "main")
+    _hold(root, held)
+    if topology == "missing":
+        _git(root, "branch", "-D", held)
+    _boards(_candidates(root)["free"])
+
+
+@pytest.mark.parametrize("worker", ["main", "origin/main"], ids=["AC-28-local", "AC-28-base"])
+def test_a_hold_on_the_integration_branch_holds_no_parent(root, _train_mod, tmp_path, worker):
+    origin = tmp_path / "origin.git"
+    _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
+    _git(root, "remote", "add", "origin", str(origin))
+    _git(root, "push", "-q", "origin", "main")
+    _commit(root, "chore: local main is ahead", {"independent.txt": "advance\n"})
+    _git(root, "checkout", "-qb", "cand")
+    head = _commit(root, "feat: cand", {"src/cand.py": "value = 1\n"})
+    _journal(root, "cand", _head_pass(root, "cand", head, _sha(root, "origin/main")))
+    _git(root, "checkout", "-q", "main")
+    _report(root, "cand")
+    if worker == "origin/main":
+        # A tracking ref for the literal branch name origin/main is inside
+        # cand's range without shadowing the pinned base ref origin/main.
+        _git(root, "update-ref", "refs/remotes/origin/origin/main", _sha(root, "main"))
+    _hold(root, worker)
+    _boards(_candidates(root, _train_mod, "origin/main")["cand"])
+
+
+def test_held_parent_writes_no_report(root):
+    # AC-21: plan and dry run may explain a refusal without ever blaming anyone.
+    _headed(root, "parent")
+    _headed(root, "child", start="parent")
+    _hold(root, "parent")
+    reports = Path(_git(root, "rev-parse", "--absolute-git-dir").stdout.strip()) / "process-tower/reports.jsonl"
+    before = reports.read_bytes()
+    _candidates(root)
+    assert reports.read_bytes() == before
+    result = _train(root, "run", "--dry-run", "--force")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert reports.read_bytes() == before
