@@ -2585,6 +2585,47 @@ def test_d8_live_acceptance_reports_wrapped_veto(project, body):
     assert any(f"`{report}` has a usability veto" in problem for problem in findings), findings
 
 
+@pytest.mark.parametrize(("issue", "work"), [("acme/shop#42", "42"), ("42", "acme/shop#42")])
+def test_d8_live_veto_matches_review_work_key(project, issue, work):
+    _enable_live(project)
+    files = _tier2(project, report=False, **{
+        LIVE_PLAN: PLAN.format(tier=2, body=UI_BLOCK).replace("#1", issue)})
+    bad = ".process-work/reviews/btn-veto.md"
+    _commit(project, "docs: veto usability", **{
+        bad: f"work: {work}\nround: 1\nUsability: not usable — confirmed defect\n"})
+    _live_accept(project)
+    _commit(project, "docs: review under alternate issue form", **{
+        ".process-work/reviews/btn-r2.md": f"work: {work}\nround: 2\n\n" + _block(files)})
+    _record_live_pass(project)
+    findings, _ = ue.d8_findings(project, "origin/main")
+    assert any(f"`{bad}` has a usability veto" in problem for problem in findings), findings
+
+
+@pytest.mark.parametrize("order", [("first", "feature"), ("feature", "first")])
+@pytest.mark.parametrize("issue", ["#7", "acme/shop#7"])
+def test_d8_train_live_veto_ignores_sibling_passenger(project, order, issue):
+    _enable_live(project)
+    _git(project, "checkout", "-qb", "first")
+    files = _pair("7-a", after=img(block=(2, 2, 7, (0, 0, 255, 255))))
+    plan = PLAN.format(tier=2, body=UI_BLOCK).replace("#1", issue)
+    _commit(project, "feat: first UI", **{
+        "app/ui/first.tsx": "first", LIVE_PLAN.replace("btn", "7-a"): plan, **files})
+    _commit(project, "docs: veto first passenger", **{
+        ".process-work/reviews/7-a-r1.md": "work: #7\nround: 1\nUsability: not usable — confirmed defect\n"})
+    _commit(project, "docs: approve first passenger", **_usable_report("7-a", files, rnd=2))
+    _git(project, "checkout", "-q", "feature")
+    second = _pair("7-b")
+    rel = LIVE_PLAN.replace("btn", "7-b")
+    _commit(project, "feat: second UI", **{"app/ui/second.tsx": "second", rel: plan, **second})
+    _live_accept(project, rel=rel, files=second)
+    _record_live_pass(project, work="7-b")
+    _git(project, "checkout", "-qb", "staging", "main")
+    for branch in order:
+        _git(project, "merge", "--no-ff", "-qm", f"train: merge {branch}", branch)
+    findings, _ = ue.d8_findings(project, "main")
+    assert findings == []
+
+
 def test_d8_train_live_acceptance_requires_integration_opt_in(project):
     _enable_live(project)
     _tier2(project, report=False)
@@ -2684,14 +2725,18 @@ def test_today_live_only_prints_explicit_url(project, url):
     assert result.stdout == f"1 screens changed (0 merged, 1 in progress){suffix}\n"
 
 
-@pytest.mark.parametrize("lead", ["", "- ", "12. ", "### ", "  + ", "1) **", "### - __"])
+@pytest.mark.parametrize("lead", [
+    "", "- ", "12. ", "### ", "  + ", "1) **", "### - __",
+    "- <!-- c --> ", "1. <!-- c --> ", "### <!-- c --> ", "**<!-- c -->",
+])
 @pytest.mark.parametrize("suffix", ["Usability: usable — reason here", "USABILITY:** limited - reason here",
-                                    "Usability__: NOT USABLE : reason here"])
+                                    "Usability__: NOT USABLE : reason here",
+                                    "Usability<!-- c -->: not usable — reason here"])
 def test_live_veto_scan_covers_normal_verdict_reader(lead, suffix):
     line = lead + suffix
     verdict = ue.report_verdict(line)
     assert verdict is not None, line
-    assert [(raw, found) for raw, found, _ in ue._verdict_lines(line)] == [(line, verdict)]
+    assert [found for _, found, _ in ue._verdict_lines(line)] == [verdict]
     assert [found for _, found, _ in ue._verdict_lines("> > " + line)] == [verdict]
 
 

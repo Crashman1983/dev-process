@@ -3518,6 +3518,28 @@ def test_live_acceptance_veto_clearing(ui_project, scenario, should_pass):  # no
         assert "veto" in result.stderr, result.stderr
 
 
+@pytest.mark.parametrize(("issue", "work"), [("acme/shop#42", "42"), ("42", "acme/shop#42")])
+def test_live_veto_matches_review_work_key(ui_project, issue, work):  # noqa: F811
+    from test_ui_evidence import _block, _commit, _enable_live, _live_accept, _pair, _tier2, _write
+
+    project = ui_project
+    _enable_live(project)
+    files = _pair("widget")
+    rel = ".process-work/plans/2026-12-01-widget.md"
+    _tier2(project, files, report=False, slug="widget",
+           **{rel: PLAN.replace("#7", issue), "tests/test_widget.py": PY_T.replace("test_x", "test_widget")})
+    bad = ".process-work/reviews/widget-r1.md"
+    _commit(project, "docs: veto usability", **{
+        bad: f"work: {work}\nround: 1\nUsability: not usable — confirmed defect\n"})
+    _live_accept(project, rel=rel, files=files)
+    _commit(project, "docs: review under alternate issue form", **{
+        ".process-work/reviews/widget-r2.md": f"work: {work}\nround: 2\n\n" + _block(files)})
+    report = ".process-work/reviews/widget-r3.md"
+    _write(project, report, "work: widget\nround: 3\n\n" + AC_LINE)
+    result = _attest(project, "--with", report, work="widget")
+    assert result.returncode == 1 and f"`{bad}` has a usability veto" in result.stderr, result.stderr
+
+
 def test_live_acceptance_stale_mixed_report_cannot_lend_ac(ui_project):  # noqa: F811
     from test_ui_evidence import _commit, _enable_live, _live_accept, _pair, _write, img
 

@@ -1679,6 +1679,7 @@ def live_acceptance(root: Path, plan_rel: str, reviewed: str, *, base: str) -> L
         if any(at_head.get(p.after_path, (None, None))[0] not in REGULAR_MODES
                or at_head[p.after_path][1] != p.after_blob for p in pairs):
             return refuse("the record is stale or incomplete because the judged after blobs did not stand at head=")
+        # A declaration at head= could let the branch disable the undeclared-UI fallback.
         _, declared, _ = ui_globs_at(root, [base], committed_only=True)
         globs, _, _ = ui_globs_at(root, [base, head, reviewed])
         after = {p.after_path for p in pairs}
@@ -2074,8 +2075,12 @@ def _round_of(text: str) -> int | None:
 
 
 def _verdict_lines(text: str):
-    """Scan raw lines for vetoes, including fenced, quoted and task-list verdicts."""
-    for raw in text.splitlines():
+    """Scan both raw report text and the comment-free forms used by the verdict reader."""
+    import check_review
+
+    candidates = dict.fromkeys((*text.splitlines(), *check_review.uncommented(text).splitlines(),
+                               *_readable(text).splitlines()))
+    for raw in candidates:
         line = raw
         while True:
             unwrapped = _VETO_LEAD.sub("", _LINE_LEAD.sub("", line, count=1), count=1)
@@ -2159,13 +2164,25 @@ def live_vetoes(root: Path, plan_rel: str, text: str, fork: str, tip: str, histo
                 checkout_tip: str | None = None, plan_tip: str | None = None) -> list[str]:
     import check_review
 
-    slugs, issues, siblings, ids = _plan_keys(root, plan_rel, text, tip)
+    slugs, issues, at_tip, ids = _plan_keys(root, plan_rel, text, tip)
+    plan_tip = plan_tip or history_tip
     later = checkout_tip or history_tip
     veto_slugs, veto_issues = set(slugs), set(issues)
-    for path, body in _plan_versions(root, fork, plan_tip or history_tip, plan_rel, later):
+    veto_keys = {check_review.work_key(work) for work in ids}
+    for path, body in _plan_versions(root, fork, plan_tip, plan_rel, later):
         old_slugs, old_issues = check_review.plan_report_keys(path, body)
         veto_slugs.update(old_slugs)
         veto_issues.update(old_issues)
+        old_ids = check_review._plan_work_ids(check_review.plan_stem(path), check_review._unfenced(body),
+                                              include_dedated=True)
+        veto_keys.update(map(check_review.work_key, old_ids))
+    sibling_slugs = set(at_tip)
+    for ref in dict.fromkeys((plan_tip, later)):
+        if ref != tip:
+            _, _, at_ref, _ = _plan_keys(root, plan_rel, text, ref)
+            sibling_slugs.update(at_ref)
+    siblings = sorted(sibling_slugs - veto_slugs)
+    issue_numbers = {number for _, number in veto_issues}
     decision_tip = history_tip if pass_bound else tip
     limited_ok = any(steward_line_ok(line, pairs, ids) for line in
                      added_lines(root, fork, decision_tip, steward_paths(root, plan_rel, fork, decision_tip)))
@@ -2181,12 +2198,17 @@ def live_vetoes(root: Path, plan_rel: str, text: str, fork: str, tip: str, histo
         is_riding = (path, body) in riding_set
         # A specific work slug in this version wins over a filename from another
         # phase. Shared issue headers still use the normal sibling attribution.
-        phase_siblings = () if veto_slugs.intersection(header.get("work", [])) else siblings
+        works = header.get("work", [])
+        phase_siblings = [] if veto_slugs.intersection(works) else siblings
         if not is_riding:
             if any(phase.lower() == "plan" for phase in header.get("phase", [])):
                 continue
             if not check_review.report_matches_work(path, body, veto_slugs, veto_issues, phase_siblings):
-                continue
+                if veto_keys.isdisjoint(map(check_review.work_key, works)) or (
+                    phase_siblings and check_review._names_sibling(
+                        path, header, list(veto_slugs), phase_siblings, issue_numbers)
+                ):
+                    continue
         rnd = _round_of(body)
         lines = list(_verdict_lines(body))
         blocked = [raw for raw, verdict, reason in lines
