@@ -19,10 +19,10 @@ POLICY = {"full_paths": [], "select_stacks": ["py"]}
 SUITE = 'test ! -e src/red.py'
 
 
-def _fixture(render, path, *, shadow=True, red=False, push=False):
+def _fixture(render, path, *, shadow=True, red=False, push=False, suite=SUITE):
     out = render(path / "repo", {"project_name": "d", "modules": {}})
     _repo(out)
-    cfg = {"merge_suite": SUITE, "stacks": {"py": {
+    cfg = {"merge_suite": suite, "stacks": {"py": {
         "paths": ["src/"], "unmapped": "skip", "runner": ["echo", "{paths}"], "tests": ["tests/test_*.py"],
     }}}
     if shadow:
@@ -152,6 +152,26 @@ def test_a_shadowed_train_writes_its_job_files(render, tmp_path):
     assert departure["shadow"] is True and job["departure_id"] == departure["departure_id"]
 
 
+def test_shadow_note_captures_only_the_first_three_of_four_rounds(render, tmp_path, monkeypatch):
+    out = _fixture(render, tmp_path, red=True, suite='test -z "$(find src -name \'red*.py\' -print -quit)"')
+    _branch(out, "red-two", {"src/red-two.py": "pass\n"})
+    _branch(out, "red-three", {"src/red-three.py": "pass\n"})
+    train = _load_train(out)
+    captures = []
+    original = train._shadow_capture
+
+    def capture(root, shadow, *args):
+        if args == ("HEAD", "--absolute-git-dir"):
+            captures.append(1)
+        return original(root, shadow, *args)
+
+    monkeypatch.setattr(train, "_shadow_capture", capture)
+    assert _run(train, out) == 0
+    assert len(_phases(out)[-1]["rounds"]) == 4
+    assert len(captures) == 3
+    assert [job["round"] for job in _jobs(out)] == [1, 2, 3]
+
+
 def _wait_for(path):
     until = time.monotonic() + 5
     while not path.exists() and time.monotonic() < until:
@@ -213,16 +233,22 @@ def test_a_stalled_capture_is_bounded(render, tmp_path, monkeypatch):
     train = _load_train(out)
     original = subprocess.run
     budgets = []
+    elapsed = []
 
     def run(argv, *args, **kwargs):
         if argv[:2] == ["git", "-C"] and "HEAD" in argv and "--git-common-dir" in argv:
             budgets.append(kwargs["timeout"])
-            return original([sys.executable, "-c", "import time; time.sleep(30)"], *args, **kwargs)
+            start = time.monotonic()
+            try:
+                return original([sys.executable, "-c", "import time; time.sleep(30)"], *args, **kwargs)
+            finally:
+                elapsed.append(time.monotonic() - start)
         return original(argv, *args, **kwargs)
 
     monkeypatch.setattr(train, "SHADOW_CAPTURE_BUDGET_S", 0.1, raising=False)
     monkeypatch.setattr(train.subprocess, "run", run)
     assert _run(train, out) == 0
+    assert elapsed and sum(elapsed) < 1.1
     assert budgets and max(budgets) <= 0.1 and not _jobs(out)
 
 
