@@ -148,6 +148,7 @@ def _job(root, ident="job", **fields):
     folder = root / ".git/process-train/shadow-jobs"
     folder.mkdir(parents=True, exist_ok=True)
     job = {"v": 1, "id": ident, "kind": "job", "run": "run", "departure_id": ident,
+           "commit": "a" * 40, "base": "b" * 40,
            "t": dt.datetime.now(dt.timezone.utc).isoformat(), "round": 1, "suite_ran": False, "settings": {},
            **fields}
     (folder / f"{ident}.json").write_text(json.dumps(job))
@@ -243,7 +244,7 @@ def _compute(root):
 
 @pytest.mark.parametrize(("exc", "why"), [(RuntimeError("job failed"), "job failed"), (MemoryError(), "MemoryError")])
 def test_an_exception_in_one_job_is_an_error_row(repo, monkeypatch, exc, why):
-    _job(repo, "a", suite_ran=True, commit="bad", base="base", cfg={})
+    _job(repo, "a", suite_ran=True, commit="a" * 40, base="b" * 40, cfg={})
     _job(repo, "b")
 
     def fail(*args, **kwargs):
@@ -254,6 +255,75 @@ def test_an_exception_in_one_job_is_an_error_row(repo, monkeypatch, exc, why):
     rows = {r["id"]: r for r in _store_rows(repo)}
     assert rows.get("a", {}).get("why") == why
     assert rows["b"]["selection"] == "skipped"
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_completed_job_frees_its_slot_and_preserves_the_report(repo, monkeypatch, fails):
+    job = _job(repo, suite_ran=fails, commit="a" * 40, base="b" * 40, cfg={})
+    folder = repo / ".git/process-train"
+    path = folder / ts.SHADOW_JOBS / "job.json"
+    slot = folder / ts.SHADOW_STATE / "slots/0"
+    slot.parent.mkdir(parents=True)
+    os.link(path, slot)
+    if fails:
+        def fail(*args, **kwargs):
+            raise RuntimeError("observation failed")
+
+        monkeypatch.setattr(ts, "shadow_selection", fail)
+    ts._shadow_work(repo, folder)
+    row, = _store_rows(repo)
+    assert row["kind"] == ("error" if fails else "result")
+    assert not path.exists()
+    assert not slot.exists()
+    assert (row["departure_id"], row["round"]) == (job["departure_id"], job["round"])
+    phases = [{"ended": job["t"], "departure_id": job["departure_id"], "shadow": True,
+               "rounds": [{"runs": {"first": {}}}]}]
+    with_job = _summary(jobs=[job], rows=[row], phases=phases)
+    assert with_job == _summary(rows=[row], phases=phases)
+    assert with_job["jobs"] == with_job["arming"][3]["have"]["trains"] == 1
+    assert with_job["unrecorded_rounds"] == 0
+
+
+def test_worker_reclaims_the_slot_after_an_interrupted_cleanup(repo):
+    job = _job(repo)
+    folder = repo / ".git/process-train"
+    path = folder / ts.SHADOW_JOBS / "job.json"
+    slot = folder / ts.SHADOW_STATE / "slots/0"
+    slot.parent.mkdir(parents=True)
+    os.link(path, slot)
+    row = _result("job", departure_id=job["departure_id"], round=job["round"], t=job["t"])
+    ts._shadow_append(folder, row)
+    assert ts._shadow_work(repo, folder) == 0
+    assert _store_rows(repo) == [row]
+    assert not slot.exists() and not path.exists()
+
+
+@pytest.mark.parametrize("field", ["commit", "base"])
+@pytest.mark.parametrize("bad_ref", [None, 42, "", "--help", "HEAD", "z" * 40, "a" * 41])
+@pytest.mark.parametrize("observe", [False, True])
+def test_shadow_git_reads_require_full_object_ids(repo, monkeypatch, field, bad_ref, observe):
+    job = {"commit": "a" * 40, "base": "b" * 64, "cfg": {}, "settings": {}, "suite_ran": True}
+    job[field] = bad_ref
+    calls = []
+
+    def git_read(*args, **kwargs):
+        calls.append(args)
+        return []
+
+    monkeypatch.setattr(ts, "paths_in_flight", git_read)
+    monkeypatch.setattr(ts, "_tree_entries", git_read)
+    if observe:
+        with pytest.raises(ValueError, match="invalid commit/base ref"):
+            ts._shadow_observe(repo, job, {})
+    else:
+        diagnosis = ts.shadow_selection(repo, job["commit"], job["base"], {}, {})
+        assert diagnosis == (None, "invalid commit/base ref", {})
+    assert not calls
+
+
+def test_invalid_commit_is_rejected_even_when_the_suite_did_not_run(repo):
+    with pytest.raises(ValueError, match="invalid commit/base ref"):
+        ts._shadow_observe(repo, {"commit": "HEAD", "base": "b" * 40, "settings": {}, "suite_ran": False}, {})
 
 
 def test_a_short_write_is_a_failure(repo, monkeypatch):
@@ -384,9 +454,12 @@ def test_byte_cap_retires_evicted_jobs_without_recomputation(repo, monkeypatch, 
             evicted_marker.write_text("started")
         return {**row, "selection": "skipped"}
 
-    sample = {"v": 1, "kind": "result", "id": jobs[0]["id"], "t": jobs[0]["t"],
-              "red_path": None, "selection": "skipped"}
-    monkeypatch.setattr(ts, "SHADOW_STORE_BYTES", 2 * len(ts._shadow_encode(sample)))
+    size = sum(len(ts._shadow_encode({
+        "v": 1, "kind": "result", "id": job["id"], "t": job["t"],
+        "departure_id": job["departure_id"], "round": job["round"], "run": job["run"],
+        "red_path": None, "selection": "skipped",
+    })) for job in jobs[1:])
+    monkeypatch.setattr(ts, "SHADOW_STORE_BYTES", size)
     monkeypatch.setattr(ts, "_shadow_observe", observe)
     ts._shadow_work(repo, folder)
     assert [r["id"] for r in _store_rows(repo)] == ["job1", "job2"]
@@ -558,6 +631,40 @@ raise SystemExit(ts._shadow_leased(Path(sys.argv[1]), int(sys.argv[2])))
         )
     assert child.returncode == 0, child.stderr
     assert child.stdout.splitlines() == [str((1 << 30, 1 << 30))] * 2
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_compute_child_passes_git_pack_limits(repo, tmp_path, monkeypatch, configured):
+    _narrowed_job(repo, tmp_path)
+    captured = tmp_path / "git-config"
+    real_git = subprocess.check_output(["which", "git"], text=True).strip()
+    keys = ("shadow.inherited", "core.packedgitwindowsize", "core.packedgitlimit", "core.deltabasecachelimit")
+    wrapper = tmp_path / "git"
+    wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import os, subprocess, sys\n"
+        "if 'grep' in sys.argv:\n"
+        f"    with open({str(captured)!r}, 'a') as log:\n"
+        f"        for key in {keys!r}:\n"
+        f"            value = subprocess.run([{real_git!r}, 'config', '--get', key], "
+        "capture_output=True, text=True).stdout.strip()\n"
+        "            log.write(f'{key} {value}\\n')\n"
+        f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n"
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "shadow.inherited")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "kept")
+    if configured:
+        monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.packedgitlimit'='1g'")
+    else:
+        monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
+    assert _compute(repo) == 0
+    assert set(captured.read_text().splitlines()) == {
+        "shadow.inherited kept", "core.packedgitwindowsize 32m",
+        "core.packedgitlimit 256m", "core.deltabasecachelimit 64m",
+    }
 
 
 @pytest.mark.parametrize("stage", ["archive", "child-start", "grandchild"])

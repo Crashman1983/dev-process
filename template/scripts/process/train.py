@@ -2726,7 +2726,7 @@ import time
 from pathlib import Path, PurePosixPath
 
 ARCHIVE_BYTES = 64 << 20
-RUN = r"[0-9]{8}-[0-9]{4}-[0-9]+-[0-9]+"
+RUN = r"[0-9]{8}-[0-9]{4}-[0-9]+-[0-9]+(?:-[a-f0-9]{32})?"
 CHILD = None
 STARTING = None
 
@@ -2985,6 +2985,7 @@ def _shadow_red_coverage(wt: Path, gitdir: Path, red: dict, started: float) -> d
                 info = (wt / src["lastfailed"]).lstat()
                 if not stat.S_ISREG(info.st_mode):
                     src["reason"] = "unreadable lastfailed"
+                # Coarse filesystem clocks can conservatively mark a fresh cache stale.
                 elif info.st_mtime < started:
                     src["reason"] = "stale lastfailed"
             except OSError:
@@ -3059,19 +3060,15 @@ def _shadow_flush(root: Path, stamp: str, measure: dict, log) -> None:
             return
         common, launch = shadow["common"], shadow["launch"]
         now = time.time()
-        slots = common / TRAIN_DIR / "shadow-state" / "slots"
-        if slots.is_symlink() or slots.parent.is_symlink() or slots.parent.parent.is_symlink():
-            return
-        slots.mkdir(parents=True, exist_ok=True)
-        run = f"{stamp}-{int(now)}-{os.getpid()}"
         folder = common / TRAIN_DIR / SHADOW_JOBS
-        folder.mkdir(parents=True, exist_ok=True)
         if folder.is_symlink() or folder.parent.is_symlink():
             return
-        # A long-lived CLI caller can depart twice in the same process and second.
-        while any(folder.glob(f"{run}-r*.json")):
-            now += 1
-            run = f"{stamp}-{int(now)}-{os.getpid()}"
+        slots = common / TRAIN_DIR / "shadow-state" / "slots"
+        if slots.is_symlink() or slots.parent.is_symlink():
+            return
+        slots.mkdir(parents=True, exist_ok=True)
+        folder.mkdir(parents=True, exist_ok=True)
+        run = f"{stamp}-{int(now)}-{os.getpid()}-{shadow['departure_id']}"
         written = 0
         for note in notes:
             index = note["round_index"]

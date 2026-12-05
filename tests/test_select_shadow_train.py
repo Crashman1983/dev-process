@@ -7,10 +7,12 @@ import shlex
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from threading import Barrier, Event, Thread
 
 import pytest
+from test_select_shadow_policy import ts
 from test_train import _branch, _find_merge_certificate, _git, _load_train, _main_commit, _phases, _repo, _train
 
 STAMP = "20261204-1200"
@@ -46,6 +48,21 @@ def _fixture(render, path, *, shadow=True, red=False, push=False, suite=SUITE):
     return out
 
 
+@pytest.fixture
+def pending_fixture(render):
+    with ExitStack() as leases:
+        def make_repo(path, **kwargs):
+            out = _fixture(render, path, **kwargs)
+            if kwargs.get("shadow", True):
+                folder = out / ".git/process-train"
+                folder.mkdir(exist_ok=True)
+                lease = leases.enter_context((folder / "shadow-worker.lock").open("a"))
+                fcntl.flock(lease, fcntl.LOCK_EX)
+            return out
+
+        yield make_repo
+
+
 def _jobs(out):
     folder = out / ".git/process-train/shadow-jobs"
     return [json.loads(p.read_bytes()) for p in sorted(folder.glob("*.json"))]
@@ -67,7 +84,7 @@ def test_without_the_key_nothing_shadow_happens(render, tmp_path):
 
 
 @pytest.mark.parametrize("red", [False, True])
-def test_shadow_changes_no_suite_command_environment_or_deadline(render, tmp_path, monkeypatch, red):
+def test_shadow_changes_no_suite_command_environment_or_deadline(pending_fixture, tmp_path, monkeypatch, red):
     def observe(out):
         train = _load_train(out)
         runs = []
@@ -93,18 +110,18 @@ def test_shadow_changes_no_suite_command_environment_or_deadline(render, tmp_pat
             assert _run(train, out) == 0
         return runs
 
-    baseline = _fixture(render, tmp_path / "base", shadow=False, red=red)
-    shadow = _fixture(render, tmp_path / "shadow", red=red)
+    baseline = pending_fixture(tmp_path / "base", shadow=False, red=red)
+    shadow = pending_fixture(tmp_path / "shadow", red=red)
     baseline_runs, shadow_runs = observe(baseline), observe(shadow)
     assert baseline_runs and baseline_runs == shadow_runs
     assert _jobs(shadow)
 
 
 @pytest.mark.parametrize("red", [False, True])
-def test_shadow_changes_no_verdict(render, tmp_path, red):
+def test_shadow_changes_no_verdict(pending_fixture, tmp_path, red):
     observed = []
     for enabled in (False, True):
-        out = _fixture(render, tmp_path / str(enabled), shadow=enabled, red=red)
+        out = pending_fixture(tmp_path / str(enabled), shadow=enabled, red=red)
         run = _train(out, "run", "--force")
         row = _phases(out)[-1] if run.returncode == 0 else {}
         observed.append((run.returncode, row.get("result"), row.get("branches")))
@@ -112,10 +129,10 @@ def test_shadow_changes_no_verdict(render, tmp_path, red):
     assert _jobs(out)
 
 
-def test_shadow_changes_no_certificate(render, tmp_path):
+def test_shadow_changes_no_certificate(pending_fixture, tmp_path):
     counts = []
     for enabled in (False, True):
-        out = _fixture(render, tmp_path / str(enabled), shadow=enabled)
+        out = pending_fixture(tmp_path / str(enabled), shadow=enabled)
         run = _train(out, "run", "--force")
         assert run.returncode == 0, run.stderr
         hit = _find_merge_certificate(out, SUITE)
@@ -126,10 +143,10 @@ def test_shadow_changes_no_certificate(render, tmp_path):
     assert _jobs(out)
 
 
-def test_cli_push_with_shadow_matches_without(render, tmp_path):
+def test_cli_push_with_shadow_matches_without(pending_fixture, tmp_path):
     for enabled in (False, True):
         path = tmp_path / str(enabled)
-        out = _fixture(render, path, shadow=enabled, push=True)
+        out = pending_fixture(path, shadow=enabled, push=True)
         run = _train(out, "run", "--force", "--push")
         assert run.returncode == 0, run.stderr
         remote = _git(out, "--git-dir", str(path / "origin.git"), "rev-parse", "main").stdout
@@ -141,8 +158,8 @@ def test_cli_push_with_shadow_matches_without(render, tmp_path):
     assert _jobs(out)
 
 
-def test_a_shadowed_train_writes_its_job_files(render, tmp_path):
-    out = _fixture(render, tmp_path)
+def test_a_shadowed_train_writes_its_job_files(pending_fixture, tmp_path):
+    out = pending_fixture(tmp_path)
     run = _train(out, "run", "--force")
     assert run.returncode == 0, run.stderr
     job, = _jobs(out)
@@ -152,8 +169,8 @@ def test_a_shadowed_train_writes_its_job_files(render, tmp_path):
     assert departure["shadow"] is True and job["departure_id"] == departure["departure_id"]
 
 
-def test_shadow_note_captures_only_the_first_three_of_four_rounds(render, tmp_path, monkeypatch):
-    out = _fixture(render, tmp_path, red=True, suite='test -z "$(find src -name \'red*.py\' -print -quit)"')
+def test_shadow_note_captures_only_the_first_three_of_four_rounds(pending_fixture, tmp_path, monkeypatch):
+    out = pending_fixture(tmp_path, red=True, suite='test -z "$(find src -name \'red*.py\' -print -quit)"')
     _branch(out, "red-two", {"src/red-two.py": "pass\n"})
     _branch(out, "red-three", {"src/red-three.py": "pass\n"})
     train = _load_train(out)
@@ -297,8 +314,8 @@ def test_a_train_ending_on_an_exception_skips_the_flush(render, tmp_path, monkey
     assert "shadow: skipped" in _logs(out) and not _jobs(out)
 
 
-def test_two_trains_in_one_minute_keep_their_jobs(render, tmp_path, monkeypatch):
-    out = _fixture(render, tmp_path)
+def test_two_trains_in_one_minute_keep_their_jobs(pending_fixture, tmp_path, monkeypatch):
+    out = pending_fixture(tmp_path)
     train = _load_train(out)
 
     class SameMinute(dt.datetime):
@@ -374,7 +391,7 @@ def test_the_worker_runs_the_launch_version(render, tmp_path, monkeypatch):
     monkeypatch.setattr(train, "SHADOW_BOOT", "import os\nos.getloadavg = lambda: (0,0,0)\n" + source, raising=False)
     monkeypatch.setattr(train.process_git, "DISK_LIMIT_PCT", 100)
     monkeypatch.setattr(train.process_git, "DISK_FLOOR_GB", 0)
-    job = {"departure_id": "test", "common": out / ".git", "launch": launch, "base": root_sha,
+    job = {"departure_id": "a" * 32, "common": out / ".git", "launch": launch, "base": root_sha,
            "cfg": {}, "settings": {}, "notes": [{"round_index": 0, "commit": root_sha, "suite_ran": True}]}
     flush = getattr(train, "_shadow_flush", lambda *a: None)
     flush(out, STAMP, {"shadow": job, "rounds": [{}]}, print)
@@ -382,8 +399,8 @@ def test_the_worker_runs_the_launch_version(render, tmp_path, monkeypatch):
     assert marker.read_text() == "launch"
 
 
-def test_an_all_conflict_round_never_inherits_a_suite_run(render, tmp_path, monkeypatch):
-    out = _fixture(render, tmp_path, red=True)
+def test_an_all_conflict_round_never_inherits_a_suite_run(pending_fixture, tmp_path, monkeypatch):
+    out = pending_fixture(tmp_path, red=True)
     train = _load_train(out)
     original = train.build_train
 
@@ -430,10 +447,52 @@ def test_concurrent_flushes_share_the_job_capacity(render, tmp_path, monkeypatch
     assert len(_jobs(out)) == 1
 
 
-def test_gate_red_is_the_same_with_and_without_shadow(render, tmp_path, monkeypatch):
+def test_six_hundred_completed_rounds_never_fill_the_job_directory(tmp_path, monkeypatch):
+    import train
+
+    common = tmp_path / ".git"
+    folder = common / train.TRAIN_DIR
+    checkout = "a" * 40
+    epoch = time.time()
+    monkeypatch.setattr(train.time, "time", lambda: epoch)
+    monkeypatch.setattr(train.subprocess, "Popen", lambda *args, **kwargs: None)
+    log = []
+    for i in range(600):
+        shadow = {"departure_id": f"{i:032x}", "common": common, "launch": checkout, "base": checkout,
+                  "cfg": {}, "settings": {}, "notes": [{"round_index": 0, "commit": checkout, "suite_ran": False}]}
+        stamp = str(202612041200 + max(0, i - 1))
+        train._shadow_flush(Path(train.__file__).parent, f"{stamp[:8]}-{stamp[8:]}",
+                            {"shadow": shadow, "rounds": [{}]}, log.append)
+        assert ts._shadow_work(tmp_path, folder) == 0
+    assert not any("job directory is full" in line for line in log)
+    assert len(ts._shadow_results(ts._shadow_lines(folder / ts.SHADOW_STORE))) == 600
+    assert not _jobs(tmp_path)
+
+
+def test_shadow_flush_checks_jobs_symlink_before_mkdir(tmp_path, monkeypatch):
+    import train
+
+    common = tmp_path / ".git"
+    folder = common / train.TRAIN_DIR / train.SHADOW_JOBS
+    folder.parent.mkdir(parents=True)
+    folder.symlink_to(tmp_path / "absent", target_is_directory=True)
+    mkdir = Path.mkdir
+    attempted = []
+
+    def record(path, *args, **kwargs):
+        if path == folder:
+            attempted.append(path)
+        return mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", record)
+    train._shadow_flush(tmp_path, STAMP, {"shadow": {"notes": [{}], "common": common, "launch": "a" * 40}}, print)
+    assert not attempted
+
+
+def test_gate_red_is_the_same_with_and_without_shadow(pending_fixture, tmp_path, monkeypatch):
     outcomes = []
     for enabled in (False, True):
-        out = _fixture(render, tmp_path / str(enabled), shadow=enabled)
+        out = pending_fixture(tmp_path / str(enabled), shadow=enabled)
         train = _load_train(out)
         monkeypatch.setattr(train, "_run_gates", lambda *a, **k: False)
         result = _run(train, out)
