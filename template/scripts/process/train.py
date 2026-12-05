@@ -30,7 +30,8 @@ branch, is ahead of it, and
     did its archive step) whose Tier 2+ plan is cleared by a REVIEW pass on
     the branch's journal that COVERS the branch head (or is waived), OR whose
     worker reported `review-pass` and a REVIEW pass for its own work covers
-    the head — the pass is the record, the report only the pointer. A `done`
+    the head — the pass is the record, the report only the pointer. The report
+    needs a new, unmerged code pass and no standing block. A `done`
     report (what a train writes after merging) boards nothing: new commits
     after a merge need their own review. Own = the plan names the branch (its issue
     number or slug is in the branch name) or did not exist on the base; a
@@ -107,6 +108,7 @@ import argparse
 from collections import Counter
 import contextlib
 import datetime as _dt
+from functools import cache
 import hashlib
 import itertools
 import json
@@ -330,6 +332,210 @@ def _commits_beyond(root: Path, base: str, tip: str) -> set[str] | None:
     return None if listed is None else set(listed.decode().split())
 
 
+REPORT_PASSES_UNREAD = "git could not read the REVIEW records of {bounds} — {error}"
+REPORT_STALE_PASS = (
+    "report review-pass, but the REVIEW pass that covers the head is already on the base "
+    "(merged, or its reviewed head is in the base) — commits after a merge need their own "
+    "REVIEW pass (review the new commits, then attest)"
+)
+REPORT_HEAD_UNKNOWN = (
+    "report review-pass, but the reviewed head {heads} of its REVIEW pass is not in this clone "
+    "(a rebase dropped it) — the train cannot tell whether the base already holds it; "
+    "fetch that commit, or review the rebased branch and attest"
+)
+REPORT_PLAN_REVIEW = (
+    "report review-pass, but its only REVIEW pass is a plan review "
+    "(`work=<X>-plan` of the plan `<X>`, or a plan location git cannot read) — "
+    "a plan review clears no code (review the code, then attest)"
+)
+REPORT_STANDING_BLOCK = (
+    "report review-pass, but the latest REVIEW of its work is verdict=block "
+    "on the base or the branch, or cannot be judged — {finding}"
+)
+HELD_RANGE_UNREAD = (
+    "git could not tell whether {branch} contains a held branch's head ({bounds}) — "
+    "a range that cannot be read may carry a held branch's commits; repair the clone (`git fsck`, fetch)"
+)
+HELD_PARENT = (
+    "carries {branch}'s commits (its head {head} is in {bounds}) and {branch} is held — "
+    "{reason}; it boards once {branch} is released or this branch no longer contains it "
+    "(rebase it off {branch}); if {branch} has no commits of its own or is already merged, "
+    "`report.py pushed --worker {branch}` or delete {branch}"
+)
+
+
+def tip_contains(root: Path, tip: str, parent_tip: str) -> bool | None:
+    """Whether tip contains parent_tip, with a third answer for an unreadable range."""
+    try:
+        result = _git(root, "merge-base", "--is-ancestor", parent_tip, tip)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return {0: True, 1: False}.get(result.returncode)
+
+
+def _carried_holds(root: Path, base_sha: str, tip: str, branch: str, holds: dict[str, dict],
+                   heads: Callable[[str], set[str]], never: set[str]) -> list[tuple[str, str]] | None:
+    """Held heads in the pinned range, or None when git cannot place one."""
+    carried = []
+    try:
+        for held in holds.keys() - never - {branch}:
+            for head in heads(held):
+                merged = tip_contains(root, base_sha, head)
+                inside = tip_contains(root, tip, head)
+                if merged is None or inside is None:
+                    return None
+                if inside and not merged:
+                    carried.append((held, head))
+    except Exception:
+        return None
+    return sorted(carried)
+
+
+class Freshness(NamedTuple):
+    fresh: Callable[[dict], bool]
+    plan_review: Callable[[dict], bool]
+    unknown_heads: set[str]
+    compared: _review.RangeRecords
+
+
+def _fresh_pass(root: Path, base_sha: str, tip: str) -> Freshness | str:
+    """The report arm's pass filter and the range that the standing-block check reuses."""
+    try:
+        compared = _review.range_records(root, base_sha, tip)
+        added = {_review._record_identity(r) for r in compared.added}
+        at_base = {_review._record_identity(r) for r in compared.at_base}
+    except Exception as exc:
+        return REPORT_PASSES_UNREAD.format(bounds=f"{base_sha[:12]}..{tip[:12]}", error=exc)
+
+    @cache
+    def planned():
+        known = set()
+        try:
+            from attest_evidence import _records_at
+
+            for ref in (base_sha, tip):
+                records = _records_at(root, ref, _review.PLAN_KINDS + ("plan-archive",), "")
+                if records is None:
+                    return None
+                known.update(_review.work_key(work) for rel, text in records
+                             for work in _review._named_work(rel, text))
+        except Exception:
+            return None
+        return known
+
+    def plan_review(record: dict) -> bool:
+        work = record["work"]
+        if not work.endswith("-plan"):
+            return False
+        known = planned()
+        return known is None or _review.work_key(work[:-5]) in known
+
+    unknown_heads: set[str] = set()
+
+    @cache
+    def head_is_fresh(head: str) -> bool:
+        try:
+            contained = tip_contains(root, base_sha, head) if _review.GIT_SHA.fullmatch(head) else None
+        except Exception:
+            contained = None
+        if contained is None:
+            unknown_heads.add(head)
+        return contained is False
+
+    def fresh(record: dict) -> bool:
+        identity = _review._record_identity(record)
+        if identity not in added or identity in at_base or plan_review(record):
+            return False
+        head = record.get("head")
+        return not head or head_is_fresh(head)
+
+    return Freshness(fresh, plan_review, unknown_heads, compared)
+
+
+def _pinned_invalid(root: Path, base_sha: str, tip: str, records: list[dict]) -> dict[int, str]:
+    """Validate full rounds carried by tip against boarding's pinned base."""
+    def read(*args: str) -> str:
+        result = _git(root, *args)
+        if result.returncode:
+            raise _review.GitReadError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
+        return result.stdout.strip()
+
+    resolved = read("rev-parse", "--verify", f"{tip}^{{commit}}")
+    in_range = set(read("rev-list", resolved, "--not", base_sha).split())
+    forks: dict[str, str] = {}
+    invalid = {}
+    for record in records:
+        base, head = record.get("base"), record.get("head")
+        if not base or head not in in_range:
+            continue
+        if head not in forks:
+            forks[head] = read("merge-base", base_sha, head)
+        if base != forks[head]:
+            invalid[id(record)] = f"base {base[:12]} is not the fork point {forks[head][:12]}"
+    return invalid
+
+
+def _standing_blocks(root: Path, base_sha: str, tip: str, fr: Freshness) -> list[str]:
+    """Apply the push hook's carried-work rule to the pinned boarding range."""
+    bounds = f"{base_sha[:12]}..{tip[:12]}"
+    try:
+        texts = _review.record_texts(root, _review.RECORD_KINDS, ref=tip)
+        base_texts = _review.record_texts(root, ("journal",), ref=base_sha)
+        if texts is None or base_texts is None:
+            return [f"cannot read the review records at {base_sha[:12]} or {tip[:12]}"]
+        at_tip = []
+        malformed = []
+        for side, records in (("base", base_texts), ("tip", texts)):
+            for rel, text in records:
+                if _review.record_kind(rel) != "journal":
+                    continue
+                parsed, errors = _review.parse_review_lines(text)
+                malformed.extend(f"{rel}:{lineno} ({side}): malformed REVIEW line — {message} ({bounds})"
+                                 for lineno, message in errors)
+                if side == "tip":
+                    at_tip.extend((f"{rel}:{lineno}", fields) for lineno, fields in parsed)
+        if malformed:
+            return malformed
+        compared = fr.compared
+        # A base-side pass can name a head that is still in the boarding range.
+        bad = _pinned_invalid(root, base_sha, tip, [r for _loc, r in at_tip] + compared.at_base)
+        at_tip = [(loc, r) for loc, r in at_tip if r["verdict"] != "pass" or id(r) not in bad]
+        blocked_keys = {_review._verdict_key(r["work"]) for _loc, r in at_tip + compared.seen
+                        if r["verdict"] == "block"}
+        if not blocked_keys:
+            return []
+        # A base pass can only change a standing verdict for a work with a block.
+        # Passes of unrelated merged work need no repeat of the hook's validation.
+        base_passes = [r for r in compared.at_base
+                       if r["verdict"] == "pass" and _review._verdict_key(r["work"]) in blocked_keys]
+        verdicts = at_tip + _review._history_blocks(compared._replace(at_base=base_passes), root, tip)
+        standing = _review._blocks([
+            (loc, r) for loc, r in verdicts
+            if r["verdict"] == "block"
+            or (_review._verdict_key(r["work"]) in blocked_keys and id(r) not in bad and not fr.plan_review(r))
+        ], canonical=True)
+        if not standing:
+            return []
+        in_flight = _review.paths_in_flight(root, tip, base=base_sha, strict=True)
+        carried = _review.pushed_work_ids(root, [r for _loc, r in at_tip + compared.seen], in_flight,
+                                          tip=tip, base=base_sha, strict=True, added=compared.added)
+        claimed = _review.issue_refs_in_range(root, tip, base=base_sha, strict=True)
+        plans = [(rel, text) for rel, text in texts
+                 if _review.record_kind(rel) in ("plan", "plan-archive", "spec-plan")]
+        dedated = _review.slug_counts(_review.plan_stem(rel) for rel, _text in plans)
+        for rel, text in plans:
+            plain = _review._unfenced(text)
+            if claimed & _review._plan_issue_numbers(plain):
+                stem = _review.plan_stem(rel)
+                unique = dedated[_review.DATE_PREFIX.sub("", stem)] == 1
+                carried |= _review._plan_work_ids(stem, plain, include_dedated=unique)
+        carried_keys = {_review._verdict_key(work) for work in carried}
+        return [f"work {r['work']}: the latest REVIEW is verdict=block (round {r['round']}, {loc}) ({bounds})"
+                for key, (loc, r) in sorted(standing.items()) if key in carried_keys]
+    except Exception as exc:
+        return [f"cannot judge the standing blocks of {bounds}: {exc}"]
+
+
 def _identity_slugs(paths: set[str], same_plan: dict[str, str]) -> Counter:
     """`check_review.slug_counts` over plans, not paths: the names of one
     plan (`_stacked_renames`) count each of their slugs once."""
@@ -357,7 +563,8 @@ class Snapshot(NamedTuple):
     `rebased`: {branch: note} where one side is a rebase of the other's commits —
     the side with the rebase boards, the note says which and why; `origin_seen`:
     {branch: origin's SHA} where the local rebase boards — the pre-rebase copy the
-    train deletes after the merge under a lease on this SHA."""
+    train deletes after the merge under a lease on this SHA; `origin`: every
+    origin branch head, including branches with no local copy."""
     tips: dict[str, str]
     base_sha: str
     seen: dict[str, str]
@@ -365,6 +572,7 @@ class Snapshot(NamedTuple):
     diverged: dict[str, str]
     rebased: dict[str, str]
     origin_seen: dict[str, str]
+    origin: dict[str, str]
 
 
 def _is_ancestor(root: Path, older: str, newer: str) -> bool:
@@ -398,6 +606,7 @@ def _snapshot(root: Path, base: str, local: str | None = None) -> Snapshot:
     never swapped (its tip feeds the archive and the base's passes)."""
     refs = _listed_refs(root, "refs/heads/", "refs/remotes/")
     seen = {name.removeprefix("refs/heads/"): sha for name, sha in refs.items() if name.startswith("refs/heads/")}
+    origin = {name.removeprefix(ORIGIN_REFS): sha for name, sha in refs.items() if name.startswith(ORIGIN_REFS)}
     base_sha = (refs.get(f"refs/heads/{base}") or refs.get(f"refs/remotes/{base}")
                 or _out(root, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}") or base)
     tips = dict(seen)
@@ -406,7 +615,7 @@ def _snapshot(root: Path, base: str, local: str | None = None) -> Snapshot:
     rebased: dict[str, str] = {}
     origin_seen: dict[str, str] = {}
     for b, head in seen.items():
-        theirs = refs.get(f"{ORIGIN_REFS}{b}")
+        theirs = origin.get(b)
         if not theirs or theirs == head or b == local or b.startswith("train/"):
             continue
         if _is_ancestor(root, head, theirs):
@@ -422,7 +631,7 @@ def _snapshot(root: Path, base: str, local: str | None = None) -> Snapshot:
             rebased[b] = REBASED_ORIGIN
         else:
             diverged[b] = theirs
-    return Snapshot(tips, base_sha, seen, behind, diverged, rebased, origin_seen)
+    return Snapshot(tips, base_sha, seen, behind, diverged, rebased, origin_seen, origin)
 
 
 def _diverged_reason(b: str, theirs: str, head: str) -> str:
@@ -543,6 +752,7 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None) 
     reports = {r["worker"]: r for r in _tower.latest_reports(root, skip=_tower._train_written)}
     # the hold (#326): the tower's rule, the one the tower shows (#336)
     holds = _tower.train_holds(root)
+    never_held_parent = {local, base, base.removeprefix("origin/")}
     placed = _placed_issues(root)  # dispatch's records, once for every branch (#398)
     local_sha = tips.get(local, local)
     passes_root = _journal_passes_tree(root, local_sha)
@@ -671,6 +881,15 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None) 
             c["plans"].append({"path": rel, "tier": tier, "cleared": ok, "waived": waived,
                                **({"verified_template": True} if pure_template else {})})
         archived = own_archived
+        cleared_all = bool(archived) and all(p["cleared"] for p in c["plans"])
+        report_route = bool(rep and rep["state"] == "review-pass" and not cleared_all)
+        fr = _fresh_pass(root, base_sha, tip) if report_route else None
+        strict = {}
+        if isinstance(fr, Freshness):
+            strict["fresh"] = fr.fresh
+        elif isinstance(fr, str):
+            strict["fresh"] = lambda _r: False
+        bounds = f"{base_sha[:12]}..{tip[:12]}"
         # its own active plans name its work too: the merge archives them
         # (`_settle_plans`), and their REVIEW says `work=<stem>` or `<slug>`
         def read(rel: str, b: str = b, tip: str = tip) -> str | None:
@@ -699,7 +918,7 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None) 
                 own_ids |= ids
                 tier = _review.plan_tier(plain) or 0
                 if tier >= 2 and not _review.review_waived(plain) \
-                        and not _covers(root, passes, ids, tier, tip, branch_passes, base_sha):
+                        and not _covers(root, passes, ids, tier, tip, branch_passes, base_sha, **strict):
                     spec_uncleared.append((rel, ids))
         found = _deviations(root, base_sha, b, tip=tip, placed=placed)  # what rides into its merge commit
         if found is None:
@@ -707,7 +926,6 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None) 
         deviations, held = found or ([], set())
         c["deviations"] = len(deviations)
         c["keeps_open"] = sorted(held)
-        cleared_all = bool(archived) and all(p["cleared"] for p in c["plans"])
         if housekeeping:
             c["housekeeping"] = housekeeping
         # a question the owner never answered rides no train: the branch
@@ -740,6 +958,12 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None) 
         try:
             update = verify(root, base_sha, tip)
             template_findings = _review.template_review_findings(root, update, passes, tip=tip)
+            if isinstance(fr, Freshness) and update["update"] and not update["errors"] \
+                    and (update["project_delta"] or update["migration"]):
+                fresh_passes = [r for r in passes if fr.fresh(r)]
+                extra_findings = _review.template_review_findings(root, update, fresh_passes, tip=tip)
+                template_findings += [f"{finding} ({bounds})" for finding in extra_findings
+                                      if finding not in template_findings]
             template_blocked = bool(template_findings)
             c["reasons"].extend(template_findings)
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
@@ -748,31 +972,53 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None) 
         report_blocked = bool(hold)
         if report_blocked:
             c["reasons"].append(_hold_reason(hold))
-        process_unreviewed = bool(touches_process) and not _covers(root, passes, own_ids, 2, tip, branch_passes, base_sha)
-        if process_unreviewed:
+        stacked_blocked = False
+        process_unreviewed = bool(touches_process) and not _covers(
+            root, passes, own_ids, 2, tip, branch_passes, base_sha, **strict)
+        review_bounds = f" ({bounds})" if report_route else ""
+        if isinstance(fr, str):
+            c["reasons"].append(fr)
+        elif process_unreviewed:
             more = f" and {len(touches_process) - 1} more" if len(touches_process) > 1 else ""
             c["reasons"].append(f"changes the gates' code ({touches_process[0]}{more}) without a REVIEW pass "
                                 f"at tier 2 or higher for its own work (work= one of {', '.join(sorted(own_ids))}) "
-                                f"— gate code needs it whatever the plan's tier")
+                                f"— gate code needs it whatever the plan's tier{review_bounds}")
         elif spec_uncleared:
             rel, ids = spec_uncleared[0]
             more = f" (and {len(spec_uncleared) - 1} more spec plan(s))" if len(spec_uncleared) > 1 else ""
             c["reasons"].append(f"{rel}{more}: Tier 2+ spec plan without a clearing REVIEW pass of its own "
                                 f"covering the branch head (work= one of {', '.join(sorted(ids))}) — "
-                                f"another plan's review does not clear it (review it, then attest)")
+                                f"another plan's review does not clear it (review it, then attest){review_bounds}")
         elif archived and cleared_all:
             needs_review = [p for p in c["plans"] if p["tier"] is not None and p["tier"] >= 2 and not p["waived"]]
             c["by"] = ("archived plan + verified template render"
                        if any(p.get("verified_template") for p in c["plans"])
                        else "archived plan + REVIEW pass" if needs_review
                        else "archived plan (Tier 0-1 or waived: no review required)")
-        elif rep and rep["state"] == "review-pass":
+        elif isinstance(fr, Freshness):
             if archived and not cleared_all:
                 c["reasons"].append("archived Tier 2+ plan without a REVIEW pass covering the branch head "
                                     "— the report is not the record")
+            elif (_covers(root, passes, own_ids, 0, tip, branch_passes, base_sha, fresh=fr.fresh)
+                  and any(r["work"] in own_ids for r in passes)):
+                if blocks := _standing_blocks(root, base_sha, tip, fr):
+                    finding = blocks[0][:300]
+                    if bounds not in finding:
+                        finding += review_bounds
+                    c["reasons"].append(REPORT_STANDING_BLOCK.format(finding=finding))
+                else:
+                    c["by"] = f"worker report review-pass ({rep['minutes_ago']} min ago) + REVIEW pass covering the head"
             elif (_covers(root, passes, own_ids, 0, tip, branch_passes, base_sha)
                   and any(r["work"] in own_ids for r in passes)):
-                c["by"] = f"worker report review-pass ({rep['minutes_ago']} min ago) + REVIEW pass covering the head"
+                own = [r for r in passes if r["work"] in own_ids]
+                if all(fr.plan_review(r) for r in own):
+                    reason = REPORT_PLAN_REVIEW
+                elif fr.unknown_heads:
+                    heads = ", ".join(sorted(head[:12] for head in fr.unknown_heads))
+                    reason = REPORT_HEAD_UNKNOWN.format(heads=heads)
+                else:
+                    reason = REPORT_STALE_PASS
+                c["reasons"].append(reason + review_bounds)
             else:
                 c["reasons"].append("report review-pass, but no REVIEW pass for its own work covers the branch "
                                     "head — code after the reviewed head, or no attestation")
@@ -791,7 +1037,20 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None) 
         # the gates read reviewed content as git's merge of the reviewed works
         # (v2.55) — downstream three reviewed branches waited a train for a
         # shared test, contract doc or registry file
-        if c["by"] and not open_q and not branch_unreadable and not template_blocked and not report_blocked:
+        can_board = c["by"] and not open_q and not branch_unreadable and not template_blocked and not report_blocked
+        if can_board and holds.keys() - never_held_parent - {b}:
+            carried = _carried_holds(root, base_sha, tip, b, holds,
+                                     lambda h: {snap.seen.get(h), snap.origin.get(h)} - {None},
+                                     never_held_parent)
+            if carried is None:
+                c["reasons"].append(HELD_RANGE_UNREAD.format(branch=b, bounds=bounds))
+                stacked_blocked = True
+            elif carried:
+                held_branch, head = carried[0]
+                c["reasons"].append(HELD_PARENT.format(branch=held_branch, head=head[:12], bounds=bounds,
+                                                       reason=_hold_reason(holds[held_branch])))
+                stacked_blocked = True
+        if can_board and not stacked_blocked:
             c["eligible"] = True
         out.append(c)
     lap("main_loop")
@@ -837,7 +1096,8 @@ def _journal_passes_tree(root: Path, ref: str) -> list[dict]:
 
 
 def _covers(root: Path, passes: list[dict], ids: set[str], tier: int, tip: str,
-            own: list[dict] | None = None, base: str | None = None) -> bool:
+            own: list[dict] | None = None, base: str | None = None, *,
+            fresh: Callable[[dict], bool] | None = None) -> bool:
     """Does a clearing REVIEW pass cover the branch as it stands NOW? A pass
     whose reviewed content the branch no longer is — code nobody reviewed
     came after it, or a merge changed it — clears the plan but not these commits —
@@ -848,17 +1108,37 @@ def _covers(root: Path, passes: list[dict], ids: set[str], tier: int, tip: str,
     one, and only from the branch's OWN journal (`own`): a headless pass on
     main was written for earlier work and cannot vouch for new commits
     (downstream refutation). The own-family rule is read at `base` — boarding's
-    base SHA (#391) — else at the checkout's integration ref."""
+    base SHA (#391) — else at the checkout's integration ref. The report
+    route also requires coverage using only fresh code passes."""
+    if fresh is not None and not _covers(root, passes, ids, tier, tip, own, base):
+        return False
     req = min(tier, 3)
     deciding = _review.clearing_passes(root, passes, tier, base)  # the gate's answer which passes count (#241)
     clearing = [r for r in deciding if r["work"] in ids and int(r["tier"]) >= req]
     with_head = [r for r in clearing if r.get("head")]
+    if fresh is not None:
+        with_head = [r for r in with_head if fresh(r)]
     if not with_head:
         if any(r.get("head") for r in passes if r["work"] in ids):
             return False
         own_ids = {id(r) for r in (own or [])}
-        return any(id(r) in own_ids for r in clearing)
+        return any(id(r) in own_ids and (fresh is None or fresh(r)) for r in clearing)
+    if fresh is not None:
+        deciding = [r for r in deciding if fresh(r)]
     reviewed = _review._reviewed_heads(deciding, tier, _review._known_work(root, ref=tip))
+    if fresh is not None and not reviewed:
+        # For a single-parent attestation commit, every possible integration
+        # fork is at or below the reviewed parent. With no supporting heads the
+        # expected tree is that parent's tree, regardless of the integration ref.
+        try:
+            parent = _out(root, "rev-list", "--parents", "-n", "1", tip).split()
+        except (OSError, subprocess.TimeoutExpired):
+            parent = []  # the general coverage check can still establish the answer
+        if len(parent) == 2:
+            for record in with_head:
+                head = record["head"]
+                if parent == [tip, head] and _review._unreviewed_at(root, head, "", tip, None, ()) == set():
+                    return True
     for r in with_head:
         late = _review._unreviewed_paths(root, r["head"], tip, reviewed, r.get("base") or "",
                                          r.get("patch") or "")

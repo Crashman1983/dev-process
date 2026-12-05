@@ -3,6 +3,7 @@
 uv run python tools/bench_train_plan.py --branches 600 --runs 3
 uv run python tools/bench_train_plan.py --branches 600 --source <dir with copier.yml + template/>
 uv run python tools/bench_train_plan.py --branches 120 --stale-ahead 200
+uv run python tools/bench_train_plan.py --branches 120 --report-arm 30
 
 Renders the template (default: this repo's working tree), then builds a
 project history like a busy downstream clone: `--plans` main commits, each
@@ -12,6 +13,7 @@ archived plan and a REVIEW pass, the rest merged; dispatch records for the
 ahead branches and for stale merged ones; and a bare origin carrying main.
 `--stale-ahead N` adds N branches ahead of main that cannot board (#426): own
 commits with an active plan, no archived plan, no report.
+`--report-arm N` adds N reviewed branches with reports and one held branch.
 Prints JSON: the seconds of each `plan --json` run, their median, the
 seconds of each section of `candidates()` (its profile line, median over the
 runs), and how many candidates the plan saw and found eligible. The time is
@@ -61,11 +63,12 @@ def _blob(data: str) -> str:
 
 
 class Builder:
-    def __init__(self, root: Path, *, branches: int, plans: int, stale: int = 0):
+    def __init__(self, root: Path, *, branches: int, plans: int, stale: int = 0, report_arm: int = 0):
         self.root = root
         self.ahead = max(1, round(branches / 12))
         self.merged = branches - self.ahead
         self.stale = stale
+        self.report_arm = report_arm
         self.plans = plans
         self.archived = round(plans * 230 / 250)
         self.t0 = int(time.time()) - 200 * 86400
@@ -95,6 +98,8 @@ class Builder:
         self._merged_branches(chain)
         self._ahead_branches(chain)
         self._stale_branches(chain)
+        if self.report_arm:
+            self._report_branches(chain)
         self._dispatch_records()
         origin = self.root.parent / "origin.git"
         subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True, env=ENV)
@@ -103,6 +108,61 @@ class Builder:
         self.git("fetch", "-q", "origin")
         self.git("checkout", "-q", "-f", "main")
         self.git("reset", "-q", "--hard", "main")
+        for branch in self._report_names():
+            self._report(branch, "review-pass")
+        if self.report_arm:
+            self._report("held-1", "blocked", "--note", "benchmark hold")
+
+    def _report_names(self) -> list[str]:
+        return [f"rep-{n}" for n in range(1, self.report_arm + 1)]
+
+    def _report(self, branch: str, state: str, *args: str) -> None:
+        result = subprocess.run([sys.executable, "scripts/process/report.py", state, "--worker", branch, *args],
+                                cwd=self.root, env=ENV, capture_output=True, text=True)
+        if result.returncode:
+            raise SystemExit(f"report.py {state} --worker {branch}: {result.stderr}")
+
+    def _report_branches(self, chain: list[str]) -> None:
+        """Report candidates and a held branch fork independently from the main tip."""
+        base = chain[-1]
+        now = int(time.time())
+        stream = []
+        for mark, branch in enumerate([*self._report_names(), "held-1"], start=1):
+            name = branch.replace("-", "_")
+            stream.append(f"commit refs/heads/{branch}\nmark :{mark}\ncommitter t <t@t> {now} +0000\n"
+                          + _blob(f"feat: {branch}") + f"from {base}\n"
+                          + f"M 100644 inline src/{name}.py\n" + _blob(f"VALUE = {mark}\n") + "\n")
+        heads = self.fast_import(stream, self.root.parent / "marks_report")
+        attest = []
+        for mark, branch in enumerate(self._report_names(), start=1):
+            head = heads[mark]
+            fields = f" verdict=pass round=1 base={base} head={head}\n"
+            lines = REVIEW.format(work=branch) + fields
+            if mark == 1:  # exercise the lazy plan lookup for the plan named 1-feat-1 on main
+                lines += REVIEW.format(work="1-feat-1-plan") + fields
+            attest.append(f"commit refs/heads/{branch}\ncommitter t <t@t> {now} +0000\n"
+                          + _blob(f"docs: attest {branch}") + f"from {head}\n"
+                          + f"M 100644 inline .process-work/journal/{self.day(300)}-{branch}.md\n"
+                          + _blob(lines) + "\n")
+        self.fast_import(attest)
+
+    def check_report_arm(self, result: dict) -> None:
+        rows = {row["branch"]: row for row in result["candidates"]}
+        boarded = {branch for branch, row in rows.items()
+                   if row["eligible"] and (row["by"] or "").startswith("worker report review-pass")}
+        expected = set(self._report_names())
+        if boarded != expected:
+            print(f"report-arm fixture: expected {sorted(expected)}, boarded {sorted(boarded)}", file=sys.stderr)
+            for branch in sorted(expected - boarded):
+                print(rows.get(branch, branch), file=sys.stderr)
+            raise SystemExit(2)
+        head = self.git("rev-parse", "--verify", "refs/heads/held-1")
+        held = rows.get("held-1")
+        if (not held or held["eligible"] or held["sha"] != head
+                or not any("latest report `blocked`" in reason and "benchmark hold" in reason
+                           for reason in held["reasons"])):
+            print(f"report-arm fixture: held-1 at {head} did not retain its hold: {held}", file=sys.stderr)
+            raise SystemExit(2)
 
     def _main_history(self) -> list[str]:
         """One commit per plan (code + plan), then one commit with a journal shard
@@ -218,16 +278,18 @@ def _profile(stderr: str) -> dict:
     return {}
 
 
-def time_plan(project: Path, runs: int) -> tuple[list[float], dict, list[dict]]:
+def time_plan(builder: Builder, runs: int) -> tuple[list[float], dict, list[dict]]:
     seconds, result, profiles = [], {}, []
-    for _ in range(runs):
+    for run in range(runs):
         start = time.perf_counter()
-        r = subprocess.run([sys.executable, "scripts/process/train.py", "plan", "--json"], cwd=project,
+        r = subprocess.run([sys.executable, "scripts/process/train.py", "plan", "--json"], cwd=builder.root,
                            capture_output=True, text=True, env={**ENV, PROFILE_ENV: "1"})
         seconds.append(round(time.perf_counter() - start, 2))
         if r.returncode:
             raise SystemExit(f"train.py plan failed ({r.returncode}):\n{r.stdout}{r.stderr}")
         result = json.loads(r.stdout)
+        if run == 0 and builder.report_arm:
+            builder.check_report_arm(result)
         profiles.append(_profile(r.stderr))
     return seconds, result, profiles
 
@@ -246,24 +308,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stale-ahead", type=int, default=0,
                         help="branches ahead of main that cannot board: an active plan, no archived plan, "
                              "no report (default 0)")
+    parser.add_argument("--report-arm", type=int, default=0,
+                        help="reviewed branches with reports, plus one hold when positive (default 0)")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--source", type=Path, default=ROOT, help="a directory with copier.yml and template/")
     parser.add_argument("--workdir", type=Path, help="build here and keep it (default: a temporary directory)")
     args = parser.parse_args(argv)
-    if args.branches < 2 or args.plans < 1 or args.runs < 1 or args.stale_ahead < 0:
-        parser.error("--branches must be at least 2, --plans and --runs positive, --stale-ahead not negative")
+    if args.branches < 2 or args.plans < 1 or args.runs < 1 or min(args.stale_ahead, args.report_arm) < 0:
+        parser.error("--branches must be at least 2, --plans and --runs positive, "
+                     "--stale-ahead and --report-arm non-negative")
     if args.workdir and args.workdir.exists() and any(args.workdir.iterdir()):
         parser.error(f"--workdir {args.workdir} is not empty: a kept build is not rebuilt; name a new directory")
     with tempfile.TemporaryDirectory() as temp:
         work = args.workdir or Path(temp)
         work.mkdir(parents=True, exist_ok=True)
         project = render(args.source.resolve(), work)
-        builder = Builder(project, branches=args.branches, plans=args.plans, stale=args.stale_ahead)
+        builder = Builder(project, branches=args.branches, plans=args.plans, stale=args.stale_ahead,
+                          report_arm=args.report_arm)
         builder.build()
-        seconds, result, profiles = time_plan(project, args.runs)
+        seconds, result, profiles = time_plan(builder, args.runs)
     cands = result.get("candidates") or []
     print(json.dumps({"branches": args.branches, "ahead": builder.ahead, "merged": builder.merged,
-                      "stale_ahead": args.stale_ahead, "plans": args.plans, "seconds": seconds,
+                      "stale_ahead": args.stale_ahead, "report_arm": args.report_arm,
+                      "plans": args.plans, "seconds": seconds,
                       "median_seconds": statistics.median(seconds), "sections": _median_sections(profiles),
                       "candidates": len(cands), "eligible": sum(1 for c in cands if c.get("eligible"))},
                      indent=2))

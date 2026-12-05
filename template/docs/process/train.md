@@ -88,7 +88,12 @@ A local branch boards when it is ahead of the integration branch and
   step) whose Tier 2+ plan is **cleared by a REVIEW pass** on the branch's
   journal, or is waived; a worker report `review-pass`/`done`
   (`report.py`) is accepted as the pointer when no archived plan exists,
-  never as a substitute for a missing pass. Only the branch's **own** plan
+  never as a substitute for a missing pass. The report needs a code review
+  whose pass is new on the branch and whose reviewed head is outside the
+  boarding base. A plan review (`work=<X>-plan` for plan `X`) clears no code.
+  The train also checks for a standing `verdict=block` on any work in the
+  boarding range, using the push gate's rules for which work the range carries.
+  Only the branch's **own** plan
   counts: one whose issue number or slug the branch name carries, or one
   the base did not have. Archiving another work's cleared plan is
   housekeeping — it clears nothing (a template-update branch once boarded
@@ -122,7 +127,9 @@ A local branch boards when it is ahead of the integration branch and
   (downstream, a branch the steward had held boarded on its records,
   #326). The train fetches the published reports first, best effort: a
   host it cannot reach, or a clone without origin, leaves a note and
-  boards on the reports this clone has;
+  boards on the reports this clone has. A branch whose range contains the
+  head of a held branch (local or on origin) is held too because merging it
+  would bring in the held branch's commits;
 
 **What boarding read stays what the train merges (#391, #335).**
 - **One snapshot.** Before it, the train fetches every branch of origin into
