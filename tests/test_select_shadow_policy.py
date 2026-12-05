@@ -1,6 +1,7 @@
 """Placement cases for the detached shadow policy (#378)."""
 import importlib
 import json
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -740,14 +741,14 @@ def test_an_inert_doc_a_test_names_makes_the_test_run(repo, tmp_path):
     (0, b"abc:tests/x.py", "cannot parse git grep"),
 ])
 def test_grep_preserves_no_hits_errors_and_invalid_output(repo, tmp_path, monkeypatch, code, output, reason):
-    real = subprocess.run
+    real = subprocess.Popen
 
     def fake(args, *pos, **kw):
         if args[0] == "git" and "grep" in args:
-            return subprocess.CompletedProcess(args, code, stdout=output, stderr=b"")
+            args = [sys.executable, "-c", f"import sys; sys.stdout.buffer.write({output!r}); sys.exit({code})"]
         return real(args, *pos, **kw)
 
-    monkeypatch.setattr(ts.subprocess, "run", fake)
+    monkeypatch.setattr(ts.subprocess, "Popen", fake)
     selection = _pick(repo, tmp_path, "app/pay/x.py")
     if reason is None:
         assert selection["app"] == ["tests/app/pay"]
@@ -757,7 +758,7 @@ def test_grep_preserves_no_hits_errors_and_invalid_output(repo, tmp_path, monkey
 
 def test_keys_are_searched_in_chunks(repo, tmp_path, monkeypatch):
     _commit_files(repo, {"tests/app/core/test_core.py": "import app.pay.m7"})
-    real = subprocess.run
+    real = subprocess.Popen
     sizes = []
 
     def spy(args, *pos, **kw):
@@ -765,10 +766,42 @@ def test_keys_are_searched_in_chunks(repo, tmp_path, monkeypatch):
             sizes.append(args.count("-e"))
         return real(args, *pos, **kw)
 
-    monkeypatch.setattr(ts.subprocess, "run", spy)
+    monkeypatch.setattr(ts.subprocess, "Popen", spy)
     selection = _pick(repo, tmp_path, *(f"app/pay/m{i}.py" for i in range(120)))
     assert selection["app"] == ["tests/app/core/test_core.py", "tests/app/pay"]
     assert sorted(sizes) == [20, 50, 50]
+
+
+@pytest.mark.parametrize("limit", [80, 160])
+def test_mention_search_stops_at_one_byte_cap_across_chunks(repo, monkeypatch, limit):
+    _commit_files(repo, {"data.txt": "alpha " + "x" * 70 + "\nbeta " + "y" * 70 + "\n"})
+    commit = _git(repo, "rev-parse", "HEAD")
+    monkeypatch.setattr(ts, "MENTION_CHUNK", 1)
+    monkeypatch.setattr(ts, "MENTION_OUTPUT_BYTES", limit, raising=False)
+    if limit == 160:
+        assert ts._grep_words(repo, commit, {"alpha"})
+        assert ts._grep_words(repo, commit, {"beta"})
+    with pytest.raises(ts.Unjudgeable, match="mention search too large"):
+        ts._grep_words(repo, commit, {"alpha", "beta"})
+
+
+def test_oversized_grep_is_killed_before_it_can_finish(repo, monkeypatch):
+    original = subprocess.Popen
+    children = []
+
+    def popen(args, *pos, **kwargs):
+        if args[0] == "git" and "grep" in args:
+            args = [sys.executable, "-c", "import time; print('x' * 1024, flush=True); time.sleep(1)"]
+            child = original(args, *pos, **kwargs)
+            children.append(child)
+            return child
+        return original(args, *pos, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(ts, "MENTION_OUTPUT_BYTES", 256, raising=False)
+    with pytest.raises(ts.Unjudgeable, match="mention search too large"):
+        ts._grep_words(repo, "abc", {"alpha"})
+    assert [child.returncode for child in children] == [-signal.SIGKILL]
 
 
 def test_grep_output_ignores_color_and_column_settings(repo, tmp_path):

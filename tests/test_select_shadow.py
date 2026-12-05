@@ -220,21 +220,39 @@ def _store_rows(root):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
+def test_report_ignores_a_replaced_or_nonregular_marker_mtime(repo, monkeypatch, capsys):
+    _job(repo)
+    folder = repo / ".git/process-train"
+    state = folder / ts.SHADOW_STATE / "job"
+    state.parent.mkdir()
+    old = repo / "old"
+    old.touch()
+    os.utime(old, (0, 0))
+    state.symlink_to(old)
+    monkeypatch.chdir(repo)
+    # Simulate a swap after the reader verified and closed the original marker.
+    monkeypatch.setattr(ts, "_shadow_state", lambda *_: "started")
+    assert ts.shadow_report(["--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["pending"] == 1 and result["unfinished"] == 0
+
+
 def _compute(root):
     return getattr(ts, "shadow_compute", lambda _: 2)(root)
 
 
-def test_an_exception_in_one_job_is_an_error_row(repo, monkeypatch):
+@pytest.mark.parametrize(("exc", "why"), [(RuntimeError("job failed"), "job failed"), (MemoryError(), "MemoryError")])
+def test_an_exception_in_one_job_is_an_error_row(repo, monkeypatch, exc, why):
     _job(repo, "a", suite_ran=True, commit="bad", base="base", cfg={})
     _job(repo, "b")
 
     def fail(*args, **kwargs):
-        raise RuntimeError("job failed")
+        raise exc
 
     monkeypatch.setattr(ts, "shadow_selection", fail)
     ts._shadow_work(repo, repo / ".git/process-train")
     rows = {r["id"]: r for r in _store_rows(repo)}
-    assert rows.get("a", {}).get("why") == "job failed"
+    assert rows.get("a", {}).get("why") == why
     assert rows["b"]["selection"] == "skipped"
 
 
@@ -249,6 +267,43 @@ def test_a_short_write_is_a_failure(repo, monkeypatch):
     ts._shadow_work(repo, repo / ".git/process-train")
     assert (repo / ".git/process-train/shadow-state/job").exists()
     assert _store_rows(repo) == []
+
+
+def test_worker_records_an_invalid_job_stem_and_continues(repo):
+    _job(repo, "..")
+    _job(repo, "valid")
+    folder = repo / ".git/process-train"
+    assert ts._shadow_work(repo, folder) == 0
+    rows = {r["id"]: r for r in _store_rows(repo)}
+    assert rows[".."]["kind"] == "error" and "invalid job stem" in rows[".."]["why"]
+    assert rows["valid"]["kind"] == "result"
+
+
+def test_age_trim_does_not_use_invalid_stems_as_marker_paths(repo):
+    _job(repo, "..", t=_time(-91 * 86400))
+    _job(repo, "valid")
+    folder = repo / ".git/process-train"
+    (folder / ts.SHADOW_STATE).mkdir()
+    assert ts._shadow_work(repo, folder) == 0
+    assert (folder / ts.SHADOW_STATE).is_dir()
+    assert not (folder / ts.SHADOW_JOBS / "...json").exists()
+    row, = _store_rows(repo)
+    assert (row["id"], row["kind"]) == ("valid", "result")
+
+
+def test_worker_refuses_to_write_through_a_marker_symlink(repo, tmp_path):
+    _job(repo, "unsafe")
+    _job(repo, "valid")
+    folder = repo / ".git/process-train"
+    state = folder / ts.SHADOW_STATE
+    state.mkdir()
+    outside = tmp_path / "outside"
+    outside.write_text("sentinel")
+    (state / "unsafe").symlink_to(outside)
+    assert ts._shadow_work(repo, folder) == 0
+    assert outside.read_text() == "sentinel"
+    rows = {r["id"]: r for r in _store_rows(repo)}
+    assert rows["unsafe"]["kind"] == "error" and rows["valid"]["kind"] == "result"
 
 
 def test_the_age_trim_keeps_the_boundary(repo):
@@ -316,6 +371,32 @@ def test_store_byte_cap_drops_oldest_lines_first(tmp_path, monkeypatch):
     assert store.read_bytes() == newer + corrupt
 
 
+@pytest.mark.parametrize("with_marker", [False, True])
+def test_byte_cap_retires_evicted_jobs_without_recomputation(repo, monkeypatch, with_marker):
+    folder = repo / ".git/process-train"
+    jobs = [_job(repo, f"job{i}") for i in range(3)]
+    calls = []
+    evicted_marker = folder / ts.SHADOW_STATE / "job0"
+
+    def observe(root, job, row):
+        calls.append(job["id"])
+        if with_marker and job["id"] == "job2":
+            evicted_marker.write_text("started")
+        return {**row, "selection": "skipped"}
+
+    sample = {"v": 1, "kind": "result", "id": jobs[0]["id"], "t": jobs[0]["t"],
+              "red_path": None, "selection": "skipped"}
+    monkeypatch.setattr(ts, "SHADOW_STORE_BYTES", 2 * len(ts._shadow_encode(sample)))
+    monkeypatch.setattr(ts, "_shadow_observe", observe)
+    ts._shadow_work(repo, folder)
+    assert [r["id"] for r in _store_rows(repo)] == ["job1", "job2"]
+    ts._shadow_work(repo, folder)
+    assert [r["id"] for r in _store_rows(repo)] == ["job1", "job2"]
+    assert calls == ["job0", "job1", "job2"]
+    assert not (folder / ts.SHADOW_JOBS / "job0.json").exists()
+    assert not evicted_marker.exists()
+
+
 def test_a_dangling_job_symlink_does_not_stop_the_worker(repo):
     _job(repo)
     link = repo / ".git/process-train/shadow-jobs/dangling.json"
@@ -366,6 +447,18 @@ def test_mention_widen_runs_in_the_worker(repo, tmp_path):
     assert row["stacks"]["app"]["value"] == "targets"
 
 
+def test_oversized_mention_search_is_a_visible_off_row(repo, tmp_path, monkeypatch):
+    _commit_files(repo, {"tests/app/core/test_core.py": "x = " + repr("y" * 300) + "\n"})
+    _narrowed_job(repo, tmp_path)
+    monkeypatch.setattr(ts, "MENTION_OUTPUT_BYTES", 256, raising=False)
+    folder = repo / ".git/process-train"
+    assert ts._shadow_work(repo, folder) == 0
+    row, = _store_rows(repo)
+    assert (row["kind"], row["selection"], row["off_reason"]) == (
+        "result", "off", "mention search too large",
+    )
+
+
 def test_the_worker_runs_git_reads_only(repo, tmp_path):
     wt = _narrowed_job(repo, tmp_path)
     files = [repo / ".git/index", Path(_git(wt, "rev-parse", "--absolute-git-dir")) / "index"]
@@ -405,6 +498,66 @@ def _boot(repo, *, run=RUN, cap=2, prelude="", launch=None, floor="0"):
 def _assert_boot_exit(process):
     out, err = process.communicate(timeout=5)
     assert process.returncode == 0, (out, err)
+
+
+@pytest.mark.parametrize("failure", ["wait", "lstat"])
+def test_boot_cleans_its_code_after_cleanup_errors(repo, failure):
+    _commit_files(repo, {"scripts/process/test_select.py": "import time; time.sleep(20)"})
+    code = repo / ".git/process-train/shadow-code"
+    code.mkdir(parents=True)
+    if failure == "wait":
+        prelude = (
+            "import subprocess\n"
+            "_wait = subprocess.Popen.wait\n"
+            "def wait(self, timeout=None):\n"
+            "    if 'shadow-compute' in self.args and timeout is not None:\n"
+            "        if timeout == 2:\n"
+            "            raise OSError('injected worker wait failure')\n"
+            "        raise subprocess.TimeoutExpired(self.args, timeout)\n"
+            "    return _wait(self, timeout=timeout)\n"
+            "subprocess.Popen.wait = wait\n"
+        )
+    else:
+        _commit_files(repo, {"scripts/process/test_select.py": "pass"})
+        (code / f"{RUN}-stale").mkdir()
+        prelude = (
+            "from pathlib import Path\n"
+            "_iterdir, _lstat = Path.iterdir, Path.lstat\n"
+            "Path.iterdir = lambda self: iter(sorted(_iterdir(self), key=lambda p: not p.name.endswith('-stale')))\n"
+            "def lstat(self):\n"
+            "    if self.name.endswith('-stale'):\n"
+            "        raise OSError('injected stale entry failure')\n"
+            "    return _lstat(self)\n"
+            "Path.lstat = lstat\n"
+        )
+    _assert_boot_exit(_boot(repo, prelude=prelude))
+    assert all(p.name == f"{RUN}-stale" for p in code.iterdir())
+
+
+def test_compute_child_sets_an_inherited_address_space_limit(repo):
+    folder = repo / ".git/process-train"
+    folder.mkdir()
+    source = f"""
+import os, resource, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, {str(Path(ts.__file__).parent)!r})
+import test_select as ts
+def observe(root, folder):
+    print(resource.getrlimit(resource.RLIMIT_AS), flush=True)
+    subprocess.run([sys.executable, "-c", "import resource; print(resource.getrlimit(resource.RLIMIT_AS))"],
+                   check=True)
+    return 0
+ts._shadow_work = observe
+raise SystemExit(ts._shadow_leased(Path(sys.argv[1]), int(sys.argv[2])))
+"""
+    with (folder / ts.SHADOW_LEASE).open("w+b") as lease:
+        child = subprocess.run(
+            [sys.executable, "-I", "-c", source, str(repo), str(lease.fileno())],
+            env={**os.environ, "_PROCESS_SHADOW_DEADLINE": str(time.monotonic() + 5)},
+            pass_fds=(lease.fileno(),), start_new_session=True, capture_output=True, text=True, timeout=6,
+        )
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.splitlines() == [str((1 << 30, 1 << 30))] * 2
 
 
 @pytest.mark.parametrize("stage", ["archive", "child-start", "grandchild"])

@@ -2836,9 +2836,10 @@ def clean_code(code_root, dest):
     for path in code_root.iterdir():
         if not re.fullmatch(RUN + r"-[a-z0-9_]+", path.name):
             continue
-        info = path.lstat()
-        if stat.S_ISDIR(info.st_mode) and (path == dest or info.st_mtime < time.time() - 86400):
-            shutil.rmtree(path)
+        with contextlib.suppress(OSError):
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode) and (path == dest or info.st_mtime < time.time() - 86400):
+                shutil.rmtree(path)
 
 
 def read_marker(path):
@@ -2928,7 +2929,8 @@ def boot():
             if CHILD is not None:
                 if CHILD.returncode is None:
                     stop_child()
-                    CHILD.wait(timeout=max(0, deadline - time.monotonic()))
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        CHILD.wait(timeout=max(0, deadline - time.monotonic()))
                 CHILD = None
             clean_code(code_root, dest)
 

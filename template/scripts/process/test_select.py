@@ -869,6 +869,7 @@ def _train_triggers(cfg: dict, settings: dict, changed: set[str], nonquiet: set[
 
 MENTION_CAP = 200
 MENTION_CHUNK = 50
+MENTION_OUTPUT_BYTES = 32 << 20
 INDEX_STEMS = frozenset({"__init__", "index", "main", "mod", "__main__"})
 IMPORT_SUFFIXES = frozenset({".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"})
 CODE_SUFFIXES = IMPORT_SUFFIXES | {
@@ -938,8 +939,35 @@ def _mention_keys(path: str) -> set[str]:
     return {key for key in names if key}
 
 
+def _grep_output(argv: list[str], cwd: Path, deadline: float, limit: int) -> tuple[int, bytearray]:
+    import selectors  # noqa: PLC0415
+
+    output = bytearray()
+    with subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          env={**git_environment(), "LC_ALL": "C"}) as proc:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise Unjudgeable("git grep exceeded the mention search time limit")
+                    block = os.read(proc.stdout.fileno(), min(64 << 10, limit - len(output) + 1))
+                    if not block:
+                        break
+                    if len(output) + len(block) > limit:
+                        raise Unjudgeable("mention search too large")
+                    output.extend(block)
+            return proc.wait(timeout=max(0, deadline - time.monotonic())), output
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
 def _grep_words(wt: Path, commit: str, keys: set[str]) -> dict[str, set[str]]:
     """Read Git's tree search output, keeping no matches distinct from an error."""
+    import io  # noqa: PLC0415
+
     args = [
         "git", "-c", "grep.threads=1", "-c", "core.quotePath=false", "-c", "color.grep=never", "-c", "color.ui=never",
         "-c", "grep.column=false", "-c", "grep.lineNumber=true", "-c", "grep.fullName=true",
@@ -950,26 +978,24 @@ def _grep_words(wt: Path, commit: str, keys: set[str]) -> dict[str, set[str]]:
     words = sorted(keys)
     prefix = commit.encode("ascii") + b":"
     hits: dict[str, set[str]] = {}
+    limit = MENTION_OUTPUT_BYTES
     for start in range(0, len(words), MENTION_CHUNK):
         patterns = [arg for word in words[start:start + MENTION_CHUNK] for arg in ("-e", word)]
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if time.monotonic() >= deadline:
             raise Unjudgeable("git grep exceeded the mention search time limit")
         try:
-            proc = subprocess.run(
-                [*args, *patterns, commit, "--"], cwd=wt, capture_output=True,
-                env={**git_environment(), "LC_ALL": "C"}, timeout=remaining, check=False,
-            )
+            status, output = _grep_output([*args, *patterns, commit, "--"], wt, deadline, limit)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise Unjudgeable(f"git grep failed: {exc}") from exc
-        if proc.returncode == 1:
+        limit -= len(output)
+        if status == 1:
             continue
-        if proc.returncode != 0:
-            raise Unjudgeable(f"git grep exited {proc.returncode}")
-        if not proc.stdout.endswith(b"\n"):
+        if status != 0:
+            raise Unjudgeable(f"git grep exited {status}")
+        if not output.endswith(b"\n"):
             raise Unjudgeable("cannot parse git grep output")
-        for record in proc.stdout[:-1].split(b"\n"):
-            fields = record.split(b"\0", 2)
+        for record in io.BytesIO(output):
+            fields = record[:-1].split(b"\0", 2)
             if len(fields) != 3 or not fields[0].startswith(prefix) or not fields[1].isdigit():
                 raise Unjudgeable("cannot parse git grep output")
             path = os.fsdecode(fields[0][len(prefix):])
@@ -1447,6 +1473,7 @@ def shadow_selection(root: Path, commit: str, base: str, cfg: dict,
 
 
 SHADOW_WORKER_CAP_S = 120
+SHADOW_WORKER_AS_BYTES = 1 << 30
 SHADOW_KEEP_DAYS = 90
 SHADOW_CODE_DAYS = 1
 SHADOW_STORE_BYTES = 16 << 20
@@ -1454,6 +1481,7 @@ SHADOW_STORE = "select-shadow.jsonl"
 SHADOW_JOBS = "shadow-jobs"
 SHADOW_STATE = "shadow-state"
 SHADOW_LEASE = "shadow-worker.lock"
+SHADOW_JOB_STEM = re.compile(r"[A-Za-z0-9_-]+")
 SHADOW_MISSES = ("confirmed", "flake", "load", "unconfirmed")
 
 
@@ -1622,6 +1650,15 @@ def _shadow_state(folder: Path, ident: str) -> str:
         return ""
 
 
+def _shadow_write_state(path: Path, value: str) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular shadow marker")
+        os.ftruncate(fd, 0)
+        stream.write(value.encode("ascii"))
+
+
 def _shadow_result_row(row) -> bool:
     return (isinstance(row, dict) and isinstance(row.get("id"), str)
             and row.get("kind") in ("result", "error") and _shadow_time(row.get("t")) is not None
@@ -1673,19 +1710,26 @@ def _shadow_trim_rows(path: Path, now: dt.datetime, *, limit: int | None = None)
         limit = SHADOW_STORE_BYTES
     cutoff = now - dt.timedelta(days=SHADOW_KEEP_DAYS)
     lines = _shadow_lines(path, strict=True, with_bytes=True)
-    retained = [raw for raw, row in lines if (_shadow_time((row or {}).get("t")) or cutoff) >= cutoff]
-    total = sum(map(len, retained))
+    retained = [(raw, row) for raw, row in lines if (_shadow_time((row or {}).get("t")) or cutoff) >= cutoff]
+    total = sum(len(raw) for raw, _ in retained)
     if total <= limit and len(retained) == len(lines):
         return
     keep = 0
     while total > limit and keep < len(retained):
-        total -= len(retained[keep])
+        total -= len(retained[keep][0])
         keep += 1
     temp = path.with_suffix(".tmp")
     temp.unlink(missing_ok=True)
     try:
         with temp.open("xb") as stream:
-            stream.writelines(retained[keep:])
+            stream.writelines(raw for raw, _ in retained[keep:])
+        # Retire jobs before publishing the byte eviction so an interrupted
+        # rewrite cannot leave an evicted job available for recomputation.
+        for _, row in retained[:keep]:
+            ident = (row or {}).get("id")
+            if isinstance(ident, str) and SHADOW_JOB_STEM.fullmatch(ident):
+                (path.parent / SHADOW_JOBS / f"{ident}.json").unlink(missing_ok=True)
+                (path.parent / SHADOW_STATE / ident).unlink(missing_ok=True)
         os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
@@ -1707,7 +1751,8 @@ def _shadow_trim(folder: Path, now: dt.datetime) -> None:
                     stamp = dt.datetime.fromtimestamp(info.st_mtime, dt.timezone.utc)
                 if stamp < cutoff:
                     path.unlink(missing_ok=True)
-                    (folder / SHADOW_STATE / path.stem).unlink(missing_ok=True)
+                    if SHADOW_JOB_STEM.fullmatch(path.stem):
+                        (folder / SHADOW_STATE / path.stem).unlink(missing_ok=True)
         # A slot is a hard link to its job. Expire stranded temporaries before
         # freeing the corresponding slots, and never free a slot with a live job.
         for temp in (folder / SHADOW_JOBS).glob(".*.json.tmp"):
@@ -1764,39 +1809,45 @@ def _shadow_work(root: Path, folder: Path) -> int:
     _shadow_trim(folder, _shadow_now())
     state_dir = folder / SHADOW_STATE
     state_dir.mkdir(exist_ok=True)
-    active = os.environ.get("_PROCESS_SHADOW_ACTIVE")
+    active_name = os.environ.get("_PROCESS_SHADOW_ACTIVE")
+    active = Path(active_name) if active_name else None
     while path := next((p for p in sorted((folder / SHADOW_JOBS).glob("*.json")) if p.stem not in seen), None):
         ident = path.stem
         seen.add(ident)
-        state = state_dir / ident
-        previous = _shadow_state(folder, ident)
-        if previous.startswith("unfinished:"):
-            continue
-        if previous == "started":
-            state.write_text("unfinished, not retried", encoding="utf-8")
-            continue
-        if previous == "unfinished, not retried":
-            continue
-        # The boot can put its interrupted job back in pending on a load cut.
-        if active:
-            Path(active).write_text(ident, encoding="utf-8")
-        state.write_text("started", encoding="utf-8")
         now = _shadow_now()
         row = {"v": 1, "kind": "result", "id": ident, "t": now.isoformat()}
+        started = None
         try:
+            if not SHADOW_JOB_STEM.fullmatch(ident):
+                raise ValueError("invalid job stem")
+            state = state_dir / ident
+            previous = _shadow_state(folder, ident)
+            if previous.startswith("unfinished:") or previous == "unfinished, not retried":
+                continue
+            if previous == "started":
+                _shadow_write_state(state, "unfinished, not retried")
+                continue
+            # The boot can put its interrupted job back in pending on a load cut.
+            if active is not None:
+                active.write_text(ident, encoding="ascii")
+            _shadow_write_state(state, "started")
+            started = state
             job = _shadow_job(path)
             row.update(t=job["t"], red_path=job.get("red_path"))
             result = _shadow_observe(root, job, row)
         except Exception as exc:
-            result = {**row, "kind": "error", "why": str(exc)[:300]}
+            result = {**row, "kind": "error", "why": (str(exc) or type(exc).__name__)[:300]}
         try:
             _shadow_append(folder, result)
         except OSError:
-            state.write_text("unfinished, not retried", encoding="utf-8")
+            if started is not None:
+                with contextlib.suppress(OSError):
+                    _shadow_write_state(started, "unfinished, not retried")
         else:
-            state.unlink(missing_ok=True)
-        if active:
-            Path(active).unlink(missing_ok=True)
+            if started is not None:
+                started.unlink(missing_ok=True)
+        if active is not None:
+            active.unlink(missing_ok=True)
     _shadow_trim(folder, _shadow_now())
     return 0
 
@@ -1807,6 +1858,7 @@ def _shadow_alarm(_signum, _frame):
 
 def _shadow_leased(root: Path, fd: int) -> int:
     import fcntl  # noqa: PLC0415
+    import resource  # noqa: PLC0415
 
     deadline = float(os.environ["_PROCESS_SHADOW_DEADLINE"])
     remaining = min(SHADOW_WORKER_CAP_S, deadline - time.monotonic())
@@ -1817,6 +1869,10 @@ def _shadow_leased(root: Path, fd: int) -> int:
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
     try:
         with os.fdopen(fd, "r+b") as lease:
+            soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+            limit = min(SHADOW_WORKER_AS_BYTES, hard) if hard != resource.RLIM_INFINITY else SHADOW_WORKER_AS_BYTES
+            soft = min(soft, limit) if soft != resource.RLIM_INFINITY else limit
+            resource.setrlimit(resource.RLIMIT_AS, (soft, limit))
             folder = _shadow_dir(root)
             if not os.path.samestat(os.fstat(lease.fileno()), (folder / SHADOW_LEASE).lstat()):
                 return 0
@@ -1999,7 +2055,9 @@ def shadow_report(argv: list[str]) -> int:
                 job["state"] = _shadow_state(folder, path.stem)
                 if job["state"]:
                     with contextlib.suppress(OSError):
-                        job["state_t"] = dt.datetime.fromtimestamp(status.stat().st_mtime, dt.timezone.utc).isoformat()
+                        info = status.lstat()
+                        if stat.S_ISREG(info.st_mode):
+                            job["state_t"] = dt.datetime.fromtimestamp(info.st_mtime, dt.timezone.utc).isoformat()
                 jobs.append(job)
             except (OSError, ValueError, RecursionError):
                 jobs.append(None)
