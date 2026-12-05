@@ -1,4 +1,5 @@
 """Shadow configuration, comparison and worker evidence (#378)."""
+import builtins
 import pytest
 import datetime as dt
 import errno
@@ -51,6 +52,19 @@ def test_the_live_hook_names_stay_absent():
     assert not hasattr(ts, "record_full_run")
 
 
+def test_shadow_settings_without_a_sibling_import_path(repo, monkeypatch):
+    original = builtins.__import__
+
+    def standalone(name, *args, **kwargs):
+        if name == "process_git":
+            raise ModuleNotFoundError("process_git unavailable")
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", standalone)
+    assert testing_config.shadow_settings_at(repo, None)["select_stacks"] == ["app", "web"]
+    assert "process_git unavailable" in testing_config.shadow_settings_at(repo, "HEAD")["error"]
+
+
 def test_the_live_config_key_stays_unknown():
     assert not hasattr(testing_config, "SELECTION_KEYS")
     with pytest.raises(testing_config.ConfigError, match="train_select"):
@@ -71,6 +85,22 @@ def test_red_ids_under_targets_or_full_stacks_are_held():
                          _red_sources("tests/app/pay/test_pay.py::test_it[x]", "web/tests/a/a.test.ts::fails"))
     assert result.get("held") == 2
     assert result["red"]["n_narrowed"] == 1
+
+
+@pytest.mark.parametrize(("backend_tests", "lint_tests"), [
+    (["backend/tests/test_*.py"], []),
+    (["backend/tests/test_*.py"], ["backend/tests/test_*.py"]),
+    ([], []),
+])
+def test_a_full_overlapping_stack_cannot_hide_a_missed_red_id(backend_tests, lint_tests):
+    cfg = testing_config.parse({"stacks": {
+        "backend": {**APP, "paths": ["backend/**"], "tests": backend_tests},
+        "testlint": {**APP, "paths": ["backend/tests/**"], "tests": lint_tests},
+    }})
+    selected = {"backend": ["backend/tests/test_a.py"], "testlint": "full"}
+    red = _red_sources("backend/tests/test_b.py::test_b")
+    result = ts.shadow_compare(selected, cfg["stacks"], set(), red, "none-survived", False)
+    assert result["missed_n"] == 1
 
 
 @pytest.mark.parametrize(("path", "classification"), [

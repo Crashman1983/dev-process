@@ -718,8 +718,6 @@ def shadow_settings_at(root: Path, ref: str | None) -> dict | None:
     """Read policy from a commit or from the local configuration file."""
     import subprocess  # noqa: PLC0415
 
-    from process_git import git_environment  # noqa: PLC0415
-
     try:
         if ref is None:
             try:
@@ -729,6 +727,8 @@ def shadow_settings_at(root: Path, ref: str | None) -> dict | None:
         else:
             if not isinstance(ref, str) or not ref or ref.startswith("-"):
                 return {"error": f"invalid ref {ref!r}"}
+
+            from process_git import git_environment  # noqa: PLC0415
 
             def git(*args):
                 return subprocess.run(["git", *args], cwd=root, env=git_environment(),

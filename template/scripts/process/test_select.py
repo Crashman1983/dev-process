@@ -1513,13 +1513,18 @@ def shadow_compare(selected, stacks, tracked, red_tests, red_path, ids_cut) -> d
     for node, rootdir in tests:
         path = _shadow_red_path(node, rootdir)
         owners = _train_owner_map(stacks, {path})[path] if path else []
+        test_owners = [s["name"] for s in stacks if path and _is_test(s, path)]
         names = set(owners)
-        if path:
-            names.update(s["name"] for s in stacks if _is_test(s, path))
+        names.update(test_owners)
+        full_owners = test_owners or [
+            s["name"] for s in stacks
+            if path and any(path == p or path_matches(p, path) for p in s["paths"])
+            and not _excluded_by(s, path)
+        ]
         if any(isinstance(selected_stacks.get(name), list) for name in names):
             narrowed += 1
-        if selected is None or (names and (any(selected_stacks.get(name) == "full" for name in names)
-                                           or any(_dir_contains(target, path) for target in targets))):
+        held_by_full = full_owners and all(selected_stacks.get(name) == "full" for name in full_owners)
+        if selected is None or held_by_full or (names and any(_dir_contains(target, path) for target in targets)):
             held += 1
             continue
         if not names:
