@@ -90,9 +90,10 @@ A local branch boards when it is ahead of the integration branch and
   (`report.py`) is accepted as the pointer when no archived plan exists,
   never as a substitute for a missing pass. The report needs a code review
   whose pass is new on the branch and whose reviewed head is outside the
-  boarding base. A plan review (`work=<X>-plan` for plan `X`) clears no code.
-  The train also checks for a standing `verdict=block` on any work in the
-  boarding range, using the push gate's rules for which work the range carries.
+  boarding base. A plan review (`work=<X>-plan` for plan `X`) counts only
+  toward clearing a standing block with the same review key. The train
+  checks for standing `verdict=block` records using the push gate's rules
+  for ranking verdicts and determining which work the range carries.
   Only the branch's **own** plan
   counts: one whose issue number or slug the branch name carries, or one
   the base did not have. Archiving another work's cleared plan is
