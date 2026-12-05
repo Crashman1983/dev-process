@@ -4102,7 +4102,8 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
         state = "blocked"
     skip_report = False
     if suppress_duplicate_block and state == "blocked":
-        prev_rep = session_report(rec, _report.read_reports(root))
+        import tower  # noqa: PLC0415
+        prev_rep = session_report(rec, [r for r in _report.read_reports(root) if not tower._train_written(r)])
         if prev_rep and prev_rep.get("state") == "blocked":
             prev_unpushed = "NOT pushed" in str(prev_rep.get("note") or "")
             now_pushed = bool(attested and done.get("pushed"))
@@ -5724,8 +5725,9 @@ def chain(root: Path, *, dry_run: bool = False) -> int:
 
 def _emit_once_blocked(root: Path, rec: dict, note: str) -> None:
     """Emit a single `blocked` report for a Codex review session unless its latest
-    session report is already `blocked`, restoring PROCESS_PHASE afterwards."""
-    prev_rep = session_report(rec, _report.read_reports(root))
+    non-train report is already `blocked`, restoring PROCESS_PHASE afterwards."""
+    import tower  # noqa: PLC0415
+    prev_rep = session_report(rec, [r for r in _report.read_reports(root) if not tower._train_written(r)])
     if prev_rep and prev_rep.get("state") == "blocked":
         return
     prev_phase = os.environ.get("PROCESS_PHASE")

@@ -3997,27 +3997,33 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         nonlocal aboard, retried
         if seen is None:
             return False
-        if not _report.fetch_reports(root):
-            log("hold check: could not fetch the published reports — reading the ones this clone has")
-        found = _tower.held_since(root, seen)
-        direct = [b for b in aboard if b in found]
-        if not direct:
-            return False
-        why = {b: f"`{found[b]['state']}` ({found[b].get('note') or 'no reason given'})" for b in direct}
-        for b in aboard:
-            if b in why:
-                continue
-            under = next((h for h in direct if _git(root, "merge-base", "--is-ancestor", shas.get(h, h),
-                                                    shas.get(b, b)).returncode == 0), None)
-            if under:
-                why[b] = f"it contains {under}"
-        for b in (b for b in aboard if b in why):
-            held.append(b)
-            log(f"{b} held during the run — {why[b]}; the rest is rebuilt without it")
-            print(f"train: {b} held during the run — {why[b]}; rebuilding without it", file=sys.stderr)
-        aboard = [b for b in aboard if b not in why]
-        retried = False  # a new combination earns its own flake re-run
-        return True
+        try:
+            if not _report.fetch_reports(root):
+                log("hold check: could not fetch the published reports — reading the ones this clone has")
+            found = _tower.held_since(root, seen)
+            direct = [b for b in aboard if b in found]
+            if not direct:
+                return False
+            why = {b: f"`{found[b]['state']}` ({found[b].get('note') or 'no reason given'})" for b in direct}
+            for b in aboard:
+                if b in why:
+                    continue
+                under = next((h for h in direct if _git(root, "merge-base", "--is-ancestor", shas.get(h, h),
+                                                        shas.get(b, b)).returncode == 0), None)
+                if under:
+                    why[b] = f"it contains {under}"
+            for b in (b for b in aboard if b in why):
+                held.append(b)
+                log(f"{b} held during the run — {why[b]}; the rest is rebuilt without it")
+                print(f"train: {b} held during the run — {why[b]}; rebuilding without it", file=sys.stderr)
+            aboard = [b for b in aboard if b not in why]
+            retried = False  # a new combination earns its own flake re-run
+            return True
+        except (EnvironmentRed, BaseRed):
+            raise
+        except Exception:
+            _report_dropped(conflicts=False)
+            raise
 
     def _new_test_offender(state: str, ran: str | None, again: bool, heal, rerun: list
                            ) -> tuple[str, list[str]] | None:
