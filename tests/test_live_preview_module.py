@@ -11,16 +11,19 @@ from _helpers import git, init_repo, run_py
 DOC = "docs/process/modules/live-preview.md"
 CONFIG = "docs/process/live-preview.example.json"
 SCRIPT = "scripts/process/live.py"
-FILES = (DOC, CONFIG, SCRIPT)
+SUPERVISOR = "scripts/process/live_supervise.py"
+FILES = (DOC, CONFIG, SCRIPT, SUPERVISOR)
 
 
 def test_module_on_ships_its_files(render_ro):
+    """AC-1/27 red: supervisor does not render and the example has two workloads."""
     out = render_ro({"project_name": "d", "modules": {"live_preview": True}})
     assert all((out / rel).is_file() for rel in FILES)
     config = json.loads((out / CONFIG).read_text(encoding="utf-8"))
-    assert config["processes"]["backend"]["bind"] == "127.0.0.1"
-    assert config["processes"]["frontend"]["lan"] is True
-    assert "reads" in config["_note"]
+    workload, = config["processes"].values()
+    assert workload["bind"] == "127.0.0.1"
+    assert "pinned" in config["_note"]
+    assert {"pass_env", "ready_timeout", "window_wait"} <= config.keys()
     off = render_ro({"project_name": "d", "modules": {"live_preview": False}})
     assert _gates(out) == _gates(off)
 
@@ -173,3 +176,16 @@ def test_accept_uses_the_attest_formatter(installed):
     script = (installed / SCRIPT).read_text(encoding="utf-8")
     assert "live_acceptance_line(" in script
     assert "LIVE-ACCEPT" not in script
+
+
+def test_supervised_procedure_keeps_manual_default(installed):
+    """AC-2/28 red: the procedure lacks the opt-in commands and recovery instructions."""
+    doc = " ".join((installed / DOC).read_text().split())
+    for text in (
+        "manual procedure is the default", "Supervised start (optional, Linux)",
+        "refs/remotes/origin/HEAD", "refs/remotes/origin/main", "git fetch origin",
+        "live.py preflight", "live.py start", "live.py status", "live.py stop <run_id>",
+        "window_wait + ready_timeout + 30", "another 30 seconds",
+        "same lock path", "unresolved", "manual inspection",
+    ):
+        assert text in doc, text
