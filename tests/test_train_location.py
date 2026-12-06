@@ -15,6 +15,7 @@ from test_train import (
     _git,
     _head_pass,
     _load_train,
+    _phases,
     _repo,
     _report,
     _run_in_process,
@@ -412,6 +413,8 @@ def test_train_doc_covers_checkout_and_supervised_migration(checkout):
                  "--dry-run", "planning", "re-enable"):
         assert term in section
     assert "then leaves that worktree alone and skips" not in doc
+    assert "The root worktree's red ledger" in doc
+    assert "The clone's red ledger" not in doc
 
 
 @pytest.mark.parametrize("hidden", ["sparse", "skip-worktree", "malformed"])
@@ -506,6 +509,56 @@ def test_preboard_collision_cannot_board_an_unchecked_red_candidate(checkout, tm
     assert _state(checkout, origin) == before
 
 
+@pytest.mark.parametrize(("path_kind", "branch", "locked"), [
+    ("preboard", "foreign", True),
+    ("preboard", "train/stale", True),
+    ("preboard", "foreign", False),
+    ("staging", "train/stale", False),
+    ("staging", "foreign", True),
+])
+def test_missing_registered_worktree_refuses_before_batch(checkout, tmp_path, path_kind, branch, locked):
+    """AC-13 / L-K3 / L-K7: a missing directory can still have a Git registration."""
+    preboard_ran = tmp_path / "preboard ran"
+    if path_kind == "preboard" or locked:
+        _commit_config(checkout, {
+            "preboard": ["sh", "-c", 'touch "$1"; test ! -f src/a.py', "_", str(preboard_ran)],
+        })
+    origin = _ready(checkout, tmp_path)
+    train = _load_train(checkout)
+    path = (train._preboard_worktree(checkout) if path_kind == "preboard"
+            else train._train_worktree(checkout))
+    _git(checkout, "worktree", "add", "-qb", branch, str(path), "main")
+    if locked:
+        _git(checkout, "worktree", "lock", str(path))
+    shutil.rmtree(path)
+    before = _state(checkout, origin)
+    registry = _git(checkout, "worktree", "list", "--porcelain", "-z").stdout
+
+    _assert_refused(_train(checkout, "run", "--force", "--push"),
+                    f"refusing to remove non-train worktree {path}")
+    assert not path.exists()
+    assert not preboard_ran.exists()
+    assert _git(checkout, "worktree", "list", "--porcelain", "-z").stdout == registry
+    assert _state(checkout, origin) == before
+
+
+@pytest.mark.parametrize("listing", [None, b""])
+def test_missing_path_refuses_on_unavailable_worktree_listing(checkout, monkeypatch, capsys, listing):
+    """AC-7 / AC-13: a failed listing cannot establish that the path is free."""
+    train = _load_train(checkout)
+    git_bytes = train._git_bytes
+
+    def failed_listing(root, *args):
+        if args == ("worktree", "list", "--porcelain", "-z"):
+            return listing
+        return git_bytes(root, *args)
+
+    monkeypatch.setattr(train, "_git_bytes", failed_listing)
+    path = train._train_worktree(checkout)
+    assert not train._clear_worktree(checkout, path)
+    assert str(path) in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("env_name", ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
                                      "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"])
 def test_inherited_git_overrides_refuse_at_start(checkout, tmp_path, env_name):
@@ -518,6 +571,19 @@ def test_inherited_git_overrides_refuse_at_start(checkout, tmp_path, env_name):
         _assert_refused(result, f"inherited Git environment: {env_name}")
     _assert_unfetched(checkout)
     assert _state(checkout, origin) == before
+
+
+def test_git_override_set_after_import_refuses_before_planning(checkout, monkeypatch, capsys):
+    """L-K6: sibling Git helpers read the environment at call time."""
+    train = _load_train(checkout)
+    monkeypatch.setenv("GIT_DIR", "")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("the train reached planning with a Git override")
+
+    monkeypatch.setattr(train, "plan", unexpected)
+    assert _run_in_process(train, checkout) == 2
+    assert "inherited Git environment: GIT_DIR" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("kind", ["staging", "preboard"])
@@ -605,3 +671,97 @@ def test_probe_rebuild_remove_failure_cannot_turn_into_an_unchecked_boarding(
     assert _state(checkout, origin)["origin main"] == before["origin main"]
     for rel in ("process-tower/reports.jsonl", "process-train/phases.jsonl"):
         assert _state(checkout, origin)[rel] == before[rel]
+
+
+@pytest.mark.parametrize("exit_kind", ["normal", "environment", "disk-full", "sigterm", "interrupt"])
+def test_preboard_final_clear_failure_preserves_exit_and_never_blames_candidate(
+        checkout, tmp_path, monkeypatch, capsys, exit_kind):
+    """AC-13 / L-K7: a final clear failure must not mask an active train failure."""
+    origin = _ready(checkout, tmp_path)
+    train = _load_train(checkout)
+    path = train._preboard_worktree(checkout)
+    before = _state(checkout, origin)
+    git = train._git
+    probes = []
+
+    def probe(_root, _stamp, built, *args, **kwargs):
+        red = (built / "src/a.py").exists()
+        probes.append(red)
+        if len(probes) == 4:
+            if exit_kind == "disk-full":
+                raise train.DiskFull("injected full disk")
+            if exit_kind == "sigterm":
+                raise SystemExit(143)
+            if exit_kind == "interrupt":
+                raise KeyboardInterrupt
+        return ("red" if red else "green"), None
+
+    def fail_final_clear(root, *args, **kwargs):
+        if len(probes) == 4 and args == ("worktree", "remove", "--force", str(path)):
+            return subprocess.CompletedProcess(args, 1, "", "injected final clear failure")
+        return git(root, *args, **kwargs)
+
+    monkeypatch.setattr(train, "_marked_sh", probe)
+    monkeypatch.setattr(train, "_git", fail_final_clear)
+    run_options = dict(preboard="test ! -f src/a.py", push=True,
+                       preflight="false" if exit_kind == "environment" else None)
+    if exit_kind == "sigterm":
+        with pytest.raises(SystemExit) as exc:
+            _run_in_process(train, checkout, **run_options)
+        assert exc.value.code == 143
+    elif exit_kind == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            _run_in_process(train, checkout, **run_options)
+    else:
+        expected = 2 if exit_kind == "normal" else 1
+        assert _run_in_process(train, checkout, **run_options) == expected
+
+    assert probes == [False, True, True, False]
+    said = capsys.readouterr()
+    assert "injected final clear failure" in said.err
+    assert "report: blocked" not in said.err
+    assert path.is_dir()
+    assert "-preboard" in _git(path, "symbolic-ref", "--short", "HEAD").stdout
+    assert not train._train_worktree(checkout).exists()
+    after = _state(checkout, origin)
+    for key in ("process-tower/reports.jsonl", "local main", "origin main"):
+        assert after[key] == before[key]
+    if exit_kind == "normal":
+        assert after["process-train/phases.jsonl"] == before["process-train/phases.jsonl"]
+    else:
+        row = _phases(checkout)[-1]
+        if exit_kind in ("disk-full", "environment"):
+            assert row["result"] == "environment"
+            assert ("injected full disk" if exit_kind == "disk-full" else "the preflight") in said.err
+        else:
+            assert row["result"] == "red"
+
+
+def test_rejected_push_preserves_staging_and_branch_when_remove_fails(checkout, tmp_path, monkeypatch, capsys):
+    """AC-13: a failed Git removal leaves the rejected push available for inspection."""
+    origin = _ready(checkout, tmp_path)
+    hook = origin / "hooks/pre-receive"
+    hook.write_text("#!/bin/sh\necho 'protected branch' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    train = _load_train(checkout)
+    path = train._train_worktree(checkout)
+    before = _state(checkout, origin)
+    git = train._git
+
+    def fail_remove(root, *args, **kwargs):
+        if args == ("worktree", "remove", "--force", str(path)):
+            return subprocess.CompletedProcess(args, 1, "", "injected rejected-push clear failure")
+        return git(root, *args, **kwargs)
+
+    monkeypatch.setattr(train, "_git", fail_remove)
+    assert _run_in_process(train, checkout, push=True) == 1
+    said = capsys.readouterr()
+    assert "origin rejected it" in said.err
+    assert "injected rejected-push clear failure" in said.err
+    branch = _git(path, "symbolic-ref", "--short", "HEAD").stdout.strip()
+    assert branch.startswith("train/")
+    assert _sha(path) == _sha(checkout, branch)
+    assert (path / "src/a.py").is_file()
+    after = _state(checkout, origin)
+    for key in ("local main", "origin main"):
+        assert after[key] == before[key]
