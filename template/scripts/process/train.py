@@ -3548,25 +3548,28 @@ def _is_linked(root: Path) -> bool | None:
 def _worktree_fields(root: Path, wt: Path) -> list[bytes] | None:
     """Fields of a registered worktree, [] if unlisted, None if unverifiable."""
     raw = _git_bytes(root, "worktree", "list", "--porcelain", "-z")
-    if not raw:
+    if raw is None or not raw.endswith(b"\0\0"):
         return None
     try:
         target = wt.resolve()
     except (OSError, RuntimeError, ValueError):
         return None
-    for entry in raw.split(b"\0\0"):
+    matching_fields = []
+    for entry in raw.removesuffix(b"\0\0").split(b"\0\0"):
         path, *fields = entry.split(b"\0")
-        if not path.startswith(b"worktree "):
-            continue
+        if not path.startswith(b"worktree ") or not fields:
+            return None
         listed = Path(os.fsdecode(path.removeprefix(b"worktree ")))
+        if not listed.is_absolute():
+            return None
         # Normalize the parent, but a registered name that now points to a different
         # worktree through a symlink is not a registration of that destination.
         try:
-            if listed.is_absolute() and listed.parent.resolve() / listed.name == target:
-                return fields or None
+            if not matching_fields and listed.parent.resolve() / listed.name == target:
+                matching_fields = fields
         except (OSError, RuntimeError, ValueError):
             continue
-    return []
+    return matching_fields
 
 
 def _declared(root: Path) -> bool | str:
