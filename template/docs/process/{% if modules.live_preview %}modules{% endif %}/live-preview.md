@@ -104,10 +104,17 @@ Report any leftover listener and leave it running.
    the bundle shows the record counting. Otherwise the reviewer writes
    the normal usability block.
 
-A non-UI fix that preserves the judged images keeps the record. Any rebase
-or cherry-pick, a change to a judged after image, or a UI-path change voids
-the record. Repeat steps 3–6, with a fresh owner look on the new head.
-Otherwise the reviewer writes the usability block.
+A non-UI fix can keep the record while the review fork is still an
+ancestor of `head=` and the judged images are unchanged. A backend-only
+integration merge can also keep it when both forks have the same committed
+UI policy and opt-in, the UI and judged after images are unchanged, and the
+original review range has no outstanding usability veto. A rebase or
+cherry-pick, a change to a judged after image, or a UI-path change voids the
+record. The record reader also refuses changed submodule pointers or symlinks
+in the record commit or between `head=` and the tree it checks. Carry across
+a moved fork also requires ordinary tracked files for the UI and judged after
+images. If the record is refused, repeat steps 3–6 with a fresh owner look or
+have the reviewer write the normal usability block.
 
 Without a declared design contract, everything outside `.process-work/` and `docs/` counts as UI.
 
@@ -144,5 +151,8 @@ Without a declared design contract, everything outside `.process-work/` and `doc
   Only after sending, run `uv run scripts/process/ui_evidence.py today --mark`
   to acknowledge the batch.
 
-For a stacked branch, wait until the base merges before final review, then
-repeat steps 3–6 (#520).
+For a stacked branch, wait until the base merges before final review.
+If the work needs a newer fork point, merge the integration branch in
+step 3 before the last owner look in step 5. Repeat steps 3–6 if the
+record is refused. Carry across a moved fork follows the checks above
+(#520). Stacked review binding is tracked in #455.

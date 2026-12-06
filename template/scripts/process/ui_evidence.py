@@ -1054,6 +1054,28 @@ def _changed(root: Path, a: str, b: str) -> list[str]:
     return [p for p in out.decode("utf-8", "surrogateescape").split("\0") if p]
 
 
+def _changed_exact(root: Path, a: str, b: str) -> list[tuple[str, bool]]:
+    """Paths changed between two commits and whether either side is a gitlink or symlink."""
+    out = _must(_git(root, "diff", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff",
+                     "--no-textconv", "--ignore-submodules=none", "--no-relative", "-z",
+                     "--end-of-options", a, b, "--"), "git diff")
+    if not out:
+        return []
+    width = len(a)
+    fields = out[:-1].split(b"\0")
+    if width not in (40, 64) or len(b) != width or not out.endswith(b"\0") or len(fields) % 2:
+        raise GitFailed("malformed raw git diff")
+    header = re.compile(rb":([0-7]{6}) ([0-7]{6}) [0-9a-f]{%d} [0-9a-f]{%d} [ADMT]" % (width, width))
+    changed = []
+    for meta, path in zip(fields[::2], fields[1::2]):
+        match = header.fullmatch(meta)
+        if match is None or not path:
+            raise GitFailed("malformed raw git diff")
+        is_reference = any(mode in (b"120000", b"160000") for mode in match.groups())
+        changed.append((path.decode("utf-8", "surrogateescape"), is_reference))
+    return changed
+
+
 def _show(root: Path, tree: str, rel: str) -> str | None:
     out = _git(root, "show", f"{tree}:{rel}")
     return None if out is None else out.decode("utf-8", "replace")
@@ -1604,7 +1626,7 @@ def _adding_commit(root: Path, base: str, tip: str, plan_rel: str,
 
 
 def _insert_only(root: Path, parent: str, commit: str, path: str, line: str) -> bool:
-    if _changed(root, parent, commit) != [path]:
+    if _changed_exact(root, parent, commit) != [(path, False)]:
         return False
     before, after = _entry(root, parent, path), _entry(root, commit, path)
     if before is None or after is None or before[0] != after[0]:
@@ -1627,6 +1649,7 @@ def _insert_only(root: Path, parent: str, commit: str, path: str, line: str) -> 
 def live_acceptance(root: Path, plan_rel: str, reviewed: str, *, base: str) -> LiveAcceptance:
     """Bind the plan's record to its own commit, fresh after blobs and reviewed UI."""
     import check_review
+    from process_git import fork_point, path_matches
 
     line = commit = None
 
@@ -1655,14 +1678,52 @@ def live_acceptance(root: Path, plan_rel: str, reviewed: str, *, base: str) -> L
         commit, path, parents = origin
         if len(parents) != 1 or not _insert_only(root, parents[0], commit, path, line):
             return refuse("the record needs its own commit inserting only the acceptance line")
-        if head != parents[0] or not check_review._is_ancestor(root, base, head):
-            return refuse("head= must be the record commit's parent on the reviewed fork")
+        parent_reason = "head= must be the record commit's parent on the reviewed fork"
+        if head != parents[0]:
+            return refuse(parent_reason)
+        original = base
+        moved = not check_review._is_ancestor(root, base, head)
+        if moved:
+            integration = check_review.integration_ref(root, reviewed)
+            if integration is None:
+                return refuse(parent_reason)
+            integration_tip = _commit_id(root, integration, "integration tip")
+            # Use one pinned integration tip to verify the current fork and recover the original.
+            if fork_point(root, integration_tip, reviewed) != base:
+                return refuse(parent_reason)
+            original = fork_point(root, integration_tip, head)
+            if original in (base, head) or fork_point(root, base, head) != original:
+                return refuse(parent_reason)
+            if not live_acceptance_on(root, original):
+                return refuse("ui_live_acceptance was not on at the original fork point")
+            policy = [_entry(root, fork, CONFIG) for fork in (original, base)]
+            if any(entry is None or entry[0] not in REGULAR_MODES for entry in policy):
+                return refuse("live acceptance requires a regular committed policy at both fork points")
+            old_policy, new_policy = (_must(_git(root, "show", f"{fork}:{CONFIG}"), f"{CONFIG} at {fork}")
+                                      for fork in (original, base))
+            if old_policy != new_policy:
+                return refuse("live acceptance policy changed between fork points")
+
+        changed_paths = _changed_exact(root, head, reviewed)
+        for changed, reference in changed_paths:
+            if reference:
+                return refuse(f"the record is stale because `{changed}` changed since head=")
 
         dirs = [f"{EVIDENCE_DIR}/{slug}" for slug in plan_slugs(plan_rel)]
         fresh = {sha for _, sha, _ in tree_entries(root, base, None)}
         pairs = judged_pairs(root, reviewed, dirs, fresh, _void_blobs(root, [base, reviewed]))
         expected = _expected(pairs)
-        at_head = {p: (mode, sha) for mode, sha, p in tree_entries(root, head)}
+        head_entries = tree_entries(root, head, None if moved else EVIDENCE_DIR)
+        at_head = {p: (mode, sha) for mode, sha, p in head_entries}
+        after = {pair.after_path for pair in pairs}
+        if moved:
+            original_blobs = {sha for _, sha, _ in tree_entries(root, original, None)}
+            original_pairs = judged_pairs(root, head, dirs, original_blobs, _void_blobs(root, [original, head]),
+                                          head_entries)
+            missing = next((p.after_path for p in original_pairs if p.after_path not in after), None)
+            if missing is not None:
+                return refuse(f"the record is stale because the judged after blob at `{missing}` "
+                              "is no longer judged")
         covered = set()
         for ident in shots:
             matches = [pair for pair in expected if pair[1].startswith(ident)]
@@ -1679,18 +1740,47 @@ def live_acceptance(root: Path, plan_rel: str, reviewed: str, *, base: str) -> L
         if any(at_head.get(p.after_path, (None, None))[0] not in REGULAR_MODES
                or at_head[p.after_path][1] != p.after_blob for p in pairs):
             return refuse("the record is stale or incomplete because the judged after blobs did not stand at head=")
-        # A declaration at head= could let the branch disable the undeclared-UI fallback.
-        _, declared, _ = ui_globs_at(root, [base], committed_only=True)
-        globs, _, _ = ui_globs_at(root, [base, head, reviewed])
-        after = {p.after_path for p in pairs}
-        for changed in _changed(root, head, reviewed):
-            if changed in after or (
-                changed != plan_rel and changed != path
-                and not any(changed.startswith(directory + "/") for directory in dirs)
-                and (_is_ui_path(globs, changed)
-                     or (not declared and not changed.startswith((".process-work/", "docs/"))))
-            ):
+        # A declaration on one side cannot disable the fallback on another.
+        policy_trees = list(dict.fromkeys((original, base, head, reviewed)))
+        declared = all(ui_globs_at(root, [tree], committed_only=True)[1] for tree in policy_trees)
+        globs, _, _ = ui_globs_at(root, policy_trees)
+
+        def ui_path(rel: str) -> bool:
+            return _is_ui_path(globs, rel) or (not declared and not rel.startswith((".process-work/", "docs/")))
+
+        if moved:
+            # A reference can conceal matching descendants even when its own name
+            # is exempt as an ordinary file. Changed references were refused above.
+            prefixes = {glob[:i] for glob in globs for i, char in enumerate(glob) if char == "/"}
+            prefixes.update(glob for glob in globs if glob == "**" or glob.endswith(("/", "/**")))
+            for mode, _, rel in head_entries:
+                if mode not in ("120000", "160000"):
+                    continue
+                directory, _, name = rel.rpartition("/")
+                key = pair_key(name) if directory in dirs else None
+                if key is not None and key[0] == "after":
+                    return refuse("the record cannot carry across a moved fork "
+                                  f"with an after image reference at `{rel}`")
+                if ui_path(rel) or any(path_matches(prefix, rel) for prefix in prefixes):
+                    return refuse(f"the record cannot carry across a moved fork with a UI reference at `{rel}`")
+        for changed, _ in changed_paths:
+            exempt = changed in (plan_rel, path) or any(changed.startswith(d + "/") for d in dirs)
+            if changed in after or ((moved or not exempt) and ui_path(changed)):
+                # The fallback can classify a Spec Kit plan as UI. Allow its verified
+                # record insertion when the plan entry is still identical to that commit.
+                if (moved and changed == path == plan_rel and changed not in after
+                        and _entry(root, reviewed, changed) == _entry(root, commit, changed)):
+                    continue
                 return refuse(f"the record is stale because `{changed}` changed since head=")
+        if moved:
+            # Keep veto history hidden by the advanced fork, including deleted reports.
+            text = _plan_blob(root, reviewed, plan_rel)
+            if text is None:
+                raise GitFailed(f"{plan_rel} at {reviewed}")
+            vetoes = live_vetoes(root, plan_rel, text, original,
+                                reviewed, head, [], pairs, plan_tip=reviewed, checkout_tip=reviewed)
+            if vetoes:
+                return refuse("; ".join(vetoes))
         return LiveAcceptance(True, line, commit)
     except (GitFailed, check_review.GitReadError, OSError, ValueError) as exc:
         return refuse(f"the record cannot be read ({exc})")

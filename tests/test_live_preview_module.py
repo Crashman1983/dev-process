@@ -131,10 +131,23 @@ def test_doc_states_the_procedure_rules(installed):
         "The acceptance record is written only on the owner's real word in this session, "
         "the same rule as `DECISION … owner:` lines. An agent never writes it from a summary, "
         "an earlier session or its own reading of a screenshot.",
-        "git check-ignore", "rebase or cherry-pick",
-        "Without a declared design contract, everything outside `.process-work/` and `docs/` counts as UI.",
+        "git check-ignore",
     ):
         assert rule in plain, rule
+    checklist = doc.split("## Final checklist\n", 1)[1].split("## Honesty rule", 1)[0].strip()
+    _, carry, fallback = checklist.rsplit("\n\n", 2)
+    carry = " ".join(carry.split())
+    assert "backend-only integration merge" in carry
+    assert "A rebase or cherry-pick" in carry
+    assert "submodule pointers or symlinks in the record commit or between `head=` and the tree it checks" in carry
+    assert fallback == (
+        "Without a declared design contract, everything outside `.process-work/` and `docs/` counts as UI."
+    )
+    opt_in = doc.split("## Opt-in and daily check\n", 1)[1].split("\n## ", 1)[0].strip()
+    last = " ".join(opt_in.rsplit("\n\n", 1)[1].split())
+    assert "If the work needs a newer fork point, merge the integration branch in step 3" in last
+    assert "before the last owner look in step 5" in last
+    assert "#520" in last and "#455" in last
     assert doc.index("storage targets") < doc.index("Run the seed") < doc.index("synthetic.json")
 
 

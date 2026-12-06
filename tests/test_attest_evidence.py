@@ -3319,6 +3319,10 @@ def test_ac_ambiguity_range_unreadable_refuses(ui_project, ev_mod, monkeypatch):
 @pytest.mark.parametrize(("scenario", "reason"), [
     ("valid", None),
     ("backend", None),
+    ("integration-backend", None),
+    ("integration-opt-out", "ui_live_acceptance is not on at the fork point"),
+    ("gitlink-unchanged", None),
+    ("gitlink-changed", "stale because `app/ui/module`"),
     ("key-on-branch", "ui_live_acceptance is not on at the fork point"),
     ("after", "stale"),
     ("ui", "stale"),
@@ -3342,11 +3346,17 @@ def test_ac_ambiguity_range_unreadable_refuses(ui_project, ev_mod, monkeypatch):
     ("pixels-absent", "at head="),
 ])
 def test_live_acceptance_attest_binding(ui_project, scenario, reason):  # noqa: F811
-    from test_ui_evidence import (_commit, _enable_live, _live_accept, _pair, _tier2, _write, img)
+    from test_ui_evidence import (_commit, _enable_live, _live_accept, _pair, _stage_live_gitlink,
+                                 _tier2, _write, img)
 
     project = ui_project
+    day = dt.date.today().isoformat()
     if scenario != "key-on-branch":
         _enable_live(project)
+    if scenario.startswith("gitlink-"):
+        _git(project, "config", "diff.ignoreSubmodules", "all")
+        _stage_live_gitlink(project, "app/ui/module", "main^")
+        _git(project, "commit", "-qm", "feat: track module")
     files = _pair("widget")
     if scenario == "missing-shot":
         files.update(_pair("widget", rest="second-375-light", after=img(block=(2, 2, 8, (0, 0, 255, 255)))))
@@ -3361,7 +3371,7 @@ def test_live_acceptance_attest_binding(ui_project, scenario, reason):  # noqa: 
     before = _git(project, "rev-parse", "HEAD")
     ids = [_git(project, "rev-parse", f"HEAD:{p}")[:7] for p in files if "/after-" in p
            and scenario != "pixels-absent"]
-    kwargs = {"files": files}
+    kwargs = {"files": files, "day": day}
     if scenario == "missing-shot":
         kwargs["ids"] = ids[:1]
     if scenario == "unknown-shot":
@@ -3404,6 +3414,20 @@ def test_live_acceptance_attest_binding(ui_project, scenario, reason):  # noqa: 
             _git(project, "cherry-pick", acceptance)
     if scenario == "backend":
         _commit(project, "fix: backend only", **{"server/api.py": "backend fix"})
+    if scenario.startswith("integration-"):
+        _git(project, "checkout", "-q", "main")
+        files_on_main = {"server/api.py": "integration fix"}
+        if scenario == "integration-opt-out":
+            files_on_main["docs/process/testing.local.json"] = (
+                '{"ui_live_acceptance": false, "areas": {"ui": ["app/ui/**"]}}'
+            )
+        _commit(project, "fix: advance main", **files_on_main)
+        _git(project, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _git(project, "checkout", "-q", "feature")
+        _git(project, "merge", "--no-ff", "-qm", "merge: catch up with integration", "origin/main")
+    if scenario == "gitlink-changed":
+        _stage_live_gitlink(project, "app/ui/module", "main")
+        _git(project, "commit", "-qm", "fix: update module")
     if scenario == "ui":
         _commit(project, "fix: UI change", **{"app/ui/button.tsx": "changed after acceptance"})
     if scenario == "rename":
