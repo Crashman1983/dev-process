@@ -274,6 +274,22 @@ def test_location_refuses_missing_lock_listing(checkout, monkeypatch, listing):
     assert isinstance(train._train_location(home), str)
 
 
+def test_location_refuses_malformed_stanza_after_locked_home(checkout, monkeypatch):
+    """AC-7: a matching lock does not make an invalid listing trustworthy."""
+    home = _home(checkout, ())
+    train = _load_train(home)
+    git_bytes = train._git_bytes
+
+    def malformed_listing(root, *args):
+        output = git_bytes(root, *args)
+        if args == ("worktree", "list", "--porcelain", "-z"):
+            return output + b"invalid stanza\0\0"
+        return output
+
+    monkeypatch.setattr(train, "_git_bytes", malformed_listing)
+    assert "cannot verify the train home's worktree registration" in (train._train_location(home) or "")
+
+
 @pytest.mark.parametrize("lock", [None, (), ("--reason", "train home")])
 def test_location_reads_git_lock_with_or_without_reason(checkout, lock):
     """AC-7."""
@@ -542,9 +558,17 @@ def test_missing_registered_worktree_refuses_before_batch(checkout, tmp_path, pa
     assert _state(checkout, origin) == before
 
 
-@pytest.mark.parametrize("listing", [None, b""])
+@pytest.mark.parametrize("listing", [
+    None,
+    b"",
+    b"\0\0",
+    b"invalid stanza\0\0",
+    b"worktree relative/path\0locked\0\0",
+    b"worktree /elsewhere\0\0",
+    b"worktree /elsewhere\0locked\0",
+])
 def test_missing_path_refuses_on_unavailable_worktree_listing(checkout, monkeypatch, capsys, listing):
-    """AC-7 / AC-13: a failed listing cannot establish that the path is free."""
+    """AC-7 / AC-13: a failed or malformed listing cannot establish that the path is free."""
     train = _load_train(checkout)
     git_bytes = train._git_bytes
 
