@@ -2484,7 +2484,7 @@ def test_live_acceptance_record_commit_cannot_hide_a_gitlink(project, mixed):
 
 
 @pytest.mark.parametrize("comparison", ["record", "reviewed"])
-@pytest.mark.parametrize("fault", ["unreadable", "missing-nul", "short-id"])
+@pytest.mark.parametrize("fault", ["unreadable", "missing-nul", "truncated-row", "empty-path", "short-id"])
 def test_live_acceptance_exact_diff_fails_closed(project, monkeypatch, comparison, fault):
     _enable_live(project)
     _tier2(project, report=False)
@@ -2510,6 +2510,9 @@ def test_live_acceptance_exact_diff_fails_closed(project, monkeypatch, compariso
             return None
         out = original_git(root, *args, **kwargs)
         assert out and out.endswith(b"\0")
+        if fault in {"truncated-row", "empty-path"}:
+            header = out.split(b"\0", 1)[0]
+            return header + (b"\0" if fault == "truncated-row" else b"\0\0")
         if fault == "short-id" and "--raw" in args:
             header, rest = out.split(b"\0", 1)
             fields = header.split(b" ")
@@ -2521,6 +2524,28 @@ def test_live_acceptance_exact_diff_fails_closed(project, monkeypatch, compariso
     found = read()
     assert len(calls) == 1, calls
     assert not found.counts and "the record cannot be read" in found.reasons[0], found
+
+
+def test_live_acceptance_moved_fork_spec_kit_plan_without_ui_declaration(project):
+    _enable_live(project, areas={})
+    plan = "specs/btn/plan.md"
+    files = _pair("btn")
+    _commit(project, **{plan: PLAN.format(tier=2, body=UI_BLOCK), "app/ui/button.tsx": "new\n", **files})
+    record, _ = _live_accept(project, rel=plan, files=files, day=date.today().isoformat())
+    fixed = ue.live_acceptance(project, plan, record, base="origin/main")
+    assert fixed.counts, fixed
+
+    _git(project, "checkout", "-q", "main")
+    _commit(project, "docs: advance integration", **{"docs/notes.md": "new notes\n"})
+    _git(project, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(project, "checkout", "-q", "feature")
+    _git(project, "merge", "--no-ff", "-qm", "merge: catch up with integration", "origin/main")
+    moved = ue.live_acceptance(project, plan, "HEAD", base="origin/main")
+    assert moved.counts and moved.commit == record, moved
+
+    _commit(project, "docs: edit the recorded plan", **{plan: (project / plan).read_text() + "\nNew work.\n"})
+    edited = ue.live_acceptance(project, plan, "HEAD", base="origin/main")
+    assert not edited.counts and f"stale because `{plan}`" in edited.reasons[0], edited
 
 
 @pytest.mark.parametrize(("scenario", "reason"), [
@@ -2658,7 +2683,7 @@ def _record_live_pass(project, *, work="btn", body="AC-1: reviewed\n"):
 
 
 @pytest.mark.parametrize("change", ["valid", "after", "report", "record-after-pass",
-                                    "gitlink-unchanged", "gitlink-changed"])
+                                    "gitlink-unchanged", "gitlink-changed", "integration-backend"])
 def test_d8_live_acceptance_bound_to_review(project, change):
     _enable_live(project)
     day = date.today().isoformat()
@@ -2672,6 +2697,12 @@ def test_d8_live_acceptance_bound_to_review(project, change):
     if change == "gitlink-changed":
         _stage_live_gitlink(project, "app/ui/module", "main")
         _git(project, "commit", "-qm", "fix: update module")
+    if change == "integration-backend":
+        _git(project, "checkout", "-q", "main")
+        _commit(project, "fix: advance integration", **{"server/api.py": "backend fix\n"})
+        _git(project, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _git(project, "checkout", "-q", "feature")
+        _git(project, "merge", "--no-ff", "-qm", "merge: catch up with integration", "origin/main")
     report = _record_live_pass(project)
     if change == "after":
         _commit(project, "docs: replace image", **{p: img(block=(3, 3, 8, (0, 0, 255, 255)))
@@ -2683,7 +2714,9 @@ def test_d8_live_acceptance_bound_to_review(project, change):
         _commit(project, "docs: newer report without pass", **{report: "work: btn\nround: 2\n"})
     result = _review_gate(project, merge=True)
     findings = [line for line in result.stdout.splitlines() if "D8" in line and "usability verdict" in line]
-    assert bool(findings) == (change not in {"valid", "gitlink-unchanged"}), result.stdout
+    assert bool(findings) == (change not in {"valid", "gitlink-unchanged", "integration-backend"}), result.stdout
+    if change == "integration-backend":
+        assert ue.NO_FIXTURE_NOTE in result.stdout, result.stdout
     if findings:
         assert "LIVE-ACCEPT" in "\n".join(findings), result.stdout
     if change == "gitlink-changed":
