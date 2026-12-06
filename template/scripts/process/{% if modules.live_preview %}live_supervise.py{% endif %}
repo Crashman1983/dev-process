@@ -406,7 +406,8 @@ def _platform(*, check_tcp=False):
 
 
 def _parse_stat(path, pid):
-    left, end, right = path.read_text().rpartition(")")
+    # The kernel emits the process name as raw bytes. Only the framing and fields are ASCII.
+    left, end, right = path.read_text(encoding="latin-1").rpartition(")")
     prefix, opening, _name = left.partition(" (")
     fields = right.split()
     if (not end or not opening or prefix != str(pid) or len(fields) < 20
@@ -416,8 +417,7 @@ def _parse_stat(path, pid):
                _integer(int(fields[1]), "PPID", 0), fields[0])
 
 
-def _stat(pid):
-    directory = PROC / str(pid)
+def _stat_at(directory, pid):
     try:
         return _parse_stat(directory / "stat", pid)
     except FileNotFoundError as exc:
@@ -426,6 +426,10 @@ def _stat(pid):
         except FileNotFoundError:
             return None
         raise Unobservable(f"missing stat for existing PID {pid}") from exc
+
+
+def _stat(pid):
+    return _stat_at(PROC / str(pid), pid)
 
 
 def _tcp():
@@ -467,9 +471,15 @@ def _tcp():
 
 
 def _path_guards(root, policy, approved=None):
-    def resolve(value, name):
+    def resolve(value, name, *, allow_missing=False):
+        path = root / value
         try:
-            return (root / value).resolve(strict=True)
+            try:
+                return path.resolve(strict=True)
+            except FileNotFoundError:
+                if allow_missing:
+                    return path.resolve()
+                raise
         except (OSError, RuntimeError) as exc:
             raise ValueError(f"cannot resolve {name} {value!r} ({exc})") from exc
 
@@ -482,7 +492,7 @@ def _path_guards(root, policy, approved=None):
     if not cwd.is_dir() or not cwd.is_relative_to(root):
         raise ValueError("cwd must be an existing directory inside the worktree")
     for entry in policy["forbidden_paths"]:
-        path = entry.resolve()
+        path = resolve(entry, "forbidden_paths", allow_missing=True)
         if (data.is_relative_to(path) or path.is_relative_to(data) or cwd.is_relative_to(path)):
             raise ValueError(f"data_dir or cwd intersects forbidden path {path}")
     marker = _snapshot(data / "synthetic.json")
@@ -578,10 +588,18 @@ def _gone(row, fd):
     # A leader in state Z can still have running threads and open sockets.
     if not _polled(fd, select.POLLIN):
         return False
+    if not _same(row, _stat(row.pid)):
+        return True
     try:
-        return next((PROC / str(row.pid) / "task").iterdir(), None) is None
+        if next((PROC / str(row.pid) / "task").iterdir(), None) is None:
+            return True
     except FileNotFoundError:
         return True
+    except PermissionError:
+        if _same(row, _stat(row.pid)):
+            raise
+        return True
+    return not _same(row, _stat(row.pid))
 
 
 def _fd_links(directory):
@@ -627,12 +645,15 @@ class MemberPins:
                 tree[pid] = old
             elif not _same(old, row):
                 raise Unobservable(f"changed identity for PID {pid}")
-        for pid, row in tree.items():
+        for pid, row in list(tree.items()):
             if pid in self.rows:
                 continue
             try:
                 fd = _pidfd_open(pid)
             except ProcessLookupError as exc:
+                if not _same(row, _stat(pid)):
+                    del tree[pid]
+                    continue
                 raise Unobservable(f"cannot pin observed PID {pid}") from exc
             try:
                 if not _same(row, _stat(pid)) and not _gone(row, fd):
@@ -643,34 +664,54 @@ class MemberPins:
             self.rows[pid] = row, fd
 
 
-def _member_fds(row, fd, namespace):
+def _member_alive(row, fd):
     if _gone(row, fd):
+        return False
+    if _same(row, _stat(row.pid)):
+        return True
+    if _gone(row, fd):
+        return False
+    raise Unobservable(f"changed identity for PID {row.pid}")
+
+
+def _task_fds(task, namespace, pid):
+    tid = int(task.name)
+    current = None
+    try:
+        current = _parse_stat(task / "stat", tid)
+        if _dead(current):
+            return ()
+        if os.readlink(task / "ns/net") != namespace:
+            raise Unobservable(f"network namespace mismatch for PID {pid} task {tid}")
+        sockets = _fd_links(task / "fd")
+        after = _parse_stat(task / "stat", tid)
+        if not _same(current, after):
+            raise Unobservable(f"task {tid} identity or network namespace changed")
+        if _dead(after):
+            return ()
+        if os.readlink(task / "ns/net") != namespace:
+            raise Unobservable(f"task {tid} identity or network namespace changed")
+    except (FileNotFoundError, PermissionError):
+        after = _stat_at(task, tid)
+        if after is None or (current is not None and _same(current, after) and _dead(after)):
+            return ()
+        raise
+    return sockets
+
+
+def _member_fds(row, fd, namespace):
+    if not _member_alive(row, fd):
         return None
-    if not _same(row, _stat(row.pid)):
-        raise Unobservable(f"changed identity for PID {row.pid}")
     path = PROC / str(row.pid)
     inodes = set()
     try:
         for task in (path / "task").iterdir():
-            tid = int(task.name)
-            current = _parse_stat(task / "stat", tid)
-            if _dead(current):
-                continue
-            if os.readlink(task / "ns/net") != namespace:
-                raise Unobservable(f"network namespace mismatch for PID {row.pid} task {tid}")
-            inodes.update(_fd_links(task / "fd"))
-            if (not _same(current, _parse_stat(task / "stat", tid))
-                    or os.readlink(task / "ns/net") != namespace):
-                raise Unobservable(f"task {tid} identity or network namespace changed")
+            inodes.update(_task_fds(task, namespace, row.pid))
     except FileNotFoundError as exc:
         if _gone(row, fd):
             return None
         raise Unobservable(f"missing live PID {row.pid} FD directory, task or namespace") from exc
-    if _gone(row, fd):
-        return None
-    if not _same(row, _stat(row.pid)):
-        raise Unobservable(f"changed identity for PID {row.pid}")
-    return inodes
+    return inodes if _member_alive(row, fd) else None
 
 
 def _observed_fds(tree, namespace, pins):
@@ -772,7 +813,7 @@ def _reap(workload):
             return True
         if event is None:
             return False
-        if workload is not None and event.si_pid == workload.pid:
+        if workload is not None and workload.returncode is None and event.si_pid == workload.pid:
             workload.poll()
         else:
             with contextlib.suppress(ChildProcessError):
@@ -782,9 +823,9 @@ def _reap(workload):
 def _teardown(state_path, state, workload, pins):
     end = _clock() + KILL_BUDGET_S
     kill_at = end - KILL_BUDGET_S + KILL_AFTER_S
-    errors = []
     while True:
         pending = []
+        errors = []
         try:
             absent = _reap(workload)
             rows, errors = _rows()
@@ -1473,6 +1514,10 @@ def _status(control, boot):
     free = _peek(control)
     state = _read_state(control)
     result = _result(control, state["run_id"]) if state is not None else None
+    if free and state is not None and result is None:
+        # A new start can publish state after the first free probe.
+        free = _peek(control)
+        result = _result(control, state["run_id"])
     if result is not None and result["phase"] == "unresolved":
         return _print_result(result)
     if free:
