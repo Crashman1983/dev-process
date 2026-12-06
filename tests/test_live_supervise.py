@@ -107,10 +107,6 @@ while True:
             extra = socket.socket()
             extra.bind(("0.0.0.0", 0))
             extra.listen()
-        elif mode == "coexist":
-            extra = socket.socket()
-            extra.bind(("127.0.0.1", int(Path(".synthetic/change").read_text())))
-            extra.listen()
     time.sleep(0.02)
 """
 
@@ -281,6 +277,18 @@ def test_branch_policy_and_shadowing_local_ref_do_not_override_snapshot(project)
 def test_live_policy_schema_is_closed(project, change, diagnostic):
     """AC-6/7 red: old CLI gives no diagnostic for the bad input."""
     project.policy.update(change)
+    project.pin()
+    _expect(project.live("preflight"), 2, diagnostic)
+
+
+@pytest.mark.parametrize(("bind", "lan", "diagnostic"), [
+    ("0.0.0.0", False, "bind must be loopback when lan is false"),
+    ("example.com", False, "bind must be localhost or a numeric IP"),
+    ("fe80::1%eth0", True, "bind must be localhost or a numeric IP"),
+])
+def test_live_policy_refuses_unsupported_bind(project, bind, lan, diagnostic):
+    """AC-6/7 red on the reserved CLI: it cannot report the bind refusal."""
+    project.policy["processes"]["preview"].update(bind=bind, lan=lan)
     project.pin()
     _expect(project.live("preflight"), 2, diagnostic)
 
@@ -650,6 +658,40 @@ def test_zombie_leader_with_active_task_contributes_listener(supervise, observed
     assert _scan(supervise, path, state, parent, row, {"port": 8123, "lan": False,
                                                        "forbidden_ports": []})
     assert state["tree"] == [{"pid": pid, "starttime": 100, "ppid": parent}]
+
+
+def test_watch_refuses_forbidden_loopback_listener(supervise, observed_proc):
+    """AC-9/10 red without the port guard: an extra forbidden listener passes."""
+    proc, _leading, task, pid, parent = observed_proc
+    original = supervise._stat(pid)
+    path, state = proc / "state.json", {"tree": [], "listeners": []}
+    policy = {"port": 8123, "lan": False, "forbidden_ports": [8124]}
+    with supervise.MemberPins() as pins:
+        assert supervise._watch(path, state, parent, original, policy, pins)
+        (task / "fd/10").symlink_to("socket:[12346]")
+        _tcp_table(proc, "tcp", ("0100007F", 8123, 12345), ("0100007F", 8124, 12346))
+        with pytest.raises(supervise.Refusal, match=r"forbidden listener 127\.0\.0\.1:8124"):
+            supervise._watch(path, state, parent, original, policy, pins)
+
+
+def test_watch_refuses_lan_listener_shared_with_child(supervise, observed_proc):
+    """L-V3 / AC-10 red without the owner check: the child-shared socket passes."""
+    proc, _leading, _task, pid, parent = observed_proc
+    original = supervise._stat(pid)
+    path, state = proc / "state.json", {"tree": [], "listeners": []}
+    policy = {"port": 8123, "lan": True, "forbidden_ports": []}
+    _tcp_table(proc, "tcp", ("00000000", 8123, 12345))
+    with supervise.MemberPins() as pins:
+        assert supervise._watch(path, state, parent, original, policy, pins)
+        child = pid + 2
+        _fake_stat(proc, f"{child}/stat", child, pid, 102)
+        task = _fake_stat(proc, f"{child}/task/{child}/stat", child, pid, 102).parent
+        (task / "fd").mkdir()
+        (task / "fd/9").symlink_to("socket:[12345]")
+        (task / "ns").mkdir()
+        (task / "ns/net").symlink_to("net:[42]")
+        with pytest.raises(supervise.Refusal, match=r"non-loopback listener 0\.0\.0\.0:8123"):
+            supervise._watch(path, state, parent, original, policy, pins)
 
 
 @pytest.mark.parametrize(("damage", "diagnostic"), [
@@ -1096,6 +1138,29 @@ def test_teardown_reports_only_final_pass_errors(supervise, monkeypatch, tmp_pat
     monkeypatch.setattr(supervise, "_reap", reap)
     monkeypatch.setattr(supervise.time, "sleep", lambda _seconds: None)
     assert supervise._teardown(tmp_path / "state.json", {}, None, None) == "current reap failure"
+
+
+def test_teardown_retains_child_evidence_with_unreadable_tcp(supervise, observed_proc, monkeypatch):
+    """AC-16/24d/25 red: a TCP read error drops the newly observed child evidence."""
+    proc, leading, _task, pid, _parent = observed_proc
+    _fake_stat(proc, leading.relative_to(proc), pid, os.getpid(), 100)
+    (proc / "self/net/tcp").unlink()
+    now = time.monotonic()
+    ticks = iter([now, now + 1, now + supervise.KILL_BUDGET_S + 1])
+    monkeypatch.setattr(supervise, "_clock", lambda: next(ticks))
+    monkeypatch.setattr(supervise, "_reap", lambda _workload: False)
+    monkeypatch.setattr(supervise, "_signal_child", lambda _row, _sig: None)
+    previous_listeners = [{"address": "127.0.0.1", "port": 8123}]
+    state = {"tree": [], "listeners": previous_listeners, "ports": [8123]}
+    path = proc / "state.json"
+    with supervise.MemberPins() as pins:
+        detail = supervise._teardown(path, state, None, pins)
+        assert f"child absence unproven; observed PIDs [{pid}]" in detail
+        assert "self/net/tcp" in detail
+        assert set(pins.rows) == {pid}
+    saved = _read(path)
+    assert saved["tree"] == [supervise._stat(pid).saved()]
+    assert saved["listeners"] == previous_listeners
 
 
 def _instrument(project, source):
