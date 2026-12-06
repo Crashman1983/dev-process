@@ -47,9 +47,9 @@ Reserve `<root>-train` and `<root>-train-preboard` for the train. Before a batch
 starts, Git must clear any previous staging tree and, when preboard is
 enabled, any previous probe tree. An occupant must be a registered `train/*`
 worktree whose on-disk Git metadata matches this repository's registration.
-A symlink, another occupant or a Git removal failure causes exit 2 before
-the batch. Move an unrelated occupant aside or resolve the Git error before
-retrying.
+A symlink, an unrelated occupant, a missing directory that Git still lists
+or a Git removal failure causes exit 2 before the batch. Move an unrelated
+occupant aside or resolve the Git registration or removal error before retrying.
 
 ### Migrate a separate train clone
 
@@ -335,8 +335,8 @@ A local branch boards when it is ahead of the integration branch and
   host's clock. A hold written while the push's own pre-push gates run is
   the one window left.
 
-(The clone's red ledger naming no red gate is a *departure* condition for
-the whole train, not a per-candidate reason.)
+(The root worktree's red ledger must show no red gate for the train to depart.
+This applies to the whole train.)
 
 A file shared with a branch aboard holds nobody back: git merges the batch
 in boarding order, a real conflict drops the later candidate with a

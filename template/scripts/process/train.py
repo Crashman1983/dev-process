@@ -169,7 +169,9 @@ _RUN_GIT_OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_
 
 
 def _refuse_git_overrides() -> bool:
-    inherited = [name for name in _RUN_GIT_OVERRIDES if name in _GIT_ENV]
+    # Train Git calls use the import-time environment; other process modules
+    # use the live environment. Both must address the same repository.
+    inherited = [name for name in _RUN_GIT_OVERRIDES if name in _GIT_ENV or name in os.environ]
     if not inherited:
         return False
     print(f"train: inherited Git environment: {', '.join(inherited)}. "
@@ -3543,15 +3545,15 @@ def _is_linked(root: Path) -> bool | None:
     return git_dir != common
 
 
-def _worktree_fields(root: Path, wt: Path) -> list[bytes]:
-    """Fields of one registered worktree from Git's NUL-delimited listing."""
+def _worktree_fields(root: Path, wt: Path) -> list[bytes] | None:
+    """Fields of a registered worktree, [] if unlisted, None if unverifiable."""
     raw = _git_bytes(root, "worktree", "list", "--porcelain", "-z")
     if not raw:
-        return []
+        return None
     try:
         target = wt.resolve()
     except (OSError, RuntimeError, ValueError):
-        return []
+        return None
     for entry in raw.split(b"\0\0"):
         path, *fields = entry.split(b"\0")
         if not path.startswith(b"worktree "):
@@ -3561,7 +3563,7 @@ def _worktree_fields(root: Path, wt: Path) -> list[bytes]:
         # worktree through a symlink is not a registration of that destination.
         try:
             if listed.is_absolute() and listed.parent.resolve() / listed.name == target:
-                return fields
+                return fields or None
         except (OSError, RuntimeError, ValueError):
             continue
     return []
@@ -3636,7 +3638,7 @@ def _preboard_worktree(root: Path) -> Path:
 def _worktree_branch(root: Path, wt: Path) -> str | None:
     """The branch ref checked out at `wt` if git has a worktree registered there
     ("" for a detached one), else None."""
-    for field in _worktree_fields(root, wt):
+    for field in _worktree_fields(root, wt) or ():
         if field.startswith(b"branch "):
             return os.fsdecode(field.removeprefix(b"branch "))
         if field == b"detached":
@@ -3645,11 +3647,13 @@ def _worktree_branch(root: Path, wt: Path) -> str | None:
 
 
 def _own_train_path(root: Path, wt: Path) -> bool:
-    """An absent path or a train worktree tied to this repository's registration."""
+    """An unregistered empty path or a train worktree with matching Git metadata."""
     try:
         mode = wt.lstat().st_mode
     except FileNotFoundError:
-        return True
+        # A missing directory can still be registered, including on an unmounted
+        # volume. A probe cannot build there, and pruning could erase the entry.
+        return _worktree_fields(root, wt) == []
     except OSError:
         return False
     if not stat.S_ISDIR(mode) or not (_worktree_branch(root, wt) or "").startswith("refs/heads/train/"):
@@ -3677,7 +3681,8 @@ def _own_train_path(root: Path, wt: Path) -> bool:
 
 
 def _foreign_train_path(wt: Path) -> None:
-    print(f"train: refusing to remove non-train worktree {wt}. Move the occupant aside and retry.",
+    print(f"train: refusing to remove non-train worktree {wt}. "
+          "Move the occupant aside or resolve its Git worktree registration and retry.",
           file=sys.stderr)
 
 
@@ -3782,7 +3787,7 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
         return _marked_sh(root, stamp, built, cmd, log, timeout, timeout_state="undefined", observe=pobs,
                           signatures=list(load.get("signatures") or []))[0]
 
-    path_refused = False
+    failure = None
     try:
         log(f"preboard `{cmd}` on the base")
         state = probe([])
@@ -3851,15 +3856,16 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
                 if state != "green":
                     # the host cannot run what the candidates' check needs: nobody's fault
                     raise EnvironmentRed(f"the preflight `{preflight}` is red")
-    except _TrainPathRefusal:
-        path_refused = True
+    except BaseException as exc:
+        failure = exc
         raise
     finally:
-        if not path_refused:
-            if not _clear_worktree(root, wt):
+        if not isinstance(failure, _TrainPathRefusal):
+            if _clear_worktree(root, wt):
+                _git(root, "worktree", "prune")
+                _git(root, "branch", "-D", f"train/{probe_stamp}")
+            elif failure is None:
                 raise _TrainPathRefusal(2)
-            _git(root, "worktree", "prune")
-            _git(root, "branch", "-D", f"train/{probe_stamp}")
     for b in checks["dropped"]:
         print(f"train: {b} did not board — the preboard check `{cmd}` is red on {base}+{b} twice; "
               "its worker owes a fix (report: blocked)", file=sys.stderr)
