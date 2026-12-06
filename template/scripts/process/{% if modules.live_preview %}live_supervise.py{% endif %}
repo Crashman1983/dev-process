@@ -548,6 +548,8 @@ def _rows():
             continue
         try:
             row = _stat(int(entry.name))
+        except (ProcessLookupError, FileNotFoundError):
+            continue  # exited between the listing and the read: not a live process
         except (OSError, ValueError) as exc:
             errors.append(f"PID {entry.name} stat: {_problem(exc)}")
             continue
