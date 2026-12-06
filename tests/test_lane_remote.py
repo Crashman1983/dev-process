@@ -1492,3 +1492,73 @@ def test_narrowed_heal_over_a_remote_lane_with_a_venv_inside_the_clone(tmp_path)
     rig, _ = _narrow_rig(tmp_path, venv=True)
     out, err = _certify(rig)
     assert out["state"] == "green" and out["retried"] == ["tu/test_tu.py::test_flaky_0"], (out, err[-3000:])
+
+
+def _bound_run(rig, flags, cmd, **env):
+    return subprocess.run([*rig.lane_argv()[:-1], *flags, "--", *cmd], cwd=rig.proj,
+                          env=rig.env(**env), capture_output=True, text=True, timeout=60)
+
+
+@pytest.mark.parametrize(("flags", "here", "message"), [
+    (["--expect-head", "not-an-oid"], "", "OID"),
+    (["--expect-head", "a" * 40], "1", "remote lane"),
+    (["--no-install"], "yes", "remote lane"),
+    (["--no-install", "--out", "out"], "", "--out"),
+    (["--expect-head", "a" * 40, "--remote-dir", "unused"], "", "--remote-dir"),
+    (["--no-install", "--remote-dir", "unused"], "", "--remote-dir"),
+])
+def test_bound_flags_refuse_incompatible_runs(tmp_path, flags, here, message):
+    rig = Rig(tmp_path)
+    run = _bound_run(rig, flags, _py("print('command ran')"), PROCESS_LANE_HERE=here)
+    assert run.returncode == 2 and message in run.stderr, run.stderr
+    assert "command ran" not in run.stdout and rig.calls() == []
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, 75])
+def test_no_install_keeps_measured_exit_without_installing(tmp_path, exit_code):
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    sha = _git(rig.proj, "rev-parse", "HEAD").stdout.strip()
+    cmd = _py(f"from pathlib import Path; Path('out').mkdir(); Path('out/data').write_text('x'); "
+              f"raise SystemExit({min(exit_code, 1)})")
+    env = {"FAKESSH_CUT": "1"} if exit_code == 75 else {}
+    run = _bound_run(rig, ["--expect-head", sha, "--no-install"], cmd, **env,
+                     PROCESS_HEAL_DIR="/not-a-valid-heal-dir")
+    assert run.returncode == exit_code, run.stderr
+    assert bool(_summary(run.stderr)) == (exit_code != 75)
+    assert rig.cache() is None and not (rig.proj / "out").exists()
+    if exit_code != 75:
+        assert not rig.runs_left()
+        legacy = rig.run(*cmd)
+        assert legacy.returncode == exit_code and rig.cache(), legacy.stderr
+        assert (rig.proj / "out/data").read_text() == "x"
+
+
+def test_expect_head_refuses_moved_checkout_before_transport(tmp_path):
+    rig = Rig(tmp_path)
+    sha = _git(rig.proj, "rev-parse", "HEAD").stdout.strip()
+    (rig.proj / "README.md").write_text("new checkout")
+    rig.commit()
+    run = _bound_run(rig, ["--expect-head", sha], _py("print('command ran')"))
+    assert run.returncode == 75 and "expected HEAD" in run.stderr, run.stderr
+    assert "command ran" not in run.stdout and not rig.calls()
+
+
+def test_expect_head_hashes_raw_config_when_git_clean_accepts_a_filter(tmp_path):
+    rig = Rig(tmp_path, lane={"artifacts": ["out"]})
+    (rig.proj / ".gitattributes").write_text("docs/process/testing.local.json filter=normalize\n")
+    rig.commit()
+    _git(rig.proj, "config", "filter.normalize.clean", r"tr -d '\n'")
+    path = rig.proj / "docs/process/testing.local.json"
+    path.write_text(path.read_text() + "\n")
+    assert _git(rig.proj, "hash-object", "docs/process/testing.local.json").stdout == (
+        _git(rig.proj, "rev-parse", "HEAD:docs/process/testing.local.json").stdout)
+    _git(rig.proj, "update-index", "--skip-worktree", "docs/process/testing.local.json")
+    assert not _git(rig.proj, "status", "--porcelain").stdout
+    cmd = _py("from pathlib import Path; Path('out').mkdir(); Path('out/data').write_text('x')")
+    sha = _git(rig.proj, "rev-parse", "HEAD").stdout.strip()
+    run = _bound_run(rig, ["--expect-head", sha], cmd)
+    assert run.returncode == 75 and "differs from" in run.stderr, run.stderr
+    assert not rig.calls()
+    legacy = rig.run(*cmd)
+    assert legacy.returncode == 0 and rig.cache(), legacy.stderr
+    assert (rig.proj / "out/data").read_text() == "x"

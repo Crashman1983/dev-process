@@ -377,6 +377,42 @@ code. A project supplies data; the template owns the sequence:
   `true`, or `yes` to run a remote lane here (keyed as local). Other
   non-empty values, including `0`, make `lane.py run` exit 2. Unset the
   variable to use the configured routing.
+
+  **Scoped branch pushes on remote `full`.** Set `"scoped_lane": "full"`
+  in `testing.local.json` for one static stack at the repository root.
+  Leave `select` and `test_workers` unset. Use direct test commands for
+  the runner and full fallback, without an inner lane or evidence wrapper.
+  The pushed tree must be free of gitlinks. Use an absolute `lane_dir`, a
+  local `scoped` lane with the push's `wait`, and a remote `full` with
+  `run_timeout`, one slot, no resources, and empty `env` and `host_env`.
+  The train and push must use the same local `lane_dir` and remote host and
+  root. The push spends its `scoped.wait` across the local and host `full`
+  queues. Zero tries each lock once.
+
+  The push must fork from the fetched `origin/main` tip and carry the
+  same test configuration. The hook selects one command from the pushed
+  tree and the remote wrapper runs it from that checkout. Empty,
+  bookkeeping-only and empty-selection ranges stop after the gates.
+  Routed pushes bypass push stamps and certificates. They verify the
+  remote report without installing artifacts, test records or a
+  fingerprint cache.
+
+  The run cutoff is the earliest of the stack timeout, the lane's own
+  run timeout, and the inherited suite deadline minus the 120-second run
+  reserve. Report fetch and cleanup have their own limits, capped at the
+  effective suite deadline minus 15 seconds. Guards, startup and
+  teardown also take time. Exit 75 means the remote run did not deliver an
+  acceptable result. Check `lane.py status` and `lane.py doctor --lane full`,
+  then retry or explicitly use `PROCESS_LANE_HERE=1` for ordinary local
+  scoped checks.
+
+  Provision the shared queue, check it with `lane.py doctor --lane full`,
+  and run a representative planned test command there from a clean clone.
+  Push the opt-in or any policy change with `PROCESS_LANE_HERE=1` and
+  integrate it first. For a queue change, suspend routed pushes, drain
+  the old queue and settle its cleanup debt. Refresh the train and push
+  checkouts before resuming on the new queue. Remove the opt-in before
+  switching to an unsupported profile.
 - **Every test run on a remote lane.** In project recipes for full targets,
   E2E targets or single tests, use
   `lane.py run --lane <remote> [--out out/<x>] [--timeout S] -- <cmd>`.

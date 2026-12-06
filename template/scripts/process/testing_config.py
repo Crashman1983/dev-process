@@ -459,6 +459,30 @@ def _red_ids(raw, stacks: frozenset[str] = frozenset(), lanes: frozenset[str] = 
     return out
 
 
+def _validate_scoped_lane(value, config: dict) -> None:
+    full = config["lanes"].get("full", {})
+    scoped = config["lanes"].get("scoped")
+    stacks = config["stacks"]
+    stack = stacks[0] if len(stacks) == 1 else {}
+    requirements = (
+        (value == "full", 'scoped_lane must be "full"'),
+        (full.get("host"), "lanes.full must be remote"),
+        ("run_timeout" in full, "lanes.full needs run_timeout"),
+        (full.get("slots", 1) == 1 and "resources" not in full,
+         "lanes.full needs one lock (slots=1, no resources)"),
+        (config["lane_dir"] and Path(config["lane_dir"]).is_absolute(), "lane_dir must be absolute"),
+        (scoped is not None and not scoped.get("host"), "lanes.scoped must be local"),
+        (len(stacks) == 1, "stacks must contain exactly one stack"),
+        (stack.get("cwd") == ".", "the stack's cwd must be the repository root"),
+        (not stack.get("select"), "the stack cannot use select"),
+        (config["test_workers"] is None, "test_workers must be unset"),
+        (not full.get("env") and not full.get("host_env"), "lanes.full cannot use env or host_env"),
+    )
+    for met, message in requirements:
+        if not met:
+            raise ConfigError(f"{message}; remove scoped_lane for this profile")
+
+
 def parse(data) -> dict:
     """The validated configuration from the decoded JSON."""
     if not isinstance(data, dict):
@@ -467,7 +491,7 @@ def parse(data) -> dict:
              "preflight_timeout", "preboard", "preboard_timeout", "stacks", "areas", "red_ids",
              "worktree_disposable_ignored", "parcels", "merge_suite_timeout", "deploy_timeout",
              "test_workers", "timeout_signatures", "ui_fixture", "ui_live_acceptance",
-             "select_shadow", "train_worktree"}
+             "select_shadow", "train_worktree", "scoped_lane"}
     unknown = sorted(set(data) - known)
     if unknown:
         raise ConfigError(f"unknown key(s): {', '.join(unknown)} (known: {', '.join(sorted(known))})")
@@ -542,6 +566,9 @@ def parse(data) -> dict:
         if type(data["ui_live_acceptance"]) is not bool:
             raise ConfigError("ui_live_acceptance must be true or false")
         parsed["ui_live_acceptance"] = data["ui_live_acceptance"]
+    if "scoped_lane" in data:
+        _validate_scoped_lane(data["scoped_lane"], parsed)
+        parsed["scoped_lane"] = "full"
     return parsed
 
 
