@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.124.0 — One report ledger for the merge train, live acceptance across integration merges, and supervised live previews
+
+Projects that run the merge train from a separate copy can move it to a linked project folder so it sees the same holds and approvals as the main copy. When a project brings in changes from its main line and the screens and their evidence stay the same, the owner's earlier acceptance can still count. On Linux, a project can choose to have its preview watched and stopped automatically when time runs out. The local test check now sees updates to linked components that Git was told to ignore, so it can pick the right tests. Running the push check on another machine and reviewing work that builds on changes still waiting to merge are planned for later.
+
 ## v2.123.0 — A train that judges right: the base guard runs the base, and strict boarding from worker reports
 
 When tests fail because the main line itself broke, for example after a date change or a machine upgrade, the merge train no longer blames a change that was waiting in line: before it blames anyone, it now really tests the main line, and if that is broken it stops and names the real cause. A change that reached the train only through a worker's report now needs a fresh code review of its own; an old or already merged review, a review still standing on "block", or a branch built on top of a held change keeps it waiting, with a message that says what to do. Two tests that failed now and then are fixed. Letting a train in its own copy of the project see the holds and approvals of the main copy did not settle in review and comes back in a later release with a simpler approach. No project has to do anything after the update.

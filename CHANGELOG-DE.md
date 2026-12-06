@@ -9,6 +9,48 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.124.0 — Ein gemeinsames Melderegister für den Merge-Zug, Live-Abnahme über Integrationsmerges hinweg und überwachte Live-Vorschauen · 2026-12-06
+
+**Warum.**
+- **Melderegister des Zugs (#509).** Ein Zug in einem separaten Klon konnte Worker-Berichte, Sperren und Freigaben aus dem Haupt-Checkout übersehen.
+- **Live-Abnahme (#520, Teil 1).** Das Zusammenführen mit dem Integrationsbranch konnte die Abnahme des Owners ungültig machen, obwohl er genau dieselbe Oberfläche gesehen hätte.
+- **Live-Vorschau (#522).** Start und Stopp der Live-Vorschau, die Prüfung der erreichbaren Ports und die Einhaltung der Frist waren Handarbeit.
+- **Gezielte Testauswahl (#503).** `ignore = all` in `.gitmodules` konnte einen geänderten Submodul-Commit vor der lokalen Testauswahl verbergen.
+
+**Was sich ändert.**
+
+*Arbeitsverzeichnis des Zugs (#509)*
+
+- [recommended] **Ein eigener Zug läuft in einem verknüpften Git-Arbeitsverzeichnis des Haupt-Checkouts.** Es hält den Integrationsbranch und teilt Melderegister, Zug-Lock und Zug-Verlauf mit dem Haupt-Checkout.
+- [required] **Das verknüpfte Arbeitsverzeichnis des Zugs muss in Git gesperrt sein.** Der Zug verweigert auch das Räumen oder Wiederverwenden eines temporären Arbeitsverzeichnisses, dessen Zugehörigkeit er nicht prüfen kann.
+- [optional] **`"train_worktree": true` schreibt ein gesperrtes, verknüpftes Arbeitsverzeichnis vor.** Der Zug liest die Einstellung aus dem eingecheckten Stand an `HEAD`.
+
+*Live-Abnahme und Live-Vorschau (#520, #522)*
+
+- [recommended] **Eine Live-Abnahme kann beim Zusammenführen mit dem Integrationsbranch gültig bleiben.** An beiden Abzweigpunkten muss dieselbe eingecheckte UI-Konfiguration mit aktivierter Live-Abnahme gelten, UI-Dateien und bewertete Nachher-Bilder müssen bytegleich und reguläre Dateien sein, und im ursprünglichen Review-Bereich darf kein Usability-Veto offen sein. Geänderte symbolische Links oder Submodul-Verweise machen den Eintrag auch dann ungültig, wenn Git Submoduländerungen laut Konfiguration ignoriert.
+- [optional] **Das Modul `live_preview` kann unter Linux einen Entwicklungsprozess überwachen.** Es prüft synthetische Daten, Produktionsports und Einstellungen zur Anmeldung, überwacht offene TCP-Ports und beendet den Lauf auf Anfrage oder zum Fristende. Umfangreiche Tests warten während der Vorschau, sofern sie denselben Lock der lokalen `full`-Lane verwenden. Manueller Start und Stopp bleiben der Standard.
+
+*Gezielte Testauswahl (#503)*
+
+- [recommended] **Die lokale Testauswahl erkennt geänderte Submodul-Commits** auch bei `ignore = all`. Über die konfigurierte Pfadzuordnung kann sie die für das Submodul zuständigen Tests auswählen.
+
+**Wirkung.** Zug und Steward sehen dieselben Sperren und Freigaben. Bleiben Oberfläche und Bildbelege beim Zusammenführen unverändert, kann dem Owner eine erneute Live-Prüfung erspart bleiben. Eine überwachte Vorschau kann den Testplatz am Ende des Live-Zeitfensters wieder freigeben.
+
+**Geänderte Abschnitte.**
+- `docs/process/train.md` (Einleitung, Boarding — computed, never claimed, The run, neu: Where the train runs), `scripts/process/train.py`, `testing_config.py`
+- `docs/process/modules/live-preview.md` (What it ships, Before, Supervised start, Stop, Final checklist, Opt-in and daily check), `docs/process/live-preview.example.json`, `scripts/process/ui_evidence.py`, `live.py`, `live_supervise.py`, `lane.py`
+- `scripts/process/check_review.py` (Pfade für die gezielte Testauswahl)
+
+**Update.** `template_update.py` wie gewohnt. Neue Projektkonfiguration in einem eigenen Commit einchecken, sobald die aktualisierten Skripte auf dem Integrationsbranch und in allen Zug- und Prüf-Checkouts vorliegen, die sie lesen.
+
+**Migration.**
+- [recommended] **Für einen Zug im separaten Klon:** den [Umzug](template/docs/process/train.md#migrate-a-separate-train-clone) mit dem Steward durchführen. Alte Startmechanismen abschalten, die Commits gesperrter Branches übernehmen und aktive Sperren neu eintragen. Danach den alten Klon beiseitelegen und die Startmechanismen auf das gesperrte Arbeitsverzeichnis umstellen. Vor dem Wiedereinschalten die Sperren im Haupt-Checkout abgleichen und die dokumentierte Umzugsprüfung ausführen. Mit einem aufnahmebereiten Branch muss `uv run scripts/process/train.py run --dry-run --force` eine Probefahrt ankündigen.
+- [required] **Für einen Zug, der bereits in einem verknüpften Arbeitsverzeichnis läuft:** Falls es noch ungesperrt ist, `git worktree lock <train-path>` ausführen. `git worktree list --porcelain` muss für diesen Pfad `locked` anzeigen.
+- [required] **Bei Nutzung der Überwachung:** Die Konfiguration für einen einzelnen Prozess und eine unterstützte lokale `full`-Lane auf dem Integrationsbranch einchecken. `git fetch origin` ausführen, den Arbeitsbranch aktualisieren und vor dem ersten Start `uv run scripts/process/live.py preflight` ausführen. Den ausgegebenen Lane-Lock mit dem Lock der zertifizierenden Testläufe abgleichen. Einen Lauf mit Status `unresolved` auf Reste prüfen und seinen Zustand erst danach von Hand freigeben.
+- [recommended] **Bei überwachten Läufen:** Die ausgegebene Lauf-ID für `uv run scripts/process/live.py stop <run_id>` aufbewahren. Mit `uv run scripts/process/live.py status` lässt sich der Zustand prüfen.
+
+Details: [Plan](docs/analysis/2026-12-05-v2.124.md) mit den Teilen [Melderegister](docs/analysis/2026-12-05-v2.124-ledger.md), [Abnahme](docs/analysis/2026-12-05-v2.124-accept.md), [Überwachung](docs/analysis/2026-12-05-v2.124-supervise.md) und [Push](docs/analysis/2026-12-05-v2.124-push.md). Das Push-Gate auf der Remote-Lane (#512) wandert nach v2.125. Das Review von Branches, die auf noch nicht gemergter Arbeit aufbauen (#520, Teil 2), wandert zu #455.
+
 ## v2.123.0 — Ein Train, der richtig urteilt: Der Basiswächter lässt die Basis laufen, und strenge Aufnahme über Worker-Berichte · 2026-12-05
 
 **Warum.**

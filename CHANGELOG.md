@@ -10,6 +10,48 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.124.0 — One report ledger for the merge train, live acceptance across integration merges, and supervised live previews · 2026-12-06
+
+**Why.**
+- **Train ledger (#509).** A train in a separate clone could miss worker reports, holds and approvals recorded in the main checkout.
+- **Live acceptance (#520, part 1).** Merging the integration branch could invalidate an owner's acceptance even when the owner would see exactly the same screens.
+- **Live preview (#522).** Starting and stopping a live preview, checking its exposure and keeping track of its deadline were manual jobs.
+- **Scoped test selection (#503).** A changed submodule commit could be hidden from local test selection by `ignore = all` in `.gitmodules`.
+
+**What changes.**
+
+*Train worktree (#509)*
+
+- [recommended] **Run a dedicated train from a linked worktree of the main checkout.** It holds the integration branch and shares the report ledger, train lock and train history with the main checkout.
+- [required] **A linked worktree that runs the train must be locked in Git.** The train also refuses to clear or reuse a staging path that it cannot verify as its own.
+- [optional] **`"train_worktree": true` requires a locked linked worktree.** The train reads the declaration from committed HEAD.
+
+*Live acceptance and preview (#520, #522)*
+
+- [recommended] **A live acceptance can carry across an integration merge.** Both fork points must have the same committed UI policy with live acceptance enabled, UI files and judged after images must remain byte-identical regular files, and the original review range must have no outstanding usability veto. Changed symlinks or submodule pointers invalidate the record even when Git is configured to ignore submodule changes.
+- [optional] **The `live_preview` module can supervise one Linux development workload.** It checks synthetic data, production ports and authentication settings, watches TCP listeners and stops the run on request or at its deadline. Heavy suites using the same local `full` lane lock wait while the preview is running. Manual start and stop remain the default.
+
+*Scoped test selection (#503)*
+
+- [recommended] **Local scoped test selection sees changed submodule commits** even under `ignore = all`, so the configured path mapping can select the tests responsible for that submodule.
+
+**Effect.** The train and steward see the same holds and approvals. An integration merge that leaves the screens and their evidence untouched can spare the owner another live check. A supervised preview can release its test slot when the live window ends.
+
+**Changed sections.**
+- `docs/process/train.md` (opening, Boarding — computed, never claimed, The run, new Where the train runs), `scripts/process/train.py`, `testing_config.py`
+- `docs/process/modules/live-preview.md` (What it ships, Before, Supervised start, Stop, Final checklist, Opt-in and daily check), `docs/process/live-preview.example.json`, `scripts/process/ui_evidence.py`, `live.py`, `live_supervise.py`, `lane.py`
+- `scripts/process/check_review.py` (paths for scoped test selection)
+
+**Update.** `template_update.py` as usual. Put new project configuration in a separate commit after the updated scripts reach the integration branch and every train or gate checkout that reads it.
+
+**Migration.**
+- [recommended] **For a train in a separate clone:** follow the steward-led [cutover](template/docs/process/train.md#migrate-a-separate-train-clone). Stop the old launchers, carry forward held commits and reissue active holds, then move the old clone aside and repoint the launchers to the locked worktree. Before enabling them, verify the hold inventory in the main checkout and run the documented cutover check. With an eligible candidate, `uv run scripts/process/train.py run --dry-run --force` must announce a dry-run departure.
+- [required] **For a train already in a linked worktree:** run `git worktree lock <train-path>` if it is unlocked. Check that `git worktree list --porcelain` shows `locked` for that path.
+- [required] **If opting into supervision:** commit the single-workload policy and a supported local `full` lane configuration on the integration branch. Run `git fetch origin`, update the work branch and run `uv run scripts/process/live.py preflight` before the first start. Check the printed lane lock against the lock the certifying runs use. Inspect any `unresolved` run for leftovers before clearing its state by hand.
+- [recommended] **For supervised runs:** keep the printed run ID for `uv run scripts/process/live.py stop <run_id>`. Use `uv run scripts/process/live.py status` to check the run state.
+
+Details: [Plan](docs/analysis/2026-12-05-v2.124.md) with its parts [ledger](docs/analysis/2026-12-05-v2.124-ledger.md), [accept](docs/analysis/2026-12-05-v2.124-accept.md), [supervise](docs/analysis/2026-12-05-v2.124-supervise.md) and [push](docs/analysis/2026-12-05-v2.124-push.md). The remote push gate (#512) moves to v2.125. Review of branches stacked on unmerged work (#520, part 2) moves to #455.
+
 ## v2.123.0 — A train that judges right: the base guard runs the base, and strict boarding from worker reports · 2026-12-05
 
 **Why.**
