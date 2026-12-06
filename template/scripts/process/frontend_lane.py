@@ -34,6 +34,8 @@ RESERVED = frozenset({".process-work", review.SPECS_DIR, "news", "changelog.d"})
 JOURNAL = re.compile(rf"{re.escape(review.JOURNAL_DIR)}/(?:[^/]+/)?(\d{{4}}-\d{{2}}-\d{{2}})\.md")
 STEM = re.compile(r"(\d{4}-\d{2}-\d{2})-([a-z][a-z0-9-]{0,47})")
 REPORT = "fast-review-r1.md"
+# An info string can contain backticks only on a tilde fence.
+REQUEST_FENCE = re.compile(r"(?m)^(~{3,}(?!~)|`{3,}(?=[^`\r\n]*\n))[^\r\n]*\n(?s:.+?)\n\1\n")
 
 
 class Verdict(NamedTuple):
@@ -196,7 +198,7 @@ def _stub(root: Path, sha: str, paths: _Paths) -> str:
           and review.TIER_DECL.fullmatch(visible[1])
           and (len(visible) == 3 or visible[2] in ("## Anlass", "## Request"))
           and visible[-1] == "## Decisions"
-          and re.search(r"(?m)^(~{3,}|`{3,})\n(?s:.+?)\n\1\n", text)
+          and REQUEST_FENCE.search(text)
           and review.fenced_lines(text)[1] is None,
           f"{paths.active}: expected the Tier 0–1 stub with a fenced request and empty Decisions")
     return text

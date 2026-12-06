@@ -44,7 +44,7 @@ def png(gray):
 
 class Passenger:
     def __init__(self, root, *, policy=None, slug="widget", stem=None,
-                 request="REVIEW literally quoted by the owner"):
+                 request="REVIEW literally quoted by the owner", fence="~~~~", info=""):
         self.root = root
         self.slug = slug
         self.day = date.today().isoformat()
@@ -56,7 +56,8 @@ class Passenger:
         self.journal = f".process-work/journal/{slug}/{self.day}.md"
         self.base = git_out(root, "rev-parse", "HEAD")
         git(root, "checkout", "-qb", slug)
-        self.stub_text = f"# Try-out {slug}\n\ntier: 1\n\n## Anlass\n\n~~~~\n{request}\n~~~~\n\n## Decisions\n"
+        self.stub_text = (f"# Try-out {slug}\n\ntier: 1\n\n## Anlass\n\n"
+                          f"{fence}{info}\n{request}\n{fence}\n\n## Decisions\n")
         self.stub = commit(root, self.plan, self.stub_text, "try-out stub")
         self.policy = policy or POLICY
 
@@ -316,19 +317,29 @@ def test_journal_rejects_non_lf_markdown_line_boundaries(passenger):
     assert not lane().verdict(p.root, p.base, "HEAD").ok
 
 
-def test_fenced_request_does_not_claim_an_unrelated_issue(tmp_path):
-    """AC-5: a quoted issue field does not bind its earlier review to the stub."""
+@pytest.mark.parametrize(("fence", "info", "eligible"), [
+    ("~~~~", "", True),
+    ("~~~~", "text `literal`", True),
+    ("```", "text", True),
+    ("```", "text `literal`", False),
+])
+def test_fenced_request_does_not_claim_an_unrelated_issue(tmp_path, fence, info, eligible):
+    """AC-5: a valid quoted issue field does not bind its earlier review to the stub."""
     root = tmp_path / "repo"
     init_lane(root)
     day = date.today().isoformat()
     commit(root, f".process-work/journal/unrelated/{day}.md", f"# {day}\n\n"
            "REVIEW work=#42 tier=1 reviewer=a model=gemini-neon "
            "independence=bundle,non-implementing verdict=block round=1\n", "unrelated block")
-    p = Passenger(root, request="issue: #42")
+    p = Passenger(root, request="issue: #42", fence=fence, info=info)
     p.keep()
     p.accept()
     p.attest()
-    assert lane().verdict(root, p.base, "HEAD") == (True, [], "true")
+    result = lane().verdict(root, p.base, "HEAD")
+    if eligible:
+        assert result == (True, [], "true"), result.reasons
+    else:
+        assert not result.ok and "fenced request" in result.reasons[0]
 
 
 def test_non_head_plan_and_reader_failures(tmp_path, monkeypatch):

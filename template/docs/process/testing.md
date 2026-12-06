@@ -304,10 +304,11 @@ code. A project supplies data; the template owns the sequence:
   captures. The project keeps the harness and suite inputs outside the granted
   boundary. From an integration checkout, inspect the committed policy with
   `uv run --script scripts/process/frontend_lane.py config --base HEAD`.
-  With the [frontend-lane integration hook](train.md#frontend-lane), the
-  suite runs once on the staged merge and again on a push whose advertised
-  integration range passes the lane verdict. Both runs are fresh and leave no
-  reusable suite proof. The separate nightly full suite covers the wider tree.
+  The [frontend train](train.md#frontend-lane) runs the suite fresh on the
+  staged merge. Guarded publication through the lane also requires the push
+  hook to run the suite fresh for a green verdict on the exact advertised
+  integration range. Neither lane run leaves reusable suite proof. The
+  separate nightly full suite covers the wider tree.
   No file: the gates run, no tests.
   A malformed file refuses the push — a typo in a map must not skip tests.
 - **`scripts/process/test_select.py plan|run|check`** — the one selection

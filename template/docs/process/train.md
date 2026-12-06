@@ -410,13 +410,13 @@ apply. The lane writes no reusable suite certificate or gate stamp.
 
 The train accepts the project suite from base policy and refuses `--suite`,
 `--suite-differs-ok`, `--min-candidates`, `--preboard`, `--retry`, `--push`
-and `--deploy` in this mode. Publish the landed SHA in a separate guarded
-integration push once the installed hook supports frontend-lane routing. For
-the exact advertised integration update, the hook rechecks the lane verdict
-and runs the configured frontend suite fresh on green. The merge guard and
-the other process gates still run. The push uses no reusable test certificate
-or gate stamp. Updates without a green lane verdict follow the ordinary push
-checks.
+and `--deploy` in this mode. Choose the ordinary integration route before
+landing a change that needs publication. Publishing through the lane requires
+the train to push the staged SHA through the guarded route and the installed
+hook to recheck the lane verdict on the exact advertised integration update.
+On a green verdict, the merge guard and other process gates still run, and
+the hook runs the configured frontend suite fresh without reusable evidence.
+Updates outside the lane follow the ordinary push checks.
 
 ### Project deployment and timing
 
@@ -424,12 +424,12 @@ Configure a project-owned frontend-only deploy command, for example
 `make deploy-frontend`. The project calls it after a successful integration
 push to deploy and verify the frontend artifact for that published SHA.
 
-For the release benchmark, start a timer when the owner accepts the kept
-head of a representative change, such as a font-weight edit. Attest the
-review, run the lane train, and publish its landed SHA through the guarded
+Once the guarded lane push is wired, start the release benchmark timer when
+the owner accepts the kept head of a representative change, such as a
+font-weight edit. Attest the review and run the lane train through the guarded
 integration push. Stop the timer when the push succeeds and verify that the
-remote integration ref names the landed SHA. Record the capture, local
-landing, staging suite, gates, push suite and deployment timings separately.
+remote integration ref names the judged SHA. Record the capture, local landing,
+staging suite, gates, push suite and deployment timings separately.
 
 ## The run
 
