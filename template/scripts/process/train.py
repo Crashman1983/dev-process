@@ -99,7 +99,7 @@ train-phases`, `flow`). Every run names who stays behind and why, as `plan`
 does (#399); the departing one in its log, a holding one or one with nothing
 to do over `<git-common-dir>/process-train/last-hold.txt`.
 
-Run from the root worktree on the integration branch with a clean tree.
+See docs/process/train.md, "Where the train runs", for the checkout setup.
 The train never reviews, never certifies by itself: it merges what the
 process already cleared. Sibling imports; stdlib only."""
 from __future__ import annotations
@@ -116,8 +116,8 @@ import os
 import posixpath
 import re
 import shlex
-import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -165,6 +165,18 @@ SUITE_ABORT_ENV = "PROCESS_SUITE_ABORT"
 _GIT_ENV = {**{k: v for k, v in os.environ.items()
                if k not in (MERGE_ROUTE_ENV, SUITE_ABORT_ENV, flakes.SELECT_ENV)},
             "GIT_TERMINAL_PROMPT": "0"}
+_RUN_GIT_OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")
+
+
+def _refuse_git_overrides() -> bool:
+    # Train Git calls use the import-time environment; other process modules
+    # use the live environment. Both must address the same repository.
+    inherited = [name for name in _RUN_GIT_OVERRIDES if name in _GIT_ENV or name in os.environ]
+    if not inherited:
+        return False
+    print(f"train: inherited Git environment: {', '.join(inherited)}. "
+          "Unset these variables before starting the train.", file=sys.stderr)
+    return True
 
 
 def _git(root: Path, *args: str, check: bool = False,
@@ -2277,6 +2289,10 @@ class _TrainBusy(Exception):
     """Another `train run` already holds `train.lock` (v2.105 P4.3 M4)."""
 
 
+class _TrainPathRefusal(SystemExit):
+    """A reserved worktree path cannot be safely used."""
+
+
 TRAIN_LOCK = "train.lock"
 
 
@@ -2347,15 +2363,13 @@ def build_train(root: Path, base: str, aboard: list[str], stamp: str, log, *,
     and the merges, and again where git fails: `DiskFull`, never a conflict or a crash."""
     wt = worktree if worktree is not None else _train_worktree(root)
     branch = f"train/{stamp}"
+    if not _own_train_path(root, wt):
+        _foreign_train_path(wt)
+        raise _TrainPathRefusal(2)
     reused = (not fresh_tree) and _try_reuse_worktree(root, wt, branch, base, log)
     if not reused:
-        if wt.exists():
-            owner = _worktree_branch(root, wt)
-            if owner is not None and not owner.startswith("refs/heads/train/"):
-                raise SystemExit(
-                    f"train: refusing to remove non-train worktree {wt} ({owner or 'detached'})")
-            _git(root, "worktree", "remove", "--force", str(wt))
-            shutil.rmtree(wt, ignore_errors=True)
+        if not _clear_worktree(root, wt):
+            raise _TrainPathRefusal(2)
         _git(root, "branch", "-D", branch)
         _halt_if_disk_full(wt, log)
         r = _git(root, "worktree", "add", "-q", "-b", branch, str(wt), base)
@@ -3512,6 +3526,113 @@ retry_plan = flakes.retry_plan
 PREBOARD_SUFFIX = "-preboard"
 
 
+def _git_directory(root: Path, option: str) -> Path | None:
+    raw = _git_bytes(root, "rev-parse", option)
+    path = (raw or b"").removesuffix(b"\n")
+    if not path:
+        return None
+    try:
+        return (root / os.fsdecode(path)).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _is_linked(root: Path) -> bool | None:
+    git_dir = _git_directory(root, "--absolute-git-dir")
+    common = _git_directory(root, "--git-common-dir")
+    if git_dir is None or common is None:
+        return None
+    return git_dir != common
+
+
+def _worktree_fields(root: Path, wt: Path) -> list[bytes] | None:
+    """Fields of a registered worktree, [] if unlisted, None if unverifiable."""
+    raw = _git_bytes(root, "worktree", "list", "--porcelain", "-z")
+    if raw is None or not raw.endswith(b"\0\0"):
+        return None
+    try:
+        target = wt.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    matching_fields = []
+    for entry in raw.removesuffix(b"\0\0").split(b"\0\0"):
+        path, *fields = entry.split(b"\0")
+        if not path.startswith(b"worktree ") or not fields:
+            return None
+        listed = Path(os.fsdecode(path.removeprefix(b"worktree ")))
+        if not listed.is_absolute():
+            return None
+        # Normalize the parent, but a registered name that now points to a different
+        # worktree through a symlink is not a registration of that destination.
+        try:
+            if not matching_fields and listed.parent.resolve() / listed.name == target:
+                matching_fields = fields
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return matching_fields
+
+
+def _declared(root: Path) -> bool | str:
+    """Read only the location declaration from the regular config blob at HEAD."""
+    import testing_config  # noqa: PLC0415
+
+    path = testing_config.CONFIG
+    refusal = f"cannot read the train declaration at HEAD ({path})"
+    raw = _git_bytes(root, "ls-tree", "-z", "--full-tree", "HEAD", "--", path)
+    if raw is None:
+        return f"{refusal}: git ls-tree failed"
+    if not raw:
+        return False
+    metadata, _, name = raw.partition(b"\t")
+    fields = metadata.split()
+    if (name != os.fsencode(path) + b"\0" or len(fields) != 3
+            or fields[0] not in (b"100644", b"100755") or fields[1] != b"blob"):
+        return f"{refusal}: expected a regular file"
+    blob = _git_bytes(root, "cat-file", "blob", os.fsdecode(fields[2]))
+    if blob is None:
+        return f"{refusal}: git cat-file failed"
+
+    def reject_constant(value: str) -> None:
+        raise ValueError(f"{value} is not valid JSON")
+
+    try:
+        data = json.loads(blob.decode("utf-8"), parse_constant=reject_constant)
+    except (ValueError, RecursionError):
+        return f"{refusal}: expected valid UTF-8 JSON"
+    if not isinstance(data, dict):
+        return f"{refusal}: expected a JSON object"
+    value = data.get("train_worktree", False)
+    if not isinstance(value, bool):
+        return f"{refusal}: train_worktree must be true or false"
+    return value
+
+
+def _train_location(root: Path) -> str | None:
+    if _out(root, "rev-parse", "--is-inside-work-tree") != "true":
+        return f"{root} is not a working tree — run the train from its checkout"
+    linked = _is_linked(root)
+    if linked is None:
+        return f"cannot tell where the train runs at {root}"
+    if linked:
+        fields = _worktree_fields(root, root)
+        if not fields:
+            return f"cannot verify the train home's worktree registration at {root}"
+        if any(field == b"locked" or field.startswith(b"locked ") for field in fields):
+            return None
+        return (f"the train home {root} must be locked before running. Run "
+                f'git worktree lock --reason "train home" {shlex.quote(str(root))}')
+    declared = _declared(root)
+    if isinstance(declared, str):
+        return declared
+    if declared:
+        return ("this project runs its train from a locked worktree of the main checkout "
+                f"(`train_worktree`, declared at HEAD). {root} is a repository's main worktree — "
+                "the main checkout or a separate clone. A separate clone keeps its own report ledger, "
+                "so approvals and holds written in the main checkout do not reach it (#509). "
+                "See train.md, 'Where the train runs'")
+    return None
+
+
 def _preboard_worktree(root: Path) -> Path:
     """The probe worktree of the preboard check, a sibling like `<root>-train`."""
     return root.parent / f"{root.name}-train{PREBOARD_SUFFIX}"
@@ -3520,24 +3641,71 @@ def _preboard_worktree(root: Path) -> Path:
 def _worktree_branch(root: Path, wt: Path) -> str | None:
     """The branch ref checked out at `wt` if git has a worktree registered there
     ("" for a detached one), else None."""
-    out = _out(root, "worktree", "list", "--porcelain") or ""
-    current = None
-    for line in out.splitlines() + [""]:
-        if line.startswith("worktree "):
-            current = Path(line[len("worktree "):])
-        elif line.startswith("branch ") and current is not None and current.resolve() == wt.resolve():
-            return line[len("branch "):]
-        elif line == "detached" and current is not None and current.resolve() == wt.resolve():
+    for field in _worktree_fields(root, wt) or ():
+        if field.startswith(b"branch "):
+            return os.fsdecode(field.removeprefix(b"branch "))
+        if field == b"detached":
             return ""
     return None
 
 
-def _clear_worktree(root: Path, wt: Path) -> None:
-    """Remove `wt` and its registration: what an earlier build or a killed run left."""
-    if wt.exists():
-        _git(root, "worktree", "remove", "--force", str(wt))
-        shutil.rmtree(wt, ignore_errors=True)
-    _git(root, "worktree", "prune")
+def _own_train_path(root: Path, wt: Path) -> bool:
+    """An unregistered empty path or a train worktree with matching Git metadata."""
+    try:
+        mode = wt.lstat().st_mode
+    except FileNotFoundError:
+        # A missing directory can still be registered, including on an unmounted
+        # volume. A probe cannot build there, and pruning could erase the entry.
+        return _worktree_fields(root, wt) == []
+    except OSError:
+        return False
+    if not stat.S_ISDIR(mode) or not (_worktree_branch(root, wt) or "").startswith("refs/heads/train/"):
+        return False
+    common = _git_directory(root, "--git-common-dir")
+    if common is None:
+        return False
+    gitfile = wt / ".git"
+    try:
+        if not stat.S_ISREG(gitfile.lstat().st_mode):
+            return False
+        prefix, _, target = gitfile.read_bytes().rstrip(b"\r\n").partition(b": ")
+        if prefix != b"gitdir" or not target:
+            return False
+        admin = (wt / os.fsdecode(target)).resolve(strict=True)
+        if admin.parent != common / "worktrees" or not admin.is_dir():
+            return False
+        backlink = admin / "gitdir"
+        if not stat.S_ISREG(backlink.lstat().st_mode):
+            return False
+        path = backlink.read_bytes().rstrip(b"\r\n")
+        return bool(path) and (admin / os.fsdecode(path)).resolve(strict=True) == gitfile.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _foreign_train_path(wt: Path) -> None:
+    print(f"train: refusing to remove non-train worktree {wt}. "
+          "Move the occupant aside or resolve its Git worktree registration and retry.",
+          file=sys.stderr)
+
+
+def _clear_worktree(root: Path, wt: Path) -> bool:
+    """Ask Git to remove an owned worktree. Leave the path alone on failure."""
+    if not _own_train_path(root, wt):
+        _foreign_train_path(wt)
+        return False
+    try:
+        wt.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        print(f"train: cannot inspect worktree {wt}: {exc}", file=sys.stderr)
+        return False
+    result = _git(root, "worktree", "remove", "--force", str(wt))
+    if result.returncode != 0:
+        print(f"train: cannot clear worktree {wt}: {result.stderr.strip()}", file=sys.stderr)
+        return False
+    return True
 
 
 def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, timeout: float | None,
@@ -3570,15 +3738,9 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
     probe_stamp = f"{stamp}{PREBOARD_SUFFIX}"
     checks = {} if checks is None else checks  # the caller's: it reaches the row on any exit
     checks.update(checked=0, dropped=[], unchecked=0, reason=None)
-    owner = _worktree_branch(root, wt)
-    if owner is not None and not owner.startswith("refs/heads/train/"):
-        # dispatch names a worktree `<root>-<branch>`: a branch `train-preboard` owns this
-        # path — never removed for a probe (refute v2.89: it lost uncommitted work)
-        checks.update(unchecked=len(aboard), reason=f"probe path {wt} is the worktree of {owner}")
-        log(f"preboard: {checks['reason']} — not pre-checked")
-        print(f"train: preboard: {checks['reason']} — not pre-checked", file=sys.stderr)
-        return list(aboard), checks
-    _clear_worktree(root, wt)  # a killed run's probe tree first: its branch is checked out there
+    if not _clear_worktree(root, wt):  # a killed run's probe tree first: its branch is checked out there
+        raise _TrainPathRefusal(2)
+    _git(root, "worktree", "prune")
     # probe branches a killed run left (its `finally` never ran)
     stale = (_out(root, "for-each-ref", "--format=%(refname:short)", "refs/heads/train/") or "").split()
     for old_branch in stale:
@@ -3616,8 +3778,8 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
             built, _br, merged, _dropped = build_train(
                 root, base, subset, probe_stamp, log, worktree=wt, shas=shas,
                 **({"fresh_tree": True} if fresh_tree else {}))
-        except DiskFull:
-            raise  # the host's disk, not this probe: the train halts before boarding (v2.98 B1)
+        except (DiskFull, _TrainPathRefusal):
+            raise  # an environment refusal stops the train before boarding
         except (Exception, SystemExit) as exc:  # noqa: BLE001 — `_git(check=True)` exits
             # a probe that cannot be built checks nothing, and never aborts the train
             log(f"preboard: probe tree not built — {type(exc).__name__}: {exc}")
@@ -3628,6 +3790,7 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
         return _marked_sh(root, stamp, built, cmd, log, timeout, timeout_state="undefined", observe=pobs,
                           signatures=list(load.get("signatures") or []))[0]
 
+    failure = None
     try:
         log(f"preboard `{cmd}` on the base")
         state = probe([])
@@ -3696,14 +3859,21 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
                 if state != "green":
                     # the host cannot run what the candidates' check needs: nobody's fault
                     raise EnvironmentRed(f"the preflight `{preflight}` is red")
-            for b in checks["dropped"]:
-                print(f"train: {b} did not board — the preboard check `{cmd}` is red on {base}+{b} twice; "
-                      "its worker owes a fix (report: blocked)", file=sys.stderr)
-                _write(root, "blocked", f"{_tower.TRAIN_DROP_NOTE} {stamp}: preboard red — {cmd}", b)
-        return kept, checks
+    except BaseException as exc:
+        failure = exc
+        raise
     finally:
-        _clear_worktree(root, wt)
-        _git(root, "branch", "-D", f"train/{probe_stamp}")
+        if not isinstance(failure, _TrainPathRefusal):
+            if _clear_worktree(root, wt):
+                _git(root, "worktree", "prune")
+                _git(root, "branch", "-D", f"train/{probe_stamp}")
+            elif failure is None:
+                raise _TrainPathRefusal(2)
+    for b in checks["dropped"]:
+        print(f"train: {b} did not board — the preboard check `{cmd}` is red on {base}+{b} twice; "
+              "its worker owes a fix (report: blocked)", file=sys.stderr)
+        _write(root, "blocked", f"{_tower.TRAIN_DROP_NOTE} {stamp}: preboard red — {cmd}", b)
+    return kept, checks
 
 
 def _stay(root: Path, said: str, behind: list[str]) -> None:
@@ -3749,6 +3919,8 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
         test_workers: int | None = None, timeout_signatures: list[str] | None = None,
         config_check: bool = False, cfg_sha: str | None = None, cfg: dict | None = None,
         shadow_raw: dict | None = None) -> int:
+    if _refuse_git_overrides():
+        return 2
     # v2.120 I-4: a selection reaches a suite only as the train passes it for that run
     os.environ.pop(flakes.SELECT_ENV, None)
     local = local_integration(root)
@@ -3761,6 +3933,9 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
         return 2
     if _out(root, "status", "--porcelain"):
         print("train: the root worktree is not clean — commit or stash first", file=sys.stderr)
+        return 2
+    if refusal := _train_location(root):
+        print(f"train: {refusal}", file=sys.stderr)
         return 2
     if (root / GATE_RUNNER_REL).is_file() and gate_runner_argv(root) is None:
         # "not runnable" is a tooling finding, not "main is red" — surface it
@@ -3796,17 +3971,21 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
             print(f"train: the train checkout is {lag} commit(s) behind {p['base']}: its Makefile, "
                   "`--retry` and `--deploy` are older than the tree it merges", file=sys.stderr)
     stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M")
-    logfile = _train_dir(root) / f"{stamp}.log"
-    print(f"train {stamp}: departing with {', '.join(aboard)} ({p['why']})")
     swapped = _origin_tip_lines(p)
-    for line in swapped + behind:
-        print(line)
-    if not suite:
-        print("train: no --suite — only the process gates run; the batch merges without "
-              "its full suite (docs/process/train.md)", file=sys.stderr)
-    if suite_note:
-        print(f"train: {suite_note}", file=sys.stderr)
+
+    def announce() -> None:
+        print(f"train {stamp}: departing with {', '.join(aboard)} ({p['why']})")
+        for line in swapped + behind:
+            print(line)
+        if not suite:
+            print("train: no --suite — only the process gates run; the batch merges without "
+                  "its full suite (docs/process/train.md)", file=sys.stderr)
+        if suite_note:
+            print(f"train: {suite_note}", file=sys.stderr)
+
     if dry_run:
+        _train_dir(root)  # preserve the preview's bookkeeping directory
+        announce()
         print("train: dry run — no merge, no suite")
         return 0
     phases: dict[str, float] = {"plan": planned}
@@ -3831,18 +4010,31 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
         print(f"train: {busy} — another train run is active; exiting 75 without touching worktrees",
               file=sys.stderr)
         return 75
+    ready = False
     try:
-        moved = config_check and cfg_sha and _out(root, "rev-parse", "HEAD") != cfg_sha
-    except BaseException:
-        train_lock.__exit__(None, None, None)
-        raise
-    if moved:
-        # refute r2-1: the config compared is the one loaded; a checkout that moved since
-        # (another train's fast-forward) runs again with its new config
-        train_lock.__exit__(None, None, None)
-        print("train: the checkout moved while the train planned (another train or a fast-forward) — "
-              "run it again; nothing boarded", file=sys.stderr)
-        return 2
+        if config_check and cfg_sha and _out(root, "rev-parse", "HEAD") != cfg_sha:
+            # Refute r2-1: compare with the commit whose config the train loaded.
+            print("train: the checkout moved while the train planned (another train or a fast-forward) — "
+                  "run it again; nothing boarded", file=sys.stderr)
+            return 2
+        paths = [_train_worktree(root)]
+        if preboard:
+            paths.append(_preboard_worktree(root))
+        # Check both occupants before changing either. Git must clear an old tree
+        # before the first batch, even when a later rebuild can reuse its own tree.
+        for path in paths:
+            if not _own_train_path(root, path):
+                _foreign_train_path(path)
+                return 2
+        for path in paths:
+            if not _clear_worktree(root, path):
+                return 2
+        logfile = _train_dir(root) / f"{stamp}.log"
+        announce()
+        ready = True
+    finally:
+        if not ready:
+            train_lock.__exit__(None, None, None)
     prev_sigterm = None
     in_main_thread = threading.current_thread() is threading.main_thread()
     if in_main_thread and hasattr(signal, "SIGTERM"):
@@ -3868,6 +4060,9 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
         # a result the batch names itself (preboard: nobody left to build) stands
         result = outcome.get("result") or ("green" if rc == 0 else "red")
         return rc
+    except _TrainPathRefusal as refusal:
+        result = None
+        return refusal.code
     except LaneHeld as busy:
         # before the general branch: its own red path, as a suite abort's
         result = "environment"
@@ -3912,9 +4107,9 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
         return rc
     except BaseException:
         _end_round(measure, "aborted")
-        _cleanup(root, stamp)
-        print(f"train: aborted — staging worktree and branch train/{stamp} cleaned up; log: {logfile}",
-              file=sys.stderr)
+        if _cleanup(root, stamp):
+            print(f"train: aborted — staging worktree and branch train/{stamp} cleaned up; log: {logfile}",
+                  file=sys.stderr)
         raise
     finally:
         if prev_sigterm is not None:
@@ -3922,12 +4117,14 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
                 signal.signal(signal.SIGTERM, prev_sigterm)
         try:
             _clear_aborts(root, stamp)
-            _record_phases(root, stamp, phases, result, aboard, lambda line: _append_log(logfile, line),
-                           outcome, stages, measure)
+            if result is not None:
+                _record_phases(root, stamp, phases, result, aboard, lambda line: _append_log(logfile, line),
+                               outcome, stages, measure)
         finally:
             train_lock.__exit__(None, None, None)
-        with contextlib.suppress(Exception):
-            _shadow_flush(root, stamp, measure, lambda line: _append_log(logfile, line))
+        if result is not None:
+            with contextlib.suppress(Exception):
+                _shadow_flush(root, stamp, measure, lambda line: _append_log(logfile, line))
 
 
 def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, logfile: Path, *,
@@ -5330,7 +5527,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         if r.returncode != 0:
             _end_round(measure, "push-rejected")
             log(f"push of {branch} to origin/{local} rejected: {r.stderr.strip()}")
-            _git(root, "worktree", "remove", "--force", str(_train_worktree(root)))
+            _clear_worktree(root, _train_worktree(root))
             said = "\n".join((r.stdout.strip() + "\n" + r.stderr.strip()).strip().splitlines()[-30:])
             remote = "[remote rejected]" in r.stderr or "protected branch" in r.stderr.lower()
             why = ("origin rejected it (branch protection? then open a PR from it)" if remote else
@@ -5605,11 +5802,13 @@ def _write(root: Path, state: str, note: str, worker: str) -> None:
         pass
 
 
-def _cleanup(root: Path, stamp: str) -> None:
-    wt = _train_worktree(root)
-    _git(root, "worktree", "remove", "--force", str(wt))
-    shutil.rmtree(wt, ignore_errors=True)
-    _git(root, "branch", "-D", f"train/{stamp}")
+def _cleanup(root: Path, stamp: str) -> bool:
+    if not _clear_worktree(root, _train_worktree(root)):
+        return False
+    branch = f"train/{stamp}"
+    if _git(root, "branch", "-D", branch).returncode == 0:
+        return True
+    return _git(root, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 1
 
 
 def conflict_hints(root: Path, cands: list[dict]) -> list[dict]:
@@ -5798,6 +5997,8 @@ def main(argv: list[str]) -> int:
     r.add_argument("--keep-branches", action="store_true")
     r.add_argument("--dry-run", action="store_true")
     a = p.parse_args(argv)
+    if a.command == "run" and _refuse_git_overrides():
+        return 2
     root = Path(_out(Path(a.root).resolve(), "rev-parse", "--show-toplevel") or a.root).resolve()
     if a.command == "plan":
         if local_integration(root) is None:

@@ -1725,7 +1725,8 @@ def paths_in_flight(root: Path, tip: str = "HEAD", *, base: str | None = None,
     # `no_renames`: both sides of a rename, as a deletion and an addition — a
     # pin on the old path still fires (the test selector asks for it)
     return _names(_git_read(root, "--no-optional-locks", "diff", "--no-ext-diff",
-                            "--no-textconv", "--no-color", "--name-only", "-z",
+                            "--no-textconv", "--no-color", "--ignore-submodules=none",
+                            "--name-only", "-z",
                             *(["--no-renames"] if no_renames else []),
                             f"{base}...{tip}", strict=strict))
 

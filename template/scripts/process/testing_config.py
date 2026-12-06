@@ -467,10 +467,12 @@ def parse(data) -> dict:
              "preflight_timeout", "preboard", "preboard_timeout", "stacks", "areas", "red_ids",
              "worktree_disposable_ignored", "parcels", "merge_suite_timeout", "deploy_timeout",
              "test_workers", "timeout_signatures", "ui_fixture", "ui_live_acceptance",
-             "select_shadow"}
+             "select_shadow", "train_worktree"}
     unknown = sorted(set(data) - known)
     if unknown:
         raise ConfigError(f"unknown key(s): {', '.join(unknown)} (known: {', '.join(sorted(known))})")
+    if "train_worktree" in data and not isinstance(data["train_worktree"], bool):
+        raise ConfigError("train_worktree must be true or false")
     lane_dir = data.get("lane_dir")
     if lane_dir is not None and not (isinstance(lane_dir, str) and lane_dir):
         raise ConfigError("lane_dir must be a path")

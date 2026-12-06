@@ -11,16 +11,19 @@ from _helpers import git, init_repo, run_py
 DOC = "docs/process/modules/live-preview.md"
 CONFIG = "docs/process/live-preview.example.json"
 SCRIPT = "scripts/process/live.py"
-FILES = (DOC, CONFIG, SCRIPT)
+SUPERVISOR = "scripts/process/live_supervise.py"
+FILES = (DOC, CONFIG, SCRIPT, SUPERVISOR)
 
 
 def test_module_on_ships_its_files(render_ro):
+    """AC-1/27 red: supervisor does not render and the example has two workloads."""
     out = render_ro({"project_name": "d", "modules": {"live_preview": True}})
     assert all((out / rel).is_file() for rel in FILES)
     config = json.loads((out / CONFIG).read_text(encoding="utf-8"))
-    assert config["processes"]["backend"]["bind"] == "127.0.0.1"
-    assert config["processes"]["frontend"]["lan"] is True
-    assert "reads" in config["_note"]
+    workload, = config["processes"].values()
+    assert workload["bind"] == "127.0.0.1"
+    assert "pinned" in config["_note"]
+    assert {"pass_env", "ready_timeout", "window_wait"} <= config.keys()
     off = render_ro({"project_name": "d", "modules": {"live_preview": False}})
     assert _gates(out) == _gates(off)
 
@@ -131,10 +134,23 @@ def test_doc_states_the_procedure_rules(installed):
         "The acceptance record is written only on the owner's real word in this session, "
         "the same rule as `DECISION … owner:` lines. An agent never writes it from a summary, "
         "an earlier session or its own reading of a screenshot.",
-        "git check-ignore", "rebase or cherry-pick",
-        "Without a declared design contract, everything outside `.process-work/` and `docs/` counts as UI.",
+        "git check-ignore",
     ):
         assert rule in plain, rule
+    checklist = doc.split("## Final checklist\n", 1)[1].split("## Honesty rule", 1)[0].strip()
+    _, carry, fallback = checklist.rsplit("\n\n", 2)
+    carry = " ".join(carry.split())
+    assert "backend-only integration merge" in carry
+    assert "A rebase or cherry-pick" in carry
+    assert "submodule pointers or symlinks in the record commit or between `head=` and the tree it checks" in carry
+    assert fallback == (
+        "Without a declared design contract, everything outside `.process-work/` and `docs/` counts as UI."
+    )
+    opt_in = doc.split("## Opt-in and daily check\n", 1)[1].split("\n## ", 1)[0].strip()
+    last = " ".join(opt_in.rsplit("\n\n", 1)[1].split())
+    assert "If the work needs a newer fork point, merge the integration branch in step 3" in last
+    assert "before the last owner look in step 5" in last
+    assert "#520" in last and "#455" in last
     assert doc.index("storage targets") < doc.index("Run the seed") < doc.index("synthetic.json")
 
 
@@ -173,3 +189,16 @@ def test_accept_uses_the_attest_formatter(installed):
     script = (installed / SCRIPT).read_text(encoding="utf-8")
     assert "live_acceptance_line(" in script
     assert "LIVE-ACCEPT" not in script
+
+
+def test_supervised_procedure_keeps_manual_default(installed):
+    """AC-2/28 red: the procedure lacks the opt-in commands and recovery instructions."""
+    doc = " ".join((installed / DOC).read_text().split())
+    for text in (
+        "manual procedure is the default", "Supervised start (optional, Linux)",
+        "refs/remotes/origin/HEAD", "refs/remotes/origin/main", "git fetch origin",
+        "live.py preflight", "live.py start", "live.py status", "live.py stop <run_id>",
+        "window_wait + ready_timeout + 30", "another 30 seconds",
+        "same lock path", "unresolved", "manual inspection",
+    ):
+        assert text in doc, text

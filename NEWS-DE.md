@@ -7,6 +7,10 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.124.0 — Ein gemeinsames Melderegister für den Merge-Zug, Live-Abnahme über Integrationsmerges hinweg und überwachte Live-Vorschauen
+
+Projekte, die den Merge-Zug aus einer separaten Kopie starten, können ihn in einen verknüpften Projektordner umziehen, damit er dieselben Sperren und Freigaben wie die Hauptkopie sieht. Übernimmt ein Projekt Änderungen aus der Hauptlinie und bleiben Oberfläche und Bildbelege unverändert, kann die bisherige Abnahme des Owners weiter gelten. Unter Linux kann das Projekt seine Vorschau überwachen und bei Fristablauf automatisch beenden lassen. Die lokale Testauswahl erkennt jetzt auch Änderungen an eingebundenen Komponenten, die Git laut Konfiguration ignoriert, und kann so die passenden Tests auswählen. Die Prüfung beim Push auf einem anderen Rechner und das Review von Arbeit, die auf noch wartenden Änderungen aufbaut, sind für später vorgesehen.
+
 ## v2.123.0 — Ein Train, der richtig urteilt: Der Basiswächter lässt die Basis laufen, und strenge Aufnahme über Worker-Berichte
 
 Schlagen Tests fehl, weil die Hauptlinie selbst kaputt ist, etwa nach einem Datumswechsel oder einem Rechner-Upgrade, beschuldigt der Merge-Train keine wartende Änderung mehr: Bevor er jemanden beschuldigt, testet er jetzt die Hauptlinie wirklich, und ist sie kaputt, hält er an und nennt die echte Ursache. Eine Änderung, die nur über den Bericht eines Workers in den Train kam, braucht jetzt ein eigenes, frisches Code-Review; ein altes oder schon gemergtes Review, ein noch stehendes „Block“ oder ein Branch, der auf einer gesperrten Änderung aufbaut, lässt sie warten, mit einer Meldung, was zu tun ist. Zwei Tests, die gelegentlich fehlschlugen, sind behoben. Dass ein Train in einer eigenen Kopie des Projekts die Sperren und Freigaben der Hauptkopie sieht, hat sich im Review nicht gesetzt und kommt in einem späteren Release mit einem einfacheren Ansatz. Kein Projekt muss nach dem Update etwas tun.

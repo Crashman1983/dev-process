@@ -35,5 +35,6 @@ def test_rendered_process_scripts_are_valid_python(render_ro):
     out = render_ro({"project_name": "demo", "modules": ALL_MODULES})
     scripts = sorted((out / "scripts" / "process").glob("*.py"))
     assert out / "scripts/process/live.py" in scripts, "live preview must render in the all-module check"
+    assert out / "scripts/process/live_supervise.py" in scripts  # AC-27 red: file is absent
     for p in scripts:
         compile(p.read_text(encoding="utf-8"), str(p), "exec")
