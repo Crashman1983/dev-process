@@ -327,7 +327,7 @@ def test_check_read_error_does_not_suggest_revert(project, monkeypatch, capsys, 
 @pytest.mark.parametrize(("change", "reason"), [
     ("other-file", "own commit"), ("hook-line", "differs from the formatted line"),
     ("extra-blank", "exact insertion"), ("later-commit", "not the checked commit"),
-    ("ignored-gitlink", "exact insertion"),
+    ("ignored-gitlink", "the record needs its own commit"),
     ("bad-expected", "not a formatted line"),
     ("hook-noncanonical", "differs from the formatted line"),
 ])

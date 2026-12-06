@@ -5,6 +5,7 @@ nothing. A merge that changes UI without a fresh before/after pair is blocked.""
 from __future__ import annotations
 
 import importlib.util
+from datetime import date
 import json
 import os
 import subprocess
@@ -2398,16 +2399,205 @@ def _enable_live(project, areas=None):
 
 
 def _live_accept(project, *, rel=LIVE_PLAN, files=None, head=None, ids=None,
-                 words=f'"{LIVE_WORDS}"', wrapper="{}", changes=None):
+                 words=f'"{LIVE_WORDS}"', wrapper="{}", changes=None, day="2026-12-04"):
     head = head or _git(project, "rev-parse", "HEAD").strip()
     ids = ids if ids is not None else [_git(project, "rev-parse", f"HEAD:{p}")[:7]
                                        for p in (files or _pair("btn")) if "/after-" in p]
-    line = f"- LIVE-ACCEPT 2026-12-04 owner head={head} shots={','.join('@' + i for i in ids)}: {words}"
+    line = f"- LIVE-ACCEPT {day} owner head={head} shots={','.join('@' + i for i in ids)}: {words}"
     path = project / rel
     raw = path.read_text() if path.exists() else ""
     _commit(project, "docs: record acceptance", **{rel: raw + "\n## Decisions\n\n" + wrapper.format(line) + "\n",
                                                   **(changes or {})})
     return _git(project, "rev-parse", "HEAD").strip(), line
+
+
+def _stage_live_gitlink(project, path, ref):
+    (project / path).mkdir(parents=True, exist_ok=True)
+    sha = _git(project, "rev-parse", ref).strip()
+    _git(project, "update-index", "--add", "--cacheinfo", f"160000,{sha},{path}")
+
+
+@pytest.mark.parametrize(("change", "path", "glob"), [
+    ("config-ignore", "app/ui/module", "app/ui/**"),
+    ("modules-ignore", "linked-ui", "linked-ui/**"),
+    ("extension", "app/ui/module", "app/ui/**/*.tsx"),
+    ("add", "vendor/module", "app/ui/**"),
+    ("delete", "vendor/module", "app/ui/**"),
+    ("type", "vendor/module", "app/ui/**"),
+    ("symlink", "app/ui/components", "app/ui/**/*.tsx"),
+])
+def test_live_acceptance_sees_changed_tree_reference(project, change, path, glob):
+    _enable_live(project, areas={"ui": [glob]})
+    if change == "config-ignore":
+        _git(project, "config", "diff.ignoreSubmodules", "all")
+    if change == "modules-ignore":
+        _commit(project, "docs: configure the linked UI", **{
+            ".gitmodules": f'[submodule "ui"]\n\tpath = {path}\n\turl = ../ui\n\tignore = all\n',
+        })
+    link = project / path
+    if change == "symlink":
+        link.symlink_to("../../shared/v1", target_is_directory=True)
+        _commit(project, "feat: link the components")
+    elif change != "add":
+        _stage_live_gitlink(project, path, "main^")
+        _git(project, "commit", "-qm", "feat: track module")
+    _tier2(project, report=False)
+    record, _ = _live_accept(project, day=date.today().isoformat())
+    _git(project, "config", "core.abbrev", "4")
+    _commit(project, "fix: add backend helper", **{"server/helper.py": "helper"})
+    _git(project, "rm", "-q", "--", "server/api.py")
+    _git(project, "commit", "-qm", "fix: remove old backend implementation")
+    for tip in (record, "HEAD"):
+        found = ue.live_acceptance(project, LIVE_PLAN, tip, base="origin/main")
+        assert found.counts, found
+    if change == "symlink":
+        link.unlink()
+        link.symlink_to("../../shared/v2", target_is_directory=True)
+        _git(project, "add", "--", path)
+    elif change in {"delete", "type"}:
+        _git(project, "update-index", "--force-remove", "--", path)
+        link.rmdir()
+        if change == "type":
+            _write(project, path, "ordinary file")
+            _git(project, "add", "--", path)
+    else:
+        _stage_live_gitlink(project, path, "main")
+    _git(project, "commit", "-qm", "fix: change one tree reference")
+    assert _git(project, "diff", "--name-only", "--ignore-submodules=none",
+                "HEAD^", "HEAD").splitlines() == [path]
+    found = ue.live_acceptance(project, LIVE_PLAN, "HEAD", base="origin/main")
+    assert not found.counts and "stale" in found.reasons[0] and path in found.reasons[0], found
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_live_acceptance_record_commit_cannot_hide_a_gitlink(project, mixed):
+    _enable_live(project)
+    _tier2(project, report=False)
+    _git(project, "config", "diff.ignoreSubmodules", "all")
+    if mixed:
+        _stage_live_gitlink(project, "vendor/module", "main")
+    record, _ = _live_accept(project, day=date.today().isoformat())
+    found = ue.live_acceptance(project, LIVE_PLAN, record, base="origin/main")
+    assert found.counts == (not mixed), found
+    if mixed:
+        assert "own commit" in found.reasons[0]
+
+
+@pytest.mark.parametrize("comparison", ["record", "reviewed"])
+@pytest.mark.parametrize("fault", ["unreadable", "missing-nul", "short-id"])
+def test_live_acceptance_exact_diff_fails_closed(project, monkeypatch, comparison, fault):
+    _enable_live(project)
+    _tier2(project, report=False)
+    head = _git(project, "rev-parse", "HEAD").strip()
+    record, _ = _live_accept(project, day=date.today().isoformat())
+    _commit(project, "fix: backend only", **{"server/api.py": "updated"})
+    reviewed = _git(project, "rev-parse", "HEAD").strip()
+
+    def read():
+        return ue.live_acceptance(project, LIVE_PLAN, reviewed, base="origin/main")
+
+    assert read().counts
+    pair = (head, record if comparison == "record" else reviewed)
+    original_git = ue._git
+    calls = []
+
+    def faulty_diff(root, *args, **kwargs):
+        if (args[0] != "diff" or not {"--name-only", "--raw"}.intersection(args)
+                or not all(sha in args for sha in pair)):
+            return original_git(root, *args, **kwargs)
+        calls.append(args)
+        if fault == "unreadable":
+            return None
+        out = original_git(root, *args, **kwargs)
+        assert out and out.endswith(b"\0")
+        if fault == "short-id" and "--raw" in args:
+            header, rest = out.split(b"\0", 1)
+            fields = header.split(b" ")
+            fields[2] = fields[2][:4]
+            return b" ".join(fields) + b"\0" + rest
+        return out[:-1]
+
+    monkeypatch.setattr(ue, "_git", faulty_diff)
+    found = read()
+    assert len(calls) == 1, calls
+    assert not found.counts and "the record cannot be read" in found.reasons[0], found
+
+
+@pytest.mark.parametrize(("scenario", "reason"), [
+    ("policy-bytes", "policy changed between fork points"),
+    ("original-opt-out", "ui_live_acceptance was not on at the original fork point"),
+    ("ui", "stale because `app/ui/button.tsx`"),
+    ("after", "judged after blob"),
+    ("after-symlink", "after-x-375-light.png"),
+    ("unchanged-after-symlink", "after image reference at `.process-work/reviews/btn/after-linked.png`"),
+    ("ui-symlink", "UI reference at `app/ui/components`"),
+    ("ui-gitlink", "UI reference at `linked-ui`"),
+    ("ui-link-with-doc-suffix", "UI reference at `linked-ui/components.md`"),
+    ("undeclared-reviewed-end", "stale because `server/api.py`"),
+    ("original-veto", "has a usability veto"),
+    ("integration-veto", "has a usability veto"),
+])
+def test_live_acceptance_refuses_unsafe_moved_fork(project, scenario, reason):
+    day = date.today().isoformat()
+    _enable_live(project, areas={"ui": ["app/ui/**/*.tsx", "linked-ui/**"]})
+    policy = (project / ue.CONFIG).read_text()
+    if scenario == "original-opt-out":
+        _git(project, "checkout", "-q", "main")
+        _commit(project, "docs: opt out at the original fork", **{ue.CONFIG: policy.replace("true", "false")})
+        _git(project, "checkout", "-q", "-B", "feature", "main")
+    links = {
+        "unchanged-after-symlink": (".process-work/reviews/btn/after-linked.png", "another-shot.png"),
+        "ui-symlink": ("app/ui/components", "../../shared/v1"),
+        "ui-link-with-doc-suffix": ("linked-ui/components.md", "../shared/v1"),
+    }
+    if scenario in links:
+        rel, target = links[scenario]
+        link = project / rel
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(target, target_is_directory=scenario != "unchanged-after-symlink")
+        _commit(project, "feat: add a tracked reference")
+    if scenario == "ui-gitlink":
+        _stage_live_gitlink(project, "linked-ui", "main")
+        _git(project, "commit", "-qm", "feat: track module")
+    veto = ".process-work/reviews/btn-r1.md"
+    veto_body = "work: btn\nround: 1\n\nUsability: not usable — confirmed defect\n"
+    if scenario == "original-veto":
+        _commit(project, "docs: record a usability veto", **{veto: veto_body})
+        _git(project, "rm", "-q", "--", veto)
+    files = _tier2(project, report=False)
+    _live_accept(project, day=day)
+    if scenario == "undeclared-reviewed-end":
+        _commit(project, "docs: remove the reviewed UI declaration", **{
+            ue.CONFIG: '{"ui_live_acceptance": true}',
+        })
+    if scenario != "original-opt-out":
+        fixed = ue.live_acceptance(project, LIVE_PLAN, "HEAD", base="main")
+        assert fixed.counts, fixed
+
+    _git(project, "checkout", "-q", "main")
+    updates = {"server/api.py": "integration fix"}
+    if scenario == "policy-bytes":
+        updates[ue.CONFIG] = policy + "\n"
+    if scenario == "original-opt-out":
+        updates[ue.CONFIG] = policy
+    if scenario == "integration-veto":
+        _commit(project, "docs: record a usability veto", **{veto: veto_body})
+        _git(project, "rm", "-q", "--", veto)
+    _commit(project, "fix: advance main", **updates)
+    _git(project, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(project, "checkout", "-q", "feature")
+    _git(project, "merge", "--no-ff", "-qm", "merge: catch up with integration", "origin/main")
+    if scenario == "ui":
+        _commit(project, "feat: change UI", **{"app/ui/button.tsx": "unseen UI"})
+    after_path = next(p for p in files if "/after-" in p)
+    if scenario == "after":
+        _commit(project, "docs: replace after image", **{after_path: img(colour=(0, 0, 255, 255))})
+    if scenario == "after-symlink":
+        (project / after_path).unlink()
+        (project / after_path).symlink_to("another-shot.png")
+        _commit(project, "docs: replace after image with a link")
+    found = ue.live_acceptance(project, LIVE_PLAN, "HEAD", base="origin/main")
+    assert not found.counts and reason in found.reasons[0], found
 
 
 def test_live_acceptance_key_must_be_boolean():
@@ -2467,12 +2657,21 @@ def _record_live_pass(project, *, work="btn", body="AC-1: reviewed\n"):
     return report
 
 
-@pytest.mark.parametrize("change", ["valid", "after", "report", "record-after-pass"])
+@pytest.mark.parametrize("change", ["valid", "after", "report", "record-after-pass",
+                                    "gitlink-unchanged", "gitlink-changed"])
 def test_d8_live_acceptance_bound_to_review(project, change):
     _enable_live(project)
+    day = date.today().isoformat()
+    if change.startswith("gitlink-"):
+        _git(project, "config", "diff.ignoreSubmodules", "all")
+        _stage_live_gitlink(project, "app/ui/module", "main^")
+        _git(project, "commit", "-qm", "feat: track module")
     files = _tier2(project, report=False)
     if change != "record-after-pass":
-        _live_accept(project)
+        _live_accept(project, day=day)
+    if change == "gitlink-changed":
+        _stage_live_gitlink(project, "app/ui/module", "main")
+        _git(project, "commit", "-qm", "fix: update module")
     report = _record_live_pass(project)
     if change == "after":
         _commit(project, "docs: replace image", **{p: img(block=(3, 3, 8, (0, 0, 255, 255)))
@@ -2480,13 +2679,15 @@ def test_d8_live_acceptance_bound_to_review(project, change):
     elif change == "report":
         _commit(project, "docs: replace report", **{report: "work: btn\nround: 2\n"})
     elif change == "record-after-pass":
-        _live_accept(project)
+        _live_accept(project, day=day)
         _commit(project, "docs: newer report without pass", **{report: "work: btn\nround: 2\n"})
     result = _review_gate(project, merge=True)
     findings = [line for line in result.stdout.splitlines() if "D8" in line and "usability verdict" in line]
-    assert bool(findings) == (change != "valid"), result.stdout
-    if change != "valid":
+    assert bool(findings) == (change not in {"valid", "gitlink-unchanged"}), result.stdout
+    if findings:
         assert "LIVE-ACCEPT" in "\n".join(findings), result.stdout
+    if change == "gitlink-changed":
+        assert "stale" in "\n".join(findings) and "app/ui/module" in "\n".join(findings), result.stdout
 
 
 def _renamed_live_plan(project, old_key=None):
