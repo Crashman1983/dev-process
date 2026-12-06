@@ -9,6 +9,164 @@ them as one batch behind **one** full suite at a good moment
     uv run scripts/process/train.py plan                       # who may board, why not, ready?
     uv run scripts/process/train.py run [--suite "<full suite>"] --deploy "<deploy>" --push
 
+## Where the train runs
+
+The root worktree is the checkout that starts the train. Keep it clean and on
+the integration branch. Use the main checkout itself or give the train a
+dedicated, **locked linked worktree** (the train home). To create a home,
+switch the main checkout to a work branch or detach it, then run these
+commands from the main checkout. Replace `<main>` with its directory name
+and `<integration>` with its integration branch, usually `main`.
+
+```sh
+git worktree add "../<main>-train-home" "<integration>"
+git worktree lock --reason "train home" "../<main>-train-home"
+```
+
+Git allows the integration branch in one worktree at a time. The home owns
+that branch, and `finish.py --apply` fast-forwards it when it is clean. Point
+each scheduler, script and steward session that launches the train at the
+home. If dispatch sets `max_worktrees`, budget one slot for it.
+
+The home shares the report ledger, the train lock and the train history
+through the Git common directory. A separate clone has its own ledger, so
+approvals and holds from the main checkout never reach it (#509). The red ledger
+is per worktree. The home reads its own red ledger at departure and runs the
+process gates on the combined tree before merging.
+
+A project can commit `"train_worktree": true` in
+`docs/process/testing.local.json` to require a linked worktree. A main worktree
+reads the declaration at committed HEAD before planning, including in a sparse
+checkout. An invalid declaration or a true value in a main worktree causes
+exit 2. A clone whose HEAD predates the declaration still needs to be retired.
+Linked worktrees require a Git worktree lock with either value or with the
+key absent. Start the train with `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`,
+`GIT_COMMON_DIR` and `GIT_OBJECT_DIRECTORY` unset.
+
+Reserve `<root>-train` and `<root>-train-preboard` for the train. Before a batch
+starts, Git must clear any previous staging tree and, when preboard is
+enabled, any previous probe tree. An occupant must be a registered `train/*`
+worktree whose on-disk Git metadata matches this repository's registration.
+A symlink, an unrelated occupant, a missing directory that Git still lists
+or a Git removal failure causes exit 2 before the batch. Move an unrelated
+occupant aside or resolve the Git registration or removal error before retrying.
+
+### Migrate a separate train clone
+
+Have the steward supervise the cutover. Use absolute paths for `MAIN` (the
+main checkout), `OLD` (the old clone) and `HOME_WT` (the new home).
+
+1. Confirm why the project used a separate clone and raise any requirement
+   the home cannot meet on #509. Update the process scripts in every checkout
+   that reads `testing.local.json` before committing the new key.
+2. Disable the old scheduled, queued and manual launchers. Disable the old
+   clone's hooks, including hooks reached through `core.hooksPath`, without
+   changing hooks used by another checkout. Confirm from the process list and
+   launchers that all old train invocations have exited, including fetch and
+   planning. With launches disabled, cross-check the lock in the old clone's
+   common directory. A missing lock skips only this cross-check.
+
+   ```sh
+   OLD_COMMON=$(git -C "$OLD" rev-parse --path-format=absolute --git-common-dir) || exit 1
+   OLD_LOCK="$OLD_COMMON/process-train/train.lock"
+   if [ -e "$OLD_LOCK" ]; then
+       flock -n "$OLD_LOCK" true || exit 1
+   fi
+   ```
+
+3. Inventory the old train's effective holds with this command. Repeat it
+   with `"$MAIN"` in place of `"$OLD"` to verify the reissued holds later.
+
+   ```sh
+   python3 -B - "$OLD" <<'EOF'
+   import json
+   import sys
+   from pathlib import Path
+
+   root = Path(sys.argv[1]).resolve()
+   sys.path.insert(0, str(root / "scripts/process"))
+   import tower
+
+   print(json.dumps({worker: record.get("note", "")
+                     for worker, record in sorted(tower.train_holds(root).items())},
+                    indent=2))
+   EOF
+   ```
+
+   Before moving the clone aside, push the held branches to origin so the
+   held commits are available to the new home. Confirm origin contains
+   the held tips, including origin-only parents and work whose local copy
+   is behind. Resolve a divergent branch with its owner before proceeding.
+   Fetch in the main checkout. Reissue each hold that still applies from
+   there with `python3 scripts/process/report.py blocked --worker <branch>
+   --note "<reason>"`. Check the destination inventory for each branch and
+   reason. Have workers issue a fresh `review-pass` in the main checkout where
+   one is needed.
+4. Create and lock the home as above. Set up its environment and re-install
+   the project's pre-push hook there. If the project uses the template's
+   hook setup, run `python3 scripts/process/install_hooks.py` after installing
+   its pre-commit hooks. Increase the dispatch limit if needed.
+5. Move the old clone aside, for example to `"$OLD.retired"`, and retain it
+   so its local work stays readable. Commit the declaration through the
+   normal route and fast-forward the home to the integration tip on origin.
+   Repoint every launcher and leave it disabled during verification.
+6. With an eligible candidate available, run this check in the home's
+   Python environment. It verifies the old path is absent, the home shares
+   the main checkout's Git common dir, the home is locked and current with
+   origin, HEAD declares the key and a dry run announces departure.
+
+   ```sh
+   python3 - "$MAIN" "$HOME_WT" "$OLD" <<'EOF'
+   import json
+   import os
+   import subprocess
+   import sys
+   from pathlib import Path
+
+   main, home = (Path(arg).resolve() for arg in sys.argv[1:3])
+   old = os.path.abspath(sys.argv[3])
+
+   def git(root, *args):
+       return subprocess.run(["git", "-C", root, *args], check=True,
+                             capture_output=True).stdout
+
+   def common(root):
+       path = git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+       return Path(os.fsdecode(path.removesuffix(b"\n"))).resolve()
+
+   if os.path.lexists(old):
+       raise SystemExit("the old clone is still at its path")
+   if main == home or common(main) != common(home):
+       raise SystemExit("the home must be a linked worktree of the main checkout")
+   listing = git(main, "worktree", "list", "--porcelain", "-z")
+   for entry in listing.split(b"\0\0"):
+       path, *fields = entry.split(b"\0")
+       if (path.startswith(b"worktree ")
+               and Path(os.fsdecode(path[9:])).resolve() == home
+               and any(field == b"locked" or field.startswith(b"locked ") for field in fields)):
+           break
+   else:
+       raise SystemExit("the home is not locked in the main checkout's worktree list")
+   branch = os.fsdecode(git(home, "symbolic-ref", "--short", "HEAD")).strip()
+   git(home, "fetch", "-q", "origin")
+   git(home, "merge-base", "--is-ancestor", f"refs/remotes/origin/{branch}", "HEAD")
+   blob = git(home, "show", "HEAD:docs/process/testing.local.json")
+   if json.loads(blob).get("train_worktree") is not True:
+       raise SystemExit("the home's HEAD does not declare train_worktree")
+   run = subprocess.run([sys.executable, "scripts/process/train.py", "run", "--dry-run", "--force"],
+                        cwd=home, stdout=subprocess.PIPE, text=True)
+   print(run.stdout, end="")
+   if run.returncode or "train: dry run — no merge, no suite" not in run.stdout.splitlines():
+       raise SystemExit("the home did not announce a dry-run departure")
+   print("ok")
+   EOF
+   ```
+
+7. Once the check passes and the steward verifies each reissued hold in
+   `tower.train_holds` from the main checkout, re-enable the repointed launchers.
+
+## Run settings
+
 **`--suite` is the full suite of every stack**: backend, frontend, whatever
 the repository ships. A stack the command leaves out is untested at the
 merge, and nothing downstream catches it when there is no CI. Put one make
@@ -75,10 +233,9 @@ Before a candidate is reported, the train checks the base once more and
 runs the preflight on the base's tree: a host that broke during the check,
 or lacks what only the candidates' check uses, holds nobody back. The probe
 worktree's path is `<root>-train-preboard`, like `<root>-train` for the
-staging tree. A dispatched branch named `train-preboard` would share it:
-the train then leaves that worktree alone and skips the check as not
-pre-checked. A branch named `train` still collides with `<root>-train`, so
-do not name work branches that way.
+staging tree. A dispatched branch named `train-preboard` or `train` would
+occupy a reserved path. The train refuses the run with exit 2 if it needs
+that path. See “Where the train runs”.
 
 ## Boarding — computed, never claimed
 
@@ -178,8 +335,8 @@ A local branch boards when it is ahead of the integration branch and
   host's clock. A hold written while the push's own pre-push gates run is
   the one window left.
 
-(The clone's red ledger naming no red gate is a *departure* condition for
-the whole train, not a per-candidate reason.)
+(The root worktree's red ledger must show no red gate for the train to depart.
+This applies to the whole train.)
 
 A file shared with a branch aboard holds nobody back: git merges the batch
 in boarding order, a real conflict drops the later candidate with a
@@ -301,8 +458,8 @@ planning section as one JSON line on stderr.
    merged branches are deleted (`--keep-branches` keeps them), workers get
    `done` reports, and `--deploy` runs once.
 
-Run from the root worktree on the integration branch with a clean tree. Logs
-live in `<git-common-dir>/process-train/<stamp>.log` with per-phase timings
+See “Where the train runs” for the checkout setup. Logs live in
+`<git-common-dir>/process-train/<stamp>.log` with per-phase timings
 appended to `phases.jsonl` (`process_kpis.py train-phases`, including per-round
 `red_path`, `runs`, `aborts`, and optional `red_ids` from pytest `lastfailed`).
 
