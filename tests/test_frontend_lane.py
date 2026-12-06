@@ -43,7 +43,8 @@ def png(gray):
 
 
 class Passenger:
-    def __init__(self, root, *, policy=None, slug="widget", stem=None, issue=None):
+    def __init__(self, root, *, policy=None, slug="widget", stem=None,
+                 request="REVIEW literally quoted by the owner"):
         self.root = root
         self.slug = slug
         self.day = date.today().isoformat()
@@ -55,10 +56,7 @@ class Passenger:
         self.journal = f".process-work/journal/{slug}/{self.day}.md"
         self.base = git_out(root, "rev-parse", "HEAD")
         git(root, "checkout", "-qb", slug)
-        self.stub_text = f"# Try-out {slug}\n\ntier: 1\n\n"
-        if issue:
-            self.stub_text += f"issue: {issue}\n\n"
-        self.stub_text += "## Anlass\n\n~~~~\nREVIEW literally quoted by the owner\n~~~~\n\n## Decisions\n"
+        self.stub_text = f"# Try-out {slug}\n\ntier: 1\n\n## Anlass\n\n~~~~\n{request}\n~~~~\n\n## Decisions\n"
         self.stub = commit(root, self.plan, self.stub_text, "try-out stub")
         self.policy = policy or POLICY
 
@@ -318,6 +316,21 @@ def test_journal_rejects_non_lf_markdown_line_boundaries(passenger):
     assert not lane().verdict(p.root, p.base, "HEAD").ok
 
 
+def test_fenced_request_does_not_claim_an_unrelated_issue(tmp_path):
+    """AC-5: a quoted issue field does not bind its earlier review to the stub."""
+    root = tmp_path / "repo"
+    init_lane(root)
+    day = date.today().isoformat()
+    commit(root, f".process-work/journal/unrelated/{day}.md", f"# {day}\n\n"
+           "REVIEW work=#42 tier=1 reviewer=a model=gemini-neon "
+           "independence=bundle,non-implementing verdict=block round=1\n", "unrelated block")
+    p = Passenger(root, request="issue: #42")
+    p.keep()
+    p.accept()
+    p.attest()
+    assert lane().verdict(root, p.base, "HEAD") == (True, [], "true")
+
+
 def test_non_head_plan_and_reader_failures(tmp_path, monkeypatch):
     """AC-6: the pinned branch is authoritative and an unreadable input withholds the suite."""
     root = tmp_path / "repo"
@@ -420,6 +433,22 @@ def test_check_reports_refusal_and_unreadability(passenger, monkeypatch, capsys)
         patch.setattr(mod.ui, "tree_entries", failed_tree)
         assert mod.main(args) == 2
         assert mod.eligibility(p.root, p.base, p.kept) == (False, ["unreadable config tree"])
+
+
+def test_check_reads_the_same_policy_from_a_subdirectory(passenger, monkeypatch, capsys):
+    """AC-13: the complete D8 reader sees the root's config from any subdirectory."""
+    p = passenger
+    p.keep()
+    p.accept()
+    p.attest()
+    mod = lane()
+    monkeypatch.chdir(p.root / "frontend" / "ui")
+    assert mod.main(["check"]) == 0
+    assert "frontend-lane: pass" in capsys.readouterr().out
+
+    write(p.root, CONFIG, "{")
+    assert mod.main(["check"]) == 2
+    assert "testing.local.json in the work tree" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("bad_field", ["date", "words"])

@@ -3,6 +3,7 @@
 import argparse
 import datetime
 import json
+import os
 import re
 import subprocess
 import sys
@@ -18,7 +19,7 @@ import testing_config  # noqa: E402
 import ui_evidence as ui  # noqa: E402
 from attest_evidence import report_artifact  # noqa: E402
 from markdown_read import ODD_LINE_ENDS  # noqa: E402
-from process_git import path_matches  # noqa: E402
+from process_git import git_bytes, path_matches  # noqa: E402
 from quiet import is_protected_path  # noqa: E402
 
 SUFFIXES = frozenset("""
@@ -315,7 +316,8 @@ def _fast_review(root: Path, base: str, head: str, accepted: str, tip: str,
     journals = {sha for ref in (base, tip) for _, sha in review._journal_blobs(root, ref, strict=True)}
     review._blob_texts(root, sorted(journals), strict=True)
     records = review.range_records(root, base, tip)
-    ids = {review.work_key(work) for work in review._plan_work_ids(paths.stem, stub, include_dedated=True)}
+    work_ids = review._plan_work_ids(paths.stem, review._unfenced(stub), include_dedated=True)
+    ids = {review.work_key(work) for work in work_ids}
     _need(records.added == [record]
           and not any(review.work_key(old["work"]) in ids for old in records.at_base),
           "the journal already carries a review attempt for this work or adds another review")
@@ -391,7 +393,11 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--tip", default="HEAD")
     check.add_argument("--paths-only", action="store_true")
     args = parser.parse_args(argv)
-    root = Path.cwd()
+    top = git_bytes(Path.cwd(), "rev-parse", "--show-toplevel", timeout=120)
+    if not top:
+        print("frontend-lane: cannot resolve the Git worktree root", file=sys.stderr)
+        return int(_Status.UNREADABLE)
+    root = Path(os.fsdecode(top.removesuffix(b"\n")))
     status, result = _evaluate(root, args.base, args.tip, paths_only=getattr(args, "paths_only", False),
                                config=args.command == "config")
     if result.ok and args.command == "check":
