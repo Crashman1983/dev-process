@@ -1,16 +1,13 @@
 {
-  "_note": "No script reads this file in this release. Use it with the pre-start checklist in docs/process/modules/live-preview.md.",
+  "_note": "The manual checklist uses your local policy. Supervised start reads the policy committed at the pinned origin/main tip.",
   "processes": {
-    "backend": {
-      "start": ["./dev-backend", "--host", "127.0.0.1", "--port", "{port}"],
+    "preview": {
+      "start": ["./dev-preview", "--host", "127.0.0.1", "--port", "{port}", "--data", "{data_dir}"],
       "port": 18080,
-      "bind": "127.0.0.1"
-    },
-    "frontend": {
-      "start": ["./dev-frontend", "--host", "0.0.0.0", "--port", "{port}"],
-      "port": 15173,
-      "bind": "0.0.0.0",
-      "lan": true
+      "cwd": ".",
+      "bind": "127.0.0.1",
+      "lan": false,
+      "env": {}
     }
   },
   "stop": null,
@@ -19,6 +16,9 @@
   "forbidden_ports": [],
   "forbidden_paths": [],
   "forbidden_env": [],
+  "pass_env": [],
   "login": {"route": "/login"},
-  "deadline_minutes": 120
+  "deadline_minutes": 120,
+  "ready_timeout": 60,
+  "window_wait": 20
 }

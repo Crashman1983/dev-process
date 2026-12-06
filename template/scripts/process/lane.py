@@ -285,10 +285,13 @@ def give_up(lane: str, holder: str, *, settings: dict | None = None,
 
 
 def _write_status(where: Path, lane: str, label: str, *,
-                  slot: int | None = None, resource: str | None = None, local_fallback: bool = False) -> None:
+                  slot: int | None = None, resource: str | None = None, local_fallback: bool = False,
+                  branch: str | None = None) -> None:
     _lock, status = _slot_paths(where, lane, slot)
+    if branch is None:
+        branch = _git(None, "rev-parse", "--abbrev-ref", "HEAD")
     record: dict = {"lane": lane, "label": label, "pid": os.getpid(), "started": time.time(),
-                    "cwd": os.getcwd(), "branch": _git(None, "rev-parse", "--abbrev-ref", "HEAD")}
+                    "cwd": os.getcwd(), "branch": branch}
     if slot is not None:
         record["slot"] = slot
     if resource is not None:
@@ -300,7 +303,7 @@ def _write_status(where: Path, lane: str, label: str, *,
 
 @contextlib.contextmanager
 def hold(lane: str, *, wait: float | None = None, label: str = "", quiet: bool = False,
-         settings: dict | None = None, local_fallback: bool = False):
+         settings: dict | None = None, local_fallback: bool = False, branch: str | None = None):
     """Hold `lane` (or one free slot of a multi-slot lane) for the body: wait up to
     `wait` seconds (the lane's own budget by default), capped by the caller's suite
     deadline. Raise LaneBusy past it and write nothing: a caller that stops then
@@ -401,7 +404,7 @@ def hold(lane: str, *, wait: float | None = None, label: str = "", quiet: bool =
                            if (resources is not None and chosen_slot is not None and chosen_slot < len(resources))
                            else None)
         _write_status(where, lane, label or "lane hold", slot=chosen_slot, resource=chosen_resource,
-                      local_fallback=local_fallback)
+                      local_fallback=local_fallback, branch=branch)
         previous = os.environ.get(HELD_ENV)
         prev_slot = os.environ.get(SLOT_ENV)
         prev_res = os.environ.get(RESOURCE_ENV)

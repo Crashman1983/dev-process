@@ -393,10 +393,10 @@ def test_ui_commit_after_accept_goes_stale(project):
     assert historical.returncode == 0, historical.stderr
 
 
-def test_unsupported_subcommand_points_to_project_commands(project):
+def test_unsupported_supervision_layout_points_to_manual_procedure(project):
     result = run_py(project / "scripts/process/live.py", "start", cwd=project)
     assert result.returncode == 2
-    assert "use the project's own commands" in result.stderr
+    assert "manual procedure" in result.stderr
     assert "docs/process/modules/live-preview.md" in result.stderr
 
 
@@ -405,3 +405,13 @@ def test_accept_can_run_from_a_project_subdirectory(project):
     result = run_py(project / "scripts/process/live.py", "accept", "--work", "widget", "--plan", REL,
                     "--words", WORDS, cwd=Path(project, "docs"))
     assert result.returncode == 0, result.stderr
+
+
+def test_accept_help_never_imports_supervisor(project):
+    """AC-2b red: old CLI reports a later release for unknown commands."""
+    live = project / "scripts/process/live.py"
+    write(live.parent, "live_supervise.py", "raise RuntimeError('unavailable Linux API')\n")
+    helped = run_py(live, "accept", "--help", cwd=project)
+    assert helped.returncode == 0 and "--expected-line" in helped.stdout
+    unknown = run_py(live, "restart", cwd=project)
+    assert unknown.returncode == 2 and "invalid choice: 'restart'" in unknown.stderr
