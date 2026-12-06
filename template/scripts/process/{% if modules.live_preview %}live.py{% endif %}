@@ -225,10 +225,22 @@ def main(argv: list[str] | None = None) -> int:
     accept.add_argument("--check", action="store_true", help="check the committed record")
     accept.add_argument("--expected-line", help="exact line emitted by accept, required with --check")
     accept.add_argument("--commit", help="record's commit to check (default HEAD)")
-    if argv and not argv[0].startswith("-") and argv[0] != "accept":
-        parser.error("start/stop come in a later release — use the project's own commands "
-                     "(docs/process/modules/live-preview.md)")
+    start = commands.add_parser("start", help="start a supervised live instance on Linux")
+    start.add_argument("--minutes", type=int, help="shorten the configured deadline")
+    stop = commands.add_parser("stop", help="settle stale state or stop the specified run")
+    stop.add_argument("run_id", nargs="?")
+    commands.add_parser("status", help="show the supervised live instance")
+    commands.add_parser("preflight", help="check the supervised launch without starting it")
+    internal = commands.add_parser("_supervise")
+    internal.add_argument("state_dir")
+    internal.add_argument("run_id")
+    internal.add_argument("lock_fd", type=int)
+    internal.add_argument("ready_fd", type=int)
     args = parser.parse_args(argv)
+    if args.command != "accept":
+        import live_supervise
+
+        return live_supervise.dispatch(args)
     date = dt.date.today().isoformat()
     if args.check:
         if args.words is not None:

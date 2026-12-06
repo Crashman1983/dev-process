@@ -1,0 +1,1536 @@
+"""Opt-in Linux supervision for one development workload."""
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import ipaddress
+import json
+import os
+import re
+import secrets
+import select
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import NamedTuple
+
+import process_git
+import testing_config
+
+PROC = Path("/proc")
+MISSING = object()
+POLICY = "docs/process/live-preview.local.json"
+TIP = "refs/remotes/origin/main"
+WATCH_S = 1.0
+STOP_WAIT_S = 30.0
+KILL_AFTER_S = 5.0
+KILL_BUDGET_S = 15.0
+WAIT_FLAGS = getattr(os, "WEXITED", 0) | getattr(os, "WNOHANG", 0)
+PEEK_FLAGS = WAIT_FLAGS | getattr(os, "WNOWAIT", 0)
+P_PIDFD = getattr(os, "P_PIDFD", 3)  # Linux waitid ABI; verified at preflight.
+MANUAL = "Use the manual procedure in docs/process/modules/live-preview.md."
+CLEAR = ("With the live lock free, inspect the control files and logs, end any confirmed "
+         "leftovers, and clear state.json by hand after manual inspection.")
+RUN_ID = re.compile(r"[0-9a-f]{16}")
+SHA = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
+BASE_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "USER", "LOGNAME", "SHELL")
+BLOCK_ENV = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
+    r"(^|_)TRUST(_[A-Z0-9]+)*_(HEADER|HEADERS|PROXY|FORWARDED)(_|$)",
+    r"(^|_)(SKIP|BYPASS|DISABLE)_(AUTH|LOGIN|SSO)(_|$)",
+    r"(^|_)(AUTH|LOGIN|SSO)_(SKIP|BYPASS|DISABLE|DISABLED)(_|$)",
+    r"(^|_)SSO(_[A-Z0-9]+)*_(HEADER|HEADERS)(_|$)",
+))
+
+
+class Refusal(ValueError):
+    def __init__(self, message, code=2):
+        super().__init__(message)
+        self.code = code
+
+
+class Unobservable(ValueError):
+    """The proc view could not establish the observation."""
+
+
+class Row(NamedTuple):
+    pid: int
+    starttime: int
+    ppid: int
+    state: str
+
+    def saved(self):
+        return {"pid": self.pid, "starttime": self.starttime, "ppid": self.ppid}
+
+
+class Listener(NamedTuple):
+    address: str
+    port: int
+    inode: int
+
+
+def _clock():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def _problem(exc):
+    return str(exc).replace("\n", " ")[:1500]
+
+
+def _snapshot(path, *, missing=False):
+    """Read exactly one regular file, rejecting links and special files."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        if missing:
+            return MISSING
+        raise
+    with os.fdopen(fd, encoding="utf-8") as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise ValueError(f"{path} must be a regular file")
+        return _decode(file.read())
+
+
+def _decode(raw):
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate key {key!r}")
+            result[key] = value
+        return result
+
+    def invalid_constant(value):
+        raise ValueError(f"invalid JSON number {value}")
+
+    try:
+        return json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)
+    except RecursionError as exc:
+        raise ValueError("JSON nesting exceeds the parser limit") from exc
+
+
+def _object(value, required, optional=(), *, name):
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} must be an object")
+    missing, unknown = set(required) - value.keys(), value.keys() - set(required) - set(optional)
+    if missing or unknown:
+        raise ValueError(f"{name} keys: missing {sorted(missing)}, unknown {sorted(unknown)}")
+    return value
+
+
+def _text(value, name):
+    if not isinstance(value, str) or not value or "\0" in value:
+        raise ValueError(f"{name} must be a nonempty string without NUL")
+    return value
+
+
+def _integer(value, name, low, high=None):
+    if type(value) is not int or value < low or (high is not None and value > high):
+        limits = f"{low}–{high}" if high is not None else f"at least {low}"
+        raise ValueError(f"{name} must be an integer ({limits})")
+    return value
+
+
+def _sequence(value, name):
+    if not isinstance(value, list):
+        raise ValueError(f"{name} must be a list")
+    return value
+
+
+def _strings(value, name):
+    return [_text(item, name) for item in _sequence(value, name)]
+
+
+def _absolute(value, name):
+    path = Path(_text(value, name)).expanduser()
+    if not path.is_absolute():
+        raise ValueError(f"{name} must be an absolute path")
+    return path
+
+
+def _relative(value, name):
+    value = _text(value, name)
+    if Path(value).is_absolute():
+        raise ValueError(f"{name} must be relative to the worktree")
+    return value
+
+
+def _ip(value):
+    return ipaddress.ip_address(value)
+
+
+def _loopback(value):
+    ip = _ip(value)
+    return (getattr(ip, "ipv4_mapped", None) or ip).is_loopback
+
+
+def _policy(raw):
+    source = _object(raw, ("processes", "data_dir"), (
+        "forbidden_ports", "forbidden_paths", "forbidden_env", "pass_env", "login",
+        "deadline_minutes", "ready_timeout", "window_wait", "_note", "seed", "stop",
+    ), name=POLICY)
+    processes = source["processes"]
+    if not isinstance(processes, dict) or len(processes) != 1:
+        raise ValueError("processes must contain exactly one workload")
+    name, workload = next(iter(processes.items()))
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name):
+        raise ValueError("invalid workload name")
+    work = _object(workload, ("start", "port"), ("cwd", "bind", "lan", "env"), name=name)
+    argv = _strings(work["start"], "start")
+    if not argv:
+        raise ValueError("start cannot be empty")
+    port = _integer(work["port"], "port", 1024, 65535)
+    lan, bind = work.get("lan", False), _text(work.get("bind", "127.0.0.1"), "bind")
+    if type(lan) is not bool:
+        raise ValueError("lan must be a boolean")
+    if bind != "localhost":
+        try:
+            loopback = _loopback(bind)
+            if "%" in bind:
+                raise ValueError("scoped address")
+        except ValueError as exc:
+            raise ValueError("bind must be localhost or a numeric IP") from exc
+        if not lan and not loopback:
+            raise ValueError("bind must be loopback when lan is false")
+    if source.get("stop") is not None:
+        raise ValueError("stop must be null; supervision owns teardown")
+    login = source.get("login", {})
+    if "login" in source:
+        _object(login, ("route",), ("user", "note"), name="login")
+        for key, value in login.items():
+            _text(value, f"login.{key}")
+    patterns = []
+    for pattern in _strings(source.get("forbidden_env", []), "forbidden_env"):
+        try:
+            patterns.append(re.compile(pattern, re.IGNORECASE))
+        except re.error as exc:
+            raise ValueError(f"forbidden_env pattern {pattern!r} is invalid: {exc}") from exc
+    return {
+        "name": name, "argv": argv, "port": port, "lan": lan,
+        "cwd": _relative(work.get("cwd", "."), "cwd"), "env": _environment(work.get("env", {})),
+        "data": _relative(source["data_dir"], "data_dir"),
+        "forbidden_ports": [_integer(p, "forbidden_ports", 1, 65535)
+                            for p in _sequence(source.get("forbidden_ports", []), "forbidden_ports")],
+        "forbidden_paths": [_absolute(p, "forbidden_paths")
+                            for p in _strings(source.get("forbidden_paths", []), "forbidden_paths")],
+        "patterns": patterns, "pass_env": [_env_name(n) for n in _strings(source.get("pass_env", []), "pass_env")],
+        "login": login, "seed": "seed" in source,
+        "minutes": _integer(source.get("deadline_minutes", 120), "deadline_minutes", 5, 480),
+        "ready_timeout": _integer(source.get("ready_timeout", 60), "ready_timeout", 1, 600),
+        "window_wait": _integer(source.get("window_wait", 20), "window_wait", 0, 600),
+    }
+
+
+def _env_name(name):
+    if not isinstance(name, str) or not name or "=" in name or "\0" in name:
+        raise ValueError(f"invalid environment name {name!r}")
+    return name
+
+
+def _environment(raw):
+    if not isinstance(raw, dict):
+        raise ValueError("env must be a string-to-string object")
+    for name, value in raw.items():
+        _env_name(name)
+        if not isinstance(value, str) or "\0" in value:
+            raise ValueError(f"env value for {name} must be a string without NUL")
+    return raw
+
+
+def _expand(text, values):
+    out = []
+    for token in re.finditer(r"\{\{|\}\}|\{[^{}]+\}|[^{}]+|[{}]", text):
+        part = token.group()
+        if part in ("{{", "}}"):
+            out.append(part[0])
+        elif part.startswith("{") and part[1:-1] in values and part.endswith("}"):
+            out.append(values[part[1:-1]])
+        elif part in ("{", "}") or part.startswith("{"):
+            raise ValueError(f"invalid placeholder {part!r}")
+        else:
+            out.append(part)
+    return "".join(out)
+
+
+def _expansions(root, data, policy):
+    port = str(policy["port"])
+    return {"root": str(root), "data_dir": str(data), "port": port, f"port:{policy['name']}": port}
+
+
+def _git(root, *args):
+    result = process_git.git_run(root, *args, text=False, timeout=30)
+    if result.returncode:
+        raise ValueError(f"git {' '.join(args)} failed: {result.stderr.decode(errors='replace').strip()}")
+    return result.stdout
+
+
+def _location():
+    try:
+        top = _git(Path.cwd(), "rev-parse", "--show-toplevel")
+        root = Path(os.fsdecode(top.rstrip(b"\n")))
+        if not root.is_absolute():
+            raise ValueError("Git worktree root must be an absolute path")
+        root = root.resolve(strict=True)
+        common = Path(os.fsdecode(_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").rstrip(b"\n")))
+        if not common.is_absolute() or not common.is_dir():
+            raise ValueError("Git common dir must be an existing absolute path")
+        return root, common.resolve(strict=True) / "process-live"
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise Refusal(f"run live.py from a project worktree ({exc})", 1) from exc
+
+
+def _pinned(root):
+    if _git(root, "remote").splitlines() != [b"origin"]:
+        raise ValueError("supervision requires exactly one configured remote (origin)")
+    if _git(root, "symbolic-ref", "refs/remotes/origin/HEAD").strip() != TIP.encode():
+        raise ValueError(f"refs/remotes/origin/HEAD must point to {TIP}")
+    head = _git(root, "show-ref", "--verify", "--hash", "HEAD").decode("ascii").strip()
+    tip = _git(root, "show-ref", "--verify", "--hash", TIP).decode("ascii").strip()
+    if head == tip or process_git.fork_point(root, tip, head) != tip:
+        raise ValueError(f"HEAD must be a strict descendant of {TIP}; fetch and update the work branch")
+    branch = process_git.git_out(root, "symbolic-ref", "--short", "-q", "HEAD", timeout=30) or "HEAD"
+    return head, branch, _decode(_git(root, "cat-file", "blob", f"{tip}:{POLICY}").decode("utf-8"))
+
+
+def _lane_settings(root):
+    if "PROCESS_LANE_POLICY" in os.environ:
+        raise ValueError("PROCESS_LANE_POLICY is unsupported")
+    # Keep one parsed policy. lane.config anchors a relative configured path at
+    # the root, losing the original spelling needed for the refusal.
+    config = testing_config.load(root)
+    if config is None:
+        raise ValueError(f"missing {testing_config.CONFIG}")
+    if (root / "scripts/lane.py").is_file():
+        raise ValueError("project-owned scripts/lane.py is unsupported")
+    if not (root / "scripts/process/lane.py").is_file():
+        raise ValueError("missing scripts/process/lane.py")
+    full = config["lanes"].get("full")
+    if full is None:
+        raise ValueError("missing full lane")
+    if full.get("host") or full.get("slots", 1) != 1 or "resources" in full:
+        raise ValueError("full lane must be local, single-slot, and without resources")
+    configured = config.get("lane_dir")
+    directory = os.environ.get("PROCESS_LANE_DIR")
+    if configured:
+        _absolute(configured, "lane_dir")
+    if directory:
+        _absolute(directory, "PROCESS_LANE_DIR")
+    if not (directory or configured):
+        state_home = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")
+        directory = str(Path(state_home).expanduser() / "process-lanes")
+    return str(_absolute(directory or configured, "effective lane directory").resolve()), full
+
+
+def _libc_call(name, *args):
+    libc = ctypes.CDLL(None, use_errno=True)
+    result = getattr(libc, name)(*args)
+    if result < 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    return result
+
+
+def _prctl(option, arg):
+    _libc_call("prctl", option, arg, 0, 0, 0)
+
+
+def _pidfd_open(pid):
+    native = getattr(os, "pidfd_open", None)
+    if native is not None:
+        return native(pid)
+    return _libc_call("pidfd_open", pid, 0)
+
+
+def _pidfd_signal(fd, sig):
+    native = getattr(signal, "pidfd_send_signal", None)
+    if native is not None:
+        native(fd, sig)
+    else:
+        _libc_call("pidfd_send_signal", fd, sig, None, 0)
+
+
+def _subreaper():
+    try:
+        _prctl(36, 1)  # PR_SET_CHILD_SUBREAPER
+        current = ctypes.c_int()
+        _prctl(37, ctypes.byref(current))  # PR_GET_CHILD_SUBREAPER
+        if current.value != 1:
+            raise ValueError("kernel did not confirm the child subreaper")
+    except (AttributeError, OSError, ValueError) as exc:
+        raise Refusal(f"subreaper verification failed ({exc})") from exc
+
+
+def _boot_id(value):
+    try:
+        if isinstance(value, str) and str(uuid.UUID(value)) == value:
+            return value
+    except ValueError:
+        pass
+    raise ValueError("invalid boot ID")
+
+
+def _platform(*, check_tcp=False):
+    try:
+        import fcntl
+
+        libc = ctypes.CDLL(None)
+        required = ("waitid", "P_ALL", "WEXITED", "WNOHANG", "WNOWAIT")
+        if (sys.platform != "linux" or any(not hasattr(os, name) for name in required)
+                or not (hasattr(os, "pidfd_open") or hasattr(libc, "pidfd_open"))
+                or not (hasattr(signal, "pidfd_send_signal") or hasattr(libc, "pidfd_send_signal"))
+                or not hasattr(time, "CLOCK_BOOTTIME") or not hasattr(fcntl, "flock")
+                or not hasattr(libc, "prctl")):
+            raise ValueError("Linux pidfd, waitid, CLOCK_BOOTTIME, flock and prctl APIs are required")
+        fd = _pidfd_open(os.getpid())
+        try:
+            try:
+                os.waitid(P_PIDFD, fd, PEEK_FLAGS)
+            except ChildProcessError:
+                pass  # A supported child wait rejects the current process with ECHILD.
+            else:
+                raise ValueError("pidfd child wait did not report ECHILD")
+        finally:
+            os.close(fd)
+        _clock()
+        _parse_stat(PROC / "self/stat", os.getpid())
+        boot = _boot_id((PROC / "sys/kernel/random/boot_id").read_text().strip())
+        if check_tcp:
+            _tcp()
+        return boot
+    except (ImportError, OSError, ValueError) as exc:
+        raise Refusal(f"unsupported platform or proc view ({exc})") from exc
+
+
+def _parse_stat(path, pid):
+    left, end, right = path.read_text().rpartition(")")
+    prefix, opening, _name = left.partition(" (")
+    fields = right.split()
+    if (not end or not opening or prefix != str(pid) or len(fields) < 20
+            or len(fields[0]) != 1 or fields[0] not in "RSDZTXxKtWPI"):
+        raise ValueError(f"malformed stat {path}")
+    return Row(pid, _integer(int(fields[19]), "start time", 0),
+               _integer(int(fields[1]), "PPID", 0), fields[0])
+
+
+def _stat(pid):
+    directory = PROC / str(pid)
+    try:
+        return _parse_stat(directory / "stat", pid)
+    except FileNotFoundError as exc:
+        try:
+            directory.stat()
+        except FileNotFoundError:
+            return None
+        raise Unobservable(f"missing stat for existing PID {pid}") from exc
+
+
+def _tcp():
+    listeners = []
+    for name, width in (("tcp", 8), ("tcp6", 32)):
+        path = PROC / "self/net" / name
+        try:
+            lines = path.read_text(encoding="ascii").splitlines()
+        except FileNotFoundError:
+            if name == "tcp6":
+                try:
+                    (PROC / "sys/net/ipv6").stat()
+                except FileNotFoundError:
+                    continue
+            raise
+        if not lines or lines[0].split()[:4] != ["sl", "local_address", "rem_address", "st"]:
+            # The IPv6 table calls the peer column remote_address on Linux.
+            if not lines or lines[0].split()[:4] != ["sl", "local_address", "remote_address", "st"]:
+                raise Unobservable(f"malformed TCP table header {path}")
+        for line in lines[1:]:
+            fields = line.split()
+            try:
+                if len(fields) < 10:
+                    raise ValueError("short TCP row")
+                local, peer, state = fields[1:4]
+                endpoints = rf"[0-9A-Fa-f]{{{width}}}:[0-9A-Fa-f]{{4}}"
+                if not all(re.fullmatch(endpoints, value) for value in (local, peer)):
+                    raise ValueError("bad TCP endpoint")
+                if not re.fullmatch(r"[0-9A-Fa-f]{2}", state) or not fields[9].isascii() or not fields[9].isdecimal():
+                    raise ValueError("bad TCP state or inode")
+                if state.upper() == "0A":
+                    address, port = local.split(":")
+                    packed = struct.pack("=" + "I" * (width // 8),
+                                         *(int(address[i:i + 8], 16) for i in range(0, width, 8)))
+                    listeners.append(Listener(str(_ip(packed)), int(port, 16), int(fields[9])))
+            except ValueError as exc:
+                raise Unobservable(f"malformed TCP row in {path} ({exc})") from exc
+    return listeners
+
+
+def _path_guards(root, policy, approved=None):
+    def resolve(value, name):
+        try:
+            return (root / value).resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"cannot resolve {name} {value!r} ({exc})") from exc
+
+    data = resolve(policy["data"], "data_dir")
+    cwd = resolve(policy["cwd"], "cwd")
+    if not data.is_dir() or data == root or not data.is_relative_to(root):
+        raise ValueError("data_dir must be an existing directory strictly inside the worktree")
+    if approved is not None and data != approved:
+        raise ValueError("data_dir changed after git check-ignore")
+    if not cwd.is_dir() or not cwd.is_relative_to(root):
+        raise ValueError("cwd must be an existing directory inside the worktree")
+    for entry in policy["forbidden_paths"]:
+        path = entry.resolve()
+        if (data.is_relative_to(path) or path.is_relative_to(data) or cwd.is_relative_to(path)):
+            raise ValueError(f"data_dir or cwd intersects forbidden path {path}")
+    marker = _snapshot(data / "synthetic.json")
+    if not isinstance(marker, dict) or marker.get("synthetic") is not True:
+        raise ValueError("synthetic.json must declare the JSON boolean synthetic true")
+    return data, cwd
+
+
+def _guards(policy, env):
+    for name, value in env.items():
+        if value.casefold() in ("", "0", "false", "no", "off"):
+            continue
+        if (any(p.search(name) for p in BLOCK_ENV)
+                or any(p.fullmatch(name) for p in policy["patterns"])):
+            raise ValueError(f"forbidden env {name}")
+    port = policy["port"]
+    if port < 1024 or port in policy["forbidden_ports"]:
+        raise ValueError(f"forbidden port {port}")
+    busy = [row for row in _tcp() if row.port == port]
+    if busy:
+        raise Refusal(f"busy port {port} ({_addresses(busy)})", 75)
+
+
+def _addresses(listeners):
+    return ", ".join(sorted({_endpoint(row.address, row.port) for row in listeners}))
+
+
+def _endpoint(address, port):
+    return f"{'[' + address + ']' if ':' in address else address}:{port}"
+
+
+def _preflight(root, policy, ident):
+    data, _cwd = _path_guards(root, policy)
+    try:
+        _git(root, "check-ignore", "-q", "--", str(data.relative_to(root)))
+    except ValueError as exc:
+        raise ValueError(f"git check-ignore did not approve data_dir {data}") from exc
+    values = _expansions(root, data, policy)
+    for arg in policy["argv"]:
+        _expand(arg, values)
+    env = {name: os.environ[name] for name in (*BASE_ENV, *policy["pass_env"]) if name in os.environ}
+    env.update({name: _expand(value, values) for name, value in policy["env"].items()})
+    env["PROCESS_LIVE_RUN"] = ident
+    _guards(policy, env)
+    return data, env
+
+
+def _rows():
+    rows = []
+    errors = []
+    for entry in PROC.iterdir():
+        if not entry.name.isascii() or not entry.name.isdecimal():
+            continue
+        try:
+            row = _stat(int(entry.name))
+        except (OSError, ValueError) as exc:
+            errors.append(f"PID {entry.name} stat: {_problem(exc)}")
+            continue
+        if row is not None:
+            rows.append(row)
+    return rows, errors
+
+
+def _descendants(rows, parent):
+    children = {}
+    for row in rows:
+        children.setdefault(row.ppid, []).append(row)
+    pending = list(children.get(parent, ()))
+    tree = {}
+    while pending:
+        row = pending.pop()
+        if row.pid not in tree and row.pid != parent:
+            tree[row.pid] = row
+            pending.extend(children.get(row.pid, ()))
+    return tree
+
+
+def _same(row, current):
+    return current is not None and row.starttime == current.starttime
+
+
+def _dead(row):
+    return row.state in ("Z", "X", "x")
+
+
+def _polled(fd, events):
+    poll = select.poll()
+    poll.register(fd, events)
+    return bool(poll.poll(0))
+
+
+def _gone(row, fd):
+    # A leader in state Z can still have running threads and open sockets.
+    if not _polled(fd, select.POLLIN):
+        return False
+    try:
+        return next((PROC / str(row.pid) / "task").iterdir(), None) is None
+    except FileNotFoundError:
+        return True
+
+
+def _fd_links(directory):
+    inodes = set()
+    for fd in directory.iterdir():
+        try:
+            target = os.readlink(fd)
+        except FileNotFoundError:
+            continue  # FD churn within an observable directory.
+        if target.startswith("socket:"):
+            match = re.fullmatch(r"socket:\[([0-9]+)\]", target)
+            if match is None:
+                raise Unobservable(f"malformed socket link {fd}")
+            inodes.add(int(match[1]))
+    # islice/iterdir can finish after the directory disappears.
+    directory.stat()
+    return inodes
+
+
+class MemberPins:
+    """Keep process generations pinned across observations and through teardown."""
+
+    def __init__(self):
+        self.rows = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        for _, fd in self.rows.values():
+            os.close(fd)
+        self.rows.clear()
+
+    def update(self, tree):
+        for pid, (old, fd) in list(self.rows.items()):
+            row = tree.get(pid)
+            if _gone(old, fd):
+                os.close(fd)
+                del self.rows[pid]
+                if _same(old, row):
+                    del tree[pid]
+            elif row is None:
+                tree[pid] = old
+            elif not _same(old, row):
+                raise Unobservable(f"changed identity for PID {pid}")
+        for pid, row in tree.items():
+            if pid in self.rows:
+                continue
+            try:
+                fd = _pidfd_open(pid)
+            except ProcessLookupError as exc:
+                raise Unobservable(f"cannot pin observed PID {pid}") from exc
+            try:
+                if not _same(row, _stat(pid)) and not _gone(row, fd):
+                    raise Unobservable(f"changed identity for PID {pid}")
+            except BaseException:
+                os.close(fd)
+                raise
+            self.rows[pid] = row, fd
+
+
+def _member_fds(row, fd, namespace):
+    if _gone(row, fd):
+        return None
+    if not _same(row, _stat(row.pid)):
+        raise Unobservable(f"changed identity for PID {row.pid}")
+    path = PROC / str(row.pid)
+    inodes = set()
+    try:
+        for task in (path / "task").iterdir():
+            tid = int(task.name)
+            current = _parse_stat(task / "stat", tid)
+            if _dead(current):
+                continue
+            if os.readlink(task / "ns/net") != namespace:
+                raise Unobservable(f"network namespace mismatch for PID {row.pid} task {tid}")
+            inodes.update(_fd_links(task / "fd"))
+            if (not _same(current, _parse_stat(task / "stat", tid))
+                    or os.readlink(task / "ns/net") != namespace):
+                raise Unobservable(f"task {tid} identity or network namespace changed")
+    except FileNotFoundError as exc:
+        if _gone(row, fd):
+            return None
+        raise Unobservable(f"missing live PID {row.pid} FD directory, task or namespace") from exc
+    if _gone(row, fd):
+        return None
+    if not _same(row, _stat(row.pid)):
+        raise Unobservable(f"changed identity for PID {row.pid}")
+    return inodes
+
+
+def _observed_fds(tree, namespace, pins):
+    members = {}
+    for pid, row in tree.items():
+        sockets = _member_fds(row, pins.rows[pid][1], namespace)
+        if sockets is not None:
+            members[pid] = sockets
+    return members
+
+
+def _retain_identities(state_path, state, tree):
+    retained = {(item["pid"], item["starttime"]): item for item in state["tree"]}
+    retained.update({(row.pid, row.starttime): row.saved() for row in tree.values()})
+    if state["tree"] != list(retained.values()):
+        _publish_state(state_path, state, tree=list(retained.values()))
+
+
+def _save_observation(state_path, state, *, tree=None, listeners=None):
+    change = {}
+    if tree is not None:
+        change["tree"] = [row.saved() for row in sorted(tree.values())]
+    if listeners is not None:
+        change["listeners"] = _listener_records(listeners)
+    if any(state[key] != value for key, value in change.items()):
+        _publish_state(state_path, state, **change)
+
+
+def _watch(state_path, state, parent, original, policy, pins):
+    listeners = _tcp()  # Read tables before descriptors, including on the initial pass.
+    rows, errors = _rows()
+    tree = _descendants(rows, parent)
+    try:
+        if errors:
+            raise Unobservable(errors[0])
+        pins.update(tree)
+        namespace = os.readlink(PROC / "self/ns/net")
+        owners = _observed_fds(tree, namespace, pins)
+        port = policy["port"]
+        configured = [row for row in listeners if row.port == port]
+        original_fds = owners.get(original.pid, set()) if _same(original, tree.get(original.pid)) else set()
+        if any(row.inode not in original_fds for row in configured):
+            owners = _observed_fds(tree, namespace, pins)
+            original_fds = owners.get(original.pid, set()) if _same(original, tree.get(original.pid)) else set()
+        observed = set().union(*owners.values())
+        relevant = [row for row in listeners if row.inode in observed or row.port == port]
+    except (OSError, ValueError):
+        _retain_identities(state_path, state, tree)
+        raise
+    _save_observation(state_path, state, tree={pid: tree[pid] for pid in owners}, listeners=relevant)
+    # Check every owner, including a descendant that shares the original socket.
+    for row in relevant:
+        if row.inode not in observed:
+            continue
+        if row.port < 1024 or row.port in policy["forbidden_ports"]:
+            raise Refusal(f"forbidden listener {_endpoint(row.address, row.port)}", 1)
+        if not _loopback(row.address):
+            allowed = (policy["lan"] and row.port == port and row.inode in original_fds
+                       and not any(pid != original.pid and row.inode in fds for pid, fds in owners.items()))
+            if not allowed:
+                raise Refusal(f"non-loopback listener {_endpoint(row.address, row.port)}", 1)
+    foreign = [row for row in configured if row.inode not in original_fds]
+    if foreign:
+        raise Refusal(f"conflict on configured port {port} ({_addresses(foreign)})", 1)
+    return [row for row in configured if _loopback(row.address) != policy["lan"]]
+
+
+def _signal_child(row, sig):
+    current = _stat(row.pid)
+    if not _same(row, current) or current.ppid != os.getpid():
+        return
+    try:
+        fd = _pidfd_open(row.pid)
+    except ProcessLookupError:
+        return
+    try:
+        current = _stat(row.pid)
+        if not _same(row, current) or current.ppid != os.getpid() or _gone(row, fd):
+            return
+        try:
+            exited = os.waitid(P_PIDFD, fd, PEEK_FLAGS)
+        except ChildProcessError:
+            return
+        if exited is None:
+            with contextlib.suppress(ProcessLookupError):
+                _pidfd_signal(fd, sig)
+    finally:
+        os.close(fd)
+
+
+def _reap(workload):
+    """Leave the direct child's wait status to its Popen object."""
+    if workload is not None:
+        workload.poll()
+    while True:
+        try:
+            event = os.waitid(os.P_ALL, 0, PEEK_FLAGS)
+        except ChildProcessError:
+            return True
+        if event is None:
+            return False
+        if workload is not None and event.si_pid == workload.pid:
+            workload.poll()
+        else:
+            with contextlib.suppress(ChildProcessError):
+                os.waitpid(event.si_pid, os.WNOHANG)
+
+
+def _teardown(state_path, state, workload, pins):
+    end = _clock() + KILL_BUDGET_S
+    kill_at = end - KILL_BUDGET_S + KILL_AFTER_S
+    errors = []
+    while True:
+        pending = []
+        try:
+            absent = _reap(workload)
+            rows, errors = _rows()
+            tree = _descendants(rows, os.getpid())
+            sig = signal.SIGKILL if _clock() >= kill_at else signal.SIGTERM
+            # A fresh proc row and the kernel's child wait are still mandatory.
+            for row in tree.values():
+                if row.ppid == os.getpid():
+                    try:
+                        _signal_child(row, sig)
+                    except (OSError, ValueError) as exc:
+                        errors.append(f"PID {row.pid}: {_problem(exc)}")
+            listeners = _tcp()
+            armed = [row for row in listeners if row.port in state["ports"]]
+            if armed:
+                pending.append(f"armed ports still listening ({_addresses(armed)})")
+            try:
+                pins.update(tree)
+                if not absent or tree:
+                    pending.append(f"child absence unproven; observed PIDs {sorted(tree)}")
+                if errors:
+                    _retain_identities(state_path, state, tree)
+                else:
+                    namespace = os.readlink(PROC / "self/ns/net") if tree else ""
+                    observed = set().union(*_observed_fds(tree, namespace, pins).values())
+                    relevant = [row for row in listeners if row.inode in observed or row in armed]
+                    _save_observation(state_path, state, tree=tree, listeners=relevant)
+            except (OSError, ValueError):
+                _retain_identities(state_path, state, tree)
+                raise
+            if absent and not tree and not armed and not errors:
+                return ""
+        except (OSError, ValueError) as exc:
+            errors.append(_problem(exc))
+        remaining = end - _clock()
+        if remaining <= 0:
+            return "; ".join(pending + errors[:5]) or "child absence could not be proved"
+        time.sleep(min(WATCH_S, remaining))
+
+
+def _listener_records(listeners):
+    return [{"address": address, "port": port}
+            for address, port in sorted({(row.address, row.port) for row in listeners})]
+
+
+def _run_id(value):
+    if not isinstance(value, str) or not RUN_ID.fullmatch(value):
+        raise Refusal("run ID must contain 16 lowercase hex characters")
+    return value
+
+
+def _version_id(record, ident):
+    _integer(record["v"], "version", 1, 1)
+    _run_id(record["run_id"])
+    if ident is not None and ident != record["run_id"]:
+        raise ValueError(f"run ID does not match {ident}")
+
+
+def _identity_fields(value, *, tree=False):
+    keys = ("pid", "starttime", "ppid") if tree else ("pid", "starttime")
+    _object(value, keys, name="process identity")
+    _integer(value["pid"], "pid", 1)
+    _integer(value["starttime"], "starttime", 0)
+    if tree:
+        _integer(value["ppid"], "ppid", 0)
+
+
+def _sha(value):
+    if not isinstance(value, str) or not SHA.fullmatch(value):
+        raise ValueError("invalid pinned start head")
+
+
+def _read_record(path, validate):
+    try:
+        record = _snapshot(path, missing=True)
+        if record is MISSING:
+            return None
+        validate(record)
+        return record
+    except (OSError, ValueError) as exc:
+        raise Refusal(f"invalid {path}: {_problem(exc)}. {CLEAR}", 1) from exc
+
+
+def _read_state(control):
+    def validate(state):
+        _object(state, ("v", "run_id", "boot_id", "supervisor", "worktree", "branch",
+                        "start_head", "deadline", "lane_lock", "lane_held", "phase",
+                        "ports", "tree", "listeners"), name="state")
+        _version_id(state, None)
+        _boot_id(state["boot_id"])
+        _identity_fields(state["supervisor"])
+        _absolute(state["worktree"], "worktree")
+        _text(state["branch"], "branch")
+        _sha(state["start_head"])
+        if state["deadline"] is not None:
+            _integer(state["deadline"], "deadline", 1)
+        _absolute(state["lane_lock"], "lane lock")
+        if type(state["lane_held"]) is not bool or state["phase"] not in ("starting", "running", "stopping"):
+            raise ValueError("invalid state phase or lane flag")
+        for port in _sequence(state["ports"], "armed ports"):
+            _integer(port, "armed port", 1024, 65535)
+        for row in _sequence(state["tree"], "tree"):
+            _identity_fields(row, tree=True)
+        for row in _sequence(state["listeners"], "listeners"):
+            _object(row, ("address", "port"), name="listener")
+            _ip(_text(row["address"], "address"))
+            _integer(row["port"], "listener port", 0, 65535)
+
+    return _read_record(control / "state.json", validate)
+
+
+def _logs(control, ident):
+    return {kind: str(control / "run" / f"{ident}.{kind}.log")
+            for kind in ("supervisor", "workload")}
+
+
+def _result(control, ident):
+    def validate(record):
+        _object(record, ("v", "run_id", "phase", "reason", "start_exit", "detail", "logs"), name="result")
+        _version_id(record, ident)
+        phase, code = record["phase"], record["start_exit"]
+        if (phase not in ("stopped", "unresolved") or type(code) is not int
+                or code not in (0, 1, 2, 75) or (phase == "unresolved" and code != 1)):
+            raise ValueError("invalid result phase or startup exit")
+        _text(record["reason"], "reason")
+        if not isinstance(record["detail"], str) or record["logs"] != _logs(control, ident):
+            raise ValueError("invalid result detail or log paths")
+
+    return _read_record(control / "results" / f"{ident}.json", validate)
+
+
+def _publish_state(path, state, **updates):
+    next_state = {**state, **updates}
+    process_git.atomic_write_json(path, next_state)
+    state.update(updates)
+
+
+def _publish_result(control, ident, phase, reason, start_exit, detail=""):
+    if _result(control, ident) is not None:
+        raise ValueError(f"result for run {ident} already exists")
+    record = {"v": 1, "run_id": ident, "phase": phase, "reason": reason, "start_exit": start_exit,
+              "detail": detail, "logs": _logs(control, ident)}
+    process_git.atomic_write_json(control / "results" / f"{ident}.json", record)
+    return record
+
+
+def _live_identity(identity):
+    row = _stat(identity["pid"])
+    if row is None or row.starttime != identity["starttime"]:
+        return False
+    if not _dead(row):
+        return True
+    try:
+        fd = _pidfd_open(row.pid)
+    except ProcessLookupError:
+        return False
+    try:
+        # A reaped zombie can disappear between the stat and open.
+        current = _stat(row.pid)
+        if not _same(row, current):
+            return False
+        return not _polled(fd, select.POLLIN)
+    finally:
+        os.close(fd)
+
+
+def _recovery_evidence(state, boot):
+    evidence = []
+    if state["boot_id"] == boot:
+        for identity in (state["supervisor"], *state["tree"]):
+            try:
+                if _live_identity(identity):
+                    evidence.append(f"surviving PID {identity['pid']} start {identity['starttime']}")
+            except (OSError, ValueError) as exc:
+                evidence.append(f"unreadable identity PID {identity['pid']}: {_problem(exc)}")
+    else:
+        evidence.append("boot ID changed")
+    if state["ports"]:
+        try:
+            listeners = [row for row in _tcp() if row.port in state["ports"]]
+            if listeners:
+                evidence.append(f"armed ports still listening ({_addresses(listeners)})")
+        except (OSError, ValueError) as exc:
+            evidence.append(f"unreadable TCP evidence: {_problem(exc)}")
+    return "; ".join(evidence)
+
+
+def _settle(control, boot, ident=None):
+    # Under live.lock. An explicit request can only settle matching state.
+    if ident is not None and (result := _result(control, ident)) is not None:
+        return result
+    state = _read_state(control)
+    if state is None or (ident is not None and state["run_id"] != ident):
+        if ident is not None:
+            raise Refusal(f"no active state or result for run {ident}", 1)
+        return None
+    ident = state["run_id"]
+    result = _result(control, ident)
+    if result is None:
+        detail = _recovery_evidence(state, boot)
+        result = _publish_result(control, ident, "unresolved", "supervisor ended without a result", 1, detail)
+    return result
+
+
+def _print_result(result):
+    print(f"run {result['run_id']} {result['phase']} — {result['reason']}")
+    if result["detail"]:
+        print(result["detail"])
+    for kind, path in result["logs"].items():
+        print(f"{kind} log {path}")
+    if result["phase"] == "unresolved":
+        print(CLEAR)
+        return 1
+    return 0
+
+
+def _lock(control):
+    import fcntl
+
+    control.mkdir(parents=True, exist_ok=True)
+    fd = os.open(control / "live.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("live.lock must be a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _peek(control):
+    import lane
+
+    free = lane.peek(control / "live.lock")
+    if free is None:
+        raise Refusal("cannot determine live.lock status", 1)
+    return free
+
+
+def _new_id(control):
+    for _ in range(32):
+        ident = secrets.token_hex(8)
+        paths = (control / "run" / f"{ident}.json", control / "results" / f"{ident}.json",
+                 control / "stop" / ident, *(Path(path) for path in _logs(control, ident).values()))
+        if not any(os.path.lexists(path) for path in paths):
+            return ident
+    raise Refusal("unable to allocate an unused run ID", 1)
+
+
+def _deadline(minutes, maximum):
+    if minutes is None:
+        return maximum
+    if not 0 < minutes < maximum:
+        raise ValueError(f"--minutes must be positive and lower than deadline_minutes ({maximum})")
+    return minutes
+
+
+def _launch_inputs(root, control, ident, args, boot, inputs):
+    head, branch, raw, policy, lane_dir, full = inputs
+    try:
+        minutes = _deadline(args.minutes, policy["minutes"])
+        data, env = _preflight(root, policy, ident)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if isinstance(exc, Refusal):
+            raise
+        raise Refusal(f"failed preflight ({exc})") from exc
+    if policy["seed"]:
+        print("Seed synthetic data manually as described in the checklist.")
+    record = {"v": 1, "run_id": ident, "boot_id": boot, "root": str(root), "branch": branch,
+              "start_head": head, "policy": raw, "minutes": minutes, "data": str(data),
+              "env": env, "lane_dir": lane_dir, "lane_full": full}
+    process_git.atomic_write_json(control / "run" / f"{ident}.json", record)
+
+
+def _read_launch(root, control, ident, boot):
+    record = _snapshot(control / "run" / f"{ident}.json")
+    _object(record, ("v", "run_id", "boot_id", "root", "branch", "start_head", "policy",
+                     "minutes", "data", "env", "lane_dir", "lane_full"), name="pinned run")
+    _version_id(record, ident)
+    if _boot_id(record["boot_id"]) != boot or _absolute(record["root"], "root") != root:
+        raise ValueError("pinned root or boot ID differs from the supervisor's")
+    _text(record["branch"], "branch")
+    _sha(record["start_head"])
+    policy = _policy(record["policy"])
+    _integer(record["minutes"], "minutes", 1, policy["minutes"])
+    data = _absolute(record["data"], "data")
+    if data == root or not data.is_relative_to(root):
+        raise ValueError("pinned data path lies outside the worktree")
+    env = _environment(record["env"])
+    if env.get("PROCESS_LIVE_RUN") != ident or set(env) - {
+        *BASE_ENV, *policy["pass_env"], *policy["env"], "PROCESS_LIVE_RUN",
+    }:
+        raise ValueError("pinned environment does not match the run policy")
+    _absolute(record["lane_dir"], "lane_dir")
+    full = _object(record["lane_full"], ("wait", "nice"), ("slots",), name="pinned full lane")
+    testing_config.parse({"lanes": {"full": full}})
+    if full.get("slots", 1) != 1:
+        raise ValueError("invalid pinned lane slots")
+    values = _expansions(root, data, policy)
+    for arg in policy["argv"]:
+        _expand(arg, values)
+    return record, policy
+
+
+def _log(path):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    return os.fdopen(fd, "wb")
+
+
+def _tail(path):
+    try:
+        with open(path, "rb") as file:
+            file.seek(max(0, os.fstat(file.fileno()).st_size - 8192))
+            return b"\n".join(file.read(8192).splitlines()[-20:]).decode(errors="replace")
+    except OSError:
+        return ""
+
+
+def _child_setup(supervisor):
+    try:
+        _prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+        if os.getppid() != supervisor:
+            raise OSError("supervisor changed before parent-death setup")
+    except (OSError, AttributeError) as exc:
+        os.write(2, f"parent-death setup failed ({exc})\n".encode())
+        os._exit(127)
+    try:
+        path = PROC / "self/oom_score_adj"
+        path.write_text(str(min(1000, int(path.read_text().strip()) + 500)))
+    except OSError:
+        pass
+
+
+def _urls(listeners):
+    urls = set()
+    for row in listeners:
+        address = row.address
+        if _ip(address).is_unspecified:
+            address = "::1" if ":" in address else "127.0.0.1"
+            urls.add(f"http://<LAN-address>:{row.port}")
+        urls.add(f"http://{_endpoint(address, row.port)}")
+    return sorted(urls)
+
+
+class Session:
+    def __init__(self, control, record, policy, ready_fd):
+        self.control = control
+        self.record = record
+        self.policy = policy
+        self.ident = record["run_id"]
+        self.ready_fd = ready_fd
+        self.ready = False
+        self.interrupted = False
+        self.workload = None
+        self.attempted = False
+        self.path = control / "state.json"
+        row = _stat(os.getpid())
+        if row is None:
+            raise Refusal("cannot read supervisor identity")
+        self.state = {
+            "v": 1, "run_id": self.ident, "boot_id": record["boot_id"],
+            "supervisor": {"pid": row.pid, "starttime": row.starttime},
+            "worktree": record["root"], "branch": record["branch"], "start_head": record["start_head"],
+            "deadline": None, "lane_lock": str(Path(record["lane_dir"]) / "test-lane-full.lock"),
+            "lane_held": False, "phase": "starting", "ports": [], "tree": [], "listeners": [],
+        }
+
+    def stop_signal(self, _signum, _frame):
+        self.interrupted = True
+
+    def check_cancelled(self):
+        if (self.interrupted or (self.control / "stop" / self.ident).exists()
+                or (not self.ready and _polled(self.ready_fd, select.POLLERR))):
+            raise Refusal("cancelled", 0 if self.ready else 1)
+
+    def acquire_lane(self, stack):
+        import lane
+
+        end = _clock() + self.policy["window_wait"]
+        settings = {"dir": Path(self.record["lane_dir"]), "lanes": {"full": self.record["lane_full"]}}
+        while True:
+            self.check_cancelled()
+            try:
+                stack.enter_context(lane.hold("full", wait=0, label=f"live {self.ident}", quiet=True,
+                                              settings=settings, branch=self.record["branch"]))
+                return
+            except lane.LaneBusy as exc:
+                left = end - _clock()
+                if left <= 0:
+                    raise Refusal(f"busy lane {exc}", 75) from exc
+                time.sleep(min(WATCH_S, left))
+
+    def work(self, pins):
+        root = Path(self.record["root"])
+        data = Path(self.record["data"])
+        policy, env = self.policy, self.record["env"]
+        values = _expansions(root, data, policy)
+        argv = [_expand(arg, values) for arg in policy["argv"]]
+        with _log(_logs(self.control, self.ident)["workload"]) as log:
+            try:
+                _, cwd = _path_guards(root, policy, data)
+                _guards(policy, env)
+            except Refusal:
+                raise
+            except (OSError, ValueError) as exc:
+                raise Refusal(f"failed preflight ({exc})") from exc
+            self.check_cancelled()
+            now = _clock()
+            duration = self.record["minutes"] * 60
+            deadline, ready_by = now + duration, now + policy["ready_timeout"]
+            _publish_state(self.path, self.state, deadline=int(time.time() + duration), ports=[policy["port"]])
+            parent = os.getpid()
+            self.attempted = True
+            self.workload = subprocess.Popen(
+                argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                close_fds=True, start_new_session=True, preexec_fn=lambda: _child_setup(parent),
+            )
+        original = _stat(self.workload.pid)
+        if original is not None:
+            _publish_state(self.path, self.state, tree=[original.saved()])
+            pins.update({original.pid: original})
+        while True:
+            self.check_cancelled()
+            _reap(self.workload)
+            if self.workload.returncode is not None:
+                raise Refusal(f"workload exited {self.workload.returncode}", 0 if self.ready else 1)
+            if original is None:
+                raise Unobservable("workload identity disappeared before observation")
+            listeners = _watch(self.path, self.state, parent, original, policy, pins)
+            self.check_cancelled()
+            now = _clock()
+            if now >= deadline:
+                raise Refusal("deadline", 0 if self.ready else 1)
+            if self.ready and not listeners:
+                raise Refusal("lost qualifying listener", 1)
+            if not self.ready and now >= ready_by:
+                raise Refusal("not-ready", 1)
+            if not self.ready and listeners:
+                _publish_state(self.path, self.state, phase="running")
+                self.check_cancelled()
+                message = {"run_id": self.ident, "urls": _urls(listeners), "deadline": self.state["deadline"]}
+                try:
+                    _send(self.ready_fd, "ready " + json.dumps(message))
+                except OSError as exc:
+                    raise Refusal("cancelled (starter did not receive ready)", 1) from exc
+                self.ready = True
+                os.close(self.ready_fd)
+                self.ready_fd = None
+            time.sleep(min(WATCH_S, max(0, deadline - now), (ready_by - now) if not self.ready else WATCH_S))
+
+    def run(self):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, self.stop_signal)
+        _publish_state(self.path, self.state)
+        with contextlib.ExitStack() as stack, MemberPins() as pins:
+            try:
+                self.acquire_lane(stack)
+                _publish_state(self.path, self.state, lane_held=True)
+                self.work(pins)
+            except Refusal as exc:
+                reason, code = _problem(exc), exc.code
+            except Exception as exc:
+                reason, code = f"supervision failed ({_problem(exc)})", 1
+            finally:
+                detail = ""
+                if self.attempted:
+                    try:
+                        _publish_state(self.path, self.state, phase="stopping")
+                    except OSError as exc:
+                        print(f"stopping state could not be written ({exc})", file=sys.stderr)
+                    detail = _teardown(self.path, self.state, self.workload, pins)
+        # ExitStack releases the lane before the caller writes the result.
+        if detail:
+            return "unresolved", reason, 1, detail
+        if code == 1 and self.attempted:
+            detail = _tail(_logs(self.control, self.ident)["workload"])
+        return "stopped", reason, code, detail
+
+
+def _send(fd, message):
+    data = (message + "\n").encode()
+    if len(data) > 4096 or os.write(fd, data) != len(data):
+        raise OSError("could not write a complete readiness message")
+
+
+def _internal_args(args):
+    control = Path(args.state_dir)
+    ident = _run_id(args.run_id)
+    try:
+        import fcntl
+
+        lock, ready = args.lock_fd, args.ready_fd
+        if not control.is_absolute() or min(lock, ready) < 3 or lock == ready:
+            raise ValueError("invalid internal control metadata")
+        held, pipe = os.fstat(lock), os.fstat(ready)
+        if (not stat.S_ISREG(held.st_mode) or not os.path.samestat(held, (control / "live.lock").stat())
+                or not stat.S_ISFIFO(pipe.st_mode)
+                or (fcntl.fcntl(ready, fcntl.F_GETFL) & os.O_ACCMODE) != os.O_WRONLY
+                or not os.readlink(PROC / "self/fd" / str(ready)).startswith("pipe:[")):
+            raise ValueError("wrong lock or readiness descriptor")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (ImportError, OSError, ValueError) as exc:
+        raise Refusal(f"_supervise requires inherited control descriptors ({exc})") from exc
+    return control, ident
+
+
+def _supervise(args):
+    control, ident = _internal_args(args)
+    session, final = None, None
+    try:
+        if _result(control, ident) is not None:
+            raise ValueError(f"run {ident} already has a result")
+        try:
+            root = Path.cwd()
+            boot = _platform(check_tcp=True)
+            record, policy = _read_launch(root, control, ident, boot)
+            _subreaper()
+            session = Session(control, record, policy, args.ready_fd)
+        except (OSError, ValueError) as exc:
+            final = ("stopped", f"failed config/platform ({_problem(exc)})", 2, "")
+        else:
+            final = session.run()
+        _publish_result(control, ident, *final)
+    except Exception as exc:
+        # Keep canonical state as recovery evidence if cleanup or publication failed.
+        print(f"run {ident} could not publish a terminal result ({exc})", file=sys.stderr, flush=True)
+        return 1
+    finally:
+        os.close(args.lock_fd)
+        fd = args.ready_fd if session is None else session.ready_fd
+        if fd is not None:
+            tag = "busy" if final is not None and final[2] == 75 else "failed"
+            with contextlib.suppress(OSError):
+                _send(fd, f"{tag} {ident}")
+            os.close(fd)
+    return final[2]
+
+
+def _receive(fd, ident, timeout):
+    end = _clock() + timeout
+    data = b""
+    poll = select.poll()
+    poll.register(fd, select.POLLIN)
+    while len(data) <= 4096:
+        remaining = end - _clock()
+        if remaining <= 0:
+            return None, True
+        if not poll.poll(max(1, int(min(WATCH_S, remaining) * 1000))):
+            continue
+        chunk = os.read(fd, 4097)
+        data += chunk
+        if not chunk or b"\n" in data:
+            break
+    if not data.startswith(b"ready ") or data.count(b"\n") != 1 or not data.endswith(b"\n"):
+        return None, False
+    try:
+        ready = _decode(data.removeprefix(b"ready "))
+        _object(ready, ("run_id", "urls", "deadline"), name="ready")
+        if ready["run_id"] == ident and _strings(ready["urls"], "urls"):
+            _integer(ready["deadline"], "deadline", 1)
+            return ready, False
+    except (ValueError, UnicodeError):
+        pass
+    return None, False
+
+
+def _startup_outcome(starter, fd, control, ident, policy, lane_dir):
+    ready, timeout = _receive(fd, ident, policy["window_wait"] + policy["ready_timeout"] + STOP_WAIT_S)
+    if ready is not None:
+        for url in ready["urls"]:
+            print(url)
+        for key, value in policy["login"].items():
+            print(f"login {key} {value}")
+        print(f"Deadline {time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(ready['deadline']))}")
+        print(f"Full lane held at {Path(lane_dir) / 'test-lane-full.lock'}")
+        print("Coverage applies to callers taking the same lock path.")
+        return 0
+    if timeout:
+        print(f"run {ident} timed out waiting for ready", file=sys.stderr)
+        starter.terminate()
+    try:
+        starter.wait(timeout=STOP_WAIT_S)
+    except subprocess.TimeoutExpired:
+        raise Refusal(f"run {ident} is still starting or stopping; live.lock may still be held", 1) from None
+    result = _result(control, ident)
+    if result is None:
+        raise Refusal(f"run {ident} ended before ready without a valid result; inspect its logs", 1)
+    _print_result(result)
+    if result["start_exit"] == 2:
+        print(MANUAL, file=sys.stderr)
+    return result["start_exit"] if not timeout and result["start_exit"] else 1
+
+
+def _configuration(root):
+    head, branch, raw = _pinned(root)
+    policy = _policy(raw)
+    lane_dir, full = _lane_settings(root)
+    return head, branch, raw, policy, lane_dir, full
+
+
+def _start(root, control, boot, args):
+    lock = _lock(control)
+    if lock is None:
+        raise Refusal("live.lock is held; use live.py status", 75)
+    read_fd = None
+    try:
+        result = _settle(control, boot)
+        if result is not None and result["phase"] == "unresolved":
+            return _print_result(result)
+        try:
+            inputs = _configuration(root)
+        except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
+            raise Refusal(f"failed preflight ({exc})") from exc
+        ident = _new_id(control)
+        _launch_inputs(root, control, ident, args, boot, inputs)
+        read_fd, ready_fd = os.pipe()
+        try:
+            env = {key: value for key, value in os.environ.items()
+                   if not key.startswith("PROCESS_LANE_")
+                   and key not in ("PROCESS_SUITE_DEADLINE", "PROCESS_SUITE_ABORT")}
+            command = [sys.executable, "-B", str(Path(__file__).with_name("live.py").resolve()),
+                       "_supervise", str(control), ident, str(lock), str(ready_fd)]
+            with _log(_logs(control, ident)["supervisor"]) as log:
+                starter = subprocess.Popen(command, cwd=root, env=env, pass_fds=(lock, ready_fd),
+                                           stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                           start_new_session=True)
+        finally:
+            os.close(ready_fd)
+            os.close(lock)
+            lock = None
+        print(f"run {ident}", flush=True)
+        return _startup_outcome(starter, read_fd, control, ident, inputs[3], inputs[4])
+    finally:
+        if lock is not None:
+            os.close(lock)
+        if read_fd is not None:
+            os.close(read_fd)
+
+
+def _stop(control, boot, ident):
+    requested = False
+    end = _clock() + STOP_WAIT_S
+    while True:
+        if ident is not None and (result := _result(control, ident)) is not None:
+            return _print_result(result)
+        fd = _lock(control)
+        if fd is not None:
+            try:
+                result = _settle(control, boot, ident)
+            finally:
+                os.close(fd)
+            if result is None:
+                print("no live run")
+                return 0
+            return _print_result(result)
+        if ident is None:
+            raise Refusal("live.lock is held; use live.py status and live.py stop <run_id>", 75)
+        if not requested:
+            state = _read_state(control)
+            if state is None or state["run_id"] != ident:
+                if (result := _result(control, ident)) is not None:
+                    return _print_result(result)
+                fd = _lock(control)
+                if fd is None:
+                    raise Refusal(f"run {ident} is not the published active run; use live.py status", 75)
+                try:
+                    return _print_result(_settle(control, boot, ident))
+                finally:
+                    os.close(fd)
+            if (result := _result(control, ident)) is not None:
+                return _print_result(result)
+            process_git.atomic_write_text(control / "stop" / ident, "")
+            print(f"stop requested for run {ident}", flush=True)
+            requested = True
+        left = end - _clock()
+        if left <= 0:
+            raise Refusal(f"no terminal result for run {ident} within {STOP_WAIT_S:g} seconds", 1)
+        time.sleep(min(WATCH_S, left))
+
+
+def _status(control, boot):
+    free = _peek(control)
+    state = _read_state(control)
+    result = _result(control, state["run_id"]) if state is not None else None
+    if result is not None and result["phase"] == "unresolved":
+        return _print_result(result)
+    if free:
+        if result is not None:
+            _print_result(result)
+            return 3
+        if state is None:
+            print("no live run")
+            return 3
+        print(f"run {state['run_id']} unresolved — live.lock is free without a result")
+        if evidence := _recovery_evidence(state, boot):
+            print(evidence)
+        print(CLEAR)
+        return 1
+    if state is None or result is not None or state["boot_id"] != boot:
+        print("live.lock is held; no published active run")
+        return 75
+    if not _live_identity(state["supervisor"]):
+        print("live.lock is held; published supervisor identity is no longer live")
+        return 75
+    print(f"run {state['run_id']} {state['phase']}")
+    for item in state["listeners"]:
+        print(_endpoint(item["address"], item["port"]))
+    if state["deadline"] is not None:
+        print(f"deadline {time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(state['deadline']))}")
+    print(f"full lane {'held' if state['lane_held'] else 'pending'} at {state['lane_lock']}")
+    return 0 if state["phase"] == "running" else 75
+
+
+def dispatch(args):
+    try:
+        if args.command == "_supervise":
+            return _supervise(args)
+        ident = _run_id(args.run_id) if args.command == "stop" and args.run_id is not None else None
+        root, control = _location()
+        boot = _platform(check_tcp=args.command == "preflight")
+        if args.command == "stop":
+            return _stop(control, boot, ident)
+        if args.command == "status":
+            return _status(control, boot)
+        if args.command == "start":
+            return _start(root, control, boot, args)
+        try:
+            _, _, _, policy, lane_dir, _ = _configuration(root)
+            _preflight(root, policy, "0000000000000000")
+            if not _peek(control):
+                raise Refusal("live.lock is held; use live.py status", 75)
+            print(f"preflight passed; full lane at {Path(lane_dir) / 'test-lane-full.lock'}")
+            return 0
+        except Refusal:
+            raise
+        except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
+            raise Refusal(f"failed preflight ({exc})") from exc
+    except Refusal as exc:
+        print(f"live.py {exc}", file=sys.stderr)
+        if exc.code == 2:
+            print(MANUAL, file=sys.stderr)
+        return exc.code
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"live.py {_problem(exc)}", file=sys.stderr)
+        return 1

@@ -292,3 +292,23 @@ def test_the_marker_line_carries_no_line_break_of_the_holder(tmp_path, monkeypat
     monkeypatch.setenv("PROCESS_SUITE_ABORT", str(marker))
     mod.give_up("full", "held by pid 1 — a\nlabel\r\nwith breaks", where=tmp_path)
     assert marker.read_text() == f"lane-busy full dir={_encoded(tmp_path)} held by pid 1 — a label with breaks\n"
+
+
+def test_pinned_branch_metadata_skips_git_and_default_still_resolves(tmp_path, monkeypatch):
+    """AC-31 red: hold has no branch keyword."""
+    mod = _load()
+    calls = []
+
+    def branch(*args):
+        calls.append(args)
+        return "looked-up"
+
+    monkeypatch.setattr(mod, "_git", branch)
+    path = tmp_path / "lanes/test-lane-full.status"
+    settings = _settings(tmp_path)
+    with mod.hold("full", settings=settings, branch="pinned"):
+        assert json.loads(path.read_text())["branch"] == "pinned"
+        assert not calls
+    with mod.hold("full", settings=settings):
+        assert json.loads(path.read_text())["branch"] == "looked-up"
+        assert calls == [(None, "rev-parse", "--abbrev-ref", "HEAD")]
