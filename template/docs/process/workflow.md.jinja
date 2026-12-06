@@ -69,10 +69,12 @@ line on its own. Keep the report as a working file until the corresponding
 journal and report commit. See [the fast review format](verification-independence.md#frontend-lane-attestation).
 
 Keep the stub active and run the [frontend train](train.md#frontend-lane)
-from integration. Staging archives the stub and the train lands the judged SHA
-locally. Choose the ordinary integration route before landing a change that
-needs publication. The project runs its configured frontend deploy command
-after a successful integration push.
+from integration. Staging archives the stub. Use
+`uv run --script scripts/process/train.py run --frontend-lane --push` with the installed
+dev-process push hook to publish the judged SHA before the local fast-forward.
+The hook checks the advertised integration range and runs the frontend suite
+fresh on a green lane verdict. The project runs its configured frontend deploy
+command for the published SHA after a successful integration push.
 If a lane condition fails, name it and classify the full change by
 [risk tier](risk-tiers.md) before publishing ordinary boarding evidence or
 finishing the plan.

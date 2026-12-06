@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 from datetime import date
 
@@ -171,6 +172,23 @@ def test_config_is_validated_at_base(passenger):
     p.keep(product="frontend/api/types.ts")
     ok, reasons = lane().eligibility(p.root, p.base, "HEAD")
     assert not ok and reasons
+
+
+def test_tip_cannot_opt_in_without_base_policy(tmp_path):
+    """AC-2: a valid opt-in at the tip cannot grant the lane."""
+    root = tmp_path / "repo"
+    init_lane(root, {})
+    p = Passenger(root)
+    write(root, CONFIG, json.dumps(POLICY))
+    p.keep()
+    assert lane().eligibility(root, p.base, "HEAD") == (False, ["frontend_lane is not configured at base"])
+
+
+def test_isolated_lane_cli_resolves_sibling_imports(tmp_path):
+    """Neon r4 finding 3: isolated Python does not add the script directory."""
+    result = subprocess.run([sys.executable, "-I", str(TEMPLATE_SCRIPTS / "frontend_lane.py"), "--help"],
+                            cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 0 and "usage:" in result.stdout, result.stderr
 
 
 def test_real_attestation_binds_fast_review(passenger, monkeypatch):

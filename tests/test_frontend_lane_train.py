@@ -1,7 +1,8 @@
 """One-passenger train and the scoped Rule 4 exception."""
+import importlib
 import json
 import shlex
-import importlib
+import sys
 import time
 
 import pytest
@@ -17,8 +18,8 @@ def train_cli(root, *args):
     return run_py(root / "scripts/process/train.py", *args, cwd=root)
 
 
-def project(render, tmp_path, *, suite=None, fixture=False, shared=False, remote=False):
-    root = render(tmp_path / "p", {"project_name": "lane", "modules": {"live_preview": fixture}})
+def project(render, tmp_path, *, suite=None, fixture=False, shared=False, remote=False, hooks=False):
+    root = render(tmp_path / "p", {"project_name": "lane", "modules": {"live_preview": fixture, "git_hooks": hooks}})
     marker = tmp_path / "suite-runs"
     cmd = suite or f"git rev-parse HEAD >> {shlex.quote(str(marker))}"
     policy = POLICY | {
@@ -44,7 +45,7 @@ def project(render, tmp_path, *, suite=None, fixture=False, shared=False, remote
 
 
 def board(root, *, slug="widget", product="frontend/ui/widget.css", fixture=None, real_accept=False,
-          real_attest=False, product_bytes=None):
+          real_attest=False, product_bytes=None, on_accept=None):
     p = Passenger(root, slug=slug)
     p.keep(product=product, fixture=fixture)
     if product_bytes is not None:
@@ -57,6 +58,8 @@ def board(root, *, slug="widget", product="frontend/ui/widget.css", fixture=None
         args = ["accept", "--work", p.stem, "--plan", p.plan]
         result = run_py(live, *args, "--words", "The layout works", cwd=root)
         assert result.returncode == 0, (result.stdout, result.stderr)
+        if on_accept:
+            on_accept(time.monotonic())
         p.accepted = save(root, "accept")
         checked = run_py(live, *args, "--check", "--expected-line", result.stdout.strip(), cwd=root)
         assert checked.returncode == 0, (checked.stdout, checked.stderr)
@@ -198,36 +201,139 @@ def test_lane_landing_requires_fresh_suite_green(render, tmp_path, monkeypatch, 
     assert not (tmp_path / "ordinary").exists()
 
 
-def test_lane_lands_valid_d8_fixture_locally_and_refuses_publish(render, tmp_path):
-    """AC-10: real acceptance/attestation, D8 manifest validation and fixture-backed landing."""
-    root, marker, _ = project(render, tmp_path, fixture=True, remote=True)
+def test_lane_publishes_valid_d8_fixture(render, tmp_path, record_property):
+    """AC-10 / L-F3: time acceptance through a real guarded integration push."""
+    root, marker, _ = project(render, tmp_path, fixture=True, remote=True, shared=True, hooks=True)
+    modes = root / "scripts/process/gate_modes.py"
+    restore = run_py(modes, "restore", "ui-check", "--reason", "exercise blocking UI on push", cwd=root)
+    assert restore.returncode == 0, (restore.stdout, restore.stderr)
+    save(root, "arm UI hygiene")
+    git(root, "push", "origin", "main")
+    installed = run_py(root / "scripts/process/install_hooks.py", cwd=root)
+    assert installed.returncode == 0, installed.stderr
+    origin = tmp_path / "origin"
+    received_at = tmp_path / "received-at"
+    clock = shlex.join([sys.executable, "-c", "import time; print(time.monotonic())"])
+    received = write(origin, "hooks/post-receive", '#!/bin/sh\nwhile read -r old new ref; do\n'
+                     '  if [ "$ref" = refs/heads/main ]; then\n'
+                     f'    {clock} > {shlex.quote(str(received_at))}\n  fi\ndone\n')
+    received.chmod(0o755)
     for slug, fixture in (("missing", None), ("invalid", MANIFEST | {"synthetic": False})):
         p = board(root, slug=slug, fixture=fixture)
         result = lane().verdict(root, p.base, p.slug)
         assert not result.ok and "ui-fixture.json" in result.reasons[0]
-    p = board(root, fixture=MANIFEST, real_accept=True, real_attest=True)
-    assert lane().verdict(root, p.base, p.slug).ok
+    p = board(root, slug="changed", fixture=MANIFEST)
     stage = p.stage(p.slug)
     assert lane().ui.d8_findings(root, p.base, stage) == ([], [])
     write(root, f"{p.evidence}/ui-fixture.json", json.dumps(MANIFEST | {"entries": 3}))
     changed = save(root, "edit fixture after acceptance")
     assert not lane().verdict(root, p.base, changed).ok
     git(root, "checkout", "main")
-    for option in (("--push",), ("--deploy", "true"), ("--suite", "true"), ("--suite-differs-ok",),
+    git(root, "branch", "-D", p.slug)
+    for option in (("--deploy", "true"), ("--suite", "true"), ("--suite-differs-ok",),
                    ("--preboard", "true"), ("--min-candidates=1",)):
-        result = train_cli(root, "run", "--frontend-lane", *option)
+        result = train_cli(root, "run", "--frontend-lane", "--push", *option)
         assert result.returncode == 2 and option[0].split("=")[0] in result.stderr
     assert git_out(root, "rev-parse", "HEAD") == git_out(root, "rev-parse", "origin/main") == p.base
     assert not marker.exists() and not (tmp_path / "ordinary").exists()
-    result = train_cli(root, "run", "--frontend-lane", "--keep-branches")
+    acceptance = []
+    p = board(root, fixture=MANIFEST, real_accept=True, real_attest=True, on_accept=acceptance.append)
+    result = train_cli(root, "run", "--frontend-lane", "--push", "--keep-branches")
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert (root / p.archive).is_file()
-    assert marker.read_text().splitlines() == [git_out(root, "rev-parse", "HEAD")]
-    assert git_out(root, "rev-parse", "origin/main") == p.base
+    head = git_out(root, "rev-parse", "HEAD")
+    assert head != p.base
+    assert marker.read_text().splitlines() == [head, head]
+    assert git_out(root, "rev-parse", "origin/main") == head
+    assert git_out(origin, "rev-parse", "main") == head
+    [accepted_at] = acceptance
+    elapsed = float(received_at.read_text()) - accepted_at
+    assert elapsed > 0
+    record_property("acceptance_to_integration_push_seconds", elapsed)
     common = root / ".git"
     assert not list(common.rglob("green-suites"))
     assert not list(common.rglob("process-gates-ok"))
+    assert not list(common.rglob("process-push-ok"))
+    assert not list(common.rglob("process-certificates"))
     assert not (tmp_path / "ordinary").exists()
+
+
+@pytest.mark.parametrize("failure", ["push-suite", "no-hook", "staging-ref-moved"])
+def test_lane_push_keeps_refs_until_the_guarded_sha_is_published(render, tmp_path, monkeypatch, failure):
+    """AC-9 / AC-10: push the judged SHA first and keep refs on refusal."""
+    marker = tmp_path / "suite-runs"
+    command = f"git rev-parse HEAD >> {shlex.quote(str(marker))}"
+    if failure == "push-suite":
+        command = f'{command}; test "$PROCESS_MERGE_ROUTE" != train'
+    root, _, _ = project(render, tmp_path, suite=command, remote=True, hooks=True)
+    if failure != "no-hook":
+        installed = run_py(root / "scripts/process/install_hooks.py", cwd=root)
+        assert installed.returncode == 0, installed.stderr
+    p = board(root)
+    tip = git_out(root, "rev-parse", p.slug)
+    if failure == "staging-ref-moved":
+        git(root, "config", "push.followTags", "true")
+        git(root, "tag", "-am", "Unpublished tag", "unpublished", tip)
+        train = load_script(TEMPLATE_SCRIPTS / "train.py")
+        real_git = train._git
+
+        def move_staging_ref(wt, *args, **kwargs):
+            if args[:2] == ("push", "origin") and any(arg.endswith(":refs/heads/main") for arg in args):
+                staged = marker.read_text().strip()
+                assert f"{staged}:refs/heads/main" in args
+                assert wt == train._train_worktree(root)
+                ref = git_out(wt, "symbolic-ref", "HEAD")
+                git(wt, "checkout", "--detach", staged)
+                git(root, "update-ref", ref, p.base)
+                result = real_git(wt, *args, **kwargs)
+                assert git_out(tmp_path / "origin", "tag", "--list") == ""
+                return result
+            return real_git(wt, *args, **kwargs)
+
+        monkeypatch.setattr(train, "_git", move_staging_ref)
+        assert train.main(["run", "--frontend-lane", "--push", "--root", str(root)]) == 0
+        head = git_out(root, "rev-parse", "HEAD")
+        assert head != p.base and marker.read_text().splitlines() == [head, head]
+        assert git_out(tmp_path / "origin", "rev-parse", "main") == head
+        return
+
+    result = train_cli(root, "run", "--frontend-lane", "--push")
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert ("frontend suite failed" if failure == "push-suite" else "pre-push hook") in result.stderr
+    if failure == "push-suite":
+        staged, pushed = marker.read_text().splitlines()
+        assert staged == pushed
+        assert git_out(root, "for-each-ref", "--format=%(objectname)", "refs/heads/train").splitlines() == [staged]
+    assert git_out(root, "rev-parse", "HEAD") == git_out(root, "rev-parse", "origin/main") == p.base
+    assert git_out(tmp_path / "origin", "rev-parse", "main") == p.base
+    assert git_out(root, "rev-parse", p.slug) == tip
+    assert not (tmp_path / "ordinary").exists()
+
+
+def test_lane_push_does_not_fast_forward_a_different_local_branch(render, tmp_path, monkeypatch, capsys):
+    """AC-10: changing the integration checkout during the push leaves local refs alone."""
+    root, marker, _ = project(render, tmp_path, remote=True, hooks=True)
+    installed = run_py(root / "scripts/process/install_hooks.py", cwd=root)
+    assert installed.returncode == 0, installed.stderr
+    p = board(root)
+    train = load_script(TEMPLATE_SCRIPTS / "train.py")
+    real_git = train._git
+
+    def change_checkout_during_push(wt, *args, **kwargs):
+        result = real_git(wt, *args, **kwargs)
+        if args[:2] == ("push", "origin") and any(arg.endswith(":refs/heads/main") for arg in args):
+            assert result.returncode == 0, result.stderr
+            git(root, "checkout", "-qb", "other-local-branch")
+        return result
+
+    monkeypatch.setattr(train, "_git", change_checkout_during_push)
+    assert train.main(["run", "--frontend-lane", "--push", "--root", str(root)]) == 1
+    head, pushed = marker.read_text().splitlines()
+    assert head == pushed and head != p.base
+    assert git_out(tmp_path / "origin", "rev-parse", "main") == head
+    assert git_out(root, "rev-parse", "main") == git_out(root, "rev-parse", "HEAD") == p.base
+    assert git_out(root, "rev-parse", p.slug)
+    assert "pushed" in capsys.readouterr().err
 
 
 def test_lane_preflight_uses_the_pinned_base(render, tmp_path):

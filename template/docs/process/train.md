@@ -403,20 +403,24 @@ committed owner acceptance and fast review on the staged merge after archiving
 the active stub, then runs the committed frontend suite fresh and runs the
 process gates. A refusal names the failed condition.
 
-The local fast-forward uses the exact staged commit that passed the suite and
-gates. For that gate run, the blocking built-in UI gate can yield its shared
-primitive and token planning rule. The raw sink, color and catalog checks still
-apply. The lane writes no reusable suite certificate or gate stamp.
+Run `uv run --script scripts/process/train.py run --frontend-lane --push` to publish.
+Install the project's pre-push hook first. It must call the dev-process push
+frame. The train pushes the exact judged SHA from staging, then fast-forwards
+the local integration branch to that SHA after the push succeeds. If the hook
+or remote refuses the push, the local integration branch and work branch stay
+where they were. Omit `--push` for a local landing.
+
+The merge guard and process gates still run on the push. For a single existing
+integration ref with a green verdict on the advertised `old..new`, the hook
+runs the configured frontend suite fresh, including for inert frontend assets.
+The blocking built-in UI gate can yield its shared primitive and token planning
+rule during both lane gate runs. The raw sink, color and catalog checks still
+apply. Both runs avoid reusable test certificates and push and gate stamps.
+Updates outside the lane follow the ordinary push checks.
 
 The train accepts the project suite from base policy and refuses `--suite`,
-`--suite-differs-ok`, `--min-candidates`, `--preboard`, `--retry`, `--push`
-and `--deploy` in this mode. Choose the ordinary integration route before
-landing a change that needs publication. Publishing through the lane requires
-the train to push the staged SHA through the guarded route and the installed
-hook to recheck the lane verdict on the exact advertised integration update.
-On a green verdict, the merge guard and other process gates still run, and
-the hook runs the configured frontend suite fresh without reusable evidence.
-Updates outside the lane follow the ordinary push checks.
+`--suite-differs-ok`, `--min-candidates`, `--preboard`, `--retry` and `--deploy`
+in this mode.
 
 ### Project deployment and timing
 
@@ -424,12 +428,14 @@ Configure a project-owned frontend-only deploy command, for example
 `make deploy-frontend`. The project calls it after a successful integration
 push to deploy and verify the frontend artifact for that published SHA.
 
-Once the guarded lane push is wired, start the release benchmark timer when
-the owner accepts the kept head of a representative change, such as a
-font-weight edit. Attest the review and run the lane train through the guarded
-integration push. Stop the timer when the push succeeds and verify that the
-remote integration ref names the judged SHA. Record the capture, local landing,
-staging suite, gates, push suite and deployment timings separately.
+Start the release benchmark timer when the owner accepts the kept head of a
+representative change, such as a font-weight edit. Attest the review and run
+`uv run --script scripts/process/train.py run --frontend-lane --push`. Stop the timer when
+the integration push succeeds and verify that the remote integration ref names
+the judged SHA. Record capture, staging suite, gate runs, push suite, local
+fast-forward and deployment timings separately. The D8 acceptance test records
+`acceptance_to_integration_push_seconds` in pytest's JUnit XML using a temporary
+Git remote.
 
 ## The run
 

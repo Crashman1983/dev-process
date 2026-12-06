@@ -3955,8 +3955,8 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
         test_workers: int | None = None, timeout_signatures: list[str] | None = None,
         config_check: bool = False, cfg_sha: str | None = None, cfg: dict | None = None,
         shadow_raw: dict | None = None, frontend_lane: bool = False) -> int:
-    if frontend_lane and any((suite is not None, deploy is not None, push, retry is not None, preboard is not None)):
-        print("train: frontend lane does not take a suite, deploy, push, retry or preboard override", file=sys.stderr)
+    if frontend_lane and any((suite is not None, deploy is not None, retry is not None, preboard is not None)):
+        print("train: frontend lane does not take a suite, deploy, retry or preboard override", file=sys.stderr)
         return 2
     if _refuse_git_overrides():
         return 2
@@ -5615,6 +5615,12 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
     except DiskFull:
         _report_dropped(conflicts=False)
         raise
+    if frontend_lane:
+        lane_local_head = _out(root, "rev-parse", "HEAD")
+        if _out(root, "rev-parse", p["base"]) != base or certificate.clean_tree_problem(root) \
+                or _out(root, "symbolic-ref", "--short", "HEAD") != local:
+            raise EnvironmentRed("the frontend lane's integration checkout or base changed before landing")
+        require_clean_lane_head(last_wt, judged_lane_sha)
     if push:
         # origin first, local second: a rejected push (branch protection, a
         # race with another push) must leave local main untouched and the
@@ -5623,7 +5629,15 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         # against HEAD of the checkout it runs in — from the root that is main
         # the route marker rides on this one push: the pre-push guard
         # (merge_route.py) refuses a push to main that does not name its route
-        r = timed("push", lambda: _git(_train_worktree(root), "push", "origin", f"HEAD:{local}",
+        push_wt = last_wt if frontend_lane else _train_worktree(root)
+        push_args = [f"HEAD:{local}"]
+        if frontend_lane:
+            hook_path = _out(push_wt, "rev-parse", "--git-path", "hooks/pre-push")
+            hook = push_wt / hook_path if hook_path else None
+            if hook is None or not hook.is_file() or not os.access(hook, os.X_OK):
+                raise EnvironmentRed("frontend lane publication requires the project's executable pre-push hook")
+            push_args = ["--no-follow-tags", f"{judged_lane_sha}:refs/heads/{local}"]
+        r = timed("push", lambda: _git(push_wt, "push", "origin", *push_args,
                                        env={MERGE_ROUTE_ENV: MERGE_ROUTE}))
         if r.returncode != 0:
             _end_round(measure, "push-rejected")
@@ -5637,16 +5651,18 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                   f"branch {branch} stays for inspection:\n{said}", file=sys.stderr)
             return 1
         log(f"pushed {branch} as origin/{local}")
-    if frontend_lane:
-        if _out(root, "rev-parse", p["base"]) != base or certificate.clean_tree_problem(root) \
-                or _out(root, "symbolic-ref", "--short", "HEAD") != local:
-            raise EnvironmentRed("the frontend lane's integration checkout or base changed before landing")
-        require_clean_lane_head(last_wt, judged_lane_sha)
+        if frontend_lane and (_out(root, "rev-parse", "HEAD") != lane_local_head
+                              or _out(root, "symbolic-ref", "--short", "HEAD") != local
+                              or certificate.clean_tree_problem(root)):
+            _end_round(measure, "local-checkout-changed-after-push")
+            print(f"train: pushed {judged_lane_sha} to origin/{local}; the local integration checkout "
+                  "changed during the push, so no local fast-forward was attempted", file=sys.stderr)
+            return 1
     _git(root, "merge", "--ff-only", judged_lane_sha if frontend_lane else branch, check=True)
     if outcome is not None:
         outcome["branches"] = list(aboard)
     log(f"{local} fast-forwarded to {branch} ({_out(root, 'rev-parse', '--short', 'HEAD')})")
-    if push:
+    if push and not frontend_lane:
         # S I-7 (L-5): a pushed tree whose whole suite ran green in this train, certified
         pushed = _out(root, "rev-parse", "HEAD")
         tree = certificate.evidence_tree(root)  # the key `full_suite` certified under
@@ -6107,8 +6123,8 @@ def main(argv: list[str]) -> int:
     if a.command == "run" and a.frontend_lane:
         refused = [f"--{name.replace('_', '-')}" for name in
                    ("deploy", "suite", "min_candidates", "preboard", "retry") if getattr(a, name) is not None]
-        refused += [flag for flag, present in (("--push", a.push), ("--suite-differs-ok", a.suite_differs_ok))
-                    if present]
+        if a.suite_differs_ok:
+            refused.append("--suite-differs-ok")
         if refused:
             print(f"train: --frontend-lane refuses {', '.join(refused)}", file=sys.stderr)
             return 2

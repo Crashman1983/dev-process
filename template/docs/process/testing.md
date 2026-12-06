@@ -305,10 +305,12 @@ code. A project supplies data; the template owns the sequence:
   boundary. From an integration checkout, inspect the committed policy with
   `uv run --script scripts/process/frontend_lane.py config --base HEAD`.
   The [frontend train](train.md#frontend-lane) runs the suite fresh on the
-  staged merge. Guarded publication through the lane also requires the push
-  hook to run the suite fresh for a green verdict on the exact advertised
-  integration range. Neither lane run leaves reusable suite proof. The
-  separate nightly full suite covers the wider tree.
+  staged merge. With `--push`, the hook independently judges the exact
+  advertised `old..new` for a single existing integration ref. On a green
+  verdict, it runs the process gates with those pins and the frontend suite
+  fresh, even for inert changes. The lane runs bypass reusable push and gate
+  stamps and test certificates. The separate nightly full suite covers the
+  wider tree.
   No file: the gates run, no tests.
   A malformed file refuses the push — a typo in a map must not skip tests.
 - **`scripts/process/test_select.py plan|run|check`** — the one selection
@@ -319,7 +321,9 @@ code. A project supplies data; the template owns the sequence:
 - **`scripts/process/pre_push.py`** — the one sequence of every push: the
   merge guard; branch updates only (tags and deletions end there); the
   pushed commit is this checkout's HEAD; class `merge` when a branch update
-  lands on an integration branch, scope `process-only` when it changes
+  lands on an integration branch. A green frontend-lane push follows the
+  fresh gate and suite route above. The ordinary route uses scope
+  `process-only` when it changes
   nothing but bookkeeping and inert paths (`quiet.py`, "Inert changes"); the
   stamp; the process gates; the
   tests; a stamp. Every installed guard reaches it (`merge_route.py
