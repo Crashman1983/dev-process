@@ -1766,6 +1766,11 @@ def live_acceptance(root: Path, plan_rel: str, reviewed: str, *, base: str) -> L
         for changed, _ in changed_paths:
             exempt = changed in (plan_rel, path) or any(changed.startswith(d + "/") for d in dirs)
             if changed in after or ((moved or not exempt) and ui_path(changed)):
+                # The fallback can classify a Spec Kit plan as UI. Allow its verified
+                # record insertion when the plan entry is still identical to that commit.
+                if (moved and changed == path == plan_rel and changed not in after
+                        and _entry(root, reviewed, changed) == _entry(root, commit, changed)):
+                    continue
                 return refuse(f"the record is stale because `{changed}` changed since head=")
         if moved:
             # Keep veto history hidden by the advanced fork, including deleted reports.
