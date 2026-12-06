@@ -738,7 +738,8 @@ def _hold_reason(hold: dict) -> str:
             f"`report.py pushed` after the fix, or `review-pass`, releases it")
 
 
-def candidates(root: Path, local: str, base: str, snapshot: dict | None = None) -> list[dict]:
+def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, *,
+               frontend_lane: bool = False) -> list[dict]:
     """Who may board, and why not. Content is read at each branch's SHA of one
     snapshot and the base at its SHA (#391) — each candidate carries its `sha`;
     identity (the branch's issues, its work ids, its reports) is read by name.
@@ -852,7 +853,7 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None) 
         if b in snap.origin_seen:
             c["origin_sha"] = snap.origin_seen[b]  # the pre-rebase copy on origin, as boarding saw it
         hold, rep = holds.get(b), reports.get(b)
-        if _cannot_board(added_by[b], rep):
+        if not frontend_lane and _cannot_board(added_by[b], rep):
             # nothing below could board it (#426): say why from what is read, read no further
             c["skipped"] = True
             c["reasons"] += ([_hold_reason(hold)] if hold else []) + [
@@ -903,7 +904,7 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None) 
                                **({"verified_template": True} if pure_template else {})})
         archived = own_archived
         cleared_all = bool(archived) and all(p["cleared"] for p in c["plans"])
-        report_route = bool(rep and rep["state"] == "review-pass" and not cleared_all)
+        report_route = bool(not frontend_lane and rep and rep["state"] == "review-pass" and not cleared_all)
         fr = _fresh_pass(root, base_sha, tip) if report_route else None
         strict = {}
         if isinstance(fr, Freshness):
@@ -1011,6 +1012,22 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None) 
             c["reasons"].append(f"{rel}{more}: Tier 2+ spec plan without a clearing REVIEW pass of its own "
                                 f"covering the branch head (work= one of {', '.join(sorted(ids))}) — "
                                 f"another plan's review does not clear it (review it, then attest){review_bounds}")
+        elif frontend_lane:
+            from frontend_lane import verdict  # noqa: PLC0415
+
+            if rep and rep["state"] == "done":
+                c["reasons"].append(DONE_BOARDS_NOTHING)
+            elif not last.isdigit():
+                c["reasons"].append("cannot read the candidate's commit date")
+            elif int(behind):
+                c["reasons"].append("the frontend lane needs a fresh attempt on the pinned base")
+            elif added_by[b]:
+                c["reasons"].append("the frontend lane boards an active stub; staging archives it")
+            else:
+                lane = verdict(root, base_sha, tip)
+                c["reasons"].extend(lane.reasons)
+                if lane.ok:
+                    c.update(by="frontend lane verdict", frontend_suite=lane.suite, committed_at=int(last))
         elif archived and cleared_all:
             needs_review = [p for p in c["plans"] if p["tier"] is not None and p["tier"] >= 2 and not p["waived"]]
             c["by"] = ("archived plan + verified template render"
@@ -1231,7 +1248,7 @@ def departure(cands: list[dict], root: Path, *, min_candidates: int, max_wait_ho
     return False, f"{len(aboard)} aboard, oldest {oldest} h — waiting for {min_candidates} or {max_wait_hours} h"
 
 
-def plan(root: Path, *, min_candidates: int, max_wait_hours: float) -> dict:
+def plan(root: Path, *, min_candidates: int, max_wait_hours: float, frontend_lane: bool = False) -> dict:
     local = local_integration(root)
     if local is None:
         raise SystemExit("train: no local main/master branch")
@@ -1249,7 +1266,15 @@ def plan(root: Path, *, min_candidates: int, max_wait_hours: float) -> dict:
     # what boarding saw (#391, #335): the base's SHA and every report's identity —
     # each candidate carries its own `sha`
     snapshot: dict = {}
-    cands = candidates(root, local, base, snapshot)
+    if frontend_lane:
+        cands = candidates(root, local, base, snapshot, frontend_lane=True)
+        ordered = sorted((c for c in cands if c["eligible"]), key=lambda c: (c["committed_at"], c["branch"]))
+        for later in ordered[1:]:
+            later["eligible"] = False
+            later["reasons"].append("the frontend lane takes one passenger; an older candidate boarded")
+        min_candidates = 1
+    else:
+        cands = candidates(root, local, base, snapshot)
     ready, why = departure(cands, root, min_candidates=min_candidates, max_wait_hours=max_wait_hours)
     return {"integration": local, "base": base, **snapshot, "candidates": cands, "ready": ready, "why": why,
             "fetch_problem": fetch_problem}
@@ -2190,7 +2215,8 @@ def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeo
 GATE_RUNNER_REL = "scripts/process/gate_runner.py"
 
 
-def _run_gates(wt: Path, log, target: str | None = None) -> bool:
+def _run_gates(wt: Path, log, target: str | None = None, *,
+               lane_pins: tuple[str, str] | None = None) -> bool:
     """Process gates on the tree in `wt`. No runner in the checkout means no
     gates; the start path is gate_invoke's decision, as in finish.py — a bare
     `sys.executable` cannot resolve the runner's PEP-723 dependencies, and the
@@ -2199,11 +2225,13 @@ def _run_gates(wt: Path, log, target: str | None = None) -> bool:
     checks are hard here, before the push (v2.94). An aborted gate run stops
     the train through the suite-aborted path before it can assign blame."""
     if not (wt / GATE_RUNNER_REL).is_file():
-        return True
+        return lane_pins is None
     argv = gate_runner_argv(wt)
     env = {_review.PUSH_TARGETS_ENV: target} if target else None
     if argv is None:
         return False
+    if lane_pins is not None:
+        argv = [*argv, "--frontend-lane", *lane_pins]
     state = _sh(wt, shlex.join(argv), log, env=env)
     if state == "aborted":
         raise SuiteAborted("the process gates aborted")
@@ -3481,6 +3509,14 @@ def _load_train_config(root: Path) -> tuple[dict | None, dict | None]:
         raise testing_config.ConfigError(f"{testing_config.CONFIG}: {exc}") from exc
 
 
+def _preflight_command(cfg: dict | None, override: str | None) -> str | None:
+    first = override if override is not None else (
+        shlex.join(cfg["preflight"]) if cfg and cfg["preflight"] else "")
+    checks = [first] if first.strip() else []
+    checks += [shlex.join(s["preflight"]) for s in (cfg["stacks"] if cfg else []) if s.get("preflight")]
+    return " && ".join(checks) if checks else None
+
+
 def _certify_merge(wt: Path, suite: str, before: str | None, env_names: list[str], log,
                    scope_argv: list[str] | None = None, sel=None, **record) -> tuple[bool, str | None]:
     """The `merge` certificate of the tree the suite just ran green on — only
@@ -3918,7 +3954,10 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
         suite_timeout: float | None = None, deploy_timeout: float | None = None,
         test_workers: int | None = None, timeout_signatures: list[str] | None = None,
         config_check: bool = False, cfg_sha: str | None = None, cfg: dict | None = None,
-        shadow_raw: dict | None = None) -> int:
+        shadow_raw: dict | None = None, frontend_lane: bool = False) -> int:
+    if frontend_lane and any((suite is not None, deploy is not None, push, retry is not None, preboard is not None)):
+        print("train: frontend lane does not take a suite, deploy, push, retry or preboard override", file=sys.stderr)
+        return 2
     if _refuse_git_overrides():
         return 2
     # v2.120 I-4: a selection reaches a suite only as the train passes it for that run
@@ -3943,7 +3982,8 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
         print(f"train: gate runner not runnable — {not_runnable_reason(root)}", file=sys.stderr)
         return 2
     started = time.monotonic()
-    p = plan(root, min_candidates=min_candidates, max_wait_hours=max_wait_hours)
+    options = {"frontend_lane": True} if frontend_lane else {}
+    p = plan(root, min_candidates=min_candidates, max_wait_hours=max_wait_hours, **options)
     planned = time.monotonic() - started  # a departing run logs it as `plan`, the others print it
     aboard = [c["branch"] for c in p["candidates"] if c["eligible"]]
     behind = left_behind(p)
@@ -3953,6 +3993,19 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
     if not p["ready"] and not force:
         _stay(root, f"train: holding — {p['why']} (--force departs now; planning took {planned:.1f} s)", behind)
         return 0
+    if frontend_lane:
+        import testing_config  # noqa: PLC0415
+
+        suite = next(c["frontend_suite"] for c in p["candidates"] if c["eligible"])
+        base_cfg = testing_config.config_at(root, p["base_sha"])
+        if not base_cfg or "frontend_lane" not in base_cfg:
+            print("train: cannot read the frontend lane's pinned base config", file=sys.stderr)
+            return 2
+        preflight = _preflight_command(base_cfg, preflight)
+        preflight_timeout = base_cfg["preflight_timeout"]
+        suite_timeout = base_cfg.get("merge_suite_timeout")
+        test_workers = base_cfg.get("test_workers")
+        timeout_signatures = base_cfg.get("timeout_signatures")
     if config_check:
         # #506: before the departure line, the dry-run exit and the lock — nothing boards
         base_sha = p.get("base_sha") or p["base"]
@@ -3992,7 +4045,7 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
     outcome: dict = {}
     stages: dict[str, dict] = {}
     measure: dict = {}  # the red path's rounds (v2.88): filled by _run_batch, ended here too
-    if shadow_raw is not None and "select_shadow" in shadow_raw:
+    if not frontend_lane and shadow_raw is not None and "select_shadow" in shadow_raw:
         with contextlib.suppress(Exception):
             measure["shadow"] = {"departure_id": uuid.uuid4().hex, "raw": shadow_raw,
                                  "left": SHADOW_CAPTURE_BUDGET_S, "notes": []}
@@ -4056,7 +4109,7 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
                         red_ids=red_ids, preboard=preboard, preboard_timeout=preboard_timeout,
                         suite_timeout=eff_suite_timeout, deploy_timeout=eff_deploy_timeout,
                         test_workers=test_workers, timeout_signatures=timeout_signatures,
-                        config_sha=cfg_sha if config_check else None, cfg=cfg)
+                        config_sha=cfg_sha if config_check else None, cfg=cfg, **options)
         # a result the batch names itself (preboard: nobody left to build) stands
         result = outcome.get("result") or ("green" if rc == 0 else "red")
         return rc
@@ -4122,7 +4175,7 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
                                outcome, stages, measure)
         finally:
             train_lock.__exit__(None, None, None)
-        if result is not None:
+        if result is not None and not frontend_lane:
             with contextlib.suppress(Exception):
                 _shadow_flush(root, stamp, measure, lambda line: _append_log(logfile, line))
 
@@ -4137,7 +4190,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                preboard: str | None = None, preboard_timeout: float | None = None,
                suite_timeout: float | None = None, deploy_timeout: float | None = None,
                test_workers: int | None = None, timeout_signatures: list[str] | None = None,
-               config_sha: str | None = None, cfg: dict | None = None) -> int:
+               config_sha: str | None = None, cfg: dict | None = None, frontend_lane: bool = False) -> int:
     def log(line: str) -> None:
         _append_log(logfile, line)
 
@@ -4563,6 +4616,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
     green_how: str | None = None  # source of the last green without a suite run
     red_in = ""             # where the last judged tree went red: "gates" or "suite"
     last_wt: Path | None = None
+    judged_lane_sha: str | None = None
     green_here: set[str] = set()  # trees whose suite this run saw green
     # v2.120 (S wiring): per worktree the Selection its last suite run ran under; the last
     # judged suite run (kind, verdict, Selection); the whole-suite greens this train certified
@@ -4819,6 +4873,39 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         log(line)
         print(f"train: {line}", file=sys.stderr)
 
+    def require_clean_lane_head(wt: Path, sha: str) -> None:
+        if _out(wt, "rev-parse", "HEAD") != sha or certificate.clean_tree_problem(wt):
+            raise EnvironmentRed("the frontend lane's staged checkout is dirty, changed or unreadable")
+
+    def judge_frontend_lane(wt: Path, tip: str) -> str:
+        from frontend_lane import verdict  # noqa: PLC0415
+
+        nonlocal judged_lane_sha
+        _halt_if_disk_full(wt, log)
+        merge = _out(wt, "rev-parse", "HEAD")
+        parents = _out(wt, "rev-list", "--parents", "-n", "1", merge) if merge else ""
+        if not merge or parents.split() != [merge, base, tip]:
+            raise EnvironmentRed("the frontend lane's staging merge does not match the pinned base and passenger")
+        lane = verdict(wt, base, merge)
+        if not lane.ok or not lane.suite or lane.suite != suite:
+            raise EnvironmentRed("the frontend lane's staging verdict refused: "
+                                 + ("; ".join(lane.reasons) or "the suite differs from boarding"))
+        if preflight and timed("preflight", _sh, wt, preflight, log, preflight_timeout) != "green":
+            raise EnvironmentRed(f"the preflight `{preflight}` is red")
+        require_clean_lane_head(wt, merge)
+        if noop := certificate.noop_problem():
+            raise EnvironmentRed(f"the suite environment runs no recipe ({noop})")
+        state = timed("suite", _suite_run, wt, lane.suite, "frontend lane")
+        if state == "aborted":
+            raise SuiteAborted(last_abort)
+        if state != "green":
+            return state
+        require_clean_lane_head(wt, merge)
+        if not timed("gates", lambda: _run_gates(wt, log, merge_target(wt), lane_pins=(base, merge))):
+            return "gates red"
+        judged_lane_sha = merge
+        return "green"
+
     def attempt(subset: list[str], *, memo: bool = True, fresh: bool = False,
                 kind: str, fresh_tree: bool = False) -> tuple[str, list[str], str]:
         """One build and judge of `subset` — the state as `judge` reads it, "aborted"
@@ -4830,6 +4917,10 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 root, base, subset, stamp, log, shas=shas,
                 **({"fresh_tree": True} if fresh_tree else {}))
             last_wt = wt
+            if frontend_lane:
+                if merged != subset or len(merged) != 1:
+                    raise EnvironmentRed("the frontend lane could not stage its one passenger")
+                return judge_frontend_lane(wt, shas[merged[0]]), merged, br
             if kind == "first" and merged and config_sha and not drift_said:
                 _note_passenger_drift(wt)
             for d in dropped:
@@ -5141,7 +5232,17 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             ran, again, heal, rerun = None, False, None, []
             round_sel = search_sel = round_base = None
             round_base_memo = False
-            state, merged, branch = run_judged(aboard, kind="first")
+            if frontend_lane:
+                state, merged, branch = attempt(aboard, kind="frontend lane")
+                if state != "green":
+                    _end_round(measure, state)
+                    line = f"frontend lane verdict: {state}; nobody is blamed, nothing merged"
+                    log(line)
+                    print(f"train: {line} (see {logfile})", file=sys.stderr)
+                    _cleanup(root, stamp)
+                    return 1
+            else:
+                state, merged, branch = run_judged(aboard, kind="first")
             aboard = merged
             with contextlib.suppress(Exception):
                 _shadow_note(shadow_t0)
@@ -5536,7 +5637,12 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                   f"branch {branch} stays for inspection:\n{said}", file=sys.stderr)
             return 1
         log(f"pushed {branch} as origin/{local}")
-    _git(root, "merge", "--ff-only", branch, check=True)
+    if frontend_lane:
+        if _out(root, "rev-parse", p["base"]) != base or certificate.clean_tree_problem(root) \
+                or _out(root, "symbolic-ref", "--short", "HEAD") != local:
+            raise EnvironmentRed("the frontend lane's integration checkout or base changed before landing")
+        require_clean_lane_head(last_wt, judged_lane_sha)
+    _git(root, "merge", "--ff-only", judged_lane_sha if frontend_lane else branch, check=True)
     if outcome is not None:
         outcome["branches"] = list(aboard)
     log(f"{local} fast-forwarded to {branch} ({_out(root, 'rev-parse', '--short', 'HEAD')})")
@@ -5972,7 +6078,7 @@ def main(argv: list[str]) -> int:
     sub = p.add_subparsers(dest="command", required=True)
     for name in ("plan", "run"):
         s = sub.add_parser(name)
-        s.add_argument("--min-candidates", type=int, default=int(os.environ.get("PROCESS_TRAIN_MIN", "3")))
+        s.add_argument("--min-candidates", type=int)
         s.add_argument("--max-wait-hours", type=float, default=float(os.environ.get("PROCESS_TRAIN_MAX_WAIT_H", "4")))
         s.add_argument("--root", default=".")
     sub.choices["plan"].add_argument("--json", action="store_true")
@@ -5993,10 +6099,20 @@ def main(argv: list[str]) -> int:
                                    "tree (default: the whole suite again)")
     r.add_argument("--deploy", help="run once after the fast-forward (and push)")
     r.add_argument("--push", action="store_true")
+    r.add_argument("--frontend-lane", action="store_true", help="judge and land one opted-in frontend passenger")
     r.add_argument("--force", action="store_true", help="depart regardless of min/max-wait")
     r.add_argument("--keep-branches", action="store_true")
     r.add_argument("--dry-run", action="store_true")
     a = p.parse_args(argv)
+    if a.command == "run" and a.frontend_lane:
+        refused = [f"--{name.replace('_', '-')}" for name in
+                   ("deploy", "suite", "min_candidates", "preboard", "retry") if getattr(a, name) is not None]
+        refused += [flag for flag, present in (("--push", a.push), ("--suite-differs-ok", a.suite_differs_ok))
+                    if present]
+        if refused:
+            print(f"train: --frontend-lane refuses {', '.join(refused)}", file=sys.stderr)
+            return 2
+    min_candidates = a.min_candidates if a.min_candidates is not None else int(os.environ.get("PROCESS_TRAIN_MIN", "3"))
     if a.command == "run" and _refuse_git_overrides():
         return 2
     root = Path(_out(Path(a.root).resolve(), "rev-parse", "--show-toplevel") or a.root).resolve()
@@ -6005,7 +6121,7 @@ def main(argv: list[str]) -> int:
             # a fresh repo without commits: nothing can board yet — a state, not an error
             print("train plan: hold — no local main/master branch yet (no commits)")
             return 0
-        result = plan(root, min_candidates=a.min_candidates, max_wait_hours=a.max_wait_hours)
+        result = plan(root, min_candidates=min_candidates, max_wait_hours=a.max_wait_hours)
         # computed here, not in plan(): `run` calls plan() and must not pay for the hint (#379)
         result["conflicts"] = conflict_hints(root, result["candidates"])
         result.pop("reports_seen", None)  # the run's comparison set, not the plan's word
@@ -6020,8 +6136,9 @@ def main(argv: list[str]) -> int:
     except testing_config.ConfigError as exc:
         print(f"train: {exc} — fix it first; the suite and the certificates read it", file=sys.stderr)
         return 2
-    suite, refusal, suite_note = resolve_suite(a.suite, cfg["merge_suite"] if cfg else None,
-                                               differs_ok=a.suite_differs_ok)
+    suite, refusal, suite_note = ((None, None, None) if a.frontend_lane else
+                                 resolve_suite(a.suite, cfg["merge_suite"] if cfg else None,
+                                               differs_ok=a.suite_differs_ok))
     if refusal:
         print(refusal, file=sys.stderr)
         return 2
@@ -6030,15 +6147,11 @@ def main(argv: list[str]) -> int:
     # and every stack's own after it (#373) — always, `--preflight` replaces only the
     # global one: a merge runs every stack, so any non-zero exit, 3 ("this host cannot
     # run it") included, is the environment, never a red train
-    first = a.preflight if a.preflight is not None else (
-        shlex.join(cfg["preflight"]) if cfg and cfg["preflight"] else "")
-    checks = [first] if first.strip() else []
-    checks += [shlex.join(s["preflight"]) for s in (cfg["stacks"] if cfg else []) if s.get("preflight")]
-    preflight = " && ".join(checks) if checks else None
+    preflight = a.preflight if a.frontend_lane else _preflight_command(cfg, a.preflight)
     # the configured preboard check likewise; `--preboard ""` runs none for this run (#386)
     preboard = a.preboard if a.preboard is not None else (
         shlex.join(cfg["preboard"]) if cfg and cfg["preboard"] else "")
-    return run(root, suite=suite, deploy=a.deploy, push=a.push, min_candidates=a.min_candidates,
+    return run(root, suite=suite, deploy=a.deploy, push=a.push, min_candidates=min_candidates,
                max_wait_hours=a.max_wait_hours, force=a.force, keep_branches=a.keep_branches,
                dry_run=a.dry_run, retry=a.retry, preflight=preflight,
                certificate_env=cfg["certificate_env"] if cfg else [],
@@ -6047,11 +6160,12 @@ def main(argv: list[str]) -> int:
                test_workers=cfg.get("test_workers") if cfg else None,
                timeout_signatures=cfg.get("timeout_signatures") if cfg else None,
                preflight_timeout=cfg["preflight_timeout"] if cfg else testing_config.DEFAULT_PREFLIGHT_TIMEOUT,
-               preboard=preboard if preboard.strip() else None,
+               preboard=preboard if not a.frontend_lane and preboard.strip() else None,
                preboard_timeout=cfg["preboard_timeout"] if cfg else testing_config.DEFAULT_PREBOARD_TIMEOUT,
                suite_timeout=cfg.get("merge_suite_timeout") if cfg else None,
                deploy_timeout=cfg.get("deploy_timeout") if cfg else None,
-               config_check=True, cfg_sha=cfg_sha or None, cfg=cfg, shadow_raw=raw_cfg)
+               config_check=True, cfg_sha=cfg_sha or None, cfg=cfg, shadow_raw=raw_cfg,
+               **({"frontend_lane": True} if a.frontend_lane else {}))
 
 
 if __name__ == "__main__":

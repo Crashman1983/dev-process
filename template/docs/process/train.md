@@ -394,6 +394,36 @@ branch whose archive git cannot read is read in full and refused as
 unreadable. `PROCESS_TRAIN_PLAN_PROFILE=1` prints the seconds of each
 planning section as one JSON line on stderr.
 
+## Frontend lane
+
+Run `uv run --script scripts/process/train.py run --frontend-lane` from the
+integration checkout. The train takes the oldest eligible passenger on the
+current integration base and departs with one passenger. It rechecks the
+committed owner acceptance and fast review on the staged merge after archiving
+the active stub, then runs the committed frontend suite fresh and runs the
+process gates. A refusal names the failed condition.
+
+The local fast-forward uses the exact staged commit that passed the suite and
+gates. For that gate run, the blocking built-in UI gate can yield its shared
+primitive and token planning rule. The raw sink, color and catalog checks still
+apply. The lane writes no reusable suite certificate or gate stamp.
+
+The train accepts the project suite from base policy and refuses `--suite`,
+`--suite-differs-ok`, `--min-candidates`, `--preboard`, `--retry`, `--push`
+and `--deploy` in this mode. Publication through the installed push hook
+currently follows the ordinary integration checks. Choose the ordinary tier
+before landing a change that needs publication through that route.
+
+### Project deployment and timing
+
+Configure a project-owned frontend-only deploy command, for example
+`make deploy-frontend`. The project calls it after a successful integration
+push to deploy and verify the frontend artifact for that published SHA. The
+template runs the landing checks. The release benchmark records the time from
+owner acceptance to successful integration push, with capture, staging suite,
+gates and the push suite measured separately. Record local landing and
+deployment times separately from the benchmark.
+
 ## The run
 
 1. A staging branch `train/<stamp>` from the integration branch, in its own
