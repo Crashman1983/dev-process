@@ -550,6 +550,31 @@ def supervise(project):
     return load_script(project.root / "scripts/process/live_supervise.py")
 
 
+def test_a_process_that_exits_during_the_scan_is_skipped_not_an_error(supervise, monkeypatch, tmp_path):
+    """CI 2026-12-06: a PID that vanished between the /proc listing and its stat read
+    (ESRCH or ENOENT) failed the whole supervision; it is simply no longer running."""
+    for name in ("1", "2", "3"):
+        (tmp_path / name).mkdir()
+    monkeypatch.setattr(supervise, "PROC", tmp_path)
+
+    def stat(pid):
+        if pid == 2:
+            raise ProcessLookupError(errno.ESRCH, "No such process")
+        if pid == 3:
+            raise FileNotFoundError(errno.ENOENT, "gone")
+        return SimpleNamespace(pid=pid, ppid=0, starttime=1)
+
+    monkeypatch.setattr(supervise, "_stat", stat)
+    rows, errors = supervise._rows()
+    assert [row.pid for row in rows] == [1] and errors == []
+
+    def denied(pid):
+        raise PermissionError(errno.EACCES, "denied")
+
+    monkeypatch.setattr(supervise, "_stat", denied)
+    assert supervise._rows()[1]  # any other read failure still stops supervision
+
+
 def test_platform_reports_missing_pidfd_api(supervise, monkeypatch):
     """AC-3 red: preflight cannot explain a missing kernel API."""
     monkeypatch.delattr(supervise.os, "pidfd_open", raising=False)
