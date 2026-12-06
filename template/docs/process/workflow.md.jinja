@@ -69,9 +69,12 @@ line on its own. Keep the report as a working file until the corresponding
 journal and report commit. See [the fast review format](verification-independence.md#frontend-lane-attestation).
 
 Keep the stub active and run the [frontend train](train.md#frontend-lane)
-from integration. Staging archives the stub. If a condition fails, name it
-and classify the full change by [risk tier](risk-tiers.md) before publishing
-ordinary boarding evidence or finishing the plan.
+from integration. Staging archives the stub. When the installed hook supports
+the frontend-lane route, publish the landed SHA through the guarded integration
+push and run the project's configured frontend deploy command after it succeeds.
+If a lane condition fails, name it and classify the full change by
+[risk tier](risk-tiers.md) before publishing ordinary boarding evidence or
+finishing the plan.
 
 ## Quick
 

@@ -242,6 +242,31 @@ def test_path_refusals_precede_record_exemptions(passenger):
     assert not lane().eligibility(p.root, base, "HEAD")[0]
 
 
+def test_project_dependency_input_is_excluded(tmp_path):
+    """AC-2/4: a base dependency glob wins over an admitted frontend format."""
+    root = tmp_path / "repo"
+    policy = POLICY | {"frontend_lane": POLICY["frontend_lane"] | {
+        "dependencies": ["frontend/deps.ts"],
+    }}
+    init_lane(root, policy)
+    p = Passenger(root, policy=policy)
+    p.keep(product="frontend/Deps.ts")
+    assert lane().eligibility(root, p.base, p.kept) == (
+        False, ["frontend/Deps.ts: excluded by base policy"],
+    )
+
+
+@pytest.mark.parametrize("rel", ["NEWS.md", "NeWs-De.Md", "changelog.md", "CHANGELOG-De.md"])
+def test_root_news_and_changelog_are_reserved(passenger, rel):
+    """AC-4: top-level news and changelogs are reserved after case folding."""
+    p = passenger
+    write(p.root, rel, "release notes\n")
+    p.keep()
+    assert lane().eligibility(p.root, p.base, p.kept) == (
+        False, [f"{rel}: outside the work's allowed records"],
+    )
+
+
 def test_removed_or_aliased_block_refuses_lane(tmp_path):
     """AC-5: the complete journal change must be one fresh pass plus optional SIZE."""
     root = tmp_path / "repo"
@@ -395,3 +420,39 @@ def test_check_reports_refusal_and_unreadability(passenger, monkeypatch, capsys)
         patch.setattr(mod.ui, "tree_entries", failed_tree)
         assert mod.main(args) == 2
         assert mod.eligibility(p.root, p.base, p.kept) == (False, ["unreadable config tree"])
+
+
+@pytest.mark.parametrize("bad_field", ["date", "words"])
+def test_check_refuses_readable_invalid_live_acceptance(passenger, monkeypatch, capsys, bad_field):
+    """AC-7/13: malformed fields in a readable owner record are policy refusals."""
+    p = passenger
+    p.keep()
+    p.accept()
+    old, new = {"date": (p.day, "2026-02-31"), "words": ("The layout works", "TODO")}[bad_field]
+    write(p.root, p.plan, p.stub_text + "\n" + p.accept_line.replace(old, new) + "\n")
+    git(p.root, "commit", "-qam", "accept with malformed record", "--amend")
+    p.attest()
+    mod = lane()
+    monkeypatch.chdir(p.root)
+    assert mod.main(["check", "--base", p.base]) == 1
+    result = mod.verdict(p.root, p.base, "HEAD")
+    message = "invalid LIVE-ACCEPT:"
+    assert message in capsys.readouterr().err
+    assert not result.ok and result.reasons[0].startswith(message) and result.suite is None
+
+
+def test_check_distinguishes_live_acceptance_read_failure(passenger, monkeypatch, capsys):
+    """AC-13: a Git failure with readable acceptance syntax stays unreadable."""
+    p = passenger
+    p.keep()
+    p.accept()
+    p.attest()
+    mod = lane()
+
+    def unreadable_origin(*args, **kwargs):
+        raise mod.ui.GitFailed("cannot read acceptance history")
+
+    monkeypatch.setattr(mod.ui, "_adding_commit", unreadable_origin)
+    monkeypatch.chdir(p.root)
+    assert mod.main(["check", "--base", p.base]) == 2
+    assert "cannot read acceptance history" in capsys.readouterr().err

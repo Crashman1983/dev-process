@@ -314,3 +314,28 @@ def test_shared_lane_yields_rule_four_only_after_local_suite(render, tmp_path, m
     checked = run_py(root / "scripts/process/check_ui.py", ".", "--frontend-lane", sink.base, stage, cwd=root)
     assert checked.returncode == 1 and "dangerouslySetInnerHTML" in checked.stdout
     assert "shared UI primitives/tokens" not in checked.stdout
+
+
+def test_replacement_ui_gate_gets_only_project_arguments(render, tmp_path):
+    """AC-12: the pinned lane exception is private to the built-in blocking gate."""
+    root, marker, _ = project(render, tmp_path, shared=True, remote=True)
+    modes = root / "scripts/process/gate_modes.py"
+    restore = run_py(modes, "restore", "ui-check", "--reason", "exercise a blocking replacement", cwd=root)
+    assert restore.returncode == 0, (restore.stdout, restore.stderr)
+    calls = tmp_path / "ui-gate-args"
+    script = "scripts/project_ui_gate.py"
+    write(root, script,
+          "import json, sys\nfrom pathlib import Path\n"
+          f"with Path({str(calls)!r}).open('a') as log:\n"
+          "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n")
+    write(root, "docs/process/gates.local.json", json.dumps({
+        "ui-check": {"module": None, "command": [script, "project-argument"]},
+    }))
+    save(root, "configure a blocking project UI gate")
+    git(root, "push", "origin", "main")
+    board(root)
+
+    result = train_cli(root, "run", "--frontend-lane", "--keep-branches")
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert marker.read_text().splitlines() == [git_out(root, "rev-parse", "HEAD")]
+    assert [json.loads(row) for row in calls.read_text().splitlines()] == [["project-argument"]]

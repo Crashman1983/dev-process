@@ -122,12 +122,14 @@ def _paths(root: Path, base: str, tip: str, policy: dict, fixture: dict | None) 
     normalized_gate_files = {_fold(path) for path in review.GATE_FILES}
     for path in sorted(paths):
         folded = _fold(path)
-        _, _, name = folded.rpartition("/")
+        directory, _, name = folded.rpartition("/")
         _need(not (is_protected_path(folded) or folded in normalized_gate_files
                    or folded == testing_config.CONFIG or name in MANIFESTS),
               f"{path}: protected process or dependency input")
         _need(not any(path_matches(glob, folded) for glob in denies), f"{path}: excluded by base policy")
-        if (folded.split("/", 1)[0] in RESERVED or review._is_post_review_bookkeeping(folded)):
+        root_news = not directory and (name in ("news.md", "changelog.md")
+                                       or name.startswith(("news-", "changelog-")) and name.endswith(".md"))
+        if folded.split("/", 1)[0] in RESERVED or root_news:
             records.add(path)
         else:
             _need(PurePosixPath(path).suffix.lower() in SUFFIXES
@@ -347,6 +349,12 @@ def _evaluate(root: Path, base: str | None, tip: str, *, paths_only: bool = Fals
                 plan = _text(root, ui._entry(root, tip, paths.plan), paths.plan)
                 accepted = ui.live_acceptance(root, paths.plan, tip, base=base)
                 if not accepted.counts and any(r.startswith("the record cannot be read") for r in accepted.reasons):
+                    # The shared reader reports record syntax and Git failures together.
+                    if accepted.line is not None:
+                        try:
+                            ui._live_fields(accepted.line)
+                        except ValueError as exc:
+                            raise _Refusal(f"invalid LIVE-ACCEPT: {exc}") from exc
                     raise ui.GitFailed("; ".join(accepted.reasons))
                 _need(accepted.counts and accepted.commit == a,
                       "; ".join(accepted.reasons) or "LIVE-ACCEPT does not stand at its pinned acceptance commit")
