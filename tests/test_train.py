@@ -3732,16 +3732,25 @@ def test_a_red_preboard_is_rerun_once_on_a_rebuilt_tree(render, tmp_path, tmp_pa
     assert row["branches"] == ["alpha"] and row["preboard_checks"] == _checks(checked=1)
 
 
-def test_a_probe_tree_that_cannot_be_built_is_not_pre_checked_and_the_train_runs(render, tmp_path):
+def test_a_probe_tree_that_cannot_be_built_is_not_pre_checked_and_the_train_runs(
+        render, tmp_path, monkeypatch, capsys):
     out = render(tmp_path, {"project_name": "d", "modules": {}})
     _repo(out)
     _branch(out, "alpha", {"src/a.py": "a\n"})
-    # a file where the probe worktree goes: `worktree add` fails
-    blocker = out.parent / f"{out.name}-train-preboard"
-    blocker.write_text("not a worktree\n")
-    r = _train(out, "run", "--force", "--suite", "true", "--preboard", "true")
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert "preboard on the base: not built — not pre-checked" in r.stderr, r.stderr
+    train = _load_train(out)
+    probe = train._preboard_worktree(out)
+    real_git = train._git
+
+    def fail_probe_add(root, *args, **kwargs):
+        if args[:2] == ("worktree", "add") and str(probe) in args:
+            return subprocess.CompletedProcess(args, 1, "", "injected worktree add failure")
+        return real_git(root, *args, **kwargs)
+
+    monkeypatch.setattr(train, "_git", fail_probe_add)
+    rc = train.main(["run", "--root", str(out), "--force", "--suite", "true", "--preboard", "true"])
+    said = capsys.readouterr()
+    assert rc == 0, said.out + said.err
+    assert "preboard on the base: not built — not pre-checked" in said.err, said.err
     row = _phases(out)[-1]
     assert row["branches"] == ["alpha"]
     assert row["preboard_checks"] == _checks(unchecked=1, reason="preboard on the base: not built")
@@ -3937,9 +3946,9 @@ def test_a_killed_runs_probe_branch_is_removed(render, tmp_path):
 
 
 
-def test_a_dispatch_worktree_on_the_probe_path_is_left_alone(render, tmp_path):
+def test_a_dispatch_worktree_on_the_probe_path_is_left_alone(render, tmp_path, capsys):
     """Refute v2.89: dispatch names a branch `train-preboard`'s worktree like the probe —
-    it is never removed; the check is skipped as not pre-checked."""
+    refuse the probe and preserve the dispatch worktree."""
     out = render(tmp_path / "w", {"project_name": "d", "modules": {}})
     _repo(out)
     _branch(out, "alpha", {"src/a.py": "a\n"})
@@ -3948,9 +3957,11 @@ def test_a_dispatch_worktree_on_the_probe_path_is_left_alone(render, tmp_path):
     _git(out, "worktree", "add", "-q", str(wt), "train-preboard")
     (wt / "wip.txt").write_text("uncommitted work\n")
     train = _load_train(out)
-    kept, checks = train.pre_board(out, "main", ["alpha"], "20261104-1200", "true", 60, lambda s: None)
+    with pytest.raises(SystemExit) as exc:
+        train.pre_board(out, "main", ["alpha"], "20261104-1200", "true", 60, lambda s: None)
+    assert exc.value.code == 2
+    assert f"refusing to remove non-train worktree {wt}" in capsys.readouterr().err
     assert (wt / "wip.txt").read_text() == "uncommitted work\n"
-    assert kept == ["alpha"] and checks["unchecked"] == 1 and "train-preboard" in checks["reason"], checks
 
 
 # --- v2.90 (#391, #335): the train keeps what it checked ----------------------------------
@@ -6382,7 +6393,7 @@ def test_p42_journal_passes_branch_ignores_main_shard_modified_after_fork(render
 
 
 def test_p43_build_train_reuses_train_worktree_cleans_ignored_and_protects_detached(
-        render, tmp_path, monkeypatch):
+        render, tmp_path, monkeypatch, capsys):
     """P4.3 (r1 B4): `build_train()` reuses an existing `refs/heads/train/*` worktree in place,
     wipes untracked and gitignored files (`clean -ffdx`), removes the previous train branch, and
     refuses to touch a detached worktree."""
@@ -6425,8 +6436,10 @@ def test_p43_build_train_reuses_train_worktree_cleans_ignored_and_protects_detac
     monkeypatch.setattr(train, "_git", real_git)
     detached_wt = tmp_path / "detached"
     _git(out, "worktree", "add", "-q", "--detach", str(detached_wt), "main")
-    with pytest.raises(SystemExit, match="refusing to remove non-train worktree"):
+    with pytest.raises(SystemExit) as exc:
         train.build_train(out, "main", ["alpha"], "s3", logs.append, worktree=detached_wt)
+    assert exc.value.code == 2
+    assert f"refusing to remove non-train worktree {detached_wt}" in capsys.readouterr().err
     assert detached_wt.is_dir()
 
 
