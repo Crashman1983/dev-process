@@ -3,12 +3,14 @@ import errno
 import json
 import os
 import select
+import shutil
 import signal
 import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -252,6 +254,14 @@ def test_config_refusals_name_the_input(project, scenario, diagnostic):
     assert not project.control.exists()
 
 
+@pytest.mark.parametrize("minutes", ["0", "5", "6"])
+def test_deadline_override_must_shorten_committed_limit(project, minutes):
+    """AC-6 red on the reserved CLI: no positive-and-lower deadline diagnostic."""
+    _expect(project.live("start", "--minutes", minutes), 2,
+            "--minutes must be positive and lower than deadline_minutes (5)")
+    assert project.state() is None
+
+
 def test_branch_policy_and_shadowing_local_ref_do_not_override_snapshot(project):
     """AC-5 red: valid pinned policy cannot pass old CLI."""
     commit(project.root, POLICY, "broken", "branch policy")
@@ -458,10 +468,11 @@ def test_canonical_invalid_state_is_preserved(project):
 
 @pytest.mark.parametrize(("trigger", "reason", "code"), [
     ("stop", "cancelled", 1), ("busy-port", "busy port", 75), ("marker", "synthetic.json", 2),
-    ("cwd", "cwd", 2), ("lane-timeout", "busy lane", 75),
+    ("cwd", "cwd", 2), ("forbidden-loop", "cannot resolve forbidden_paths", 2),
+    ("lane-timeout", "busy lane", 75),
 ])
 def test_queue_has_no_launch_on_refusal(project, trigger, reason, code, request):
-    """AC-22/32/34, L-V6 red: old CLI never publishes starting with empty ports."""
+    """AC-22/32/34, L-V6 red: no queued guards, or a new forbidden path loop lets it spawn."""
     import fcntl
 
     if trigger == "busy-port":
@@ -469,6 +480,10 @@ def test_queue_has_no_launch_on_refusal(project, trigger, reason, code, request)
     if trigger == "cwd":
         (project.root / ".synthetic/cwd").mkdir()
         project.policy["processes"]["preview"]["cwd"] = ".synthetic/cwd"
+        project.pin()
+    if trigger == "forbidden-loop":
+        forbidden = project.root.parent / "forbidden"
+        project.policy["forbidden_paths"] = [str(forbidden)]
         project.pin()
     project.lane_lock.parent.mkdir()
     with project.lane_lock.open("w") as lock, socket.socket(
@@ -492,6 +507,8 @@ def test_queue_has_no_launch_on_refusal(project, trigger, reason, code, request)
                 elif trigger == "cwd":
                     (project.root / ".synthetic/cwd").rmdir()
                     (project.root / ".synthetic/cwd").symlink_to(project.root.parent)
+                elif trigger == "forbidden-loop":
+                    forbidden.symlink_to(forbidden.name)
                 if trigger != "lane-timeout":
                     fcntl.flock(lock, fcntl.LOCK_UN)
                 out, err = starter.communicate(timeout=14)
@@ -813,6 +830,18 @@ def test_real_supervisor_and_adopted_child_outlive_starter(simulated):
     assert all(not Path(f"/proc/{pid}").exists() for pid in simulated.owned)
 
 
+def test_shorter_deadline_is_pinned_and_used(simulated):
+    """AC-6/29 red on the reserved CLI: no shortened deadline in the launch or state."""
+    now = time.time()
+    _expect(simulated.live("start", "--minutes", "2"), 0, "deadline")
+    state = simulated.state()
+    simulated.owned.update(row["pid"] for row in state["tree"])
+    ident = state["run_id"]
+    assert _read(simulated.control / "run" / f"{ident}.json")["minutes"] == 2
+    assert int(now) + 120 <= state["deadline"] <= int(time.time()) + 120
+    _expect(simulated.live("stop", ident), 0, "cancelled")
+
+
 def test_certifying_merge_execution_waits_on_the_matching_lock(simulated, tmp_path, monkeypatch):
     """AC-20/21/31 red: no live hold blocks the real certifying entry point."""
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
@@ -887,11 +916,290 @@ def test_member_is_kept_until_pidfd_and_task_directory_prove_departure(supervise
         assert state["tree"] == []
 
 
+@pytest.mark.parametrize("stage", [
+    "stat", "netns", "fd", "after-fd", "dead-netns", "dead-fd", "dead-after-fd",
+])
+def test_thread_exit_does_not_hide_surviving_listener(supervise, observed_proc, monkeypatch, stage):
+    """AC-10b, L-V2 red: ordinary thread exit aborts the scan or credits stale sockets."""
+    proc, _leader, _task, pid, parent = observed_proc
+    tid = pid + 2
+    rel = f"{pid}/task/{tid}/stat"
+    task = _fake_stat(proc, rel, tid, parent, 102).parent
+    (task / "fd").mkdir()
+    (task / "fd/9").symlink_to("socket:[54321]")
+    (task / "ns").mkdir()
+    (task / "ns/net").symlink_to("net:[42]")
+    parse_stat, readlink, fd_links = supervise._parse_stat, os.readlink, supervise._fd_links
+
+    def exit_task():
+        if stage.startswith("dead-"):
+            _fake_stat(proc, rel, tid, parent, 102, "Z")
+        else:
+            shutil.rmtree(task)
+
+    def parse(path, ident):
+        if ident == tid and stage == "stat":
+            exit_task()
+        return parse_stat(path, ident)
+
+    def link(path, *args, **kwargs):
+        if path == task / "ns/net" and stage in ("netns", "dead-netns"):
+            exit_task()
+            if stage == "dead-netns":
+                raise PermissionError("task exited during namespace read")
+        return readlink(path, *args, **kwargs)
+
+    def links(path):
+        if path != task / "fd":
+            return fd_links(path)
+        if stage in ("fd", "dead-fd"):
+            exit_task()
+            if stage == "dead-fd":
+                raise PermissionError("task exited during FD scan")
+        sockets = fd_links(path)
+        if stage in ("after-fd", "dead-after-fd"):
+            exit_task()
+        return sockets
+
+    monkeypatch.setattr(supervise, "_parse_stat", parse)
+    monkeypatch.setattr(os, "readlink", link)
+    monkeypatch.setattr(supervise, "_fd_links", links)
+    with supervise.MemberPins() as pins:
+        row = supervise._stat(pid)
+        pins.update({pid: row})
+        assert supervise._member_fds(row, pins.rows[pid][1], "net:[42]") == {12345}
+
+
+@pytest.mark.parametrize("last_check", [False, True])
+def test_member_can_exit_during_identity_check(supervise, observed_proc, monkeypatch, last_check):
+    """AC-10b, L-V2 red: reaping between pidfd poll and stat raises changed identity."""
+    _proc, leading, _task, pid, _parent = observed_proc
+    stat_for = supervise._stat
+    row = stat_for(pid)
+    checks = 0
+    exited = False
+
+    def stat_with_exit(ident):
+        nonlocal checks, exited
+        checks += 1
+        if checks == (2 if last_check else 1):
+            shutil.rmtree(leading.parent)
+            exited = True
+        return stat_for(ident)
+
+    monkeypatch.setattr(supervise, "_stat", stat_with_exit)
+    monkeypatch.setattr(supervise, "_polled", lambda _fd, _events: exited)
+    fd = supervise._pidfd_open(pid)
+    try:
+        assert supervise._member_fds(row, fd, "net:[42]") is None
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("reuse", ["before-scan", "during-scan", "denied-during-scan"])
+def test_exited_pin_is_not_kept_for_a_reused_pid(supervise, observed_proc, monkeypatch, reuse):
+    """AC-10b/30, L-V2 red: the successor's task directory keeps a reaped pin alive."""
+    proc, leading, _task, pid, parent = observed_proc
+    task_dir = leading.parent / "task"
+    row = supervise._stat(pid)
+    iterdir = Path.iterdir
+
+    def replace():
+        _fake_stat(proc, leading.relative_to(proc), pid, parent + 8, 999)
+
+    def scan(path):
+        if path == task_dir:
+            replace()
+            if reuse == "denied-during-scan":
+                raise PermissionError("replacement task directory is private")
+        return iterdir(path)
+
+    with supervise.MemberPins() as pins:
+        pins.update({pid: row})
+        monkeypatch.setattr(supervise, "_polled", lambda _fd, _events: True)
+        if reuse == "before-scan":
+            replace()
+        else:
+            monkeypatch.setattr(Path, "iterdir", scan)
+        tree = {}
+        pins.update(tree)
+        assert tree == pins.rows == {}
+        assert supervise._stat(pid).starttime == 999
+
+
+@pytest.mark.parametrize("outcome", ["gone", "reused", "still-present"])
+def test_child_exit_before_pidfd_open(supervise, observed_proc, monkeypatch, outcome):
+    """AC-10b/30, L-V2 red: ESRCH from a vanished child aborts observation."""
+    proc, leading, _task, pid, parent = observed_proc
+    tree = {pid: supervise._stat(pid)}
+
+    def lookup(_pid):
+        if outcome != "still-present":
+            shutil.rmtree(leading.parent)
+        if outcome == "reused":
+            _fake_stat(proc, leading.relative_to(proc), pid, parent + 8, 999)
+        raise ProcessLookupError(errno.ESRCH, "child exited before pin")
+
+    monkeypatch.setattr(supervise, "_pidfd_open", lookup)
+    with supervise.MemberPins() as pins:
+        if outcome == "still-present":
+            with pytest.raises(supervise.Unobservable, match=f"cannot pin observed PID {pid}"):
+                pins.update(tree)
+        else:
+            pins.update(tree)
+            assert tree == pins.rows == {}
+
+
+def test_stat_accepts_raw_bytes_in_process_name(supervise, observed_proc):
+    """AC-10b red: a foreign process name outside UTF-8 aborts the proc walk."""
+    _proc, leading, _task, pid, _parent = observed_proc
+    row = supervise._stat(pid)
+    leading.write_bytes(leading.read_bytes().replace(b"a name", b"a \xff name"))
+    assert supervise._stat(pid) == row
+
+
+def test_reap_consumes_adopted_child_with_reused_workload_pid(supervise, monkeypatch):
+    """AC-15/25 red: Popen.poll leaves the adopted zombie pending forever."""
+    reaped, peeks = [], 0
+    workload = SimpleNamespace(pid=300, returncode=0, poll=lambda: 0)
+
+    def waitid(which, ident, flags):
+        nonlocal peeks
+        assert (which, ident, flags) == (os.P_ALL, 0, supervise.PEEK_FLAGS)
+        if reaped:
+            raise ChildProcessError
+        peeks += 1
+        assert peeks == 1, "adopted zombie is still pending"
+        return SimpleNamespace(si_pid=workload.pid)
+
+    def waitpid(pid, flags):
+        assert flags == os.WNOHANG
+        reaped.append(pid)
+        return pid, 0
+
+    monkeypatch.setattr(os, "waitid", waitid)
+    monkeypatch.setattr(os, "waitpid", waitpid)
+    assert supervise._reap(workload)
+    assert reaped == [workload.pid]
+
+
+def test_teardown_reports_only_final_pass_errors(supervise, monkeypatch, tmp_path):
+    """AC-15/25 red: each reap failure keeps errors from earlier passes."""
+    now = time.monotonic()
+    ticks = iter([now, now + 1, now + supervise.KILL_BUDGET_S + 1])
+    failures = iter(["previous reap failure", "current reap failure"])
+
+    def reap(_workload):
+        raise OSError(next(failures))
+
+    monkeypatch.setattr(supervise, "_clock", lambda: next(ticks))
+    monkeypatch.setattr(supervise, "_reap", reap)
+    monkeypatch.setattr(supervise.time, "sleep", lambda _seconds: None)
+    assert supervise._teardown(tmp_path / "state.json", {}, None, None) == "current reap failure"
+
+
 def _instrument(project, source):
     path = project.root / SCRIPT
     text = path.read_text()
     write(project.root, SCRIPT, text.replace('if __name__ == "__main__":', source +
                                               '\nif __name__ == "__main__":'))
+
+
+@pytest.fixture
+def status_state(project, supervise):
+    row = supervise._stat(os.getpid())
+    return {
+        "v": 1, "run_id": "d" * 16, "boot_id": supervise._platform(),
+        "supervisor": {"pid": row.pid, "starttime": row.starttime}, "worktree": str(project.root),
+        "branch": "work", "start_head": git_out(project.root, "rev-parse", "HEAD"),
+        "deadline": None, "lane_lock": str(project.lane_lock), "lane_held": False,
+        "ports": [], "tree": [], "listeners": [], "phase": "starting",
+    }
+
+
+@pytest.mark.parametrize(("scenario", "code", "diagnostic", "show_id"), [
+    ("idle", 3, "no live run", False),
+    ("locked-empty", 75, "no published active run", False),
+    ("starting", 75, "starting", True),
+    ("running", 0, "running", True),
+    ("stopping", 75, "stopping", True),
+    ("locked-result", 75, "no published active run", False),
+    ("stopped", 3, "stopped — cancelled", True),
+    ("abandoned", 1, "live.lock is free without a result", True),
+    ("unresolved", 1, "unresolved", True),
+    ("old-boot", 75, "no published active run", False),
+    ("reused-pid", 75, "published supervisor identity is no longer live", False),
+    ("unknown-lock", 1, "cannot determine live.lock status", False),
+    ("unknown-identity", 1, "restricted supervisor stat", False),
+])
+def test_status_transition_and_error_diagnostics(project, supervise, status_state, scenario, code,
+                                                 diagnostic, show_id):
+    """AC-18, L-V7 red on the reserved CLI: no status transition or reason is reported."""
+    ident = status_state["run_id"]
+    if scenario == "old-boot":
+        status_state["boot_id"] = "aa0db9d4-dfcf-4bfc-9933-2b310209caf8"
+    if scenario == "reused-pid":
+        status_state["supervisor"]["starttime"] += 1
+    if scenario in ("running", "stopping"):
+        status_state["phase"] = scenario
+    if scenario not in ("idle", "locked-empty"):
+        _json(project.root, f"{STATE}/state.json", status_state)
+    if scenario in ("locked-result", "stopped", "unresolved"):
+        phase = "unresolved" if scenario == "unresolved" else "stopped"
+        supervise._publish_result(project.control, ident, phase, "cancelled", 1)
+    if scenario == "unknown-lock":
+        _instrument(project, '''
+import lane
+lane.peek = lambda _lock: None
+''')
+    if scenario == "unknown-identity":
+        _instrument(project, '''
+import live_supervise as supervisor
+def denied(_pid):
+    raise PermissionError("restricted supervisor stat")
+supervisor._stat = denied
+''')
+    lock = None
+    if scenario not in ("idle", "stopped", "abandoned", "unresolved"):
+        lock = supervise._lock(project.control)
+        assert lock is not None
+    try:
+        got = project.live("status")
+        _expect(got, code, diagnostic)
+        assert (ident in got.stdout + got.stderr) is show_id
+        assert (supervise.CLEAR in got.stdout) is (scenario in ("abandoned", "unresolved"))
+    finally:
+        if lock is not None:
+            os.close(lock)
+
+
+@pytest.mark.parametrize(("finish", "code", "diagnostic"), [
+    (None, 75, "starting"),
+    ("stopped", 3, "stopped — deadline"),
+    ("unresolved", 1, "unresolved — deadline"),
+])
+def test_status_rechecks_snapshot_after_concurrent_publication(
+    project, supervise, status_state, monkeypatch, capsys, finish, code, diagnostic,
+):
+    """AC-18/L-V7 red: a stale free lock and missing result print bogus clearing advice."""
+    ident = status_state["run_id"]
+    probes = 0
+
+    def peek(control):
+        nonlocal probes
+        probes += 1
+        if probes == 1:
+            _json(project.root, f"{STATE}/state.json", status_state)
+            return True  # A start published after the first free probe.
+        if finish:
+            supervise._publish_result(control, ident, finish, "deadline", 1)
+        return finish is not None
+
+    monkeypatch.setattr(supervise, "_peek", peek)
+    assert supervise._status(project.control, status_state["boot_id"]) == code
+    out = capsys.readouterr().out
+    assert f"run {ident} {diagnostic}" in out
+    assert (supervise.CLEAR in out) is (finish == "unresolved")
 
 
 @pytest.mark.parametrize(("damage", "diagnostic"), [
