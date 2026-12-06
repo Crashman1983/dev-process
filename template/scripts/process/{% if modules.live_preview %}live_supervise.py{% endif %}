@@ -838,14 +838,14 @@ def _teardown(state_path, state, workload, pins):
                         _signal_child(row, sig)
                     except (OSError, ValueError) as exc:
                         errors.append(f"PID {row.pid}: {_problem(exc)}")
-            listeners = _tcp()
-            armed = [row for row in listeners if row.port in state["ports"]]
-            if armed:
-                pending.append(f"armed ports still listening ({_addresses(armed)})")
             try:
                 pins.update(tree)
                 if not absent or tree:
                     pending.append(f"child absence unproven; observed PIDs {sorted(tree)}")
+                listeners = _tcp()
+                armed = [row for row in listeners if row.port in state["ports"]]
+                if armed:
+                    pending.append(f"armed ports still listening ({_addresses(armed)})")
                 if errors:
                     _retain_identities(state_path, state, tree)
                 else:
