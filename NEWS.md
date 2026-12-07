@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.125.0 — Live try-outs, a frontend lane, and remote scoped push checks
+
+The owner can try a frontend change in the running preview, switch between before and now with a Git stash, and decide whether to keep it. Projects can enable a faster route for changes inside their declared frontend paths that leave the API, dependencies and sensitive code untouched. With the owner's live acceptance and one fast code review, the merge train runs the frontend checks, and the push to the main line runs them fresh again. The project still handles deployment. Projects can also send the scoped tests for a branch push to a supported remote test queue. If the remote run cannot deliver a result, the push says how to retry or run the checks locally.
+
 ## v2.124.0 — One report ledger for the merge train, live acceptance across integration merges, and supervised live previews
 
 Projects that run the merge train from a separate copy can move it to a linked project folder so it sees the same holds and approvals as the main copy. When a project brings in changes from its main line and the screens and their evidence stay the same, the owner's earlier acceptance can still count. On Linux, a project can choose to have its preview watched and stopped automatically when time runs out. The local test check now sees updates to linked components that Git was told to ignore, so it can pick the right tests. Running the push check on another machine and reviewing work that builds on changes still waiting to merge are planned for later.

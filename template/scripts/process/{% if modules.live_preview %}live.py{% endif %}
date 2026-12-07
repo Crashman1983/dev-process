@@ -10,12 +10,14 @@ import sys
 import tempfile
 from pathlib import Path, PurePosixPath
 
-import check_review
-import markdown_read
-import ui_evidence
-from attest_evidence import work_plan_scope
-from process_git import git_bytes, git_out
-from testing_config import reasoned
+sys.dont_write_bytecode = True
+
+import check_review  # noqa: E402
+import markdown_read  # noqa: E402
+import ui_evidence  # noqa: E402
+from attest_evidence import work_plan_scope  # noqa: E402
+from process_git import git_bytes, git_out  # noqa: E402
+from testing_config import reasoned  # noqa: E402
 
 
 class Refusal(ValueError):
@@ -175,10 +177,11 @@ def _changed_paths(root: Path, reviewed: str) -> bytes | None:
                      "--ignore-submodules=none", "--name-only", "-z", reviewed)
 
 
-def _check(root: Path, work: str, rel: str, reviewed: str, expected_line: str) -> None:
+def _check(root: Path, work: str, rel: str, reviewed: str, expected_line: str) -> str:
     _plan_path(rel)
     _resolve_plan(root, work, rel, reviewed)
-    record = ui_evidence.live_acceptance(root, rel, reviewed, base=_fork(root, reviewed))
+    fork = _fork(root, reviewed)
+    record = ui_evidence.live_acceptance(root, rel, reviewed, base=fork)
     if record.commit != reviewed:
         reasons = record.reasons
         if record.commit is not None:
@@ -207,6 +210,29 @@ def _check(root: Path, work: str, rel: str, reviewed: str, expected_line: str) -
             or after != _record_bytes(before, expected_line, _decision_section(before))):
         raise InvalidRecord("the checked commit must contain the exact insertion into the plan")
     print(f"Live acceptance verified at {reviewed}")
+    return fork
+
+
+def _frontend_lane_advice(root: Path, fork: str, reviewed: str) -> str:
+    unknown = "unknown — normal route"
+    try:
+        import frontend_lane
+
+        result = frontend_lane.eligibility(root, fork, reviewed)
+        if not isinstance(result, tuple) or len(result) != 2:
+            return unknown
+        eligible, reasons = result
+        if not isinstance(eligible, bool) or not isinstance(reasons, list):
+            return unknown
+        if eligible:
+            return unknown if reasons else "eligible"
+        if not reasons or not all(isinstance(reason, str) and reason.strip() for reason in reasons):
+            return unknown
+        single_line = (" ".join(line.strip() for line in reason.splitlines() if line.strip())
+                       for reason in reasons)
+        return "not eligible — " + "; ".join(single_line)
+    except (Exception, SystemExit):
+        return unknown
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -225,6 +251,8 @@ def main(argv: list[str] | None = None) -> int:
     accept.add_argument("--check", action="store_true", help="check the committed record")
     accept.add_argument("--expected-line", help="exact line emitted by accept, required with --check")
     accept.add_argument("--commit", help="record's commit to check (default HEAD)")
+    accept.add_argument("--show-frontend-lane", action="store_true",
+                        help="report path and config eligibility after a successful --check")
     start = commands.add_parser("start", help="start a supervised live instance on Linux")
     start.add_argument("--minutes", type=int, help="shorten the configured deadline")
     stop = commands.add_parser("stop", help="settle stale state or stop the specified run")
@@ -248,6 +276,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.expected_line is None:
             accept.error("--check requires the original --expected-line")
     else:
+        if args.show_frontend_lane:
+            accept.error("--show-frontend-lane requires --check")
         if args.expected_line is not None or args.commit is not None:
             accept.error("--expected-line and --commit require --check")
         try:
@@ -268,7 +298,9 @@ def main(argv: list[str] | None = None) -> int:
                                f"{args.commit or 'HEAD'}^{{commit}}")
             if reviewed is None:
                 raise Refusal(f"{args.commit or 'HEAD'} does not name a commit")
-            _check(root, args.work, args.plan, reviewed, args.expected_line)
+            fork = _check(root, args.work, args.plan, reviewed, args.expected_line)
+            if args.show_frontend_lane:
+                print(f"frontend lane (paths/config): {_frontend_lane_advice(root, fork, reviewed)}")
         else:
             _accept(root, args.work, args.plan, date, args.words)
     except (ValueError, OSError, check_review.GitReadError, ui_evidence.GitFailed) as exc:

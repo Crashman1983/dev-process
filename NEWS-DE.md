@@ -7,6 +7,10 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.125.0 — Live-Ausprobieren, eine Frontend-Lane und gezielte Push-Tests auf der Remote-Lane
+
+Der Owner kann eine Frontend-Änderung in der laufenden Vorschau ausprobieren, mit einem Git-Stash zwischen Vorher und Jetzt wechseln und entscheiden, ob sie übernommen wird. Projekte können einen schnelleren Weg für Änderungen in ihren deklarierten Frontend-Pfaden einschalten, bei denen API, Abhängigkeiten und sicherheitsrelevante Bereiche unverändert bleiben. Nach der Live-Abnahme des Owners und einem schnellen Code-Review führt der Merge-Zug die Frontend-Prüfungen aus und beim Push auf die Hauptlinie laufen sie erneut. Die Bereitstellung übernimmt weiterhin das Projekt. Projekte mit einer unterstützten Remote-Warteschlange können außerdem die gezielten Tests beim Push eines Arbeitsbranches auf dem Testrechner ausführen lassen. Liefert der Lauf kein Ergebnis, erklärt der Push-Hook, wie sich der Push wiederholen lässt oder die Prüfungen lokal ausgeführt werden können.
+
 ## v2.124.0 — Ein gemeinsames Melderegister für den Merge-Zug, Live-Abnahme über Integrationsmerges hinweg und überwachte Live-Vorschauen
 
 Projekte, die den Merge-Zug aus einer separaten Kopie starten, können ihn in einen verknüpften Projektordner umziehen, damit er dieselben Sperren und Freigaben wie die Hauptkopie sieht. Übernimmt ein Projekt Änderungen aus der Hauptlinie und bleiben Oberfläche und Bildbelege unverändert, kann die bisherige Abnahme des Owners weiter gelten. Unter Linux kann das Projekt seine Vorschau überwachen und bei Fristablauf automatisch beenden lassen. Die lokale Testauswahl erkennt jetzt auch Änderungen an eingebundenen Komponenten, die Git laut Konfiguration ignoriert, und kann so die passenden Tests auswählen. Die Prüfung beim Push auf einem anderen Rechner und das Review von Arbeit, die auf noch wartenden Änderungen aufbaut, sind für später vorgesehen.

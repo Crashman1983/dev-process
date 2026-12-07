@@ -1,17 +1,31 @@
 """V-a accepts only evidence bound to attest's plan and exact record commit."""
 import datetime as dt
+import json
+import shlex
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from _helpers import commit, git, git_out, load_script, run_py, write
 from test_attest_evidence import AC_LINE, PLAN, PY_T, _attest
-from test_ui_evidence import _commit, _enable_live, _pair, _tier2, ue
+from test_ui_evidence import GEN, _commit, _enable_live, _manifest, _pair, _tier2, ue
 
 REL = ".process-work/plans/2026-12-01-widget.md"
 WORDS = 'The owner said "ready" after checking the whole screen.'
 FILES = _pair("widget", rest="main-375-light")
 AFTER = next(path for path in FILES if "/after-" in path)
+STEM = Path(REL).stem
+ARCHIVE = f".process-work/plans/archive/{STEM}.md"
+TRY_REQUEST = (
+    "Show the font at normal weight.\n\n~~~\n## Decisions\n"
+    "tier: 3\nissue: #999\n- LIVE-ACCEPT quoted as part of the request"
+)
+TRY_STUB = f"# Try-out widget\n\ntier: 1\n\n## Anlass\n\n~~~~\n{TRY_REQUEST}\n~~~~\n\n## Decisions\n"
+TOKENS = "app/ui/tokens.css"
+TRY_FILES = {TOKENS: ":root { --font-weight: normal; }\n", **FILES}
+ADVISORY = "frontend lane (paths/config): "
 
 
 @pytest.fixture
@@ -50,6 +64,338 @@ def _commit_record(root):
 def _check(root, line, *args):
     return run_py(root / "scripts/process/live.py", "accept", "--check", "--work", "widget",
                   "--plan", REL, "--expected-line", line, *args, cwd=root)
+
+
+def _try_stub(root):
+    assert git_out(root, "symbolic-ref", "-q", "HEAD").startswith("refs/heads/")
+    assert not git_out(root, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+    write(root, REL, TRY_STUB)
+    literal = f":(literal){REL}"
+    git(root, "add", "--", literal)
+    git(root, "commit", "-qm", "docs(plan): begin try-out", "--only", "--", literal)
+    return git_out(root, "rev-parse", "HEAD")
+
+
+def _try_keep(root, files, *, usable=True):
+    message = "fix(ui): use normal font weight"
+    if usable:
+        message += f"\n\nusability: usable — owner accepted live: {WORDS}"
+    for path, data in files.items():
+        write(root, path, data)
+    git(root, "add", "--", *(f":(literal){path}" for path in files))
+    git(root, "commit", "-qm", message)
+    head = git_out(root, "rev-parse", "HEAD")
+    result = _accept(root, work=STEM)
+    assert result.returncode == 0, result.stderr
+    line = result.stdout.rstrip("\n")
+    assert line == _line(root, date=ue.LIVE_ACCEPT.fullmatch(line)["date"], head=head)
+    assert (root / REL).read_text(encoding="utf-8") == TRY_STUB + line + "\n"
+    _commit_record(root)
+    return git_out(root, "rev-parse", "HEAD"), line
+
+
+def _try_check_args(line, ref):
+    return ("accept", "--check", "--work", STEM, "--plan", REL,
+            f"--expected-line={line}", "--commit", ref, "--show-frontend-lane")
+
+
+def _git_state(root):
+    return (
+        (root / ".git/index").read_bytes(),
+        git_out(root, "show-ref"),
+        git_out(root, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"),
+    )
+
+
+@pytest.fixture
+def tryout_lane(project, tmp_path):
+    git(project, "checkout", "-q", "main")
+    config = json.loads((project / ue.CONFIG).read_text())
+    runs = tmp_path / "frontend-suite-runs"
+    config["frontend_lane"] = {
+        "paths": ["app/ui/**"], "contract": ["app/ui/api/**"], "excluded": ["app/ui/auth.ts"],
+        "suite": f"git rev-parse HEAD >> {shlex.quote(str(runs))}", "screens": ["main-375-light"],
+    }
+    write(project, "docs/process/ui-hygiene.local.json", json.dumps({
+        "token_owners": [TOKENS], "require_plan_for_shared": True,
+    }))
+    base = commit(project, ue.CONFIG, json.dumps(config), "test: opt in to frontend lane")
+    git(project, "update-ref", "refs/remotes/origin/main", base)
+    git(project, "checkout", "-qb", "tryout", base)
+    _try_stub(project)
+    return base, runs
+
+
+def _try_attest(root, base, kept):
+    report = ".process-work/reviews/widget/fast-review-r1.md"
+    write(root, report, f"work: {STEM}\nphase: code\nround: 1\nreview: pass\n"
+          f"artifact: base={base} head={kept}\n\nReviewed.\n")
+    bundle = write(root.parent, "tryout-bundle.md", f"REVIEW_ARTIFACT base={base} head={kept}\n")
+    result = run_py(root / "scripts/process/attest.py", "--work", STEM, "--tier", "1",
+                    "--reviewer", "fresh", "--model", "gemini-neon",
+                    "--independence", "non-implementing,bundle", "--verdict", "pass",
+                    "--bundle", str(bundle), "--with", report, "--commit", ".", cwd=root)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    return git_out(root, "rev-parse", "HEAD")
+
+
+def test_tryout_fenced_request_is_inert(project):
+    """AC-1 exercises the documented stub against the existing plan readers."""
+    tip = _try_stub(project)
+    live = load_script(project / "scripts/process/live.py")
+    assert live.work_plan_scope(project, STEM, tip) == ("ok", REL, [])
+    readable = live.check_review.readable(TRY_STUB)
+    assert readable.splitlines().count("## Decisions") == 1
+    assert "tier: 1" in readable
+    assert "tier: 3" not in readable and "LIVE-ACCEPT" not in readable and "#999" not in readable
+
+
+def test_tryout_stash_round_trip_keeps_unrelated_files_and_recovery(project):
+    """AC-1 smoke test of the literal pathspec and full-OID recipe."""
+    edited, new = "app/ui/button.tsx", "app/ui/new.tsx"
+    ignored, evidence = ".process-work/tmp/probe.png", next(iter(FILES))
+    commit(project, edited, "before\n", "test: add baseline")
+    _try_stub(project)
+    write(project, edited, "now\n")
+    write(project, new, "new\n")
+    with (project / ".git/info/exclude").open("a", encoding="utf-8") as exclude:
+        exclude.write(f"\n/{ignored}\n")
+    write(project, ignored, "ignored")
+    write(project, evidence, FILES[evidence])
+
+    label = f"{STEM}-snapshot-one"
+    git(project, "stash", "push", "--include-untracked", "-m", label,
+        "--", f":(literal){edited}", f":(literal){new}")
+    entries = git_out(project, "stash", "list", "--format=%H %gs").splitlines()
+    oid, = [entry.split(" ", 1)[0] for entry in entries if entry.endswith(f": {label}")]
+    assert (project / edited).read_text() == "before\n" and not (project / new).exists()
+    write(project, "docs/unrelated.md", "other try\n")
+    git(project, "stash", "push", "--include-untracked", "-m", "unrelated",
+        "--", ":(literal)docs/unrelated.md")
+    entries = git_out(project, "stash", "list", "--format=%H %gs")
+    assert len(entries.splitlines()) == 2 and not entries.startswith(oid)
+    assert git_out(project, "diff", "--name-only", f"{oid}^1", oid) == edited
+    assert git_out(project, "ls-tree", "-r", "--name-only", f"{oid}^3") == new
+    git(project, "stash", "apply", oid)
+    assert (project / edited).read_text() == "now\n" and (project / new).read_text() == "new\n"
+    assert (project / ignored).read_text() == "ignored"
+    assert (project / evidence).read_bytes() == FILES[evidence]
+    assert git_out(project, "stash", "list", "--format=%H %gs") == entries
+
+
+@pytest.mark.parametrize("fixture", [GEN, "none — synthetic baseline covers this view"])
+def test_tryout_keep_counts_and_d8_still_checks_manifest_and_usability(project, fixture):
+    """AC-2: a valid record does not stand in for the Tier 1 D8 inputs."""
+    git(project, "checkout", "-q", "main")
+    config = json.loads((project / ue.CONFIG).read_text())
+    config["ui_fixture"] = fixture
+    base = commit(project, ue.CONFIG, json.dumps(config), "test: declare UI fixture policy")
+    git(project, "update-ref", "refs/remotes/origin/main", base)
+    files = {"app/ui/button.tsx": "export const fontWeight = 'normal';\n", **FILES}
+    now = dt.datetime.now(dt.timezone.utc)
+    complete = files | (_manifest("widget", generated_at=now.isoformat()) if fixture == GEN else {})
+    cases = [("complete", complete, True, None), ("without-verdict", complete, False, "usability:")]
+    if fixture == GEN:
+        cases.append(("without-manifest", files, True, ue.FIXTURE_FILE))
+
+    for branch, inputs, usable, diagnostic in cases:
+        git(project, "checkout", "-qb", branch, base)
+        _try_stub(project)
+        tip, line = _try_keep(project, inputs, usable=usable)
+        record = ue.live_acceptance(project, REL, tip, base=base)
+        assert record.counts and record.line == line, record.reasons
+        assert ue.LIVE_ACCEPT.fullmatch(line)["head"] == git_out(project, "rev-parse", f"{tip}^")
+        result = run_py(project / "scripts/process/live.py", *_try_check_args(line, tip), cwd=project)
+        assert result.returncode == 0, result.stderr
+        findings, notes = ue.d8_findings(project, base, tip)
+        assert not any("unarmed" in note for note in notes)
+        if diagnostic is None:
+            assert not findings, findings
+        else:
+            assert any(diagnostic in finding for finding in findings), findings
+
+
+def test_tryout_advisory_uses_historical_fork_and_commit(project, monkeypatch, capsys):
+    """AC-3: observe the call even when the optional dependency raises."""
+    base = git_out(project, "rev-parse", "main")
+    _try_stub(project)
+    record, line = _try_keep(project, {"app/ui/button.tsx": "normal\n", **FILES})
+    git(project, "tag", "keep-record", record)
+    git(project, "checkout", "-q", "main")
+    advanced = commit(project, "docs/later.md", "later\n", "docs: advance integration")
+    git(project, "update-ref", "refs/remotes/origin/main", advanced)
+    git(project, "checkout", "-qb", "later-work")
+    commit(project, "docs/work.md", "other work\n", "docs: start another work")
+    live = load_script(project / "scripts/process/live.py")
+    assert live._fork(project, git_out(project, "rev-parse", "HEAD")) == advanced
+    assert live._fork(project, record) == base
+    calls = []
+
+    def unavailable(*args):
+        calls.append(args)
+        raise RuntimeError("lane reader unavailable")
+
+    monkeypatch.setitem(sys.modules, "frontend_lane", SimpleNamespace(eligibility=unavailable))
+    monkeypatch.chdir(project / "docs")
+
+    before = _git_state(project)
+    assert live.main(list(_try_check_args(line, "keep-record"))) == 0
+    assert calls == [(project.resolve(), base, record)]
+    assert capsys.readouterr().out.splitlines() == [
+        f"Live acceptance verified at {record}", ADVISORY + "unknown — normal route",
+    ]
+    assert _git_state(project) == before
+
+
+@pytest.mark.parametrize(("lane", "advice"), [
+    pytest.param((True, []), "eligible", id="eligible"),
+    pytest.param((False, ["outside paths", "excluded auth"]),
+                 "not eligible — outside paths; excluded auth", id="multiple-reasons"),
+    pytest.param(None, None, id="missing"),
+    pytest.param((1, []), None, id="not-bool"),
+    pytest.param((False, []), None, id="no-reasons"),
+    pytest.param((False, "read failure"), None, id="not-list"),
+    pytest.param((True, [42]), None, id="not-string"),
+    pytest.param([True, []], None, id="not-tuple"),
+    pytest.param((False, [" "]), None, id="blank-reason"),
+    pytest.param((False, ["outside paths\nextra line"]),
+                 "not eligible — outside paths extra line", id="line-feed"),
+    pytest.param((False, ["excluded auth\r\n  details\u2028more\r"]),
+                 "not eligible — excluded auth details more", id="line-separators"),
+    pytest.param((True, ["excluded auth"]), None, id="contradictory-reasons"),
+])
+def test_tryout_advisory_formats_lane_result(project, monkeypatch, capsys, lane, advice):
+    """AC-3: a successful record check emits exactly one advisory line."""
+    _work(project)
+    line = _record(project)
+    _commit_record(project)
+    record = git_out(project, "rev-parse", "HEAD")
+    live = load_script(project / "scripts/process/live.py")
+    module = None if lane is None else SimpleNamespace(eligibility=lambda *args: lane)
+    monkeypatch.setitem(sys.modules, "frontend_lane", module)
+    monkeypatch.chdir(project)
+    assert live.main(["accept", "--check", "--work", "widget", "--plan", REL,
+                      f"--expected-line={line}", "--show-frontend-lane"]) == 0
+    assert capsys.readouterr().out == (
+        f"Live acceptance verified at {record}\n{ADVISORY}{advice or 'unknown — normal route'}\n"
+    )
+
+
+@pytest.mark.parametrize("error", ["RuntimeError", "SystemExit"])
+def test_tryout_advisory_leaves_no_cache_on_failed_import(project, tmp_path, monkeypatch, error):
+    """AC-3: an optional import failure leaves acceptance and the worktree alone."""
+    _try_stub(project)
+    tip, line = _try_keep(project, {"app/ui/button.tsx": "normal\n", **FILES})
+    cache = tmp_path / "check-cache"
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(cache))
+    scripts = project / "scripts/process"
+    write(scripts, "frontend_lane.py", f"raise {error}('lane import unavailable')\n")
+    result = run_py(scripts / "live.py", *_try_check_args(line, tip), cwd=project)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == ADVISORY + "unknown — normal route"
+    assert not list(cache.rglob("check_review.*.pyc"))
+    assert not list(cache.rglob("frontend_lane.*.pyc"))
+
+
+@pytest.mark.parametrize("excluded", [False, True], ids=["shared-font-token", "declared-exclusion"])
+def test_tryout_advisory_reads_real_frontend_lane_policy(project, tryout_lane, excluded):
+    """AC-3: the pinned policy explains eligibility and the ordinary Tier 2 fallback."""
+    base, runs = tryout_lane
+    scripts = project / "scripts/process"
+    excluded_path = "app/ui/auth.ts"
+    files = TRY_FILES | {excluded_path: "export const authView = true;\n"} if excluded else TRY_FILES
+    record, line = _try_keep(project, files)
+    result = run_py(scripts / "live.py", *_try_check_args(line, record), cwd=project)
+    advice = f"not eligible — {excluded_path}: excluded by base policy" if excluded else "eligible"
+    expected = [f"Live acceptance verified at {record}", ADVISORY + advice]
+    assert result.returncode == 0 and result.stdout.splitlines() == expected, result
+    if excluded:
+        kept = git_out(project, "rev-parse", f"{record}^")
+        attested = _try_attest(project, base, kept)
+        lane = load_script(scripts / "frontend_lane.py")
+        assert lane.verdict(project, base, attested) == (False, [f"{excluded_path}: excluded by base policy"], None)
+        hygiene = run_py(scripts / "check_ui.py", cwd=project)
+        assert hygiene.returncode == 1 and "shared primitives and design tokens are Tier 2" in hygiene.stdout, hygiene
+        (project / ARCHIVE).parent.mkdir(exist_ok=True)
+        git(project, "mv", REL, ARCHIVE)
+        commit(project, ARCHIVE, (project / ARCHIVE).read_text().replace("tier: 1", "tier: 2", 1),
+               "classify under the ordinary shared-token rule")
+        git(project, "checkout", "-q", "main")
+        ordinary = run_py(scripts / "train.py", "plan", "--json", cwd=project)
+        assert ordinary.returncode == 0, ordinary.stderr
+        [candidate] = json.loads(ordinary.stdout)["candidates"]
+        assert candidate["branch"] == "tryout" and not candidate["eligible"]
+        assert any("Tier 2+ plan without a REVIEW pass" in reason for reason in candidate["reasons"])
+        assert not runs.exists()
+
+    git(project, "checkout", "-q", "main")
+    config = json.loads((project / ue.CONFIG).read_text())
+    del config["frontend_lane"]
+    advanced = commit(project, ue.CONFIG, json.dumps(config), "test: opt out at the new base")
+    git(project, "update-ref", "refs/remotes/origin/main", advanced)
+    git(project, "checkout", "-qb", "later-work", advanced)
+    commit(project, "docs/work.md", "separate work\n", "docs: start another work")
+    before = _git_state(project)
+    historical = run_py(scripts / "live.py", *_try_check_args(line, record), cwd=project)
+    assert historical.returncode == 0 and historical.stdout.splitlines() == expected, historical
+    assert _git_state(project) == before
+
+
+@pytest.mark.parametrize("base_moved", [False, True], ids=["original-base", "moved-base"])
+def test_tryout_keep_hands_off_to_frontend_lane_train(project, tryout_lane, base_moved):
+    """AC-3 handoff: the train judges the kept chain against its boarding base."""
+    base, runs = tryout_lane
+    scripts = project / "scripts/process"
+    lane = load_script(scripts / "frontend_lane.py")
+    record, line = _try_keep(project, TRY_FILES)
+    kept = git_out(project, "rev-parse", f"{record}^")
+    checked = run_py(scripts / "live.py", *_try_check_args(line, record), cwd=project)
+    assert checked.returncode == 0 and checked.stdout.splitlines() == [
+        f"Live acceptance verified at {record}", ADVISORY + "eligible",
+    ], checked
+    pending = lane.verdict(project, base, record)
+    assert not pending.ok and pending.suite is None and "attestation" in pending.reasons[0]
+    attested = _try_attest(project, base, kept)
+    verdict = lane.verdict(project, base, attested)
+    assert verdict.ok and verdict.suite, verdict.reasons
+
+    git(project, "checkout", "-q", "main")
+    boarding_base = base
+    if base_moved:
+        # A new SHA with the same tree isolates the pinned-base check from path eligibility.
+        git(project, "commit", "--allow-empty", "-qm", "advance integration")
+        boarding_base = git_out(project, "rev-parse", "HEAD")
+        git(project, "update-ref", "refs/remotes/origin/main", boarding_base)
+        assert lane.eligibility(project, boarding_base, attested) == (True, [])
+        stale = lane.verdict(project, boarding_base, attested)
+        assert not stale.ok and stale.suite is None and "pinned base" in stale.reasons[0]
+
+    result = run_py(scripts / "train.py", "run", "--frontend-lane", "--keep-branches", cwd=project)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    landed = git_out(project, "rev-parse", "main")
+    if base_moved:
+        assert "pinned base" in result.stdout, (result.stdout, result.stderr)
+        assert landed == boarding_base and not runs.exists()
+        assert not (project / ARCHIVE).exists()
+    else:
+        assert git_out(project, "rev-list", "--parents", "-n", "1", landed).split() == [landed, base, attested]
+        assert runs.read_text().splitlines() == [landed]
+        assert lane.verdict(project, base, landed) == verdict
+        assert not (project / REL).exists()
+        kept_plan = git_out(project, "rev-parse", f"{record}:{REL}")
+        assert git_out(project, "rev-parse", f"{landed}:{ARCHIVE}") == kept_plan
+    assert git_out(project, "rev-parse", "tryout", "tryout^", "tryout^^").splitlines() == [attested, record, kept]
+    assert line in git_out(project, "show", f"tryout:{REL}").splitlines()
+
+
+def test_tryout_advisory_requires_check_and_original_line(project):
+    """AC-4: the advisory is available only in the verification flow."""
+    result = _accept(project, "--show-frontend-lane")
+    assert result.returncode == 2 and "--show-frontend-lane requires --check" in result.stderr
+    result = run_py(project / "scripts/process/live.py", "accept", "--check", "--work", "widget",
+                    "--plan", REL, "--show-frontend-lane", cwd=project)
+    assert result.returncode == 2 and "--check requires the original --expected-line" in result.stderr
 
 
 def _refused(root, why, *args, code=1, **kw):
@@ -359,15 +705,17 @@ def test_accept_commit_shape(project, change, reason):
     else:
         _commit_record(project)
     record_commit = git_out(project, "rev-parse", "HEAD")
-    if change == "bad-expected":
+    if change in {"bad-expected", "hook-line"}:
         record = ue.live_acceptance(project, REL, record_commit, base="main")
-        assert record.counts and record.line == line, record.reasons
+        expected = line.replace("whole", "entire") if change == "hook-line" else line
+        assert record.counts and record.line == expected, record.reasons
     if change == "later-commit":
         commit(project, "docs/later.md", "later\n", "docs: update after acceptance")
     checked = git_out(project, "rev-parse", "HEAD")
     before = (project / REL).read_bytes()
-    result = _check(project, line)
+    result = _check(project, line, "--show-frontend-lane") if change == "hook-line" else _check(project, line)
     assert result.returncode == 1 and reason in result.stderr, result.stderr
+    assert ADVISORY not in result.stdout + result.stderr
     assert checked in result.stderr
     if change == "later-commit":
         assert record_commit in result.stderr and "git revert" not in result.stderr
@@ -415,3 +763,27 @@ def test_accept_help_never_imports_supervisor(project):
     assert helped.returncode == 0 and "--expected-line" in helped.stdout
     unknown = run_py(live, "restart", cwd=project)
     assert unknown.returncode == 2 and "invalid choice: 'restart'" in unknown.stderr
+
+
+def test_ordinary_acceptance_and_help_do_not_import_optional_readers(project, monkeypatch):
+    """AC-4: these existing entry points remain independent of F and supervision."""
+    import builtins
+
+    _work(project)
+    real_import = builtins.__import__
+
+    def guard(name, *args, **kwargs):
+        assert name not in {"frontend_lane", "live_supervise"}
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guard)
+    live = load_script(project / "scripts/process/live.py")
+    monkeypatch.chdir(project)
+    with pytest.raises(SystemExit) as helped:
+        live.main(["accept", "--help"])
+    assert helped.value.code == 0
+    args = ["accept", "--work", "widget", "--plan", REL]
+    assert live.main([*args, "--words", WORDS]) == 0
+    line = next(row for row in (project / REL).read_text().splitlines() if row.startswith("- LIVE-ACCEPT"))
+    _commit_record(project)
+    assert live.main([*args, "--check", f"--expected-line={line}"]) == 0

@@ -109,6 +109,33 @@ def installed(render_ro):
     return render_ro({"project_name": "d", "modules": {"live_preview": True}})
 
 
+def test_doc_tryout_uses_its_own_workflow(installed):
+    """AC-1, L-T1 and L-T2 cover the rendered agent procedure."""
+    doc = (installed / DOC).read_text(encoding="utf-8")
+    start = doc.index("## Try-out round\n")
+    end = doc.index("## During\n")
+    assert doc.index("## Supervised start") < start < end
+    procedure = " ".join(doc[start:end].split())
+    for requirement in (
+        "replaces During and Final checklist", "git symbolic-ref -q HEAD",
+        "--ignore-submodules=none", "provisional Tier 1", "fonts, primitives and tokens",
+        "attest_evidence.work_plan_scope", "live.py preflight",
+        "git stash push --include-untracked", ":(literal)", "git stash apply <oid>",
+        "Keep the stash entry", "discard simply leaves the parked try",
+        "T-R11", "T-R10", "name the required tier",
+    ):
+        assert requirement in procedure
+    milestones = (
+        "ui_evidence.py fixture", "then says “keep”", "Immediately after", "follow Stop",
+        "Run any deferred focused checks then", "Keep the change", "Keep the record",
+        "--show-frontend-lane", "Hand off",
+    )
+    offsets = [procedure.index(step) for step in milestones]
+    assert offsets == sorted(offsets)
+    for heading in ("During", "Final checklist"):
+        assert f"## {heading}\n\nFor the ordinary workflow." in doc
+
+
 def test_doc_final_checklist_order(installed):
     doc = (installed / DOC).read_text(encoding="utf-8")
     final = doc.split("## Final checklist\n", 1)[1].split("\n## ", 1)[0].lower()

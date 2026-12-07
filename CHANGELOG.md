@@ -10,6 +10,45 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.125.0 — Live try-outs, a frontend lane, and remote scoped push checks · 2026-12-07
+
+**Why.**
+- **Live try-out and frontend lane (#528).** A small change to fonts or layout could take hours to land, even when the owner could judge it in seconds and the backend stayed unchanged.
+- **Remote scoped push checks (#512).** Local load could repeatedly time out the scoped tests on a branch push while the project had a remote test machine available.
+
+**What changes.**
+
+*Live try-out (#528)*
+
+- [optional] **Try a frontend change in a running preview.** Start with a Tier 1 stub plan and use a Git stash to switch between before and now. When the owner says to keep the change, commit the frontend edit and screen captures together, then record the owner's live acceptance in the stub.
+- [recommended] **Check the kept record with `live.py accept --check --show-frontend-lane`.** The extra line reports path and configuration eligibility. A lane miss takes the ordinary route at the tier the change requires, for example Tier 2 for a shared token change.
+
+*Frontend lane (#528)*
+
+- [optional] **Enable `frontend_lane` for frontend-only changes.** Product edits must stay within the declared frontend paths and leave the API contract, dependencies and their manifests and lockfiles unchanged. Exclude authentication, permission checks and raw HTML sinks.
+- [required] **Carry the owner's `LIVE-ACCEPT` and one passing fast Gemini code review.** Keep the Tier 1 stub active and preserve the original commit chain. The lane checks the declared before and after screen captures, refuses a moved base and archives the stub in staging.
+- [recommended] **Run `train.py run --frontend-lane` for one eligible branch.** The train runs the configured build, type checks and frontend tests. Add `--push` to publish through the installed push hook. For the exact qualifying integration update, the hook runs the process gates and reruns the frontend suite fresh, without reading or writing stamps or certificates. Deployment stays a project step.
+
+*Remote scoped push checks (#512)*
+
+- [optional] **Set `"scoped_lane": "full"` to run a branch push's scoped test stage on the remote `full` queue.** The push hook hands the selected command to `lane.py run --expect-head` with the pushed commit. The routed stage bypasses stamps and certificates.
+- [recommended] **On exit 75, follow the push diagnostic.** Check `lane.py status` and `lane.py doctor --lane full` and retry, or set `PROCESS_LANE_HERE=1` to run the ordinary checks locally.
+
+**Effect.** The owner can compare and approve a small frontend edit in the preview, and an eligible change can land and publish after the frontend checks. Projects with a supported remote queue can move scoped branch-push tests off the developer machine.
+
+**Changed sections.**
+- `docs/process/modules/live-preview.md` (Try-out round), `scripts/process/live.py`
+- `docs/process/train.md` (Frontend lane), `docs/process/testing.md`, `scripts/process/frontend_lane.py`, `train.py`, `testing_config.py`
+- `docs/process/testing.md` (Scoped branch pushes on remote `full`), `scripts/process/pre_push.py`, `lane.py`
+
+**Update.** `template_update.py` as usual. Put new project configuration in a separate commit after the updated scripts reach the integration branch and every train or gate checkout that reads it.
+
+**Migration.**
+- [required] **If opting into the frontend lane** commit `ui_live_acceptance: true` and the `frontend_lane` policy in `docs/process/testing.local.json`. Declare the path boundaries, screen IDs and suite command. Install the project's pre-push hook before using `--push`.
+- [required] **If opting into remote scoped checks** provision the same supported remote `full` queue that the train uses and verify it with `lane.py doctor --lane full`. Push the opt-in or a subsequent policy change with `PROCESS_LANE_HERE=1` and integrate it before routing branch pushes.
+
+Details: [Plan](docs/analysis/2026-12-06-v2.125.md) with its parts [try-out](docs/analysis/2026-12-06-v2.125-tryout.md), [frontend lane](docs/analysis/2026-12-06-v2.125-lane.md) and [remote scoped checks](docs/analysis/2026-12-06-v2.125-remote.md).
+
 ## v2.124.0 — One report ledger for the merge train, live acceptance across integration merges, and supervised live previews · 2026-12-06
 
 **Why.**

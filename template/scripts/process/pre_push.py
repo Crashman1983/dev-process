@@ -13,9 +13,11 @@ over); a project with its own hook calls it the same way
   2. branch updates only (`refs/heads/*` on the remote side, not a deletion):
      tags, report refs and deletions end here;
   3. each pushed commit is this checkout's HEAD (`process_git.pushed_commit_problem`);
-  4. the class — `merge` when a branch update lands on an integration
-     branch — and the scope — `process-only` when the change touches nothing
-     but bookkeeping and inert paths (`quiet.py`);
+  4. the class — `merge` when a branch update lands on an integration branch.
+     A single existing integration ref with a green frontend-lane verdict on
+     its advertised range runs the gates and frontend suite fresh and ends here.
+     Otherwise determine the scope — `process-only` for bookkeeping and inert
+     paths (`quiet.py`);
   5. the stamp: the same commit, class and scope passed before → done; the
      same evidence tree (a bookkeeping commit on a green tree) → gates only;
   6. the process gates (`gate_runner.py`, local gates with path triggers);
@@ -44,6 +46,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -53,11 +56,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import certificate  # noqa: E402
 import merge_route  # noqa: E402
+import process_git  # noqa: E402
 import testing_config  # noqa: E402
 from check_review import PUSH_TARGETS_ENV, integration_targets  # noqa: E402
 
 import quiet  # noqa: E402
-from check_review import BOOKKEEPING  # noqa: E402
+from check_review import BOOKKEEPING, paths_in_flight  # noqa: E402
 from process_git import drop_local_env, git_environment, pushed_commit_problem, run_isolated  # noqa: E402
 
 STAMP = "process-push-ok"
@@ -66,6 +70,10 @@ STAMP_WALK = 200  # ancestors the delta rule looks back for a stamped head (#499
 FILE_MODES = frozenset({"000000", "100644", "100755"})  # gitlinks, symlinks, trees: never quiet
 NOTE_STATUS = frozenset({"??", " M", "M ", "MM", "A ", " D", "D "})
 GATES_TIMEOUT_S = 3600
+FRONTEND_SUITE_TIMEOUT_S = 3600
+SCOPED_GIT_TIMEOUT_S = 60
+SCOPED_HERE = "use PROCESS_LANE_HERE=1 for the ordinary push checks here"
+SCOPED_LANE_REQUIRED = f"the remote scoped stage needs the template's scripts/process/lane.py; {SCOPED_HERE}"
 
 
 def _say(message: str) -> None:
@@ -144,7 +152,8 @@ def _changed(root: Path, updates: list) -> set[str]:
         raise
 
 
-def _gates(root: Path, env: dict[str, str], targets: list[str]) -> int:
+def _gates(root: Path, env: dict[str, str], targets: list[str], *,
+           lane_pins: tuple[str, str] | None = None) -> int:
     """The process gates, launched as every other caller launches them
     (`gate_invoke`: the runner's PEP-723 dependencies resolved), told where
     the push goes — the merge-only checks are hard only on a merge push."""
@@ -154,6 +163,8 @@ def _gates(root: Path, env: dict[str, str], targets: list[str]) -> int:
     if argv is None:
         _say(f"the process gates cannot start — {not_runnable_reason(root)}; the push is refused")
         return 1
+    if lane_pins is not None:
+        argv = [*argv, "--frontend-lane", *lane_pins]
     told = " ".join(dict.fromkeys([*env.get(PUSH_TARGETS_ENV, "").split(), *targets]))
     try:
         r = run_isolated(argv, cwd=root, timeout=GATES_TIMEOUT_S,
@@ -171,6 +182,44 @@ def _gates(root: Path, env: dict[str, str], targets: list[str]) -> int:
              "by:`), uv could not provide it — a launch problem, not a gate "
              "finding (docs/process/testing.md, \"Without the package index\")")
     return 0 if r.returncode == 0 else 1
+
+
+def _frontend_checkout_problem(root: Path, head: str) -> str | None:
+    if _git_out(root, "rev-parse", "HEAD") != head:
+        return "HEAD changed or is unreadable"
+    return certificate.clean_tree_problem(root)
+
+
+def _run_frontend_lane(root: Path, env: dict[str, str], line: merge_route.RefLine,
+                       suite: str, ran: dict) -> int:
+    import flakes  # noqa: PLC0415
+
+    pins = (line.remote_sha, line.local_sha)
+    if problem := _frontend_checkout_problem(root, line.local_sha):
+        _say(f"frontend lane: {problem} before the gates — refused")
+        return 1
+    ran["gates"] = True
+    if _gates(root, env, [line.remote_ref], lane_pins=pins):
+        return 1
+    if problem := certificate.noop_problem() or _frontend_checkout_problem(root, line.local_sha):
+        _say(f"frontend lane: {problem} before the suite — refused")
+        return 1
+    suite_env = flakes.clean_env(env)
+    suite_env.pop(flakes.SUITE_ABORT_ENV, None)
+    _say(f"frontend lane {line.remote_sha[:10]}..{line.local_sha[:10]}: $ {suite}")
+    try:
+        result = run_isolated(["sh", "-c", suite], cwd=root, env=git_environment(suite_env),
+                              timeout=FRONTEND_SUITE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        _say(f"frontend suite did not finish in {FRONTEND_SUITE_TIMEOUT_S} s — refused")
+        return 1
+    if result.returncode:
+        _say(f"frontend suite failed (exit {result.returncode}) — refused")
+        return 1
+    if problem := _frontend_checkout_problem(root, line.local_sha):
+        _say(f"frontend lane: {problem} after the suite — refused")
+        return 1
+    return 0
 
 
 def _fingerprint(root: Path) -> tuple[str, str | None]:
@@ -291,6 +340,140 @@ def _delta_hit(root: Path, head: str, stamps: set[str], scope: str,
     return (base, classes) if quiet.is_quiet(classes) else None
 
 
+def _pushed_oid(updates: list) -> str | None:
+    import lane  # noqa: PLC0415
+
+    oid = updates[0].local_sha
+    return oid if lane._OID.fullmatch(oid) and all(ln.local_sha == oid for ln in updates) else None
+
+
+def _pushed_tree(root: Path, sha: str) -> dict[str, str]:
+    import lane  # noqa: PLC0415
+
+    out = process_git.git_bytes(root, "ls-tree", "-r", "-z", "--full-tree", sha, timeout=SCOPED_GIT_TIMEOUT_S)
+    if out is None or (out and not out.endswith(b"\0")):
+        raise process_git.GitReadError("cannot read the pushed tree")
+    tracked = {}
+    types = {"100644": "blob", "100755": "blob", "120000": "blob", "160000": "commit"}
+    for entry in out.decode("utf-8", "surrogateescape").split("\0")[:-1]:
+        header, tab, path = entry.partition("\t")
+        mode, _, rest = header.partition(" ")
+        kind, _, oid = rest.partition(" ")
+        if not tab or not path or path in tracked or types.get(mode) != kind or not lane._OID.fullmatch(oid):
+            raise process_git.GitReadError("malformed ls-tree entry in the pushed tree")
+        if mode == "160000":
+            raise process_git.GitReadError(f"the pushed tree contains a gitlink ({path!r})")
+        tracked[path] = mode
+    return tracked
+
+
+def _scoped_here(env: dict[str, str]) -> bool:
+    try:
+        import lane  # noqa: PLC0415
+    except ModuleNotFoundError as exc:
+        if exc.name != "lane":
+            raise
+        raise testing_config.ConfigError(SCOPED_LANE_REQUIRED) from exc
+    return lane._lane_here(env)
+
+
+def _remote_scoped(root: Path, updates: list, targets: list[str], env: dict[str, str],
+                   skips: set[str], ran: dict) -> int:
+    """Select from the pushed commit and send one command, outside all push evidence paths."""
+    import lane  # noqa: PLC0415
+    import test_select  # noqa: PLC0415
+
+    sha = _pushed_oid(updates)
+    if sha is None:
+        _say("the remote scoped stage needs one distinct, valid pushed branch OID")
+        return 2
+    head = process_git.git_out(root, "rev-parse", "--verify", "HEAD^{commit}", timeout=SCOPED_GIT_TIMEOUT_S)
+    if not head or not lane._OID.fullmatch(head):
+        _say("cannot read checkout HEAD for the remote scoped stage")
+        return 2
+    base = process_git.git_out(root, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}",
+                              timeout=SCOPED_GIT_TIMEOUT_S)
+    try:
+        if not base or not lane._OID.fullmatch(base) or base == sha or process_git.fork_point(root, base, sha) != base:
+            raise process_git.GitReadError("the pushed commit needs the fetched origin/main tip as its proper fork")
+        changed = paths_in_flight(root, tip=sha, base=base, strict=True, no_renames=True)
+        if changed is None:
+            raise process_git.GitReadError("cannot read the pushed paths")
+    except (ValueError, process_git.GitReadError) as exc:
+        _say(f"{exc}; fetch and rebase onto origin/main, or {SCOPED_HERE}")
+        return 2
+    if testing_config.CONFIG in changed:
+        _say(f"the branch changes {testing_config.CONFIG}; {SCOPED_HERE} and integrate the policy first")
+        return 2
+    try:
+        tracked = _pushed_tree(root, sha)
+    except process_git.GitReadError as exc:
+        _say(f"{exc}; {SCOPED_HERE}")
+        return 2
+    if tracked.get(testing_config.CONFIG) not in ("100644", "100755"):
+        _say(f"the pushed tree needs a regular {testing_config.CONFIG}; {SCOPED_HERE}")
+        return 75
+    data, problem = lane._config_state(root, ref=sha)
+    try:
+        if problem or data is None:
+            raise testing_config.ConfigError(problem or "the pushed configuration is missing")
+        cfg = testing_config.parse(json.loads(data))
+        if cfg.get("scoped_lane") != "full":
+            raise testing_config.ConfigError("the verified configuration has no scoped_lane opt-in")
+    except ValueError as exc:
+        _say(f"cannot verify the pushed test policy: {exc}; {SCOPED_HERE}")
+        return 75
+
+    if "gates" not in skips:
+        ran["gates"] = True
+        if _gates(root, {**env, "PRE_COMMIT_TO_REF": sha}, targets):
+            return 1
+    if all(path.startswith(BOOKKEEPING) for path in changed):
+        _say("empty or bookkeeping-only pushed range — gates only")
+        return 0
+    try:
+        [step] = test_select.plan(root, cfg, changed, "branch", tracked=set(tracked))
+        [stack] = cfg["stacks"]
+        if step["missing_pins"]:
+            raise test_select.Unjudgeable(f"missing pinned targets: {', '.join(step['missing_pins'])}")
+        action = step["action"]
+        if action == "none":
+            _say("no scoped tests were selected")
+            return 0
+        command = test_select._argv(stack, step["targets"]) if action == "run" else stack["full"]
+        if action not in ("run", "full") or not command or (action == "run" and not step["targets"]):
+            raise test_select.Unjudgeable(f"{action!r} supplies no runnable scoped command")
+    except (test_select.Unjudgeable, ValueError, KeyError, TypeError) as exc:
+        _say(f"cannot select scoped tests: {exc}")
+        return 2
+
+    script = testing_config.lane_script(root)
+    if script != root / "scripts/process/lane.py":
+        _say(SCOPED_LANE_REQUIRED)
+        return 2
+    if testing_config.suite_deadline_malformed(env):
+        _say(f"{testing_config.SUITE_DEADLINE_ENV} must be epoch seconds")
+        return 2
+    child_env = testing_config.export_suite_deadline(env, stack["timeout"] + lane.RESERVE_S)
+    for key in (process_git.SUITE_ABORT_ENV, lane.HELD_ENV, lane.SLOT_ENV, lane.RESOURCE_ENV,
+                lane.POLICY_ENV, lane.REMOTE_RUN_ENV):
+        child_env.pop(key, None)
+    child_env[lane.DIR_ENV] = cfg["lane_dir"]
+    argv = [sys.executable, str(script), "run", "--lane", "full", "--wait", str(cfg["lanes"]["scoped"]["wait"]),
+            "--expect-head", sha, "--no-install", "--label", f"push gate {sha[:10]}", "--", *command]
+    try:
+        rc = run_isolated(argv, cwd=root, env=child_env).returncode
+    except OSError as exc:
+        _say(f"cannot start the remote scoped lane: {exc}")
+        return 1
+    if rc == 75:
+        _say(f"remote full delivered no acceptable green; check `lane.py status` and "
+             f"`lane.py doctor --lane full`, then retry, or {SCOPED_HERE}")
+    elif rc == 0:
+        _say(f"the selected command passed on full at {sha}")
+    return rc if rc in (0, 2, 75) else 1
+
+
 def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     skips = merge_route.process_skips(env)
     rc = merge_route.guard(root, lines, [], env, merge_route._skipped_gates(env))
@@ -299,14 +482,29 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     updates = [ln for ln in lines if ln.remote_ref.startswith("refs/heads/") and ln.local_sha.strip("0")]
     if not updates:
         return 0  # tags, report refs, deletions: the guard was the check
-    for ln in updates:
-        problem = pushed_commit_problem(root, ln.local_sha)
-        if problem:
-            _say(problem)
-            return 1
     merge_targets = set(integration_targets(root))
     klass = "merge" if any(ln.remote_ref in merge_targets for ln in updates) else "branch"
     targets = [ln.remote_ref for ln in updates]
+    for ln in updates:
+        problem = pushed_commit_problem(root, ln.local_sha)
+        if problem:
+            # A malformed or mixed routed ref line cannot name a bound command.
+            if klass == "branch" and "tests" not in skips and _pushed_oid(updates) is None:
+                try:
+                    config = testing_config.load(root)
+                except testing_config.ConfigError:
+                    config = None  # the ordinary ref refusal still applies
+                if config and config.get("scoped_lane"):
+                    try:
+                        here = _scoped_here(env)
+                    except testing_config.ConfigError as exc:
+                        _say(str(exc))
+                        return 2
+                    if not here:
+                        _say("the remote scoped stage needs one distinct, valid pushed branch OID")
+                        return 2
+            _say(problem)
+            return 1
     if skips:
         # on main, a gates skip is already the guard's logged bypass
         if klass == "branch" or "tests" in skips:
@@ -318,11 +516,33 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
         # the owner's skip is the frame's decision about the gates: pre-commit's
         # entry must not run them behind it
         ran["gates"] = "gates" in skips
+    if klass == "merge" and len(lines) == 1 and not skips:
+        line = updates[0]
+        if line.remote_sha.strip("0") and all(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha)
+                                             for sha in (line.remote_sha, line.local_sha)):
+            # The boarding verdict also accepts an active passenger. Publication
+            # requires the staging merge with the advertised old tip as first parent.
+            parents = _git_out(root, "rev-list", "--parents", "-n", "1", line.local_sha).split()
+            if len(parents) == 3 and parents[:2] == [line.local_sha, line.remote_sha]:
+                from frontend_lane import verdict  # noqa: PLC0415
+
+                lane_result = verdict(root, line.remote_sha, line.local_sha)
+                if lane_result.ok and lane_result.suite:
+                    # Check before quiet classification and ordinary proof lookup.
+                    return _run_frontend_lane(root, env, line, lane_result.suite, ran)
     try:
         cfg = testing_config.load(root)
     except testing_config.ConfigError as exc:
         _say(f"{exc} — the push is refused until it parses")
         return 2
+    if klass == "branch" and "tests" not in skips and cfg and cfg.get("scoped_lane"):
+        try:
+            here = _scoped_here(env)
+        except testing_config.ConfigError as exc:
+            _say(str(exc))
+            return 2
+        if not here:
+            return _remote_scoped(root, updates, [ln.remote_ref for ln in lines], env, skips, ran)
     import test_select  # noqa: PLC0415
 
     changed = None
@@ -429,8 +649,8 @@ def run(root: Path, lines: list, env: dict[str, str]) -> int:
     rc = 1
     try:
         # git hands the hook GIT_DIR, GIT_INDEX_FILE, …: a gate or test that
-        # builds its own repo would write into this one. The runners inherit
-        # this process's environment, the gates get `env`.
+        # builds its own repo would write into this one. Ordinary suites inherit
+        # this process's environment. Gates and the frontend suite use `env`.
         drop_local_env(env, os.environ)
         rc = _run(root, lines, env, ran)
         return rc

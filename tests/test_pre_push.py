@@ -8,12 +8,16 @@ the file named by PROBE: `g` per gate run, `t <paths>` per selected run,
 """
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 import pytest
+
+from _helpers import TEMPLATE_SCRIPTS, git, git_out, load_script, write
+from test_frontend_lane import POLICY, Passenger, init_lane, lane, png
 
 PROBE_GATE = {"probe": {"module": None, "exec": [
     sys.executable, "-c", "import os; open(os.environ['PROBE'], 'a').write('g\\n')"]}}
@@ -91,6 +95,166 @@ def _probe(tmp_path: Path) -> list[str]:
 def _remote(bare: Path, ref: str) -> str:
     return subprocess.run(["git", "--git-dir", str(bare), "rev-parse", "--verify", "-q", ref],
                           capture_output=True, text=True).stdout.strip()
+
+
+@pytest.fixture
+def frontend_push(tmp_path, monkeypatch, request):
+    root = tmp_path / "frontend-project"
+    probe = shlex.quote(str(tmp_path / "probe"))
+    frontend = (f'probe={probe}; '
+                'test -z "$PROCESS_TEST_SELECT$PROCESS_HEAL_NARROW$PROCESS_SUITE_ABORT" && '
+                'echo frontend >> "${FRONTEND_PROBE:-$probe}"')
+    ordinary = f"echo ordinary >> {shlex.quote(str(tmp_path / 'probe'))}"
+    init_lane(root, POLICY | {"frontend_lane": POLICY["frontend_lane"] | {"suite": frontend},
+                             "areas": POLICY["areas"] | {"inert": ["frontend/**/*.png"]},
+                             "merge_suite": ordinary})
+    passenger = Passenger(root)
+    if getattr(request, "param", False):
+        asset = "frontend/ui/icon.png"
+        passenger.keep(product=asset)
+        write(root, asset, png(120))
+        git(root, "commit", "-qam", "keep\n\nusability: usable — owner accepted live; stable layout", "--amend")
+        passenger.kept = git_out(root, "rev-parse", "HEAD")
+    else:
+        passenger.keep()
+    passenger.accept()
+    passenger.attest()
+    head = passenger.stage()
+    mod = load_script(TEMPLATE_SCRIPTS / "pre_push.py")
+    import gate_invoke
+
+    gates = f'printf "gates%s\\n" "${{*:+ $*}}" >> {shlex.quote(str(tmp_path / "probe"))}'
+    monkeypatch.setattr(gate_invoke, "gate_runner_argv", lambda _: ["sh", "-c", gates, "gate-runner"])
+    line = mod.merge_route.RefLine(head, head, "refs/heads/main", passenger.base)
+    return root, passenger, mod, line, ordinary
+
+
+@pytest.mark.parametrize("frontend_push", [False, True], ids=["source", "inert"], indirect=True)
+def test_frontend_push_runs_fresh_with_existing_ordinary_proof(frontend_push, tmp_path, monkeypatch):
+    """AC-10 / L-F1–L-F2: an exact integration update always gets fresh lane checks."""
+    root, _, mod, line, ordinary = frontend_push
+    assert lane().verdict(root, line.remote_sha, line.local_sha).ok
+    env = _env(tmp_path, {"PROCESS_MERGE_ROUTE": "train"})
+
+    # Seed real ordinary proof for this same tree and push identity.
+    evidence = mod.certificate.merge_evidence(root, ordinary, None)
+    tree = mod.certificate.evidence_tree(root)
+    ok, problem = mod.certificate.write(root, "merge", evidence, before_tree=tree, writer="test")
+    assert ok, problem
+    config = mod.testing_config.load(root)
+    fingerprint = mod.certificate.evidence_hash(json.dumps(config, sort_keys=True))
+    stamps = root / ".git" / mod.STAMP
+    stamps.write_text("".join(f"sha {line.local_sha} merge {scope} {fingerprint}\n"
+                              f"tree {tree} merge {scope} {fingerprint}\n"
+                              for scope in ("code", "process-only")))
+
+    def proof_snapshot():
+        return {p: (p.read_bytes(), p.stat().st_mtime_ns)
+                for p in (stamps, *(root / ".git" / mod.certificate.STORE).rglob("*")) if p.is_file()}
+
+    before = proof_snapshot()
+
+    def no_proof(*args, **kwargs):
+        pytest.fail("a routed frontend push touched ordinary push proof")
+
+    monkeypatch.setattr(mod, "_stamps", no_proof)
+    monkeypatch.setattr(mod, "_write_stamps", no_proof)
+    monkeypatch.setattr(mod.certificate, "find", no_proof)
+    monkeypatch.setattr(mod.certificate, "write", no_proof)
+    assert mod.run(root, [line], _env(tmp_path)) == 1  # missing merge route
+    assert _probe(tmp_path) == []
+    for _ in range(2):
+        assert mod.run(root, [line], dict(env)) == 0
+        assert _probe(tmp_path) == [f"gates --frontend-lane {line.remote_sha} {line.local_sha}", "frontend"]
+        assert proof_snapshot() == before
+
+
+def test_frontend_push_discards_inherited_suite_narrowing(frontend_push, tmp_path, monkeypatch):
+    """AC-10 / L-F2: a fresh suite does not inherit a prior run's selection or heal."""
+    root, _, mod, line, _ = frontend_push
+    prior = {"PROCESS_TEST_SELECT": "prior-selection", "PROCESS_HEAL_NARROW": "1",
+             "PROCESS_SUITE_ABORT": str(tmp_path / "prior-abort")}
+    for key, value in prior.items():
+        monkeypatch.setenv(key, value)
+    env = _env(tmp_path, {"PROCESS_MERGE_ROUTE": "train", **prior})
+    assert mod.run(root, [line], env) == 0
+    assert _probe(tmp_path)[-1] == "frontend"
+
+
+def test_frontend_push_uses_the_caller_suite_environment(frontend_push, tmp_path, monkeypatch):
+    """AC-10 / L-F2: the fresh suite receives the environment supplied by the caller."""
+    root, _, mod, line, _ = frontend_push
+    ambient = tmp_path / "ambient-suite"
+    caller = tmp_path / "caller-suite"
+    monkeypatch.setenv("FRONTEND_PROBE", str(ambient))
+    env = _env(tmp_path, {"PROCESS_MERGE_ROUTE": "train", "FRONTEND_PROBE": str(caller)})
+    assert mod.run(root, [line], env) == 0
+    assert caller.exists() and caller.read_text() == "frontend\n"
+    assert not ambient.exists()
+
+
+@pytest.mark.parametrize("fall_through", ["active-passenger", "wrong-old", "new-ref", "symbolic-sha",
+                                          "second-branch", "tag", "branch", "owner-skip"])
+def test_frontend_push_falls_through_to_the_ordinary_decision(frontend_push, tmp_path, fall_through):
+    """AC-10 / L-F1: the frontend route is restricted to one exact existing integration update."""
+    root, passenger, mod, line, _ = frontend_push
+    env = _env(tmp_path, {"PROCESS_MERGE_ROUTE": "train"})
+    lines = [line]
+    expected = ["gates", "ordinary"]
+    if fall_through == "active-passenger":
+        git(root, "checkout", passenger.slug)
+        active = git_out(root, "rev-parse", "HEAD")
+        assert lane().verdict(root, line.remote_sha, active).ok
+        lines = [line._replace(local_ref=active, local_sha=active)]
+    if fall_through == "wrong-old":
+        lines = [line._replace(remote_sha=passenger.accepted)]
+    if fall_through == "new-ref":
+        lines = [line._replace(remote_sha="0" * len(line.local_sha))]
+    if fall_through == "symbolic-sha":
+        lines = [line._replace(local_sha="HEAD", remote_sha="main")]
+        assert mod.run(root, lines, env) == 1
+        assert _probe(tmp_path) == []
+        return
+    if fall_through in ("second-branch", "tag"):
+        extra = "refs/heads/copy" if fall_through == "second-branch" else "refs/tags/copy"
+        lines.append(line._replace(remote_ref=extra, remote_sha="0" * len(line.local_sha)))
+    if fall_through == "branch":
+        lines = [line._replace(remote_ref="refs/heads/copy")]
+        expected = ["gates"]
+    if fall_through == "owner-skip":
+        env.update(PROCESS_SKIP="tests", PROCESS_SKIP_REASON="owner: gate host down")
+        expected = ["gates"]
+    assert mod.run(root, lines, env) == 0
+    assert _probe(tmp_path) == expected
+
+
+@pytest.mark.parametrize("problem", ["noop", "dirty-before", "dirty-after-gates", "dirty-after-suite", "gate-red"])
+def test_frontend_push_refuses_unjudged_checkouts(frontend_push, tmp_path, monkeypatch, capsys, problem):
+    """AC-10 / L-F2: a gate refusal, no-op or changed checkout cannot publish."""
+    root, _, mod, line, _ = frontend_push
+    if problem == "noop":
+        monkeypatch.setenv("MAKEFLAGS", "n")
+    if problem == "dirty-before":
+        (root / "unexpected").touch()
+    real_run = mod.run_isolated
+
+    def run(argv, **kwargs):
+        if argv[0] == "sh" and argv[-1] == line.local_sha:
+            if problem == "gate-red":
+                return subprocess.CompletedProcess(argv, 1)
+            if problem == "dirty-after-gates":
+                (root / "unexpected").touch()
+        elif problem == "dirty-after-suite" and argv[0] == "sh" and "echo frontend" in argv[2]:
+            (root / "unexpected").touch()
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(mod, "run_isolated", run)
+    env = _env(tmp_path, {"PROCESS_MERGE_ROUTE": "train"})
+    assert mod.run(root, [line], env) == 1
+    assert "ordinary" not in _probe(tmp_path)
+    assert not (root / ".git" / mod.STAMP).exists()
+    if problem != "gate-red":
+        assert "frontend lane" in capsys.readouterr().err
 
 
 def test_a_branch_push_runs_gates_and_the_selected_tests_and_a_repeat_runs_nothing(project, tmp_path):

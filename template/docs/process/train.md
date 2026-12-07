@@ -394,6 +394,49 @@ branch whose archive git cannot read is read in full and refused as
 unreadable. `PROCESS_TRAIN_PLAN_PROFILE=1` prints the seconds of each
 planning section as one JSON line on stderr.
 
+## Frontend lane
+
+Run `uv run --script scripts/process/train.py run --frontend-lane` from the
+integration checkout. The train takes the oldest eligible passenger on the
+current integration base and departs with one passenger. It rechecks the
+committed owner acceptance and fast review on the staged merge after archiving
+the active stub, then runs the committed frontend suite fresh and runs the
+process gates. A refusal names the failed condition.
+
+Run `uv run --script scripts/process/train.py run --frontend-lane --push` to publish.
+Install the project's pre-push hook first. It must call the dev-process push
+frame. The train pushes the exact judged SHA from staging, then fast-forwards
+the local integration branch to that SHA after the push succeeds. If the hook
+or remote refuses the push, the local integration branch and work branch stay
+where they were. Omit `--push` for a local landing.
+
+The merge guard and process gates still run on the push. For a single existing
+integration ref with a green verdict on the advertised `old..new`, the hook
+runs the configured frontend suite fresh, including for inert frontend assets.
+The blocking built-in UI gate can yield its shared primitive and token planning
+rule during both lane gate runs. The raw sink, color and catalog checks still
+apply. Both runs avoid reusable test certificates and push and gate stamps.
+Updates outside the lane follow the ordinary push checks.
+
+The train accepts the project suite from base policy and refuses `--suite`,
+`--suite-differs-ok`, `--min-candidates`, `--preboard`, `--retry` and `--deploy`
+in this mode.
+
+### Project deployment and timing
+
+Configure a project-owned frontend-only deploy command, for example
+`make deploy-frontend`. The project calls it after a successful integration
+push to deploy and verify the frontend artifact for that published SHA.
+
+Start the release benchmark timer when the owner accepts the kept head of a
+representative change, such as a font-weight edit. Attest the review and run
+`uv run --script scripts/process/train.py run --frontend-lane --push`. Stop the timer when
+the integration push succeeds and verify that the remote integration ref names
+the judged SHA. Record capture, staging suite, gate runs, push suite, local
+fast-forward and deployment timings separately. The D8 acceptance test records
+`acceptance_to_integration_push_seconds` in pytest's JUnit XML using a temporary
+Git remote.
+
 ## The run
 
 1. A staging branch `train/<stamp>` from the integration branch, in its own

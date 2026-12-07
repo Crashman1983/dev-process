@@ -9,6 +9,45 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.125.0 — Live-Ausprobieren, eine Frontend-Lane und gezielte Push-Tests auf der Remote-Lane · 2026-12-07
+
+**Warum.**
+- **Live-Ausprobieren und Frontend-Lane (#528).** Eine kleine Änderung an Schrift oder Layout konnte bis zur Integration Stunden dauern, obwohl der Owner sie in Sekunden beurteilen konnte und das Backend unverändert blieb.
+- **Gezielte Push-Tests auf der Remote-Lane (#512).** Unter hoher lokaler Last konnten die gezielten Tests beim Push eines Arbeitsbranches wiederholt in eine Zeitüberschreitung laufen, obwohl ein entfernter Testrechner zur Verfügung stand.
+
+**Was sich ändert.**
+
+*Live-Ausprobieren (#528)*
+
+- [optional] **Frontend-Änderungen in der laufenden Vorschau ausprobieren.** Ein Kurzplan mit Tier 1 hält den Auftrag fest. Mit einem Git-Stash lässt sich zwischen Vorher und Jetzt wechseln. Gibt der Owner die Änderung frei, werden Frontend-Änderung und Bildbelege zusammen eingecheckt. Anschließend wird die Live-Abnahme im Kurzplan festgehalten.
+- [recommended] **Den eingecheckten Eintrag mit `live.py accept --check --show-frontend-lane` prüfen.** Die zusätzliche Zeile meldet, ob Pfade und Konfiguration zur Lane passen. Andernfalls gilt der reguläre Weg mit der für die Änderung nötigen Risikostufe, etwa Tier 2 bei gemeinsam genutzten Design-Tokens.
+
+*Frontend-Lane (#528)*
+
+- [optional] **`frontend_lane` für reine Frontend-Änderungen einschalten.** Produktänderungen bleiben in den deklarierten Frontend-Pfaden. API-Vertrag, Abhängigkeiten sowie deren Manifeste und Sperrdateien bleiben unverändert. Pfade für Authentifizierung, Berechtigungsprüfungen und die direkte Ausgabe von Roh-HTML sind auszuschließen.
+- [required] **Die Live-Abnahme des Owners (`LIVE-ACCEPT`) und ein bestandenes schnelles Gemini-Code-Review festhalten.** Der Tier-1-Kurzplan bleibt aktiv und die ursprüngliche Commit-Kette erhalten. Die Lane prüft die deklarierten Vorher- und Nachher-Bilder, verweigert die Aufnahme bei verschobener Basis und archiviert den Kurzplan im Staging-Merge.
+- [recommended] **`train.py run --frontend-lane` nimmt einen geeigneten Branch mit.** Der Zug führt Build, Typprüfungen und Frontend-Tests aus. Mit `--push` veröffentlicht er über den installierten Push-Hook. Für die exakt geprüfte Aktualisierung des Integrationsbranches führt der Hook die Gates aus und startet die Frontend-Suite erneut, ohne Prüfvermerke oder Zertifikate zu lesen oder zu schreiben. Die Bereitstellung bleibt Aufgabe des Projekts.
+
+*Gezielte Push-Tests auf der Remote-Lane (#512)*
+
+- [optional] **Mit `"scoped_lane": "full"` laufen gezielte Tests beim Push eines Arbeitsbranches in der entfernten `full`-Warteschlange.** Der Push-Hook übergibt den ausgewählten Befehl und den gepushten Commit mit `--expect-head` an `lane.py run`. Dieser Testlauf umgeht Prüfvermerke und Zertifikate.
+- [recommended] **Bei Exitcode 75 dem Hinweis des Push-Hooks folgen.** Mit `lane.py status` und `lane.py doctor --lane full` den Zustand prüfen und den Push wiederholen oder mit `PROCESS_LANE_HERE=1` die regulären Prüfungen lokal ausführen.
+
+**Wirkung.** Der Owner kann eine kleine Frontend-Änderung in der Vorschau vergleichen und freigeben. Geeignete Änderungen lassen sich nach den Frontend-Prüfungen integrieren und pushen. Projekte mit einer unterstützten Remote-Warteschlange können gezielte Push-Tests auf den Testrechner verlagern.
+
+**Geänderte Abschnitte.**
+- `docs/process/modules/live-preview.md` (Try-out round), `scripts/process/live.py`
+- `docs/process/train.md` (Frontend lane), `docs/process/testing.md`, `scripts/process/frontend_lane.py`, `train.py`, `testing_config.py`
+- `docs/process/testing.md` (Scoped branch pushes on remote `full`), `scripts/process/pre_push.py`, `lane.py`
+
+**Update.** `template_update.py` wie gewohnt. Neue Projektkonfiguration in einem eigenen Commit einchecken, sobald die aktualisierten Skripte auf dem Integrationsbranch und in allen Zug- und Prüf-Checkouts vorliegen, die sie lesen.
+
+**Migration.**
+- [required] **Bei Nutzung der Frontend-Lane** `ui_live_acceptance: true` und die `frontend_lane`-Konfiguration in `docs/process/testing.local.json` einchecken. Pfadgrenzen, Ansichts-IDs und den Befehl für die Suite festlegen. Vor dem ersten Lauf mit `--push` den Push-Hook des Projekts installieren.
+- [required] **Bei Nutzung der gezielten Remote-Tests** dieselbe unterstützte Remote-Warteschlange `full` wie für den Zug einrichten und mit `lane.py doctor --lane full` prüfen. Die Aktivierung und spätere Änderungen an der Konfiguration mit `PROCESS_LANE_HERE=1` pushen und integrieren, bevor Arbeitsbranches die Remote-Lane nutzen.
+
+Details: [Plan](docs/analysis/2026-12-06-v2.125.md) mit den Teilen [Live-Ausprobieren](docs/analysis/2026-12-06-v2.125-tryout.md), [Frontend-Lane](docs/analysis/2026-12-06-v2.125-lane.md) und [gezielte Remote-Tests](docs/analysis/2026-12-06-v2.125-remote.md).
+
 ## v2.124.0 — Ein gemeinsames Melderegister für den Merge-Zug, Live-Abnahme über Integrationsmerges hinweg und überwachte Live-Vorschauen · 2026-12-06
 
 **Warum.**

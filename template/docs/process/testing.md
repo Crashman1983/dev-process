@@ -292,6 +292,25 @@ code. A project supplies data; the template owns the sequence:
   `LIVE-ACCEPT` to cover Tier 2+ usability when it is `true` at the work's
   fork point. A UI path or judged after image changed since acceptance
   requires fresh acceptance or the reviewer's judging block.
+  An optional `frontend_lane` selects the fast frontend route, with
+  `ui_live_acceptance: true` committed at the base. Set `paths` to frontend
+  globs with literal first segments, `contract` to API-contract globs and
+  `excluded` to all other out-of-bound inputs, including authentication,
+  permissions, raw sinks, test and build inputs. Set optional `dependencies`
+  for project-specific dependency inputs. The lists take relative globs.
+  Use the exclusions for inputs under the reserved record homes as well.
+  Set `suite` to the build, type-check and frontend-test shell command and
+  `screens` to the unique IDs for the project harness's D8 before/after
+  captures. The project keeps the harness and suite inputs outside the granted
+  boundary. From an integration checkout, inspect the committed policy with
+  `uv run --script scripts/process/frontend_lane.py config --base HEAD`.
+  The [frontend train](train.md#frontend-lane) runs the suite fresh on the
+  staged merge. With `--push`, the hook independently judges the exact
+  advertised `old..new` for a single existing integration ref. On a green
+  verdict, it runs the process gates with those pins and the frontend suite
+  fresh, even for inert changes. The lane runs bypass reusable push and gate
+  stamps and test certificates. The separate nightly full suite covers the
+  wider tree.
   No file: the gates run, no tests.
   A malformed file refuses the push — a typo in a map must not skip tests.
 - **`scripts/process/test_select.py plan|run|check`** — the one selection
@@ -302,7 +321,9 @@ code. A project supplies data; the template owns the sequence:
 - **`scripts/process/pre_push.py`** — the one sequence of every push: the
   merge guard; branch updates only (tags and deletions end there); the
   pushed commit is this checkout's HEAD; class `merge` when a branch update
-  lands on an integration branch, scope `process-only` when it changes
+  lands on an integration branch. A green frontend-lane push follows the
+  fresh gate and suite route above. The ordinary route uses scope
+  `process-only` when it changes
   nothing but bookkeeping and inert paths (`quiet.py`, "Inert changes"); the
   stamp; the process gates; the
   tests; a stamp. Every installed guard reaches it (`merge_route.py
@@ -377,6 +398,42 @@ code. A project supplies data; the template owns the sequence:
   `true`, or `yes` to run a remote lane here (keyed as local). Other
   non-empty values, including `0`, make `lane.py run` exit 2. Unset the
   variable to use the configured routing.
+
+  **Scoped branch pushes on remote `full`.** Set `"scoped_lane": "full"`
+  in `testing.local.json` for one static stack at the repository root.
+  Leave `select` and `test_workers` unset. Use direct test commands for
+  the runner and full fallback, without an inner lane or evidence wrapper.
+  The pushed tree must be free of gitlinks. Use an absolute `lane_dir`, a
+  local `scoped` lane with the push's `wait`, and a remote `full` with
+  `run_timeout`, one slot, no resources, and empty `env` and `host_env`.
+  The train and push must use the same local `lane_dir` and remote host and
+  root. The push spends its `scoped.wait` across the local and host `full`
+  queues. Zero tries each lock once.
+
+  The push must fork from the fetched `origin/main` tip and carry the
+  same test configuration. The hook selects one command from the pushed
+  tree and the remote wrapper runs it from that checkout. Empty,
+  bookkeeping-only and empty-selection ranges stop after the gates.
+  Routed pushes bypass push stamps and certificates. They verify the
+  remote report without installing artifacts, test records or a
+  fingerprint cache.
+
+  The run cutoff is the earliest of the stack timeout, the lane's own
+  run timeout, and the inherited suite deadline minus the 120-second run
+  reserve. Report fetch and cleanup have their own limits, capped at the
+  effective suite deadline minus 15 seconds. Guards, startup and
+  teardown also take time. Exit 75 means the remote run did not deliver an
+  acceptable result. Check `lane.py status` and `lane.py doctor --lane full`,
+  then retry or explicitly use `PROCESS_LANE_HERE=1` for ordinary local
+  scoped checks.
+
+  Provision the shared queue, check it with `lane.py doctor --lane full`,
+  and run a representative planned test command there from a clean clone.
+  Push the opt-in or any policy change with `PROCESS_LANE_HERE=1` and
+  integrate it first. For a queue change, suspend routed pushes, drain
+  the old queue and settle its cleanup debt. Refresh the train and push
+  checkouts before resuming on the new queue. Remove the opt-in before
+  switching to an unsupported profile.
 - **Every test run on a remote lane.** In project recipes for full targets,
   E2E targets or single tests, use
   `lane.py run --lane <remote> [--out out/<x>] [--timeout S] -- <cmd>`.

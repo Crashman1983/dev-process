@@ -223,3 +223,50 @@ def test_no_remote_lane_profile_or_suffix_change(tmp_path, monkeypatch):
     parsed = tc.load(tmp_path)["lanes"]
     assert not any(k in spec for spec in parsed.values() for k in ("host_env", "runner", "host_paths",
                                                                     "run_timeout", "scratch"))
+
+
+def _scoped_profile():
+    return {
+        "scoped_lane": "full",
+        "lane_dir": "/tmp/shared-lanes",
+        "lanes": {"scoped": {"wait": 0}, "full": {"host": "testlane", "remote_root": "/srv/lane",
+                                                  "run_timeout": 60, "slots": 1}},
+        "stacks": {"app": {"paths": ["app/"], "runner": ["run", "{paths}"], "unmapped": "skip"}},
+    }
+
+
+def test_scoped_lane_is_opt_in():
+    tc = _tc()
+    data = _scoped_profile()
+    cfg = tc.parse(data)
+    assert cfg.pop("scoped_lane") == "full"
+    assert cfg["lanes"]["scoped"]["wait"] == 0.0
+    data.pop("scoped_lane")
+    assert cfg == tc.parse(data)
+
+
+@pytest.mark.parametrize(("setting", "change"), [
+    ("scoped_lane", lambda d: d.update(scoped_lane=None)),
+    ("lane_dir", lambda d: d.update(lane_dir="relative")),
+    ("lanes.full", lambda d: d["lanes"].update(full={})),
+    ("run_timeout", lambda d: d["lanes"]["full"].pop("run_timeout")),
+    ("slots", lambda d: d["lanes"]["full"].update(slots=2)),
+    ("resources", lambda d: d["lanes"]["full"].update(resources=["one"])),
+    ("env", lambda d: d["lanes"]["full"].update(env=["PROJECT_ENV"])),
+    ("host_env", lambda d: d["lanes"]["full"].update(host_env={"PROJECT_ENV": "x"})),
+    ("lanes.scoped", lambda d: d["lanes"].pop("scoped")),
+    ("lanes.scoped", lambda d: d["lanes"].update(scoped=dict(d["lanes"]["full"]))),
+    ("stacks", lambda d: d["stacks"].update(second=d["stacks"]["app"])),
+    ("stacks", lambda d: d["stacks"].clear()),
+    ("cwd", lambda d: d["stacks"]["app"].update(cwd="app")),
+    ("select", lambda d: d["stacks"]["app"].update(select=["select"])),
+    ("test_workers", lambda d: d.update(test_workers=2)),
+])
+def test_scoped_lane_names_unsupported_settings(setting, change):
+    tc = _tc()
+    data = _scoped_profile()
+    change(data)
+    with pytest.raises(tc.ConfigError) as error:
+        tc.parse(data)
+    assert setting in str(error.value)
+    assert "remove" in str(error.value) and "scoped_lane" in str(error.value)
