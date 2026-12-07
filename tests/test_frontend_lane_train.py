@@ -311,11 +311,12 @@ def test_lane_push_keeps_refs_until_the_guarded_sha_is_published(render, tmp_pat
 
 
 def test_lane_push_does_not_fast_forward_a_different_local_branch(render, tmp_path, monkeypatch, capsys):
-    """AC-10: changing the integration checkout during the push leaves local refs alone."""
+    """AC-10: a changed checkout leaves local work intact and cleans published staging."""
     root, marker, _ = project(render, tmp_path, remote=True, hooks=True)
     installed = run_py(root / "scripts/process/install_hooks.py", cwd=root)
     assert installed.returncode == 0, installed.stderr
     p = board(root)
+    tip = git_out(root, "rev-parse", p.slug)
     train = load_script(TEMPLATE_SCRIPTS / "train.py")
     real_git = train._git
 
@@ -332,8 +333,10 @@ def test_lane_push_does_not_fast_forward_a_different_local_branch(render, tmp_pa
     assert head == pushed and head != p.base
     assert git_out(tmp_path / "origin", "rev-parse", "main") == head
     assert git_out(root, "rev-parse", "main") == git_out(root, "rev-parse", "HEAD") == p.base
-    assert git_out(root, "rev-parse", p.slug)
+    assert git_out(root, "rev-parse", p.slug) == tip
     assert "pushed" in capsys.readouterr().err
+    assert not train._train_worktree(root).exists()
+    assert git_out(root, "for-each-ref", "--format=%(refname)", "refs/heads/train") == ""
 
 
 def test_lane_preflight_uses_the_pinned_base(render, tmp_path):

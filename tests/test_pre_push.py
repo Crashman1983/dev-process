@@ -100,8 +100,10 @@ def _remote(bare: Path, ref: str) -> str:
 @pytest.fixture
 def frontend_push(tmp_path, monkeypatch, request):
     root = tmp_path / "frontend-project"
-    frontend = ('test -z "$PROCESS_TEST_SELECT$PROCESS_HEAL_NARROW$PROCESS_SUITE_ABORT" && '
-                f"echo frontend >> {shlex.quote(str(tmp_path / 'probe'))}")
+    probe = shlex.quote(str(tmp_path / "probe"))
+    frontend = (f'probe={probe}; '
+                'test -z "$PROCESS_TEST_SELECT$PROCESS_HEAL_NARROW$PROCESS_SUITE_ABORT" && '
+                'echo frontend >> "${FRONTEND_PROBE:-$probe}"')
     ordinary = f"echo ordinary >> {shlex.quote(str(tmp_path / 'probe'))}"
     init_lane(root, POLICY | {"frontend_lane": POLICY["frontend_lane"] | {"suite": frontend},
                              "areas": POLICY["areas"] | {"inert": ["frontend/**/*.png"]},
@@ -179,14 +181,31 @@ def test_frontend_push_discards_inherited_suite_narrowing(frontend_push, tmp_pat
     assert _probe(tmp_path)[-1] == "frontend"
 
 
-@pytest.mark.parametrize("fall_through", ["wrong-old", "new-ref", "symbolic-sha", "second-branch", "tag",
-                                          "branch", "owner-skip"])
+def test_frontend_push_uses_the_caller_suite_environment(frontend_push, tmp_path, monkeypatch):
+    """AC-10 / L-F2: the fresh suite receives the environment supplied by the caller."""
+    root, _, mod, line, _ = frontend_push
+    ambient = tmp_path / "ambient-suite"
+    caller = tmp_path / "caller-suite"
+    monkeypatch.setenv("FRONTEND_PROBE", str(ambient))
+    env = _env(tmp_path, {"PROCESS_MERGE_ROUTE": "train", "FRONTEND_PROBE": str(caller)})
+    assert mod.run(root, [line], env) == 0
+    assert caller.exists() and caller.read_text() == "frontend\n"
+    assert not ambient.exists()
+
+
+@pytest.mark.parametrize("fall_through", ["active-passenger", "wrong-old", "new-ref", "symbolic-sha",
+                                          "second-branch", "tag", "branch", "owner-skip"])
 def test_frontend_push_falls_through_to_the_ordinary_decision(frontend_push, tmp_path, fall_through):
     """AC-10 / L-F1: the frontend route is restricted to one exact existing integration update."""
     root, passenger, mod, line, _ = frontend_push
     env = _env(tmp_path, {"PROCESS_MERGE_ROUTE": "train"})
     lines = [line]
     expected = ["gates", "ordinary"]
+    if fall_through == "active-passenger":
+        git(root, "checkout", passenger.slug)
+        active = git_out(root, "rev-parse", "HEAD")
+        assert lane().verdict(root, line.remote_sha, active).ok
+        lines = [line._replace(local_ref=active, local_sha=active)]
     if fall_through == "wrong-old":
         lines = [line._replace(remote_sha=passenger.accepted)]
     if fall_through == "new-ref":

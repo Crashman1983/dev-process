@@ -200,7 +200,7 @@ def _run_frontend_lane(root: Path, env: dict[str, str], line: merge_route.RefLin
     if problem := certificate.noop_problem() or _frontend_checkout_problem(root, line.local_sha):
         _say(f"frontend lane: {problem} before the suite — refused")
         return 1
-    suite_env = flakes.clean_env(os.environ)
+    suite_env = flakes.clean_env(env)
     suite_env.pop(flakes.SUITE_ABORT_ENV, None)
     _say(f"frontend lane {line.remote_sha[:10]}..{line.local_sha[:10]}: $ {suite}")
     try:
@@ -367,12 +367,16 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
         line = updates[0]
         if line.remote_sha.strip("0") and all(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha)
                                              for sha in (line.remote_sha, line.local_sha)):
-            from frontend_lane import verdict  # noqa: PLC0415
+            # The boarding verdict also accepts an active passenger. Publication
+            # requires the staging merge with the advertised old tip as first parent.
+            parents = _git_out(root, "rev-list", "--parents", "-n", "1", line.local_sha).split()
+            if len(parents) == 3 and parents[:2] == [line.local_sha, line.remote_sha]:
+                from frontend_lane import verdict  # noqa: PLC0415
 
-            lane_result = verdict(root, line.remote_sha, line.local_sha)
-            if lane_result.ok and lane_result.suite:
-                # This route must precede quiet classification and every ordinary proof lookup.
-                return _run_frontend_lane(root, env, line, lane_result.suite, ran)
+                lane_result = verdict(root, line.remote_sha, line.local_sha)
+                if lane_result.ok and lane_result.suite:
+                    # Check before quiet classification and ordinary proof lookup.
+                    return _run_frontend_lane(root, env, line, lane_result.suite, ran)
     try:
         cfg = testing_config.load(root)
     except testing_config.ConfigError as exc:
@@ -484,8 +488,8 @@ def run(root: Path, lines: list, env: dict[str, str]) -> int:
     rc = 1
     try:
         # git hands the hook GIT_DIR, GIT_INDEX_FILE, …: a gate or test that
-        # builds its own repo would write into this one. The runners inherit
-        # this process's environment, the gates get `env`.
+        # builds its own repo would write into this one. Ordinary suites inherit
+        # this process's environment. Gates and the frontend suite use `env`.
         drop_local_env(env, os.environ)
         rc = _run(root, lines, env, ran)
         return rc

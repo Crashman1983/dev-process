@@ -5657,6 +5657,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             _end_round(measure, "local-checkout-changed-after-push")
             print(f"train: pushed {judged_lane_sha} to origin/{local}; the local integration checkout "
                   "changed during the push, so no local fast-forward was attempted", file=sys.stderr)
+            _cleanup(root, stamp)
             return 1
     _git(root, "merge", "--ff-only", judged_lane_sha if frontend_lane else branch, check=True)
     if outcome is not None:
