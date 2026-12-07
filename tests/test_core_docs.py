@@ -97,6 +97,7 @@ def test_canonical_process_docs_own_their_contracts(render_ro):
     for token in ("## Enforcement", "check_review.py", "REVIEW", "single-family",
                   "review-waived", "attested", "What blocks", "80", "closed list", "round-cap"):
         assert token in vi, token
+    assert "directly named in a configured suite command, including an explicit test file" in vi
 
     chk = _read(out, "docs/process/review-checklist.md")
     for token in ("## Security", "redirect", "sink", "## Performance", "N+1",

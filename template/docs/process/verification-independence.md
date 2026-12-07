@@ -208,9 +208,11 @@ bookkeeping paths use the prior attestation's commit as the baseline. A
 further edit after a delta pass requires a new full-range review.
 Gate code, runners, CI or test configuration, including `.copier-answers.yml`
 and `docs/process/testing.local.json`, plus binaries and gitlinks, require a
-full round. Suite commands whose paths cannot be determined from literal
-arguments also require a full round. A branch with gate-code changes requires a full round even when
-its fix touches only product files. The same reviewer writes one substantive
+full round. A changed path directly named in a configured suite command,
+including an explicit test file, also requires a full round. Use a full
+round for inline interpreter code or when the runner paths cannot be read
+from the command. A branch with gate-code changes requires a full round
+even when its fix touches only product files. The same reviewer writes one substantive
 pass report with visible `work: <id>`, `review: pass` (or `verdict: pass`)
 and `artifact: base=<P> head=<H>` headers. Certify the merge suite at H with
 `test_select.py run --class merge --certify`, then pass the report to
