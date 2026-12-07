@@ -3844,6 +3844,10 @@ def test_light_report_ineligibility_preserves_complete_trace(repo, case):
 @pytest.mark.parametrize("fields", [
     {"verdict": "verdict: block"}, {"work": "other"}, {"hidden": True},
     {"header": " bad-token"}, {"header": "\nphase: plan"},
+    {"verdict": "review: **pass** extra"},
+    {"verdict": "review: pass, actually block"},
+    {"verdict": "review: PASS extra"},
+    {"verdict": "review: BLOCK\nverdict: pass"},
 ])
 def test_explicit_report_conflict_cannot_fallback_to_a_complete_trace(repo, fields):
     """AC-11: a complete trace cannot override conflicting binding metadata."""
@@ -4439,6 +4443,20 @@ def test_delta_path_guard_resolves_configured_commands(repo, ev_mod, field, path
         assert problem == "cannot read the configured test runners"
     else:
         assert problem == f"the fix changes gate, runner or test configuration at {path}"
+
+
+def test_delta_path_guard_resolves_runner_under_unnormalized_root(repo, ev_mod):
+    """AC-14–16: the configured runner is guarded when the root contains `..`."""
+    ev, _ = ev_mod
+    path = "tools/check-widget.sh"
+    _merge_config(repo, {"merge_suite": f"sh {path}"})
+    _, passed = _range(repo)
+    _fix(repo, path, "# updated runner\n")
+    _, head = _range(repo)
+
+    problem = ev._delta_paths_problem(repo / ".." / repo.name, passed, head)
+
+    assert problem == f"the fix changes gate, runner or test configuration at {path}"
 
 
 @pytest.mark.parametrize(("suite", "path"), [

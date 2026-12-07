@@ -903,7 +903,7 @@ def report_header(text: str, *, strict: bool = False) -> dict[str, list[str]]:
                 # Strict binding counts even an empty or malformed duplicate.
                 if key != "review" and len(words) != 1:
                     words = []
-                if key == "review" and len(words) != 1 and words and words[0] in ("pass", "block"):
+                if key == "review" and len(words) > 1 and ref_token(words[0]).lower() in ("pass", "block"):
                     words = []
                 out.setdefault(key, []).append(DATE_PREFIX.sub("", ref_token(words[0])) if words else "")
             elif words:

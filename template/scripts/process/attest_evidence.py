@@ -2217,7 +2217,7 @@ def _light_binding(root: Path, rel: str, raw: bytes, text: str, plan_rel: str, p
     review = header.get("review", [])
     verdict = header.get("verdict", [v for v in review if v in ("pass", "block")])
     if (len(work) > 1 or work == [""] or ("verdict" in header and verdict != ["pass"])
-            or len(review) > 1 or any(v in ("", "block") for v in review)
+            or len(review) > 1 or any(v.lower() in ("", "block") for v in review)
             or header.get("phase", []) not in ([], ["code"])):
         return False, "expected one visible work and pass verdict for a code review"
     artifact = artifact_fields(text, strict=True)
@@ -2319,6 +2319,7 @@ def _runner_arguments(root: Path, head: str) -> set[str] | None:
             if parsed is None:
                 return None
             commands.append(parsed)
+    norm_root = Path(os.path.normpath(root))
     paths = set()
     inline_flags = dict.fromkeys(("sh", "bash", "dash", "ash", "ksh", "zsh", "fish"),
                                  r"-[a-zA-Z]*c[a-zA-Z]*|--command(?:=.*)?")
@@ -2341,13 +2342,13 @@ def _runner_arguments(root: Path, head: str) -> set[str] | None:
                     return None
                 modules.extend(resolved)
         arguments = [*words, *(value for word in words if (value := word.partition("=")[2]))]
-        directory = root / cwd
+        directory = norm_root / cwd
         candidates = [directory, *(directory / word for word in arguments)]
         candidates.extend(parent / module for parent in (directory, directory / "src") for module in modules)
         for candidate in candidates:
             path = Path(os.path.normpath(candidate))
-            if path.is_relative_to(root):
-                paths.add(path.relative_to(root).as_posix())
+            if path.is_relative_to(norm_root):
+                paths.add(path.relative_to(norm_root).as_posix())
     return paths
 
 
