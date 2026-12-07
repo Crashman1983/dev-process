@@ -226,12 +226,11 @@ def _frontend_lane_advice(root: Path, fork: str, reviewed: str) -> str:
             return unknown
         if eligible:
             return unknown if reasons else "eligible"
-        if not reasons or not all(
-            isinstance(reason, str) and reason.strip() and reason.splitlines() == [reason]
-            for reason in reasons
-        ):
+        if not reasons or not all(isinstance(reason, str) and reason.strip() for reason in reasons):
             return unknown
-        return "not eligible — " + "; ".join(reasons)
+        single_line = (" ".join(line.strip() for line in reason.splitlines() if line.strip())
+                       for reason in reasons)
+        return "not eligible — " + "; ".join(single_line)
     except (Exception, SystemExit):
         return unknown
 

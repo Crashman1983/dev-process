@@ -1,13 +1,14 @@
 """V-a accepts only evidence bound to attest's plan and exact record commit."""
 import datetime as dt
 import json
+import shlex
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from _helpers import TEMPLATE_SCRIPTS, commit, git, git_out, load_script, run_py, write
+from _helpers import commit, git, git_out, load_script, run_py, write
 from test_attest_evidence import AC_LINE, PLAN, PY_T, _attest
 from test_ui_evidence import GEN, _commit, _enable_live, _manifest, _pair, _tier2, ue
 
@@ -16,11 +17,14 @@ WORDS = 'The owner said "ready" after checking the whole screen.'
 FILES = _pair("widget", rest="main-375-light")
 AFTER = next(path for path in FILES if "/after-" in path)
 STEM = Path(REL).stem
+ARCHIVE = f".process-work/plans/archive/{STEM}.md"
 TRY_REQUEST = (
     "Show the font at normal weight.\n\n~~~\n## Decisions\n"
     "tier: 3\nissue: #999\n- LIVE-ACCEPT quoted as part of the request"
 )
 TRY_STUB = f"# Try-out widget\n\ntier: 1\n\n## Anlass\n\n~~~~\n{TRY_REQUEST}\n~~~~\n\n## Decisions\n"
+TOKENS = "app/ui/tokens.css"
+TRY_FILES = {TOKENS: ":root { --font-weight: normal; }\n", **FILES}
 ADVISORY = "frontend lane (paths/config): "
 
 
@@ -93,6 +97,46 @@ def _try_keep(root, files, *, usable=True):
 def _try_check_args(line, ref):
     return ("accept", "--check", "--work", STEM, "--plan", REL,
             f"--expected-line={line}", "--commit", ref, "--show-frontend-lane")
+
+
+def _git_state(root):
+    return (
+        (root / ".git/index").read_bytes(),
+        git_out(root, "show-ref"),
+        git_out(root, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"),
+    )
+
+
+@pytest.fixture
+def tryout_lane(project, tmp_path):
+    git(project, "checkout", "-q", "main")
+    config = json.loads((project / ue.CONFIG).read_text())
+    runs = tmp_path / "frontend-suite-runs"
+    config["frontend_lane"] = {
+        "paths": ["app/ui/**"], "contract": ["app/ui/api/**"], "excluded": ["app/ui/auth.ts"],
+        "suite": f"git rev-parse HEAD >> {shlex.quote(str(runs))}", "screens": ["main-375-light"],
+    }
+    write(project, "docs/process/ui-hygiene.local.json", json.dumps({
+        "token_owners": [TOKENS], "require_plan_for_shared": True,
+    }))
+    base = commit(project, ue.CONFIG, json.dumps(config), "test: opt in to frontend lane")
+    git(project, "update-ref", "refs/remotes/origin/main", base)
+    git(project, "checkout", "-qb", "tryout", base)
+    _try_stub(project)
+    return base, runs
+
+
+def _try_attest(root, base, kept):
+    report = ".process-work/reviews/widget/fast-review-r1.md"
+    write(root, report, f"work: {STEM}\nphase: code\nround: 1\nreview: pass\n"
+          f"artifact: base={base} head={kept}\n\nReviewed.\n")
+    bundle = write(root.parent, "tryout-bundle.md", f"REVIEW_ARTIFACT base={base} head={kept}\n")
+    result = run_py(root / "scripts/process/attest.py", "--work", STEM, "--tier", "1",
+                    "--reviewer", "fresh", "--model", "gemini-neon",
+                    "--independence", "non-implementing,bundle", "--verdict", "pass",
+                    "--bundle", str(bundle), "--with", report, "--commit", ".", cwd=root)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    return git_out(root, "rev-parse", "HEAD")
 
 
 def test_tryout_fenced_request_is_inert(project):
@@ -194,20 +238,13 @@ def test_tryout_advisory_uses_historical_fork_and_commit(project, monkeypatch, c
     monkeypatch.setitem(sys.modules, "frontend_lane", SimpleNamespace(eligibility=unavailable))
     monkeypatch.chdir(project / "docs")
 
-    def git_state():
-        return (
-            (project / ".git/index").read_bytes(),
-            git_out(project, "show-ref"),
-            git_out(project, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"),
-        )
-
-    before = git_state()
+    before = _git_state(project)
     assert live.main(list(_try_check_args(line, "keep-record"))) == 0
     assert calls == [(project.resolve(), base, record)]
     assert capsys.readouterr().out.splitlines() == [
         f"Live acceptance verified at {record}", ADVISORY + "unknown — normal route",
     ]
-    assert git_state() == before
+    assert _git_state(project) == before
 
 
 @pytest.mark.parametrize(("lane", "advice"), [
@@ -221,8 +258,10 @@ def test_tryout_advisory_uses_historical_fork_and_commit(project, monkeypatch, c
     pytest.param((True, [42]), None, id="not-string"),
     pytest.param([True, []], None, id="not-tuple"),
     pytest.param((False, [" "]), None, id="blank-reason"),
-    pytest.param((False, ["outside paths\nextra line"]), None, id="line-feed"),
-    pytest.param((False, ["excluded auth\r"]), None, id="carriage-return"),
+    pytest.param((False, ["outside paths\nextra line"]),
+                 "not eligible — outside paths extra line", id="line-feed"),
+    pytest.param((False, ["excluded auth\r\n  details\u2028more\r"]),
+                 "not eligible — excluded auth details more", id="line-separators"),
     pytest.param((True, ["excluded auth"]), None, id="contradictory-reasons"),
 ])
 def test_tryout_advisory_formats_lane_result(project, monkeypatch, capsys, lane, advice):
@@ -260,43 +299,94 @@ def test_tryout_advisory_leaves_no_cache_on_failed_import(project, tmp_path, mon
 
 
 @pytest.mark.parametrize("excluded", [False, True], ids=["shared-font-token", "declared-exclusion"])
-def test_tryout_advisory_reads_real_frontend_lane_policy(project, excluded):
-    """AC-3 integration coverage becomes active once F ships its reader."""
-    if not (TEMPLATE_SCRIPTS / "frontend_lane.py").is_file():
-        pytest.skip("requires the frontend lane implementation (F)")
-    assert (project / "scripts/process/frontend_lane.py").is_file()
-    git(project, "checkout", "-q", "main")
-    config = json.loads((project / ue.CONFIG).read_text())
+def test_tryout_advisory_reads_real_frontend_lane_policy(project, tryout_lane, excluded):
+    """AC-3: the pinned policy explains eligibility and the ordinary Tier 2 fallback."""
+    base, runs = tryout_lane
+    scripts = project / "scripts/process"
     excluded_path = "app/ui/auth.ts"
-    config["frontend_lane"] = {
-        "paths": ["app/ui/**"], "contract": ["app/ui/api/**"], "excluded": [excluded_path],
-        "suite": "true", "screens": ["main-375-light"],
-    }
-    base = commit(project, ue.CONFIG, json.dumps(config), "test: opt in to frontend lane")
-    git(project, "update-ref", "refs/remotes/origin/main", base)
-    git(project, "checkout", "-qb", "tryout", base)
-    _try_stub(project)
-    files = {"app/ui/tokens.css": ":root { --font-weight: normal; }\n", **FILES}
-    if excluded:
-        files[excluded_path] = "export const authView = true;\n"
+    files = TRY_FILES | {excluded_path: "export const authView = true;\n"} if excluded else TRY_FILES
     record, line = _try_keep(project, files)
-    result = run_py(project / "scripts/process/live.py", *_try_check_args(line, record), cwd=project)
-    assert result.returncode == 0, result.stderr
-    advisory = result.stdout.splitlines()[-1]
+    result = run_py(scripts / "live.py", *_try_check_args(line, record), cwd=project)
+    advice = f"not eligible — {excluded_path}: excluded by base policy" if excluded else "eligible"
+    expected = [f"Live acceptance verified at {record}", ADVISORY + advice]
+    assert result.returncode == 0 and result.stdout.splitlines() == expected, result
     if excluded:
-        assert advisory.startswith(ADVISORY + "not eligible — ") and excluded_path in advisory
-    else:
-        assert advisory == ADVISORY + "eligible"
+        kept = git_out(project, "rev-parse", f"{record}^")
+        attested = _try_attest(project, base, kept)
+        lane = load_script(scripts / "frontend_lane.py")
+        assert lane.verdict(project, base, attested) == (False, [f"{excluded_path}: excluded by base policy"], None)
+        hygiene = run_py(scripts / "check_ui.py", cwd=project)
+        assert hygiene.returncode == 1 and "shared primitives and design tokens are Tier 2" in hygiene.stdout, hygiene
+        (project / ARCHIVE).parent.mkdir(exist_ok=True)
+        git(project, "mv", REL, ARCHIVE)
+        commit(project, ARCHIVE, (project / ARCHIVE).read_text().replace("tier: 1", "tier: 2", 1),
+               "classify under the ordinary shared-token rule")
+        git(project, "checkout", "-q", "main")
+        ordinary = run_py(scripts / "train.py", "plan", "--json", cwd=project)
+        assert ordinary.returncode == 0, ordinary.stderr
+        [candidate] = json.loads(ordinary.stdout)["candidates"]
+        assert candidate["branch"] == "tryout" and not candidate["eligible"]
+        assert any("Tier 2+ plan without a REVIEW pass" in reason for reason in candidate["reasons"])
+        assert not runs.exists()
 
     git(project, "checkout", "-q", "main")
+    config = json.loads((project / ue.CONFIG).read_text())
     del config["frontend_lane"]
     advanced = commit(project, ue.CONFIG, json.dumps(config), "test: opt out at the new base")
     git(project, "update-ref", "refs/remotes/origin/main", advanced)
     git(project, "checkout", "-qb", "later-work", advanced)
     commit(project, "docs/work.md", "separate work\n", "docs: start another work")
-    historical = run_py(project / "scripts/process/live.py", *_try_check_args(line, record), cwd=project)
-    assert historical.returncode == 0, historical.stderr
-    assert historical.stdout.splitlines()[-1] == advisory
+    before = _git_state(project)
+    historical = run_py(scripts / "live.py", *_try_check_args(line, record), cwd=project)
+    assert historical.returncode == 0 and historical.stdout.splitlines() == expected, historical
+    assert _git_state(project) == before
+
+
+@pytest.mark.parametrize("base_moved", [False, True], ids=["original-base", "moved-base"])
+def test_tryout_keep_hands_off_to_frontend_lane_train(project, tryout_lane, base_moved):
+    """AC-3 handoff: the train judges the kept chain against its boarding base."""
+    base, runs = tryout_lane
+    scripts = project / "scripts/process"
+    lane = load_script(scripts / "frontend_lane.py")
+    record, line = _try_keep(project, TRY_FILES)
+    kept = git_out(project, "rev-parse", f"{record}^")
+    checked = run_py(scripts / "live.py", *_try_check_args(line, record), cwd=project)
+    assert checked.returncode == 0 and checked.stdout.splitlines() == [
+        f"Live acceptance verified at {record}", ADVISORY + "eligible",
+    ], checked
+    pending = lane.verdict(project, base, record)
+    assert not pending.ok and pending.suite is None and "attestation" in pending.reasons[0]
+    attested = _try_attest(project, base, kept)
+    verdict = lane.verdict(project, base, attested)
+    assert verdict.ok and verdict.suite, verdict.reasons
+
+    git(project, "checkout", "-q", "main")
+    boarding_base = base
+    if base_moved:
+        # A new SHA with the same tree isolates the pinned-base check from path eligibility.
+        git(project, "commit", "--allow-empty", "-qm", "advance integration")
+        boarding_base = git_out(project, "rev-parse", "HEAD")
+        git(project, "update-ref", "refs/remotes/origin/main", boarding_base)
+        assert lane.eligibility(project, boarding_base, attested) == (True, [])
+        stale = lane.verdict(project, boarding_base, attested)
+        assert not stale.ok and stale.suite is None and "pinned base" in stale.reasons[0]
+
+    result = run_py(scripts / "train.py", "run", "--frontend-lane", "--keep-branches", cwd=project)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    landed = git_out(project, "rev-parse", "main")
+    if base_moved:
+        assert "pinned base" in result.stdout, (result.stdout, result.stderr)
+        assert landed == boarding_base and not runs.exists()
+        assert not (project / ARCHIVE).exists()
+    else:
+        assert git_out(project, "rev-list", "--parents", "-n", "1", landed).split() == [landed, base, attested]
+        assert runs.read_text().splitlines() == [landed]
+        assert lane.verdict(project, base, landed) == verdict
+        assert not (project / REL).exists()
+        kept_plan = git_out(project, "rev-parse", f"{record}:{REL}")
+        assert git_out(project, "rev-parse", f"{landed}:{ARCHIVE}") == kept_plan
+    assert git_out(project, "rev-parse", "tryout", "tryout^", "tryout^^").splitlines() == [attested, record, kept]
+    assert line in git_out(project, "show", f"tryout:{REL}").splitlines()
 
 
 def test_tryout_advisory_requires_check_and_original_line(project):
