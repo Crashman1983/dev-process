@@ -3831,6 +3831,15 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     grown = growth_note(root, issue, settings) if phase in ("plan", "execute") else None
     if grown:
         prompt += "\n\n" + grown
+    if phase == "execute":
+        try:
+            from risks import brief_note  # noqa: PLC0415
+
+            note = brief_note(root, branch_tip)
+        except Exception:
+            note = "Open risks unknown — risk register unavailable. See `risks.py list`."
+        if note:
+            prompt += "\n\n" + note
     # every cell of the Claude policy, whatever its command's first word
     # (`npx claude …`, `env X=1 claude …`) — except a `codex`/`agy` cell or the
     # `codex`/`antigravity` harness variants (each has its own CLI permission model)

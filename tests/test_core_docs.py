@@ -422,3 +422,15 @@ def test_review_docs_link_to_one_scale_and_use_residual_routing(render_ro):
                   "risks.md", "DoD-deviation:", "action=accept"):
         assert token in refute
     assert "What happens with the findings" in _read(out, "docs/process/modules/github-issues.md")
+
+
+def test_steward_shares_train_risk_preview_before_deploy(render_ro):
+    out = render_ro({"project_name": "demo", "harnesses": {"claude": True, "antigravity": True}})
+    for path in (".claude/commands/tower.md", ".agents/skills/tower/SKILL.md"):
+        step = next(line for line in _read(out, path).splitlines() if "Merge train:" in line)
+        preview = step.index("train.py plan")
+        relay = step.index("share", preview)
+        deploy = step.index("train.py run --deploy", relay)
+        handoff = step[relay:deploy]
+        assert "owner" in handoff and "unknown" in handoff and "integration-base" in handoff
+        assert "deploy-wide risk total" in handoff

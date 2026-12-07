@@ -1873,7 +1873,7 @@ SECTIONS = (
     "worktrees", "elsewhere", "elsewhere_residue",
     "overlaps", "plans", "questions", "sessions", "reviews",
     "gates", "lanes", "balance", "reports", "historical_done_count",
-    "holds", "wip", "remote_fetched", "findings", "umbrellas",
+    "holds", "wip", "remote_fetched", "findings", "umbrellas", "risks",
 )
 _SECTION_DEPS: dict[str, tuple[str, ...]] = {
     "elsewhere": ("worktrees",),
@@ -1929,6 +1929,18 @@ def _cap_in_flight(items: list[dict], *, full_paths: bool) -> None:
                 wt["in_flight"] = wt["in_flight"][:MAX_IN_FLIGHT_PATHS]
 
 
+def _risk_field(root: Path) -> dict:
+    try:
+        import risks  # noqa: PLC0415
+
+        snapshot = risks.collect(root)
+        if not snapshot.error:
+            return {"open": risks.open_count(snapshot), "error": None}
+    except Exception:  # noqa: BLE001 — keep unrelated tower fields available
+        pass
+    return {"open": None, "error": "Risk register unavailable"}
+
+
 def slow_sections(root: Path, table: dict) -> dict:
     """What `build(..., slow=False)` leaves out: the lane status and the findings
     that run commands or scan widely (local findings, Codex traces, finding
@@ -1940,7 +1952,7 @@ def slow_sections(root: Path, table: dict) -> dict:
         found.append({"kind": "local-findings-error", "severity": "low", "what": "codex traces",
                       "because": str(exc)})
     found += source_findings(root)
-    return {"lanes": lanes(root), "findings": found}
+    return {"lanes": lanes(root), "findings": found, "risks": _risk_field(root)}
 
 
 def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
@@ -1990,6 +2002,8 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
         table["gates"] = red_gates(root)
     if "lanes" in need and slow:
         table["lanes"] = lanes(root)
+    if "risks" in need and slow:
+        table["risks"] = _risk_field(root)
     if "balance" in need:
         table["balance"] = balance(root, ref)
     if "reports" in need:
@@ -2038,6 +2052,9 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
 
 def render(table: dict) -> str:
     lines = [f"tower — {table['generated']} (integration: {table['integration_ref'] or 'none'})"]
+    if (risks := table.get("risks")) is not None:
+        count = risks["open"]
+        lines.append("risks unknown" if count is None else f"open risks: {count}")
     lines.append(f"worktrees ({len(table['worktrees'])}):")
     for wt in table["worktrees"]:
         if wt.get("missing"):
