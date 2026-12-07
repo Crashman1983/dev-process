@@ -10,12 +10,14 @@ import sys
 import tempfile
 from pathlib import Path, PurePosixPath
 
-import check_review
-import markdown_read
-import ui_evidence
-from attest_evidence import work_plan_scope
-from process_git import git_bytes, git_out
-from testing_config import reasoned
+sys.dont_write_bytecode = True
+
+import check_review  # noqa: E402
+import markdown_read  # noqa: E402
+import ui_evidence  # noqa: E402
+from attest_evidence import work_plan_scope  # noqa: E402
+from process_git import git_bytes, git_out  # noqa: E402
+from testing_config import reasoned  # noqa: E402
 
 
 class Refusal(ValueError):
@@ -220,11 +222,16 @@ def _frontend_lane_advice(root: Path, fork: str, reviewed: str) -> str:
         if not isinstance(result, tuple) or len(result) != 2:
             return unknown
         eligible, reasons = result
-        if (not isinstance(eligible, bool) or not isinstance(reasons, list)
-                or not all(isinstance(reason, str) and reason.strip() for reason in reasons)
-                or (not eligible and not reasons)):
+        if not isinstance(eligible, bool) or not isinstance(reasons, list):
             return unknown
-        return "eligible" if eligible else "not eligible — " + "; ".join(reasons)
+        if eligible:
+            return unknown if reasons else "eligible"
+        if not reasons or not all(
+            isinstance(reason, str) and reason.strip() and reason.splitlines() == [reason]
+            for reason in reasons
+        ):
+            return unknown
+        return "not eligible — " + "; ".join(reasons)
     except (Exception, SystemExit):
         return unknown
 

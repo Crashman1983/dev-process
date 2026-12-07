@@ -210,38 +210,53 @@ def test_tryout_advisory_uses_historical_fork_and_commit(project, monkeypatch, c
     assert git_state() == before
 
 
-@pytest.mark.parametrize("lane", [None, (1, []), (False, []), (False, "read failure"),
-                                 (True, [42]), [True, []], (False, [" "])],
-                         ids=["missing", "not-bool", "no-reasons", "not-list", "not-string",
-                              "not-tuple", "blank-reason"])
-def test_tryout_advisory_is_unknown_on_missing_or_unusable_lane(project, monkeypatch, capsys, lane):
-    """AC-3: only the contracted return type may produce a path/config verdict."""
+@pytest.mark.parametrize(("lane", "advice"), [
+    pytest.param((True, []), "eligible", id="eligible"),
+    pytest.param((False, ["outside paths", "excluded auth"]),
+                 "not eligible — outside paths; excluded auth", id="multiple-reasons"),
+    pytest.param(None, None, id="missing"),
+    pytest.param((1, []), None, id="not-bool"),
+    pytest.param((False, []), None, id="no-reasons"),
+    pytest.param((False, "read failure"), None, id="not-list"),
+    pytest.param((True, [42]), None, id="not-string"),
+    pytest.param([True, []], None, id="not-tuple"),
+    pytest.param((False, [" "]), None, id="blank-reason"),
+    pytest.param((False, ["outside paths\nextra line"]), None, id="line-feed"),
+    pytest.param((False, ["excluded auth\r"]), None, id="carriage-return"),
+    pytest.param((True, ["excluded auth"]), None, id="contradictory-reasons"),
+])
+def test_tryout_advisory_formats_lane_result(project, monkeypatch, capsys, lane, advice):
+    """AC-3: a successful record check emits exactly one advisory line."""
     _work(project)
     line = _record(project)
     _commit_record(project)
+    record = git_out(project, "rev-parse", "HEAD")
     live = load_script(project / "scripts/process/live.py")
     module = None if lane is None else SimpleNamespace(eligibility=lambda *args: lane)
     monkeypatch.setitem(sys.modules, "frontend_lane", module)
     monkeypatch.chdir(project)
     assert live.main(["accept", "--check", "--work", "widget", "--plan", REL,
                       f"--expected-line={line}", "--show-frontend-lane"]) == 0
-    assert capsys.readouterr().out.splitlines()[-1] == ADVISORY + "unknown — normal route"
+    assert capsys.readouterr().out == (
+        f"Live acceptance verified at {record}\n{ADVISORY}{advice or 'unknown — normal route'}\n"
+    )
 
 
 @pytest.mark.parametrize("error", ["RuntimeError", "SystemExit"])
-def test_tryout_advisory_leaves_no_cache_on_failed_import(project, monkeypatch, error):
+def test_tryout_advisory_leaves_no_cache_on_failed_import(project, tmp_path, monkeypatch, error):
     """AC-3: an optional import failure leaves acceptance and the worktree alone."""
-    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
-    monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
     _try_stub(project)
     tip, line = _try_keep(project, {"app/ui/button.tsx": "normal\n", **FILES})
+    cache = tmp_path / "check-cache"
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(cache))
     scripts = project / "scripts/process"
     write(scripts, "frontend_lane.py", f"raise {error}('lane import unavailable')\n")
-    assert not list(scripts.glob("__pycache__/frontend_lane.*"))
     result = run_py(scripts / "live.py", *_try_check_args(line, tip), cwd=project)
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines()[-1] == ADVISORY + "unknown — normal route"
-    assert not list(scripts.glob("__pycache__/frontend_lane.*"))
+    assert not list(cache.rglob("check_review.*.pyc"))
+    assert not list(cache.rglob("frontend_lane.*.pyc"))
 
 
 @pytest.mark.parametrize("excluded", [False, True], ids=["shared-font-token", "declared-exclusion"])
