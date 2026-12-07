@@ -5377,19 +5377,19 @@ def phase_over(root: Path, rec: dict, rep: dict | None, *, local: bool = False) 
 
 
 
-def plan_review_state(root: Path, wt: Path, branch: str = "") -> tuple[int | None, bool]:
+def plan_review_state(root: Path, wt: Path, branch: str = "", *, allow_cap: bool = False) -> tuple[int | None, bool]:
     """(the highest tier the branch's own plans declare on the worktree's
     HEAD, whether a clearing plan pass — `REVIEW work=<id>-plan verdict=pass`
     at that tier or higher — covers every Tier 2+ one). (None, False) when no
     plan is found: the caller cannot judge it."""
-    return plan_review_state_at(root, _out(wt, "rev-parse", "HEAD"), branch)
+    return plan_review_state_at(root, _out(wt, "rev-parse", "HEAD"), branch, allow_cap=allow_cap)
 
 
-def plan_review_state_at(root: Path, head: str, branch: str = "") -> tuple[int | None, bool]:
+def plan_review_state_at(root: Path, head: str, branch: str = "", *, allow_cap: bool = False) -> tuple[int | None, bool]:
     """`plan_review_state` for the commit `head`; with the `branch`, the plans
     on the base it changes for an issue it was dispatched for count too (#204,
     `own_plans_at`)."""
-    states = _plan_states(root, head, branch)
+    states = _plan_states(root, head, branch, allow_cap=allow_cap)
     if not states:
         return None, False
     return max(t for t, _rel, _ok in states), all(ok for t, _rel, ok in states if t >= 2)
@@ -5487,7 +5487,7 @@ def _has_tier2_light_plan_skip(tier: int, plan_text: str, ids: set[str], *,
     return False
 
 
-def _plan_states(root: Path, head: str, branch: str = "") -> list[tuple[int, str, bool]]:
+def _plan_states(root: Path, head: str, branch: str = "", *, allow_cap: bool = False) -> list[tuple[int, str, bool]]:
     """(tier, path, cleared) of each own plan with a tier at `head`."""
     import check_review as _review  # noqa: PLC0415
     if not head:
@@ -5541,15 +5541,26 @@ def _plan_states(root: Path, head: str, branch: str = "") -> list[tuple[int, str
                 return False
         return True
 
+    capped: set[str] | None = None
+
     def cleared(tier: int, rel: str, ids: set[str]) -> bool:
+        nonlocal capped
         # a pass counts only for the plan text it reviewed: its head holds this
         # plan as HEAD does, records appended aside — not another plan of the
         # same issue, not an earlier draft (refutation: an issue id shared by two plans)
         now = _out(root, "rev-parse", f"{head}:{rel}")
-        return bool(now) and any(
+        passed = bool(now) and any(
             r.get("work") in {f"{i}-plan" for i in ids} and str(r.get("tier", "")).isdigit()
             and int(r["tier"]) >= tier and r.get("head")
             and reviewed(r["head"], rel, now) for r in passes)
+        if passed or not allow_cap or not journal_read:
+            return passed
+        if capped is None:
+            try:
+                capped = set(_review.committed_plan_caps(root, head, texts=journal_texts))
+            except _review.GitReadError:
+                capped = set()
+        return rel in capped
 
     diff_has_gate: bool | None = None
     standing_blocks: set[str] | None = None
@@ -6068,7 +6079,8 @@ def _chain(root: Path, *, dry_run: bool = False) -> int:
                 continue
             # a Tier 2+ plan is read once, independently, before any code (#192) —
             # asked first: it is a few git reads, the gates below take minutes
-            tier_of_plan, plan_cleared = plan_review_state(root, wt, branch)
+            tier_of_plan, plan_cleared = plan_review_state(
+                root, wt, branch, allow_cap=phase == "plan" and state == "planned")
             uncleared = tier_of_plan is not None and tier_of_plan >= 2 and not plan_cleared
             if uncleared and tier_of_plan < 3:
                 print(f"dispatch: {branch} reported planned without a plan review — its Tier 2 plan "

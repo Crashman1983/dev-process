@@ -18,4 +18,6 @@ Turn an approved specification into an executable, testable Tier 2+ plan (`docs/
   - Migrations or gate/hook/lane deletions → add `## Fresh-worktree dry run` (`docs/process/design-template.md`). User-visible changes → include a `scripts/process/news.py new` task (`docs/process/news.md`).
 - **Plan review before `planned` (Tier 2+):** record `plan-session model: <concrete model id>`, commit, and keep `uv run scripts/process/gate_runner.py` green. Tier 2: build `make_review_bundle.py --plan <slug> --plan-review`, review with a fresh same-or-higher-class model (`docs/process/refute.md`), and attest via `attest.py --plan-review … --commit` (it appends `-plan` to `--work`: pass the plain id) (or record a qualifying Tier-2-Light `skipped plan-review` line in the plan, committed before the bundle or attested with `--with <plan>`; `docs/process/risk-tiers.md`). Tier 3: report `planned` so dispatch queues a cross-model plan review. Finish with `uv run scripts/process/report.py planned --issue N`.
 
+Use [What blocks, and when the rounds stop](docs/process/verification-independence.md#what-blocks-and-when-the-rounds-stop) for plan findings and the cap. After a qualifying pair of committed blocks, revise the plan, commit the revision with its residuals and report `planned` through the existing steward handoff.
+
 Next: `/execute`.

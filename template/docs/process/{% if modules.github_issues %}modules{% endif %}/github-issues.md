@@ -260,8 +260,11 @@ stays attested, like every truthfulness claim.
 
 ## Discovered work keeps the form and the trail
 
-A follow-up from a finding, or a bug discovered while working on something
-else, is **normal work and gets the normal form** — filed through the
+A correctness or security defect already on main, or a finding the owner
+explicitly directs to file in a DECISION, follows normal issue routing. A
+historical AC or DoD miss on its own stays a residual. See `refute.md`,
+“What happens with the findings,” for eligibility. A qualifying follow-up
+is **normal work and gets the normal form** — filed through the
 templates (`finding.md` / `bug.md`), with a user story
 where one applies and gradeable EARS acceptance criteria. A prose dump titled
 "fix stuff from review" is not a tracked follow-up. Follow-ups are grouped

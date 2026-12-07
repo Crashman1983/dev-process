@@ -629,20 +629,24 @@ def _round_cap_warning(root: Path, work: set[str], plan_review: bool) -> str | N
     distinct blocking rounds without a cap-bound owner decision."""
     if not work:
         return None
+    if plan_review:
+        try:
+            head = _review_gate._commit_id(root, "HEAD")
+            for name in sorted(work):
+                if _review_gate.committed_plan_caps(root, head, work=f"{name}-plan"):
+                    return "**ROUND-CAP WARNING:** plan review capped — build after committing the revised plan.\n"
+        except _review_gate.GitReadError:
+            pass
+        return None
     journal_texts = _review_gate.record_texts(root, ("journal",)) or []
     if not journal_texts:
         return None
     all_texts = [t for _rel, t in (_review_gate.record_texts(root) or [])]
     seen_groups: set[frozenset] = set()
     for w in sorted(work):
-        effective = f"{w}-plan" if plan_review else w
-        if plan_review:
-            round_keys = {_review_gate.work_key(effective)}
-            cap_ids = {effective} | _review_gate.round_work_ids(root, w)
-        else:
-            exp = _review_gate.round_work_ids(root, w)
-            round_keys = {_review_gate.work_key(i) for i in exp}
-            cap_ids = exp
+        effective = w
+        cap_ids = _review_gate.round_work_ids(root, w)
+        round_keys = {_review_gate.work_key(i) for i in cap_ids}
         group = frozenset(round_keys)
         if group in seen_groups:
             continue
@@ -722,26 +726,14 @@ TIER_TWO_BRIEF = (
 # round judges"); a template test pins these to that paragraph
 FIRST_ROUND_RULE = ("Name every blocker you find, not the first — a blocker held back is "
                     "a round.")
-BLOCK_RULE = ("Block only for a defect someone would hit — a user, a caller, the merge or an "
-              "attacker: in code, tests, a contract, security or the acceptance the plan claims. "
-              "Wording in the plan, a report, a tally nothing acts on or the PR text never blocks: "
-              "record it as a `nit`. A wrong number or list in the plan that the work acts on (the "
-              "count a test will check, the files a task changes) is `minor` with `action=fix` — "
-              "never blocking, unless it hides an undecided behaviour. A verdict whose findings are all minor or nit is a `pass` with residuals — "
-              "no new round. A blocking finding names its failure scenario (input or state, the "
-              "path through the changed code, the wrong outcome); a defect whose path never runs "
-              "through the change is pre-existing — never a block; whether it becomes an issue "
-              "or a named residual, `docs/process/refute.md` (\"What happens with the "
-              "findings\") decides. "
-              "What a linter, type checker or the test suite catches never blocks. Before a block "
-              "is attested, a fresh process scores each blocking finding; below 80 of 100 it is a "
-              "residual (`verification-independence.md`, \"What blocks\"). A measured old/new "
-              "difference scores 100: the scorer may refute the measurement, never lower the score. "
-              "A plan for a static or structural guard (AST pin, import ban, writer inventory) "
-              "names the bypass classes it closes as a closed list: a finding outside that list "
-              "without a reachable production path in the diff, or a failure scenario that rests "
-              "only on a hypothetical future edit (\"a future writer could …\"), is a residual "
-              "(`minor`), never a block.")
+BLOCK_RULE = ('**BLOCKER** is a regression, a false green, a false certificate, data loss, or a missed '
+              'core goal. A finding must score at least 80 to block. **MAJOR** is another defect '
+              'introduced by the change. Fix it in scope or record it as a residual. It cannot alone '
+              'justify another round. **MINOR** covers pre-existing gaps the change leaves in place, '
+              'rare edge cases and wrong counts. Record them as residuals. **NIT** is wording. '
+              'A measured old/new difference scores 100: the scorer may refute the measurement, never '
+              "lower the score. Apply the static guard's closed list and consult verification-"
+              'independence.md, What blocks, and when the rounds stop.')
 DELTA_ROUND_RULE = ("Judge the fix diff and the open findings, and re-check the fixed failure "
                     "class everywhere it can recur, not only at the fixed spot. If the fix "
                     "changed a contract, the architecture or the risk scope, say so and ask "
@@ -1109,6 +1101,10 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
             add(fix_pass)
     else:
         add(FIRST_ROUND_RULE + " " + BLOCK_RULE + "\n")
+    add("Give every residual a stable label and backticked paths in the plan's Residuals list, "
+        "REFUTE summary (residual <label>: <reason>), accepted FINDING title or DoD-deviation: line. "
+        "Optional tags [production], [data] and [security] can be combined. See docs/process/risks.md "
+        "for vocabulary and refute.md, What happens with the findings, for issue routing.\n")
     if tier == 2:
         add(TIER_TWO_BRIEF + "\n")
 

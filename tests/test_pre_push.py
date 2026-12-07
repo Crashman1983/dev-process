@@ -855,3 +855,45 @@ def test_invalid_remote_run_leaves_no_stamp(project, tmp_path):
     second = _push(git, "origin", "feature")
     assert second.returncode == 0 and "passed this push before" not in second.stderr, second.stderr
     assert _probe(tmp_path)
+
+
+@pytest.mark.parametrize("discard", [False, True])
+def test_installed_integration_guard_applies_plan_cap_only_incoming(project, tmp_path, discard):
+    """AC-4: an archived cap can land after main advances, but remote blocks cannot be discarded."""
+    from test_dispatch import _commit_cap_round
+
+    out, bare, git = project
+    plan = ".process-work/plans/2026-10-09-fetch.md"
+    _write(out, plan, "# Fetch\n\ntier: 3\nissue: #7\n")
+    git("add", plan)
+    git("commit", "-qm", "docs: plan fetch")
+    _commit_cap_round(out, 1, "7-plan")
+    _commit_cap_round(out, 2, "#7-plan")
+    if discard:
+        git("push", "--no-verify", "origin", "HEAD:main")
+        previous = _remote(bare, "refs/heads/main")
+        git("checkout", "-q", "main")
+        git("commit", "--allow-empty", "-qm", "replacement history")
+        result = _push(git, "-f", "origin", "HEAD:main",
+                       env={"PROCESS_OWNER_OVERRIDE": "replace integration history"})
+        assert result.returncode != 0 and "verdict=block" in result.stderr, result.stderr
+        assert _remote(bare, "refs/heads/main") == previous
+    else:
+        head = git("rev-parse", "HEAD").stdout.strip()
+        base = git("rev-parse", "main").stdout.strip()
+        journal = ".process-work/journal/code.md"
+        _write(out, journal, f"REVIEW work=7 tier=3 reviewer=fresh model=claude-opus-5 "
+               f"independence=bundle,non-implementing,cross-model verdict=pass round=1 base={base} head={head}\n")
+        git("add", journal)
+        git("commit", "-qm", "attest the code pass")
+        git("checkout", "-q", "main")
+        git("commit", "--allow-empty", "-qm", "unrelated integration advance")
+        git("push", "--no-verify", "origin", "main")
+        git("merge", "--no-ff", "-qm", "merge fetch", "feature")
+        archive = ".process-work/plans/archive"
+        (out / archive).mkdir(exist_ok=True)
+        git("mv", plan, archive + "/" + Path(plan).name)
+        git("commit", "-qm", "archive fetch")
+        result = _push(git, "origin", "HEAD:main", env=ROUTE)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _remote(bare, "refs/heads/main") == git("rev-parse", "HEAD").stdout.strip()

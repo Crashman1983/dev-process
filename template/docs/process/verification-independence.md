@@ -199,14 +199,33 @@ verdict or an owner's exception, at any path. Only a reviewer
 that writes its own report can carry: the supervised Codex/Antigravity
 report has no `carries:` field (v2.117).
 
+**Tier 2 post-pass delta.** A reviewer from a different measured model family
+can review `git diff P..H` when P is the reviewed head of the work's latest
+committed verdict, a full-range Tier 2 pass. The same Tier 2 plan must identify
+the work at P and H. The check considers its work aliases at both heads.
+Count at most 50 added plus deleted lines from P. For
+bookkeeping paths use the prior attestation's commit as the baseline. A
+further edit after a delta pass requires a new full-range review.
+Gate code, runners, CI or test configuration, including `.copier-answers.yml`
+and `docs/process/testing.local.json`, plus binaries and gitlinks, require a
+full round. A changed path directly named in a configured suite command,
+including an explicit test file, also requires a full round. Use a full
+round for inline interpreter code or when the runner paths cannot be read
+from the command. A branch with gate-code changes requires a full round
+even when its fix touches only product files. The same reviewer writes one substantive
+pass report with visible `work: <id>`, `review: pass` (or `verdict: pass`)
+and `artifact: base=<P> head=<H>` headers. Certify the merge suite at H with
+`test_select.py run --class merge --certify`, then pass the report to
+`attest.py --with <report> --base <P> --head <H> --commit` with the normal
+work, model and independence flags. The ordinary REVIEW line binds P to H.
+If a fact is missing, review the whole range from the integration fork.
+
 **What each round judges.** This paragraph owns the rule; `/review` and the
 bundle preamble carry it. Round 1 names every blocker, not the first — a
 blocker held back is a round. A delta round judges the fix diff and the open
 findings, and re-checks the fixed failure class everywhere it can recur, not
 only at the fixed spot (downstream, a fifth of the blockers were introduced
-by the previous fix). An older defect found outside that is its own issue —
-unless it is a BLOCKER for this change; then it goes into the verdict marked
-"pre-existing, found in round N". Its `DELTA_TOUCHES` line lists the files
+by the previous fix). Route older defects and residuals using [What happens with the findings](refute.md#what-happens-with-the-findings). Its `DELTA_TOUCHES` line lists the files
 the delta changes. A delta round over gate or security code needs a
 reviewer with tools — one that runs the changed code and its tests against
 the old and the new head, not only reads the bundle: a fix there is where a
@@ -225,38 +244,26 @@ round and a containment check of its files; both are gone — the verdict
 binds the whole branch either way, and the machinery that judged a delta's
 reach was a source of defects of its own.)
 
-**What blocks, and when the rounds stop.** This paragraph owns the rule;
-`/review` and the bundle preamble carry it. Block only for a defect someone
-would hit — a user, a caller, the merge or an attacker: in code, tests, a
-contract, security or the acceptance the plan claims. Wording in the plan, a
-report, a tally nothing acts on or the PR text never blocks: record it as a
-`nit`. A wrong number or list in the plan that the work acts on (the count a
-test will check, the files a task changes) is `minor` with `action=fix` —
-never blocking, unless it hides an undecided behaviour. A verdict
-whose findings are all minor or nit is a `pass` with residuals — no new
-round (downstream, a Tier 3 update's second round blocked on two majors that
-were plan text only, its code already accepted). **A block is verified
-before it counts** (adapted from Claude Code's `code-review` plugin): a
-finding that would block names its failure scenario — the input or state,
-the path through the changed code, the wrong outcome; a defect whose path
-never runs through the change is pre-existing, never this work's block —
-whether it becomes an issue or a named residual, `refute.md` decides ("What
-happens with the findings"). Before a `block` is attested, a fresh
-process that did not write the finding (a cheap model suffices) checks each
-such finding against the bundle and scores it: 0 — does not survive a
-look; 25 — unverified; 50 — real but minor or rare; 75 — verified, will be
-hit; 100 — confirmed by the evidence. Below 80 the finding is a residual or
-a follow-up issue, not a block. A measured old/new difference scores 100:
-the scorer may refute the measurement, never lower the score. One input,
-the old code right and the new code wrong, is the evidence the scale asks
-for. That holds for a plan review and for the
-verdict of a second model family alike: its `block` is a claim the score
-decides (downstream: a project rule let a Codex block stop a plan pass whose
-findings scored 75 and below). Never a block: what a linter, type checker
-or the test suite catches, a quality wish no rule or criterion asks for, a
-change the plan intends. A plan for a static or structural guard (AST pin,
-import ban, writer inventory) names the bypass classes it closes as a closed
-list: a finding outside that list without a reachable production path in the
+**What blocks, and when the rounds stop.** **BLOCKER** is a regression, a
+false green, a false certificate, data loss, or a missed core goal. A finding
+must score at least 80 to block. **MAJOR** is another defect introduced by the
+change. Fix it in scope or record it as a residual. It cannot alone justify
+another round. **MINOR** covers pre-existing gaps the change leaves in place,
+rare edge cases and wrong counts. Record them as residuals. **NIT** is
+wording.
+
+A blocking finding names the input or state, the path through the change and
+the wrong outcome. Before attesting a block, a fresh process checks the
+finding against the bundle. Score 0 when the claim fails verification, 25
+when unverified, 50 when real but minor or rare, 75 when verified and
+reachable, and 100 when confirmed by the evidence. A measured old/new
+difference scores 100. The scorer can refute the measurement. Apply the same threshold to plan
+reviews and second-family verdicts. Route pre-existing findings through
+refute.md's “What happens with the findings.”
+
+A plan for a static or structural guard (AST pin,
+import ban, writer inventory) names the bypass classes it closes as a
+closed list: a finding outside that list without a reachable production path in the
 diff, or a failure scenario that rests only on a hypothetical future edit
 ("a future writer could …"), is a residual (`minor`), never a block. From the
 second blocked
@@ -266,7 +273,7 @@ layer* and records it in the plan before the next round as
 `REPLAN work=<id> round=<r>: increment|rebuild — <reason>`, one line for
 every blocked round after the first (mandatory rule 4; `attest.py` asks for
 them); a `rebuild` gets a new plan review before the code changes. That is
-not an owner question. After the third blocking round the owner
+not an owner question. At the code-review cap of three blocking rounds the owner
 decides once — merge with named residuals, cut scope, or rebuild — and the
 decision covers the rest of the work: record it as
 `DECISION <YYYY-MM-DD> owner: round-cap work=<id> …` in the plan or journal
@@ -276,14 +283,34 @@ the decision's premise no longer holds (downstream: one feature, eight
 rounds, six owner decisions, and the rebuild came after round four). Every
 prior blocking round of a plan review is attested in the journal before a
 later plan-review pass can claim `round >= 2`.
-A project's `review.local.md` may tighten the cap — never the score
-threshold; it keeps the one decision per cap, not one per round.
+A project's `review.local.md` may tighten the code-review cap. Keep the
+score threshold and the single owner decision at the cap.
+
+**Plan review cap.** Two independent, committed `phase=plan` blocks on
+distinct reviewed heads of the same unambiguous active Tier 2 or Tier 3
+plan cap its first review phase. Both heads must belong to the incoming
+range and share the recorded fork. A later verdict, a legacy block for
+the plan, an earlier phase at the integration base, a rebuild or uncertain
+provenance uses the ordinary plan-review path. Update the installed
+readers on gate, train and worker checkouts before writing `phase=plan`.
+Older lines retain their standing verdicts.
+
+The steward records the block using the reviewed range and report, closes
+the reviewer session and requeues the plan phase on the same branch
+(`dispatch.py handoff <branch>` for supervised Codex and
+`dispatch.py start --phase plan --issue <id> --track <track> --branch <branch> --tier <tier> --brief <findings>`
+for the revision). A blocked report alone queues nothing. The planner
+revises the plan, records remaining risks under `## Residuals`, commits
+and reports `planned`. After a qualifying pair, the normal plan gates
+can queue execute without an owner decision. The cap clears only the
+qualifying plan blocks. Boarding and integration still require the
+ordinary code review and testing evidence.
 
 ## Bind the verdict to the reviewed range
 
 Independence is incomplete if the branch can change after review without
-invalidating the verdict. The bundle therefore names the reviewed range —
-the head's fork point from the integration branch and the head:
+invalidating the verdict. For a full round the bundle names the head's
+integration fork and the reviewed head:
 
     REVIEW_ARTIFACT base=<git-sha> head=<git-sha>
 
@@ -372,9 +399,18 @@ enforces what a language-agnostic gate honestly can, and no more:
   `cross-model` or the explicit `single-family` acknowledgment. This is the
   independence expectation above, turned from prose into a check.
 - **Evidence at the writer** (#225, `attest_evidence.py`). `attest.py`
-  refuses a Tier 2+ pass that does not show its evidence at the reviewed
-  head; each rule has a committed way out, `skipped <kind> work=<id>:
-  <reason>`, countable by grep:
+  checks the evidence at the reviewed head. Full evidence applies to plan
+  reviews, Tier 3 and code whose gate status is positive or unknown.
+  A Tier 2 product-code pass may instead use one fresh independent report
+  with visible `work: <id>`, `review: pass` (or `verdict: pass`) and
+  `artifact: base=<sha> head=<sha>` lines before the first blank line, then
+  substantive review observations. Before attesting, run
+  `test_select.py run --class merge --certify` on the reviewed head for
+  a configured local unscoped merge suite. The certificate must match
+  that tree and suite. Claims may be omitted on this route and any
+  named test must exist and run at the reviewed head. Without light
+  evidence supply the complete trace. A trace skip alone cannot supply
+  evidence on the light route. Other evidence duties still apply:
   - from `review_evidence.cross_model_from_tier` (`model-policy.json`,
     default 2 since v2.117, before 3; a project may set its own value in
     `model-policy.local.json`; a base older than these rules takes the
@@ -394,7 +430,7 @@ enforces what a language-agnostic gate honestly can, and no more:
     here;
   - a reviewed range that touches gate code needs a `REFUTE` line of the
     work (`refute.md`, "Gate code is enforced") or `skipped refute`;
-  - the review report (`--with .process-work/reviews/<report>.md`) has one
+  - where the full trace is owed, the review report (`--with .process-work/reviews/<report>.md`) has one
     line per acceptance criterion of the plan — `AC-<n>: <path>::<test>`,
     the test that goes red when that behaviour breaks; several tests on one
     line are separated by `,` or `;` before the next `<path>::` (or `::`),
