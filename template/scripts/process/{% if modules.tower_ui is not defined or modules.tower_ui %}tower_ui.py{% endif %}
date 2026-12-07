@@ -1338,8 +1338,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
       <div class="row-bar">
         <h1 id="repo-name" class="mono">tower</h1>
         <span id="meta-line" class="xs mono muted"></span>
-        <span id="fresh-line" class="xs mono muted"></span>
-        <span id="risk-line" class="xs mono muted">Risks loading</span>
+        <span id="fresh-line" class="xs mono muted">Risks loading</span>
       </div>
       <div class="row-bar">
         <div id="token-controls" class="token-box"></div>
@@ -1972,6 +1971,8 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         if (latest && typeof latest.age_seconds === "number") parts.push("as of " + Math.round(latest.age_seconds) + " s ago");
         if (loadingHint || (latest && latest.building)) parts.push("loading…");
         if (latest && latest.build_error) parts.push("last build failed: " + latest.build_error.error);
+        const risks = latest && latest.risks;
+        parts.push(!risks ? "Risks loading" : risks.open === null ? "Risks unknown" : "Open risks: " + risks.open);
         document.getElementById("fresh-line").textContent = parts.join(" · ");
       }
 
@@ -2160,9 +2161,6 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         renderScreens();
         const meta = [latest.integration_ref || "no-integration", latest.generated || ""].filter(Boolean).join(" · ");
         document.getElementById("meta-line").textContent = meta;
-        const risks = latest.risks;
-        document.getElementById("risk-line").textContent =
-          !risks ? "Risks loading" : risks.open === null ? "Risks unknown" : "Open risks: " + risks.open;
         renderFresh();
 
         renderTokenControls(false);

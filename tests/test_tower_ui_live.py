@@ -967,12 +967,12 @@ const SCENARIO = process.argv[2];
     await flush();
     out.pinnedAfter = find(document.getElementById("working-box"), n => n.tagName === "pre").scrollTop === 1000;
   } else if (SCENARIO === "risks") {
-    for (const extra of [{}, { risks: { open: 0, error: null } },
-                         { risks: { open: 2, error: null } },
+    for (const extra of [{}, { age_seconds: null, risks: { open: 0, error: null } },
+                         { age_seconds: 4, building: true, risks: { open: 2, error: null } },
                          { risks: { open: null, error: "Risk register unavailable" } }]) {
       take("/api/state").resolve(resp(200, state(extra)));
       await flush();
-      out.labels = (out.labels || []).concat(text("risk-line"));
+      out.labels = (out.labels || []).concat(text("fresh-line"));
       fire(5000);
     }
   } else if (SCENARIO === "sections") {
@@ -1161,4 +1161,9 @@ def test_risk_field_follows_the_slow_refresh(render, tmp_path, monkeypatch):
 
 
 def test_page_risk_header_reports_loading_count_and_unknown(page):
-    assert page("risks")["labels"] == ["Risks loading", "Open risks: 0", "Open risks: 2", "Risks unknown"]
+    assert page("risks")["labels"] == [
+        "as of 1 s ago · Risks loading",
+        "Open risks: 0",
+        "as of 4 s ago · loading… · Open risks: 2",
+        "as of 1 s ago · Risks unknown",
+    ]
