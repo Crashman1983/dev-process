@@ -3137,4 +3137,5 @@ def test_bundle_block_rule_matches_the_rendered_scale_and_tags_residuals(render,
     rule = " ".join(first.split())
     body = _bundle(out, "--base", "main").stdout
     assert rule in " ".join(body.split())
+    assert "consult verification-independence.md" in body
     assert all(token in body for token in ("[production]", "[data]", "[security]", "risks.md", "DoD-deviation:"))

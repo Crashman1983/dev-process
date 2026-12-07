@@ -399,15 +399,20 @@ def test_tower_live_digest_is_acknowledged_after_sending(render_ro):
 
 def test_review_docs_link_to_one_scale_and_use_residual_routing(render_ro):
     """AC-1/8–10: the downstream docs and harnesses share the scale and issue rule."""
-    out = render_ro({"project_name": "demo", "harnesses": {"claude": True, "copilot": True},
+    out = render_ro({"project_name": "demo", "harnesses": {"claude": True, "copilot": True, "antigravity": True},
                      "modules": {"github_issues": True}})
     section = "What blocks, and when the rounds stop"
     canon = _read(out, "docs/process/verification-independence.md").split(section, 1)[-1]
     for token in ("BLOCKER", "MAJOR", "MINOR", "NIT", "80", "closed list", "round-cap", "phase=plan"):
         assert token in canon
     for rel in ("docs/process/refute.md", "docs/process/review-checklist.md",
-                ".claude/commands/review.md", ".claude/commands/plan.md", ".github/prompts/review.prompt.md"):
+                ".claude/commands/review.md", ".claude/commands/plan.md", ".github/prompts/review.prompt.md",
+                ".agents/skills/plan/SKILL.md"):
         assert section in _read(out, rel), rel
+    rule4 = next(line for line in _read(out, "docs/process/mandatory-rules.md").splitlines()
+                 if line.startswith("4. "))
+    assert "the owner decides once, at the code-review round cap" in rule4
+    assert "a `rebuild` sends the plan through a new plan review" in rule4
     design = _read(out, "docs/process/design-template.md")
     assert re.search(r"## Residuals\b.*?- \*\*R1\*\* \[data\].*?`scripts/process/certificate.py`", design, re.S)
     refute = _read(out, "docs/process/refute.md").split("## What happens with the findings", 1)[1]

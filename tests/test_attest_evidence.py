@@ -3798,8 +3798,62 @@ def _bound_report(repo, *, base=None, head=None, work="widget", verdict="verdict
     return rel
 
 
+def _supervised_report(repo, work="widget", criteria=()):
+    from _helpers import load_script
+
+    codex = load_script(repo / "scripts/process/_dispatch_codex.py")
+    base, head = _range(repo)
+    rel = _report(repo)
+    record = {"branch": "7-widget", "issue": 7, "model": "gpt-5.3-codex",
+              "binding": {"base": base, "head": head, "diff_sha256": "1" * 64},
+              "invocation": "fixture", "result_sha256": "2" * 64}
+    result = {"verdict": "pass", "findings": [], "criteria": list(criteria)}
+    (repo / rel).write_text(codex._report_text(record, result, work=work, plan_review=False,
+                                              refute_round=None))
+    return rel
+
+
+@pytest.mark.parametrize("case", ["supervised", "phased-issue", "verdict-only", "multiple", "carry"])
+def test_light_report_ineligibility_preserves_complete_trace(repo, case):
+    """AC-11/14: existing review reports can still prove every criterion without a suite."""
+    claim = "AC-1: tests/test_widget.py::test_widget"
+    if case == "carry":
+        _passed(repo)
+        _fix(repo)
+        rel = _carrying(repo, body="", header="work: widget\nverdict: pass\n")
+    elif case in {"supervised", "phased-issue"}:
+        _fix(repo, "test_widget.py", TEST)
+        claim = "AC-1: test_widget.py::test_widget"
+        if case == "phased-issue":
+            _fix(repo, ".process-work/plans/archive/2026-01-01-older.md", PLAN)
+        rel = _supervised_report(repo, "7", [claim])
+    elif case == "verdict-only":
+        rel = _report(repo)
+        (repo / rel).write_text(f"verdict: pass\n\n{claim}\n")
+    else:
+        rel = _bound_report(repo, claim=claim)
+    flags = ["--with", rel]
+    if case == "multiple":
+        other = ".process-work/reviews/other.md"
+        (repo / other).write_text("Review confirms the result independently.\n")
+        flags += ["--with", other]
+    result = _attest(repo, *flags, "--commit")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("fields", [
+    {"verdict": "verdict: block"}, {"work": "other"}, {"hidden": True},
+    {"header": " bad-token"}, {"header": "\nphase: plan"},
+])
+def test_explicit_report_conflict_cannot_fallback_to_a_complete_trace(repo, fields):
+    """AC-11: a complete trace cannot override conflicting binding metadata."""
+    rel = _bound_report(repo, claim="AC-1: tests/test_widget.py::test_widget", **fields)
+    result = _attest(repo, "--with", rel, "--commit")
+    assert result.returncode == 1, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("case", [
-    "bound", "review-pass", "no-suite", "wrong-tree", "wrong-plan-tree", "wrong-suite", "red", "legacy", "header-only",
+    "bound", "supervised", "review-pass", "no-suite", "wrong-tree", "wrong-plan-tree", "wrong-suite", "red", "legacy", "header-only",
     "empty", "no-report", "spent", "foreign", "ambiguous-work", "repeated", "contradictory", "hidden", "plan-phase",
     "off-range", "placeholder", "fenced", "missing-test", "skipped-test", "unproven", "struck",
     "light-skip", "full-skip", "invalid-env", "scoped", "remote", "stack-only",
@@ -3824,6 +3878,8 @@ def test_light_tier2_requires_visible_report_and_exact_merge_certificate(repo, m
         _fix(repo, ".process-work/plans/2026-10-14-widget.md", planned_test)
     if case == "ambiguous-work":
         _fix(repo, ".process-work/plans/2026-10-14-other.md", PLAN)
+    if case == "supervised":
+        _fix(repo, "test_widget.py", TEST)
     if case == "red":
         _fix(repo, body="def widget():\n    return 41\n")
     if case == "skipped-test":
@@ -3880,6 +3936,10 @@ def test_light_tier2_requires_visible_report_and_exact_merge_certificate(repo, m
         flags = ()
     elif case == "legacy":
         flags = ("--with", _report(repo))
+    elif case == "supervised":
+        # A structured claim for another ID supplies the body, while the missing
+        # required AC-1 distinguishes light evidence from the legacy route.
+        flags = ("--with", _supervised_report(repo, criteria=["AC-2: test_widget.py::test_widget"]))
     else:
         rel = _bound_report(repo, claim=claim, **fields)
         if case == "empty":
@@ -3895,7 +3955,7 @@ def test_light_tier2_requires_visible_report_and_exact_merge_certificate(repo, m
             return
         flags = ("--with", rel)
     r = _attest(repo, *flags, "--commit", tier="3" if case == "full-skip" else "2")
-    good = case in {"bound", "review-pass", "legacy", "full-skip"}
+    good = case in {"bound", "supervised", "review-pass", "legacy", "full-skip"}
     assert (r.returncode == 0) is good, r.stdout + r.stderr
     if case == "bound":
         remote = repo.parent / "origin.git"
@@ -3959,8 +4019,8 @@ def test_tier2_policy_rows_only_owe_class_test_and_root_cause_for_gate_code(ev_m
 
 
 @pytest.mark.parametrize("case", [
-    "50-lines", "51-lines", "cumulative", "latest-block", "older-pass", "no-anchor",
-    "tier3", "gate", "runner", "ci", "manifest", "suite", "binary", "gitlink",
+    "50-lines", "51-lines", "cumulative", "plan-budget", "latest-block", "older-pass", "no-anchor",
+    "tier3", "gate", "runner", "ci", "manifest", "suite", "binary", "review-binary", "gitlink",
     "same-family", "unknown-family", "two-reports", "hidden-base", "old-certificate", "wrong-branch",
 ])
 def test_tier2_post_pass_delta_requires_a_valid_anchor_and_exact_proof(repo, ev_mod, case):
@@ -3972,8 +4032,14 @@ def test_tier2_post_pass_delta_requires_a_valid_anchor_and_exact_proof(repo, ev_
     if case == "no-anchor":
         passed = _range(repo)[1]
     else:
-        _passed(repo)
+        _passed(repo, extra="Review covered the upstream fixture.\n" * 60
+                if case in {"50-lines", "51-lines", "cumulative"} else "")
         passed = _git(repo, "rev-parse", "HEAD^")
+        if case == "50-lines":
+            screenshot = ".process-work/reviews/widget.png"
+            (repo / screenshot).write_bytes(b"\x00fixture screenshot")
+            _git(repo, "add", screenshot)
+            _git(repo, "commit", "--amend", "--no-edit", "-q")
     if case == "wrong-branch":
         _git(repo, "checkout", "-qb", "sibling", "main")
         _fix(repo, ".process-work/plans/2026-10-14-widget.md", PLAN)
@@ -3982,16 +4048,17 @@ def test_tier2_post_pass_delta_requires_a_valid_anchor_and_exact_proof(repo, ev_
     if case == "old-certificate":
         _certify_merge(repo)
     if case in {"50-lines", "51-lines", "cumulative"}:
-        stat = _git(repo, "diff", "--numstat", passed, "HEAD")
-        already = sum(int(n) for line in stat.splitlines() for n in line.split("\t")[:2])
-        count = (51 if case == "51-lines" else (30 if case == "cumulative" else 50)) - already
+        count = {"51-lines": 51, "cumulative": 30, "50-lines": 50}[case]
         payload = "".join(f"value_{i} = {i}\n" for i in range(count))
         _fix(repo, "more.py", payload)
         if case == "cumulative":
             _fix(repo, "more.py", payload + "".join(f"other_{i} = {i}\n" for i in range(21)))
-    elif case == "binary":
-        (repo / "data.bin").write_bytes(b"\x00fixture")
-        _git(repo, "add", "data.bin")
+    elif case == "plan-budget":
+        _fix(repo, PLAN_FILE, PLAN2 + "Further plan context.\n" * 51)
+    elif case in {"binary", "review-binary"}:
+        binary = "data.bin" if case == "binary" else ".process-work/reviews/new.png"
+        (repo / binary).write_bytes(b"\x00fixture")
+        _git(repo, "add", binary)
         _git(repo, "commit", "-qm", "fix binary data")
     elif case == "gitlink":
         _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{passed},dependency")
@@ -4034,6 +4101,10 @@ def test_tier2_post_pass_delta_requires_a_valid_anchor_and_exact_proof(repo, ev_
     if case != "50-lines":
         assert rr.returncode != 0, rr.stdout + rr.stderr
         assert _git(repo, "rev-parse", "HEAD") == before
+        if case in {"51-lines", "cumulative", "plan-budget"}:
+            assert "changes 51 lines (limit 50)" in rr.stderr, rr.stderr
+        if case == "review-binary":
+            assert "includes a binary" in rr.stderr, rr.stderr
         return
     assert rr.returncode == 0, rr.stdout + rr.stderr
     assert f"base={passed} head={head}" in rr.stdout and "verdict=pass" in rr.stdout
@@ -4042,6 +4113,136 @@ def test_tier2_post_pass_delta_requires_a_valid_anchor_and_exact_proof(repo, ev_
     assert gate.returncode == 0, gate.stdout + gate.stderr
     assert "is not the fork point" not in gate.stdout
 
+
+def _gate_result(repo):
+    return subprocess.run([sys.executable, "scripts/process/check_review.py"],
+                          cwd=repo, capture_output=True, text=True)
+
+
+def _commit_delta_proof(repo, ev, base, head, *, tier="2", family="cross", report="visible"):
+    """Feed the gate a committed candidate independently of writer validation."""
+    path = repo / _bound_report(repo, base=base, head=head, hidden=report == "hidden")
+    if report == "missing":
+        path.unlink()
+    verdict = REV.format(b=base, h=head).replace("tier=2", f"tier={tier}")
+    measured = FAM.format(t=tier, b=base, h=head, tree=ev.evidence_tree_at(repo, head), rel=family)
+    if family == "same":
+        measured = measured.replace("author=own", "author=gpt")
+    _append(repo, ".process-work/journal/delta-fixture.md", verdict,
+            *([measured] if family is not None else []), commit="review: candidate delta proof")
+
+
+@pytest.mark.parametrize("case", ["too-large", "no-family", "same-family", "no-report", "hidden-report", "tier3"])
+def test_review_gate_refuses_unqualified_tier2_delta_records(repo, ev_mod, case):
+    """L-C1 and AC-14–16: slicing a REVIEW record keeps the fork guard in force."""
+    ev, _ = ev_mod
+    _passed(repo)
+    passed = _git(repo, "rev-parse", "HEAD^1")
+    _fix(repo, "more.py", "value = 1\n" * (51 if case == "too-large" else 1))
+    head = _range(repo)[1]
+    _commit_delta_proof(repo, ev, passed, head, tier="3" if case == "tier3" else "2",
+                        report={"no-report": "missing", "hidden-report": "hidden"}.get(case, "visible"),
+                        family={"no-family": None, "same-family": "same"}.get(case, "cross"))
+    gate = _gate_result(repo)
+    assert gate.returncode == 1 and "is not the fork point" in gate.stdout, gate.stdout + gate.stderr
+
+
+@pytest.mark.parametrize("case", ["chained", "gate-anchor", "tier3-anchor", "tier3-plan", "removed-exception"])
+def test_delta_requires_a_full_product_tier2_anchor_at_writer_and_gate(repo, ev_mod, case):
+    """L-C1 and AC-14–16: the latest pass must cover the Tier 2 work from its fork."""
+    ev, _ = ev_mod
+    _merge_config(repo, MERGE_CONFIG)
+    _row(repo, "gpt-5.3-codex")
+    if case == "gate-anchor":
+        _full_trace(repo)
+    if case in {"tier3-anchor", "tier3-plan"}:
+        plan = PLAN if case == "tier3-anchor" else PLAN.replace("tier: 2", "tier: 3")
+        plan += "\nREFUTE work=widget round=1: audited\n"
+        _fix(repo, PLAN_FILE, plan)
+        passed = _range(repo)[1]
+        result = _attest(repo, "--with", _report(repo), "--commit", tier="3" if case == "tier3-anchor" else "2")
+        assert result.returncode == 0, result.stdout + result.stderr
+        _fix(repo, PLAN_FILE, PLAN)
+    else:
+        _passed(repo, plan=PLAN2 + ("\nREFUTE work=widget round=1: audited\n" if case == "gate-anchor" else ""))
+        passed = _git(repo, "rev-parse", "HEAD^1")
+    if case == "chained":
+        _fix(repo, "first.py", "first = 1\n" * 30)
+        first = _range(repo)[1]
+        _certify_merge(repo)
+        result = _attest(repo, "--with", _bound_report(repo, base=passed), "--base", passed, "--head", first, "--commit")
+        assert result.returncode == 0, result.stdout + result.stderr
+        passed = first
+        _fix(repo, "second.py", "second = 2\n" * 30)
+    elif case == "gate-anchor":
+        skipped = "\nimport pytest\n\n@pytest.mark.skip\ndef test_b():\n    assert False\n"
+        _fix(repo, "tests/test_widget.py", TEST + skipped)
+        _fix(repo, PLAN_FILE, PLAN2)
+    elif case == "removed-exception":
+        exception = ".process-work/journal/exception-fixture.md"
+        _append(repo, exception, "REVIEW-EXCEPTION work=widget round=1: deliberate override",
+                commit="review: log exception")
+    else:
+        _fix(repo)
+    head = _range(repo)[1]
+    _certify_merge(repo)
+    if case == "removed-exception":
+        _git(repo, "rm", exception)
+        _git(repo, "commit", "-qm", "remove the journal shard")
+    result = _attest(repo, "--with", _bound_report(repo, base=passed, head=head),
+                     "--base", passed, "--head", head, "--commit")
+    assert result.returncode == 1 and "review the full range" in result.stderr, result.stdout + result.stderr
+    if case == "gate-anchor":
+        assert "has no REFUTE" in result.stderr and "AC-2 has no line" in result.stderr, result.stderr
+    _commit_delta_proof(repo, ev, passed, head)
+    gate = _gate_result(repo)
+    assert gate.returncode == 1 and "is not the fork point" in gate.stdout, gate.stdout + gate.stderr
+
+
+def test_delta_filters_a_spent_report_from_before_its_passed_head(repo):
+    """AC-11/14: a report removed before P remains spent when it rides a delta."""
+    _merge_config(repo, MERGE_CONFIG)
+    _row(repo, "gpt-5.3-codex")
+    old = _report(repo)
+    old_body = (repo / old).read_text()
+    result = _attest(repo, "--with", old, "--commit")
+    assert result.returncode == 0, result.stderr
+    _git(repo, "rm", old)
+    _git(repo, "commit", "-qm", "remove old report")
+    _passed(repo)
+    passed = _git(repo, "rev-parse", "HEAD^1")
+    _git(repo, "rm", old)
+    _git(repo, "commit", "-qm", "remove the current report")
+    _fix(repo)
+    _certify_merge(repo)
+    head = _range(repo)[1]
+    _row(repo, "gpt-5.3-codex")
+    fresh = _bound_report(repo, base=passed)
+    (repo / FIX_REPORT).write_text((repo / fresh).read_text())
+    (repo / old).write_text(old_body)
+    result = _attest(repo, "--with", old, "--with", FIX_REPORT, "--base", passed, "--head", head, "--commit")
+    assert result.returncode == 0 and "earlier pass's report" in result.stderr, result.stdout + result.stderr
+
+
+def test_delta_checks_immutable_commit_ids(repo, ev_mod):
+    ev, _ = ev_mod
+    fork, head = _range(repo)
+    assert ev.delta_review_problem(repo, fork, "HEAD", head, head, "widget") == "the fix range needs full commit ids"
+    assert ev._delta_paths_problem(repo, "main", "HEAD") == "the fix range needs full commit ids"
+
+
+@pytest.mark.parametrize("claim,reason", [
+    ("tests/test_widget.py::test_widget", "AC-2 is struck, yet its report line names a test"),
+    ("unproven", "AC-2 is unproven"),
+])
+def test_legacy_struck_claim_refuses_once(repo, claim, reason):
+    """AC-11: report one contradiction for a legacy claim against a struck criterion."""
+    _fix(repo, PLAN_FILE, PLAN + "\nAC-2: struck — moved to another route\n")
+    report = _report(repo, f"AC-1: tests/test_widget.py::test_widget\nAC-2: struck\nAC-2: {claim}\n")
+    result = _attest(repo, "--with", report)
+    assert result.returncode == 1 and result.stderr.count(reason) == 1, result.stderr
+
+
 @pytest.mark.parametrize("gate,expected", [(True, True), (None, True), (False, False)])
 def test_full_trace_duty_for_gate_and_unknown_fact(ev_mod, gate, expected):
     mod, _ = ev_mod
@@ -4049,12 +4250,13 @@ def test_full_trace_duty_for_gate_and_unknown_fact(ev_mod, gate, expected):
     assert all(mod.is_gate_path(path) for path in CONTROL_INPUTS)
 
 
-@pytest.mark.parametrize("kind", ["configured-runner", "binary-with-text-attribute"])
+@pytest.mark.parametrize("kind", ["configured-runner", "prior-bookkeeping-runner", "binary-with-text-attribute"])
 def test_tier2_delta_refuses_effective_test_runners_and_binary_blobs(repo, kind):
     """L-C1: Git attributes and a custom runner name cannot change eligibility."""
-    runner = "scripts/check-widget.sh"
+    runner = (".process-work/reviews/check-widget.sh" if kind == "prior-bookkeeping-runner"
+              else "scripts/check-widget.sh")
     shell = MERGE_CONFIG["merge_suite"] + "\n"
-    if kind == "configured-runner":
+    if kind != "binary-with-text-attribute":
         _merge_config(repo, {"merge_suite": f"sh {runner}"}, files={runner: shell})
     else:
         _merge_config(repo, MERGE_CONFIG, files={".gitattributes": "*.blob diff\n"})
@@ -4063,6 +4265,11 @@ def test_tier2_delta_refuses_effective_test_runners_and_binary_blobs(repo, kind)
     passed = _git(repo, "rev-parse", "HEAD^")
     if kind == "configured-runner":
         _fix(repo, runner, shell + "\n")
+    elif kind == "prior-bookkeeping-runner":
+        (repo / runner).write_text(shell + "# runner changed with the prior report\n")
+        _git(repo, "add", runner)
+        _git(repo, "commit", "--amend", "--no-edit", "-q")
+        _fix(repo)
     else:
         (repo / "data.blob").write_bytes(b"\x00image")
         _git(repo, "add", "data.blob")

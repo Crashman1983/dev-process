@@ -732,7 +732,7 @@ BLOCK_RULE = ('**BLOCKER** is a regression, a false green, a false certificate, 
               'justify another round. **MINOR** covers pre-existing gaps the change leaves in place, '
               'rare edge cases and wrong counts. Record them as residuals. **NIT** is wording. '
               'A measured old/new difference scores 100: the scorer may refute the measurement, never '
-              "lower the score. Apply the static guard's closed list and consult verification- "
+              "lower the score. Apply the static guard's closed list and consult verification-"
               'independence.md, What blocks, and when the rounds stop.')
 DELTA_ROUND_RULE = ("Judge the fix diff and the open findings, and re-check the fixed failure "
                     "class everywhere it can recur, not only at the fixed spot. If the fix "

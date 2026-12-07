@@ -200,13 +200,17 @@ that writes its own report can carry: the supervised Codex/Antigravity
 report has no `carries:` field (v2.117).
 
 **Tier 2 post-pass delta.** A reviewer from a different measured model family
-can review `git diff P..H` when P is the latest committed pass's reviewed
-head and all changes since P total at most 50 added plus deleted lines.
+can review `git diff P..H` when P is the reviewed head of the work's latest
+committed verdict, a full-range Tier 2 pass. The same Tier 2 plan must identify
+the work at P and H. Count at most 50 added plus deleted lines from P. For
+bookkeeping paths use the prior attestation's commit as the baseline. A
+further edit after a delta pass requires a new full-range review.
 Gate code, runners, CI or test configuration, including `.copier-answers.yml`
 and `docs/process/testing.local.json`, plus binaries and gitlinks, require a
-full round. The same reviewer writes one substantive pass report with visible
-`work: <id>`, `review: pass` (or `verdict: pass`) and
-`artifact: base=<P> head=<H>` headers. Certify the merge suite at H with
+full round. A branch with gate-code changes requires a full round even when
+its fix touches only product files. The same reviewer writes one substantive
+pass report with visible `work: <id>`, `review: pass` (or `verdict: pass`)
+and `artifact: base=<P> head=<H>` headers. Certify the merge suite at H with
 `test_select.py run --class merge --certify`, then pass the report to
 `attest.py --with <report> --base <P> --head <H> --commit` with the normal
 work, model and independence flags. The ordinary REVIEW line binds P to H.
