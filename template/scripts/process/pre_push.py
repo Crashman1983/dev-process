@@ -69,6 +69,7 @@ NOTE_STATUS = frozenset({"??", " M", "M ", "MM", "A ", " D", "D "})
 GATES_TIMEOUT_S = 3600
 SCOPED_GIT_TIMEOUT_S = 60
 SCOPED_HERE = "use PROCESS_LANE_HERE=1 for the ordinary push checks here"
+SCOPED_LANE_REQUIRED = f"the remote scoped stage needs the template's scripts/process/lane.py; {SCOPED_HERE}"
 
 
 def _say(message: str) -> None:
@@ -321,6 +322,16 @@ def _pushed_tree(root: Path, sha: str) -> dict[str, str]:
     return tracked
 
 
+def _scoped_here(env: dict[str, str]) -> bool:
+    try:
+        import lane  # noqa: PLC0415
+    except ModuleNotFoundError as exc:
+        if exc.name != "lane":
+            raise
+        raise testing_config.ConfigError(SCOPED_LANE_REQUIRED) from exc
+    return lane._lane_here(env)
+
+
 def _remote_scoped(root: Path, updates: list, targets: list[str], env: dict[str, str],
                    skips: set[str], ran: dict) -> int:
     """Select from the pushed commit and send one command, outside all push evidence paths."""
@@ -393,7 +404,7 @@ def _remote_scoped(root: Path, updates: list, targets: list[str], env: dict[str,
 
     script = testing_config.lane_script(root)
     if script != root / "scripts/process/lane.py":
-        _say(f"the remote scoped stage needs the template's scripts/process/lane.py; {SCOPED_HERE}")
+        _say(SCOPED_LANE_REQUIRED)
         return 2
     if testing_config.suite_deadline_malformed(env):
         _say(f"{testing_config.SUITE_DEADLINE_ENV} must be epoch seconds")
@@ -435,14 +446,18 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
             # A malformed or mixed routed ref line cannot name a bound command.
             if klass == "branch" and "tests" not in skips and _pushed_oid(updates) is None:
                 try:
-                    import lane  # noqa: PLC0415
-
                     config = testing_config.load(root)
-                    if config and config.get("scoped_lane") and not lane._lane_here(env):
+                except testing_config.ConfigError:
+                    config = None  # the ordinary ref refusal still applies
+                if config and config.get("scoped_lane"):
+                    try:
+                        here = _scoped_here(env)
+                    except testing_config.ConfigError as exc:
+                        _say(str(exc))
+                        return 2
+                    if not here:
                         _say("the remote scoped stage needs one distinct, valid pushed branch OID")
                         return 2
-                except testing_config.ConfigError:
-                    pass  # the ordinary ref refusal still applies
             _say(problem)
             return 1
     if skips:
@@ -462,10 +477,8 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
         _say(f"{exc} — the push is refused until it parses")
         return 2
     if klass == "branch" and "tests" not in skips and cfg and cfg.get("scoped_lane"):
-        import lane  # noqa: PLC0415
-
         try:
-            here = lane._lane_here(env)
+            here = _scoped_here(env)
         except testing_config.ConfigError as exc:
             _say(str(exc))
             return 2

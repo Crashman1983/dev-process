@@ -1494,22 +1494,23 @@ def test_narrowed_heal_over_a_remote_lane_with_a_venv_inside_the_clone(tmp_path)
     assert out["state"] == "green" and out["retried"] == ["tu/test_tu.py::test_flaky_0"], (out, err[-3000:])
 
 
-def _bound_run(rig, flags, cmd, **env):
-    return subprocess.run([*rig.lane_argv()[:-1], *flags, "--", *cmd], cwd=rig.proj,
+def _bound_run(rig, flags, cmd, *, lane="full", **env):
+    return subprocess.run([*rig.lane_argv(lane=lane)[:-1], *flags, "--", *cmd], cwd=rig.proj,
                           env=rig.env(**env), capture_output=True, text=True, timeout=60)
 
 
-@pytest.mark.parametrize(("flags", "here", "message"), [
-    (["--expect-head", "not-an-oid"], "", "OID"),
-    (["--expect-head", "a" * 40], "1", "remote lane"),
-    (["--no-install"], "yes", "remote lane"),
-    (["--no-install", "--out", "out"], "", "--out"),
-    (["--expect-head", "a" * 40, "--remote-dir", "unused"], "", "--remote-dir"),
-    (["--no-install", "--remote-dir", "unused"], "", "--remote-dir"),
+@pytest.mark.parametrize(("lane", "flags", "here", "message"), [
+    ("full", ["--expect-head", "not-an-oid"], "", "OID"),
+    ("full", ["--expect-head", "a" * 40], "1", "remote lane"),
+    ("full", ["--no-install"], "yes", "remote lane"),
+    pytest.param("scoped", ["--expect-head", "a" * 40, "--no-install"], "", "remote lane", id="local-scoped"),
+    ("full", ["--no-install", "--out", "out"], "", "--out"),
+    ("full", ["--expect-head", "a" * 40, "--remote-dir", "unused"], "", "--remote-dir"),
+    ("full", ["--no-install", "--remote-dir", "unused"], "", "--remote-dir"),
 ])
-def test_bound_flags_refuse_incompatible_runs(tmp_path, flags, here, message):
+def test_bound_flags_refuse_incompatible_runs(tmp_path, lane, flags, here, message):
     rig = Rig(tmp_path)
-    run = _bound_run(rig, flags, _py("print('command ran')"), PROCESS_LANE_HERE=here)
+    run = _bound_run(rig, flags, _py("print('command ran')"), lane=lane, PROCESS_LANE_HERE=here)
     assert run.returncode == 2 and message in run.stderr, run.stderr
     assert "command ran" not in run.stdout and rig.calls() == []
 

@@ -162,6 +162,59 @@ def test_ac1_red_command_does_not_move_the_destination(project):
     assert _probe(project.tmp) == ["g"]
 
 
+def test_ac1_missing_pinned_target_refuses_before_transport(project):
+    pinned_target = "tests/missing.py"
+    project.cfg["stacks"]["app"]["pins"]["outside/deleted"] = [pinned_target]
+    project.integrate()
+    _write(project.root, "app/code", "branch edit\n")
+    (project.root / "outside/deleted").unlink()
+    project.commit()
+
+    run = project.hook()
+    assert run.returncode == 2, run.stderr
+    assert f"missing pinned targets: {pinned_target}" in run.stderr
+    assert not project.host.calls() and _probe(project.tmp) == ["g"]
+
+
+@pytest.mark.parametrize("script", ["replacement", "missing"])
+def test_ac1_requires_the_template_lane_script(project, script):
+    if script == "replacement":
+        _write(project.root, "scripts/lane.py", "print('project lane ran')\n")
+    else:
+        (project.root / "scripts/process/lane.py").unlink()
+    project.change()
+
+    run = project.hook()
+    assert run.returncode == 2, run.stderr
+    assert "needs the template's scripts/process/lane.py" in run.stderr
+    assert "PROCESS_LANE_HERE=1" in run.stderr
+    assert "project lane ran" not in run.stdout and not project.host.calls()
+
+
+def test_ac1_live_inert_classification_does_not_suppress_routed_tests(project):
+    source = "app/banner.svg"
+    project.cfg["areas"] = {"inert": [source]}
+    project.cfg["stacks"]["app"]["map"][0]["from"] = source
+    project.integrate()
+    sha = project.change(source)
+    # quiet protects mapped paths in real profiles. Isolate that protection to
+    # exercise a live inert classification alongside a committed test mapping.
+    shim = f"""
+test_input_of = pre_push.quiet.test_input_of
+def test_input(cfg, path):
+    return None if path == {source!r} else test_input_of(cfg, path)
+pre_push.quiet.test_input_of = test_input
+"""
+    here = project.hook(shim=shim, env={"PROCESS_LANE_HERE": "1"})
+    assert here.returncode == 0 and f"inert: {source}" in here.stderr, here.stderr
+    assert not project.host.calls() and _probe(project.tmp) == ["g"]
+
+    routed = project.hook(shim=shim)
+    assert routed.returncode == 0 and f"passed on full at {sha}" in routed.stderr, routed.stderr
+    project.assert_command(sha, "tests/with space.py")
+    assert _probe(project.tmp) == ["g"]
+
+
 @pytest.mark.parametrize("stub_gates", [False, True])
 def test_ac2_checkout_moves_after_validation(project, stub_gates):
     sha = project.change()
@@ -194,12 +247,16 @@ def test_ac2_two_refs_of_one_detached_oid_run_once(project):
 
 
 @pytest.mark.parametrize("other", ["previous", "not-an-oid"])
-def test_ac2_mixed_or_invalid_pushed_oids_refuse(project, other):
+@pytest.mark.parametrize(("env", "message"), [
+    ({}, "OID"),
+    ({"PROCESS_LANE_HERE": "0"}, "PROCESS_LANE_HERE='0' is invalid"),
+], ids=["routed", "invalid-here"])
+def test_ac2_ac9_mixed_or_invalid_pushed_oids_refuse(project, other, env, message):
     previous = project.head
     project.change()
     run = project.hook(lines=project.line() + project.line(
-        sha=previous if other == "previous" else other, target="copy"))
-    assert run.returncode == 2 and "OID" in run.stderr, run.stderr
+        sha=previous if other == "previous" else other, target="copy"), env=env)
+    assert run.returncode == 2 and message in run.stderr, run.stderr
     assert not project.host.calls()
 
 
@@ -304,6 +361,8 @@ def test_ac5_remote_sha_fallback_only_under_here(project):
     assert control.returncode == 0 and _probe(project.tmp)[-1].endswith('["tests/deleted.py"]]'), control.stderr
     run = project.hook(lines=lines)
     assert run.returncode == 2 and "PROCESS_LANE_HERE=1" in run.stderr, run.stderr
+    push = project.push()
+    assert push.returncode != 0 and "PROCESS_LANE_HERE=1" in push.stderr, push.stderr
     assert not project.host.calls() and project.remote() == old
 
 
