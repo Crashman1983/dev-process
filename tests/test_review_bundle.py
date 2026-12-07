@@ -2533,6 +2533,10 @@ def test_since_warns_on_missing_fix_round_records_and_strict_records_blocks(rend
     the bundle preamble itself carries the warning (not when quoted in the diff/plan)."""
     out = render(tmp_path, {"project_name": "d", "modules": {}})
     _seed_repo(out)
+    plan = out / ".process-work/plans/2026-07-09-widget.md"
+    plan.write_text(plan.read_text().replace("tier: 2", "tier: 3") +
+                    "\nREFUTE work=9 round=1: examined the whole change\n")
+    _git(out, "commit", "-qam", "exercise full fix-round duties")
     r1 = _git(out, "rev-parse", "HEAD").stdout.strip()
     journal = out / ".process-work/journal"
     journal.mkdir(parents=True, exist_ok=True)
@@ -2954,6 +2958,9 @@ def test_carried_plan_delta_excludes_shared_issue_sibling(render, tmp_path):
 
 def test_one_issue_two_works_since_and_strict(render, tmp_path):
     out = _two_visual_plans(render, tmp_path, shared_issue=True)
+    plan = out / ".process-work/plans/2026-07-09-widget.md"
+    plan.write_text(plan.read_text().replace("tier: 2", "tier: 3") +
+                    "\nREFUTE work=widget round=1: examined the whole change\n")
     _git(out, "branch", "-m", "9-panel")
     reports = out / ".process-work/reviews"
     for work in ("widget", "panel"):
@@ -3102,3 +3109,32 @@ def test_bundle_shows_live_acceptance_instead_of_usability_block(render, tmp_pat
         assert "SCREEN second-375-light" in result, result
     elif not veto:
         assert result.startswith("Live acceptance for ") and "USABILITY —" not in result, result
+
+
+def test_plan_bundle_warns_only_after_a_committed_qualifying_cap(render, tmp_path):
+    """AC-7: the bundle's warning follows the same committed cap as the gates."""
+    from test_dispatch import _commit_cap_round, _planned_branch
+
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _planned_branch(out, 3, plan_pass=False)
+    _commit_cap_round(out, 1, "#7-plan")
+    assert "plan review capped — build" not in _bundle(out, "--base", "main", "--plan-review").stdout
+    _commit_cap_round(out, 2, "7-plan")
+    assert "plan review capped — build" in _bundle(out, "--base", "main", "--plan-review").stdout
+    assert "plan review capped — build" not in _bundle(out, "--base", "main").stdout
+    with (out / ".process-work/journal/cap.md").open("a") as stream:
+        stream.write("REVIEW malformed\n")
+    _git(out, "commit", "-qam", "damage the cap journal")
+    assert "plan review capped — build" not in _bundle(out, "--base", "main", "--plan-review").stdout
+
+
+def test_bundle_block_rule_matches_the_rendered_scale_and_tags_residuals(render, tmp_path):
+    """AC-1/8–10: render the exact scale and the optional tag guidance in the brief."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _seed_repo(out)
+    canon = (out / "docs/process/verification-independence.md").read_text()
+    first = canon.split("**What blocks, and when the rounds stop.**", 1)[1].strip().split("\n\n")[0]
+    rule = " ".join(first.split())
+    body = _bundle(out, "--base", "main").stdout
+    assert rule in " ".join(body.split())
+    assert all(token in body for token in ("[production]", "[data]", "[security]", "risks.md", "DoD-deviation:"))

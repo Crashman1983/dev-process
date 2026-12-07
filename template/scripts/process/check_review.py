@@ -243,7 +243,7 @@ ARTIFACT_FIELDS = {"base", "head"}
 LEGACY_FIELDS = {"diff", "mode"}
 # optional artifact fields written by attest.py next to base/head (v2.106 P10.2:
 # strict canonical diff digest surviving clean rebase + force-push)
-OPTIONAL_ARTIFACT_FIELDS = {"patch"}
+OPTIONAL_ARTIFACT_FIELDS = {"patch", "phase"}
 INDEP_TOKENS = {"bundle", "non-implementing", "cross-model", "single-family"}
 VERDICTS = {"pass", "block"}
 # tolerant of a leading list bullet and **bold**/_emphasis_ on the key, and of
@@ -693,6 +693,10 @@ def parse_review_lines(text: str) -> tuple[list[tuple[int, dict]], list[tuple[in
         if fields["verdict"] not in VERDICTS:
             errors.append((i, f"verdict {fields['verdict']!r} not in {sorted(VERDICTS)}"))
             continue
+        if "phase" in fields and (fields["phase"] != "plan" or fields["verdict"] != "block"
+                                  or int(fields["tier"]) < 2):
+            errors.append((i, "phase=plan is only valid on a full-range Tier 2+ block"))
+            continue
         indep = set(fields["independence"].split(","))
         if not indep <= INDEP_TOKENS:
             bad_tok = ",".join(sorted(indep - INDEP_TOKENS))
@@ -737,14 +741,17 @@ def _arithmetic_violations(rel: str, records: list[tuple[int, dict]]) -> list[st
 # and the local gate configuration: which gates run, which models review, how the
 # feature registry is checked
 GATE_PATHS = ("scripts/process/", ".githooks/", ".github/workflows/")
-GATE_FILES = ("Makefile", ".pre-commit-config.yaml",
+GATE_FILES = ("Makefile", ".pre-commit-config.yaml", ".copier-answers.yml",
+              "docs/process/model-policy.json", "docs/process/testing.local.json",
+              "docs/process/gate-changes.local.jsonl", "docs/process/optimization.local.json",
               "docs/process/gates.local.json", "docs/process/model-policy.local.json",
               "docs/process/model-policy.codex.json", "docs/process/model-policy.codex.local.json",
               "docs/process/model-policy.antigravity.json", "docs/process/model-policy.antigravity.local.json",
               "docs/process/feature-registry.json", "docs/process/feature-registry.local.json",
               "docs/process/ui-hygiene.local.json")
 REVIEW_REPORTS = ".process-work/reviews"
-_REPORT_KEY = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*(review|audit|work|phase|round)[*_]*\s*:\s*(\S+)", re.IGNORECASE)
+_REPORT_KEY = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*(review|audit|work|phase|round|verdict)[*_]*\s*:\s*(.*)$",
+                         re.IGNORECASE)
 
 
 def is_gate_path(rel: str) -> bool:
@@ -877,8 +884,8 @@ def _names_sibling(rel: str, head: dict[str, list[str]], slugs: list[str],
     return best(siblings) > best(slugs)
 
 
-def report_header(text: str) -> dict[str, list[str]]:
-    """The `review:`/`audit:`/`work:`/`phase:`/`round:` values of a report's header
+def report_header(text: str, *, strict: bool = False) -> dict[str, list[str]]:
+    """The `review:`/`audit:`/`work:`/`phase:`/`round:`/`verdict:` values of a report's header
     block — the lines from the top to the first blank one
     (journal-state-plans.md). The report names its work there, not necessarily
     in its file name; `phase: plan` marks a plan review (the one reader of it);
@@ -891,26 +898,44 @@ def report_header(text: str) -> dict[str, list[str]]:
         m = _REPORT_KEY.match(line)
         if m:
             key = "review" if m.group(1).lower() == "audit" else m.group(1).lower()
-            value = ref_token(m.group(2))
-            out.setdefault(key, []).append(DATE_PREFIX.sub("", value))
+            words = m.group(2).split()
+            if strict and key in ("work", "phase", "verdict", "review"):
+                # Strict binding counts even an empty or malformed duplicate.
+                if key != "review" and len(words) != 1:
+                    words = []
+                if key == "review" and len(words) != 1 and words and words[0] in ("pass", "block"):
+                    words = []
+                out.setdefault(key, []).append(DATE_PREFIX.sub("", ref_token(words[0])) if words else "")
+            elif words:
+                out.setdefault(key, []).append(DATE_PREFIX.sub("", ref_token(words[0])))
     return out
 
 
 _ARTIFACT_KEY = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*artifact[*_]*\s*:\s*(.*)$", re.IGNORECASE)
 
 
-def report_artifact(text: str) -> dict[str, str]:
+def report_artifact(text: str, *, strict: bool = False) -> dict[str, str]:
     """The `key=value` pairs (`base=`, `head=`, `diff_sha256=`, …) of a report's `artifact:`
     line in its header block — the block `report_header` reads; an `artifact:` quoted in
     the body is no header. The first such line counts; none gives {}. The values are as
     written: a reader that needs a commit checks the shape itself (`GIT_SHA`, v2.78)."""
+    artifacts = []
     for line in _unfenced(text).splitlines():
         if not line.strip():
             break
         m = _ARTIFACT_KEY.match(line)
-        if m:
-            return dict(tok.split("=", 1) for tok in m.group(1).split() if "=" in tok)
-    return {}
+        if not m:
+            continue
+        tokens = m.group(1).split()
+        pairs = [tok.split("=", 1) for tok in tokens if "=" in tok]
+        fields = dict(pairs)
+        if not strict:
+            return fields
+        if len(tokens) != len(pairs) or len(pairs) != len(fields) or not all(
+                key and value for key, value in pairs):
+            return {}
+        artifacts.append(fields)
+    return artifacts[0] if len(artifacts) == 1 else {}
 
 
 def report_matches_work(rel: str, text: str, slugs, issues,
@@ -1086,9 +1111,21 @@ def _full_rounds_split(root: Path, records: list[dict], tip: str
             outside.append(r)  # merged, missing or another branch's: not this push's range
             continue
         why = _base_problem(str(root), r["base"], r["head"], merged)
-        if why:
+        if why and not _judged_delta_review(root, r, tip_sha):
             invalid[id(r)] = why
     return invalid, outside, merged, False
+
+
+def _judged_delta_review(root: Path, record: dict, tip: str) -> bool:
+    if record["tier"] != "2" or record["verdict"] != "pass":
+        return False
+    from attest_evidence import committed_delta_review
+
+    try:
+        found = _integration_base(root, record["head"], lagging=False)
+        return bool(found and committed_delta_review(root, found[1], record, tip))
+    except (GitReadError, OSError, subprocess.TimeoutExpired, RecursionError):
+        return False
 
 
 def invalid_full_rounds(root: Path, records: list[dict], tip: str = "HEAD") -> dict[int, str]:
@@ -1791,6 +1828,8 @@ class RangeRecords(NamedTuple):
     """The records at `base` — what the remote already holds."""
     added: list[dict]
     """The records `tip` holds more often than `base` does."""
+    cap_readable: bool = True
+    """Both snapshots could be parsed without hidden or malformed REVIEW lines."""
 
 
 def _journal_blobs(root: Path, commit: str, *, strict: bool) -> list[tuple[str, str]]:
@@ -1872,13 +1911,14 @@ def range_records(root: Path, base: str, tip: str) -> RangeRecords:
     order = [base, *([tip_sha] if tip_sha != base else [])]
     trees = {commit: _journal_blobs(root, commit, strict=True) for commit in order}
     texts = _blob_texts(root, sorted({sha for blobs in trees.values() for _rel, sha in blobs}))
-    parsed = {sha: parse_review_lines(text)[0] for sha, text in texts.items()}
+    parsed = {sha: parse_review_lines(text) for sha, text in texts.items()}
+    cap_readable = all(_cap_journal_readable(text, *parsed[sha]) for sha, text in texts.items())
     counts: dict[str, Counter] = {}
     seen: dict[tuple[tuple[str, str], ...], tuple[str, dict]] = {}
     for commit in order:
         count: Counter = Counter()
         for rel, sha in trees[commit]:
-            for lineno, fields in parsed[sha]:
+            for lineno, fields in parsed[sha][0]:
                 identity = _record_identity(fields)
                 count[identity] += 1
                 seen.setdefault(identity, (f"{commit[:12]}:{rel}:{lineno}", fields))
@@ -1887,8 +1927,9 @@ def range_records(root: Path, base: str, tip: str) -> RangeRecords:
     for commit in order[1:]:
         peak |= counts[commit]
     added = [dict(identity) for identity, n in peak.items() if n > counts[base][identity]]
-    at_base = [fields for _rel, sha in trees[base] for _lineno, fields in parsed[sha]]
-    return RangeRecords(seen=list(seen.values()), added=added, at_base=at_base)
+    at_base = [fields for _rel, sha in trees[base] for _lineno, fields in parsed[sha][0]]
+    return RangeRecords(seen=list(seen.values()), added=added, at_base=at_base,
+                        cap_readable=cap_readable)
 
 
 def pushed_work_ids(root: Path, records: list[dict], in_flight: set[str] | None, *,
@@ -1932,12 +1973,13 @@ def pushed_work_ids(root: Path, records: list[dict], in_flight: set[str] | None,
     return carried
 
 
-def _blocks(located: list[tuple[str, dict]], *, canonical: bool = False) -> dict[str, tuple[str, dict]]:
+def _blocks(located: list[tuple[str, dict]], *, canonical: bool = False,
+            capped: frozenset = frozenset()) -> dict[str, tuple[str, dict]]:
     """(location, record) of the block that stands per work — `latest_verdicts` over the list."""
     where = {id(fields): loc for loc, fields in located}
     return {work: (where[id(rec)], rec)
             for work, rec in latest_verdicts([fields for _loc, fields in located], canonical=canonical).items()
-            if rec["verdict"] == "block"}
+            if rec["verdict"] == "block" and _record_identity(rec) not in capped}
 
 
 def _history_blocks(compared: RangeRecords, root: Path, tip: str = "HEAD") -> list[tuple[str, dict]]:
@@ -1960,7 +2002,7 @@ def _history_blocks(compared: RangeRecords, root: Path, tip: str = "HEAD") -> li
 
 
 def standing_block_findings(root: Path, tip: str = "HEAD", *, remote_sha: str | None = None,
-                            refuse_unreadable: bool = True, allow_non_fast_forward: bool = False) -> list[str]:
+                            refuse_unreadable: bool = True, allow_non_fast_forward: bool | None = None) -> list[str]:
     """The findings of a standing block: the latest verdict of a work the
     push of `tip` carries is `block`.
 
@@ -2027,7 +2069,22 @@ def standing_block_findings(root: Path, tip: str = "HEAD", *, remote_sha: str | 
                 f"that claims a work can be read — fetch the remote, then push again"]
     try:
         compared = range_records(root, base, tip)
-        standing = _blocks(at_tip + _history_blocks(compared, root, tip), canonical=True)
+        capped = frozenset()
+        if allow_non_fast_forward is False:
+            if remote_sha is not None:
+                capped = plan_cap_identities(root, base, tip, compared, at_tip)
+            else:
+                try:
+                    tip_sha = _commit_sha(root, tip)
+                    found = _integration_base(root, tip_sha) if tip_sha else None
+                    pinned = _commit_sha(root, found[0]) if found else None
+                    if pinned and tip_sha:
+                        snapshots = compared if pinned == base else range_records(root, pinned, tip_sha)
+                        capped = plan_cap_identities(root, pinned, tip_sha, snapshots, at_tip)
+                except GitReadError:
+                    pass  # the ordinary standing verdict still applies
+        standing = _blocks(at_tip + _history_blocks(compared, root, tip), canonical=True,
+                           capped=capped)
         if not standing:
             return []
         in_flight = paths_in_flight(root, tip, base=base, strict=True)
@@ -2059,6 +2116,208 @@ def standing_block_findings(root: Path, tip: str = "HEAD", *, remote_sha: str | 
 # requires a cap-bound owner decision (`DECISION <YYYY-MM-DD> owner: round-cap
 # work=<id> …`) or an explicit `REVIEW-EXCEPTION`.
 ROUND_CAP = 3
+PLAN_ROUND_CAP = 2
+
+
+def _plan_cap_key(work: str):
+    return work_key(work[:-5]) if work.endswith("-plan") else None
+
+
+def _cap_journal_readable(text: str, records: list[tuple[int, dict]], errors: list) -> bool:
+    if errors or "\ufffd" in text:
+        return False
+    if "<!--" not in text:
+        return True
+    visible, _ = parse_review_lines(readable(text))
+    return [r for _, r in records] == [r for _, r in visible]
+
+
+def _cap_groups(records: list[dict]) -> dict:
+    groups: dict = {}
+    for r in records:
+        key = _plan_cap_key(r["work"])
+        if key is not None:
+            groups.setdefault(key, []).append(r)
+    return groups
+
+
+def _has_cap_rounds(records: list[dict]) -> bool:
+    return {int(r["round"]) for r in records if r.get("phase") == "plan"} >= {1, PLAN_ROUND_CAP}
+
+
+def _plan_caps(root: Path, base: str, tip: str, base_records: list[dict], tip_records: list[dict],
+               *, fork: str | None = None, invalid: dict[int, str] | None = None,
+               work: str | None = None) -> dict[str, frozenset]:
+    """Qualifying plan paths and exact block identities in a committed, pinned range."""
+    from attest_evidence import _records_at
+
+    groups = _cap_groups(tip_records)
+    old = _cap_groups(base_records)
+    cached: dict = {}
+
+    def plans_at(ref: str):
+        if ref not in cached:
+            texts = _records_at(root, ref, PLAN_KINDS + ("plan-archive",), JOURNAL_DIR)
+            if texts is None or any("\ufffd" in text for _, text in texts):
+                raise GitReadError(f"cannot read the plan inventory at {ref[:12]}")
+            cached[ref] = [(rel, text, {work_key(i) for i in _named_work(rel, text)})
+                           for rel, text in texts]
+        return cached[ref]
+
+    def owner(ref: str, key, records: list[dict], *, active: bool):
+        plans = plans_at(ref)
+        full_keys = {work_key(r["work"]) for r in records}
+        if work is not None:
+            full_keys.add(work_key(work))
+        matches = [(rel, text, ids) for rel, text, ids in plans if key in ids]
+        if len(matches) != 1 or any(full_keys & ids for _, _, ids in plans):
+            return None
+        rel, text, aliases = matches[0]
+        if record_kind(rel) not in (("plan",) if active else ("plan", "plan-archive")):
+            return None
+        tier = plan_tier(text)
+        if tier not in (2, 3) or any(int(r["tier"]) < tier for r in records):
+            return None
+        if any(m.group("mode") == "rebuild" for m in REPLAN_LINE.finditer(readable(text))):
+            return None
+        return rel, aliases
+
+    result = {}
+    for key, records in groups.items():
+        if not _has_cap_rounds(records) or (
+                work is not None and key not in _cap_work_keys(work, plans_at(tip))):
+            continue
+        rounds: dict[int, list[dict]] = {}
+        for r in records:
+            rounds.setdefault(int(r["round"]), []).append(r)
+        if set(rounds) != {1, PLAN_ROUND_CAP}:
+            continue
+        blocks = [r for r in records if r["verdict"] == "block"]
+        if any(r.get("phase") != "plan" or not {"bundle", "non-implementing"} <=
+               set(r["independence"].split(",")) for r in blocks):
+            continue
+        winners = [max(rounds[rnd], key=_verdict_rank) for rnd in (1, PLAN_ROUND_CAP)]
+        heads = [r["head"] for r in winners]
+        if len(set(heads)) != PLAN_ROUND_CAP or any(
+                r["head"] != heads[int(r["round"]) - 1] for r in blocks):
+            continue
+        review_base = winners[0]["base"]
+        if any(r["base"] != review_base for r in blocks) or (fork is not None and fork != review_base):
+            continue
+        in_range = _unmerged_history(str(root), tip, (base,))
+        if in_range is None:
+            raise GitReadError("cannot read the incoming plan review range")
+        if not set(heads) <= in_range:
+            # Missing objects are unknown to the writer, known off-range objects are unsupported.
+            if any(_commit_sha(root, head) is None for head in heads):
+                raise GitReadError("cannot read a reviewed plan head")
+            continue
+        if invalid is not None:
+            if any(id(r) in invalid for r in blocks):
+                continue
+        elif fork is not None:
+            found = [_integration_base(root, head, lagging=False) for head in heads]
+            if any(bounds is None or bounds[1] != review_base for bounds in found):
+                continue
+        else:
+            try:
+                if any(fork_point(root, base, head) != review_base for head in heads):
+                    continue
+            except ValueError as exc:
+                raise GitReadError(str(exc)) from exc
+
+        judged = owner(tip, key, blocks, active=False)
+        if judged is None:
+            continue
+        rel, aliases = judged
+        if aliases & (old.keys() | (groups.keys() - {key})):
+            continue
+        reviewed = [owner(head, key, [r for r in blocks if r["head"] == head], active=True)
+                    for head in heads]
+        if any(plan is None for plan in reviewed):
+            continue
+        path = reviewed[0][0]
+        if reviewed[1][0] != path or rel not in (path, f"{PLANS_ARCHIVE}/{Path(path).name}"):
+            continue
+        result[rel] = frozenset(_record_identity(r) for r in blocks)
+    return result
+
+
+def _cap_work_keys(work: str, plans: list) -> set:
+    """Round keys associated with a requested plan, including equivalent issue spellings."""
+    key = _plan_cap_key(work)
+    return {key} | {alias for _, _, ids in plans if key in ids for alias in ids}
+
+
+def _cap_identities(caps: dict[str, frozenset]) -> frozenset:
+    return frozenset().union(*caps.values())
+
+
+def plan_cap_identities(root: Path, base: str, tip: str, compared: RangeRecords,
+                        at_tip: list[tuple[str, dict]], *, invalid: dict[int, str] | None = None) -> frozenset:
+    if not compared.cap_readable:
+        return frozenset()
+    try:
+        tip_sha = _commit_sha(root, tip)
+        if tip_sha is None:
+            return frozenset()
+        # Keep train's pinned record ids. Include raw committed verdicts even when
+        # an ordinary reader excluded an invalid pass from latest-verdict selection.
+        records = [r for _, r in at_tip]
+        already = {_record_identity(r) for r in (*records, *compared.at_base)}
+        records.extend(r for _, r in compared.seen if _record_identity(r) not in already)
+        return _cap_identities(_plan_caps(root, base, tip_sha, compared.at_base, records, invalid=invalid))
+    except GitReadError:
+        return frozenset()
+
+
+def committed_plan_caps(root: Path, tip: str, *, texts: list[str] | None = None,
+                        work: str | None = None,
+                        jrel: str = JOURNAL_DIR) -> dict[str, frozenset]:
+    """Use the ordinary branch fork for attest, dispatch and plan bundles."""
+    from attest_evidence import _records_at
+
+    def journal_at(ref: str) -> list[str]:
+        shards = _records_at(root, ref, ("journal",), jrel)
+        if shards is None:
+            raise GitReadError(f"cannot read committed journals at {ref[:12]}")
+        return [text for _, text in shards]
+
+    tip_sha = _commit_sha(root, tip)
+    if tip_sha is None:
+        raise GitReadError(f"cannot read the plan cap tip {tip}")
+    tip = tip_sha
+    if texts is None:
+        texts = journal_at(tip)
+    parsed = [parse_review_lines(text) for text in texts]
+    tip_records = [r for lines, _ in parsed for _, r in lines]
+    if not any(_has_cap_rounds(group) for group in _cap_groups(tip_records).values()):
+        return {}
+    if not all(_cap_journal_readable(text, *parsed_text) for text, parsed_text in zip(texts, parsed)):
+        raise GitReadError("cannot use a malformed or unreadable committed plan review journal")
+    found = _integration_base(root, tip)
+    if found is None:
+        if _integration_bounds(root, tip) != ():
+            raise GitReadError("cannot establish the integration fork for the plan cap")
+        return {}
+    ref, fork = found
+    base = _commit_sha(root, ref)
+    if base is None or not GIT_SHA.fullmatch(base):
+        raise GitReadError("cannot pin the integration snapshot")
+    # The ref could have advanced between finding the fork and pinning the snapshot.
+    try:
+        if fork_point(root, base, tip) != fork:
+            raise GitReadError("the integration fork changed while checking the plan cap")
+    except ValueError as exc:
+        raise GitReadError(str(exc)) from exc
+    base_records = []
+    for text in journal_at(base):
+        lines, errors = parse_review_lines(text)
+        if not _cap_journal_readable(text, lines, errors):
+            raise GitReadError("cannot use a malformed or unreadable integration journal")
+        base_records.extend(r for _, r in lines)
+    # A caller's filtered passes must not hide a later committed verdict from the cap.
+    return _plan_caps(root, base, tip, base_records, tip_records, fork=fork, work=work)
 
 
 def round_work_ids(root: Path, work: str) -> set[str]:
@@ -4124,7 +4383,7 @@ def check(root: Path) -> tuple[list[str], list[str]]:
     # that is no repository at all — no records, no finding; the hook-side
     # `--standing-block` call is the one that refuses unreadable ones
     phases.enter("standing_block")
-    for finding in standing_block_findings(root, refuse_unreadable=False):
+    for finding in standing_block_findings(root, refuse_unreadable=False, allow_non_fast_forward=False):
         presence(finding)
 
     if base_error is None:
@@ -4242,7 +4501,8 @@ def standing_block_main(tips: list[str]) -> int:
     findings: list[str] = []
     for token in tips:
         tip, has_remote, remote_sha = token.partition(":")
-        findings += standing_block_findings(root, tip, remote_sha=remote_sha if has_remote else None)
+        findings += standing_block_findings(root, tip, remote_sha=remote_sha if has_remote else None,
+                                            allow_non_fast_forward=False if has_remote else None)
     for finding in sorted(set(findings)):
         print(f"review: {finding}", file=sys.stderr)
     return 1 if findings else 0

@@ -779,3 +779,59 @@ def test_held_parent_writes_no_report(root):
     result = _train(root, "run", "--dry-run", "--force")
     assert result.returncode == 0, result.stdout + result.stderr
     assert reports.read_bytes() == before
+
+
+@pytest.mark.parametrize("case", ["boards", "no-code-pass", "rebuild", "later-code-block"])
+def test_train_plan_cap_only_filters_the_pinned_plan_block(root, _train_mod, case):
+    """AC-4/5: boarding needs its own code pass and preserves rebuild and code holds."""
+    from test_dispatch import _commit_cap_round
+
+    _git(root, "checkout", "-qb", "b")
+    plan = f"{PLANS}/2026-10-09-fetch.md"
+    body = _plan_file("fetch", 3) + "\nissue: #7\n"
+    _commit(root, "plan", {plan: body})
+    _commit_cap_round(root, 1, "7-plan")
+    _commit_cap_round(root, 2, "#7-plan")
+    head = _commit(root, "feat: fetch (#7)", {"src/fetch.py": "value = 1\n"})
+    if case != "no-code-pass":
+        _journal(root, "code-pass", _line(root, "7", head, tier=3))
+    if case == "rebuild":
+        _commit(root, "rebuild", {plan: body + "\nREPLAN work=7 round=2: rebuild — new approach\n"})
+    elif case == "later-code-block":
+        _journal(root, "code-block", _line(root, "7", head, tier=3, verdict="block", round_=2))
+    _report(root, "b")
+    _git(root, "checkout", "-q", "main")
+    base = _commit(root, "unrelated integration advance", {"other.txt": "new\n"})
+    row = _candidates(root, _train_mod, base)["b"]
+    assert row["eligible"] is (case == "boards"), row["reasons"]
+    if case in {"rebuild", "later-code-block"}:
+        assert any("verdict=block" in reason for reason in row["reasons"]), row
+
+
+def test_real_suffixed_code_blocks_cannot_cap_a_plan(root, _train_mod):
+    """AC-4: a riding plan-marked report cannot turn a code block into a plan block."""
+    from test_attest import _attest
+
+    _git(root, "checkout", "-qb", "b")
+    base = _sha(root, "main")
+    _commit(root, "plan", {f"{PLANS}/x.md": _plan_file("x") + "\nissue: #7\n"})
+    path = root / ".process-work/reviews/lens.md"
+    path.parent.mkdir(exist_ok=True)
+    for rnd in (1, 2):
+        head = _sha(root)
+        path.write_text(f"work: x-plan\nphase: plan\nround: {rnd}\n\nThe requested change still fails.\n")
+        result = _attest(root, "--work", "x-plan", "--verdict", "block", "--round", str(rnd),
+                         "--base", base, "--head", head, "--with",
+                         str(path.relative_to(root)), "--commit")
+        assert result.returncode == 0, result.stderr
+        assert "phase=plan" not in result.stdout
+        _commit(root, "revise code", {"src/x.py": f"value = {rnd}\n"})
+    head = _sha(root)
+    tip = _journal(root, "code-pass", _line(root, "7", head))
+    _report(root, "b")
+    _git(root, "checkout", "-q", "main")
+    row = _candidates(root, _train_mod, base)["b"]
+    assert row["eligible"] is False
+    assert any("verdict=block" in reason for reason in row["reasons"]), row
+    assert _train_mod._review.standing_block_findings(root, tip, remote_sha=base,
+                                                      allow_non_fast_forward=False)

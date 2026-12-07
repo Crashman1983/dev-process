@@ -170,32 +170,32 @@ attack is on the plan's claims and gaps, each answered from the repository:
     cases the plan must name.>
     Report each finding with its failure scenario (what an executor would
     build, and how it breaks); no rewrites of the plan, no style remarks.
-    A failure class the plan leaves undecided is at least `major`: the
-    code review finds it again, at the price of an execute round. For
-    a wrong count or list in the plan, the severity is the one
-    docs/process/verification-independence.md gives in "What blocks".
+    An undecided failure class is MAJOR unless its scenario meets the
+    BLOCKER scale in docs/process/verification-independence.md,
+    "What blocks, and when the rounds stop".
 
-Findings are scored like any block (`verification-independence.md`, "What
-blocks"); the planner fixes the plan and attests the pass with
-`attest.py --plan-review`. It is no REFUTE line: the code still gets its
-refute run where the table above asks for one.
+Refute the plan's claims within the plan review itself. Use
+[What blocks, and when the rounds stop](verification-independence.md#what-blocks-and-when-the-rounds-stop)
+for scoring, the two-round cap and the steward handoff. Attest the actual
+plan verdict with `attest.py --plan-review`. Code refutation follows the
+route in the table above.
 
 ## What happens with the findings
 
-Every NEW finding is fixed and becomes a regression test that fails against
-the version before the fix — or it is accepted on purpose with a `DECISION`
-line naming why.
+Fix a new defect with a test that failed before the fix, or record the
+accepted risk and reason. A pre-existing correctness or security defect
+on main follows normal issue routing. A historical AC or DoD miss on its own
+is a residual. Assess it for a correctness or security defect on main
+before filing. An explicit owner DECISION can also direct issue filing.
+Use `FINDING … action=accept` for accepted risks and reserve
+`action=follow-up` for findings that require an issue.
 
-A PRE-EXISTING finding is not this work's fix round. This section owns
-what becomes of it; the review docs and the reviewer brief point here. A
-PRE-EXISTING finding becomes an issue when it (a) breaks an acceptance
-criterion or the Definition of Done of merged work, (b) is a correctness or
-security defect on main, or (c) the owner wants it as an issue, by a
-`DECISION` line. Otherwise it is a named residual: the REFUTE line's summary
-records it as `residual <label>: <reason>`, with the scenario's label from
-the report. A review report with the GitHub-issues module records the same
-residual as `FINDING … action=accept`; `action=follow-up` stays a finding
-that needs its issue.
+Give every residual a stable label and identify affected paths in backticks
+in the plan's `## Residuals` list, a REFUTE summary's
+`residual <label>: <reason>`, accepted FINDING titles or `DoD-deviation:`
+lines. Optional tags `[production]`, `[data]` and `[security]` can be combined.
+See `risks.md` for the tag vocabulary. Keep review findings in the report
+or REFUTE summary that recorded them.
 
 Follow-up issues are grouped by cause: one issue per cause, which it names
 once, listing every finding that cause explains — not one issue per finding.
@@ -203,12 +203,10 @@ Several findings with one cause point at one missing owner (mandatory rule
 4); the `PATTERN` line already names it. Bundling the follow-ups of one work
 into a single issue is a separate proposal (#354).
 
-A second owner proven by a differential test blocks at every tier, unless the
-plan carries a `DECISION` naming why the rule has two owners — a deliberate
-copy across a boundary whose divergences are named and tested, a technical
-boundary (a stdlib-only script, a hook without the project's environment),
-or a double check that takes its rule from one source. Otherwise the fix
-reuses the owner; that is usually less code than the copy.
+A second owner proven by a differential test blocks when its result meets
+the [blocker scale](verification-independence.md#what-blocks-and-when-the-rounds-stop).
+Retain the plan's `DECISION` for a deliberate second owner, naming and
+testing the divergences across the boundary.
 
 Then one line in the plan, so the reviewer sees what was attacked — in a
 Spec Kit plan after its last line and a blank line, where the attestation

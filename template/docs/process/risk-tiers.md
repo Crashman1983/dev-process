@@ -33,6 +33,15 @@ A yes to any of these lifts the change to **Tier 2+ regardless of diff size** �
 - **Peel the risk.** When a larger effort mixes a small high-risk core (auth flow, persistence schema, raw-HTML renderer) with broad low-risk presentation work, split the high-risk core into its own tiny Tier 2/3 parcel and execute the remaining screens as independent Tier 1 parcels. Projects may declare named `"parcels": {"<name>": ["<glob>", ...]}` in `docs/process/testing.local.json`; `make_review_bundle.py` lists touched parcels and advises splitting when a branch spans more than two.
 - **Tier-2-Light (single-parcel fast track).** A small, self-contained Tier 2 change confined to a single parcel (≤ ~200 production lines, no persistence/migration, no auth or security surface, no concurrency, no gate code) may skip the separate upfront plan review by recording `skipped plan-review work=<id>-plan: tier-2-light, 1 parcel, <=200 LOC, no risk triggers` in the plan itself (`journal-state-plans.md`) and proceed directly to Execute and its single independent Tier 2 code review (`dispatch.py chain` recognizes this line strictly for Tier 2 plans without gate code, `REPLAN … rebuild`, or a standing `-plan` block — never for Tier 3+).
 
+**Tier 2 code evidence.** Product code with a known gate-code status of false can
+use a fresh independent report and the exact reviewed tree's local, unscoped
+merge-suite certificate. Record the certificate with
+`test_select.py run --class merge --certify` at the reviewed head. Include visible
+`work: <id>`, `review: pass` (or `verdict: pass`) and
+`artifact: base=<sha> head=<sha>` headers followed by a substantive observation.
+Tier 3, gate code, unknown gate status and cases without qualifying light evidence
+use the full acceptance trace. See verification-independence.md, “Evidence at the writer.”
+
 ## Frontend lane
 
 An opted-in project can use a provisional Tier 1 try-out stub for a change

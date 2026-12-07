@@ -13,19 +13,19 @@ where the project has one (it sharpens the checklist, never weakens it); each se
 writer, never by hand: `python scripts/process/attest.py --work <id> --tier <n>
 --reviewer <id> --model <model-id> --independence … --verdict pass|block
 --bundle <bundle> --with .process-work/reviews/<report>.md` takes the reviewed range
-(base, head) from the bundle — a Tier 2+ pass carries its report with one line
-`AC-<id>: <path>::<test>` per criterion (`verification-independence.md`, "Evidence at
-the writer"; after a pass, a fix's report may carry the passed report's lines with
-`carries: <its path>`, "A fix after a pass"), a plan review names its concrete `--model` id — and
-appends the `REVIEW` line the core `review` gate parses
+(base, head) from the bundle. Tier 3, gate code and work without light
+evidence carry the full trace, with `AC-<id>: <path>::<test>` per criterion.
+For eligible Tier 2 product code, record a matching local merge certificate
+at the reviewed head with `test_select.py run --class merge --certify`.
+Write one substantive independent report with visible `work: <id>`,
+`review: pass` (or `verdict: pass`) and `artifact: base=<sha> head=<sha>`
+in its header before the first blank line. The report can omit AC claims
+on that route. See “Evidence at the writer” in verification-independence.md.
+Name a concrete `--model` for plan reviews. The writer appends the `REVIEW` line the core `review` gate parses
 (`journal-state-plans.md`). A findings-producing or Tier 3 review also writes
 `FINDING sev=… action=… issue=… gate=…` lines in a `.process-work/reviews/`
 report; report and line are one commit (`attest.py … --commit --with
-<report>`). Block only for a defect someone would
-hit — plan or report wording is a nit, an all-minor verdict a pass with
-residuals, and each blocking finding names its failure scenario and is
-checked by a fresh process before it counts (below 80 of 100, a residual) (`docs/process/verification-independence.md`, "What blocks, and
-when the rounds stop"). To dispatch a fresh or cross-model
+<report>`). Use [What blocks, and when the rounds stop](docs/process/verification-independence.md#what-blocks-and-when-the-rounds-stop) to score findings and apply the round caps. To dispatch a fresh or cross-model
 reviewer, assemble its complete input with
 `python scripts/process/make_review_bundle.py -o /tmp/bundle.md`
 (add `--work <id>` for one work on a branch carrying several). See

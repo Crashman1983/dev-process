@@ -533,7 +533,9 @@ def _standing_blocks(root: Path, base_sha: str, tip: str, fr: Freshness) -> list
         base_passes = [("base", r) for r in compared.at_base
                        if r["verdict"] == "pass" and _review._verdict_key(r["work"]) in blocked_keys
                        and id(r) not in bad]
-        standing = _review._blocks(at_tip + history_blocks + base_passes, canonical=True)
+        standing = _review._blocks(
+            at_tip + history_blocks + base_passes, canonical=True,
+            capped=_review.plan_cap_identities(root, base_sha, tip, compared, at_tip, invalid=bad))
         if not standing:
             return []
         in_flight = _review.paths_in_flight(root, tip, base=base_sha, strict=True)

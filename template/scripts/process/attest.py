@@ -124,6 +124,7 @@ from check_review import (  # noqa: E402  (one owner for grammar, digest, record
     _unfenced,
     branch_issue,
     canonical_diff_digest,
+    committed_plan_caps,
     merged_pass_round,
     plan_stem,
     report_header,
@@ -536,7 +537,7 @@ def round_problems(args, root: Path, journal_dir: Path, records: list | None = N
     if missing:
         notes.append(
             "no root cause for the fix of blocking round(s) " + ", ".join(map(str, missing))
-            + f" — record `ROOT-CAUSE work={args.work} round=<r>: <cause> — sites: <sibling sites> — "
+            + f" — where owed, record `ROOT-CAUSE work={args.work} round=<r>: <cause> — sites: <sibling sites> — "
             "<path>::<the test that failed before the fix>` (or `… — sites: none — <reason>`) in the "
             "journal or the plan (docs/process/review-checklist.md, round economy)")
     return written, notes, refusals
@@ -683,7 +684,8 @@ def resolve_range(root: Path, args, rng, snap) -> tuple[str | None, str | None, 
 
 
 def build_line(args, root: Path, journal_dir: Path | None = None,
-               rng: tuple[str | None, str | None, list[str]] | None = None) -> tuple[str, list[str]]:
+               rng: tuple[str | None, str | None, list[str]] | None = None, *,
+               delta_fork: str | None = None) -> tuple[str, list[str]]:
     """(REVIEW line, problems). Base and head come from the bundle or the flags
     (`artifact_range`, or `rng` as main read it before the snapshot)."""
     base, head, problems = rng if rng is not None else artifact_range(args)
@@ -697,11 +699,14 @@ def build_line(args, root: Path, journal_dir: Path | None = None,
             problems.append(f"commit {missing[0][:12]} does not exist in this clone — fetch it, "
                             f"or rebuild the bundle here")
         else:
-            why = full_round_base_problem(root, base, head)
+            why = None if delta_fork else full_round_base_problem(root, base, head)
             if why:
                 problems.append(why)
             fields += [f"base={base}", f"head={head}"]
-            digest = canonical_diff_digest(root, base, head)
+            if (getattr(args, "plan_review", False) and args.verdict == "block"
+                    and args.tier in ("2", "3") and not getattr(args, "exception", None)):
+                fields.append("phase=plan")
+            digest = None if delta_fork else canonical_diff_digest(root, base, head)
             if digest:
                 fields.append(f"patch={digest}")
     line = "REVIEW " + " ".join(fields)
@@ -1065,8 +1070,25 @@ def main() -> int:
         args, root, journal_dir, records, snapshot=snap)
     round_issues += work_problems(args, root, records)  # an owner exception overrides it too
     round_issues += [suffix_refusal] if suffix_refusal else []
+    if args.plan_review and not suffix_refusal:
+        try:
+            if committed_plan_caps(root, snap.old, work=args.work, jrel=snap.jrel):
+                round_issues.append(
+                    "plan review capped — build: revise the plan and use the existing steward "
+                    "handoff to report planned (or log an owner --exception)")
+        except GitReadError as exc:
+            round_issues.append(f"cannot determine whether another plan round is allowed: {exc}")
     args.round_ = counted
-    line, problems = build_line(args, root, journal_dir, rng)
+    delta_fork = None
+    if (args.tier == "2" and args.verdict == "pass" and not args.plan_review and not args.exception
+            and not range_problems and base_r and GIT_SHA.fullmatch(base_r) and resolved_head):
+        try:
+            integration = _integration_base(root, resolved_head, lagging=False)
+        except GitReadError:
+            integration = None  # build_line reports the ordinary range problem
+        if integration and integration[1] != base_r:
+            delta_fork = integration[1]
+    line, problems = build_line(args, root, journal_dir, rng, delta_fork=delta_fork)
     # the evidence a Tier 2+ pass must show (attest_evidence.py), read at the
     # range the line names — known only once build_line has it
     record = next((f for _ln, f in parse_review_lines(line)[0]), {})
@@ -1086,14 +1108,18 @@ def main() -> int:
         # a plan review asks no code round's records
         blocks=None if args.plan_review else block_lines(args, root, journal_dir, records),
         journal_dir=journal_dir, snapshot=snap, round_=counted, family=family,
-        exception=bool(args.exception))
+        exception=bool(args.exception), delta_fork=delta_fork)
     if family.get("rewrite") and not args.exception:
         # T7: a same-family lens beside a recorded cross-model lens of this tree — attest
         # writes what was measured, not what was declared; no skip line is owed
         args.independence = ",".join("single-family" if t == "cross-model" else t
                                      for t in args.independence.split(","))
-        line, problems = build_line(args, root, journal_dir, rng)
+        line, problems = build_line(args, root, journal_dir, rng, delta_fork=delta_fork)
         record = next((f for _ln, f in parse_review_lines(line)[0]), {})
+    if delta_fork and evidence:
+        ordinary_problem = full_round_base_problem(root, base_r, resolved_head)
+        if ordinary_problem:
+            problems.append(ordinary_problem)
     round_issues += uncommitted_blocks(args, root, journal_dir, records)
     exception_note = ""
     if args.exception:
@@ -1191,11 +1217,11 @@ def _block_notes(args, *, written: bool, total_blocks: int = 0) -> None:
         return
     r = args.round_
     if not written:
-        print(f"attest: note — this is round {r}: write ROOT-CAUSE (and REPLAN from the second "
+        print(f"attest: note — this is round {r}: write ROOT-CAUSE where owed (and REPLAN from the second "
               f"block) with round={r}", file=sys.stderr)
         return
-    print("attest: note — the pass needs one `AC-<id>: <path>::<test>` line per criterion in the "
-          f"report; the ROOT-CAUSE line: `red_evidence.py --work {args.work} --round {r} --before <ref> "
+    print("attest: note — where full evidence is owed, the pass needs one `AC-<id>: <path>::<test>` line per criterion in the "
+          f"report. Where owed, write the ROOT-CAUSE line with `red_evidence.py --work {args.work} --round {r} --before <ref> "
           "--cause … --sites … -- <test command>`", file=sys.stderr)
 
 

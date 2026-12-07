@@ -770,7 +770,7 @@ def test_the_dry_run_of_a_block_names_its_round(render, tmp_path):
     r = _attest(out, "--base", base, "--head", head, "--verdict", "block", "--dry-run")
 
     assert r.returncode == 0, r.stderr
-    assert ("this is round 1: write ROOT-CAUSE (and REPLAN from the second block) with round=1"
+    assert ("this is round 1: write ROOT-CAUSE where owed (and REPLAN from the second block) with round=1"
             in r.stderr), r.stderr
     r = _attest(out, "--base", base, "--head", head, "--verdict", "block", "--dry-run", "--plan-review")
     assert r.returncode == 0, r.stderr
@@ -1648,3 +1648,49 @@ def test_unresolvable_range_keeps_diff_facts_unknown(render, tmp_path):
     r = _attest(out, "--base", base, "--head", "f" * 40, "--dry-run")
     assert r.returncode == 1 and "does not exist in this clone" in r.stderr, r.stderr
     assert "REFUTE" not in r.stderr and "gate code" not in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("claimed_round,override", [("2", False), ("3", False), ("3", True)])
+def test_two_committed_plan_blocks_cap_the_writer(render, tmp_path, claimed_round, override):
+    """AC-2: a later attempt cannot evade the committed cap by claiming round 2."""
+    out, base, head = _repo(render, tmp_path)
+    for rnd in (1, 2):
+        result = _attest(out, "--plan-review", "--verdict", "block", "--round", str(rnd),
+                         "--base", base, "--head", head, "--commit")
+        assert result.returncode == 0, result.stderr
+        assert "phase=plan" in result.stdout
+        plan = out / ".process-work/plans/2026-09-10-widget.md"
+        with plan.open("a") as stream:
+            stream.write(f"\nRevision following round {rnd}.\n")
+        _commit_path(out, plan)
+        head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    extra = ["--exception", "Owner requests an audit lens."] if override else []
+    result = _attest(out, "--plan-review", "--verdict", "block", "--round", claimed_round,
+                     "--base", base, "--head", head, "--commit", *extra)
+    if override:
+        assert result.returncode == 0, result.stderr
+        assert "phase=plan" not in result.stdout
+        assert any("REVIEW-EXCEPTION" in p.read_text()
+                   for p in (out / ".process-work/journal").rglob("*.md"))
+    else:
+        assert result.returncode == 1 and "plan review capped" in result.stderr
+        assert _git(out, "rev-parse", "HEAD").stdout.strip() == head
+
+
+@pytest.mark.parametrize("tier,verdict,phase,range_,valid", [
+    (2, "block", "", True, True),
+    (2, "block", " phase=plan", True, True),
+    (3, "block", " phase=plan", True, True),
+    (1, "block", " phase=plan", True, False),
+    (2, "pass", " phase=plan", True, False),
+    (2, "block", " phase=plan", False, False),
+    (2, "block", " phase=code", True, False),
+])
+def test_plan_phase_record_grammar(render, tmp_path, tier, verdict, phase, range_, valid):
+    gate = _load_gate(render(tmp_path, {"project_name": "d"}))
+    bounds = f" base={'1' * 40} head={'2' * 40}" if range_ else ""
+    records, errors = gate.parse_review_lines(
+        f"REVIEW work=widget-plan tier={tier} reviewer=fresh model=cross "
+        f"independence=bundle,non-implementing verdict={verdict} round=1{bounds}{phase}")
+    assert bool(records) is valid
+    assert bool(errors) is not valid

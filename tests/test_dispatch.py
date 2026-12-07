@@ -2161,13 +2161,14 @@ def _planned_branch(out: Path, tier: int, plan_pass: bool):
 
 def _chain_planned(mod, out, monkeypatch, *, phase="plan", plan_review=False, state="planned", branch="b",
                    cls=None, classes=None):
-    rec = {"branch": branch, "issue": 7, "tier": None, "phase": phase, "started": 1, "worktree": str(out),
+    now = time.time()
+    rec = {"branch": branch, "issue": 7, "tier": None, "phase": phase, "started": now, "worktree": str(out),
            "plan_review": plan_review, **({"cls": cls} if cls else {})}
     queued = []
     monkeypatch.setattr(mod, "records", lambda root: [rec])
     monkeypatch.setattr(mod, "_load_record", lambda root, b: (None, rec))
     monkeypatch.setattr(mod._report, "read_reports",
-                        lambda root, **_kw: [{"worker": branch, "state": state, "epoch": 1}])
+                        lambda root, **_kw: [{"worker": branch, "state": state, "epoch": now}])
     monkeypatch.setattr(mod, "plan_gates", lambda wt: None)
     monkeypatch.setattr(mod, "stop", lambda root, b, **kw: 0)
     monkeypatch.setattr(mod, "plan_tier_on_origin", lambda root, b: None)
@@ -2228,9 +2229,13 @@ def test_a_passed_plan_review_queues_execute(render, tmp_path, monkeypatch):
                           state="review-pass") == [("execute", False)]
 
 
-def test_a_plan_review_pass_without_its_line_waits(render, tmp_path, monkeypatch):
+@pytest.mark.parametrize("with_cap", [False, True])
+def test_a_plan_review_pass_without_its_line_waits(render, tmp_path, monkeypatch, with_cap):
     out = render(tmp_path, {"project_name": "d", "modules": {}})
     _planned_branch(out, 3, plan_pass=False)
+    if with_cap:
+        _commit_cap_round(out, 1, "#7-plan")
+        _commit_cap_round(out, 2, "7-plan")
     mod = _load_dispatch(out)
     assert _chain_planned(mod, out, monkeypatch, phase="review", plan_review=True,
                           state="review-pass") == []
@@ -4405,3 +4410,87 @@ def test_an_unreadable_journal_never_clears_a_tier2_light_skip(render, tmp_path,
         raise review.GitReadError("journal unreadable")
     monkeypatch.setattr(review, "_journal_blobs", unreadable)
     assert mod.plan_review_state_at(out, tip, "71-light") == (2, False)
+
+
+def _commit_cap_round(out, rnd, work, *, phase=" phase=plan", head=None, tier=3, verdict="block"):
+    base = _git(out, "rev-parse", "main").stdout.strip()
+    head = head or _git(out, "rev-parse", "HEAD").stdout.strip()
+    journal = out / ".process-work/journal/cap.md"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    with journal.open("a") as stream:
+        stream.write(f"REVIEW work={work} tier={tier} reviewer=fresh model=cross "
+                     f"independence=bundle,non-implementing verdict={verdict} "
+                     f"round={rnd} base={base} head={head}{phase}\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", f"record round {rnd}")
+
+
+@pytest.mark.parametrize("scenario,expected", [
+    ("qualified", "execute"), ("tie", "execute"), ("one", "review"),
+    ("lenses", "review"), ("tier", "review"), ("legacy", "review"),
+    ("earlier", "review"), ("off-range", "review"), ("missing-head", "review"), ("base", "review"),
+    ("malformed", "review"), ("unreadable", "review"), ("mixed", "review"),
+    ("rebuild", "review"), ("later-pass", "review"),
+])
+def test_plan_cap_only_advances_a_revised_planner(render, tmp_path, monkeypatch, scenario, expected):
+    """AC-3/5: only an eligible pair of committed plan reviews can advance the chain."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _planned_branch(out, 3, plan_pass=False)
+    mod = _load_dispatch(out)
+    assert _chain_planned(mod, out, monkeypatch) == [("review", True)]
+    first = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _commit_cap_round(out, 1, "#7-plan")
+    assert _chain_planned(mod, out, monkeypatch, phase="review", plan_review=True, state="blocked") == []
+    plan = out / ".process-work/plans/2026-10-09-fetch.md"
+    plan.write_text(plan.read_text() + "\nThe planner revised the first finding.\n")
+    _git(out, "commit", "-qam", "revise first plan")
+    assert _chain_planned(mod, out, monkeypatch) == [("review", True)]
+    if scenario == "earlier":
+        _git(out, "mv", str(plan), str(plan.with_name("new-fetch.md")))
+        _git(out, "commit", "-qm", "replace the plan")
+        plan = plan.with_name("new-fetch.md")
+    if scenario != "one":
+        second_work = "fetch-plan" if scenario == "mixed" else "owner/repo#7-plan"
+        alternate = {"missing-head": "f" * 40, "lenses": first,
+                     "off-range": _git(out, "rev-parse", "main").stdout.strip()}
+        _commit_cap_round(out, 1 if scenario == "lenses" else 2, second_work,
+                          phase="" if scenario == "legacy" else " phase=plan",
+                          head=alternate.get(scenario), tier=2 if scenario == "tier" else 3)
+    assert _chain_planned(mod, out, monkeypatch, phase="review", plan_review=True, state="blocked") == []
+    if scenario in {"tie", "later-pass"}:
+        _commit_cap_round(out, 2 if scenario == "tie" else 3, "7-plan", phase="", verdict="pass")
+    elif scenario == "malformed":
+        with (out / ".process-work/journal/cap.md").open("a") as stream:
+            stream.write("REVIEW broken\n")
+    elif scenario == "unreadable":
+        shard = out / ".process-work/journal/cap.md"
+        shard.unlink()
+        shard.symlink_to("absent.md")
+        _git(out, "add", str(shard))
+    elif scenario == "base":
+        feature = _git(out, "rev-parse", "HEAD").stdout.strip()
+        _git(out, "checkout", "-q", "main")
+        _commit_cap_round(out, 1, "7-plan", phase="")
+        _git(out, "checkout", "-q", "b")
+        assert _git(out, "rev-parse", "HEAD").stdout.strip() == feature
+        # The older verdict travels in the integration snapshot even though the
+        # planner forked before that integration commit.
+    if scenario == "rebuild":
+        plan.write_text(plan.read_text() + "\nREPLAN work=7 round=2: rebuild — change architecture\n")
+    plan.write_text(plan.read_text() + "\nFinal revision after the review.\n")
+    _git(out, "commit", "-qam", "revise final plan")
+    assert _chain_planned(mod, out, monkeypatch) == [(expected, expected == "review")]
+    if scenario == "qualified":
+        assert _chain_planned(mod, out, monkeypatch, phase="review", plan_review=True, state="review-pass") == []
+        assert "verdict=pass" not in (out / ".process-work/journal/cap.md").read_text()
+    if scenario == "rebuild":
+        tip = lambda: _git(out, "rev-parse", "HEAD").stdout.strip()  # noqa: E731
+        rel = plan.relative_to(out).as_posix()
+        assert mod.rebuild_needs_plan_review(out, "b", tip()) == [rel]
+        _commit_cap_round(out, 3, "7-plan", phase="", verdict="pass")
+        assert mod.rebuild_needs_plan_review(out, "b", tip()) == []
+        assert _chain_planned(mod, out, monkeypatch) == [("execute", False)]
+        plan.write_text(plan.read_text().replace("change architecture", "replace a different owner"))
+        _git(out, "commit", "-qam", "replace the rebuild decision")
+        assert mod.rebuild_needs_plan_review(out, "b", tip()) == [rel]
+        assert _chain_planned(mod, out, monkeypatch) == [("review", True)]

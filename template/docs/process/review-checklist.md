@@ -70,13 +70,19 @@ rows of the touched files (`inventory.py for-plan`, where the project keeps
 inventories) in the tasks that touch them; and for a change a user notices,
 the task that writes its news fragment (`news.md`).
 
-- **One test per criterion, and it can go red.** For each `AC-<id>` the plan
+- **Full acceptance trace.** For each `AC-<id>` the plan
   names, the report carries `AC-<id>: <path>::<test>` — the test that fails
   when that behaviour is deleted — or `AC-<id>: unproven`, a `kind=test-gap`
-  finding (`attest.py` refuses a Tier 2+ pass with either missing). Check the
+  finding. `attest.py` checks this trace for Tier 3, gate code, and work without qualifying light evidence. Check the
   named test, not its name: does it pass on a stub, a mocked-away call, or
   state outside its temp dir? Downstream, four of six missed majors in one
   night were tests that could not go red (#225).
+- **Light Tier 2 product code.** Use one independent report whose visible
+  header names `work: <id>`, `review: pass` (or `verdict: pass`) and
+  `artifact: base=<sha> head=<sha>`. Record what you reviewed below it.
+  A matching local unscoped merge certificate from
+  `test_select.py run --class merge --certify` makes the per-criterion
+  trace optional. Named tests still have to exist and run at the head.
 - Does every new field, value, or side-effect reach its **terminal state**,
   named from one vocabulary: `persisted | emitted | displayed | cached |
   ignored by design | future work`? Trace it from where it is created to where
@@ -236,8 +242,9 @@ bypass classes it closes.
   owner? A second function, flag, wrapper, or fallback that overlaps something
   already there adds accretion — find the owning layer and change it there
   (mandatory rule 4). A second owner proven by a differential test (an input
-  on which both judge differently, `refute.md`) blocks at every tier unless
-  the plan's `DECISION` names why the rule has two owners.
+  on which both judge differently, `refute.md`) blocks when its outcome
+  meets [What blocks, and when the rounds stop](verification-independence.md#what-blocks-and-when-the-rounds-stop).
+  Keep the plan's `DECISION` for a deliberate second owner.
 - For a **static or structural guard** (AST pin, import ban, writer
   inventory): judge it against the plan's closed list of bypass classes — a
   finding outside that list without a reachable production path in the diff,

@@ -36,6 +36,7 @@ OK_CODE = dict(work="7", tier=2, verdict="pass", plan_review=False, model="claud
                cross_model_from=3, ranks=RANKS, families=("gpt-",), plan_acs=frozenset({"1"}),
                has_reports=True, claims={"1": ["tests/t.py::test_a"]},
                test_status={("tests/t.py", "test_a"): None}, plan_rel="p.md")
+FULL_CODE = {**OK_CODE, "gate_code": True, "refute": True}
 OK_PLAN = dict(work="7-plan", tier=2, verdict="pass", plan_review=True, model="claude-opus-5",
                cross_model_from=3, ranks=RANKS, families=("gpt-",), plan_session="claude-opus-5",
                plan_session_source="plan-line", plan_rel="p.md")
@@ -121,20 +122,20 @@ TABLE = [
     ("R tier 3 unrefuted", OK_CODE, {"tier": 3, "cross_model": True}, "has no REFUTE line"),
     ("R tier 3 skipped refute", OK_CODE, {"tier": 3, "cross_model": True, "skips": frozenset({"refute"})},
      None),
-    ("R fix streak 3 without root cause", OK_CODE, {"fix_streak": 3}, "has no ROOT-CAUSE line"),
-    ("R fix streak 2 owes nothing", OK_CODE, {"fix_streak": 2}, None),
-    ("R fix streak 3 with root cause", OK_CODE, {"fix_streak": 3, "root_cause": True}, None),
-    ("R fix streak 3 skipped", OK_CODE, {"fix_streak": 3, "skips": frozenset({"root-cause"})}, None),
-    ("R fix streak unknown", OK_CODE, {"fix_streak": None}, "fix commits"),
-    ("R fix streak unknown, root cause there", OK_CODE, {"fix_streak": None, "root_cause": True}, None),
+    ("R fix streak 3 without root cause", FULL_CODE, {"fix_streak": 3}, "has no ROOT-CAUSE line"),
+    ("R fix streak 2 owes nothing", FULL_CODE, {"fix_streak": 2}, None),
+    ("R fix streak 3 with root cause", FULL_CODE, {"fix_streak": 3, "root_cause": True}, None),
+    ("R fix streak 3 skipped", FULL_CODE, {"fix_streak": 3, "skips": frozenset({"root-cause"})}, None),
+    ("R fix streak unknown", FULL_CODE, {"fix_streak": None}, "fix commits"),
+    ("R fix streak unknown, root cause there", FULL_CODE, {"fix_streak": None, "root_cause": True}, None),
     ("R a project's extra row", OK_CODE,
      {"records": ({"kind": "refute", "when": {"tier_from": 2}},)}, "has no REFUTE line"),
     # v2.77: per blocked code round the branch adds, a class test; from the second, a REPLAN
     ("R one blocked round, class test there", OK_CODE, {"blocked_rounds": 1}, None),
     ("R one blocked round owes no REPLAN", OK_CODE, {"blocked_rounds": 1, "replan_open": (1,)}, None),
-    ("R blocked round without class test", OK_CODE,
+    ("R blocked round without class test", FULL_CODE,
      {"blocked_rounds": 1, "class_test_open": ("1 (no ROOT-CAUSE line)",)}, "round(s) 1 (no ROOT-CAUSE line)"),
-    ("R class test skipped", OK_CODE,
+    ("R class test skipped", FULL_CODE,
      {"blocked_rounds": 1, "class_test_open": ("1 (x)",), "skips": frozenset({"class-test"})}, None),
     ("R follow-up block without REPLAN", OK_CODE, {"blocked_rounds": 3, "replan_open": (3,)},
      "blocked round(s) 3 without a REPLAN"),
@@ -156,15 +157,15 @@ TABLE = [
      "has no REFUTE line"),
     ("A report refute at tier 3", OK_CODE,
      {"tier": 3, "gate_code": True, "report_refute": True, "cross_model": True}, "has no REFUTE line"),
-    ("C no report", OK_CODE, {"has_reports": False}, "without its review report"),
-    ("C skipped trace", OK_CODE, {"has_reports": False, "skips": frozenset({"ac-trace"})}, None),
-    ("C plan names no AC", OK_CODE, {"plan_acs": frozenset()}, "names no acceptance criterion"),
-    ("C criterion without line", OK_CODE, {"plan_acs": frozenset({"1", "2"})}, "AC-2 has no line"),
-    ("C unproven", OK_CODE, {"claims": {"1": ["unproven"]}}, "AC-1 is unproven"),
-    ("C unproven after a test", OK_CODE, {"claims": {"1": ["tests/t.py::test_a (unproven: x)"]}},
+    ("C no report", FULL_CODE, {"has_reports": False}, "without its review report"),
+    ("C skipped trace", FULL_CODE, {"has_reports": False, "skips": frozenset({"ac-trace"})}, None),
+    ("C plan names no AC", FULL_CODE, {"plan_acs": frozenset()}, "names no acceptance criterion"),
+    ("C criterion without line", FULL_CODE, {"plan_acs": frozenset({"1", "2"})}, "AC-2 has no line"),
+    ("C unproven", FULL_CODE, {"claims": {"1": ["unproven"]}}, "AC-1 is unproven"),
+    ("C unproven after a test", FULL_CODE, {"claims": {"1": ["tests/t.py::test_a (unproven: x)"]}},
      "AC-1 is unproven"),
-    ("C no path::test", OK_CODE, {"claims": {"1": ["covered by the suite"]}}, "names no"),
-    ("C test off at head", OK_CODE, {"test_status": {("tests/t.py", "test_a"): "is marked skip"}},
+    ("C no path::test", FULL_CODE, {"claims": {"1": ["covered by the suite"]}}, "names no"),
+    ("C test off at head", FULL_CODE, {"test_status": {("tests/t.py", "test_a"): "is marked skip"}},
      "is marked skip"),
     ("complete plan pass", OK_PLAN, {}, None),
     ("D1 unknown reviewer", OK_PLAN, {"model": "claude"}, "unknown model"),
@@ -181,12 +182,12 @@ TABLE = [
     ("D1 other family reviews", OK_PLAN, {"model": "gpt-6.1-sol"}, None),
     ("D1 claude reviews another family's plan", OK_PLAN, {"plan_session": "gpt-6.1-sol"}, None),
     ("D1 other family needs no session", OK_PLAN, {"model": "gpt-6.1-sol", "plan_session": None}, None),
-    ("C a test named unproven is a test", OK_CODE,
+    ("C a test named unproven is a test", FULL_CODE,
      {"claims": {"1": ["tests/t.py::test_ac_unproven_blocks"]},
       "test_status": {("tests/t.py", "test_ac_unproven_blocks"): None}}, None),
-    ("C a heading plus its test line", OK_CODE,
+    ("C a heading plus its test line", FULL_CODE,
      {"claims": {"1": ["the widget answers 42", "tests/t.py::test_a"]}}, None),
-    ("C ids are text", OK_CODE, {"plan_acs": frozenset({"B1"}), "claims": {"B1": ["tests/t.py::test_a"]}}, None),
+    ("C ids are text", FULL_CODE, {"plan_acs": frozenset({"B1"}), "claims": {"B1": ["tests/t.py::test_a"]}}, None),
     ("D1 skipped", OK_PLAN, {"model": "claude-haiku-5", "skips": frozenset({"plan-review"})}, None),
     ("D2 gate-code plan single model", OK_PLAN, {"plan_gate_code": True}, "without 'cross-model'"),
     ("D2 gate-code plan cross-model", OK_PLAN, {"plan_gate_code": True, "cross_model": True}, None),
@@ -418,7 +419,7 @@ TEST = "from widget import widget\n\ndef test_widget():\n    assert widget() == 
 @pytest.fixture(scope="module")
 def _repo_seed(_rendered_git, tmp_path_factory):
     out = tmp_path_factory.mktemp("attest-repo-seed") / "r"
-    shutil.copytree(_rendered_git(False, {"project_name": "d"}, {}), out, symlinks=True)
+    shutil.copytree(_rendered_git(False, {"project_name": "d", "modules": {"git_hooks": True}}, {}), out, symlinks=True)
     _git(out, "checkout", "-q", "-b", "7-widget")
     (out / ".process-work/plans").mkdir(parents=True, exist_ok=True)
     (out / ".process-work/plans/2026-10-14-widget.md").write_text(PLAN)
@@ -1042,6 +1043,13 @@ def _on_main(repo, rel, *lines):
     _git(repo, "rebase", "-q", "main")
 
 
+def _full_trace(repo):
+    gate = repo / "scripts/process/fixture_gate.py"
+    gate.write_text("value = 1\n")
+    _append(repo, PLAN_FILE, "REFUTE work=widget round=1: audited the fixture gate",
+            commit="exercise the full evidence route")
+
+
 def _pass(repo, *extra, **kw):
     return _attest(repo, "--with", _report(repo), "--dry-run", *extra, **kw)
 
@@ -1317,6 +1325,7 @@ def test_a_committed_evidence_line_still_counts_in_the_forms_the_reader_accepts(
 def test_a_block_already_at_the_fork_point_is_no_round_of_this_branch(repo):
     """An earlier work of the same issue blocked round 1 on main: this branch's rounds are 2
     and 3 — round 2 is its first (no REPLAN), and round 1 owes it no class test."""
+    _full_trace(repo)
     _on_main(repo, ".process-work/journal/2026-01-01.md", _review("7", 1))
     _append(repo, SHARD, _review("widget", 2), _review("widget", 3), commit="docs: two blocks")
     r = _pass(repo)
@@ -1326,6 +1335,7 @@ def test_a_block_already_at_the_fork_point_is_no_round_of_this_branch(repo):
 
 
 def test_a_block_of_the_branch_still_counts_after_a_rebase(repo):
+    _full_trace(repo)
     _append(repo, SHARD, _review("widget", 1), commit="docs: block")
     _on_main(repo, "README.md", "Moved on.")
     r = _pass(repo)
@@ -1333,6 +1343,7 @@ def test_a_block_of_the_branch_still_counts_after_a_rebase(repo):
 
 
 def test_an_uncommitted_block_counts_as_the_round_counter_counts_it(repo):
+    _full_trace(repo)
     _append(repo, SHARD, _review("widget", 1))
     r = _pass(repo)
     assert r.returncode == 1 and CLASS_TEST + "1 (no ROOT-CAUSE line)" in r.stderr, r.stderr
@@ -1340,6 +1351,7 @@ def test_an_uncommitted_block_counts_as_the_round_counter_counts_it(repo):
 
 def test_lines_compact_journal_moved_on_the_branch_stay_old(repo):
     """Compared by content, not by path: a folded shard's lines are no new blocks."""
+    _full_trace(repo)
     _on_main(repo, ".process-work/journal/2026-01-01.md", _review("7", 1))
     subprocess.run([sys.executable, "scripts/process/compact_journal.py", ".", "--weeks", "1", "--apply"],
                    cwd=repo, capture_output=True, text=True, check=True)
@@ -1394,6 +1406,7 @@ def test_the_fork_point_decides_in_gather(repo, monkeypatch):
 @pytest.mark.parametrize("earlier", ["skipped class-test work=7: an earlier work, blocked before v2.77",
                                      "ROOT-CAUSE work=7 round=1: an earlier cause — sites: none — refuted"])
 def test_an_earlier_works_journal_record_on_main_relieves_nothing(repo, earlier):
+    _full_trace(repo)
     _on_main(repo, ".process-work/journal/issue-7/2026-01-01.md", earlier)
     _append(repo, SHARD, _review("widget", 1))
     r = _pass(repo)
@@ -1463,6 +1476,7 @@ CLASS_CASES = [
 
 @pytest.mark.parametrize("name,blocks,record,files,expected", CLASS_CASES, ids=[c[0] for c in CLASS_CASES])
 def test_a_class_test_per_blocked_round(repo, name, blocks, record, files, expected):
+    _full_trace(repo)
     for rel, text in files.items():
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_text(text)
@@ -1479,6 +1493,7 @@ def test_a_class_test_per_blocked_round(repo, name, blocks, record, files, expec
 
 
 def test_the_root_cause_row_reads_the_works_journal(repo):
+    _full_trace(repo)
     for i in range(3):
         (repo / "widget.py").write_text(f"def widget():\n    return 42  # {i}\n")
         _git(repo, "commit", "-qam", f"fix: widget {i}")
@@ -1490,6 +1505,7 @@ def test_the_root_cause_row_reads_the_works_journal(repo):
 
 
 def test_a_plan_review_pass_asks_no_code_rounds_records(repo):
+    _full_trace(repo)
     _append(repo, SHARD, _review("widget", 1), _review("widget", 2), commit="docs: blocks")
     r = _pass(repo)
     assert r.returncode == 1 and CLASS_TEST in r.stderr, r.stderr  # the code pass owes them
@@ -1505,6 +1521,8 @@ def test_a_journal_skip_lifts_only_the_round_duties(repo, kind):
     zählt wie vor v2.77 nur aus dem Plan (im Journal auch kommittiert nicht)."""
     tier, independence, report = "2", "bundle,non-implementing,cross-model", _report(repo)
     if kind == "ac-trace":
+        (repo / "scripts/process/fixture_gate.py").write_text("value = 1\n")
+        (repo / PLAN_FILE).write_text(PLAN + "\nREFUTE work=widget round=1: examined the gate\n")
         report = _report(repo, body="nothing\n")
     elif kind == "cross-model":
         (repo / PLAN_FILE).write_text(PLAN.replace("tier: 2", "tier: 3") + "\nREFUTE work=widget round=1: survives: x\n")
@@ -1527,6 +1545,7 @@ def test_a_journal_skip_lifts_only_the_round_duties(repo, kind):
 
 
 def test_journal_skips_still_lift_replan_and_class_test(repo):
+    _full_trace(repo)
     _append(repo, SHARD, _review("widget", 1), _review("widget", 2), commit="docs: blocks")
     assert _pass(repo).returncode == 1
     _append(repo, SHARD, "skipped replan work=widget: blocked before v2.77",
@@ -1538,6 +1557,7 @@ def test_journal_skips_still_lift_replan_and_class_test(repo):
 def test_a_block_quoted_in_a_fence_on_main_does_not_hide_the_branchs_block(repo):
     """Die Fork-Seite liest wie die Arbeitsbaum-Seite: ein auf main im Fence zitierter
     REVIEW-Block ist kein Block des Forks — der echte Block des Branches zählt."""
+    _full_trace(repo)
     _on_main(repo, ".process-work/journal/2026-01-01.md", "```\n" + _review("widget", 1) + "\n```")
     _append(repo, SHARD, _review("widget", 1), commit="docs: block")
     r = _pass(repo)
@@ -1545,6 +1565,7 @@ def test_a_block_quoted_in_a_fence_on_main_does_not_hide_the_branchs_block(repo)
 
 
 def test_a_skip_quoted_in_a_fence_on_main_does_not_hide_the_branchs_skip(repo):
+    _full_trace(repo)
     line = "skipped class-test work=widget: blocked before v2.77"
     _on_main(repo, ".process-work/journal/2026-01-01.md", "```\n" + line + "\n```")
     _append(repo, SHARD, _review("widget", 1), line)
@@ -1555,6 +1576,7 @@ def test_a_skip_quoted_in_a_fence_on_main_does_not_hide_the_branchs_skip(repo):
 def test_a_commented_block_on_main_stays_a_block_of_the_fork(repo):
     """Der Rundenzähler liest einen auskommentierten REVIEW-Block im Journal mit; die
     Fork-Seite liest ihn genauso — er ist keine Runde dieses Branches."""
+    _full_trace(repo)
     _on_main(repo, ".process-work/journal/2026-01-01.md", "<!--\n" + _review("7", 1) + "\n-->")
     _append(repo, SHARD, _review("widget", 2), commit="docs: block")
     r = _pass(repo)
@@ -1565,6 +1587,7 @@ def test_a_commented_block_on_main_stays_a_block_of_the_fork(repo):
 def test_the_attested_journal_dir_is_read_at_the_fork_too(repo):
     """`--journal-dir docs/journal`: die Skip-Zeile einer früheren Arbeit, schon auf main,
     ist alt — sie hebt die Pflicht dieses Branches nicht auf."""
+    _full_trace(repo)
     _on_main(repo, "docs/journal/2026-01-01.md", "skipped class-test work=7: an earlier work")
     _append(repo, "docs/journal/2026-10-14.md", _review("widget", 1), commit="docs: block")
     r = _pass(repo, "--journal-dir", "docs/journal")
@@ -1581,6 +1604,7 @@ def test_sites_is_read_in_any_case(repo):
 def test_an_exact_path_that_refuses_falls_back_to_the_unique_suffix(repo):
     """pytest lief in backend/ (`tests/test_widget.py` dort); das Wurzelverzeichnis hat einen
     Namensvetter ohne diesen Test: der eindeutige Suffix-Treffer zählt."""
+    _full_trace(repo)
     (repo / "backend/tests").mkdir(parents=True)
     (repo / "backend/tests/test_widget.py").write_text("def test_other():\n    assert True\n")
     _append(repo, SHARD, _review("widget", 1), commit="feat: backend test and block")
@@ -1596,6 +1620,7 @@ def test_an_exact_path_that_refuses_falls_back_to_the_unique_suffix(repo):
 
 
 def test_sites_none_needs_a_reason(repo):
+    _full_trace(repo)
     _append(repo, SHARD, _review("widget", 1), commit="docs: block")
     _append(repo, PLAN_FILE, _RC + "sites: none", commit="docs: cause")
     r = _pass(repo)
@@ -1604,6 +1629,7 @@ def test_sites_none_needs_a_reason(repo):
 
 def test_a_lowercase_todo_is_no_reason(repo, ev_mod):
     """`todo` in any case is a placeholder, after `sites: none —` and in a REPLAN line."""
+    _full_trace(repo)
     _append(repo, SHARD, _review("widget", 1), commit="docs: block")
     _append(repo, PLAN_FILE, _RC + "sites: none — todo", commit="docs: cause")
     r = _pass(repo)
@@ -1627,6 +1653,7 @@ def test_a_lowercase_todo_is_no_reason(repo, ev_mod):
 def test_a_fork_line_with_list_marker_and_trailing_blanks_is_the_same_line(repo):
     """Verglichen wird der Inhalt: `- <Zeile>   ` auf main ist dieselbe Zeile wie die nackte
     Zeile auf dem Branch — die Skip-Zeile einer früheren Arbeit bleibt alt."""
+    _full_trace(repo)
     _on_main(repo, ".process-work/journal/2026-01-01.md", "- skipped class-test work=7: old   ")
     _append(repo, SHARD, _review("widget", 1), "skipped class-test work=7: old")
     r = _pass(repo)
@@ -2370,7 +2397,8 @@ def test_post_pass_report_carries_previous_ac_lines(repo):
 
 
 def test_post_pass_report_without_carries_names_every_line(repo):
-    _passed(repo)
+    _full_trace(repo)
+    _passed(repo, plan=PLAN2 + "\nREFUTE work=widget round=1: audited the fixture gate\n")
     _fix(repo)
     r = _attest(repo, "--with", _carrying(repo, carries=False))
     assert r.returncode == 1 and "AC-1 has no line in the report" in r.stderr, r.stderr
@@ -3723,3 +3751,324 @@ def test_live_acceptance_requires_own_code_reports(ui_project, headers, body, re
     assert result.returncode == 1 and f"`{report}`" in result.stderr and reason in result.stderr, result.stderr
     if reason == "phase: plan":
         assert f"`{report}` has a usability veto" in result.stderr, result.stderr
+
+
+MERGE_CONFIG = {"merge_suite": "python -B -m pytest -q tests/test_widget.py"}
+CONTROL_INPUTS = (
+    "docs/process/model-policy.json", ".copier-answers.yml", "docs/process/testing.local.json",
+    "docs/process/gate-changes.local.jsonl", "docs/process/optimization.local.json",
+)
+
+
+def _merge_config(repo, config, *, files=None):
+    """Put the suite at the fork so configuring it does not turn product work into gate code."""
+    branch = _git(repo, "branch", "--show-current")
+    _git(repo, "checkout", "-q", "main")
+    cfg = repo / "docs/process/testing.local.json"
+    cfg.write_text(json.dumps(config))
+    for rel, body in (files or {}).items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+    _git(repo, "add", str(cfg), *(files or {}))
+    _git(repo, "commit", "-qm", "configure the fixture suite")
+    _git(repo, "checkout", "-q", branch)
+    _git(repo, "merge", "-qm", "bring in suite config", "main")
+
+
+def _certify_merge(repo, result="merge certificate written"):
+    run = subprocess.run([sys.executable, "scripts/process/test_select.py", "run", "--class", "merge",
+                          "--certify"], cwd=repo, capture_output=True, text=True)
+    if result:
+        assert run.returncode == 0 and result in run.stdout, run.stdout + run.stderr
+    else:
+        assert run.returncode != 0 and "merge certificate written" not in run.stdout
+    return run
+
+
+def _bound_report(repo, *, base=None, head=None, work="widget", verdict="verdict: pass",
+                  body="The widget returns the expected value from its public function.", header="",
+                  claim="", hidden=False):
+    fork, tip = _range(repo)
+    rel = _report(repo)
+    bindings = f"work: {work}\n{verdict}\nartifact: base={base or fork} head={head or tip}{header}\n"
+    if hidden:
+        bindings = f"<!--\n{bindings}-->\n"
+    (repo / rel).write_text(f"# Review\n{bindings}\n{body}\n{claim}\n")
+    return rel
+
+
+@pytest.mark.parametrize("case", [
+    "bound", "review-pass", "no-suite", "wrong-tree", "wrong-plan-tree", "wrong-suite", "red", "legacy", "header-only",
+    "empty", "no-report", "spent", "foreign", "ambiguous-work", "repeated", "contradictory", "hidden", "plan-phase",
+    "off-range", "placeholder", "fenced", "missing-test", "skipped-test", "unproven", "struck",
+    "light-skip", "full-skip", "invalid-env", "scoped", "remote", "stack-only",
+])
+def test_light_tier2_requires_visible_report_and_exact_merge_certificate(repo, monkeypatch, case):
+    """AC-11: light proof is a matching run and a fresh, substantive report for this range."""
+    cfg = dict(MERGE_CONFIG)
+    if case in {"no-suite", "legacy"}:
+        cfg = {}
+    elif case == "scoped":
+        cfg["merge_scope"] = ["echo", "unit"]
+    elif case == "remote":
+        cfg["lanes"] = {"full": {"host": "buildbox", "remote_root": "/remote/widget"}}
+    elif case == "stack-only":
+        cfg = {"stacks": {"app": {"paths": ["widget.py"], "runner": ["echo", "{paths}"],
+                                  "tests": ["tests/test_widget.py"]}}}
+    elif case == "invalid-env":
+        cfg["certificate_env"] = ["WIDGET_TEST_FILTER"]
+    _merge_config(repo, cfg)
+    if case == "bound":
+        planned_test = PLAN.replace("answer 42.", "answer 42. `tests/test_widget.py::test_widget`")
+        _fix(repo, ".process-work/plans/2026-10-14-widget.md", planned_test)
+    if case == "ambiguous-work":
+        _fix(repo, ".process-work/plans/2026-10-14-other.md", PLAN)
+    if case == "red":
+        _fix(repo, body="def widget():\n    return 41\n")
+    if case == "skipped-test":
+        _fix(repo, "tests/test_widget.py", TEST + "\nimport pytest\n\n"
+             "@pytest.mark.skip\ndef test_skipped():\n    assert False\n")
+    if case in {"struck", "light-skip", "full-skip"}:
+        name = ".process-work/plans/2026-10-14-widget.md"
+        text = (repo / name).read_text()
+        if case == "struck":
+            text += "\nAC-2: struck — moved to another route\n"
+        else:
+            text += "\nskipped ac-trace work=widget: accepted evidence waiver\n"
+            if case == "full-skip":
+                text = text.replace("tier: 2", "tier: 3") + "\nREFUTE work=widget round=1: checked\n"
+        _fix(repo, name, text)
+    if case not in {"no-suite", "legacy", "remote", "scoped", "stack-only"}:
+        _certify_merge(repo, None if case == "red" else "merge certificate written")
+    if case == "wrong-tree":
+        _fix(repo)
+    if case == "wrong-plan-tree":
+        _fix(repo, ".process-work/plans/2026-10-14-widget.md", PLAN + "\nA changed plan.\n")
+    if case == "wrong-suite":
+        # The reviewed head owns the command. A worktree suite cannot supply its proof.
+        import hashlib
+
+        cert, = (repo / ".git/process-certificates/merge").iterdir()
+        other_suite = MERGE_CONFIG["merge_suite"] + " --disable-warnings"
+        other_hash = hashlib.sha256(other_suite.encode()).hexdigest()[:16]
+        alternate = cert.with_name(f"{cert.name.split('-')[0]}-{other_hash}")
+        alternate.write_text(json.dumps(json.loads(cert.read_text()) | {"evidence": other_suite}))
+        cert.unlink()
+    if case == "invalid-env":
+        monkeypatch.setenv("WIDGET_TEST_FILTER", "unit")
+    claim = {
+        "missing-test": "AC-39: tests/test_widget.py::test_does_not_exist",
+        "skipped-test": "AC-39: tests/test_widget.py::test_skipped",
+        "unproven": "AC-39: unproven",
+        "struck": "AC-2: tests/test_widget.py::test_widget",
+    }.get(case, "")
+    fields = {
+        "review-pass": {"verdict": "review: pass"},
+        "header-only": {"body": ""},
+        "placeholder": {"body": "TBD"},
+        "fenced": {"body": "```\nThe code looks correct.\n```"},
+        "foreign": {"work": "other"},
+        "ambiguous-work": {"work": "#7"},
+        "repeated": {"header": "\nartifact: base=" + "1" * 40 + " head=" + "2" * 40},
+        "contradictory": {"verdict": "verdict: block"},
+        "plan-phase": {"header": "\nphase: plan"},
+        "hidden": {"hidden": True},
+        "off-range": {"head": _git(repo, "rev-parse", "HEAD^1")},
+    }.get(case, {})
+    if case in {"light-skip", "full-skip", "no-report"}:
+        flags = ()
+    elif case == "legacy":
+        flags = ("--with", _report(repo))
+    else:
+        rel = _bound_report(repo, claim=claim, **fields)
+        if case == "empty":
+            (repo / rel).write_text("")
+        if case == "spent":
+            first = _attest(repo, "--with", rel, "--commit")
+            assert first.returncode == 0, first.stderr
+            # Reuse the report and its reviewed range; the attestation commit alone changes HEAD.
+            base, head = _range(repo)
+            result = _attest(repo, "--with", rel, "--base", base, "--head",
+                             _git(repo, "rev-parse", f"{head}^"))
+            assert result.returncode == 1, result.stdout
+            return
+        flags = ("--with", rel)
+    r = _attest(repo, *flags, "--commit", tier="3" if case == "full-skip" else "2")
+    good = case in {"bound", "review-pass", "legacy", "full-skip"}
+    assert (r.returncode == 0) is good, r.stdout + r.stderr
+    if case == "bound":
+        remote = repo.parent / "origin.git"
+        _git(repo, "init", "--bare", "-q", "-b", "main", str(remote))
+        _git(repo, "remote", "add", "origin", str(remote))
+        _git(repo, "push", "--no-verify", "-q", "origin", "main")
+        hook = subprocess.run([sys.executable, "-B", "scripts/process/install_hooks.py"],
+                              cwd=repo, capture_output=True, text=True)
+        assert hook.returncode == 0, hook.stderr
+        _git(repo, "mv", ".process-work/plans/2026-10-14-widget.md",
+             ".process-work/plans/archive/2026-10-14-widget.md")
+        _git(repo, "commit", "-qm", "archive the reviewed plan")
+        from test_pre_push import _git as push_git
+
+        rr = push_git(repo, repo.parent, "push", "origin", "HEAD:main",
+                      env={"PROCESS_MERGE_ROUTE": "train"}, check=False)
+        assert rr.returncode == 0, rr.stdout + rr.stderr
+
+
+@pytest.mark.parametrize("path", [*CONTROL_INPUTS, "renamed-control", "tier3"])
+def test_control_inputs_and_tier_three_keep_full_trace(repo, path):
+    """AC-12: classify the old side of a rename and each policy/runner control input."""
+    _merge_config(repo, MERGE_CONFIG)
+    plan = ".process-work/plans/2026-10-14-widget.md"
+    text = (repo / plan).read_text() + "\nREFUTE work=widget round=1: examined the whole change\n"
+    tier = "3" if path == "tier3" else "2"
+    _fix(repo, plan, text.replace("tier: 2", f"tier: {tier}"))
+    if path == "renamed-control":
+        _git(repo, "mv", ".copier-answers.yml", "docs/old-module-manifest.yml")
+        _git(repo, "commit", "-qm", "move the control input")
+    elif path != "tier3":
+        p = repo / path
+        _fix(repo, path, (p.read_text() if p.exists() else "") + "\n")
+    _certify_merge(repo)
+    r = _attest(repo, "--with", _bound_report(repo), tier=tier)
+    assert r.returncode == 1 and "AC-1 has no line" in r.stderr, r.stderr
+    assert "has no REFUTE" not in r.stderr, r.stderr
+
+
+def test_tier2_policy_rows_only_owe_class_test_and_root_cause_for_gate_code(ev_mod, render, tmp_path):
+    """AC-13: both primary policy variants and the built-in defaults share the obligation."""
+    ev, default = ev_mod
+    custom = render(tmp_path, {"project_name": "d", "harness": "antigravity"})
+    wanted = {"root-cause": ({"fix_streak": 3, "tier_from": 3}, {"fix_streak": 3, "gate_code": True}),
+              "class-test": ({"blocked_rounds": 1, "tier_from": 3}, {"blocked_rounds": 1, "gate_code": True})}
+    for path in (default, custom):
+        rows = json.loads((path / "docs/process/model-policy.json").read_text())["review_evidence"]["required_records"]
+        assert rows == ev.DEFAULTS["required_records"]
+        for kind, choices in wanted.items():
+            assert [r["when"] for r in rows if r["kind"] == kind] == list(choices)
+    facts = {**OK_CODE, "fix_streak": 3, "blocked_rounds": 1, "class_test_open": ("1 (missing)",),
+             "refute": True, "cross_model": True}
+    assert ev._owed_records(ev.Evidence(**facts)) == []
+    for changes in ({"tier": 3}, {"gate_code": True}, {"gate_code": None}):
+        result = ev._owed_records(ev.Evidence(**(facts | changes)))
+        if changes.get("gate_code", False) is None:
+            assert any("could not list" in line for line in result)
+        else:
+            assert any("ROOT-CAUSE" in line for line in result)
+            assert any("class test" in line for line in result)
+
+
+@pytest.mark.parametrize("case", [
+    "50-lines", "51-lines", "cumulative", "latest-block", "older-pass", "no-anchor",
+    "tier3", "gate", "runner", "ci", "manifest", "suite", "binary", "gitlink",
+    "same-family", "unknown-family", "two-reports", "hidden-base", "old-certificate", "wrong-branch",
+])
+def test_tier2_post_pass_delta_requires_a_valid_anchor_and_exact_proof(repo, ev_mod, case):
+    """L-C1 and AC-14–16: an ordinary REVIEW of P..H requires the exact trusted anchor."""
+    _merge_config(repo, MERGE_CONFIG)
+    now = dt.datetime.now(dt.timezone.utc)
+    if case != "unknown-family":
+        _row(repo, "gpt-5.3-codex", epoch=now.timestamp())
+    if case == "no-anchor":
+        passed = _range(repo)[1]
+    else:
+        _passed(repo)
+        passed = _git(repo, "rev-parse", "HEAD^")
+    if case == "wrong-branch":
+        _git(repo, "checkout", "-qb", "sibling", "main")
+        _fix(repo, ".process-work/plans/2026-10-14-widget.md", PLAN)
+        _fix(repo, "widget.py", "def widget():\n    return 42\n")
+        _row(repo, "gpt-5.3-codex", epoch=now.timestamp())
+    if case == "old-certificate":
+        _certify_merge(repo)
+    if case in {"50-lines", "51-lines", "cumulative"}:
+        stat = _git(repo, "diff", "--numstat", passed, "HEAD")
+        already = sum(int(n) for line in stat.splitlines() for n in line.split("\t")[:2])
+        count = (51 if case == "51-lines" else (30 if case == "cumulative" else 50)) - already
+        payload = "".join(f"value_{i} = {i}\n" for i in range(count))
+        _fix(repo, "more.py", payload)
+        if case == "cumulative":
+            _fix(repo, "more.py", payload + "".join(f"other_{i} = {i}\n" for i in range(21)))
+    elif case == "binary":
+        (repo / "data.bin").write_bytes(b"\x00fixture")
+        _git(repo, "add", "data.bin")
+        _git(repo, "commit", "-qm", "fix binary data")
+    elif case == "gitlink":
+        _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{passed},dependency")
+        _git(repo, "commit", "-qm", "fix dependency")
+    else:
+        paths = {"gate": "scripts/process/local-gate.py", "runner": "pytest.ini",
+                 "ci": ".github/workflows/local.yml", "manifest": ".copier-answers.yml",
+                 "suite": "docs/process/testing.local.json"}
+        if case in paths:
+            p = repo / paths[case]
+            _fix(repo, paths[case], (p.read_text() if p.exists() else "") + "\n")
+        else:
+            _fix(repo)
+    head = _range(repo)[1]
+    if case == "gitlink":
+        ev, _ = ev_mod
+        assert ev._delta_paths_problem(repo, passed, head) == "the fix changes the gitlink dependency"
+    if case == "latest-block":
+        result = _attest(repo, "--verdict", "block", "--round", "1", "--commit")
+        assert result.returncode == 0, result.stderr
+    if case == "older-pass":
+        result = _attest(repo, "--with", _carrying(repo, carries=False,
+                         body="AC-1: tests/test_widget.py::test_widget\nAC-2: tests/test_widget.py::test_b\n"),
+                         "--commit")
+        assert result.returncode == 0, result.stderr
+        _fix(repo, "other.py", "value = 1\n")
+        head = _range(repo)[1]
+    if case not in {"old-certificate", "gitlink", "wrong-branch"}:
+        _certify_merge(repo)
+    report = _bound_report(repo, base=passed, head=head, hidden=case == "hidden-base")
+    flags = ["--with", report]
+    if case == "two-reports":
+        another = ".process-work/reviews/other.md"
+        (repo / another).write_text((repo / report).read_text() + "\nOne more observation.\n")
+        flags += ["--with", another]
+    before = _git(repo, "rev-parse", "HEAD")
+    rr = _attest(repo, *flags, "--base", passed, "--head", head, "--commit",
+                 tier="3" if case == "tier3" else "2",
+                 model="gpt-5.3-codex" if case == "same-family" else "claude-opus-5")
+    if case != "50-lines":
+        assert rr.returncode != 0, rr.stdout + rr.stderr
+        assert _git(repo, "rev-parse", "HEAD") == before
+        return
+    assert rr.returncode == 0, rr.stdout + rr.stderr
+    assert f"base={passed} head={head}" in rr.stdout and "verdict=pass" in rr.stdout
+    gate = subprocess.run([sys.executable, "scripts/process/check_review.py"],
+                          cwd=repo, capture_output=True, text=True)
+    assert gate.returncode == 0, gate.stdout + gate.stderr
+    assert "is not the fork point" not in gate.stdout
+
+@pytest.mark.parametrize("gate,expected", [(True, True), (None, True), (False, False)])
+def test_full_trace_duty_for_gate_and_unknown_fact(ev_mod, gate, expected):
+    mod, _ = ev_mod
+    assert mod.full_duty(mod.Evidence(**(OK_CODE | {"gate_code": gate}))) is expected
+    assert all(mod.is_gate_path(path) for path in CONTROL_INPUTS)
+
+
+@pytest.mark.parametrize("kind", ["configured-runner", "binary-with-text-attribute"])
+def test_tier2_delta_refuses_effective_test_runners_and_binary_blobs(repo, kind):
+    """L-C1: Git attributes and a custom runner name cannot change eligibility."""
+    runner = "scripts/check-widget.sh"
+    shell = MERGE_CONFIG["merge_suite"] + "\n"
+    if kind == "configured-runner":
+        _merge_config(repo, {"merge_suite": f"sh {runner}"}, files={runner: shell})
+    else:
+        _merge_config(repo, MERGE_CONFIG, files={".gitattributes": "*.blob diff\n"})
+    _row(repo, "gpt-5.3-codex", epoch=dt.datetime.now(dt.timezone.utc).timestamp())
+    _passed(repo)
+    passed = _git(repo, "rev-parse", "HEAD^")
+    if kind == "configured-runner":
+        _fix(repo, runner, shell + "\n")
+    else:
+        (repo / "data.blob").write_bytes(b"\x00image")
+        _git(repo, "add", "data.blob")
+        _git(repo, "commit", "-qm", "fix binary data")
+    _certify_merge(repo)
+    head = _range(repo)[1]
+    result = _attest(repo, "--with", _bound_report(repo, base=passed), "--base", passed, "--head", head)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "review the full range" in result.stderr, result.stderr
