@@ -308,6 +308,9 @@ are hard findings. Partial artifact metadata (`base`/`head`) is malformed.
 
 ## Parallel efforts
 
+For an opt-in package with enforced part bindings, file ownership and separate
+landings, see [Umbrella packages](umbrella.md).
+
 - **Execution is parallel and contention-free:** one branch/worktree per effort,
   with branch-sharded state/plans/journal so concurrent runs never collide.
 - **Integration is serialized:** fast-forward-only (fetch -> rebase -> gate ->

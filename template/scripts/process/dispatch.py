@@ -130,6 +130,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling imports
 import report as _report  # noqa: E402
 import check_review as _review  # noqa: E402
+import umbrella as _umbrella  # noqa: E402
 
 import process_git  # noqa: E402
 from process_git import git_environment  # noqa: E402
@@ -1897,7 +1898,7 @@ def disk_refusal(path: Path) -> str | None:
     return None
 
 
-def ensure_worktree(root: Path, branch: str) -> Path:
+def ensure_worktree(root: Path, branch: str, *, base: str | None = None) -> Path:
     listed = _worktrees(root)
     if branch in listed:
         return listed[branch]
@@ -1905,8 +1906,9 @@ def ensure_worktree(root: Path, branch: str) -> Path:
     if wt.exists():
         raise SystemExit(f"dispatch: {wt} exists but is not a worktree of {branch} (git worktree list does not "
                          "know it) — refusing to start a worker in a directory that is not the project")
-    base = next((ref for ref in _review.integration_refs(root)
-                 if _git(root, "rev-parse", "--verify", "--quiet", ref).returncode == 0), None)
+    if base is None:
+        base = next((ref for ref in _review.integration_refs(root)
+                     if _git(root, "rev-parse", "--verify", "--quiet", ref).returncode == 0), None)
     if base is None:
         raise SystemExit("dispatch: no integration ref — fetch the remote default branch first")
     exists = _git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0
@@ -3444,13 +3446,55 @@ def growth_note(root: Path, issue: int, settings: dict, now: float | None = None
 
 # --- commands ---------------------------------------------------------------------------
 
+def _umbrella_binding(root: Path, issue: int, branch: str | None, umbrella: str | None,
+                      part_id: str | None) -> tuple[_umbrella.Snapshot | None, _umbrella.Part | None]:
+    if (umbrella is None) != (part_id is None):
+        raise _umbrella.PolicyError("--umbrella and --part must be supplied together")
+    if not process_git.repo_probe(root):
+        if umbrella is not None:
+            raise _umbrella.PolicyError("an umbrella assertion requires a Git repository")
+        return None, None
+    snapshot = _umbrella.probe(root, tip=None)
+    parts = _umbrella.all_parts(_umbrella.authority(root, snapshot))
+    part = next((p for p in parts if p.issue == issue), None)
+    if umbrella is not None and (part is None or (umbrella, part_id) != (part.umbrella, part.id)):
+        raise _umbrella.PolicyError("--umbrella and --part do not match the committed issue binding")
+    if parts:
+        existing = find_branch(root, issue)
+        if part:
+            if part.state != "open":
+                raise _umbrella.PolicyError(f"{part.umbrella}/{part.id} is {part.state}")
+            if any(name and name != part.branch for name in (branch, existing)):
+                raise _umbrella.PolicyError(f"issue #{issue} is bound to branch {part.branch}")
+        elif any(p.branch in (branch, existing) for p in parts):
+            raise _umbrella.PolicyError(f"issue #{issue} cannot use another part's branch")
+    return snapshot, part
+
+
+def _umbrella_cap(root: Path, part: _umbrella.Part, tip: str | None) -> None:
+    if part.rounds is None:
+        return
+    if not tip:
+        raise _review.GitReadError(f"cannot read the starting commit of {part.branch}")
+    rounds = _umbrella.round_state(root, tip, part).blocking
+    if rounds >= part.rounds:
+        raise _umbrella.PolicyError(f"{part.umbrella}/{part.id} reached its local cap "
+                                    f"({rounds}/{part.rounds} blocking code rounds)")
+
+
+def _umbrella_refusal(exc: Exception) -> int:
+    print(f"dispatch: not starting — umbrella: {exc}", file=sys.stderr)
+    return 3
+
+
 def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str | None, title: str | None,
           dry_run: bool, owner_approved: bool = False, plan_review: bool = False,
           stale_plan_ok: bool = False, harness: str | None = None, cls: str | None = None,
           track: str | None = None, over_wip: str | None = None,
           warm: bool = False, fix: bool = False, brief: str | None = None,
           refs: list[str] | tuple[str, ...] = (),
-          net: tuple[bool | None, bool | None] | None = None, lens: dict | None = None) -> int:
+          net: tuple[bool | None, bool | None] | None = None, lens: dict | None = None,
+          umbrella: str | None = None, part: str | None = None) -> int:
     """Start a phase. With the mandate's `steering` block, a start the local history has no phase
     start for may be the issue's first: the reports are published and fetched first (`net`, when
     `drain` did that once already), outside the start lock; then the lock (`dispatch-start.lock`)
@@ -3460,7 +3504,8 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
     kw = {"issue": issue, "phase": phase, "tier": tier, "branch": branch, "title": title, "dry_run": dry_run,
           "owner_approved": owner_approved, "plan_review": plan_review, "stale_plan_ok": stale_plan_ok,
           "harness": harness, "cls": cls, "track": track, "over_wip": over_wip,
-          "warm": warm, "fix": fix, "brief": brief, "refs": refs, "settings": settings, "lens": lens}
+          "warm": warm, "fix": fix, "brief": brief, "refs": refs, "settings": settings, "lens": lens,
+          "umbrella": umbrella, "part": part}
     import mandate as optimize  # noqa: PLC0415
     with _remote_heads_scope(root):
         if not optimize.holds_wip(settings) or history_starts(issue_history(root, issue)):
@@ -3476,7 +3521,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
            warm: bool = False, fix: bool = False, brief: str | None = None,
            refs: list[str] | tuple[str, ...] = (),
            net: tuple[bool | None, bool | None] | None = None, lens: dict | None = None,
-           route_exclude: tuple[str, ...] = (), route_skips: tuple[str, ...] = ()) -> int:
+           route_exclude: tuple[str, ...] = (), route_skips: tuple[str, ...] = (),
+           umbrella: str | None = None, part: str | None = None) -> int:
     # every argument, for one re-route after a refused provider probe (`route_review`)
     again = {k: v for k, v in locals().items() if k not in ("root", "route_exclude", "route_skips")}
     phase, warm = _normalize_phase_warm(phase, warm)
@@ -3495,7 +3541,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if why:
         print(f"dispatch: not starting — {why}", file=sys.stderr)
         return 3
-    history = _records_dir(root) / "phases" / f"{issue}.json"
+    history = common_dir(root) / DISPATCH_DIR / "phases" / f"{issue}.json"
     try:
         previous = json.loads(history.read_text()) if history.exists() else {}
     except (OSError, ValueError):
@@ -3520,7 +3566,11 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         if why:
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 3
-    branch = branch or find_branch(root, issue) or default_branch(issue, title)
+    try:
+        umbrella_snapshot, binding = _umbrella_binding(root, issue, branch, umbrella, part)
+    except (_umbrella.PolicyError, _review.GitReadError) as exc:
+        return _umbrella_refusal(exc)
+    branch = binding.branch if binding else branch or find_branch(root, issue) or default_branch(issue, title)
     pp = phase_policy(policy, phase)
     runner, remote = pp["runner"], pp["remote"]
     branch_tip = ""
@@ -3635,6 +3685,24 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     elif harness_source == "flag" and phase == "review" and not remote and not lens:
         route = {"preferred": None, "chosen": harness, "reason": "steward", "author_models": [],
                  "skips": []}
+    if binding and binding.rounds is not None:
+        try:
+            if remote:
+                raise _umbrella.PolicyError("a capped part requires a local runner")
+            local = _umbrella.commit_at(root, f"refs/heads/{branch}")
+            remote_tip = _remote_head_or_none(root, branch)
+            if remote_tip is None or (not local and not remote_tip
+                                      and _umbrella.commit_at(root, f"refs/remotes/origin/{branch}")):
+                raise _umbrella.PolicyError(f"cannot determine the current tip of {branch}")
+            if dry_run:
+                tip = umbrella_snapshot.target
+                if local or remote_tip:
+                    tip = reviewed_tip(root, branch, fetch=False)
+                    if not tip or tip not in (local, remote_tip):
+                        raise _umbrella.PolicyError(f"cannot read the current tip of {branch}")
+                _umbrella_cap(root, binding, tip)
+        except (_umbrella.PolicyError, _review.GitReadError) as exc:
+            return _umbrella_refusal(exc)
     codex = harness == "codex"
     if lens and lens.get("harness") and harness != lens.get("harness") and \
             not (lens.get("harness") == runtime_harness(policy, phase) and harness is None):
@@ -3752,6 +3820,12 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     prompt = prompt_for(phase, issue, tier, branch, model, remote=remote, channel=channel, effort=effort,
                         attests=not other_harness, plan_review=plan_review, plan_paths=plan_paths,
                         quick=quick, warm=warm, brief=clean_brief, refs=clean_refs)
+    if binding and phase != "review":
+        prompt += (f"\n\nUmbrella `{binding.umbrella}`, part `{binding.id}`. Work on "
+                   f"`{binding.plans[0]}` with the sole declaration `issue: #{issue}`. "
+                   f"Owned paths are {', '.join(binding.owns)}. "
+                   f"Path grants are {', '.join(binding.grants) or 'none'}. "
+                   "The lead records rulings and waivers in this part's plan.")
     if drift_note:
         prompt += "\n\n" + drift_note
     grown = growth_note(root, issue, settings) if phase in ("plan", "execute") else None
@@ -3907,7 +3981,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         print(f"dispatch: handed {phase} for #{issue} on {branch} to another host with {label} — "
               f"reports via origin (`tower.py --remote`)" + (f"\n  {rec['handover']}" if rec["handover"] else ""))
         return 0
-    wt = ensure_worktree(root, branch)
+    wt = (ensure_worktree(root, branch, base=umbrella_snapshot.target)
+          if binding else ensure_worktree(root, branch))
     # a plan review reads the plan on the worktree, which need not be pushed yet
     refusal = sync_worktree(root, wt, branch, "plan-review" if plan_review else phase)
     if not refusal and lens and plan_blobs(wt, "HEAD", list(lens.get("plan_blobs") or {})) != lens.get("plan_blobs"):
@@ -3915,6 +3990,11 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if refusal:
         print(f"dispatch: {refusal}", file=sys.stderr)
         return 3
+    if binding and binding.rounds is not None:
+        try:
+            _umbrella_cap(wt, binding, _umbrella.commit_at(wt, "HEAD"))
+        except (_umbrella.PolicyError, _review.GitReadError) as exc:
+            return _umbrella_refusal(exc)
     if grant_path is not None:  # the run's own grants, for this worktree and branch (#491)
         write_grant_file(root, branch, started_at, wt,
                          agy_grants(wt, branch, cell_key, policy.get("allow_extra"),
@@ -6056,6 +6136,8 @@ def main(argv: list[str]) -> int:
     s.add_argument("--owner-approved", action="store_true", help="owner approved the brainstorm; start plan")
     s.add_argument("--tier", type=int)
     s.add_argument("--branch")
+    s.add_argument("--umbrella", help="assert the committed umbrella stem (requires --part)")
+    s.add_argument("--part", help="assert the committed part ID (requires --umbrella)")
     s.add_argument("--title", help="slug source for a new branch name")
     s.add_argument("--harness", choices=HARNESSES,
                    help="codex (model-policy.codex.json) or antigravity (model-policy.antigravity.json)")
@@ -6159,7 +6241,8 @@ def main(argv: list[str]) -> int:
         return start(root, issue=a.issue, phase=a.phase, tier=a.tier, branch=a.branch, title=a.title,
                      dry_run=a.dry_run, owner_approved=a.owner_approved, plan_review=a.plan_review,
                      stale_plan_ok=a.stale_plan_ok, harness=a.harness, cls=a.cls, track=a.track,
-                     over_wip=a.over_wip, warm=a.warm, fix=a.fix, brief=a.brief, refs=a.refs)
+                     over_wip=a.over_wip, warm=a.warm, fix=a.fix, brief=a.brief, refs=a.refs,
+                     umbrella=a.umbrella, part=a.part)
     if a.command == "track":
         return set_track(root, a.issue, a.track)
     if a.command == "handoff":

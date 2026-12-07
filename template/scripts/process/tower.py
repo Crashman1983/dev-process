@@ -61,6 +61,7 @@ import check_review as _review  # noqa: E402
 import report as _report  # noqa: E402
 
 import process_git  # noqa: E402
+import umbrella as _umbrella  # noqa: E402
 from process_git import git_environment  # noqa: E402
 
 INTEGRATION = _review.INTEGRATION_REFS
@@ -1815,12 +1816,64 @@ def local_findings(root: Path) -> list[dict]:
 
 # --- assembly -------------------------------------------------------------------------
 
+def _umbrella_sections(root: Path) -> tuple[list[dict], list[dict]]:
+    import dispatch  # noqa: PLC0415
+
+    def unreadable(what: str, reason: str) -> dict:
+        return {"kind": "umbrella-unreadable", "severity": "high", "what": what, "because": reason}
+
+    state_errors: dict[str, str] = {}
+    try:
+        if not process_git.repo_probe(root):
+            return [], []
+        snapshot = _umbrella.probe(root, tip=None)
+        policies = _umbrella.authority(root, snapshot, errors=state_errors)
+    except (_review.GitReadError, _umbrella.PolicyError) as exc:
+        return [], [unreadable("umbrella policy", str(exc))]
+
+    groups, findings = [], []
+    for stem, policy in policies.items():
+        rows = []
+        for part in policy.parts.values():
+            what = f"{stem}/{part.id} ({part.branch})"
+            if part.branch in state_errors:
+                findings.append(unreadable(what, state_errors[part.branch]))
+            tip = rounds = None
+            try:
+                tip = (_umbrella.commit_at(root, f"refs/heads/{part.branch}")
+                       or _umbrella.commit_at(root, f"refs/remotes/origin/{part.branch}"))
+                rounds = _umbrella.round_state(root, tip, part) if tip else None
+                review_state = "recorded" if tip else "not started"
+            except _review.GitReadError as exc:
+                review_state = "unknown"
+                findings.append(unreadable(what, str(exc)))
+            try:
+                costs = dispatch.phase_costs(root, part.issue, part.branch)
+            except (OSError, ValueError, OverflowError):
+                costs = None
+            row = {"id": part.id, "issue": part.issue, "branch": part.branch, "plan": part.plan,
+                   "state": part.state, "source_sha": tip, "review_state": review_state,
+                   "plan_review": rounds.plan if rounds else None,
+                   "code_review": rounds.code if rounds else None,
+                   "blocking_rounds": rounds.blocking if rounds else None,
+                   "runtime_seconds": sum(cost.wall_seconds for cost in costs) if costs else None}
+            if part.rounds is not None:
+                row["rounds"] = part.rounds
+            rows.append(row)
+        groups.append({"stem": stem, "parts": rows})
+        if all(p.state in ("landed", "dropped") for p in policy.parts.values()):
+            findings.append({"kind": "umbrella-closed", "severity": "low", "what": stem,
+                             "because": "all parts are closed; commit the exact archive move on a lead "
+                                        "branch and land it with finish.py --apply"})
+    return groups, findings
+
+
 SECTIONS = (
     "generated", "root", "host", "integration_ref",
     "worktrees", "elsewhere", "elsewhere_residue",
     "overlaps", "plans", "questions", "sessions", "reviews",
     "gates", "lanes", "balance", "reports", "historical_done_count",
-    "holds", "wip", "remote_fetched", "findings",
+    "holds", "wip", "remote_fetched", "findings", "umbrellas",
 )
 _SECTION_DEPS: dict[str, tuple[str, ...]] = {
     "elsewhere": ("worktrees",),
@@ -1945,9 +1998,15 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
         table["holds"] = live_holds(root, ref)
     if "wip" in need:
         table["wip"] = wip(root)
+    umbrella_findings = []
+    if "umbrellas" in need or "findings" in need:
+        groups, umbrella_findings = _umbrella_sections(root)
+        if groups and "umbrellas" in need:
+            table["umbrellas"] = groups
     if "findings" in need:
         table["findings"] = findings(table, stale_minutes, prompt_minutes,
                                      share_max=process_share_limit(root)[0])
+        table["findings"] += umbrella_findings
         if slow:
             table["findings"] += local_findings(root)
             try:
@@ -2031,6 +2090,22 @@ def render(table: dict) -> str:
         lines.append("wip: " + "; ".join(_wip_row(w) for w in table["wip"]))
     if table.get("holds"):
         lines.append("train holds: " + "; ".join(f"{r['worker']} ({r['minutes_ago']} min)" for r in table["holds"]))
+    for group in table.get("umbrellas", []):
+        lines.append(f"umbrella {group['stem']}:")
+        for part in group["parts"]:
+            history = part["runtime_seconds"]
+            duration = "unknown" if history is None else f"{history}s"
+            cap = f"/{part['rounds']}" if "rounds" in part else ""
+            blocked = part["blocking_rounds"]
+            count = "unknown" if blocked is None else str(blocked)
+            observed = ", ".join(
+                f"{phase} round {record['round']} {record['verdict']}"
+                for phase in ("plan", "code") if (record := part[f"{phase}_review"])
+            )
+            rounds = observed or (part["review_state"] if part["review_state"] != "recorded" else "none")
+            lines.append(f"  - {part['id']} #{part['issue']} {part['branch']} {part['plan']} — {part['state']}; "
+                         f"recorded reviews: {rounds} at {part['source_sha'] or 'unknown'}; "
+                         f"blocking rounds {count}{cap}; local history {duration}")
     if table["findings"]:
         lines.append(f"findings ({len(table['findings'])}):")
         for f in table["findings"]:

@@ -25,10 +25,20 @@ conversations.
 | `sessions` | every worker `dispatch.py` started: phase, model, where (tmux window or pid), alive, last printed line and when | the look at the workers; `dispatch.py log <branch>` for more |
 | `questions` | open `DECISION NEEDED` lines in active plans | what a worker cannot decide — the steward decides a technical one or asks the owner ("A worker's decision partner", below), answered as a `DECISION` line (a question kept in place and marked `(answered …)` before its colon counts as answered too) |
 | `findings` | deterministic, each with a *because* | the list to act on |
+| `umbrellas` | committed umbrella groups with part states, local caps, observed plan and code verdicts, and local runtime | coordinate each open part and archive closed packages |
 | `--wait`, `--section` (flags) | `--wait [--timeout S] [--states a,b]` blocks on this host's reports file and prints each new matching line as JSON (exit 0; 3 on timeout; 2 outside a clone); with `stale` among the states it also ends on a live session silent too long, with `prompt` on a tmux session at a permission prompt (below); `--json --section NAME` (repeatable) prints only those keys | the steward's harness-neutral watch (`/tower`); a small read instead of the whole table |
+
+The text and JSON views include active [umbrella packages](umbrella.md).
+Review rows show journal observations at the displayed commit SHA, using the
+local branch when available and otherwise its origin tracking branch. Use
+`finish` to judge clearance. Runtime sums local dispatch history and can be
+unknown independently of the review rows. The driver reads both
+`--json --section umbrellas --section findings`.
 
 ## Findings (deterministic)
 
+- **umbrella-unreadable** (high) — the committed policy, part state or review history could not be read. Pause action on the affected policy or part, including when there are no group rows.
+- **umbrella-closed** — all parts have landed or dropped. A lead branch can land the exact umbrella archive move through finish.
 - **question** (high) — a worker wrote `DECISION NEEDED … — options: …; recommendation: …` into its plan: sort it now — decide or ask the owner ("A worker's decision partner") — and answer in the plan
 - **overlap** (high for a shared file, low for a shared directory) — never with the integration branch, and `.process-work/` (which every branch writes) is not a shared directory
 - **plan-without-issue** — Tier 2+ plan, no issue, not waived
