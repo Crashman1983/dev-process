@@ -519,8 +519,8 @@ MAINTAIN_DEADLINE_MARGIN_S = 30.0       # the repack ends this far before the ru
 GEOMETRIC_GIT = (2, 32)                 # `repack --geometric` exists since git 2.32
 
 
-def _lane_here() -> bool:
-    value = os.environ.get(HERE_ENV)
+def _lane_here(env=None) -> bool:
+    value = (os.environ if env is None else env).get(HERE_ENV)
     if not value:
         return False
     if value in ("1", "true", "yes"):
@@ -1501,24 +1501,32 @@ def _foreign_paths(root: Path, cmd: list[str], spec: dict, env_values: dict[str,
     return None
 
 
-def _config_state(root: Path) -> tuple[bytes | None, str | None]:
+def _config_state(root: Path, *, ref: str | None = None) -> tuple[bytes | None, str | None]:
     """(the local `testing.local.json` bytes or None, why the host would not read exactly
     them — or None). CR1 refute 1: an untracked, excluded or skip-worktree copy is not
     what the host's checkout holds; every reader there but `lane.py` would select from
     another policy. A read error is a problem too (fails closed)."""
     path = root / testing_config.CONFIG
-    head = _git(root, "rev-parse", "--verify", "-q", f"HEAD:{testing_config.CONFIG}")
+    blob = f"{ref or 'HEAD'}:{testing_config.CONFIG}"
+    if ref is None:
+        head = _git(root, "rev-parse", "--verify", "-q", blob)
+    else:
+        head = process_git.git_out(root, "rev-parse", "--verify", "-q", blob, timeout=5)
     try:
         data = path.read_bytes() if path.exists() else None
     except OSError as exc:
         return None, f"cannot read {testing_config.CONFIG} ({exc})"
     if data is None:
+        if ref is not None:
+            return None, f"{testing_config.CONFIG} is missing here"
         return None, (f"{testing_config.CONFIG} is missing here but in HEAD" if head else None)
     if not head:
         return data, f"{testing_config.CONFIG} is not committed — the host's checkout would have none"
     try:
-        here = subprocess.run(["git", "-C", str(root), "hash-object", f"--path={testing_config.CONFIG}",
-                               "--stdin"], input=data, capture_output=True, timeout=CHECK_TIMEOUT_S)
+        filters = f"--path={testing_config.CONFIG}" if ref is None else "--no-filters"
+        here = subprocess.run(["git", "-C", str(root), "hash-object", filters, "--stdin"],
+                              input=data, capture_output=True, timeout=CHECK_TIMEOUT_S,
+                              env=None if ref is None else process_git.git_environment())
     except (OSError, subprocess.TimeoutExpired) as exc:
         return data, f"git hash-object failed ({exc})"
     if here.returncode != 0 or here.stdout.decode().strip() != head:
@@ -1526,10 +1534,11 @@ def _config_state(root: Path) -> tuple[bytes | None, str | None]:
     return data, None
 
 
-def _policy_config(root: Path, lane: str, host: str, settings: dict) -> tuple[dict, dict | None] | int:
+def _policy_config(root: Path, lane: str, host: str, settings: dict, *,
+                   ref: str | None = None) -> tuple[dict, dict | None] | int:
     """The test configuration the host's checkout will read, raw and parsed — or 75
     (`_config_state`'s problem, or a parse error: fails closed)."""
-    data, problem = _config_state(root)
+    data, problem = _config_state(root, ref=ref)
     if problem:
         return _remote_abort(lane, host, f"refused: {problem}; commit it, or run here with {HERE_ENV}=1",
                              settings)
@@ -1695,11 +1704,20 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
     if dirty:
         return _remote_abort(lane, host, f"refused: worktree {dirty} — the host tests committed "
                              f"state only; commit, or run here with {HERE_ENV}=1", settings)
-    sha = _git(root, "rev-parse", "--verify", "HEAD")
-    tree = _git(root, "rev-parse", "--verify", "HEAD^{tree}")
+    if args.expect_head is None:
+        sha = _git(root, "rev-parse", "--verify", "HEAD")
+        tree = _git(root, "rev-parse", "--verify", "HEAD^{tree}")
+    else:
+        sha = process_git.git_out(root, "rev-parse", "--verify", "HEAD", timeout=5)
+        if sha != args.expect_head:
+            return _remote_abort(lane, host, f"refused: expected HEAD {args.expect_head}, got {sha or 'unknown'}",
+                                 settings)
+        tree = process_git.git_out(root, "rev-parse", "--verify", f"{sha}^{{tree}}", timeout=5)
+        if not tree or not _OID.fullmatch(tree):
+            return _remote_abort(lane, host, "refused: git cannot name the expected HEAD's tree", settings)
     if not sha or not tree:
         return _remote_abort(lane, host, "refused: git cannot name HEAD", settings)
-    got_cfg = _policy_config(root, lane, host, settings)
+    got_cfg = _policy_config(root, lane, host, settings, ref=args.expect_head)
     if isinstance(got_cfg, int):
         return got_cfg
     raw_cfg, cfg = got_cfg
@@ -1718,7 +1736,7 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
         if not out.startswith("0:"):
             return _remote_abort(lane, host, f"refused: match_local `{p}` fails here ({out[:200]!r}) — "
                                  "a probe that fails proves no match", settings)
-    heal = _heal_policy(root)
+    heal = None if args.no_install else _heal_policy(root)
     if isinstance(heal, str):
         return _remote_abort(lane, host, f"refused: {heal}", settings)
     run_id = _run_id(root)
@@ -1941,11 +1959,12 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
                   f"busy_window={1 if report.get('busy_window') else 0}", file=sys.stderr, flush=True)
         if state != "ran" or type(report.get("exit")) is not int or not (isinstance(fp, str) and fp):
             return _remote_abort(lane, host, f"not measured: {report.get('reason') or state}", settings)
-        problem = _install_remote_result(root, lane, spec, cfg, work, (policy.get("heal") or {}).get("dir"),
-                                         fp, report.get("tools") or [])
-        if problem:
-            verified = False  # nothing installed: the host keeps the run's files for a day
-            return _remote_abort(lane, host, f"not measured: {problem}", settings)
+        if not args.no_install:
+            problem = _install_remote_result(root, lane, spec, cfg, work, (heal or {}).get("dir"),
+                                             fp, report.get("tools") or [])
+            if problem:
+                verified = False  # nothing installed: the host keeps the run's files for a day
+                return _remote_abort(lane, host, f"not measured: {problem}", settings)
         _OUTCOME.update(root=report.get("root"), id=run_id, fp=fp, exit=report["exit"])
         return report["exit"]
     except OSError as exc:
@@ -2963,6 +2982,17 @@ def cmd_run(args, settings: dict) -> int:
         print(f"lane: {exc}", file=sys.stderr)
         return 2
     wait = settings["lanes"][args.lane]["wait"] if args.wait is None else args.wait
+    flags = "--expect-head/--no-install"
+    if args.expect_head is not None and not _OID.fullmatch(args.expect_head):
+        print("lane: --expect-head needs a full Git OID", file=sys.stderr)
+        return 2
+    if args.expect_head is not None or args.no_install:
+        if args.remote_dir is not None or spec is None:
+            print(f"lane: {flags} require a caller-side remote lane without --remote-dir", file=sys.stderr)
+            return 2
+        if args.no_install and args.out is not None:
+            print("lane: --no-install cannot be used with --out", file=sys.stderr)
+            return 2
     if getattr(args, "remote_dir", None):
         return _here_remote(args, settings, cmd)
     host = settings["lanes"][args.lane].get("host")
@@ -3517,6 +3547,8 @@ def main(argv: list[str]) -> int:
                      help="run budget from remote host start (overrides the lane's run_timeout)")
     run.add_argument("--label", default="")
     run.add_argument("--no-nice", action="store_true", help="do not nice the command")
+    run.add_argument("--expect-head", metavar="OID", help="require the caller's checkout to match this commit")
+    run.add_argument("--no-install", action="store_true", help="verify the remote result without installing it")
     run.add_argument("cmd", nargs=argparse.REMAINDER)
     run.set_defaults(func=cmd_run)
     wait = sub.add_parser("wait", help="block until the lane is free, run nothing")
