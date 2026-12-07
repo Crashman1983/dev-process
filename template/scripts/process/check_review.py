@@ -2145,23 +2145,26 @@ def _has_cap_rounds(records: list[dict]) -> bool:
     return {int(r["round"]) for r in records if r.get("phase") == "plan"} >= {1, PLAN_ROUND_CAP}
 
 
-def _plan_caps(root: Path, base: str, tip: str, base_records: list[dict], tip_records: list[dict],
-               *, fork: str | None = None, invalid: dict[int, str] | None = None,
-               work: str | None = None) -> dict[str, frozenset]:
-    """Qualifying plan paths and exact block identities in a committed, pinned range."""
+def _cap_plans_at(root: Path, ref: str) -> list[tuple[str, str, set]]:
     from attest_evidence import _records_at
 
+    texts = _records_at(root, ref, PLAN_KINDS + ("plan-archive",), JOURNAL_DIR)
+    if texts is None or any("\ufffd" in text for _, text in texts):
+        raise GitReadError(f"cannot read the plan inventory at {ref[:12]}")
+    return [(rel, text, {work_key(i) for i in _named_work(rel, text)}) for rel, text in texts]
+
+
+def _plan_caps(root: Path, base: str, tip: str, base_records: list[dict], tip_records: list[dict],
+               *, fork: str | None = None, invalid: dict[int, str] | None = None,
+               work: str | None = None, tip_plans: list[tuple[str, str, set]] | None = None) -> dict[str, frozenset]:
+    """Qualifying plan paths and exact block identities in a committed, pinned range."""
     groups = _cap_groups(tip_records)
     old = _cap_groups(base_records)
-    cached: dict = {}
+    cached = {} if tip_plans is None else {tip: tip_plans}
 
     def plans_at(ref: str):
         if ref not in cached:
-            texts = _records_at(root, ref, PLAN_KINDS + ("plan-archive",), JOURNAL_DIR)
-            if texts is None or any("\ufffd" in text for _, text in texts):
-                raise GitReadError(f"cannot read the plan inventory at {ref[:12]}")
-            cached[ref] = [(rel, text, {work_key(i) for i in _named_work(rel, text)})
-                           for rel, text in texts]
+            cached[ref] = _cap_plans_at(root, ref)
         return cached[ref]
 
     def owner(ref: str, key, records: list[dict], *, active: bool):
@@ -2229,15 +2232,16 @@ def _plan_caps(root: Path, base: str, tip: str, base_records: list[dict], tip_re
         judged = owner(tip, key, blocks, active=False)
         if judged is None:
             continue
-        rel, aliases = judged
-        if aliases & (old.keys() | (groups.keys() - {key})):
-            continue
         reviewed = [owner(head, key, [r for r in blocks if r["head"] == head], active=True)
                     for head in heads]
         if any(plan is None for plan in reviewed):
             continue
-        path = reviewed[0][0]
-        if reviewed[1][0] != path or rel not in (path, f"{PLANS_ARCHIVE}/{Path(path).name}"):
+        rel, tip_aliases = judged
+        (path, first_aliases), (second_path, second_aliases) = reviewed
+        if second_path != path or rel not in (path, f"{PLANS_ARCHIVE}/{Path(path).name}"):
+            continue
+        aliases = tip_aliases | first_aliases | second_aliases
+        if aliases & (old.keys() | (groups.keys() - {key})):
             continue
         result[rel] = frozenset(_record_identity(r) for r in blocks)
     return result
@@ -2291,8 +2295,14 @@ def committed_plan_caps(root: Path, tip: str, *, texts: list[str] | None = None,
         texts = journal_at(tip)
     parsed = [parse_review_lines(text) for text in texts]
     tip_records = [r for lines, _ in parsed for _, r in lines]
-    if not any(_has_cap_rounds(group) for group in _cap_groups(tip_records).values()):
+    candidates = {key for key, group in _cap_groups(tip_records).items() if _has_cap_rounds(group)}
+    if not candidates:
         return {}
+    tip_plans = None
+    if work is not None and _plan_cap_key(work) not in candidates:
+        tip_plans = _cap_plans_at(root, tip)
+        if not candidates & _cap_work_keys(work, tip_plans):
+            return {}
     if not all(_cap_journal_readable(text, *parsed_text) for text, parsed_text in zip(texts, parsed)):
         raise GitReadError("cannot use a malformed or unreadable committed plan review journal")
     found = _integration_base(root, tip)
@@ -2317,7 +2327,7 @@ def committed_plan_caps(root: Path, tip: str, *, texts: list[str] | None = None,
             raise GitReadError("cannot use a malformed or unreadable integration journal")
         base_records.extend(r for _, r in lines)
     # A caller's filtered passes must not hide a later committed verdict from the cap.
-    return _plan_caps(root, base, tip, base_records, tip_records, fork=fork, work=work)
+    return _plan_caps(root, base, tip, base_records, tip_records, fork=fork, work=work, tip_plans=tip_plans)
 
 
 def round_work_ids(root: Path, work: str) -> set[str]:

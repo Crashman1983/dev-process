@@ -1650,8 +1650,12 @@ def test_unresolvable_range_keeps_diff_facts_unknown(render, tmp_path):
     assert "REFUTE" not in r.stderr and "gate code" not in r.stderr, r.stderr
 
 
-@pytest.mark.parametrize("claimed_round,override", [("2", False), ("3", False), ("3", True)])
-def test_two_committed_plan_blocks_cap_the_writer(render, tmp_path, claimed_round, override):
+@pytest.mark.parametrize("claimed_round,verdict,override,malformed", [
+    ("2", "block", False, False), ("3", "block", False, False),
+    ("3", "pass", False, False), ("3", "block", True, False),
+    ("3", "block", False, True),
+])
+def test_two_committed_plan_blocks_cap_the_writer(render, tmp_path, claimed_round, verdict, override, malformed):
     """AC-2: a later attempt cannot evade the committed cap by claiming round 2."""
     out, base, head = _repo(render, tmp_path)
     for rnd in (1, 2):
@@ -1664,8 +1668,13 @@ def test_two_committed_plan_blocks_cap_the_writer(render, tmp_path, claimed_roun
             stream.write(f"\nRevision following round {rnd}.\n")
         _commit_path(out, plan)
         head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    if malformed:
+        shard = out / ".process-work/journal/malformed.md"
+        shard.write_text("REVIEW broken\n")
+        _commit_path(out, shard)
+        head = _git(out, "rev-parse", "HEAD").stdout.strip()
     extra = ["--exception", "Owner requests an audit lens."] if override else []
-    result = _attest(out, "--plan-review", "--verdict", "block", "--round", claimed_round,
+    result = _attest(out, "--plan-review", "--verdict", verdict, "--round", claimed_round,
                      "--base", base, "--head", head, "--commit", *extra)
     if override:
         assert result.returncode == 0, result.stderr
@@ -1673,8 +1682,33 @@ def test_two_committed_plan_blocks_cap_the_writer(render, tmp_path, claimed_roun
         assert any("REVIEW-EXCEPTION" in p.read_text()
                    for p in (out / ".process-work/journal").rglob("*.md"))
     else:
-        assert result.returncode == 1 and "plan review capped" in result.stderr
+        reason = "cannot determine whether another plan round is allowed" if malformed else "plan review capped"
+        assert result.returncode == 1 and reason in result.stderr, result.stdout + result.stderr
         assert _git(out, "rev-parse", "HEAD").stdout.strip() == head
+
+
+def test_plan_review_writer_scopes_cap_candidates_before_validating_journal(render, tmp_path):
+    """AC-2: a malformed shard with another plan's rounds does not stop a first round."""
+    out, base, _ = _repo(render, tmp_path)
+    other = out / ".process-work/plans/2026-09-11-other.md"
+    other.write_text(PLAN.replace("work=widget", "work=other"))
+    _commit_path(out, other)
+    shard = out / ".process-work/journal/other.md"
+    shard.parent.mkdir(parents=True, exist_ok=True)
+    verdicts = []
+    for rnd in (1, 2):
+        head = _git(out, "rev-parse", "HEAD").stdout.strip()
+        verdicts.append(f"REVIEW work=other-plan tier=2 reviewer=fresh model=cross "
+                        f"independence=bundle,non-implementing verdict=block round={rnd} "
+                        f"base={base} head={head} phase=plan\n")
+        shard.write_text("".join(verdicts))
+        _commit_path(out, shard)
+    shard.write_text(shard.read_text() + "REVIEW broken\n")
+    _commit_path(out, shard)
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    result = _attest(out, "--plan-review", "--verdict", "block", "--round", "1",
+                     "--base", base, "--head", head, "--commit")
+    assert result.returncode == 0 and "work=widget-plan" in result.stdout, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("tier,verdict,phase,range_,valid", [

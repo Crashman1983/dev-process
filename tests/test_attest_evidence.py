@@ -4224,6 +4224,58 @@ def test_delta_filters_a_spent_report_from_before_its_passed_head(repo):
     assert result.returncode == 0 and "earlier pass's report" in result.stderr, result.stdout + result.stderr
 
 
+def test_review_gate_accepts_a_delta_after_journal_shard_move(repo):
+    """AC-14–16: find the original attestation when its records moved to another shard."""
+    _merge_config(repo, MERGE_CONFIG)
+    _row(repo, "gpt-5.3-codex")
+    _passed(repo)
+    passed = _git(repo, "rev-parse", "HEAD^1")
+    _fix(repo)
+    _certify_merge(repo)
+    head = _range(repo)[1]
+    result = _attest(repo, "--with", _bound_report(repo, base=passed),
+                     "--base", passed, "--head", head, "--commit")
+    assert result.returncode == 0, result.stdout + result.stderr
+    gate = _gate_result(repo)
+    assert gate.returncode == 0, gate.stdout + gate.stderr
+    paths = _git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()
+    shard, = (p for p in paths if p.startswith(".process-work/journal/"))
+    _git(repo, "mv", shard, str(Path(shard).with_name("compacted.md")))
+    _git(repo, "commit", "-qm", "move journal records to the compacted shard")
+    gate = _gate_result(repo)
+    assert gate.returncode == 0, gate.stdout + gate.stderr
+
+
+@pytest.mark.parametrize("other", ["block", "delta-pass", "ambiguous-anchor", "none"])
+def test_delta_anchor_accounts_for_aliases_removed_since_the_pass(repo, ev_mod, other):
+    """AC-14–16: dropping an alias cannot change which verdict anchors a delta."""
+    ev, _ = ev_mod
+    plan = PLAN2.replace("issue: #7", "issue: #7\nissue: #8")
+    if other == "ambiguous-anchor":
+        _fix(repo, ".process-work/plans/2026-10-15-other.md", PLAN)
+    _passed(repo, plan=plan)
+    fork, _ = _range(repo)
+    passed = _git(repo, "rev-parse", "HEAD^1")
+    if other == "block":
+        record = REV.format(b=fork, h=passed).replace("verdict=pass round=1", "verdict=block round=2")
+    elif other == "delta-pass":
+        _fix(repo)
+        record = REV.format(b=passed, h=_range(repo)[1]).replace("round=1", "round=2")
+    if other in {"block", "delta-pass"}:
+        _append(repo, ".process-work/journal/alias.md", record.replace("work=widget", "work=7"),
+                commit="review: record another verdict")
+    if other == "ambiguous-anchor":
+        _git(repo, "rm", ".process-work/plans/2026-10-15-other.md")
+    _fix(repo, PLAN_FILE, plan.replace("issue: #7\n", ""))
+    head = _range(repo)[1]
+    assert ev.delta_review_problem(repo, fork, passed, head, head, "widget") == {
+        "block": "the latest verdict is a block",
+        "delta-pass": "the latest pass does not bind this passed head",
+        "ambiguous-anchor": "the plan's work aliases are ambiguous",
+        "none": "",
+    }[other]
+
+
 def test_delta_checks_immutable_commit_ids(repo, ev_mod):
     ev, _ = ev_mod
     fork, head = _range(repo)
@@ -4248,6 +4300,61 @@ def test_full_trace_duty_for_gate_and_unknown_fact(ev_mod, gate, expected):
     mod, _ = ev_mod
     assert mod.full_duty(mod.Evidence(**(OK_CODE | {"gate_code": gate}))) is expected
     assert all(mod.is_gate_path(path) for path in CONTROL_INPUTS)
+
+
+@pytest.mark.parametrize("gate_code", [False, True])
+def test_missing_acceptance_criteria_advice_matches_the_evidence_duty(ev_mod, gate_code):
+    """AC-11–13: suggest an AC-trace skip only where the writer honors one."""
+    ev, _ = ev_mod
+    evidence = ev.Evidence(**(OK_CODE | {"gate_code": gate_code, "plan_acs": frozenset(), "claims": {}}))
+    advice, = (p for p in ev._decide_code(evidence) if "names no acceptance criterion" in p)
+    assert "name them in the plan" in advice
+    if gate_code:
+        assert "commit `skipped ac-trace" in advice
+    else:
+        assert "skipped ac-trace" not in advice and "matching merge certificate" in advice
+
+
+@pytest.mark.parametrize("field,path", [
+    ("runner", "backend/run-widget.sh"), ("full", "backend/full-widget.sh"),
+    ("select", "tools/select-widget.py"), ("stack-preflight", "tools/check-stack.sh"),
+    ("merge_scope", "tools/merge-stages.py"), ("frontend", "web/check-browser.sh"),
+    ("generator", "tools/generate-widget.py"), ("cd-suite", "backend/check-merge.sh"),
+    ("shell-wrapper", "backend/check-merge.sh"), ("compound-suite", "backend/check-merge.sh"),
+    ("cd-suite-product", "widget.py"),
+])
+def test_delta_path_guard_resolves_configured_commands(repo, ev_mod, field, path):
+    """AC-14–16: the delta path check follows configured runner locations."""
+    ev, _ = ev_mod
+    stack = {"paths": ["backend/"], "cwd": "backend", "runner": ["sh", "run-widget.sh", "{paths}"],
+             "full": ["sh", "full-widget.sh"], "select": ["python3", "tools/select-widget.py"]}
+    config = dict(MERGE_CONFIG, stacks={"backend": stack})
+    if field == "stack-preflight":
+        stack["preflight"] = ["sh", path]
+    elif field == "merge_scope":
+        config["merge_scope"] = ["python3", path]
+    elif field == "frontend":
+        config["frontend_lane"] = {"paths": ["web/"], "contract": ["web/contract/"],
+                                   "excluded": ["web/private/"], "screens": ["start"], "suite": f"sh {path}"}
+    elif field == "generator":
+        config["ui_fixture"] = {"generator": ["python3", path], "min_longest": 40}
+    elif field in {"cd-suite", "cd-suite-product"}:
+        config["merge_suite"] = "cd backend && sh ./check-merge.sh"
+    elif field == "shell-wrapper":
+        config["merge_suite"] = "sh -c 'sh backend/check-merge.sh'"
+    elif field == "compound-suite":
+        config["merge_suite"] = "cd backend; sh ./check-merge.sh"
+    _merge_config(repo, config)
+    _, passed = _range(repo)
+    _fix(repo, path, "# updated fixture\n")
+    _, head = _range(repo)
+    problem = ev._delta_paths_problem(repo, passed, head)
+    if field == "cd-suite-product":
+        assert problem == ""
+    elif field in {"shell-wrapper", "compound-suite"}:
+        assert problem == "cannot read the configured test runners"
+    else:
+        assert problem == f"the fix changes gate, runner or test configuration at {path}"
 
 
 @pytest.mark.parametrize("kind", ["configured-runner", "prior-bookkeeping-runner", "binary-with-text-attribute"])

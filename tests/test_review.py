@@ -2296,3 +2296,32 @@ def test_standing_plan_cap_is_pinned_and_incoming_only(render, tmp_path, case):
     assert gate.standing_block_findings(out, tip, remote_sha=base)
     assert gate.standing_block_findings(out, tip, remote_sha=base, allow_non_fast_forward=True)
     assert gate.standing_block_findings(out, tip, remote_sha="0" * len(base), allow_non_fast_forward=False)
+
+
+@pytest.mark.parametrize("prior", ["base", "tip", "none"])
+def test_plan_cap_checks_aliases_from_both_reviewed_heads(render, tmp_path, prior):
+    """AC-3/4: removing issue aliases cannot hide earlier or standing verdicts."""
+    from test_attest import _load_gate
+    from test_dispatch import _commit_cap_round, _planned_branch
+
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _planned_branch(out, 3, plan_pass=False)
+    plan = out / ".process-work/plans/2026-10-09-fetch.md"
+    initial = plan.read_text()
+    _commit_cap_round(out, 1, "fetch-plan")
+    plan.write_text(initial.replace("issue: #7", "issue: #8"))
+    _git(out, "commit", "-qam", "revise the plan before round two")
+    _commit_cap_round(out, 2, "fetch-plan")
+    if prior == "base":
+        _git(out, "checkout", "-q", "main")
+        _commit_cap_round(out, 1, "7-plan", phase="", verdict="pass")
+        _git(out, "checkout", "-q", "b")
+    elif prior == "tip":
+        _commit_cap_round(out, 3, "8-plan", phase="")
+    plan.write_text(initial.replace("issue: #7", "issue: #9"))
+    _git(out, "commit", "-qam", "revise the plan after both rounds")
+    tip = _git(out, "rev-parse", "HEAD").stdout.strip()
+    gate = _load_gate(out)
+    assert bool(gate.committed_plan_caps(out, tip)) is (prior == "none")
+    standing = gate.standing_block_findings(out, tip, allow_non_fast_forward=False)
+    assert any("work fetch-plan:" in finding for finding in standing) is (prior != "none"), standing

@@ -2247,30 +2247,61 @@ def _light_report(root: Path, files: list, texts: list[str], plan_rel: str, plan
 DELTA_MAX_LINES = 50
 
 
+def _literal_suite(command: str) -> tuple[str, list[str]] | None:
+    """Resolve a simple suite or a single literal `cd dir && command`."""
+    if any(char in command for char in "\0\n\r$`*?[]{}~\\"):
+        return None
+    shell = shlex.shlex(command, posix=True, punctuation_chars=True)
+    shell.whitespace_split = True
+    try:
+        words = list(shell)
+    except ValueError:
+        return None
+    cwd = "."
+    if words and words[0] == "cd":
+        if len(words) < 4 or words[2] != "&&" or not words[1] or words[1].startswith("-"):
+            return None
+        cwd, words = words[1], words[3:]
+    if not words or any(any(char in word for char in "();<>|&") for word in [cwd, *words]):
+        return None
+    if words[0] in {"eval", "exec", "command"}:
+        return None
+    return cwd, words
+
+
 def _runner_arguments(root: Path, head: str) -> set[str] | None:
     from testing_config import config_at
 
     config = config_at(root, head)
     if config is None:
         return None
-    shell = shlex.shlex(config["merge_suite"] or "", posix=True, punctuation_chars=True)
-    shell.whitespace_split = True
-    shell.commenters = ""
-    argv = [config["preflight"], config["preboard"]]
+    commands = [(".", config[key]) for key in ("preflight", "preboard", "merge_scope")]
+    commands.append((".", config.get("ui_fixture", {}).get("generator")))
     for stack in config["stacks"]:
-        argv.extend((stack["runner"], stack.get("preflight")))
-    try:
-        tokens = [*shell, *(token for cmd in argv if cmd for token in cmd)]
-    except ValueError:
-        return None
+        commands.extend((stack["cwd"], stack[key]) for key in ("runner", "full"))
+        # Selectors and preflights run from the project root even for a nested stack.
+        commands.extend((".", stack.get(key)) for key in ("select", "preflight"))
+    for suite in (config["merge_suite"], config.get("frontend_lane", {}).get("suite")):
+        if suite:
+            parsed = _literal_suite(suite)
+            if parsed is None:
+                return None
+            commands.append(parsed)
     paths = set()
-    for token in tokens:
-        path = Path(os.path.normpath(token))
-        if path.is_absolute():
-            if not path.is_relative_to(root):
-                continue
-            path = path.relative_to(root)
-        paths.add(path.as_posix())
+    shells = {"sh", "bash", "dash", "ash", "ksh", "zsh", "fish"}
+    for cwd, words in commands:
+        if not words:
+            continue
+        # Shell commands supplied inline do not expose their paths as argv words.
+        if any(Path(word).name in shells and any(re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*|--command", arg)
+                                                for arg in words[i + 1:])
+               for i, word in enumerate(words)):
+            return None
+        directory = root / cwd
+        for candidate in [directory, *(directory / word for word in words)]:
+            path = Path(os.path.normpath(candidate))
+            if path.is_relative_to(root):
+                paths.add(path.relative_to(root).as_posix())
     return paths
 
 
@@ -2377,11 +2408,12 @@ def delta_review_problem(root: Path, fork: str, base: str, head: str, at: str, w
     if changed is None or any(is_gate_path(path) for path in changed):
         return "the full range changes gate code or cannot be read"
 
-    keys = {work_key(i) for i in _named_work(rel, text)}
-    plans = _records_at(root, head, PLAN_KINDS + ("plan-archive",), jrel)
-    if plans is None or any(keys & {work_key(i) for i in _named_work(other, body)}
-                            for other, body in plans if other != rel):
-        return "the plan's work aliases are ambiguous"
+    keys = {work_key(i) for i in _named_work(rel, text) | _named_work(anchor_rel, anchor_text)}
+    for sha in (base, head):
+        plans = _records_at(root, sha, PLAN_KINDS + ("plan-archive",), jrel)
+        if plans is None or any(keys & {work_key(i) for i in _named_work(other, body)}
+                                for other, body in plans if other != rel):
+            return "the plan's work aliases are ambiguous"
     before = _delta_journal(root, head, keys, jrel)
     current = before if at == head else _delta_journal(root, at, keys, jrel)
     if current is None or before is None:
@@ -2478,8 +2510,9 @@ def committed_delta_review(root: Path, fork: str, record: dict, tip: str,
             and "unknown" not in {*fields["author"].split(","), fields["reviewer"]}
             for text in journal[1] for match in FAMILY_LINE.finditer(text)
             if (fields := _family_fields(match.group("body"))))
-        if tree and measured and _committed_delta_report(root, commit, work, base, head):
-            return not delta_review_problem(root, fork, base, head, parent, work, jrel)
+        if (tree and measured and _committed_delta_report(root, commit, work, base, head)
+                and not delta_review_problem(root, fork, base, head, parent, work, jrel)):
+            return True
     return False
 
 
@@ -2939,8 +2972,10 @@ def _decide_code(ev: Evidence) -> list[str]:
                    f"holds AC{n} in {', '.join(stories)}, so a bare `AC{n}` is no criterion of the "
                    f"work; if it is the work's own, declare it (`- AC-{n}: …`)")
     if not ev.plan_acs and not ev.plan_struck and not ev.plan_unqualified:
+        alternative = (f"commit {_skip('ac-trace', ev)}" if full_duty(ev) else
+                       "supply a bound light report with a matching merge certificate")
         out.append(f"{ev.plan_rel} names no acceptance criterion (`AC-<id>`) — nothing to trace a "
-                   f"test to; name them in the plan, or commit {_skip('ac-trace', ev)}")
+                   f"test to; name them in the plan, or {alternative}")
     for n in sorted(ev.plan_acs):
         bodies = ev.claims.get(n, [])
         cited = f"; if the plan only cites another issue's AC-{n}, write it `#<issue>/AC-{n}` (#287)"
