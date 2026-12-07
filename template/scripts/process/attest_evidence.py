@@ -1005,7 +1005,7 @@ def _homes(kinds: tuple[str, ...], jrel: str) -> list[str]:
     return homes
 
 
-def _records_at(root: Path, ref: str, kinds: tuple[str, ...], jrel: str
+def _records_at(root: Path, ref: str, kinds: tuple[str, ...], jrel: str, *, ignore_design: bool = False
                 ) -> list[tuple[str, str]] | None:
     """(path, text) of every record of `kinds` in the tree `ref` — the journal's shards
     include the `.md` files under `jrel`, the attested `--journal-dir` — or None when the
@@ -1049,7 +1049,7 @@ def _records_at(root: Path, ref: str, kinds: tuple[str, ...], jrel: str
 
     def record(rel: str) -> bool:
         kind = record_kind(rel)
-        if kind in ("plan", "plan-archive") and Path(rel).name.startswith(DESIGN_DOC_PREFIX):
+        if ignore_design and kind in ("plan", "plan-archive") and Path(rel).name.startswith(DESIGN_DOC_PREFIX):
             return False
         return kind in kinds or (journal(rel) and rel.endswith(".md"))
     out: list[tuple[str, str]] = []
@@ -1263,7 +1263,8 @@ def _class_tests_open(root: Path, head: str, rounds: list[int], texts: list[str]
     return tuple(out)
 
 
-def _plan(root: Path, ids: set, head: str, snapshot: Snapshot | None = None, *, work: str | None = None
+def _plan(root: Path, ids: set, head: str, snapshot: Snapshot | None = None, *, work: str | None = None,
+          ignore_design: bool = False
           ) -> tuple[str, str, str, str]:
     """(state, path, text at head, records appended since) of the work's plan —
     active or Spec Kit, else archived (a late lens attests after the plan's own archive
@@ -1273,7 +1274,7 @@ def _plan(root: Path, ids: set, head: str, snapshot: Snapshot | None = None, *, 
     plan's last line (E1, the gate's `records_only`); the worktree and the index are read
     for that refusal apart (`_plan_differs`), never for what counts. Without a snapshot
     (`dispatch`'s preview) nothing rides."""
-    records = _records_at(root, head, PLAN_KINDS + ("plan-archive",), "")
+    records = _records_at(root, head, PLAN_KINDS + ("plan-archive",), "", ignore_design=ignore_design)
     if records is None:
         return "unreadable", "", "", ""
     found = [(rel, text) for rel, text in records
@@ -2231,7 +2232,7 @@ def _light_binding(root: Path, rel: str, raw: bytes, text: str, plan_rel: str, p
     if not artifacts or verdict != ["pass"] or report_carries(raw):
         return False, ""
     if issue_key(work[0]) is not None:
-        plans = _records_at(root, head, PLAN_KINDS + ("plan-archive",), JOURNAL_DIR)
+        plans = _records_at(root, head, PLAN_KINDS + ("plan-archive",), JOURNAL_DIR, ignore_design=True)
         key = {work_key(work[0])}
         if plans is None or [path for path, body in plans if _records_name_work(path, body, key)] != [plan_rel]:
             return False, ""
@@ -2471,10 +2472,10 @@ def delta_review_problem(root: Path, fork: str, base: str, head: str, at: str, w
     if base in (head, fork) or any(_git(root, "merge-base", "--is-ancestor", a, b).returncode
                                    for a, b in ((fork, base), (base, head), (head, at))):
         return "the passed head is outside the reviewed branch range"
-    state, rel, text, _ = _plan(root, {work_key(work)}, head, work=work)
+    state, rel, text, _ = _plan(root, {work_key(work)}, head, work=work, ignore_design=True)
     if state != "ok" or plan_tier(text) != 2:
         return "the reviewed head needs one Tier 2 plan for this work"
-    anchor_state, anchor_rel, anchor_text, _ = _plan(root, {work_key(work)}, base, work=work)
+    anchor_state, anchor_rel, anchor_text, _ = _plan(root, {work_key(work)}, base, work=work, ignore_design=True)
     if anchor_state != "ok" or anchor_rel != rel or plan_tier(anchor_text) != 2:
         return "the passed head needs the same Tier 2 plan"
     changed = _changed(root, fork, head)
@@ -2483,7 +2484,7 @@ def delta_review_problem(root: Path, fork: str, base: str, head: str, at: str, w
 
     keys = {work_key(i) for i in _named_work(rel, text) | _named_work(anchor_rel, anchor_text)}
     for sha in (base, head):
-        plans = _records_at(root, sha, PLAN_KINDS + ("plan-archive",), jrel)
+        plans = _records_at(root, sha, PLAN_KINDS + ("plan-archive",), jrel, ignore_design=True)
         if plans is None or any(keys & {work_key(i) for i in _named_work(other, body)}
                                 for other, body in plans if other != rel):
             return "the plan's work aliases are ambiguous"
@@ -2534,7 +2535,7 @@ def delta_review_problem(root: Path, fork: str, base: str, head: str, at: str, w
 
 def _committed_delta_report(root: Path, commit: str, work: str, base: str, head: str) -> bool:
     """Require the visible report on the commit that records the delta verdict."""
-    state, rel, text, _ = _plan(root, {work_key(work)}, head, work=work)
+    state, rel, text, _ = _plan(root, {work_key(work)}, head, work=work, ignore_design=True)
     if state != "ok":
         return False
     listed = _git(root, "ls-tree", "-r", "-z", commit, "--", REVIEW_REPORTS + "/")

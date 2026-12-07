@@ -2148,7 +2148,7 @@ def _has_cap_rounds(records: list[dict]) -> bool:
 def _cap_plans_at(root: Path, ref: str) -> list[tuple[str, str, set]]:
     from attest_evidence import _records_at
 
-    texts = _records_at(root, ref, PLAN_KINDS + ("plan-archive",), JOURNAL_DIR)
+    texts = _records_at(root, ref, PLAN_KINDS + ("plan-archive",), JOURNAL_DIR, ignore_design=True)
     if texts is None or any("\ufffd" in text for _, text in texts):
         raise GitReadError(f"cannot read the plan inventory at {ref[:12]}")
     return [(rel, text, {work_key(i) for i in _named_work(rel, text)}) for rel, text in texts]
