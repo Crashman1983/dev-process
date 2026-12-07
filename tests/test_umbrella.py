@@ -87,6 +87,7 @@ def tower(repo, tmp_path, *args):
     PART_A.replace(A_PLAN, "2026-08-03-42"), PART_A.replace("#41", "#0042").replace("41-alpha", "42-alpha"),
     PART_A.replace(A_PLAN, "2026-08-03-beta"), "umbrella-drop: nonexistent — because",
     "umbrella-grant: branch=42-beta path=app/ — because", "umbrella-part a",
+    "umbrella-grnat: to=a path=app/ — because",
 ])
 def test_ac2_unreadable_authority_refuses_feature_push(repo, line):
     _, _, git = repo
@@ -95,6 +96,16 @@ def test_ac2_unreadable_authority_refuses_feature_push(repo, line):
     git("commit", "--allow-empty", "-qm", "outside")
     r = _push(git, "origin", "outside")
     assert "umbrella" in r.stderr and "unjudgeable" in r.stderr, r.stderr
+
+
+def test_ac2_policy_accepts_prose_starting_with_umbrella_terms(repo):
+    _, _, git = repo
+    register(repo, POLICY_TEXT + "\n- umbrella-closed flags an archive candidate.\n"
+             "umbrella-part-specific notes go here.\n"
+             "umbrella-only lead changes land through finish.\n", following="outside")
+    git("commit", "--allow-empty", "-qm", "outside")
+    push = _push(git, "origin", "outside")
+    assert push.returncode == 0, push.stderr
 
 
 @pytest.mark.parametrize("entry", ["root-link", "file-link", "file-tree", "bad-utf8"])
@@ -264,6 +275,27 @@ def test_ac4_dropped_part_releases_paths_plans_and_claims(repo, tmp_path):
     assert finish.returncode == 0, finish.stdout + finish.stderr
 
 
+@pytest.mark.parametrize("reused_plan", [A, ARCHIVED_A])
+def test_ac4_dropped_part_ignores_reused_plan_on_integration(repo, tmp_path, reused_plan):
+    root, _, git = repo
+    register(repo, POLICY_TEXT + "umbrella-drop: a — superseded\n", following="42-beta")
+    git("checkout", "-q", "main")
+    write(root, reused_plan, PLAN.replace("issue: #41", "issue: #99"))
+    commit(git, "reuse released plan (#99)")
+    git("push", "-q", "--no-verify", "origin", "main")
+    git("checkout", "-q", "42-beta")
+    git("rebase", "-q", "main")
+    write(root, B, PLAN.replace("issue: #41", "issue: #42"))
+    write(root, "frontend/ui.ts", "export const value = 2;\n")
+    commit(git, "implement beta (#42)")
+
+    push = _push(git, "origin", "42-beta")
+    assert push.returncode == 0, push.stderr
+    finish = cli(repo, tmp_path, "finish")
+    assert finish.returncode == 0, finish.stdout + finish.stderr
+    assert [part["state"] for part in tower(repo, tmp_path)["umbrellas"][0]["parts"]] == ["dropped", "open"]
+
+
 def test_ac5_hook_uses_origin_even_if_mirror_head_lags(repo):
     root, _, git = repo
     initial = git("rev-parse", "origin/main").stdout.strip()
@@ -321,6 +353,30 @@ def test_ac5_unrelated_tip_refuses_and_contained_tip_carries_no_range(repo):
     git("reset", "--hard", initial)
     contained = _push(git, "origin", "outside")
     assert contained.returncode == 0, contained.stderr
+
+
+def test_ac5_criss_cross_fork_blocks_push_and_finish(repo, tmp_path):
+    root, origin, git = repo
+    register(repo, following="outside")
+    base = git("rev-parse", "origin/main").stdout.strip()
+    tree = f"{base}^{{tree}}"
+    left = git("commit-tree", tree, "-p", base, "-m", "left").stdout.strip()
+    right = git("commit-tree", tree, "-p", base, "-m", "right").stdout.strip()
+    target = git("commit-tree", tree, "-p", left, "-p", right, "-m", "merge on main").stdout.strip()
+    tip = git("commit-tree", tree, "-p", right, "-p", left, "-m", "merge on outside").stdout.strip()
+    git("push", "-q", "--no-verify", "origin", f"{target}:refs/heads/main")
+    git("reset", "--hard", tip)
+
+    push = subprocess.run(
+        [sys.executable, "scripts/process/pre_push.py", "origin", str(origin)], cwd=root,
+        input=f"refs/heads/outside {tip} refs/heads/outside {'0' * len(tip)}\n",
+        capture_output=True, text=True, env=_env(tmp_path),
+    )
+    assert push.returncode == 2 and "umbrella unjudgeable" in push.stderr, push.stderr
+    assert "the fork point is ambiguous" in push.stderr, push.stderr
+    finish = cli(repo, tmp_path, "finish")
+    assert finish.returncode == 1 and "umbrella:" in finish.stdout, finish.stdout + finish.stderr
+    assert "the fork point is ambiguous" in finish.stdout, finish.stdout
 
 
 @pytest.mark.parametrize("kind", ["bound-edit", "delete", "identity", "existing-plan", "collision"])
@@ -797,6 +853,26 @@ def test_ac9_archive_rechecks_without_rebase_and_leaves_sibling_open(repo, tmp_p
     write(root, "app/code.py", "x = 7\n")
     commit(git, "follow-up (#41)")
     assert _push(git, "origin", "unbound").returncode == 0  # released path and issue
+
+
+def test_ac9_archived_part_cannot_archive_a_different_plan_on_retry(repo, tmp_path):
+    root, _, git = repo
+    other_plan = f"{P}/2026-07-04-other.md"
+    git("checkout", "-q", "main")
+    write(root, other_plan, PLAN)
+    commit(git, "existing plan for issue 41")
+    register(repo, following="41-alpha")
+    write(root, ARCHIVED_A, PLAN)
+    write(root, "app/code.py", "x = 3\n")
+    commit(git, "complete alpha (#41)")
+    head = git("rev-parse", "HEAD").stdout
+
+    finish = cli(repo, tmp_path, "finish", "--apply")
+    assert finish.returncode == 1, finish.stdout + finish.stderr
+    assert "umbrella: archive batch" in finish.stdout, finish.stdout + finish.stderr
+    assert git("rev-parse", "HEAD").stdout == head
+    assert (root / other_plan).read_text() == (root / ARCHIVED_A).read_text() == PLAN
+    assert not git("status", "--porcelain").stdout
 
 
 @pytest.mark.parametrize("failure", ["move", "commit"])

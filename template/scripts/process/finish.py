@@ -396,8 +396,10 @@ def check(root: Path, *, snapshot: umbrella.Snapshot | None = None,
                 blockers.append(no_clearing_review(f"{PLANS_ACTIVE}/{p.name}", tier, ids)
                                 + " — run /review before /finish")
 
-    if judgment and judgment.archive_name and to_archive != [judgment.archive_name]:
-        blockers.append(f"umbrella: {judgment.archive_name} needs normal clearance and must be in the archive batch")
+    if judgment and judgment.bound:
+        expected = [judgment.archive_name] if judgment.archive_name else []
+        if to_archive != expected:
+            blockers.append(f"umbrella: archive batch {to_archive} must match {expected} after normal clearance")
 
     # --- speckit-path plans: same presence question, different home — the
     # spec dir's plan never enters the archive, its completion signal is the

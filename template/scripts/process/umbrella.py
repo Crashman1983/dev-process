@@ -14,7 +14,12 @@ DIRECTORY = ".process-work/umbrellas"
 ARCHIVE = f"{DIRECTORY}/archive"
 STEM = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9-]+")
 PART_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
-MACHINE = re.compile(r"^[ \t]*(?:[-*+]\s+|[0-9]+[.)]\s+)?(umbrella-[\w-]+)\b(.*)$")
+# A colon marks declarations (including unknown ones). Only the three known
+# keywords also signal a malformed declaration when the colon is missing.
+MACHINE = re.compile(
+    r"^[ \t]*(?:[-*+]\s+|[0-9]+[.)]\s+)?"
+    r"(umbrella-(?:[\w-]+(?=[ \t]*:)|(?:part|grant|drop)(?![\w-])))(.*)$"
+)
 REGULAR = {"100644", "100755"}
 STAYS_ACTIVE = re.compile(review._LEAD + r"plan-stays-active[*_]*\s*:", re.IGNORECASE | re.MULTILINE)
 
@@ -365,7 +370,13 @@ def authority(root: Path, snapshot: Snapshot, *, errors: dict | None = None) -> 
         policies = read_policies(root, snapshot.target_entries)
     except PolicyError as exc:
         raise review.GitReadError(str(exc)) from exc
-    parts = all_parts(policies)
+    parts = []
+    for policy in policies.values():
+        for part in policy.parts.values():
+            if part.id in policy.drops:
+                part.state = "dropped"
+            else:
+                parts.append(part)
     try:
         entries = _plan_entries(root, snapshot.target, parts)
     except review.GitReadError as exc:
@@ -383,8 +394,6 @@ def authority(root: Path, snapshot: Snapshot, *, errors: dict | None = None) -> 
             if archive in entries:
                 plan_text(root, entries[archive], archive, part)
                 part.state = "landed"
-            elif part.id in policies[part.umbrella].drops:
-                part.state = "dropped"
         except (PolicyError, review.GitReadError) as exc:
             if errors is None:
                 raise review.GitReadError(str(exc)) from exc
@@ -456,6 +465,7 @@ class CheckedRange(NamedTuple):
     paths: set[str]
     claims: set[int]
     archive_name: str | None = None
+    bound: bool = False
 
 
 def check_range(root: Path, snapshot: Snapshot, branch: str, fork: str, *, landing: bool = False) -> CheckedRange:
@@ -482,7 +492,8 @@ def check_range(root: Path, snapshot: Snapshot, branch: str, fork: str, *, landi
         path, text = plan
         if review.OPEN_TASK.search(text) or STAYS_ACTIVE.search(text):
             raise PolicyError(f"{path} must be complete and ready to archive")
-        return CheckedRange(paths, claims, Path(path).name if path == bound.plans[0] else None)
+        archive_name = Path(path).name if path == bound.plans[0] else None
+        return CheckedRange(paths, claims, archive_name, bound=True)
     grants = [glob for policy in policies.values() for glob in policy.branch_grants.get(branch, [])]
     for path in sorted(paths):
         reservable = not _under(path, ".process-work") and not _matches(grants, path)
