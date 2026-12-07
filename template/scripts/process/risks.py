@@ -24,7 +24,7 @@ from check_review import (  # noqa: E402
     plan_stem,
     record_kind,
 )
-from markdown_read import ambiguity_problem, heading, visible_lines  # noqa: E402
+from markdown_read import Line, ambiguity_problem, heading, visible, visible_lines  # noqa: E402
 from process_git import git_environment  # noqa: E402
 
 DOD_DEVIATION = re.compile(_LEAD + r"DoD-deviation[*_]*\s*:(.*)$", re.IGNORECASE | re.MULTILINE)
@@ -90,14 +90,22 @@ def display(text: str) -> str:
     )
 
 
+def literal_git_environment(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Use literal pathspecs even when the caller configured another Git pathspec mode."""
+    env = git_environment(env)
+    for name in ("GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"):
+        env.pop(name, None)
+    env["GIT_LITERAL_PATHSPECS"] = "1"
+    return env
+
+
 class GitRead:
     """Local-only reads with one deadline shared by each consumer view."""
 
     def __init__(self, root: Path):
         self.root = root
         self.deadline = time.monotonic() + 20
-        self.env = git_environment()
-        self.env["GIT_LITERAL_PATHSPECS"] = "1"
+        self.env = literal_git_environment()
 
     def run(self, *args: str, data: bytes | None = None) -> bytes:
         command = args[0]
@@ -245,24 +253,24 @@ def _risk(key: str, suffix: str, source: str, text: str, *, reason: str | None =
           at: str = "") -> Risk:
     metadata = text if reason is None else reason
     paths = _paths(metadata)
-    if at and at != "-":
-        paths |= {_path(at).replace("%20", " ")}
+    if at != "-" and (location := _path(at).replace("%20", " ")):
+        paths |= {location}
     return Risk(f"{key}:{suffix}", source, _normalize(text),
                 frozenset(tag.lower() for tag in _TAG.findall(metadata)), paths)
 
 
-def _residual_items(lines: list[tuple[int, str]]):
+def _residual_items(lines: list[Line]):
     level = None
     item: list[str] = []
     indent = 0
     blank = False
     previous = 0
-    for number, line in lines:
+    for number, line, continued in lines:
         gap = number > previous + 1
         previous = number
         expanded = line.expandtabs(4)
         leading = len(expanded) - len(expanded.lstrip())
-        title = heading(line)
+        title = None if continued else heading(line)
         if title and (not item or leading < indent):
             if item:
                 yield " ".join(item)
@@ -349,12 +357,12 @@ def _payload(marker: re.Match) -> str:
 
 
 def _parse(snapshot: Snapshot, source: str, text: str) -> None:
-    lines = visible_lines(text)
+    lines = visible(text)
     snapshot.closes.extend(Close(source, _payload(close).partition("—")[0].strip())
-                           for _, line in lines if (close := _CLOSE.match(line)))
+                           for line in lines if (close := _CLOSE.match(line.text)))
     if source.startswith(REVIEW_REPORTS + "/"):
         key = Path(source).stem
-        for _, line in lines:
+        for _, line, _ in lines:
             if (match := _FINDING.match(line)) and (risk := _finding(match, source, key)):
                 snapshot.risks.append(risk)
         return
@@ -363,7 +371,7 @@ def _parse(snapshot: Snapshot, source: str, text: str) -> None:
     for item in _residual_items(lines):
         label = _LABEL.match(item)
         snapshot.risks.append(_risk(key, label["label"] if label else "h" + _hash(item), source, item))
-    for _, line in lines:
+    for _, line, _ in lines:
         if refute := REFUTE_LINE.match(line):
             for entry in _RESIDUAL.finditer(refute["text"]):
                 suffix = f"r{refute['round']}-{_normalize(entry[1])}"
@@ -435,7 +443,7 @@ def _matches(risk: Risk, files: set[str]) -> bool:
     return any(path == candidate or (path.endswith("/") and candidate.startswith(path))
                or ("/" not in path and path == candidate.rsplit("/", 1)[-1])
                or ("/" not in candidate and candidate == path.rsplit("/", 1)[-1])
-               for path in risk.paths for candidate in files)
+               for path in risk.paths for candidate in files if path and candidate)
 
 
 def open_count(snapshot: Snapshot) -> int | None:
@@ -448,7 +456,7 @@ def list_result(snapshot: Snapshot, files: list[str] | None = None) -> dict:
                 "error": snapshot.error, "open": None, "risks": None, "unmatched_closes": []}
     risks, unmatched = _register(snapshot)
     if files:
-        paths = {file.removeprefix("./") for file in files}
+        paths = {path for file in files if (path := file.removeprefix("./"))}
         risks = [risk for risk in risks if _matches(risk, paths)]
     return {"status": "complete", "ref": snapshot.ref, "error": None, "open": len(risks),
             "risks": [{"id": display(r.id), "source": display(r.source), "text": display(r.text),
@@ -543,9 +551,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"Register at {result['ref']} — {result['open']} open")
             for row in result["risks"]:
-                tags = " ".join(f"[{tag}]" for tag in row["tags"])
+                tags = "".join(f" [{tag}]" for tag in row["tags"])
                 paths = ", ".join(row["paths"])
-                print(f"- {row['id']} {tags} ({row['source']}): {row['text']}"
+                print(f"- {row['id']}{tags} ({row['source']}): {row['text']}"
                       + (f" — files: {paths}" if paths else ""))
             for line in result["unmatched_closes"]:
                 print(f"- unmatched close: {line}")

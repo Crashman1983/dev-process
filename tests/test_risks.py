@@ -6,10 +6,10 @@ import os
 import shutil
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
+from conftest import _BASE_DEFAULTS
 from test_speckit import _probe_repo
 
 ARCHIVE = ".process-work/plans/archive"
@@ -153,6 +153,55 @@ Closes-risk: base:R1
     write(repo, f"{REVIEWS}/report.md", "<!-- FINDING action=accept -->\n")
     commit(repo)
     assert [r["id"] for r in listing(repo)["risks"]] == ["base:R1"]
+
+
+def test_comment_continuation_does_not_open_a_residual_heading(repo):
+    write(repo, BASE, """# Plan
+Prose with an inline comment <!--
+--> ## Residuals
+- R1 Outside the residual section
+
+## Residuals
+- R2 Inside the residual section
+""")
+    commit(repo)
+    data = listing(repo)
+    assert data["status"] == "complete"
+    assert [r["id"] for r in data["risks"]] == ["base:R2"]
+
+
+@pytest.mark.parametrize("candidate", ["./", ""])
+def test_empty_file_filter_cannot_match_a_directory(repo, candidate):
+    write(repo, BASE, RISK.replace("src/data.py", "pkg/"))
+    commit(repo)
+    assert listing(repo, "--files", candidate)["risks"] == []
+    assert listing(repo, "--files", candidate, "./pkg/child.py")["open"] == 1
+
+
+@pytest.mark.parametrize("location", ["./", "./:10"])
+def test_finding_without_a_normalized_path_has_no_file_match(repo, location):
+    write(repo, f"{REVIEWS}/report.md", f"FINDING sev=minor action=accept at={location} Inspect\n")
+    commit(repo)
+    data = listing(repo)
+    assert data["open"] == 1 and data["risks"][0]["paths"] == []
+    assert listing(repo, "--files", "pkg/")["risks"] == []
+
+
+@pytest.mark.parametrize("var", ["GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"])
+def test_register_ignores_inherited_git_pathspec_modes(repo, var):
+    write(repo, BASE, RISK)
+    commit(repo)
+    data = listing(repo, env={**os.environ, var: "1"})
+    assert data["status"] == "complete"
+    assert [r["id"] for r in data["risks"]] == ["base:R1"]
+
+
+def test_human_list_spaces_risk_ids_and_tags(repo):
+    write(repo, BASE, RISK + "- R2 Legacy risk\n")
+    commit(repo)
+    lines = cli(repo, "list").stdout.splitlines()
+    assert f"- base:R1 [data] ({BASE}): R1 [data] Check `src/data.py` — files: src/data.py" in lines
+    assert f"- base:R2 ({BASE}): R2 Legacy risk" in lines
 
 
 def test_untagged_entries_are_unclassified(repo):
@@ -310,11 +359,12 @@ def test_spec_prune_preserves_risk_ids_and_closures(render, tmp_path):
     assert listing(out)["unmatched_closes"] == []
 
 
-def test_no_gate_imports_the_register():
-    scripts = Path(__file__).resolve().parents[1] / "template/scripts/process"
-    for path in scripts.glob("*"):
-        if not any(path.name.startswith(prefix) or f"}}{prefix}" in path.name
-                   for prefix in ("check_", "attest", "gate_", "pre_push", "pre_commit", "finish")):
+def test_no_gate_imports_the_register(render_ro):
+    out = render_ro({"project_name": "gate checks", "modules": dict.fromkeys(_BASE_DEFAULTS["modules"], True)})
+    scripts = out / "scripts/process"
+    assert (scripts / "check_feature_registry.py").is_file()
+    for path in scripts.glob("*.py"):
+        if not path.name.startswith(("check_", "attest", "gate_", "pre_push", "pre_commit", "finish")):
             continue
         tree = ast.parse(path.read_text())
         for node in ast.walk(tree):

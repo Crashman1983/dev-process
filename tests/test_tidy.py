@@ -1002,6 +1002,45 @@ def test_tidy_keeps_local_risk_sources_and_closers(risk_checkout):
     assert view["unmatched_closes"] == []
 
 
+def test_dry_run_groups_risk_keeps_by_record_kind(risk_checkout):
+    from test_risks import RISK, commit, write
+
+    out, _old, _older, archive, report = risk_checkout
+    write(out, archive, RISK)
+    write(out, report, "# Review\nwork: #1\nFINDING sev=minor action=accept Review risk\n")
+    commit(out)
+    result = _run(out)
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+
+    def section(heading):
+        start = next(i for i, line in enumerate(lines) if line.startswith(heading))
+        end = next(i for i in range(start + 1, len(lines)) if lines[i].startswith("- "))
+        return lines[start:end]
+
+    assert f"    kept {archive} — risk source or closing record" in section("- archived plans older")
+    assert f"    kept {report} — risk source or closing record" in section("- review reports of closed work")
+
+
+@pytest.mark.parametrize("var", ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS",
+                                "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"])
+def test_tidy_keeps_literal_cleanup_paths_with_inherited_git_modes(risk_checkout, monkeypatch, var):
+    from test_risks import ARCHIVE, RISK, commit, write
+
+    out, old, _older, empty, report = risk_checkout
+    protected = f"{ARCHIVE}/{old}-riskB.md"
+    literal = f"{ARCHIVE}/{old}-risk[B].md"
+    write(out, protected, RISK)
+    write(out, literal, "# Risk-free plan\n")
+    commit(out)
+    monkeypatch.setenv(var, "1")
+    result = _run(out, "--apply")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (out / protected).read_text() == RISK
+    for removed in (literal, empty, report):
+        assert not (out / removed).exists(), result.stdout
+
+
 @pytest.mark.parametrize("fault", ["missing", "decode"])
 def test_tidy_keeps_all_records_when_the_register_is_unreadable(risk_checkout, fault):
     from test_risks import ARCHIVE, RISK, commit, write

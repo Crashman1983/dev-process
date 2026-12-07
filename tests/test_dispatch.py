@@ -4464,7 +4464,7 @@ def test_start_prompt_unchanged_without_matching_risks(risk_start, monkeypatch):
         assert "Open risks" not in start(phase)
 
 
-@pytest.mark.parametrize("fault", ["diff", "plan", "register"])
+@pytest.mark.parametrize("fault", ["diff", "plan", "register", "unexpected"])
 def test_register_failure_is_visible_and_harmless_at_start(risk_start, monkeypatch, fault):
     import risks
     out, _dispatch_mod, start, plan, _risks = risk_start
@@ -4472,6 +4472,8 @@ def test_register_failure_is_visible_and_harmless_at_start(risk_start, monkeypat
     original = risks.GitRead.run
 
     def fail(reader, *args, **kwargs):
+        if fault == "unexpected":
+            raise RuntimeError("internal register failure")
         if (fault == "diff" and args[0] == "diff"
                 or fault == "plan" and args[0] == "ls-tree" and plan in args
                 or fault == "register" and args[0] == "ls-tree" and plan not in args):
@@ -4481,3 +4483,4 @@ def test_register_failure_is_visible_and_harmless_at_start(risk_start, monkeypat
     monkeypatch.setattr(risks.GitRead, "run", fail)
     prompt = start()
     assert "Open risks unknown" in prompt and "risks.py list" in prompt
+    assert "internal register failure" not in prompt

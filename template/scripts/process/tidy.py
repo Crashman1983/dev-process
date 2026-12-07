@@ -76,16 +76,21 @@ SIZE_CAP = 200_000  # directory entries counted per worktree before the size rea
 DEFAULT_KEEP = ("main", "master", "HEAD", "release/*", "gh-pages")
 
 
-def _git_env() -> dict[str, str]:
+def _git_env(*, literal: bool = False) -> dict[str, str]:
     """Sanitized environment for `git -C <root>` calls: strips hook-exported repo vars
     (`GIT_DIR`, `GIT_INDEX_FILE`, `GIT_WORK_TREE`, …) so `-C <root>` always targets `root`."""
-    return git_environment({k: v for k, v in os.environ.items() if k not in LOCAL_ENV_VARS})
+    env = {k: v for k, v in os.environ.items() if k not in LOCAL_ENV_VARS}
+    if literal:
+        from risks import literal_git_environment  # noqa: PLC0415
+
+        return literal_git_environment(env)
+    return git_environment(env)
 
 
-def _git(root: Path, *args: str, timeout: int = 120) -> str | None:
+def _git(root: Path, *args: str, timeout: int = 120, literal: bool = False) -> str | None:
     try:
         r = subprocess.run(["git", "-C", str(root), *args], capture_output=True,
-                           text=True, timeout=timeout, env=_git_env())
+                           text=True, timeout=timeout, env=_git_env(literal=literal))
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.stdout if r.returncode == 0 else None
@@ -395,8 +400,7 @@ def unremovable(root: Path, rels: list[str], *, literal: bool = False) -> dict[s
     destroy what git cannot give back."""
     out: dict[str, str] = {}
     for rel in rels:
-        pathspec = f":(literal){rel}" if literal else rel
-        if _git(root, "ls-files", "--error-unmatch", "--", pathspec) is None:
+        if _git(root, "ls-files", "--error-unmatch", "--", rel, literal=literal) is None:
             out[rel] = "not tracked by git"
             continue
         committed = (_git(root, "rev-parse", "--verify", "--quiet", f"HEAD:{rel}") or "").strip()
@@ -827,6 +831,9 @@ def report(root: Path, days: int = 30, keep: tuple[str, ...] = DEFAULT_KEEP, *,
     a = items["old_archive"]
     lines.append(f"- archived plans older than {days} days: {len(a)}"
                  + (" — `tidy.py --apply` removes them (git history keeps them)" if a else ""))
+    for rel, why in risk_kept.items():
+        if rel.startswith(PLANS_ARCHIVE + "/"):
+            lines.append(f"    kept {rel} — {why}")
     j = items["journal"]
     lines.append(f"- journal shards older than {days} days: {j}"
                  + (" — `tidy.py --apply` folds them (REVIEW/SIZE/COST/GRADE lines kept)" if j else ""))
@@ -843,7 +850,8 @@ def report(root: Path, days: int = 30, keep: tuple[str, ...] = DEFAULT_KEEP, *,
     for rel, why in items["reviews_skipped"].items():
         lines.append(f"    kept: {rel} — {why}; YOUR call (commit or discard the change first)")
     for rel, why in risk_kept.items():
-        lines.append(f"    kept {rel} — {why}")
+        if not rel.startswith(PLANS_ARCHIVE + "/"):
+            lines.append(f"    kept {rel} — {why}")
     ob = items["old_bundles"]
     if ob:
         lines.append(f"- old generated review bundles (*.bundle.md > {days} days): {len(ob)}"
@@ -961,11 +969,13 @@ def apply(root: Path, items: dict, days: int, *, purge_caches: bool = False) -> 
             print(f"tidy: kept {rel} — {refused.get(rel, 'not in scanned HEAD')}")
             rc = 1
             continue
-        print(f"tidy: $ git rm -q -- {shlex.quote(rel)}")
+        print(f"tidy: $ git --literal-pathspecs rm -q -- {shlex.quote(rel)}")
         # A literal pathspec selects just this candidate. Unforced git rm also
         # checks staged changes after the working-byte preflight.
-        r = subprocess.run(["git", "-C", str(root), "rm", "-q", "--", f":(literal){rel}"],
-                           capture_output=True, text=True)
+        from risks import literal_git_environment  # noqa: PLC0415
+
+        r = subprocess.run(["git", "-C", str(root), "rm", "-q", "--", rel],
+                           capture_output=True, text=True, env=literal_git_environment())
         if r.returncode != 0:
             print(f"tidy: kept {rel} — git rm refused: {r.stderr.strip()}")
             rc = 1

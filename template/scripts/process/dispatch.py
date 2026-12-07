@@ -3758,9 +3758,13 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if grown:
         prompt += "\n\n" + grown
     if phase == "execute":
-        from risks import brief_note  # noqa: PLC0415
+        try:
+            from risks import brief_note  # noqa: PLC0415
 
-        if note := brief_note(root, branch_tip):
+            note = brief_note(root, branch_tip)
+        except Exception:
+            note = "Open risks unknown — risk register unavailable. See `risks.py list`."
+        if note:
             prompt += "\n\n" + note
     # every cell of the Claude policy, whatever its command's first word
     # (`npx claude …`, `env X=1 claude …`) — except a `codex`/`agy` cell or the
