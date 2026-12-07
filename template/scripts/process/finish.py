@@ -158,7 +158,7 @@ def _umbrella_current(landing: UmbrellaLanding) -> bool:
                 and _git("status", "--porcelain") == ""
                 and _git("rev-parse", "HEAD") == snapshot.tip
                 and umbrella.commit_at(ROOT, snapshot.target_ref) == snapshot.target
-                and umbrella.default_branch(ROOT) == snapshot.default)
+                and umbrella.default_branch(ROOT, origin=True) == snapshot.default)
     except GitReadError:
         return False
 

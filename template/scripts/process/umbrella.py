@@ -63,7 +63,7 @@ class Snapshot:
     default: str
     target_ref: str
     target: str | None
-    tip: str
+    tip: str | None
     target_entries: dict[str, Entry]
     tip_entries: dict[str, Entry]
 
@@ -110,12 +110,23 @@ def _ref_exists(root: Path, ref: str) -> bool:
     raise review.GitReadError(f"cannot read umbrella ref {ref}")
 
 
-def default_branch(root: Path) -> str:
-    return "main" if commit_at(root, "refs/heads/main") else "master"
+def default_branch(root: Path, *, origin: bool = False) -> str:
+    default = "main" if commit_at(root, "refs/heads/main") else "master"
+    return _origin_default(root, default) if origin else default
 
 
-def _entries(root: Path, tree: str, *paths: str) -> dict[str, Entry]:
-    out = _read(root, "ls-tree", "--full-tree", "-z", tree, *(("--", *paths) if paths else ()))
+def _origin_default(root: Path, default: str) -> str:
+    # A clone on a feature branch need not have a local main. Only fall
+    # back to its exact origin ref when the legacy target is absent.
+    if (default == "master" and not _ref_exists(root, "refs/remotes/origin/master")
+            and _ref_exists(root, "refs/remotes/origin/main")):
+        return "main"
+    return default
+
+
+def _entries(root: Path, tree: str, *paths: str, include_trees: bool = False) -> dict[str, Entry]:
+    options = ("-t",) if include_trees else ()
+    out = _read(root, "ls-tree", "--full-tree", "-z", *options, tree, *(("--", *paths) if paths else ()))
     entries = {}
     for raw in out.split(b"\0")[:-1]:
         meta, name = raw.split(b"\t", 1)
@@ -123,26 +134,32 @@ def _entries(root: Path, tree: str, *paths: str) -> dict[str, Entry]:
     return entries
 
 
+def _directories(root: Path, sha: str, *paths: str) -> dict[str, Entry]:
+    # A parent and child pathspec can make ls-tree descend and list siblings.
+    # Include the parent tree and only validate the explicitly requested paths.
+    entries = _entries(root, sha, *paths, include_trees=True)
+    for path in paths:
+        if (entry := entries.get(path)) and entry.kind != "tree":
+            raise review.GitReadError(f"{path} at {sha[:12]} is not a tree")
+    return entries
+
+
 def _direct_markdown(root: Path, sha: str | None) -> dict[str, Entry]:
     if not sha:
         return {}
-    # ls-tree preserves the entry at the requested path, including a symlink.
-    ancestors = _entries(root, sha, DIRECTORY, ".process-work")
-    process = ancestors.get(".process-work")
-    if process and process.kind != "tree":
-        raise review.GitReadError(f".process-work at {sha[:12]} is not a tree")
+    ancestors = _directories(root, sha, DIRECTORY, ".process-work")
     directory = ancestors.get(DIRECTORY)
     if directory is None:
         return {}
-    if directory.kind != "tree":
-        raise review.GitReadError(f"{DIRECTORY} at {sha[:12]} is not a tree")
     return {f"{DIRECTORY}/{name}": entry for name, entry in _entries(root, directory.oid).items()
             if name.endswith(".md")}
 
 
-def probe(root: Path, tip: str = "HEAD") -> Snapshot:
-    default = default_branch(root)
+def probe(root: Path, tip: str | None = "HEAD") -> Snapshot:
+    """Pin the integration target and, for landing checks, the candidate tip."""
+    legacy_default = default_branch(root)
     local_only = not _read(root, "remote").strip()
+    default = legacy_default if local_only else _origin_default(root, legacy_default)
     target_ref = f"refs/heads/{default}" if local_only else f"refs/remotes/origin/{default}"
     target = commit_at(root, target_ref)
     tip = commit_at(root, tip) if tip == "HEAD" else tip
@@ -160,6 +177,9 @@ def probe(root: Path, tip: str = "HEAD") -> Snapshot:
             _regular(entry, path)
         review._blob_texts(root, [entry.oid for entry in (*target_entries.values(), *tip_entries.values())],
                            strict=True)
+    elif default != legacy_default:
+        # The origin/main fallback is only for umbrella routing.
+        return Snapshot(legacy_default, f"refs/remotes/origin/{legacy_default}", None, tip, {}, {})
     return Snapshot(default, target_ref, target, tip, target_entries, tip_entries)
 
 
@@ -193,7 +213,13 @@ def _reason(text: str) -> tuple[str, str]:
     return fields, reason.strip()
 
 
+def _fence_problem(text: str, patterns: tuple[re.Pattern[str], ...] | None = None) -> str | None:
+    return review.unclosed_fence_problem(text, patterns) or review.fence_drift_problem(text)
+
+
 def _parse(root: Path, stem: str, text: str, forbidden: set[str]) -> Policy:
+    if problem := _fence_problem(text, (MACHINE,)):
+        raise PolicyError(f"{stem}.md: {problem}")
     policy = Policy()
     grants = {}
     for number, line in review.fenced_lines(text)[0]:
@@ -312,6 +338,9 @@ def _plan_entries(root: Path, sha: str, parts: list[Part]) -> dict[str, Entry]:
 def plan_text(root: Path, entry: Entry, path: str, part: Part) -> str:
     _regular(entry, path)
     raw = review._blob_texts(root, [entry.oid], strict=True)[entry.oid]
+    declarations = (*review.BLOCKING_LINES, *review.CLEARING_LINES, review.OPEN_TASK, STAYS_ACTIVE)
+    if problem := _fence_problem(raw, declarations):
+        raise PolicyError(f"{path}: {problem}")
     text = review._unfenced(raw)
     literal = f"issue: #{part.issue}"
     for source in (raw, text):
@@ -456,8 +485,9 @@ def check_range(root: Path, snapshot: Snapshot, branch: str, fork: str, *, landi
         return CheckedRange(paths, claims, Path(path).name if path == bound.plans[0] else None)
     grants = [glob for policy in policies.values() for glob in policy.branch_grants.get(branch, [])]
     for path in sorted(paths):
+        reservable = not _under(path, ".process-work") and not _matches(grants, path)
         owner = next((p for p in open_parts if any(_under(path, plan) or _under(plan, path) for plan in p.plans)
-                      or (_matches(p.owns, path) and not _matches(grants, path))), None)
+                      or (reservable and _matches(p.owns, path))), None)
         if owner:
             raise PolicyError(f"{path!r} is reserved for {owner.umbrella}/{owner.id}")
     if reserved := claims & {p.issue for p in open_parts}:
@@ -468,7 +498,8 @@ def check_range(root: Path, snapshot: Snapshot, branch: str, fork: str, *, landi
 def _check_part(root: Path, snapshot: Snapshot, part: Part, open_parts: list[Part],
                 paths: set[str], claims: set[int]) -> tuple[str, str] | None:
     for path in sorted(paths):
-        if _under(path, review.PLANS_ACTIVE) and path.endswith(".md") and path not in part.plans:
+        if (_under(path, review.PLANS_ACTIVE) and path not in part.plans
+                and any(segment.endswith(".md") for segment in path.split("/"))):
             raise PolicyError(f"{path!r} is outside the part plan binding")
         if (_under(path, review.SPECS_DIR) and Path(path).name in ("plan.md", "tasks.md")):
             raise PolicyError(f"{path!r} is outside the part plan binding")
@@ -497,13 +528,17 @@ class Rounds(NamedTuple):
 
 
 def round_state(root: Path, tip: str, part: Part) -> Rounds:
+    _directories(root, tip, ".process-work", review.JOURNAL_DIR)
     shards = review._journal_blobs(root, tip, strict=True)
     texts = review._blob_texts(root, [oid for _, oid in shards], strict=True)
     phases: dict[str, list[dict]] = {"plan": [], "code": []}
     work_keys = part.work_keys
     for path, oid in shards:
+        text = texts[oid]
+        if problem := _fence_problem(text):
+            raise review.GitReadError(f"{path}: {problem}")
         try:
-            records, errors = review.parse_review_lines(texts[oid])
+            records, errors = review.parse_review_lines(text)
         except ValueError as exc:
             raise review.GitReadError(f"{path}: invalid review fields") from exc
         if errors:

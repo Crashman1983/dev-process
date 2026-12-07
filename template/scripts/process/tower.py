@@ -1826,7 +1826,7 @@ def _umbrella_sections(root: Path) -> tuple[list[dict], list[dict]]:
     try:
         if not process_git.repo_probe(root):
             return [], []
-        snapshot = _umbrella.probe(root)
+        snapshot = _umbrella.probe(root, tip=None)
         policies = _umbrella.authority(root, snapshot, errors=state_errors)
     except (_review.GitReadError, _umbrella.PolicyError) as exc:
         return [], [unreadable("umbrella policy", str(exc))]

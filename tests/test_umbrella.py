@@ -115,7 +115,7 @@ def test_ac2_wrong_policy_entry(repo, tmp_path, entry):
     assert any(f["kind"] == "umbrella-unreadable" for f in tower(repo, tmp_path)["findings"])
 
 
-def test_ac2_wrong_candidate_mode_is_refused_by_each_entry_point(repo, tmp_path):
+def test_ac2_ac5_wrong_candidate_mode_only_blocks_push_and_finish(repo, tmp_path):
     root, _, git = repo
     register(repo)
     (root / POLICY).unlink()
@@ -123,9 +123,25 @@ def test_ac2_wrong_candidate_mode_is_refused_by_each_entry_point(repo, tmp_path)
     commit(git)
     push = _push(git, "origin", "work")
     assert "must be a regular Markdown file" in push.stderr and "unjudgeable" not in push.stderr
-    assert any(f["kind"] == "umbrella-unreadable" for f in tower(repo, tmp_path)["findings"])
+    finish = cli(repo, tmp_path, "finish")
+    assert finish.returncode == 1 and "must be a regular Markdown file" in finish.stdout
+    result = tower(repo, tmp_path)
+    assert result["umbrellas"][0]["parts"][0]["branch"] == "41-alpha"
+    assert not any(f["kind"] == "umbrella-unreadable" for f in result["findings"])
     r = start(repo, tmp_path, "41", "--dry-run")
-    assert r.returncode == 3 and "must be a regular Markdown file" in r.stderr
+    assert r.returncode == 0 and "on 41-alpha " in r.stdout, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("fence", ["```text\n", "```text\n```quoted\n"])
+def test_ac2_ac6_lead_refuses_ambiguous_policy_fences(repo, tmp_path, fence):
+    root, _, git = repo
+    git("checkout", "-qb", "lead", "main")
+    write(root, POLICY, f"{PART_A}\n{fence}{PART_B}\n")
+    commit(git)
+    push = _push(git, "origin", "lead")
+    assert push.returncode != 0 and "fence" in push.stderr, push.stderr
+    finish = cli(repo, tmp_path, "finish")
+    assert finish.returncode == 1 and "umbrella" in finish.stdout and "fence" in finish.stdout, finish.stdout
 
 
 @pytest.mark.parametrize("kind", ["sibling", "unowned", "delete", "rename", "non-utf8", "directory-name"])
@@ -213,6 +229,41 @@ def test_ac4_branch_grant_releases_its_path_and_keeps_plan_reservation(repo):
     assert "reserved" in r.stderr
 
 
+def test_ac4_ac6_catchall_reserves_product_paths_without_preventing_lead_edit(repo, tmp_path):
+    root, _, git = repo
+    policy = POLICY_TEXT.replace("owns=app/", "owns=**")
+    register(repo, policy, following="outside")
+    write(root, f"{P}/2026-07-04-other.md", PLAN.replace("#41", "#99"))
+    write(root, f"{J}/2026-07-04.md", "Independent bookkeeping\n")
+    commit(git)
+    push = _push(git, "origin", "outside")
+    assert push.returncode == 0, push.stderr
+    write(root, "unrelated.txt", "product path")
+    commit(git)
+    push = _push(git, "origin", "outside")
+    assert push.returncode != 0 and "unrelated.txt" in push.stderr and "reserved" in push.stderr, push.stderr
+
+    git("checkout", "-qb", "lead", "main")
+    write(root, POLICY, policy.replace("rounds=2", "rounds=3"))
+    commit(git)
+    push = _push(git, "origin", "lead")
+    assert push.returncode == 0, push.stderr
+    finish = cli(repo, tmp_path, "finish", "--apply")
+    assert finish.returncode == 0, finish.stdout + finish.stderr
+
+
+def test_ac4_dropped_part_releases_paths_plans_and_claims(repo, tmp_path):
+    root, _, git = repo
+    register(repo, POLICY_TEXT + "umbrella-drop: a — superseded\n", following="outside")
+    write(root, A, PLAN)
+    write(root, "app/code.py", "x = 4\n")
+    commit(git, "take over dropped work (#41)")
+    push = _push(git, "origin", "outside")
+    assert push.returncode == 0, push.stderr
+    finish = cli(repo, tmp_path, "finish")
+    assert finish.returncode == 0, finish.stdout + finish.stderr
+
+
 def test_ac5_hook_uses_origin_even_if_mirror_head_lags(repo):
     root, _, git = repo
     initial = git("rev-parse", "origin/main").stdout.strip()
@@ -224,6 +275,30 @@ def test_ac5_hook_uses_origin_even_if_mirror_head_lags(repo):
     commit(git)
     r = _push(git, "origin", "renamed")
     assert "umbrella" in r.stderr and "reserved" in r.stderr, r.stderr
+
+
+def test_ac5_origin_main_policy_without_local_main(repo, tmp_path):
+    root, origin, git = repo
+    initial = git("rev-parse", "origin/main").stdout.strip()
+    register(repo, following="outside")
+    git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    git("branch", "-D", "main")
+    git("reset", "--hard", initial)
+    write(root, "app/code.py", "x = 4\n")
+    commit(git)
+    push = _push(git, "origin", "outside")
+    assert push.returncode != 0 and "umbrella" in push.stderr and "reserved" in push.stderr, push.stderr
+    r = start(repo, tmp_path, "41", "--dry-run")
+    assert r.returncode == 0 and "on 41-alpha " in r.stdout, r.stdout + r.stderr
+    assert tower(repo, tmp_path)["umbrellas"][0]["parts"][0]["branch"] == "41-alpha"
+    git("checkout", "-qb", "lead", "origin/main")
+    write(root, POLICY, POLICY_TEXT.replace("rounds=2", "rounds=3"))
+    commit(git)
+    head = git("rev-parse", "HEAD").stdout.strip()
+    finish = cli(repo, tmp_path, "finish", "--apply")
+    assert finish.returncode == 0, finish.stdout + finish.stderr
+    assert _remote(origin, "refs/heads/main") == head
+    assert git("show-ref", "--verify", "refs/heads/main", check=False).returncode != 0
 
 
 def test_ac5_missing_target_refuses_adoption(repo):
@@ -324,8 +399,23 @@ def test_ac7_push_plan_binding_and_claims(repo, kind):
     assert ("unjudgeable" in r.stderr) == (kind == "marker"), r.stderr
 
 
+@pytest.mark.parametrize("sibling", [B, B.replace(f"{P}/", f"{P}/archive/")])
+def test_ac7_bound_part_cannot_create_a_tree_at_sibling_plan(repo, tmp_path, sibling):
+    root, _, git = repo
+    register(repo, following="41-alpha")
+    write(root, A, PLAN)
+    write(root, f"{sibling}/payload", "edit")
+    commit(git)
+    finish = cli(repo, tmp_path, "finish")
+    assert finish.returncode == 1 and "outside the part plan binding" in finish.stdout, finish.stdout
+    push = _push(git, "origin", "41-alpha")
+    assert push.returncode != 0 and "outside the part plan binding" in push.stderr, push.stderr
+
+
 @pytest.mark.parametrize("body", [None, PLAN.replace("[x]", "[ ]"), PLAN + "\nplan-stays-active: follow-up\n",
-                                 PLAN + "\n- ISSUE: 42\n", PLAN + "\n```\nissue: #42\n```\n"])
+                                 PLAN + "\n- ISSUE: 42\n", PLAN + "\n```\nissue: #42\n```\n",
+                                 PLAN + "\n```text\n- [ ] unfinished work\n",
+                                 PLAN + "\n```text\nplan-stays-active: follow-up\n"])
 def test_ac7_finish_requires_one_complete_literal_plan(repo, tmp_path, body):
     root, _, git = repo
     register(repo, following="41-alpha")
@@ -392,18 +482,64 @@ def test_ac8_existing_branch_lookup_must_also_match(repo, tmp_path):
     assert r.returncode == 3 and "bound to branch 41-alpha" in r.stderr, r.stdout + r.stderr
 
 
-@pytest.mark.parametrize("mode", ["cap", "shard-link", "nested-link", "root-link", "malformed"])
+@pytest.mark.parametrize("state", ["dropped", "landed"])
+def test_ac8_closed_part_refuses_dispatch(repo, tmp_path, state):
+    root, _, git = repo
+    if state == "landed":
+        git("checkout", "-q", "main")
+        write(root, ARCHIVED_A, PLAN)
+        commit(git)
+    register(repo, POLICY_TEXT + ("umbrella-drop: a — superseded\n" if state == "dropped" else ""))
+    r = start(repo, tmp_path, "41", "--dry-run")
+    assert r.returncode == 3 and f"{STEM}/a is {state}" in r.stderr, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("flag,value", [("--umbrella", STEM), ("--part", "a")])
+def test_ac8_dispatch_requires_both_assertion_flags(repo, tmp_path, flag, value):
+    register(repo)
+    r = start(repo, tmp_path, "41", flag, value, "--dry-run")
+    assert r.returncode == 3 and "must be supplied together" in r.stderr, r.stdout + r.stderr
+
+
+def test_ac8_code_review_prompt_omits_umbrella_instructions(repo, tmp_path):
+    root, _, git = repo
+    register(repo, following="41-alpha")
+    write(root, "app/code.py", "x = 3\n")
+    commit(git)
+    git("push", "-q", "--no-verify", "origin", "41-alpha")
+    git("checkout", "-q", "main")
+    marker = tmp_path / "prompt"
+    scratch = shlex.quote(str(marker.with_suffix(".writing")))
+    _fake_command(root, f'printf "%s" "$3" > {scratch}\nmv {scratch} {shlex.quote(str(marker))}\n')
+    r = start(repo, tmp_path, phase="review")
+    assert r.returncode == 0 and "review for #41 on 41-alpha" in r.stdout, r.stdout + r.stderr
+    deadline = time.monotonic() + 10
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    prompt = marker.read_text()
+    assert "/review" in prompt and STEM not in prompt and "Owned paths" not in prompt
+
+
+@pytest.mark.parametrize("mode", ["cap", "shard-link", "nested-link", "root-link", "process-link",
+                                   "journal-file", "unclosed-fence", "fence-drift", "malformed"])
 def test_ac8_local_cap_uses_committed_synchronized_head(repo, tmp_path, mode):
     root, _, git = repo
     register(repo, following="41-alpha")
     git("push", "-q", "--no-verify", "origin", "41-alpha")
     if mode.endswith("link"):
-        rel = {"shard-link": f"{J}/shard.md", "nested-link": f"{J}/nested", "root-link": J}[mode]
+        rel = {"shard-link": f"{J}/shard.md", "nested-link": f"{J}/nested",
+               "root-link": J, "process-link": ".process-work"}[mode]
         p = root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        if mode == "root-link":
-            git("rm", "-r", J)
+        if mode in ("root-link", "process-link"):
+            git("rm", "-r", rel)
         p.symlink_to("elsewhere")
+    elif mode == "journal-file":
+        git("rm", "-r", J)
+        write(root, J, "file in place of the journal directory")
+    elif mode in ("unclosed-fence", "fence-drift"):
+        fence = "```text\n" if mode == "unclosed-fence" else "```text\n```quoted\n"
+        write(root, f"{J}/2026-07-04.md", fence + review("41", 1) + review("alpha", 2))
     elif mode == "cap":
         write(root, J + "/2026-07-04.md", review("owner/repo#41", 1) + review("#41", 1)
               + review("alpha", 8) + review("41-plan", 9))
@@ -416,6 +552,31 @@ def test_ac8_local_cap_uses_committed_synchronized_head(repo, tmp_path, mode):
     r = start(repo, tmp_path, phase="execute")
     assert r.returncode == 3 and "umbrella" in r.stderr, r.stdout + r.stderr
     assert not marker.exists()
+    if mode != "cap":
+        result = tower(repo, tmp_path, "--section", "umbrellas", "--section", "findings")
+        part = result["umbrellas"][0]["parts"][0]
+        assert part["review_state"] == "unknown" and part["blocking_rounds"] is None
+        assert any(f["kind"] == "umbrella-unreadable" for f in result["findings"])
+
+
+@pytest.mark.parametrize("problem", ["cap", "bad-journal"])
+def test_ac8_new_part_dry_run_checks_pinned_start_tree(repo, tmp_path, problem):
+    root, _, git = repo
+    git("checkout", "-q", "main")
+    if problem == "cap":
+        write(root, f"{J}/2026-07-04.md", review("41", 1) + review("alpha", 2))
+        expected = "2/2 blocking"
+    else:
+        (root / J / "shard.md").symlink_to("elsewhere")
+        expected = "shard must be a plain file"
+    commit(git)
+    register(repo)
+    marker = tmp_path / "launched"
+    _fake_command(root, f"touch {shlex.quote(str(marker))}\n")
+    for args in [("--dry-run",), ()]:
+        r = start(repo, tmp_path, "41", *args)
+        assert r.returncode == 3 and expected in r.stderr, r.stdout + r.stderr
+        assert not marker.exists()
 
 
 def test_ac10_tower_reports_observed_rounds_and_states(repo, tmp_path):
@@ -454,10 +615,17 @@ def test_ac11_ownership_before_routing_and_test_only_skip(repo, skip):
         assert r.returncode != 0 and "umbrella" in r.stderr, r.stderr
 
 
-@pytest.mark.parametrize("kind", ["part", "lead", "inert"])
+@pytest.mark.parametrize("kind", ["part", "part-unconfigured", "lead", "inert"])
 def test_ac14_finish_previews_supported_commands(repo, tmp_path, kind):
     root, _, git = repo
-    if kind == "part":
+    if kind.startswith("part"):
+        if kind == "part-unconfigured":
+            git("checkout", "-q", "main")
+            config = root / "docs/process/testing.local.json"
+            testing = json.loads(config.read_text())
+            del testing["merge_suite"]
+            config.write_text(json.dumps(testing))
+            commit(git, "leave the merge suite unconfigured")
         register(repo, following="41-alpha")
         write(root, A, PLAN)
         write(root, "app/code.py", "x = 3\n")
@@ -469,7 +637,8 @@ def test_ac14_finish_previews_supported_commands(repo, tmp_path, kind):
         return
     commit(git)
     r = cli(repo, tmp_path, "finish")
-    assert r.returncode == 0 and f"finish.py --apply{' --tests' if kind == 'part' else ''}`" in r.stdout, r.stdout
+    suite = {"part": " --tests", "part-unconfigured": " --tests CMD", "lead": ""}[kind]
+    assert r.returncode == 0 and f"finish.py --apply{suite}`" in r.stdout, r.stdout
     assert "merge: PR" not in r.stdout and "git mv" not in r.stdout
 
 
@@ -770,3 +939,26 @@ def test_ac1_archive_only_history_uses_the_ordinary_routes(repo, tmp_path):
     assert "umbrellas" not in result and not any(f["kind"].startswith("umbrella-") for f in result["findings"])
     push = _push(git, "origin", "feature")
     assert push.returncode == 0 and "umbrella" not in push.stderr
+
+
+def test_ac1_inert_forkless_feature_push_keeps_ordinary_route(repo):
+    root, _, git = repo
+    # Isolate the pre-push frame from the gate suite's own no-fork checks.
+    write(root, "scripts/process/gate_runner.py", "raise SystemExit(0)\n")
+    commit(git)
+    unrelated = git("commit-tree", "HEAD^{tree}", "-m", "unrelated history").stdout.strip()
+    git("reset", "--hard", unrelated)
+    ordinary = _push(git, "origin", "feature")
+    assert ordinary.returncode != 0 and "cannot select tests: no fork point" in ordinary.stderr, ordinary.stderr
+    r = _push(git, "origin", "feature", env={"PROCESS_SKIP": "tests", "PROCESS_SKIP_REASON": "owner: host down"})
+    assert r.returncode == 0 and "tests skipped" in r.stderr and "umbrella" not in r.stderr, r.stderr
+
+
+def test_ac1_unborn_head_keeps_dispatch_and_tower_inert(render, tmp_path):
+    root = render(tmp_path / "unborn", {"project_name": "d"})
+    subprocess.run(["git", "init", "-qb", "main"], cwd=root, check=True)
+    repo = root, None, None
+    result = tower(repo, tmp_path, "--section", "umbrellas", "--section", "findings")
+    assert "umbrellas" not in result and not any(f["kind"].startswith("umbrella-") for f in result["findings"])
+    r = start(repo, tmp_path, "41", "--dry-run")
+    assert r.returncode == 0 and "on issue-41 " in r.stdout, r.stdout + r.stderr

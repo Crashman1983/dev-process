@@ -9,7 +9,8 @@ optional.
 On a dedicated lead branch, create
 `.process-work/umbrellas/<YYYY-MM-DD>-<slug>.md`. Describe the contract and
 landing order in prose. Put each machine declaration on its own line outside
-code fences. A list marker is optional.
+code fences and close each fence before continuing the declarations. A list
+marker is optional.
 
 ```text
 umbrella-part: api issue=#41 branch=41-api plan=2026-07-04-api owns=server/api/,contracts/api.json rounds=3
@@ -34,10 +35,13 @@ start in `.process-work`. An explicit grant with a reason lets a part edit a
 path outside its ownership or a path shared by open owners. A `branch=` grant
 names an exact branch outside the part bindings and releases only the named
 path reservation. Open parts also reserve their own plan paths and issue
-claims.
+claims. Ownership and grant globs apply to product paths. Process bookkeeping
+keeps its existing checks and the explicit umbrella and plan restrictions.
 
 The committed policy is read from `refs/remotes/origin/main` when the local
-`main` branch exists, otherwise from `refs/remotes/origin/master`.
+`main` branch exists, otherwise from `refs/remotes/origin/master`. For an
+umbrella checkout without either the local `main` or the origin `master`
+tracking ref, the exact `refs/remotes/origin/main` ref can supply the target.
 Preview and land the initial file with finish.
 
 ```sh
@@ -72,6 +76,8 @@ reservations.
 
 An optional `rounds=` cap takes a value from 1 to 20. Local dispatch counts
 distinct blocking code rounds on the committed worktree tip after sync.
+A dry run for a new part checks the committed integration target that would
+start its branch.
 Remote starts require a part without this cap. To resume a capped part, first
 land a lead edit that raises the cap above the count or removes it. A drop
 closes the part instead. Review clearance still follows the normal gates,

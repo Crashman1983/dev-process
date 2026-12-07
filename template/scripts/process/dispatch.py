@@ -3454,7 +3454,7 @@ def _umbrella_binding(root: Path, issue: int, branch: str | None, umbrella: str 
         if umbrella is not None:
             raise _umbrella.PolicyError("an umbrella assertion requires a Git repository")
         return None, None
-    snapshot = _umbrella.probe(root)
+    snapshot = _umbrella.probe(root, tip=None)
     parts = _umbrella.all_parts(_umbrella.authority(root, snapshot))
     part = next((p for p in parts if p.issue == issue), None)
     if umbrella is not None and (part is None or (umbrella, part_id) != (part.umbrella, part.id)):
@@ -3471,12 +3471,15 @@ def _umbrella_binding(root: Path, issue: int, branch: str | None, umbrella: str 
     return snapshot, part
 
 
-def _umbrella_cap(root: Path, part: _umbrella.Part, tip: str) -> None:
-    if part.rounds is not None and tip:
-        rounds = _umbrella.round_state(root, tip, part).blocking
-        if rounds >= part.rounds:
-            raise _umbrella.PolicyError(f"{part.umbrella}/{part.id} reached its local cap "
-                                        f"({rounds}/{part.rounds} blocking code rounds)")
+def _umbrella_cap(root: Path, part: _umbrella.Part, tip: str | None) -> None:
+    if part.rounds is None:
+        return
+    if not tip:
+        raise _review.GitReadError(f"cannot read the starting commit of {part.branch}")
+    rounds = _umbrella.round_state(root, tip, part).blocking
+    if rounds >= part.rounds:
+        raise _umbrella.PolicyError(f"{part.umbrella}/{part.id} reached its local cap "
+                                    f"({rounds}/{part.rounds} blocking code rounds)")
 
 
 def _umbrella_refusal(exc: Exception) -> int:
@@ -3692,10 +3695,12 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                                       and _umbrella.commit_at(root, f"refs/remotes/origin/{branch}")):
                 raise _umbrella.PolicyError(f"cannot determine the current tip of {branch}")
             if dry_run:
-                tip = reviewed_tip(root, branch, fetch=False)
-                if (local or remote_tip) and (not tip or tip not in (local, remote_tip)):
-                    raise _umbrella.PolicyError(f"cannot read the current tip of {branch}")
-                _umbrella_cap(root, binding, tip if (local or remote_tip) else "")
+                tip = umbrella_snapshot.target
+                if local or remote_tip:
+                    tip = reviewed_tip(root, branch, fetch=False)
+                    if not tip or tip not in (local, remote_tip):
+                        raise _umbrella.PolicyError(f"cannot read the current tip of {branch}")
+                _umbrella_cap(root, binding, tip)
         except (_umbrella.PolicyError, _review.GitReadError) as exc:
             return _umbrella_refusal(exc)
     codex = harness == "codex"
