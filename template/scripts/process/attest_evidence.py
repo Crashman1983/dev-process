@@ -60,6 +60,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 from check_review import (  # noqa: E402  (sibling import; the guard above keeps it clean)
     DATE_PREFIX,
+    DESIGN_DOC_PREFIX,
     OWNER_DECISION,
     PLACEHOLDER,
     PLAN_KINDS,
@@ -1047,7 +1048,10 @@ def _records_at(root: Path, ref: str, kinds: tuple[str, ...], jrel: str
         return "journal" in kinds and bool(jrel) and rel.startswith(jrel + "/")
 
     def record(rel: str) -> bool:
-        return record_kind(rel) in kinds or (journal(rel) and rel.endswith(".md"))
+        kind = record_kind(rel)
+        if kind in ("plan", "plan-archive") and Path(rel).name.startswith(DESIGN_DOC_PREFIX):
+            return False
+        return kind in kinds or (journal(rel) and rel.endswith(".md"))
     out: list[tuple[str, str]] = []
     for rel, (mode, oid) in _entries(r.stdout).items():
         if mode in _LINK_MODES:
@@ -1604,10 +1608,11 @@ _ARTIFACT = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*artifact[*_]*\s*:\s*(.*)$", re.IG
 # files whose change moves what a test runs, beside the declared tests (fnmatch on the
 # repository path, `*` spans folders): runners' configs of any language, CI, and any path
 # with a test-tree segment — helpers, data and fixtures (code review round 1, refute 1)
-RUNNER_FILES = ("pyproject.toml", "pytest.ini", ".pytest.ini", "setup.cfg", "setup.py", "tox.ini", "noxfile.py",
+RUNNER_FILES = ("pyproject.toml", "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml",
+                "setup.cfg", "setup.py", "tox.ini", "noxfile.py",
                 "sitecustomize.py", "usercustomize.py",
                 "conftest.py", "Makefile", "makefile", "GNUmakefile", "justfile", "Justfile",
-                "package.json", "jest.config.*", "vitest.config.*", "vitest.workspace.*", ".mocharc*",
+                "package.json", "jest.config.*", "vite.config.*", "vitest.config.*", "vitest.workspace.*", ".mocharc*",
                 "karma.conf.*", "playwright.config.*", "cypress.config.*", "babel.config.*",
                 ".babelrc*", "tsconfig*.json")
 RUNNER_PATHS = ("docs/process/testing.json", "docs/process/testing.local.json", ".github/*", ".gitlab-ci.yml", ".circleci/*", "Jenkinsfile", "azure-pipelines.yml",
@@ -2269,6 +2274,32 @@ def _literal_suite(command: str) -> tuple[str, list[str]] | None:
     return cwd, words
 
 
+def _python_runner_modules(args: list[str]) -> list[Path] | None:
+    """Python's interpreter options end at the script, module or inline command."""
+    options = iter(args)
+    for arg in options:
+        if arg in {"-", "--"} or not arg.startswith("-"):
+            break
+        if arg == "--check-hash-based-pycs":
+            next(options, None)
+            continue
+        option = re.fullmatch(r"-[bBdEiIOPqRsSuvx]*([cmWX])(.*)", arg)
+        if not option:
+            continue
+        flag, value = option.groups()
+        if flag == "c":
+            return None
+        value = value or next(options, "")
+        if flag == "m":
+            names = value.split(".")
+            if not all(name.isidentifier() for name in names):
+                return None
+            prefixes = [Path(*names[:end]) for end in range(1, len(names) + 1)]
+            return [prefixes[-1] / "__main__.py", *(p / "__init__.py" for p in prefixes),
+                    *(p.with_suffix(".py") for p in prefixes)]
+    return []
+
+
 def _runner_arguments(root: Path, head: str) -> set[str] | None:
     from testing_config import config_at
 
@@ -2288,17 +2319,31 @@ def _runner_arguments(root: Path, head: str) -> set[str] | None:
                 return None
             commands.append(parsed)
     paths = set()
-    shells = {"sh", "bash", "dash", "ash", "ksh", "zsh", "fish"}
+    inline_flags = dict.fromkeys(("sh", "bash", "dash", "ash", "ksh", "zsh", "fish"),
+                                 r"-[a-zA-Z]*c[a-zA-Z]*|--command(?:=.*)?")
+    inline_flags.update(dict.fromkeys(("node", "nodejs"), r"-[ep].*|--(?:eval|print)(?:=.*)?"))
+    inline_flags.update(ruby=r"-[a-zA-Z]*e.*|--eval(?:=.*)?", perl=r"-[a-zA-Z]*[eE].*|--eval(?:=.*)?")
     for cwd, words in commands:
         if not words:
             continue
-        # Shell commands supplied inline do not expose their paths as argv words.
-        if any(Path(word).name in shells and any(re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*|--command", arg)
-                                                for arg in words[i + 1:])
-               for i, word in enumerate(words)):
-            return None
+        # Inline commands do not expose their paths as argv words. Look through
+        # launcher prefixes such as `uv run` before interpreting Python flags.
+        modules = []
+        for i, word in enumerate(words):
+            executable = Path(word).name
+            flags = inline_flags.get(executable)
+            if flags and any(re.fullmatch(flags, arg) for arg in words[i + 1:]):
+                return None
+            if re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?", executable):
+                resolved = _python_runner_modules(words[i + 1:])
+                if resolved is None:
+                    return None
+                modules.extend(resolved)
+        arguments = [*words, *(value for word in words if (value := word.partition("=")[2]))]
         directory = root / cwd
-        for candidate in [directory, *(directory / word for word in words)]:
+        candidates = [directory, *(directory / word for word in arguments)]
+        candidates.extend(parent / module for parent in (directory, directory / "src") for module in modules)
+        for candidate in candidates:
             path = Path(os.path.normpath(candidate))
             if path.is_relative_to(root):
                 paths.add(path.relative_to(root).as_posix())
@@ -2390,6 +2435,34 @@ def _delta_journal(root: Path, at: str, keys: set, jrel: str) -> tuple[list[dict
     return records, texts
 
 
+def _delta_owner_exception(texts: list[str], keys: set, round_: int) -> bool:
+    return any(work_key(match.group("work")) in keys and int(match.group("round")) == round_
+               for text in texts for match in REVIEW_EXCEPTION_LINE.finditer(text))
+
+
+def _delta_pass_origins(root: Path, fork: str, at: str, keys: set, jrel: str, round_: int,
+                        pending: set) -> dict[tuple, tuple[str, bool]] | None:
+    """Map the candidate identities to their first journal occurrence, in history order."""
+    homes = _homes(("journal",), jrel)
+    history = _git(root, "--literal-pathspecs", "rev-list", "--first-parent", "--reverse", "--full-history",
+                   f"{fork}..{at}", "--", *homes)
+    if history.returncode:
+        return None
+    origins = {}
+    for commit in history.stdout.split():
+        snapshot = _delta_journal(root, commit, keys, jrel)
+        if snapshot is None:
+            return None
+        introduced = pending & {_record_identity(line) for line in snapshot[0]}
+        if introduced:
+            origin = (commit, _delta_owner_exception(snapshot[1], keys, round_))
+            origins.update(dict.fromkeys(introduced, origin))
+            pending -= introduced
+            if not pending:
+                return origins
+    return None
+
+
 def delta_review_problem(root: Path, fork: str, base: str, head: str, at: str, work: str,
                          jrel: str = JOURNAL_DIR) -> str:
     """Check P..H against a real latest pass before approving a sliced Tier 2 round."""
@@ -2426,26 +2499,37 @@ def delta_review_problem(root: Path, fork: str, base: str, head: str, at: str, w
     rank = max(map(_verdict_rank, records))
     if rank[1]:
         return "the latest verdict is a block"
-    latest = {_record_identity(r) for r in records if _verdict_rank(r) == rank}
+    latest = {_record_identity(r): r for r in records if _verdict_rank(r) == rank}
     recorded_at_head = {_record_identity(r) for r in before[0]}
-    if any(work_key(m.group("work")) in keys and int(m.group("round")) == rank[0]
-           for text in (*texts, *before[1]) for m in REVIEW_EXCEPTION_LINE.finditer(text)):
+    if _delta_owner_exception(texts + before[1], keys, rank[0]):
         return "the latest pass has an owner exception"
-    commits = _first_parent(root, fork, at)
-    for commit, line, _ in _pass_commits(root, commits, keys, jrel=jrel, all_passes=True):
-        identity = _record_identity(line)
-        if identity not in latest:
-            continue
-        if (identity not in recorded_at_head or identity not in records_at_tip
-                or line.get("head") != base or int(line["tier"]) != 2
-                or _git(root, "merge-base", "--is-ancestor", base, commit).returncode
-                or _git(root, "merge-base", "--is-ancestor", commit, head).returncode
-                or independence_problems(int(line["tier"]), "pass", line["independence"].split(","))):
-            return "the latest pass does not bind this passed head"
-        if line.get("base") != fork:
-            return "the preceding pass does not cover the branch from its fork"
-        return _delta_paths_problem(root, base, head, attestation=commit)
-    return "no committed pass anchors the fix"
+    origins = _delta_pass_origins(root, fork, at, keys, jrel, rank[0], set(latest))
+    if not origins:
+        return "no committed pass anchors the fix"
+
+    def binds_passed_head(line: dict) -> bool:
+        return (line.get("head") == base and line["tier"] == "2"
+                and not independence_problems(2, "pass", line["independence"].split(",")))
+
+    # Equal review rounds use their original commit order. At a single commit
+    # all tied entries must agree, regardless of the ordering within shards.
+    newest, excepted = next(reversed(origins.values()))
+    if excepted:
+        return "the latest pass has an owner exception"
+    winning = {identity for identity, (commit, _) in origins.items() if commit == newest}
+    if not (winning <= recorded_at_head & records_at_tip
+            and all(binds_passed_head(latest[identity]) for identity in winning)):
+        return "the latest pass does not bind this passed head"
+    if any(latest[identity].get("base") != fork for identity in winning):
+        return "the preceding pass does not cover the branch from its fork"
+    # A second lens for the same range cannot move its bookkeeping baseline.
+    attestation = next(commit for identity, (commit, excepted) in origins.items()
+                       if not excepted and latest[identity].get("base") == fork
+                       and binds_passed_head(latest[identity]))
+    if any(_git(root, "merge-base", "--is-ancestor", a, b).returncode
+           for a, b in ((base, attestation), (newest, head))):
+        return "the latest pass does not bind this passed head"
+    return _delta_paths_problem(root, base, head, attestation=attestation)
 
 
 def _committed_delta_report(root: Path, commit: str, work: str, base: str, head: str) -> bool:
@@ -2506,6 +2590,7 @@ def committed_delta_review(root: Path, fork: str, record: dict, tip: str,
                     "base": base, "head": head, "tree": tree, "relation": "cross"}
         measured = any(
             fields and all(fields.get(k) == v for k, v in expected.items())
+            and fields["reviewer"] and all(fields["author"].split(","))
             and fields["reviewer"] not in fields["author"].split(",")
             and "unknown" not in {*fields["author"].split(","), fields["reviewer"]}
             for text in journal[1] for match in FAMILY_LINE.finditer(text)

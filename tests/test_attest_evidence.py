@@ -4119,20 +4119,22 @@ def _gate_result(repo):
                           cwd=repo, capture_output=True, text=True)
 
 
-def _commit_delta_proof(repo, ev, base, head, *, tier="2", family="cross", report="visible"):
+def _commit_delta_proof(repo, ev, base, head, *, tier="2", family="cross", report="visible",
+                        author="own", reviewer="gpt"):
     """Feed the gate a committed candidate independently of writer validation."""
     path = repo / _bound_report(repo, base=base, head=head, hidden=report == "hidden")
     if report == "missing":
         path.unlink()
     verdict = REV.format(b=base, h=head).replace("tier=2", f"tier={tier}")
     measured = FAM.format(t=tier, b=base, h=head, tree=ev.evidence_tree_at(repo, head), rel=family)
-    if family == "same":
-        measured = measured.replace("author=own", "author=gpt")
+    measured = measured.replace("author=own reviewer=gpt",
+                                f"author={reviewer if family == 'same' else author} reviewer={reviewer}")
     _append(repo, ".process-work/journal/delta-fixture.md", verdict,
             *([measured] if family is not None else []), commit="review: candidate delta proof")
 
 
-@pytest.mark.parametrize("case", ["too-large", "no-family", "same-family", "no-report", "hidden-report", "tier3"])
+@pytest.mark.parametrize("case", ["too-large", "no-family", "same-family", "empty-author",
+                                  "empty-author-item", "empty-reviewer", "no-report", "hidden-report", "tier3"])
 def test_review_gate_refuses_unqualified_tier2_delta_records(repo, ev_mod, case):
     """L-C1 and AC-14–16: slicing a REVIEW record keeps the fork guard in force."""
     ev, _ = ev_mod
@@ -4142,7 +4144,9 @@ def test_review_gate_refuses_unqualified_tier2_delta_records(repo, ev_mod, case)
     head = _range(repo)[1]
     _commit_delta_proof(repo, ev, passed, head, tier="3" if case == "tier3" else "2",
                         report={"no-report": "missing", "hidden-report": "hidden"}.get(case, "visible"),
-                        family={"no-family": None, "same-family": "same"}.get(case, "cross"))
+                        family={"no-family": None, "same-family": "same"}.get(case, "cross"),
+                        author={"empty-author": "", "empty-author-item": "own,"}.get(case, "own"),
+                        reviewer="" if case == "empty-reviewer" else "gpt")
     gate = _gate_result(repo)
     assert gate.returncode == 1 and "is not the fork point" in gate.stdout, gate.stdout + gate.stderr
 
@@ -4224,6 +4228,13 @@ def test_delta_filters_a_spent_report_from_before_its_passed_head(repo):
     assert result.returncode == 0 and "earlier pass's report" in result.stderr, result.stdout + result.stderr
 
 
+def _move_latest_journal_shard(repo):
+    paths = _git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()
+    shard, = (p for p in paths if p.startswith(".process-work/journal/"))
+    _git(repo, "mv", shard, str(Path(shard).with_name("compacted.md")))
+    _git(repo, "commit", "-qm", "move journal records to the compacted shard")
+
+
 def test_review_gate_accepts_a_delta_after_journal_shard_move(repo):
     """AC-14–16: find the original attestation when its records moved to another shard."""
     _merge_config(repo, MERGE_CONFIG)
@@ -4238,12 +4249,85 @@ def test_review_gate_accepts_a_delta_after_journal_shard_move(repo):
     assert result.returncode == 0, result.stdout + result.stderr
     gate = _gate_result(repo)
     assert gate.returncode == 0, gate.stdout + gate.stderr
-    paths = _git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()
-    shard, = (p for p in paths if p.startswith(".process-work/journal/"))
-    _git(repo, "mv", shard, str(Path(shard).with_name("compacted.md")))
-    _git(repo, "commit", "-qm", "move journal records to the compacted shard")
+    _move_latest_journal_shard(repo)
     gate = _gate_result(repo)
     assert gate.returncode == 0, gate.stdout + gate.stderr
+
+
+def test_delta_anchor_after_a_journal_move_uses_the_latest_verdict(repo, ev_mod):
+    """AC-14–16: round ties survive compaction in their original attestation order."""
+    ev, _ = ev_mod
+    _passed(repo)
+    fork, attestation = _range(repo)
+    passed = _git(repo, "rev-parse", f"{attestation}^1")
+    _fix(repo)
+    first = _range(repo)[1]
+    _commit_delta_proof(repo, ev, passed, first)
+    # Consolidate both passes into one shard, with the older pass first.
+    shards = sorted((repo / ".process-work/journal").rglob("*.md"))
+    delta = repo / ".process-work/journal/delta-fixture.md"
+    compacted = repo / ".process-work/journal/compacted.md"
+    compacted.write_text("\n".join(p.read_text() for p in shards if p != delta) + "\n" + delta.read_text())
+    _git(repo, "rm", "--", *(str(p.relative_to(repo)) for p in shards))
+    _git(repo, "add", "--", str(compacted.relative_to(repo)))
+    _git(repo, "commit", "-qm", "compact the review journal")
+    _fix(repo, "other.py", "value = 1\n")
+    head = _range(repo)[1]
+    assert ev.delta_review_problem(repo, fork, passed, head, head, "widget") == (
+        "the latest pass does not bind this passed head")
+
+
+@pytest.mark.parametrize("case", ["binary", "over-budget"])
+def test_journal_move_keeps_later_bookkeeping_in_the_delta(repo, ev_mod, case):
+    """AC-14–16: the first attestation fixes the baseline for later bookkeeping."""
+    ev, _ = ev_mod
+    _passed(repo)
+    fork, attestation = _range(repo)
+    passed = _git(repo, "rev-parse", f"{attestation}^1")
+    report = repo / ".process-work/reviews/later-artifact.md"
+    report.write_bytes(b"\0fixture\n" if case == "binary" else b"Additional context\n" * 51)
+    _git(repo, "add", "--", str(report.relative_to(repo)))
+    _git(repo, "commit", "-qm", "record the later review artifact")
+    shard, = (repo / ".process-work/journal").rglob("*.md")
+    _git(repo, "mv", str(shard), str(shard.with_name("compacted.md")))
+    _git(repo, "commit", "-qm", "move the anchor journal entries")
+    _fix(repo)
+    head = _range(repo)[1]
+    problem = ev.delta_review_problem(repo, fork, passed, head, head, "widget")
+    assert ("includes a binary" if case == "binary" else "limit 50") in problem
+
+
+def test_delta_anchor_keeps_the_exception_from_its_original_attestation(repo, ev_mod):
+    """AC-14–16: the anchor itself must have been an independent pass."""
+    ev, _ = ev_mod
+    fork, passed = _range(repo)
+    shard = ".process-work/journal/widget.md"
+    verdict = REV.format(b=fork, h=passed)
+    _append(repo, shard, verdict, "REVIEW-EXCEPTION work=widget round=1: deliberate override",
+            commit="review: record a pass with an owner exception")
+    _fix(repo, shard, verdict + "\n")
+    _fix(repo)
+    head = _range(repo)[1]
+    assert ev.delta_review_problem(repo, fork, passed, head, head, "widget") == "the latest pass has an owner exception"
+
+
+@pytest.mark.parametrize("route", ["light", "delta"])
+def test_design_notes_do_not_claim_an_issue_for_review_evidence(repo, route):
+    """AC-11 and AC-14–16: design docs are outside the plan inventory."""
+    _merge_config(repo, MERGE_CONFIG)
+    _row(repo, "gpt-5.3-codex")
+    _fix(repo, ".process-work/plans/design-widget.md", "# Widget design notes\n\nissue: #7\n")
+    if route == "delta":
+        _passed(repo)
+        base = _git(repo, "rev-parse", "HEAD^1")
+        _fix(repo)
+    else:
+        base = _range(repo)[0]
+    _certify_merge(repo)
+    head = _range(repo)[1]
+    result = _attest(repo, "--with", _bound_report(repo, base=base, head=head, work="7"),
+                     "--base", base, "--head", head, "--commit", work="7")
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("other", ["block", "delta-pass", "ambiguous-anchor", "none"])
@@ -4355,6 +4439,40 @@ def test_delta_path_guard_resolves_configured_commands(repo, ev_mod, field, path
         assert problem == "cannot read the configured test runners"
     else:
         assert problem == f"the fix changes gate, runner or test configuration at {path}"
+
+
+@pytest.mark.parametrize(("suite", "path"), [
+    ("pytest --config-file=config/widget.ini", "config/widget.ini"),
+    ("python3 -B -m pytest -c=config/widget.ini", "config/widget.ini"),
+    ("cd backend && vitest run --config=config/browser.mts", "backend/config/browser.mts"),
+    ("python3.14 -m tools.widget_suite", "tools/widget_suite.py"),
+    ("python3 -m tools.widget_suite", "tools/widget_suite/__main__.py"),
+    ("cd backend && python3 -Bm tools.widget_suite", "backend/tools/__init__.py"),
+    ("pytest", ".pytest.toml"),
+    ("pytest", "backend/pytest.toml"),
+    ("vitest run", "web/vite.config.mts"),
+])
+def test_delta_path_guard_recognizes_module_and_config_paths(repo, ev_mod, suite, path):
+    """AC-14–16: attached, module and auto-discovered inputs are review controls."""
+    ev, _ = ev_mod
+    _merge_config(repo, {"merge_suite": suite})
+    _, passed = _range(repo)
+    _fix(repo, path, "# updated review fixture\n")
+    _, head = _range(repo)
+    problem = ev._delta_paths_problem(repo, passed, head)
+    assert problem == f"the fix changes gate, runner or test configuration at {path}"
+
+
+@pytest.mark.parametrize("suite", ["python3.14 -Bc 'pass'", "node --eval '1'",
+                                  "ruby -e '1'", "perl -e '1'"])
+def test_delta_path_guard_refuses_inline_interpreter_commands(repo, ev_mod, suite):
+    """AC-14–16: inline program text cannot declare the runner paths."""
+    ev, _ = ev_mod
+    _merge_config(repo, {"merge_suite": suite})
+    _, passed = _range(repo)
+    _fix(repo)
+    _, head = _range(repo)
+    assert ev._delta_paths_problem(repo, passed, head) == "cannot read the configured test runners"
 
 
 @pytest.mark.parametrize("kind", ["configured-runner", "prior-bookkeeping-runner", "binary-with-text-attribute"])

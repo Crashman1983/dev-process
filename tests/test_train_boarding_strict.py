@@ -808,6 +808,30 @@ def test_train_plan_cap_only_filters_the_pinned_plan_block(root, _train_mod, cas
         assert any("verdict=block" in reason for reason in row["reasons"]), row
 
 
+def test_train_boards_a_tier2_branch_with_a_certified_delta(root):
+    """AC-14–16: normal train boarding recognizes a delta written by attest."""
+    from test_attest_evidence import (MERGE_CONFIG, PLAN, PLAN_FILE, TEST, _attest,
+                                      _bound_report, _certify_merge, _fix, _passed, _row)
+
+    _commit(root, "configure merge suite", {"docs/process/testing.local.json": json.dumps(MERGE_CONFIG)})
+    branch = "7-widget"
+    _git(root, "checkout", "-qb", branch)
+    _commit(root, "feat: widget (#7)", {PLAN_FILE: PLAN, "tests/test_widget.py": TEST,
+                                       "widget.py": "def widget():\n    return 42\n"})
+    _row(root, "gpt-5.3-codex")
+    _passed(root)
+    passed = _sha(root, "HEAD^1")
+    _fix(root)
+    head = _sha(root)
+    _certify_merge(root)
+    result = _attest(root, "--with", _bound_report(root, base=passed),
+                     "--base", passed, "--head", head, "--commit")
+    assert result.returncode == 0, result.stdout + result.stderr
+    _report(root, branch, issue=7)
+    _git(root, "checkout", "-q", "main")
+    _boards(_candidates(root)[branch])
+
+
 def test_real_suffixed_code_blocks_cannot_cap_a_plan(root, _train_mod):
     """AC-4: a riding plan-marked report cannot turn a code block into a plan block."""
     from test_attest import _attest

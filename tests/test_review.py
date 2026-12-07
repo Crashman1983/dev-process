@@ -2257,7 +2257,7 @@ def test_ui_fixture_json_tracked_other_json_ignored(render_git, tmp_path):
     assert ignored(".process-work/reviews/story/ui-fixture.json.partial")
 
 
-@pytest.mark.parametrize("case", ["qualified", "unmarked", "code", "rebuild", "no-plan", "advanced"])
+@pytest.mark.parametrize("case", ["qualified", "unmarked", "code", "rebuild", "no-plan", "advanced", "design-notes"])
 def test_standing_plan_cap_is_pinned_and_incoming_only(render, tmp_path, case):
     """AC-4/5: a qualified plan block clears only on the incoming pinned range."""
     from test_attest import _load_gate
@@ -2266,6 +2266,11 @@ def test_standing_plan_cap_is_pinned_and_incoming_only(render, tmp_path, case):
     out = render(tmp_path, {"project_name": "d", "modules": {}})
     _planned_branch(out, 3, plan_pass=False)
     base = _git(out, "rev-parse", "main").stdout.strip()
+    if case == "design-notes":
+        design = out / ".process-work/plans/design-fetch.md"
+        design.write_text("# Fetch design notes\n\nissue: #7\n")
+        _git(out, "add", str(design))
+        _git(out, "commit", "-qm", "record the design discussion")
     for rnd in (1, 2):
         phase = "" if case == "code" or (case == "unmarked" and rnd == 2) else " phase=plan"
         _commit_cap_round(out, rnd, "7-plan", phase=phase)
@@ -2289,7 +2294,7 @@ def test_standing_plan_cap_is_pinned_and_incoming_only(render, tmp_path, case):
     _git(out, "checkout", "--detach", "-q", base)
     gate = _load_gate(out)
     incoming = gate.standing_block_findings(out, tip, remote_sha=base, allow_non_fast_forward=False)
-    if case in {"qualified", "advanced"}:
+    if case in {"qualified", "advanced", "design-notes"}:
         assert incoming == []
     else:
         assert incoming
