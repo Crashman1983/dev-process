@@ -7,6 +7,10 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.126.0 — Umbrella-Pakete, gezieltere Reviews und ein Prozess-Risikoregister
+
+Projekte können zusammengehörige Änderungen in einem Umbrella-Paket bündeln. Jeder Teil hat eigene Dateipfade und lässt sich einzeln integrieren. Nach zwei qualifizierten Blockrunden in der ersten Review-Phase eines Plans kann die Umsetzung beginnen. Code-Review und Tests bleiben erforderlich. Nach einem bestandenen Tier-2-Review kann ein unabhängiger Reviewer nur die Korrektur prüfen, wenn sie klein ist und die Merge-Tests am korrigierten Stand bestanden sind. Das Risikoregister macht akzeptierte Risiken sichtbar, wenn dieselben Dateien erneut geändert werden oder eine Bereitstellung ansteht. Vor den ersten neuen Blockeinträgen aus Planreviews müssen die Checkouts für Gates, den Merge-Zug und Worker aktualisiert sein. Zur Auslagerung großer Prozessartefakte aus dem Produkt-Repository erscheint zunächst nur die Analyse. Die Umsetzung folgt in einem späteren Release.
+
 ## v2.125.0 — Live-Ausprobieren, eine Frontend-Lane und gezielte Push-Tests auf der Remote-Lane
 
 Der Owner kann eine Frontend-Änderung in der laufenden Vorschau ausprobieren, mit einem Git-Stash zwischen Vorher und Jetzt wechseln und entscheiden, ob sie übernommen wird. Projekte können einen schnelleren Weg für Änderungen in ihren deklarierten Frontend-Pfaden einschalten, bei denen API, Abhängigkeiten und sicherheitsrelevante Bereiche unverändert bleiben. Nach der Live-Abnahme des Owners und einem schnellen Code-Review führt der Merge-Zug die Frontend-Prüfungen aus und beim Push auf die Hauptlinie laufen sie erneut. Die Bereitstellung übernimmt weiterhin das Projekt. Projekte mit einer unterstützten Remote-Warteschlange können außerdem die gezielten Tests beim Push eines Arbeitsbranches auf dem Testrechner ausführen lassen. Liefert der Lauf kein Ergebnis, erklärt der Push-Hook, wie sich der Push wiederholen lässt oder die Prüfungen lokal ausgeführt werden können.
