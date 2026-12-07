@@ -395,3 +395,15 @@ def test_tower_live_digest_is_acknowledged_after_sending(render_ro):
             r"to the owner, then run `uv run scripts/process/ui_evidence\.py today --mark`", text,
         ), rel
         assert "ui_evidence.py today --mark --url <tower URL>" in text, rel
+
+
+def test_steward_shares_train_risk_preview_before_deploy(render_ro):
+    out = render_ro({"project_name": "demo", "harnesses": {"claude": True, "antigravity": True}})
+    for path in (".claude/commands/tower.md", ".agents/skills/tower/SKILL.md"):
+        step = next(line for line in _read(out, path).splitlines() if "Merge train:" in line)
+        preview = step.index("train.py plan")
+        relay = step.index("share", preview)
+        deploy = step.index("train.py run --deploy", relay)
+        handoff = step[relay:deploy]
+        assert "owner" in handoff and "unknown" in handoff and "integration-base" in handoff
+        assert "deploy-wide risk total" in handoff

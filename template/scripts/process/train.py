@@ -6014,6 +6014,8 @@ def render_plan(p: dict) -> str:
         else:
             lines.append(f"  note: {first} × {second} conflict ({', '.join(h['paths'])}) — merged in "
                          f"this order, the train drops {second} unless {first} is dropped first")
+    if deploy_risks := p.get("deploy_risks"):
+        lines.extend(deploy_risks["lines"])
     return "\n".join(lines)
 
 
@@ -6141,6 +6143,17 @@ def main(argv: list[str]) -> int:
         result = plan(root, min_candidates=min_candidates, max_wait_hours=a.max_wait_hours)
         # computed here, not in plan(): `run` calls plan() and must not pay for the hint (#379)
         result["conflicts"] = conflict_hints(root, result["candidates"])
+        from risks import Snapshot, collect, deploy_result, is_object_id  # noqa: PLC0415
+
+        base_sha = result.get("base_sha")
+        if is_object_id(base_sha):
+            try:
+                snapshot = collect(root, base_sha, exact=True)
+            except Exception:  # noqa: BLE001 — the preview is advisory
+                snapshot = Snapshot(base_sha, error="risk register unavailable")
+        else:
+            snapshot = Snapshot(None, error="integration base is missing or is not a full object ID")
+        result["deploy_risks"] = deploy_result(snapshot)
         result.pop("reports_seen", None)  # the run's comparison set, not the plan's word
         print(json.dumps(result, indent=2) if a.json else render_plan(result))
         return 0

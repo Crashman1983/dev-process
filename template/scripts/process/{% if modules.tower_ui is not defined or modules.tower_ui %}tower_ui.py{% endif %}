@@ -1034,6 +1034,11 @@ def build_ui_state(root: Path, *, remote: bool = False, read_only: bool = False,
             "refs": list(e.get("refs") or []),
         })
 
+    if "risks" in table:
+        count = (table["risks"] or {}).get("open")
+        sanitized["risks"] = ({"open": count, "error": None} if type(count) is int and count >= 0
+                              else {"open": None, "error": "Risk register unavailable"})
+
     return _sanitize({
         "repo": root.name,
         "integration_ref": integration_ref,
@@ -1334,6 +1339,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         <h1 id="repo-name" class="mono">tower</h1>
         <span id="meta-line" class="xs mono muted"></span>
         <span id="fresh-line" class="xs mono muted"></span>
+        <span id="risk-line" class="xs mono muted">Risks loading</span>
       </div>
       <div class="row-bar">
         <div id="token-controls" class="token-box"></div>
@@ -2154,6 +2160,9 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         renderScreens();
         const meta = [latest.integration_ref || "no-integration", latest.generated || ""].filter(Boolean).join(" · ");
         document.getElementById("meta-line").textContent = meta;
+        const risks = latest.risks;
+        document.getElementById("risk-line").textContent =
+          !risks ? "Risks loading" : risks.open === null ? "Risks unknown" : "Open risks: " + risks.open;
         renderFresh();
 
         renderTokenControls(false);
@@ -2408,7 +2417,7 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
         threading.Thread(target=self._build_loop, name="tower-ui-build", daemon=True).start()
 
     def _slow_table(self, table: dict[str, Any]) -> None:
-        """Merge the slow sections (lanes, local/Codex/source findings) kept on
+        """Merge the slow sections (lanes, findings, risk count) kept on
         their own clock; refresh them in the background when older than
         SLOW_SECTIONS_SECONDS (#473, R2 #10)."""
         with self._cond:
@@ -2423,7 +2432,8 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
                     got = _tower.slow_sections(self.root, base)
                 except Exception as exc:  # noqa: BLE001 — a slow section costs a finding, never the view
                     why = _scrub(f"{type(exc).__name__}: {exc}", [str(self.root)])[:300]
-                    got = {"lanes": [], "findings": [{"kind": "local-findings-error", "severity": "low",
+                    got = {"lanes": [], "risks": {"open": None, "error": "Risk register unavailable"},
+                           "findings": [{"kind": "local-findings-error", "severity": "low",
                                                       "what": "slow sections", "because": why}]}
                 finally:
                     with self._cond:
@@ -2434,6 +2444,8 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
         if slow is not None:
             table["lanes"] = list(slow.get("lanes") or [])
             table["findings"] = list(table.get("findings") or []) + list(slow.get("findings") or [])
+            if "risks" in slow:
+                table["risks"] = slow["risks"]
             table["slow_age_seconds"] = int(time.monotonic() - at)
 
     def _screens_view(self, table: dict[str, Any]) -> dict[str, Any]:

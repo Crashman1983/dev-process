@@ -4405,3 +4405,79 @@ def test_an_unreadable_journal_never_clears_a_tier2_light_skip(render, tmp_path,
         raise review.GitReadError("journal unreadable")
     monkeypatch.setattr(review, "_journal_blobs", unreadable)
     assert mod.plan_review_state_at(out, tip, "71-light") == (2, False)
+
+
+@pytest.fixture
+def risk_start(render, tmp_path, monkeypatch):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    dispatch = _load_dispatch(out)
+    seen = _started_prompts(dispatch, monkeypatch)
+    monkeypatch.setattr(dispatch, "runnable", lambda _: None)
+    risks = ".process-work/plans/archive/risk.md"
+    plan = ".process-work/plans/2020-01-01-42.md"
+    items = ["- D1 [data] Deleted input `src/old.py`",
+             "- P1 [production] Planned input `src/planned.py`"]
+    items += [f"- R{i} [data] " + "x" * 250 + " `src/old.py`" for i in range(10, 20)]
+    _commit_file(out, risks, "## Residuals\n" + "\n".join(items) + "\n", "base risks")
+    _commit_file(out, plan, "# Plan\n\ntier: 2\nissue: #42\n\nEdit `src/planned.py`\n", "active plan")
+    _commit_file(out, "src/old.py", "old\n", "old input")
+    _git(out, "update-ref", "refs/remotes/origin/main", "HEAD")
+    monkeypatch.setattr(dispatch, "_remote_head_or_none", lambda *a: "")
+    _git(out, "checkout", "-qb", "42-work")
+
+    def start(phase="execute"):
+        rc = dispatch.start(out, issue=42, phase=phase, tier=2, branch="42-work", title=None,
+                            dry_run=True, warm=(phase == "execute"))
+        assert rc == 0
+        return seen[-1]
+
+    return out, dispatch, start, plan, risks
+
+
+def test_start_brief_lists_open_risks_for_the_branch_files(risk_start):
+    out, _dispatch_mod, start, plan, _risks = risk_start
+    _git(out, "rm", "-q", "src/old.py")
+    _git(out, "commit", "-qm", "remove old input")
+    # A changed plan contributes references even if the product file is untouched.
+    _commit_file(out, plan, (out / plan).read_text() + "\nTrack input\n", "edit plan")
+    note = start().split("\n\nOpen risks matching execute files:", 1)[1].split("\n\n", 1)[0]
+    entries = [line for line in note.splitlines() if line.startswith("- risk:")]
+    assert len(entries) == 8 and all(len(line) <= 200 for line in entries)
+    assert "risk:D1" in note and "4 more matching risks" in note
+    assert "risks.py list --files" in note and len(note) < 2000
+    # Match the planned path by itself too, outside the deletion's cap.
+    _git(out, "reset", "--hard", "main")
+    _commit_file(out, plan, (out / plan).read_text() + "\nTrack input\n", "edit plan")
+    assert "- risk:P1" in start()
+
+
+def test_start_prompt_unchanged_without_matching_risks(risk_start, monkeypatch):
+    out, dispatch, start, _plan, _risks = risk_start
+    empty = start()
+    _commit_file(out, "src/unrelated.py", "x\n", "unrelated")
+    assert start() == empty and "Open risks" not in empty
+    monkeypatch.setattr(dispatch, "reviewed_tip", lambda *a, **k: None)
+    assert start() == empty
+    _commit_file(out, "src/old.py", "modified\n", "matching file")
+    for phase in ("plan", "review"):
+        assert "Open risks" not in start(phase)
+
+
+@pytest.mark.parametrize("fault", ["diff", "plan", "register"])
+def test_register_failure_is_visible_and_harmless_at_start(risk_start, monkeypatch, fault):
+    import risks
+    out, _dispatch_mod, start, plan, _risks = risk_start
+    _commit_file(out, plan, (out / plan).read_text() + "\nTrack\n", "edit plan")
+    original = risks.GitRead.run
+
+    def fail(reader, *args, **kwargs):
+        if (fault == "diff" and args[0] == "diff"
+                or fault == "plan" and args[0] == "ls-tree" and plan in args
+                or fault == "register" and args[0] == "ls-tree" and plan not in args):
+            raise risks.ReadError("fixture refused a local read")
+        return original(reader, *args, **kwargs)
+
+    monkeypatch.setattr(risks.GitRead, "run", fail)
+    prompt = start()
+    assert "Open risks unknown" in prompt and "risks.py list" in prompt

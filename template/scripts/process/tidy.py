@@ -388,14 +388,15 @@ def old_review_reports(root: Path, days: int) -> list[str]:
     return sorted(out)
 
 
-def unremovable(root: Path, rels: list[str]) -> dict[str, str]:
+def unremovable(root: Path, rels: list[str], *, literal: bool = False) -> dict[str, str]:
     """Why each of `rels` must not be removed — untracked, not in HEAD, or its
     working bytes differ from HEAD's blob (also under assume-unchanged or
     skip-worktree, which hide an edit from `git diff`): deleting it would
     destroy what git cannot give back."""
     out: dict[str, str] = {}
     for rel in rels:
-        if _git(root, "ls-files", "--error-unmatch", "--", rel) is None:
+        pathspec = f":(literal){rel}" if literal else rel
+        if _git(root, "ls-files", "--error-unmatch", "--", pathspec) is None:
             out[rel] = "not tracked by git"
             continue
         committed = (_git(root, "rev-parse", "--verify", "--quiet", f"HEAD:{rel}") or "").strip()
@@ -748,6 +749,18 @@ def simctl_residue() -> dict | None:
         return None
 
 
+def _risk_retention(root: Path, candidates: list[str]) -> tuple[dict[str, str], frozenset[str]]:
+    if not candidates:
+        return {}, frozenset()
+    from risks import collect  # noqa: PLC0415
+
+    snapshot = collect(root, "HEAD")
+    if snapshot.error:
+        return dict.fromkeys(candidates, f"risk retention unknown — {snapshot.error}"), frozenset()
+    protected = snapshot.protected_sources()
+    return {path: "risk source or closing record" for path in candidates if path in protected}, snapshot.sources
+
+
 def report(root: Path, days: int = 30, keep: tuple[str, ...] = DEFAULT_KEEP, *,
            with_remote: bool = True, sizes: bool | None = None,
            state_days: int = DEFAULT_STATE_DAYS) -> tuple[list[str], dict]:
@@ -767,8 +780,14 @@ def report(root: Path, days: int = 30, keep: tuple[str, ...] = DEFAULT_KEEP, *,
     items["old_archive"] = old_archived_plans(root, days)
     items["journal"] = old_journal_shards(root, days)
     old_reports = old_review_reports(root, days)
-    items["reviews_skipped"] = unremovable(root, old_reports)
+    items["reviews_skipped"] = unremovable(root, old_reports, literal=True)
     items["reviews"] = [r for r in old_reports if r not in items["reviews_skipped"]]
+    archive_paths = [f"{PLANS_ARCHIVE}/{name}" for name in items["old_archive"]]
+    items["risk_candidates"] = archive_paths + items["reviews"]
+    risk_kept, _ = _risk_retention(root, items["risk_candidates"])
+    items["old_archive"] = [name for name, path in zip(items["old_archive"], archive_paths)
+                            if path not in risk_kept]
+    items["reviews"] = [rel for rel in items["reviews"] if rel not in risk_kept]
     old_states = old_state_files(root, state_days)
     items["state_skipped"] = unremovable(root, old_states)
     items["state_files"] = [r for r in old_states if r not in items["state_skipped"]]
@@ -823,6 +842,8 @@ def report(root: Path, days: int = 30, keep: tuple[str, ...] = DEFAULT_KEEP, *,
         lines.append("    …")
     for rel, why in items["reviews_skipped"].items():
         lines.append(f"    kept: {rel} — {why}; YOUR call (commit or discard the change first)")
+    for rel, why in risk_kept.items():
+        lines.append(f"    kept {rel} — {why}")
     ob = items["old_bundles"]
     if ob:
         lines.append(f"- old generated review bundles (*.bundle.md > {days} days): {len(ob)}"
@@ -923,25 +944,30 @@ def apply(root: Path, items: dict, days: int, *, purge_caches: bool = False) -> 
         print(r.stdout.strip())
         if r.returncode != 0:
             rc = 1
-    for name in items["old_archive"]:
-        print(f"tidy: $ git rm -q {PLANS_ARCHIVE}/{name}")
-        r = subprocess.run(["git", "-C", str(root), "rm", "-q", "--", f"{PLANS_ARCHIVE}/{name}"],
-                           capture_output=True, text=True)
-        # never a plain unlink: git rm refuses an untracked or locally changed
-        # plan, and that refusal is what keeps the only copy
-        if r.returncode != 0:
-            print(f"tidy: kept {PLANS_ARCHIVE}/{name} — git rm refused: {r.stderr.strip()}")
-            rc = 1
     for rel, why in items.get("reviews_skipped", {}).items():
         print(f"tidy: kept {rel} — {why}")
         rc = 1
-    for rel in items.get("reviews", []):
+    candidates = items.get("risk_candidates")
+    if candidates is None:
+        candidates = [f"{PLANS_ARCHIVE}/{name}" for name in items["old_archive"]] + items.get("reviews", [])
+    risk_kept, scanned = _risk_retention(root, candidates)
+    eligible = [rel for rel in candidates if rel not in risk_kept]
+    refused = unremovable(root, eligible, literal=True)
+    for rel in candidates:
+        if rel in risk_kept:
+            print(f"tidy: kept {rel} — {risk_kept[rel]}")
+            continue
+        if rel in refused or rel not in scanned:
+            print(f"tidy: kept {rel} — {refused.get(rel, 'not in scanned HEAD')}")
+            rc = 1
+            continue
         print(f"tidy: $ git rm -q -- {shlex.quote(rel)}")
-        # never a plain unlink: git rm refuses an untracked or locally changed file,
-        # and that refusal is what keeps the only copy
-        r = subprocess.run(["git", "-C", str(root), "rm", "-q", "--", rel], capture_output=True, text=True)
+        # A literal pathspec selects just this candidate. Unforced git rm also
+        # checks staged changes after the working-byte preflight.
+        r = subprocess.run(["git", "-C", str(root), "rm", "-q", "--", f":(literal){rel}"],
+                           capture_output=True, text=True)
         if r.returncode != 0:
-            print(f"tidy: could not remove {rel}: {r.stderr.strip()}")
+            print(f"tidy: kept {rel} — git rm refused: {r.stderr.strip()}")
             rc = 1
     for rel, why in items.get("state_skipped", {}).items():
         print(f"tidy: kept {rel} — {why}")

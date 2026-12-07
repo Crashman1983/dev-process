@@ -105,3 +105,10 @@ def test_copier_answers_records_every_harness_and_module():
     assert gr.KNOWN_HARNESSES == expected_h, f"gate_runner.KNOWN_HARNESSES mismatch: {sorted(expected_h - gr.KNOWN_HARNESSES)}"
     assert gr.KNOWN_MODULES == expected_m, f"gate_runner.KNOWN_MODULES mismatch: {sorted(expected_m - gr.KNOWN_MODULES)}"
 
+
+
+def test_dod_deviation_copy_matches_train():
+    train = _load(TEMPLATE / "train.py", "_train_dod_owner")
+    risks = _load(TEMPLATE / "risks.py", "_risks_dod_copy")
+    assert (risks.DOD_DEVIATION.pattern, risks.DOD_DEVIATION.flags) == (
+        train.DOD_DEVIATION.pattern, train.DOD_DEVIATION.flags)

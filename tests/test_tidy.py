@@ -104,8 +104,9 @@ def test_apply_keeps_an_archived_plan_git_rm_refuses(render, tmp_path, state):
     plan = out / ".process-work/plans/archive" / f"{old}-{'loose' if state == 'untracked' else 'done'}.md"
     plan.write_text("# Plan\n\ntier: 1\n\nlocal notes only here\n")
     r = _run(out, "--apply")
-    assert plan.read_text().endswith("local notes only here\n")
-    assert f"tidy: kept .process-work/plans/archive/{plan.name} — git rm refused" in r.stdout, r.stdout
+    assert plan.read_bytes() == b"# Plan\n\ntier: 1\n\nlocal notes only here\n"
+    reason = "not tracked by git" if state == "untracked" else "changed against HEAD"
+    assert f"tidy: kept .process-work/plans/archive/{plan.name} — {reason}" in r.stdout, r.stdout
     assert r.returncode == 1
 
 
@@ -955,3 +956,85 @@ def test_v2107_apply_host_skips_tracked_bundles_and_respects_train_lock(render, 
     assert "train/20261129-live" not in branches2
     assert tracked_b.is_file() and delta.is_dir()
 
+
+
+@pytest.fixture
+def risk_checkout(render, tmp_path):
+    from test_risks import commit, write
+
+    out = render(tmp_path / "work", {"project_name": "risk"})
+    _git(out, "init", "-qb", "main")
+    _git(out, "config", "user.email", "t@t")
+    _git(out, "config", "user.name", "t")
+    old = _days_ago(60)
+    older = _days_ago(90)
+    reports = ".process-work/reviews"
+    write(out, f"{reports}/{old}-one.md", "# Review\nwork: #1\n")
+    write(out, f"{reports}/{old}-two.md", "# Review\nwork: #1\n")
+    write(out, ".process-work/journal/current.md", _LINE.format(w="#1", v="pass", n=2))
+    empty = f".process-work/plans/archive/{old}-empty.md"
+    write(out, empty, "# Plan\n")
+    commit(out)
+    _git(out, "update-ref", "refs/remotes/origin/main", "HEAD")
+    return out, old, older, empty, f"{reports}/{old}-one.md"
+
+
+def test_tidy_keeps_local_risk_sources_and_closers(risk_checkout):
+    from test_risks import ARCHIVE, RISK, cli, commit, write
+    import json
+
+    out, old, older, empty, report = risk_checkout
+    source = f"{ARCHIVE}/{older}-source.md"
+    closer = f"{ARCHIVE}/{old}-closer.md"
+    write(out, source, RISK)
+    write(out, closer, f"Closes-risk: {older}-source:R1\n")
+    write(out, report, "# Review\nwork: #1\nFINDING sev=minor action=accept [production] Deploy risk\n")
+    commit(out)
+    r = _run(out, "--apply")
+    assert r.returncode == 0, r.stdout + r.stderr
+    for rel in (source, closer, report):
+        assert (out / rel).is_file() and f"kept {rel}" in r.stdout
+    assert not (out / empty).exists()
+    commit(out)
+    _git(out, "update-ref", "refs/remotes/origin/main", "HEAD")
+    view = json.loads(cli(out, "list", "--json").stdout)
+    assert [risk["source"] for risk in view["risks"]] == [report]
+    assert view["unmatched_closes"] == []
+
+
+@pytest.mark.parametrize("fault", ["missing", "decode"])
+def test_tidy_keeps_all_records_when_the_register_is_unreadable(risk_checkout, fault):
+    from test_risks import ARCHIVE, RISK, commit, write
+
+    out, old, _older, empty, report = risk_checkout
+    unreadable = f"{ARCHIVE}/{old}-fault.md"
+    write(out, unreadable, RISK if fault == "missing" else b"\xff")
+    commit(out)
+    if fault == "missing":
+        oid = _git(out, "rev-parse", f"HEAD:{unreadable}").stdout.strip()
+        (out / ".git/objects" / oid[:2] / oid[2:]).unlink()
+    r = _run(out, "--apply")
+    assert r.returncode == 0, r.stdout + r.stderr
+    for rel in (unreadable, empty, report):
+        assert (out / rel).is_file() and f"kept {rel}" in r.stdout
+    assert "risk retention unknown" in r.stdout
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_apply_keeps_hidden_edits_and_uses_literal_archive_paths(risk_checkout, flag):
+    from test_risks import ARCHIVE, RISK, commit, write
+
+    out, old, _older, empty, _report = risk_checkout
+    protected = f"{ARCHIVE}/{old}-riskB.md"
+    literal = f"{ARCHIVE}/{old}-risk[B].md"
+    write(out, protected, RISK)
+    write(out, literal, "# Other plan\n")
+    commit(out)
+    _git(out, "update-index", flag, "--", empty)
+    write(out, empty, "only local bytes\n")
+    r = _run(out, "--apply")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert (out / empty).read_bytes() == b"only local bytes\n"
+    assert f"kept {empty} — changed against HEAD" in r.stdout
+    assert (out / protected).read_text() == RISK
+    assert not (out / literal).exists()

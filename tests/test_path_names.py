@@ -413,3 +413,17 @@ def test_new_code_on_origin_is_none_when_git_cannot_list_the_commits(render, tmp
                         if a[:1] == ("rev-list",) else real(root, *a))
 
     assert dispatch.new_code_on_origin(out, "main", fetch=False) is None
+
+
+@pytest.mark.parametrize("name", NAMES, ids=["umlaut", "newline"])
+def test_risk_register_pins_real_archive_names(render, tmp_path, name):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    path = f".process-work/plans/archive/{name}.md"
+    _write(out, path, "## Residuals\n- R1 Keep `src/file.py`\n")
+    _commit(out, "records")
+    result = subprocess.run([sys.executable, str(out / "scripts/process/risks.py"), "list", "--json"],
+                            cwd=out, capture_output=True, text=True, check=True)
+    rows = json.loads(result.stdout)["risks"]
+    assert rows[0]["source"] == path.replace("\n", r"\n")
+    assert rows[0]["id"] == f"{name}:R1".replace("\n", r"\n")
