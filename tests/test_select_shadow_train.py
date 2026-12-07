@@ -206,9 +206,12 @@ def test_shadow_note_captures_only_the_first_three_of_four_rounds(pending_fixtur
     assert [job["round"] for job in _jobs(out)] == [1, 2, 3]
 
 
-def _wait_for(path):
-    until = time.monotonic() + 5
-    while not path.exists() and time.monotonic() < until:
+def _wait_for(path, content=None):
+    # The worker creates the file before it writes: wait for the content too.
+    until = time.monotonic() + 30
+    while time.monotonic() < until:
+        if path.exists() and (content is None or path.read_text() == content):
+            return
         time.sleep(0.02)
     assert path.exists()
 
@@ -412,7 +415,7 @@ def test_the_worker_runs_the_launch_version(render, tmp_path, monkeypatch):
            "cfg": {}, "settings": {}, "notes": [{"round_index": 0, "commit": root_sha, "suite_ran": True}]}
     flush = getattr(train, "_shadow_flush", lambda *a: None)
     flush(out, STAMP, {"shadow": job, "rounds": [{}]}, print)
-    _wait_for(marker)
+    _wait_for(marker, "launch")
     assert marker.read_text() == "launch"
 
 
