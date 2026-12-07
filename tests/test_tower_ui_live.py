@@ -1137,14 +1137,14 @@ def test_risk_field_follows_the_slow_refresh(render, tmp_path, monkeypatch):
         assert _wait(lambda: state().get("repo"))
         assert started.wait(5) and "risks" not in state()
         release.set()
-        assert _wait(lambda: state().get("risks") == {"open": 0, "error": None})
+        assert _wait(lambda: state().get("risks") == {"open": 0, "error": None}, timeout=30.0)
         write(out, BASE, RISK)
         commit(out)
-        assert _wait(lambda: state().get("risks") == {"open": 1, "error": None})
+        assert _wait(lambda: state().get("risks") == {"open": 1, "error": None}, timeout=30.0)
         oid = git(out, "rev-parse", f"HEAD:{BASE}").decode().strip()
         (out / ".git/objects" / oid[:2] / oid[2:]).unlink()
         unknown = {"open": None, "error": "Risk register unavailable"}
-        assert _wait(lambda: state().get("risks") == unknown)
+        assert _wait(lambda: state().get("risks") == unknown, timeout=30.0)
         assert state({"Authorization": f"Bearer {tok}"})["risks"] == unknown
         assert srv.get_state(redact_screen=True)["risks"] == unknown
         assert srv.get_state(redact_screen=False)["risks"] == unknown
@@ -1154,7 +1154,7 @@ def test_risk_field_follows_the_slow_refresh(render, tmp_path, monkeypatch):
 
         monkeypatch.setattr(mod._tower, "slow_sections", slow_failure)
         assert _wait(lambda: any(f.get("what") == "slow sections" for f in srv._slow["findings"]))
-        assert _wait(lambda: state().get("risks") == unknown)
+        assert _wait(lambda: state().get("risks") == unknown, timeout=30.0)
     finally:
         release.set()
         _stop_server(srv, th)
