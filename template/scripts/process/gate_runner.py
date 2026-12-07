@@ -763,6 +763,14 @@ def _run_gate_process(argv: list[str], root: Path,
 
 def main() -> int:
     root = Path(__file__).resolve().parents[2]
+    lane_pins = []
+    if "--frontend-lane" in sys.argv:
+        index = sys.argv.index("--frontend-lane")
+        lane_pins = sys.argv[index + 1:index + 3]
+        if (sys.argv.count("--frontend-lane") != 1 or len(lane_pins) != 2
+                or not all(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha) for sha in lane_pins)):
+            print("gate-runner: --frontend-lane needs the pinned base and staged commit", file=sys.stderr)
+            return 2
     jobs, jobs_err = _parse_jobs(sys.argv)
     if jobs_err:
         print(f"gate-runner: {jobs_err}", file=sys.stderr)
@@ -806,7 +814,7 @@ def main() -> int:
         return 1
     warn = "--warn" in sys.argv
     show_all = "--all-notes" in sys.argv
-    no_cache = "--no-cache" in sys.argv
+    no_cache = "--no-cache" in sys.argv or bool(lane_pins)
     failed = []
     reasons: dict[str, str] = {}  # why a gate failed, where this run knows
     gitdir = _git_dir(root)
@@ -928,6 +936,8 @@ def main() -> int:
             plan.append(("missing_module", name, node, mode, cmd[1], fresh))
             continue
         argv = cmd if spec.get("exec") else child_argv(root, cmd)
+        if lane_pins and name == "ui-check" and name not in local and mode == "block":
+            argv = [*argv, "--frontend-lane", *lane_pins]
         runnable_indices.append(len(plan))
         plan.append(("run", name, node, mode, argv, fresh))
 

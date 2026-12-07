@@ -45,6 +45,7 @@ ui-check` arms it. Python stdlib only.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import subprocess
@@ -791,9 +792,25 @@ def _find_color_literal(line: str, *, is_style: bool) -> str | None:
     return m.group(1) if m else None
 
 
+def _lane_rule_four(root: Path, base: str, pins: tuple[str, str] | None) -> bool:
+    if pins is None or pins[0] != base:
+        return False
+    from certificate import clean_tree_problem  # noqa: PLC0415
+    from frontend_lane import verdict  # noqa: PLC0415
+
+    _, head = pins
+    try:
+        parents = (_git_bytes(root, "rev-list", "--parents", "-n", "1", "HEAD") or b"").split()
+        return (len(parents) == 3 and parents[:2] == [head.encode(), base.encode()]
+                and clean_tree_problem(root) is None and verdict(root, base, head).ok)
+    except (GitReadError, OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def hygiene_findings(root: Path, ref: str, plans: dict[str, str], regs: list[dict], *,
                      cfg: dict | None = None, base: str | None = None,
-                     entries: list[tuple[str, str | None, str]] | None = None) -> tuple[list[str], list[str]]:
+                     entries: list[tuple[str, str | None, str]] | None = None,
+                     lane_pins: tuple[str, str] | None = None) -> tuple[list[str], list[str]]:
     """Evaluate opt-in `docs/process/ui-hygiene.local.json` rules against the branch diff.
     Runs even when `plans` is empty (Tier 1 branches); returns `([], [])` when unconfigured."""
     hard: list[str] = []
@@ -836,7 +853,7 @@ def hygiene_findings(root: Path, ref: str, plans: dict[str, str], regs: list[dic
             if shared_globs and _matches_any(shared_globs, path)
             and not _is_non_ui_path(path) and not _is_test_or_story_path(path)
         })
-        if touched_shared:
+        if touched_shared and not _lane_rule_four(root, base, lane_pins):
             shown = ", ".join(touched_shared[:5])
             more = f" (+{len(touched_shared) - 5} more)" if len(touched_shared) > 5 else ""
             hard.append(
@@ -1058,7 +1075,7 @@ def _branch_paths(root: Path) -> set[str] | None:
         return None
 
 
-def check(root: Path) -> tuple[list[str], list[str]]:
+def check(root: Path, *, lane_pins: tuple[str, str] | None = None) -> tuple[list[str], list[str]]:
     hard: list[str] = []
     soft: list[str] = []
     wt_hygiene = root / HYGIENE_CONFIG
@@ -1092,7 +1109,8 @@ def check(root: Path) -> tuple[list[str], list[str]]:
     plans = bound_plans(root, ref)
     if not plans:
         if hygiene_cfg is not None:
-            h_hard, h_soft = hygiene_findings(root, ref, plans, registries(root), cfg=hygiene_cfg)
+            h_hard, h_soft = hygiene_findings(root, ref, plans, registries(root), cfg=hygiene_cfg,
+                                             lane_pins=lane_pins)
             hard.extend(h_hard)
             soft.extend(h_soft)
         return hard, soft
@@ -1137,7 +1155,7 @@ def check(root: Path) -> tuple[list[str], list[str]]:
             reg = by_surface.get(surface) or (by_surface.get(contracts[0]) if len(contracts) == 1 else None)
             hard += block_findings(root, rel, header, entries, reg, regs)
     if hygiene_cfg is not None:
-        h_hard, h_soft = hygiene_findings(root, ref, plans, regs, cfg=hygiene_cfg)
+        h_hard, h_soft = hygiene_findings(root, ref, plans, regs, cfg=hygiene_cfg, lane_pins=lane_pins)
         hard.extend(h_hard)
         soft.extend(h_soft)
     return hard, soft
@@ -1162,8 +1180,12 @@ def summary(root: Path, texts: dict[str, str]) -> list[str]:
 
 
 def main() -> int:
-    root = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
-    hard, soft = check(root)
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("root", nargs="?", default=".")
+    parser.add_argument("--frontend-lane", nargs=2, metavar=("BASE", "STAGED"))
+    args = parser.parse_args()
+    pins = tuple(args.frontend_lane) if args.frontend_lane else None
+    hard, soft = check(Path(args.root).resolve(), lane_pins=pins)
     for note in soft:
         print(f"ui-check: note: {note}")
     if hard:

@@ -48,6 +48,15 @@ intact guard".
   does not hold stops the review: the work is re-tiered and reviewed at the
   tier it has.
 
+## Frontend lane fast review
+
+Review the full bundle from the integration base to the kept product and
+screenshot commit. Block for unintended or unauthorized disclosure, unsafe
+sinks, login or permission bypass, an API-contract violation, or a broken
+build or frontend state. Visible data the viewer is authorized and intended
+to see is in scope. Record other findings as notes. A block ends this lane
+attempt and the change proceeds at its ordinary tier.
+
 ## Completeness
 
 **Plan decides:** for every acceptance criterion by its id, the task that

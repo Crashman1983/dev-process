@@ -292,6 +292,25 @@ code. A project supplies data; the template owns the sequence:
   `LIVE-ACCEPT` to cover Tier 2+ usability when it is `true` at the work's
   fork point. A UI path or judged after image changed since acceptance
   requires fresh acceptance or the reviewer's judging block.
+  An optional `frontend_lane` selects the fast frontend route, with
+  `ui_live_acceptance: true` committed at the base. Set `paths` to frontend
+  globs with literal first segments, `contract` to API-contract globs and
+  `excluded` to all other out-of-bound inputs, including authentication,
+  permissions, raw sinks, test and build inputs. Set optional `dependencies`
+  for project-specific dependency inputs. The lists take relative globs.
+  Use the exclusions for inputs under the reserved record homes as well.
+  Set `suite` to the build, type-check and frontend-test shell command and
+  `screens` to the unique IDs for the project harness's D8 before/after
+  captures. The project keeps the harness and suite inputs outside the granted
+  boundary. From an integration checkout, inspect the committed policy with
+  `uv run --script scripts/process/frontend_lane.py config --base HEAD`.
+  The [frontend train](train.md#frontend-lane) runs the suite fresh on the
+  staged merge. With `--push`, the hook independently judges the exact
+  advertised `old..new` for a single existing integration ref. On a green
+  verdict, it runs the process gates with those pins and the frontend suite
+  fresh, even for inert changes. The lane runs bypass reusable push and gate
+  stamps and test certificates. The separate nightly full suite covers the
+  wider tree.
   No file: the gates run, no tests.
   A malformed file refuses the push — a typo in a map must not skip tests.
 - **`scripts/process/test_select.py plan|run|check`** — the one selection
@@ -302,7 +321,9 @@ code. A project supplies data; the template owns the sequence:
 - **`scripts/process/pre_push.py`** — the one sequence of every push: the
   merge guard; branch updates only (tags and deletions end there); the
   pushed commit is this checkout's HEAD; class `merge` when a branch update
-  lands on an integration branch, scope `process-only` when it changes
+  lands on an integration branch. A green frontend-lane push follows the
+  fresh gate and suite route above. The ordinary route uses scope
+  `process-only` when it changes
   nothing but bookkeeping and inert paths (`quiet.py`, "Inert changes"); the
   stamp; the process gates; the
   tests; a stamp. Every installed guard reaches it (`merge_route.py

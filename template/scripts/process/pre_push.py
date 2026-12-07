@@ -13,9 +13,11 @@ over); a project with its own hook calls it the same way
   2. branch updates only (`refs/heads/*` on the remote side, not a deletion):
      tags, report refs and deletions end here;
   3. each pushed commit is this checkout's HEAD (`process_git.pushed_commit_problem`);
-  4. the class — `merge` when a branch update lands on an integration
-     branch — and the scope — `process-only` when the change touches nothing
-     but bookkeeping and inert paths (`quiet.py`);
+  4. the class — `merge` when a branch update lands on an integration branch.
+     A single existing integration ref with a green frontend-lane verdict on
+     its advertised range runs the gates and frontend suite fresh and ends here.
+     Otherwise determine the scope — `process-only` for bookkeeping and inert
+     paths (`quiet.py`);
   5. the stamp: the same commit, class and scope passed before → done; the
      same evidence tree (a bookkeeping commit on a green tree) → gates only;
   6. the process gates (`gate_runner.py`, local gates with path triggers);
@@ -44,6 +46,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -66,6 +69,7 @@ STAMP_WALK = 200  # ancestors the delta rule looks back for a stamped head (#499
 FILE_MODES = frozenset({"000000", "100644", "100755"})  # gitlinks, symlinks, trees: never quiet
 NOTE_STATUS = frozenset({"??", " M", "M ", "MM", "A ", " D", "D "})
 GATES_TIMEOUT_S = 3600
+FRONTEND_SUITE_TIMEOUT_S = 3600
 
 
 def _say(message: str) -> None:
@@ -144,7 +148,8 @@ def _changed(root: Path, updates: list) -> set[str]:
         raise
 
 
-def _gates(root: Path, env: dict[str, str], targets: list[str]) -> int:
+def _gates(root: Path, env: dict[str, str], targets: list[str], *,
+           lane_pins: tuple[str, str] | None = None) -> int:
     """The process gates, launched as every other caller launches them
     (`gate_invoke`: the runner's PEP-723 dependencies resolved), told where
     the push goes — the merge-only checks are hard only on a merge push."""
@@ -154,6 +159,8 @@ def _gates(root: Path, env: dict[str, str], targets: list[str]) -> int:
     if argv is None:
         _say(f"the process gates cannot start — {not_runnable_reason(root)}; the push is refused")
         return 1
+    if lane_pins is not None:
+        argv = [*argv, "--frontend-lane", *lane_pins]
     told = " ".join(dict.fromkeys([*env.get(PUSH_TARGETS_ENV, "").split(), *targets]))
     try:
         r = run_isolated(argv, cwd=root, timeout=GATES_TIMEOUT_S,
@@ -171,6 +178,44 @@ def _gates(root: Path, env: dict[str, str], targets: list[str]) -> int:
              "by:`), uv could not provide it — a launch problem, not a gate "
              "finding (docs/process/testing.md, \"Without the package index\")")
     return 0 if r.returncode == 0 else 1
+
+
+def _frontend_checkout_problem(root: Path, head: str) -> str | None:
+    if _git_out(root, "rev-parse", "HEAD") != head:
+        return "HEAD changed or is unreadable"
+    return certificate.clean_tree_problem(root)
+
+
+def _run_frontend_lane(root: Path, env: dict[str, str], line: merge_route.RefLine,
+                       suite: str, ran: dict) -> int:
+    import flakes  # noqa: PLC0415
+
+    pins = (line.remote_sha, line.local_sha)
+    if problem := _frontend_checkout_problem(root, line.local_sha):
+        _say(f"frontend lane: {problem} before the gates — refused")
+        return 1
+    ran["gates"] = True
+    if _gates(root, env, [line.remote_ref], lane_pins=pins):
+        return 1
+    if problem := certificate.noop_problem() or _frontend_checkout_problem(root, line.local_sha):
+        _say(f"frontend lane: {problem} before the suite — refused")
+        return 1
+    suite_env = flakes.clean_env(env)
+    suite_env.pop(flakes.SUITE_ABORT_ENV, None)
+    _say(f"frontend lane {line.remote_sha[:10]}..{line.local_sha[:10]}: $ {suite}")
+    try:
+        result = run_isolated(["sh", "-c", suite], cwd=root, env=git_environment(suite_env),
+                              timeout=FRONTEND_SUITE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        _say(f"frontend suite did not finish in {FRONTEND_SUITE_TIMEOUT_S} s — refused")
+        return 1
+    if result.returncode:
+        _say(f"frontend suite failed (exit {result.returncode}) — refused")
+        return 1
+    if problem := _frontend_checkout_problem(root, line.local_sha):
+        _say(f"frontend lane: {problem} after the suite — refused")
+        return 1
+    return 0
 
 
 def _fingerprint(root: Path) -> tuple[str, str | None]:
@@ -318,6 +363,20 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
         # the owner's skip is the frame's decision about the gates: pre-commit's
         # entry must not run them behind it
         ran["gates"] = "gates" in skips
+    if klass == "merge" and len(lines) == 1 and not skips:
+        line = updates[0]
+        if line.remote_sha.strip("0") and all(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha)
+                                             for sha in (line.remote_sha, line.local_sha)):
+            # The boarding verdict also accepts an active passenger. Publication
+            # requires the staging merge with the advertised old tip as first parent.
+            parents = _git_out(root, "rev-list", "--parents", "-n", "1", line.local_sha).split()
+            if len(parents) == 3 and parents[:2] == [line.local_sha, line.remote_sha]:
+                from frontend_lane import verdict  # noqa: PLC0415
+
+                lane_result = verdict(root, line.remote_sha, line.local_sha)
+                if lane_result.ok and lane_result.suite:
+                    # Check before quiet classification and ordinary proof lookup.
+                    return _run_frontend_lane(root, env, line, lane_result.suite, ran)
     try:
         cfg = testing_config.load(root)
     except testing_config.ConfigError as exc:
@@ -429,8 +488,8 @@ def run(root: Path, lines: list, env: dict[str, str]) -> int:
     rc = 1
     try:
         # git hands the hook GIT_DIR, GIT_INDEX_FILE, …: a gate or test that
-        # builds its own repo would write into this one. The runners inherit
-        # this process's environment, the gates get `env`.
+        # builds its own repo would write into this one. Ordinary suites inherit
+        # this process's environment. Gates and the frontend suite use `env`.
         drop_local_env(env, os.environ)
         rc = _run(root, lines, env, ran)
         return rc

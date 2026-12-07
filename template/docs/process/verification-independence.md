@@ -337,6 +337,30 @@ module is on, reports are published as issues (campaigns bundled under a
 parent) and the gate binds them: unpublished-without-waiver and untracked
 follow-up findings fail (see the module doc).
 
+## Frontend lane attestation
+
+Use one fresh Gemini reviewer with `bundle,non-implementing` independence
+for the full integration-base to kept-head artifact. The owner judges the
+kept UI live and the reviewer can work in parallel once that head is fixed.
+Record round 1 at Tier 1 under the full dated stub stem. Keep
+`fast-review-r1.md` under the stub's evidence slug, with the following header
+above the first blank line.
+
+```text
+work: <full dated stub stem>
+phase: code
+round: 1
+review: pass
+artifact: base=<integration SHA> head=<kept SHA>
+```
+
+For a block, use `review: block` and attest a block. Use the default journal
+and commit the report with the attestation via `attest.py --bundle <bundle>
+--with <report> --commit`. The other attest arguments name the work, tier,
+reviewer, recorded Gemini model, independence and verdict. The committed
+records attest to the review and the capture artifacts attest to the project
+workflow.
+
 ## Enforcement
 
 The `review` gate (`scripts/process/check_review.py`, core and always-on)

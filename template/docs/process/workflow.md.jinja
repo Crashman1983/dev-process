@@ -54,6 +54,31 @@ Implements the plan task by task. Enters: the plan. Produces: committed, tested 
 
 The gate before merge to the main branch. Enters: the branch diff plus the plan/spec. Produces: a pass/fail judgment on functional completeness, correctness, and adherence to these rules. Re-read the kernel (`kernel.md`) and `mandatory-rules.md` at entry — the review judges the change against them, and a long session may have compacted them out. The required depth *and independence* scale with the tier (`risk-tiers.md`, `verification-independence.md`): a fresh process reviews a read-only bundle rather than the producing context, and the implementing agent does not self-certify. For a Tier 2+ review, preserve this order: **final rebase → finalize the plan → build the bundle → independent review (REVIEW line to the journal with the bundle's reviewed range, written by `attest.py`) → archive the plan in a commit of its own → integrate**. Changing code or the reviewed diff after the bundle loops back to a new bundle and review; bookkeeping under `.process-work/` (the REVIEW line, the plan's archive commit) does not. The loop-back is priced: batch all of a round's must-fix findings into one fix pass and one push (each extra head commit re-pays the push-time gates and tests), and build the round-2+ bundle as a delta (`make_review_bundle.py --since <last reviewed head>`) so the reviewer re-reads the fix diff and the prior findings, not the whole branch — at every tier, while the verdict binds the whole branch. What a review actually checks — completeness, correctness, security, design, decisions, product frame, tests — is `review-checklist.md`. Use before every merge that the tier gates; fixes loop back through execute + review until clean — but the loop is capped: from the second blocked round of the work the fix session first records `REPLAN work=<id> round=<r>: increment|rebuild — <reason>` in the plan (Execute, "Fixing a review round"), and after the third blocking round the owner decides once — merge with named residuals, cut scope, or rebuild (`verification-independence.md`, "What blocks, and when the rounds stop"); a change that cannot converge is a scope or design problem, not a fixing problem. When a subagent engine ran per-task reviews during execute, do not pay the deepest review twice: the engine's final whole-branch review, run as a fresh process on the bundle with the REVIEW attestation, IS this gate; per-task reviews stay scoped and cheaper. Review is the binding gate for the **Definition of Done** (`definition-of-ready-and-done.md`): it does not pass unless each applicable DoD item — including that the **affected docs are updated** and the **issue status is set and closed with the commit ref** — is met or carries a documented, justified deviation (rule 8). A findings-producing review (Tier 3, audits/campaigns) writes a report — prompt, verdict, findings — to `.process-work/reviews/` (`verification-independence.md`); with the `github-issues` module the report is published as an issue and follow-up findings become tracked work.
 
+## Frontend try-out
+
+For an eligible frontend change, begin on the current integration base with
+the Tier 1 try-out stub and run the project's before-capture harness before
+editing. The base-declared screen set must cover the touched screens. Run the
+after-capture harness on the kept state. Commit the product, both sides of
+every declared screenshot pair and the configured stress fixture manifest
+together with the Tier 1 `usability:` commit line.
+
+Ask the owner to accept the kept head live. Give a fresh Gemini reviewer the
+full base-to-kept-head bundle in parallel. Commit the owner's `LIVE-ACCEPT`
+line on its own. Keep the report as a working file until the corresponding
+journal and report commit. See [the fast review format](verification-independence.md#frontend-lane-attestation).
+
+Keep the stub active and run the [frontend train](train.md#frontend-lane)
+from integration. Staging archives the stub. Use
+`uv run --script scripts/process/train.py run --frontend-lane --push` with the installed
+dev-process push hook to publish the judged SHA before the local fast-forward.
+The hook checks the advertised integration range and runs the frontend suite
+fresh on a green lane verdict. The project runs its configured frontend deploy
+command for the published SHA after a successful integration push.
+If a lane condition fails, name it and classify the full change by
+[risk tier](risk-tiers.md) before publishing ordinary boarding evidence or
+finishing the plan.
+
 ## Quick
 
 The Tier 0–1 shortcut: no separate plan file. Enters: a small, isolated request. Produces: the change plus a test (Tier 1). State goal, touched files, and risk before editing — the change as one observable sentence ("after this, <user> can …"; one that does not fit a sentence is not quick) and the terminal state of any data it writes. A change a user notices brings its news fragment (`news.md`). Before finishing, take a light pass over the two checklist questions most likely to bite a small change: untrusted input reaching a sink, and duplicating an existing behavior instead of changing its owner. Escalate to Plan the moment persistence, auth, contracts, external integrations, or anything another component depends on come into scope, when the fix needs a choice between valid designs, or when the work needs parallel subagents. A UI change also judges its own screenshots against the six usability keys of `review-checklist.md` (purpose, primary, controls, volume, states, tasks) and says so in a commit line `usability: usable — <reasons>` at or after its last UI change (DoD D9); `limited` or `not usable` blocks the merge.

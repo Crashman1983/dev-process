@@ -459,6 +459,40 @@ def _red_ids(raw, stacks: frozenset[str] = frozenset(), lanes: frozenset[str] = 
     return out
 
 
+def _frontend_lane(raw) -> dict:
+    required = {"paths", "contract", "excluded", "suite", "screens"}
+    if not isinstance(raw, dict) or not required <= raw.keys() or raw.keys() - (required | {"dependencies"}):
+        raise ConfigError("frontend_lane needs paths, contract, excluded, suite and screens "
+                          "(optionally dependencies)")
+    result = {}
+    for key in ("paths", "contract", "excluded", "dependencies"):
+        if key not in raw:
+            continue
+        where = f"frontend_lane.{key}"
+        globs = _strings(raw[key], where)
+        if (not globs and key != "dependencies") or len(globs) != len(set(globs)):
+            raise ConfigError(f"{where} needs unique globs and cannot be empty when required")
+        for glob in globs:
+            parts = glob.removesuffix("/").split("/")
+            if (not glob.strip() or glob.startswith(("/", "./")) or "\\" in glob or "\0" in glob
+                    or re.match(r"^[A-Za-z]:", glob) or any(p in ("", ".", "..") for p in parts)):
+                raise ConfigError(f"{where}: {glob!r} must be a relative glob")
+            if key == "paths":
+                first = parts[0]
+                capture = first.startswith("{") and first.endswith("}") and first[1:-1].isidentifier()
+                if capture or any(char in first for char in "*?["):
+                    raise ConfigError(f"{where}: {glob!r} must start with a literal path segment")
+        result[key] = globs
+    suite = raw["suite"]
+    if not isinstance(suite, str) or not suite.strip() or "\0" in suite:
+        raise ConfigError("frontend_lane.suite must be a nonblank shell command")
+    screens = _strings(raw["screens"], "frontend_lane.screens")
+    if (not screens or len(screens) != len(set(screens))
+            or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", screen) for screen in screens)):
+        raise ConfigError("frontend_lane.screens needs unique literal screenshot IDs")
+    return {**result, "suite": suite.strip(), "screens": screens}
+
+
 def parse(data) -> dict:
     """The validated configuration from the decoded JSON."""
     if not isinstance(data, dict):
@@ -467,7 +501,7 @@ def parse(data) -> dict:
              "preflight_timeout", "preboard", "preboard_timeout", "stacks", "areas", "red_ids",
              "worktree_disposable_ignored", "parcels", "merge_suite_timeout", "deploy_timeout",
              "test_workers", "timeout_signatures", "ui_fixture", "ui_live_acceptance",
-             "select_shadow", "train_worktree"}
+             "select_shadow", "train_worktree", "frontend_lane"}
     unknown = sorted(set(data) - known)
     if unknown:
         raise ConfigError(f"unknown key(s): {', '.join(unknown)} (known: {', '.join(sorted(known))})")
@@ -542,6 +576,8 @@ def parse(data) -> dict:
         if type(data["ui_live_acceptance"]) is not bool:
             raise ConfigError("ui_live_acceptance must be true or false")
         parsed["ui_live_acceptance"] = data["ui_live_acceptance"]
+    if "frontend_lane" in data:
+        parsed["frontend_lane"] = _frontend_lane(data["frontend_lane"])
     return parsed
 
 
