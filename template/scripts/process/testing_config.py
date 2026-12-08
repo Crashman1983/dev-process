@@ -670,7 +670,7 @@ def lane_script(root: Path) -> Path | None:
 
 
 _LANE_STATUS = re.compile(
-    r"[A-Za-z0-9_-]+: (?:free(?: \(\d+ slots\))?|held by \S.*|"
+    r"[\w-]+: (?:free(?: \(\d+ slots\))?|held by \S.*|"
     r"\d+/\d+ slots busy.*held by \S.*)"
 )
 
@@ -692,8 +692,9 @@ def lane_status(root: Path, env: dict | None = None, *, checked: bool = False) -
             raise ConfigError(f"cannot read lane status: {exc}") from exc
         return []
     lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
-    if checked and (r.returncode or not any(_LANE_STATUS.fullmatch(ln) for ln in lines)):
-        raise ConfigError(f"cannot read lane status: {f'exit {r.returncode}' if r.returncode else 'no usable status'}")
+    if checked and (r.returncode or not lines or not all(_LANE_STATUS.fullmatch(ln) for ln in lines)):
+        detail = f"exit {r.returncode}" if r.returncode else "empty or malformed status"
+        raise ConfigError(f"cannot read lane status: {detail}")
     return lines
 
 

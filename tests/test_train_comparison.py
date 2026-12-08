@@ -126,6 +126,29 @@ def test_offer_checks_origin_pin_without_adding_passengers(repo, tmp_path, monke
     assert len(_rows(repo)) == 1
 
 
+def test_offer_accepts_a_string_checkout(repo, tmp_path):
+    _branch(repo, "alpha", {"src/a": "a"})
+    _with_origin(repo, tmp_path)
+    tip = _sha(repo, "alpha")
+    assert _module(repo).offer(str(repo), branch="alpha", tip=tip)["state"] == "comparison"
+    assert [row["trigger"] for row in _rows(repo)] == [{"kind": "offer", "branch": "alpha", "tip": tip}]
+
+
+@pytest.mark.parametrize("root", ["", "  "])
+def test_depart_refuses_a_blank_explicit_root(repo, root):
+    (repo / root).mkdir(exist_ok=True)
+    assert "empty" in _depart(repo, root, expected=2)
+    assert not _record(repo).exists()
+
+
+@pytest.mark.parametrize("root", [None, "", "  "])
+def test_offer_refuses_an_invalid_caller_root(repo, monkeypatch, root):
+    monkeypatch.chdir(repo)
+    result = _module(repo).offer(root, branch="alpha", tip="a" * 40)
+    assert result["state"] == "refused" and "checkout" in result["reason"]
+    assert not _record(repo).exists()
+
+
 def test_path_holds_change_only_the_comparison_board(repo, monkeypatch):
     _main_commit(repo, {"Migration/old": "renamed", "src/other": "renamed too"}, "base files")
     _branch(repo, "held", {"src/old": "renamed", "Secrets/other": "renamed too",
@@ -174,6 +197,7 @@ def test_unreadable_paths_refuse_without_a_row(repo, monkeypatch, capsys, as_err
     ("scoped: held by pid 12 — pre-push\nfull: free", None),
     ("full: 1/2 slots busy — slot 0: free; slot 1: held by pid ? — unknown holder", "slot 1"),
     ("gpu: held by pid 12 — render", "gpu"),
+    ("scoped: free\nprüfung: held by pid 12 — render", "prüfung"),
 ])
 def test_comparison_reuses_lane_busy_diagnosis(repo, monkeypatch, status, busy):
     _branch(repo, "alpha", {"src/a": "a"})
@@ -184,7 +208,7 @@ def test_comparison_reuses_lane_busy_diagnosis(repo, monkeypatch, status, busy):
     row, = _rows(repo)
     assert row["would_depart"] is (busy is None)
     if busy:
-        assert row["reason"] == f"lane busy: {status}" and busy in row["reason"]
+        assert row["reason"] == "lane busy: " + status.splitlines()[-1] and busy in row["reason"]
 
 
 @pytest.mark.parametrize("problem, diagnostic", [
@@ -198,7 +222,7 @@ def test_comparison_reuses_lane_busy_diagnosis(repo, monkeypatch, status, busy):
     ("report-fetch", "published reports"), ("ref-list", "for-each-ref"),
     ("invalid-base", "base"), ("common-dir", "common dir"),
     ("lane-exit", "lane status"), ("lane-timeout", "lane status"),
-    ("lane-garbage", "lane status"), ("red-read", "red ledger"),
+    ("lane-garbage", "lane status"), ("lane-mixed", "lane status"), ("red-read", "red ledger"),
     ("lock-open", "train.lock"), ("lock-io", "lock I/O"),
 ])
 def test_unverified_inputs_refuse_without_a_row(repo, tmp_path, monkeypatch, capsys, problem, diagnostic):
@@ -252,8 +276,10 @@ def test_unverified_inputs_refuse_without_a_row(repo, tmp_path, monkeypatch, cap
     elif problem.startswith("lane-"):
         _branch(repo, "alpha", {"src/a": "a"})
         script = repo / "scripts/lane.py"
-        script.write_text("print('full: free')\n" if problem != "lane-garbage"
-                          else "print('full: freedom unknown')\n")
+        output = {"lane-garbage": "full: freedom unknown",
+                  "lane-mixed": "scoped: free\nfull: error probing lock"}
+        script.write_text(f"print({output.get(problem, 'full: free')!r})\n")
+        monkeypatch.setenv("PROCESS_TRAIN_MIN", "1")
         if problem == "lane-exit":
             with script.open("a") as out:
                 out.write("raise SystemExit(2)\n")
@@ -306,13 +332,20 @@ def test_depart_and_offer_share_the_train_lock_and_record(repo, tmp_path, monkey
     assert [r["trigger"]["kind"] for r in _rows(repo)] == ["depart", "offer"]
 
 
-@pytest.mark.parametrize("problem", ["json", "shape", "unreadable", "replace"])
+@pytest.mark.parametrize("problem", ["json", "shape", "nan", "infinity", "offer-extra", "unreadable", "replace"])
 def test_record_failures_preserve_existing_bytes(repo, monkeypatch, capsys, problem):
     _depart(repo)
     path = _record(repo)
     if problem in {"json", "shape"}:
         with path.open("ab") as out:
             out.write(b'{"kind":\n' if problem == "json" else b'{"kind":"comparison"}\n')
+    elif problem in {"nan", "infinity", "offer-extra"}:
+        row, = _rows(repo)
+        if problem == "offer-extra":
+            row["trigger"] = {"kind": "offer", "branch": "alpha", "tip": _sha(repo), "extra": "unexpected"}
+        else:
+            row["extra"] = float(problem)
+        path.write_text(json.dumps(row) + "\n")
     previous = path.read_bytes()
     train = _module(repo)
     with monkeypatch.context() as patch:

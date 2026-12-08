@@ -3636,6 +3636,10 @@ def _worktree_fields(root: Path, wt: Path) -> list[bytes] | None:
     return matching_fields
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"{value} is not valid JSON")
+
+
 def _declared(root: Path) -> bool | str:
     """Read only the location declaration from the regular config blob at HEAD."""
     import testing_config  # noqa: PLC0415
@@ -3656,11 +3660,8 @@ def _declared(root: Path) -> bool | str:
     if blob is None:
         return f"{refusal}: git cat-file failed"
 
-    def reject_constant(value: str) -> None:
-        raise ValueError(f"{value} is not valid JSON")
-
     try:
-        data = json.loads(blob.decode("utf-8"), parse_constant=reject_constant)
+        data = json.loads(blob.decode("utf-8"), parse_constant=_reject_json_constant)
     except (ValueError, RecursionError):
         return f"{refusal}: expected valid UTF-8 JSON"
     if not isinstance(data, dict):
@@ -3701,10 +3702,13 @@ COMPARISON_FILE = "comparison.jsonl"
 _COMPARISON_HOLD_COMPONENTS = frozenset({"migration", "migrations", "data", "secret", "secrets"})
 
 
-def _checkout_root(path: Path) -> Path:
+def _checkout_root(path: str | os.PathLike[str]) -> Path:
     try:
-        resolved = path.resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
+        raw = os.fspath(path)
+        if not raw.strip():
+            raise ValueError("the path is empty")
+        resolved = Path(raw).resolve(strict=True)
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
         raise ValueError(f"cannot resolve the Git checkout at {path}: {exc}") from exc
     top = _git_bytes(resolved, "rev-parse", "--show-toplevel")
     if not top or not top.endswith(b"\n"):
@@ -3712,16 +3716,14 @@ def _checkout_root(path: Path) -> Path:
     return Path(os.fsdecode(top.removesuffix(b"\n"))).resolve()
 
 
-def _comparison_location(root: Path, home: str | None) -> tuple[Path, Path, str]:
-    root = _checkout_root(root)
+def _comparison_location(caller: str | os.PathLike[str], home: str | None) -> tuple[Path, Path, str]:
+    root = _checkout_root(caller)
     common = _git_directory(root, "--git-common-dir")
     if common is None or not common.is_dir():
         raise ValueError(f"cannot verify the Git common directory at {root}")
     if home is not None:
         try:
-            if not home.strip():
-                raise ValueError("the path is empty")
-            root = _checkout_root(Path(home))
+            root = _checkout_root(home)
         except (OSError, RuntimeError, ValueError) as exc:
             raise ValueError(f"invalid PROCESS_TRAIN_HOME: {exc}") from exc
         if _git_directory(root, "--git-common-dir") != common:
@@ -3806,7 +3808,8 @@ def _check_comparison_row(row: object) -> None:
         raise ValueError("invalid comparison fields")
     trigger = row["trigger"]
     if trigger != {"kind": "depart"} and not (
-        trigger["kind"] == "offer" and isinstance(trigger["branch"], str)
+        isinstance(trigger, dict) and trigger.keys() == {"kind", "branch", "tip"}
+        and trigger["kind"] == "offer" and isinstance(trigger["branch"], str)
         and trigger["branch"] and _comparison_sha(trigger["tip"])
     ):
         raise ValueError("invalid comparison trigger")
@@ -3826,14 +3829,14 @@ def _append_comparison(path: Path, row: dict) -> None:
         previous = ""
     for line_no, line in enumerate(previous.splitlines(), 1):
         try:
-            _check_comparison_row(json.loads(line))
+            _check_comparison_row(json.loads(line, parse_constant=_reject_json_constant))
         except (ValueError, KeyError, TypeError, RecursionError) as exc:
             raise ValueError(f"invalid comparison record {path}, line {line_no}") from exc
     sep = "\n" if previous and not previous.endswith("\n") else ""
     process_git.atomic_write_text(path, previous + sep + json.dumps(row, allow_nan=False) + "\n")
 
 
-def _compare_departure(root: Path, *, pin: tuple[str, str] | None = None) -> tuple[int, str]:
+def _compare_departure(caller: str | os.PathLike[str], *, pin: tuple[str, str] | None = None) -> tuple[int, str]:
     import testing_config  # noqa: PLC0415
 
     try:
@@ -3841,7 +3844,7 @@ def _compare_departure(root: Path, *, pin: tuple[str, str] | None = None) -> tup
             raise ValueError(problem)
         minimum, hours = _comparison_thresholds()
         home = os.environ.get("PROCESS_TRAIN_HOME") if pin is not None else None
-        root, common, local = _comparison_location(root, home)
+        root, common, local = _comparison_location(caller, home)
         with _TrainLock(root, common=common):
             sha, board = _comparison_board(root, local, pin)
             lanes = (testing_config.lane_status(root, env=git_environment(), checked=True)
@@ -3863,7 +3866,7 @@ def _compare_departure(root: Path, *, pin: tuple[str, str] | None = None) -> tup
     return 0, f"train comparison recorded: {'would depart' if ready else 'would wait'} — {reason}"
 
 
-def offer(root: Path, *, branch: str, tip: str) -> dict[str, str]:
+def offer(root: str | os.PathLike[str], *, branch: str, tip: str) -> dict[str, str]:
     """Record a comparison triggered by the exact published review-pass pin."""
     status, reason = _compare_departure(root, pin=(branch, tip))
     return {"state": "comparison" if status == 0 else "refused", "reason": reason}
@@ -6326,7 +6329,7 @@ def main(argv: list[str]) -> int:
     r.add_argument("--dry-run", action="store_true")
     a = p.parse_args(argv)
     if a.command == "depart":
-        status, message = _compare_departure(Path(a.root))
+        status, message = _compare_departure(a.root)
         print(message, file=sys.stderr if status else sys.stdout)
         return status
     if a.command == "run" and a.frontend_lane:
