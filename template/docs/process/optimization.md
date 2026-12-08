@@ -17,10 +17,10 @@ change or a published release does not end an experiment.
 
 | Goal | Measure | Where it comes from |
 |---|---|---|
-| Lead time | start of planning to verified deploy; median and P90, working and waiting time apart | `process_kpis.py flow` (telemetry module) |
+| Lead time | estimated work start to observed production, with median, p90 and coverage for lead and handoff gaps | `tower.py --flow` (telemetry module) |
 | Tokens | every dispatched session of planning, execution, review and repair; cache shares apart (sessions started outside dispatch are not counted) | `flow`, `cost --issue N` (policy `transcripts`) |
-| Follow-up defects | escapes after deploy, linked to their origin issue (`Regression-of: #N`, `commits.md`) | `flow` (measured), `cfr` (proxy) |
-| Owner effort | owner `DECISION` lines per issue | `flow` (proxy — active time and rescue interventions are not measured yet) |
+| Follow-up defects | recorded fixes reaching production within observed 30-day follow-ups, linked by `Regression-of: #N` | `tower.py --flow`, `cfr` (proxy) |
+| Owner effort | owner `DECISION` lines in uniquely paired committed local plans | `tower.py --flow` (decision-count proxy) |
 | Recovery time | detection to working again | not measured until the project records incidents |
 | Value kept | the original acceptance criteria hold and the work is usable as intended | DoD (`definition-of-ready-and-done.md`) |
 | Value delivered | an epic becomes usable; a disruptive bug reported by the owner is fixed fast | `process_kpis.py outcomes` (the mandate's `outcomes` markers) |

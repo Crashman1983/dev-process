@@ -698,3 +698,40 @@ HTML/CSS/JS, stdlib only.
   For projects without live acceptance, the screen-only command is
   `uv run scripts/process/ui_evidence.py today --mark --url <tower URL>`.
 
+
+## Work to production
+
+Run `uv run scripts/process/tower.py --flow [--days N] [--json]` or open **Work
+to production** in the browser. The window defaults to 28 days and accepts 1–365.
+Both views use locally available integration history. `PROCESS_TOWER_REMOTE`
+applies to the ordinary tower table. The browser requests flow while the panel
+is open and shares one calculation per server with at least 15 minutes between
+attempts. The telemetry module supplies the calculation.
+
+The cohort contains works with an end in the window. Lead and handoff
+percentiles use the works that closed in one bounded, unmixed train merge on
+the first-parent line. The panel counts exclusions, unclaimed events and mixed
+events. Median and nearest-rank p90 use the samples with values and show low
+confidence below five. Coverage distinguishes estimates, unknowns and
+inapplicable samples.
+
+The earliest bounded Git author time estimates work start. Merge commit time
+estimates arrival on main. The main-to-production estimate can include
+pre-push suite time and publication delay. The first attributable production
+record supplies the observed endpoint.
+Handoff gaps pair local `planned` reports with `execute` starts and local
+`pushed` reports with `review` starts. The branch and issue must match uniquely.
+
+The rework guard uses 30-day production follow-ups with successful deploy
+coverage through the horizon. Without any local `Regression-of:` evidence
+across these observed windows, their rework rate is unknown. The other guards
+show revert commits per identified work, owner decisions and output tokens for
+each work's latest recorded set when that set is complete. Shadow counts show
+recorded Tier 2 plan verdicts and reviews of shipped heads.
+
+Record deployments in the clone where the panel runs. When the deployed SHA is
+known, bootstrap with `uv run scripts/process/deploy_record.py add --commit "<currently deployed sha>"`.
+The first success establishes baseline ancestry with unknown arrival times.
+Later records date newly reachable commits. Gaps in recording limit coverage.
+Projects without a deploy step can set `"deploy": false` in
+`docs/process/optimization.local.json` and use the start-to-main estimate.

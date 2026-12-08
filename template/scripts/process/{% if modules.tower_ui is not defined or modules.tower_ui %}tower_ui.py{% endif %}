@@ -68,6 +68,8 @@ REQUEST_READ_DEADLINE_SECONDS = 15.0
 MAX_CONNECTIONS_PER_CLIENT = 8  # plus one reserve connection, for POST /api/auth/check only
 COLD_RETRY_AFTER_SECONDS = 2
 ACTION_WAIT_SECONDS = 30.0  # a state request after an action waits this long for the build after it
+FLOW_REFRESH_SECONDS = 900.0
+_flow_clock = time.monotonic
 SLOW_SECTIONS_SECONDS = 60.0  # lanes, local/Codex/source findings refresh on this clock
 AUTH_WINDOW_SECONDS = 60.0
 AUTH_MAX_FAILURES = 10
@@ -1322,6 +1324,21 @@ _HTML_PAGE = r"""<!DOCTYPE html>
     .shot-img img { display: block; width: 100%; height: auto; }
     .shot-bbox { position: absolute; border: 2px solid var(--err); pointer-events: none; }
     .shot-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; overflow-wrap: anywhere; }
+    #flow-panel > summary { justify-content: flex-start; }
+    #flow-panel > summary::before { content: "▸"; color: var(--accent); }
+    #flow-panel[open] > summary::before { content: "▾"; }
+    .flow-status { margin: 8px 0; }
+    .flow-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+      gap: 8px; margin: 10px 0;
+    }
+    .flow-card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 6px;
+      padding: 10px 12px; min-width: 0; overflow-wrap: anywhere;
+    }
+    .flow-card h3 { margin: 0 0 4px; font-size: 13px; font-weight: 650; }
+    .flow-card p { margin: 4px 0 0; }
     .shot-more { min-height: 44px; }
     .shot-overlay {
       position: fixed; inset: 0; background: var(--bg); z-index: 10; overflow: auto;
@@ -1354,6 +1371,14 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         <span class="xs mono muted">on permission · the steward · the train</span>
       </div>
       <div id="waiting-box" class="box"><div class="empty">Loading…</div></div>
+    </section>
+
+    <section class="sec">
+      <details id="flow-panel">
+        <summary class="sec-head"><h2>Work to production</h2></summary>
+        <p id="flow-status" class="flow-status xs muted" role="status"></p>
+        <div id="flow-box"></div>
+      </details>
     </section>
 
     <section class="sec" id="screens-sec" hidden>
@@ -1794,13 +1819,72 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         }
       }
 
+      const flowLabels = __FLOW_LABELS__;
+      const flowDetails = document.getElementById("flow-panel");
+      const flowNumber = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+
+      function renderFlow() {
+        if (!flowDetails.open) return;
+        const status = document.getElementById("flow-status");
+        const box = document.getElementById("flow-box");
+        const panel = latest?.flow;
+        const age = latest?.flow_age_seconds;
+        status.textContent = !panel ? "Calculating local flow…"
+          : (latest.flow_loading ? "Refreshing · " : "") + "Updated " + flowNumber.format(age ?? 0) + " s ago";
+        box.replaceChildren();
+        if (!panel) return;
+
+        function text(parent, tag, content, style = "") {
+          const element = el(tag, style, content);
+          parent.appendChild(element);
+          return element;
+        }
+        if (panel.why) {
+          text(box, "p", flowLabels.reasons[panel.why], "flow-status");
+          return;
+        }
+        const value = n => n === null ? "—" : flowNumber.format(n);
+        const hours = n => n === null ? "—" : value(n) + " h";
+        const metrics = record => Object.entries(record).filter(([key]) => key !== "why")
+          .map(([key, n]) => key.replaceAll("_", " ") + " " + value(n)).join(" · ");
+        const because = record => record.why ? " · " + flowLabels.reasons[record.why] : "";
+        text(box, "p", panel.days + " days · " + panel.now + " · " + panel.integration.slice(0, 12), "xs mono");
+        text(box, "p", flowLabels.provenance, "xs muted");
+        text(box, "p", "Cohort — " + metrics(panel.cohort), "xs");
+        text(box, "p", "Deploy — " + metrics(panel.deploy) + because(panel.deploy), "xs");
+        const grid = text(box, "div", "", "flow-grid");
+        for (const [key, title] of Object.entries(flowLabels.rows)) {
+          const row = panel.rows[key];
+          const card = text(grid, "article", "", "flow-card");
+          text(card, "h3", title);
+          text(card, "p", "Median " + hours(row.median_h) + " · p90 " + hours(row.p90_h), "mono");
+          text(card, "p", "measured " + row.measured + " · estimated " + row.estimated
+            + " · unknown " + row.unknown + " · inapplicable " + row.na, "xs");
+          const n = row.measured + row.estimated;
+          const note = Object.entries(row.reasons).map(([code, count]) => flowLabels.reasons[code] + " (" + count + ")");
+          if (!panel.cohort.eligible) note.push("No eligible works");
+          if (n > 0 && n < 5) note.push("confidence: low (n=" + n + "<5)");
+          text(card, "p", note.join(" · "), "xs muted");
+        }
+        const guards = text(box, "div", "", "flow-grid");
+        for (const [key, title] of Object.entries(flowLabels.guards)) {
+          const guard = panel.guards[key] ?? panel.shadow[key];
+          const card = text(guards, "article", "", "flow-card");
+          text(card, "h3", title);
+          text(card, "p", metrics(guard) + because(guard), "xs");
+        }
+      }
+
       async function fetchState(force) {
         if (stateInFlight) return;  // one poll at a time
         stateInFlight = true;
         loadingHint = true;
         renderFresh();
         const epoch = stateEpoch;
-        const url = force ? "/api/state?refresh=1" : "/api/state";
+        const query = new URLSearchParams();
+        if (force) query.set("refresh", "1");
+        if (flowDetails.open) query.set("flow", "1");
+        const url = query.size ? "/api/state?" + query : "/api/state";
         try {
           const res = await fetch(url, { headers: authHeaders(false) });
           if (epoch !== stateEpoch) return;
@@ -2159,6 +2243,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 
         document.getElementById("repo-name").textContent = latest.repo || "tower";
         renderScreens();
+        renderFlow();
         const meta = [latest.integration_ref || "no-integration", latest.generated || ""].filter(Boolean).join(" · ");
         document.getElementById("meta-line").textContent = meta;
         renderFresh();
@@ -2305,6 +2390,13 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         }
       });
 
+      flowDetails.addEventListener("toggle", () => {
+        if (flowDetails.open) {
+          renderFlow();
+          if ((!latest?.auth_all || unlocked) && Date.now() >= retryUntil) fetchState(false);
+        }
+      });
+
       fetchState(false);
       setInterval(() => {
         if (document.visibilityState !== "visible") return;
@@ -2317,6 +2409,11 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 </body>
 </html>
 """
+
+_HTML_PAGE = _HTML_PAGE.replace("__FLOW_LABELS__", json.dumps({
+    "reasons": _tower.FLOW_REASONS, "rows": _tower.FLOW_ROWS,
+    "provenance": _tower.FLOW_PROVENANCE, "guards": _tower.FLOW_GUARDS,
+}))
 
 
 class TowerUIServer(http.server.ThreadingHTTPServer):
@@ -2368,6 +2465,10 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
         self._slow: dict[str, Any] | None = None
         self._slow_at = 0.0
         self._slow_running = False
+        self._flow_attempted: float | None = None
+        self._flow_finished: float | None = None
+        self._flow_running = False
+        self._flow_result: dict | None = None
         self._remote_at: float = 0.0
         self._remote_preserve: dict[str, Any] = {}
         self._action_lock = threading.Lock()
@@ -2620,6 +2721,35 @@ class TowerUIServer(http.server.ThreadingHTTPServer):
                 self._building = False
                 self._cond.notify_all()
             raise
+
+    def flow_state(self) -> dict[str, Any]:
+        """An opted-in request starts at most one local attempt per cooldown."""
+        with self._cond:
+            now = _flow_clock()
+            if (not self._closing and not self._flow_running
+                    and (self._flow_attempted is None or now - self._flow_attempted >= FLOW_REFRESH_SECONDS)):
+                self._flow_attempted = now
+                self._flow_running = True
+                try:
+                    threading.Thread(target=self._refresh_flow, name="tower-ui-flow", daemon=True).start()
+                except RuntimeError as exc:
+                    print(f"tower flow: {exc}", file=sys.stderr)
+                    self._flow_result = {"v": 1, "days": _tower.FLOW_DEFAULT_DAYS, "why": "execution_unavailable"}
+                    self._flow_finished = now
+                    self._flow_running = False
+            age = None if self._flow_finished is None else round(now - self._flow_finished, 1)
+            return {"flow": self._flow_result, "flow_age_seconds": age, "flow_loading": self._flow_running}
+
+    def _refresh_flow(self) -> None:
+        try:
+            result = _tower.flow_panel(self.root)
+        except Exception as exc:
+            print(f"tower flow: {exc}", file=sys.stderr)
+            result = {"v": 1, "days": _tower.FLOW_DEFAULT_DAYS, "why": "execution_unavailable"}
+        with self._cond:
+            self._flow_result = result
+            self._flow_finished = _flow_clock()
+            self._flow_running = False
 
     def get_state(self, *, force_refresh: bool = False, redact_screen: bool = False,
                   wait_seconds: float = ACTION_WAIT_SECONDS) -> dict[str, Any] | None:
@@ -3075,13 +3205,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                         authed = self.server.is_valid_bearer(self.headers.get("Authorization"))
                     redact_screen = (not self.server.is_loopback) and (not authed)
                     force = query.get("refresh", ["0"])[0] == "1"
+                    flow = self.server.flow_state() if method == "GET" and query.get("flow") == ["1"] else {}
                     snap = self.server.get_state(force_refresh=force, redact_screen=redact_screen)
                     if snap is None:  # cold: the build is scheduled; never hold the slot through it
                         self._send_json(503, {"ok": False, "building": True, "error": "state is being built",
-                                              "build_error": self.server.cold_error()},
+                                              "build_error": self.server.cold_error(), **flow},
                                         extra_headers={"Retry-After": str(COLD_RETRY_AFTER_SECONDS)})
                         return
-                    self._send_json(200, snap)
+                    self._send_json(200, {**snap, **flow})
                     return
                 if path == "/api/ui-image":
                     self._serve_ui_image(query, client_ip)

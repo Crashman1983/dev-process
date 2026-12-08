@@ -1171,3 +1171,256 @@ def test_screens_job_failure_is_shown_not_fatal(screens_repo, monkeypatch):
         assert "RuntimeError: cannot list" in s["error"] and s["merged"] == []
     finally:
         _stop_server(srv, th)
+
+
+@pytest.fixture
+def flow_ui(render, tmp_path, monkeypatch):
+    root = render(tmp_path / "repo", {"project_name": "flow", "modules": {"tower_ui": True}})
+    _repo(root)
+    ui = _load_ui(root)
+
+    # Exercise HTTP parsing and dispatch without binding a network socket.
+    def init_transport(server, address, handler):
+        server.server_address = (address[0], address[1] or 8765)
+        server.RequestHandlerClass = handler
+
+    monkeypatch.setattr(ui.http.server.ThreadingHTTPServer, "__init__", init_transport)
+    monkeypatch.setattr(ui.http.server.ThreadingHTTPServer, "server_close", lambda server: None)
+    return root, ui
+
+
+def _flow_http(srv, path, *, headers=None):
+    from io import BytesIO
+
+    request = [f"GET {path} HTTP/1.1", f"Host: 127.0.0.1:{srv.bound_port}",
+               *(f"{name}: {value}" for name, value in (headers or {}).items())]
+
+    class Transport:
+        def __init__(self):
+            self.incoming = BytesIO(("\r\n".join(request) + "\r\n\r\n").encode())
+            self.outgoing = bytearray()
+
+        def settimeout(self, timeout):
+            pass
+
+        def makefile(self, mode, buffering):
+            assert mode == "rb"
+            return self.incoming
+
+        def sendall(self, data):
+            self.outgoing.extend(data)
+
+    for _ in range(200):
+        transport = Transport()
+        srv.RequestHandlerClass(transport, ("127.0.0.1", 43121), srv)
+        head, _, body = transport.outgoing.partition(b"\r\n\r\n")
+        code = int(head.split(b" ", 2)[1])
+        if not _cold(code, body):
+            return code, body
+        time.sleep(0.05)
+    pytest.fail("state build did not finish")
+
+
+
+def _child_flow(now):
+    def row(estimated, unknown, na, reasons):
+        return {"median_h": 2 if estimated else None, "p90_h": 3 if estimated else None, "measured": 0,
+                "estimated": estimated, "unknown": unknown, "na": na, "reasons": reasons}
+
+    return {
+        "v": 1, "days": 28, "now": now.isoformat().replace("+00:00", "Z"), "integration": "a" * 40,
+        "cohort": {"identified": 2, "eligible": 2, "multi_or_side": 0, "closure_unknown": 0,
+                   "other": 0, "unclaimed_events": 0, "mixed_events": 0},
+        "deploy": {"ok": None, "failed": None, "matched": 0, "why": "no_deploy_configured"},
+        "rows": {
+            "start_main": row(2, 0, 0, {"git_time_estimate": 2}),
+            "start_prod": row(0, 0, 2, {"no_deploy_configured": 2}),
+            "main_prod": row(0, 0, 2, {"no_deploy_configured": 2}),
+            "plan_wait": row(1, 1, 0, {"stage_gap_estimate": 1, "stage_evidence_missing": 1}),
+            "review_wait": row(0, 2, 0, {"stage_evidence_missing": 2}),
+        },
+        "guards": {
+            "rework": {"affected": 0, "open": 0, "closed": 0, "unknown": 2, "rate": None,
+                       "why": "no_deploy_configured"},
+            "revert": {"commits": 1, "works": 2, "per_work": 0.5, "why": None},
+            "owner": {"total": 0, "known": 1, "unknown": 1, "median": 0, "why": "partial_coverage"},
+            "cost": {"known": 0, "partial": 1, "unknown": 1, "median_tokens": None, "p90_tokens": None,
+                     "why": "evidence_missing"},
+        },
+        "shadow": {
+            "sc_b": {"observed": 1, "blocked": 1, "unknown": 1, "na": 0, "why": "partial_coverage"},
+            "sc_c": {"observed": 0, "blocked": 0, "unknown": 2, "na": 0, "why": "evidence_missing"},
+        },
+    }
+
+
+def _write_flow_child(root, payload):
+    if not isinstance(payload, bytes):
+        payload = json.dumps(payload).encode()
+    (root / "scripts/process/process_kpis.py").write_text(
+        f"import sys\nsys.stderr.write('private /secret/path\\n')\nsys.stdout.buffer.write({payload!r})\n"
+    )
+
+
+def _read_flow_http(srv, *, authorized=False):
+    headers = {"Authorization": f"Bearer {srv.token}"} if authorized else None
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        status, raw = _flow_http(srv, "/api/state?flow=1", headers=headers)
+        assert status == 200
+        data = json.loads(raw)
+        if data.get("flow") is not None and not data.get("flow_loading"):
+            return data["flow"]
+        time.sleep(0.02)
+    pytest.fail("flow request did not publish a result")
+
+
+@pytest.mark.parametrize("kind", ["raw", "extra", "duplicate", "nan", "bool", "counts", "time", "large",
+                                  "wrong_days", "bad_rate", "enum", "not_utf8", "missing",
+                                  "rework_without_anchor", "code_review_na"])
+def test_flow_child_payload_validation_at_cli_and_http_boundaries(flow_ui, kind):
+    """AC-23."""
+    from datetime import datetime, timezone
+
+    root, ui = flow_ui
+    payload = _child_flow(datetime.now(timezone.utc))
+    raw = json.dumps(payload).encode()
+    if kind == "raw":
+        raw += b"\nprivate /secret/path"
+    elif kind == "extra":
+        payload["extra"] = "/secret/path"
+    elif kind == "duplicate":
+        raw = raw[:-1] + b', "days": 28}'
+    elif kind == "nan":
+        payload["rows"]["start_main"]["median_h"] = float("nan")
+    elif kind == "bool":
+        payload["cohort"]["eligible"] = True
+    elif kind == "counts":
+        payload["rows"]["plan_wait"]["estimated"] += 1
+    elif kind == "time":
+        payload["now"] = "2026-02-31T12:00:00Z"
+    elif kind == "large":
+        raw = b" " * (16 * 1024) + raw
+    elif kind == "wrong_days":
+        payload["days"] = 29
+    elif kind == "bad_rate":
+        payload["guards"]["revert"]["per_work"] = 0.6
+    elif kind == "enum":
+        payload["shadow"]["sc_c"]["why"] = "/secret/path"
+    elif kind == "not_utf8":
+        raw = b"\xff" + raw
+    elif kind == "missing":
+        del payload["shadow"]["sc_c"]["why"]
+    elif kind == "rework_without_anchor":
+        payload["guards"]["rework"].update(closed=1, unknown=1, rate=0, why="partial_coverage")
+    elif kind == "code_review_na":
+        payload["shadow"]["sc_c"].update(na=2, unknown=0, why="empty_subset")
+    _write_flow_child(root, raw if kind in {"raw", "duplicate", "large", "not_utf8"} else payload)
+    cli = [sys.executable, "scripts/process/tower.py", "--flow"]
+    failure = {"v": 1, "days": 28, "why": "invalid_payload"}
+    result = subprocess.run([*cli, "--json"], cwd=root, capture_output=True, text=True)
+    assert result.returncode == 0 and json.loads(result.stdout) == failure
+    human = subprocess.run(cli, cwd=root, capture_output=True, text=True)
+    assert human.returncode == 0 and "Invalid telemetry payload" in human.stdout
+    assert "/secret/path" not in human.stdout
+    srv, _ = ui.create_server(root, token="flow-boundary-token")
+    try:
+        srv.is_loopback = False  # exercise both redacted and bearer-authorized views on loopback
+        assert _read_flow_http(srv) == _read_flow_http(srv, authorized=True) == failure
+    finally:
+        srv.server_close()
+
+
+def test_opted_in_flow_runs_on_its_own_clock_once(flow_ui, monkeypatch):
+    """AC-24."""
+    root, ui = flow_ui
+    started, release = threading.Event(), threading.Event()
+    calls = []
+    tick = [1000.0]
+    monkeypatch.setattr(ui, "_flow_clock", lambda: tick[0])
+
+    def compute(path):
+        assert path == root
+        calls.append(tick[0])
+        started.set()
+        assert release.wait(5)
+        why = "module_unavailable" if len(calls) == 1 else "timeout"
+        return {"v": 1, "days": 28, "why": why}
+
+    monkeypatch.setattr(ui._tower, "flow_panel", compute)
+    srv, _ = ui.create_server(root, read_only=True)
+    try:
+        code, raw = _flow_http(srv, "/api/state?flow=1")
+        assert started.wait(1)
+        assert code == 200 and json.loads(raw)["flow_loading"] and len(calls) == 1
+        assert "flow" not in json.loads(_flow_http(srv, "/api/state?refresh=1")[1])
+        for _ in range(3):
+            assert json.loads(_flow_http(srv, "/api/state?flow=1")[1])["flow_loading"]
+        release.set()
+        assert _read_flow_http(srv)["why"] == "module_unavailable"
+        tick[0] += 899
+        assert _read_flow_http(srv)["why"] == "module_unavailable"
+        assert len(calls) == 1
+        tick[0] += 1
+        assert "flow" not in json.loads(_flow_http(srv, "/api/state")[1])
+        assert len(calls) == 1
+        assert _read_flow_http(srv)["why"] == "timeout"
+        assert calls == [1000, 1900]
+    finally:
+        release.set()
+        srv.server_close()
+
+
+def test_auth_all_checks_bearer_before_scheduling_flow(flow_ui, monkeypatch):
+    """AC-24/40. Unauthenticated opt-in has no effect on flow work."""
+    root, ui = flow_ui
+    srv, _ = ui.create_server(root, token="flow-auth-token", auth_all=True)
+
+    def unexpected_flow():
+        pytest.fail("unauthenticated request scheduled flow work")
+
+    monkeypatch.setattr(srv, "flow_state", unexpected_flow)
+    try:
+        status, raw = _flow_http(srv, "/api/state?flow=1")
+        assert status == 401
+        assert "flow" not in json.loads(raw)
+    finally:
+        srv.server_close()
+
+
+def test_flow_quality_agrees_in_cli_json_cli_text_and_http(flow_ui):
+    """AC-29."""
+    from datetime import datetime, timezone
+
+    root, ui = flow_ui
+    payload = _child_flow(datetime.now(timezone.utc))
+    _write_flow_child(root, payload)
+    cli = [sys.executable, "scripts/process/tower.py", "--flow"]
+    result = subprocess.run([*cli, "--json"], cwd=root, capture_output=True, text=True)
+    assert result.returncode == 0 and json.loads(result.stdout) == payload
+    human = subprocess.run(cli, cwd=root, capture_output=True, text=True).stdout
+    assert "estimated 1" in human and "unknown 1" in human and "inapplicable 2" in human
+    assert "merge commit time" in human and "n=1<5" in human
+    srv, _ = ui.create_server(root, read_only=True, remote=True)
+    try:
+        assert _read_flow_http(srv) == payload
+        page = _flow_http(srv, "/")[1].decode()
+        assert 'id="flow-panel"' in page and "merge commit time" in page and "stage_gap_estimate" in page
+    finally:
+        srv.server_close()
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_default_browser_poll_spawns_no_flow_process_local_or_remote(flow_ui, remote):
+    """AC-40."""
+    root, ui = flow_ui
+    marker = root / "ran-flow"
+    (root / "scripts/process/process_kpis.py").write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()")
+    srv, _ = ui.create_server(root, read_only=True, remote=remote)
+    try:
+        for query in ("", "?refresh=1", "?flow=0", "?refresh=1"):
+            code, body = _flow_http(srv, "/api/state" + query)
+            assert code == 200 and "flow" not in json.loads(body)
+            assert not marker.exists()
+    finally:
+        srv.server_close()
