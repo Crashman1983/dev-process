@@ -10,6 +10,56 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.127.0 — Checked forms, train comparisons, test selection, and time to production · 2026-12-08
+
+**Why.**
+- **Plan and review forms.** Hand-written criteria and report headers could fail late, and a project copy of a checker could disagree with the template gate.
+- **Dispatch and the merge train.** Autopilot needed a session or a manual trigger, and projects had no record of when an automatic train would have departed.
+- **Test selection.** Shadow runs showed what could narrow, while the existing manual train still ran its usual full suite.
+- **Time to production.** A merge did not show when a change reached production or where it had waited along the way.
+
+**What changes.**
+
+*Plan and review forms*
+
+- [recommended] **Write criteria, evidence and review report headers with `form.py`.** The tool assigns criterion IDs in a sealed block, writes headers from the review bundle and validates changes to the report verdict. A bare AC reference in prose is no longer a criterion. The staged `form-check` hook checks changed plans and reports at commit when the git-hooks module is installed. Each rule has one checker, and the gate runner owns the template's `feature-registry` check. Existing legacy plans and reports stay readable.
+- [required] **Move any local `feature-registry` override to its own gate name.** The gate runner now reserves `feature-registry` for the template checker.
+
+*Autopilot timer*
+
+- [optional] **Schedule autopilot with a systemd user timer.** Each tick runs the existing `dispatch.py autopilot` in a oneshot service, then invokes `train.py depart` in the existing train checkout if `PROCESS_TRAIN_HOME` is set. Exit 75 counts as contention. Hard failures show up in the unit status and journal.
+
+*Train comparison week*
+
+- [optional] **Collect a week of comparisons alongside manual departures.** `train.py depart` and offers after a confirmed review pass record whether the train would have departed, including candidates, migration/data/secrets paths that would be held, and lane or threshold waits. Comparison never stages, merges, pushes or deploys and supplies no gate evidence. A refused review-pass comparison is a note on stderr and dispatch closes the phase normally (L-Z4). Arming automatic departures is planned for v2.128 after the comparison week.
+
+*Armed test selection*
+
+- [optional] **Arm test selection for the existing manual train.** Selection applies only to `train.py run --push` through the standalone push guard. Use `test_select.py arm --without-evidence --why "<reason>"` to record explicit consent, `arm --status` to check arming and the full-run record, and `disarm` to switch it off locally. The nightly full suite is the safety net. A red nightly flags the suspect commits and forces the next non-quiet armed departure to run the full suite. A fresh green full run from the nightly or the train restores selection.
+
+*Time to production*
+
+- [recommended] **Open the tower's Work to production panel or run `tower.py --flow`.** See median and p90 from work start to production, waits at the plan and review handoffs, and time from main to production. The panel labels Git-based estimates and uses `deploy_record.py` for observed production endpoints. It shows reverts and recorded rework, owner decision counts and recorded token cost, plus shadow counters for skipped Tier 2 plan reviews and reviews after merge. These metrics feed no gates.
+
+**Not in this release.** No-wait starts, the service ledger, stale-block alarms, dependency repair, a dedicated train checkout, automatic departures, cross-host boarding, and automatic rechecks of pushes that bypass the train.
+
+**Effect.** Form errors surface at commit. Projects can collect evidence for automatic departures, shorten eligible manual train runs with a nightly full suite, and see where work waits before it reaches production.
+
+**Changed sections.**
+- `docs/process/journal-state-plans.md`, `docs/process/review-checklist.md`, `docs/process/modules/feature-registry.md`, `docs/process/modules/git-hooks.md`, `scripts/process/form.py`
+- `docs/process/tower.md`, `docs/process/train.md`, `scripts/process/service_tick.py`, `scripts/process/train.py`
+- `docs/process/testing.md`, `scripts/process/test_select.py`
+- `docs/process/modules/telemetry.md`, `docs/process/optimization.md`, `scripts/process/deploy_record.py`, `scripts/process/process_kpis.py`
+
+**Update.** `template_update.py` as usual.
+
+- If a local gate overrides `feature-registry`, move the extra check to its own gate name and point project instructions at the template gate runner. Keep the existing mode history. Check registration with `gate_runner.py --list` and effective modes with `gate_modes.py status`, and record any intended mode change under the appropriate name. If the project owns its pre-commit config, copy the `form-check` entry, install the pre-commit stage and verify with `pre-commit run form-check` on the intended staged files.
+- To schedule autopilot, install the timer and oneshot from the tower guide under the dispatch account on the dispatch host. Set the controller paths and `PATH`. For the comparison week, point `PROCESS_TRAIN_HOME` at the existing integration checkout sharing the controller's Git common directory. Unset it on dispatch-only hosts. Keep `SuccessExitStatus=75`. Verify and reload the units, check an idle tick and its new comparison row, then enable the timer. Verify its schedule and check the service status and journal. Review one week of rows against manual use, then disable the comparison schedule.
+- To enable test selection, update main and every train and gate checkout first. Commit `train_select` in `docs/process/testing.local.json` separately from the template update. Set `select_stacks`, `full_paths` with tracked literal roots, and `full_stages`. Configure `merge_suite` and `merge_scope`, ensure the suite writes its stage list and timing markers, and wrap recipes that may narrow with `test_select.py exec`. Install the standalone guard with `install_hooks.py` in the existing train checkout. Schedule `test_select.py nightly` there and check `nightly --status`. Point the tower there too. Once the key is on the integration branch, arm with the owner's explicit consent and verify with `arm --status`. Use `shadow-report` to inspect available observations. Deploy only commits covered by a green full run.
+- With telemetry enabled, record the currently deployed SHA once if known, then run `uv run scripts/process/deploy_record.py add --commit "<deployed sha>"` after each successful production deploy. Otherwise the first recorded success sets the baseline. Verify with `deploy_record.py last` in the same Git common directory the tower reads. Report recording errors as warnings independently of the deployment result. Projects without a deploy step can set `"deploy": false` in their mandate and use time to main.
+
+Details: [Plan](docs/analysis/2026-12-08-v2.127.md) with its parts [plan and review forms](docs/analysis/2026-12-08-v2.127-form.md), [autopilot timer](docs/analysis/2026-12-08-v2.127-service.md), [train comparison](docs/analysis/2026-12-08-v2.127-train.md), [armed test selection](docs/analysis/2026-12-08-v2.127-selection.md) and [time to production](docs/analysis/2026-12-08-v2.127-measure.md).
+
 ## v2.126.0 — Umbrella packages, more focused reviews, and a process risk register · 2026-12-07
 
 **Why.**

@@ -9,6 +9,56 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.127.0 — Geprüfte Formate, Zugvergleiche, Testauswahl und Zeit bis zur Produktion · 2026-12-08
+
+**Warum.**
+- **Formate für Pläne und Reviews.** Fehler in von Hand geschriebenen Akzeptanzkriterien und Berichtsköpfen fielen mitunter erst spät auf. Eine projektspezifische Kopie einer Prüfung konnte zu einem anderen Ergebnis kommen als die Prüfung der Vorlage.
+- **Dispatch und Merge-Zug.** Der Autopilot brauchte eine Sitzung oder einen manuellen Start. Projekte konnten nicht nachvollziehen, wann ein automatischer Zug abgefahren wäre.
+- **Testauswahl.** Läufe im Schattenmodus zeigten, wo sich Tests einsparen ließen. Der manuelle Zug führte weiterhin seine üblichen vollständigen Tests aus.
+- **Zeit bis zur Produktion.** Aus dem Merge ging nicht hervor, wann eine Änderung in Produktion ankam oder wo sie auf dem Weg dorthin gewartet hatte.
+
+**Was sich ändert.**
+
+*Formate für Pläne und Reviews*
+
+- [recommended] **Akzeptanzkriterien, Nachweise und Berichtsköpfe mit `form.py` schreiben.** Das Werkzeug vergibt Kennungen in einem versiegelten Kriterienblock, erzeugt Berichtsköpfe aus dem Review-Paket und prüft Änderungen am Review-Urteil. Ein bloßer AC-Verweis im Fließtext zählt nicht mehr als Kriterium. Mit dem Git-Hooks-Modul prüft `form-check` beim Commit die vorgemerkten Fassungen geänderter Pläne und Berichte. Für jede Regel gibt es eine gemeinsame Prüfung. Die Vorlagenprüfung `feature-registry` läuft über den Gate-Runner. Bestehende Pläne und Berichte im alten Format bleiben lesbar.
+- [required] **Eine lokale Überschreibung von `feature-registry` unter einem eigenen Gate-Namen eintragen.** Der Gate-Runner reserviert `feature-registry` für die Prüfung der Vorlage.
+
+*Timer für den Autopiloten*
+
+- [optional] **Den Autopiloten mit einem systemd-Benutzertimer ausführen.** Bei jeder Auslösung führt der Oneshot-Dienst das bestehende `dispatch.py autopilot` aus. Ist `PROCESS_TRAIN_HOME` gesetzt, folgt `train.py depart` im vorhandenen Checkout des Zuges. Rückgabecode 75 steht für eine belegte Sperre. Fehler sind im Status der Unit und im Systemjournal sichtbar.
+
+*Vergleichswoche für den Merge-Zug*
+
+- [optional] **Eine Woche lang Vergleiche parallel zu manuellen Abfahrten sammeln.** `train.py depart` und Angebote nach einem bestätigten erfolgreichen Review protokollieren, ob der Zug abgefahren wäre, welche Branches infrage kämen, welche wegen Änderungen an Migrationen, Daten oder Geheimnissen zurückgehalten würden und ob Schwellenwerte oder belegte Test-Lanes die Abfahrt verzögerten. Der Vergleich fügt keine Änderungen zum Git-Index hinzu, führt keinen Merge, Push oder Deploy aus und liefert keine Nachweise für Gates. Wird ein Vergleich nach bestandenem Review abgelehnt, erscheint ein Hinweis auf stderr. Dispatch schließt die Phase regulär ab (L-Z4). Die Aktivierung automatischer Abfahrten ist nach der Vergleichswoche für v2.128 vorgesehen.
+
+*Aktivierbare Testauswahl*
+
+- [optional] **Die Testauswahl für den bestehenden manuellen Zug einschalten.** Sie greift nur bei `train.py run --push` über den eigenständigen Push-Guard. Mit `test_select.py arm --without-evidence --why "<Grund>"` die ausdrückliche Zustimmung festhalten, mit `arm --status` die Aktivierung und den Nachweis des vollständigen Testlaufs prüfen und mit `disarm` die Auswahl lokal abschalten. Der vollständige Nachtlauf dient als Absicherung. Schlägt er bei aktivierter Auswahl fehl, markiert der Tower die verdächtigen Commits. Der nächste Zug mit testpflichtigen Änderungen führt die gesamte Testsuite aus. Ein neuer erfolgreicher Volllauf nachts oder im Zug gibt die Testauswahl wieder frei.
+
+*Zeit bis zur Produktion*
+
+- [recommended] **Im Tower die Ansicht „Work to production“ öffnen oder `tower.py --flow` ausführen.** Die Ansicht zeigt Median und 90. Perzentil (p90) vom Arbeitsbeginn bis zur Produktion, Wartezeiten bei der Übergabe nach Planung und Push sowie die Zeit von Main bis zur Produktion. Sie kennzeichnet Schätzwerte aus Git und übernimmt beobachtete Produktionszeitpunkte aus `deploy_record.py`. Zur Kontrolle zeigt sie Rücknahmen und dokumentierte Nacharbeit, die Zahl der Owner-Entscheidungen und den erfassten Token-Aufwand. Die Schattenzähler erfassen ausgelassene Tier-2-Planreviews und Reviews nach dem Merge. Die Kennzahlen fließen in keine Gate-Entscheidung ein.
+
+**Nicht in diesem Release.** Starts ohne Warten auf Prüfungen, ein Laufprotokoll für den Dienst, Alarme für festgefahrene Arbeit, die Reparatur von Abhängigkeiten, ein eigens eingerichteter Checkout für den Zug, automatische Abfahrten, das Aufnehmen von Branches von anderen Rechnern und automatische Nachprüfungen von Pushes, die den Zug umgehen.
+
+**Wirkung.** Formfehler fallen beim Commit auf. Projekte können Daten für automatische Abfahrten sammeln, geeignete manuelle Zugläufe mit einer Testauswahl und vollständigem Nachtlauf verkürzen und Wartezeiten auf dem Weg in die Produktion erkennen.
+
+**Geänderte Abschnitte.**
+- `docs/process/journal-state-plans.md`, `docs/process/review-checklist.md`, `docs/process/modules/feature-registry.md`, `docs/process/modules/git-hooks.md`, `scripts/process/form.py`
+- `docs/process/tower.md`, `docs/process/train.md`, `scripts/process/service_tick.py`, `scripts/process/train.py`
+- `docs/process/testing.md`, `scripts/process/test_select.py`
+- `docs/process/modules/telemetry.md`, `docs/process/optimization.md`, `scripts/process/deploy_record.py`, `scripts/process/process_kpis.py`
+
+**Update.** `template_update.py` wie gewohnt.
+
+- Falls ein lokales Gate `feature-registry` ersetzt, die zusätzliche Projektprüfung unter einem eigenen Gate-Namen eintragen und die Projektanleitungen auf den Gate-Runner der Vorlage verweisen lassen. Den bisherigen Verlauf der Gate-Modi beibehalten. Die Registrierung mit `gate_runner.py --list` und die wirksamen Modi mit `gate_modes.py status` prüfen. Gewünschte Modusänderungen unter dem jeweiligen Namen festhalten. Bei eigener Pre-Commit-Konfiguration den Eintrag `form-check` übernehmen, den Pre-Commit-Hook installieren und mit `pre-commit run form-check` an den vorgesehenen vorgemerkten Dateien prüfen.
+- Für den Autopiloten Timer und Oneshot-Dienst aus der Tower-Anleitung unter dem Dispatch-Benutzer auf dem Dispatch-Host einrichten. Die Pfade zum Controller und `PATH` setzen. Für die Vergleichswoche muss `PROCESS_TRAIN_HOME` auf den vorhandenen Integrationscheckout mit demselben gemeinsamen Git-Verzeichnis wie der Controller zeigen. Auf reinen Dispatch-Hosts die Variable entfernen. `SuccessExitStatus=75` übernehmen. Units prüfen und neu laden, einen Lauf im Leerlauf samt neuem Vergleichseintrag prüfen und den Timer aktivieren. Den Zeitplan, den Dienststatus und das Journal kontrollieren. Die Einträge eine Woche lang mit dem manuellen Betrieb vergleichen und danach den Vergleichszeitplan abschalten.
+- Für die Testauswahl zuerst Main und alle Checkouts für Zug und Gates aktualisieren. `train_select` in `docs/process/testing.local.json` getrennt vom Vorlagenupdate einchecken. Die geeigneten Stacks in `select_stacks`, die Pfadmuster mit festem, versioniertem Präfix in `full_paths` und alle Stufen der vollständigen Suite in `full_stages` angeben. `merge_suite` und `merge_scope` konfigurieren, die Stufenliste und Zeitmarken von der Suite schreiben lassen und geeignete Testrezepte über `test_select.py exec` ausführen. Den eigenständigen Push-Guard per `install_hooks.py` im vorhandenen Zug-Checkout installieren. Dort `test_select.py nightly` einplanen und `nightly --status` prüfen. Auch den Tower auf diesen Checkout richten. Sobald der Schlüssel im Integrationsbranch steht, mit ausdrücklicher Zustimmung des Owners aktivieren und mit `arm --status` prüfen. `shadow-report` zeigt die verfügbaren Beobachtungen. Nur Commits bereitstellen, die ein erfolgreicher Volllauf abdeckt.
+- Bei aktiviertem Telemetriemodul zuerst den derzeit bereitgestellten Commit erfassen, sofern er bekannt ist. Nach jeder erfolgreichen Produktionsbereitstellung `uv run scripts/process/deploy_record.py add --commit "<bereitgestellter SHA>"` ausführen. Ohne anfänglichen Eintrag bildet der erste erfasste Erfolg die Ausgangsbasis. Mit `deploy_record.py last` im selben gemeinsamen Git-Verzeichnis prüfen, das der Tower liest. Aufzeichnungsfehler unabhängig vom Ergebnis der Bereitstellung als Warnung melden. Projekte ohne Bereitstellungsschritt können im Mandat `"deploy": false` setzen und die Zeit bis Main auswerten.
+
+Details: [Plan](docs/analysis/2026-12-08-v2.127.md) mit den Teilen [Formate für Pläne und Reviews](docs/analysis/2026-12-08-v2.127-form.md), [Timer für den Autopiloten](docs/analysis/2026-12-08-v2.127-service.md), [Zugvergleich](docs/analysis/2026-12-08-v2.127-train.md), [Testauswahl](docs/analysis/2026-12-08-v2.127-selection.md) und [Zeit bis zur Produktion](docs/analysis/2026-12-08-v2.127-measure.md).
+
 ## v2.126.0 — Umbrella-Pakete, gezieltere Reviews und ein Prozess-Risikoregister · 2026-12-07
 
 **Warum.**

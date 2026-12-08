@@ -7,6 +7,10 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.127.0 — Geprüfte Formate, Zugvergleiche, Testauswahl und Zeit bis zur Produktion
+
+Die Vorlage schreibt Akzeptanzkriterien, Nachweise und Berichtsköpfe in einem einheitlichen Format und kann sie beim Commit prüfen. Projekte können den Autopiloten regelmäßig laufen lassen und eine Woche lang aufzeichnen, wann der Merge-Zug abgefahren wäre. Die automatische Abfahrt ist für v2.128 vorgesehen. Für geeignete manuelle Abfahrten können Projekte schon jetzt eine Testauswahl aktivieren und nachts die vollständige Suite laufen lassen. Schlägt der Nachtlauf fehl, führt der nächste Zug mit testpflichtigen Änderungen alle Tests aus. Der Tower zeigt, wie lange Änderungen bis zur Produktion brauchen, wo sie warten und welche Zeiten geschätzt sind.
+
 ## v2.126.0 — Umbrella-Pakete, gezieltere Reviews und ein Prozess-Risikoregister
 
 Projekte können zusammengehörige Änderungen in einem Umbrella-Paket bündeln. Jeder Teil hat eigene Dateipfade und lässt sich einzeln integrieren. Nach zwei qualifizierten Blockrunden in der ersten Review-Phase eines Plans kann die Umsetzung beginnen. Code-Review und Tests bleiben erforderlich. Nach einem bestandenen Tier-2-Review kann ein unabhängiger Reviewer nur die Korrektur prüfen, wenn sie klein ist und die Merge-Tests am korrigierten Stand bestanden sind. Das Risikoregister macht akzeptierte Risiken sichtbar, wenn dieselben Dateien erneut geändert werden oder eine Bereitstellung ansteht. Vor den ersten neuen Blockeinträgen aus Planreviews müssen die Checkouts für Gates, den Merge-Zug und Worker aktualisiert sein. Zur Auslagerung großer Prozessartefakte aus dem Produkt-Repository erscheint zunächst nur die Analyse. Die Umsetzung folgt in einem späteren Release.
