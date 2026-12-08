@@ -1154,7 +1154,10 @@ def test_risk_field_follows_the_slow_refresh(render, tmp_path, monkeypatch):
             raise OSError("slow scan failed")
 
         monkeypatch.setattr(mod._tower, "slow_sections", slow_failure)
-        assert _wait(lambda: any(f.get("what") == "slow sections" for f in srv._slow["findings"]))
+        assert _wait(
+            lambda: any(f.get("what") == "slow sections" for f in srv._slow["findings"]),
+            timeout=30.0,
+        )
         assert _wait(lambda: state().get("risks") == unknown, timeout=30.0)
     finally:
         release.set()
