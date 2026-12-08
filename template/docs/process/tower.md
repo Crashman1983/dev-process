@@ -340,6 +340,78 @@ touches tracked working-tree files or the git index). Run it on a schedule or
 hook so the Steward watches only exception/judgment events
 (`blocked,failed,stale,prompt,review-pass`).
 
+### Project step for a systemd user timer
+
+On the dispatch host, use the dispatch account and its controller checkout.
+Choose a unit basename unique to the project, shown here as
+`process-autopilot-PROJECT`. Write both files under `~/.config/systemd/user/`
+with that basename and the actual absolute paths. Set `PATH` for `uv`, Git,
+tmux and the project's worker commands. The account needs its usual
+noninteractive Git and worker credentials.
+
+On the train host, set `PROCESS_TRAIN_HOME` to the project's existing train
+checkout. It must share the controller's Git common directory and meet the
+train's location rules. On a dispatch-only host, replace the
+`Environment="PROCESS_TRAIN_HOME=…"` line with
+`UnsetEnvironment=PROCESS_TRAIN_HOME`.
+
+`process-autopilot-PROJECT.service`
+
+```ini
+[Unit]
+Description=Process dispatch tick for PROJECT
+
+[Service]
+Type=oneshot
+WorkingDirectory=/absolute/controller
+Environment="PATH=/absolute/user/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="PROCESS_TRAIN_HOME=/absolute/train-home"
+ExecStart="/absolute/user/bin/uv" run "/absolute/controller/scripts/process/service_tick.py" --root "/absolute/controller"
+SuccessExitStatus=75
+KillMode=process
+StandardOutput=journal
+StandardError=journal
+```
+
+Each tick waits for autopilot, then calls `train.py depart` in the configured
+checkout. This command records the comparison when the train supports it.
+`KillMode=process` lets detached dispatch workers and tmux servers survive the
+tick. Leave `RemainAfterExit` at its default so the timer can start a fresh
+oneshot after completion. Exit 75 means contention and counts as success for
+systemd. A refused departure or other hard failure appears in the unit status
+and journal.
+
+`process-autopilot-PROJECT.timer`
+
+```ini
+[Unit]
+Description=Schedule process dispatch for PROJECT
+
+[Timer]
+OnActiveSec=2min
+OnUnitInactiveSec=2min
+AccuracySec=1s
+Unit=process-autopilot-PROJECT.service
+
+[Install]
+WantedBy=timers.target
+```
+
+1. Run `systemd-analyze --user verify` with both unit file paths, then run
+   `systemctl --user daemon-reload` and
+   `systemctl --user enable --now process-autopilot-PROJECT.timer`.
+   Enabling the timer opts the project in. The user manager must stay
+   running for unattended ticks.
+2. Check `systemctl --user status process-autopilot-PROJECT.service`,
+   `systemctl --user list-timers process-autopilot-PROJECT.timer` and
+   `journalctl --user -u process-autopilot-PROJECT.service`. Once the train
+   supports departure comparisons, check the departure decision on a tick
+   with no local review-pass.
+3. To opt out, run
+   `systemctl --user disable --now process-autopilot-PROJECT.timer`.
+   Let any active tick finish, then remove the two files and reload the user
+   manager.
+
 **Warm builds, post-block `fix` cells, Steward briefs, and `track_refs`.** For Tier 1 and
 Tier-2-Light parcels, `dispatch.py start --issue N --phase build --tier 2 [--track <name>]` (alias for `--phase execute --warm`; `--track` is required once `steering.tracks` is set) runs plan and execute warm in one session without a cold-start handoff (refused without explicit Tier 1–2, on branches carrying a Tier 3+ plan, or on an uncleared `REPLAN … rebuild`, and never bypassing `brainstorm` approval); Tier 2 either runs a fresh subagent plan check before coding or — for a qualifying Tier-2-Light single-parcel change without gate code, `REPLAN … rebuild`, or a standing plan block (`risk-tiers.md`) — records `skipped plan-review work=<id>-plan: tier-2-light, 1 parcel, <=200 LOC, no risk triggers` in the plan (recognized by `dispatch.py chain` strictly for Tier 2), then hands off to an independent `review` on `pushed`. Optional policy cells `fix` and `build` in `model-policy*.json` fall back to `execute` when omitted (and never widen `PHASES` or `merge_route.KNOWN_PHASES`): on a non-warm `execute` after a blocking `REVIEW` verdict on the branch's own work IDs (or with `--fix`), `dispatch.py` selects the `fix` cell (unless overridden by `--class`) so Tier 2+ post-block fixes stay at reviewer strength. Pass `--brief "<text>"` for compact brainstorm decisions and repeatable `--ref <repo-relative-path>` for committed repo files visible inside the worker's worktree (both refused on `review` to preserve reviewer independence; untracked local drafts travel via `--brief` or issue comment). Projects may also configure `"track_refs": {"<track>": ["<repo-relative-path>", ...]}` in `model-policy*.json` / `model-policy*.local.json` (e.g. `{"ui": ["docs/design/components.md", "docs/design/tokens.md"]}`) so non-review starts on that track automatically merge and deduplicate those refs ahead of CLI `--ref` (still capped at 10 and strictly never injected on `review`).
 
