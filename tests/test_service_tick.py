@@ -97,6 +97,20 @@ def test_tick_runs_autopilot_then_home_depart(
     assert "dispatch stderr" in result.stderr and "train stderr" in result.stderr
 
 
+def test_tick_uses_controller_train_with_python_safe_path(tick_checkouts, tmp_path, monkeypatch):
+    """AC-2: Python safe-path mode still uses the controller's train module."""
+    controller, home, _ = tick_checkouts
+    _fixture_legs(controller, home)
+    (tmp_path / "train.py").write_text('raise RuntimeError("imported unrelated train module")\n')
+    monkeypatch.setenv("PYTHONSAFEPATH", "1")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+
+    result = _tick(controller, tmp_path, monkeypatch, home=home)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["dispatch stdout", "train stdout"]
+
+
 @pytest.mark.parametrize("status", [0, 75, 4])
 def test_tick_without_home_runs_only_autopilot(tick_checkouts, tmp_path, monkeypatch, status):
     """AC-2: no configured home, no departure."""
@@ -260,13 +274,16 @@ def test_documented_user_units_configure_oneshot(tick_checkouts, tmp_path):
     ])
 
 
-def test_documented_user_units_verify(tick_checkouts, tmp_path):
+def test_documented_user_units_verify(tick_checkouts, tmp_path, monkeypatch):
     """AC-7: ask systemd to parse the documented unit files."""
     if not shutil.which("systemd-analyze"):
         pytest.skip("systemd-analyze unavailable")
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
     service, timer = _documented_units(tick_checkouts, tmp_path)
     result = subprocess.run(
-        ["systemd-analyze", "verify", "--man=no", str(service), str(timer)],
+        ["systemd-analyze", "--user", "verify", "--man=no", str(service), str(timer)],
         capture_output=True, text=True, timeout=15,
     )
     if result.returncode and "SO_PASSCRED failed: Operation not permitted" in result.stderr:
@@ -277,8 +294,8 @@ def test_documented_user_units_verify(tick_checkouts, tmp_path):
 def _wait_for(check, reason):
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
-        if check():
-            return
+        if result := check():
+            return result
         time.sleep(0.1)
     pytest.fail(reason)
 
@@ -300,7 +317,9 @@ def test_user_timer_oneshot_status_and_worker_lifetime(
         pytest.skip(f"systemd user manager unavailable: {bus.stderr.strip()}")
     service, timer = _documented_units(tick_checkouts, tmp_path)
     # Shorten the actual timer intervals for the disposable smoke.
-    timer.write_text(timer.read_text().replace("2min", "1s").replace("AccuracySec=1s", "AccuracySec=100ms"))
+    timer.write_text(timer.read_text().replace("OnActiveSec=2min", "OnActiveSec=1s")
+                     .replace("OnUnitInactiveSec=2min", "OnUnitInactiveSec=2s")
+                     .replace("AccuracySec=1s", "AccuracySec=100ms"))
     controller, _, _ = tick_checkouts
     script = controller / SCRIPTS / "dispatch.py"
     events, release, mode = (tmp_path / name for name in ("events", "release worker", "exit status"))
@@ -355,6 +374,10 @@ with events.with_suffix(".lock").open("a") as lock:
                            "-p", "ExecMainStatus", service.name).stdout
         return dict(line.split("=", 1) for line in output.splitlines())
 
+    def inactive_properties():
+        props = properties()
+        return props if props["ActiveState"] == "inactive" else None
+
     def has_journal_output(status):
         journal = subprocess.run(["journalctl", "--user", "-u", service.name, "--no-pager"],
                                  capture_output=True, text=True, timeout=15)
@@ -369,11 +392,13 @@ with events.with_suffix(".lock").open("a") as lock:
         assert first.startswith("start ") and second.startswith("start ") and first != second
         invocation = first.removeprefix("start ")
         assert finished == f"finish {invocation}"
+        # The active timer keeps the inactive service and its exit status loaded.
+        props = _wait_for(inactive_properties, "oneshot did not finish")
+        assert props == {"ActiveState": "inactive", "Result": "success", "ExecMainStatus": "75"}
+        systemctl("stop", timer.name)
+        _wait_for(inactive_properties, "oneshot was still active after stopping the timer")
         release.touch()
         _wait_for(lambda: f"worker survived {invocation}" in read_events(), "the worker died with its tick")
-        systemctl("stop", timer.name)
-        _wait_for(lambda: properties()["ActiveState"] == "inactive", "oneshot did not finish")
-        assert properties() == {"ActiveState": "inactive", "Result": "success", "ExecMainStatus": "75"}
         assert "overlap" not in read_events()
         for status in (2, 6):
             mode.write_text(str(status))

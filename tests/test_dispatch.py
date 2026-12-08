@@ -1011,18 +1011,15 @@ def test_chain_does_not_offer_unconfirmed_review_pass(offer_session, monkeypatch
         assert "train candidate" not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("change", ["new start", "new process in same second", "became unknown"])
+@pytest.mark.parametrize("change", ["new start", "new process in same second"])
 def test_chain_does_not_stop_a_replacement_created_during_offer(offer_session, monkeypatch, change):
     """AC-6: an offer can wait while an operator replaces the judged session."""
     mod, work, tip, record = offer_session
     rec = record(pid=0)
     if change == "new start":
         replacement = {**rec, "started": rec["started"] + 1}
-    elif change == "new process in same second":
-        replacement = {**rec, "pid": 42, "pid_start": "fixture"}
     else:
-        replacement = {**rec, "tmux_window": "%1"}
-        monkeypatch.setattr(mod, "_pane_state", lambda *_a: "unknown")
+        replacement = {**rec, "pid": 42, "pid_start": "fixture"}
 
     def offer(root, *, branch, tip: str):
         offered.append(tip)
@@ -1038,6 +1035,29 @@ def test_chain_does_not_stop_a_replacement_created_during_offer(offer_session, m
     assert mod.chain(work) == 0
     assert mod._load_record(work, "w")[1]["started"] == replacement["started"]
     assert offered == [tip]
+
+
+def test_chain_does_not_stop_a_session_that_became_unknown_during_offer(offer_session, monkeypatch):
+    """AC-6: the pane can become unknown during the offer without a record change."""
+    mod, work, tip, record = offer_session
+    rec = record(tmux_window="%1")
+    monkeypatch.setattr(mod, "_pane_state", lambda _window: "live")
+
+    def offer(root, *, branch, tip):
+        offered.append(tip)
+        assert mod._load_record(root, branch)[1]["state"] == "live"
+        monkeypatch.setattr(mod, "_pane_state", lambda _window: "unknown")
+        return {"state": "comparison", "reason": "comparison enabled"}
+
+    def unexpected(*_a, **_kw):
+        pytest.fail("the chain tried to stop an unknown session")
+
+    offered = []
+    monkeypatch.setitem(sys.modules, "train", SimpleNamespace(offer=offer))
+    monkeypatch.setattr(mod, "stop", unexpected)
+    assert mod.chain(work) == 0
+    assert offered == [tip]
+    assert mod._load_record(work, "w")[1] == {**rec, "state": "unknown"}
 
 
 def test_new_code_on_origin_sees_past_bookkeeping_and_stops_at_the_attestation(render, tmp_path):
