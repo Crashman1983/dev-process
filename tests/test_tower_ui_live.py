@@ -1112,10 +1112,11 @@ def test_page_scrolling_up_unpins_the_follow(page):
 
 
 def test_risk_field_follows_the_slow_refresh(render, tmp_path, monkeypatch):
+    from _helpers import init_repo
     from test_risks import BASE, RISK, commit, git, write
 
     out = render(tmp_path, {"project_name": "live", "modules": {"tower_ui": True}})
-    _repo(out)
+    init_repo(out, msg="init")
     mod = _load_ui(out, "tower_ui_risks")
     started, release = threading.Event(), threading.Event()
     real = mod._tower.slow_sections

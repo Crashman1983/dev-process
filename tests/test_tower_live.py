@@ -355,8 +355,7 @@ def test_a_source_still_running_is_an_error_on_every_build(tower, monkeypatch):
 
 
 def test_slow_sections_stay_out_of_the_core_build(tower, monkeypatch):
-    """R2 #10: build(slow=False) runs no local findings, codex traces, hook
-    sources or lane status; the CLI default still runs them all."""
+    """The core build leaves findings, lane status and risks to the slow refresh."""
     out, t = tower
     init_repo(out)
     hit = []
@@ -364,12 +363,14 @@ def test_slow_sections_stay_out_of_the_core_build(tower, monkeypatch):
     monkeypatch.setattr(t, "codex_findings", lambda root, wts: hit.append("codex") or [])
     monkeypatch.setattr(t, "source_findings", lambda root: hit.append("sources") or [])
     monkeypatch.setattr(t, "lanes", lambda root: hit.append("lanes") or [])
+    risks = {"open": 0, "error": None}
+    monkeypatch.setattr(t, "_risk_field", lambda root: hit.append("risks") or risks)
     table = t.build(out, slow=False)
-    assert hit == [] and "findings" in table and "lanes" not in table
-    t.build(out)
-    assert sorted(hit) == ["codex", "lanes", "local", "sources"]
+    assert hit == [] and "findings" in table and not {"lanes", "risks"} & table.keys()
+    assert t.build(out)["risks"] == risks
+    assert sorted(hit) == ["codex", "lanes", "local", "risks", "sources"]
     slow = t.slow_sections(out, table)
-    assert set(slow) == {"lanes", "findings"}
+    assert slow == {"lanes": [], "findings": [], "risks": risks}
 
 
 def test_remote_plans_are_read_once_per_blob(tower, monkeypatch):

@@ -82,7 +82,8 @@ def test_opt_out_preserves_ordinary_cli_and_config(render, tmp_path):
     assert result.returncode == 0, result.stderr
     view = json.loads(result.stdout)
     assert set(view) == {"integration", "base", "base_sha", "no_lead", "candidates", "ready",
-                         "why", "fetch_problem", "conflicts"}
+                         "why", "fetch_problem", "conflicts", "deploy_risks"}
+    assert view["deploy_risks"]["scope"] == "integration-base"
     [candidate] = view["candidates"]
     assert set(candidate) == {"branch", "sha", "seen_sha", "ahead", "behind", "eligible",
                               "reasons", "plans", "by", "skipped"}
