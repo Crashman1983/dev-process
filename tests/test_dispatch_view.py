@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import time
@@ -82,10 +83,12 @@ def test_view_and_chain_hold_damaged_input(local, monkeypatch, damage):
     monkeypatch.setattr(d, "stop", lambda *_a, **kw: pytest.fail("stopped damaged session"))
     monkeypatch.setattr(d, "queue_add", lambda *_a, **kw: pytest.fail("queued damaged session"))
     damaged_record = damage in ("record", "pid")
-    if not damaged_record:
+    if damaged_record:
+        monkeypatch.setattr(d, "drain", lambda *_a: 0)
+    else:
         monkeypatch.setattr(d, "drain", lambda *_a: pytest.fail("drained damaged snapshot"))
     assert d.controller_view(root)["errors"]
-    assert d._chain(root, dry_run=damaged_record) == (0 if damaged_record else 1)
+    assert d._chain(root) == (0 if damaged_record else 1)
 
 
 def test_writer_report_with_unicode_separator_preserves_transitions(local, monkeypatch):
@@ -186,3 +189,75 @@ def test_view_without_git_common_dir_stays_unknown(local, tmp_path):
     view = d.controller_view(root)
     assert view["errors"] and "common directory" in view["errors"][0]
     assert not list(root.iterdir())
+
+
+@pytest.mark.parametrize("legacy_layout", ["filename", "hidden-filename", "metadata", "common-dir"])
+def test_merge_route_keeps_live_legacy_records(local, monkeypatch, legacy_layout):
+    d, root, _ = local
+    import merge_route
+
+    monkeypatch.setitem(sys.modules, "dispatch", d)
+    rec = {"branch": "w", "phase": "review", "pid": os.getpid(),
+           "pid_start": d._proc_start(os.getpid()), "worktree": str(root)}
+    name = "w"
+    if legacy_layout == "filename":
+        name = "legacy-review"
+    elif legacy_layout == "metadata":
+        rec["tier"] = "2-light"
+    if legacy_layout == "hidden-filename":
+        (d._records_dir(root) / ".json").write_text(json.dumps(rec))
+    else:
+        d._write_record(root, name, rec)
+    if legacy_layout == "common-dir":
+        run_git = d._git
+
+        def git(root, *args):
+            if args == ("rev-parse", "--git-common-dir"):
+                return subprocess.CompletedProcess(args, 128, "", "common dir unavailable")
+            return run_git(root, *args)
+
+        monkeypatch.setattr(d, "_git", git)
+
+    assert merge_route.recorded_phases(root) == ({"review"}, "")
+    view = d.controller_view(root)
+    assert view["errors"]
+    assert all(item["status"] == "unknown" for item in view["items"])
+
+
+def test_record_removed_after_listing_is_absent(local, monkeypatch):
+    d, root, _ = local
+    _session(d, root)
+    path = d._record_path(root, "w")
+    read = type(path).read_text
+
+    def remove_on_read(self, *args, **kwargs):
+        if self == path:
+            self.unlink()
+        return read(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(path), "read_text", remove_on_read)
+    view = d.controller_view(root)
+    assert view["errors"] == []
+    assert view["items"] == []
+
+
+@pytest.mark.parametrize("metadata", ["queue", "reports"])
+@pytest.mark.parametrize("link", ["directory", "broken-directory", "broken-file"])
+def test_view_distinguishes_empty_symlinked_directory_from_damage(local, tmp_path, metadata, link):
+    d, root, _ = local
+    if metadata == "queue":
+        path = d.common_dir(root) / d.DISPATCH_DIR / "queue" / d.QUEUE_FILE
+    else:
+        path = d._report.reports_path(root, create=False)
+    path.parent.parent.mkdir(parents=True, exist_ok=True)
+    target = tmp_path / "metadata"
+    if link == "directory":
+        target.mkdir()
+    if link == "broken-file":
+        path.parent.mkdir()
+        path.symlink_to(target)
+    else:
+        path.parent.symlink_to(target, target_is_directory=True)
+
+    view = d.controller_view(root)
+    assert bool(view["errors"]) == (link != "directory")

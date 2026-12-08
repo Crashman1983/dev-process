@@ -256,7 +256,7 @@ def read_reports(root: Path, *, remote: bool = False, strict: bool = False) -> l
             with p.open(encoding="utf-8", newline="") as stream:
                 out = _parse(stream.read(), host_name(), strict=True)
         except FileNotFoundError as exc:
-            if p.is_symlink() or p.parent.is_symlink():
+            if p.is_symlink() or (p.parent.is_symlink() and not p.parent.exists()):
                 raise ReportReadError(f"{p}: {exc}") from exc
         except (OSError, ValueError) as exc:
             raise ReportReadError(f"{p}: {exc}") from exc

@@ -123,6 +123,7 @@ import sys
 import threading
 import time
 import uuid
+from contextvars import ContextVar
 from pathlib import Path
 from collections import Counter
 from typing import NamedTuple
@@ -2235,7 +2236,7 @@ def _read_optional_json(path: Path):
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        if path.is_symlink() or path.parent.is_symlink():
+        if path.is_symlink() or (path.parent.is_symlink() and not path.parent.exists()):
             raise
         return _ABSENT_JSON
 
@@ -3216,7 +3217,12 @@ def _valid_record(rec: object) -> bool:
     return True
 
 
-def _record_files(root: Path, *, diagnostic: bool = True, strict: bool = True) -> _RecordSnapshot:
+def _validate_record_slot(path: Path, rec: object) -> None:
+    if not _valid_record(rec) or _record_filename(rec["branch"]) != path.name:
+        raise ValueError("invalid dispatch record or branch slot")
+
+
+def _record_files(root: Path, *, strict: bool = False) -> _RecordSnapshot:
     """Read local dispatch records without creating metadata or probing liveness."""
     out = _RecordSnapshot()
     try:
@@ -3231,19 +3237,23 @@ def _record_files(root: Path, *, diagnostic: bool = True, strict: bool = True) -
         out.scan_error = str(exc)
         return out
     for path in paths:
-        if path.suffix != ".json" or path.name == ISSUES_FILE:
+        if not fnmatch.fnmatch(path.name, "*.json") or path.name == ISSUES_FILE:
             continue
         try:
-            if path.name == QUEUE_FILE:
+            if strict and path.name == QUEUE_FILE:
                 kind, rec = _legacy_queue_slot(path)
                 if kind != "record":
                     continue
             else:
                 rec = _read_optional_json(path)
-            if not _valid_record(rec) or _record_filename(rec["branch"]) != path.name:
-                raise ValueError("invalid dispatch record or branch slot")
+                if rec is _ABSENT_JSON:
+                    continue
+            if strict:
+                _validate_record_slot(path, rec)
+            elif not isinstance(rec, dict) or not isinstance(rec.get("branch"), str) or not rec["branch"]:
+                continue
         except (OSError, ValueError) as exc:
-            if diagnostic:
+            if strict:
                 out.invalid[path.name] = str(exc)
             continue
         out.append(rec)
@@ -3264,8 +3274,13 @@ def record_anchor_defect(rec: dict) -> str:
     return ""
 
 
-def records(root: Path, *, strict: bool = True) -> list[dict]:
-    out = _record_files(root) if strict else _record_files(root, strict=False)
+# The chain opts in at its existing records(root) call. Pre-push and other
+# callers rely on seeing legacy records even if the controller cannot use them.
+_STRICT_RECORD_SCAN = ContextVar("strict_dispatch_record_scan", default=False)
+
+
+def records(root: Path) -> list[dict]:
+    out = _record_files(root, strict=True) if _STRICT_RECORD_SCAN.get() else _record_files(root)
     for rec in out:
         defect = record_anchor_defect(rec)
         if defect:
@@ -3817,7 +3832,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             print("dispatch: not starting — queue branch slot holds a legacy queue", file=sys.stderr)
             return 3
     if _queued_intent:
-        snapshot = _record_files(root, diagnostic=True)
+        snapshot = _record_files(root, strict=True)
         if snapshot.scan_error or snapshot.invalid:
             unknown = snapshot.scan_error or ", ".join(snapshot.invalid)
             print(f"dispatch: not starting — dispatch records unknown: {unknown}", file=sys.stderr)
@@ -3826,11 +3841,16 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         if any(_chain_issue(rec) == issue or _record_filename(rec["branch"]) == slot for rec in snapshot):
             print(f"dispatch: not starting — #{issue} or {branch} already has a dispatch record", file=sys.stderr)
             return 3
+    elif not dry_run and _record_filename(branch) != QUEUE_FILE:
+        path = common_dir(root) / DISPATCH_DIR / _record_filename(branch)
+        try:
+            rec = _read_optional_json(path)
+            if rec is not _ABSENT_JSON:
+                _validate_record_slot(path, rec)
+        except (OSError, ValueError) as exc:
+            print(f"dispatch: not starting — {branch} dispatch record unknown: {exc}", file=sys.stderr)
+            return 3
     all_records = records(root)
-    damage = getattr(all_records, "invalid", {}).get(_record_filename(branch))
-    if not dry_run and damage:
-        print(f"dispatch: not starting — {branch} dispatch record unknown: {damage}", file=sys.stderr)
-        return 3
     if any(r.get("branch") == branch and r.get("state") == "unknown" for r in all_records):
         print(f"dispatch: {branch} has unknown liveness — run dispatch.py stop {branch} first", file=sys.stderr)
         return 3
@@ -4376,8 +4396,7 @@ def _load_record(root: Path, branch: str) -> tuple[Path, dict] | None:
     if not p.is_file():
         return None
     rec = json.loads(p.read_text(encoding="utf-8"))
-    if not _valid_record(rec) or _record_filename(rec["branch"]) != p.name:
-        raise ValueError(f"{p}: invalid dispatch record or branch slot")
+    _validate_record_slot(p, rec)
     rec["state"] = ("remote" if rec.get("remote") else
                     _pane_state(rec["tmux_window"]) if rec.get("tmux_window") else
                     "live" if _same_process(rec) else "gone")
@@ -4545,7 +4564,7 @@ def watch_prompts(root: Path, *, dry_run: bool = False) -> list[dict]:
     pattern = prompt_pattern(root)
     # Prompt watching keeps its legacy record lookup. The transition pass
     # and tagged admission use the strict snapshot.
-    for listed in records(root, strict=False):
+    for listed in records(root):
         if listed.get("remote") or not listed.get("tmux_window"):
             continue
         if listed.get("state") != "live":
@@ -4974,6 +4993,8 @@ def _valid_intent(entry: dict) -> bool:
         return False
     if any(payload[k] is not None and not isinstance(payload[k], str) for k in _INTENT_TEXT):
         return False
+    if any(payload[k] is not None and not payload[k].strip() for k in ("track", "over_wip")):
+        return False
     if payload["harness"] is not None and payload["harness"] not in HARNESSES:
         return False
     return isinstance(payload["refs"], list) and all(isinstance(ref, str) for ref in payload["refs"])
@@ -5319,11 +5340,14 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
 
 
 def _refusal_of(text: str) -> str:
-    """The last `dispatch:` line a refused start printed, without its prefix — the line's reason."""
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("dispatch:")]
-    if not lines:
-        return "refused (no reason printed)"
-    return lines[-1].removeprefix("dispatch:").strip().removeprefix("not starting —").strip()
+    """Return the last nonempty `dispatch:` diagnostic without its prefix."""
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if line.startswith("dispatch:"):
+            reason = line.removeprefix("dispatch:").strip().removeprefix("not starting —").strip()
+            if reason:
+                return reason
+    return ""
 
 
 def _hold_conflicting_intents(entries: list[dict]) -> bool:
@@ -5343,18 +5367,24 @@ def _attempt_intent(root: Path, entries: list[dict], entry: dict) -> bool:
     intent = entry["intent"]
     intent["state"] = "attempting"
     _queue_save(root, entries)
-    said, reason = io.StringIO(), ""
+    said, reason, exit_reason = io.StringIO(), "", ""
     try:
         with contextlib.redirect_stderr(said):
             rc = start(root, dry_run=False, _queued_intent=True, **intent["start"])
     except SystemExit as exc:
-        rc, reason = 1, str(exc) if exc.code is not None else ""
+        # Only a returned zero confirms launch. SystemExit always holds.
+        rc = 1
+        if isinstance(exc.code, str):
+            reason = exc.code.strip()
+        elif isinstance(exc.code, int):
+            exit_reason = f"start exited {exc.code} without confirming a launch"
     finally:
         sys.stderr.write(said.getvalue())
     if rc == 0:
         entries.remove(entry)
     else:
-        intent.update(state="held", reason=reason or _refusal_of(said.getvalue()))
+        reason = reason or _refusal_of(said.getvalue()) or exit_reason or "refused (no reason printed)"
+        intent.update(state="held", reason=reason)
         print(f"dispatch: queued start {intent['id']} held — {intent['reason']}", file=sys.stderr)
     _queue_save(root, entries)
     return rc == 0
@@ -6721,7 +6751,11 @@ def _chain(root: Path, *, dry_run: bool = False) -> int:
     except _report.ReportReadError as exc:
         print(f"dispatch: report snapshot unknown — {exc}", file=sys.stderr)
         return 1
-    snapshot = records(root)
+    token = _STRICT_RECORD_SCAN.set(True)
+    try:
+        snapshot = records(root)
+    finally:
+        _STRICT_RECORD_SCAN.reset(token)
     if error := getattr(snapshot, "scan_error", None):
         print(f"dispatch: record scan failed — {error}", file=sys.stderr)
         return 1
@@ -6767,7 +6801,7 @@ def controller_view(root: Path) -> dict:
     """Project the declared rows and their pending checks from local snapshots."""
     now = time.time()
     items, errors = [], []
-    snapshot = _record_files(root, diagnostic=True)
+    snapshot = _record_files(root, strict=True)
     if snapshot.scan_error:
         errors.append(snapshot.scan_error)
     for name, why in snapshot.invalid.items():

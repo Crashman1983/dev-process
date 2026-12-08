@@ -1,5 +1,6 @@
 import copy
 import json
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -70,7 +71,7 @@ def test_deferred_start_matches_foreground_inputs(local, monkeypatch, phase, ext
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-@pytest.mark.parametrize("damage", ["json", "row", "read", "injected_kw"])
+@pytest.mark.parametrize("damage", ["json", "row", "read", "injected_kw", "track", "over_wip"])
 def test_queue_damage_preserves_bytes_and_pending_rows(local, monkeypatch, legacy, damage):
     d, root = local
     assert _start_cli(d, root, "--enqueue") == 0
@@ -81,6 +82,8 @@ def test_queue_damage_preserves_bytes_and_pending_rows(local, monkeypatch, legac
     data = json.loads(p.read_bytes())
     if damage == "injected_kw":
         data[0]["intent"]["start"]["dry_run"] = True
+    if damage in ("track", "over_wip"):
+        data[0]["intent"]["start"][damage] = " \t"
     if damage == "row":
         data.append({"issue": [], "phase": "plan"})
     p.write_text("[" if damage == "json" else json.dumps(data))
@@ -361,6 +364,36 @@ def test_preexisting_collision_is_held_before_legacy_launch(local, monkeypatch):
     assert d.queue_load(root)[0]["intent"]["state"] == "pending"
     assert _chain_drain(d, root) == 0
     assert d.queue_load(root)[0]["intent"]["state"] == "held"
+
+
+@pytest.mark.parametrize("stderr, exits, code, reason", [
+    ("dispatch:", False, 3, "refused (no reason printed)"),
+    ("dispatch: not starting —", False, 3, "refused (no reason printed)"),
+    ("dispatch: not starting — origin unavailable\ndispatch:", False, 3, "origin unavailable"),
+    ("", True, " \t", "refused (no reason printed)"),
+    ("dispatch: not starting — origin unavailable", True, 2, "origin unavailable"),
+    ("", True, 0, "start exited 0 without confirming a launch"),
+    ("", True, "  human diagnostic  ", "human diagnostic"),
+])
+def test_refused_intent_keeps_the_queue_readable(local, monkeypatch, stderr, exits, code, reason):
+    d, root = local
+    assert _start_cli(d, root, "--enqueue") == 0
+    calls = []
+
+    def start(*_a, **_kw):
+        calls.append("start")
+        print(stderr, file=sys.stderr)
+        if exits:
+            raise SystemExit(code)
+        return code
+
+    monkeypatch.setattr(d, "start", start)
+    assert _chain_drain(d, root) == 0
+    intent = d.queue_load(root)[0]["intent"]
+    assert (intent["state"], intent["reason"]) == ("held", reason)
+    assert _chain_drain(d, root) == 0
+    assert calls == ["start"]
+    assert d.queue_drop(root, index=1) == 0
 
 
 def test_deferred_plan_review_uses_its_cell_and_inherits_track(local, monkeypatch):

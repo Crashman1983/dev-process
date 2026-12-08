@@ -255,3 +255,52 @@ def test_review_boundary_harness_on_git_snapshot(chain_case, monkeypatch, phase,
     monkeypatch.setattr(d, "queue_add", lambda *_a, **kw: events.append(("harness", kw["harness"])))
     assert d._chain(root) == 0
     assert ("harness", harness) in events
+
+
+@pytest.mark.parametrize("phase, quick", [("review", False), ("execute", True)])
+@pytest.mark.parametrize("armed", [False, True])
+def test_refused_offer_holds_only_when_armed(chain_case, monkeypatch, phase, quick, armed):
+    d, root, rec, rep, *_, events = chain_case
+    rec.update(phase=phase, quick=quick)
+    rep["state"] = "review-pass"
+    monkeypatch.setattr(d, "HOLD_REFUSED_OFFERS", armed)
+
+    def refuse(*_args):
+        events.append(("offer",))
+        return "train unavailable"
+
+    monkeypatch.setattr(d, "_train_offer_hold", refuse)
+    assert d._chain(root) == 0
+    assert events == [("tip",), ("offer",), *([] if armed else [("stop",)]), ("drain",)]
+
+
+@pytest.mark.parametrize("guard", ["clear", "dirty", "dry-run", "replaced"])
+def test_named_resume_effect_runs_only_after_its_guards(chain_case, monkeypatch, guard):
+    d, root, rec, rep, *_, events = chain_case
+    rec["worktree"] = str(root)
+    rep["state"] = "blocked"
+    resume = d.Row("plan.blocked", "local", "plan", ("blocked",), None, None,
+                   (), "resume", "controller", "judge_resume")
+    monkeypatch.setattr(d, "CHAIN_ROWS", (*d.CHAIN_ROWS[:-1], resume, d.CHAIN_ROWS[-1]))
+    monkeypatch.setattr(d, "judge_resume", lambda _ctx: d.Advance(effect="resume"), raising=False)
+    monkeypatch.setattr(d, "resume", lambda ctx: events.append(("resume", ctx.record["branch"])), raising=False)
+    if guard == "dirty":
+        (root / "dirty.txt").touch()
+    if guard == "replaced":
+        monkeypatch.setattr(d, "_load_record", lambda *_a: (root, {**rec, "started": rec["started"] + 1}))
+
+    assert d._chain(root, dry_run=(guard == "dry-run")) == 0
+    expected = [("resume", rec["branch"])] if guard == "clear" else []
+    if guard != "dry-run":
+        expected.append(("drain",))
+    assert events == expected
+
+
+def test_damaged_queue_holds_before_stopping_session(chain_case, capsys):
+    d, root, *_, events = chain_case
+    path = d._queue_path(root)
+    path.write_bytes(b"[")
+    assert d._chain(root) == 0
+    assert events == [("drain",)]
+    assert "queue unknown" in capsys.readouterr().err
+    assert path.read_bytes() == b"["
