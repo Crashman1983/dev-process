@@ -50,6 +50,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from check_review import BOOKKEEPING  # noqa: E402  (one owner of the bookkeeping paths)
+from flakes import SELECT_ENV  # noqa: E402
 from process_git import git_environment  # noqa: E402
 
 KINDS = ("push", "merge")
@@ -152,12 +153,14 @@ def stage_markers(root: Path) -> dict[str, tuple[float, float, int, float]] | No
     return out
 
 
-def healed_complete(root: Path, since: float) -> bool:
+def healed_complete(root: Path, since: float, *, expected: set[str] | None = None) -> bool:
     """Every stage the run named has a marker written at or after `since` (this
     attempt's start) with exit 0: the positive evidence a healed run certifies on."""
     stages = run_stages(root)
     marks = stage_markers(root)
     if not stages or marks is None:
+        return False
+    if expected is not None and (len(stages) != len(expected) or set(stages) != expected):
         return False
     return all(s in marks and marks[s][2] == 0 and marks[s][3] >= since - FRESH_SLACK_S for s in stages)
 
@@ -514,7 +517,8 @@ def find(root: Path, kinds: tuple[str, ...], evidence: dict[str, str], tree: str
 
 def describe(record: dict) -> str:
     when = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(record.get("time") or 0)))
-    text = (f"{record.get('kind')} certificate of tree {str(record.get('tree'))[:12]} "
+    selected = " (selected tests only — not a full run)" if is_selected(record.get("evidence")) else ""
+    text = (f"{record.get('kind')} certificate{selected} of tree {str(record.get('tree'))[:12]} "
             f"(by {record.get('writer') or '?'}, {when}: {record.get('evidence') or '?'})")
     retried = record.get("retried")
     if retried:
@@ -550,6 +554,8 @@ def write(root: Path, kind: str, evidence: str, *, before_tree: str | None, writ
     suffix now, certifies nothing. `hosts` names where the run ran. `reason` "load" and
     `load` (`{peak, mean, cpus}`, v2.119 T): the green came from a quiet re-run after a red
     under host load — refused without `retried` (fails closed: never a plain-looking green)."""
+    if SELECT_ENV in os.environ:
+        return False, "a selected run certifies only through the train's selection evidence"
     if (reason or load) and not retried:
         return False, "a load reason needs the retried ids or stages"
     tree = evidence_tree(root)
@@ -659,3 +665,39 @@ def _rotate(store: Path) -> list[str | None]:
             p.unlink()
             dropped.append(log)
     return dropped
+
+
+def selection_evidence(base: str | None, selected, policy) -> str | None:
+    """The evidence of a run that ran only `selected` (stack → sorted targets, or "full"):
+    the full evidence `base` (`merge_evidence` for a reader, `run_evidence` for a writer)
+    plus one `select=` line, so a selected run is never a full one (#226) and the train
+    and the hook build the same string (#506). None when `base` is unknown."""
+    if base is None:
+        return None
+    stacks: dict = {}
+    for name, value in selected.items():
+        if isinstance(value, str):
+            if value != "full":
+                raise ValueError(f"stack {name}: a selection is a list of targets or \"full\", not {value!r}")
+            stacks[name] = "full"
+        else:
+            stacks[name] = sorted(set(value))
+    canonical = json.dumps({"stacks": stacks, "policy": policy}, sort_keys=True, separators=(",", ":"))
+    return f"{base}\nselect={hashlib.sha256(canonical.encode('utf-8', 'surrogateescape')).hexdigest()}"
+
+
+def split_scope(evidence: str) -> tuple[str, frozenset[str] | None]:
+    """The evidence without its `scope=` line, and the stages that line names (None
+    without one) — the one place outside `merge_evidence` that reads the line."""
+    lines = evidence.split("\n")
+    stages = None
+    rest = []
+    for line in lines:
+        if line.startswith("scope=") and stages is None and rest:
+            stages = frozenset(line[len("scope="):].split())
+            continue
+        rest.append(line)
+    return "\n".join(rest), stages
+
+def is_selected(evidence: str | None) -> bool:
+    return isinstance(evidence, str) and any(line.startswith("select=") for line in evidence.splitlines())

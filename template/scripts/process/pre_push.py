@@ -609,6 +609,7 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     testable = bool(cfg) and bool(cfg["stacks"] or (klass == "merge" and cfg["merge_suite"]))
     owed: list[str] = []
     selected = False  # this push ran its own selection, green, with no certificate hit
+    hits: list[str] = []
     wants_tests = testable and scope == "code" and "tests" not in skips
     delta = (_delta_hit(root, head, stamps, scope, reach)
              if wants_tests and not tree_hit and stamps and reach and klass == "branch" else None)
@@ -621,17 +622,23 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
         _say(f"{head[:10]} differs from {base[:10]} only in bookkeeping and inert paths — "
              "passed before, no tests to run")
     elif wants_tests:
-        hits: list[str] = []
+        route = {}
+        if (klass == "merge" and len(lines) == 1 and not skips and "train_select" in cfg
+                and env.get(merge_route.ROUTE_ENV) == "train" and test_select.selection_guard(root)):
+            line = updates[0]
+            route["push_range"] = (line.remote_sha, line.local_sha)
         try:
             rc = test_select.run(root, cfg, changed or set(), klass, certify=False, owed=owed, tree=tree,
-                                 hits=hits)
+                                 hits=hits, **route)
         except test_select.Unjudgeable as exc:
             _say(f"cannot select tests: {exc}")
             return 2
         if rc:
             return rc
         selected = not hits
-    if owed:
+    if "merge-select" in hits:
+        _say("no stamp — a selection certificate is no full pass")
+    elif owed:
         # a stack this host could not run passed nothing: no stamp, the next push asks again
         _say(f"no stamp — owed on the gate host: {', '.join(owed)}")
     elif not skips:

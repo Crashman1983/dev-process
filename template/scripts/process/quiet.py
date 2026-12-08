@@ -121,7 +121,8 @@ def _ref(root: Path, tip: str) -> tuple[str | None, str | None]:
     return (ref, None) if ref else (None, "no integration branch to read `inert` from")
 
 
-def classify(root: Path, paths: set[str] | list[str], tip: str = "HEAD") -> dict[str, str]:
+def classify(root: Path, paths: set[str] | list[str], tip: str = "HEAD", *,
+             config_tree: str | None = None) -> dict[str, str]:
     """path → `bookkeeping`, `inert`, or why it is code. Every doubt is code."""
     paths = sorted(set(paths))
     out: dict[str, str] = {}
@@ -137,13 +138,16 @@ def classify(root: Path, paths: set[str] | list[str], tip: str = "HEAD") -> dict
         return out
     ref, why = _ref(root, tip)
     base = testing_config.config_at(root, ref) if ref else None
-    tree = testing_config.config_at(root, None)
+    tree = testing_config.config_at(root, config_tree)
     if base is None and why is None:
         why = f"`{testing_config.CONFIG}` cannot be read on {ref}"
     if tree is None:
         why = why or f"`{testing_config.CONFIG}` cannot be read here"
     here_has_inert = bool(tree and "inert" in tree["areas"])
     here = tree["areas"].get("inert", []) if tree else []
+    base_words, base_globs = testing_config.selection_inputs(base or {})
+    tree_words, tree_globs = testing_config.selection_inputs(tree or {})
+    words, globs = base_words | tree_words, base_globs + tree_globs
     for rel in candidates:
         named_here = any(path_matches(g, rel) for g in here)
         if why:
@@ -163,6 +167,8 @@ def classify(root: Path, paths: set[str] | list[str], tip: str = "HEAD") -> dict
             out[rel] = "code — protected (process, gate or harness configuration)"
         elif (stack := test_input_of(tree, rel) or test_input_of(base, rel)):
             out[rel] = f"code — a test input of stack '{stack}'"
+        elif rel in words or any(path_matches(g, rel) for g in globs):
+            out[rel] = "code — a train selection input"
         else:
             out[rel] = INERT_CLASS
     return out

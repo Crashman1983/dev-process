@@ -1261,3 +1261,34 @@ def test_deleting_the_test_map_is_named_as_a_passenger_change(repo, tmp_path):
     wt = _branch(repo, tmp_path, "config-deleted", "app/pay/x.py", delete=(testing_config.CONFIG,))
     assert _sel(repo, wt) is None
     assert "changes the test map" in LOG[-1]
+
+
+@pytest.mark.parametrize("remove_base_target", [False, True])
+def test_a_map_target_only_the_combined_tree_has_makes_the_stack_full(repo, tmp_path, remove_base_target):
+    # With no-base-target, the passenger cannot narrow its own stack by
+    # adding the first mapped target or by replacing the base target.
+    if remove_base_target:
+        paths = ("app/pay/x.py", "tests/app/core/test_more.py", "web/src/a/a.ts")
+        deleted = ("tests/app/pay/test_pay.py",)
+    else:
+        _set_config(repo, stacks={"app": {**APP, "map": [{"from": "app/{m}/**", "to": ["tests/app/{m}"]}]},
+                                  "web": WEB})
+        paths = ("app/new/x.py", "tests/app/new/test_new.py", "web/src/a/a.ts")
+        deleted = ()
+    wt = _branch(repo, tmp_path, "feature", *paths, delete=deleted)
+    raw = json.loads((repo / testing_config.CONFIG).read_text())
+    selected, reason, notes = ts.shadow_selection(
+        repo, _git(wt, "rev-parse", "HEAD"), _main(repo), testing_config.parse(raw),
+        testing_config.shadow_settings(raw),
+    )
+    assert not reason
+    assert selected["app"] == "full"
+    assert notes["app"] == "no-base-target"
+
+
+def test_an_inert_path_selects_no_tests_unless_named(repo, tmp_path):
+    _set_config(repo, areas={"inert": ["docs/**"]})
+    _commit_files(repo, {"docs/howto.md": "ordinary docs\n"})
+    assert _pick(repo, tmp_path, "docs/howto.md", "app/pay/x.py") == {
+        "app": ["tests/app/pay"], "web": [],
+    }

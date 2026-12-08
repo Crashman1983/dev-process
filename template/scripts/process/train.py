@@ -3025,6 +3025,9 @@ def _record_phases(root: Path, stamp: str, phases: dict[str, float], result: str
         row.update(shadow=True, departure_id=departure_id)
     if "preboard_checks" in outcome:
         row["preboard_checks"] = outcome["preboard_checks"]
+    for flag in ("selected", "quiet"):
+        if outcome.get(flag):
+            row[flag] = True
     try:
         with (_train_dir(root) / PHASES_FILE).open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row) + "\n")
@@ -3471,6 +3474,8 @@ def _shadow_flush(root: Path, stamp: str, measure: dict, log) -> None:
                    "suite_ran": note["suite_ran"], "red_path": round_info.get("red_path"),
                    "suite_s": round_info.get("runs", {}).get("first", {}).get("suite_s", 0),
                    "red_tests": red, "ids_cut": cut, "cfg": shadow["cfg"], "settings": shadow["settings"]}
+            if note.get("selected"):
+                row["selected"] = True
             blob = json.dumps(row, default=str)
             if len(blob) > SHADOW_JOB_BYTES:
                 log(f"shadow: round {index + 1} unrecorded — the job is too large")
@@ -3520,7 +3525,9 @@ def _preflight_command(cfg: dict | None, override: str | None) -> str | None:
 
 
 def _certify_merge(wt: Path, suite: str, before: str | None, env_names: list[str], log,
-                   scope_argv: list[str] | None = None, sel=None, **record) -> tuple[bool, str | None]:
+                   scope_argv: list[str] | None = None, sel=None, *,
+                   full_attempt: tuple[str, float] | None = None,
+                   full_proof: list[str] | None = None, require_full: bool = False, **record) -> tuple[bool, str | None]:
     """The `merge` certificate of the tree the suite just ran green on — only
     when the run left the worktree as it found it (S6). `(written, evidence)`. Under a
     Selection (v2.120 I-1) the evidence is its writer form over what ran; none → none."""
@@ -3546,6 +3553,15 @@ def _certify_merge(wt: Path, suite: str, before: str | None, env_names: list[str
         log("suite green, but the tree's testing config cannot be read — no merge certificate")
         return False, None
     env_names = list(dict.fromkeys([*env_names, *(tree_cfg.get("certificate_env") or [])]))
+    if full_attempt is not None and full_proof is not None and sel is None:
+        head, started = full_attempt
+        expected = tree_cfg.get("train_select", {}).get("full_stages")
+        if (head and _out(wt, "rev-parse", "HEAD") == head and expected
+                and tree_cfg.get("merge_suite") == suite and tree_cfg.get("merge_scope") == scope_argv
+                and certificate.healed_complete(wt, started, expected=set(expected))):
+            full_proof.extend(expected)
+    if require_full and not full_proof:
+        return False, None
     if sel is not None:
         evidence = sel.certify_evidence(evidence) if sel.evidence is not None else None
         if evidence is None:
@@ -3554,7 +3570,7 @@ def _certify_merge(wt: Path, suite: str, before: str | None, env_names: list[str
     ok, why = certificate.write(wt, "merge", evidence, before_tree=before, writer="train",
                                 env_names=env_names, **record)
     log(f"merge certificate {'written' if ok else 'not written — ' + why}"
-        + (" (selection)" if sel is not None else ""))
+        + (" (selected tests only — not a full run)" if sel is not None else ""))
     return ok, evidence if ok else None
 
 
@@ -4182,6 +4198,17 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
                 _shadow_flush(root, stamp, measure, lambda line: _append_log(logfile, line))
 
 
+def _selection_route(root: Path, wt: Path, *, push: bool, frontend_lane: bool) -> bool:
+    """The ordinary train pushes from its staging checkout through the installed guard."""
+    if not push or frontend_lane or wt != _train_worktree(root):
+        return False
+    import merge_route  # noqa: PLC0415
+    import test_select  # noqa: PLC0415
+
+    return not (merge_route.process_skips(_GIT_ENV) or merge_route.process_skips(os.environ)) \
+        and test_select.selection_guard(wt)
+
+
 def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, logfile: Path, *,
                suite: str | None, deploy: str | None, push: bool, keep_branches: bool,
                retry: str | None = None, preflight: str | None = None,
@@ -4399,21 +4426,24 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             log(f"{kind}: the suite run aborted ({reason}; cause {cause}) — not measured, nothing judged on it")
         return state
 
-    def full_suite(wt: Path, key: str, kind: str, sel=None, rebound: bool = False) -> str:
+    def full_suite(wt: Path, key: str, kind: str, sel=None, rebound: bool = False, *, board: bool = False) -> str:
         """The suite on `wt`, remembered and — on a tree it left as found — certified.
         An aborted run is passed through untouched: no memo, no certificate, no stage times.
         `sel` (v2.120, S): the run is that Selection — its `env` is passed, its green is
         certified under its writer evidence (none without evidence) and never remembered;
         `rebound` (a base check or a probe of a Selection round) never certifies and leaves
         no green markers."""
-        nonlocal narrowing
+        nonlocal narrowing, selected_verdict, certified_full
+        fresh_full = board and needs_full
+        prove_full = board and sel is None and (fresh_full or (committed_opt_in and push))
+        head = _out(wt, "rev-parse", "HEAD") if prove_full else None
         dirty = certificate.clean_tree_problem(wt)
         if dirty:
             log(f"no merge certificate for this run: {dirty} before the suite")
         before = certificate.evidence_tree(wt) if dirty is None else None
         suite_before[wt] = before
         attempt = flakes.new_attempt()
-        folder = flakes.heal_folder(wt, attempt) if narrowing and not flakes.unloadable(wt) else None
+        folder = flakes.heal_folder(wt, attempt) if narrowing and not fresh_full and not flakes.unloadable(wt) else None
         # the `stages` file the certificate reads is this run's; a heal (#490) needs it whole
         cleared = certificate.clear_run(wt, keep=folder.name if folder else None)
         suite_started[wt] = (time.time(), cleared)
@@ -4430,13 +4460,17 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         state = timed("suite", _suite_run, wt, suite, kind, extra, keep)
         if state != "aborted":
             last_suite.update(wt=wt, kind=kind, state=state, sel=sel, started=suite_started[wt][0])
+            # A gate retry can reach the suite after the round's shadow note exists.
+            notes = (measure.get("shadow") or {}).get("notes")
+            if board and sel is not None and notes and notes[-1]["round_index"] == len(rounds) - 1:
+                notes[-1].update(selected=True, suite_ran=False)
         if flakes.plugin_unloaded(state != "green" and any(flakes._PLUGIN_LINE.match(k) for k in keep), folder):
             # S1: the recipe hides the plugin (its own PYTHONPATH): this run measured the plugin,
             # not the tree — once more without it, and not again in this repository for 30 days
             log("the pytest_heal plugin cannot load in this suite — the run once more without it")
             flakes.mark_unloadable(wt)
             narrowing = False
-            return full_suite(wt, key, kind, sel, rebound)
+            return full_suite(wt, key, kind, sel, rebound, board=board)
         if state == "aborted":
             return state
         _collect_stage_times(wt, stages, stage_seen, log)
@@ -4445,7 +4479,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             raise EnvironmentRed(f"the suite ran under an environment that runs no recipe ({noop})")
         # the memo names what ran: a run whose scope differs from the predicted one
         # (the key's) is no green of that key (plan review)
-        ran = certificate.run_evidence(wt, suite, merge_scope) if state == "green" and cleared else None
+        ran = certificate.run_evidence(wt, suite, merge_scope) if state == "green" and cleared and not fresh_full else None
         if state == "green" and key and ran is not None and sel is None \
                 and key.rsplit(" ", 1)[-1] == certificate.evidence_hash(ran):
             _remember_green_suite(root, key)
@@ -4457,14 +4491,20 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             # no memo, no green marker a later `--retry` or heal could read
             certificate.clear_run(wt)
             return state
+        proof: list[str] = []
         if state == "green" and cleared:
-            # A2 (N-B3): the lane host seen before this run must still be the host now; a quiet
-            # re-run's green carries its load context (refute 2, Neon B4)
+            # Capture full-stage proof while this attempt still owns the markers.
+            started = suite_started[wt][0]
+            attempt_fields = ({"full_attempt": (head, started), "full_proof": proof, "require_full": fresh_full}
+                              if prove_full else {})
             ok, evidence = _certify_merge(wt, suite, before, certificate_env or [], log, merge_scope, sel=sel,
-                                          before_suffix=suite_heal[wt]["suffix"], **_ctx_fields(wt))
-            if ok and sel is None and evidence and before:
-                # L-5: a whole-suite green this train certified — the full-run record's input
-                certified_full[before] = (evidence, suite_started[wt][0])
+                                          before_suffix=suite_heal[wt]["suffix"], **attempt_fields, **_ctx_fields(wt))
+            if ok and proof:
+                certified_full = (before, head, evidence, started, proof)
+        if state == "green" and fresh_full and not proof:
+            raise EnvironmentRed("the suite did not provide fresh coverage of every declared stage")
+        if state == "green" and board:
+            selected_verdict = sel is not None
         return state
 
     def _heal_units(wt: Path, plan) -> tuple[str, str, bool, list]:
@@ -4626,49 +4666,37 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
     # round's last combined-tree run, and the one the base check and the probes rebind
     suite_sel: dict[Path, object] = {}
     last_suite: dict = {}
-    certified_full: dict[str, tuple[str, float]] = {}
-    sel_cache: dict[str, object] = {}
+    certified_full: tuple[str, str, str, float, list[str]] | None = None
     round_sel = search_sel = None
     round_base: str | None = None  # a Selection round's base verdict: round-local (LQ3)
     round_base_memo = False        # … and it came from a memo or a certificate, not a run
-    sel_off_said = False
+    needs_full = selected_verdict = quiet_verdict = False
+    committed_opt_in = False
+    if cfg and "train_select" in cfg:
+        import testing_config  # noqa: PLC0415
 
-    # inert in this release: the Selection hooks wait for the selection plan (v2.121)
+        committed_opt_in = "train_select" in (testing_config.config_at(root, config_sha or "HEAD") or {})
+
     def _selection_for(wt: Path):
-        """The Selection of the combined tree `wt` (S: `test_select.train_selection`),
-        once per tree; None — the full suite. Only for the configured `merge_suite`
-        (refute r2-2): another suite has no full green to narrow from."""
-        nonlocal sel_off_said
-        if not suite or not cfg or "train_select" not in cfg:
+        """Read the net again before every eligible board attempt and latch any full obligation."""
+        nonlocal needs_full
+        if not suite or not cfg or "train_select" not in cfg or frontend_lane or needs_full:
             return None
         if suite != cfg.get("merge_suite"):
-            if not sel_off_said:
-                sel_off_said = True
-                log(f"selection: off — the suite `{suite}` is not the configured merge_suite; the full suite runs")
+            log(f"selection: off — the suite `{suite}` is not the configured merge_suite; the full suite runs")
             return None
-        try:
-            import test_select as _select  # noqa: PLC0415
-        except ImportError:
-            return None
-        choose = getattr(_select, "train_selection", None)
-        if choose is None:
-            return None
-        tree = certificate.evidence_tree(wt)
-        if tree and tree in sel_cache:
-            return sel_cache[tree]
-        try:
-            sel = choose(root, wt, base, cfg, log=log)
-        except Exception as exc:  # noqa: BLE001 — every doubt is the full suite
-            log(f"selection: off — {exc}; the full suite runs")
-            sel = None
-        if tree:
-            sel_cache[tree] = sel
-        return sel
+        import test_select as _select  # noqa: PLC0415
+
+        decision = _select.selection_decision(root, wt, base, cfg, log=log,
+                                              route=lambda: _selection_route(root, wt, push=push,
+                                                                             frontend_lane=frontend_lane))
+        needs_full = decision.needs_full
+        return decision.selection
 
     def _record_full(tree: str | None, evidence: str | None, verdict: str, **kw) -> None:
         """S I-7: the full-run record, for the configured `merge_suite` only. A refusal or
         an error is a log line, never the train's."""
-        if not tree or not suite or not cfg or suite != cfg.get("merge_suite"):
+        if not tree or not committed_opt_in or not suite or suite != cfg.get("merge_suite") or frontend_lane:
             return
         try:
             import test_select as _select  # noqa: PLC0415
@@ -4717,8 +4745,10 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             commit, gitdir = _shadow_capture(last_wt, shadow, "HEAD", "--absolute-git-dir")
             suite_ran = bool(suite and suite == (cfg or {}).get("merge_suite")
                              and last_suite.get("wt") == last_wt and last_suite.get("started", 0) >= t0)
+            selected = suite_ran and last_suite.get("sel") is not None
             shadow["notes"].append({"round_index": len(rounds) - 1, "commit": commit,
-                                    "suite_ran": suite_ran, "gitdir": last_wt / gitdir,
+                                    "suite_ran": suite_ran and not selected, "selected": selected,
+                                    "gitdir": last_wt / gitdir,
                                     "suite_started": last_suite.get("started")})
         except Exception:
             log(f"shadow: round {len(rounds)} not captured")
@@ -4755,7 +4785,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         return f"refs/heads/{local}" if head and at and head != at else None
 
     def judge(wt: Path, *, kind: str, bare_base: bool = False, memo: bool = True, fresh: bool = False,
-              board: bool = False) -> str:
+              board: bool = False, gates_done: bool = False) -> str:
         """"green", "red", "undefined" (the suite does not exist on this tree) or
         "aborted" (passed through from the suite run). With `memo=False`, the base guard
         skips this train's green on the tree, merge certificates and earlier trains' green
@@ -4763,6 +4793,10 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         abort rule's base runs the full suite. A full disk
         halts before the preflight and the gates: a gate red on ENOSPC is no red base."""
         nonlocal base_from_memo, red_in, preflight_done, hit_ctx, green_how
+        nonlocal selected_verdict, quiet_verdict, certified_full
+        if board:
+            selected_verdict = quiet_verdict = False
+            certified_full = None
         green_how = None
         last_suite.clear()  # what this judge ran, nothing older (a gate red runs no suite)
         _halt_if_disk_full(wt, log)
@@ -4772,7 +4806,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             preflight_done = True
         red_in = "gates"
         # the bare base runs without a target: it is never pushed (v2.94 C2)
-        if not timed("gates", _run_gates, wt, log, None if bare_base else merge_target(wt)):
+        if not gates_done and not timed("gates", _run_gates, wt, log, None if bare_base else merge_target(wt)):
             return "red"
         red_in = "suite"
         if not suite:
@@ -4791,6 +4825,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                         _echo(f"train: {kind} is quiet ({len(paths)} bookkeeping/inert path(s)) — "
                               f"skipping merge suite")
                         green_how = "quiet"
+                        if board:
+                            quiet_verdict = committed_opt_in
                         return "green"
                     code_paths = [p for p, c in sorted(classes.items())
                                   if c not in (_quiet.BOOKKEEPING_CLASS, _quiet.INERT_CLASS)]
@@ -4813,6 +4849,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 raise EnvironmentRed(f"the round's selection cannot be rebound to the {kind} tree ({exc})") from exc
             if rebound is None:  # never a silent full, certifying run in a Selection round (Neon cr2-3)
                 raise EnvironmentRed(f"the round's selection gave none when rebound to the {kind} tree")
+        if board and needs_full:
+            return full_suite(wt, "", kind, board=True)
         key = _suite_key(wt, suite, merge_scope)
         if key and key in green_here and memo and not fresh:
             # a bisection probe went green on this very tree minutes ago; the
@@ -4842,8 +4880,9 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 # LQ2: the full certificate above covers a selection; this one only the selection
                 hit = certificate.find(wt, ("merge",), {"merge": sel.evidence})
                 if hit is not None:
-                    log(f"{kind}: {certificate.describe(hit)} (selection) — not run again")
+                    log(f"{kind}: {certificate.describe(hit)} (selected tests only) — not run again")
                     green_how = "certificate"
+                    selected_verdict = True
                     return "green"
         if bare_base and memo and not fresh and _suite_seen_green(root, key):
             log(f"base tree {key.split()[0][:12]}: suite green on an earlier train — not run again")
@@ -4852,7 +4891,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             return "green"
         if rebound is not None:
             return full_suite(wt, key, kind, rebound, rebound=True)
-        return full_suite(wt, key, kind, sel)
+        return full_suite(wt, key, kind, sel, board=board)
 
     drift_said = False
 
@@ -5234,6 +5273,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             ran, again, heal, rerun = None, False, None, []
             round_sel = search_sel = round_base = None
             round_base_memo = False
+            selected_verdict = quiet_verdict = False
+            certified_full = None
             if frontend_lane:
                 state, merged, branch = attempt(aboard, kind="frontend lane")
                 if state != "green":
@@ -5306,7 +5347,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 if quiet:
                     _load_wait(first_v, "first")
                 heal = None
-                if red_in == "suite" and narrowing and not (quiet and not first_v.known) and last_wt is not None and last_wt in suite_started \
+                if red_in == "suite" and narrowing and not needs_full and not (quiet and not first_v.known) and last_wt is not None and last_wt in suite_started \
                         and (suite_heal.get(last_wt) or {}).get("folder") is not None \
                         and not _changed_by_run(last_wt):
                     start, cleared = suite_started[last_wt]
@@ -5318,7 +5359,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                     if heal.no:
                         log(f"no narrowed re-run: {heal.no}")
                 # under a Selection no `--retry`: it re-runs what failed of the whole suite (T5)
-                how, why = retry_plan(red_in, None if round_sel is not None else retry,
+                how, why = retry_plan(red_in, None if round_sel is not None or needs_full else retry,
                                       healable=heal is not None and heal.no is None)
                 if quiet and not first_v.known:
                     # a test the thread banner or the suite timeout killed is in no failure list:
@@ -5339,6 +5380,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                         load_ctx = _ctx(first_v, list(heal.retried))
                     with counted("retry_unit"):
                         state, unit_abort, again, rerun = _heal_units(last_wt, heal)
+                    if state == "green":
+                        selected_verdict = suite_sel.get(last_wt) is not None
                     if state == "aborted":
                         # the repeat rebuilds the tree and runs the whole suite (#490, as `--retry`)
                         last_abort, ran = unit_abort, "full"
@@ -5351,7 +5394,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                     elif state == "red" and not again:
                         # code review B1: a re-run that proved nothing is no verdict on the tree —
                         # the retry it replaced runs (the first run's markers are back)
-                        how, why = retry_plan(red_in, None if round_sel is not None else retry)
+                        how, why = retry_plan(red_in, None if round_sel is not None or needs_full else retry)
                         if how != "full" and _changed_by_run(last_wt):
                             how, why = "full", "the re-run changed the worktree — rebuild and run the whole suite"
                         log(f"narrowed re-run proved nothing — retry: {how} — {why}")
@@ -5372,10 +5415,11 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                     if state == "green" and suite:
                         red_in = "suite"
                         # the suite never ran behind the red gates
-                        round_sel = _selection_for(last_wt)  # the tree's, as `judge` would choose
                         with counted("retry_full"):
-                            state = full_suite(last_wt, _suite_key(last_wt, suite, merge_scope), "retry_full",
-                                               round_sel)
+                            if cfg and "train_select" in cfg:
+                                state = judge(last_wt, kind="retry_full", board=True, memo=False, gates_done=True)
+                            else:
+                                state = full_suite(last_wt, _suite_key(last_wt, suite, merge_scope), "retry_full")
                         # the rule outside the `counted` block: its repeat counts as a run of its own.
                         # A green repeat stays a gate flake, the suite ran green for the first time
                         if state == "aborted":
@@ -5633,6 +5677,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         # (merge_route.py) refuses a push to main that does not name its route
         push_wt = last_wt if frontend_lane else _train_worktree(root)
         push_args = [f"HEAD:{local}"]
+        if selected_verdict and not _selection_route(root, push_wt, push=push, frontend_lane=frontend_lane):
+            raise EnvironmentRed("a selected landing requires the standalone pre-push guard")
         if frontend_lane:
             hook_path = _out(push_wt, "rev-parse", "--git-path", "hooks/pre-push")
             hook = push_wt / hook_path if hook_path else None
@@ -5652,6 +5698,10 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             print(f"train: the push to {local} failed: {why}. Nothing merged locally; the train "
                   f"branch {branch} stays for inspection:\n{said}", file=sys.stderr)
             return 1
+        if selected_verdict:
+            for line in (r.stdout + "\n" + r.stderr).splitlines():
+                if "merge-select certificate of tree" in line or "a selection certificate is no full pass" in line:
+                    log(line)
         log(f"pushed {branch} as origin/{local}")
         if frontend_lane and (_out(root, "rev-parse", "HEAD") != lane_local_head
                               or _out(root, "symbolic-ref", "--short", "HEAD") != local
@@ -5664,16 +5714,20 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
     _git(root, "merge", "--ff-only", judged_lane_sha if frontend_lane else branch, check=True)
     if outcome is not None:
         outcome["branches"] = list(aboard)
+        if selected_verdict:
+            outcome["selected"] = True
+        if quiet_verdict:
+            outcome["quiet"] = True
     log(f"{local} fast-forwarded to {branch} ({_out(root, 'rev-parse', '--short', 'HEAD')})")
-    if push and not frontend_lane:
-        # S I-7 (L-5): a pushed tree whose whole suite ran green in this train, certified
-        pushed = _out(root, "rev-parse", "HEAD")
-        tree = certificate.evidence_tree(root)  # the key `full_suite` certified under
-        if tree in certified_full:
-            evidence, started = certified_full[tree]
-            _record_full(tree, evidence, "green", head=pushed or None, ref=p["base"], started=started)
+    if push and certified_full is not None:
+        tree, head, evidence, started, proof = certified_full
+        if _out(root, "rev-parse", "HEAD") == head and certificate.evidence_tree(root) == tree:
+            _record_full(tree, evidence, "green", head=head, ref=p["base"], started=started, proved_stages=proof)
+    selected_note = "train judged selected tests only" if selected_verdict else ""
+    quiet_note = " (no tests: quiet range)" if quiet_verdict else ""
+    pushed_note = f" (pushed, {selected_note})" if selected_note else (" (pushed)" if push else "")
     print(f"train: {local} → {_out(root, 'rev-parse', '--short', 'HEAD')} with {', '.join(aboard)}"
-          + (" (pushed)" if push else ""))
+          + pushed_note + quiet_note)
     import dispatch as _dispatch  # lazily, as tower does
     # a branch that moved since boarding merged at its boarded SHA (#391): its new
     # commits are unreviewed and unmerged — it stays, with its records and worktree.
@@ -5741,7 +5795,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             continue
         try:
             _report.write_report(root, "done", issue=refs[0] if refs else None,
-                                 note=f"merged by train {stamp}" + (f"; issues {refs}" if refs else ""), worker=b)
+                                 note=f"merged by train {stamp}" + (f" ({selected_note})" if selected_note else "")
+                                 + (f"; issues {refs}" if refs else "") + quiet_note, worker=b)
         except SystemExit:
             pass
         try:

@@ -47,9 +47,12 @@ def test_shadow_settings_rejects_invalid_refs(repo, monkeypatch, ref):
     assert "invalid ref" in testing_config.shadow_settings_at(repo, ref)["error"]
 
 
-def test_the_live_hook_names_stay_absent():
-    assert not hasattr(ts, "train_selection")
-    assert not hasattr(ts, "record_full_run")
+def test_the_live_hooks_require_opt_in(repo):
+    cfg = testing_config.load(repo)
+    notes = []
+    assert ts.train_selection(repo, repo, _git(repo, "rev-parse", "HEAD"), cfg, log=notes.append) is None
+    assert not notes
+    assert not ts.read_record(repo)
 
 
 def test_shadow_settings_without_a_sibling_import_path(repo, monkeypatch):
@@ -65,9 +68,9 @@ def test_shadow_settings_without_a_sibling_import_path(repo, monkeypatch):
     assert "process_git unavailable" in testing_config.shadow_settings_at(repo, "HEAD")["error"]
 
 
-def test_the_live_config_key_stays_unknown():
-    assert not hasattr(testing_config, "SELECTION_KEYS")
-    with pytest.raises(testing_config.ConfigError, match="train_select"):
+def test_the_live_key_joins_drift_detection():
+    assert testing_config.SELECTION_KEYS == ("train_select",)
+    with pytest.raises(testing_config.ConfigError, match="train_select needs merge_suite"):
         testing_config.parse({"train_select": {}})
 
 
