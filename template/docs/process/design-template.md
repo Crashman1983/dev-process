@@ -123,3 +123,11 @@ supplies (`review-checklist.md`, Specification quality) — a machine could only
 check that headings exist, which invites ritual compliance. The one mechanical
 floor worth enforcing is the marker rule above, and the `clarification` gate
 owns precisely that and nothing more.
+
+## Residuals
+
+Optional. Start each entry with a stable label and put affected paths in
+backticks. Use any applicable tags among `[production]`, `[data]` and
+`[security]`. Untagged entries remain valid.
+
+- **R1** [data] Older certificates can omit the retry log in `scripts/process/certificate.py`.

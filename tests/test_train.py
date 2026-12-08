@@ -6824,3 +6824,128 @@ def test_suite_differs_ok_matching_the_tree_leaves_merge_suite_out_of_the_note(r
     said = capsys.readouterr()
     assert rc == 0, said.out + said.err
     assert "a passenger changes the testing config" not in said.err, said.err
+
+
+@pytest.mark.parametrize("base_risk", [False, True])
+def test_plan_lists_base_risks_and_reports_candidate_scope(render, tmp_path, base_risk):
+    from test_risks import BASE, RISK, commit, write
+
+    out = render(tmp_path, {"project_name": "risk"})
+    _repo(out)
+    if base_risk:
+        write(out, BASE, RISK)
+        commit(out)
+        _git(out, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _branch(out, "51-risk", {
+        "src/51-risk.py": "x = 1\n",
+        ".process-work/plans/2026-09-20-51-active.md":
+            "# Still active\n\ntier: 1\nissue: #51\n\n## Residuals\n- R1 [security] candidate only\n",
+        ".process-work/plans/archive/2026-09-20-51-risk.md":
+            "# Finished slice\n\ntier: 1\nissue: #51\n\nCloses-risk: base:R1\n",
+    }, tier=1, reviewed=False, archive=False)
+    result = _train(out, "plan", "--json")
+    assert result.returncode == 0, result.stderr
+    plan = json.loads(result.stdout)
+    assert any(c["eligible"] and c["branch"] == "51-risk" for c in plan["candidates"]), plan
+    view = plan["deploy_risks"]
+    assert view["ref"] == plan["base_sha"] and view["scope"] == "integration-base"
+    assert view["status"] == "complete"
+    human = _train(out, "plan").stdout
+    assert all(line in human for line in view["lines"])
+    assert "candidate changes" in human and "Active plans" in human and "Deploy-wide risk total unknown" in human
+    assert "candidate only" not in human
+    if base_risk:
+        assert "[data] base:R1" in human
+    else:
+        assert "no tagged risks in the scanned base records" in human
+
+
+@pytest.mark.parametrize("fault", ["read", "mutable", "missing-id", "missing-object"])
+def test_deploy_listing_failure_changes_no_boarding(render, tmp_path, monkeypatch, capsys, fault):
+    from test_risks import BASE, RISK, commit, write
+
+    out = render(tmp_path, {"project_name": "risk"})
+    _repo(out)
+    write(out, BASE, RISK)
+    commit(out)
+    _git(out, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _branch(out, "51-risk", {"src/51-risk.py": "x = 1\n"}, tier=1, reviewed=False)
+    train = _load_train(out)
+    original = train.plan(out, min_candidates=3, max_wait_hours=4)
+    assert any(candidate["eligible"] for candidate in original["candidates"]), original
+    changed = {**original, "base_sha": {"mutable": "main", "missing-id": None,
+                                       "missing-object": "0" * 40}.get(fault, original["base_sha"])}
+    monkeypatch.setattr(train, "plan", lambda *a, **k: dict(changed))
+    if fault == "read":
+        oid = _git(out, "rev-parse", f"HEAD:{BASE}").stdout.strip()
+        (out / ".git/objects" / oid[:2] / oid[2:]).unlink()
+    if fault in ("mutable", "missing-id"):
+        import risks
+
+        def unexpected(*args, **kwargs):
+            pytest.fail("the collector must receive a full base ID")
+
+        monkeypatch.setattr(risks, "collect", unexpected)
+    assert train.main(["plan", "--json", "--root", str(out)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["ready"] == original["ready"] and result["why"] == original["why"]
+    assert result["candidates"] == json.loads(json.dumps(original["candidates"]))
+    view = result["deploy_risks"]
+    assert view["status"] == "unknown"
+    if fault in ("mutable", "missing-id"):
+        assert view["ref"] is None
+    assert "open total unknown" in "\n".join(view["lines"]) and "unclassified" not in "\n".join(view["lines"])
+
+
+def test_only_cli_plan_calls_the_risk_register(render, tmp_path, monkeypatch, capsys):
+    out = render(tmp_path, {"project_name": "risk"})
+    _repo(out)
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    train = _load_train(out)
+    import risks
+
+    calls = []
+    real = risks.collect
+
+    def collect(root, ref, **kwargs):
+        calls.append(ref)
+        return real(root, ref, **kwargs)
+
+    monkeypatch.setattr(risks, "collect", collect)
+    assert train.main(["run", "--force", "--dry-run", "--suite", "true", "--root", str(out)]) == 0
+    assert calls == []
+    capsys.readouterr()
+    assert train.main(["plan", "--json", "--root", str(out)]) == 0
+    assert calls == [json.loads(capsys.readouterr().out)["base_sha"]]
+
+
+def test_run_never_imports_the_register(render, tmp_path):
+    out = render(tmp_path, {"project_name": "risk"})
+    _repo(out)
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    script = ("import sys, train; "
+              "rc = train.main(['run', '--force', '--dry-run', '--suite', 'true']); "
+              "assert 'risks' not in sys.modules; sys.exit(rc)")
+    r = subprocess.run([sys.executable, "-c", script], cwd=out, capture_output=True, text=True,
+                       env={**os.environ, "PYTHONPATH": str(out / "scripts/process")})
+    assert r.returncode == 0 and "departing" in r.stdout, r.stderr + r.stdout
+
+
+def test_tagged_dod_hold_keeps_the_issue_open(render, tmp_path):
+    from test_risks import cli
+
+    out = render(tmp_path, {"project_name": "risk"})
+    _repo(out)
+    _active_plan_branch(out, "51-risk", issue=51, extra=(
+        "- DoD-deviation: open AC-3 of #51 — [data] validation waits in `src/export.py`\n"
+        "- DoD-deviation: **continues** #51 — [security] separate follow-up\n"))
+    train = _load_train(out)
+    wt, _branch_name, merged, _dropped = train.build_train(out, "main", ["51-risk"], "risk", lambda _: None)
+    try:
+        assert merged == ["51-risk"]
+        message = _git(wt, "log", "-1", "--format=%B").stdout
+        assert "Refs #51" in message and "Closes #51" not in message
+        result = cli(wt, "deploy", "--ref", "HEAD").stdout
+        assert "[data]" in result and "validation waits" in result and "[security]" not in result
+    finally:
+        _git(out, "worktree", "remove", "--force", str(wt))

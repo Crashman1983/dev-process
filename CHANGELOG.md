@@ -10,6 +10,47 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.126.0 — Umbrella packages, more focused reviews, and a process risk register · 2026-12-07
+
+**Why.**
+- **Umbrella packages (#494).** When parallel changes shared files or a contract, the lead had to coordinate which branch could edit which files and which part could land first.
+- **Review calibration (#486).** Plan reviews could keep circling around findings that could be carried forward. Small fixes after a passing Tier 2 review could require another review of the entire branch.
+- **Process risk register.** Accepted risks were spread across archived plans and review reports, making them easy to miss when changing the same files or preparing a deployment.
+
+**What changes.**
+
+*Umbrella packages (#494)*
+
+- [optional] **Register an umbrella on the integration branch.** Give each part its own issue, branch, plan and file ownership. Supply `--umbrella <stem> --part <id>` to `dispatch.py start`. Push and finish enforce open reservations, and `finish.py --apply` lands each part separately. Once all parts close, archive the umbrella in a separate lead finish.
+- [optional] **See part status, recorded review rounds and local runtime in the tower's `umbrellas` section.** Dispatch and the tower read committed integration policy from a feature checkout. Set `rounds=` to stop local starts once the part reaches that many blocking code-review rounds. Dry runs check the starting commit too. Malformed code fences that obscure declarations cause the affected checks to stop.
+
+*Review calibration (#486)*
+
+- [required] **Update the installed readers on gate, train and worker checkouts before `attest.py --plan-review` writes blocks with `phase=plan`.** Existing records need no migration.
+- [recommended] **Use the shared blocker scale and steward handoff.** Two qualifying blocks on distinct reviewed commits of the same active Tier 2 or Tier 3 plan cap its first review phase. The committed revision can proceed through the normal plan gates without an owner decision. Code review and integration tests still apply.
+- [recommended] **Use one independent report and a matching local merge-suite certificate for eligible Tier 2 product code.** For code reviews, the default `ROOT-CAUSE` and class-test requirements apply to Tier 3 and gate code.
+- [recommended] **Review a qualifying Tier 2 fix as a delta.** A reviewer from a different model family can review up to 50 added and deleted lines in total against the latest full-range pass. The report header must name both commits and the merge-suite certificate must match the fixed commit. Use a full-range review for excluded changes such as gate code or suite inputs, and for any further edit after a delta pass.
+- [optional] **Add stable labels, backticked paths and applicable tags to residual findings.** Keep residuals in the plan or review records. An existing correctness or security defect on the main line still follows the normal issue process.
+
+*Process risk register*
+
+- [recommended] **Check open risks where you plan work and deployment.** The register brings residuals, documented deviations and accepted findings from merged records into execute briefs, the CLI and browser tower, and the integration-base preview in `train.py plan`. Share the scoped preview with the owner before deploying. `tidy.py` retains records of risks and their closure.
+
+*Process artifacts*
+
+- [optional] **Read the analysis of moving heavy process artifacts out of the product repository.** This release adds the analysis document only, with no change in behavior. Implementation is for a later release.
+
+**Effect.** Related parts can land separately under a shared file policy. Review effort follows the risk of the change, and accepted risks are visible when the affected files are changed again or a deployment is prepared.
+
+**Changed sections.**
+- `docs/process/umbrella.md`, `docs/process/tower.md`, `scripts/process/umbrella.py`
+- `docs/process/verification-independence.md` (“What blocks, and when the rounds stop” and “Tier 2 post-pass delta”), `docs/process/refute.md`, `scripts/process/attest.py`
+- `docs/process/risks.md`, `scripts/process/risks.py`, `tidy.py`, `train.py`
+
+**Update.** `template_update.py` as usual. Complete the reader rollout above before writing marked plan-review blocks. The risk register needs no project configuration. Projects that opt into umbrella packages land the first umbrella on a dedicated lead branch with `finish.py --apply` against the origin default branch.
+
+Details: [Plan](docs/analysis/2026-12-07-v2.126.md) with its parts [umbrella packages](docs/analysis/2026-12-07-v2.126-umbrella.md), [review calibration](docs/analysis/2026-12-07-v2.126-calib.md), [risk register](docs/analysis/2026-12-07-v2.126-register.md) and [process artifact analysis](docs/analysis/2026-12-07-v2.126-analysis.md).
+
 ## v2.125.0 — Live try-outs, a frontend lane, and remote scoped push checks · 2026-12-07
 
 **Why.**

@@ -77,9 +77,11 @@
     "required_records": [
       {"kind": "refute", "when": {"gate_code": true}},
       {"kind": "refute", "when": {"tier_from": 3}},
-      {"kind": "root-cause", "when": {"fix_streak": 3}},
+      {"kind": "root-cause", "when": {"fix_streak": 3, "tier_from": 3}},
+      {"kind": "root-cause", "when": {"fix_streak": 3, "gate_code": true}},
       {"kind": "replan", "when": {"blocked_rounds": 2}},
-      {"kind": "class-test", "when": {"blocked_rounds": 1}},
+      {"kind": "class-test", "when": {"blocked_rounds": 1, "tier_from": 3}},
+      {"kind": "class-test", "when": {"blocked_rounds": 1, "gate_code": true}},
       {"kind": "owner-decision", "when": {"waived": true}}
     ]
   }
@@ -153,9 +155,11 @@
     "required_records": [
       {"kind": "refute", "when": {"gate_code": true}},
       {"kind": "refute", "when": {"tier_from": 3}},
-      {"kind": "root-cause", "when": {"fix_streak": 3}},
+      {"kind": "root-cause", "when": {"fix_streak": 3, "tier_from": 3}},
+      {"kind": "root-cause", "when": {"fix_streak": 3, "gate_code": true}},
       {"kind": "replan", "when": {"blocked_rounds": 2}},
-      {"kind": "class-test", "when": {"blocked_rounds": 1}},
+      {"kind": "class-test", "when": {"blocked_rounds": 1, "tier_from": 3}},
+      {"kind": "class-test", "when": {"blocked_rounds": 1, "gate_code": true}},
       {"kind": "owner-decision", "when": {"waived": true}}
     ]
   }

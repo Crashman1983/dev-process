@@ -1,4 +1,5 @@
 import json
+import pytest
 import os
 import subprocess
 import sys
@@ -1515,3 +1516,35 @@ def test_p23_lazy_section_equivalence_and_skips_unrelated_sections(render, tmp_p
     assert list(got) == ["wip"]
 
 
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_tower_counts_open_risks(render, tmp_path, count):
+    out = render(tmp_path, {"project_name": "risk"})
+    _repo(out)
+    if count:
+        _commit_files(out, 1, {".process-work/plans/archive/risk.md": "## Residuals\n- R1 Left open\n"}, "risk")
+    response = _tower(out, "--json", "--section", "risks")
+    assert response.returncode == 0, response.stderr
+    assert json.loads(response.stdout)["risks"] == {"open": count, "error": None}
+    tower = _load_tower(out)
+    assert f"open risks: {count}" in tower.render(tower.build(out))
+    assert "risks" not in tower.build(out, sections=["risks"], slow=False)
+
+
+def test_unreadable_register_is_unknown_not_zero(render, tmp_path, monkeypatch):
+    out = render(tmp_path, {"project_name": "risk"})
+    _repo(out)
+    tower = _load_tower(out)
+    import risks
+
+    def fail(*args):
+        raise OSError("private fault path")
+
+    monkeypatch.setattr(risks, "collect", fail)
+    table = tower.build(out, sections=["risks", "worktrees"])
+    assert table["risks"]["open"] is None and table["risks"]["error"]
+    assert table["worktrees"]
+    assert "risks unknown" in tower.render(tower.build(out))
+    slow = tower.slow_sections(out, table)
+    assert "findings" in slow and "lanes" in slow and slow["risks"] == table["risks"]

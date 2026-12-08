@@ -36,4 +36,6 @@ Turn an approved specification into an executable, testable Tier 2+ plan (`docs/
   - **Tier 3:** report `planned` without attesting — dispatch queues a cross-model plan-review session first.
   - Keep `gate_runner.py` green on every plan commit, then run `uv run scripts/process/report.py planned --issue N` (`/report`).
 
+Use [What blocks, and when the rounds stop](docs/process/verification-independence.md#what-blocks-and-when-the-rounds-stop) for plan findings and the cap. After a qualifying pair of committed blocks, revise the plan, commit the revision with its residuals and report `planned` through the existing steward handoff.
+
 Next: `/execute`.

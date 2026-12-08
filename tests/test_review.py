@@ -1998,6 +1998,24 @@ def test_round_cap_and_plan_chain_enforced_only_on_newly_pushed_records(render, 
     _git(out, "commit", "-qam", "docs: owner cap decision")
     assert _run(out).returncode == 0
 
+    # AC-6: a genuine code work ending in -plan keeps both code-cap exits.
+    plan = out / ".process-work/plans/x-plan.md"
+    plan.parent.mkdir(exist_ok=True)
+    plan.write_text("# Code work\n\ntier: 1\n")
+    code = "\n".join(_review(work="x-plan", tier="1", verdict="block" if n < 4 else "pass",
+                             rnd=str(n)) for n in range(1, 5))
+    shard.write_text(shard.read_text() + code + "\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "record fourth round of code work x-plan")
+    rejected = _run(out)
+    assert rejected.returncode == 1 and "3-round cap" in rejected.stdout and "x-plan" in rejected.stdout
+    original = shard.read_text()
+    for line in ("DECISION 2026-12-07 owner: round-cap work=x-plan continue",
+                 "REVIEW-EXCEPTION work=x-plan round=4: owner override"):
+        shard.write_text(original + line + "\n")
+        assert _run(out).returncode == 0
+    _git(out, "commit", "-qam", "record the code-cap exception")
+
     # new plan-review pass round=2 without attested round=1 block -> hard fail
     shard.write_text(
         shard.read_text()
@@ -2036,9 +2054,11 @@ def test_clean_rebase_accepted_by_patch_digest_without_old_sha(render, tmp_path)
     pdir = out / ".process-work/plans"
     pdir.mkdir(parents=True, exist_ok=True)
     (pdir / "2026-11-29-feat.md").write_text(
-        "# Feat\n\ntier: 2\nissue: #10\n\n## Decisions\n\n- ok\n\nskipped ac-trace work=10: fixture\n"
+        "# Feat\n\ntier: 2\nissue: #10\n\n## Decisions\n\n- ok\n\nAC-1: The reviewed change returns 2.\n"
     )
     (out / "app.py").write_text("def f(x):\n    if x:\n        return 2\n    return 0\n")
+    (out / "tests").mkdir(exist_ok=True)
+    (out / "tests/test_reviewed_change.py").write_text('from app import f\n\ndef test_reviewed_change():\n    assert f(True) == 2\n')
     _git(out, "add", "-A")
     _git(out, "commit", "-q", "-m", "feat: return 2 (#10)")
     head = _git(out, "rev-parse", "HEAD").stdout.strip()
@@ -2046,7 +2066,7 @@ def test_clean_rebase_accepted_by_patch_digest_without_old_sha(render, tmp_path)
     # Attest with patch= digest
     rep = out / ".process-work/reviews/r1.md"
     rep.parent.mkdir(parents=True, exist_ok=True)
-    rep.write_text("review: feat\nwork: #10\n\nAll good.\n")
+    rep.write_text("review: feat\nwork: #10\n\nAC-1: tests/test_reviewed_change.py::test_reviewed_change\n")
     att = subprocess.run(
         [sys.executable, str(out / "scripts/process/attest.py"),
          "--work", "10", "--tier", "2", "--reviewer", "r", "--model", "claude-opus",
@@ -2113,16 +2133,18 @@ def test_post_review_tasks_and_news_do_not_stale_review(render, tmp_path):
     pdir = out / ".process-work/plans"
     pdir.mkdir(parents=True, exist_ok=True)
     (pdir / "2026-11-29-feat.md").write_text(
-        "# Feat\n\ntier: 2\nissue: #11\n\n## Decisions\n\n- ok\n\nskipped ac-trace work=11: fixture\n"
+        "# Feat\n\ntier: 2\nissue: #11\n\n## Decisions\n\n- ok\n\nAC-1: The reviewed change returns 2.\n"
     )
     (out / "app.py").write_text("x = 2\n")
+    (out / "tests").mkdir(exist_ok=True)
+    (out / "tests/test_reviewed_change.py").write_text('from app import x\n\ndef test_reviewed_change():\n    assert x == 2\n')
     _git(out, "add", "-A")
     _git(out, "commit", "-q", "-m", "feat: change (#11)")
     head = _git(out, "rev-parse", "HEAD").stdout.strip()
 
     rep = out / ".process-work/reviews/r1.md"
     rep.parent.mkdir(parents=True, exist_ok=True)
-    rep.write_text("review: feat\nwork: #11\n\nAll good.\n")
+    rep.write_text("review: feat\nwork: #11\n\nAC-1: tests/test_reviewed_change.py::test_reviewed_change\n")
     att = subprocess.run(
         [sys.executable, str(out / "scripts/process/attest.py"),
          "--work", "11", "--tier", "2", "--reviewer", "r", "--model", "claude-opus",
@@ -2233,3 +2255,78 @@ def test_ui_fixture_json_tracked_other_json_ignored(render_git, tmp_path):
     assert not ignored(".process-work/reviews/2026-12-01-story/ui-fixture.json")
     assert ignored(".process-work/reviews/story/result.json")
     assert ignored(".process-work/reviews/story/ui-fixture.json.partial")
+
+
+@pytest.mark.parametrize("case", ["qualified", "unmarked", "code", "rebuild", "no-plan", "advanced", "design-notes"])
+def test_standing_plan_cap_is_pinned_and_incoming_only(render, tmp_path, case):
+    """AC-4/5: a qualified plan block clears only on the incoming pinned range."""
+    from test_attest import _load_gate
+    from test_dispatch import _commit_cap_round, _planned_branch
+
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _planned_branch(out, 3, plan_pass=False)
+    base = _git(out, "rev-parse", "main").stdout.strip()
+    if case == "design-notes":
+        design = out / ".process-work/plans/design-fetch.md"
+        design.write_text("# Fetch design notes\n\nissue: #7\n")
+        _git(out, "add", str(design))
+        _git(out, "commit", "-qm", "record the design discussion")
+    for rnd in (1, 2):
+        phase = "" if case == "code" or (case == "unmarked" and rnd == 2) else " phase=plan"
+        _commit_cap_round(out, rnd, "7-plan", phase=phase)
+    plan = out / ".process-work/plans/2026-10-09-fetch.md"
+    if case == "no-plan":
+        _git(out, "rm", str(plan))
+        _git(out, "commit", "-qm", "remove plan")
+    elif case == "rebuild":
+        plan.write_text(plan.read_text() + "\nREPLAN work=7 round=2: rebuild — replace the design\n")
+        _git(out, "commit", "-qam", "rebuild the plan")
+    if case == "advanced":
+        _git(out, "checkout", "-q", "main")
+        _git(out, "commit", "--allow-empty", "-qm", "unrelated integration advance")
+        base = _git(out, "rev-parse", "HEAD").stdout.strip()
+        _git(out, "merge", "--no-ff", "-qm", "merge branch", "b")
+        archive = plan.parent / "archive" / plan.name
+        archive.parent.mkdir(exist_ok=True)
+        _git(out, "mv", str(plan), str(archive))
+        _git(out, "commit", "-qm", "archive the plan")
+    tip = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _git(out, "checkout", "--detach", "-q", base)
+    gate = _load_gate(out)
+    incoming = gate.standing_block_findings(out, tip, remote_sha=base, allow_non_fast_forward=False)
+    if case in {"qualified", "advanced", "design-notes"}:
+        assert incoming == []
+    else:
+        assert incoming
+    assert gate.standing_block_findings(out, tip, remote_sha=base)
+    assert gate.standing_block_findings(out, tip, remote_sha=base, allow_non_fast_forward=True)
+    assert gate.standing_block_findings(out, tip, remote_sha="0" * len(base), allow_non_fast_forward=False)
+
+
+@pytest.mark.parametrize("prior", ["base", "tip", "none"])
+def test_plan_cap_checks_aliases_from_both_reviewed_heads(render, tmp_path, prior):
+    """AC-3/4: removing issue aliases cannot hide earlier or standing verdicts."""
+    from test_attest import _load_gate
+    from test_dispatch import _commit_cap_round, _planned_branch
+
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _planned_branch(out, 3, plan_pass=False)
+    plan = out / ".process-work/plans/2026-10-09-fetch.md"
+    initial = plan.read_text()
+    _commit_cap_round(out, 1, "fetch-plan")
+    plan.write_text(initial.replace("issue: #7", "issue: #8"))
+    _git(out, "commit", "-qam", "revise the plan before round two")
+    _commit_cap_round(out, 2, "fetch-plan")
+    if prior == "base":
+        _git(out, "checkout", "-q", "main")
+        _commit_cap_round(out, 1, "7-plan", phase="", verdict="pass")
+        _git(out, "checkout", "-q", "b")
+    elif prior == "tip":
+        _commit_cap_round(out, 3, "8-plan", phase="")
+    plan.write_text(initial.replace("issue: #7", "issue: #9"))
+    _git(out, "commit", "-qam", "revise the plan after both rounds")
+    tip = _git(out, "rev-parse", "HEAD").stdout.strip()
+    gate = _load_gate(out)
+    assert bool(gate.committed_plan_caps(out, tip)) is (prior == "none")
+    standing = gate.standing_block_findings(out, tip, allow_non_fast_forward=False)
+    assert any("work fetch-plan:" in finding for finding in standing) is (prior != "none"), standing

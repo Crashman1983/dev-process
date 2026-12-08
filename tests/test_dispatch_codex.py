@@ -602,21 +602,32 @@ def test_the_report_text_carries_no_round_it_was_not_given(mods):
     assert "round:" not in codex._report_text(rec, result, work="7", plan_review=False, refute_round=None)
 
 
-def test_a_refused_attest_leaves_the_worktree_clean_and_can_be_handed_off_again(review_repo):
+@pytest.mark.parametrize("gate", [False, True], ids=["light-duty", "full-duty"])
+def test_a_refused_attest_leaves_the_worktree_clean_and_can_be_handed_off_again(review_repo, gate):
     unproven = {**PASS, "criteria": []}  # no line for AC-1: attest refuses the pass
-    out, d, codex = review_repo(unproven)
+    if gate:
+        unproven["refute"] = ["survives: a stale stamp cannot reach the gate"]
+    out, d, codex = review_repo(unproven, gate=gate)
     rec = _run_review(out, d, codex)
+    assert rec["gate_code"] is gate
     head = _git(out, "rev-parse", "HEAD")
     assert d.handoff(out, "7-widget") == 1
     assert _git(out, "status", "--porcelain") == "" and _git(out, "rev-parse", "HEAD") == head
     done = json.loads((Path(rec["evidence"]) / codex.HANDOFF).read_text())
     assert done["state"] == "refused" and "AC-1" in done["reasons"]
     assert [r for r in d._report.read_reports(out) if r.get("state") == "blocked"]
-    # a record appended to the plan afterwards rides the next handoff
+    # Full duty accepts the appended skip. Light duty still needs review evidence.
     plan = out / ".process-work/plans/2026-10-15-widget.md"
-    plan.write_text(plan.read_text() + "\nskipped ac-trace work=7: the criterion is checked by hand\n")
-    assert d.handoff(out, "7-widget") == 0
-    assert "skipped ac-trace" in _git(out, "show", "HEAD:.process-work/plans/2026-10-15-widget.md")
+    appended = plan.read_text() + "\nskipped ac-trace work=7: the criterion is checked by hand\n"
+    plan.write_text(appended)
+    if gate:
+        assert d.handoff(out, "7-widget") == 0
+        assert "skipped ac-trace" in _git(out, "show", "HEAD:.process-work/plans/2026-10-15-widget.md")
+    else:
+        assert d.handoff(out, "7-widget") == 1
+        done = json.loads((Path(rec["evidence"]) / codex.HANDOFF).read_text())
+        assert done["state"] == "refused" and "AC-1" in done["reasons"]
+        assert _git(out, "rev-parse", "HEAD") == head and plan.read_text() == appended
 
 
 def _single_family_reason(out):
@@ -724,7 +735,7 @@ def test_a_harness_never_crosses_a_review_in_the_chain(mods, monkeypatch):
     monkeypatch.setattr(d, "queue_add", lambda *a, **k: calls.append(k))
     monkeypatch.setattr(d, "drain", lambda *a: 0)
     monkeypatch.setattr(d, "stop", lambda *a, **k: 0)
-    monkeypatch.setattr(d, "plan_review_state", lambda *a: (2, True))
+    monkeypatch.setattr(d, "plan_review_state", lambda *a, allow_cap=False: (2, True))
     monkeypatch.setattr(d, "plan_gates", lambda *a: None)
     monkeypatch.setattr(d, "work_complete_on_origin", lambda *a: True)
     monkeypatch.setattr(d, "new_code_on_origin", lambda *a: True)
@@ -1119,15 +1130,20 @@ def test_a_bad_codex_policy_names_its_own_file(mods):
 def test_a_handoff_reads_the_families_at_the_base(review_repo):
     """F1 through the call site (delta review round 3): the branch under review adds its
     implementer as a family of its own; the attested review stays single-family."""
-    out, d, codex = review_repo(PASS, implementer="gpt-6-luna")
+    refuted = {**PASS, "refute": ["survives: changed family rules cannot judge this same diff"]}
+    out, d, codex = review_repo(refuted, implementer="gpt-6-luna")
     _single_family_reason(out)  # v2.117 T8: a Tier 2 single-family pass names its reason
+    # This gate-code case needs a separate refute for its single-family verdict.
+    plan = out / ".process-work/plans/2026-10-15-widget.md"
+    plan.write_text(plan.read_text() + "\nREFUTE work=7 round=1: survives: the base policy still governs\n")
     policy = out / "docs/process/model-policy.json"
     data = json.loads(policy.read_text())
     data["review_evidence"]["families"] = [*data["review_evidence"]["families"], "gpt-6-luna"]
     policy.write_text(json.dumps(data))
     _git(out, "commit", "-qam", "chore: luna is its own family")
     _git(out, "push", "-q", "origin", "7-widget")
-    _run_review(out, d, codex)
+    rec = _run_review(out, d, codex)
+    assert rec["gate_code"] is True
     assert d.handoff(out, "7-widget") == 0
     journal = "\n".join(p.read_text() for p in (out / ".process-work/journal").glob("**/*.md"))
     assert "single-family" in journal and "cross-model" not in journal

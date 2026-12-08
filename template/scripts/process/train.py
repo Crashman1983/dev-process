@@ -533,7 +533,9 @@ def _standing_blocks(root: Path, base_sha: str, tip: str, fr: Freshness) -> list
         base_passes = [("base", r) for r in compared.at_base
                        if r["verdict"] == "pass" and _review._verdict_key(r["work"]) in blocked_keys
                        and id(r) not in bad]
-        standing = _review._blocks(at_tip + history_blocks + base_passes, canonical=True)
+        standing = _review._blocks(
+            at_tip + history_blocks + base_passes, canonical=True,
+            capped=_review.plan_cap_identities(root, base_sha, tip, compared, at_tip, invalid=bad))
         if not standing:
             return []
         in_flight = _review.paths_in_flight(root, tip, base=base_sha, strict=True)
@@ -6014,6 +6016,8 @@ def render_plan(p: dict) -> str:
         else:
             lines.append(f"  note: {first} × {second} conflict ({', '.join(h['paths'])}) — merged in "
                          f"this order, the train drops {second} unless {first} is dropped first")
+    if deploy_risks := p.get("deploy_risks"):
+        lines.extend(deploy_risks["lines"])
     return "\n".join(lines)
 
 
@@ -6141,6 +6145,17 @@ def main(argv: list[str]) -> int:
         result = plan(root, min_candidates=min_candidates, max_wait_hours=a.max_wait_hours)
         # computed here, not in plan(): `run` calls plan() and must not pay for the hint (#379)
         result["conflicts"] = conflict_hints(root, result["candidates"])
+        from risks import Snapshot, collect, deploy_result, is_object_id  # noqa: PLC0415
+
+        base_sha = result.get("base_sha")
+        if is_object_id(base_sha):
+            try:
+                snapshot = collect(root, base_sha, exact=True)
+            except Exception:  # noqa: BLE001 — the preview is advisory
+                snapshot = Snapshot(base_sha, error="risk register unavailable")
+        else:
+            snapshot = Snapshot(None, error="integration base is missing or is not a full object ID")
+        result["deploy_risks"] = deploy_result(snapshot)
         result.pop("reports_seen", None)  # the run's comparison set, not the plan's word
         print(json.dumps(result, indent=2) if a.json else render_plan(result))
         return 0

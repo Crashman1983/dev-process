@@ -48,6 +48,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -59,6 +60,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 from check_review import (  # noqa: E402  (sibling import; the guard above keeps it clean)
     DATE_PREFIX,
+    DESIGN_DOC_PREFIX,
     OWNER_DECISION,
     PLACEHOLDER,
     PLAN_KINDS,
@@ -74,15 +76,22 @@ from check_review import (  # noqa: E402  (sibling import; the guard above keeps
     SPECS_DIR,
     BOOKKEEPING,
     GitReadError,
+    _cap_journal_readable,
+    _named_work,
+    _record_identity,
+    _verdict_rank,
     _plan_work_ids,
     _unfenced,
     fenced_lines,
     integration_refs,
+    independence_problems,
     is_gate_path,
+    issue_key,
     merge_base,
     REVIEW_EXCEPTION_LINE,
     parse_review_lines,
     plan_stem,
+    plan_tier,
     readable,
     record_files,
     record_kind,
@@ -118,11 +127,13 @@ DEFAULTS = {
     "required_records": [
         {"kind": "refute", "when": {"gate_code": True}},
         {"kind": "refute", "when": {"tier_from": 3}},
-        {"kind": "root-cause", "when": {"fix_streak": 3}},
+        {"kind": "root-cause", "when": {"fix_streak": 3, "tier_from": 3}},
+        {"kind": "root-cause", "when": {"fix_streak": 3, "gate_code": True}},
         # v2.77: per blocked code round the branch adds, a class test; per follow-up block
         # (each but the lowest), mandatory rule 4's REPLAN call in the plan
         {"kind": "replan", "when": {"blocked_rounds": 2}},
-        {"kind": "class-test", "when": {"blocked_rounds": 1}},
+        {"kind": "class-test", "when": {"blocked_rounds": 1, "tier_from": 3}},
+        {"kind": "class-test", "when": {"blocked_rounds": 1, "gate_code": True}},
         {"kind": "owner-decision", "when": {"waived": True}},
     ],
 }
@@ -200,6 +211,9 @@ class Evidence:
     plan_unqualified: tuple = ()
     plan_session: str | None = None  # None: no source names it
     plan_session_source: str = "none"  # report | plan-line | none
+    light_report: bool = False
+    light_problem: str = ""
+    merge_certificate: bool = False
     has_reports: bool = False
     claims: dict = field(default_factory=dict)  # AC id -> [line bodies]
     test_status: dict = field(default_factory=dict)  # (file, name) -> None (ok) | why not
@@ -471,11 +485,13 @@ def _tree_id(entries: bytes, oid_len: int, drop: tuple[bytes, ...] = (),
     return bytes(body), oid_len
 
 
-def evidence_tree_at(root: Path, rev: str | None) -> str | None:
+def evidence_tree_at(root: Path, rev: str | None, *, suite_tree: bool = False) -> str | None:
     """`rev`'s tree without the bookkeeping folders under `.process-work/`
     (`BOOKKEEPING_DIRS`): an attest-only commit leaves it unchanged, any content change —
     a plan's included — does not. The id is hashed from read-only `ls-tree -z` listings,
-    never written (`--dry-run` leaves `.git` alone; Neon 8). None when git cannot tell."""
+    never written (`--dry-run` leaves `.git` alone; Neon 8). With `suite_tree`, use
+    the certificate store's projection, which drops the entire `.process-work/`.
+    None when git cannot tell."""
     if not rev or rev.startswith("-"):
         return None
     top = BOOKKEEPING.rstrip("/")
@@ -498,6 +514,9 @@ def evidence_tree_at(root: Path, rev: str | None) -> str | None:
         return hasher(f"tree {len(body)}\0".encode("ascii") + body).digest()
 
     sub: dict[bytes, bytes | None] = {}
+    if suite_tree:
+        made = _tree_id(outer, oid_len, drop=(top.encode(),))
+        return None if made is None else oid(made[0]).hex()
     if f"\t{top}\0".encode() in outer:  # every `-z` record ends in NUL
         inner = ls(f"{full}:{top}")
         if inner is None:
@@ -986,7 +1005,7 @@ def _homes(kinds: tuple[str, ...], jrel: str) -> list[str]:
     return homes
 
 
-def _records_at(root: Path, ref: str, kinds: tuple[str, ...], jrel: str
+def _records_at(root: Path, ref: str, kinds: tuple[str, ...], jrel: str, *, ignore_design: bool = False
                 ) -> list[tuple[str, str]] | None:
     """(path, text) of every record of `kinds` in the tree `ref` — the journal's shards
     include the `.md` files under `jrel`, the attested `--journal-dir` — or None when the
@@ -1029,7 +1048,10 @@ def _records_at(root: Path, ref: str, kinds: tuple[str, ...], jrel: str
         return "journal" in kinds and bool(jrel) and rel.startswith(jrel + "/")
 
     def record(rel: str) -> bool:
-        return record_kind(rel) in kinds or (journal(rel) and rel.endswith(".md"))
+        kind = record_kind(rel)
+        if ignore_design and kind in ("plan", "plan-archive") and Path(rel).name.startswith(DESIGN_DOC_PREFIX):
+            return False
+        return kind in kinds or (journal(rel) and rel.endswith(".md"))
     out: list[tuple[str, str]] = []
     for rel, (mode, oid) in _entries(r.stdout).items():
         if mode in _LINK_MODES:
@@ -1241,7 +1263,8 @@ def _class_tests_open(root: Path, head: str, rounds: list[int], texts: list[str]
     return tuple(out)
 
 
-def _plan(root: Path, ids: set, head: str, snapshot: Snapshot | None = None, *, work: str | None = None
+def _plan(root: Path, ids: set, head: str, snapshot: Snapshot | None = None, *, work: str | None = None,
+          ignore_design: bool = False
           ) -> tuple[str, str, str, str]:
     """(state, path, text at head, records appended since) of the work's plan —
     active or Spec Kit, else archived (a late lens attests after the plan's own archive
@@ -1251,7 +1274,7 @@ def _plan(root: Path, ids: set, head: str, snapshot: Snapshot | None = None, *, 
     plan's last line (E1, the gate's `records_only`); the worktree and the index are read
     for that refusal apart (`_plan_differs`), never for what counts. Without a snapshot
     (`dispatch`'s preview) nothing rides."""
-    records = _records_at(root, head, PLAN_KINDS + ("plan-archive",), "")
+    records = _records_at(root, head, PLAN_KINDS + ("plan-archive",), "", ignore_design=ignore_design)
     if records is None:
         return "unreadable", "", "", ""
     found = [(rel, text) for rel, text in records
@@ -1586,10 +1609,11 @@ _ARTIFACT = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*artifact[*_]*\s*:\s*(.*)$", re.IG
 # files whose change moves what a test runs, beside the declared tests (fnmatch on the
 # repository path, `*` spans folders): runners' configs of any language, CI, and any path
 # with a test-tree segment — helpers, data and fixtures (code review round 1, refute 1)
-RUNNER_FILES = ("pyproject.toml", "pytest.ini", ".pytest.ini", "setup.cfg", "setup.py", "tox.ini", "noxfile.py",
+RUNNER_FILES = ("pyproject.toml", "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml",
+                "setup.cfg", "setup.py", "tox.ini", "noxfile.py",
                 "sitecustomize.py", "usercustomize.py",
                 "conftest.py", "Makefile", "makefile", "GNUmakefile", "justfile", "Justfile",
-                "package.json", "jest.config.*", "vitest.config.*", "vitest.workspace.*", ".mocharc*",
+                "package.json", "jest.config.*", "vite.config.*", "vitest.config.*", "vitest.workspace.*", ".mocharc*",
                 "karma.conf.*", "playwright.config.*", "cypress.config.*", "babel.config.*",
                 ".babelrc*", "tsconfig*.json")
 RUNNER_PATHS = ("docs/process/testing.json", "docs/process/testing.local.json", ".github/*", ".gitlab-ci.yml", ".circleci/*", "Jenkinsfile", "azure-pipelines.yml",
@@ -1630,12 +1654,17 @@ def _is_report_path(rel: str) -> bool:
             and not any(p in ("", ".", "..") for p in parts))
 
 
+def _is_runner(path: str) -> bool:
+    return (any(fnmatch.fnmatchcase(path.rsplit("/", 1)[-1], g) for g in RUNNER_FILES)
+            or any(fnmatch.fnmatchcase(path, g) for g in RUNNER_PATHS))
+
+
 def moves_tests(path: str, policy: dict, test_dirs: set[str] = frozenset()) -> bool:
     """Whether a change of `path` may move what a test runs or what it checks (fail closed)."""
     name = path.rsplit("/", 1)[-1]
     parts = path.split("/")[:-1]
-    return (any(fnmatch.fnmatchcase(name, g) for g in (*RUNNER_FILES, *policy.get("python_files", ())))
-            or any(fnmatch.fnmatchcase(path, g) for g in (*RUNNER_PATHS, *policy.get("test_files", ())))
+    return (_is_runner(path) or any(fnmatch.fnmatchcase(name, g) for g in policy.get("python_files", ()))
+            or any(fnmatch.fnmatchcase(path, g) for g in policy.get("test_files", ()))
             or any(p.lower() in TEST_SEGMENTS for p in parts)
             or any(path.startswith(d + "/") for d in test_dirs if d))
 
@@ -2107,11 +2136,478 @@ def test_status(root: Path, head: str, file: str, name: str, rules: dict) -> str
     return text_status(_show(root, head, file), file, name, rules)
 
 
+def full_duty(ev: Evidence) -> bool:
+    return ev.plan_review or ev.tier >= 3 or ev.gate_code is not False
+
+
+def _merge_certificate(root: Path, head: str, tree: str | None) -> bool:
+    import certificate
+    import testing_config
+
+    config = testing_config.config_at(root, head) if tree else None
+    if not config or not config["merge_suite"] or config["merge_scope"] or any(
+            lane.get("host") for lane in config["lanes"].values()):
+        return False
+    if certificate.env_problem(config["certificate_env"]):
+        return False
+    suite = config["merge_suite"]
+    proof = certificate.merge_evidence(root, suite, None)
+    if proof != suite:
+        return False
+    # The certificate store omits all .process-work paths. Its recorded head
+    # lets attest also compare the stricter evidence tree, which keeps plans.
+    stored_tree = evidence_tree_at(root, head, suite_tree=True)
+    if stored_tree is None:
+        return False
+    record = certificate.find(root, ("merge",), {"merge": proof}, tree=stored_tree)
+    logged_head = record.get("head") if record and record.get("evidence") == proof else None
+    return (isinstance(logged_head, str) and bool(_FULL_SHA.fullmatch(logged_head))
+            and (logged_head == head or evidence_tree_at(root, logged_head) == tree))
+
+
+def _records_name_work(rel: str, text: str, ids: set) -> bool:
+    return bool(ids & {work_key(i) for i in _named_work(rel, text)})
+
+
+def _review_observation(text: str) -> bool:
+    lines = text.split("\n")
+    start = next((i + 1 for i, line in enumerate(lines) if not line.strip()), len(lines))
+    for i, line in enumerate(lines[start:], start):
+        line = re.sub(r"^\s*[-*+]\s+", "", line.strip()).strip()
+        if claim := AC_LINE.fullmatch(line):
+            body = claim.group("body")
+            if claimed_tests(body) or _STRUCK_CONFIRMED.match(body):
+                return True
+            continue
+        if REFUTE_LINE.fullmatch(line):
+            return True
+        if not line or line.startswith("#") or (i + 1 < len(lines) and
+                re.fullmatch(r"[=-]+", lines[i + 1].strip())):
+            continue
+        if re.match(r"^(?:<|TODO\b|TBD\b|PLACEHOLDER\b|HUMAN TODO\b|\.\.\.|…)", line, re.I):
+            continue
+        if re.fullmatch(r"(?:no findings|looks good|all good|review complete)[.!]?", line, re.I):
+            continue
+        if len(re.findall(r"\b[^\W\d_]+\b", line)) >= 3:
+            return True
+    return False
+
+
+def _light_binding(root: Path, rel: str, raw: bytes, text: str, plan_rel: str, plan_text: str,
+                   base: str, head: str) -> tuple[bool, str]:
+    """Qualify visible light evidence, or give a conflict that bars legacy fallback."""
+    from check_review import plan_report_keys, report_artifact as artifact_fields, report_header, report_matches_work
+
+    original = raw.decode("utf-8", errors="replace")
+    # Inspect comment-wrapped header lines for conflicts. Only the readable
+    # header below may supply evidence.
+    original = re.sub(r"^([ \t]*)<!--[ \t]*([^\n]*?)-->([ \t]*)$", r"\1\2\3", original, flags=re.M)
+    old = report_header(original, strict=True)
+    loose = report_header(original)
+    old_artifacts = report_artifact(original.encode())
+    if not ("verdict" in old or {"pass", "block"} & set(loose.get("review", []))
+            or "plan" in old.get("phase", []) or ("work" in old and old_artifacts)):
+        return False, ""
+    header = report_header(text, strict=True)
+    artifacts = report_artifact(text.encode())
+    if (any(old.get(k) != header.get(k) for k in ("work", "verdict", "review", "phase"))
+            or old_artifacts != artifacts):
+        return False, "the report's binding fields must be visible"
+    work = header.get("work", [])
+    review = header.get("review", [])
+    verdict = header.get("verdict", [v for v in review if v in ("pass", "block")])
+    if (len(work) > 1 or work == [""] or ("verdict" in header and verdict != ["pass"])
+            or len(review) > 1 or any(v.lower() in ("", "block") for v in review)
+            or header.get("phase", []) not in ([], ["code"])):
+        return False, "expected one visible work and pass verdict for a code review"
+    artifact = artifact_fields(text, strict=True)
+    if artifacts and not (_FULL_SHA.fullmatch(base) and _FULL_SHA.fullmatch(head)
+                          and (artifact.get("base"), artifact.get("head")) == (base, head)):
+        return False, "expected one visible artifact header with the exact base and head"
+    if not work:
+        return False, ""
+    slugs, issues = plan_report_keys(plan_rel, plan_text)
+    if not report_matches_work(rel, text, (*slugs, plan_stem(plan_rel)), issues):
+        return False, "the report names a different work"
+    if not artifacts or verdict != ["pass"] or report_carries(raw):
+        return False, ""
+    if issue_key(work[0]) is not None:
+        plans = _records_at(root, head, PLAN_KINDS + ("plan-archive",), JOURNAL_DIR, ignore_design=True)
+        key = {work_key(work[0])}
+        if plans is None or [path for path, body in plans if _records_name_work(path, body, key)] != [plan_rel]:
+            return False, ""
+    return _review_observation(text), ""
+
+
+def _light_report(root: Path, files: list, texts: list[str], plan_rel: str, plan_text: str,
+                  base: str, head: str) -> tuple[bool, str]:
+    for f, text in zip(files, texts):
+        bound, problem = _light_binding(root, f.rel, f.data, text, plan_rel, plan_text, base, head)
+        if problem:
+            return False, f"{f.rel}: {problem}"
+        if len(files) == 1:
+            return bound, ""
+    return False, ""
+
+
+DELTA_MAX_LINES = 50
+
+
+def _literal_suite(command: str) -> tuple[str, list[str]] | None:
+    """Resolve a simple suite or a single literal `cd dir && command`."""
+    if any(char in command for char in "\0\n\r$`*?[]{}~\\"):
+        return None
+    shell = shlex.shlex(command, posix=True, punctuation_chars=True)
+    shell.whitespace_split = True
+    try:
+        words = list(shell)
+    except ValueError:
+        return None
+    cwd = "."
+    if words and words[0] == "cd":
+        if len(words) < 4 or words[2] != "&&" or not words[1] or words[1].startswith("-"):
+            return None
+        cwd, words = words[1], words[3:]
+    if not words or any(any(char in word for char in "();<>|&") for word in [cwd, *words]):
+        return None
+    if words[0] in {"eval", "exec", "command"}:
+        return None
+    return cwd, words
+
+
+def _python_runner_modules(args: list[str]) -> list[Path] | None:
+    """Python's interpreter options end at the script, module or inline command."""
+    options = iter(args)
+    for arg in options:
+        if arg in {"-", "--"} or not arg.startswith("-"):
+            break
+        if arg == "--check-hash-based-pycs":
+            next(options, None)
+            continue
+        option = re.fullmatch(r"-[bBdEiIOPqRsSuvx]*([cmWX])(.*)", arg)
+        if not option:
+            continue
+        flag, value = option.groups()
+        if flag == "c":
+            return None
+        value = value or next(options, "")
+        if flag == "m":
+            names = value.split(".")
+            if not all(name.isidentifier() for name in names):
+                return None
+            prefixes = [Path(*names[:end]) for end in range(1, len(names) + 1)]
+            return [prefixes[-1] / "__main__.py", *(p / "__init__.py" for p in prefixes),
+                    *(p.with_suffix(".py") for p in prefixes)]
+    return []
+
+
+def _runner_arguments(root: Path, head: str) -> set[str] | None:
+    from testing_config import config_at
+
+    config = config_at(root, head)
+    if config is None:
+        return None
+    commands = [(".", config[key]) for key in ("preflight", "preboard", "merge_scope")]
+    commands.append((".", config.get("ui_fixture", {}).get("generator")))
+    for stack in config["stacks"]:
+        commands.extend((stack["cwd"], stack[key]) for key in ("runner", "full"))
+        # Selectors and preflights run from the project root even for a nested stack.
+        commands.extend((".", stack.get(key)) for key in ("select", "preflight"))
+    for suite in (config["merge_suite"], config.get("frontend_lane", {}).get("suite")):
+        if suite:
+            parsed = _literal_suite(suite)
+            if parsed is None:
+                return None
+            commands.append(parsed)
+    norm_root = Path(os.path.normpath(root))
+    paths = set()
+    inline_flags = dict.fromkeys(("sh", "bash", "dash", "ash", "ksh", "zsh", "fish"),
+                                 r"-[a-zA-Z]*c[a-zA-Z]*|--command(?:=.*)?")
+    inline_flags.update(dict.fromkeys(("node", "nodejs"), r"-[ep].*|--(?:eval|print)(?:=.*)?"))
+    inline_flags.update(ruby=r"-[a-zA-Z]*e.*|--eval(?:=.*)?", perl=r"-[a-zA-Z]*[eE].*|--eval(?:=.*)?")
+    for cwd, words in commands:
+        if not words:
+            continue
+        # Inline commands do not expose their paths as argv words. Look through
+        # launcher prefixes such as `uv run` before interpreting Python flags.
+        modules = []
+        for i, word in enumerate(words):
+            executable = Path(word).name
+            flags = inline_flags.get(executable)
+            if flags and any(re.fullmatch(flags, arg) for arg in words[i + 1:]):
+                return None
+            if re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?", executable):
+                resolved = _python_runner_modules(words[i + 1:])
+                if resolved is None:
+                    return None
+                modules.extend(resolved)
+        arguments = [*words, *(value for word in words if (value := word.partition("=")[2]))]
+        directory = norm_root / cwd
+        candidates = [directory, *(directory / word for word in arguments)]
+        candidates.extend(parent / module for parent in (directory, directory / "src") for module in modules)
+        for candidate in candidates:
+            path = Path(os.path.normpath(candidate))
+            if path.is_relative_to(norm_root):
+                paths.add(path.relative_to(norm_root).as_posix())
+    return paths
+
+
+def _text_blob(root: Path, oid: str) -> bool:
+    # Git's default binary check samples the first 8 KiB. Read that sample
+    # directly so a diff attribute forcing text does not hide a binary blob.
+    with subprocess.Popen(["git", "-C", str(root), "cat-file", "blob", oid],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=git_environment()) as git:
+        prefix = git.stdout.read(8000)
+        git.stdout.close()
+        if len(prefix) < 8000 and git.wait() != 0:
+            return False
+    return b"\0" not in prefix
+
+
+def _delta_paths_problem(root: Path, base: str, head: str, *, attestation: str | None = None) -> str:
+    if not all(_FULL_SHA.fullmatch(sha) for sha in (base, head, attestation or base)):
+        return "the fix range needs full commit ids"
+    diff = ("diff", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none")
+    ranges = [(base, head, (), True)]
+    if attestation:
+        # The prior pass's report and journal are already part of its evidence.
+        # Count later bookkeeping edits, and always measure plans and product files from P.
+        # A runner or gitlink in the prior bookkeeping is still forbidden.
+        homes = tuple(BOOKKEEPING + directory + "/" for directory in BOOKKEEPING_DIRS)
+        ranges = [(base, head, tuple(f":(exclude,top){path}" for path in homes), True),
+                  (attestation, head, homes, True), (base, attestation, homes, False)]
+    entries, pairs = [], []
+    for start, end, paths, count_lines in ranges:
+        args = (start, end, "--", *paths)
+        modes = _git(root, *diff, "--raw", "--no-abbrev", *args)
+        if modes.returncode:
+            return "git cannot read the fix diff"
+        changed = modes.stdout.split("\0")[:-1]
+        if len(changed) % 2:
+            return "git cannot read the fix diff's modes"
+        pairs.extend((meta, path, count_lines) for meta, path in zip(changed[::2], changed[1::2]))
+        if count_lines:
+            stats = _git(root, *diff, "--numstat", *args)
+            if stats.returncode:
+                return "git cannot read the fix diff"
+            entries.extend(stats.stdout.split("\0")[:-1])
+    total = 0
+    for entry in entries:
+        fields = entry.split("\t", 2)
+        if len(fields) != 3 or not all(n.isascii() and n.isdigit() for n in fields[:2]):
+            return "the fix diff includes a binary or unreadable file"
+        total += int(fields[0]) + int(fields[1])
+    if total > DELTA_MAX_LINES:
+        return f"the fix from the passed head changes {total} lines (limit {DELTA_MAX_LINES})"
+    runners = _runner_arguments(root, head)
+    if runners is None:
+        return "cannot read the configured test runners"
+    blobs = set()
+    for meta, path, count_lines in pairs:
+        fields = meta.removeprefix(":").split()
+        if len(fields) != 5 or not path or "\ufffd" in path:
+            return "git cannot read a fix diff path"
+        if "160000" in fields[:2]:
+            return f"the fix changes the gitlink {path}"
+        if is_gate_path(path) or _is_runner(path) or path in runners:
+            return f"the fix changes gate, runner or test configuration at {path}"
+        if not count_lines:
+            continue
+        for mode, oid in zip(fields[:2], fields[2:4]):
+            if mode.startswith("100"):
+                if not _FULL_SHA.fullmatch(oid):
+                    return "git cannot read a fix diff blob"
+                blobs.add(oid)
+    if not all(_text_blob(root, oid) for oid in blobs):
+        return "the fix diff includes a binary or unreadable file"
+    return ""
+
+
+def _delta_journal(root: Path, at: str, keys: set, jrel: str) -> tuple[list[dict], list[str]] | None:
+    journal = _records_at(root, at, ("journal",), jrel)
+    if journal is None:
+        return None
+    records, texts = [], []
+    for _, text in journal:
+        parsed, errors = parse_review_lines(text)
+        if not _cap_journal_readable(text, parsed, errors):
+            return None
+        records.extend(r for _, r in parsed if work_key(r["work"]) in keys)
+        texts.append(readable(text))
+    return records, texts
+
+
+def _delta_owner_exception(texts: list[str], keys: set, round_: int) -> bool:
+    return any(work_key(match.group("work")) in keys and int(match.group("round")) == round_
+               for text in texts for match in REVIEW_EXCEPTION_LINE.finditer(text))
+
+
+def _delta_pass_origins(root: Path, fork: str, at: str, keys: set, jrel: str, round_: int,
+                        pending: set) -> dict[tuple, tuple[str, bool]] | None:
+    """Map the candidate identities to their first journal occurrence, in history order."""
+    homes = _homes(("journal",), jrel)
+    history = _git(root, "--literal-pathspecs", "rev-list", "--first-parent", "--reverse", "--full-history",
+                   f"{fork}..{at}", "--", *homes)
+    if history.returncode:
+        return None
+    origins = {}
+    for commit in history.stdout.split():
+        snapshot = _delta_journal(root, commit, keys, jrel)
+        if snapshot is None:
+            return None
+        introduced = pending & {_record_identity(line) for line in snapshot[0]}
+        if introduced:
+            origin = (commit, _delta_owner_exception(snapshot[1], keys, round_))
+            origins.update(dict.fromkeys(introduced, origin))
+            pending -= introduced
+            if not pending:
+                return origins
+    return None
+
+
+def delta_review_problem(root: Path, fork: str, base: str, head: str, at: str, work: str,
+                         jrel: str = JOURNAL_DIR) -> str:
+    """Check P..H against a real latest pass before approving a sliced Tier 2 round."""
+    if not all(_FULL_SHA.fullmatch(sha) for sha in (fork, base, head, at)):
+        return "the fix range needs full commit ids"
+    if base in (head, fork) or any(_git(root, "merge-base", "--is-ancestor", a, b).returncode
+                                   for a, b in ((fork, base), (base, head), (head, at))):
+        return "the passed head is outside the reviewed branch range"
+    state, rel, text, _ = _plan(root, {work_key(work)}, head, work=work, ignore_design=True)
+    if state != "ok" or plan_tier(text) != 2:
+        return "the reviewed head needs one Tier 2 plan for this work"
+    anchor_state, anchor_rel, anchor_text, _ = _plan(root, {work_key(work)}, base, work=work, ignore_design=True)
+    if anchor_state != "ok" or anchor_rel != rel or plan_tier(anchor_text) != 2:
+        return "the passed head needs the same Tier 2 plan"
+    changed = _changed(root, fork, head)
+    if changed is None or any(is_gate_path(path) for path in changed):
+        return "the full range changes gate code or cannot be read"
+
+    keys = {work_key(i) for i in _named_work(rel, text) | _named_work(anchor_rel, anchor_text)}
+    for sha in (base, head):
+        plans = _records_at(root, sha, PLAN_KINDS + ("plan-archive",), jrel, ignore_design=True)
+        if plans is None or any(keys & {work_key(i) for i in _named_work(other, body)}
+                                for other, body in plans if other != rel):
+            return "the plan's work aliases are ambiguous"
+    before = _delta_journal(root, head, keys, jrel)
+    current = before if at == head else _delta_journal(root, at, keys, jrel)
+    if current is None or before is None:
+        return "cannot read the committed verdicts for the fix"
+    records, texts = current
+    records_at_tip = {_record_identity(r) for r in records}
+    records = [*records, *before[0]]
+    if not records:
+        return "no committed pass anchors the fix"
+    rank = max(map(_verdict_rank, records))
+    if rank[1]:
+        return "the latest verdict is a block"
+    latest = {_record_identity(r): r for r in records if _verdict_rank(r) == rank}
+    recorded_at_head = {_record_identity(r) for r in before[0]}
+    if _delta_owner_exception(texts + before[1], keys, rank[0]):
+        return "the latest pass has an owner exception"
+    origins = _delta_pass_origins(root, fork, at, keys, jrel, rank[0], set(latest))
+    if not origins:
+        return "no committed pass anchors the fix"
+
+    def binds_passed_head(line: dict) -> bool:
+        return (line.get("head") == base and line["tier"] == "2"
+                and not independence_problems(2, "pass", line["independence"].split(",")))
+
+    # Equal review rounds use their original commit order. At a single commit
+    # all tied entries must agree, regardless of the ordering within shards.
+    newest, excepted = next(reversed(origins.values()))
+    if excepted:
+        return "the latest pass has an owner exception"
+    winning = {identity for identity, (commit, _) in origins.items() if commit == newest}
+    if not (winning <= recorded_at_head & records_at_tip
+            and all(binds_passed_head(latest[identity]) for identity in winning)):
+        return "the latest pass does not bind this passed head"
+    if any(latest[identity].get("base") != fork for identity in winning):
+        return "the preceding pass does not cover the branch from its fork"
+    # A second lens for the same range cannot move its bookkeeping baseline.
+    attestation = next(commit for identity, (commit, excepted) in origins.items()
+                       if not excepted and latest[identity].get("base") == fork
+                       and binds_passed_head(latest[identity]))
+    if any(_git(root, "merge-base", "--is-ancestor", a, b).returncode
+           for a, b in ((base, attestation), (newest, head))):
+        return "the latest pass does not bind this passed head"
+    return _delta_paths_problem(root, base, head, attestation=attestation)
+
+
+def _committed_delta_report(root: Path, commit: str, work: str, base: str, head: str) -> bool:
+    """Require the visible report on the commit that records the delta verdict."""
+    state, rel, text, _ = _plan(root, {work_key(work)}, head, work=work, ignore_design=True)
+    if state != "ok":
+        return False
+    listed = _git(root, "ls-tree", "-r", "-z", commit, "--", REVIEW_REPORTS + "/")
+    if listed.returncode:
+        return False
+    matching = []
+    from check_review import report_artifact
+
+    for path, (mode, _oid) in _entries(listed.stdout).items():
+        if mode not in ("100644", "100755") or not _is_report_path(path):
+            continue
+        raw = _show(root, commit, path)
+        if raw is None:
+            return False
+        view = readable(raw)
+        artifact = report_artifact(view, strict=True)
+        if (artifact.get("base"), artifact.get("head")) == (base, head):
+            matching.append(_light_binding(root, path, raw.encode(), view, rel, text, base, head))
+    return matching == [(True, "")]
+
+
+def committed_delta_review(root: Path, fork: str, record: dict, tip: str,
+                           *, jrel: str = JOURNAL_DIR) -> bool:
+    """Verify an ordinary P..H pass against the proof committed with its attestation.
+
+    The local merge certificate is checked at the writer. Integration still
+    runs its existing tests. The committed range, report, FAMILY and anchor
+    preserve the fork rule on every clone reading the journal.
+    """
+    base, head, work = record.get("base"), record.get("head"), record["work"]
+    tokens = set(record["independence"].split(","))
+    if (record["tier"] != "2" or record["verdict"] != "pass" or record.get("mode") == "delta"
+            or not {"bundle", "non-implementing", "cross-model"} <= tokens or "single-family" in tokens
+            or not base or not head or base in (head, fork)
+            or not all(_FULL_SHA.fullmatch(sha) for sha in (fork, base, head, tip))):
+        return False
+    listed = _git(root, "rev-list", "--ancestry-path", f"{head}..{tip}")
+    if listed.returncode:
+        return False
+    identity = _record_identity(record)
+    for commit, line, _ in _pass_commits(root, listed.stdout.split(), {work_key(work)}, jrel=jrel,
+                                         all_passes=True):
+        if _record_identity(line) != identity:
+            continue
+        parent = _rev(root, f"{commit}^1")
+        if parent is None or _git(root, "merge-base", "--is-ancestor", head, parent).returncode:
+            continue
+        journal = _delta_journal(root, commit, {work_key(work)}, jrel)
+        if journal is None:
+            return False
+        tree = evidence_tree_at(root, head)
+        expected = {"work": work, "round": line["round"], "tier": "2",
+                    "base": base, "head": head, "tree": tree, "relation": "cross"}
+        measured = any(
+            fields and all(fields.get(k) == v for k, v in expected.items())
+            and fields["reviewer"] and all(fields["author"].split(","))
+            and fields["reviewer"] not in fields["author"].split(",")
+            and "unknown" not in {*fields["author"].split(","), fields["reviewer"]}
+            for text in journal[1] for match in FAMILY_LINE.finditer(text)
+            if (fields := _family_fields(match.group("body"))))
+        if (tree and measured and _committed_delta_report(root, commit, work, base, head)
+                and not delta_review_problem(root, fork, base, head, parent, work, jrel)):
+            return True
+    return False
+
+
 def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, independence: str,
            base: str | None, head: str | None, plan_review: bool, model: str,
            reports: list[Path], blocks: list[tuple[int, str]] | None = None,
            journal_dir: Path | None = None, snapshot: Snapshot | None = None,
-           round_: int | None = None) -> Evidence:
+           round_: int | None = None, delta_fork: str | None = None) -> Evidence:
     """`ids`: the work's ids (`attest.round_ids` of the plain work, no `-plan`); `blocks`:
     the work's blocking REVIEW lines the round counter counts (`attest.block_lines`) —
     None on a code pass is unknown, and refused where a row asks for it. `snapshot`: what
@@ -2121,7 +2617,8 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
     snapshot the reports are its files under the reports' home, chosen by path alone."""
     if not (_resolvable(root, head) and _resolvable(root, base)):
         return Evidence(work, tier, verdict, plan_review, model, head_ok=False)
-    policy, problem = review_policy(root, base)
+    review_base = delta_fork or base
+    policy, problem = review_policy(root, review_base)
     if problem:
         return Evidence(work, tier, verdict, plan_review, model, policy_problem=problem)
     keys = {work_key(i) for i in ids}
@@ -2147,6 +2644,7 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         reports = [root / f.rel for f in report_files]
         report_texts = [readable(f.data.decode("utf-8", errors="replace")) for f in report_files]
     else:
+        report_files = []
         reports = [p for p in reports
                    if (_lexical_rel(root, p)[0] or "").startswith(REVIEW_REPORTS + "/")]
         report_texts = ["" for _p in reports]
@@ -2155,13 +2653,14 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
     source = "report" if session is not None else (UNMEASURED_REPORT if reported else "none")
     if plan_review and not reported and (m := PLAN_SESSION.search(plan_read)):
         session, source = m.group("model"), "plan-line"
-    changed = _changed(root, base, head)
+    changed = _changed(root, review_base, head)
+    gate_code = None if changed is None else any(is_gate_path(p) for p in changed)
     # T9: only new reports speak; one carrying report takes the passed report's AC lines
     carry_problems: list[str] = []
     carried_claims: dict = {}
     if snapshot is not None and not plan_review:
         lens = {work_key(work)} | {work_key(i) for i in ids}
-        spent = spent_reports(root, report_files, base, snapshot.old, lens, snapshot.jrel, head)
+        spent = spent_reports(root, report_files, review_base, snapshot.old, lens, snapshot.jrel, head)
         riding = len(report_files)  # counted before the spent ones drop: a carrier rides alone
         if any(report_carries(f.data) for f in report_files if f.rel in spent):
             carry_problems.append("an earlier pass's carrying report rides again — a carry is one new "
@@ -2226,24 +2725,29 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
     ranks, fams = dict(policy["ranks"]), tuple(policy["families"])
     reviewer = family_of(model, ranks, fams)
     authors = [family_of(m, ranks, fams) if m else None for m in author_models(
-        root, issues, _current_branch(root), plan_review, _commit_time(root, base))] \
+        root, issues, _current_branch(root), plan_review, _commit_time(root, review_base))] \
         if verdict == "pass" and tier >= 2 else []
     lens_keys = {work_key(work)} | {work_key(f"{i}-plan" if plan_review else i) for i in ids}
     mentions = tuple(gate_code_mentions(plan_text))  # read once (Neon 11)
     tree = evidence_tree_at(root, head) if verdict == "pass" and tier >= 2 else None
     panel = verdict == "pass" and tier >= 2 and snapshot is not None and panel_lens(
         snapshot.records_T0, lens_keys, round_, tier, base, tree)
+    light_report = proved = False
+    light_problem = ""
+    if not plan_review and tier == 2 and verdict == "pass" and gate_code is False and state == "ok":
+        light_report, light_problem = _light_report(root, report_files, report_texts, rel, plan_text, base, head)
+        proved = light_report and _merge_certificate(root, head, tree)
     return Evidence(
         work=work, tier=tier, verdict=verdict, plan_review=plan_review, model=model,
         cross_model_from=policy["cross_model_from_tier"], ranks=dict(policy["ranks"]),
         families=tuple(policy["families"]),
-        gate_code=None if changed is None else any(is_gate_path(p) for p in changed),
+        gate_code=gate_code,
         cross_model="cross-model" in tokens, single_family="single-family" in tokens,
         skips=skips, refute=_refuted([own], plan_ids),
         report_refute=_refuted(report_texts, plan_ids),
         root_cause=_root_caused(mine, plan_ids),
         owner_decision=bool(OWNER_DECISION.search(_unfenced(own))),
-        fix_streak=None if plan_review else _fix_streak(root, base, head),
+        fix_streak=None if plan_review else _fix_streak(root, review_base, head),
         blocked_rounds=None if rounds is None else len(rounds),
         # the follow-up blocks: every blocked round but the lowest
         replan_open=tuple(r for r in (rounds or [])[1:] if r not in replanned),
@@ -2256,6 +2760,7 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
              _source_line(plan_text if u.where == "plan" else spec, u.line), u.stories) for u in crit[3]),
         plan_session=session, plan_session_source=source,
         has_reports=bool(reports), claims=claims, test_status=status,
+        light_report=light_report, light_problem=light_problem, merge_certificate=proved,
         plan_text=plan_text, plan_ids=frozenset(plan_ids), skip_ids=frozenset(skip_ids),
         journal_keys=journal_keys, reviewer_family=reviewer, author_families=tuple(authors),
         relation=relation(reviewer, authors), panel=panel, tree=tree, carry_problems=tuple(carry_problems),
@@ -2493,6 +2998,24 @@ def _owed_records(ev: Evidence, *, kinds: set[str] | None = None) -> list[str]:
     return out
 
 
+def _optional_claim_problems(ev: Evidence, *, check_strikes: bool = True) -> list[str]:
+    problems = []
+    for n, bodies in ev.claims.items():
+        if _unproven(bodies):
+            problems.append(f"AC-{n} is unproven — no test goes red when it breaks")
+        for file, test in sorted({key for body in bodies for key in claimed_tests(body)}):
+            why = ev.test_status.get((file, test), "not checked at head")
+            if why:
+                problems.append(f"AC-{n}: {why}")
+        if check_strikes and n in ev.plan_struck and any(_NAMES_A_TEST.search(b) for b in bodies):
+            problems.append(f"AC-{n} is struck, yet its report line names a test")
+    return problems
+
+
+def _unproven(bodies: list[str]) -> bool:
+    return any(re.search(r"\bunproven\b", _ITEM_ANY.sub(" ", b), re.IGNORECASE) for b in bodies)
+
+
 def _decide_code(ev: Evidence) -> list[str]:
     out: list[str] = list(ev.evidence_problems) + list(ev.carry_problems)
     if ev.tier >= ev.cross_model_from:
@@ -2502,7 +3025,17 @@ def _decide_code(ev: Evidence) -> list[str]:
     out += [f"AC-{n}: the report includes another plan's screens and `{other}` also declares AC-{n} — "
             "its AC lines cannot be told apart; write a new report from a `make_review_bundle.py --work <id>` bundle"
             for n, other in ev.ac_ambiguous]
-    if "ac-trace" in ev.skips:
+    if not full_duty(ev):
+        if ev.light_problem:
+            out.append(ev.light_problem)
+        claim_problems = _optional_claim_problems(ev)
+        if ev.light_report and ev.merge_certificate:
+            return out + claim_problems
+        # A legacy report may still show the complete trace. Validate optional
+        # claims outside that trace as well, even when it lacks a certificate.
+        out += _optional_claim_problems(replace(
+            ev, claims={n: b for n, b in ev.claims.items() if n not in ev.plan_acs}), check_strikes=False)
+    elif "ac-trace" in ev.skips:
         return out
     if not ev.has_reports:
         out.append("a pass without its review report — `--with .process-work/reviews/<report>.md` "
@@ -2526,8 +3059,10 @@ def _decide_code(ev: Evidence) -> list[str]:
                    f"holds AC{n} in {', '.join(stories)}, so a bare `AC{n}` is no criterion of the "
                    f"work; if it is the work's own, declare it (`- AC-{n}: …`)")
     if not ev.plan_acs and not ev.plan_struck and not ev.plan_unqualified:
+        alternative = (f"commit {_skip('ac-trace', ev)}" if full_duty(ev) else
+                       "supply a bound light report with a matching merge certificate")
         out.append(f"{ev.plan_rel} names no acceptance criterion (`AC-<id>`) — nothing to trace a "
-                   f"test to; name them in the plan, or commit {_skip('ac-trace', ev)}")
+                   f"test to; name them in the plan, or {alternative}")
     for n in sorted(ev.plan_acs):
         bodies = ev.claims.get(n, [])
         cited = f"; if the plan only cites another issue's AC-{n}, write it `#<issue>/AC-{n}` (#287)"
@@ -2535,8 +3070,7 @@ def _decide_code(ev: Evidence) -> list[str]:
             out.append(f"AC-{n} has no line in the report — name the test that goes red when it "
                        f"breaks (`AC-{n}: <path>::<test>`) or `AC-{n}: unproven`{cited}")
         # a heading or a prose line of the criterion is no claim; one naming a test is
-        unproven = [b for b in bodies if re.search(r"\bunproven\b", _ITEM_ANY.sub(" ", b), re.IGNORECASE)]
-        if unproven:
+        if _unproven(bodies):
             out.append(f"AC-{n} is unproven — no test goes red when it breaks{cited}")
             continue
         named = [key for b in bodies for key in claimed_tests(b)]
@@ -2678,7 +3212,7 @@ def evidence_problems(root: Path, *, work: str, ids: set[str], tier: int, verdic
                       model: str, reports: list[Path], blocks: list[tuple[int, str]] | None = None,
                       journal_dir: Path | None = None, snapshot: Snapshot | None = None,
                       round_: int | None = None, family: dict | None = None,
-                      exception: bool = False) -> list[str]:
+                      exception: bool = False, delta_fork: str | None = None) -> list[str]:
     """attest.py's one entry: gather at E (objects only), then the refusal readers (I5) —
     a plan the worktree or index holds more of (`_plan_differs`), a journal line only in
     the worktree (`_foreign_shard_problems`) — then decide; only for a Tier 2+ pass."""
@@ -2686,7 +3220,8 @@ def evidence_problems(root: Path, *, work: str, ids: set[str], tier: int, verdic
         return []
     ev = gather(root, work=work, ids=ids, tier=tier, verdict=verdict, independence=independence,
                 base=base, head=head, plan_review=plan_review, model=model, reports=reports,
-                blocks=blocks, journal_dir=journal_dir, snapshot=snapshot, round_=round_)
+                blocks=blocks, journal_dir=journal_dir, snapshot=snapshot, round_=round_,
+                delta_fork=delta_fork)
     if family is not None and ev.head_ok and not ev.policy_problem:
         # what attest writes on the FAMILY line, and whether it writes single-family (T7)
         family.update(reviewer=ev.reviewer_family, authors=ev.author_families,
@@ -2699,9 +3234,10 @@ def evidence_problems(root: Path, *, work: str, ids: set[str], tier: int, verdic
     if ev.plan_state == "ok" and ev.plan_rel and _plan_differs(root, ev.plan_rel, ev.plan_text):
         ev = replace(ev, plan_state="differs")
     if _provenance_wanted(ev):
-        changed = _changed(root, base, head) or []
+        review_base = delta_fork or base
+        changed = _changed(root, review_base, head) or []
         ev = replace(ev, refute_provenance=release_provenance(
-            root, base, [p for p in changed if is_gate_path(p)], head=head))
+            root, review_base, [p for p in changed if is_gate_path(p)], head=head))
     if ev.head_ok and not ev.policy_problem and not plan_review and ev.blocked_rounds is not None:
         ev = replace(ev, evidence_problems=tuple(_foreign_shard_problems(
             root, head, journal_dir, ev.plan_ids, ev.skip_ids, ev.journal_keys)))
@@ -2709,4 +3245,17 @@ def evidence_problems(root: Path, *, work: str, ids: set[str], tier: int, verdic
         # never dropped in silence (#287): the reader sees which id was left out and why
         print(f"attest: note — AC-{n} not required: {ev.plan_rel} cites it as another issue's "
               f"(`#<issue>/AC-{n}`)", file=sys.stderr)
-    return decide(ev)
+    problems = decide(ev)
+    if delta_fork:
+        if not (snapshot and base and head and ev.light_report and ev.merge_certificate
+                and ev.cross_model and not ev.single_family and ev.relation == "cross"
+                and {"bundle", "non-implementing"} <= set(independence.split(","))):
+            why = "the fix needs one bound report, a measured independent cross-family reviewer and the head's merge certificate"
+        else:
+            try:
+                why = delta_review_problem(root, delta_fork, base, head, snapshot.old, work, snapshot.jrel)
+            except (GitReadError, OSError, subprocess.TimeoutExpired, RecursionError):
+                why = "cannot read the fix range or its committed pass"
+        if why:
+            problems.append(f"base {base} is not the fork point {delta_fork}: {why} — review the full range")
+    return problems

@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.126.0 — Umbrella packages, more focused reviews, and a process risk register
+
+Projects can group related changes under one umbrella so each part has its own files and can land separately. After two qualifying blocks in a plan's first review phase, work can proceed to implementation with the usual code review and tests. An independent reviewer can focus on the fix after a passing Tier 2 review when the change is small and the merge tests pass at the fixed commit. The risk register brings accepted risks back into view when work touches the same files or the team prepares a deployment. Update the checkouts used for gates, the merge train and workers before recording new plan-review blocks. The analysis of moving heavy process artifacts out of the product repository is a document only. The move itself is for a later release.
+
 ## v2.125.0 — Live try-outs, a frontend lane, and remote scoped push checks
 
 The owner can try a frontend change in the running preview, switch between before and now with a Git stash, and decide whether to keep it. Projects can enable a faster route for changes inside their declared frontend paths that leave the API, dependencies and sensitive code untouched. With the owner's live acceptance and one fast code review, the merge train runs the frontend checks, and the push to the main line runs them fresh again. The project still handles deployment. Projects can also send the scoped tests for a branch push to a supported remote test queue. If the remote run cannot deliver a result, the push says how to retry or run the checks locally.

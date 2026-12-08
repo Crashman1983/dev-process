@@ -966,6 +966,15 @@ const SCENARIO = process.argv[2];
     take("/api/log").resolve(resp(200, { text: "z" }));
     await flush();
     out.pinnedAfter = find(document.getElementById("working-box"), n => n.tagName === "pre").scrollTop === 1000;
+  } else if (SCENARIO === "risks") {
+    for (const extra of [{}, { age_seconds: null, risks: { open: 0, error: null } },
+                         { age_seconds: 4, building: true, risks: { open: 2, error: null } },
+                         { risks: { open: null, error: "Risk register unavailable" } }]) {
+      take("/api/state").resolve(resp(200, state(extra)));
+      await flush();
+      out.labels = (out.labels || []).concat(text("fresh-line"));
+      fire(5000);
+    }
   } else if (SCENARIO === "sections") {
     take("/api/state").resolve(resp(200, state({
       items: [row({ key: "w", branch: "feat/w", status: "blocked", section: "waiting", waits_on: "steward",
@@ -1100,3 +1109,62 @@ def test_page_target_switch_drops_the_old_response_and_keeps_one_poll(page):
 def test_page_scrolling_up_unpins_the_follow(page):
     got = page("unpin")
     assert got["pinnedFirst"] and got["pinnedAfter"] is False
+
+
+def test_risk_field_follows_the_slow_refresh(render, tmp_path, monkeypatch):
+    from _helpers import init_repo
+    from test_risks import BASE, RISK, commit, git, write
+
+    out = render(tmp_path, {"project_name": "live", "modules": {"tower_ui": True}})
+    init_repo(out, msg="init")
+    mod = _load_ui(out, "tower_ui_risks")
+    started, release = threading.Event(), threading.Event()
+    real = mod._tower.slow_sections
+
+    def slow(root, table):
+        started.set()
+        assert release.wait(10)
+        return real(root, table)
+
+    monkeypatch.setattr(mod._tower, "slow_sections", slow)
+    monkeypatch.setattr(mod, "SLOW_SECTIONS_SECONDS", 0.1)
+    srv, tok, th = _start_server(mod, out, host="127.0.0.1", cache_seconds=0.1)
+
+    def state(headers=None):
+        code, _, raw = _req_once(srv.bound_port, "GET", "/api/state", headers=headers)
+        return json.loads(raw) if code == 200 else {}
+
+    try:
+        assert _wait(lambda: state().get("repo"))
+        assert started.wait(5) and "risks" not in state()
+        release.set()
+        assert _wait(lambda: state().get("risks") == {"open": 0, "error": None}, timeout=30.0)
+        write(out, BASE, RISK)
+        commit(out)
+        assert _wait(lambda: state().get("risks") == {"open": 1, "error": None}, timeout=30.0)
+        oid = git(out, "rev-parse", f"HEAD:{BASE}").decode().strip()
+        (out / ".git/objects" / oid[:2] / oid[2:]).unlink()
+        unknown = {"open": None, "error": "Risk register unavailable"}
+        assert _wait(lambda: state().get("risks") == unknown, timeout=30.0)
+        assert state({"Authorization": f"Bearer {tok}"})["risks"] == unknown
+        assert srv.get_state(redact_screen=True)["risks"] == unknown
+        assert srv.get_state(redact_screen=False)["risks"] == unknown
+
+        def slow_failure(*args):
+            raise OSError("slow scan failed")
+
+        monkeypatch.setattr(mod._tower, "slow_sections", slow_failure)
+        assert _wait(lambda: any(f.get("what") == "slow sections" for f in srv._slow["findings"]))
+        assert _wait(lambda: state().get("risks") == unknown, timeout=30.0)
+    finally:
+        release.set()
+        _stop_server(srv, th)
+
+
+def test_page_risk_header_reports_loading_count_and_unknown(page):
+    assert page("risks")["labels"] == [
+        "as of 1 s ago · Risks loading",
+        "Open risks: 0",
+        "as of 4 s ago · loading… · Open risks: 2",
+        "as of 1 s ago · Risks unknown",
+    ]

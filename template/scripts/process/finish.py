@@ -77,6 +77,7 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 # the checker must not dirty the tree it is judging clean: the sibling import
 # below would otherwise drop a __pycache__ into scripts/process
@@ -86,11 +87,13 @@ ROOT = Path(__file__).resolve().parents[2]
 GATE_LINES = 15  # at most this many lines of the red gate run a blocker carries
 GATE_LINE_CHARS = 400  # … each at most this long
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling import
-from process_git import git_environment  # noqa: E402
+from process_git import commit_of, git_environment  # noqa: E402
 import certificate  # noqa: E402
 import flakes  # noqa: E402  (the one retry rule, #490)
 import lane  # noqa: E402
+import quiet  # noqa: E402
 import testing_config  # noqa: E402
+import umbrella  # noqa: E402
 from check_review import (  # noqa: E402  (one owner for grammar + arithmetic)
     JOURNAL_DIR,
     PLANS_ACTIVE,
@@ -105,6 +108,7 @@ from check_review import (  # noqa: E402  (one owner for grammar + arithmetic)
     review_waived,
     IN_FLIGHT_UNKNOWN,
     _cleared,
+    _integration_base,
     _plan_issue_numbers,
     _plan_work_ids,
     _unfenced,
@@ -140,8 +144,28 @@ def _git(*args: str) -> str | None:
     return proc.stdout.strip() if proc.returncode == 0 else None
 
 
-def _default_branch() -> str:
-    return "main" if _git("rev-parse", "--verify", "--quiet", "main") else "master"
+class UmbrellaLanding(NamedTuple):
+    snapshot: umbrella.Snapshot
+    branch: str
+    fork: str
+    paths: set[str]
+
+
+def _umbrella_current(landing: UmbrellaLanding) -> bool:
+    snapshot = landing.snapshot
+    try:
+        return (_git("symbolic-ref", "--quiet", "--short", "HEAD") == landing.branch
+                and _git("status", "--porcelain") == ""
+                and _git("rev-parse", "HEAD") == snapshot.tip
+                and umbrella.commit_at(ROOT, snapshot.target_ref) == snapshot.target
+                and umbrella.default_branch(ROOT, origin=True) == snapshot.default)
+    except GitReadError:
+        return False
+
+
+def _umbrella_moved() -> int:
+    print("finish: umbrella checkout or integration ref changed — run a fresh finish check", file=sys.stderr)
+    return 1
 
 
 def _local_only() -> bool:
@@ -244,7 +268,8 @@ def _journal_passes(root: Path) -> list[dict]:
     return review_passes(root, texts)
 
 
-def check(root: Path) -> tuple[list[str], list[str]]:
+def check(root: Path, *, snapshot: umbrella.Snapshot | None = None,
+          keep_umbrella_route: bool = False) -> tuple[list[str], list[str]]:
     """(blockers, tail) — tail is the printable remaining ritual."""
     blockers: list[str] = []
     tail: list[str] = []
@@ -252,6 +277,7 @@ def check(root: Path) -> tuple[list[str], list[str]]:
     global ROOT
     ROOT = root
     check.green_at = None  # (HEAD SHA, merge target) of a green gate run on a clean tree
+    check.last_snapshot = check.last_umbrella = None
     branch = _git("rev-parse", "--abbrev-ref", "HEAD")
     if branch is None:
         return ["not a git repository (or git missing)"], []
@@ -263,8 +289,14 @@ def check(root: Path) -> tuple[list[str], list[str]]:
     if dirty:
         blockers.append(f"worktree not clean ({len(dirty.splitlines())} "
                         f"entr(y/ies)) — commit or stash before finishing")
-    default = _default_branch()
-    local_only = _local_only()
+    try:
+        snapshot = snapshot or umbrella.probe(root)
+    except (GitReadError, umbrella.PolicyError) as exc:
+        return [*blockers, f"umbrella: {exc}"], []
+    check.last_snapshot = snapshot
+    default = snapshot.default
+    local_only = snapshot.target_ref.startswith("refs/heads/")
+    umbrella_route = snapshot.active or keep_umbrella_route
     stale_refs = _anchoring_tracking_refs(default) if local_only else []
     if stale_refs is None:
         blockers.append("the repository has no remote, and git could not list remote-tracking "
@@ -282,19 +314,34 @@ def check(root: Path) -> tuple[list[str], list[str]]:
     # a base whose diff git cannot list leaves in_flight None: every active
     # plan counts as this branch's (fail closed), and the broken read is named
     # an ambiguous fork point is a blocker, never "no base" (downstream #2381)
-    try:
-        fork = merge_base(root)  # the reviewed base: where the gate and attest read the policy
-        has_base = fork is not None
-        base_error = None
-    except GitReadError as exc:
-        fork, has_base, base_error = None, False, exc
-        blockers.append(f"cannot bound this branch's range: {exc}")
-    in_flight = paths_in_flight(root) if has_base else None
+    judgment = None
+    ref = None
+    base_error = None
+    if umbrella_route:
+        try:
+            anchored = _integration_base(root, snapshot.tip)
+            if (local_only or not snapshot.target or not anchored
+                    or commit_of(root, anchored[0]) != snapshot.target):
+                raise GitReadError(f"the gate fork must be anchored to {snapshot.target_ref}")
+            ref, fork = anchored
+            judgment = umbrella.check_range(root, snapshot, branch, fork, landing=True)
+            check.last_umbrella = UmbrellaLanding(snapshot, branch, fork, judgment.paths)
+            has_base = True
+        except (GitReadError, umbrella.PolicyError) as exc:
+            return [*blockers, f"umbrella: {exc}"], []
+    else:
+        try:
+            fork = merge_base(root)  # the reviewed base: where the gate and attest read the policy
+            has_base = fork is not None
+        except GitReadError as exc:
+            fork, has_base, base_error = None, False, exc
+            blockers.append(f"cannot bound this branch's range: {exc}")
+    in_flight = judgment.paths if judgment else paths_in_flight(root) if has_base else None
     if has_base:
         from template_verify import verify
         try:
             # the ref, not the fork SHA: verify demands one fork point itself
-            ref = integration_ref(root)
+            ref = ref or integration_ref(root)
             if ref is None:
                 raise ValueError('the integration ref behind the merge base disappeared')
             update = verify(root, ref)
@@ -304,7 +351,7 @@ def check(root: Path) -> tuple[list[str], list[str]]:
     if has_base and in_flight is None:
         blockers.append(f"{IN_FLIGHT_UNKNOWN} — every active plan counts as this branch's; "
                         f"repair the clone (`git fsck`, fetch) and run finish again")
-    claimed_issues = issue_refs_in_range(root) if base_error is None else set()
+    claimed_issues = judgment.claims if judgment else issue_refs_in_range(root) if base_error is None else set()
     to_archive: list[str] = []
     pdir = root / PLANS_ACTIVE
     if pdir.is_dir():
@@ -348,6 +395,11 @@ def check(root: Path) -> tuple[list[str], list[str]]:
             else:
                 blockers.append(no_clearing_review(f"{PLANS_ACTIVE}/{p.name}", tier, ids)
                                 + " — run /review before /finish")
+
+    if judgment and judgment.bound:
+        expected = [judgment.archive_name] if judgment.archive_name else []
+        if to_archive != expected:
+            blockers.append(f"umbrella: archive batch {to_archive} must match {expected} after normal clearance")
 
     # --- speckit-path plans: same presence question, different home — the
     # spec dir's plan never enters the archive, its completion signal is the
@@ -402,8 +454,18 @@ def check(root: Path) -> tuple[list[str], list[str]]:
 
     check.last_archive = list(to_archive)  # apply() reuses the same verdict
     check.last_spec_steps = list(spec_steps)  # … and prints these after the merge
+    if check.last_umbrella and not _umbrella_current(check.last_umbrella):
+        blockers.append("umbrella: the checkout or integration ref changed during the check")
     if blockers:
         return blockers, []
+
+    if umbrella_route:
+        command = "uv run scripts/process/finish.py --apply"
+        if not quiet.quiet_paths(root, judgment.paths, snapshot.tip):
+            suite, _ = _configured_merge_suite(root)
+            command += " --tests" if suite else " --tests CMD"
+            return [], [f"`{command}` — run the project's full suite and land the checked branch"]
+        return [], [f"`{command}` — land the checked quiet range"]
 
     # --- the remaining tail, in execution order ---
     for name in to_archive:
@@ -561,15 +623,27 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
         for b in blockers:
             print(f"  - {b}")
         return 1
-    branch = _git("rev-parse", "--abbrev-ref", "HEAD")
-    default = _default_branch()
+    initial = getattr(check, "last_snapshot", None)
+    landing = getattr(check, "last_umbrella", None)
+    if initial is None:
+        try:
+            initial = umbrella.probe(root)
+        except (GitReadError, umbrella.PolicyError) as exc:
+            print(f"finish: umbrella: {exc}", file=sys.stderr)
+            return 1
+        if initial.active:
+            return _umbrella_moved()
+    if landing and not _umbrella_current(landing):
+        return _umbrella_moved()
+    branch = landing.branch if landing else _git("rev-parse", "--abbrev-ref", "HEAD")
+    default = initial.default
     local_only = _local_only()
     if local_only and tests_passed and not tests:
         # the claim is checked by the push's pre-push only; a local merge pushes nothing
         print("finish: `--tests-passed` is refused — without a remote no pre-push runs the "
               "suite: pass --tests <command> (nothing applied)")
         return 1
-    upstream = _upstream(default, local_only)
+    upstream = landing.snapshot.target_ref if landing else _upstream(default, local_only)
     # 1. archive the branch-owned plans ON the branch
     to_archive = list(getattr(check, "last_archive", []))
     if to_archive:
@@ -600,6 +674,7 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
             return 1
     # 2. rebase onto the moved integration branch (gates re-run below);
     # without a remote there is nothing to fetch — the local default is the one that moved
+    rebased = False
     if local_only or _git("rev-parse", "--verify", "--quiet", upstream) is not None:
         if not local_only and not _sh(root, ["git", "fetch", "-q", "origin", default]):
             return 1
@@ -611,19 +686,41 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
                 return 1
             print("finish: rebased — a clean rebase keeps the review; the gates "
                   "below judge whether it still covers the tip")
+            rebased = True
+    # An archive commit or a fetch can change the judged pair even without a rebase.
+    try:
+        final = umbrella.probe(root)
+    except (GitReadError, umbrella.PolicyError) as exc:
+        print(f"finish: umbrella: {exc}", file=sys.stderr)
+        return 1
+    if rebased or ((landing or final.active) and
+                   (final.tip, final.target_ref, final.target) != (initial.tip, initial.target_ref, initial.target)):
+        if landing or final.active:
+            blockers, _tail = check(root, snapshot=final, keep_umbrella_route=landing is not None)
+        else:
             blockers, _tail = check(root)
-            if blockers:
-                print("finish: BLOCKED after rebase:")
-                for b in blockers:
-                    print(f"  - {b}")
-                return 1
+        if blockers:
+            print(f"finish: BLOCKED after {'rebase' if rebased else 'archive or fetch'}:")
+            for b in blockers:
+                print(f"  - {b}")
+            return 1
+        landing = getattr(check, "last_umbrella", None)
+    if landing:
+        if (landing.branch != branch or landing.fork != landing.snapshot.target
+                or check.last_archive or landing.snapshot.default != default):
+            print("finish: umbrella needs a fresh finish from the current integration target", file=sys.stderr)
+            return 1
+        if not _umbrella_current(landing):
+            return _umbrella_moved()
     # 3. the batch pays completeness once, here — unless the range is quiet:
     # bookkeeping and inert paths only, judged now, after the rebase (#366).
     # When `--tests` runs the configured `merge_suite` (never a custom command),
     # honour both a quiet range and an already-matching local merge certificate.
     configured_suite, _broken_suite = _configured_merge_suite(root)
     is_configured_suite = bool(tests and configured_suite and tests.strip() == configured_suite)
-    quiet_range = (not tests_passed and (not tests or is_configured_suite) and _quiet_range(root))
+    quiet_range = (not tests_passed and (not tests or is_configured_suite) and
+                   (_quiet_range(root, paths=landing.paths, tip=landing.snapshot.tip)
+                    if landing else _quiet_range(root)))
     if quiet_range:
         print("finish: the range is quiet (bookkeeping and inert paths only) — merging "
               "without a test run; no merge certificate (#255: none without a run)")
@@ -660,6 +757,8 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
                                   f"(fix the host, or merge on the gate host)")
                             return 1
                     # the certificate serves the pre-push only; a local merge pushes nothing
+                    if landing and not _umbrella_current(landing):
+                        return _umbrella_moved()
                     before = None if local_only else _certifiable_tree(root, tests)
                     print(f"finish: $ {shown}   # the FULL suite, once per batch")
                     # one retry rule (#490, `flakes.py`): each attempt clears the last run's
@@ -692,12 +791,16 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
         if not green:
             print("finish: full suite red — not merging")
             return 1
+        if landing and not _umbrella_current(landing):
+            return _umbrella_moved()
         if before:
             # a configured scope with no `stages` file is an unknown scope — never recomputed here
             evidence = certificate.run_evidence(root, before[1], before[3])
             if evidence is None:
                 ok, why = False, "the scope of the run is unknown"
             else:
+                if landing and not _umbrella_current(landing):
+                    return _umbrella_moved()
                 ok, why = certificate.write(root, "merge", evidence, before_tree=before[0],
                                             writer="finish --tests", env_names=before[2],
                                             retried=list(result.retried) or None, first_log=result.first_log,
@@ -711,7 +814,8 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
               + (f"re-run with `--apply --tests` (it runs `{suite}`{certifies})"
                  if suite else "re-run with `--apply --tests CMD` (it runs the FULL test "
                  "suite here; without a remote a claim has no pre-push to check it)"
-                 if local_only else "run the FULL test suite now, then re-run with "
+                 if local_only else "re-run with `--apply --tests CMD` for the project's full suite"
+                 if landing else "run the FULL test suite now, then re-run with "
                  "`--apply --tests-passed` (or pass `--tests CMD` to run it here)"))
         for step in getattr(check, "last_spec_steps", []):
             print(f"finish: after the merge $ {step}")
@@ -729,24 +833,26 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
     elsewhere = integration_checkout is not None and integration_checkout.resolve() != root.resolve()
     if local_only:
         return _merge_locally(root, branch, default, integration_checkout if elsewhere else None)
-    if elsewhere:
-        if _git("merge-base", "--is-ancestor", f"origin/{default}", "HEAD") is None:
-            print(f"finish: origin/{default} is not an ancestor of HEAD — rebase onto origin/{default} and retry", file=sys.stderr)
-            return 1
-        if not _sh(root, ["git", "push", "-q", "origin", f"HEAD:{default}"], route):
-            return 1
-        # Keep the other checkout's files and ref together; never move a ref under it.
-        other_status = subprocess.run(["git", "-C", str(integration_checkout), "status", "--porcelain"],
-                                      capture_output=True, text=True, env=git_environment())
-        other_branch = subprocess.run(
-            ["git", "-C", str(integration_checkout), "symbolic-ref", "--quiet", "--short", "HEAD"],
-            capture_output=True, text=True, env=git_environment())
-        if (other_status.returncode == 0 and not other_status.stdout.strip()
-                and other_branch.returncode == 0 and other_branch.stdout.strip() == default):
-            if not _sh(integration_checkout, ["git", "merge", "--ff-only", f"origin/{default}"]):
-                print(f"finish: push succeeded; refresh {integration_checkout} manually", file=sys.stderr)
+    if landing or elsewhere:
+        if landing:
+            if not _umbrella_current(landing):
+                return _umbrella_moved()
+            checked = landing.snapshot
+            dest = f"refs/heads/{default}"
+            if not _sh(root, ["git", "push", "-q", f"--force-with-lease={dest}:{checked.target}",
+                              "origin", f"{checked.tip}:{dest}"], route):
+                print("finish: umbrella push refused — run a fresh finish check", file=sys.stderr)
+                return 1
+            published = checked.tip
         else:
-            print(f"finish: push succeeded; {integration_checkout} was kept unchanged; refresh it manually")
+            if _git("merge-base", "--is-ancestor", f"origin/{default}", "HEAD") is None:
+                print(f"finish: origin/{default} is not an ancestor of HEAD — rebase onto origin/{default} and retry", file=sys.stderr)
+                return 1
+            if not _sh(root, ["git", "push", "-q", "origin", f"HEAD:{default}"], route):
+                return 1
+            published = f"origin/{default}"
+        if elsewhere:
+            _refresh_integration(integration_checkout, default, published)
     else:
         for argv, env in ((["git", "checkout", "-q", default], None),
                           (["git", "merge", "--ff-only", branch], None),
@@ -762,6 +868,19 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
         print(f"finish: remote branch {branch} absent or unreadable — no remote delete")
     print(f"finish: merged {branch} into {default} and pushed. {_by_hand()}")
     return 0
+
+
+def _refresh_integration(checkout: Path, default: str, published: str) -> None:
+    # Keep the other checkout's files and ref together.
+    status = subprocess.run(["git", "-C", str(checkout), "status", "--porcelain"],
+                            capture_output=True, text=True, env=git_environment())
+    branch = subprocess.run(["git", "-C", str(checkout), "symbolic-ref", "--quiet", "--short", "HEAD"],
+                            capture_output=True, text=True, env=git_environment())
+    if status.returncode == 0 and not status.stdout.strip() and branch.returncode == 0 and branch.stdout.strip() == default:
+        if not _sh(checkout, ["git", "merge", "--ff-only", published]):
+            print(f"finish: push succeeded; refresh {checkout} manually", file=sys.stderr)
+    else:
+        print(f"finish: push succeeded; {checkout} was kept unchanged; refresh it manually")
 
 
 COST_SUBJECT = "docs: record cost — #{issue}"
@@ -973,17 +1092,17 @@ def usage(root: Path, branch: str | None) -> tuple[int | None, str]:
         return issue, "tokens: not measured"
 
 
-def _quiet_range(root: Path) -> bool:
+def _quiet_range(root: Path, *, paths: set[str] | None = None, tip: str = "HEAD") -> bool:
     """The branch's change since its fork is quiet (`quiet.py`, the push's own
     owner and path set); anything git cannot list is not quiet."""
-    import quiet  # noqa: PLC0415
     import test_select  # noqa: PLC0415
 
-    try:
-        paths = test_select.changed_paths(root, None)
-    except test_select.Unjudgeable:
-        return False
-    classes = quiet.classify(root, paths)
+    if paths is None:
+        try:
+            paths = test_select.changed_paths(root, None)
+        except test_select.Unjudgeable:
+            return False
+    classes = quiet.classify(root, paths, tip)
     for line in quiet.report(classes):
         print(f"finish: {line}")
     return quiet.is_quiet(classes)
@@ -1048,7 +1167,9 @@ def main() -> int:
     print("finish: ready — remaining tail, in order:")
     for i, step in enumerate(tail, 1):
         print(f"  {i}. {step}")
-    if _local_only():
+    if check.last_umbrella:
+        pass  # the preview already gave the supported command
+    elif _local_only():
         print("finish: `--apply` executes archive + rebase (+ local merge and branch delete "
               "once --tests CMD ran the full suite; without a remote --tests-passed is refused)")
     else:

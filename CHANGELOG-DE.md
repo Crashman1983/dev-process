@@ -9,6 +9,47 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.126.0 — Umbrella-Pakete, gezieltere Reviews und ein Prozess-Risikoregister · 2026-12-07
+
+**Warum.**
+- **Umbrella-Pakete (#494).** Wenn parallele Änderungen Dateien oder eine Schnittstelle gemeinsam nutzten, musste der Lead von Hand koordinieren, welcher Branch welche Dateien ändern und welcher Teil zuerst integriert werden durfte.
+- **Review-Regeln (#486).** Planreviews konnten sich wegen Befunden im Kreis drehen, die sich als Restrisiken festhalten ließen. Schon eine kleine Korrektur nach einem bestandenen Tier-2-Review konnte eine erneute Prüfung des ganzen Branches auslösen.
+- **Prozess-Risikoregister.** Akzeptierte Risiken lagen verstreut in archivierten Plänen und Review-Berichten. Bei Änderungen an denselben Dateien oder vor einer Bereitstellung waren sie leicht zu übersehen.
+
+**Was sich ändert.**
+
+*Umbrella-Pakete (#494)*
+
+- [optional] **Ein Umbrella-Paket auf dem Integrationsbranch registrieren.** Jeder Teil erhält ein eigenes Issue, einen eigenen Branch, einen eigenen Plan und festgelegte Dateipfade. Beim Start mit `dispatch.py start` die Optionen `--umbrella <stem> --part <id>` angeben. Push und Finish prüfen offene Reservierungen. `finish.py --apply` integriert jeden Teil einzeln. Sobald alle Teile geschlossen sind, archiviert der Lead das Paket in einem eigenen Finish-Lauf.
+- [optional] **Teilstatus, aufgezeichnete Review-Runden und lokale Laufzeit im Tower-Abschnitt `umbrellas` ansehen.** Dispatch und Tower lesen die eingecheckten Regeln des Integrationsbranches auch aus einem Arbeitsbranch. Mit `rounds=` lässt sich festlegen, ab wie vielen blockierenden Code-Review-Runden der lokale Dispatch stoppt. Auch ein Probelauf prüft den Startcommit. Wenn fehlerhafte Markdown-Codeblöcke Deklarationen verdecken, brechen die betroffenen Prüfungen ab.
+
+*Review-Regeln (#486)*
+
+- [required] **Die Leseskripte in allen Checkouts für Gates, den Merge-Zug und Worker aktualisieren, bevor `attest.py --plan-review` Blockeinträge mit `phase=plan` schreibt.** Bestehende Einträge brauchen keine Migration.
+- [recommended] **Die gemeinsame Blocker-Skala und die Übergabe durch den Steward nutzen.** Zwei qualifizierte Blockrunden an unterschiedlichen geprüften Commits desselben aktiven Plans der Stufe 2 oder 3 beenden dessen erste Review-Phase. Die eingecheckte Überarbeitung kann ohne Entscheidung des Owners die üblichen Planprüfungen durchlaufen. Code-Review und Integrationstests bleiben erforderlich.
+- [recommended] **Für geeigneten Produktcode der Stufe 2 einen unabhängigen Bericht und ein passendes lokales Zertifikat der Merge-Testsuite verwenden.** Beim Code-Review gehören `ROOT-CAUSE` und Nachweise für die Testklassen standardmäßig zu Stufe 3 und Gate-Code.
+- [recommended] **Eine geeignete Korrektur der Stufe 2 als Delta prüfen.** Ein Reviewer aus einer anderen Modellfamilie kann gegenüber dem letzten bestandenen Review des gesamten Branches insgesamt bis zu 50 hinzugefügte und gelöschte Zeilen prüfen. Der Berichtskopf muss beide Commits nennen, und das Zertifikat der Merge-Testsuite muss zum korrigierten Stand passen. Änderungen etwa an Gate-Code oder Eingaben der Testsuite sowie jede weitere Änderung nach einem bestandenen Delta-Review erfordern ein vollständiges Review.
+- [optional] **Verbleibende Befunde mit stabilen Kürzeln, Pfaden in Backticks und passenden Tags versehen.** Restrisiken bleiben im Plan oder in den Review-Unterlagen. Für einen bereits auf der Hauptlinie vorhandenen Korrektheits- oder Sicherheitsfehler gilt weiterhin das übliche Issue-Verfahren.
+
+*Prozess-Risikoregister*
+
+- [recommended] **Offene Risiken bei der Arbeits- und Bereitstellungsplanung prüfen.** Das Register zeigt Restrisiken, dokumentierte Abweichungen und akzeptierte Befunde aus integrierten Unterlagen im Execute-Brief, im CLI- und Browser-Tower sowie in der auf den Integrationsstand bezogenen Vorschau von `train.py plan`. Die Vorschau vor der Bereitstellung an den Owner weitergeben. `tidy.py` bewahrt Risiko- und Abschlussvermerke auf.
+
+*Prozessartefakte*
+
+- [optional] **Die Analyse zur Auslagerung großer Prozessartefakte aus dem Produkt-Repository lesen.** Dieses Release enthält dazu nur die Analyse. Das Verhalten ändert sich nicht. Die Umsetzung ist für ein späteres Release vorgesehen.
+
+**Wirkung.** Zusammengehörige Teile lassen sich unter gemeinsamen Regeln für die Dateipfade einzeln integrieren. Der Review-Aufwand richtet sich nach dem Risiko der Änderung. Akzeptierte Risiken sind sichtbar, wenn betroffene Dateien erneut geändert werden oder eine Bereitstellung ansteht.
+
+**Geänderte Abschnitte.**
+- `docs/process/umbrella.md`, `docs/process/tower.md`, `scripts/process/umbrella.py`
+- `docs/process/verification-independence.md` („What blocks, and when the rounds stop“ und „Tier 2 post-pass delta“), `docs/process/refute.md`, `scripts/process/attest.py`
+- `docs/process/risks.md`, `scripts/process/risks.py`, `tidy.py`, `train.py`
+
+**Update.** `template_update.py` wie gewohnt. Erst nach der oben genannten Aktualisierung der Leseskripte Blockeinträge mit der neuen Phasenmarkierung schreiben. Das Risikoregister braucht keine Projektkonfiguration. Projekte, die Umbrella-Pakete nutzen möchten, integrieren das erste Paket von einem eigenen Lead-Branch mit `finish.py --apply` in den Standardbranch von `origin`.
+
+Details: [Plan](docs/analysis/2026-12-07-v2.126.md) mit den Teilen [Umbrella-Pakete](docs/analysis/2026-12-07-v2.126-umbrella.md), [Review-Regeln](docs/analysis/2026-12-07-v2.126-calib.md), [Risikoregister](docs/analysis/2026-12-07-v2.126-register.md) und [Analyse der Prozessartefakte](docs/analysis/2026-12-07-v2.126-analysis.md).
+
 ## v2.125.0 — Live-Ausprobieren, eine Frontend-Lane und gezielte Push-Tests auf der Remote-Lane · 2026-12-07
 
 **Warum.**

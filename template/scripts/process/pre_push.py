@@ -58,7 +58,8 @@ import certificate  # noqa: E402
 import merge_route  # noqa: E402
 import process_git  # noqa: E402
 import testing_config  # noqa: E402
-from check_review import PUSH_TARGETS_ENV, integration_targets  # noqa: E402
+import umbrella  # noqa: E402
+from check_review import GitReadError, PUSH_TARGETS_ENV, integration_targets  # noqa: E402
 
 import quiet  # noqa: E402
 from check_review import BOOKKEEPING, paths_in_flight  # noqa: E402
@@ -516,6 +517,24 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
         # the owner's skip is the frame's decision about the gates: pre-commit's
         # entry must not run them behind it
         ran["gates"] = "gates" in skips
+    feature_updates = [line for line in updates if line.remote_ref not in merge_targets]
+    if "gates" not in skips and feature_updates:
+        try:
+            ranges = {}
+            for line in feature_updates:
+                tip = line.local_sha
+                if tip not in ranges:
+                    snapshot = umbrella.probe(root, tip)
+                    ranges[tip] = (snapshot, umbrella.range_fork(root, snapshot)) if snapshot.active else None
+                if checked := ranges[tip]:
+                    snapshot, fork = checked
+                    umbrella.check_range(root, snapshot, line.remote_ref.removeprefix("refs/heads/"), fork)
+        except umbrella.PolicyError as exc:
+            _say(f"umbrella: {exc}")
+            return 1
+        except GitReadError as exc:
+            _say(f"umbrella unjudgeable: {exc}")
+            return 2
     if klass == "merge" and len(lines) == 1 and not skips:
         line = updates[0]
         if line.remote_sha.strip("0") and all(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha)
