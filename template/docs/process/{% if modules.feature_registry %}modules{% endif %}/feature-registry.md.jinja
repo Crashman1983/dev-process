@@ -409,6 +409,16 @@ cannot set the pattern its own plan is checked against.
 
 ## Migration
 
+Use the gate runner to validate the registry with the project's effective
+gate mode. If `docs/process/gates.local.json` replaces `feature-registry`,
+give the project's extra check a distinct gate name and put template rule
+settings in `feature-registry.local.json`. Leave `gate-changes.local.jsonl`
+intact. Its `feature-registry` history still applies to the template gate.
+The new project name starts in its default mode. Record any intended mode
+changes through the gate-mode commands. Check registration with
+`python scripts/process/gate_runner.py --list` and modes with
+`python scripts/process/gate_modes.py status`.
+
 The item ids are a tightening without a project choice: an item without `id`
 fails. Give every item one, once:
 

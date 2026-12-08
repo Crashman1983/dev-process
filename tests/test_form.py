@@ -1,0 +1,399 @@
+"""The form writers and staged reader share the production Markdown readers."""
+import hashlib
+import json
+import os
+import shlex
+import subprocess
+import sys
+
+import pytest
+import yaml
+
+from _helpers import load_script
+
+PLAN = ".process-work/plans/2026-10-14-widget.md"
+REPORT = ".process-work/reviews/widget.md"
+TITLE = "When opened, the widget shall display the summary."
+TRACES = f"- AC-1: {TITLE}\n- AC-1: `web/a.spec.ts::Titel (dark)`\n"
+BASE_TEXT = "# Widget\n\nissue: #7\ntier: 2\n"
+
+
+def sealed(rows=TRACES):
+    digest = hashlib.sha256(rows.encode()).hexdigest()[:16]
+    return f"<!-- form:criteria v1 seal={digest} -->\n{rows}<!-- /form:criteria -->\n"
+
+
+def git(root, *args, env=None):
+    return subprocess.run(["git", *args], cwd=root, env=env, capture_output=True,
+                          text=True, check=True).stdout.strip()
+
+
+@pytest.fixture
+def repo(render_git, tmp_path):
+    root = render_git(tmp_path, {"project_name": "d", "modules": {"git_hooks": True}})
+    git(root, "checkout", "-qb", "7-widget")
+    (root / PLAN).parent.mkdir(parents=True, exist_ok=True)
+    (root / PLAN).write_text(BASE_TEXT)
+    git(root, "add", PLAN)
+    git(root, "commit", "-qm", "feat: plan")
+    return root
+
+
+def form(root, *args, env=None):
+    return subprocess.run([sys.executable, "scripts/process/form.py", *args], cwd=root, env=env,
+                          capture_output=True, text=True)
+
+
+def ok(root, *args):
+    run = form(root, *args)
+    assert run.returncode == 0, run.stderr
+    return run
+
+
+def new_report(root, *args, explicit=True):
+    rng = ("--base", git(root, "rev-parse", "main"), "--head", git(root, "rev-parse", "HEAD"))
+    return ("report", "new", "--work", "widget", "--reviewer", "lens", "--model", "gpt-5.3-codex",
+            *(rng if explicit else ()), *args)
+
+
+def add_ac(root, test="web/a.spec.ts::Titel (dark)"):
+    return ok(root, "ac", "add", "--plan", PLAN, "--text", TITLE, "--test", test)
+
+
+def test_ac_writers_round_trip_and_preserve_crlf(repo):
+    """AC-3/4."""
+    path = repo / PLAN
+    original = BASE_TEXT.replace("\n", "\r\n").encode()
+    path.write_bytes(original)
+    path.chmod(0o754)
+    add_ac(repo)
+    assert path.read_bytes().startswith(original)
+    assert b"\n" not in path.read_bytes().replace(b"\r\n", b"")
+    assert path.stat().st_mode & 0o777 == 0o754
+    ev = load_script(repo / "scripts/process/form.py").ev
+    assert ev.claimed_tests(ev._claims([ev.readable(path.read_text())])["1"][1]) == [
+        ("web/a.spec.ts", "Titel (dark)")]
+    gate = subprocess.run([sys.executable, "scripts/process/check_plan_structure.py", "."],
+                          cwd=repo, capture_output=True, text=True)
+    assert gate.returncode == 0, gate.stdout + gate.stderr
+    ok(repo, "ac", "edit", "--plan", PLAN, "--id", "AC-1", "--text", TITLE.replace("summary", "title"))
+    ok(repo, "ac", "test", "--plan", PLAN, "--id", "1", "--test", "tests/test_a.py::test_title[one]")
+    edited = path.read_bytes()
+    path.write_bytes(edited.replace(b"display the title", b"display the details"))
+    assert form(repo, "ac", "strike", "--plan", PLAN, "--id", "1", "--reason", "No longer relevant").returncode
+    ok(repo, "ac", "seal", "--plan", PLAN)
+    ok(repo, "ac", "strike", "--plan", PLAN, "--id", "1", "--reason", "No longer relevant")
+    assert ev.struck(path.read_text()) == {"1"}
+    assert "test_title" not in path.read_text()
+    ok(repo, "ac", "strike", "--plan", PLAN, "--id", "1", "--move", "#123")
+    assert "- AC-1: moved to #123" in path.read_text()
+    ok(repo, "ac", "add", "--plan", PLAN, "--text", TITLE, "--test", "tests/a.py::test_a")
+    assert "- AC-2:" in path.read_text()
+
+
+@pytest.mark.parametrize(("extra", "text", "test"), [
+    ("", "When x, it shall y.\n- AC-9: extra", "tests/a.py::test_a"),
+    ("", "When x, it shall <!-- hide --> y.", "tests/a.py::test_a"),
+    ("", "TODO it shall answer.", "tests/a.py::test_a"),
+    ("", TITLE, "web/a.spec.ts::Titre `quoted`"),
+    ("", TITLE, "web/a.spec.ts::Titel, web/b.spec.ts::other"),
+    ("\nAn existing bare AC9.\n", TITLE, "tests/a.py::test_a"),
+    ("\n- AC-1: Existing.\n", TITLE, "tests/a.py::test_a"),
+])
+def test_ac_add_refuses_unsafe_input_or_legacy_adoption(repo, extra, text, test):
+    """AC-4."""
+    path = repo / PLAN
+    path.write_text(BASE_TEXT + extra)
+    before = path.read_bytes()
+    r = form(repo, "ac", "add", "--plan", PLAN, "--text", text, "--test", test)
+    assert r.returncode == 1 and "form:" in r.stderr
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("rows", [
+    TRACES + f"- AC-1: {TITLE}\n",
+    TRACES + "- AC-1: struck — Obsolete.\n",
+    "- AC-1: `tests/a.py::test_a`\n",
+    "- AC-1: \n",
+])
+def test_checks_reject_noncanonical_plan_rows(repo, rows):
+    """AC-4."""
+    (repo / PLAN).write_text(BASE_TEXT + "\n" + sealed(rows))
+    r = form(repo, "check", "--plan", PLAN)
+    assert r.returncode == 1 and PLAN in r.stderr
+
+
+def test_seal_refuses_undeclared_legacy_ids(repo):
+    """AC-4."""
+    path = repo / PLAN
+    path.write_text(BASE_TEXT + "\n" + sealed() + "\nDoD-deviation: open AC-9 — reason\n")
+    before = path.read_bytes()
+    r = form(repo, "ac", "seal", "--plan", PLAN)
+    assert r.returncode == 1 and "AC-9" in r.stderr
+    assert path.read_bytes() == before
+
+
+def test_report_writer_has_disjoint_phase_and_round_paths(repo):
+    """AC-5/6."""
+    ok(repo, *new_report(repo, "--round", "4", "--verdict", "block"))
+    bundle = repo / "bundle.md"
+    bundle.write_text(f"REVIEW_ARTIFACT base={git(repo, 'rev-parse', 'main')} "
+                      f"head={git(repo, 'rev-parse', 'HEAD')}\n\n"
+                      '    python scripts/process/form.py report new --bundle "<this file>" '
+                      '--work widget --reviewer "<name>" --model "<model>" --plan-review --round 4\n')
+    journal = repo / ".process-work/journal/intervening.md"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text("REVIEW work=widget-plan tier=2 reviewer=lens model=gpt-5 "
+                       "independence=bundle,non-implementing verdict=block round=5\n")
+    ok(repo, *new_report(repo, "--bundle", str(bundle), "--plan-review", explicit=False))
+    ok(repo, *new_report(repo))
+    paths = {p.name.split("-", 3)[-1]: p for p in (repo / REPORT).parent.glob("*-lens*.md")}
+    assert set(paths) == {"widget-lens-r4.md", "widget-plan-lens-r4.md", "widget-lens.md"}
+    plan = paths["widget-plan-lens-r4.md"]
+    assert "phase: plan\nround: 4\n" in plan.read_text()
+    assert "round:" not in paths["widget-lens.md"].read_text()
+    code = paths["widget-lens-r4.md"]
+    before = code.read_bytes()
+    r = form(repo, *new_report(repo, "--round", "4"))
+    assert r.returncode and "exists" in r.stderr and code.read_bytes() == before
+
+
+@pytest.mark.parametrize("other_writer", ["plan", "report", "verdict"])
+def test_writers_lock_from_read_through_publish(repo, monkeypatch, other_writer):
+    """AC-5. Run the competing writer only when the first reaches publication."""
+    ok(repo, *new_report(repo, "--out", REPORT))
+    add_ac(repo)
+    mod = load_script(repo / "scripts/process/form.py")
+    plan_before = (repo / PLAN).read_bytes()
+    report_before = (repo / REPORT).read_bytes()
+    competing = {
+        "plan": ("ac", "edit", "--plan", PLAN, "--id", "1", "--text", TITLE),
+        "report": new_report(repo, "--out", REPORT),
+        "verdict": ("report", "verdict", "--report", REPORT, "pass"),
+    }[other_writer]
+    real_replace = mod.os.replace
+
+    def replace(src, dst):
+        r = form(repo, *competing)
+        assert r.returncode == 2 and "held" in r.stderr
+        assert (repo / PLAN).read_bytes() == plan_before
+        assert (repo / REPORT).read_bytes() == report_before
+        real_replace(src, dst)
+
+    monkeypatch.setattr(mod.os, "replace", replace)
+    if other_writer == "plan":
+        args = ["ac", "edit", "--plan", PLAN, "--id", "1", "--text", TITLE.replace("summary", "title")]
+        assert mod.main(args, root=repo) == 0
+        assert b"display the title" in (repo / PLAN).read_bytes()
+    else:
+        args = ["evidence", "add", "--report", REPORT, "--ac", "1", "--unproven"]
+        assert mod.main(args, root=repo) == 0
+        assert (repo / REPORT).read_bytes().startswith(report_before)
+
+
+def test_edit_rechecks_source_before_replace_and_refuses_symlinks(repo, monkeypatch):
+    """AC-5."""
+    add_ac(repo)
+    mod = load_script(repo / "scripts/process/form.py")
+    path = repo / PLAN
+    before = path.read_bytes()
+    edited = before + b"\nEditor's change.\n"
+    real_chmod = mod.os.chmod
+
+    def chmod(file, mode):
+        real_chmod(file, mode)
+        path.write_bytes(edited)
+
+    monkeypatch.setattr(mod.os, "chmod", chmod)
+    assert mod.main(["ac", "edit", "--plan", PLAN, "--id", "1", "--text", TITLE],
+                    root=repo) != 0
+    assert path.read_bytes() == edited
+    link = path.with_name("linked.md")
+    link.symlink_to(path)
+    r = form(repo, "ac", "add", "--plan", str(link), "--text", TITLE, "--test", "a.py::test_a")
+    assert r.returncode and "symlink" in r.stderr and path.read_bytes() == edited
+
+
+def hook(root, env=None):
+    cfg = yaml.safe_load((root / ".pre-commit-config.yaml").read_text())
+    hooks = {h["id"]: h for source in cfg["repos"] for h in source["hooks"]}
+    h = hooks["form-check"]
+    assert h["stages"] == ["pre-commit"] and h["always_run"] and not h["pass_filenames"]
+    return subprocess.run([sys.executable, *shlex.split(h["entry"])[1:]], cwd=root, env=env,
+                          capture_output=True, text=True)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_hook_checks_staged_report_even_with_valid_worktree_and_review_line(repo, existing):
+    """AC-7/13."""
+    verdict = ("--verdict", "block") if existing else ()
+    ok(repo, *new_report(repo, "--out", REPORT, *verdict))
+    ok(repo, "evidence", "add", "--report", REPORT, "--ac", "1", "--unproven")
+    path = repo / REPORT
+    good = path.read_bytes()
+    git(repo, "add", REPORT)
+    assert hook(repo).returncode == 0
+    if existing:
+        git(repo, "commit", "-qm", "docs: draft report")
+    path.write_bytes(good.replace(b": unproven", b": looks good"))
+    journal = repo / ".process-work/journal/review.md"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text("REVIEW work=widget tier=2 reviewer=lens model=gpt-5 "
+                       "independence=bundle,non-implementing verdict=block round=1\n")
+    git(repo, "add", REPORT, str(journal))
+    path.write_bytes(good)
+    r = hook(repo)
+    assert r.returncode == 1 and REPORT in r.stderr and "Acceptance" in r.stderr
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("model: gpt-5.3-codex\n", ""), ("model: gpt-5.3-codex", "model: "),
+    ("model: gpt-5.3-codex", "model: gpt-5.3-codex\n**MODEL**:"),
+    ("review: lens\n", ""), ("round: 2", "round: 2\nround: "),
+    ("round: 2", "round: "), ("round: 2", "round: 0"), ("round: 2", "round: 2 stray"),
+    ("artifact: ", "artifact: stray "), ("verdict: block", "verdict: unsure"),
+    ("verdict: block", "verdict: 2026-01-01-block"),
+    ("\n\n<!-- form:report", "\n\n<!--\n<!-- form:report"),
+    ("## Acceptance\n", "## Acceptance\n\n## Acceptance\n"),
+    ("## Acceptance\n", "## Acceptance\n\n```\n- AC-1: unproven\n```\n"),
+    ("## Acceptance\n", "## Acceptance\n\n<!--\n- AC-1: unproven\n-->\n"),
+    ("## Acceptance\n", "## Acceptance\n\n- AC-1: `web/a.spec.ts::title` (extra)\n"),
+    ("## Acceptance\n", "- AC-1: unproven\n\n## Acceptance\n"),
+])
+def test_marked_report_requires_visible_fields_and_only_acceptance_rows(repo, old, new):
+    """AC-7."""
+    ok(repo, *new_report(repo, "--out", REPORT, "--round", "2", "--verdict", "block"))
+    path = repo / REPORT
+    path.write_text(path.read_text().replace(old, new))
+    git(repo, "add", REPORT)
+    run = hook(repo)
+    assert run.returncode == 1 and REPORT in run.stderr, run.stderr
+
+
+def test_staged_plan_checks_active_alternate_index_rename_and_deletion(repo):
+    """AC-10."""
+    path = repo / PLAN
+    good = BASE_TEXT + "\n" + sealed()
+    path.write_text(good)
+    git(repo, "add", PLAN)
+    git(repo, "commit", "-qm", "feat: sealed plan")
+    env = {**os.environ, "GIT_INDEX_FILE": str(repo / ".git/form-test-index")}
+    git(repo, "read-tree", "HEAD", env=env)
+    moved = path.with_name("renamed.md")
+    git(repo, "mv", PLAN, str(moved), env=env)
+    moved.write_text(good + "\n- `AC-9`: An external requirement.\n")
+    git(repo, "add", str(moved), env=env)
+    moved.write_text(good)
+    assert hook(repo).returncode == 0
+    r = hook(repo, env)
+    assert r.returncode == 1 and "renamed.md" in r.stderr and "AC-9" in r.stderr
+    git(repo, "rm", "-f", str(moved), env=env)
+    assert hook(repo, env).returncode == 0
+
+
+def test_staged_nonregular_blob_and_unresolved_stage_are_refused(repo):
+    """AC-10."""
+    path = repo / PLAN
+    path.unlink()
+    path.symlink_to(repo / "README.md")
+    git(repo, "add", PLAN)
+    r = hook(repo)
+    assert r.returncode == 2 and "stage-zero" in r.stderr
+    git(repo, "reset", "--", PLAN)
+    oid = git(repo, "rev-parse", f"HEAD:{PLAN}")
+    subprocess.run(["git", "update-index", "--index-info"], input=(
+        f"0 {'0' * len(oid)}\t{PLAN}\n100644 {oid} 1\t{PLAN}\n100644 {oid} 2\t{PLAN}\n"),
+        cwd=repo, check=True, text=True)
+    assert hook(repo).returncode == 2
+
+
+def test_validate_work_uses_pinned_objects_and_literal_identity(repo):
+    """AC-11/12."""
+    path = repo / PLAN
+    path.write_text(BASE_TEXT + "\n" + sealed())
+    git(repo, "add", PLAN)
+    git(repo, "commit", "-qm", "feat: marked plan")
+    valid_tip = git(repo, "rev-parse", "HEAD")
+    sibling = path.with_name("2026-10-15-sibling.md")
+    sibling.write_text(BASE_TEXT)
+    path.write_text(BASE_TEXT + "\n" + sealed().replace(TITLE, "edited without resealing"))
+    git(repo, "add", PLAN, str(sibling))
+    git(repo, "commit", "-qm", "feat: sibling plan")
+    tip = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-qb", "7-sibling")
+    path.write_text(BASE_TEXT + "\n" + sealed())
+    mod = load_script(repo / "scripts/process/form.py")
+    with pytest.raises(ValueError, match="ambiguous.*exact.*slug"):
+        mod.validate_work(repo, work="7", tip=tip)
+    assert mod.validate_work(repo, work="widget", tip=valid_tip) == []
+    assert any("seal" in p for p in mod.validate_work(repo, work=path.stem, tip=tip))
+    assert mod.validate_work(repo, work="sibling", tip=tip) == []
+    with pytest.raises(ValueError, match="missing"):
+        mod.validate_work(repo, work="missing", tip=tip)
+    with pytest.raises(ValueError, match="unreadable"):
+        mod.validate_work(repo, work="widget", tip="f" * 40)
+
+
+def test_tool_event_is_observational(repo):
+    """AC-13."""
+    add_ac(repo)
+    log = repo / ".git/process-gate-events.jsonl"
+    row, = [json.loads(line) for line in log.read_text().splitlines()]
+    assert row["gate"] == "form:ac" and row["outcome"] == "pass" and row["duration_s"] >= 0
+    log.unlink()
+    log.mkdir()
+    ok(repo, "check", "--plan", PLAN)
+
+
+def test_literal_form_name_in_a_legacy_report_does_not_opt_in(repo):
+    """AC-8. A prose mention of the command's marker name is legacy."""
+    path = repo / REPORT
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("# Review\n\nThe `form:report` marker distinguishes generated reports.\n")
+    git(repo, "add", REPORT)
+    assert hook(repo).returncode == 0
+
+
+def test_marked_report_requires_review_key_even_with_legacy_audit_alias(repo):
+    """AC-7."""
+    ok(repo, *new_report(repo, "--out", REPORT))
+    path = repo / REPORT
+    path.write_text(path.read_text().replace("review: lens", "audit: lens"))
+    git(repo, "add", REPORT)
+    assert hook(repo).returncode == 1
+
+
+def test_requirement_writer_rejects_embedded_template_placeholder(repo):
+    """AC-4."""
+    before = (repo / PLAN).read_bytes()
+    result = form(repo, "ac", "add", "--plan", PLAN,
+                  "--text", "When saved, the widget shall <response>.", "--test", "tests/a.py::test_a")
+    assert result.returncode == 1 and (repo / PLAN).read_bytes() == before
+
+
+def test_validate_work_refuses_unreadable_committed_plan_bytes(repo):
+    """AC-11. The staged legacy compatibility path does not govern the pinned API."""
+    (repo / PLAN).write_bytes(BASE_TEXT.encode() + b"\xff\n")
+    git(repo, "add", PLAN)
+    git(repo, "commit", "-qm", "docs: unreadable plan")
+    mod = load_script(repo / "scripts/process/form.py")
+    with pytest.raises(ValueError, match="unreadable"):
+        mod.validate_work(repo, work="widget", tip=git(repo, "rev-parse", "HEAD"))
+
+
+def test_report_publication_refuses_a_file_created_after_the_path_check(repo, monkeypatch):
+    """AC-5. A creator outside the worktree lock still gets no overwrite."""
+    mod = load_script(repo / "scripts/process/form.py")
+    target = repo / REPORT
+    real_link = mod.os.link
+    other = b"independently created report\n"
+
+    def link(src, dst):
+        assert src.read_bytes().startswith(b"work: widget\n")
+        target.write_bytes(other)
+        real_link(src, dst)
+
+    monkeypatch.setattr(mod.os, "link", link)
+    assert mod.main(list(new_report(repo, "--out", REPORT)), root=repo) == 2
+    assert target.read_bytes() == other
+    assert not list(target.parent.glob(".form-*"))

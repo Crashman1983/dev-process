@@ -264,7 +264,7 @@ def test_bundle_asks_for_kind_and_a_plan_bundle_for_the_phase_header(render, tmp
     named = _bundle(out, "--base", "main", "--plan", "widget").stdout
     assert "kind=<knowledge-gap" in named and "phase: plan" not in named
     plan = _bundle(out, "--base", "main", "--plan", "widget", "--plan-review").stdout
-    assert "put the header line `phase: plan`" in plan
+    assert "The writer puts `phase: plan`" in plan
     # #225: a code review traces each criterion to the test that goes red; a plan review has none
     asked = "One line per acceptance criterion the plan names"
     assert asked in code and asked not in plan
@@ -1894,7 +1894,7 @@ def _block(work: str, rnd: int) -> str:
 
 
 def _round_note(text: str) -> str | None:
-    m = re.search(r"Put the header line `round: (\d+)`", text)
+    m = re.search(r"form\.py report new[^\n]* --round (\d+)", text)
     return m.group(1) if m else None
 
 
@@ -1913,7 +1913,7 @@ def test_the_bundle_asks_for_the_round_attest_will_write(render, tmp_path):
     assert _round_note(_bundle(out, "--base", "main").stdout) == "3"
     # a plan review counts its `-plan` rounds apart
     plan = _bundle(out, "--base", "main", "--plan", "widget", "--plan-review").stdout
-    assert _round_note(plan) == "1" and "put the header line `phase: plan`" in plan
+    assert _round_note(plan) == "1" and "The writer puts `phase: plan`" in plan
 
 
 def test_no_round_header_when_the_work_cannot_be_determined(render, tmp_path):
@@ -2091,8 +2091,8 @@ def test_the_round_header_says_a_second_lens_writes_the_blocked_round(render, tm
     text = _bundle(out, "--base", "main").stdout
     assert _round_note(text) == "2"
     flat = " ".join(text.split("## Required output grammar", 1)[1].split())
-    assert ("A second lens of a round that already blocked writes that round in `round:`, "
-            "as it passes `attest.py --round <that round>`") in flat
+    assert ("A second lens of a round that already blocked uses that round in the "
+            "report writer and passes `attest.py --round <that round>`") in flat
 
 
 def test_a_measured_regression_scores_100_and_class_is_asked_of_blockers(render, tmp_path):
@@ -3139,3 +3139,21 @@ def test_bundle_block_rule_matches_the_rendered_scale_and_tags_residuals(render,
     assert rule in " ".join(body.split())
     assert "consult verification-independence.md" in body
     assert all(token in body for token in ("[production]", "[data]", "[security]", "risks.md", "DoD-deviation:"))
+
+
+def test_bundle_teaches_form_writer_with_literal_plan_phase_and_round(render, tmp_path):
+    """AC-13. A dirty plan supplies no advice about which criteria to omit."""
+    from test_form import sealed
+
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _seed_repo(out)
+    plan = next((out / ".process-work/plans").glob("*.md"))
+    plan.write_text(plan.read_text() + "\nBare AC-99.\n\n" + sealed())
+    text = _bundle(out, "--base", "main", "--plan", "widget", "--plan-review").stdout
+    grammar = text.split("## Required output grammar", 1)[1]
+    command = next(line for line in grammar.splitlines() if "form.py report new" in line)
+    assert "--work 2026-07-09-widget" in command and "--plan-review --round 1" in command
+    assert "AC-99" not in grammar
+    code = _bundle(out, "--base", "main", "--plan", "widget.md").stdout
+    assert "form.py evidence add" in code and "form.py report verdict" in code
+    assert "--work 2026-07-09-widget" in code and "--work widget.md" not in code

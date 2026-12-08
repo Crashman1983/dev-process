@@ -58,6 +58,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -378,46 +379,49 @@ def _fenced(body: str, info: str = "") -> str:
 
 
 def _grammar_section(plan_review: bool = False, review_round: int | None = None,
-                     lens: bool = False) -> str:
+                     lens: bool = False, *, work: str | None = None) -> str:
     # REVIEW fields/enums come from the gate that parses them (import above).
     # The FINDING line's owner is check_issues.py (github-issues module — not
     # importable here, it renders conditionally); its sev/action tokens are
     # duplicated below and pinned to that gate's enums by a template test.
     fields = " ".join(f"{k}=…" for k in sorted(_review_gate.REQUIRED))
-    # `--plan` bundles a plan, not a diff: the report says so in its header
-    # block, the one place `check_review.report_header` reads it from
-    plan_note = ("\n\nThis is a plan review: put the header line `phase: plan` in the "
-                 "report's header block (with `review:`/`work:`, before the first blank "
-                 "line), so rounds on a plan are counted apart from rounds on code."
+    plan_note = ("\n\nPass `--plan-review` to attest too. The writer puts `phase: plan` in "
+                 "the report so plan and code rounds count separately."
                  if plan_review else "")
-    # #293: findings are counted per round only when the report names its round
-    if review_round is None:
-        round_note = ""
-    elif lens:
-        round_note = (f"Put the header line `round: {review_round}` in the report's header block "
-                      "(with `review:`/`work:`, before the first blank line): the round this bundle "
-                      "reviews, as `attest.py` numbers its REVIEW line. This head already carries a "
-                      f"blocking review of round {review_round}: you are another lens of that round — "
-                      f"write `round: {review_round}` and pass `attest.py --round {review_round}`.\n\n")
-    else:
-        round_note = (f"Put the header line `round: {review_round}` in the report's header block "
-                      "(with `review:`/`work:`, before the first blank line): the round this bundle "
-                      "reviews, as `attest.py` numbers its REVIEW line — findings are counted per round "
-                      "by it (`process_kpis.py baseline`). A second lens of a round that already "
-                      "blocked writes that round in `round:`, as it passes `attest.py --round <that "
-                      "round>` — this number counts that block as a round of its own.\n\n")
+    round_note = ""
+    if review_round is not None:
+        round_note = (f"The writer records `round: {review_round}` in the report header block "
+                      "so findings count toward the round this bundle covers. ")
+        if lens:
+            round_note += (f"This head already carries a block of this round. For another lens "
+                           f"of that round, pass `attest.py --round {review_round}`.\n\n")
+        else:
+            round_note += ("A second lens of a round that already blocked uses that round in the "
+                           "report writer and passes `attest.py --round <that round>`.\n\n")
+    work_arg = shlex.quote(_shown(work)) if work else '"<exact plan slug>"'
+    phase_arg = " --plan-review" if plan_review else ""
+    round_arg = f" --round {review_round}" if review_round is not None else ""
     # #225: attest.py refuses a Tier 2+ code-review pass whose report misses this
     ac_note = ("" if plan_review else
                "One line per acceptance criterion the plan names — the test that goes red "
                "when that behaviour breaks, or `unproven`:\n\n"
-               "    AC-<id>: <path>::<test>\n    AC-<id>: unproven\n\n"
+               '    python scripts/process/form.py evidence add --report "<report>" --ac "<id>" '
+               '--test "<path>::<test>"\n\n'
+               "Use `--struck` to confirm a strike or `--unproven` to record missing proof.\n\n"
                "Ask of each named test: would it fail if the behaviour were deleted, or does it "
                "pass on a stub, a mocked-away call, state outside its temp dir? An `unproven` "
                "criterion is a `kind=test-gap` finding and refuses a pass.\n\n")
-    return f"""Record your verdict EXACTLY in this grammar — the gates parse it verbatim,
-free-form prose is invisible to them:
+    return f"""Attest writes a REVIEW record with these fields:
 
     REVIEW {fields}
+
+Create the report from this bundle's pinned range and use the plain work id.
+
+    python scripts/process/form.py report new --bundle "<this file>" --work {work_arg} --reviewer "<name>" --model "<model>"{phase_arg}{round_arg}
+
+Write findings and observations above `## Acceptance`. Record the verdict
+with `python scripts/process/form.py report verdict --report "<report>" pass`
+or use `block`. Pass the report to attest with `--with`.
 
 Bind your verdict to the reviewed range: do NOT type `base=… head=…`
 yourself — run `python scripts/process/attest.py --bundle <this file> …`,
@@ -1400,7 +1404,10 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
             "Write the AC lines and the usability block for this plan only.\n")
     review_round, lens = _review_round(root, round_work, plan_review,
                                        head=artifact.head if artifact else None)
-    add(_grammar_section(plan_review=plan_review, review_round=review_round, lens=lens) + "\n")
+    report_plan = prior_work or (_rel(root, plans[0]) if work is None and len(plans) == 1 else None)
+    report_work = _review_gate.plan_stem(report_plan) if report_plan else None
+    add(_grammar_section(plan_review=plan_review, review_round=review_round, lens=lens,
+                         work=report_work) + "\n")
     return "\n".join(out), plans
 
 

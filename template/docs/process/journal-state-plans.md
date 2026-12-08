@@ -82,9 +82,9 @@ the integration branch is history:
   <system> shall <response>`, with exactly one `shall` (a project writing in
   another language names its word, `shall_words`) and an id used once.
 - Another issue's criterion is cited qualified, `#<issue>/AC-<id>`; attest
-  then does not require it and names it. A bare `AC-<id>` is always this
-  plan's own criterion — prose cannot tell a citation from an own criterion
-  with its origin (#287).
+  then does not require it and names it. Legacy plans also bind bare
+  `AC-<id>` mentions (#287). A regular plan with a valid sealed form block
+  binds its declared criteria and treats other bare prose mentions as notes.
 - From the first push, each criterion names its planned test in the review
   report's own grammar: `AC-<id>: <path>::<test>` (the test may not exist
   yet). Strike a criterion with `AC-<id>: struck — <reason>` or
@@ -127,6 +127,34 @@ section — the ledger of choices the owner or the agent made while working,
 one line each, written *before the next step starts*, never at the end:
 
 ```
+### Writing acceptance criteria
+
+Start a regular plan's criteria before writing any AC ids into it.
+
+```sh
+python scripts/process/form.py ac add --plan "$plan" \
+  --text "When the user saves, the editor shall keep the cursor." \
+  --test "tests/test_editor.py::test_cursor_kept"
+```
+
+The writer creates a sealed block under `## Acceptance criteria` and assigns
+the next free id. Use `--id` to choose an id, `ac edit --id ID --text TEXT`
+to change the requirement, and `ac test --id ID --test PATH::TEST` to replace
+its planned proof. Use `ac strike --id ID --reason REASON` or
+`ac strike --id ID --move '#123'` to retire a criterion. Those commands
+also take `--plan`. When a merge changes the rows, use `ac seal --plan`
+to validate and reseal them. The seal covers the rows, including their line
+breaks. Write criteria in the block. A declaration outside it conflicts with
+the form, including a backticked id followed by a colon or a pipe row naming
+an AC. Keep such layouts in legacy form. A conflict or invalid seal restores
+legacy reading at attest and fails the bound plan gate. Spec Kit and existing
+legacy plans keep their current format. An archived regular plan keeps its
+reader when it moves to the archive.
+Use `form.py check --plan "$plan"` to diagnose the file.
+
+The writers lock per worktree and check the file again before replacement.
+Finish any separate editor changes before running a writer.
+
 ## Decisions
 - DECISION 2026-09-10 owner: variant B (single table), not A — because the
   export path stays one owner
@@ -238,6 +266,20 @@ pairs are committed: the D8 arm of `review-gate`, the digest and the tower
 read them from git trees by blob, never from a work tree. Format, publication to
 GitHub Issues, and the gate binding are in the `github-issues` module doc;
 without that module the reports are simply working memory.
+
+Create a new report with `python scripts/process/form.py report new --work
+W --reviewer NAME --model MODEL --bundle FILE`. Use the plain work id or
+an exact plan slug, the bundle's literal `--round` when supplied, and
+`--plan-review` for the plan phase. With an older bundle you can pass the
+full `--base` and `--head` SHAs explicitly. Put findings and observations
+before the final `## Acceptance` section. Add evidence with `form.py evidence
+add --report R --ac ID --test PATH::TEST`, or use `--struck` or
+`--unproven` in place of `--test`. Set the verdict with
+`form.py report verdict --report R pass` or `block`, then run attest with
+the report in `--with`. Use `form.py check --report R` to check form or
+attest's `--dry-run` to evaluate the review without writing the journal.
+Unmarked reports retain their existing formats. With the git-hooks module,
+`form-check` validates the staged bytes of new or changed plans and reports.
 
 `reviews/` versions only reports (`*.md`) and UI evidence (images). What a
 review run generates beside them — `*.log`, `*.jsonl`, `*.json`, `*.txt`,
