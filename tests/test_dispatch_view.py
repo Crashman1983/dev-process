@@ -1,0 +1,188 @@
+import json
+import subprocess
+import sys
+import time
+
+import pytest
+
+from test_dispatch import _commit_file, _git, _load_dispatch, _origin_pair
+
+
+@pytest.fixture
+def local(render_ro, tmp_path):
+    out = render_ro({"project_name": "view", "modules": {}})
+    root = _origin_pair(tmp_path)
+    return _load_dispatch(out), root, out
+
+
+def _session(d, root, *, branch="w", phase="plan", state="planned"):
+    now = int(time.time())
+    d._write_record(root, branch, {"branch": branch, "phase": phase, "issue": "42", "started": now,
+                                   "tier": 1})
+    return d._report.write_report(root, state, issue=42, note="", worker=branch, model="test")
+
+
+def _bytes(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def test_view_selects_actor_row_and_pending_guard(local):
+    d, root, _ = local
+    _session(d, root)
+    _session(d, root, branch="other", phase="execute", state="pushed")
+    items = {item["branch"]: item for item in d.controller_view(root)["items"]}
+    assert items["w"]["row"] == "plan.planned"
+    assert items["w"]["issue"] == 42
+    assert items["w"]["status"] == "hold"
+    assert items["w"]["next_guard"] == "worktree_clean"
+    assert items["w"]["row_action"] == "queue execute"
+    assert items["other"]["next_guard"] == "work_complete_on_origin"
+
+
+def test_view_has_no_effects(local, monkeypatch):
+    d, root, _ = local
+    original = d._git
+    calls = []
+    monkeypatch.setattr(d, "_git", lambda r, *args: calls.append(args) or original(r, *args))
+    before = _bytes(root)
+    assert d.controller_view(root)["items"] == []
+    assert _bytes(root) == before
+    _commit_file(root, "a.py", "on origin\n", "origin")
+    _git(root, "push", "-q", "origin", "w")
+    _git(root, "reset", "--hard", "HEAD^")
+    _commit_file(root, "a.py", "local only\n", "local")
+    _session(d, root, phase="execute", state="pushed")
+    before = _bytes(root)
+    assert d.controller_view(root)["items"][0]["row"] == "execute.pushed"
+    assert _bytes(root) == before
+    assert calls and set(calls) == {("rev-parse", "--git-common-dir")}
+
+
+@pytest.mark.parametrize("damage", ["report", "encoding", "epoch", "record", "pid", "scan"])
+def test_view_and_chain_hold_damaged_input(local, monkeypatch, damage):
+    d, root, _ = local
+    _session(d, root)
+    path = d._report.reports_path(root)
+    if damage in ("report", "encoding"):
+        with path.open("ab") as f:
+            f.write(b'{"truncated":' if damage == "report" else b'\xff\n')
+    elif damage == "epoch":
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"worker": "w", "state": "planned", "epoch": float("inf")}) + "\n")
+    elif damage == "record":
+        d._record_path(root, "w").write_text("{")
+    elif damage == "pid":
+        record_path = d._record_path(root, "w")
+        data = json.loads(record_path.read_bytes())
+        record_path.write_text(json.dumps({**data, "pid": ["broken"]}))
+    else:
+        directory = d._records_dir(root)
+        directory.rename(directory.with_name("old"))
+        directory.touch()
+    monkeypatch.setattr(d, "stop", lambda *_a, **kw: pytest.fail("stopped damaged session"))
+    monkeypatch.setattr(d, "queue_add", lambda *_a, **kw: pytest.fail("queued damaged session"))
+    damaged_record = damage in ("record", "pid")
+    if not damaged_record:
+        monkeypatch.setattr(d, "drain", lambda *_a: pytest.fail("drained damaged snapshot"))
+    assert d.controller_view(root)["errors"]
+    assert d._chain(root, dry_run=damaged_record) == (0 if damaged_record else 1)
+
+
+def test_writer_report_with_unicode_separator_preserves_transitions(local, monkeypatch):
+    d, root, _ = local
+    monkeypatch.setattr(d._report, "MAX_REPORT_LINES", 2)
+    _session(d, root)
+    d._report.write_report(root, "blocked", issue=43, note="one\u2028two", worker="other", model="test")
+    _session(d, root)
+    seen = []
+    monkeypatch.setattr(d, "stop", lambda *_a, **kw: 0)
+    monkeypatch.setattr(d, "queue_add", lambda *_a, **kw: seen.append(kw["phase"]))
+    monkeypatch.setattr(d, "drain", lambda *_a: 0)
+    reports = d._report.read_reports(root, strict=True)
+    assert [r["note"] for r in reports] == ["one\u2028two", ""]
+    assert d._chain(root) == 0
+    assert seen == ["execute"]
+
+
+@pytest.mark.parametrize("rc, output, removed", [(1, "", False), (0, " M a.py", False), (0, "", True)])
+def test_failed_git_status_holds(local, monkeypatch, capsys, rc, output, removed):
+    d, root, _ = local
+    _session(d, root, phase="execute", state="done")
+    path, rec = d._load_record(root, "w")
+    rec.update(worktree=str(root), quick=True)
+    path.write_text(json.dumps(rec))
+    original = d._git
+    monkeypatch.setattr(d, "_git", lambda r, *a: subprocess.CompletedProcess(a, rc, output, "failed")
+                        if "status" in a else original(r, *a))
+    seen = []
+    monkeypatch.setattr(d, "stop", lambda *_a, **kw: seen.append("stop") or 0)
+    monkeypatch.setattr(d, "drain", lambda *_a: 0)
+    assert d._chain(root) == 0
+    assert bool(seen) == removed
+    if rc:
+        assert "status" in capsys.readouterr().err
+
+
+def test_view_queue_unreadable_is_unknown(local, monkeypatch):
+    d, root, _ = local
+    p = d._queue_path(root)
+    p.write_text("[]")
+    read = type(p).read_text
+
+    def denied(self, *args, **kw):
+        if self == p:
+            raise PermissionError("denied")
+        return read(self, *args, **kw)
+
+    monkeypatch.setattr(type(p), "read_text", denied)
+    view = d.controller_view(root)
+    assert any("denied" in error for error in view["errors"])
+
+
+@pytest.mark.parametrize("remote", ["flag", "env"])
+def test_state_cli_and_tower_section(local, monkeypatch, capsys, remote):
+    d, root, out = local
+    _session(d, root)
+    monkeypatch.setenv("PROCESS_TOWER_REMOTE", "1" if remote == "env" else "0")
+    assert d.main(["--root", str(root), "state", "--json"]) == 0
+    expected = json.loads(capsys.readouterr().out)
+    before = _bytes(root)
+    trace = root.parent / "tower-git.trace"
+    monkeypatch.setenv("GIT_TRACE", str(trace))
+    got = subprocess.run([sys.executable, str(out / "scripts/process/tower.py"), str(root),
+                          "--json", "--section", "controller", *(["--remote"] if remote == "flag" else [])],
+                         check=True, capture_output=True, text=True)
+    assert json.loads(got.stdout)["controller"]["items"] == expected["items"]
+    assert _bytes(root) == before
+    git_calls = [line.partition("built-in: git ")[2] for line in trace.read_text().splitlines()]
+    assert git_calls and all(call.startswith("rev-parse ") for call in git_calls)
+
+
+def test_tower_full_build_keys_unchanged(local):
+    _, root, out = local
+    got = subprocess.run([sys.executable, str(out / "scripts/process/tower.py"), str(root),
+                          "--json"], check=True, capture_output=True, text=True)
+    keys = json.loads(got.stdout).keys()
+    assert {"findings", "sessions", "reports", "remote_fetched"} <= keys
+    assert "controller" not in keys
+
+
+@pytest.mark.parametrize("branch", ["Feat/a.b", "queue"])
+def test_view_uses_the_dispatch_record_slot(local, branch):
+    d, root, _ = local
+    _session(d, root, branch=branch)
+    # The legacy-named slot still belongs to the branch when a new queue exists.
+    d._queue_path(root).write_text("[]")
+    view = d.controller_view(root)
+    assert view["errors"] == []
+    assert view["items"][0]["branch"] == branch
+    assert view["items"][0]["row"] == "plan.planned"
+
+
+def test_view_without_git_common_dir_stays_unknown(local, tmp_path):
+    d, _, _ = local
+    root = tmp_path / "not-git"
+    root.mkdir()
+    view = d.controller_view(root)
+    assert view["errors"] and "common directory" in view["errors"][0]
+    assert not list(root.iterdir())

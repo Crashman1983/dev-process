@@ -1871,13 +1871,14 @@ def _umbrella_sections(root: Path) -> tuple[list[dict], list[dict]]:
     return groups, findings
 
 
-SECTIONS = (
+DEFAULT_SECTIONS = (
     "generated", "root", "host", "integration_ref",
     "worktrees", "elsewhere", "elsewhere_residue",
     "overlaps", "plans", "questions", "sessions", "reviews",
     "gates", "lanes", "balance", "reports", "historical_done_count",
     "holds", "wip", "remote_fetched", "findings", "umbrellas", "risks",
 )
+SECTIONS = (*DEFAULT_SECTIONS, "controller")
 _SECTION_DEPS: dict[str, tuple[str, ...]] = {
     "elsewhere": ("worktrees",),
     "elsewhere_residue": ("elsewhere",),
@@ -1895,7 +1896,7 @@ _SECTION_DEPS: dict[str, tuple[str, ...]] = {
 def _expand_sections(sections: list[str] | tuple[str, ...] | None) -> set[str]:
     """Transitive closure of sections needed to compute `sections` (or all when None)."""
     if not sections:
-        return set(SECTIONS)
+        return set(DEFAULT_SECTIONS)
     need: set[str] = set()
     stack = list(sections)
     while stack:
@@ -1963,6 +1964,12 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
           full_paths: bool = False, sections: list[str] | tuple[str, ...] | None = None,
           slow: bool = True) -> dict:
     need = _expand_sections(sections)
+    controller = None
+    if "controller" in need:
+        from dispatch import controller_view  # noqa: PLC0415
+        controller = controller_view(root)
+        if need == {"controller"}:
+            return {"controller": controller}
     fetch_ok = True
     if remote:
         fetch_ok = _git(root, "fetch", "--quiet", "origin") is not None and _report.fetch_reports(root)
@@ -2048,6 +2055,8 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
         _cap_in_flight(table["worktrees"], full_paths=full_paths)
     if "elsewhere" in table:
         _cap_in_flight(table["elsewhere"], full_paths=full_paths)
+    if controller is not None:
+        table["controller"] = controller
     if sections:
         return {k: table[k] for k in sections if k in table}
     return table
@@ -2544,6 +2553,9 @@ def main(argv: list[str]) -> int:
     if a.flow:
         panel = flow_panel(root, a.days or FLOW_DEFAULT_DAYS)
         print(json.dumps(panel) if a.json else render_flow(panel))
+        return 0
+    if set(a.section) == {"controller"}:
+        print(json.dumps(build(root, sections=a.section), indent=2, ensure_ascii=False))
         return 0
     stale_minutes = resolve_stale_minutes(root, a.stale_minutes)
     prompt_minutes = resolve_prompt_minutes(root, a.prompt_minutes)
