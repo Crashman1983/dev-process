@@ -1126,12 +1126,13 @@ _TEXT_TOOLS = ("grep", "rg", "ls", "head", "tail", "wc", "sed -n", "cat")
 _PHASE_SCRIPTS = {
     "brainstorm": ("report.py",),
     "plan": ("report.py", "gate_runner.py", "process_context.py", "make_review_bundle.py", "attest.py",
-             "check_ui.py", "news.py new"),
+             "check_ui.py", "news.py new", "form.py"),
     # `dispatch.py policy` only: the read-only cell lookup a delegating execute names, never `start`
     "execute": ("report.py", "gate_runner.py", "process_context.py", "make_review_bundle.py", "attest.py",
                 "red_evidence.py", "news.py new", "dispatch.py policy", "ui_evidence.py check"),
-    "review": ("report.py", "make_review_bundle.py", "attest.py"),
-    "plan_review": ("report.py", "make_review_bundle.py", "attest.py"),
+    # `form.py`: the review bundle tells the reviewer to write the report header, verdict and evidence with it
+    "review": ("report.py", "make_review_bundle.py", "attest.py", "form.py"),
+    "plan_review": ("report.py", "make_review_bundle.py", "attest.py", "form.py"),
 }
 _SCRIPT_FORMS = ("python3 scripts/process/{}", "python scripts/process/{}", "uv run scripts/process/{}")
 
