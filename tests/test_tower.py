@@ -1631,12 +1631,21 @@ def test_flow_remote_combination_is_rejected(flow_repo, flag):
     assert proc.returncode == 2 and "--flow" in proc.stderr
 
 
+def test_flow_is_local_even_with_remote_environment_default(flow_repo, monkeypatch):
+    """AC-22/26. The remote default applies to the ordinary tower only."""
+    (flow_repo / "scripts/process/process_kpis.py").unlink()
+    monkeypatch.setenv("PROCESS_TOWER_REMOTE", "1")
+    proc = _tower(flow_repo, "--flow", "--json")
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == {"v": 1, "days": 28, "why": "module_unavailable"}
+
+
 @pytest.mark.parametrize(("days", "status"), [("0", 2), ("1", 0), ("365", 0), ("366", 2), ("4.5", 2)])
 def test_flow_cli_day_range_is_shared_with_telemetry(flow_repo, days, status, monkeypatch):
     """AC-41."""
     from _helpers import run_py
 
-    monkeypatch.delenv("PROCESS_TOWER_REMOTE", raising=False)
+    monkeypatch.setenv("PROCESS_TOWER_REMOTE", "1")
     direct = run_py(flow_repo / "scripts/process/process_kpis.py", "flow-panel", "--json", "--days", days)
     tower = _tower(flow_repo, "--flow", "--json", "--days", days)
     assert direct.returncode == tower.returncode == status

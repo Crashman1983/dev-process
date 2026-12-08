@@ -1371,6 +1371,23 @@ def test_opted_in_flow_runs_on_its_own_clock_once(flow_ui, monkeypatch):
         srv.server_close()
 
 
+def test_auth_all_checks_bearer_before_scheduling_flow(flow_ui, monkeypatch):
+    """AC-24/40. Unauthenticated opt-in has no effect on flow work."""
+    root, ui = flow_ui
+    srv, _ = ui.create_server(root, token="flow-auth-token", auth_all=True)
+
+    def unexpected_flow():
+        pytest.fail("unauthenticated request scheduled flow work")
+
+    monkeypatch.setattr(srv, "flow_state", unexpected_flow)
+    try:
+        status, raw = _flow_http(srv, "/api/state?flow=1")
+        assert status == 401
+        assert "flow" not in json.loads(raw)
+    finally:
+        srv.server_close()
+
+
 def test_flow_quality_agrees_in_cli_json_cli_text_and_http(flow_ui):
     """AC-29."""
     from datetime import datetime, timezone

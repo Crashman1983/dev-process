@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -16,6 +17,13 @@ def recorder(render, tmp_path):
     root = render(tmp_path / "repo", {"project_name": "Recorder", "modules": {"telemetry": True}})
     init_repo(root)
     return root, root / "scripts/process/deploy_record.py", root / ".git/process-deploy/deploys.jsonl"
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="ruff not on PATH")
+def test_rendered_deploy_record_is_ruff_clean(recorder):
+    _, script, _ = recorder
+    result = subprocess.run(["ruff", "check", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_add_writes_one_full_sha_line(recorder):

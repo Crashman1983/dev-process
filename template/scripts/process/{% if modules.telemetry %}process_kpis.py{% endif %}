@@ -4810,7 +4810,7 @@ def report() -> int:
 # --- local flow panel --------------------------------------------------------
 
 _HANDOFFS = {"plan_wait": ("planned", "execute"), "review_wait": ("pushed", "review")}
-_REWORK_KEY = re.compile(r"^[ \t]*Regression-of\b", re.IGNORECASE | re.MULTILINE)
+_COST_RECORD = re.compile(r"^COST[ \t]+[A-Za-z_][A-Za-z_0-9]*[ \t]*=")
 _LOCAL_REVIEW_ID = re.compile(r"#?([0-9]+)(-plan)?")
 
 
@@ -4985,14 +4985,14 @@ def _coverage(known: int, unknown: int, missing: str = "evidence_missing") -> st
 
 def _panel_rework(table: dict, shipped: dict, last: datetime | None, endpoints: dict,
                   now: datetime, deploy_why: str | None) -> dict:
-    from process_git import REGRESSION_TRAILER
+    from process_git import REGRESSION_LINE, REGRESSION_TRAILER
 
     fixes = defaultdict(list)
     malformed = []
     local_evidence = set()
     for sha, when in shipped.items():
         message = table[sha]["message"]
-        keys = list(_REWORK_KEY.finditer(message))
+        keys = REGRESSION_LINE.findall(message)
         if not keys:
             continue
         trailers = list(REGRESSION_TRAILER.finditer(message))
@@ -5004,7 +5004,8 @@ def _panel_rework(table: dict, shipped: dict, last: datetime | None, endpoints: 
                 if re.fullmatch(r"#[0-9]+", token):
                     fixes[int(token[1:])].append(when)
                     local_evidence.add(when)
-    closed = opened = affected = 0
+    opened = 0
+    closed_windows = []
     invalid = False
     for issue, (anchor, _reason) in endpoints.items():
         if anchor is None:
@@ -5015,11 +5016,17 @@ def _panel_rework(table: dict, shipped: dict, last: datetime | None, endpoints: 
             continue
         if horizon > now:
             opened += 1
-        elif last is not None and horizon <= last and any(anchor < when <= horizon for when in local_evidence):
-            closed += 1
-            affected += any(anchor < when <= horizon for when in fixes[issue])
-    if invalid:
-        closed = affected = 0
+        elif last is not None and horizon <= last:
+            closed_windows.append((issue, anchor, horizon))
+    # Evidence is required for the observed population. Each fix still counts
+    # only against the work it names and within that work's follow-up window.
+    has_evidence = any(anchor < when <= horizon
+                       for _issue, anchor, horizon in closed_windows for when in local_evidence)
+    closed = affected = 0
+    if not invalid and has_evidence:
+        closed = len(closed_windows)
+        affected = sum(any(anchor < when <= horizon for when in fixes[issue])
+                       for issue, anchor, horizon in closed_windows)
     unknown = len(endpoints) - opened - closed
     why = ("evidence_invalid" if invalid else
            "no_deploy_configured" if deploy_why == "no_deploy_configured" and unknown else
@@ -5079,7 +5086,7 @@ def _panel_cost(root: Path, issues: set[int], journal: list[tuple[str, str]] | N
             for _, text in journal:
                 for _, line in check_review.fenced_lines(text)[0]:
                     line = line.strip()
-                    if re.match(r"^COST(?:\s|$)", line) and not check_review.COST_LINE.fullmatch(line):
+                    if _COST_RECORD.match(line) and not check_review.COST_LINE.fullmatch(line):
                         raise ValueError("malformed COST")
             sets = recorded_costs(root, texts=journal)
             for issue in issues & sets.keys():

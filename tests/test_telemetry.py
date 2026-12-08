@@ -4,6 +4,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 KENNI = ["Kenni", "KenniNext", "Seb", "Signal", "SvelteKit", "user_id=1", "surface:ios"]
 
 JOURNAL = ".process-work/journal"
@@ -3802,20 +3804,34 @@ def test_flow_panel_negative_duration_is_unknown(render, tmp_path):
     assert panel["rows"]["start_main"]["reasons"] == {"reversed_time": 1}
 
 
-def test_flow_panel_unavailable_guard_sources_are_unknown(render, tmp_path, monkeypatch):
+@pytest.mark.parametrize("bad_source", [None, b"\xff", b"\x00"])
+def test_flow_panel_unavailable_guard_sources_are_unknown(render, tmp_path, monkeypatch, bad_source):
     """AC-17."""
     out = _merges_repo(render, tmp_path)
     _flow_work(out, 1, 2)
     module = _flow_module(out)
-    import check_review
+    if bad_source is None:
+        import check_review
 
-    original = check_review.record_texts
-    monkeypatch.setattr(check_review, "record_texts",
-                        lambda root, kinds, **kw: None if kw.get("ref") else original(root, kinds, **kw))
-    panel = module.flow_panel(out, now=_dt(7))
+        original = check_review.record_texts
+        monkeypatch.setattr(check_review, "record_texts",
+                            lambda root, kinds, **kw: None if kw.get("ref") else original(root, kinds, **kw))
+    else:
+        plan = out / ".process-work/plans/one.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_bytes(_plan_text(1).encode() + bad_source)
+        journal = out / JOURNAL / "2026-03-03.md"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        journal.write_bytes(b"COST work=1 phase=execute wall_seconds=2 tokens=12\n" + bad_source)
+        _put(out, "docs: unreadable evidence", {}, _at(3))
+    now = _dt(7)
+    panel = module.flow_panel(out, now=now)
     for guard in ("owner", "cost"):
         assert panel["guards"][guard]["why"] == "source_unreadable"
         assert panel["guards"][guard]["unknown"] == 1
+    for counter in panel["shadow"].values():
+        assert counter == {"observed": 0, "blocked": 0, "unknown": 1, "na": 0,
+                           "why": "source_unreadable"}
 
 
 def _panel_review(work, tier, verdict="pass", *, base=None, head=None):
@@ -3876,6 +3892,54 @@ def test_production_rework_uses_closed_observed_followups(render, tmp_path):
     assert rework["closed"] == 0 and rework["unknown"] == 3 and rework["rate"] is None
 
 
+@pytest.mark.parametrize("trailer", ["Regression-of: #1", "Regression-of: foreign/repo#1"])
+def test_production_rework_uses_trailer_evidence_across_disjoint_closed_windows(render, tmp_path, trailer):
+    """AC-27/39. A clean window can share evidence from a different observed window."""
+    from datetime import timedelta
+
+    out = _merges_repo(render, tmp_path)
+    base = _g(out, "rev-parse", "HEAD")
+    first = _flow_work(out, 1, 2)
+    _put(out, f"fix: repair\n\n{trailer}", {}, _at(8))
+    fix = _g(out, "rev-parse", "HEAD")
+    second = _flow_work(out, 2, 31)
+    second_deploy = _dt(5) + timedelta(days=40)
+    last = second_deploy + timedelta(days=30)
+    now = last + timedelta(days=1)
+    _deploy_log(out, (base, _dt(1)), (first, _dt(5)), (fix, _dt(9)), (second, second_deploy), (second, last))
+    module = _flow_module(out)
+    actual = module.flow_panel(out, days=90, now=now)["guards"]["rework"]
+    if trailer == "Regression-of: #1":
+        assert actual == {"affected": 1, "closed": 2, "open": 0, "unknown": 0, "rate": 0.5, "why": None}
+    else:
+        assert actual == {"affected": 0, "closed": 0, "open": 0, "unknown": 2, "rate": None,
+                          "why": "evidence_missing"}
+    recent = module.flow_panel(out, days=50, now=now)["guards"]["rework"]
+    assert recent == {"affected": 0, "closed": 0, "open": 0, "unknown": 1, "rate": None,
+                      "why": "evidence_missing"}
+
+
+@pytest.mark.parametrize("line", ["Regression-of trailer is unmeasured.", "Regression-of: bad"])
+def test_production_rework_distinguishes_prose_from_malformed_trailers(render, tmp_path, line):
+    """AC-27/39. Only an actual malformed trailer invalidates the observed evidence."""
+    from datetime import timedelta
+
+    out = _merges_repo(render, tmp_path)
+    base = _g(out, "rev-parse", "HEAD")
+    anchor = _flow_work(out, 1, 2)
+    _put(out, f"fix: repair\n\nA wrapped line about the\n{line}\n\nRegression-of: #1", {}, _at(8))
+    fix = _g(out, "rev-parse", "HEAD")
+    last = _dt(5) + timedelta(days=30)
+    now = last + timedelta(days=1)
+    _deploy_log(out, (base, _dt(1)), (anchor, _dt(5)), (fix, _dt(9)), (fix, last))
+    actual = _flow_module(out).flow_panel(out, days=60, now=now)["guards"]["rework"]
+    if line == "Regression-of: bad":
+        assert actual == {"affected": 0, "closed": 0, "open": 0, "unknown": 1, "rate": None,
+                          "why": "evidence_invalid"}
+    else:
+        assert actual == {"affected": 1, "closed": 1, "open": 0, "unknown": 0, "rate": 1.0, "why": None}
+
+
 def test_flow_panel_cost_rejects_partials_and_uses_last_set(render, tmp_path):
     """AC-28."""
     out = _merges_repo(render, tmp_path)
@@ -3890,8 +3954,10 @@ COST work=1 phase=review wall_seconds=2 tokens=10
 COST broken example
 ```
 COST work=2 phase=execute wall_seconds=2 tokens=42 not-measured: partial
+
+COST records are written at finish.
 """}, _at(3))
-    _journal(out, "COST malformed", "2026-03-04.md")  # uncommitted
+    _journal(out, "COST work=2 phase=execute wall_seconds=2 tokens=bad", "2026-03-04.md")  # uncommitted
     module = _flow_module(out)
     cost = module.flow_panel(out, now=_dt(7))["guards"]["cost"]
     assert cost == {"known": 1, "partial": 1, "unknown": 1, "median_tokens": 30, "p90_tokens": 30,

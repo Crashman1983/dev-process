@@ -2506,7 +2506,7 @@ def main(argv: list[str]) -> int:
                         "PROCESS_PROMPT_MINUTES, else the policy's `prompt_minutes`, else 3)")
     p.add_argument("--min-severity", choices=("high", "medium", "low"), default="low",
                    help="drop findings below this severity")
-    p.add_argument("--remote", action="store_true", default=os.environ.get("PROCESS_TOWER_REMOTE") == "1",
+    p.add_argument("--remote", action="store_true",
                    help="fetch origin: branches and reports of other hosts join the table")
     p.add_argument("--all-reports", action="store_true",
                    help="include historical `done` reports older than 7 days")
@@ -2548,7 +2548,8 @@ def main(argv: list[str]) -> int:
     prompt_minutes = resolve_prompt_minutes(root, a.prompt_minutes)
     if a.wait:
         return wait(root, a.timeout, a.states, stale_minutes, prompt_minutes)
-    table = build(root, stale_minutes, remote=a.remote, prompt_minutes=prompt_minutes,
+    remote = a.remote or os.environ.get("PROCESS_TOWER_REMOTE") == "1"
+    table = build(root, stale_minutes, remote=remote, prompt_minutes=prompt_minutes,
                   all_reports=a.all_reports, full_paths=a.full_paths,
                   sections=a.section or None)
     keep = {"high": ("high",), "medium": ("high", "medium"), "low": ("high", "medium", "low")}[a.min_severity]
