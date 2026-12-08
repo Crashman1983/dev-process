@@ -1217,8 +1217,11 @@ def test_risk_field_follows_the_slow_refresh(render, tmp_path, monkeypatch):
             raise OSError("slow scan failed")
 
         monkeypatch.setattr(mod._tower, "slow_sections", slow_failure)
+        # poll through the state request: the slow refresh starts on a build, and a build is
+        # what a request triggers — waiting on srv._slow alone can sit idle under CI load
         assert _wait(
-            lambda: any(f.get("what") == "slow sections" for f in srv._slow["findings"]),
+            lambda: state() is not None
+            and any(f.get("what") == "slow sections" for f in (srv._slow or {}).get("findings", [])),
             timeout=30.0,
         )
         assert _wait(lambda: state().get("risks") == unknown, timeout=30.0)
