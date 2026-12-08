@@ -44,11 +44,13 @@ import argparse
 import datetime as _dt
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -2188,6 +2190,305 @@ def _states(value: str) -> tuple[str, ...]:
     return picked
 
 
+# The local panel is outside the routine tower build.
+FLOW_DEFAULT_DAYS = 28
+FLOW_TIMEOUT = 120
+_FLOW_MAX_BYTES = 16 * 1024
+_FLOW_MAX_NUMBER = 2**53 - 1
+_FLOW_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z")
+_FLOW_PANEL_REASONS = (
+    "history_unavailable", "shallow_history", "module_unavailable", "execution_unavailable",
+    "timeout", "child_failed", "invalid_payload",
+)
+_FLOW_DEPLOY_REASONS = (
+    "no_deploy_record", "deploy_unreadable", "deploy_invalid", "off_history", "range_unreadable",
+    "no_deploy_configured",
+)
+_FLOW_GUARD_REASONS = (
+    "empty_subset", "source_unreadable", "evidence_missing", "evidence_invalid", "partial_coverage",
+    "followup_open", "no_deploy_configured",
+)
+FLOW_REASONS = {
+    "history_unavailable": "Integration history unavailable",
+    "shallow_history": "Integration history is shallow",
+    "module_unavailable": "Telemetry module unavailable",
+    "execution_unavailable": "Local telemetry execution unavailable",
+    "timeout": "Telemetry calculation timed out",
+    "child_failed": "Telemetry calculation failed",
+    "invalid_payload": "Invalid telemetry payload",
+    "no_deploy_record": "No successful deploy recorded",
+    "deploy_unreadable": "Local deploy log unreadable",
+    "deploy_invalid": "Local deploy log invalid",
+    "off_history": "Deploy outside the pinned integration history",
+    "range_unreadable": "Deploy ancestry unreadable",
+    "no_deploy_configured": "No production deploy configured",
+    "in_baseline": "Already present at the first recorded deploy",
+    "no_matching_deploy": "No matching production deploy",
+    "missing_start": "Work start unavailable",
+    "reversed_time": "Timestamps out of order",
+    "stage_evidence_missing": "Unique local handoff evidence unavailable",
+    "git_time_estimate": "Git author or merge commit time estimate",
+    "stage_gap_estimate": "Local report to dispatch start estimate",
+    "empty_subset": "No samples in this subset",
+    "source_unreadable": "Source unreadable",
+    "evidence_missing": "Evidence missing or ambiguous",
+    "evidence_invalid": "Evidence invalid",
+    "partial_coverage": "Partial coverage",
+    "followup_open": "Follow-up still open",
+}
+FLOW_ROWS = {
+    "start_main": "Start → main",
+    "start_prod": "Start → production",
+    "main_prod": "Main → production",
+    "plan_wait": "Plan handoff",
+    "review_wait": "Review handoff",
+}
+FLOW_GUARDS = {
+    "rework": "Recorded production rework",
+    "revert": "Revert proxy",
+    "owner": "Owner decisions",
+    "cost": "Recorded output tokens",
+    "sc_b": "SC-b · Tier 2 plan reviews",
+    "sc_c": "SC-c · Code reviews of shipped heads",
+}
+FLOW_PROVENANCE = (
+    "Work start uses the earliest bounded Git author time. Main uses merge commit time. The estimate "
+    "from main to production can include pre-push suite time and publication delay. "
+    "Production uses the first attributable recorded deploy. "
+    "Handoffs use local report and dispatch timestamps."
+)
+_FLOW_COHORT_FIELDS = (
+    "identified", "eligible", "multi_or_side", "closure_unknown", "other", "unclaimed_events", "mixed_events",
+)
+
+
+def flow_days(value: str) -> int:
+    days = int(value)
+    if not 1 <= days <= 365:
+        raise argparse.ArgumentTypeError("days must be in 1–365")
+    return days
+
+
+def _flow_require(condition: bool) -> None:
+    if not condition:
+        raise ValueError("invalid flow panel shape or values")
+
+
+def _flow_shape(data: object, *fields: str) -> None:
+    _flow_require(isinstance(data, dict) and data.keys() == set(fields))
+
+
+def _flow_number(value: object, *, count: bool = False) -> bool:
+    return type(value) in ((int,) if count else (int, float)) and 0 <= value <= _FLOW_MAX_NUMBER
+
+
+def _flow_counts(data: dict, *keys: str) -> list[int]:
+    counts = [data[k] for k in keys]
+    _flow_require(all(_flow_number(n, count=True) for n in counts))
+    return counts
+
+
+def _flow_stats(first, second, n: int) -> None:
+    if n:
+        _flow_require(_flow_number(first) and _flow_number(second) and first <= second)
+    else:
+        _flow_require(first is None and second is None)
+
+
+def _flow_rate(value, numerator: int, denominator: int) -> None:
+    if denominator:
+        expected = numerator / denominator
+        _flow_require(_flow_number(value) and abs(value - expected) <= math.ulp(expected))
+    else:
+        _flow_require(value is None)
+
+
+def _flow_guard_reason(data: dict, known: int) -> None:
+    _flow_require(data["why"] in _FLOW_GUARD_REASONS or (known > 0 and data["why"] is None))
+
+
+def _validate_flow_rows(rows: dict, eligible: int, deploy: dict) -> None:
+    _flow_shape(rows, *FLOW_ROWS)
+    for name, row in rows.items():
+        _flow_shape(row, "median_h", "p90_h", "measured", "estimated", "unknown", "na", "reasons")
+        measured, estimated, unknown, na = _flow_counts(row, "measured", "estimated", "unknown", "na")
+        _flow_require(measured == 0 and estimated + unknown + na == eligible)
+        _flow_stats(row["median_h"], row["p90_h"], estimated)
+        if name in ("plan_wait", "review_wait"):
+            valued_reason, unknown_reasons = "stage_gap_estimate", {"stage_evidence_missing"}
+        else:
+            valued_reason, unknown_reasons = "git_time_estimate", {"reversed_time"}
+            if name in ("start_main", "start_prod"):
+                unknown_reasons.add("missing_start")
+            if name in ("start_prod", "main_prod"):
+                unknown_reasons.add("in_baseline")
+                unknown_reasons.add(deploy["why"] or "no_matching_deploy")
+        reasons = row["reasons"]
+        _flow_require(isinstance(reasons, dict))
+        allowed = {valued_reason, "no_deploy_configured", *unknown_reasons}
+        _flow_require(all(k in allowed and _flow_number(v, count=True) and v > 0 for k, v in reasons.items()))
+        _flow_require(sum(reasons.values()) == estimated + unknown + na
+                      and reasons.get(valued_reason, 0) == estimated
+                      and reasons.get("no_deploy_configured", 0) == na)
+        inapplicable = name in ("start_prod", "main_prod") and deploy["why"] == "no_deploy_configured"
+        _flow_require(na == (eligible if inapplicable else 0))
+    _flow_require(rows["main_prod"]["estimated"] == deploy["matched"]
+                  and rows["start_prod"]["estimated"] <= deploy["matched"])
+
+
+def _validate_flow_guards(guards: dict, shadow: dict, eligible: int, identified: int, matched: int) -> None:
+    _flow_shape(guards, "rework", "revert", "owner", "cost")
+    rework = guards["rework"]
+    _flow_shape(rework, "affected", "closed", "open", "unknown", "rate", "why")
+    affected, closed, opened, unknown = _flow_counts(rework, "affected", "closed", "open", "unknown")
+    _flow_require(affected <= closed and closed + opened <= matched and closed + opened + unknown == eligible)
+    _flow_rate(rework["rate"], affected, closed)
+    _flow_guard_reason(rework, closed)
+
+    revert = guards["revert"]
+    _flow_shape(revert, "commits", "works", "per_work", "why")
+    commits, works = _flow_counts(revert, "commits", "works")
+    _flow_require(works == identified)
+    _flow_rate(revert["per_work"], commits, works)
+    _flow_guard_reason(revert, works)
+
+    owner = guards["owner"]
+    _flow_shape(owner, "total", "known", "unknown", "median", "why")
+    known, unknown = _flow_counts(owner, "known", "unknown")
+    _flow_require(known + unknown == eligible)
+    if known:
+        _flow_counts(owner, "total")
+        _flow_require(_flow_number(owner["median"]) and owner["median"] <= owner["total"])
+    else:
+        _flow_require(owner["total"] is None and owner["median"] is None)
+    _flow_guard_reason(owner, known)
+
+    cost = guards["cost"]
+    _flow_shape(cost, "known", "partial", "unknown", "median_tokens", "p90_tokens", "why")
+    known, partial, unknown = _flow_counts(cost, "known", "partial", "unknown")
+    _flow_require(known + partial + unknown == eligible)
+    _flow_stats(cost["median_tokens"], cost["p90_tokens"], known)
+    _flow_guard_reason(cost, known)
+
+    _flow_shape(shadow, "sc_b", "sc_c")
+    for key, item in shadow.items():
+        _flow_shape(item, "observed", "blocked", "unknown", "na", "why")
+        observed, blocked, unknown, na = _flow_counts(item, "observed", "blocked", "unknown", "na")
+        _flow_require(blocked <= observed and observed + unknown + na == eligible)
+        _flow_require(key == "sc_b" or na == 0)
+        _flow_guard_reason(item, observed)
+
+
+def _validate_flow(raw: bytes, days: int) -> dict:
+    def unique_keys(pairs):
+        data = dict(pairs)
+        _flow_require(len(data) == len(pairs))
+        return data
+
+    _flow_require(len(raw) <= _FLOW_MAX_BYTES)
+    panel = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_keys)
+    _flow_require(isinstance(panel, dict) and type(panel.get("v")) is int and panel["v"] == 1
+                  and type(panel.get("days")) is int and panel["days"] == days and 1 <= days <= 365)
+    if "why" in panel:
+        _flow_shape(panel, "v", "days", "why")
+        _flow_require(panel["why"] in _FLOW_PANEL_REASONS)
+        return panel
+    _flow_shape(panel, "v", "days", "now", "integration", "cohort", "deploy", "rows", "guards", "shadow")
+    _flow_require(isinstance(panel["now"], str) and bool(_FLOW_TIMESTAMP.fullmatch(panel["now"])))
+    datetime.fromisoformat(panel["now"])
+    _flow_require(isinstance(panel["integration"], str) and bool(_review.GIT_SHA.fullmatch(panel["integration"])))
+
+    cohort = panel["cohort"]
+    _flow_shape(cohort, *_FLOW_COHORT_FIELDS)
+    identified, eligible, multi, closure, other, _, _ = _flow_counts(cohort, *_FLOW_COHORT_FIELDS)
+    _flow_require(eligible + multi + closure + other == identified)
+    deploy = panel["deploy"]
+    _flow_shape(deploy, "ok", "failed", "matched", "why")
+    matched, = _flow_counts(deploy, "matched")
+    _flow_require(matched <= eligible)
+    why = deploy["why"]
+    _flow_require(why is None or why in _FLOW_DEPLOY_REASONS)
+    if why in ("deploy_unreadable", "deploy_invalid", "no_deploy_configured"):
+        _flow_require(deploy["ok"] is None and deploy["failed"] is None and matched == 0)
+    else:
+        ok, _ = _flow_counts(deploy, "ok", "failed")
+        _flow_require((ok == 0) == (why == "no_deploy_record"))
+        if matched:
+            _flow_require(ok >= (2 if why is None else 3))
+    _validate_flow_rows(panel["rows"], eligible, deploy)
+    _validate_flow_guards(panel["guards"], panel["shadow"], eligible, identified, matched)
+    return panel
+
+
+def _flow_diagnostics(stderr: bytes | None) -> None:
+    if stderr:
+        print(stderr[:4096].decode("utf-8", "backslashreplace").rstrip(), file=sys.stderr)
+
+
+def flow_panel(root: Path, days: int = FLOW_DEFAULT_DAYS) -> dict:
+    """Run and validate the on-demand read-only panel for both tower entry points."""
+    failure = {"v": 1, "days": days}
+    script = root / "scripts/process/process_kpis.py"
+    try:
+        if not script.is_file():
+            return {**failure, "why": "module_unavailable"}
+        if os.name != "posix" or not hasattr(os, "killpg"):
+            return {**failure, "why": "execution_unavailable"}
+        argv = [sys.executable, str(script), "flow-panel", "--json", "--days", str(days)]
+        # Spool stdout before the size check. The diagnostic pipe keeps the
+        # supervisor waiting if a descendant outlives the interpreter.
+        with tempfile.TemporaryFile() as out:
+            result = process_git.run_isolated(argv, cwd=root, timeout=FLOW_TIMEOUT, stdout=out,
+                                              stderr=subprocess.PIPE)
+            _flow_diagnostics(result.stderr)
+            if result.returncode:
+                return {**failure, "why": "child_failed"}
+            out.seek(0)
+            raw = out.read(_FLOW_MAX_BYTES + 1)
+    except subprocess.TimeoutExpired as exc:
+        _flow_diagnostics(exc.stderr)
+        return {**failure, "why": "timeout"}
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"tower flow: {exc}", file=sys.stderr)
+        return {**failure, "why": "execution_unavailable"}
+    try:
+        return _validate_flow(raw, days)
+    except (ValueError, RecursionError):
+        return {**failure, "why": "invalid_payload"}
+
+
+def render_flow(panel: dict) -> str:
+    lines = [f"Flow · {panel['days']} days"]
+    if "why" in panel:
+        return "\n".join([*lines, FLOW_REASONS[panel["why"]]])
+    lines.extend([f"Snapshot {panel['now']} · integration {panel['integration']}", FLOW_PROVENANCE])
+
+    def value(number, unit=""):
+        if number is None:
+            return "—"
+        return f"{number}{unit}" if type(number) is int else f"{number:.8g}{unit}"
+
+    def metrics(record):
+        return " · ".join(f"{key.replace('_', ' ')} {value(number)}" for key, number in record.items()
+                          if key != "why")
+
+    def reason(record):
+        return f" · {FLOW_REASONS[record['why']]}" if record["why"] else ""
+
+    lines.extend(["Cohort — " + metrics(panel["cohort"]), "Deploy — " + metrics(panel["deploy"]) + reason(panel["deploy"])])
+    for key, row in panel["rows"].items():
+        n = row["estimated"] + row["measured"]
+        low = f" · confidence: low (n={n}<5)" if 0 < n < 5 else ""
+        empty = " · No eligible works" if not panel["cohort"]["eligible"] else ""
+        coverage = f"measured {row['measured']} · estimated {row['estimated']} · unknown {row['unknown']} · inapplicable {row['na']}"
+        details = "; ".join(f"{FLOW_REASONS[code]} ({count})" for code, count in row["reasons"].items())
+        lines.append(f"{FLOW_ROWS[key]} — median {value(row['median_h'], ' h')} · p90 {value(row['p90_h'], ' h')}"
+                     f" · {coverage}{low}{empty}" + (f" · {details}" if details else ""))
+    for key, record in {**panel["guards"], **panel["shadow"]}.items():
+        lines.append(f"{FLOW_GUARDS[key]} — {metrics(record)}{reason(record)}")
+    return "\n".join(lines)
+
+
 def main(argv: list[str]) -> int:
     # a path that is not UTF-8 reaches the output as its own bytes
     # (surrogateescape): escaped, never a crash (refutation)
@@ -2195,6 +2496,8 @@ def main(argv: list[str]) -> int:
         sys.stdout.reconfigure(errors="backslashreplace")
     p = argparse.ArgumentParser(prog="tower.py", description=__doc__.split("\n\n")[0])
     p.add_argument("--json", action="store_true")
+    p.add_argument("--flow", action="store_true", help="compute the local work-to-production panel")
+    p.add_argument("--days", type=flow_days, help="--flow: cohort window in days (default 28)")
     p.add_argument("--stale-minutes", type=int, default=None,
                    help="quiet budget for a worker (default: PROCESS_STALE_MINUTES, else the policy's "
                         "`stale_minutes`, else 60)")
@@ -2221,6 +2524,10 @@ def main(argv: list[str]) -> int:
                         "silent live sessions, `prompt` tmux sessions at a permission prompt")
     p.add_argument("root", nargs="?", default=".")
     a = p.parse_args(argv)
+    if a.flow and (a.section or a.wait or a.remote):
+        p.error("--flow cannot be combined with --section, --wait or --remote")
+    if a.days is not None and not a.flow:
+        p.error("--days needs --flow")
     if a.section and not a.json:
         p.error("--section needs --json")
     if a.wait and (a.json or a.section):
@@ -2233,6 +2540,10 @@ def main(argv: list[str]) -> int:
     top = _git(root, "rev-parse", "--show-toplevel")
     if top:
         root = Path(top.strip())
+    if a.flow:
+        panel = flow_panel(root, a.days or FLOW_DEFAULT_DAYS)
+        print(json.dumps(panel) if a.json else render_flow(panel))
+        return 0
     stale_minutes = resolve_stale_minutes(root, a.stale_minutes)
     prompt_minutes = resolve_prompt_minutes(root, a.prompt_minutes)
     if a.wait:

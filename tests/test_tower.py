@@ -1548,3 +1548,100 @@ def test_unreadable_register_is_unknown_not_zero(render, tmp_path, monkeypatch):
     assert "risks unknown" in tower.render(tower.build(out))
     slow = tower.slow_sections(out, table)
     assert "findings" in slow and "lanes" in slow and slow["risks"] == table["risks"]
+
+
+@pytest.fixture
+def flow_repo(render, tmp_path):
+    out = render(tmp_path / "repo", {"project_name": "Flow", "modules": {"telemetry": True}})
+    _repo(out)
+    return out
+
+
+def test_flow_panel_without_telemetry_says_so(flow_repo):
+    """AC-20."""
+    (flow_repo / "scripts/process/process_kpis.py").unlink()
+    proc = _tower(flow_repo, "--flow", "--json")
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == {"v": 1, "days": 28, "why": "module_unavailable"}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="process-state check uses Linux procfs")
+def test_flow_timeout_stops_descendant_and_returns_fixed_reason(flow_repo, monkeypatch):
+    """AC-21."""
+    import time
+
+    from _helpers import load_script
+
+    module = load_script(flow_repo / "scripts/process/tower.py")
+    marker = flow_repo / "ready"
+    script = flow_repo / "scripts/process/process_kpis.py"
+    descendant = (
+        "import os,time; from pathlib import Path; "
+        f"ready = Path({str(marker)!r}); pending = ready.with_suffix('.tmp'); "
+        "pending.write_text(str(os.getpid())); pending.replace(ready); time.sleep(120)"
+    )
+    script.write_text(
+        f"import subprocess,sys\nsubprocess.Popen([sys.executable, '-c', {descendant!r}])\n"
+    )
+    real_popen = subprocess.Popen
+
+    class AfterDescendantStarts(real_popen):
+        def communicate(self, input=None, timeout=None):
+            if timeout == 120:
+                deadline = time.monotonic() + 15
+                while not marker.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert marker.exists()
+                # Expire the real deadline while the ready descendant holds stderr.
+                timeout = 0
+            return super().communicate(input=input, timeout=timeout)
+
+    monkeypatch.setattr(module.process_git.subprocess, "Popen", AfterDescendantStarts)
+    assert module.flow_panel(flow_repo) == {"v": 1, "days": 28, "why": "timeout"}
+    pid = int(marker.read_text())
+    status = Path(f"/proc/{pid}/stat")
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            if status.read_text().split(") ", 1)[1][0] == "Z":
+                return
+        except FileNotFoundError:
+            return  # already reaped
+        time.sleep(0.01)
+    pytest.fail("the descendant survived process-group teardown")
+
+
+def test_flow_is_absent_from_default_and_remote_builds(flow_repo):
+    """AC-22."""
+    marker = flow_repo / "ran-flow"
+    (flow_repo / "scripts/process/process_kpis.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).touch()\n"
+    )
+    for flags in ([], ["--remote"]):
+        proc = _tower(flow_repo, "--json", *flags)
+        assert proc.returncode == 0
+        assert "flow" not in json.loads(proc.stdout)
+        assert not marker.exists()
+
+
+@pytest.mark.parametrize("flag", ["--remote", "--wait", "--section=worktrees"])
+def test_flow_remote_combination_is_rejected(flow_repo, flag):
+    """AC-26."""
+    proc = _tower(flow_repo, "--flow", flag)
+    assert proc.returncode == 2 and "--flow" in proc.stderr
+
+
+@pytest.mark.parametrize(("days", "status"), [("0", 2), ("1", 0), ("365", 0), ("366", 2), ("4.5", 2)])
+def test_flow_cli_day_range_is_shared_with_telemetry(flow_repo, days, status, monkeypatch):
+    """AC-41."""
+    from _helpers import run_py
+
+    monkeypatch.delenv("PROCESS_TOWER_REMOTE", raising=False)
+    direct = run_py(flow_repo / "scripts/process/process_kpis.py", "flow-panel", "--json", "--days", days)
+    tower = _tower(flow_repo, "--flow", "--json", "--days", days)
+    assert direct.returncode == tower.returncode == status
+    if status == 0:
+        actual = json.loads(tower.stdout)
+        expected = json.loads(direct.stdout)
+        assert actual.pop("now") and expected.pop("now")
+        assert actual == expected and actual["days"] == int(days)

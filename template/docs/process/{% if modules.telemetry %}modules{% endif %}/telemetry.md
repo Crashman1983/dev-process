@@ -224,3 +224,22 @@ process; it does not define acceptance criteria (`feature-registry`), issues
 (`github-issues`), or review depth (`risk-tiers.md`). Thresholds are
 documented constants in the rendered scripts — this module owns them, adjust
 them there with a journal note.
+
+## Local production records
+
+`uv run scripts/process/process_kpis.py flow-panel --json --days 28` reads one
+pinned integration tree and one local deploy snapshot. See [Work to production](../tower.md#work-to-production)
+for the cohort, estimates and coverage.
+
+After a successful production deployment, invoke
+`uv run scripts/process/deploy_record.py add --commit "<deployed sha>"`
+from a worktree of the same clone that runs the panel. Use `--result failed`
+to record an unsuccessful attempt. Worktrees share the regular
+`deploys.jsonl` file in the process-deploy directory under Git's common directory.
+The POSIX writer serializes updates. The first success marks the baseline and
+later successes date new ancestry.
+
+`uv run scripts/process/deploy_record.py last` prints the latest successful
+record. Exit 0 means success exists, 1 means there is no success, and 2 means
+the log could not be validated or read. Surface recording errors as warnings
+independent of the deployment result.

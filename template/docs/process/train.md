@@ -427,6 +427,11 @@ in this mode.
 Configure a project-owned frontend-only deploy command, for example
 `make deploy-frontend`. The project calls it after a successful integration
 push to deploy and verify the frontend artifact for that published SHA.
+For the optional Tower production panel, record the published SHA after the
+project confirms a successful production deployment. See
+[Work to production](tower.md#work-to-production).
+The panel estimates time on main from the merge commit and uses the deploy
+record for observed production time.
 
 Start the release benchmark timer when the owner accepts the kept head of a
 representative change, such as a font-weight edit. Attest the review and run
