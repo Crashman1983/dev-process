@@ -8,11 +8,16 @@ already know.
 
 ## What it ships
 
-A rendered `.pre-commit-config.yaml` with three hooks:
+A rendered `.pre-commit-config.yaml` with four hooks:
 
 - **`no-commit-to-branch`** (pre-commit stage, upstream standard hook):
   blocks direct commits to `main`/`master` — branch discipline
   (`commits.md`).
+- **`form-check`** (pre-commit stage, local hook) checks the active index
+  for new and changed Markdown plans and review reports, including rename
+  destinations. It checks opted-in criteria blocks, report headers and
+  evidence rows. Unmarked artifacts keep their legacy formats. The bound
+  push rules and review evidence are evaluated by their usual gates.
 - **`merge-route`** (pre-push stage, local hook): checks that the merge
   guard saw this push (below). A push to main needs its route (the train or
   `finish.py --apply`) or a logged owner override, and never comes from a
@@ -40,8 +45,10 @@ python3 scripts/process/install_hooks.py
 ```
 
 `pre-commit` manages `.git/hooks` itself and reads ONE config file. A project
-that already had a `.pre-commit-config.yaml` keeps it and adds the three process
-hooks to it (BOOTSTRAP, brownfield notes). Re-run both commands after a
+that already had a `.pre-commit-config.yaml` keeps it and adds the process
+hooks to it (BOOTSTRAP, brownfield notes). Carry over the `form-check` entry,
+install the pre-commit stage and verify with `pre-commit run form-check` on
+the intended staged files. Re-run both commands after a
 `copier update`; they are idempotent. A pre-commit pre-push hook without the
 guard is a hard finding of the hook doctor, and the `merge-route` hook
 refuses a push to main the guard did not see.

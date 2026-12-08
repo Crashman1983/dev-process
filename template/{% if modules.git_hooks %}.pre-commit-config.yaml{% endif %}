@@ -19,6 +19,13 @@ repos:
         stages: [pre-commit]
   - repo: local
     hooks:
+      - id: form-check
+        name: dev-process staged plan and report form
+        entry: python scripts/process/form.py check --staged
+        language: python
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
       # a push to main needs its route (PROCESS_MERGE_ROUTE, set by the train
       # and finish.py) or a logged owner override; plan and review sessions
       # never push to main (docs/process/train.md, merge route). The guard

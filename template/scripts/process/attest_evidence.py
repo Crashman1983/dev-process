@@ -54,6 +54,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field, replace
+from itertools import groupby
 from typing import NamedTuple
 from pathlib import Path
 
@@ -64,6 +65,7 @@ from check_review import (  # noqa: E402  (sibling import; the guard above keeps
     OWNER_DECISION,
     PLACEHOLDER,
     PLAN_KINDS,
+    PLANS_ARCHIVE,
     RECORD_KINDS,
     REFUTE_LINE,
     REPLAN_LINE,
@@ -100,6 +102,7 @@ from check_review import (  # noqa: E402  (sibling import; the guard above keeps
     root_cause_parts,
     work_key,
 )
+from markdown_read import _comment_spans, ambiguity_problem, visible, visible_lines  # noqa: E402
 import required_records  # noqa: E402
 from process_git import git_environment  # noqa: E402
 
@@ -1005,7 +1008,8 @@ def _homes(kinds: tuple[str, ...], jrel: str) -> list[str]:
     return homes
 
 
-def _records_at(root: Path, ref: str, kinds: tuple[str, ...], jrel: str, *, ignore_design: bool = False
+def _records_at(root: Path, ref: str, kinds: tuple[str, ...], jrel: str, *, ignore_design: bool = False,
+                decode_errors: str = "replace"
                 ) -> list[tuple[str, str]] | None:
     """(path, text) of every record of `kinds` in the tree `ref` — the journal's shards
     include the `.md` files under `jrel`, the attested `--journal-dir` — or None when the
@@ -1064,7 +1068,7 @@ def _records_at(root: Path, ref: str, kinds: tuple[str, ...], jrel: str, *, igno
                               env=git_environment(), check=False)
         if blob.returncode:
             return None
-        out.append((rel, blob.stdout.decode("utf-8", errors="replace")))
+        out.append((rel, blob.stdout.decode("utf-8", errors=decode_errors)))
     return out
 
 
@@ -1264,7 +1268,7 @@ def _class_tests_open(root: Path, head: str, rounds: list[int], texts: list[str]
 
 
 def _plan(root: Path, ids: set, head: str, snapshot: Snapshot | None = None, *, work: str | None = None,
-          ignore_design: bool = False
+          ignore_design: bool = False, strict_identity: bool = False
           ) -> tuple[str, str, str, str]:
     """(state, path, text at head, records appended since) of the work's plan —
     active or Spec Kit, else archived (a late lens attests after the plan's own archive
@@ -1274,14 +1278,20 @@ def _plan(root: Path, ids: set, head: str, snapshot: Snapshot | None = None, *, 
     plan's last line (E1, the gate's `records_only`); the worktree and the index are read
     for that refusal apart (`_plan_differs`), never for what counts. Without a snapshot
     (`dispatch`'s preview) nothing rides."""
-    records = _records_at(root, head, PLAN_KINDS + ("plan-archive",), "", ignore_design=ignore_design)
+    records = _records_at(root, head, PLAN_KINDS + ("plan-archive",), "", ignore_design=ignore_design,
+                          decode_errors="surrogateescape" if strict_identity else "replace")
     if records is None:
         return "unreadable", "", "", ""
     found = [(rel, text) for rel, text in records
              if ids & {work_key(i) for i in _plan_work_ids(plan_stem(rel), _unfenced(text),
                                                             include_dedated=True)}]
     exact = [f for f in found if work in (plan_stem(f[0]), DATE_PREFIX.sub("", plan_stem(f[0])))]
-    if work is not None and not isinstance(work_key(work), tuple) and len(exact) == 1:
+    if strict_identity:
+        # A pinned lookup has no checkout context. An issue has to be unique
+        # across all plan kinds, including archived siblings.
+        if work is not None and not isinstance(work_key(work), tuple):
+            found = exact
+    elif work is not None and not isinstance(work_key(work), tuple) and len(exact) == 1:
         found = exact
     else:
         active = [f for f in found if record_kind(f[0]) != "plan-archive"]
@@ -1293,6 +1303,11 @@ def _plan(root: Path, ids: set, head: str, snapshot: Snapshot | None = None, *, 
     if len(found) > 1:
         return "ambiguous", ", ".join(rel for rel, _t in found), "", ""
     rel, text = found[0]
+    if strict_identity:
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            return "unreadable", rel, "", ""
     if snapshot is None:
         return "ok", rel, text, ""
     # a plan archived by its own commit after a first lens rides at its archive path
@@ -1487,6 +1502,166 @@ def _registry_refs_blanked(text: str) -> str:
     return _REGISTRY_REF.sub(lambda m: " " * len(m.group(0)), text)
 
 
+def _named_criteria(plan: str, spec: str) -> tuple[str, str, set[str], set[str], set[str]]:
+    """The legacy view before strikes, held-open and registry ambiguity exclusions."""
+    plan, spec = (_registry_refs_blanked(_EXAMPLE_SPAN.sub(" ", t)) for t in (plan, spec))
+    spec, cited_in_spec = _cited_elsewhere(spec, declared_in=plan)
+    in_spec = {ac_key(m) for m in AC_ID.finditer(spec)}
+    plan, cited = _cited_elsewhere(plan)
+    cited |= cited_in_spec
+    bare = {ac_key(m) for m in _BARE_MENTION.finditer(plan)}
+    named = {ac_key(m) for m in AC_ID.finditer(plan)} | in_spec | (cited & bare)
+    return plan, spec, named, in_spec, cited - named
+
+
+CRITERIA_MARKER = "<!-- form:criteria v1 seal={seal} -->"
+CRITERIA_END = "<!-- /form:criteria -->"
+_CRITERIA_START = re.compile(CRITERIA_MARKER.format(seal=r"([0-9a-f]{16})"))
+_TICKED_DECLARATION = re.compile(r"`" + _AC + r"`[ \t]*:")
+_FORM_DECLARATION = re.compile(
+    r"^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?"
+    r"(?:\[[ xX]\][ \t]+)?(?:#{1,6}[ \t]+)?[*_`]*" + _AC + r"[*_`]*[ \t]*:")
+
+
+def plan_form_path(rel: str) -> bool:
+    path = Path(rel)
+    return (path.suffix == ".md" and not path.name.startswith(DESIGN_DOC_PREFIX)
+            and path.parent.as_posix() in (PLANS_ACTIVE, PLANS_ARCHIVE))
+
+
+def form_encoding_ok(raw: str) -> bool:
+    return not any(char in raw for char in ("\ufeff", "\ufffd", "\x00"))
+
+
+def marker_lines(lines: list[str], name: str) -> list[int]:
+    syntax = rf"<!--[ \t\n]*/?form:{re.escape(name)}(?![\w-])"
+    marker = re.compile(syntax, re.IGNORECASE)
+    standalone = re.compile(r"^[ \t]*(" + syntax + r")", re.IGNORECASE | re.MULTILINE)
+    found = set()
+    for content, group in groupby(enumerate(lines, 1), key=lambda row: bool(row[1].strip())):
+        if not content:
+            continue
+        first, line = next(group)
+        paragraph = "\n".join([line, *(line for _, line in group)])
+        if not marker.search(paragraph):
+            continue
+        # Standalone markers also count in hidden blocks, where validation
+        # rejects them. For inline comments, skip code spans within the paragraph.
+        offsets = {m.start(1) for m in standalone.finditer(paragraph)}
+        offsets.update(start for start, _ in _comment_spans(paragraph + "-->")
+                       if marker.match(paragraph, start))
+        found.update(first + paragraph.count("\n", 0, start) for start in offsets)
+    return sorted(found)
+
+
+def marker_visible(lines: list[str], line: int) -> bool:
+    # A standalone marker disappears in the normal rendered view. Replace only
+    # that line with visible text and ask the same reader what covers its location.
+    probe = "form marker"
+    view = "\n".join([*lines[:line - 1], probe, *lines[line:]])
+    return dict(visible_lines(view)).get(line) == probe
+
+
+def criteria_seal(lines: list[str]) -> str:
+    interior = "".join(line.rstrip(" \t") + "\n" for line in lines)
+    return hashlib.sha256(interior.encode("utf-8")).hexdigest()[:16]
+
+
+def form_test_ref(body: str, *, quoted: bool) -> bool:
+    """One complete test reference, with the file and title intact in attest."""
+    if body.startswith("`") and body.endswith("`"):
+        ref = body[1:-1]
+    elif quoted:
+        return False
+    else:
+        ref = body
+    file, sep, name = ref.partition("::")
+    test = attest_name(file, name.strip())
+    return bool(sep and file and test and "`" not in ref and claimed_tests(body) == [(file, test)])
+
+
+class CriteriaBlock(NamedTuple):
+    start: int  # source line, 1-based
+    end: int
+    ids: frozenset[str]
+
+
+def criteria_block(raw: str, rel: str = "plan", *, reseal: bool = False
+                   ) -> tuple[CriteriaBlock | None, list[str]]:
+    """Read the sealed plan form, or return findings that keep the legacy AC view."""
+    lines = raw.splitlines()
+    markers = marker_lines(lines, "criteria")
+    if not markers:
+        return None, []
+    from check_plan_structure import criteria_findings, _is_proof
+
+    start = markers[0]
+    prefix = f"{rel}:{start}: form criteria"
+    if not form_encoding_ok(raw):
+        return None, [f"{prefix} needs UTF-8 without BOM or replacement characters"]
+    opening = _CRITERIA_START.fullmatch(lines[start - 1])
+    if len(markers) != 2 or not opening or lines[markers[-1] - 1] != CRITERIA_END:
+        return None, [f"{prefix} needs one canonical opening seal and closing marker"]
+    end = markers[-1]
+    unfenced = dict(fenced_lines(raw)[0])
+    if any(n not in unfenced or not marker_visible(lines, n) for n in markers):
+        return None, [f"{prefix} markers must be outside fences and comments"]
+    if problem := ambiguity_problem(raw):
+        return None, [f"{prefix}: {problem}"]
+    interior = lines[start:end - 1]
+    if not reseal and opening[1] != criteria_seal(interior):
+        return None, [f"{prefix} seal does not match the rows — use `form.py ac seal` after resolving edits"]
+    rendered = visible(raw)
+    shown = {n: line for n, line, _ in rendered}
+    findings: list[str] = []
+    requirements, proofs, strikes = {}, {}, {}
+    for n, line in enumerate(interior, start + 1):
+        if not line.strip():
+            continue
+        match = AC_LINE.fullmatch(line)
+        if not match or not match["id"].isascii() or not match["body"] or shown.get(n) != line \
+                or line.rstrip(" \t") != f"- AC-{ac_key(match)}: {match['body']}" \
+                or "<!--" in line or "-->" in line:
+            findings.append(f"{rel}:{n}: form criteria need a visible `- AC-<id>: <body>` row")
+            continue
+        key, body = ac_key(match), match["body"]
+        if STRUCK_LINE.match(line):
+            if key in strikes:
+                findings.append(f"{rel}:{n}: form criteria repeat the strike for AC-{key}")
+            strikes[key] = n
+        elif _is_proof(body):
+            proofs[key] = n
+            if not form_test_ref(body, quoted=True):
+                findings.append(f"{rel}:{n}: form criteria need one complete backticked PATH::TEST")
+        else:
+            requirements[key] = n
+    for key in sorted(strikes.keys() & (requirements.keys() | proofs.keys())):
+        findings.append(f"{rel}:{strikes[key]}: form criteria mix a strike with other rows for AC-{key}")
+    for key in sorted(proofs.keys() - requirements.keys() - strikes.keys()):
+        findings.append(f"{rel}:{proofs[key]}: form criteria have a test without a requirement for AC-{key}")
+    findings += criteria_findings(rel, "\n" * start + "\n".join(interior), ["shall"], need_tests=True)
+    ids = frozenset(requirements.keys() | strikes.keys())
+    if not ids:
+        findings.append(f"{prefix} needs at least one requirement or strike row")
+    # Attest joins pieces separated by an inline comment. Rejoin them while
+    # retaining the source line where the rendered declaration starts.
+    outside: list[tuple[int, str]] = []
+    for n, line, continued in rendered:
+        if not start <= n <= end:
+            if continued and outside:
+                previous, text = outside[-1]
+                outside[-1] = previous, text + line
+            else:
+                outside.append((n, line))
+    for n, line in outside:
+        match = (AC_LINE.fullmatch(line) or _FORM_DECLARATION.match(_EXAMPLE_SPAN.sub(" ", line))
+                 or _TICKED_DECLARATION.search(line)
+                 or ("|" in line and AC_ID.search(line)))
+        if match:
+            findings.append(f"{rel}:{n}: form criteria declare AC-{ac_key(match)} outside the sealed block")
+    return (None, findings) if findings else (CriteriaBlock(start, end, ids), [])
+
+
 class Unqualified(NamedTuple):
     """A bare `AC<n>` the feature registry resolves to an item of a story the work names
     (#423): `where` is "plan" or "spec", `line` its line in the text read, `stories` the
@@ -1536,22 +1711,13 @@ def _unqualified(text: str, where: str, declared: set[str],
     return out
 
 
-def _criteria(plan: str, spec: str, items: dict[str, set[str]] | None = None
+def _criteria(plan: str, spec: str, items: dict[str, set[str]] | None = None, *,
+              block_ids: frozenset[str] | None = None
               ) -> tuple[frozenset[str], frozenset[str], frozenset[str], list[Unqualified]]:
     # the stories the work names, read before any blanking: a qualified ref names its story
     named_stories = sorted(s for s in items or {} if re.search(
         r"(?<![\w-])" + re.escape(s) + r"(?![\w-])", plan + "\n" + spec)) if items else []
-    plan, spec = _EXAMPLE_SPAN.sub(" ", plan), _EXAMPLE_SPAN.sub(" ", spec)
-    # a registry item ref is neither required nor reported as foreign: blanked first
-    plan, spec = _registry_refs_blanked(plan), _registry_refs_blanked(spec)
-    # the spec cites another issue's criterion the same way the plan does
-    spec, cited_in_spec = _cited_elsewhere(spec, declared_in=plan)
-    in_spec = {ac_key(m) for m in AC_ID.finditer(spec)}
-    plan, cited = _cited_elsewhere(plan)
-    cited |= cited_in_spec
-    bare = {ac_key(m) for m in _BARE_MENTION.finditer(plan)}
-    named = {ac_key(m) for m in AC_ID.finditer(plan)} | in_spec | (cited & bare)
-    foreign = cited - named  # a bare mention or the spec keeps an id the work's own
+    plan, spec, named, in_spec, foreign = _named_criteria(plan, spec)
     open_ = held_open(plan)
     gone = (struck(spec) | (struck(plan) - in_spec)) - open_
     # #423: a bare `AC<n>` the registry resolves to an item of a named story is ambiguous —
@@ -1564,7 +1730,8 @@ def _criteria(plan: str, spec: str, items: dict[str, set[str]] | None = None
         unqualified = (_unqualified(plan, "plan", declared, items, named_stories)
                        + _unqualified(spec, "spec", declared, items, named_stories))
     ambiguous = {u.key for u in unqualified}
-    return (frozenset(named - open_ - gone - ambiguous), frozenset(gone & named), frozenset(foreign),
+    required = named if block_ids is None else block_ids | in_spec
+    return (frozenset(required - open_ - gone - ambiguous), frozenset(gone & named), frozenset(foreign),
             unqualified)
 
 
@@ -1648,9 +1815,14 @@ def report_artifact(data: bytes | None) -> list[str]:
     return out
 
 
+def riding_report_path(rel: str) -> bool:
+    """The lexical report scope for a snapshot or staged form check."""
+    return rel.startswith(REVIEW_REPORTS + "/")
+
+
 def _is_report_path(rel: str) -> bool:
     parts = rel.split("/")
-    return (rel.startswith(REVIEW_REPORTS + "/") and "\\" not in rel and rel.endswith(".md")
+    return (riding_report_path(rel) and "\\" not in rel and rel.endswith(".md")
             and not any(p in ("", ".", "..") for p in parts))
 
 
@@ -1746,7 +1918,7 @@ def spent_reports(root: Path, files, base: str | None, old: str | None, keys: se
     at any path, however the report got there (pre-committed, renamed, restored, copied).
     The root cause of code review round 2: spent was derived from passes, not from reviews.
     Only new reports speak — an old report riding again supplies no claims (R1 attack 1)."""
-    rides = [f for f in files if f.data is not None and f.rel.startswith(REVIEW_REPORTS + "/")]
+    rides = [f for f in files if f.data is not None and riding_report_path(f.rel)]
     if not (base and rides) or base.startswith("-"):
         return set()
     commits: list[str] = []
@@ -2634,19 +2806,20 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
     # the criteria; on a code pass a bare item id is read against the registry at E (#423)
     items = None if plan_review or not rel else _registry_at(
         root, snapshot.E if snapshot is not None else head)
-    crit = _criteria(plan_read, readable(spec), items)
+    marked, _ = criteria_block(plan_text, rel) if plan_form_path(rel) else (None, [])
+    crit = _criteria(plan_read, readable(spec), items, block_ids=marked.ids if marked else None)
     # the review reports among the round's records, chosen lexically on the snapshot's paths
     # (a plan riding `--with` is no report; no resolve, the sweep of design §9), their text
     # the checked bytes — E's blobs — so the evidence and the commit read one snapshot (R4)
     if snapshot is not None:
         report_files = [f for f in snapshot.files
-                        if f.rel.startswith(REVIEW_REPORTS + "/") and f.data is not None]
+                        if riding_report_path(f.rel) and f.data is not None]
         reports = [root / f.rel for f in report_files]
         report_texts = [readable(f.data.decode("utf-8", errors="replace")) for f in report_files]
     else:
         report_files = []
         reports = [p for p in reports
-                   if (_lexical_rel(root, p)[0] or "").startswith(REVIEW_REPORTS + "/")]
+                   if riding_report_path(_lexical_rel(root, p)[0] or "")]
         report_texts = ["" for _p in reports]
     issues = {int(i) for i in plan_ids | set(ids) if i.isascii() and i.isdigit()}
     session, reported = _planned_model(root, issues) if plan_review else (None, False)
@@ -2697,7 +2870,7 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         usability, other_plans = usability_problems(
             root, rel, head, snapshot, plan_text,
             [(f.rel, f.data.decode("utf-8", errors="replace")) for f in snapshot.files
-             if f.rel.startswith(REVIEW_REPORTS + "/") and f.data is not None], own_acs=own_acs,
+             if riding_report_path(f.rel) and f.data is not None], own_acs=own_acs,
             spent=spent)
         ac_ambiguous = tuple((n, other) for other, declared in sorted(other_plans.items())
                              for n in sorted(own_acs & declared))

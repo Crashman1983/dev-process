@@ -99,6 +99,7 @@ from attest_evidence import (  # noqa: E402  (one file-set owner)
     _rev,
     evidence_problems,
     family_line,
+    riding_report_path,
     snapshot,
     with_head,
 )
@@ -106,7 +107,6 @@ from check_review import (  # noqa: E402  (one owner for grammar, digest, record
     BOOKKEEPING,
     COST_LINE,
     JOURNAL_DIR,
-    REVIEW_REPORTS,
     ROUND_CAP,
     TELEMETRY_MODULE,
     GIT_SHA,
@@ -418,19 +418,28 @@ def uncommitted_blocks(args, root: Path, journal_dir: Path, records: list) -> li
     return out
 
 
+def report_round(value: str) -> int | None:
+    m = re.fullmatch(r"r?(\d+)", value.strip(), re.IGNORECASE)
+    if m:
+        try:
+            return int(m[1]) or None
+        except ValueError:
+            return None
+    return None
+
+
 def _report_claimed_rounds(snap) -> list[int]:
     """Integer rounds >= 1 claimed in the `round:` header of any report file in `snap`."""
     if snap is None:
         return []
     out: list[int] = []
     for f in snap.files:
-        if not (f.rel.startswith(REVIEW_REPORTS + "/") and f.data is not None):
+        if not (riding_report_path(f.rel) and f.data is not None):
             continue
         hdr = report_header(f.data.decode("utf-8", errors="replace"))
         for val in hdr.get("round", []):
-            m = re.fullmatch(r"r?(\d+)", val.strip(), re.IGNORECASE)
-            if m and int(m.group(1)) >= 1:
-                out.append(int(m.group(1)))
+            if (round_ := report_round(val)) is not None:
+                out.append(round_)
     return out
 
 
@@ -543,13 +552,15 @@ def round_problems(args, root: Path, journal_dir: Path, records: list | None = N
     return written, notes, refusals
 
 
-def artifact_range(args) -> tuple[str | None, str | None, list[str]]:
+def artifact_range(args, *, bundle_text: str | None = None
+                   ) -> tuple[str | None, str | None, list[str]]:
     """(base, head, problems) from the bundle's `REVIEW_ARTIFACT` line or the flags — an
     input read once, before the snapshot (D-6)."""
     problems: list[str] = []
     base = head = None
     if args.bundle:
-        text = Path(args.bundle).read_text(encoding="utf-8", errors="replace")
+        text = (Path(args.bundle).read_text(encoding="utf-8", errors="replace")
+                if bundle_text is None else bundle_text)
         m = ARTIFACT_LINE.search(text)
         if not m:
             problems.append(f"no REVIEW_ARTIFACT line in {args.bundle}")
@@ -578,7 +589,7 @@ def report_ranges(snap) -> tuple[list[tuple[str, str | None, str | None]], list[
     out: list[tuple[str, str | None, str | None]] = []
     problems: list[str] = []
     for f in getattr(snap, "files", ()):
-        if not (f.rel.startswith(REVIEW_REPORTS + "/") and f.data is not None):
+        if not (riding_report_path(f.rel) and f.data is not None):
             continue
         heads = []
         for line in _unfenced(f.data.decode("utf-8", errors="replace")).splitlines():
@@ -1093,7 +1104,12 @@ def main() -> int:
     # range the line names — known only once build_line has it
     record = next((f for _ln, f in parse_review_lines(line)[0]), {})
     plain = args.work.removesuffix("-plan") if args.plan_review else args.work
+    from form import form_findings
+
     carried, carried_problems = snap.carried, list(snap.problems)
+    for rel, data in carried:
+        if data is not None:
+            carried_problems += form_findings(rel, data)
     family: dict = {}
     evidence = evidence_problems(
         root, work=args.work, ids=round_ids(argparse.Namespace(work=plain), root, records),

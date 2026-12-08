@@ -470,3 +470,52 @@ def test_skipped_exec_gate_allows_clean_head_stamp(render, tmp_path):
 
 
 
+
+
+def test_feature_registry_name_is_reserved_for_the_template(render, tmp_path):
+    """AC-12."""
+    out = _project(render, tmp_path, {"feature-registry": {"module": None, "command": ["scripts/ok.py"]}})
+    _gate(out, "scripts/ok.py", 0, "fake registry: OK")
+    result = _run(out, "--list")
+    assert result.returncode == 1 and "feature-registry.local.json" in result.stderr, result.stderr
+    (out / "docs/process/gates.local.json").write_text(json.dumps({
+        "extra-registry": {"module": None, "command": ["scripts/ok.py"]},
+        "ui-check": {"module": None, "command": ["scripts/ok.py"]},
+    }))
+    result = _run(out, "--list")
+    assert result.returncode == 0 and {"extra-registry", "ui-check"} <= set(result.stdout.split())
+
+
+def test_registry_failure_uses_runner_mode_and_is_outside_form_check(render_git, tmp_path, monkeypatch):
+    """AC-12. Form validation covers committed plan shape only."""
+    from _helpers import load_script
+    from test_form import BASE_TEXT, PLAN, git, sealed
+
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("PRE_COMMIT_TO_REF", raising=False)
+    out = render_git(tmp_path, {"project_name": "d", "modules": {"feature_registry": True}})
+    git(out, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(out, "checkout", "-qb", "7-widget")
+    (out / PLAN).parent.mkdir(parents=True, exist_ok=True)
+    (out / PLAN).write_text(BASE_TEXT + "\n" + sealed())
+    git(out, "add", PLAN)
+    git(out, "commit", "-qm", "feat: plan")
+    tip = git(out, "rev-parse", "HEAD")
+    registry = out / "docs/process/feature-registry.local.json"
+    registry.write_text("{bad registry config")
+    mod = load_script(out / "scripts/process/form.py")
+    assert mod.validate_work(out, work="widget", tip=tip) == []
+    r = _run(out)
+    assert r.returncode == 1 and "FAILED gates: feature-registry" in r.stdout, r.stdout + r.stderr
+    git(out, "checkout", "-q", "main")
+    decision = subprocess.run(
+        [sys.executable, "scripts/process/gate_modes.py", "weaken", "feature-registry",
+         "--to", "shadow", "--decision", "owner: observe registry migration"],
+        cwd=out, capture_output=True, text=True)
+    assert decision.returncode == 0, decision.stdout + decision.stderr
+    git(out, "add", "docs/process/gate-changes.local.jsonl")
+    git(out, "commit", "-qm", "docs: shadow registry")
+    git(out, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(out, "checkout", "-q", "7-widget")
+    r = _run(out)
+    assert r.returncode == 0 and "feature-registry failed in shadow mode" in r.stderr, r.stdout + r.stderr

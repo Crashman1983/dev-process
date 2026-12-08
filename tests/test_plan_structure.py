@@ -1015,3 +1015,16 @@ def test_transitions_cell_does_not_take_moved(render, tmp_path):
     _plan(out, GOOD + TABLE.replace("`tests/test_order.py::test_submit_starts_review`", "moved to #12") + INV)
     result = _run(out, merge=True)
     assert result.returncode == 1 and "transitions row names no test" in result.stdout, result.stdout
+
+
+def test_marked_plan_form_is_checked_only_in_the_bound_push_loop(render, tmp_path):
+    """AC-10. Intrinsic checks at commit do not create a new no-range duty."""
+    from test_form import sealed
+
+    out = _repo(render(tmp_path, {"project_name": "demo"}))
+    _plan(out, "# Plan\n\ntier: 2\n\n" + sealed().replace("seal=", "seal=0"))
+    r = _run(out)
+    assert r.returncode == 1 and "form" in r.stdout and "seal" in r.stdout, r.stdout
+    _git(out, "checkout", "-q", "main")
+    r = _run(out)
+    assert r.returncode == 0 and "no branch range" in r.stdout, r.stdout
