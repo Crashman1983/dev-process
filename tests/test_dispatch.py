@@ -919,11 +919,11 @@ def test_chain_missing_offer_keeps_legacy_transition(offer_session, monkeypatch,
     ("missing reason", "invalid result"),
     ("non-string reason", "invalid result"),
 ])
-def test_chain_holds_failed_offer_for_same_tip_retry(offer_session, monkeypatch, capsys, failure, reason):
-    """AC-5: every failed offer keeps the same session and report available to retry."""
+def test_chain_notes_failed_offer_and_ends_the_phase(offer_session, monkeypatch, capsys, failure, reason):
+    """AC-5 under L-Z3: the train only records a comparison, so a failed offer is a note —
+    the review-pass session still ends its phase like the path before the train shipped."""
     mod, work, tip, record = offer_session
-    rec = record()
-    reports = mod._report.read_reports(work)
+    record()
     calls = []
 
     def failed_offer(root, *, branch, tip):
@@ -952,23 +952,13 @@ def test_chain_holds_failed_offer_for_same_tip_retry(offer_session, monkeypatch,
     }.get(failure, SimpleNamespace(offer=failed_offer))
     monkeypatch.setitem(sys.modules, "train", module)
     assert mod.chain(work) == 0
-    held = mod._load_record(work, "w")
-    assert held is not None and held[1]["started"] == rec["started"]
-    assert mod._report.read_reports(work) == reports
-    output = capsys.readouterr()
-    assert f"w at {tip}" in output.err and reason in output.err
-    assert "train candidate" not in output.out
-
-    def accept(root, *, branch, tip):
-        calls.append((root, branch, tip))
-        return {"state": "offered", "reason": ""}  # reserved future acceptance state
-
-    monkeypatch.setitem(sys.modules, "train", SimpleNamespace(offer=accept))
-    assert mod.chain(work) == 0
-    called_before_retry = failure not in {"none", "non-callable", "import error", "lookup error"}
-    assert calls == [(work, "w", tip)] * (1 + called_before_retry)
     assert mod._load_record(work, "w") is None
-    assert mod._report.read_reports(work) == reports
+    assert mod._report.read_reports(work)[-1]["state"] == "review-pass"
+    output = capsys.readouterr()
+    assert f"comparison not recorded for w at {tip}" in output.err and reason in output.err
+    assert "train candidate" in output.out
+    called = failure not in {"none", "non-callable", "import error", "lookup error"}
+    assert calls == [(work, "w", tip)] * called
 
 
 @pytest.mark.parametrize("guard", [

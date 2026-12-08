@@ -6152,10 +6152,11 @@ def _chain(root: Path, *, dry_run: bool = False) -> int:
         if not _same_chain_session(root, rec, for_offer=offer_tip is not None):
             continue  # the session changed since it was judged
         if offer_tip is not None:
+            # L-Z3: the train only records a comparison this release, so an offer it cannot
+            # record is a note — it never holds the review-pass session (arming changes this)
             if reason := _train_offer_hold(root, branch, offer_tip):
-                print(f"dispatch: train offer held for {branch} at {offer_tip} — {reason}; "
-                      "session kept for retry", file=sys.stderr)
-                continue
+                print(f"dispatch: train comparison not recorded for {branch} at {offer_tip} — {reason}",
+                      file=sys.stderr)
             # An operator can replace a session while the train answers the offer.
             if not _same_chain_session(root, rec, for_offer=True):
                 continue
