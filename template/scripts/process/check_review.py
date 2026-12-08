@@ -750,7 +750,8 @@ GATE_FILES = ("Makefile", ".pre-commit-config.yaml", ".copier-answers.yml",
               "docs/process/feature-registry.json", "docs/process/feature-registry.local.json",
               "docs/process/ui-hygiene.local.json")
 REVIEW_REPORTS = ".process-work/reviews"
-_REPORT_KEY = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*(review|audit|work|phase|round|verdict)[*_]*\s*:\s*(.*)$",
+_REPORT_FIELD = r"^\s*(?:[-*+]\s+)?[*_]*({keys})[*_]*\s*:\s*(.*)$"
+_REPORT_KEY = re.compile(_REPORT_FIELD.format(keys="review|audit|work|phase|round|verdict"),
                          re.IGNORECASE)
 
 

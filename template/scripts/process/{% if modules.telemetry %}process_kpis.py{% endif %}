@@ -75,11 +75,13 @@ names the missing dependency. Not a gate. Reads only; never writes.
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import re
 import statistics
 import subprocess
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple
@@ -275,7 +277,7 @@ def cost(transcripts: str | None, *, as_json: bool = False) -> int:
 _DATE_IN_NAME = re.compile(r"\d{4}-\d{2}(?:-\d{2})?")
 
 
-def recorded_costs(root: Path) -> dict[int, list[dict]]:
+def recorded_costs(root: Path, *, texts: list[tuple[str, str]] | None = None) -> dict[int, list[dict]]:
     """{issue: [{"phase", "wall_seconds", "tokens" (None: not measured), "reason", ...}]} from the
     journal's COST lines (`check_review.COST_LINE`; `finish --apply` writes one set per work, in
     the commit right before its archive commit — v2.94 E2). Legacy lines keep the exact 4-key
@@ -283,18 +285,21 @@ def recorded_costs(root: Path) -> dict[int, list[dict]]:
     `compactions` only when present on the line."""
     import check_review as _review  # noqa: PLC0415 — the one COST grammar
     jdir = root / _review.JOURNAL_DIR
-    if not jdir.is_dir():
-        return {}
 
-    def order(p: Path) -> tuple[str, str]:
-        m = _DATE_IN_NAME.search(p.name)
-        return (m.group(0) if m else "", p.relative_to(jdir).as_posix())
+    def order(record: tuple[str, str]) -> tuple[str, str]:
+        rel, _ = record
+        m = _DATE_IN_NAME.search(Path(rel).name)
+        return (m.group(0) if m else "", rel)
+
+    if texts is None:
+        texts = []
+        for f in jdir.glob("**/*.md"):
+            try:
+                texts.append((f.relative_to(root).as_posix(), f.read_text(encoding="utf-8", errors="replace")))
+            except OSError:
+                continue
     got: dict[int, list[dict]] = {}
-    for f in sorted(jdir.glob("**/*.md"), key=order):
-        try:
-            text = f.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
+    for _rel, text in sorted(texts, key=order):
         run: tuple[int, list[dict]] | None = None  # the set the previous line belongs to
         # a fenced block is a quotation, as for every record reader (v2.94 code review)
         for _lineno, line in _review.fenced_lines(text)[0]:
@@ -2902,11 +2907,16 @@ def _event(root: Path, table: dict[str, dict], c: dict, earlier: list[str], kind
 def merge_events(root: Path, ref: str | None = None) -> dict:
     """{"ref", "events" (oldest first; None when git cannot tell), "shallow", "why"} over the
     first-parent chain of the integration branch (`tower.integration_ref`, the one owner)."""
+    import check_review
     import tower  # noqa: PLC0415
+
     ref = ref or tower.integration_ref(root)
     if not ref:
         return {"ref": None, "events": None, "shallow": False, "why": "no integration branch"}
-    tip = _git_out(root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
+    # A full object ID passed by the panel is already pinned. The history
+    # reads below still need to succeed before it can supply a cohort.
+    tip = ref if check_review.GIT_SHA.fullmatch(ref) else _git_out(
+        root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
     if tip is None:
         return {"ref": ref, "events": None, "shallow": False, "why": f"git cannot read {ref}"}
     key = (str(root), ref, tip.strip())
@@ -2966,8 +2976,9 @@ def merge_events(root: Path, ref: str | None = None) -> dict:
                 last, crossed = sha, False
     walk(list(reversed(chain.split())), None)
     # a shallow clone's boundary commit has no parents: what lies behind it is not here
-    shallow = (_git_out(root, "rev-parse", "--is-shallow-repository") or "").strip() == "true"
-    got = {"ref": ref, "events": events, "shallow": shallow, "why": None, "octopus": octopus,
+    shallow = (_git_out(root, "rev-parse", "--is-shallow-repository") or "").strip()
+    got = {"ref": ref, "events": events, "shallow": shallow == "true",
+           "shallow_unread": shallow not in ("true", "false"), "why": None, "octopus": octopus,
            "table": table}  # the commits read once: subjects and parents for the regression suspicion
     _EVENTS_READ[key] = got
     return got
@@ -4796,7 +4807,403 @@ def report() -> int:
     return 0
 
 
+# --- local flow panel --------------------------------------------------------
+
+_HANDOFFS = {"plan_wait": ("planned", "execute"), "review_wait": ("pushed", "review")}
+_COST_RECORD = re.compile(r"^COST[ \t]+[A-Za-z_][A-Za-z_0-9]*[ \t]*=")
+_LOCAL_REVIEW_ID = re.compile(r"#?([0-9]+)(-plan)?")
+
+
+def _panel_cohort(history: dict, lo: datetime, now: datetime) -> tuple[dict, list[dict]]:
+    import check_review
+
+    cohort = dict.fromkeys(("identified", "eligible", "multi_or_side", "closure_unknown", "other",
+                            "unclaimed_events", "mixed_events"), 0)
+    for event in history["events"]:
+        if lo <= event["when"] < now:
+            cohort["unclaimed_events"] += not event["issues"]
+            cohort["mixed_events"] += event["mixed"]
+    eligible = []
+    for work in history["works"].values():
+        if not lo <= work["end"] < now:
+            continue
+        cohort["identified"] += 1
+        event = work["events"][0]
+        message = history["table"][event["sha"]]["message"]
+        issue = work["issue"]
+        if len(work["events"]) != 1 or event["via"] is not None:
+            cohort["multi_or_side"] += 1
+        elif event["kind"] != "train" or event["mixed"] or not event["bounded"]:
+            cohort["other"] += 1
+        elif ((issue, "closing") not in check_review._claims_in_message(message)
+              or issue in map(int, _TRAIN_REFS.findall(message))):
+            cohort["closure_unknown"] += 1
+        else:
+            cohort["eligible"] += 1
+            eligible.append(work)
+    return cohort, eligible
+
+
+def _panel_deploy_snapshot(root: Path, now: datetime | None):
+    import deploy_record
+    from mandate import load_mandate
+
+    try:
+        mandate, problem = load_mandate(root)
+    except (OSError, RecursionError):
+        mandate, problem = None, "unreadable"
+    if not problem and (mandate or {}).get("deploy") is False:
+        return now or datetime.now(timezone.utc), None, "no_deploy_configured"
+    try:
+        snapshot = deploy_record.read_log(deploy_record.log_path(root), now=now)
+    except deploy_record.SnapshotError as exc:
+        return exc.now, None, exc.why
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return now or datetime.now(timezone.utc), None, "deploy_unreadable"
+    return snapshot.now, snapshot.records, None
+
+
+def _panel_deploy_join(root: Path, table: dict, records: list[dict] | None, why: str | None):
+    from deploy_record import utc_time
+
+    ok = [row for row in records or () if row["result"] == "ok"]
+    joined = {"ok": None if records is None else len(ok),
+              "failed": None if records is None else len(records) - len(ok), "matched": 0,
+              "why": why or (None if ok else "no_deploy_record")}
+    baseline = set()
+    shipped: dict[str, datetime] = {}
+    previous: dict[str, None] = {}
+    last = None
+    for row in ok:
+        sha = row["commit"]
+        if sha not in table:
+            joined["why"] = "off_history"
+            break
+        commits = _range_commits(root, sha, list(previous))
+        if commits is None or any(commit not in table for commit in commits):
+            joined["why"] = "range_unreadable"
+            break
+        last = utc_time(row["ts"])
+        if previous:
+            shipped.update(dict.fromkeys(commits, last))
+        else:
+            baseline.update(commits)
+        previous[sha] = None
+    return joined, baseline, shipped, last
+
+
+def _panel_handoffs(root: Path, history: dict, eligible: list[dict], now: datetime) -> dict:
+    import report
+
+    try:
+        reports = report.read_reports(root, remote=False)
+        starts = _phase_starts(_common_dir(root))
+    except (OSError, ValueError, OverflowError):
+        return {}
+    branch_issues = defaultdict(set)
+    branch_events = Counter(event["branch"] for event in history["events"] if event["branch"])
+    reports_by_state = defaultdict(list)
+    starts_by_phase = defaultdict(list)
+    for work in history["works"].values():
+        for branch in work["branches"]:
+            branch_issues[branch].add(work["issue"])
+    for row in reports:
+        branch = row.get("branch")
+        if not isinstance(branch, str) or not branch:
+            continue
+        issue = row.get("issue")
+        if isinstance(issue, str) and re.fullmatch(r"[0-9]+", issue):
+            issue = int(issue)
+        if type(issue) is int:
+            branch_issues[branch].add(issue)
+            reports_by_state[branch, row["state"]].append(row.get("ts"))
+    for row in starts:
+        if row["ts"] <= now:
+            starts_by_phase[row["branch"], row["phase"]].append(row["ts"])
+
+    gaps = {}
+    for work in eligible:
+        branch = work["events"][0]["branch"]
+        if branch_issues[branch] != {work["issue"]} or branch_events[branch] != 1 or work["start"] is None:
+            continue
+        for key, (state, phase) in _HANDOFFS.items():
+            source = reports_by_state[branch, state]
+            boundaries = [ts for ts in starts_by_phase[branch, phase] if work["start"] <= ts <= work["end"]]
+            if len(source) != 1 or len(boundaries) != 1:
+                continue
+            try:
+                ts = _aware(source[0])
+            except (OSError, ValueError, OverflowError):
+                continue
+            if ts is not None and work["start"] <= ts <= boundaries[0]:
+                gaps[work["issue"], key] = (boundaries[0] - ts).total_seconds() / 3600
+    return gaps
+
+
+def _lead_time(start: datetime | None, end: datetime) -> tuple[float | None, str]:
+    if start is None:
+        return None, "missing_start"
+    hours = (end - start).total_seconds() / 3600
+    if not math.isfinite(hours) or not 0 <= hours <= 2**53 - 1:
+        return None, "reversed_time"
+    return hours, "git_time_estimate"
+
+
+def _panel_distribution(values: list, median: str, p90: str) -> dict:
+    return {median: statistics.median(values) if values else None,
+            p90: _percentile(values, .9) if values else None}
+
+
+def _panel_rows(eligible: list[dict], endpoints: dict, gaps: dict) -> dict:
+    items = {name: [] for name in ("start_main", "start_prod", "main_prod", *_HANDOFFS)}
+    for work in eligible:
+        issue, start, end = work["issue"], work["start"], work["end"]
+        items["start_main"].append(_lead_time(start, end))
+        production, reason = endpoints[issue]
+        for name, anchor in (("start_prod", start), ("main_prod", end)):
+            items[name].append((None, reason) if production is None else _lead_time(anchor, production))
+        for name in _HANDOFFS:
+            value = gaps.get((issue, name))
+            items[name].append((value, "stage_evidence_missing" if value is None else "stage_gap_estimate"))
+    rows = {}
+    for name, samples in items.items():
+        values = [value for value, _reason in samples if value is not None]
+        reasons = Counter(reason for _value, reason in samples)
+        na = reasons["no_deploy_configured"]
+        # Counter lookup does not insert zero keys.
+        rows[name] = {**_panel_distribution(values, "median_h", "p90_h"), "measured": 0,
+                      "estimated": len(values), "unknown": len(samples) - len(values) - na,
+                      "na": na, "reasons": dict(reasons)}
+    return rows
+
+
+def _coverage(known: int, unknown: int, missing: str = "evidence_missing") -> str | None:
+    if unknown:
+        return "partial_coverage" if known else missing
+    return None if known else "empty_subset"
+
+
+def _panel_rework(table: dict, shipped: dict, last: datetime | None, endpoints: dict,
+                  now: datetime, deploy_why: str | None) -> dict:
+    from process_git import REGRESSION_LINE, REGRESSION_TRAILER
+
+    fixes = defaultdict(list)
+    malformed = []
+    local_evidence = set()
+    for sha, when in shipped.items():
+        message = table[sha]["message"]
+        keys = REGRESSION_LINE.findall(message)
+        if not keys:
+            continue
+        trailers = list(REGRESSION_TRAILER.finditer(message))
+        if len(keys) != len(trailers):
+            malformed.append(when)
+        for trailer in trailers:
+            for token in trailer[1].split(","):
+                token = token.strip()
+                if re.fullmatch(r"#[0-9]+", token):
+                    fixes[int(token[1:])].append(when)
+                    local_evidence.add(when)
+    opened = 0
+    closed_windows = []
+    invalid = False
+    for issue, (anchor, _reason) in endpoints.items():
+        if anchor is None:
+            continue
+        horizon = anchor + timedelta(days=30)
+        invalid |= any(anchor < when <= horizon for when in malformed)
+        if deploy_why in ("off_history", "range_unreadable") and (last is None or horizon > last):
+            continue
+        if horizon > now:
+            opened += 1
+        elif last is not None and horizon <= last:
+            closed_windows.append((issue, anchor, horizon))
+    # Evidence is required for the observed population. Each fix still counts
+    # only against the work it names and within that work's follow-up window.
+    has_evidence = any(anchor < when <= horizon
+                       for _issue, anchor, horizon in closed_windows for when in local_evidence)
+    closed = affected = 0
+    if not invalid and has_evidence:
+        closed = len(closed_windows)
+        affected = sum(any(anchor < when <= horizon for when in fixes[issue])
+                       for issue, anchor, horizon in closed_windows)
+    unknown = len(endpoints) - opened - closed
+    why = ("evidence_invalid" if invalid else
+           "no_deploy_configured" if deploy_why == "no_deploy_configured" and unknown else
+           "source_unreadable" if deploy_why in {"deploy_unreadable", "range_unreadable"} and unknown and not closed else
+           "evidence_invalid" if deploy_why == "deploy_invalid" and unknown else
+           _coverage(closed, unknown) if unknown else
+           "followup_open" if opened else _coverage(closed, 0))
+    return {"affected": affected, "closed": closed, "open": opened, "unknown": unknown,
+            "rate": affected / closed if closed else None, "why": why}
+
+
+def _panel_records(root: Path, kinds: tuple[str, ...], tip: str) -> list[tuple[str, str]] | None:
+    import check_review
+
+    try:
+        rows = check_review.record_texts(root, kinds, ref=tip)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    # The shared reader uses replacement decoding for compatibility.
+    if rows is None or any("\ufffd" in text or "\x00" in text for _, text in rows):
+        return None
+    return rows
+
+
+def _panel_plans(records: list[tuple[str, str]] | None) -> dict[int, str]:
+    import check_review
+
+    candidates = defaultdict(list)
+    for _, text in records or ():
+        text = check_review.readable(text)
+        for issue in check_review.local_issue_numbers(text):
+            candidates[issue].append(text)
+    return {issue: texts[0] for issue, texts in candidates.items()
+            if len(texts) == 1 and len(list(check_review.ISSUE_DECL.finditer(texts[0]))) == 1}
+
+
+def _panel_owner(issues: set[int], plans: dict, plans_unread: bool) -> dict:
+    from process_context import DECISION
+
+    known = [sum(m[2].strip().lower() == "owner" for m in DECISION.finditer(text))
+             for issue, text in plans.items() if issue in issues]
+    unknown = len(issues) - len(known)
+    return {"known": len(known), "unknown": unknown, "total": sum(known) if known else None,
+            "median": statistics.median(known) if known else None,
+            "why": _coverage(len(known), unknown, "source_unreadable" if plans_unread else "evidence_missing")}
+
+
+def _panel_cost(root: Path, issues: set[int], journal: list[tuple[str, str]] | None) -> dict:
+    import check_review
+
+    values, partial = [], 0
+    missing = "evidence_missing"
+    if journal is None:
+        missing = "source_unreadable"
+    else:
+        try:
+            for _, text in journal:
+                for _, line in check_review.fenced_lines(text)[0]:
+                    line = line.strip()
+                    if _COST_RECORD.match(line) and not check_review.COST_LINE.fullmatch(line):
+                        raise ValueError("malformed COST")
+            sets = recorded_costs(root, texts=journal)
+            for issue in issues & sets.keys():
+                rows = sets[issue]
+                if any(row["tokens"] is None or row["reason"] for row in rows):
+                    partial += 1
+                else:
+                    value = sum(row["tokens"] for row in rows)
+                    if value > 2**53 - 1:
+                        raise ValueError("token total outside the panel's numeric range")
+                    values.append(value)
+        except ValueError:
+            missing = "evidence_invalid"
+            values, partial = [], 0
+    unknown = len(issues) - len(values) - partial
+    return {"known": len(values), "partial": partial, "unknown": unknown,
+            **_panel_distribution(values, "median_tokens", "p90_tokens"),
+            "why": _coverage(len(values), unknown + partial, missing)}
+
+
+def _panel_shadows(heads: dict, plans: dict, plans_unread: bool, journal: list[tuple[str, str]] | None) -> dict:
+    import check_review
+
+    records = defaultdict(list)
+    error = "source_unreadable" if journal is None else None
+    for _, text in journal or ():
+        try:
+            reviews, errors = check_review.parse_review_lines(text)
+            if errors:
+                raise ValueError("malformed REVIEW")
+            for _, fields in reviews:
+                match = _LOCAL_REVIEW_ID.fullmatch(fields["work"])
+                if match:
+                    records[int(match[1]), bool(match[2])].append(fields)
+        except ValueError:
+            error = "evidence_invalid"
+            break
+    tiers = {issue: check_review.plan_tier(text) for issue, text in plans.items() if issue in heads}
+    shadow = {}
+    for name, plan_phase in (("sc_b", True), ("sc_c", False)):
+        observed = blocked = na = 0
+        for issue, head in heads.items():
+            tier = tiers.get(issue)
+            if plan_phase and tier is not None and tier != 2:
+                na += 1
+                continue
+            if error or tier is None:
+                continue
+            matches = [r for r in records[issue, plan_phase] if int(r["tier"]) == tier
+                       and (plan_phase or (r.get("head") == head and not r.get("phase")))]
+            if matches:
+                observed += 1
+                blocked += any(r["verdict"] == "block" for r in matches)
+        unknown = len(heads) - observed - na
+        missing = error or ("source_unreadable" if plans_unread else "evidence_missing")
+        shadow[name] = {"observed": observed, "blocked": blocked, "unknown": unknown, "na": na,
+                        "why": _coverage(observed, unknown, missing)}
+    return shadow
+
+
+def flow_panel(root: Path = ROOT, *, days: int = 28, now: datetime | None = None) -> dict:
+    """Compute one local snapshot. All Git-backed joins use the pinned commit."""
+    import tower
+    from deploy_record import SHA, utc_text
+
+    result = {"v": 1, "days": days}
+    ref = tower.integration_ref(root)
+    tip = (_git_out(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}") or "").strip() if ref else ""
+    if not SHA.fullmatch(tip):
+        return {**result, "why": "history_unavailable"}
+    now, records, deploy_why = _panel_deploy_snapshot(root, now)
+    lo = now - timedelta(days=days)
+    try:
+        history = merged_works(root, tip)
+    except (OSError, ValueError, OverflowError):
+        return {**result, "why": "history_unavailable"}
+    if history["events"] is None or history["shallow_unread"]:
+        return {**result, "why": "history_unavailable"}
+    if history["shallow"]:
+        return {**result, "why": "shallow_history"}
+    cohort, eligible = _panel_cohort(history, lo, now)
+    table = history["table"]
+    deploy, baseline, shipped, last = _panel_deploy_join(root, table, records, deploy_why)
+    endpoints, heads = {}, {}
+    for work in eligible:
+        issue, sha = work["issue"], work["events"][0]["sha"]
+        heads[issue] = table[sha]["parents"][1]
+        when = shipped.get(sha)
+        if when is not None and when < work["end"]:
+            endpoints[issue] = (None, "reversed_time")
+        elif when is None:
+            endpoints[issue] = (None, "in_baseline" if sha in baseline else deploy["why"] or "no_matching_deploy")
+        else:
+            endpoints[issue] = (when, None)
+            deploy["matched"] += 1
+    gaps = _panel_handoffs(root, history, eligible, now)
+    plan_records = _panel_records(root, ("plan", "plan-archive", "spec-plan"), tip)
+    journal = _panel_records(root, ("journal",), tip)
+    plans = _panel_plans(plan_records)
+    identified = cohort["identified"]
+    reverts = sum(len(c["parents"]) <= 1 and c["message"].startswith('Revert "')
+                  and lo.timestamp() <= c["ct"] < now.timestamp() for c in table.values())
+    return {**result, "now": utc_text(now), "integration": tip, "cohort": cohort, "deploy": deploy,
+            "rows": _panel_rows(eligible, endpoints, gaps),
+            "guards": {
+                "rework": _panel_rework(table, shipped, last, endpoints, now, deploy["why"]),
+                "revert": {"commits": reverts, "works": identified, "per_work": reverts / identified if identified else None,
+                           "why": None if identified else "empty_subset"},
+                "owner": _panel_owner(heads.keys(), plans, plan_records is None),
+                "cost": _panel_cost(root, heads.keys(), journal),
+            },
+            "shadow": _panel_shadows(heads, plans, plan_records is None, journal)}
+
+
 def main() -> int:
+    import tower
+
     p = argparse.ArgumentParser(description="process KPI cockpit (read-only)")
     sub = p.add_subparsers(dest="cmd")
     k = sub.add_parser("cost")
@@ -4846,6 +5253,9 @@ def main() -> int:
     fl.add_argument("--json", action="store_true")
     fl.add_argument("--follow-up-days", type=int, default=_FOLLOW_UP_DAYS,
                     help="how long after the merge an escape counts (default 30)")
+    panel = sub.add_parser("flow-panel")
+    panel.add_argument("--days", type=tower.flow_days, default=tower.FLOW_DEFAULT_DAYS)
+    panel.add_argument("--json", action="store_true")
     ls = sub.add_parser("losses")
     ls.add_argument("--days", type=int, default=_LOSS_DAYS)
     ls.add_argument("--json", action="store_true")
@@ -4889,6 +5299,10 @@ def main() -> int:
         return train_phases(args.runs)
     if args.cmd == "flow":
         return flow(issue=args.issue, as_json=args.json, follow_up_days=args.follow_up_days)
+    if args.cmd == "flow-panel":
+        result = flow_panel(ROOT, days=args.days)
+        print(json.dumps(result) if args.json else tower.render_flow(result))
+        return 0
     if args.cmd == "losses":
         return losses(days=args.days, as_json=args.json)
     if args.cmd == "outcomes":

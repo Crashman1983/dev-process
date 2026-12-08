@@ -340,6 +340,78 @@ touches tracked working-tree files or the git index). Run it on a schedule or
 hook so the Steward watches only exception/judgment events
 (`blocked,failed,stale,prompt,review-pass`).
 
+### Project step for a systemd user timer
+
+On the dispatch host, use the dispatch account and its controller checkout.
+Choose a unit basename unique to the project, shown here as
+`process-autopilot-PROJECT`. Write both files under `~/.config/systemd/user/`
+with that basename and the actual absolute paths. Set `PATH` for `uv`, Git,
+tmux and the project's worker commands. The account needs its usual
+noninteractive Git and worker credentials.
+
+On the train host, set `PROCESS_TRAIN_HOME` to the project's existing train
+checkout. It must share the controller's Git common directory and meet the
+train's location rules. On a dispatch-only host, replace the
+`Environment="PROCESS_TRAIN_HOME=…"` line with
+`UnsetEnvironment=PROCESS_TRAIN_HOME`.
+
+`process-autopilot-PROJECT.service`
+
+```ini
+[Unit]
+Description=Process dispatch tick for PROJECT
+
+[Service]
+Type=oneshot
+WorkingDirectory=/absolute/controller
+Environment="PATH=/absolute/user/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="PROCESS_TRAIN_HOME=/absolute/train-home"
+ExecStart="/absolute/user/bin/uv" run "/absolute/controller/scripts/process/service_tick.py" --root "/absolute/controller"
+SuccessExitStatus=75
+KillMode=process
+StandardOutput=journal
+StandardError=journal
+```
+
+Each tick waits for autopilot, then calls `train.py depart` in the configured
+checkout. This command records the comparison when the train supports it.
+`KillMode=process` lets detached dispatch workers and tmux servers survive the
+tick. Leave `RemainAfterExit` at its default so the timer can start a fresh
+oneshot after completion. Exit 75 means contention and counts as success for
+systemd. A refused departure or other hard failure appears in the unit status
+and journal.
+
+`process-autopilot-PROJECT.timer`
+
+```ini
+[Unit]
+Description=Schedule process dispatch for PROJECT
+
+[Timer]
+OnActiveSec=2min
+OnUnitInactiveSec=2min
+AccuracySec=1s
+Unit=process-autopilot-PROJECT.service
+
+[Install]
+WantedBy=timers.target
+```
+
+1. Run `systemd-analyze --user verify` with both unit file paths, then run
+   `systemctl --user daemon-reload` and
+   `systemctl --user enable --now process-autopilot-PROJECT.timer`.
+   Enabling the timer opts the project in. The user manager must stay
+   running for unattended ticks.
+2. Check `systemctl --user status process-autopilot-PROJECT.service`,
+   `systemctl --user list-timers process-autopilot-PROJECT.timer` and
+   `journalctl --user -u process-autopilot-PROJECT.service`. Once the train
+   supports departure comparisons, check the departure decision on a tick
+   with no local review-pass.
+3. To opt out, run
+   `systemctl --user disable --now process-autopilot-PROJECT.timer`.
+   Let any active tick finish, then remove the two files and reload the user
+   manager.
+
 **Warm builds, post-block `fix` cells, Steward briefs, and `track_refs`.** For Tier 1 and
 Tier-2-Light parcels, `dispatch.py start --issue N --phase build --tier 2 [--track <name>]` (alias for `--phase execute --warm`; `--track` is required once `steering.tracks` is set) runs plan and execute warm in one session without a cold-start handoff (refused without explicit Tier 1–2, on branches carrying a Tier 3+ plan, or on an uncleared `REPLAN … rebuild`, and never bypassing `brainstorm` approval); Tier 2 either runs a fresh subagent plan check before coding or — for a qualifying Tier-2-Light single-parcel change without gate code, `REPLAN … rebuild`, or a standing plan block (`risk-tiers.md`) — records `skipped plan-review work=<id>-plan: tier-2-light, 1 parcel, <=200 LOC, no risk triggers` in the plan (recognized by `dispatch.py chain` strictly for Tier 2), then hands off to an independent `review` on `pushed`. Optional policy cells `fix` and `build` in `model-policy*.json` fall back to `execute` when omitted (and never widen `PHASES` or `merge_route.KNOWN_PHASES`): on a non-warm `execute` after a blocking `REVIEW` verdict on the branch's own work IDs (or with `--fix`), `dispatch.py` selects the `fix` cell (unless overridden by `--class`) so Tier 2+ post-block fixes stay at reviewer strength. Pass `--brief "<text>"` for compact brainstorm decisions and repeatable `--ref <repo-relative-path>` for committed repo files visible inside the worker's worktree (both refused on `review` to preserve reviewer independence; untracked local drafts travel via `--brief` or issue comment). Projects may also configure `"track_refs": {"<track>": ["<repo-relative-path>", ...]}` in `model-policy*.json` / `model-policy*.local.json` (e.g. `{"ui": ["docs/design/components.md", "docs/design/tokens.md"]}`) so non-review starts on that track automatically merge and deduplicate those refs ahead of CLI `--ref` (still capped at 10 and strictly never injected on `review`).
 
@@ -626,3 +698,40 @@ HTML/CSS/JS, stdlib only.
   For projects without live acceptance, the screen-only command is
   `uv run scripts/process/ui_evidence.py today --mark --url <tower URL>`.
 
+
+## Work to production
+
+Run `uv run scripts/process/tower.py --flow [--days N] [--json]` or open **Work
+to production** in the browser. The window defaults to 28 days and accepts 1–365.
+Both views use locally available integration history. `PROCESS_TOWER_REMOTE`
+applies to the ordinary tower table. The browser requests flow while the panel
+is open and shares one calculation per server with at least 15 minutes between
+attempts. The telemetry module supplies the calculation.
+
+The cohort contains works with an end in the window. Lead and handoff
+percentiles use the works that closed in one bounded, unmixed train merge on
+the first-parent line. The panel counts exclusions, unclaimed events and mixed
+events. Median and nearest-rank p90 use the samples with values and show low
+confidence below five. Coverage distinguishes estimates, unknowns and
+inapplicable samples.
+
+The earliest bounded Git author time estimates work start. Merge commit time
+estimates arrival on main. The main-to-production estimate can include
+pre-push suite time and publication delay. The first attributable production
+record supplies the observed endpoint.
+Handoff gaps pair local `planned` reports with `execute` starts and local
+`pushed` reports with `review` starts. The branch and issue must match uniquely.
+
+The rework guard uses 30-day production follow-ups with successful deploy
+coverage through the horizon. Without any local `Regression-of:` evidence
+across these observed windows, their rework rate is unknown. The other guards
+show revert commits per identified work, owner decisions and output tokens for
+each work's latest recorded set when that set is complete. Shadow counts show
+recorded Tier 2 plan verdicts and reviews of shipped heads.
+
+Record deployments in the clone where the panel runs. When the deployed SHA is
+known, bootstrap with `uv run scripts/process/deploy_record.py add --commit "<currently deployed sha>"`.
+The first success establishes baseline ancestry with unknown arrival times.
+Later records date newly reachable commits. Gaps in recording limit coverage.
+Projects without a deploy step can set `"deploy": false` in
+`docs/process/optimization.local.json` and use the start-to-main estimate.

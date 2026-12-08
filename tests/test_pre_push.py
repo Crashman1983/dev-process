@@ -57,9 +57,9 @@ def project(render, tmp_path):
     return _make_project(render, tmp_path)
 
 
-def _make_project(render, tmp_path):
+def _make_project(render, tmp_path, **modules):
     """The rendered repo with a bare origin, the probe gate and stack, on `feature`."""
-    out = render(tmp_path / "work", {"project_name": "d", "modules": {"git_hooks": True}})
+    out = render(tmp_path / "work", {"project_name": "d", "modules": {"git_hooks": True, **modules}})
     bare = tmp_path / "origin.git"
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
     _write(out, "docs/process/gates.local.json", json.dumps(PROBE_GATE))
@@ -897,3 +897,49 @@ def test_installed_integration_guard_applies_plan_cap_only_incoming(project, tmp
         result = _push(git, "origin", "HEAD:main", env=ROUTE)
         assert result.returncode == 0, result.stdout + result.stderr
         assert _remote(bare, "refs/heads/main") == git("rev-parse", "HEAD").stdout.strip()
+
+
+@pytest.mark.parametrize("kind", ["branch", "rejected", "merge"])
+def test_deploy_log_does_not_change_gate_outcome_or_certificate_reuse(render, tmp_path, kind):
+    """AC-25. Same tree, target, gate configuration and certificates for every trial."""
+    out, bare, git = _make_project(render, tmp_path, telemetry=True)
+    scripts = out / "scripts/process"
+    for name in ("pre_push", "test_select", "certificate", "check_review", "merge_route"):
+        source = (scripts / f"{name}.py").read_text()
+        assert all(term not in source for term in ("flow_panel", "deploy_record", "deploys.jsonl", "process-deploy"))
+
+    if kind == "rejected":
+        runner = list(STACK["runner"])
+        runner[2] += "; raise SystemExit(1)"
+        cfg = {"stacks": {"app": {**STACK, "runner": runner}}}
+        _write(out, "docs/process/testing.local.json", json.dumps(cfg))
+        git("commit", "-qam", "red runner")
+    if kind == "merge":
+        _certify(out, tmp_path, "merge", MERGE_SUITE)
+    dest = "HEAD:main" if kind == "merge" else "feature"
+    env = {"PROCESS_MERGE_ROUTE": "finish"} if kind == "merge" else {}
+
+    def push_probe():
+        (out / ".git/process-push-ok").unlink(missing_ok=True)
+        result = _push(git, "--dry-run", "origin", dest, env=env)
+        certificate_used = "merge certificate of tree" in result.stdout + result.stderr
+        return (result.returncode, _probe(tmp_path), certificate_used)
+
+    baseline = push_probe()
+    expected = (0, ["g"], True) if kind == "merge" else (
+        int(kind == "rejected"), ["g", "t app_tests"], False
+    )
+    assert baseline == expected
+    for malformed in (False, True):
+        if malformed:
+            _write(out, ".git/process-deploy/deploys.jsonl", "broken\n")
+        else:
+            rec = subprocess.run([sys.executable, str(scripts / "deploy_record.py"), "add", "--commit", "main"],
+                                 cwd=out, env=_env(tmp_path), capture_output=True, text=True)
+            assert rec.returncode == 0, rec.stderr
+        panel = subprocess.run([sys.executable, str(scripts / "tower.py"), "--flow", "--json"], cwd=out,
+                               env=_env(tmp_path), capture_output=True, text=True)
+        assert panel.returncode == 0, panel.stderr
+        assert json.loads(panel.stdout)["deploy"]["why"] == ("deploy_invalid" if malformed else None)
+        assert push_probe() == baseline
+    assert not _remote(bare, "refs/heads/feature")

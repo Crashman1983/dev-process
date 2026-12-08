@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Record attempts from the project's production deployment in its local Git clone."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import NamedTuple
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import process_git  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", re.ASCII)
+_UTC = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z")
+RESULTS = ("ok", "failed")
+
+
+def utc_text(when: datetime) -> str:
+    return when.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def utc_time(value: object) -> datetime:
+    if not isinstance(value, str) or not _UTC.fullmatch(value):
+        raise ValueError("expected an ISO UTC timestamp ending in Z")
+    return datetime.fromisoformat(value)
+
+
+def unique_object(pairs: list[tuple[str, object]]) -> dict:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key")
+    return obj
+
+
+def _git_value(root: Path, *args: str) -> str:
+    p = process_git.git_run(root, "rev-parse", *args, timeout=30)
+    if p.returncode or not p.stdout.rstrip("\n"):
+        raise OSError("git rev-parse failed")
+    return p.stdout.rstrip("\n")
+
+
+def log_path(root: Path) -> Path:
+    return root / _git_value(root, "--git-common-dir") / "process-deploy/deploys.jsonl"
+
+
+def _validate(text: str, now: datetime) -> list[dict]:
+    if text and not text.endswith("\n"):
+        raise ValueError("unterminated deploy log")
+    previous = success_time = None
+    deployed = None
+    records = []
+    for line in text.split("\n")[:-1]:
+        row = json.loads(line, object_pairs_hook=unique_object)
+        if (not isinstance(row, dict) or set(row) != {"v", "ts", "commit", "result"}
+                or type(row["v"]) is not int or row["v"] != 1
+                or not isinstance(row["commit"], str) or not SHA.fullmatch(row["commit"])
+                or row["result"] not in RESULTS):
+            raise ValueError("invalid deploy record")
+        when = utc_time(row["ts"])
+        if when > now or (previous is not None and when < previous):
+            raise ValueError("deploy timestamp is future or out of order")
+        if row["result"] == "ok":
+            if success_time == when and deployed != row["commit"]:
+                raise ValueError("simultaneous successes for different commits")
+            success_time, deployed = when, row["commit"]
+        previous = when
+        records.append(row)
+    return records
+
+
+class Snapshot(NamedTuple):
+    now: datetime
+    text: str
+    records: list[dict]
+
+
+class SnapshotError(ValueError):
+    def __init__(self, now: datetime, why: str, message: str):
+        super().__init__(message)
+        self.now = now
+        self.why = why
+
+
+def read_log(path: Path, *, now: datetime | None = None) -> Snapshot:
+    if os.name != "posix":
+        raise OSError("POSIX deploy log required")
+    # Nonblocking open keeps a FIFO from blocking before fstat. The descriptor
+    # continues to refer to the same inode while another writer replaces the path.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return Snapshot(now or datetime.now(timezone.utc), "", [])
+    cutoff = now or datetime.now(timezone.utc)
+    try:
+        with open(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise OSError("deploy log is not a regular file")
+            text = stream.read().decode("utf-8")
+        return Snapshot(cutoff, text, _validate(text, cutoff))
+    except OSError as exc:
+        raise SnapshotError(cutoff, "deploy_unreadable", str(exc)) from exc
+    except (ValueError, RecursionError) as exc:
+        raise SnapshotError(cutoff, "deploy_invalid", str(exc)) from exc
+
+
+def main(argv: list[str] | None = None, *, root: Path = ROOT) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    add = sub.add_parser("add")
+    add.add_argument("--commit", required=True)
+    add.add_argument("--result", choices=RESULTS, default="ok")
+    sub.add_parser("last")
+    args = parser.parse_args(argv)
+    try:
+        if os.name != "posix":
+            raise OSError("deployment recording requires POSIX")
+        if args.command == "add":
+            commit = _git_value(root, "--verify", "--end-of-options", f"{args.commit}^{{commit}}")
+            if not SHA.fullmatch(commit):
+                raise ValueError("git did not resolve a full commit ID")
+            path = log_path(root)
+            with process_git.FileLock(path.with_suffix(".lock")):
+                snapshot = read_log(path)
+                now = datetime.now(timezone.utc)
+                row = {"v": 1, "ts": utc_text(now), "commit": commit, "result": args.result}
+                updated = snapshot.text + json.dumps(row) + "\n"
+                _validate(updated, now)
+                process_git.atomic_write_text(path, updated)
+            return 0
+        snapshot = read_log(log_path(root))
+        for row in reversed(snapshot.records):
+            if row["result"] == "ok":
+                print(json.dumps(row))
+                return 0
+        return 1
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"deploy_record: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

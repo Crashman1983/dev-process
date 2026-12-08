@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -799,7 +800,7 @@ def test_chain_moves_each_report_to_its_next_phase(render, tmp_path, monkeypatch
     monkeypatch.setattr(mod._report, "read_reports", lambda root, **_kw: reports)
     monkeypatch.setattr(mod, "new_code_on_origin", lambda root, b, **_kw: b == "b")  # c: an attestation only
     monkeypatch.setattr(mod, "work_complete_on_origin", lambda root, b: True)
-    monkeypatch.setattr(mod, "attest_on_origin", lambda root, b: b == "d")    # e's attestation is not pushed
+    monkeypatch.setattr(mod, "_attested_origin_tip", lambda root, b: "d" * 40 if b == "d" else None)
     monkeypatch.setattr(mod, "stop", lambda root, b, **kw: stopped.append((b, kw.get("keep_report"))) or 0)
     monkeypatch.setattr(mod, "start", lambda root, *, issue, phase, **_kw: started.append((issue, phase)) or 0)
     mod.chain(out)
@@ -830,6 +831,223 @@ def _commit_file(root, rel, text, msg):
     (root / rel).write_text(text)
     _git(root, "add", "-A")
     _git(root, "commit", "-q", "-m", msg)
+
+
+@pytest.fixture
+def offer_session(render, tmp_path, monkeypatch):
+    out = render(tmp_path / "controller", {"project_name": "d", "modules": {}})
+    mod = _load_dispatch(out)
+    work = _origin_pair(tmp_path)
+    _commit_file(work, ".process-work/journal/review.md", "REVIEW work=w verdict=pass\n", "attest")
+    _git(work, "push", "-q", "origin", "w")
+    tip = _git(work, "rev-parse", "HEAD").stdout.strip()
+    # Chain still holds the real lock and reads the real origin, session and report.
+    monkeypatch.setattr(mod, "auto_reap_worktrees", lambda *_a: [])
+    monkeypatch.setattr(mod, "drain", lambda *_a: 0)
+
+    def record(*, phase="review", state="review-pass", quick=False, plan_review=False, **extra):
+        now = int(time.time())
+        rec = {"branch": "w", "issue": 7, "tier": 1 if quick else 3, "phase": phase,
+               "started": now, "quick": quick, "plan_review": plan_review, "worktree": str(work), **extra}
+        mod._write_record(work, "w", rec)
+        if state is not None:
+            mod._report.write_report(work, state, issue=7, note="", worker="w", model="fixture")
+        return rec
+
+    return mod, work, tip, record
+
+
+@pytest.mark.parametrize(("phase", "state", "quick", "plan_review", "offered", "stopped"), [
+    ("execute", "review-pass", True, False, True, True),
+    ("review", "review-pass", False, False, True, True),
+    ("execute", "done", True, False, False, True),
+    ("execute", "pushed", True, False, False, False),
+    ("review", "review-pass", False, True, False, True),
+])
+def test_chain_offers_origin_confirmed_review_pass(
+        offer_session, monkeypatch, capsys, phase, state, quick, plan_review, offered, stopped):
+    """AC-4: only the two final review-pass paths offer the exact origin tip under the chain lock."""
+    mod, work, tip, record = offer_session
+    rec = record(phase=phase, state=state, quick=quick, plan_review=plan_review)
+    events = []
+    real_stop = mod.stop
+
+    def offer(root, *, branch, tip):
+        assert mod._load_record(work, "w")[1]["started"] == rec["started"]
+        with pytest.raises(mod._ChainBusy), mod._ChainLock(work):
+            pytest.fail("the offer ran outside the chain lock")
+        events.append(("offer", root, branch, tip))
+        return {"state": "comparison", "reason": "comparison enabled"}
+
+    def stop(root, branch, *, force, keep_report):
+        events.append(("stop", root, branch, force, keep_report))
+        return real_stop(root, branch, force=force, keep_report=keep_report)
+
+    monkeypatch.setitem(sys.modules, "train", SimpleNamespace(offer=offer))
+    monkeypatch.setattr(mod, "stop", stop)
+    monkeypatch.setattr(mod, "plan_review_state", lambda *_a, **_kw: (1, True))
+    monkeypatch.setattr(mod, "plan_gates", lambda *_a: None)
+    monkeypatch.setattr(mod, "second_lens", lambda *_a: (None, ""))
+    assert mod.chain(work) == 0
+    assert events == ([("offer", work, "w", tip)] if offered else []) + (
+        [("stop", work, "w", False, True)] if stopped else [])
+    assert (mod._load_record(work, "w") is None) is stopped
+    assert ("train candidate" in capsys.readouterr().out) is offered
+
+
+def test_chain_missing_offer_keeps_legacy_transition(offer_session, monkeypatch, capsys):
+    """AC-5: D can land before Z."""
+    mod, work, _, record = offer_session
+    record()
+    monkeypatch.setitem(sys.modules, "train", SimpleNamespace())
+    assert mod.chain(work) == 0
+    assert mod._load_record(work, "w") is None
+    assert mod._report.read_reports(work)[-1]["state"] == "review-pass"
+    assert "train candidate" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("failure", "reason"), [
+    ("refusal", "train is held"),
+    ("none", "not callable"),
+    ("non-callable", "not callable"),
+    ("exception", "offer failed"),
+    ("system exit", "offer exited"),
+    ("import error", "import of train halted"),
+    ("lookup error", "lookup failed"),
+    ("not a dict", "invalid result"),
+    ("unknown state", "invalid result"),
+    ("missing reason", "invalid result"),
+    ("non-string reason", "invalid result"),
+])
+def test_chain_notes_failed_offer_and_ends_the_phase(offer_session, monkeypatch, capsys, failure, reason):
+    """AC-5 under L-Z3: the train only records a comparison, so a failed offer is a note —
+    the review-pass session still ends its phase like the path before the train shipped."""
+    mod, work, tip, record = offer_session
+    record()
+    calls = []
+
+    def failed_offer(root, *, branch, tip):
+        calls.append((root, branch, tip))
+        if failure == "exception":
+            raise RuntimeError("offer failed")
+        if failure == "system exit":
+            raise SystemExit("offer exited")
+        return {
+            "refusal": {"state": "refused", "reason": "train is held"},
+            "not a dict": ["comparison", "list"],
+            "unknown state": {"state": "accepted", "reason": ""},
+            "missing reason": {"state": "comparison"},
+            "non-string reason": {"state": "comparison", "reason": None},
+        }[failure]
+
+    class BrokenLookup:
+        def __getattr__(self, _name):
+            raise RuntimeError("lookup failed")
+
+    module = {
+        "none": SimpleNamespace(offer=None),
+        "non-callable": SimpleNamespace(offer="offer"),
+        "import error": None,
+        "lookup error": BrokenLookup(),
+    }.get(failure, SimpleNamespace(offer=failed_offer))
+    monkeypatch.setitem(sys.modules, "train", module)
+    assert mod.chain(work) == 0
+    assert mod._load_record(work, "w") is None
+    assert mod._report.read_reports(work)[-1]["state"] == "review-pass"
+    output = capsys.readouterr()
+    assert f"comparison not recorded for w at {tip}" in output.err and reason in output.err
+    assert "train candidate" in output.out
+    called = failure not in {"none", "non-callable", "import error", "lookup error"}
+    assert calls == [(work, "w", tip)] * called
+
+
+@pytest.mark.parametrize("guard", [
+    "dry run", "unreachable origin", "tip mismatch", "not an attestation",
+    "dirty", "replaced", "remote", "unknown", "no report",
+])
+def test_chain_does_not_offer_unconfirmed_review_pass(offer_session, monkeypatch, capsys, guard):
+    """AC-6: the offer runs only after every existing chain guard permits stopping."""
+    mod, work, _, record = offer_session
+    rec = record(state=None if guard == "no report" else "review-pass",
+                 remote=guard == "remote", **({"tmux_window": "%1"} if guard == "unknown" else {}))
+    if guard == "unreachable origin":
+        _git(work, "remote", "set-url", "origin", str(work / "absent.git"))
+    elif guard == "tip mismatch":
+        _commit_file(work, "a.py", "a = 1\n", "advance local branch")
+    elif guard == "not an attestation":
+        _commit_file(work, "a.py", "a = 1\n", "push code instead")
+        _git(work, "push", "-q", "origin", "w")
+    elif guard == "dirty":
+        (work / "a.py").write_text("a = 1\n")
+    elif guard == "replaced":
+        is_attestation = mod._is_attestation
+
+        def replace_session(root, tip):
+            mod._write_record(work, "w", {**rec, "started": rec["started"] + 1})
+            return is_attestation(root, tip)
+
+        monkeypatch.setattr(mod, "_is_attestation", replace_session)
+    elif guard == "unknown":
+        monkeypatch.setattr(mod, "_pane_state", lambda *_a: "unknown")
+
+    def unexpected(*_a, **_kw):
+        pytest.fail(f"{guard} allowed an offer or stop")
+
+    monkeypatch.setitem(sys.modules, "train", SimpleNamespace(offer=unexpected))
+    monkeypatch.setattr(mod, "stop", unexpected)
+    assert mod.chain(work, dry_run=guard == "dry run") == 0
+    assert mod._load_record(work, "w") is not None
+    if guard in ("dirty", "replaced", "dry run"):
+        assert "train candidate" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("change", ["new start", "new process in same second"])
+def test_chain_does_not_stop_a_replacement_created_during_offer(offer_session, monkeypatch, change):
+    """AC-6: an offer can wait while an operator replaces the judged session."""
+    mod, work, tip, record = offer_session
+    rec = record(pid=0)
+    if change == "new start":
+        replacement = {**rec, "started": rec["started"] + 1}
+    else:
+        replacement = {**rec, "pid": 42, "pid_start": "fixture"}
+
+    def offer(root, *, branch, tip: str):
+        offered.append(tip)
+        mod._write_record(root, branch, replacement)
+        return {"state": "comparison", "reason": "comparison enabled"}
+
+    def unexpected(*_a, **_kw):
+        pytest.fail("the chain tried to stop a replacement session")
+
+    offered = []
+    monkeypatch.setitem(sys.modules, "train", SimpleNamespace(offer=offer))
+    monkeypatch.setattr(mod, "stop", unexpected)
+    assert mod.chain(work) == 0
+    assert mod._load_record(work, "w")[1]["started"] == replacement["started"]
+    assert offered == [tip]
+
+
+def test_chain_does_not_stop_a_session_that_became_unknown_during_offer(offer_session, monkeypatch):
+    """AC-6: the pane can become unknown during the offer without a record change."""
+    mod, work, tip, record = offer_session
+    rec = record(tmux_window="%1")
+    monkeypatch.setattr(mod, "_pane_state", lambda _window: "live")
+
+    def offer(root, *, branch, tip):
+        offered.append(tip)
+        assert mod._load_record(root, branch)[1]["state"] == "live"
+        monkeypatch.setattr(mod, "_pane_state", lambda _window: "unknown")
+        return {"state": "comparison", "reason": "comparison enabled"}
+
+    def unexpected(*_a, **_kw):
+        pytest.fail("the chain tried to stop an unknown session")
+
+    offered = []
+    monkeypatch.setitem(sys.modules, "train", SimpleNamespace(offer=offer))
+    monkeypatch.setattr(mod, "stop", unexpected)
+    assert mod.chain(work) == 0
+    assert offered == [tip]
+    assert mod._load_record(work, "w")[1] == {**rec, "state": "unknown"}
 
 
 def test_new_code_on_origin_sees_past_bookkeeping_and_stops_at_the_attestation(render, tmp_path):
@@ -2975,7 +3193,7 @@ def test_a_quick_runs_review_pass_ends_its_phase_and_frees_the_session(render, t
     monkeypatch.setattr(mod, "_load_record", lambda root, b: (None, next(r for r in recs if r["branch"] == b)))
     monkeypatch.setattr(mod._report, "read_reports", lambda root, **_kw: reports)
     monkeypatch.setattr(mod, "new_code_on_origin", lambda root, b, **_kw: True)
-    monkeypatch.setattr(mod, "attest_on_origin", lambda root, b: True)
+    monkeypatch.setattr(mod, "_attested_origin_tip", lambda root, b: "a" * 40)
     monkeypatch.setattr(mod, "stop", lambda root, b, **kw: stopped.append(b) or 0)
     monkeypatch.setattr(mod, "start", lambda root, **_kw: 0)
     mod.chain(out)

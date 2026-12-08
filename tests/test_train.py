@@ -6533,32 +6533,41 @@ def test_p44_batched_remote_delete_handles_mixed_batch_and_non_lease_error(rende
     assert "origin's moved not deleted" in err2 and "moved since boarding" not in err2, err2
 
 
-def test_train_skips_suite_on_quiet_batch(render, tmp_path, capsys):
-    """P8.2 (AC-7): when a train batch changes only bookkeeping and configured inert
-    docs, train skips `merge_suite` while still running process gates and merging."""
+@pytest.mark.parametrize("opted", [False, True])
+def test_train_skips_suite_on_quiet_batch(render, tmp_path, capsys, monkeypatch, opted):
+    """AC-46: quiet boards run the gates with zero suite, scope or selection calls."""
     marker = tmp_path / "train-suite-ran"
+    scope_marker = tmp_path / "train-scope-ran"
     suite_cmd = f"{sys.executable} -c \"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran')\""
     out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
     _repo(out)
-    (out / "docs/process/testing.local.json").write_text(json.dumps({
+    config = {
         "merge_suite": suite_cmd,
         "areas": {"inert": "default"},
         "stacks": {"app": {"paths": ["src/**"], "runner": [sys.executable, "-c", "pass", "{paths}"],
                            "full": [sys.executable, "-c", "pass"]}},
-    }), encoding="utf-8")
-    _git(out, "add", "-A")
-    _git(out, "commit", "-q", "-m", "config quiet inert")
+    }
+    if opted:
+        config["merge_scope"] = [sys.executable, "-c", f"open({str(scope_marker)!r}, 'w').close(); print('app')"]
+        config["train_select"] = {"full_paths": [], "select_stacks": ["app"], "full_stages": ["app"]}
+    _commit_config(out, config, "config quiet inert")
     _with_origin(out, tmp_path)
     _branch(out, "docs-guide", {"docs/guide.md": "# Guide\n"})
     _git(out, "push", "-q", "origin", "docs-guide")
     train = _load_train(out)
-    rc = _run_in_process(train, out, suite=suite_cmd, push=False)
+    import test_select
+    import testing_config
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("the selector was called on a quiet range")
+
+    monkeypatch.setattr(test_select, "selection_decision", unexpected)
+    rc = _run_in_process(train, out, suite=suite_cmd, push=False, cfg=testing_config.load(out),
+                         merge_scope=config.get("merge_scope"))
     said = capsys.readouterr()
     assert rc == 0, said.out + said.err
-    assert "skipping merge suite" in said.out, said.out + said.err
-    assert not marker.exists(), "merge_suite must not run on a quiet docs-only train batch"
-
-
+    assert "skipping merge suite" in said.out
+    assert not marker.exists() and not scope_marker.exists()
 
 
 _STAGE_SUITE = ('d=$(git rev-parse --absolute-git-dir)/merge-suite; mkdir -p "$d"; '
@@ -6949,3 +6958,17 @@ def test_tagged_dod_hold_keeps_the_issue_open(render, tmp_path):
         assert "[data]" in result and "validation waits" in result and "[security]" not in result
     finally:
         _git(out, "worktree", "remove", "--force", str(wt))
+
+
+def test_an_unopted_quiet_landing_keeps_its_output(render, tmp_path):
+    from test_select_armed_train import _call, _phase, _runs, _world
+
+    out, env = _world(render, tmp_path, opted_in=False)
+    _branch(out, "alpha", {"docs/notes/guide.md": "# Quiet\n"})
+    log = _call(out, env, "train", "run", "--force", "--push")
+    assert _runs(env) == []
+    assert "with alpha (pushed)" in log and "no tests: quiet range" not in log
+    assert "quiet" not in _phase(out)
+    done = [note for name, state, note in _states_of(_load_train(out), out)
+            if name == "alpha" and state == "done"]
+    assert len(done) == 1 and done[0].startswith("merged by train ") and "no tests" not in done[0]

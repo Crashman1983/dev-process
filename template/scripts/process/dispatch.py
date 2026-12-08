@@ -1126,12 +1126,13 @@ _TEXT_TOOLS = ("grep", "rg", "ls", "head", "tail", "wc", "sed -n", "cat")
 _PHASE_SCRIPTS = {
     "brainstorm": ("report.py",),
     "plan": ("report.py", "gate_runner.py", "process_context.py", "make_review_bundle.py", "attest.py",
-             "check_ui.py", "news.py new"),
+             "check_ui.py", "news.py new", "form.py"),
     # `dispatch.py policy` only: the read-only cell lookup a delegating execute names, never `start`
     "execute": ("report.py", "gate_runner.py", "process_context.py", "make_review_bundle.py", "attest.py",
                 "red_evidence.py", "news.py new", "dispatch.py policy", "ui_evidence.py check"),
-    "review": ("report.py", "make_review_bundle.py", "attest.py"),
-    "plan_review": ("report.py", "make_review_bundle.py", "attest.py"),
+    # `form.py`: the review bundle tells the reviewer to write the report header, verdict and evidence with it
+    "review": ("report.py", "make_review_bundle.py", "attest.py", "form.py"),
+    "plan_review": ("report.py", "make_review_bundle.py", "attest.py", "form.py"),
 }
 _SCRIPT_FORMS = ("python3 scripts/process/{}", "python scripts/process/{}", "uv run scripts/process/{}")
 
@@ -5344,12 +5345,39 @@ def plan_tier_on_origin(root: Path, branch: str) -> int | None:
     return max(tiers) if tiers else None
 
 
-def attest_on_origin(root: Path, branch: str) -> bool:
-    """Is the branch's local head — its attestation — what origin holds?"""
+def _attested_origin_tip(root: Path, branch: str) -> str | None:
+    """Return the attestation commit shared by the local branch and origin."""
     local = _out(root, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
     if not local or _remote_head(root, branch) != local:
-        return False
-    return _is_attestation(root, local)
+        return None
+    return local if _is_attestation(root, local) else None
+
+
+def attest_on_origin(root: Path, branch: str) -> bool:
+    """Is the branch's local head — its attestation — what origin holds?"""
+    return _attested_origin_tip(root, branch) is not None
+
+
+def _train_offer_hold(root: Path, branch: str, tip: str) -> str | None:
+    """Return the reason to keep the session for retry, if any."""
+    try:
+        import train
+
+        offer = getattr(train, "offer", None)
+        if offer is None and not hasattr(train, "offer"):
+            return None  # dispatch can run before the train ships its offer entry
+        if not callable(offer):
+            return "train.offer is not callable"
+        result = offer(root, branch=branch, tip=tip)
+        if isinstance(result, dict) and isinstance(reason := result.get("reason"), str):
+            state = result.get("state")
+            if state in ("comparison", "offered"):
+                return None
+            if state == "refused":
+                return reason or "train.offer refused"
+        return "train.offer returned an invalid result"
+    except (Exception, SystemExit) as exc:
+        return f"{type(exc).__name__}: {exc}"
 
 
 def session_report(rec: dict, reports: list[dict]) -> dict | None:
@@ -5991,6 +6019,7 @@ def _chain(root: Path, *, dry_run: bool = False) -> int:
     for rec in records(root):
         lens: dict | None = None  # a second plan-review lens due after this pass (#478)
         plan_review_next = False
+        offer_tip: str | None = None
         if rec.get("remote") or rec.get("state") == "unknown":
             continue  # liveness lives elsewhere, or cannot be asked: act on nothing
         branch, phase = rec["branch"], rec.get("phase")
@@ -6010,11 +6039,13 @@ def _chain(root: Path, *, dry_run: bool = False) -> int:
             # a quick run (#376) has no plan to read: its own final report ends the phase
             if state == "pushed":
                 continue  # the self-check and its `review-pass` are still to come
-            if state == "review-pass" and not attest_on_origin(root, branch):
-                print(f"dispatch: {branch} finished its quick run — waiting for its attestation on origin")
-                continue
-            print(f"dispatch: {branch} finished its quick run ({state})"
-                  + (", attestation on origin — a train candidate" if state == "review-pass" else ""))
+            if state == "review-pass":
+                offer_tip = _attested_origin_tip(root, branch)
+                if offer_tip is None:
+                    print(f"dispatch: {branch} finished its quick run — waiting for its attestation on origin")
+                    continue
+            else:
+                print(f"dispatch: {branch} finished its quick run ({state})")
         elif state == "pushed" and phase == "execute":
             if dry_run:
                 print(f"dispatch: would check {branch} on origin (tasks done, code beyond the attestation)")
@@ -6062,10 +6093,10 @@ def _chain(root: Path, *, dry_run: bool = False) -> int:
             nxt = "review" if lens else "execute"
             plan_review_next = bool(lens)
         elif state == "review-pass" and phase == "review":
-            if not attest_on_origin(root, branch):
+            offer_tip = _attested_origin_tip(root, branch)
+            if offer_tip is None:
                 print(f"dispatch: {branch} passed review — waiting for its attestation on origin")
                 continue
-            print(f"dispatch: {branch} passed review, attestation on origin — a train candidate")
         else:
             continue  # blocked and everything else: the steward decides
         wt = wt_rec
@@ -6118,9 +6149,19 @@ def _chain(root: Path, *, dry_run: bool = False) -> int:
                 continue
             if uncleared:
                 nxt, plan_review = "review", True  # Tier 3: a dispatched plan review, then execute
-        current = _load_record(root, branch)
-        if current is None or current[1].get("started") != rec.get("started") or current[1].get("phase") != phase:
+        if not _same_chain_session(root, rec, for_offer=offer_tip is not None):
             continue  # the session changed since it was judged
+        if offer_tip is not None:
+            # L-Z3: the train only records a comparison this release, so an offer it cannot
+            # record is a note — it never holds the review-pass session (arming changes this)
+            if reason := _train_offer_hold(root, branch, offer_tip):
+                print(f"dispatch: train comparison not recorded for {branch} at {offer_tip} — {reason}",
+                      file=sys.stderr)
+            # An operator can replace a session while the train answers the offer.
+            if not _same_chain_session(root, rec, for_offer=True):
+                continue
+            passed = "finished its quick run (review-pass)" if phase == "execute" else "passed review"
+            print(f"dispatch: {branch} {passed}, attestation on origin — a train candidate")
         if stop(root, branch, force=False, keep_report=True) != 0:
             continue
         if nxt:
@@ -6145,6 +6186,22 @@ def _chain(root: Path, *, dry_run: bool = False) -> int:
                       + (f" --class {rec['cls']}" if rec.get("cls") else "")
                       + (f" --tier {tier}" if tier is not None else "") + f" --branch {branch}", file=sys.stderr)
     return 0 if dry_run else drain(root)
+
+
+def _same_chain_session(root: Path, rec: dict, *, for_offer: bool) -> bool:
+    loaded = _load_record(root, rec["branch"])
+    if loaded is None:
+        return False
+    _, current = loaded
+    if current.get("started") != rec.get("started") or current.get("phase") != rec.get("phase"):
+        return False
+    if not for_offer:
+        return True
+    # A replacement can have the same second-resolution start time.
+    identity = ("branch", "issue", "worktree", "pid", "pid_start", "tmux_window",
+                "evidence", "plan_review", "quick")
+    return (not current.get("remote") and current.get("state") != "unknown"
+            and all(current.get(key) == rec.get(key) for key in identity))
 
 
 def main(argv: list[str]) -> int:

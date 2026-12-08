@@ -640,3 +640,39 @@ def test_a_committed_opt_in_is_an_ordinary_config_change(project, tmp_path):
     old_sha = next(row for row in before if row.startswith("sha "))
     _, _, klass, scope, proved = old_sha.split()
     assert f"sha {head} {klass} {scope} {proved}" in _stamps(out, git)
+
+
+def test_no_train_select_keeps_the_stamp(project, tmp_path):
+    out, bare, git = project
+    _stamped(out, git, tmp_path)
+    before = _stamps(out, git)
+    result = _push(git, "origin", "feature:refs/heads/copy")
+    assert result.returncode == 0 and _remote(bare, "copy") == _head(git), result.stderr
+    assert _probe(tmp_path) == [] and _stamps(out, git) == before
+
+
+def test_a_selection_hit_writes_no_stamp(project, tmp_path):
+    # Exercise the frame with a certified response from its suite boundary.
+    out, _, git = project
+    _commit(out, git, {"app/code.py": "x = 723\n"})
+    snippet = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, "scripts/process")
+import merge_route, pre_push, test_select
+
+def selected(*args, hits, **kwargs):
+    hits.append("merge-select")
+    return 0
+
+test_select.run = selected
+pre_push._gates = lambda *args: 0
+line = merge_route.parse_ref_lines(sys.argv[1])
+raise SystemExit(pre_push.run(Path.cwd(), line, {**os.environ, "PROCESS_MERGE_ROUTE": "train"}))
+"""
+    line = f"HEAD {_head(git)} refs/heads/main {git('rev-parse', 'origin/main').stdout.strip()}"
+    result = subprocess.run([sys.executable, "-c", snippet, line], cwd=out, env=_env(tmp_path),
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "a selection certificate is no full pass" in result.stderr
+    assert not _stamps(out, git)

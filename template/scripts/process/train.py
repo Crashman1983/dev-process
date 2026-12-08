@@ -8,6 +8,7 @@ full suite, at a good moment, instead of every branch paying its own
 full run and deploy.
 
     uv run scripts/process/train.py plan [--json]        # who may board, why not, ready to depart?
+    uv run scripts/process/train.py depart [--root PATH] # record a comparison decision
     uv run scripts/process/train.py run [--suite "<full suite cmd>" [--suite-differs-ok]] [--retry "<cmd>"]
                                        [--deploy "<cmd>"] [--push] [--preflight "<cmd>"]
                                        [--min-candidates N] [--max-wait-hours H]
@@ -108,10 +109,12 @@ import argparse
 from collections import Counter
 import contextlib
 import datetime as _dt
+import errno
 from functools import cache
 import hashlib
 import itertools
 import json
+import math
 import os
 import posixpath
 import re
@@ -168,15 +171,21 @@ _GIT_ENV = {**{k: v for k, v in os.environ.items()
 _RUN_GIT_OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")
 
 
-def _refuse_git_overrides() -> bool:
-    # Train Git calls use the import-time environment; other process modules
-    # use the live environment. Both must address the same repository.
-    inherited = [name for name in _RUN_GIT_OVERRIDES if name in _GIT_ENV or name in os.environ]
+def _git_override_problem(*cached: dict) -> str | None:
+    # Every reader must address the same repository.
+    inherited = [name for name in _RUN_GIT_OVERRIDES
+                 if any(name in env for env in (os.environ, _GIT_ENV, *cached))]
     if not inherited:
-        return False
-    print(f"train: inherited Git environment: {', '.join(inherited)}. "
-          "Unset these variables before starting the train.", file=sys.stderr)
-    return True
+        return None
+    return (f"inherited Git environment: {', '.join(inherited)}. "
+            "Unset these variables before starting the train.")
+
+
+def _refuse_git_overrides() -> bool:
+    if problem := _git_override_problem():
+        print(f"train: {problem}", file=sys.stderr)
+        return True
+    return False
 
 
 def _git(root: Path, *args: str, check: bool = False,
@@ -613,7 +622,8 @@ REBASED_LOCAL = "boards local: local is a rebase of origin's commits"
 REBASED_ORIGIN = "boards origin's tip: origin is a rebase of local's commits"
 
 
-def _snapshot(root: Path, base: str, local: str | None = None) -> Snapshot:
+def _snapshot(root: Path, base: str, local: str | None = None, *,
+              require_listing: bool = False, local_only: bool = False) -> Snapshot:
     """Every local branch's SHA, and the base's, from ONE `for-each-ref` (#391): what
     boarding judges is what the train merges — a commit after it, a fetch that moves
     the base, rides no run of this train. The base by `rev-parse` only where the
@@ -626,7 +636,8 @@ def _snapshot(root: Path, base: str, local: str | None = None) -> Snapshot:
     boards (another host's force-pushed rebase, a stale local copy); only where both
     carry patches of their own is the branch held. The integration branch `local` is
     never swapped (its tip feeds the archive and the base's passes)."""
-    refs = _listed_refs(root, "refs/heads/", "refs/remotes/")
+    namespaces = ("refs/heads/",) if local_only else ("refs/heads/", "refs/remotes/")
+    refs = _listed_refs(root, *namespaces, checked=require_listing)
     seen = {name.removeprefix("refs/heads/"): sha for name, sha in refs.items() if name.startswith("refs/heads/")}
     origin = {name.removeprefix(ORIGIN_REFS): sha for name, sha in refs.items()
               if name.startswith(ORIGIN_REFS) and name != f"{ORIGIN_REFS}HEAD"}
@@ -670,26 +681,38 @@ def _diverged_reason(b: str, theirs: str, head: str) -> str:
 BEHIND_NOTE = "boards origin's tip: local is behind"
 
 
-def _fetch_branches(root: Path) -> str | None:
+def _fetch_branches(root: Path, *, origin_configured: bool = False) -> str | None:
     """Every branch of origin into its tracking ref before the snapshot (#445), best
     effort: `--prune` keeps a branch deleted on origin from boarding on an old
     tracking ref; a fetch of named branches would fail whole on one that is gone.
     None when it ran or the clone has no origin; else the note — the snapshot then
     reads the tracking refs this clone has."""
-    if _git(root, "remote", "get-url", "origin").returncode != 0:
+    if not origin_configured and _git(root, "remote", "get-url", "origin").returncode != 0:
         return None
-    r = _git(root, "fetch", "--quiet", "--prune", "origin", ORIGIN_REFSPEC)
+    # Comparison has confirmed origin and must refresh only its branch tracking refs.
+    # An empty refmap disables the configured opportunistic destinations.
+    options = ("--refmap=", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+               "--no-auto-maintenance") if origin_configured else ()
+    r = _git(root, "fetch", "--quiet", "--prune", *options, "origin", ORIGIN_REFSPEC)
     if r.returncode == 0:
         return None
     said = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f"exit {r.returncode}"
-    return (f"could not fetch the branches from origin ({said}) — boarding reads the tracking refs this "
+    problem = f"could not fetch the branches from origin ({said})"
+    if origin_configured:
+        return problem
+    return (f"{problem} — boarding reads the tracking refs this "
             "clone has; a branch pushed from another host since is judged at its last fetched tip")
 
 
-def _listed_refs(root: Path, *args: str) -> dict[str, str]:
-    """{full refname: sha} of one `for-each-ref`; {} when git failed."""
+def _listed_refs(root: Path, *args: str, checked: bool = False) -> dict[str, str]:
+    """{full refname: sha} of one `for-each-ref`; lenient readers get {} on failure."""
+    result = _git(root, "for-each-ref", "--format=%(refname) %(objectname)", *args)
+    if result.returncode:
+        if checked:
+            raise _review.GitReadError("git for-each-ref failed while reading train branches")
+        return {}
     refs: dict[str, str] = {}
-    for line in _out(root, "for-each-ref", "--format=%(refname) %(objectname)", *args).splitlines():
+    for line in result.stdout.splitlines():
         name, _, sha = line.rpartition(" ")
         if name and sha:
             refs[name] = sha
@@ -741,13 +764,14 @@ def _hold_reason(hold: dict) -> str:
 
 
 def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, *,
-               frontend_lane: bool = False) -> list[dict]:
+               frontend_lane: bool = False, pinned: Snapshot | None = None) -> list[dict]:
     """Who may board, and why not. Content is read at each branch's SHA of one
     snapshot and the base at its SHA (#391) — each candidate carries its `sha`;
     identity (the branch's issues, its work ids, its reports) is read by name.
     `snapshot`, when given, receives `base_sha` and `reports_seen` — the report
     identities at boarding, which the run compares before its push (#335) — and
     `no_lead`, how many branches the base already contains (no candidates).
+    A caller can supply its already-read snapshot through `pinned`.
     With `PROFILE_ENV` set, one JSON line on stderr gives the seconds of each
     section (`tools/bench_train_plan.py` reads it)."""
     clock = [time.perf_counter()]
@@ -758,7 +782,7 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
         profile[section] = round(now - clock[0], 3)
         clock[0] = now
 
-    snap = _snapshot(root, base, local)
+    snap = _snapshot(root, base, local) if pinned is None else pinned
     tips, base_sha = snap.tips, snap.base_sha  # origin's tip where the local head lags (#445)
     # the reports first: a hold written after this read is new to the run's check,
     # one written before it is in the hold read below
@@ -1225,7 +1249,8 @@ def _journal_passes_branch(root: Path, base: str, branch: str) -> list[dict]:
     return _review.review_passes(root, [texts[s] for s in shas], branch)
 
 
-def departure(cands: list[dict], root: Path, *, min_candidates: int, max_wait_hours: float) -> tuple[bool, str]:
+def departure(cands: list[dict], root: Path, *, min_candidates: int, max_wait_hours: float,
+              lane_lines: list[str] | None = None) -> tuple[bool, str]:
     aboard = [c for c in cands if c["eligible"]]
     if not aboard:
         return False, "nobody aboard"
@@ -1234,7 +1259,7 @@ def departure(cands: list[dict], root: Path, *, min_candidates: int, max_wait_ho
     # all morning and one train left in a day, five reviewed candidates
     # waiting). A held `full` or unknown lane does: the suite would queue
     # behind it and a lane timeout reads red.
-    lanes = _tower.lanes(root)
+    lanes = _tower.lanes(root) if lane_lines is None else lane_lines
     busy = [ln for ln in lanes if "held by" in ln and not ln.startswith("scoped:")]
     if busy:
         return False, f"lane busy: {busy[0]}"
@@ -2330,9 +2355,10 @@ class _TrainLock(process_git.FileLock):
     """Exclusive non-blocking lock on `<git-common-dir>/process-train/train.lock`
     around writing `train run` invocations (exit 75 on contention, no history row,
     worktrees untouched)."""
-    def __init__(self, root: Path):
-        super().__init__(_train_dir(root) / TRAIN_LOCK, nonblocking=True,
-                         busy_exc=lambda _msg: _TrainBusy(f"another train run holds {_train_dir(root) / TRAIN_LOCK}"))
+    def __init__(self, root: Path, *, common: Path | None = None):
+        directory = _train_dir(root) if common is None else common / TRAIN_DIR
+        super().__init__(directory / TRAIN_LOCK, nonblocking=True,
+                         busy_exc=lambda _msg: _TrainBusy(f"another train run holds {directory / TRAIN_LOCK}"))
 
 
 def _has_submodules(root: Path, wt: Path, base: str) -> bool:
@@ -3025,6 +3051,9 @@ def _record_phases(root: Path, stamp: str, phases: dict[str, float], result: str
         row.update(shadow=True, departure_id=departure_id)
     if "preboard_checks" in outcome:
         row["preboard_checks"] = outcome["preboard_checks"]
+    for flag in ("selected", "quiet"):
+        if outcome.get(flag):
+            row[flag] = True
     try:
         with (_train_dir(root) / PHASES_FILE).open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row) + "\n")
@@ -3471,6 +3500,8 @@ def _shadow_flush(root: Path, stamp: str, measure: dict, log) -> None:
                    "suite_ran": note["suite_ran"], "red_path": round_info.get("red_path"),
                    "suite_s": round_info.get("runs", {}).get("first", {}).get("suite_s", 0),
                    "red_tests": red, "ids_cut": cut, "cfg": shadow["cfg"], "settings": shadow["settings"]}
+            if note.get("selected"):
+                row["selected"] = True
             blob = json.dumps(row, default=str)
             if len(blob) > SHADOW_JOB_BYTES:
                 log(f"shadow: round {index + 1} unrecorded — the job is too large")
@@ -3520,7 +3551,9 @@ def _preflight_command(cfg: dict | None, override: str | None) -> str | None:
 
 
 def _certify_merge(wt: Path, suite: str, before: str | None, env_names: list[str], log,
-                   scope_argv: list[str] | None = None, sel=None, **record) -> tuple[bool, str | None]:
+                   scope_argv: list[str] | None = None, sel=None, *,
+                   full_attempt: tuple[str, float] | None = None,
+                   full_proof: list[str] | None = None, require_full: bool = False, **record) -> tuple[bool, str | None]:
     """The `merge` certificate of the tree the suite just ran green on — only
     when the run left the worktree as it found it (S6). `(written, evidence)`. Under a
     Selection (v2.120 I-1) the evidence is its writer form over what ran; none → none."""
@@ -3546,6 +3579,15 @@ def _certify_merge(wt: Path, suite: str, before: str | None, env_names: list[str
         log("suite green, but the tree's testing config cannot be read — no merge certificate")
         return False, None
     env_names = list(dict.fromkeys([*env_names, *(tree_cfg.get("certificate_env") or [])]))
+    if full_attempt is not None and full_proof is not None and sel is None:
+        head, started = full_attempt
+        expected = tree_cfg.get("train_select", {}).get("full_stages")
+        if (head and _out(wt, "rev-parse", "HEAD") == head and expected
+                and tree_cfg.get("merge_suite") == suite and tree_cfg.get("merge_scope") == scope_argv
+                and certificate.healed_complete(wt, started, expected=set(expected))):
+            full_proof.extend(expected)
+    if require_full and not full_proof:
+        return False, None
     if sel is not None:
         evidence = sel.certify_evidence(evidence) if sel.evidence is not None else None
         if evidence is None:
@@ -3554,7 +3596,7 @@ def _certify_merge(wt: Path, suite: str, before: str | None, env_names: list[str
     ok, why = certificate.write(wt, "merge", evidence, before_tree=before, writer="train",
                                 env_names=env_names, **record)
     log(f"merge certificate {'written' if ok else 'not written — ' + why}"
-        + (" (selection)" if sel is not None else ""))
+        + (" (selected tests only — not a full run)" if sel is not None else ""))
     return ok, evidence if ok else None
 
 
@@ -3610,6 +3652,10 @@ def _worktree_fields(root: Path, wt: Path) -> list[bytes] | None:
     return matching_fields
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"{value} is not valid JSON")
+
+
 def _declared(root: Path) -> bool | str:
     """Read only the location declaration from the regular config blob at HEAD."""
     import testing_config  # noqa: PLC0415
@@ -3630,11 +3676,8 @@ def _declared(root: Path) -> bool | str:
     if blob is None:
         return f"{refusal}: git cat-file failed"
 
-    def reject_constant(value: str) -> None:
-        raise ValueError(f"{value} is not valid JSON")
-
     try:
-        data = json.loads(blob.decode("utf-8"), parse_constant=reject_constant)
+        data = json.loads(blob.decode("utf-8"), parse_constant=_reject_json_constant)
     except (ValueError, RecursionError):
         return f"{refusal}: expected valid UTF-8 JSON"
     if not isinstance(data, dict):
@@ -3669,6 +3712,180 @@ def _train_location(root: Path) -> str | None:
                 "so approvals and holds written in the main checkout do not reach it (#509). "
                 "See train.md, 'Where the train runs'")
     return None
+
+
+COMPARISON_FILE = "comparison.jsonl"
+_COMPARISON_HOLD_COMPONENTS = frozenset({"migration", "migrations", "data", "secret", "secrets"})
+
+
+def _checkout_root(path: str | os.PathLike[str]) -> Path:
+    try:
+        raw = os.fspath(path)
+        if not raw.strip():
+            raise ValueError("the path is empty")
+        resolved = Path(raw).resolve(strict=True)
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        raise ValueError(f"cannot resolve the Git checkout at {path}: {exc}") from exc
+    top = _git_bytes(resolved, "rev-parse", "--show-toplevel")
+    if not top or not top.endswith(b"\n"):
+        raise ValueError(f"{path} is not a Git checkout")
+    return Path(os.fsdecode(top.removesuffix(b"\n"))).resolve()
+
+
+def _comparison_location(caller: str | os.PathLike[str], home: str | None) -> tuple[Path, Path, str]:
+    root = _checkout_root(caller)
+    common = _git_directory(root, "--git-common-dir")
+    if common is None or not common.is_dir():
+        raise ValueError(f"cannot verify the Git common directory at {root}")
+    if home is not None:
+        try:
+            root = _checkout_root(home)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError(f"invalid PROCESS_TRAIN_HOME: {exc}") from exc
+        if _git_directory(root, "--git-common-dir") != common:
+            raise ValueError("PROCESS_TRAIN_HOME must be a checkout of the same project")
+    local = local_integration(root)
+    if local is None:
+        raise ValueError("no local integration branch")
+    if _out(root, "symbolic-ref", "--quiet", "HEAD") != f"refs/heads/{local}":
+        raise ValueError(f"run from the integration checkout on {local}")
+    if refusal := _train_location(root):
+        raise ValueError(refusal)
+    return root, common, local
+
+
+def _comparison_thresholds() -> tuple[int, float]:
+    try:
+        minimum = int(os.environ.get("PROCESS_TRAIN_MIN", "3"))
+        if minimum <= 0:
+            raise ValueError
+    except ValueError:
+        raise ValueError("PROCESS_TRAIN_MIN must be a positive integer") from None
+    try:
+        hours = float(os.environ.get("PROCESS_TRAIN_MAX_WAIT_H", "4"))
+        if not math.isfinite(hours) or hours < 0:
+            raise ValueError
+    except ValueError:
+        raise ValueError("PROCESS_TRAIN_MAX_WAIT_H must be finite and nonnegative") from None
+    return minimum, hours
+
+
+def _comparison_board(root: Path, local: str, pin: tuple[str, str] | None) -> tuple[str, list[dict]]:
+    remotes = _git(root, "remote")
+    if remotes.returncode:
+        raise _review.GitReadError("cannot list Git remotes")
+    has_origin = "origin" in remotes.stdout.splitlines()
+    if has_origin:
+        if problem := _fetch_branches(root, origin_configured=True):
+            raise _review.GitReadError(problem)
+        if not _report.fetch_reports(root):
+            raise _review.GitReadError("could not fetch the published reports from origin")
+
+    base = base_ref(root, local) if has_origin else local
+    pinned = _snapshot(root, base, local, require_listing=True, local_only=not has_origin)
+    sha = pinned.base_sha
+    if (not _review.GIT_SHA.fullmatch(sha)
+            or _out(root, "rev-parse", "--verify", f"{sha}^{{commit}}") != sha):
+        raise _review.GitReadError(f"cannot verify the pinned base {base}")
+    if pin is not None:
+        branch, tip = pin
+        if not (isinstance(branch, str) and branch and _comparison_sha(tip)
+                and pinned.origin.get(branch) == tip):
+            raise ValueError("offer needs the full, current origin branch and tip")
+
+    board = []
+    for candidate in candidates(root, local, base, pinned=pinned):
+        row = {key: candidate[key] for key in ("branch", "sha", "eligible", "reasons")}
+        held = []
+        if row["eligible"]:
+            paths = _review.paths_in_flight(root, row["sha"], base=sha, strict=True, no_renames=True)
+            if paths is None:
+                raise _review.GitReadError(f"cannot read paths in flight for {row['branch']}")
+            held = sorted(p for p in paths if _COMPARISON_HOLD_COMPONENTS.intersection(p.casefold().split("/")))
+            if held:
+                row["eligible"] = False
+                row["reasons"] = [*row["reasons"], "would hold"]
+        row["would_hold"] = held
+        board.append({**row, "hours_waiting": candidate.get("hours_waiting")})
+    return sha, board
+
+
+def _comparison_sha(value: object) -> bool:
+    return isinstance(value, str) and bool(_review.GIT_SHA.fullmatch(value))
+
+
+def _check_comparison_row(row: object) -> None:
+    def strings(values: object) -> bool:
+        return isinstance(values, list) and all(isinstance(value, str) for value in values)
+
+    if (row["kind"] != "comparison" or not _comparison_sha(row["base_sha"])
+            or not isinstance(row["would_depart"], bool) or not isinstance(row["reason"], str)
+            or _dt.datetime.fromisoformat(row["timestamp"]).utcoffset() != _dt.timedelta(0)):
+        raise ValueError("invalid comparison fields")
+    trigger = row["trigger"]
+    if trigger != {"kind": "depart"} and not (
+        isinstance(trigger, dict) and trigger.keys() == {"kind", "branch", "tip"}
+        and trigger["kind"] == "offer" and isinstance(trigger["branch"], str)
+        and trigger["branch"] and _comparison_sha(trigger["tip"])
+    ):
+        raise ValueError("invalid comparison trigger")
+    if not isinstance(row["candidates"], list):
+        raise ValueError("invalid comparison candidates")
+    for c in row["candidates"]:
+        if (not isinstance(c["branch"], str) or not c["branch"] or not _comparison_sha(c["sha"])
+                or not isinstance(c["eligible"], bool) or not strings(c["reasons"])
+                or not strings(c["would_hold"])):
+            raise ValueError("invalid comparison candidate")
+
+
+def _append_comparison(path: Path, row: dict) -> None:
+    try:
+        previous = path.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        previous = ""
+    for line_no, line in enumerate(previous.splitlines(), 1):
+        try:
+            _check_comparison_row(json.loads(line, parse_constant=_reject_json_constant))
+        except (ValueError, KeyError, TypeError, RecursionError) as exc:
+            raise ValueError(f"invalid comparison record {path}, line {line_no}") from exc
+    sep = "\n" if previous and not previous.endswith("\n") else ""
+    process_git.atomic_write_text(path, previous + sep + json.dumps(row, allow_nan=False) + "\n")
+
+
+def _compare_departure(caller: str | os.PathLike[str], *, pin: tuple[str, str] | None = None) -> tuple[int, str]:
+    import testing_config  # noqa: PLC0415
+
+    try:
+        if problem := _git_override_problem(_report._GIT_ENV):
+            raise ValueError(problem)
+        minimum, hours = _comparison_thresholds()
+        home = os.environ.get("PROCESS_TRAIN_HOME") if pin is not None else None
+        root, common, local = _comparison_location(caller, home)
+        with _TrainLock(root, common=common):
+            sha, board = _comparison_board(root, local, pin)
+            lanes = (testing_config.lane_status(root, env=git_environment(), checked=True)
+                     if any(c["eligible"] for c in board) else [])
+            ready, reason = departure(board, root, min_candidates=minimum, max_wait_hours=hours, lane_lines=lanes)
+            trigger = {"kind": "depart"} if pin is None else {"kind": "offer", "branch": pin[0], "tip": pin[1]}
+            _append_comparison(common / TRAIN_DIR / COMPARISON_FILE, {
+                "kind": "comparison", "timestamp": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+                "trigger": trigger, "base_sha": sha, "candidates": board, "would_depart": ready, "reason": reason,
+            })
+    except _TrainBusy as exc:
+        # FileLock's nonblocking path also wraps OS locking errors in _TrainBusy.
+        cause = exc.__cause__
+        if isinstance(cause, OSError) and cause.errno not in (errno.EAGAIN, errno.EACCES, errno.EDEADLK):
+            return 2, f"train comparison refused: {cause}"
+        return 75, f"train comparison busy: {exc}"
+    except (OSError, ValueError, _review.GitReadError, subprocess.SubprocessError, RecursionError) as exc:
+        return 2, f"train comparison refused: {exc}"
+    return 0, f"train comparison recorded: {'would depart' if ready else 'would wait'} — {reason}"
+
+
+def offer(root: str | os.PathLike[str], *, branch: str, tip: str) -> dict[str, str]:
+    """Record a comparison triggered by the exact published review-pass pin."""
+    status, reason = _compare_departure(root, pin=(branch, tip))
+    return {"state": "comparison" if status == 0 else "refused", "reason": reason}
 
 
 def _preboard_worktree(root: Path) -> Path:
@@ -4182,6 +4399,17 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
                 _shadow_flush(root, stamp, measure, lambda line: _append_log(logfile, line))
 
 
+def _selection_route(root: Path, wt: Path, *, push: bool, frontend_lane: bool) -> bool:
+    """The ordinary train pushes from its staging checkout through the installed guard."""
+    if not push or frontend_lane or wt != _train_worktree(root):
+        return False
+    import merge_route  # noqa: PLC0415
+    import test_select  # noqa: PLC0415
+
+    return not (merge_route.process_skips(_GIT_ENV) or merge_route.process_skips(os.environ)) \
+        and test_select.selection_guard(wt)
+
+
 def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, logfile: Path, *,
                suite: str | None, deploy: str | None, push: bool, keep_branches: bool,
                retry: str | None = None, preflight: str | None = None,
@@ -4399,21 +4627,24 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             log(f"{kind}: the suite run aborted ({reason}; cause {cause}) — not measured, nothing judged on it")
         return state
 
-    def full_suite(wt: Path, key: str, kind: str, sel=None, rebound: bool = False) -> str:
+    def full_suite(wt: Path, key: str, kind: str, sel=None, rebound: bool = False, *, board: bool = False) -> str:
         """The suite on `wt`, remembered and — on a tree it left as found — certified.
         An aborted run is passed through untouched: no memo, no certificate, no stage times.
         `sel` (v2.120, S): the run is that Selection — its `env` is passed, its green is
         certified under its writer evidence (none without evidence) and never remembered;
         `rebound` (a base check or a probe of a Selection round) never certifies and leaves
         no green markers."""
-        nonlocal narrowing
+        nonlocal narrowing, selected_verdict, certified_full
+        fresh_full = board and needs_full
+        prove_full = board and sel is None and (fresh_full or (committed_opt_in and push))
+        head = _out(wt, "rev-parse", "HEAD") if prove_full else None
         dirty = certificate.clean_tree_problem(wt)
         if dirty:
             log(f"no merge certificate for this run: {dirty} before the suite")
         before = certificate.evidence_tree(wt) if dirty is None else None
         suite_before[wt] = before
         attempt = flakes.new_attempt()
-        folder = flakes.heal_folder(wt, attempt) if narrowing and not flakes.unloadable(wt) else None
+        folder = flakes.heal_folder(wt, attempt) if narrowing and not fresh_full and not flakes.unloadable(wt) else None
         # the `stages` file the certificate reads is this run's; a heal (#490) needs it whole
         cleared = certificate.clear_run(wt, keep=folder.name if folder else None)
         suite_started[wt] = (time.time(), cleared)
@@ -4430,13 +4661,17 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         state = timed("suite", _suite_run, wt, suite, kind, extra, keep)
         if state != "aborted":
             last_suite.update(wt=wt, kind=kind, state=state, sel=sel, started=suite_started[wt][0])
+            # A gate retry can reach the suite after the round's shadow note exists.
+            notes = (measure.get("shadow") or {}).get("notes")
+            if board and sel is not None and notes and notes[-1]["round_index"] == len(rounds) - 1:
+                notes[-1].update(selected=True, suite_ran=False)
         if flakes.plugin_unloaded(state != "green" and any(flakes._PLUGIN_LINE.match(k) for k in keep), folder):
             # S1: the recipe hides the plugin (its own PYTHONPATH): this run measured the plugin,
             # not the tree — once more without it, and not again in this repository for 30 days
             log("the pytest_heal plugin cannot load in this suite — the run once more without it")
             flakes.mark_unloadable(wt)
             narrowing = False
-            return full_suite(wt, key, kind, sel, rebound)
+            return full_suite(wt, key, kind, sel, rebound, board=board)
         if state == "aborted":
             return state
         _collect_stage_times(wt, stages, stage_seen, log)
@@ -4445,7 +4680,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             raise EnvironmentRed(f"the suite ran under an environment that runs no recipe ({noop})")
         # the memo names what ran: a run whose scope differs from the predicted one
         # (the key's) is no green of that key (plan review)
-        ran = certificate.run_evidence(wt, suite, merge_scope) if state == "green" and cleared else None
+        ran = certificate.run_evidence(wt, suite, merge_scope) if state == "green" and cleared and not fresh_full else None
         if state == "green" and key and ran is not None and sel is None \
                 and key.rsplit(" ", 1)[-1] == certificate.evidence_hash(ran):
             _remember_green_suite(root, key)
@@ -4457,14 +4692,20 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             # no memo, no green marker a later `--retry` or heal could read
             certificate.clear_run(wt)
             return state
+        proof: list[str] = []
         if state == "green" and cleared:
-            # A2 (N-B3): the lane host seen before this run must still be the host now; a quiet
-            # re-run's green carries its load context (refute 2, Neon B4)
+            # Capture full-stage proof while this attempt still owns the markers.
+            started = suite_started[wt][0]
+            attempt_fields = ({"full_attempt": (head, started), "full_proof": proof, "require_full": fresh_full}
+                              if prove_full else {})
             ok, evidence = _certify_merge(wt, suite, before, certificate_env or [], log, merge_scope, sel=sel,
-                                          before_suffix=suite_heal[wt]["suffix"], **_ctx_fields(wt))
-            if ok and sel is None and evidence and before:
-                # L-5: a whole-suite green this train certified — the full-run record's input
-                certified_full[before] = (evidence, suite_started[wt][0])
+                                          before_suffix=suite_heal[wt]["suffix"], **attempt_fields, **_ctx_fields(wt))
+            if ok and proof:
+                certified_full = (before, head, evidence, started, proof)
+        if state == "green" and fresh_full and not proof:
+            raise EnvironmentRed("the suite did not provide fresh coverage of every declared stage")
+        if state == "green" and board:
+            selected_verdict = sel is not None
         return state
 
     def _heal_units(wt: Path, plan) -> tuple[str, str, bool, list]:
@@ -4626,49 +4867,37 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
     # round's last combined-tree run, and the one the base check and the probes rebind
     suite_sel: dict[Path, object] = {}
     last_suite: dict = {}
-    certified_full: dict[str, tuple[str, float]] = {}
-    sel_cache: dict[str, object] = {}
+    certified_full: tuple[str, str, str, float, list[str]] | None = None
     round_sel = search_sel = None
     round_base: str | None = None  # a Selection round's base verdict: round-local (LQ3)
     round_base_memo = False        # … and it came from a memo or a certificate, not a run
-    sel_off_said = False
+    needs_full = selected_verdict = quiet_verdict = False
+    committed_opt_in = False
+    if cfg and "train_select" in cfg:
+        import testing_config  # noqa: PLC0415
 
-    # inert in this release: the Selection hooks wait for the selection plan (v2.121)
+        committed_opt_in = "train_select" in (testing_config.config_at(root, config_sha or "HEAD") or {})
+
     def _selection_for(wt: Path):
-        """The Selection of the combined tree `wt` (S: `test_select.train_selection`),
-        once per tree; None — the full suite. Only for the configured `merge_suite`
-        (refute r2-2): another suite has no full green to narrow from."""
-        nonlocal sel_off_said
-        if not suite or not cfg or "train_select" not in cfg:
+        """Read the net again before every eligible board attempt and latch any full obligation."""
+        nonlocal needs_full
+        if not suite or not cfg or "train_select" not in cfg or frontend_lane or needs_full:
             return None
         if suite != cfg.get("merge_suite"):
-            if not sel_off_said:
-                sel_off_said = True
-                log(f"selection: off — the suite `{suite}` is not the configured merge_suite; the full suite runs")
+            log(f"selection: off — the suite `{suite}` is not the configured merge_suite; the full suite runs")
             return None
-        try:
-            import test_select as _select  # noqa: PLC0415
-        except ImportError:
-            return None
-        choose = getattr(_select, "train_selection", None)
-        if choose is None:
-            return None
-        tree = certificate.evidence_tree(wt)
-        if tree and tree in sel_cache:
-            return sel_cache[tree]
-        try:
-            sel = choose(root, wt, base, cfg, log=log)
-        except Exception as exc:  # noqa: BLE001 — every doubt is the full suite
-            log(f"selection: off — {exc}; the full suite runs")
-            sel = None
-        if tree:
-            sel_cache[tree] = sel
-        return sel
+        import test_select as _select  # noqa: PLC0415
+
+        decision = _select.selection_decision(root, wt, base, cfg, log=log,
+                                              route=lambda: _selection_route(root, wt, push=push,
+                                                                             frontend_lane=frontend_lane))
+        needs_full = decision.needs_full
+        return decision.selection
 
     def _record_full(tree: str | None, evidence: str | None, verdict: str, **kw) -> None:
         """S I-7: the full-run record, for the configured `merge_suite` only. A refusal or
         an error is a log line, never the train's."""
-        if not tree or not suite or not cfg or suite != cfg.get("merge_suite"):
+        if not tree or not committed_opt_in or not suite or suite != cfg.get("merge_suite") or frontend_lane:
             return
         try:
             import test_select as _select  # noqa: PLC0415
@@ -4717,8 +4946,10 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             commit, gitdir = _shadow_capture(last_wt, shadow, "HEAD", "--absolute-git-dir")
             suite_ran = bool(suite and suite == (cfg or {}).get("merge_suite")
                              and last_suite.get("wt") == last_wt and last_suite.get("started", 0) >= t0)
+            selected = suite_ran and last_suite.get("sel") is not None
             shadow["notes"].append({"round_index": len(rounds) - 1, "commit": commit,
-                                    "suite_ran": suite_ran, "gitdir": last_wt / gitdir,
+                                    "suite_ran": suite_ran and not selected, "selected": selected,
+                                    "gitdir": last_wt / gitdir,
                                     "suite_started": last_suite.get("started")})
         except Exception:
             log(f"shadow: round {len(rounds)} not captured")
@@ -4755,7 +4986,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         return f"refs/heads/{local}" if head and at and head != at else None
 
     def judge(wt: Path, *, kind: str, bare_base: bool = False, memo: bool = True, fresh: bool = False,
-              board: bool = False) -> str:
+              board: bool = False, gates_done: bool = False) -> str:
         """"green", "red", "undefined" (the suite does not exist on this tree) or
         "aborted" (passed through from the suite run). With `memo=False`, the base guard
         skips this train's green on the tree, merge certificates and earlier trains' green
@@ -4763,6 +4994,10 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         abort rule's base runs the full suite. A full disk
         halts before the preflight and the gates: a gate red on ENOSPC is no red base."""
         nonlocal base_from_memo, red_in, preflight_done, hit_ctx, green_how
+        nonlocal selected_verdict, quiet_verdict, certified_full
+        if board:
+            selected_verdict = quiet_verdict = False
+            certified_full = None
         green_how = None
         last_suite.clear()  # what this judge ran, nothing older (a gate red runs no suite)
         _halt_if_disk_full(wt, log)
@@ -4772,7 +5007,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             preflight_done = True
         red_in = "gates"
         # the bare base runs without a target: it is never pushed (v2.94 C2)
-        if not timed("gates", _run_gates, wt, log, None if bare_base else merge_target(wt)):
+        if not gates_done and not timed("gates", _run_gates, wt, log, None if bare_base else merge_target(wt)):
             return "red"
         red_in = "suite"
         if not suite:
@@ -4791,6 +5026,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                         _echo(f"train: {kind} is quiet ({len(paths)} bookkeeping/inert path(s)) — "
                               f"skipping merge suite")
                         green_how = "quiet"
+                        if board:
+                            quiet_verdict = committed_opt_in
                         return "green"
                     code_paths = [p for p, c in sorted(classes.items())
                                   if c not in (_quiet.BOOKKEEPING_CLASS, _quiet.INERT_CLASS)]
@@ -4813,6 +5050,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 raise EnvironmentRed(f"the round's selection cannot be rebound to the {kind} tree ({exc})") from exc
             if rebound is None:  # never a silent full, certifying run in a Selection round (Neon cr2-3)
                 raise EnvironmentRed(f"the round's selection gave none when rebound to the {kind} tree")
+        if board and needs_full:
+            return full_suite(wt, "", kind, board=True)
         key = _suite_key(wt, suite, merge_scope)
         if key and key in green_here and memo and not fresh:
             # a bisection probe went green on this very tree minutes ago; the
@@ -4842,8 +5081,9 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 # LQ2: the full certificate above covers a selection; this one only the selection
                 hit = certificate.find(wt, ("merge",), {"merge": sel.evidence})
                 if hit is not None:
-                    log(f"{kind}: {certificate.describe(hit)} (selection) — not run again")
+                    log(f"{kind}: {certificate.describe(hit)} (selected tests only) — not run again")
                     green_how = "certificate"
+                    selected_verdict = True
                     return "green"
         if bare_base and memo and not fresh and _suite_seen_green(root, key):
             log(f"base tree {key.split()[0][:12]}: suite green on an earlier train — not run again")
@@ -4852,7 +5092,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             return "green"
         if rebound is not None:
             return full_suite(wt, key, kind, rebound, rebound=True)
-        return full_suite(wt, key, kind, sel)
+        return full_suite(wt, key, kind, sel, board=board)
 
     drift_said = False
 
@@ -5234,6 +5474,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             ran, again, heal, rerun = None, False, None, []
             round_sel = search_sel = round_base = None
             round_base_memo = False
+            selected_verdict = quiet_verdict = False
+            certified_full = None
             if frontend_lane:
                 state, merged, branch = attempt(aboard, kind="frontend lane")
                 if state != "green":
@@ -5306,7 +5548,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                 if quiet:
                     _load_wait(first_v, "first")
                 heal = None
-                if red_in == "suite" and narrowing and not (quiet and not first_v.known) and last_wt is not None and last_wt in suite_started \
+                if red_in == "suite" and narrowing and not needs_full and not (quiet and not first_v.known) and last_wt is not None and last_wt in suite_started \
                         and (suite_heal.get(last_wt) or {}).get("folder") is not None \
                         and not _changed_by_run(last_wt):
                     start, cleared = suite_started[last_wt]
@@ -5318,7 +5560,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                     if heal.no:
                         log(f"no narrowed re-run: {heal.no}")
                 # under a Selection no `--retry`: it re-runs what failed of the whole suite (T5)
-                how, why = retry_plan(red_in, None if round_sel is not None else retry,
+                how, why = retry_plan(red_in, None if round_sel is not None or needs_full else retry,
                                       healable=heal is not None and heal.no is None)
                 if quiet and not first_v.known:
                     # a test the thread banner or the suite timeout killed is in no failure list:
@@ -5339,6 +5581,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                         load_ctx = _ctx(first_v, list(heal.retried))
                     with counted("retry_unit"):
                         state, unit_abort, again, rerun = _heal_units(last_wt, heal)
+                    if state == "green":
+                        selected_verdict = suite_sel.get(last_wt) is not None
                     if state == "aborted":
                         # the repeat rebuilds the tree and runs the whole suite (#490, as `--retry`)
                         last_abort, ran = unit_abort, "full"
@@ -5351,7 +5595,7 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                     elif state == "red" and not again:
                         # code review B1: a re-run that proved nothing is no verdict on the tree —
                         # the retry it replaced runs (the first run's markers are back)
-                        how, why = retry_plan(red_in, None if round_sel is not None else retry)
+                        how, why = retry_plan(red_in, None if round_sel is not None or needs_full else retry)
                         if how != "full" and _changed_by_run(last_wt):
                             how, why = "full", "the re-run changed the worktree — rebuild and run the whole suite"
                         log(f"narrowed re-run proved nothing — retry: {how} — {why}")
@@ -5372,10 +5616,11 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                     if state == "green" and suite:
                         red_in = "suite"
                         # the suite never ran behind the red gates
-                        round_sel = _selection_for(last_wt)  # the tree's, as `judge` would choose
                         with counted("retry_full"):
-                            state = full_suite(last_wt, _suite_key(last_wt, suite, merge_scope), "retry_full",
-                                               round_sel)
+                            if cfg and "train_select" in cfg:
+                                state = judge(last_wt, kind="retry_full", board=True, memo=False, gates_done=True)
+                            else:
+                                state = full_suite(last_wt, _suite_key(last_wt, suite, merge_scope), "retry_full")
                         # the rule outside the `counted` block: its repeat counts as a run of its own.
                         # A green repeat stays a gate flake, the suite ran green for the first time
                         if state == "aborted":
@@ -5633,6 +5878,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         # (merge_route.py) refuses a push to main that does not name its route
         push_wt = last_wt if frontend_lane else _train_worktree(root)
         push_args = [f"HEAD:{local}"]
+        if selected_verdict and not _selection_route(root, push_wt, push=push, frontend_lane=frontend_lane):
+            raise EnvironmentRed("a selected landing requires the standalone pre-push guard")
         if frontend_lane:
             hook_path = _out(push_wt, "rev-parse", "--git-path", "hooks/pre-push")
             hook = push_wt / hook_path if hook_path else None
@@ -5652,6 +5899,10 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             print(f"train: the push to {local} failed: {why}. Nothing merged locally; the train "
                   f"branch {branch} stays for inspection:\n{said}", file=sys.stderr)
             return 1
+        if selected_verdict:
+            for line in (r.stdout + "\n" + r.stderr).splitlines():
+                if "merge-select certificate of tree" in line or "a selection certificate is no full pass" in line:
+                    log(line)
         log(f"pushed {branch} as origin/{local}")
         if frontend_lane and (_out(root, "rev-parse", "HEAD") != lane_local_head
                               or _out(root, "symbolic-ref", "--short", "HEAD") != local
@@ -5664,16 +5915,20 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
     _git(root, "merge", "--ff-only", judged_lane_sha if frontend_lane else branch, check=True)
     if outcome is not None:
         outcome["branches"] = list(aboard)
+        if selected_verdict:
+            outcome["selected"] = True
+        if quiet_verdict:
+            outcome["quiet"] = True
     log(f"{local} fast-forwarded to {branch} ({_out(root, 'rev-parse', '--short', 'HEAD')})")
-    if push and not frontend_lane:
-        # S I-7 (L-5): a pushed tree whose whole suite ran green in this train, certified
-        pushed = _out(root, "rev-parse", "HEAD")
-        tree = certificate.evidence_tree(root)  # the key `full_suite` certified under
-        if tree in certified_full:
-            evidence, started = certified_full[tree]
-            _record_full(tree, evidence, "green", head=pushed or None, ref=p["base"], started=started)
+    if push and certified_full is not None:
+        tree, head, evidence, started, proof = certified_full
+        if _out(root, "rev-parse", "HEAD") == head and certificate.evidence_tree(root) == tree:
+            _record_full(tree, evidence, "green", head=head, ref=p["base"], started=started, proved_stages=proof)
+    selected_note = "train judged selected tests only" if selected_verdict else ""
+    quiet_note = " (no tests: quiet range)" if quiet_verdict else ""
+    pushed_note = f" (pushed, {selected_note})" if selected_note else (" (pushed)" if push else "")
     print(f"train: {local} → {_out(root, 'rev-parse', '--short', 'HEAD')} with {', '.join(aboard)}"
-          + (" (pushed)" if push else ""))
+          + pushed_note + quiet_note)
     import dispatch as _dispatch  # lazily, as tower does
     # a branch that moved since boarding merged at its boarded SHA (#391): its new
     # commits are unreviewed and unmerged — it stays, with its records and worktree.
@@ -5741,7 +5996,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             continue
         try:
             _report.write_report(root, "done", issue=refs[0] if refs else None,
-                                 note=f"merged by train {stamp}" + (f"; issues {refs}" if refs else ""), worker=b)
+                                 note=f"merged by train {stamp}" + (f" ({selected_note})" if selected_note else "")
+                                 + (f"; issues {refs}" if refs else "") + quiet_note, worker=b)
         except SystemExit:
             pass
         try:
@@ -6097,10 +6353,12 @@ def main(argv: list[str]) -> int:
     os.environ.pop(flakes.SELECT_ENV, None)  # only the train's own runs carry one (I-4)
     p = argparse.ArgumentParser(prog="train.py", description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="command", required=True)
+    comparison = sub.add_parser("depart", help="record a comparison decision")
+    comparison.add_argument("--root", default=".")
     for name in ("plan", "run"):
         s = sub.add_parser(name)
         s.add_argument("--min-candidates", type=int)
-        s.add_argument("--max-wait-hours", type=float, default=float(os.environ.get("PROCESS_TRAIN_MAX_WAIT_H", "4")))
+        s.add_argument("--max-wait-hours", type=float, default=os.environ.get("PROCESS_TRAIN_MAX_WAIT_H", "4"))
         s.add_argument("--root", default=".")
     sub.choices["plan"].add_argument("--json", action="store_true")
     r = sub.choices["run"]
@@ -6125,6 +6383,10 @@ def main(argv: list[str]) -> int:
     r.add_argument("--keep-branches", action="store_true")
     r.add_argument("--dry-run", action="store_true")
     a = p.parse_args(argv)
+    if a.command == "depart":
+        status, message = _compare_departure(a.root)
+        print(message, file=sys.stderr if status else sys.stdout)
+        return status
     if a.command == "run" and a.frontend_lane:
         refused = [f"--{name.replace('_', '-')}" for name in
                    ("deploy", "suite", "min_candidates", "preboard", "retry") if getattr(a, name) is not None]

@@ -70,7 +70,9 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling import
-from attest_evidence import AC_LINE, STRUCK_LINE, _NAMES_A_TEST, _STRUCK_MARK, ac_key  # noqa: E402
+from attest_evidence import (  # noqa: E402
+    AC_LINE, STRUCK_LINE, _NAMES_A_TEST, _STRUCK_MARK, ac_key, criteria_block,
+)
 from check_review import (  # noqa: E402  (one owner for plan grammar and fences)
     DECISION_LINE,
     OPEN_TASK,
@@ -683,6 +685,8 @@ def check(root: Path, env: dict[str, str] | None = None) -> tuple[list[str], lis
         # whose plan owed them only at the merge passed branch push and review and failed at main
         need_tests = True
         hard += _ambiguity(rel, raw)
+        _, form_findings = criteria_block(raw, rel)
+        hard += form_findings
         hard += criteria_findings(rel, text, shall_words, need_tests=need_tests)
         hard += transitions_findings(rel, raw, need_tests=need_tests)
         seen = [h.text for h in headings(raw) if h.level in (2, 3)]  # as rendered (#443)

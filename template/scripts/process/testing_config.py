@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import json
 import math
+import posixpath
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -525,7 +527,7 @@ def parse(data) -> dict:
              "preflight_timeout", "preboard", "preboard_timeout", "stacks", "areas", "red_ids",
              "worktree_disposable_ignored", "parcels", "merge_suite_timeout", "deploy_timeout",
              "test_workers", "timeout_signatures", "ui_fixture", "ui_live_acceptance",
-             "select_shadow", "train_worktree", "frontend_lane", "scoped_lane"}
+             "select_shadow", "train_select", "train_worktree", "frontend_lane", "scoped_lane"}
     unknown = sorted(set(data) - known)
     if unknown:
         raise ConfigError(f"unknown key(s): {', '.join(unknown)} (known: {', '.join(sorted(known))})")
@@ -605,6 +607,8 @@ def parse(data) -> dict:
     if "scoped_lane" in data:
         _validate_scoped_lane(data["scoped_lane"], parsed)
         parsed["scoped_lane"] = "full"
+    if "train_select" in data:
+        parsed["train_select"] = _train_select(data["train_select"], parsed)
     return parsed
 
 
@@ -669,9 +673,16 @@ def lane_script(root: Path) -> Path | None:
     return shipped if shipped.is_file() and (root / CONFIG).is_file() else None
 
 
-def lane_status(root: Path, env: dict | None = None) -> list[str]:
+_LANE_STATUS = re.compile(
+    r"[\w-]+: (?:free(?: \(\d+ slots\))?|held by \S.*|"
+    r"\d+/\d+ slots busy.*held by \S.*)"
+)
+
+
+def lane_status(root: Path, env: dict | None = None, *, checked: bool = False) -> list[str]:
     """`lane.py status`, one line per lane (`<lane>: free` / `<lane>: held by …`);
-    empty when the project has no lanes or the script cannot answer in 20 s."""
+    empty when the project has no lanes. Checked reads raise ConfigError when
+    a configured script cannot give a usable status in 20 s."""
     import subprocess  # noqa: PLC0415
 
     script = lane_script(root)
@@ -680,9 +691,15 @@ def lane_status(root: Path, env: dict | None = None) -> list[str]:
     try:
         r = subprocess.run([sys.executable, str(script), "status"], cwd=root,
                            capture_output=True, text=True, timeout=20, env=env)
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if checked:
+            raise ConfigError(f"cannot read lane status: {exc}") from exc
         return []
-    return [ln for ln in r.stdout.splitlines() if ln.strip()]
+    lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+    if checked and (r.returncode or not lines or not all(_LANE_STATUS.fullmatch(ln) for ln in lines)):
+        detail = f"exit {r.returncode}" if r.returncode else "empty or malformed status"
+        raise ConfigError(f"cannot read lane status: {detail}")
+    return lines
 
 
 TIMEOUT_SIGNATURES_MAX = 20
@@ -754,6 +771,87 @@ def _ui_fixture(raw) -> dict:
 SELECT_SHADOW_KEYS = ("select_stacks", "full_paths", "config_files")
 
 
+SELECTION_KEYS = ("train_select",)
+DEFAULT_MAX_AGE_HOURS = 26.0
+STAGE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+
+
+def _selection_settings(raw: dict, cfg: dict, where: str) -> dict:
+    names = {stack["name"] for stack in cfg["stacks"]}
+    selected = _strings(raw.get("select_stacks"), f"{where}.select_stacks")
+    if not selected or len(set(selected)) != len(selected) or set(selected) - names:
+        raise ConfigError(f"{where}.select_stacks must name distinct configured stacks")
+    full_paths = _strings(raw.get("full_paths"), f"{where}.full_paths")
+    files = raw.get("config_files", {})
+    if not isinstance(files, dict) or files.keys() - names:
+        raise ConfigError(f"{where}.config_files must map configured stacks to basenames")
+    config_files = {}
+    special = "/\\*?[]\0" + ("{}" if where == "train_select" else "")
+    for name, value in files.items():
+        field = f"{where}.config_files.{name}"
+        basenames = _strings(value, field)
+        if any(s in (".", "..") or any(c in s for c in special) for s in basenames):
+            raise ConfigError(f"{field} needs literal basenames")
+        config_files[name] = basenames
+    return {"select_stacks": selected, "full_paths": full_paths, "config_files": config_files}
+
+
+def _train_select(raw, cfg: dict) -> dict:
+    where = "train_select"
+    known = {*SELECT_SHADOW_KEYS, "full_stages", "max_age_hours"}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where} must be an object")
+    if unknown := raw.keys() - known:
+        raise ConfigError(f"{where}: unknown key(s) {', '.join(sorted(unknown))}")
+    for key in ("merge_suite", "merge_scope"):
+        if not cfg.get(key):
+            raise ConfigError(f"{where} needs {key}")
+    settings = _selection_settings(raw, cfg, where)
+    for glob in settings["full_paths"]:
+        parts = glob.removesuffix("/").split("/")
+        # Keep this stdlib-only; tests lock the root to check_review.BOOKKEEPING.
+        if (not re.fullmatch(r"[A-Za-z0-9_.-]+", parts[0]) or parts[0] == ".process-work"
+                or any(p in ("", ".", "..") for p in parts) or any(c in glob for c in "\\\0")):
+            raise ConfigError(f"{where}.full_paths: {glob!r} needs a literal, non-bookkeeping root")
+    stage_field = f"{where}.full_stages"
+    stages = _strings(raw.get("full_stages"), stage_field)
+    if not stages or len(stages) != len(set(stages)) or any(not STAGE_NAME.fullmatch(s) for s in stages):
+        raise ConfigError(f"{stage_field} must list distinct stage names")
+    age = raw.get("max_age_hours", DEFAULT_MAX_AGE_HOURS)
+    if isinstance(age, bool) or not isinstance(age, (int, float)) or not _finite(age) or not 1 <= age <= 168:
+        raise ConfigError(f"{where}.max_age_hours must be finite hours, 1 to 168")
+    return {**settings, "full_stages": sorted(stages), "max_age_hours": float(age)}
+
+
+def train_select_settings(cfg: dict) -> dict:
+    return {key: cfg["train_select"][key] for key in SELECT_SHADOW_KEYS}
+
+
+def _selection_words(words: list[str] | None, cwd: str) -> set[str]:
+    return {posixpath.normpath(posixpath.join(cwd, word)) for word in words or ()
+            if word and not word.startswith(("-", "/"))}
+
+
+def selection_inputs(cfg: dict) -> tuple[frozenset[str], tuple[str, ...]]:
+    """Literal command words and full-run globs shared by quiet and selection."""
+    if "train_select" not in cfg:
+        return frozenset(), ()
+    globs = tuple(cfg["train_select"]["full_paths"])
+    try:
+        lexer = shlex.shlex(cfg.get("merge_suite") or "", posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        suite = list(lexer)
+    except ValueError:
+        # Without a known shell command, a selection input cannot be ruled out.
+        return frozenset(), ("**",)
+    words = _selection_words(suite, ".") | _selection_words(cfg.get("merge_scope"), ".")
+    for stack in cfg["stacks"]:
+        words |= _selection_words(stack["select"], ".")
+        words |= _selection_words(stack["runner"], stack["cwd"])
+    return frozenset(words), globs
+
+
 def shadow_settings(data) -> dict | None:
     """Validate the observation policy separately from the gate configuration."""
     try:
@@ -763,23 +861,9 @@ def shadow_settings(data) -> dict | None:
         if not isinstance(raw, dict) or raw.keys() - set(SELECT_SHADOW_KEYS):
             raise ConfigError("select_shadow must be an object with only known keys")
         cfg = parse(data)
-        names = {stack["name"] for stack in cfg["stacks"]}
-        if not cfg["merge_suite"] or not names:
+        if not cfg["merge_suite"] or not cfg["stacks"]:
             raise ConfigError("select_shadow needs a merge suite and at least one stack")
-        selected = _strings(raw.get("select_stacks"), "select_shadow.select_stacks")
-        if not selected or len(set(selected)) != len(selected) or set(selected) - names:
-            raise ConfigError("select_shadow.select_stacks must name distinct configured stacks")
-        full_paths = _strings(raw.get("full_paths"), "select_shadow.full_paths")
-        files = raw.get("config_files", {})
-        if not isinstance(files, dict) or files.keys() - names:
-            raise ConfigError("select_shadow.config_files must map configured stacks to basenames")
-        config_files = {}
-        for name, value in files.items():
-            basenames = _strings(value, f"select_shadow.config_files.{name}")
-            if any(s in (".", "..") or any(c in s for c in "/\\*?[]\0") for s in basenames):
-                raise ConfigError(f"select_shadow.config_files.{name} needs literal basenames")
-            config_files[name] = basenames
-        return {"select_stacks": selected, "full_paths": full_paths, "config_files": config_files}
+        return _selection_settings(raw, cfg, "select_shadow")
     except Exception as exc:
         return {"error": str(exc)}
 

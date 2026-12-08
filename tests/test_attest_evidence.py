@@ -4522,3 +4522,236 @@ def test_tier2_delta_refuses_effective_test_runners_and_binary_blobs(repo, kind)
     result = _attest(repo, "--with", _bound_report(repo, base=passed), "--base", passed, "--head", head)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "review the full range" in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("kind", ["valid", "legacy", "table", "prose", "spec", "archive"])
+def test_form_narrows_only_eligible_plan_mentions(repo, kind):
+    """AC-1. Compare actual attest refusals at the committed plan."""
+    from test_form import BASE_TEXT, PLAN as REL, sealed
+
+    raw = BASE_TEXT + "\nBare prose cites AC9.\n\n"
+    if kind in {"valid", "archive"}:
+        raw += sealed("- AC-1: When active, the widget shall answer.\n"
+                      "- AC-1: `tests/test_widget.py::test_widget`\n")
+    elif kind == "table":
+        raw += ("| Criterion | Requirement |\n| --- | --- |\n"
+                "| AC-1 | The widget shall answer. |\n| AC-9 | The widget shall stay active. |\n")
+    elif kind != "prose":
+        raw += "- AC-1: When active, the widget shall answer.\n"
+    _fix(repo, REL, raw)
+    if kind in {"archive", "spec"}:
+        old = repo / REL
+        new = (old.parent / "archive" / old.name if kind == "archive"
+               else repo / "specs/widget/plan.md")
+        new.parent.mkdir(parents=True, exist_ok=True)
+        _git(repo, "mv", str(old), str(new))
+        if kind == "spec":
+            new.write_text(BASE_TEXT + "\n" + sealed() + "\nBare AC9.\n")
+            new.with_name("spec.md").write_text("## Acceptance\n\n- AC-10: The spec owns this.\n")
+            _git(repo, "add", str(new.parent))
+        _git(repo, "commit", "-qm", "move plan")
+    result = _attest(repo, "--with", _report(repo), "--dry-run")
+    if kind in {"valid", "archive"}:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == 1 and "AC-9" in result.stderr, result.stderr
+        if kind == "spec":
+            assert "AC-10" in result.stderr
+
+
+@pytest.mark.parametrize("external", [
+    "- AC-9: When it closes, the widget shall flush.",
+    "- `AC-9`: When it closes, the widget shall flush.",
+    "| AC-9 | When it closes, the widget shall flush. |",
+    "AC-9 | When it closes, the widget shall flush.",
+    "- AC-9<!-- note\n-->: When it closes, the widget shall flush.",
+    "- `AC-9`<!-- note\n-->: When it closes, the widget shall flush.",
+    "AC-9<!-- note\n--> | When it closes, the widget shall flush.",
+    "1. AC-9: When it closes, the widget shall flush.",
+    "- **`AC-9`**: When it closes, the widget shall flush.",
+    "- `AC-9:` When it closes, the widget shall flush.",
+    "- *AC-9*: When it closes, the widget shall flush.",
+    "> - AC-9: When it closes, the widget shall flush.",
+])
+def test_external_ac_disables_narrowing_and_fails_bound_gate(repo, external):
+    """AC-2. Both readers judge the same bound plan."""
+    from test_form import BASE_TEXT, PLAN as REL, sealed
+    from test_plan_structure import _run
+
+    raw = BASE_TEXT + "\n" + sealed("- AC-1: When active, the widget shall answer.\n"
+                                    "- AC-1: `tests/test_widget.py::test_widget`\n")
+    raw += "\n" + external + "\n"
+    _fix(repo, REL, raw)
+    result = _attest(repo, "--with", _report(repo), "--dry-run")
+    assert result.returncode == 1 and "AC-9" in result.stderr, result.stderr
+    gate = _run(repo)
+    line = raw.splitlines().index(external.splitlines()[0]) + 1
+    assert gate.returncode == 1 and f"{REL}:{line}: form" in gate.stdout, gate.stdout
+
+
+@pytest.mark.parametrize("case", ["malformed", "duplicate", "reordered", "indented", "hidden",
+                                  "hidden-line", "bad-seal", "bom", "replacement", "fenced", "empty"])
+def test_invalid_criteria_block_preserves_old_reading_and_fails_bound_gate(repo, case):
+    """AC-3."""
+    from test_form import BASE_TEXT, PLAN as REL, TRACES, sealed
+    from test_plan_structure import _run
+
+    block = sealed()
+    cases = {
+        "malformed": block.replace("v1", "v2"),
+        "duplicate": block + "\n" + block,
+        "reordered": "<!-- /form:criteria -->\n" + block.split("<!-- /form:criteria -->")[0],
+        "indented": "    " + block,
+        "hidden": "<!--\n" + block,
+        "hidden-line": sealed(TRACES.replace("- AC-1:", "<!-- - AC-1:", 1)),
+        "bad-seal": block.replace("summary", "different"),
+        "bom": block,
+        "replacement": block + "\n�\n",
+        "fenced": "```md\n" + block + "```\n",
+        "empty": sealed(""),
+    }
+    raw = ("\ufeff" if case == "bom" else "") + BASE_TEXT + "\nBare AC9 is cited.\n\n" + cases[case]
+    _fix(repo, REL, raw)
+    result = _attest(repo, "--with", _report(repo), "--dry-run")
+    assert result.returncode == 1 and "AC-9" in result.stderr, result.stderr
+    gate = _run(repo)
+    assert gate.returncode == 1 and "form" in gate.stdout, gate.stdout
+
+
+def _install_form_hook(repo):
+    import shlex
+    import yaml
+
+    cfg = yaml.safe_load((repo / ".pre-commit-config.yaml").read_text())
+    entry = next((h["entry"] for r in cfg["repos"] for h in r["hooks"]
+                  if h["id"] == "form-check"), "python scripts/process/form.py check --staged")
+    hook = repo / ".git/hooks/pre-commit"
+    hook.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {entry.split(' ', 1)[1]}\n")
+    hook.chmod(0o755)
+    return hook
+
+
+@pytest.mark.parametrize(("name", "flags"), [
+    ("widget.md", ("--commit",)),
+    ("widget.md", ("--dry-run",)),
+    ("widget.md", ("--commit", "--exception", "Owner accepts review exception")),
+    ("widget.MD", ("--commit",)),
+    ("widget.markdown", ("--commit",)),
+    (r"sub\widget.md", ("--commit",)),
+])
+def test_attest_form_refuses_outside_evidence_before_journal_and_index_writes(repo, name, flags):
+    """AC-14. The native hook would be too late to preserve the journal."""
+    if "\\" in name and sys.platform == "win32":
+        pytest.skip("Windows uses backslashes as path separators")
+    _fix(repo, ".process-work/plans/2026-10-14-widget.md",
+         PLAN.replace("tier: 2", "tier: 3") + "\nREFUTE work=widget round=1: survives: checked proof\n")
+    hook = _install_form_hook(repo)
+    base, head = _range(repo)
+    path = (repo / _report(repo)).with_name(name)
+    rel = path.relative_to(repo).as_posix()
+    raw_header = (f"work: widget\nreview: lens\nmodel: claude-opus-5\n"
+                  f"artifact: base={base} head={head}\nverdict: pass\n\n"
+                  "<!-- form:report v1 -->\n# Review\n\nThe observed widget returns 42.\n\n")
+    proof = "- AC-1: `tests/test_widget.py::test_widget`\n"
+    path.write_text(raw_header + proof + "\n## Acceptance\n")
+    (repo / "unrelated.txt").write_text("unrelated staged work")
+    _git(repo, "add", "unrelated.txt")
+    staged = _git(repo, "ls-files", "-s")
+    journal = repo / ".process-work/journal"
+    before = {p: p.read_bytes() for p in journal.rglob("*.md")}
+    result = _attest(repo, "--with", rel, *flags, tier="3")
+    assert result.returncode == 1 and "form" in result.stderr and "Acceptance" in result.stderr, result.stderr
+    assert _git(repo, "rev-parse", "HEAD") == head
+    assert _git(repo, "ls-files", "-s") == staged
+    assert {p: p.read_bytes() for p in journal.rglob("*.md")} == before
+    assert hook.is_file()
+    if flags == ("--commit",):
+        path.write_text(raw_header + "## Acceptance\n\n" + proof)
+        result = _attest(repo, "--with", rel, "--commit", tier="3")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _git(repo, "diff", "--cached", "--name-only") == "unrelated.txt"
+
+
+def test_legacy_bound_and_supervised_reports_still_commit(repo):
+    """AC-8."""
+    _install_form_hook(repo)
+    base, head = _range(repo)
+    legacy = _bound_report(repo, claim="AC-1: tests/test_widget.py::test_widget")
+    path = repo / legacy
+    path.write_text(path.read_text() + "\nFinding: `<!-- form:report v1 -->` is documented.\n")
+    _git(repo, "add", legacy)
+    _git(repo, "commit", "-qm", "docs: legacy report")
+    result = _attest(repo, "--base", base, "--head", head, "--with", legacy, "--commit")
+    assert result.returncode == 0, result.stderr
+    for round_ in ("", "round: 2\n"):
+        rel = _supervised_report(repo, criteria=["AC-1: tests/test_widget.py::test_widget"])
+        path = repo / rel
+        path.write_text(round_ + path.read_text())
+        _git(repo, "add", rel)
+        _git(repo, "commit", "-qm", "docs: supervised report")
+
+
+@pytest.mark.parametrize("case", ["light", "optional", "plan", "strike"])
+def test_form_verdict_exact_output_is_read_by_attest(repo, case):
+    """AC-4/9."""
+    from test_form import REPORT, new_report, ok, sealed
+
+    if case in {"light", "optional"}:
+        _merge_config(repo, MERGE_CONFIG)
+        _certify_merge(repo, "merge certificate written")
+    elif case == "strike":
+        _fix(repo, ".process-work/plans/2026-10-14-widget.md",
+             PLAN.split("- AC-1:")[0] + sealed("- AC-1: struck — Obsolete.\n"))
+    phase = ("--plan-review",) if case == "plan" else ()
+    verdict = () if case == "light" else ("--verdict", "block")
+    ok(repo, *new_report(repo, "--out", REPORT, *verdict, *phase))
+    path = repo / REPORT
+    draft = path.read_text()
+    assert [line for line in draft.splitlines() if line.startswith("verdict:")] == (
+        ["verdict: block"] if verdict else [])
+    path.write_text(draft.replace("## Acceptance", "Reviewed the widget's behaviour.\n\n## Acceptance"))
+    if case == "optional":
+        ok(repo, "evidence", "add", "--report", REPORT, "--ac", "39", "--unproven")
+    ok(repo, "report", "verdict", "--report", REPORT, "pass")
+    ok(repo, "check", "--report", REPORT)
+    flags = ("--with", REPORT, "--dry-run")
+    result = _attest(repo, *flags, plan_review=bool(phase))
+    if case in {"light", "plan"}:
+        assert result.returncode == 0, result.stdout + result.stderr
+    elif case == "optional":
+        assert result.returncode == 1 and "AC-39" in result.stderr, result.stderr
+    else:
+        assert result.returncode == 1 and "struck" in result.stderr, result.stderr
+        ok(repo, "evidence", "add", "--report", REPORT, "--ac", "1", "--struck")
+        result = _attest(repo, *flags)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("case", ["eligible", "no-anchor", "plan"])
+def test_report_new_uses_the_existing_tier2_post_pass_delta_rules(repo, case):
+    """AC-6/9. A marked delta report can ride real attest on the supported route."""
+    from test_form import form
+
+    _merge_config(repo, MERGE_CONFIG)
+    _row(repo, "gpt-5.3-codex", epoch=dt.datetime.now(dt.timezone.utc).timestamp())
+    if case == "no-anchor":
+        passed = _range(repo)[1]
+    else:
+        _passed(repo)
+        passed = _git(repo, "rev-parse", "HEAD^")
+    _fix(repo)
+    head = _range(repo)[1]
+    phase = ("--plan-review",) if case == "plan" else ()
+    if case == "eligible":
+        _certify_merge(repo)
+    result = form(repo, "report", "new", "--work", "widget", "--reviewer", "lens",
+                  "--model", "claude-opus-5", "--base", passed, "--head", head,
+                  "--out", FIX_REPORT, "--verdict", "pass", *phase)
+    if case != "eligible":
+        assert result.returncode == 1 and not (repo / FIX_REPORT).exists(), result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    path = repo / FIX_REPORT
+    path.write_text(path.read_text().replace("## Acceptance", "Observed the widget.\n\n## Acceptance"))
+    result = _attest(repo, "--base", passed, "--head", head, "--with", FIX_REPORT, "--dry-run")
+    assert result.returncode == 0, result.stdout + result.stderr

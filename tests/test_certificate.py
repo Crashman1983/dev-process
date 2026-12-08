@@ -449,3 +449,39 @@ def test_an_unreadable_lane_config_is_an_unknown_host(repo):
     d.mkdir(parents=True, exist_ok=True)
     (d / "testing.local.json").write_text("{not json")
     assert c.lane_suffix(repo) is None
+
+
+def test_a_selection_certificate_is_never_a_full_one(repo):
+    c = _cert()
+    evidence = c.selection_evidence("pytest -q", {"app": ["tests/app"]}, {"stack": "app"})
+    assert _write(c, repo, kind="merge", evidence=evidence)[0]
+    assert c.find(repo, ("merge",), {"merge": evidence})
+    assert c.find(repo, ("merge",), {"merge": "pytest -q"}) is None
+
+
+def test_describe_names_a_selected_run():
+    c = _cert()
+    assert "selected tests only — not a full run" in c.describe({
+        "kind": "merge", "tree": "a" * 40, "evidence": "pytest -q\nselect=abcd",
+    })
+
+
+def test_no_certificate_while_a_selection_is_in_the_environment(repo, monkeypatch):
+    c = _cert()
+    monkeypatch.setenv("PROCESS_TEST_SELECT", "")
+    ok, why = _write(c, repo)
+    assert not ok and "a selected run" in why
+
+
+@pytest.mark.parametrize("names", ["unit lint", "unit unit lint", "unit"])
+def test_full_coverage_requires_unique_declared_stages(repo, names):
+    import time
+
+    c = _cert()
+    now = time.time()
+    folder = repo / ".git/merge-suite"
+    folder.mkdir()
+    (folder / "stages").write_text(names)
+    for name in set(names.split()):
+        (folder / f"{name}.time").write_text(f"{now} {now} 0\n")
+    assert c.healed_complete(repo, now, expected={"unit", "lint"}) == (names == "unit lint")

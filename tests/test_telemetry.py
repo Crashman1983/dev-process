@@ -4,6 +4,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 KENNI = ["Kenni", "KenniNext", "Seb", "Signal", "SvelteKit", "user_id=1", "surface:ios"]
 
 JOURNAL = ".process-work/journal"
@@ -298,13 +300,14 @@ def test_neutral_no_kenni_terms(render, tmp_path):
 
 
 def test_docdrift_green_with_module_doc(render, tmp_path):
-    out = render(tmp_path, {"project_name": "d",
-                            "modules": {"doc_drift_gate": True, "telemetry": True}})
-    r = subprocess.run(
-        [sys.executable, str(out / "scripts/process/check_doc_drift.py"), str(out)],
-        capture_output=True, text=True,
-    )
-    assert r.returncode == 0, r.stdout
+    for telemetry in (False, True):
+        out = render(tmp_path / str(telemetry), {"project_name": "d",
+                     "modules": {"doc_drift_gate": True, "telemetry": telemetry}})
+        r = subprocess.run(
+            [sys.executable, str(out / "scripts/process/check_doc_drift.py"), str(out)],
+            capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stdout
 
 
 def test_cfr_outside_git_diagnostic(render, tmp_path):
@@ -3649,3 +3652,484 @@ def test_p52_pricing_and_cache_hit_rate_honest_not_configured_partial_and_estima
     finally:
         sys.path.remove(str(out / "scripts/process"))
 
+
+
+# Flow panel uses the pinned integration tree and an independent local deploy log.
+def _flow_work(out, issue, day, *, branch=None, claim=None, author_day=None):
+    branch = branch or f"work-{issue}"
+    claim = claim or f"Closes #{issue}"
+    if _g(out, "branch", "--list", branch):
+        _g(out, "branch", "-D", branch)
+    _train_merge(out, branch, [("feat: work", {f"src/work{issue}-{branch}.py": str(day)}, _at(author_day or day))],
+                 f"train: merge {branch}\n\n{claim}", _at(day, 12))
+    return _g(out, "rev-parse", "HEAD")
+
+
+def _deploy_log(out, *records):
+    path = out / ".git/process-deploy/deploys.jsonl"
+    path.parent.mkdir(exist_ok=True)
+    lines = []
+    for sha, when, *status in records:
+        lines.append(json.dumps({"v": 1, "ts": when.isoformat().replace("+00:00", "Z"),
+                                 "commit": sha, "result": status[0] if status else "ok"}))
+    path.write_text("".join(line + "\n" for line in lines))
+    return path
+
+
+def test_first_post_baseline_deploy_uses_ancestry_despite_reused_branch_and_rollback(render, tmp_path):
+    """AC-5."""
+    out = _merges_repo(render, tmp_path)
+    base = _g(out, "rev-parse", "HEAD")
+    first = _flow_work(out, 1, 2, branch="same")
+    second = _flow_work(out, 2, 4, branch="same")
+    _deploy_log(out, (base, _dt(1)), (second, _dt(4, 13), "failed"), (first, _dt(5)),
+                (base, _dt(6)), (second, _dt(7)), (second, _dt(8)))
+    panel = _flow_module(out).flow_panel(out, now=_dt(9))
+    assert panel["deploy"] == {"ok": 5, "failed": 1, "matched": 2, "why": None}
+    assert panel["rows"]["main_prod"]["median_h"] == panel["rows"]["main_prod"]["p90_h"] == 69
+
+
+def test_bootstrap_excludes_already_shipped_work_but_keeps_older_pending_merge(render, tmp_path):
+    """AC-6."""
+    out = _merges_repo(render, tmp_path)
+    baseline = _flow_work(out, 1, 2)
+    pending = _flow_work(out, 2, 3)
+    _deploy_log(out, (baseline, _dt(5)), (pending, _dt(6)))
+    panel = _flow_module(out).flow_panel(out, now=_dt(7))
+    assert panel["deploy"]["matched"] == 1
+    assert panel["rows"]["start_prod"]["reasons"] == {"in_baseline": 1, "git_time_estimate": 1}
+
+
+def test_invalid_deploy_log_is_unknown(render, tmp_path):
+    """AC-7."""
+    out = _merges_repo(render, tmp_path)
+    sha = _flow_work(out, 1, 2)
+    _deploy_log(out, (sha, _dt(5)), ("1" * 40, _dt(5)))
+    panel = _flow_module(out).flow_panel(out, now=_dt(7))
+    assert panel["deploy"] == {"ok": None, "failed": None, "matched": 0, "why": "deploy_invalid"}
+    assert panel["rows"]["start_prod"]["reasons"] == {"deploy_invalid": 1}
+
+
+def test_unresolved_deploy_preserves_only_the_known_prefix(render, tmp_path, monkeypatch):
+    """AC-8."""
+    out = _merges_repo(render, tmp_path)
+    base = _g(out, "rev-parse", "HEAD")
+    first = _flow_work(out, 1, 2)
+    second = _flow_work(out, 2, 3)
+    panel = _flow_module(out)
+    _deploy_log(out, (base, _dt(1)), (first, _dt(4)), ("1" * 40, _dt(5)), (second, _dt(6)))
+    off = panel.flow_panel(out, now=_dt(7))
+    assert off["deploy"] == {"ok": 4, "failed": 0, "matched": 1, "why": "off_history"}
+    original = panel._range_commits
+    monkeypatch.setattr(panel, "_range_commits",
+                        lambda root, edge, nots: None if edge == second else original(root, edge, nots))
+    _deploy_log(out, (base, _dt(1)), (first, _dt(4)), (second, _dt(5)))
+    failed = panel.flow_panel(out, now=_dt(7))
+    assert failed["rows"]["main_prod"]["reasons"] == {"git_time_estimate": 1, "range_unreadable": 1}
+
+
+def test_deploy_before_merge_time_stays_unknown(render, tmp_path):
+    """AC-9."""
+    out = _merges_repo(render, tmp_path)
+    base = _g(out, "rev-parse", "HEAD")
+    sha = _flow_work(out, 1, 4)
+    _deploy_log(out, (base, _dt(1)), (sha, _dt(3)), (sha, _dt(6)))
+    panel = _flow_module(out).flow_panel(out, now=_dt(7))
+    assert panel["deploy"]["matched"] == 0
+    assert panel["rows"]["main_prod"]["reasons"] == {"reversed_time": 1}
+
+
+def test_unreadable_deploy_file_gives_no_production_time(render, tmp_path):
+    """AC-10."""
+    out = _merges_repo(render, tmp_path)
+    sha = _flow_work(out, 1, 2)
+    path = _deploy_log(out, (sha, _dt(3)))
+    path.unlink()
+    path.mkdir()
+    panel = _flow_module(out).flow_panel(out, now=_dt(7))
+    assert panel["deploy"]["why"] == "deploy_unreadable"
+    assert panel["rows"]["start_prod"]["median_h"] is None
+
+
+def test_flow_panel_mandate_deploy_false_ends_at_main(render, tmp_path):
+    """AC-11."""
+    out = _merges_repo(render, tmp_path)
+    _flow_work(out, 1, 2)
+    (out / "docs/process/optimization.local.json").write_text('{"deploy": false}')
+    panel = _flow_module(out).flow_panel(out, now=_dt(7))
+    assert panel["rows"]["start_main"]["median_h"] == 3
+    for row in ("start_prod", "main_prod"):
+        assert panel["rows"][row]["na"] == 1
+        assert panel["rows"][row]["reasons"] == {"no_deploy_configured": 1}
+
+
+def test_flow_panel_unavailable_mandate_expects_deploy(render, tmp_path, monkeypatch):
+    """AC-12."""
+    out = _merges_repo(render, tmp_path)
+    _flow_work(out, 1, 2)
+    module = _flow_module(out)
+    import mandate
+
+    file = out / "docs/process/optimization.local.json"
+    assert module.flow_panel(out, now=_dt(7))["deploy"]["why"] == "no_deploy_record"
+    file.write_text('{"deploy": false, "max_pilot_days": 0}')
+    assert module.flow_panel(out, now=_dt(7))["rows"]["start_prod"]["unknown"] == 1
+    file.write_text("[" * 20_000 + "0" + "]" * 20_000)
+    assert module.flow_panel(out, now=_dt(7))["deploy"]["why"] == "no_deploy_record"
+    monkeypatch.setattr(mandate, "load_mandate", lambda root: (None, "unreadable"))
+    assert module.flow_panel(out, now=_dt(7))["rows"]["start_prod"]["na"] == 0
+
+
+def test_flow_panel_lead_counts_only_valued_samples(render, tmp_path):
+    """AC-13/14."""
+    out = _merges_repo(render, tmp_path)
+    base = _g(out, "rev-parse", "HEAD")
+    _flow_work(out, 1, 2)
+    second = _flow_work(out, 2, 4, author_day=3)
+    _flow_work(out, 3, 5)
+    _deploy_log(out, (base, _dt(1)), (second, _dt(6)))
+    panel = _flow_module(out).flow_panel(out, now=_dt(7))
+    assert panel["rows"]["start_prod"] == {
+        "median_h": 84, "p90_h": 96, "measured": 0, "estimated": 2, "unknown": 1, "na": 0,
+        "reasons": {"git_time_estimate": 2, "no_matching_deploy": 1},
+    }
+    assert panel["rows"]["start_main"]["p90_h"] == 27
+
+
+def test_flow_panel_negative_duration_is_unknown(render, tmp_path):
+    """AC-16."""
+    out = _merges_repo(render, tmp_path)
+    _flow_work(out, 1, 2, author_day=3)
+    panel = _flow_module(out).flow_panel(out, now=_dt(7))
+    assert panel["rows"]["start_main"]["reasons"] == {"reversed_time": 1}
+
+
+@pytest.mark.parametrize("bad_source", [None, b"\xff", b"\x00"])
+def test_flow_panel_unavailable_guard_sources_are_unknown(render, tmp_path, monkeypatch, bad_source):
+    """AC-17."""
+    out = _merges_repo(render, tmp_path)
+    _flow_work(out, 1, 2)
+    module = _flow_module(out)
+    if bad_source is None:
+        import check_review
+
+        original = check_review.record_texts
+        monkeypatch.setattr(check_review, "record_texts",
+                            lambda root, kinds, **kw: None if kw.get("ref") else original(root, kinds, **kw))
+    else:
+        plan = out / ".process-work/plans/one.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_bytes(_plan_text(1).encode() + bad_source)
+        journal = out / JOURNAL / "2026-03-03.md"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        journal.write_bytes(b"COST work=1 phase=execute wall_seconds=2 tokens=12\n" + bad_source)
+        _put(out, "docs: unreadable evidence", {}, _at(3))
+    now = _dt(7)
+    panel = module.flow_panel(out, now=now)
+    for guard in ("owner", "cost"):
+        assert panel["guards"][guard]["why"] == "source_unreadable"
+        assert panel["guards"][guard]["unknown"] == 1
+    for counter in panel["shadow"].values():
+        assert counter == {"observed": 0, "blocked": 0, "unknown": 1, "na": 0,
+                           "why": "source_unreadable"}
+
+
+def _panel_review(work, tier, verdict="pass", *, base=None, head=None):
+    line = (f"REVIEW work={work} tier={tier} reviewer=claude model=example "
+            f"independence=bundle,non-implementing verdict={verdict} round=1")
+    return line if head is None else f"{line} base={base} head={head}"
+
+
+def test_flow_panel_shadow_plan_reviews_count_evidenced_tier_two_works(render, tmp_path):
+    """AC-18."""
+    out = _merges_repo(render, tmp_path)
+    for issue in range(1, 5):
+        _flow_work(out, issue, 2)
+    journal = "\n".join([_panel_review("#1-plan", 2, "block"), _panel_review("1-plan", 2),
+                         _panel_review("2-plan", 2), _panel_review("elsewhere/repo#4-plan", 2)])
+    _put(out, "docs: committed evidence", {
+        **{f".process-work/plans/issue-{i}.md": _plan_text(i, 3 if i == 3 else 2) for i in range(1, 5)},
+        ".process-work/plans/ambiguous.md": _plan_text(2),
+        f"{JOURNAL}/2026-03-03.md": journal,
+    }, _at(3))
+    panel = _flow_module(out).flow_panel(out, now=_dt(7))
+    assert panel["shadow"]["sc_b"] == {
+        "observed": 1, "blocked": 1, "unknown": 2, "na": 1, "why": "partial_coverage",
+    }
+
+
+def _panel_rework_history(render, tmp_path):
+    from datetime import timedelta
+
+    out = _merges_repo(render, tmp_path)
+    base = _g(out, "rev-parse", "HEAD")
+    _g(out, "checkout", "-qb", "fix-branch")
+    _put(out, "fix: repair\n\nRegression-of: #1, foreign/repo#2", {"src/fix.py": "fix"}, _at(2))
+    _g(out, "checkout", "-q", "main")
+    _flow_work(out, 1, 3)
+    anchor = _flow_work(out, 2, 4)
+    _g(out, "merge", "--no-ff", "-m", "chore: take fix", "fix-branch", when=_at(7))
+    fix = _g(out, "rev-parse", "HEAD")
+    late = _flow_work(out, 3, 20)
+    horizon = _dt(5) + timedelta(days=30)
+    _deploy_log(out, (base, _dt(1)), (anchor, _dt(5)), (fix, _dt(8)), (late, _dt(20, 13)), (late, horizon))
+    return out, base, anchor, fix, horizon
+
+
+def test_production_rework_uses_closed_observed_followups(render, tmp_path):
+    """AC-27."""
+    from datetime import timedelta
+
+    out, base, anchor, fix, horizon = _panel_rework_history(render, tmp_path)
+    module = _flow_module(out)
+    now = horizon + timedelta(days=1)
+    rework = module.flow_panel(out, days=60, now=now)["guards"]["rework"]
+    assert rework == {"affected": 1, "closed": 2, "open": 1, "unknown": 0, "rate": 0.5,
+                      "why": "followup_open"}
+    _deploy_log(out, (base, _dt(1)), (anchor, _dt(5)), (fix, _dt(8)),
+                ("1" * 40, _dt(9)), (fix, horizon))
+    rework = module.flow_panel(out, days=60, now=now)["guards"]["rework"]
+    assert rework["closed"] == 0 and rework["unknown"] == 3 and rework["rate"] is None
+
+
+@pytest.mark.parametrize("trailer", ["Regression-of: #1", "Regression-of: foreign/repo#1"])
+def test_production_rework_uses_trailer_evidence_across_disjoint_closed_windows(render, tmp_path, trailer):
+    """AC-27/39. A clean window can share evidence from a different observed window."""
+    from datetime import timedelta
+
+    out = _merges_repo(render, tmp_path)
+    base = _g(out, "rev-parse", "HEAD")
+    first = _flow_work(out, 1, 2)
+    _put(out, f"fix: repair\n\n{trailer}", {}, _at(8))
+    fix = _g(out, "rev-parse", "HEAD")
+    second = _flow_work(out, 2, 31)
+    second_deploy = _dt(5) + timedelta(days=40)
+    last = second_deploy + timedelta(days=30)
+    now = last + timedelta(days=1)
+    _deploy_log(out, (base, _dt(1)), (first, _dt(5)), (fix, _dt(9)), (second, second_deploy), (second, last))
+    module = _flow_module(out)
+    actual = module.flow_panel(out, days=90, now=now)["guards"]["rework"]
+    if trailer == "Regression-of: #1":
+        assert actual == {"affected": 1, "closed": 2, "open": 0, "unknown": 0, "rate": 0.5, "why": None}
+    else:
+        assert actual == {"affected": 0, "closed": 0, "open": 0, "unknown": 2, "rate": None,
+                          "why": "evidence_missing"}
+    recent = module.flow_panel(out, days=50, now=now)["guards"]["rework"]
+    assert recent == {"affected": 0, "closed": 0, "open": 0, "unknown": 1, "rate": None,
+                      "why": "evidence_missing"}
+
+
+@pytest.mark.parametrize("line", ["Regression-of trailer is unmeasured.", "Regression-of: bad"])
+def test_production_rework_distinguishes_prose_from_malformed_trailers(render, tmp_path, line):
+    """AC-27/39. Only an actual malformed trailer invalidates the observed evidence."""
+    from datetime import timedelta
+
+    out = _merges_repo(render, tmp_path)
+    base = _g(out, "rev-parse", "HEAD")
+    anchor = _flow_work(out, 1, 2)
+    _put(out, f"fix: repair\n\nA wrapped line about the\n{line}\n\nRegression-of: #1", {}, _at(8))
+    fix = _g(out, "rev-parse", "HEAD")
+    last = _dt(5) + timedelta(days=30)
+    now = last + timedelta(days=1)
+    _deploy_log(out, (base, _dt(1)), (anchor, _dt(5)), (fix, _dt(9)), (fix, last))
+    actual = _flow_module(out).flow_panel(out, days=60, now=now)["guards"]["rework"]
+    if line == "Regression-of: bad":
+        assert actual == {"affected": 0, "closed": 0, "open": 0, "unknown": 1, "rate": None,
+                          "why": "evidence_invalid"}
+    else:
+        assert actual == {"affected": 1, "closed": 1, "open": 0, "unknown": 0, "rate": 1.0, "why": None}
+
+
+def test_flow_panel_cost_rejects_partials_and_uses_last_set(render, tmp_path):
+    """AC-28."""
+    out = _merges_repo(render, tmp_path)
+    for issue in range(1, 4):
+        _flow_work(out, issue, 2)
+    _put(out, "docs: record costs", {f"{JOURNAL}/2026-03-03.md": """COST work=1 phase=execute wall_seconds=2 tokens=500
+
+COST work=1 phase=execute wall_seconds=2 tokens=20
+COST work=1 phase=review wall_seconds=2 tokens=10
+
+```
+COST broken example
+```
+COST work=2 phase=execute wall_seconds=2 tokens=42 not-measured: partial
+
+COST records are written at finish.
+"""}, _at(3))
+    _journal(out, "COST work=2 phase=execute wall_seconds=2 tokens=bad", "2026-03-04.md")  # uncommitted
+    module = _flow_module(out)
+    cost = module.flow_panel(out, now=_dt(7))["guards"]["cost"]
+    assert cost == {"known": 1, "partial": 1, "unknown": 1, "median_tokens": 30, "p90_tokens": 30,
+                    "why": "partial_coverage"}
+    _put(out, "docs: malformed cost", {}, _at(4))
+    cost = module.flow_panel(out, now=_dt(7))["guards"]["cost"]
+    assert cost["unknown"] == 3 and cost["why"] == "evidence_invalid"
+
+
+def test_flow_panel_revert_proxy_has_a_cohort_denominator(render, tmp_path):
+    """AC-30."""
+    out = _merges_repo(render, tmp_path)
+    _flow_work(out, 1, 2)
+    _flow_work(out, 2, 2, claim="Refs #2")
+    _put(out, 'Revert "first"', {}, _at(3))
+    panel = _flow_module(out).flow_panel(out, now=_dt(7))
+    assert panel["guards"]["revert"] == {"commits": 1, "works": 2, "per_work": 0.5, "why": None}
+
+
+def test_flow_panel_owner_count_uses_pinned_local_matching_plans(render, tmp_path):
+    """AC-31."""
+    out = _merges_repo(render, tmp_path)
+    for issue in range(1, 5):
+        _flow_work(out, issue, 2)
+    choice = "DECISION 2026-03-03 owner: choose A"
+    local = ".process-work/plans/one.md"
+    _put(out, "docs: plans", {
+        local: _plan_text(1),
+        ".process-work/plans/two.md": _plan_text(2, extra=choice),
+        ".process-work/plans/foreign.md": _plan_text(3, extra=choice).replace("#3", "other/repo#3"),
+        ".process-work/plans/multi.md": _plan_text(4, extra="issue: other/repo#4"),
+    }, _at(3))
+    (out / local).write_text(_plan_text(1, extra=choice))
+    panel = _flow_module(out).flow_panel(out, now=_dt(7))
+    assert panel["guards"]["owner"] == {"total": 1, "median": 0.5, "known": 2, "unknown": 2,
+                                        "why": "partial_coverage"}
+
+
+def test_flow_panel_incomplete_integration_history_has_no_cohort_statistics(render, tmp_path, monkeypatch):
+    """AC-32."""
+    out = _merges_repo(render, tmp_path)
+    _flow_work(out, 1, 2)
+    module = _flow_module(out)
+    original = module._git_out
+    for result, reason in ((None, "history_unavailable"), ("true", "shallow_history")):
+        monkeypatch.setattr(module, "_git_out", lambda root, *args, **kw:
+                            result if "--is-shallow-repository" in args else original(root, *args, **kw))
+        module._EVENTS_READ.clear()
+        assert module.flow_panel(out, now=_dt(7)) == {"v": 1, "days": 28, "why": reason}
+
+
+def test_delayed_push_is_visible_only_as_a_commit_time_estimate(render, tmp_path):
+    """AC-35."""
+    out = _merges_repo(render, tmp_path)
+    base = _g(out, "rev-parse", "HEAD")
+    staged = _flow_work(out, 1, 2)
+    _g(out, "update-ref", "refs/remotes/origin/main", base)
+    _deploy_log(out, (base, _dt(1)))
+    _g(out, "update-ref", "refs/remotes/origin/main", staged)  # publication after staging
+    _deploy_log(out, (base, _dt(1)), (staged, _dt(5)))
+    panel = _flow_module(out).flow_panel(out, now=_dt(7))
+    row = panel["rows"]["main_prod"]
+    assert row["median_h"] == 69 and row["estimated"] == 1 and row["measured"] == 0
+    assert row["reasons"] == {"git_time_estimate": 1}
+
+
+def test_refs_only_and_two_line_work_are_excluded_even_after_carrier_deploys(render, tmp_path):
+    """AC-36."""
+    out = _merges_repo(render, tmp_path)
+    base = _g(out, "rev-parse", "HEAD")
+    _flow_work(out, 70, 2, claim="Refs #70")
+    _flow_work(out, 1, 3, claim="Refs #1")
+    first = _flow_work(out, 2, 4)
+    _g(out, "reset", "--hard", base)
+    _flow_work(out, 70, 5, branch="other-line")
+    _g(out, "merge", "--no-ff", "-m", "chore: carrier", first, when=_at(6))
+    carrier = _g(out, "rev-parse", "HEAD")
+    last = _flow_work(out, 3, 7)
+    _deploy_log(out, (base, _dt(1)), (first, _dt(5, 14)), (carrier, _dt(6, 12)), (last, _dt(8)))
+    panel = _flow_module(out).flow_panel(out, now=_dt(9))
+    assert panel["cohort"] == {"identified": 4, "eligible": 1, "multi_or_side": 3,
+                               "closure_unknown": 0, "other": 0, "unclaimed_events": 0, "mixed_events": 0}
+    assert panel["deploy"]["matched"] == 1
+    # Refs-only on the first-parent chain independently exercises the closure exclusion.
+    _flow_work(out, 4, 9, claim="Refs #4")
+    assert _flow_module(out).flow_panel(out, now=_dt(10))["cohort"]["closure_unknown"] == 1
+
+
+def test_flow_panel_local_handoff_gaps_require_unambiguous_pairs(render, tmp_path):
+    """AC-37."""
+    out = _merges_repo(render, tmp_path)
+    _flow_work(out, 1, 3, author_day=2)
+    _flow_work(out, 2, 4)
+    dispatch = out / ".git/process-dispatch"
+    dispatch.mkdir()
+    for branch in ("work-1", "work-2"):
+        for state, hour in (("planned", 10), ("pushed", 15)):
+            _host_report(out, _at(2, hour), state, branch, int(branch[-1]))
+        for phase, hour in (("execute", 11), ("review", 17)):
+            local = _dt(2, hour).astimezone().strftime("%Y%m%d-%H%M%S")
+            (dispatch / f"{branch}-{phase}-{local}.log").touch()
+    module = _flow_module(out)
+    panel = module.flow_panel(out, now=_dt(7))
+    assert panel["rows"]["plan_wait"]["median_h"] == 1
+    assert panel["rows"]["review_wait"]["median_h"] == 2
+    assert panel["rows"]["plan_wait"]["unknown"] == panel["rows"]["review_wait"]["unknown"] == 1
+    _host_report(out, _at(2, 10), "planned", "work-1", 1)
+    assert module.flow_panel(out, now=_dt(7))["rows"]["plan_wait"]["unknown"] == 2
+
+
+def test_flow_panel_shadow_code_counts_exact_shipped_heads_with_unknown_coverage(render, tmp_path):
+    """AC-38."""
+    out = _merges_repo(render, tmp_path)
+    base = _g(out, "rev-parse", "HEAD")
+    _flow_work(out, 1, 2)
+    head = _g(out, "rev-parse", "HEAD^2")
+    _flow_work(out, 2, 2)
+    journal = "\n".join([_panel_review("#1", 2, "block", base=base, head=head),
+                         _panel_review("1", 2, base=base, head=head),
+                         _panel_review("2", 2, base=base, head=head)])
+    _put(out, "docs: journal", {
+        ".process-work/plans/one.md": _plan_text(1), ".process-work/plans/two.md": _plan_text(2),
+        f"{JOURNAL}/2026-03-03.md": journal,
+    }, _at(3))
+    module = _flow_module(out)
+    assert module.flow_panel(out, now=_dt(7))["shadow"]["sc_c"] == {
+        "observed": 1, "blocked": 1, "unknown": 1, "na": 0, "why": "partial_coverage",
+    }
+    _put(out, "docs: bad review", {f"{JOURNAL}/2026-03-04.md": "REVIEW work=1 broken"}, _at(4))
+    assert module.flow_panel(out, now=_dt(7))["shadow"]["sc_c"]["why"] == "evidence_invalid"
+
+
+def test_rework_uses_fix_production_not_commit_time_or_foreign_issue(render, tmp_path):
+    """AC-39."""
+    from datetime import timedelta
+
+    out, _, _, _, horizon = _panel_rework_history(render, tmp_path)
+    panel = _flow_module(out).flow_panel(out, days=60, now=horizon + timedelta(days=1))
+    assert panel["guards"]["rework"]["affected"] == 1
+    assert panel["guards"]["rework"]["closed"] == 2
+
+
+def test_flow_panel_marks_git_start_estimated(render, tmp_path):
+    """AC-14."""
+    out = _merges_repo(render, tmp_path)
+    _flow_work(out, 1, 3, author_day=2)
+    row = _flow_module(out).flow_panel(out, now=_dt(7))["rows"]["start_main"]
+    assert row["median_h"] == 27 and row["estimated"] == 1 and row["measured"] == 0
+    assert row["reasons"] == {"git_time_estimate": 1}
+
+
+def test_open_followup_crossing_a_broken_deploy_prefix_is_unknown(render, tmp_path):
+    """AC-8/27."""
+    out = _merges_repo(render, tmp_path)
+    base = _g(out, "rev-parse", "HEAD")
+    anchor = _flow_work(out, 1, 3)
+    _deploy_log(out, (base, _dt(1)), (anchor, _dt(4)), ("1" * 40, _dt(5)))
+    panel = _flow_module(out).flow_panel(out, now=_dt(7))
+    assert panel["deploy"]["matched"] == 1
+    assert panel["guards"]["rework"]["open"] == 0
+    assert panel["guards"]["rework"]["unknown"] == 1
+
+
+def test_handoff_report_without_an_issue_does_not_create_an_association(render, tmp_path):
+    """AC-37."""
+    out = _merges_repo(render, tmp_path)
+    _flow_work(out, 1, 3, author_day=2)
+    dispatch = out / ".git/process-dispatch"
+    dispatch.mkdir()
+    when = _dt(2, 11).astimezone().strftime("%Y%m%d-%H%M%S")
+    (dispatch / f"work-1-execute-{when}.log").touch()
+    _host_report(out, _at(2, 9), "started", "work-1", None)
+    _host_report(out, _at(2, 10), "planned", "work-1", 1)
+    row = _flow_module(out).flow_panel(out, now=_dt(7))["rows"]["plan_wait"]
+    assert row["median_h"] == 1 and row["estimated"] == 1

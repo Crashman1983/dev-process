@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from test_tower_ui import _load_ui, _repo, _req_once, _start_server, _stop_server
+from test_tower_ui import _child_flow, _load_ui, _repo, _req_once, _start_server, _stop_server
 
 T0 = 1_764_590_000  # the current session's start
 
@@ -752,6 +752,8 @@ class N {
     this.style = {}; this.dataset = {}; this.disabled = false; this.value = "";
     this.scrollTop = 0; this.scrollHeight = 1000; this.clientHeight = 100; }
   appendChild(c) { this.children.push(c); return c; }
+  replaceChildren(...children) { this._t = ""; this.children = children; }
+  querySelector(s) { return find(this, n => s === "#" + n.id); }
   get childNodes() { return this.children; }
   set textContent(v) { this._t = String(v); this.children = []; }
   get textContent() { return this._t + this.children.map(c => c.textContent).join(" "); }
@@ -975,6 +977,30 @@ const SCENARIO = process.argv[2];
       out.labels = (out.labels || []).concat(text("fresh-line"));
       fire(5000);
     }
+  } else if (SCENARIO === "flow") {
+    document.getElementById("flow-panel").open = true;
+    const snapshot = state({ flow: JSON.parse(process.argv[3]), flow_age_seconds: 4 });
+    take("/api/state").resolve(resp(200, snapshot));
+    await flush();
+    const box = document.getElementById("flow-box");
+    const headline = box.children[0];
+    out.status = text("flow-status");
+    out.headline = headline?.textContent;
+    out.title = headline?.children[0]?.textContent;
+    out.values = headline?.children[1]?.children.map(n => n.textContent);
+    out.text = box.textContent;
+    const coverage = find(box, n => n.tagName === "details");
+    if (coverage) {
+      out.coverage = coverage.textContent;
+      out.coverageTitle = coverage.children[0].textContent;
+      out.coverageOpen = !!coverage.open;
+      out.footer = box.children.at(-1).textContent;
+      coverage.open = true;
+      fire(5000);
+      take("flow=1").resolve(resp(200, snapshot));
+      await flush();
+      out.coverageStillOpen = !!find(box, n => n.tagName === "details")?.open;
+    }
   } else if (SCENARIO === "sections") {
     take("/api/state").resolve(resp(200, state({
       items: [row({ key: "w", branch: "feat/w", status: "blocked", section: "waiting", waits_on: "steward",
@@ -1018,8 +1044,9 @@ def page(ui, tmp_path):
     js = tmp_path / "harness.js"
     js.write_text(_HARNESS.replace("__PAGE__", script), encoding="utf-8")
 
-    def run(scenario: str) -> dict:
-        r = subprocess.run([node, str(js), scenario], capture_output=True, text=True, timeout=30)
+    def run(scenario: str, payload=None) -> dict:
+        r = subprocess.run([node, str(js), scenario, json.dumps(payload)],
+                           capture_output=True, text=True, timeout=30)
         assert r.returncode == 0, r.stderr
         return json.loads(r.stdout.strip().splitlines()[-1])
     return run
@@ -1069,6 +1096,42 @@ def test_page_sections(page):
     assert got["waitingHead"] == "Waiting (2)"
     assert "holds nvim" in got["leftover"]
     assert "/dev/shm/x" in got["attention"]
+
+
+@pytest.mark.parametrize("kind", ["estimated", "no_deploy", "unavailable"])
+def test_page_promotes_start_to_production_headline(page, kind):
+    from datetime import datetime, timezone
+
+    snapshot = _child_flow(datetime(2026, 12, 8, tzinfo=timezone.utc))
+    if kind == "estimated":
+        snapshot["deploy"].update(ok=2, failed=0, matched=1, why=None)
+        snapshot["rows"]["start_prod"].update(
+            median_h=2, p90_h=3, estimated=1, unknown=1, na=0,
+            reasons={"git_time_estimate": 1, "no_matching_deploy": 1},
+        )
+        snapshot["rows"]["main_prod"] = {**snapshot["rows"]["start_prod"], "median_h": 1, "p90_h": 1}
+        snapshot["guards"]["rework"]["why"] = "evidence_missing"
+    elif kind == "unavailable":
+        snapshot = {"v": 1, "days": 28, "why": "module_unavailable"}
+    got = page("flow", snapshot)
+    assert got["status"] == "Updated 4 s ago"
+    assert got["title"] == "Start → production"
+    assert got["text"].count("Start → production") == 1
+    if kind == "estimated":
+        assert got["values"] == ["Median 2 h", "p90 3 h"]
+        assert "Estimate" in got["headline"]
+    else:
+        assert got["values"] == ["Median —", "p90 —"]
+        reason = "No production deploy configured" if kind == "no_deploy" else "Telemetry module unavailable"
+        assert reason in got["headline"]
+    if kind != "unavailable":
+        assert "Shadow: Tier 2 plan review skipped" in got["text"]
+        assert "Shadow: review after merge" in got["text"] and "Merged heads" in got["text"]
+        assert "shipped" not in got["text"]
+        assert got["coverageTitle"] == "Coverage"
+        assert got["coverageOpen"] is False and got["coverageStillOpen"] is True
+        assert "Cohort — identified 2" in got["coverage"] and "Deploy — ok" in got["coverage"]
+        assert "2026-12-08T00:00:00Z" in got["footer"] and "aaaaaaaaaaaa" in got["footer"]
 
 
 def test_page_waiting_counts_each_question_once_per_branch(page):

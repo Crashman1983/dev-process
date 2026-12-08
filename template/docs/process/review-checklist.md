@@ -70,16 +70,18 @@ rows of the touched files (`inventory.py for-plan`, where the project keeps
 inventories) in the tasks that touch them; and for a change a user notices,
 the task that writes its news fragment (`news.md`).
 
-- **Full acceptance trace.** For each `AC-<id>` the plan
-  names, the report carries `AC-<id>: <path>::<test>` — the test that fails
-  when that behaviour is deleted — or `AC-<id>: unproven`, a `kind=test-gap`
-  finding. `attest.py` checks this trace for Tier 3, gate code, and work without qualifying light evidence. Check the
+- **Full acceptance trace.** Use `form.py report new` with the bundle's
+  range, work, phase and round. Put findings above `## Acceptance` and use
+  `form.py evidence add` for the test that fails when the criterion breaks.
+  Record `--struck` for a struck criterion or `--unproven` for a
+  `kind=test-gap` finding. `attest.py` checks the trace for Tier 3, gate
+  code, and work without qualifying light evidence. Check the
   named test, not its name: does it pass on a stub, a mocked-away call, or
   state outside its temp dir? Downstream, four of six missed majors in one
   night were tests that could not go red (#225).
-- **Light Tier 2 product code.** Use one independent report whose visible
-  header names `work: <id>`, `review: pass` (or `verdict: pass`) and
-  `artifact: base=<sha> head=<sha>`. Record what you reviewed below it.
+- **Light Tier 2 product code.** Use one independent report and record what
+  you reviewed below its header. Set `pass` with `form.py report verdict`,
+  then pass the final report to attest.
   A matching local unscoped merge certificate from
   `test_select.py run --class merge --certify` makes the per-criterion
   trace optional. Named tests still have to exist and run at the head.

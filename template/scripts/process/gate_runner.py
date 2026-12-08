@@ -131,6 +131,10 @@ def with_local_gates(root: Path) -> tuple[dict, dict]:
         raise _local_refused("must be a mapping {name: {module, command or exec}}")
     gates, local = {}, {}
     for name, entry in data.items():
+        if name == "feature-registry":
+            raise _local_refused("feature-registry is reserved for the template — add the project's "
+                                 "check under its own name and configure template rules in "
+                                 "feature-registry.local.json")
         if (not isinstance(entry, dict) or "module" not in entry
                 or ("command" in entry) == ("exec" in entry)):
             raise _local_refused(f"{name}: needs 'module' (a module key or null) and one of "
