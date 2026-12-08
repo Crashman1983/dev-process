@@ -1339,6 +1339,16 @@ _HTML_PAGE = r"""<!DOCTYPE html>
     }
     .flow-card h3 { margin: 0 0 4px; font-size: 13px; font-weight: 650; }
     .flow-card p { margin: 4px 0 0; }
+    .flow-headline { background: var(--sub); padding: 14px; }
+    .flow-headline h3 { font-size: 15px; }
+    .flow-percentiles {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px; margin: 10px 0 8px;
+    }
+    .flow-value { display: block; font-size: 26px; font-weight: 650; line-height: 1.2; }
+    .flow-coverage, .flow-footer { overflow-wrap: anywhere; }
+    .flow-coverage > summary { cursor: pointer; }
+    .flow-footer { border-top: 1px solid var(--border); margin: 10px 0 0; padding-top: 8px; }
     .shot-more { min-height: 44px; }
     .shot-overlay {
       position: fixed; inset: 0; background: var(--bg); z-index: 10; overflow: auto;
@@ -1831,6 +1841,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         const age = latest?.flow_age_seconds;
         status.textContent = !panel ? "Calculating local flow…"
           : (latest.flow_loading ? "Refreshing · " : "") + "Updated " + flowNumber.format(age ?? 0) + " s ago";
+        const coverageOpen = box.querySelector("#flow-coverage")?.open ?? false;
         box.replaceChildren();
         if (!panel) return;
 
@@ -1839,25 +1850,29 @@ _HTML_PAGE = r"""<!DOCTYPE html>
           parent.appendChild(element);
           return element;
         }
-        if (panel.why) {
-          text(box, "p", flowLabels.reasons[panel.why], "flow-status");
-          return;
-        }
         const value = n => n === null ? "—" : flowNumber.format(n);
         const hours = n => n === null ? "—" : value(n) + " h";
         const metrics = record => Object.entries(record).filter(([key]) => key !== "why")
           .map(([key, n]) => key.replaceAll("_", " ") + " " + value(n)).join(" · ");
         const because = record => record.why ? " · " + flowLabels.reasons[record.why] : "";
-        text(box, "p", panel.days + " days · " + panel.now + " · " + panel.integration.slice(0, 12), "xs mono");
-        text(box, "p", flowLabels.provenance, "xs muted");
-        text(box, "p", "Cohort — " + metrics(panel.cohort), "xs");
-        text(box, "p", "Deploy — " + metrics(panel.deploy) + because(panel.deploy), "xs");
-        const grid = text(box, "div", "", "flow-grid");
-        for (const [key, title] of Object.entries(flowLabels.rows)) {
-          const row = panel.rows[key];
-          const card = text(grid, "article", "", "flow-card");
+
+        function leadTime(card, title, row, headline = false) {
           text(card, "h3", title);
-          text(card, "p", "Median " + hours(row.median_h) + " · p90 " + hours(row.p90_h), "mono");
+          if (headline) {
+            const percentiles = text(card, "div", "", "flow-percentiles");
+            for (const [label, duration] of [["Median", row?.median_h ?? null], ["p90", row?.p90_h ?? null]]) {
+              const stat = text(percentiles, "div", "");
+              text(stat, "span", label, "xs muted");
+              text(stat, "strong", hours(duration), "flow-value mono");
+            }
+            if (row?.estimated) text(card, "p", "Estimate", "xs muted");
+          } else {
+            text(card, "p", "Median " + hours(row.median_h) + " · p90 " + hours(row.p90_h), "mono");
+          }
+          if (!row) {
+            text(card, "p", flowLabels.reasons[panel.why], "xs muted");
+            return;
+          }
           text(card, "p", "measured " + row.measured + " · estimated " + row.estimated
             + " · unknown " + row.unknown + " · inapplicable " + row.na, "xs");
           const n = row.measured + row.estimated;
@@ -1866,13 +1881,36 @@ _HTML_PAGE = r"""<!DOCTYPE html>
           if (n > 0 && n < 5) note.push("confidence: low (n=" + n + "<5)");
           text(card, "p", note.join(" · "), "xs muted");
         }
+
+        const headline = text(box, "article", "", "flow-card flow-headline");
+        leadTime(headline, flowLabels.rows.start_prod, panel.rows?.start_prod, true);
+        if (panel.why) return;
+        text(box, "p", "Work start uses Git author time and production uses the first attributable recorded deploy. "
+          + "Handoffs use local report and dispatch timestamps.", "xs muted");
+
+        const grid = text(box, "div", "", "flow-grid");
+        for (const [key, title] of Object.entries(flowLabels.rows)) {
+          if (key === "start_prod") continue;
+          leadTime(text(grid, "article", "", "flow-card"), title, panel.rows[key]);
+        }
         const guards = text(box, "div", "", "flow-grid");
         for (const [key, title] of Object.entries(flowLabels.guards)) {
           const guard = panel.guards[key] ?? panel.shadow[key];
           const card = text(guards, "article", "", "flow-card");
           text(card, "h3", title);
+          if (key === "sc_c") text(card, "p", "Merged heads", "xs muted");
           text(card, "p", metrics(guard) + because(guard), "xs");
         }
+
+        const coverage = text(box, "details", "", "flow-coverage xs");
+        coverage.id = "flow-coverage";
+        coverage.open = coverageOpen;
+        text(coverage, "summary", "Coverage");
+        text(coverage, "p", "Cohort — " + metrics(panel.cohort));
+        text(coverage, "p", "Deploy — " + metrics(panel.deploy) + because(panel.deploy));
+        text(coverage, "p", flowLabels.provenance, "muted");
+        text(box, "p", panel.days + " days · Generated " + panel.now + " · " + panel.integration.slice(0, 12),
+          "flow-footer xs mono muted");
       }
 
       async function fetchState(force) {
@@ -2412,7 +2450,12 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 
 _HTML_PAGE = _HTML_PAGE.replace("__FLOW_LABELS__", json.dumps({
     "reasons": _tower.FLOW_REASONS, "rows": _tower.FLOW_ROWS,
-    "provenance": _tower.FLOW_PROVENANCE, "guards": _tower.FLOW_GUARDS,
+    "provenance": _tower.FLOW_PROVENANCE,
+    "guards": {
+        **_tower.FLOW_GUARDS,
+        "sc_b": "Shadow: Tier 2 plan review skipped",
+        "sc_c": "Shadow: review after merge",
+    },
 }))
 
 
