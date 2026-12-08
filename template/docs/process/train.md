@@ -165,6 +165,50 @@ main checkout), `OLD` (the old clone) and `HOME_WT` (the new home).
 7. Once the check passes and the steward verifies each reissued hold in
    `tower.train_holds` from the main checkout, re-enable the repointed launchers.
 
+## Comparison week
+
+Run `python3 scripts/process/train.py depart [--root PATH]` from the existing
+integration checkout. The command records whether the current board would
+depart. It uses the same eligibility rules as the manual train, then labels
+passengers with a changed `migration`, `migrations`, `data`, `secret` or
+`secrets` path component as `would hold`. The match ignores case and covers
+both sides of a committed rename. These passengers stay off the comparison
+board. The thresholds are `PROCESS_TRAIN_MIN` (default 3) and
+`PROCESS_TRAIN_MAX_WAIT_H` (default 4). A busy lane other than `scoped` or a
+red gate ledger can delay the comparison decision.
+
+The command refreshes origin branch and published-report refs when origin is
+configured. It appends one JSON line to
+`<git-common-dir>/process-train/comparison.jsonl` under the manual train's
+lock. Each row has `kind: "comparison"`, a UTC `timestamp`, the `trigger`,
+the pinned `base_sha`, `candidates` with their SHAs, eligibility, reasons
+and `would_hold` paths, and the `would_depart` result and `reason`.
+The trigger identifies a scheduled or terminal `depart`, or a review-pass
+`offer` with the branch and exact origin tip. An origin-only branch can
+trigger a comparison. The candidates still come from locally represented
+branches. A report that has yet to be published cannot supply a remote hold.
+
+Exit 0 means the comparison row was recorded, including an empty or waiting
+board. Exit 75 means the train lock was busy. Exit 2 means the comparison
+was refused. Actual departures still use the manual train, with deploy an
+explicit owner decision. The comparison record supplies no gate evidence.
+
+To collect a week of comparisons with the systemd user timer:
+
+1. Follow the [tower guide](tower.md) to install the project-local user timer
+   and paired oneshot service. Set `PROCESS_TRAIN_HOME` in the service to the
+   absolute path of this project's existing integration checkout, locked if
+   linked. The tick runs autopilot and then that checkout's own `depart`
+   command. Keep `SuccessExitStatus=75` in the unit.
+2. Run `systemctl --user daemon-reload` and start the oneshot when dispatch
+   is idle. Check its status with `systemctl --user status` and its journal
+   with `journalctl --user -u`, using your service's name. Verify one new
+   comparison row in the common-directory record. Enable the timer with
+   `systemctl --user enable --now` and check `systemctl --user list-timers`.
+3. Keep the comparison rows for one week and review departures, path holds,
+   threshold waits and lane waits alongside manual use. End the comparison
+   schedule with `systemctl --user disable --now` on the timer.
+
 ## Run settings
 
 **`--suite` is the full suite of every stack**: backend, frontend, whatever

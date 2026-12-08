@@ -669,9 +669,16 @@ def lane_script(root: Path) -> Path | None:
     return shipped if shipped.is_file() and (root / CONFIG).is_file() else None
 
 
-def lane_status(root: Path, env: dict | None = None) -> list[str]:
+_LANE_STATUS = re.compile(
+    r"[\w-]+: (?:free(?: \(\d+ slots\))?|held by \S.*|"
+    r"\d+/\d+ slots busy.*held by \S.*)"
+)
+
+
+def lane_status(root: Path, env: dict | None = None, *, checked: bool = False) -> list[str]:
     """`lane.py status`, one line per lane (`<lane>: free` / `<lane>: held by …`);
-    empty when the project has no lanes or the script cannot answer in 20 s."""
+    empty when the project has no lanes. Checked reads raise ConfigError when
+    a configured script cannot give a usable status in 20 s."""
     import subprocess  # noqa: PLC0415
 
     script = lane_script(root)
@@ -680,9 +687,15 @@ def lane_status(root: Path, env: dict | None = None) -> list[str]:
     try:
         r = subprocess.run([sys.executable, str(script), "status"], cwd=root,
                            capture_output=True, text=True, timeout=20, env=env)
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if checked:
+            raise ConfigError(f"cannot read lane status: {exc}") from exc
         return []
-    return [ln for ln in r.stdout.splitlines() if ln.strip()]
+    lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+    if checked and (r.returncode or not lines or not all(_LANE_STATUS.fullmatch(ln) for ln in lines)):
+        detail = f"exit {r.returncode}" if r.returncode else "empty or malformed status"
+        raise ConfigError(f"cannot read lane status: {detail}")
+    return lines
 
 
 TIMEOUT_SIGNATURES_MAX = 20
