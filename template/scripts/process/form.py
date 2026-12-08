@@ -118,7 +118,7 @@ def form_findings(rel: str, data: bytes) -> list[str]:
     """Check intrinsic form only, from the caller's already fixed bytes."""
     if ev.plan_form_path(rel):
         return ev.criteria_block(data.decode("utf-8", errors="replace"), rel)[1]
-    if ev._is_report_path(rel):
+    if ev.riding_report_path(rel):
         raw = data.decode("utf-8", errors="replace")
         if ev.marker_lines(raw.splitlines(), "report"):
             try:
@@ -159,7 +159,7 @@ def _staged_findings(root: Path) -> list[str]:
     changed = _git(root, "diff", "--cached", "--no-renames", "--name-only", "-z",
                    "--diff-filter=AMRTU", "--")
     paths = [rel for rel in os.fsdecode(changed).split("\0")
-             if ev.plan_form_path(rel) or ev._is_report_path(rel)]
+             if ev.plan_form_path(rel) or ev.riding_report_path(rel)]
     if not paths:
         return []
     entries = ev._entries(os.fsdecode(_git(root, "--literal-pathspecs", "ls-files", "-s", "-z", "--", *paths)))
@@ -183,8 +183,9 @@ def _path(root: Path, path: str, *, plan: bool, write: bool = False) -> str:
     if plan:
         if not ev.plan_form_path(rel) or (write and review.record_kind(rel) != "plan"):
             raise ValueError(f"{rel}: use a regular {'active ' if write else ''}plan under {review.PLANS_ACTIVE}")
-    elif not ev._is_report_path(rel):
-        raise ValueError(f"{rel}: use a Markdown report under {review.REVIEW_REPORTS}")
+    elif not (ev._is_report_path(rel) if write else ev.riding_report_path(rel)):
+        raise ValueError(f"{rel}: use a report under {review.REVIEW_REPORTS}"
+                         + (" with a portable .md path" if write else ""))
     return rel
 
 
@@ -247,8 +248,7 @@ def _line(value: str, field: str) -> str:
 
 
 def _id(value: str) -> str:
-    value = value.removeprefix("AC-")
-    match = ev.AC_ID.fullmatch(f"AC-{value}")
+    match = ev.AC_ID.fullmatch(value) or ev.AC_ID.fullmatch(f"AC-{value}")
     if not match or not value.isascii():
         raise Findings(f"invalid AC id {value!r} — use an ASCII id such as AC-1")
     return ev.ac_key(match)
@@ -375,14 +375,29 @@ def _new_report(args, root: Path) -> str:
     model = _line(args.model, "model")
     if args.bundle and (args.base or args.head):
         raise ValueError("pass --bundle or --base and --head")
-    bundle = _decode(Path(args.bundle).read_bytes()) if args.bundle else None
+    bundle = None
+    if args.bundle:
+        path = Path(args.bundle)
+        if not path.is_absolute() and not path.exists():
+            path = root / path
+        # A bundle includes diff bytes and uses the same text view as attest.
+        bundle = path.read_text(encoding="utf-8", errors="replace")
     base, head, problems = attest.artifact_range(args, bundle_text=bundle)
     if problems:
         raise Findings("\n".join(problems))
     if not all(attest._full_or_none(root, sha) for sha in (base, head)):
         raise Findings("report range needs full base and head commit SHAs present in this clone")
     if problem := review.full_round_base_problem(root, base, head):
-        raise Findings(problem)
+        if args.plan_review:
+            raise Findings(problem)
+        try:
+            integration = review._integration_base(root, head, lagging=False)
+        except review.GitReadError:
+            raise Findings(problem) from None
+        if not integration:
+            raise Findings(problem)
+        if reason := ev.delta_review_problem(root, integration[1], base, head, head, work):
+            raise Findings(f"{problem}\nTier 2 post-pass delta: {reason}")
     plan, plan_text = _pinned_plan(root, work, head)
     round_ = args.round
     if bundle is not None:
@@ -407,7 +422,7 @@ def _new_report(args, root: Path) -> str:
         phase = "-plan" if args.plan_review else ""
         suffix = f"-r{number}" if number is not None else ""
         target = f"{review.REVIEW_REPORTS}/{dt.date.today()}-{work}{phase}-{reviewer}{suffix}.md"
-    rel = _path(root, target, plan=False)
+    rel = _path(root, target, plan=False, write=True)
     lines = [f"work: {work}", f"review: {reviewer}", f"artifact: base={base} head={head}", f"model: {model}"]
     if args.plan_review:
         lines.append("phase: plan")

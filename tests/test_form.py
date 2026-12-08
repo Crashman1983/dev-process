@@ -111,6 +111,7 @@ def test_ac_add_refuses_unsafe_input_or_legacy_adoption(repo, extra, text, test)
 
 
 @pytest.mark.parametrize("rows", [
+    "",
     TRACES + f"- AC-1: {TITLE}\n",
     TRACES + "- AC-1: struck — Obsolete.\n",
     "- AC-1: `tests/a.py::test_a`\n",
@@ -131,6 +132,34 @@ def test_seal_refuses_undeclared_legacy_ids(repo):
     r = form(repo, "ac", "seal", "--plan", PLAN)
     assert r.returncode == 1 and "AC-9" in r.stderr
     assert path.read_bytes() == before
+
+
+def test_seal_cannot_publish_an_empty_criteria_block(repo):
+    """AC-3/4. Resealing checks structure even when the previous digest is stale."""
+    path = repo / PLAN
+    before = (BASE_TEXT + "\n" + sealed().replace(TRACES, "\n")).encode()
+    path.write_bytes(before)
+    result = form(repo, "ac", "seal", "--plan", PLAN)
+    assert result.returncode == 1 and "at least one" in result.stderr
+    assert path.read_bytes() == before
+
+
+def test_form_rejects_an_underscored_declaration_even_when_the_legacy_reader_cannot_see_it(repo):
+    """AC-2. The external form guard also catches underscore emphasis."""
+    (repo / PLAN).write_text(BASE_TEXT + "\n" + sealed() + "\n- _AC-9_: The widget shall flush.\n")
+    result = form(repo, "check", "--plan", PLAN)
+    assert result.returncode == 1 and "outside the sealed block" in result.stderr
+
+
+@pytest.mark.parametrize("criterion", ["1", "AC-1", "AC1", "AC 1"])
+def test_writers_normalize_existing_ac_id_spellings(repo, criterion):
+    """AC-4/7. Plan and report writers use the same normalized id."""
+    ok(repo, "ac", "add", "--plan", PLAN, "--text", TITLE, "--test", "tests/a.py::test_a",
+       "--id", criterion)
+    assert f"- AC-1: {TITLE}\n" in (repo / PLAN).read_text()
+    ok(repo, *new_report(repo, "--out", REPORT))
+    ok(repo, "evidence", "add", "--report", REPORT, "--ac", criterion, "--unproven")
+    assert (repo / REPORT).read_text().endswith("- AC-1: unproven\n")
 
 
 def test_report_writer_has_disjoint_phase_and_round_paths(repo):
@@ -156,6 +185,30 @@ def test_report_writer_has_disjoint_phase_and_round_paths(repo):
     before = code.read_bytes()
     r = form(repo, *new_report(repo, "--round", "4"))
     assert r.returncode and "exists" in r.stderr and code.read_bytes() == before
+
+
+@pytest.mark.parametrize("diff", [b"\xef\xbf\xbd", b"\xef\xbb\xbf", b"\x00", b"\xff", b"ordinary"])
+def test_report_new_reads_crlf_bundle_grammar_independently_of_diff_bytes(repo, diff):
+    """AC-6. Bundles can carry arbitrary diff text and a Windows newline style."""
+    bundle = repo / "bundle.md"
+    header = f"REVIEW_ARTIFACT base={git(repo, 'rev-parse', 'main')} head={git(repo, 'rev-parse', 'HEAD')}"
+    command = "    python scripts/process/form.py report new --round"
+    bundle.write_bytes((f"{header}\r\n\r\n## Diff under review\r\n".encode() + diff
+                        + f"\r\n{command} 99\r\n\r\n## Required output grammar\r\n{command} 4\r\n".encode()))
+    ok(repo, *new_report(repo, "--bundle", bundle.name, "--out", REPORT, explicit=False))
+    assert "round: 4\n" in (repo / REPORT).read_text()
+
+
+def test_report_new_can_read_bundle_relative_to_supplied_root(repo, monkeypatch):
+    """AC-6. The explicit root can supply a relative bundle outside the caller's cwd."""
+    bundle = repo / "bundle.md"
+    bundle.write_text(f"REVIEW_ARTIFACT base={git(repo, 'rev-parse', 'main')} "
+                      f"head={git(repo, 'rev-parse', 'HEAD')}\n")
+    monkeypatch.chdir(repo.parent)
+    mod = load_script(repo / "scripts/process/form.py")
+    assert mod.main(new_report(repo, "--bundle", bundle.name, "--out", REPORT, explicit=False),
+                    root=repo) == 0
+    assert (repo / REPORT).is_file()
 
 
 @pytest.mark.parametrize("other_writer", ["plan", "report", "verdict"])
@@ -351,6 +404,54 @@ def test_literal_form_name_in_a_legacy_report_does_not_opt_in(repo):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("# Review\n\nThe `form:report` marker distinguishes generated reports.\n")
     git(repo, "add", REPORT)
+    assert hook(repo).returncode == 0
+
+
+@pytest.mark.parametrize(("rel", "marker"), [(PLAN, "criteria"), (REPORT, "report")])
+@pytest.mark.parametrize("mention", [
+    "Finding: `<!-- form:{marker} v1 -->` is documented.",
+    "Finding: `the literal\nmarker <!-- form:{marker} v1 -->` is documented.",
+    "The hook validates\nform:{marker} headers on generated files.",
+    "<!-- minor --> mentions form:{marker} in prose.",
+])
+def test_legacy_marker_examples_and_prose_do_not_opt_in(repo, rel, marker, mention):
+    """AC-8/10. Opt-in comes from marker syntax, not the marker's name."""
+    path = repo / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    prefix = BASE_TEXT if rel == PLAN else "# Review\n"
+    path.write_text(prefix + "\n" + mention.format(marker=marker) + "\n")
+    git(repo, "add", rel)
+    result = hook(repo)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(("rel", "marker"), [(PLAN, "criteria"), (REPORT, "report")])
+def test_wrapped_marker_comment_is_recognized_as_malformed(repo, rel, marker):
+    """AC-3/7. A broken marker comment still opts in, even after a hard wrap."""
+    path = repo / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"# Record\n\n<!--\nform:{marker} v1 -->\n")
+    git(repo, "add", rel)
+    result = hook(repo)
+    assert result.returncode == 1 and "form" in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("rel", ["widget.MD", "widget.markdown", r"sub\widget.md"])
+def test_staged_marked_reports_are_checked_on_every_attest_report_path(repo, rel):
+    """AC-7/8. Report intake and the index check share the report directory scope."""
+    if "\\" in rel and os.name == "nt":
+        pytest.skip("Windows uses backslashes as path separators")
+    ok(repo, *new_report(repo, "--out", REPORT))
+    path = (repo / REPORT).with_name(rel)
+    rel = path.relative_to(repo).as_posix()
+    path.write_bytes((repo / REPORT).read_bytes() + b"not an evidence row\n")
+    git(repo, "add", rel)
+    result = hook(repo)
+    assert result.returncode == 1 and "visible AC row" in result.stderr, result.stderr
+    result = form(repo, "check", "--report", rel)
+    assert result.returncode == 1 and "visible AC row" in result.stderr, result.stderr
+    path.write_text("# A legacy report\n")
+    git(repo, "add", rel)
     assert hook(repo).returncode == 0
 
 

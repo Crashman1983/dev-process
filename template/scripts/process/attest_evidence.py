@@ -54,6 +54,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field, replace
+from itertools import groupby
 from typing import NamedTuple
 from pathlib import Path
 
@@ -101,7 +102,7 @@ from check_review import (  # noqa: E402  (sibling import; the guard above keeps
     root_cause_parts,
     work_key,
 )
-from markdown_read import ambiguity_problem, visible_lines  # noqa: E402
+from markdown_read import _comment_spans, ambiguity_problem, visible, visible_lines  # noqa: E402
 import required_records  # noqa: E402
 from process_git import git_environment  # noqa: E402
 
@@ -1517,6 +1518,9 @@ CRITERIA_MARKER = "<!-- form:criteria v1 seal={seal} -->"
 CRITERIA_END = "<!-- /form:criteria -->"
 _CRITERIA_START = re.compile(CRITERIA_MARKER.format(seal=r"([0-9a-f]{16})"))
 _TICKED_DECLARATION = re.compile(r"`" + _AC + r"`[ \t]*:")
+_FORM_DECLARATION = re.compile(
+    r"^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?"
+    r"(?:\[[ xX]\][ \t]+)?(?:#{1,6}[ \t]+)?[*_`]*" + _AC + r"[*_`]*[ \t]*:")
 
 
 def plan_form_path(rel: str) -> bool:
@@ -1530,9 +1534,24 @@ def form_encoding_ok(raw: str) -> bool:
 
 
 def marker_lines(lines: list[str], name: str) -> list[int]:
-    token = rf"form:{re.escape(name)}(?![\w-])"
-    marker = re.compile(rf"<!--.*{token}|{token}.*-->|^\s*/?{token}", re.IGNORECASE)
-    return [i for i, line in enumerate(lines, 1) if marker.search(line)]
+    syntax = rf"<!--[ \t\n]*/?form:{re.escape(name)}(?![\w-])"
+    marker = re.compile(syntax, re.IGNORECASE)
+    standalone = re.compile(r"^[ \t]*(" + syntax + r")", re.IGNORECASE | re.MULTILINE)
+    found = set()
+    for content, group in groupby(enumerate(lines, 1), key=lambda row: bool(row[1].strip())):
+        if not content:
+            continue
+        first, line = next(group)
+        paragraph = "\n".join([line, *(line for _, line in group)])
+        if not marker.search(paragraph):
+            continue
+        # Standalone markers also count in hidden blocks, where validation
+        # rejects them. For inline comments, skip code spans within the paragraph.
+        offsets = {m.start(1) for m in standalone.finditer(paragraph)}
+        offsets.update(start for start, _ in _comment_spans(paragraph + "-->")
+                       if marker.match(paragraph, start))
+        found.update(first + paragraph.count("\n", 0, start) for start in offsets)
+    return sorted(found)
 
 
 def marker_visible(lines: list[str], line: int) -> bool:
@@ -1592,7 +1611,8 @@ def criteria_block(raw: str, rel: str = "plan", *, reseal: bool = False
     interior = lines[start:end - 1]
     if not reseal and opening[1] != criteria_seal(interior):
         return None, [f"{prefix} seal does not match the rows — use `form.py ac seal` after resolving edits"]
-    shown = dict(visible_lines(raw))
+    rendered = visible(raw)
+    shown = {n: line for n, line, _ in rendered}
     findings: list[str] = []
     requirements, proofs, strikes = {}, {}, {}
     for n, line in enumerate(interior, start + 1):
@@ -1620,14 +1640,25 @@ def criteria_block(raw: str, rel: str = "plan", *, reseal: bool = False
     for key in sorted(proofs.keys() - requirements.keys() - strikes.keys()):
         findings.append(f"{rel}:{proofs[key]}: form criteria have a test without a requirement for AC-{key}")
     findings += criteria_findings(rel, "\n" * start + "\n".join(interior), ["shall"], need_tests=True)
-    for n, line in shown.items():
-        if start <= n <= end:
-            continue
-        match = (AC_LINE.fullmatch(line) or _TICKED_DECLARATION.search(line)
+    ids = frozenset(requirements.keys() | strikes.keys())
+    if not ids:
+        findings.append(f"{prefix} needs at least one requirement or strike row")
+    # Attest joins pieces separated by an inline comment. Rejoin them while
+    # retaining the source line where the rendered declaration starts.
+    outside: list[tuple[int, str]] = []
+    for n, line, continued in rendered:
+        if not start <= n <= end:
+            if continued and outside:
+                previous, text = outside[-1]
+                outside[-1] = previous, text + line
+            else:
+                outside.append((n, line))
+    for n, line in outside:
+        match = (AC_LINE.fullmatch(line) or _FORM_DECLARATION.match(_EXAMPLE_SPAN.sub(" ", line))
+                 or _TICKED_DECLARATION.search(line)
                  or ("|" in line and AC_ID.search(line)))
         if match:
             findings.append(f"{rel}:{n}: form criteria declare AC-{ac_key(match)} outside the sealed block")
-    ids = frozenset(requirements.keys() | strikes.keys())
     return (None, findings) if findings else (CriteriaBlock(start, end, ids), [])
 
 
@@ -1784,9 +1815,14 @@ def report_artifact(data: bytes | None) -> list[str]:
     return out
 
 
+def riding_report_path(rel: str) -> bool:
+    """The lexical report scope for a snapshot or staged form check."""
+    return rel.startswith(REVIEW_REPORTS + "/")
+
+
 def _is_report_path(rel: str) -> bool:
     parts = rel.split("/")
-    return (rel.startswith(REVIEW_REPORTS + "/") and "\\" not in rel and rel.endswith(".md")
+    return (riding_report_path(rel) and "\\" not in rel and rel.endswith(".md")
             and not any(p in ("", ".", "..") for p in parts))
 
 
@@ -1882,7 +1918,7 @@ def spent_reports(root: Path, files, base: str | None, old: str | None, keys: se
     at any path, however the report got there (pre-committed, renamed, restored, copied).
     The root cause of code review round 2: spent was derived from passes, not from reviews.
     Only new reports speak — an old report riding again supplies no claims (R1 attack 1)."""
-    rides = [f for f in files if f.data is not None and f.rel.startswith(REVIEW_REPORTS + "/")]
+    rides = [f for f in files if f.data is not None and riding_report_path(f.rel)]
     if not (base and rides) or base.startswith("-"):
         return set()
     commits: list[str] = []
@@ -2777,13 +2813,13 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
     # the checked bytes — E's blobs — so the evidence and the commit read one snapshot (R4)
     if snapshot is not None:
         report_files = [f for f in snapshot.files
-                        if f.rel.startswith(REVIEW_REPORTS + "/") and f.data is not None]
+                        if riding_report_path(f.rel) and f.data is not None]
         reports = [root / f.rel for f in report_files]
         report_texts = [readable(f.data.decode("utf-8", errors="replace")) for f in report_files]
     else:
         report_files = []
         reports = [p for p in reports
-                   if (_lexical_rel(root, p)[0] or "").startswith(REVIEW_REPORTS + "/")]
+                   if riding_report_path(_lexical_rel(root, p)[0] or "")]
         report_texts = ["" for _p in reports]
     issues = {int(i) for i in plan_ids | set(ids) if i.isascii() and i.isdigit()}
     session, reported = _planned_model(root, issues) if plan_review else (None, False)
@@ -2834,7 +2870,7 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         usability, other_plans = usability_problems(
             root, rel, head, snapshot, plan_text,
             [(f.rel, f.data.decode("utf-8", errors="replace")) for f in snapshot.files
-             if f.rel.startswith(REVIEW_REPORTS + "/") and f.data is not None], own_acs=own_acs,
+             if riding_report_path(f.rel) and f.data is not None], own_acs=own_acs,
             spent=spent)
         ac_ambiguous = tuple((n, other) for other, declared in sorted(other_plans.items())
                              for n in sorted(own_acs & declared))

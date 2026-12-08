@@ -4564,6 +4564,14 @@ def test_form_narrows_only_eligible_plan_mentions(repo, kind):
     "- `AC-9`: When it closes, the widget shall flush.",
     "| AC-9 | When it closes, the widget shall flush. |",
     "AC-9 | When it closes, the widget shall flush.",
+    "- AC-9<!-- note\n-->: When it closes, the widget shall flush.",
+    "- `AC-9`<!-- note\n-->: When it closes, the widget shall flush.",
+    "AC-9<!-- note\n--> | When it closes, the widget shall flush.",
+    "1. AC-9: When it closes, the widget shall flush.",
+    "- **`AC-9`**: When it closes, the widget shall flush.",
+    "- `AC-9:` When it closes, the widget shall flush.",
+    "- *AC-9*: When it closes, the widget shall flush.",
+    "> - AC-9: When it closes, the widget shall flush.",
 ])
 def test_external_ac_disables_narrowing_and_fails_bound_gate(repo, external):
     """AC-2. Both readers judge the same bound plan."""
@@ -4577,12 +4585,12 @@ def test_external_ac_disables_narrowing_and_fails_bound_gate(repo, external):
     result = _attest(repo, "--with", _report(repo), "--dry-run")
     assert result.returncode == 1 and "AC-9" in result.stderr, result.stderr
     gate = _run(repo)
-    line = raw.splitlines().index(external) + 1
+    line = raw.splitlines().index(external.splitlines()[0]) + 1
     assert gate.returncode == 1 and f"{REL}:{line}: form" in gate.stdout, gate.stdout
 
 
 @pytest.mark.parametrize("case", ["malformed", "duplicate", "reordered", "indented", "hidden",
-                                  "hidden-line", "bad-seal", "bom", "replacement", "fenced"])
+                                  "hidden-line", "bad-seal", "bom", "replacement", "fenced", "empty"])
 def test_invalid_criteria_block_preserves_old_reading_and_fails_bound_gate(repo, case):
     """AC-3."""
     from test_form import BASE_TEXT, PLAN as REL, TRACES, sealed
@@ -4600,6 +4608,7 @@ def test_invalid_criteria_block_preserves_old_reading_and_fails_bound_gate(repo,
         "bom": block,
         "replacement": block + "\n�\n",
         "fenced": "```md\n" + block + "```\n",
+        "empty": sealed(""),
     }
     raw = ("\ufeff" if case == "bom" else "") + BASE_TEXT + "\nBare AC9 is cited.\n\n" + cases[case]
     _fix(repo, REL, raw)
@@ -4622,16 +4631,24 @@ def _install_form_hook(repo):
     return hook
 
 
-@pytest.mark.parametrize("flags", [("--commit",), ("--dry-run",),
-                                    ("--commit", "--exception", "Owner accepts review exception")])
-def test_attest_form_refuses_outside_evidence_before_journal_and_index_writes(repo, flags):
+@pytest.mark.parametrize(("name", "flags"), [
+    ("widget.md", ("--commit",)),
+    ("widget.md", ("--dry-run",)),
+    ("widget.md", ("--commit", "--exception", "Owner accepts review exception")),
+    ("widget.MD", ("--commit",)),
+    ("widget.markdown", ("--commit",)),
+    (r"sub\widget.md", ("--commit",)),
+])
+def test_attest_form_refuses_outside_evidence_before_journal_and_index_writes(repo, name, flags):
     """AC-14. The native hook would be too late to preserve the journal."""
+    if "\\" in name and sys.platform == "win32":
+        pytest.skip("Windows uses backslashes as path separators")
     _fix(repo, ".process-work/plans/2026-10-14-widget.md",
          PLAN.replace("tier: 2", "tier: 3") + "\nREFUTE work=widget round=1: survives: checked proof\n")
     hook = _install_form_hook(repo)
     base, head = _range(repo)
-    rel = _report(repo)
-    path = repo / rel
+    path = (repo / _report(repo)).with_name(name)
+    rel = path.relative_to(repo).as_posix()
     raw_header = (f"work: widget\nreview: lens\nmodel: claude-opus-5\n"
                   f"artifact: base={base} head={head}\nverdict: pass\n\n"
                   "<!-- form:report v1 -->\n# Review\n\nThe observed widget returns 42.\n\n")
@@ -4660,6 +4677,8 @@ def test_legacy_bound_and_supervised_reports_still_commit(repo):
     _install_form_hook(repo)
     base, head = _range(repo)
     legacy = _bound_report(repo, claim="AC-1: tests/test_widget.py::test_widget")
+    path = repo / legacy
+    path.write_text(path.read_text() + "\nFinding: `<!-- form:report v1 -->` is documented.\n")
     _git(repo, "add", legacy)
     _git(repo, "commit", "-qm", "docs: legacy report")
     result = _attest(repo, "--base", base, "--head", head, "--with", legacy, "--commit")
@@ -4684,9 +4703,13 @@ def test_form_verdict_exact_output_is_read_by_attest(repo, case):
         _fix(repo, ".process-work/plans/2026-10-14-widget.md",
              PLAN.split("- AC-1:")[0] + sealed("- AC-1: struck — Obsolete.\n"))
     phase = ("--plan-review",) if case == "plan" else ()
-    ok(repo, *new_report(repo, "--out", REPORT, "--verdict", "block", *phase))
+    verdict = () if case == "light" else ("--verdict", "block")
+    ok(repo, *new_report(repo, "--out", REPORT, *verdict, *phase))
     path = repo / REPORT
-    path.write_text(path.read_text().replace("## Acceptance", "Reviewed the widget's behaviour.\n\n## Acceptance"))
+    draft = path.read_text()
+    assert [line for line in draft.splitlines() if line.startswith("verdict:")] == (
+        ["verdict: block"] if verdict else [])
+    path.write_text(draft.replace("## Acceptance", "Reviewed the widget's behaviour.\n\n## Acceptance"))
     if case == "optional":
         ok(repo, "evidence", "add", "--report", REPORT, "--ac", "39", "--unproven")
     ok(repo, "report", "verdict", "--report", REPORT, "pass")
@@ -4702,3 +4725,33 @@ def test_form_verdict_exact_output_is_read_by_attest(repo, case):
         ok(repo, "evidence", "add", "--report", REPORT, "--ac", "1", "--struck")
         result = _attest(repo, *flags)
         assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("case", ["eligible", "no-anchor", "plan"])
+def test_report_new_uses_the_existing_tier2_post_pass_delta_rules(repo, case):
+    """AC-6/9. A marked delta report can ride real attest on the supported route."""
+    from test_form import form
+
+    _merge_config(repo, MERGE_CONFIG)
+    _row(repo, "gpt-5.3-codex", epoch=dt.datetime.now(dt.timezone.utc).timestamp())
+    if case == "no-anchor":
+        passed = _range(repo)[1]
+    else:
+        _passed(repo)
+        passed = _git(repo, "rev-parse", "HEAD^")
+    _fix(repo)
+    head = _range(repo)[1]
+    phase = ("--plan-review",) if case == "plan" else ()
+    if case == "eligible":
+        _certify_merge(repo)
+    result = form(repo, "report", "new", "--work", "widget", "--reviewer", "lens",
+                  "--model", "claude-opus-5", "--base", passed, "--head", head,
+                  "--out", FIX_REPORT, "--verdict", "pass", *phase)
+    if case != "eligible":
+        assert result.returncode == 1 and not (repo / FIX_REPORT).exists(), result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    path = repo / FIX_REPORT
+    path.write_text(path.read_text().replace("## Acceptance", "Observed the widget.\n\n## Acceptance"))
+    result = _attest(repo, "--base", passed, "--head", head, "--with", FIX_REPORT, "--dry-run")
+    assert result.returncode == 0, result.stdout + result.stderr

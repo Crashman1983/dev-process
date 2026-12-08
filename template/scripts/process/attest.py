@@ -99,6 +99,7 @@ from attest_evidence import (  # noqa: E402  (one file-set owner)
     _rev,
     evidence_problems,
     family_line,
+    riding_report_path,
     snapshot,
     with_head,
 )
@@ -106,7 +107,6 @@ from check_review import (  # noqa: E402  (one owner for grammar, digest, record
     BOOKKEEPING,
     COST_LINE,
     JOURNAL_DIR,
-    REVIEW_REPORTS,
     ROUND_CAP,
     TELEMETRY_MODULE,
     GIT_SHA,
@@ -434,7 +434,7 @@ def _report_claimed_rounds(snap) -> list[int]:
         return []
     out: list[int] = []
     for f in snap.files:
-        if not (f.rel.startswith(REVIEW_REPORTS + "/") and f.data is not None):
+        if not (riding_report_path(f.rel) and f.data is not None):
             continue
         hdr = report_header(f.data.decode("utf-8", errors="replace"))
         for val in hdr.get("round", []):
@@ -589,7 +589,7 @@ def report_ranges(snap) -> tuple[list[tuple[str, str | None, str | None]], list[
     out: list[tuple[str, str | None, str | None]] = []
     problems: list[str] = []
     for f in getattr(snap, "files", ()):
-        if not (f.rel.startswith(REVIEW_REPORTS + "/") and f.data is not None):
+        if not (riding_report_path(f.rel) and f.data is not None):
             continue
         heads = []
         for line in _unfenced(f.data.decode("utf-8", errors="replace")).splitlines():

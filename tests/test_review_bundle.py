@@ -3157,3 +3157,27 @@ def test_bundle_teaches_form_writer_with_literal_plan_phase_and_round(render, tm
     code = _bundle(out, "--base", "main", "--plan", "widget.md").stdout
     assert "form.py evidence add" in code and "form.py report verdict" in code
     assert "--work 2026-07-09-widget" in code and "--work widget.md" not in code
+
+
+def test_form_plan_instructions_preserve_the_decisions_example(render, tmp_path):
+    """AC-13. The criteria instructions are visible and the example stays quoted."""
+    from _helpers import load_script
+
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    markdown = load_script(out / "scripts/process/markdown_read.py")
+    text = (out / "docs/process/journal-state-plans.md").read_text()
+    assert markdown.ambiguity_problem(text) is None
+    shown = [line for _, line in markdown.visible_lines(text)]
+    assert "### Writing acceptance criteria" in shown
+    assert not any(line.startswith("- DECISION 2026-09-10") for line in shown)
+
+
+@pytest.mark.parametrize("harness", ["claude", "antigravity"])
+def test_form_review_instructions_keep_prose_above_acceptance_and_keep_delta_route(render, tmp_path, harness):
+    """AC-13. Both review entry points place Merge danger in the report body."""
+    out = render(tmp_path, {"project_name": "d", "harnesses": {harness: True}, "modules": {}})
+    rel = {"claude": ".claude/commands/review.md", "antigravity": ".agents/skills/review/SKILL.md"}[harness]
+    text = (out / rel).read_text()
+    line = next(line for line in text.splitlines() if "**Merge danger**" in line)
+    assert "above `## Acceptance`" in line
+    assert "Tier 2 post-pass delta" in text and "P..H" in text

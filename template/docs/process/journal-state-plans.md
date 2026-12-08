@@ -121,12 +121,6 @@ artifact lands in the plan home (or `specs/` on the Spec Kit path), nowhere
 else. The `review` gate enforces the loud half of this: a `tier: 2+`
 declaration outside the sanctioned homes is a hard failure.
 
-**Decisions made in dialogue live in the plan, not in the conversation.**
-Every plan (and every `specs/<feature>/plan.md`) carries a `## Decisions`
-section — the ledger of choices the owner or the agent made while working,
-one line each, written *before the next step starts*, never at the end:
-
-```
 ### Writing acceptance criteria
 
 Start a regular plan's criteria before writing any AC ids into it.
@@ -155,6 +149,12 @@ Use `form.py check --plan "$plan"` to diagnose the file.
 The writers lock per worktree and check the file again before replacement.
 Finish any separate editor changes before running a writer.
 
+**Decisions made in dialogue live in the plan, not in the conversation.**
+Every plan (and every `specs/<feature>/plan.md`) carries a `## Decisions`
+section — the ledger of choices the owner or the agent made while working,
+one line each, written *before the next step starts*, never at the end:
+
+```
 ## Decisions
 - DECISION 2026-09-10 owner: variant B (single table), not A — because the
   export path stays one owner
