@@ -310,9 +310,15 @@ def _selecting(train, monkeypatch):
     from test_train_select_wiring import FakeSel
     import test_select
     calls: list = []
-    monkeypatch.setattr(test_select, "train_selection", lambda root, wt, base, cfg, log=None: (
-        calls.append(wt), FakeSel({"unit": ["t"]}, {"PROCESS_TEST_SELECT": "board"}, "sel-evidence"))[1],
-        raising=False)
+    # Exercise selection through the decision seam without publishing a push.
+    monkeypatch.setattr(train, "_selection_route", lambda *args, **kwargs: True)
+
+    def choose(root, wt, base, cfg, *, log=None, route=True):
+        calls.append(wt)
+        return test_select.SelectionDecision(FakeSel({"unit": ["t"]}, {"PROCESS_TEST_SELECT": "board"},
+                                                     "sel-evidence"))
+
+    monkeypatch.setattr(test_select, "selection_decision", choose)
     monkeypatch.setattr(test_select, "record_full_run", lambda *a, **k: calls.append(("record", a, k)) or True,
                         raising=False)
     certs: list = []
@@ -391,8 +397,18 @@ def test_a_healed_full_green_with_push_records_no_full_run(render, tmp_path, mon
     (tmp_path / "heal-state").mkdir(exist_ok=True)
     (tmp_path / "heal-state" / "FLAKE").write_text("x")
     import test_select
+    from test_train import _commit_config
+
+    suite = _stage(tmp_path)
+    scope = ["printf", "unit"]
+    cfg = {
+        "merge_suite": suite, "merge_scope": scope, "red_ids": [dict(UNIT)],
+        "stacks": {"unit": {"paths": ["tests_app/"], "runner": ["true", "{paths}"], "unmapped": "skip"}},
+        "train_select": {"select_stacks": ["unit"], "full_paths": [], "full_stages": ["unit"]},
+    }
+    _commit_config(out, cfg, "test: opt in before the healed run")
     records: list = []
-    monkeypatch.setattr(test_select, "train_selection", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(test_select, "selection_decision", lambda *a, **k: test_select.SelectionDecision())
     monkeypatch.setattr(test_select, "record_full_run", lambda *a, **k: records.append((a, k)) or True,
                         raising=False)
     real = train._git
@@ -404,9 +420,9 @@ def test_a_healed_full_green_with_push_records_no_full_run(render, tmp_path, mon
         return real(cwd, *args, **kw)
     monkeypatch.setattr(train, "_git", git)
     monkeypatch.setattr(train, "_write", lambda *a, **k: None)
-    rc = train.run(out, suite=_stage(tmp_path), deploy=None, push=True, min_candidates=1, max_wait_hours=0,
+    rc = train.run(out, suite=suite, deploy=None, push=True, min_candidates=1, max_wait_hours=0,
                    force=True, keep_branches=False, dry_run=False, red_ids=[dict(UNIT)],
-                   cfg={**CFG, "merge_suite": _stage(tmp_path)})
+                   merge_scope=scope, cfg=cfg)
     log = sorted((out / ".git/process-train").glob("*.log"))[-1].read_text()
     row = json.loads((out / ".git/process-train/phases.jsonl").read_text().splitlines()[-1])
     assert row["rounds"][0]["red_path"] == "flaky", (row["rounds"], log)

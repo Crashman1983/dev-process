@@ -1,4 +1,4 @@
-"""The first-test-folder miss is retained as a measurement (#378)."""
+"""The first-test-folder miss is held by the selection policy (#378)."""
 import json
 import subprocess
 import sys
@@ -11,7 +11,7 @@ from test_select_shadow_policy import repo as repo
 
 
 @pytest.mark.parametrize("direct", [False, True], ids=["transitive", "with-direct-importer"])
-def test_first_test_folder_of_an_untested_module_is_a_recorded_miss(repo, direct):
+def test_first_test_folder_of_an_untested_module_is_held(repo, direct):
     _git(repo, "rm", "-rq", "tests/app")
     raw = {"merge_suite": "pytest -q", "stacks": {"py": {
         "paths": ["src/", "tests/"], "unmapped": "skip", "tests": ["tests/**/test_*.py"],
@@ -52,10 +52,8 @@ def test_first_test_folder_of_an_untested_module_is_a_recorded_miss(repo, direct
                          capture_output=True, timeout=15)
     assert run.returncode == 0, run.stderr
     row, = _store_rows(repo)
-    assert row["selection"] == "on"
-    assert row["stacks"]["py"]["value"] == "targets"
-    assert row["stacks"]["py"]["targets"] == (2 if direct else 1)
-    assert row["red"]["known"] and row["red"]["n_narrowed"] == len(expected)
-    assert row["missed_by_class"] == {"confirmed": 1}
-    assert row["held"] == int(direct)
-    assert row["missed"][0]["id"] == ids[0]
+    # The base has no target for src/b, so no-base-target holds the entire stack.
+    assert row["selection"] == "off"
+    assert row["off_reason"] == "every stack needs its full run"
+    assert row["held"] == len(expected)
+    assert not row["missed_by_class"]

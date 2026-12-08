@@ -159,16 +159,15 @@ completeness runs near the merge.** The ladder:
   the train bisects, against a full run paid on every branch push
   (downstream: ten minutes per attempt). A push to the integration branch
   always keeps the full fallback.
-- **Per merge boundary** (the batch): the FULL suite, exactly once for the
-  whole batch of changes a branch or stage carries — this is where several
-  changes share one full run and the economics work. `finish.py` names the
-  step; a stage-gate task is its speckit twin. Selection is never the last
-  net before a merge. "Full" means every stack: a boundary command that runs
-  only the backend leaves the frontend proven by selection alone.
+- **Per merge boundary** (the batch), the full suite covers the combined
+  change by default. `finish.py` names the step. A stage-gate task is its
+  speckit twin. Without armed selection, selection is never the last net
+  before a merge. With it, the nightly full run is the net
+  ([Armed test selection](#armed-test-selection)). A full suite covers every stack.
 
 Why the ladder is safe: selection fails exactly where dependencies bypass
 the import graph — and those categories are enumerated as full-run
-triggers, while the merge boundary re-proves everything regardless. Why it
+triggers, while the merge boundary or nightly full run re-proves everything. Why it
 is worth it: an inner loop that pays the full suite per push pays it ten
 times per batch for what one boundary run proves.
 
@@ -702,7 +701,64 @@ show gaps in the evidence. The worker shares the train's disk. When load or
 free space prevents work, a later departure can try the pending jobs. The worker reads the launch commit with `git archive`. An `export-ignore` rule on the
 scripts folder prevents that worker from starting. Opt in with its own commit
 after the template update reaches the integration branch and every train and
-gate checkout. Arming requires owner approval and a separate plan.
+gate checkout. Arming requires owner approval.
+
+### Armed test selection
+
+An opted-in project can run selected tests in the existing manual train with
+`train.py run --push`. Use the standalone stdin guard installed by
+`python3 scripts/process/install_hooks.py` from the optional git-hooks module.
+When that guard is unavailable, the train uses its ordinary full test path.
+A certificate labelled **selected tests only** applies to that selection.
+Only a full suite can supply a full certificate.
+
+1. Configure the existing all-stage command as `merge_suite` and set
+   `merge_scope` to report the stages for ordinary certificate reuse. Give the
+   scope script its own argument so changes to that file force a full run. The
+   suite must write its actual stage list to `merge-suite/stages` and fresh
+   `<stage>.time` markers in the Git directory for every declared stage.
+   Each stage that can narrow uses a recipe of this form.
+   ```sh
+   python3 scripts/process/test_select.py exec --stack app --all tests/app -- pytest -q {paths}
+   ```
+   A recipe without `exec` runs in full and still carries the selected label
+   on a selected departure. Stacks with their own `select` command run full.
+2. Once every train and gate checkout has been updated, commit the opt-in on
+   its own in `docs/process/testing.local.json`.
+   ```json
+   "train_select": {"select_stacks": ["app"], "full_paths": ["docs/**"], "full_stages": ["unit", "lint"]}
+   ```
+   List only stacks that may narrow and declare every stage in the full
+   suite. Each `full_paths` glob needs a literal root outside bookkeeping.
+   An empty list means no extra full-run paths. Optional `config_files`
+   maps stack names to literal configuration basenames. Optional
+   `max_age_hours` accepts 1–168 hours and defaults to 26.
+3. Schedule the nightly in the existing train home. It takes the train lock
+   before fetching and fast-forwarding to the origin integration tip. A
+   busy lock exits 75. Without `merge_suite_timeout`, it uses the ordinary
+   train timeout.
+   ```cron
+   30 2 * * * cd '<train home>' && python3 scripts/process/test_select.py nightly
+   ```
+   Run `python3 scripts/process/test_select.py nightly --status` to check the
+   record. Status reads the locally tracked origin tip.
+4. In the train home, record the owner's explicit consent with
+   `python3 scripts/process/test_select.py arm --without-evidence --why "<reason>"`.
+   Shadow observations can show historical misses. Arming requires
+   explicit consent because a missed test may fail after the merge and all
+   intervening integration commits can be suspect. Deploy only heads
+   covered by a green full run. Check arming and health with
+   `python3 scripts/process/test_select.py arm --status`.
+5. Point the tower at the same home with
+   `python3 scripts/process/tower.py --json --section findings '<train home>'`.
+   A red nightly switches off narrowing and reports `selection-suspect`
+   over the first-parent range since the last full green. An unhealthy net
+   requires each non-quiet armed departure to prove the whole suite fresh.
+   A fresh green nightly or a pushed train that proves every declared stage
+   restores selection.
+6. Disarm immediately with `python3 scripts/process/test_select.py disarm`.
+   The committed opt-in can stay in place. Check for `armed: off` with
+   `test_select.py arm --status`.
 
 ## Areas — gates by what a change contains
 

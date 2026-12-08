@@ -591,3 +591,63 @@ def test_gate_flake_then_suite_drop_counts_as_skipped_and_unknown(pending_fixtur
     assert row["selection"] == "skipped"
     assert summary["red_unknown"] == 1
     assert summary["skipped"] == 1
+
+
+@pytest.mark.parametrize("flag", [True, False, "true", 1])
+def test_an_armed_round_is_never_shadow_evidence(pending_fixture, tmp_path, flag):
+    out = pending_fixture(tmp_path)
+    assert _train(out, "run", "--force").returncode == 0
+    job, = _jobs(out)
+    row = {**job, "kind": "result"}
+    legacy = ts._shadow_observe(out, job, row)
+    assert legacy["selection"] != "skipped"
+    if flag is True:
+        found = ts._shadow_observe(out, {**job, "selected": True, "suite_ran": False}, row)
+        assert found["selection"] == "skipped"
+        assert found["off_reason"] == "the round ran under an armed selection"
+    else:
+        with pytest.raises(ValueError, match="selected"):
+            ts._shadow_observe(out, {**job, "selected": flag}, row)
+
+
+def test_a_selected_train_serializes_the_shadow_skip(render, tmp_path):
+    from test_select_armed_train import SELECTED, _call, _change, _runs, _world
+
+    repo, env = _world(render, tmp_path, shadow=True)
+    _change(repo)
+    with (repo / ".git/process-train/shadow-worker.lock").open("a") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        _call(repo, env, "train", "run", "--force", "--push")
+        job, = _jobs(repo)
+    assert [row[1:] for row in _runs(env)] == [SELECTED]
+    assert job["selected"] is True and job["suite_ran"] is False
+    result = ts._shadow_observe(repo, job, {"kind": "result"})
+    assert result == {"kind": "result", "selection": "skipped",
+                      "off_reason": "the round ran under an armed selection"}
+
+
+def test_a_selected_gate_retry_serializes_the_shadow_skip(render, tmp_path):
+    from test_select_armed_train import SELECTED, _change, _runs, _world
+
+    repo, env = _world(render, tmp_path, shadow=True)
+    _change(repo)
+    code = """
+import sys
+sys.path.insert(0, "scripts/process")
+import train
+
+real_gates = train._run_gates
+def first_red(*args, **kwargs):
+    train._run_gates = real_gates
+    return False
+
+train._run_gates = first_red
+raise SystemExit(train.main(["run", "--force", "--push"]))
+"""
+    with (repo / ".git/process-train/shadow-worker.lock").open("a") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        run = subprocess.run([sys.executable, "-c", code], cwd=repo, env=env, text=True, capture_output=True)
+        assert run.returncode == 0, run.stderr
+        job, = _jobs(repo)
+    assert [row[1:] for row in _runs(env)] == [SELECTED]
+    assert job["selected"] is True and job["suite_ran"] is False

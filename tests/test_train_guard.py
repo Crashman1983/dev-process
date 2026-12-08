@@ -56,7 +56,8 @@ def test_a_certified_base_runs_before_the_first_passenger_is_blamed(render, tmp_
                   cfg=CFG)
     assert _base_calls(r) == 1, (r.calls, r.log)
     assert r.written == [] and r.measure["rounds"][-1]["red_path"] == "base-red", r.log
-    assert [v for _t, v, _w in box.records] == ["red"]
+    # The unopted train keeps its base guard without publishing selection state.
+    assert box.records == []
 
 
 def test_a_certified_base_that_runs_green_still_blames_and_refreshes_its_certificate(render, tmp_path, monkeypatch):

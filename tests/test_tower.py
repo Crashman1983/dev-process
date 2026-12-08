@@ -1548,3 +1548,35 @@ def test_unreadable_register_is_unknown_not_zero(render, tmp_path, monkeypatch):
     assert "risks unknown" in tower.render(tower.build(out))
     slow = tower.slow_sections(out, table)
     assert "findings" in slow and "lanes" in slow and slow["risks"] == table["risks"]
+
+
+def test_the_selection_source_is_silent_without_the_key(render, tmp_path):
+    out = render(tmp_path / "repo", {"project_name": "demo"})
+    _repo(out)
+    result = _tower(out, "--json", "--section", "findings")
+    assert result.returncode == 0, result.stderr
+    assert not any(f["kind"].startswith("selection-") for f in json.loads(result.stdout)["findings"])
+
+
+def test_tower_entry_point_sees_the_train_homes_red_record(render, tmp_path):
+    from test_select_armed_train import _red_net, _world
+
+    home, env = _world(render, tmp_path)
+    green = _red_net(home)
+    _git(home, "commit", "--allow-empty", "-qm", "landed since green")
+    _git(home, "push", "--no-verify", "origin", "main")
+    tip = _git(home, "rev-parse", "HEAD").stdout.strip()
+    other = tmp_path / "other"
+    origin = _git(home, "remote", "get-url", "origin").stdout.strip()
+    _git(home, "clone", "-q", origin, str(other))
+
+    def findings(root):
+        cmd = [sys.executable, "scripts/process/tower.py", "--json", "--section", "findings", str(root)]
+        result = subprocess.run(cmd, cwd=other, env=env, text=True, capture_output=True)
+        assert result.returncode == 0, result.stderr
+        return {f["kind"]: f for f in json.loads(result.stdout)["findings"]}
+
+    finding = findings(home)["selection-suspect"]
+    assert finding["severity"] == "high" and green in finding["because"] and tip in finding["because"]
+    there = findings(other)
+    assert "selection-suspect" not in there and "selection-not-armed-here" in there

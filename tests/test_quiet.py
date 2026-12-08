@@ -319,3 +319,29 @@ def test_a_fixture_beside_the_tests_and_a_pin_subject_are_test_inputs(project, t
     got = _classify(out, tmp_path, "app_tests/fixtures/expected.png", "docs/policy.png", "app/x/y.png")
     for rel in got:
         assert got[rel].startswith("code — a test input of stack 'app'"), (rel, got)
+
+
+@pytest.mark.parametrize("input_kind", ["full_paths", "merge_suite", "merge_scope"])
+def test_a_selection_input_is_never_inert(project, tmp_path, input_kind):
+    out, _bare, git = project
+    rel = "docs/selection-input.md"
+    raw = json.loads(_config(["docs/**"]))
+    raw["merge_scope"] = ["printf", "unit"]
+    raw["train_select"] = {"select_stacks": ["app"], "full_paths": [], "full_stages": ["unit"]}
+    if input_kind == "full_paths":
+        raw["train_select"]["full_paths"] = [rel]
+    elif input_kind == "merge_suite":
+        raw["merge_suite"] = f"cat '{rel}'"
+    else:
+        raw["merge_scope"] = ["cat", rel]
+    _land(git, out, json.dumps(raw))
+    _commit(git, out, rel)
+    assert _classify(out, tmp_path, rel)[rel] == "code — a train selection input"
+
+
+def test_without_train_select_quiet_is_unchanged(project, tmp_path):
+    out, _bare, git = project
+    _land(git, out, _config(["docs/**"]))
+    assert _classify(out, tmp_path, "docs/plain.md", ".process-work/note.md", "src/code.py") == {
+        "docs/plain.md": "inert", ".process-work/note.md": "bookkeeping", "src/code.py": "code",
+    }

@@ -1706,6 +1706,7 @@ FINDING_SOURCES: tuple[tuple[str, str, int, float], ...] = (
     # v2.118 #497: lane-cleanup. No cache (ttl 0): a few local bytes, and a cleared ledger
     # clears the finding at once
     ("lane", "cleanup_findings", 0, 2.0),
+    ("test_select", "selection_findings", 60, 3.0),
 )
 
 _SOURCE_STATE: dict[tuple[str, str, str], dict] = {}  # (root, module, function) -> {"at", "result", "running_since", "skipped"}

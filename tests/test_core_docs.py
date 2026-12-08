@@ -434,3 +434,10 @@ def test_steward_shares_train_risk_preview_before_deploy(render_ro):
         handoff = step[relay:deploy]
         assert "owner" in handoff and "unknown" in handoff and "integration-base" in handoff
         assert "deploy-wide risk total" in handoff
+
+
+def test_armed_selection_is_documented(render_ro):
+    content = _read(render_ro({"project_name": "demo"}), "docs/process/testing.md")
+    for needle in ("train_select", "test_select.py arm", "--without-evidence", "test_select.py disarm",
+                   "test_select.py nightly", "selected tests only", "selection-suspect"):
+        assert needle in content
