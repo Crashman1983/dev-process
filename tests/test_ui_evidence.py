@@ -3246,8 +3246,9 @@ def test_d8_issue_review_skips_merged_sibling_plan(project):
            **{".process-work/journal/2026-12-02.md": REVIEW2_ISSUE + "\n"})
     r = _check(project)
     assert r.returncode == 0 and "FAILED" not in r.stdout, r.stdout
-    # AC-2: the one line matched two plans — said, not silent
+    # AC-2: the one line matched two plans — said by D8 itself, not silent
     assert "`REVIEW work=1` names an issue that 2 plans declare" in r.stdout, r.stdout
+    assert "D8 (this push): `REVIEW work=1`" in r.stdout and "— D8 judges" in r.stdout, r.stdout
 
 
 def test_d8_own_work_id_still_judges_merged_plan(project):
@@ -3289,18 +3290,22 @@ def test_d8_issue_review_single_plan_on_main_still_judged(project):
     assert r.returncode == 1 and "2026-12-01-rule.md" in r.stdout, r.stdout
 
 
-def _contract_sibling(render, tmp_path, code_body):
+def _contract_sibling(render, tmp_path, code_body, *, code_tier=2, areas_ui=False, **more):
     """Plan `rule` (issue #1, `design-contract: web`, no pair) merged on main; the push changes
-    `web/page.tsx`, adds plan `code` (issue #1, `code_body`) with its pair and `REVIEW work=1`."""
+    `web/page.tsx`, adds plan `code` (Tier `code_tier`, issue #1, `code_body`) with its pair and
+    `REVIEW work=1`, plus `more`. `areas_ui`: `areas.ui` also covers `web/**` on main."""
     out = _contract_repo(render, tmp_path)
-    _commit(out, "docs: rule", **{".process-work/plans/2026-12-01-rule.md":
-                                  PLAN.format(tier=2, body="design-contract: web\n\n" + UI_BLOCK)})
+    main = {".process-work/plans/2026-12-01-rule.md": PLAN.format(tier=2, body="design-contract: web\n\n" + UI_BLOCK)}
+    if areas_ui:
+        main["docs/process/testing.local.json"] = json.dumps({"areas": {"ui": ["web/**"]}})
+    _commit(out, "docs: rule", **main)
     _git(out, "push", "-q", "origin", "feature:main")
     _git(out, "fetch", "-q", "origin")
     files = _pair("code")
     _commit(out, _usable_commit(), **{"web/page.tsx": "new\n", **files, **_usable_report("code", files),
-                                      ".process-work/plans/2026-12-01-code.md": PLAN.format(tier=2, body=code_body),
-                                      ".process-work/journal/2026-12-02.md": REVIEW2_ISSUE + "\n"})
+                                      ".process-work/plans/2026-12-01-code.md":
+                                          PLAN.format(tier=code_tier, body=code_body),
+                                      ".process-work/journal/2026-12-02.md": REVIEW2_ISSUE + "\n", **more})
     return _check(out)
 
 
@@ -3315,3 +3320,58 @@ def test_d8_issue_review_changed_plan_sharing_contract_wins(render, tmp_path):
     """Both plans declare the contract the pushed UI lies in: the changed plan owns it."""
     r = _contract_sibling(render, tmp_path, "design-contract: web\n\n" + UI_BLOCK)
     assert r.returncode == 0 and "FAILED" not in r.stdout, r.stdout
+
+
+# --- code review round 1: the narrowing drops a plan only when that is strictly safe ---------
+
+@pytest.mark.parametrize("sibling", ["na", "design", "archive"])
+def test_d8_issue_review_sibling_without_evidence_keeps_merged_plan(project, sibling):
+    """Refute attack 1 (neon 1): the push changes UI under `areas.ui` and carries a sibling of
+    issue #1 that is judged with no evidence — a fresh `ui-check: n/a` plan, a `design-*.md`
+    doc, or an archived plan edited in place. The merged plan `rule` keeps its evidence duty."""
+    na = PLAN.format(tier=2, body="ui-check: n/a — docs phase only")
+    if sibling == "archive":
+        _rule_on_main(project)
+        arch = ".process-work/plans/archive/2026-11-01-old.md"
+        _commit(project, "docs: old", **{arch: na})
+        _git(project, "push", "-q", "origin", "feature:main")
+        _git(project, "fetch", "-q", "origin")
+        more = {arch: na + "\ntypo fixed\n"}
+    else:
+        _rule_on_main(project)
+        rel = (".process-work/plans/2026-12-02-docs.md" if sibling == "na"
+               else ".process-work/plans/design-rule.md")
+        more = {rel: na}
+    _commit(project, "ui: change\n\nui-check: n/a — nothing visible", **{
+        "app/ui/button.tsx": "new\n", ".process-work/journal/2026-12-02.md": REVIEW2_ISSUE + "\n", **more})
+    r = _check(project)
+    assert r.returncode == 1 and "2026-12-01-rule.md" in r.stdout, r.stdout
+
+
+def test_d8_issue_review_lower_tier_sibling_keeps_merged_plan(render, tmp_path):
+    """Refute attack 2: a changed Tier 1 sibling sharing the contract cannot stand for the merged
+    Tier 2 plan — its self-attested verdict is no Tier 2 evidence."""
+    r = _contract_sibling(render, tmp_path, "design-contract: web\n\n" + UI_BLOCK, code_tier=1)
+    assert r.returncode == 1 and "2026-12-01-rule.md" in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("areas_ui", [False, True])
+def test_d8_issue_review_branch_cannot_narrow_contract(render, tmp_path, areas_ui):
+    """Refute attack 3 (neon 2): the branch empties the contract's `paths`; ownership is read from
+    the fork point's registry, so the merged plan `rule` keeps the pushed `web/page.tsx` — also
+    when `areas.ui` covers it too (where the branch's registry alone would hand it to `code`)."""
+    reg = json.dumps({"surface": "web", "contract": "docs/design/web.md", "status": "draft", "pin": "x",
+                      "id_prefixes": ["C"], "paths": []})
+    r = _contract_sibling(render, tmp_path, UI_BLOCK, areas_ui=areas_ui,
+                          **{"docs/process/design-contracts/web.json": reg})
+    assert r.returncode == 1 and "2026-12-01-rule.md" in r.stdout, r.stdout
+
+
+def test_d8_issue_review_branch_cannot_widen_sibling_contract(render, tmp_path):
+    """The mirror of attack 3: the branch registers a new contract `code` over `web/**` that only
+    the changed plan declares — ownership comes from the fork point, so `rule` keeps its duty."""
+    reg = json.dumps({"surface": "code", "contract": "docs/design/code.md", "status": "draft", "pin": "x",
+                      "id_prefixes": ["D"], "paths": ["web/**"]})
+    r = _contract_sibling(render, tmp_path, "design-contract: code\n\n" + UI_BLOCK,
+                          **{"docs/process/design-contracts/code.json": reg, "docs/design/code.md": "# code\n"})
+    assert r.returncode == 1 and "2026-12-01-rule.md" in r.stdout, r.stdout

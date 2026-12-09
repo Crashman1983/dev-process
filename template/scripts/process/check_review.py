@@ -1373,6 +1373,26 @@ def delta_diff(root: Path, base: str, head: str, *, binary: bool = True,
     return b"".join(parts)
 
 
+def _pushed_pass_works(root: Path, located: list[tuple[str, int, dict]], pass_ids: set[int],
+                       carried: set[str] | None, base: str | None) -> set[str]:
+    """The work ids of the passing REVIEW lines this push adds: in a journal shard it carries,
+    and not among that shard's records at `base`."""
+    if not carried or not base:
+        return set()
+    before: dict[str, list[dict]] = {}
+    out: set[str] = set()
+    for rel, _ln, f in located:
+        if id(f) not in pass_ids or rel not in carried:
+            continue
+        if rel not in before:
+            raw = _git_bytes(root, "show", f"{base}:{rel}")
+            text = raw.decode("utf-8", "replace") if raw is not None else ""
+            before[rel] = [old for _l, old in parse_review_lines(text)[0]]
+        if f not in before[rel]:
+            out.add(f["work"])
+    return out
+
+
 def _cleared(passes: list[dict], ids: set[str], tier: int) -> bool:
     """Does any pass clear a plan of this tier? The REVIEW grammar caps tier
     at 3 — a plan on an extended downstream scale (tier 4/5) clears at the
@@ -4355,10 +4375,14 @@ def check(root: Path) -> tuple[list[str], list[str]]:
             presence(own_family_missing(rel, tier, own_from))
 
     # one bare-issue REVIEW line clears every plan declaring that issue (`_plan_work_ids`):
-    # say so where this push carries one of them (downstream #3282 AC-2; a note, no block)
+    # say so where this push carries one of them or adds the line (downstream #3282 AC-2; a
+    # note, no block) — only for the plans that line's tier actually clears
+    fresh = _pushed_pass_works(root, located, {id(r) for r in passes}, carried, scope_base)
     for work in sorted({r["work"] for r in passes if issue_key(r["work"]) is not None}):
-        shared = sorted({rel for rel, _t, _tier, ids in tiered_plans if work in ids})
-        if len(shared) > 1 and (carried is None or any(rel in carried for rel in shared)):
+        top = max(int(r["tier"]) for r in passes if r["work"] == work)
+        shared = sorted({rel for rel, text, tier, ids in tiered_plans
+                         if work in ids and tier >= 2 and not review_waived(text) and top >= min(tier, 3)})
+        if len(shared) > 1 and (carried is None or work in fresh or any(rel in carried for rel in shared)):
             soft.append(f"`REVIEW work={work}` names an issue that {len(shared)} plans declare "
                         f"({', '.join(shared)}) — the one line clears each of them; write "
                         f"`work=<plan slug>` to name the plan it reviews")
