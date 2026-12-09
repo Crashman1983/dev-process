@@ -3881,7 +3881,8 @@ def _residue(rel: str) -> str:
 
 def stale_review(root: Path, passes: list[dict], ids: set[str], tier: int,
                  in_flight: set[str] | None = None,
-                 reviewed: tuple[tuple[str, str], ...] = ()) -> str | None:
+                 reviewed: tuple[tuple[str, str], ...] = (), *,
+                 resolved: set[str] | None = None) -> str | None:
     """Why the clearing reviews of a plan no longer cover the code — None when
     one of them still does.
 
@@ -3895,7 +3896,10 @@ def stale_review(root: Path, passes: list[dict], ids: set[str], tier: int,
     A pass without `head` (older records) counts as current only when no
     pass for the work has one. `in_flight` is kept for callers and no longer
     narrows the check: the range above is the push's own code, and an empty
-    set must never mean "nothing to check"."""
+    set must never mean "nothing to check".
+
+    `resolved` collects the conflict resolutions in non-code paths the pass
+    that keeps the review covered (#539) — none when the review is stale."""
     req = min(tier, 3)
     clearing = [r for r in passes if r["work"] in ids and int(r["tier"]) >= req]
     if not clearing:
@@ -3909,12 +3913,21 @@ def stale_review(root: Path, passes: list[dict], ids: set[str], tier: int,
         return None
     reason = None
     for r in with_head:
-        verdict, why = decide(_history(root, r["head"], reviewed=reviewed, base=r.get("base") or "",
-                                       patch=r.get("patch") or ""), r["head"])
+        h = _history(root, r["head"], reviewed=reviewed, base=r.get("base") or "", patch=r.get("patch") or "")
+        verdict, why = decide(h, r["head"])
         if verdict == "fresh":
+            if resolved is not None:
+                resolved |= h.resolved
             return None
         reason = why
     return reason
+
+
+def conflict_kept_note(paths: set[str]) -> str:
+    """The one soft note of a push whose review a docs conflict resolution kept (#539)."""
+    shown = sorted(paths)
+    return (f"conflict resolution in non-code paths kept the review: {', '.join(shown[:6])}"
+            f"{', …' if len(shown) > 6 else ''}; the gates ran on this push")
 
 
 def issues_on_integration(root: Path, limit: int = 2000) -> set[int]:
@@ -4330,6 +4343,8 @@ def check(root: Path) -> tuple[list[str], list[str]]:
         else:
             soft.append(f"{finding} [note only: {not_a_merge}]")
 
+    conflict_kept: set[str] = set()  # #539: resolutions a kept review covers, one note
+
     # --- parse all REVIEW attestations from the (recursive) journal ---
     phases.enter("records")
     all_records: list[tuple[int, dict]] = []
@@ -4644,7 +4659,8 @@ def check(root: Path) -> tuple[list[str], list[str]]:
                 continue
             if merged_work(root, rel, passes, ids, tier):
                 soft.append(_residue(rel))
-            stale = stale_review(root, own, ids, tier, in_flight, _reviewed_heads(own, tier, known_work))
+            stale = stale_review(root, own, ids, tier, in_flight, _reviewed_heads(own, tier, known_work),
+                                 resolved=conflict_kept)
             if stale:
                 presence(f"{rel}: {stale}")
         if active_tier2:
@@ -4732,9 +4748,13 @@ def check(root: Path) -> tuple[list[str], list[str]]:
             if not _cleared(own, ids, tier):
                 presence(own_family_missing(rel, tier, own_from) + owed_because(number, rel))
                 continue
-            stale = stale_review(root, own, ids, tier, in_flight, _reviewed_heads(own, tier, known_work))
+            stale = stale_review(root, own, ids, tier, in_flight, _reviewed_heads(own, tier, known_work),
+                                 resolved=conflict_kept)
             if stale:
                 presence(f"#{number} ({rel}): {stale}" + owed_because(number, rel))
+
+    if conflict_kept:
+        soft.append(conflict_kept_note(conflict_kept))
 
     # a standing block: the committed records of the pushed range, whatever
     # the tier (see standing_block_findings). `check` may read a directory
