@@ -508,3 +508,96 @@ def test_landed_base_refuses_a_base_already_on_the_ref(tmp_path):
     s = _stack(root)
     _land(root, s, "exact")
     assert cr._landed_base(root, s["a"], s["b"], _sha(root, "origin/main")) is False
+
+
+# --- the train's boarding check (T2b) --------------------------------------------------
+
+
+def _train():
+    scripts = str(_CR.parent)
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, scripts)
+    try:
+        spec = importlib.util.spec_from_file_location("train_stacked", _CR.parent / "train.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = before
+    return module
+
+
+def _boarding_case(root: Path, case: str) -> tuple[dict, str, str]:
+    """(SHAs, record base, record head) for a boarding case; HEAD at the head."""
+    s = _stack(root)
+    if case == "S3":
+        _land(root, s, "exact")
+        _git(root, "merge", "-q", "--no-ff", "-m", "b takes main", "origin/main")
+        return s, s["a"], _sha(root)
+    if case == "digest":
+        _git(root, "checkout", "-q", "main")
+        _commit(root, "other.py", "other = 1\n", "main moves on")
+        _git(root, "merge", "-q", "--squash", "a")
+        lib = (root / "lib.py").read_text(encoding="utf-8").replace("line 1\n", "line one\n")
+        (root / "lib.py").write_text(lib, encoding="utf-8")
+        _git(root, "commit", "-q", "-am", "a, squashed, plus a hunk")
+        _publish(root)
+        _git(root, "checkout", "-q", "b")
+        return s, s["a"], s["b"]
+    _land(root, s, "rebase-ff")
+    if case == "ours":
+        _git(root, "checkout", "-q", "--detach", s["a"])
+        _git(root, "merge", "-q", "-s", "ours", "-m", "keep A", s["landed"])
+        return s, s["a"], _sha(root)
+    if case == "local":  # local main holds the landing, origin/main does not
+        _git(root, "update-ref", "refs/remotes/origin/main", s["fork"])
+    return s, s["a"], s["b"]
+
+
+@pytest.mark.parametrize("case", ["S2", "S3", "digest", "local", "ours"])
+def test_boarding_accepts_landed_base(tmp_path, monkeypatch, case):
+    """AC-12: boarding accepts S2 and refuses S3, a mismatched digest, a local-only
+    boarding base and an `-s ours` head — in `_standing_blocks` and
+    `_origin_pass_problem`; `plan_cap_identities` gets the strict dict."""
+    train, root = _train(), tmp_path / "p"
+    s, base, head = _boarding_case(root, case)
+    boarding = _sha(root, "main")  # what `_snapshot` pins: the local integration branch
+    records = _records(train._review, base, head)
+    relaxed, strict = train._pinned_invalid(root, boarding, head, records)
+    assert id(records[0]) in strict
+    assert (id(records[0]) in relaxed) is (case != "S2")
+
+    # _standing_blocks: a block of round 1, the stacked pass of round 2
+    d = root / JOURNAL
+    d.mkdir(parents=True, exist_ok=True)
+    common = "tier=2 reviewer=fresh model=cross independence=bundle,non-implementing"
+    (d / "2026-12-09.md").write_text(
+        f"REVIEW work=stacked {common} verdict=block round=1 base={base} head={head}\n"
+        f"REVIEW work=stacked {common} verdict=pass round=2 base={base} head={head}\n", encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "docs: attest")
+    tip = _sha(root)
+    caps = []
+    real_caps = train._review.plan_cap_identities
+
+    def spy(*args, invalid=None, **kw):
+        caps.append(dict(invalid or {}))
+        return real_caps(*args, invalid=invalid, **kw)
+
+    monkeypatch.setattr(train._review, "plan_cap_identities", spy)
+    fr = train._fresh_pass(root, boarding, tip)
+    blocks = train._standing_blocks(root, boarding, tip, fr)
+    assert (blocks == []) is (case == "S2"), blocks
+    if case == "S2":
+        assert caps and len(caps[-1]) == 2  # both records: strict
+    else:
+        assert blocks
+
+    # _origin_pass_problem: the stacked pass is the proof only when it stands
+    monkeypatch.setattr(train, "_standing_blocks", lambda *a, **k: [])
+    monkeypatch.setattr(train, "_covers", lambda *a, fresh, **k: any(fresh(r) for r in a[5]))
+    branch_passes = _records(train._review, base, head)
+    always = train.Freshness(lambda r: True, lambda r: False, set(), fr.compared)
+    problem = train._origin_pass_problem(root, boarding, tip, always, branch_passes, branch_passes,
+                                         {"stacked"}, 2)
+    assert (problem is None) is (case == "S2"), problem
