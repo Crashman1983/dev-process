@@ -351,11 +351,12 @@ CLASS_WORDS = {
     "publication": ("publish", "veröffentlich", "announce", "ankündig"),
     "owner-approved basis": ("reference board", "approved draft", "referenz-board", "freigegebene"),
 }
-_PATHLIKE = re.compile(r"[\w.\-]+(?:/[\w.\-]+)+|[\w\-]+(?:\.[\w\-]+)*\.[A-Za-z0-9]{1,8}\b")
+_PATHLIKE = re.compile(r"[\w.\-]+(?:/[\w.\-]+)+|[\w\-]+(?:\.[\w\-]+)*\.[A-Za-z0-9]{1,8}\b"
+                       r"|(?<![\w.])\.[\w\-]+(?:\.[\w\-]+)*")  # a dotfile: `.env`, `.env.local`
 
 
 def _word_hit(folded: str, word: str) -> bool:
-    return re.search(r"(?<![\w-])" + re.escape(word.casefold()), folded) is not None
+    return re.search(r"(?<!\w)" + re.escape(word.casefold()), folded) is not None  # `auth-token` too
 
 
 def protected(path: str) -> bool:
@@ -1482,7 +1483,11 @@ def _input(args) -> bytes | None:
     if getattr(args, "stdin", False):
         return sys.stdin.buffer.read()
     if getattr(args, "file", None):
-        return Path(args.file).read_bytes()
+        try:
+            return Path(args.file).read_bytes()
+        except OSError as exc:
+            _say(f"--file {args.file} cannot be read ({exc.strerror or exc}) — nothing written")
+            return None
     if getattr(args, "text", None) is not None:
         return args.text.encode("utf-8", "surrogateescape")
     return None
@@ -1508,11 +1513,15 @@ def main(argv: list[str]) -> int:
         v.add_argument("--via", help="how the words reached the tool: session, bridge, steward, …")
     args = p.parse_args(argv)
     root = Path(args.root).resolve()
+    root = Path(_out(root, "rev-parse", "--show-toplevel") or root)  # from a subdirectory too
+    data = _input(args)
+    if data is None:
+        return EXIT_REFUSED
     if args.command == "ask":
-        return ask(root, args.plan, _input(args) or b"")
+        return ask(root, args.plan, data)
     if args.command == "veto":
-        return veto(root, args.id, _input(args) or b"", via=args.via)
-    return answer(root, args.id, _input(args) or b"", option=args.option, via=args.via)
+        return veto(root, args.id, data, via=args.via)
+    return answer(root, args.id, data, option=args.option, via=args.via)
 
 
 if __name__ == "__main__":

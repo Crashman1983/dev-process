@@ -190,6 +190,18 @@ def test_classify_not_reversible_policy_words_and_paths(oq):
     assert len(reasons) == 2  # every hit reported
 
 
+@pytest.mark.parametrize("extra, hit", [
+    (" — the default host goes into .env", "protected path `.env`"),
+    (" — or into .env.local", "protected path `.env.local`"),
+    (" — keep the auth-token short", "class word `token`"),
+    (" — a db-migration", "class word `migration`"),
+])
+def test_classify_dotfiles_and_hyphenated_words(oq, extra, hit):
+    """Review R1 F8/A8: a named dotfile and a class word after a hyphen are caught."""
+    cls, reasons = oq.classify(_block(oq, extra), [], {})
+    assert cls == "irreversible" and any(hit in r for r in reasons), reasons
+
+
 def test_classify_unreadable(oq):
     cls, reasons = oq.classify(_block(oq), None, {})
     assert cls == "irreversible" and any("git" in r for r in reasons)
@@ -344,6 +356,21 @@ def test_ask_cli(repo):
                        cwd=repo, input=BLOCK, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert "proceeded on recommendation A" in r.stdout
+
+
+def test_cli_from_a_subdirectory_and_an_unreadable_file(repo):
+    """Review R1 F9: `veto` from a subdirectory works on the repository; an unreadable
+    `--file` is a refusal (exit 2), never a traceback."""
+    r = subprocess.run([sys.executable, "scripts/process/owner_questions.py", "ask", "--plan", PLAN, "--file",
+                        "no-such-file.md"], cwd=repo, capture_output=True, text=True)
+    assert r.returncode == 2 and "Traceback" not in r.stderr, r.stderr
+    assert subprocess.run([sys.executable, "scripts/process/owner_questions.py", "ask", "--plan", PLAN, "--stdin"],
+                          cwd=repo, input=BLOCK, capture_output=True, text=True).returncode == 0
+    qid = git_out(repo, "log", "-1", "--format=%s").rsplit("=", 1)[1]
+    r = subprocess.run([sys.executable, "owner_questions.py", "--root", ".", "veto", qid, "--text", "no"],
+                       cwd=repo / "scripts/process", capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "rework: owner veto" in (repo / PLAN).read_text()
 
 
 # --- T4: veto and answer — the owner's words only ---------------------------------------------
