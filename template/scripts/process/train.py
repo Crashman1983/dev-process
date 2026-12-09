@@ -3742,6 +3742,7 @@ _ARM_WEEK = _dt.timedelta(days=7)
 _ARM_FRESH = _dt.timedelta(days=1)
 _ENDPOINT_DIGEST = re.compile(r"[0-9a-f]{64}")
 _ARM_GENERATION = re.compile(r"[0-9a-f]{32}")
+_ARMED_INTEGRATION = ("main", "master")
 _COMPARISON_HOLD_COMPONENTS = frozenset({"migration", "migrations", "data", "secret", "secrets"})
 
 
@@ -3940,6 +3941,9 @@ def _armed_origin(root: Path) -> str:
     rewrites = _git(root, "config", "--includes", "--get-regexp", r"^url\..*\.(insteadof|pushinsteadof)$")
     if rewrites.returncode != 1:
         raise ValueError("Git URL rewrites are configured or cannot be checked")
+    helper = _git(root, "config", "--includes", "--get-regexp", r"^remote\.origin\.vcs$")
+    if helper.returncode != 1:
+        raise ValueError("a remote helper transport is configured for origin or cannot be checked")
     fetch = _git(root, "remote", "get-url", "--all", "origin")
     push = _git(root, "remote", "get-url", "--push", "--all", "origin")
     urls = fetch.stdout.splitlines()
@@ -3964,8 +3968,11 @@ def _armed_origin(root: Path) -> str:
         try:
             parsed = urlsplit(endpoint)
             if (parsed.scheme in ("https", "ssh") and parsed.hostname and parsed.path.startswith("/")
+                    and not parsed.hostname.startswith("-")
                     and not parsed.query and not parsed.fragment and parsed.password is None
-                    and (parsed.scheme == "ssh" or parsed.username is None)
+                    and (parsed.username is None if parsed.scheme == "https"
+                         else "@" not in parsed.netloc or (bool(parsed.username)
+                                                           and not parsed.username.startswith("-")))
                     and (parsed.port is None or parsed.port > 0)
                     and not any(char.isspace() or char == "\\" for char in endpoint)):
                 return endpoint
@@ -4108,6 +4115,8 @@ def _change_arm(args: argparse.Namespace) -> int:
         row = {"v": 1, "mode": "armed" if arm else "off", "reason": reason}
         if arm:
             root, common, local = _comparison_location(args.root, None)
+            if local not in _ARMED_INTEGRATION:
+                raise ValueError("the armed train supports only the integration names main and master")
             directory = _arm_directory(common)
             path = directory / TRAIN_ARM_FILE
             endpoint = _armed_origin(root)

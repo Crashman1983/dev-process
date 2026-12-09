@@ -246,3 +246,55 @@ def test_arm_unknown_reason_is_never_blank(repo, monkeypatch):
     assert state == {"state": "unknown", "reason": "ValueError"}
     (finding,) = train.arm_findings(repo)
     assert finding["kind"] == "train-arm-unknown" and finding["severity"] == "high" and finding["because"]
+
+
+@pytest.mark.parametrize(("url", "accepted"), [
+    ("https://example.test/repo.git", True),
+    ("ssh://git@example.test/repo.git", True),
+    ("ssh://example.test:2222/repo.git", True),
+    ("https://user@example.test/repo.git", False),
+    ("https://user:secret@example.test/repo.git", False),
+    ("ssh://git:secret@example.test/repo.git", False),
+    ("https://example.test/repo.git?x=1", False),
+    ("https://example.test/repo.git#frag", False),
+    ("ssh://-oProxyCommand=evil/repo", False),
+    ("ssh://-evil@example.test/repo", False),
+    ("ssh://@example.test/repo", False),
+    ("git@example.test:repo.git", False),
+    ("relative/path", False),
+])
+def test_armed_origin_accepts_only_direct_endpoints(repo, url, accepted):
+    _git(repo, "remote", "add", "origin", url)
+    train = _module(repo)
+    if accepted:
+        assert train._armed_origin(repo) == url
+    else:
+        with pytest.raises(ValueError):
+            train._armed_origin(repo)
+
+
+@pytest.mark.parametrize("setup", ["helper", "symlinked local", "integration name"])
+def test_armed_origin_refuses_helpers_links_and_other_integration_names(repo, tmp_path, monkeypatch, setup):
+    remote = _with_origin(repo, tmp_path)
+    train = _module(repo)
+    if setup == "helper":
+        _git(repo, "config", "remote.origin.vcs", "customhelper")
+        with pytest.raises(ValueError, match="helper"):
+            train._armed_origin(repo)
+        return
+    if setup == "symlinked local":
+        link = tmp_path / "link.git"
+        link.symlink_to(remote)
+        _git(repo, "remote", "set-url", "origin", str(link))
+        with pytest.raises(ValueError):
+            train._armed_origin(repo)
+        return
+    _write(repo, _evidence(repo, dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=1)))
+    _git(repo, "branch", "-m", "main", "develop")
+    _git(repo, "push", "-q", "origin", "develop")
+    _git(repo, "fetch", "-q", "origin")
+    _git(repo, "remote", "set-head", "origin", "develop")
+    _git(repo, "branch", "-q", "--set-upstream-to=origin/develop", "develop")
+    _owner(monkeypatch)
+    assert train.main(["arm", "--root", str(repo), "--why", "week checked"]) == 2
+    assert not _record(repo).with_name("train-arm.json").exists()
