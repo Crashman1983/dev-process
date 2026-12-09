@@ -50,7 +50,9 @@ try:  # the event log's one writer; without it nothing is recorded, every verdic
 except Exception:  # noqa: BLE001
     gate_events = None
 import flakes  # noqa: E402
-from gate_invoke import child_argv, hook_wiring_findings, uv_launch_failure  # noqa: E402
+from gate_invoke import (  # noqa: E402
+    DISPATCH_ABORT, DISPATCH_GIT_RED, DISPATCH_RED, child_argv, hook_wiring_findings, uv_launch_failure,
+)
 from process_git import (  # noqa: E402
     SUITE_ABORT_ENV,
     GitUnavailable,
@@ -767,6 +769,7 @@ def _run_gate_process(argv: list[str], root: Path,
 
 def main() -> int:
     root = Path(__file__).resolve().parents[2]
+    dispatch_verdict = "--dispatch-verdict" in sys.argv
     lane_pins = []
     if "--frontend-lane" in sys.argv:
         index = sys.argv.index("--frontend-lane")
@@ -815,7 +818,7 @@ def main() -> int:
             print("gate warnings (not blocking): git")
             return 0
         print("FAILED gates: git")
-        return 1
+        return DISPATCH_GIT_RED if dispatch_verdict else 1
     warn = "--warn" in sys.argv
     show_all = "--all-notes" in sys.argv
     no_cache = "--no-cache" in sys.argv or bool(lane_pins)
@@ -1113,10 +1116,10 @@ def main() -> int:
             print("gate-runner: a gate red for days is wallpaper — nobody reads it, "
                   "and the finding behind it stops being true or false. Fix it, or "
                   "waive it with a named owner, today.")
-        return 1
+        return DISPATCH_RED if dispatch_verdict else 1
     if blocking_abort:
         print(f"ABORTED gates: {', '.join(aborted)}")
-        return 75
+        return DISPATCH_ABORT if dispatch_verdict else 75
     # Write clean-HEAD stamp after verifying the worktree and HEAD stayed unchanged
     # throughout the run; shadow_failed names are stored and replayed on cache hit.
     if stamp_ctx is not None and not aborted:

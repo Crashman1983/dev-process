@@ -57,7 +57,9 @@ def _gate(name: str, *argv: str) -> dict:
 
 
 @pytest.mark.parametrize("with_failure", [False, True])
-def test_lane_busy_gate_under_make_aborts_with_red_gate_precedence(render, tmp_path, with_failure):
+@pytest.mark.parametrize("dispatch_verdict", [False, True])
+def test_lane_busy_gate_under_make_aborts_with_red_gate_precedence(render, tmp_path, with_failure,
+                                                                  dispatch_verdict):
     if not shutil.which("make"):
         pytest.skip("needs make")
     out = _project(render, tmp_path)
@@ -68,14 +70,40 @@ def test_lane_busy_gate_under_make_aborts_with_red_gate_precedence(render, tmp_p
         gates.update(_gate("red", sys.executable, "-c", "raise SystemExit(2)"))
     (out / "docs/process/gates.local.json").write_text(json.dumps(gates), encoding="utf-8")
 
-    r = _run_with_timeout(out, 10, "--jobs=2")
+    args = ["--dispatch-verdict"] if dispatch_verdict else []
+    r = _run_with_timeout(out, 10, "--jobs=2", *args)
 
-    assert r.returncode == (1 if with_failure else 75), r.stdout + r.stderr
+    expected = (20 if with_failure else 22) if dispatch_verdict else (1 if with_failure else 75)
+    assert r.returncode == expected, r.stdout + r.stderr
     assert "Error 75" in r.stderr
     assert "busy aborted: lane-busy full held by another run" in r.stderr
     red = (out / ".git/process-red-ledger").read_text(encoding="utf-8")
     assert "busy " not in red
     assert ("red " in red) == with_failure
+
+
+@pytest.mark.parametrize("dispatch_verdict", [False, True])
+def test_git_red_uses_its_own_dispatch_verdict(render, tmp_path, dispatch_verdict):
+    """AC-B1: a failed runner-owned Git probe is judged red."""
+    out = _project(render, tmp_path)
+    (out / ".git/HEAD").write_text("broken\n")
+    r = _run_with_timeout(out, 10, *(["--dispatch-verdict"] if dispatch_verdict else []))
+    assert r.returncode == (21 if dispatch_verdict else 1), r.stdout + r.stderr
+    assert "FAILED gates: git" in r.stdout
+
+
+@pytest.mark.parametrize("status", [0, 3])
+def test_child_verdict_text_on_either_stream_does_not_decide_runner_status(render, tmp_path, status):
+    """AC-B1: only the bundled runner supplies a dispatch verdict."""
+    out = _project(render, tmp_path)
+    (out / "docs/process/gates.local.json").write_text(json.dumps(_gate(
+        "probe", sys.executable, "-c",
+        "import sys; print('ABORTED gates: child'); print('FAILED gates: git', file=sys.stderr); "
+        f"raise SystemExit({status})",
+    )))
+    r = _run_with_timeout(out, 10, "--dispatch-verdict")
+    assert r.returncode == (20 if status else 0), r.stdout + r.stderr
+    assert "ABORTED gates: child" in r.stdout and "FAILED gates: git" in r.stderr
 
 
 def test_a_gate_killed_after_a_lane_busy_marker_aborts(render, tmp_path):

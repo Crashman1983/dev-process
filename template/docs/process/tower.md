@@ -47,6 +47,12 @@ unknown independently of the review rows. The driver reads both
 - **chronic-red** — a gate red for two days or more
 - **stale-worker** — a branch with work (ahead or dirty) but no commit and no report for an hour (`--stale-minutes`, else `PROCESS_STALE_MINUTES`, else the policy's `stale_minutes`); a worker whose latest report is `review-pass`, `done` or `idle` is parked, not stale. When processes run in the worktree, `what` names them ("busy: claude"): a busy process is no sign of progress, so the finding stays `medium`
 - **permission-prompt** (high) — a live `runner: tmux` worker whose screen shows a permission dialog (its last 30 lines below the input line: `Do you want to …`, `Allow …?`, `(y/n)`, numbered Yes/No — `dispatch.dialog_line`, the recogniser `say` uses) and printed nothing for 3 minutes (`--prompt-minutes`, else `PROCESS_PROMPT_MINUTES`, else the policy's `prompt_minutes`); names the dialog line; approve it in the session or put that one simple command on the allowlist — never a wait loop, a worker runs one simple command per Bash call. No `question-unrouted` for that session: a prompt is no question for the steward. A detached `claude -p` run never shows a prompt (a tool it may not use is refused there), so it never has this finding
+- **held** (high, or medium if the phase end is unreadable) marks a local
+  session whose phase ended and whose report is at least four hours old.
+  The finding can appear alongside a permission prompt. Set the threshold
+  with `--hold-alarm-minutes`, `PROCESS_HOLD_ALARM_MINUTES`, or the policy's
+  `hold_alarm_minutes`, in that order. CLI and environment accept zero for
+  an immediate check. The policy requires a positive integer.
 - **remote-unreachable** — `--remote` could not fetch; the table may be stale
 - **remote-residue** — unmerged branches on origin untouched for 14 days, counted not listed
 - **train-hold** (medium) — a live local branch ahead of the base that the train holds by its own rule (`tower.train_holds`, the one owner the train reads too), while a later report (`idle`, `planned`) hides the hold from the reports list; a `blocked` that is the latest report is the `blocked` finding instead
@@ -295,20 +301,18 @@ acts on — the tasks read at origin as last fetched, no network. When the
 phase end cannot be read, the finding is still raised, at medium. A worker
 on another host shows no screen here; its reports speak for it.
 
-Phases chain themselves: `dispatch.py chain` (from the steward's tick or
-`dispatch.py autopilot`) stops a `planned` plan session and queues `execute`
-once the process gates are green on the plan's worktree (a red verdict is said
-on every tick until a new plan commit) and a Tier 2+ plan carries its plan
+The controller stops a `planned` plan session and queues `execute`
+once the process gates are green on the plan's worktree and a Tier 2+ plan carries its plan
 pass — at Tier 3 it first queues a plan review (`review --plan-review`), whose
 pass queues execute. A `start --phase review` without the flag is a plan review
 on its own when the branch changes nothing beyond plans and bookkeeping and an
 own Tier 2+ plan has no pass for its current text (`plan_review_due`;
 downstream two sessions started for a changed plan stopped with "no code");
 stops a `pushed` execute session and queues `review` once the branch's plan on
-origin has no open task (`pushed` comes at the first push) and origin carries
+origin is readable and has no open task (`pushed` comes at the first push) and origin carries
 code beyond the last attestation (a commit recording a REVIEW line — an
 attestation-only push reviews nothing); stops a `review-pass` review session
-once its attestation is on origin — the report is the train's ticket. `blocked`
+once its attestation is on origin. `blocked`
 queues nothing: the steward decides. A plan that gained `REPLAN … rebuild`
 after a blocked round invalidates its prior plan review pass and requires a
 new plan review before execute resumes (mandatory rule 4): `dispatch.py start`
@@ -325,11 +329,36 @@ when ambiguous), and `dispatch.py drain` starts what may start now, in order, un
 or whose start fails, stays queued and does not hold the lines behind it.
 Legacy entries are deduplicated by issue, phase and flags.
 
+`service_tick.py` enables the plan-gate retry and holds. A runner-confirmed
+blocking abort gets one retry on the next eligible tick at the same commit.
+The controller holds a judged red for the steward and caches it against the
+checked commit and session. A plan-gate form failure goes through manual
+`dispatch.py say <branch>`. Ask the writer to correct the plan and report
+`planned`. Use the reviewer's `class=mechanical`, named `rule=`, and
+`kind=process` or `kind=test-gap` to identify a code-review form finding.
+Pass the selected review report to a manual fix with `--ref <path>`.
+
+For a Git red, repair Git and re-dispatch if checking the same commit.
+For an unknown, interrupted or exhausted attempt, pause the service timer
+and let the active tick finish. For an interrupted attempt, verify the
+prior runner and its children have stopped. Repair the checkout, then use
+foreground `dispatch.py chain` to obtain a fresh verdict. Stop and re-dispatch
+as needed. Foreground checks use the legacy gate path and leave the saved
+retry budget intact. The saved hold still governs later service ticks.
+
+A code REVIEW pass published from another host can board one completed own
+active plan through the train's origin route. The branch must already be in
+the train snapshot, and local and published reports must be readable. The train
+refreshes branch and report inputs at boarding and before landing. Keep
+writing explicit phase reports for the controller and follow the existing
+closing checks and `blocked`, `failed` and `done` instructions.
+
 `dispatch.py state --json` and `tower.py --json --section controller` show
 the rule selected for each local dispatch record. Each rule declares who acts,
 its checks in order and the action those checks allow. The view names the first
 pending check and reads local files without refreshing origin or probing
-workers. The timer evaluates the checks and performs the transition.
+workers. Saved gate evidence includes the full last observed HEAD, outcome,
+actor and retry state. The timer evaluates the checks and performs the transition.
 `CHAIN_ROWS` declares each per-session rule. New rules can use the default
 and no-report cells. The actor reads `_session_state` for local sessions and
 `_remote_review_outcome` for the terminal remote code-review row. The

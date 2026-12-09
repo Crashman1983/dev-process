@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -90,7 +91,8 @@ def test_tick_runs_autopilot_then_home_depart(
     result = _tick(controller, tmp_path, monkeypatch, home=home, dispatch=dispatch_status)
     assert result.returncode == dispatch_status, result.stderr
     assert _legs(tmp_path) == [
-        [str(controller), [str(controller / SCRIPTS / "dispatch.py"), "--root", str(controller), "autopilot"]],
+        [str(controller), [str(controller / SCRIPTS / "dispatch.py"), "--root", str(controller),
+                           "autopilot", "--service-tick"]],
         [str(home), [str(home / SCRIPTS / "train.py"), "depart", "--root", str(home)]],
     ]
     assert result.stdout.splitlines() == ["dispatch stdout", "train stdout"]
@@ -223,7 +225,7 @@ def test_tick_reports_launch_failures(tick_checkouts, monkeypatch, capfd, leg, s
 
     def fail_one(argv, **kwargs):
         if argv[0] == "uv":
-            name = "autopilot" if argv[-1] == "autopilot" else "depart"
+            name = {"dispatch.py": "autopilot", "train.py": "depart"}[Path(argv[2]).name]
             attempted.append(name)
             assert kwargs["stdin"] == subprocess.DEVNULL
             if name == leg:
@@ -361,7 +363,7 @@ if sys.argv[1:] == ["worker"]:
         event(f"worker survived {{invocation}}")
     sys.exit(0)
 
-assert sys.argv[1:] == ["--root", os.getcwd(), "autopilot"]
+assert sys.argv[1:] == ["--root", os.getcwd(), "autopilot", "--service-tick"]
 with events.with_suffix(".lock").open("a") as lock:
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

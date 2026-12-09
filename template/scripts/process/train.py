@@ -508,7 +508,8 @@ def _pinned_invalid(root: Path, base_sha: str, tip: str, records: list[dict]) ->
     return invalid
 
 
-def _standing_blocks(root: Path, base_sha: str, tip: str, fr: Freshness) -> list[str]:
+def _standing_blocks(root: Path, base_sha: str, tip: str, fr: Freshness, *,
+                     work_ids: set[str] | None = None) -> list[str]:
     """Apply the push hook's carried-work rule to the pinned boarding range."""
     bounds = f"{base_sha[:12]}..{tip[:12]}"
     try:
@@ -551,6 +552,8 @@ def _standing_blocks(root: Path, base_sha: str, tip: str, fr: Freshness) -> list
         in_flight = _review.paths_in_flight(root, tip, base=base_sha, strict=True)
         carried = _review.pushed_work_ids(root, [r for _loc, r in at_tip + compared.seen], in_flight,
                                           tip=tip, base=base_sha, strict=True, added=compared.added)
+        if work_ids is not None:
+            carried |= work_ids
         claimed = _review.issue_refs_in_range(root, tip, base=base_sha, strict=True)
         plans = [(rel, text) for rel, text in texts
                  if _review.record_kind(rel) in ("plan", "plan-archive", "spec-plan")]
@@ -585,6 +588,8 @@ ORIGIN_REFS = "refs/remotes/origin/"
 # every branch of origin into its tracking ref, named explicitly: a mirror refspec
 # (`+refs/*:refs/*`) under `--prune` would delete local branches (#445)
 ORIGIN_REFSPEC = f"+refs/heads/*:{ORIGIN_REFS}*"
+ORIGIN_FETCH_OPTIONS = ("--refmap=", "--no-tags", "--no-prune-tags", "--no-recurse-submodules",
+                        "--no-write-fetch-head", "--no-auto-maintenance")
 
 
 class Snapshot(NamedTuple):
@@ -682,39 +687,50 @@ def _diverged_reason(b: str, theirs: str, head: str) -> str:
 BEHIND_NOTE = "boards origin's tip: local is behind"
 
 
-def _fetch_branches(root: Path, *, origin_configured: bool = False) -> str | None:
+class BranchRefresh(NamedTuple):
+    refreshed: bool
+    problem: str | None = None
+
+
+def _fetch_branches(root: Path, *, origin_configured: bool = False) -> BranchRefresh:
     """Every branch of origin into its tracking ref before the snapshot (#445), best
     effort: `--prune` keeps a branch deleted on origin from boarding on an old
     tracking ref; a fetch of named branches would fail whole on one that is gone.
-    None when it ran or the clone has no origin; else the note — the snapshot then
-    reads the tracking refs this clone has."""
+    Distinguish a successful refresh from a missing origin and a failed fetch."""
     if not origin_configured and _git(root, "remote", "get-url", "origin").returncode != 0:
-        return None
+        return BranchRefresh(False)
     # Comparison has confirmed origin and must refresh only its branch tracking refs.
     # An empty refmap disables the configured opportunistic destinations.
-    options = ("--refmap=", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
-               "--no-auto-maintenance") if origin_configured else ()
+    options = ORIGIN_FETCH_OPTIONS if origin_configured else ()
     r = _git(root, "fetch", "--quiet", "--prune", *options, "origin", ORIGIN_REFSPEC)
     if r.returncode == 0:
-        return None
+        return BranchRefresh(True)
     said = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f"exit {r.returncode}"
     problem = f"could not fetch the branches from origin ({said})"
     if origin_configured:
-        return problem
-    return (f"{problem} — boarding reads the tracking refs this "
-            "clone has; a branch pushed from another host since is judged at its last fetched tip")
+        return BranchRefresh(False, problem)
+    return BranchRefresh(False, f"{problem} — boarding reads the tracking refs this "
+                         "clone has; a branch pushed from another host since is judged at its last fetched tip")
 
 
 def _listed_refs(root: Path, *args: str, checked: bool = False) -> dict[str, str]:
     """{full refname: sha} of one `for-each-ref`; lenient readers get {} on failure."""
-    result = _git(root, "for-each-ref", "--format=%(refname) %(objectname)", *args)
-    if result.returncode:
+    try:
+        result = _git(root, "for-each-ref", "--format=%(refname) %(objectname)", *args)
+    except UnicodeDecodeError as exc:
+        if checked:
+            raise _review.GitReadError("cannot decode train branch refs") from exc
+        return {}
+    if result.returncode or (checked and result.stderr):
         if checked:
             raise _review.GitReadError("git for-each-ref failed while reading train branches")
         return {}
     refs: dict[str, str] = {}
     for line in result.stdout.splitlines():
         name, _, sha = line.rpartition(" ")
+        if checked and (not name.startswith("refs/") or any(c.isspace() for c in name)
+                        or name in refs or not _review.GIT_SHA.fullmatch(sha)):
+            raise _review.GitReadError("invalid train branch ref listing")
         if name and sha:
             refs[name] = sha
     return refs
@@ -764,15 +780,79 @@ def _hold_reason(hold: dict) -> str:
             f"`report.py pushed` after the fix, or `review-pass`, releases it")
 
 
+ORIGIN_PASS = "origin pass at "
+
+
+def _origin_report_sources(root: Path) -> dict[str, list[dict]] | None:
+    try:
+        return _report.strict_report_sources(root, remote=True)
+    except _report.ReportReadError as exc:
+        print(f"train: published review pointer unavailable — {exc}", file=sys.stderr)
+        return None
+
+
+def _recheck_origin_passengers(root: Path, shas: dict[str, str],
+                               sources: dict[str, list[dict]]) -> list[dict]:
+    try:
+        refreshed = _git(root, "fetch", "--quiet", "--prune", *ORIGIN_FETCH_OPTIONS, "origin",
+                         ORIGIN_REFSPEC, _report.REPORT_REFSPEC)
+        if refreshed.returncode:
+            raise EnvironmentRed("origin pass recheck could not refresh the published branches and reports")
+        refs = _listed_refs(root, ORIGIN_REFS, checked=True)
+        for branch, sha in shas.items():
+            if not _comparison_sha(sha) or refs.get(ORIGIN_REFS + branch) != sha:
+                raise EnvironmentRed(f"origin pass recheck: origin/{branch} moved or disappeared")
+        current = _report.strict_report_sources(root, remote=True)
+    except (_report.ReportReadError, _review.GitReadError, OSError) as exc:
+        raise EnvironmentRed(f"origin pass recheck: {exc}") from exc
+    if json.dumps(current, sort_keys=True) != json.dumps(sources, sort_keys=True):
+        raise EnvironmentRed("origin pass recheck: the report snapshot changed")
+    return [r for source in current.values() for r in source]
+
+
+def _origin_report_vetoes(root: Path, sources: dict[str, list[dict]], rows: list[dict],
+                          effective_holds: dict[str, dict]) -> tuple[dict[str, dict], set[str]]:
+    holds = dict(effective_holds)
+    terminal = ("done", "failed")
+    refused = set(holds)
+    for states, veto in ((None, terminal), (_tower.HOLD_STATES, ("blocked",))):
+        latest = {r["worker"]: r for r in _tower.latest_reports(root, states=states, skip=_tower._train_written,
+                                                               rows=rows)}
+        # A later line in one source can release its veto at the same epoch.
+        # Across sources, the iteration order proves no such release.
+        for source in sources.values():
+            for r in _tower.latest_reports(root, states=states, skip=_tower._train_written, rows=source):
+                if r["state"] in veto and r.get("epoch", 0) == latest[r["worker"]].get("epoch", 0):
+                    refused.add(r["worker"])
+                    if r["state"] == "blocked":
+                        holds.setdefault(r["worker"], r)
+    return holds, refused
+
+
+def _origin_plan_path(snap: Snapshot, branch: str, new: set[str], gone: set[str],
+                      refused: set[str]) -> str | None:
+    if branch in refused or len(new) != 1 or gone:
+        return None
+    tip = snap.origin.get(branch, "")
+    if tip != snap.tips[branch] or not _review.GIT_SHA.fullmatch(tip):
+        return None
+    rel, = new
+    if _review.record_kind(rel) == "plan" and not Path(rel).name.startswith(_review.DESIGN_DOC_PREFIX):
+        return rel
+    return None
+
+
 def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, *,
-               frontend_lane: bool = False, pinned: Snapshot | None = None) -> list[dict]:
+               frontend_lane: bool = False, pinned: Snapshot | None = None,
+               origin_reports: dict[str, list[dict]] | None = None) -> list[dict]:
     """Who may board, and why not. Content is read at each branch's SHA of one
     snapshot and the base at its SHA (#391) — each candidate carries its `sha`;
     identity (the branch's issues, its work ids, its reports) is read by name.
     `snapshot`, when given, receives `base_sha` and `reports_seen` — the report
     identities at boarding, which the run compares before its push (#335) — and
     `no_lead`, how many branches the base already contains (no candidates).
-    A caller can supply its already-read snapshot through `pinned`.
+    `origin_reports` enables the published pass route on a `pinned` snapshot
+    taken after successful branch and report refreshes.
     With `PROFILE_ENV` set, one JSON line on stderr gives the seconds of each
     section (`tools/bench_train_plan.py` reads it)."""
     clock = [time.perf_counter()]
@@ -783,11 +863,17 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
         profile[section] = round(now - clock[0], 3)
         clock[0] = now
 
+    if pinned is None or frontend_lane:
+        origin_reports = None
+    rows = [r for source in origin_reports.values() for r in source] if origin_reports is not None else None
+    local_rows = ([r for key, source in origin_reports.items()
+                   if not key.startswith(_report.REPORT_REFS + "/") for r in source]
+                  if origin_reports is not None else None)
     snap = _snapshot(root, base, local) if pinned is None else pinned
     tips, base_sha = snap.tips, snap.base_sha  # origin's tip where the local head lags (#445)
     # the reports first: a hold written after this read is new to the run's check,
     # one written before it is in the hold read below
-    seen = _tower.report_ids(root)
+    seen = _tower.report_ids(root, rows=rows)
     if snapshot is not None:
         snapshot.update(base_sha=base_sha, reports_seen=seen)
     branches = [b for b in tips if b and b not in (local,) and not b.startswith("train/")]
@@ -798,9 +884,11 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
     branches = [b for b in branches if b not in merged]
     # the train's own `blocked` (TRAIN_DROP_NOTE) describes a run: it neither holds nor hides
     # the report before it from the arms (review round 2: it shadowed a `review-pass`)
-    reports = {r["worker"]: r for r in _tower.latest_reports(root, skip=_tower._train_written)}
+    reports = {r["worker"]: r for r in _tower.latest_reports(root, skip=_tower._train_written, rows=local_rows)}
     # the hold (#326): the tower's rule, the one the tower shows (#336)
-    holds = _tower.train_holds(root)
+    holds = _tower.train_holds(root, rows=rows)
+    origin_holds, origin_refused = (_origin_report_vetoes(root, origin_reports, rows, holds)
+                                    if origin_reports is not None else ({}, set()))
     never_held_parent = {local, base, base.removeprefix("origin/")}
     placed = _placed_issues(root)  # dispatch's records, once for every branch (#398)
     local_sha = tips.get(local, local)
@@ -880,9 +968,13 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
         if b in snap.origin_seen:
             c["origin_sha"] = snap.origin_seen[b]  # the pre-rebase copy on origin, as boarding saw it
         hold, rep = holds.get(b), reports.get(b)
-        if not frontend_lane and _cannot_board(added_by[b], rep):
+        skip_legacy = not frontend_lane and _cannot_board(added_by[b], rep)
+        origin_path = (_origin_plan_path(snap, b, new_by[b], gone_by[b], origin_refused)
+                       if skip_legacy and origin_reports is not None else None)
+        if skip_legacy and origin_path is None:
             # nothing below could board it (#426): say why from what is read, read no further
             c["skipped"] = True
+            hold = origin_holds.get(b) or hold  # a same-epoch veto across hosts is said too
             c["reasons"] += ([_hold_reason(hold)] if hold else []) + [
                 DONE_BOARDS_NOTHING if rep and rep["state"] == "done" else NOT_FINISHED]
             if unreadable:  # what git could not read for every branch (the base's archive): said here too
@@ -890,7 +982,8 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
             out.append(c)
             continue
         read_in_full += 1
-        listed = _paths(root, "diff", "--name-only", "-z", f"{base_sha}...{tip}")
+        listed = _paths(root, "diff", "--name-only", "-z", *(("--no-renames",) if origin_path else ()),
+                        f"{base_sha}...{tip}")
         files = set(listed or ())
         c["files"] = len(files)
         last = _out(root, "log", "-1", "--format=%ct", tip)
@@ -932,7 +1025,7 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
         archived = own_archived
         cleared_all = bool(archived) and all(p["cleared"] for p in c["plans"])
         report_route = bool(not frontend_lane and rep and rep["state"] == "review-pass" and not cleared_all)
-        fr = _fresh_pass(root, base_sha, tip) if report_route else None
+        fr = _fresh_pass(root, base_sha, tip) if report_route or origin_path else None
         strict = {}
         if isinstance(fr, Freshness):
             strict["fresh"] = fr.fresh
@@ -942,12 +1035,22 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
         # its own active plans name its work too: the merge archives them
         # (`_settle_plans`), and their REVIEW says `work=<stem>` or `<slug>`
         def read(rel: str, b: str = b, tip: str = tip) -> str | None:
+            if origin_path is not None:
+                data = _git_bytes(root, "show", f"{tip}:{rel}")
+                if data is not None:
+                    try:
+                        return data.decode("utf-8")
+                    except UnicodeDecodeError:
+                        pass
+                branch_unreadable.append(f"{rel} on {b}")
+                return None
             shown = _git(root, "show", f"{tip}:{rel}")
             if shown.returncode != 0:
                 branch_unreadable.append(f"{rel} on {b}")
                 return None
             return shown.stdout
-        own_active = _own_plans(root, base_sha, b, read, specs=True, tip=tip, placed=placed)
+        own_active = _own_plans(root, base_sha, b, read, specs=True, tip=tip, placed=placed,
+                               strict=origin_path is not None)
         if own_active is None:
             branch_unreadable.append(f"the plans of {b}")
         merged_slugs = _identity_slugs(merged_paths - gone_by.get(b, set()), same_plan)
@@ -969,7 +1072,8 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
                 if tier >= 2 and not _review.review_waived(plain) \
                         and not _covers(root, passes, ids, tier, tip, branch_passes, base_sha, **strict):
                     spec_uncleared.append((rel, ids))
-        found = _deviations(root, base_sha, b, tip=tip, placed=placed)  # what rides into its merge commit
+        found = _deviations(root, base_sha, b, tip=tip, placed=placed,
+                            pinned_read=read if origin_path else None)  # what rides into its merge commit
         if found is None:
             branch_unreadable.append(f"the DoD deviations of {b}")  # an unread hold would close the issue
         deviations, held = found or ([], set())
@@ -987,10 +1091,8 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
             branch_unreadable.append(f"the active plans of {b}")
         open_q = []
         for rel in (r for r in active or () if r.endswith(".md")):
-            shown = _git(root, "show", f"{tip}:{rel}")
-            if shown.returncode != 0:
-                branch_unreadable.append(f"{rel} on {b}")  # an unread plan hides its open question
-            elif questions := _review.open_questions(shown.stdout):
+            text = read(rel)
+            if text is not None and (questions := _review.open_questions(text)):
                 open_q.append((rel, " ".join(questions[0].group(0).split())[:160]))
         if open_q:
             # the line and the answer forms (downstream: questions answered in content but
@@ -1019,15 +1121,33 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             template_blocked = True
             c["reasons"].append(f'template verification failed: {exc}')
+        if origin_path is not None:
+            hold = origin_holds.get(b)
         report_blocked = bool(hold)
         if report_blocked:
             c["reasons"].append(_hold_reason(hold))
         stacked_blocked = False
-        process_unreviewed = bool(touches_process) and not _covers(
+        origin_cleared = False
+        process_unreviewed = origin_path is None and bool(touches_process) and not _covers(
             root, passes, own_ids, 2, tip, branch_passes, base_sha, **strict)
         review_bounds = f" ({bounds})" if report_route else ""
         if isinstance(fr, str):
             c["reasons"].append(fr)
+        elif origin_path is not None:
+            plain = dict(own_active or ()).get(origin_path)
+            if plain is None or any(f.startswith(_review.SPECS_DIR + "/") for f in files):
+                c["reasons"].append("origin pass needs one changed own active plan and no Spec Kit changes")
+            elif (tier := _completed_plan_tier(plain)) is None:
+                c["reasons"].append("origin pass needs an active plan with a tier and completed tasks")
+            elif isinstance(fr, Freshness):
+                stem = _review.plan_stem(origin_path)
+                unique = merged_slugs[_review.DATE_PREFIX.sub("", stem)] == 1
+                ids = _review._plan_work_ids(stem, plain, include_dedated=unique)
+                problem = _origin_pass_problem(root, base_sha, tip, fr, branch_passes, passes, ids,
+                                               max(2, tier) if touches_process else tier)
+                origin_cleared = problem is None
+                if problem:
+                    c["reasons"].append(problem)
         elif process_unreviewed:
             more = f" and {len(touches_process) - 1} more" if len(touches_process) > 1 else ""
             c["reasons"].append(f"changes the gates' code ({touches_process[0]}{more}) without a REVIEW pass "
@@ -1103,9 +1223,11 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
         # the gates read reviewed content as git's merge of the reviewed works
         # (v2.55) — downstream three reviewed branches waited a train for a
         # shared test, contract doc or registry file
-        can_board = c["by"] and not open_q and not branch_unreadable and not template_blocked and not report_blocked
-        if can_board and holds.keys() - never_held_parent - {b}:
-            carried = _carried_holds(root, base_sha, tip, b, holds,
+        can_board = (c["by"] or origin_cleared) and not (open_q or branch_unreadable or template_blocked
+                                                       or report_blocked)
+        carried_holds = origin_holds if origin_path is not None else holds
+        if can_board and carried_holds.keys() - never_held_parent - {b}:
+            carried = _carried_holds(root, base_sha, tip, b, carried_holds,
                                      lambda h: {snap.seen.get(h), snap.origin.get(h)} - {None},
                                      never_held_parent)
             if carried is None:
@@ -1114,10 +1236,12 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
             elif carried:
                 held_branch, head = carried[0]
                 c["reasons"].append(HELD_PARENT.format(branch=held_branch, head=head[:12], bounds=bounds,
-                                                       reason=_hold_reason(holds[held_branch])))
+                                                       reason=_hold_reason(carried_holds[held_branch])))
                 stacked_blocked = True
         if can_board and not stacked_blocked:
             c["eligible"] = True
+            if origin_cleared:
+                c["by"] = ORIGIN_PASS + tip[:12]
         out.append(c)
     lap("main_loop")
     if os.environ.get(PROFILE_ENV):
@@ -1126,6 +1250,8 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
               file=sys.stderr)
     if snapshot is not None:
         snapshot["no_lead"] = no_lead
+        if origin_reports is not None and any((c["by"] or "").startswith(ORIGIN_PASS) for c in out):
+            snapshot["origin_reports_seen"] = origin_reports
     return out
 
 
@@ -1213,6 +1339,27 @@ def _covers(root: Path, passes: list[dict], ids: set[str], tier: int, tip: str,
     return False
 
 
+def _origin_pass_problem(root: Path, base: str, tip: str, fr: Freshness, branch_passes: list[dict],
+                         passes: list[dict], ids: set[str], tier: int) -> str | None:
+    if not fr.compared.cap_readable:
+        return "origin pass journal is unreadable"
+    records = [r for r in branch_passes if r["work"] in ids and r.get("mode") != "delta"
+               and _review.GIT_SHA.fullmatch(r.get("base", "")) and _review.GIT_SHA.fullmatch(r.get("head", ""))
+               and not _review.independence_problems(int(r["tier"]), "pass", r["independence"].split(","))
+               and fr.fresh(r)]
+    try:
+        invalid = _pinned_invalid(root, base, tip, records) if records else {}
+        proof = {_review._record_identity(r) for r in records if id(r) not in invalid}
+        if not proof or not _covers(root, passes, ids, tier, tip, branch_passes, base,
+                                    fresh=lambda r: _review._record_identity(r) in proof):
+            return f"origin pass needs a fresh full code review at tier {tier} covering the branch head"
+    except (_review.GitReadError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        return f"cannot read origin pass coverage: {exc}"
+    if blocks := _standing_blocks(root, base, tip, fr, work_ids=ids):
+        return "origin pass held: " + blocks[0][:300]
+    return None
+
+
 def _journal_passes_branch(root: Path, base: str, branch: str) -> list[dict]:
     """Read journal `.md` blobs touched by `base...branch` in one `cat-file --batch`
     call via `--raw --no-abbrev --no-renames -z --diff-filter=d` (preserves three-dot
@@ -1281,12 +1428,13 @@ def plan(root: Path, *, min_candidates: int, max_wait_hours: float, frontend_lan
     if local is None:
         raise SystemExit("train: no local main/master branch")
     # every branch of origin, before the base is chosen and the snapshot taken (#445)
-    fetch_problem = _fetch_branches(root)
+    refreshed, fetch_problem = _fetch_branches(root)
     if fetch_problem:
         print(f"train: {fetch_problem}", file=sys.stderr)
     # other hosts' published reports: a steward's `blocked --sync` holds a branch
     # here too (#326). Best effort like the fetch above — a note, never a hold
-    if not _report.fetch_reports(root):
+    reports_refreshed = _report.fetch_reports(root)
+    if not reports_refreshed:
         print("train: could not fetch the published reports from origin (offline, or no origin) — "
               "boarding reads the reports this clone has; another host's unfetched `blocked` holds nothing",
               file=sys.stderr)
@@ -1302,7 +1450,15 @@ def plan(root: Path, *, min_candidates: int, max_wait_hours: float, frontend_lan
             later["reasons"].append("the frontend lane takes one passenger; an older candidate boarded")
         min_candidates = 1
     else:
-        cands = candidates(root, local, base, snapshot)
+        origin_reports = _origin_report_sources(root) if refreshed and reports_refreshed else None
+        pinned = None
+        if origin_reports is not None:
+            try:
+                pinned = _snapshot(root, base, local, require_listing=True)
+            except _review.GitReadError as exc:
+                print(f"train: published review pointer unavailable — {exc}", file=sys.stderr)
+                origin_reports = None
+        cands = candidates(root, local, base, snapshot, pinned=pinned, origin_reports=origin_reports)
     ready, why = departure(cands, root, min_candidates=min_candidates, max_wait_hours=max_wait_hours)
     return {"integration": local, "base": base, **snapshot, "candidates": cands, "ready": ready, "why": why,
             "fetch_problem": fetch_problem}
@@ -2494,8 +2650,14 @@ STAYS_ACTIVE = re.compile(_review._LEAD + r"plan-stays-active[*_]*\s*:\s*[*_]*\s
 _OPEN_TASK = _review.OPEN_TASK  # the one open-task grammar
 
 
+def _completed_plan_tier(plain: str) -> int | None:
+    if STAYS_ACTIVE.search(plain) or _OPEN_TASK.search(plain):
+        return None
+    return _review.plan_tier(plain)
+
+
 def _own_plans(root: Path, base: str, branch: str, read, *, specs: bool = False, tip: str | None = None,
-               placed: dict[int, str] | None = None) -> list[tuple[str, str]] | None:
+               placed: dict[int, str] | None = None, strict: bool = False) -> list[tuple[str, str]] | None:
     """The plans under PLANS — with `specs`, also the Spec Kit plans
     (`specs/<slug>/plan.md`, #218) — that are `branch`'s own, as (path, unfenced text):
     added by the branch (git's rename detection: a plan the branch only
@@ -2512,7 +2674,8 @@ def _own_plans(root: Path, base: str, branch: str, read, *, specs: bool = False,
     pathspec = (PLANS, _review.SPECS_DIR) if specs else (PLANS,)
     own = _review.own_plans(root, base, tip or branch, _branch_issues(root, branch, placed), read, pathspec,
                             lambda rel: rel.endswith(".md") and (rel.startswith(PLANS + "/")
-                                                                 or _review.record_kind(rel) == "spec-plan"))
+                                                                 or _review.record_kind(rel) == "spec-plan"),
+                            strict=strict)
     return None if own is None else [(rel, plain) for rel, plain, _added in own]
 
 
@@ -2529,7 +2692,7 @@ _HOLDS = re.compile(r"\s*[*_]*\s*(?:open\s+AC-[\w.]+(?:\s*,\s*AC-[\w.]+)*(?:\s+o
 
 
 def _deviations(root: Path, base: str, branch: str, *, tip: str | None = None,
-                placed: dict[int, str] | None = None) -> tuple[list[str], set[int]] | None:
+                placed: dict[int, str] | None = None, pinned_read=None) -> tuple[list[str], set[int]] | None:
     """The `DoD-deviation:` lines of `branch`'s own plans and spec plans
     (`check_review.own_plans`, the one rule), each stripped but otherwise
     verbatim, in order and without repeats — and the issues they keep open:
@@ -2546,9 +2709,10 @@ def _deviations(root: Path, base: str, branch: str, *, tip: str | None = None,
         shown = _git(root, "show", f"{tip}:{rel}")
         return shown.stdout if shown.returncode == 0 else None
 
-    own = _review.own_plans(root, base, tip, _branch_issues(root, branch, placed), read,
+    own = _review.own_plans(root, base, tip, _branch_issues(root, branch, placed), pinned_read or read,
                             (PLANS, _review.SPECS_DIR),
-                            lambda rel: _review.record_kind(rel) in ("plan", "plan-archive", "spec-plan"))
+                            lambda rel: _review.record_kind(rel) in ("plan", "plan-archive", "spec-plan"),
+                            strict=pinned_read is not None)
     if own is None:
         return None
     lines: list[str] = []
@@ -2606,10 +2770,8 @@ def _settle_plans(wt: Path, base: str, branch: str, log, *,
         # without the listing no de-dated slug is known to be unique
         unique = listed is not None and dedated.get(_review.DATE_PREFIX.sub("", stem), 0) <= 1
         ids = _review._plan_work_ids(stem, plain, include_dedated=unique)
-        if STAYS_ACTIVE.search(plain):
-            continue
-        tier = _review.plan_tier(plain)
-        if tier is None or _OPEN_TASK.search(plain):
+        tier = _completed_plan_tier(plain)
+        if tier is None:
             continue  # no tier (the gate's finding) or tasks still open: not finished
         if _review.record_kind(rel) == "plan":
             if not (tier < 2 or _review.review_waived(plain)
@@ -3816,11 +3978,14 @@ def _comparison_board(root: Path, local: str, pin: tuple[str, str] | None) -> tu
     if remotes.returncode:
         raise _review.GitReadError("cannot list Git remotes")
     has_origin = "origin" in remotes.stdout.splitlines()
+    origin_reports = None
     if has_origin:
-        if problem := _fetch_branches(root, origin_configured=True):
-            raise _review.GitReadError(problem)
+        refreshed, problem = _fetch_branches(root, origin_configured=True)
+        if not refreshed:
+            raise _review.GitReadError(problem or "could not refresh the branches from origin")
         if not _report.fetch_reports(root):
             raise _review.GitReadError("could not fetch the published reports from origin")
+        origin_reports = _origin_report_sources(root)
 
     base = base_ref(root, local) if has_origin else local
     pinned = _snapshot(root, base, local, require_listing=True, local_only=not has_origin)
@@ -3835,8 +4000,10 @@ def _comparison_board(root: Path, local: str, pin: tuple[str, str] | None) -> tu
             raise ValueError("offer needs the full, current origin branch and tip")
 
     board = []
-    for candidate in candidates(root, local, base, pinned=pinned):
+    for candidate in candidates(root, local, base, pinned=pinned, origin_reports=origin_reports):
         row = {key: candidate[key] for key in ("branch", "sha", "eligible", "reasons")}
+        if (candidate["by"] or "").startswith(ORIGIN_PASS):
+            row["reasons"] = [*row["reasons"], candidate["by"]]
         held = []
         if row["eligible"]:
             paths = _review.paths_in_flight(root, row["sha"], base=sha, strict=True, no_renames=True)
@@ -4533,7 +4700,7 @@ def _clear_worktree(root: Path, wt: Path) -> bool:
 def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, timeout: float | None,
               log, preflight: str | None = None, preflight_timeout: float | None = None,
               checks: dict | None = None, shas: dict[str, str] | None = None,
-              load: dict | None = None) -> tuple[list[str], dict]:
+              load: dict | None = None, notes: list | None = None) -> tuple[list[str], dict]:
     """The preboard check (#386): `cmd`, a check of seconds, on base+candidate before the
     candidate boards — `(still aboard, checks)`, a new list in boarding order. The probe
     trees are `build_train`'s, in `<root>-train-preboard` on `train/<stamp>-preboard`: the
@@ -4694,7 +4861,11 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
     for b in checks["dropped"]:
         print(f"train: {b} did not board — the preboard check `{cmd}` is red on {base}+{b} twice; "
               "its worker owes a fix (report: blocked)", file=sys.stderr)
-        _write(root, "blocked", f"{_tower.TRAIN_DROP_NOTE} {stamp}: preboard red — {cmd}", b)
+        note = f"{_tower.TRAIN_DROP_NOTE} {stamp}: preboard red — {cmd}"
+        if notes is None:
+            _write(root, "blocked", note, b)
+        else:  # the run writes it after its final report check (v2.128 O, code review r2)
+            notes.append((b, note))
     return kept, checks
 
 
@@ -4977,7 +5148,19 @@ def _selection_route(root: Path, wt: Path, *, push: bool, frontend_lane: bool) -
         and test_select.selection_guard(wt)
 
 
-def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, logfile: Path, *,
+def _run_batch(root: Path, *args, **kwargs) -> int:
+    """`_run_batch_body`, and the preboard's drop notes after it, on every way out: the
+    train's own `blocked` written mid-run would change the report snapshot an origin
+    passenger's recheck compares, and abort every batch (v2.128 O, code review r2)."""
+    notes: list[tuple[str, str]] = []
+    try:
+        return _run_batch_body(root, *args, preboard_notes=notes, **kwargs)
+    finally:
+        for worker, note in notes:
+            _write(root, "blocked", note, worker)
+
+
+def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: str, logfile: Path, *,
                suite: str | None, deploy: str | None, push: bool, keep_branches: bool,
                retry: str | None = None, preflight: str | None = None,
                phases: dict[str, float] | None = None, certificate_env: list[str] | None = None,
@@ -4987,7 +5170,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                preboard: str | None = None, preboard_timeout: float | None = None,
                suite_timeout: float | None = None, deploy_timeout: float | None = None,
                test_workers: int | None = None, timeout_signatures: list[str] | None = None,
-               config_sha: str | None = None, cfg: dict | None = None, frontend_lane: bool = False) -> int:
+               config_sha: str | None = None, cfg: dict | None = None, frontend_lane: bool = False,
+               preboard_notes: list | None = None) -> int:
     def log(line: str) -> None:
         _append_log(logfile, line)
 
@@ -5390,7 +5574,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             preboard_load = {"suite": bool(suite), "signatures": signatures, "wait": _load_wait,
                              "backstop": _backstop,
                              "held": lambda v, b: _load_ledger(v, "stopped", [b])}
-            kept, _c = timed("preboard", lambda *a: pre_board(*a, shas=shas, load=preboard_load), root, base,
+            kept, _c = timed("preboard", lambda *a: pre_board(*a, shas=shas, load=preboard_load,
+                                                                       notes=preboard_notes), root, base,
                              aboard, stamp, preboard, preboard_timeout, log, preflight, preflight_timeout, checks)
         except EnvironmentRed:
             # the preflight on the base's tree stopped it: an environment round, counts kept (a
@@ -5913,6 +6098,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
     # who left before the push: a hold set during the run (#335) — on the row as `held`
     held: list[str] = outcome.setdefault("held", []) if outcome is not None else []
     seen = p.get("reports_seen")  # the report identities at boarding; None: no check
+    origin_sources = p.get("origin_reports_seen")
+    origin_passengers = {c["branch"] for c in p["candidates"] if (c.get("by") or "").startswith(ORIGIN_PASS)}
 
     def held_during_run() -> bool:
         """After the last green verdict, before the push (#335): a passenger whose
@@ -5923,12 +6110,22 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
         smaller board is a new combination and runs as a new round. Known rest: a
         hold that arrives while the push's own pre-push gates run."""
         nonlocal aboard, retried
-        if seen is None:
-            return False
         try:
-            if not _report.fetch_reports(root):
-                log("hold check: could not fetch the published reports — reading the ones this clone has")
-            found = _tower.held_since(root, seen)
+            if origin_passengers.intersection(aboard):
+                if origin_sources is None:
+                    raise EnvironmentRed("origin pass recheck: the boarding report snapshot is missing")
+                # only the pointer's passengers boarded at origin's tip; a legacy peer may
+                # board at a local SHA origin never had
+                rows = _recheck_origin_passengers(
+                    root, {b: shas.get(b, "") for b in aboard if b in origin_passengers}, origin_sources)
+                found = (_tower.held_since(root, seen, rows=rows) if seen is not None
+                         else _tower.train_holds(root, rows=rows))
+            else:
+                if seen is None:
+                    return False
+                if not _report.fetch_reports(root):
+                    log("hold check: could not fetch the published reports — reading the ones this clone has")
+                found = _tower.held_since(root, seen)
             direct = [b for b in aboard if b in found]
             if not direct:
                 return False
@@ -6997,6 +7194,7 @@ def main(argv: list[str]) -> int:
             snapshot = Snapshot(None, error="integration base is missing or is not a full object ID")
         result["deploy_risks"] = deploy_result(snapshot)
         result.pop("reports_seen", None)  # the run's comparison set, not the plan's word
+        result.pop("origin_reports_seen", None)
         print(json.dumps(result, indent=2) if a.json else render_plan(result))
         return 0
     import testing_config  # noqa: PLC0415

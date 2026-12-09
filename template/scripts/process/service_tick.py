@@ -62,7 +62,7 @@ def main(argv: list[str]) -> int:
     dispatch = 0
     if options.leg != "depart":
         dispatch = _run("autopilot", controller, [
-            str(controller / SCRIPTS / "dispatch.py"), "--root", str(controller), "autopilot",
+            str(controller / SCRIPTS / "dispatch.py"), "--root", str(controller), "autopilot", "--service-tick",
         ], launch_failure=1)
     if options.leg == "autopilot":
         return dispatch

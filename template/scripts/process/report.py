@@ -44,6 +44,7 @@ import math
 import os
 import socket
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -57,11 +58,13 @@ STATES = ("planned", "pushed", "review-pass", "blocked", "failed", "done", "idle
 REPORTS_DIR = "process-tower"
 REPORTS_FILE = "reports.jsonl"
 REPORT_REFS = "refs/process/reports"
+REPORT_REFSPEC = f"+{REPORT_REFS}/*:{REPORT_REFS}/*"
 
 
-def _git(root: Path, *args: str) -> str:
+def _git(root: Path, *args: str, errors: str = "strict") -> str:
     try:
-        r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=10)
+        r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, errors=errors,
+                           timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return r.stdout.strip() if r.returncode == 0 else ""
@@ -217,7 +220,7 @@ def _append_report(p: Path, record: dict) -> None:
 
 
 class ReportReadError(ValueError):
-    """The local report snapshot cannot be used for a controller decision."""
+    """A report snapshot cannot be used for a decision."""
 
 
 def _parse(text: str, host: str | None, *, strict: bool = False) -> list[dict]:
@@ -245,31 +248,75 @@ def _parse(text: str, host: str | None, *, strict: bool = False) -> list[dict]:
     return out
 
 
-def read_reports(root: Path, *, remote: bool = False, strict: bool = False) -> list[dict]:
-    """Read this host's file. The controller needs a complete local snapshot."""
-    p = reports_path(root, create=not strict)
-    out: list[dict] = []
-    if strict:
-        if p is None:
-            raise ReportReadError("cannot resolve the Git common directory for reports")
-        try:
-            with p.open(encoding="utf-8", newline="") as stream:
-                out = _parse(stream.read(), host_name(), strict=True)
-        except FileNotFoundError as exc:
-            if p.is_symlink() or (p.parent.is_symlink() and not p.parent.exists()):
-                raise ReportReadError(f"{p}: {exc}") from exc
-        except (OSError, ValueError) as exc:
+def _checked_git(root: Path, *args: str) -> str:
+    try:
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")}
+        r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, timeout=10,
+                           env={**env, "GIT_TERMINAL_PROMPT": "0"})
+        if r.returncode or r.stderr:
+            raise ReportReadError(f"git {args[0]}: {r.stderr.decode('utf-8', 'replace').strip() or r.returncode}")
+        return r.stdout.decode("utf-8")
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
+        raise ReportReadError(f"git {args[0]}: {exc}") from exc
+
+
+def strict_report_sources(root: Path, *, remote: bool = False) -> dict[str, list[dict]]:
+    """Read ordered rows per source, with the local file taking precedence for this host."""
+    common = _checked_git(root, "rev-parse", "--git-common-dir").removesuffix("\n")
+    if not common or "\0" in common:
+        raise ReportReadError("cannot resolve the Git common directory for reports")
+    p = root / common / REPORTS_DIR / REPORTS_FILE
+    local_host = host_name()
+    sources: dict[str, list[dict]] = {str(p): []}
+    try:
+        if not stat.S_ISREG(p.stat().st_mode):
+            raise ReportReadError("expected a regular file")
+        with p.open(encoding="utf-8", newline="") as stream:
+            sources[str(p)] = _parse(stream.read(), local_host, strict=True)
+    except FileNotFoundError as exc:
+        if p.is_symlink() or (p.parent.is_symlink() and not p.parent.exists()):
             raise ReportReadError(f"{p}: {exc}") from exc
-    elif p is not None and p.is_file():
+    except (OSError, ValueError) as exc:
+        raise ReportReadError(f"{p}: {exc}") from exc
+    if not remote:
+        return sources
+
+    refs = _checked_git(root, "for-each-ref", "--format=%(refname) %(objectname)", REPORT_REFS + "/")
+    for line in _report_lines(refs):
+        ref, sep, oid = line.partition(" ")
+        host = ref.removeprefix(REPORT_REFS + "/")
+        if (not sep or host == ref or not host or "/" in host or ref in sources
+                or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", oid)):
+            raise ReportReadError("invalid published report ref listing")
+        if host == local_host:
+            continue
+        try:
+            sources[ref] = _parse(_checked_git(root, "cat-file", "blob", oid), host, strict=True)
+        except ReportReadError as exc:
+            raise ReportReadError(f"{ref}: {exc}") from exc
+    return sources
+
+
+def read_reports(root: Path, *, remote: bool = False, strict: bool = False) -> list[dict]:
+    """Read local and optionally published reports, in their usual precedence order."""
+    if strict:
+        return [r for source in strict_report_sources(root, remote=remote).values() for r in source]
+    p = reports_path(root)
+    out: list[dict] = []
+    if p is not None and p.is_file():
         with p.open(encoding="utf-8", errors="replace", newline="") as stream:
             out = _parse(stream.read(), host_name())
     if remote:
-        refs = _git(root, "for-each-ref", "--format=%(refname)", REPORT_REFS + "/")
+        try:
+            refs = _git(root, "for-each-ref", "--format=%(refname)", REPORT_REFS + "/")
+        except UnicodeDecodeError:
+            return out
         for ref in refs.splitlines():
             host = ref.rsplit("/", 1)[-1]
             if host == host_name():
                 continue
-            out += _parse(_git(root, "cat-file", "-p", ref), host)
+            out += _parse(_git(root, "cat-file", "-p", ref, errors="replace"), host)
     return out
 
 
@@ -289,7 +336,7 @@ def fetch_reports(root: Path, remote: str = "origin", timeout: float = 60) -> bo
     with 15 before it counts the work in progress). `--prune` removes stale host refs deleted
     on the remote."""
     return _run(["git", "-C", str(root), "fetch", "--quiet", "--prune", remote,
-                 f"+{REPORT_REFS}/*:{REPORT_REFS}/*"], timeout)
+                 REPORT_REFSPEC], timeout)
 
 
 def sync_reports(root: Path, remote: str = "origin", timeout: float = 60) -> bool:
