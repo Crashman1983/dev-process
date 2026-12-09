@@ -983,6 +983,7 @@ def answer(root: Path, qid: str, data: bytes, *, option: str | None = None, via:
 # --- T5: the controller's facts and effects (dispatch's rows call these with itself) -------------
 
 PHASES = ("brainstorm", "plan", "execute")
+_STAGE = {"brainstorm": 0, "plan": 1, "execute": 3, "review": 4}  # a plan review: 2
 _CONTROLLER_SUBJECT = re.compile(r"^decision: controller-proceeded q=([0-9a-f]{10})$")
 
 
@@ -1093,6 +1094,14 @@ def veto_state(root: Path, rec: dict, rep: dict | None, d) -> VetoState | bool |
         return False
     target = min((v.phase for v in live), key=PHASES.index)
     mine = tuple(v for v in live if v.phase == target)
+    # a return never moves a session forward (review R1 A5): a session before the vetoed
+    # phase (a plan review sits between plan and execute) runs its own row, gates included;
+    # the next session of that phase starts with the rework line open — the rework session
+    stage = 2 if rec.get("phase") == "review" and rec.get("plan_review") else _STAGE.get(rec.get("phase"))
+    if stage is None:
+        return f"the record's phase {rec.get('phase')!r} is not one a veto can return from"
+    if stage < _STAGE[target]:
+        return False
     rework = False
     start = rec.get("start_head")
     if start is not None:

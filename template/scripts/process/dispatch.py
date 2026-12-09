@@ -7136,6 +7136,12 @@ def _chain_dry_run(state: ChainProgress) -> ChainProgress | None:
 def _chain_fork_point(state: ChainProgress) -> ChainProgress | None:
     ctx = state.ctx
     wt = ctx.worktree
+    if state.advance.effect is not None and state.advance.phase == "execute" and (
+            ctx.record.get("phase") in ("brainstorm", "plan") or ctx.record.get("plan_review")):
+        # a named effect returns work, it never carries a plan past its review and gates
+        print(f"dispatch: {ctx.record['branch']} — {state.advance.effect} would skip the plan gates; "
+              "nothing queued (the steward looks)", file=sys.stderr)
+        return None
     if state.advance.phase != "execute" or state.advance.effect is not None:
         return state  # a named effect (Q's returns) runs no plan gates
     if wt is None or not wt.is_dir():

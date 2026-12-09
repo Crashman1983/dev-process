@@ -5917,6 +5917,40 @@ def test_owner_veto_prefilter_misses_no_q_line(q_case, capsys, edit):
         assert q.events == [("drain",)] and "unknown: a malformed Q line" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("rec_phase, plan_review, decided", [
+    ("plan", False, "execute"), ("brainstorm", False, "execute"), ("brainstorm", False, "plan"),
+    ("review", True, "execute")])
+def test_owner_veto_never_moves_a_session_forward(q_case, rec_phase, plan_review, decided):
+    """Review R1 A5: a veto of a later phase never advances an earlier session past its own
+    row — the plan's review and gates run first; the next session of the vetoed phase starts
+    with the rework line open and is the rework session."""
+    q = q_case
+    q.oq._dispatch()._write_record(q.root, "7-feature", {"branch": "7-feature", "phase": decided, "issue": 7})
+    _qid, _asked, vetoed = _q_ask_and_veto(q)
+    q.rec.update(phase=rec_phase, plan_review=plan_review, start_head=vetoed)
+    q.rep["state"] = "review-pass" if rec_phase == "review" else "planned"
+    q.oq._dispatch()._write_record(q.root, "7-feature", q.rec)
+    [item] = [i for i in q.d.controller_view(q.root)["items"] if i.get("branch") == "7-feature"]
+    assert item["row"] not in ("owner-veto.return", "unknown"), item
+
+
+@pytest.mark.parametrize("rec", [{"phase": "plan"}, {"phase": "brainstorm"},
+                                 {"phase": "review", "plan_review": True}, {"phase": "execute"}])
+def test_a_named_effect_never_skips_the_plan_gates(q_case, capsys, rec):
+    """Review R1 A5, the tail's own guard: an effect that would carry a plan to execute
+    past its review and gates holds instead."""
+    q = q_case
+    record = {"branch": "7-feature", **rec}
+    row = next(r for r in q.d.CHAIN_ROWS if r.name == "owner-veto.return")
+    ctx = q.d.ChainContext(q.root, record, None, 7, q.root, False, row=row)
+    state = q.d.ChainProgress(row, ctx, q.d.Advance(phase="execute", effect="owner_veto_return"))
+    passed = q.d._chain_fork_point(state)
+    if rec["phase"] == "execute":
+        assert passed is state
+    else:
+        assert passed is None and "would skip the plan gates" in capsys.readouterr().err
+
+
 def test_own_plan_texts_unknown_for_a_missing_commit(q_case):
     """An unreadable `start_head` (gone from history) is unknown, never "no plans"."""
     q = q_case
