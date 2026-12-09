@@ -3,10 +3,12 @@
 S1: the base lands at its exact tip (valid already). S2: the base is rewritten
 (rebased or squashed) before it lands, as the same change (E1). S3: the base
 lands by merge and the head merged it (stays refused, dropped as a residual)."""
+import importlib
 import importlib.util
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -86,7 +88,10 @@ def _archived_plan(root: Path, work: str) -> None:
 def _land(root: Path, s: dict, how: str) -> None:
     """Land branch `a` on main and publish origin/main; HEAD back on `b`."""
     _git(root, "checkout", "-q", "main")
-    if how == "exact":
+    if how == "squash-at-fork":  # main still at the fork: the span starts at fork_of_base
+        _git(root, "merge", "-q", "--squash", "a")
+        _git(root, "commit", "-q", "-m", "a, squashed")
+    elif how == "exact":
         _git(root, "merge", "-q", "--no-ff", "-m", "merge a", "a")
     else:
         s["m1"] = _commit(root, "other.py", "other = 1\n", "main moves on")
@@ -152,7 +157,7 @@ def test_stacked_line_valid_after_exact_tip_landing(tmp_path, monkeypatch):
     assert not _gate_refuses(cr, root, monkeypatch)
 
 
-@pytest.mark.parametrize("how", ["rebase-ff", "rebase-noff", "squash"])
+@pytest.mark.parametrize("how", ["rebase-ff", "rebase-noff", "squash", "squash-at-fork"])
 def test_rewritten_base_landed_as_the_same_change_is_valid(tmp_path, monkeypatch, how):
     """S2 / AC-11: the base was rebased (finish's fast-forward or a --no-ff merge) or
     squashed before it landed; the landed change is the same — the line stands."""
@@ -191,11 +196,30 @@ def test_writers_still_refuse_stacked_base(tmp_path):
                    f"(Tier 3 needs one); a stacked branch rebases onto origin/main first — a review "
                    f"always covers the whole branch from its fork point")
     assert _invalid(cr, root, s["a"], s["b"]) is None  # the gate's reading only
+    attest = _attest_module()
+    args = SimpleNamespace(work="stacked", tier="2", reviewer="fresh", model="cross",
+                           independence="bundle,non-implementing", verdict="pass", round_="1")
+    _line, problems = attest.build_line(args, root, rng=(s["a"], s["b"], []))
+    assert why in problems, problems
     scripts = _CR.parent
     for name in ("attest.py", "make_review_bundle.py", "form.py"):
         text = (scripts / name).read_text(encoding="utf-8")
         assert "full_round_base_problem" in text and "_landed_base" not in text, name
         assert "_base_problem(" not in text.replace("full_round_base_problem(", ""), name
+
+
+def _attest_module():
+    scripts = str(_CR.parent)
+    for name in ("attest", "attest_evidence", "check_review", "process_git"):
+        sys.modules.pop(name, None)
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, scripts)
+    try:
+        return importlib.import_module("attest")
+    finally:
+        sys.dont_write_bytecode = before
+        sys.path.remove(scripts)
 
 
 def test_landed_base_keeps_code_coverage_rules(tmp_path):
@@ -726,4 +750,20 @@ def test_landed_base_refused_on_a_failed_shallow_read(tmp_path, monkeypatch):
     monkeypatch.setattr(cr, "_git_base", failing)
     assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
     monkeypatch.setattr(cr, "_git_base", real)
+    assert _invalid(cr, root, s["a"], s["b"]) is None
+
+
+def test_rewritten_base_gained_commits_ff_reads_as_two_landings(tmp_path):
+    """Known limit (reported): finish's fast-forward rebase puts each of A's commits
+    on the first-parent chain, so a base that gained a commit after B forked lands
+    as A's reviewed change followed by one more commit — graph-only, that cannot be
+    told from A landing and another change landing after it. The line stands; the
+    extra commit is main's, reviewed by A's own records, and B's content stays
+    judged by `_history`."""
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack(root)
+    _git(root, "checkout", "-q", "a")
+    _commit(root, "a3.py", "a3 = 1\n", "a gains a commit")
+    _git(root, "checkout", "-q", "b")
+    _land(root, s, "rebase-ff")
     assert _invalid(cr, root, s["a"], s["b"]) is None

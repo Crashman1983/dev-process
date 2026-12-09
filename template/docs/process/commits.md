@@ -117,9 +117,11 @@ integration branch — also when the parent was rebased or squashed before it
 landed, as long as the landed change is provably the same (an equal patch
 digest of the landed range on the remote-tracking integration ref, still
 there) and the child's reviewed head has not merged the integration branch
-since. A parent that gained commits after the child forked, a landing that
-was edited or reverted, or a child head that merged main needs a rebase onto
-the integration branch or a new review. Only the gate's and the train's
+since. A parent that gained commits after the child forked and landed them
+in one squash or merge, a landing that was edited or reverted, or a child
+head that merged main needs a rebase onto the integration branch or a new
+review. (A fast-forward landing puts each parent commit on main on its own;
+there a later parent commit reads as a change landed after the parent.) Only the gate's and the train's
 reading of existing records is relaxed; attest and the review bundle still
 write a new round from the new fork point.
 
