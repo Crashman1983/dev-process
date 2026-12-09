@@ -1171,10 +1171,14 @@ def d8_findings(root: Path, base: str, tip: str = "HEAD") -> tuple[list[str], li
     accepted: list[tuple[str, str, str, str, str, str, list[Pair], dict[str, tuple[str, str, str]]]] = []
     try:
         leg_list = legs(root, base, tip)
+        # a shared issue number is narrowed only in the leg that starts at the push's real fork
+        # point (lead rulings L-D2, L-D3): a later leg's start already carries the earlier legs,
+        # and leg 1's verdict must not change when a later passenger rides behind it
+        fork = _commit_id(root, base, "the fork point")
         for frm, to, label in leg_list:
-            findings += _leg_findings(root, frm, to, label, globs, check_review, check_ui,
+            findings += _leg_findings(root, frm, to, label, globs, check_review, check_ui, fork=fork,
                                       fixture=fixture if fixture and "generator" in fixture else None,
-                                      touched=touched, accepted=accepted)
+                                      touched=touched, accepted=accepted, notes=notes)
         if accepted:
             final = {p: (mode, sha, p) for mode, sha, p in tree_entries(root, tip)}
             for label, rel, raw, fork, passed, to, pairs, tracked in accepted:
@@ -1198,9 +1202,9 @@ def d8_findings(root: Path, base: str, tip: str = "HEAD") -> tuple[list[str], li
     return findings, notes
 
 
-def _leg_findings(root, frm, to, label, globs, check_review, check_ui, *,
+def _leg_findings(root, frm, to, label, globs, check_review, check_ui, *, fork: str | None = None,
                   fixture: dict | None = None, touched: list | None = None,
-                  accepted: list | None = None) -> list[str]:
+                  accepted: list | None = None, notes: list | None = None) -> list[str]:
     def is_ui(p: str) -> bool:
         return _is_ui_path(globs, p)
 
@@ -1210,7 +1214,13 @@ def _leg_findings(root, frm, to, label, globs, check_review, check_ui, *,
         return []
     if touched is not None:
         touched.append(label)
-    regs = {r["surface"]: r for t in (frm, to) for r in check_ui.registries(root, ref=t)}
+    # a branch cannot shrink a contract's `paths` (as `ui_globs_at`): the union of both ends
+    regs: dict[str, dict] = {}
+    regs_frm = check_ui.registries(root, ref=frm)
+    for found in (regs_frm, check_ui.registries(root, ref=to)):
+        for r in found:
+            prev = regs.get(r["surface"], {}).get("paths", [])
+            regs[r["surface"]] = {**r, "paths": sorted(set(prev) | set(r["paths"]))}
     base_blobs = {sha for _m, sha, _p in tree_entries(root, frm, None)}
     tip_entries = tree_entries(root, to)
     void = _void_blobs(root, [frm, to])
@@ -1242,7 +1252,10 @@ def _leg_findings(root, frm, to, label, globs, check_review, check_ui, *,
     out: list[str] = []
     # a Tier 2+ plan already on main whose pass this leg records judges its own pairs (R2),
     # whatever else the leg carries (code review r1: before every early return)
-    reviewed, unresolved = _reviewed_plans(root, frm, to, check_review)
+    scope = _Scope(ui=ui, owed={rel: tier for rel, _raw, tier in owing}, regs=list(regs.values()),
+                   regs_frm=regs_frm, areas_frm=_areas_ui_at(root, frm), fork=fork, to=to,
+                   changed=frozenset(paths), base_blobs=frozenset(base_blobs))
+    reviewed, unresolved = _reviewed_plans(root, frm, to, check_review, scope=scope, label=label, notes=notes)
     out += [f"D8 ({label}): a REVIEW line of tier ≥ 2 for `{w}` is added here, but no plan at the tip is "
             f"that work's — its usability verdict cannot be read, and unknown is no pass" for w in unresolved]
     for rel, text, tier in reviewed:
@@ -1426,10 +1439,85 @@ class _Commits:
         return [f"`usability: not usable` in {sha[:10]} — the screen blocks until it is fixed"]
 
 
-def _reviewed_plans(root: Path, frm: str, to: str, check_review) -> tuple[list[tuple[str, str, int]], list[str]]:
+class _Scope(NamedTuple):
+    """What a leg's narrowing of a shared issue number reads (`_droppable`): the pushed UI
+    paths, the plans `plan_moves` judges with evidence ({plan: tier}), the design-contract
+    registries of both ends (`paths` united) and of the fork point alone, and `areas.ui` there;
+    the push's fork point (only a leg starting there narrows; None: nothing is narrowed), the
+    leg's tip, the paths it changes and the blob ids of its start tree."""
+    ui: list[str]
+    owed: dict[str, int]
+    regs: list[dict]
+    regs_frm: list[dict]
+    areas_frm: list[str]
+    fork: str | None = None
+    to: str = ""
+    changed: frozenset[str] = frozenset()
+    base_blobs: frozenset[str] = frozenset()
+
+
+def _areas_ui_at(root: Path, tree: str) -> list[str]:
+    """`areas.ui` of the config at `tree`; none when it is missing or cannot be read (the
+    narrowing then proves no ownership — it never decides whether D8 is armed)."""
+    try:
+        cfg = _strict_config(root, tree)
+    except ValueError:
+        return []
+    return list(cfg["areas"].get("ui", [])) if cfg else []
+
+
+def _contract_globs(text: str, regs: list[dict]) -> list[str]:
+    """The `paths` of the design contracts the plan `text` declares among `regs`."""
+    import check_ui  # noqa: PLC0415
+
+    return [g for s in check_ui.declared_contracts(check_ui._readable(text), list(regs))
+            for r in regs if r["surface"] == s for g in r["paths"]]
+
+
+def _droppable(root: Path, frm: str, rel: str, text: str, tier: int, hits: list[tuple[str, str]],
+               changed: set[str], scope: _Scope) -> bool:
+    """May a bare-issue REVIEW line of this leg pass over the matched plan `rel` (downstream
+    #3282)? Only when strictly safe (code review r1, lead ruling): (a) it stood at the fork point
+    and this leg leaves it unchanged; (b) a matched plan this leg changes is judged with evidence
+    (`plan_moves` owes it, no `ui-check: n/a`) at a tier ≥ the one `rel` would be judged at; (c)
+    every pushed UI path lies in such a plan's ownership — a design contract it declares at the
+    fork point (a branch can neither shrink `rel`'s contract nor widen its own), or `areas.ui` at
+    the fork point outside every contract `rel` declares. Anything unproven keeps `rel`.
+
+    Lead rulings L-D2/L-D3 narrow it further: only in the leg that starts at the push's real fork
+    point (a `train: merge` split hands later legs a start that earlier legs changed), and never
+    when the leg adds or changes evidence under `rel`'s own pair dirs or a review report that
+    matches `rel` and no owner — those are `rel`'s to be judged by, not the implementer's verdict."""
+    if scope.fork is None or frm != scope.fork:
+        return False
+    if rel in changed or _show(root, frm, rel) is None:
+        return False
+    own = tuple(f"{EVIDENCE_DIR}/{s}/" for s in plan_slugs(rel))
+    if any(p.startswith(own) for p in changed):
+        return False
+    need = max(tier, _plan_tier(text))
+    owners = [(q, qtext) for q, qtext in hits if q != rel and q in changed and scope.owed.get(q, -1) >= need]
+    if not owners:
+        return False
+    # a report that matches `rel` keeps it, unless an owner matches it too (a bare `work: <issue>`
+    # report of the changed plan): the owner is judged by it at a tier ≥ `need` (lead ruling L-D3)
+    reports = {p for p, _ in plan_reports(root, rel, text, scope.base_blobs, scope.to)}
+    if reports - {p for q, qtext in owners for p, _ in plan_reports(root, q, qtext, scope.base_blobs, scope.to)}:
+        return False
+    owned = [g for _q, qtext in owners for g in _contract_globs(qtext, scope.regs_frm)]
+    own_contract = _contract_globs(text, scope.regs)
+    return all(_is_ui_path(owned, p) or (_is_ui_path(scope.areas_frm, p) and not _is_ui_path(own_contract, p))
+               for p in scope.ui)
+
+
+def _reviewed_plans(root: Path, frm: str, to: str, check_review, *, scope: _Scope | None = None,
+                    label: str = "", notes: list[str] | None = None
+                    ) -> tuple[list[tuple[str, str, int]], list[str]]:
     """([(plan, text, tier)], unresolved works) of the Tier 2+ REVIEW lines this leg adds to
     the journal: a plan already on main whose pass the leg records is judged by its reports.
-    A plan review (`work=<id>-plan`, no plan of that literal name) judges no screen."""
+    A plan review (`work=<id>-plan`, no plan of that literal name) judges no screen. A bare
+    issue number several plans declare passes over a merged one only where `_droppable` proves
+    that safe; every other matched plan is judged as before."""
     shards = [(p, p) for m, _s, p in tree_entries(root, to, check_review.JOURNAL_DIR)
               if p.endswith(".md") and m in REGULAR_MODES]
     added = added_lines(root, frm, to, shards)
@@ -1448,11 +1536,24 @@ def _reviewed_plans(root: Path, frm: str, to: str, check_review) -> tuple[list[t
         raise GitFailed(f"the plans at {to}")
     found: dict[str, tuple[str, int]] = {}
     unresolved: list[str] = []
+    changed: set[str] | None = None
     for w, t in works.items():
         key = check_review.work_key(w)
         hits = [(rel, text) for rel, text in plans
                 if key in {check_review.work_key(i) for i in check_review._plan_work_ids(
                     check_review.plan_stem(rel), check_review._unfenced(text), include_dedated=True)}]
+        if len(hits) > 1 and isinstance(key, tuple) and scope is not None \
+                and check_review.issue_key(w)[0] is None:
+            # a bare issue number several plans declare (downstream #3282): a merged sibling the
+            # line cannot mean is passed over only where that is strictly safe (`_droppable`)
+            if changed is None:
+                changed = set(scope.changed)
+            kept = [h for h in hits if not _droppable(root, frm, h[0], h[1], t, hits, changed, scope)]
+            if notes is not None:
+                notes.append(f"D8 ({label}): `REVIEW work={w}` names an issue that {len(hits)} plans declare "
+                             f"({', '.join(rel for rel, _t in hits)}) — D8 keeps "
+                             f"{', '.join(rel for rel, _t in kept)}; write `work=<plan slug>` to name one")
+            hits = kept
         if not hits and not w.endswith("-plan"):
             unresolved.append(w)  # `<id>-plan` without a plan of that name is a plan review
         for rel, text in hits:
