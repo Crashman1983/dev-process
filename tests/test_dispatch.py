@@ -1179,17 +1179,24 @@ def test_two_drains_start_each_line_once_and_adds_are_not_lost(render, tmp_path,
     assert all(i in set(started) | left for i in range(100, 120))  # no add lost
 
 
-def test_a_corrupt_queue_is_kept_aside_not_dropped(render, tmp_path, capsys):
+def test_a_corrupt_queue_is_kept_aside_not_dropped(render, tmp_path):
     out = render(tmp_path, {"project_name": "d", "modules": {}})
     _repo(out)
     mod = _load_dispatch(out)
     q = mod._queue_path(out)
     q.write_text("{not json")
-    assert mod.queue_load(out) == []
-    assert list(q.parent.glob("queue.corrupt-*.json")) and "kept as" in capsys.readouterr().err
+    original = q.read_bytes()
+    with pytest.raises(SystemExit, match="queue unknown"):
+        mod.queue_load(out)
+    assert q.read_bytes() == original
+    assert mod.queue_load(out, read_only=True) == []
     q.write_text(json.dumps([{"issue": "abc", "phase": "plan"}, {"issue": 2, "phase": "plan", "tier": "zz"},
                              {"issue": 3, "phase": "plan", "branch": 5}, {"issue": 4, "phase": "plan"}]))
-    assert [e["issue"] for e in mod.queue_load(out)] == [4]
+    original = q.read_bytes()
+    with pytest.raises(SystemExit, match="invalid row 1"):
+        mod.queue_load(out)
+    assert q.read_bytes() == original
+    assert [e["issue"] for e in mod.queue_load(out, read_only=True)] == [4]
 
 
 def test_a_journal_note_is_no_attestation_and_a_merge_counts_its_own_code(render, tmp_path):
@@ -1324,9 +1331,16 @@ def test_queue_lines_are_strict_and_a_branch_named_queue_does_not_collide(render
     q = mod._queue_path(out)
     q.write_text(json.dumps([{"issue": True, "phase": "plan"}, {"issue": 7.9, "phase": "plan"},
                              {"issue": "8", "phase": "plan"}]))
-    assert [e["issue"] for e in mod.queue_load(out)] == [8]
+    original = q.read_bytes()
+    with pytest.raises(SystemExit, match="invalid row 1"):
+        mod.queue_load(out)
+    assert q.read_bytes() == original
+    assert [e["issue"] for e in mod.queue_load(out, read_only=True)] == [8]
     q.write_text(json.dumps({"not": "a list"}))
-    assert mod.queue_load(out) == [] and list(q.parent.glob("queue.corrupt-*.json"))
+    original = q.read_bytes()
+    with pytest.raises(SystemExit, match="expected a list"):
+        mod.queue_load(out)
+    assert q.read_bytes() == original
     assert mod._record_path(out, "queue") != q
     rec = mod._record_path(out, "queue")
     rec.write_text(json.dumps({"branch": "queue", "issue": 1, "phase": "plan", "pid": 0}))
@@ -4276,6 +4290,10 @@ def test_v2108_queue_drop_move_and_read_only_load(render, tmp_path):
     ]), encoding="utf-8")
     loaded = mod.queue_load(out, read_only=True)
     assert len(loaded) == 2
+    original = qfile.read_bytes()
+    assert _dispatch(out, "queue", "drop", "--index", "1").returncode != 0
+    assert qfile.read_bytes() == original
+    qfile.write_text(json.dumps(loaded), encoding="utf-8")
     assert mod.queue_drop(out, issue=50, phase="plan") == 2  # duplicate canonical lines refused
     assert mod.queue_drop(out, index=1) == 0
     assert mod.queue_drop(out, index=1) == 0

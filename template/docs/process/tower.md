@@ -322,8 +322,43 @@ and `dispatch.py queue drop` reorder or remove one entry under the same queue lo
 (selected by 1-based `--index` or canonical `--issue` + `--phase` + flags, failing closed
 when ambiguous), and `dispatch.py drain` starts what may start now, in order, under a lock
 (two steward ticks never start a line twice): a line the caps or lanes refuse,
-or whose start fails, stays queued and does not hold the lines behind it; one
-line per issue and phase.
+or whose start fails, stays queued and does not hold the lines behind it.
+Legacy entries are deduplicated by issue, phase and flags.
+
+`dispatch.py state --json` and `tower.py --json --section controller` show
+the rule selected for each local dispatch record. Each rule declares who acts,
+its checks in order and the action those checks allow. The view names the first
+pending check and reads local files without refreshing origin or probing
+workers. The timer evaluates the checks and performs the transition.
+`CHAIN_ROWS` declares each per-session rule. New rules can use the default
+and no-report cells. The actor reads `_session_state` for local sessions and
+`_remote_review_outcome` for the terminal remote code-review row. The
+plan-gate step uses `judge_plan_gates`, where only a green verdict advances.
+A resume row can declare an `Advance.effect` after the clean-worktree,
+dry-run and same-session checks. The attested rows use
+`HOLD_REFUSED_OFFERS` to decide whether an offer refusal holds the session.
+Routine tick steps belong in `TICK_STEPS` and run under the chain lock.
+
+To queue one deferred attempt for a local runner, add `--enqueue` to
+`dispatch.py start`. The command prints the intent ID after saving it. Exit
+75 means the queue or its legacy migration lock is busy. The existing timer,
+or a manual `dispatch.py chain`, applies the ordinary start checks when its
+drain reaches the request. Plain `start`, remote handoff and `--dry-run` use
+the foreground path. Real starts that share a Git common directory serialize
+admission through launch and record publication.
+
+Read the saved intent in `dispatch.py state` or `queue list`. A held request
+carries the refusal reason. An `attempting` request left after interruption
+means launch is uncertain. Check the session and worktree before using
+`queue drop --index N` to clear it and submitting a new request. Reconcile
+or clear tagged requests before using an older queue writer.
+
+Queue writers refuse damaged files and identify the path or row. This applies
+to legacy queues too. Pause the timer and other queue writers, back up the
+named file, then correct the damaged row or restore a known-good copy.
+Preserve valid entries and any `queue` branch record. Reconcile an
+`attempting` entry before changing its state. Check the repaired queue with
+`dispatch.py state --json` before restarting the timer.
 
 **Zero-LLM autopilot (`dispatch.py autopilot`).** Routine transitions need no
 LLM session: `dispatch.py autopilot [--dry-run] [--tidy] [--tidy-hours N]

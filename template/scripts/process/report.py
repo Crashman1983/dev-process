@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import socket
 import re
@@ -66,7 +67,7 @@ def _git(root: Path, *args: str) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
-def reports_path(root: Path) -> Path | None:
+def reports_path(root: Path, *, create: bool = True) -> Path | None:
     common = _git(root, "rev-parse", "--git-common-dir")
     if not common:
         return None
@@ -74,7 +75,8 @@ def reports_path(root: Path) -> Path | None:
     if not p.is_absolute():
         p = root / p
     d = p / REPORTS_DIR
-    d.mkdir(parents=True, exist_ok=True)
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
     return d / REPORTS_FILE
 
 
@@ -178,6 +180,10 @@ MAX_REPORT_LINES = 500
 MAX_REPORT_BYTES = 512 * 1024
 
 
+def _report_lines(text: str) -> list[str]:
+    return text.removesuffix("\n").split("\n") if text else []
+
+
 def _trim_reports(path: Path) -> None:
     """Keep `reports.jsonl` bounded in lines and bytes so sync blobs never grow unboundedly."""
     try:
@@ -187,7 +193,8 @@ def _trim_reports(path: Path) -> None:
     if size == 0:
         return
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        with path.open(encoding="utf-8", errors="replace", newline="") as stream:
+            lines = [line.removesuffix("\r") for line in _report_lines(stream.read())]
     except OSError:
         return
     if len(lines) <= MAX_REPORT_LINES and size <= MAX_REPORT_BYTES:
@@ -209,37 +216,53 @@ def _append_report(p: Path, record: dict) -> None:
     _trim_reports(p)
 
 
-def _parse(text: str, host: str | None) -> list[dict]:
-    """The records of one file or published ref. A record its readers cannot key or
-    order — no non-empty `worker` string, an `epoch` that is no number (a bool is
-    none) — is skipped like an unparsable line: another host's ref is data. A record
-    without `epoch` stays: its readers order it first (`get("epoch", 0)`) and read
-    `ts`, as older ledgers carry it."""
+class ReportReadError(ValueError):
+    """The local report snapshot cannot be used for a controller decision."""
+
+
+def _parse(text: str, host: str | None, *, strict: bool = False) -> list[dict]:
+    """Parse physical JSONL records, keeping legacy rows without an epoch."""
     out: list[dict] = []
-    for line in text.splitlines():
+    for index, line in enumerate(_report_lines(text), 1):
         try:
             rec = json.loads(line)
-        except ValueError:
+            if not isinstance(rec, dict):
+                raise ValueError("expected an object")
+            worker, epoch = rec.get("worker"), rec.get("epoch", 0)
+            if not isinstance(worker, str) or not worker:
+                raise ValueError("invalid worker")
+            if (not isinstance(epoch, (int, float)) or isinstance(epoch, bool)
+                    or (isinstance(epoch, float) and not math.isfinite(epoch))):
+                raise ValueError("invalid epoch")
+            if rec.get("state") not in STATES:
+                raise ValueError("invalid state")
+        except ValueError as exc:
+            if strict:
+                raise ReportReadError(f"line {index}: {exc}") from exc
             continue
-        if not isinstance(rec, dict):
-            continue
-        worker, epoch = rec.get("worker"), rec.get("epoch", 0)
-        if not (isinstance(worker, str) and worker
-                and isinstance(epoch, (int, float)) and not isinstance(epoch, bool)):
-            continue
-        if rec.get("state") in STATES:
-            rec.setdefault("host", host or "?")
-            out.append(rec)
+        rec.setdefault("host", host or "?")
+        out.append(rec)
     return out
 
 
-def read_reports(root: Path, *, remote: bool = False) -> list[dict]:
-    """This host's file, plus — with `remote` — every other host's published
-    ref (fetch them first: `fetch_reports`). Own host: the file wins."""
-    p = reports_path(root)
+def read_reports(root: Path, *, remote: bool = False, strict: bool = False) -> list[dict]:
+    """Read this host's file. The controller needs a complete local snapshot."""
+    p = reports_path(root, create=not strict)
     out: list[dict] = []
-    if p is not None and p.is_file():
-        out += _parse(p.read_text(encoding="utf-8", errors="replace"), host_name())
+    if strict:
+        if p is None:
+            raise ReportReadError("cannot resolve the Git common directory for reports")
+        try:
+            with p.open(encoding="utf-8", newline="") as stream:
+                out = _parse(stream.read(), host_name(), strict=True)
+        except FileNotFoundError as exc:
+            if p.is_symlink() or (p.parent.is_symlink() and not p.parent.exists()):
+                raise ReportReadError(f"{p}: {exc}") from exc
+        except (OSError, ValueError) as exc:
+            raise ReportReadError(f"{p}: {exc}") from exc
+    elif p is not None and p.is_file():
+        with p.open(encoding="utf-8", errors="replace", newline="") as stream:
+            out = _parse(stream.read(), host_name())
     if remote:
         refs = _git(root, "for-each-ref", "--format=%(refname)", REPORT_REFS + "/")
         for ref in refs.splitlines():
