@@ -796,26 +796,41 @@ def test_landed_base_cache_follows_refs(tmp_path, monkeypatch):
     assert not any(k[0] == "landed" for k in cr._PURE)
 
 
-def test_strict_fork_answer_follows_grafts_and_refs(tmp_path, monkeypatch):
-    """AC-13 (review R1): the strict fork answer is read fresh too — no clear_memo
-    between the steps. A graft that makes the base the fork, removed at the same
-    SHAs, refuses again; a local-only main later published as origin/main at the
-    same SHA turns a refusal into the landed answer."""
-    cr, root = _cr(), tmp_path / "p"
+def _moved_on_unlanded(root: Path) -> tuple[dict, str]:
+    """`_stack` with main moved on by one commit, `a` not landed."""
     s = _stack(root)
     _git(root, "checkout", "-q", "main")
     moved = _commit(root, "other.py", "other = 1\n", "main moves on")
     _publish(root)
     _git(root, "checkout", "-q", "b")
-    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
+    return s, moved
+
+
+def test_strict_fork_answer_follows_grafts(tmp_path, monkeypatch):
+    """AC-13 (review R1): the strict fork answer is read fresh too — no clear_memo
+    between the steps. A graft that makes the base the fork stands under the graft
+    and refuses once the graft is removed at the same SHAs (and the reverse)."""
     graft = tmp_path / "grafts"
+    cr, root = _cr(), tmp_path / "p"
+    s, moved = _moved_on_unlanded(root)
     graft.write_text(f"{moved} {s['a']}\n", encoding="utf-8")  # main moved on from a
     monkeypatch.setenv("GIT_GRAFT_FILE", str(graft))
     assert _invalid(cr, root, s["a"], s["b"]) is None  # the strict rule, under the graft
     monkeypatch.delenv("GIT_GRAFT_FILE")
-    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
+    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])  # no false green
 
     cr, root = _cr(), tmp_path / "q"
+    s, moved = _moved_on_unlanded(root)
+    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
+    graft.write_text(f"{moved} {s['a']}\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_GRAFT_FILE", str(graft))
+    assert _invalid(cr, root, s["a"], s["b"]) is None
+
+
+def test_strict_fork_answer_follows_a_published_ref(tmp_path):
+    """AC-13 (review R1): a local-only main later published as origin/main at the
+    same SHA turns the refusal into the landed answer, without clear_memo."""
+    cr, root = _cr(), tmp_path / "p"
     s = _stack(root)
     _land(root, s, "rebase-ff")
     _git(root, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")

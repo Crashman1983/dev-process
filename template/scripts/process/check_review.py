@@ -1715,7 +1715,7 @@ def _fork_split(root: Path, base: str, head: str
 # landed first-parent span. Read only by the gate's and the train's reading of
 # existing records; the writers stay strict (`full_round_base_problem`).
 _LANDED_WALK_CAP = 2000  # first-parent commits walked on the integration ref
-_LANDED_DIGEST_BUDGET = 256  # span digests per record
+_LANDED_DIGEST_BUDGET = 256  # span name reads and span digests per record
 _LANDED_SPAN_SLACK = 8  # a span may be this many commits longer than the base's range
 _EMPTY_DIGEST = hashlib.sha256(b"").hexdigest()[:32]
 
