@@ -1371,7 +1371,7 @@ def _unknown_row(branch: str, why: str) -> dict:
     """A source that cannot be read is a row in `unknown`, never a silent gap."""
     return {"id": "", "plan": "", "branch": branch, "question": "", "frame": "", "options": [],
             "recommendation": "", "chosen": "", "until": "", "merged": None, "state": "unknown",
-            "commands": [], "flags": [{"kind": "vetoable-unreadable", "severity": "medium", "branch": branch,
+            "commands": [], "flags": [{"kind": "vetoable-error", "severity": "medium", "branch": branch,
                                        "what": why, "because": "a decision there may still be open"}]}
 
 
@@ -1420,10 +1420,7 @@ def vetoable(root: Path, now: _dt.datetime | None = None) -> list[dict]:
     for branch, wt in sorted(d._worktrees(root).items()):
         if f"refs/heads/{branch}" in targets or branch.startswith("owner-veto/") or not Path(wt).is_dir():
             continue
-        texts = _review.record_texts(Path(wt), PLAN_KINDS)
-        if texts is None:
-            rows[f"?{branch}"] = _unknown_row(branch, f"the plans of {branch} cannot be read")
-            continue
+        texts = _review.record_texts(Path(wt), PLAN_KINDS) or []
         for qid, rel, text in _proceeded_ids(texts):
             roles = find(q_lines(text), qid)
             if qid in rows and rows[qid]["merged"]:

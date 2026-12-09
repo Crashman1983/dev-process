@@ -521,6 +521,27 @@ def test_veto_ignores_a_stray_copy_of_a_plan(oq, repo):
     assert "rework: owner veto" not in (repo / ".process-work/plans/2026-12-09-feature-copy.md").read_text()
 
 
+def test_veto_on_a_stacked_branch(oq, repo, tmp_path, capsys):
+    """Review R1 A6: a branch stacked on the asking branch carries the same plan in its own
+    range — the veto finds the id twice and refuses (exit 2, nothing written)."""
+    assert _ask(oq, repo) == 0
+    qid = _qid(oq)
+    child = tmp_path / "wt-8-child"
+    git(repo, "worktree", "add", "-q", "-b", "8-child", str(child), "7-feature")
+    head = git_out(repo, "rev-parse", "HEAD")
+    assert _veto(oq, repo, qid, "no") == 2
+    assert "ambiguous" in capsys.readouterr().err and git_out(repo, "rev-parse", "HEAD") == head
+
+
+def test_prefilter_marks_are_in_the_parsers_patterns(oq):
+    """Review R1 deviation 3: the prefilters stay exhaustive — each fixed string is part of
+    the pattern every parsed line must match, matched case-sensitively."""
+    import re
+    assert oq.Q_MARK in oq._TAIL.pattern and not oq._TAIL.flags & re.IGNORECASE
+    assert oq.NEED_MARK in oq._review.DECISION_NEEDED.pattern
+    assert not oq._review.DECISION_NEEDED.flags & re.IGNORECASE
+
+
 def _merge(repo: Path) -> None:
     git(repo, "checkout", "-q", "main")
     git(repo, "merge", "-q", "--no-ff", "7-feature", "-m", "merge feature")
