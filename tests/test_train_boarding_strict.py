@@ -1095,6 +1095,26 @@ def test_a_local_legacy_peer_lands_beside_an_origin_passenger(published_origin, 
     assert _git(root, "merge-base", "--is-ancestor", legacy, "main").returncode == 0
 
 
+def test_a_preboard_drop_does_not_abort_an_origin_passengers_recheck(published_origin):
+    """O code review r2 (refute 1): the train's own preboard drop note is no report change —
+    it is written after the final origin recheck, and the origin passenger lands."""
+    root, origin, _, branch, publish = published_origin
+    _, _, tip = publish(tier=1)
+    _branch(root, "bad", {"src/BROKEN": "x\n"}, tier=1)
+    rows = _candidates(root)
+    _boards(rows[branch], f"origin pass at {tip[:12]}")
+    assert rows["bad"]["eligible"], rows["bad"]
+    result = _train(root, "run", "--push", "--force", "--suite", "true", "--preboard", "test ! -e src/BROKEN")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "report snapshot changed" not in result.stderr, result.stderr
+    assert _sha(root, "main") == _sha(origin, "main")
+    assert _git(root, "merge-base", "--is-ancestor", tip, "main").returncode == 0
+    reports = root / ".git/process-tower/reports.jsonl"
+    rows = [json.loads(line) for line in reports.read_text().splitlines()]
+    assert any(r["worker"] == "bad" and r["state"] == "blocked" and "preboard red" in (r.get("note") or "")
+               for r in rows), rows
+
+
 def test_strict_report_sources_read_the_given_root_under_an_ambient_git_dir(
         published_origin, _train_mod, monkeypatch, tmp_path):
     """O code review: a hook's GIT_DIR must not redirect the strict report reader."""

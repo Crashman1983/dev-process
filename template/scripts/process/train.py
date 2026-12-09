@@ -4133,7 +4133,7 @@ def _clear_worktree(root: Path, wt: Path) -> bool:
 def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, timeout: float | None,
               log, preflight: str | None = None, preflight_timeout: float | None = None,
               checks: dict | None = None, shas: dict[str, str] | None = None,
-              load: dict | None = None) -> tuple[list[str], dict]:
+              load: dict | None = None, notes: list | None = None) -> tuple[list[str], dict]:
     """The preboard check (#386): `cmd`, a check of seconds, on base+candidate before the
     candidate boards — `(still aboard, checks)`, a new list in boarding order. The probe
     trees are `build_train`'s, in `<root>-train-preboard` on `train/<stamp>-preboard`: the
@@ -4294,7 +4294,11 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
     for b in checks["dropped"]:
         print(f"train: {b} did not board — the preboard check `{cmd}` is red on {base}+{b} twice; "
               "its worker owes a fix (report: blocked)", file=sys.stderr)
-        _write(root, "blocked", f"{_tower.TRAIN_DROP_NOTE} {stamp}: preboard red — {cmd}", b)
+        note = f"{_tower.TRAIN_DROP_NOTE} {stamp}: preboard red — {cmd}"
+        if notes is None:
+            _write(root, "blocked", note, b)
+        else:  # the run writes it after its final report check (v2.128 O, code review r2)
+            notes.append((b, note))
     return kept, checks
 
 
@@ -4577,7 +4581,19 @@ def _selection_route(root: Path, wt: Path, *, push: bool, frontend_lane: bool) -
         and test_select.selection_guard(wt)
 
 
-def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, logfile: Path, *,
+def _run_batch(root: Path, *args, **kwargs) -> int:
+    """`_run_batch_body`, and the preboard's drop notes after it, on every way out: the
+    train's own `blocked` written mid-run would change the report snapshot an origin
+    passenger's recheck compares, and abort every batch (v2.128 O, code review r2)."""
+    notes: list[tuple[str, str]] = []
+    try:
+        return _run_batch_body(root, *args, preboard_notes=notes, **kwargs)
+    finally:
+        for worker, note in notes:
+            _write(root, "blocked", note, worker)
+
+
+def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: str, logfile: Path, *,
                suite: str | None, deploy: str | None, push: bool, keep_branches: bool,
                retry: str | None = None, preflight: str | None = None,
                phases: dict[str, float] | None = None, certificate_env: list[str] | None = None,
@@ -4587,7 +4603,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
                preboard: str | None = None, preboard_timeout: float | None = None,
                suite_timeout: float | None = None, deploy_timeout: float | None = None,
                test_workers: int | None = None, timeout_signatures: list[str] | None = None,
-               config_sha: str | None = None, cfg: dict | None = None, frontend_lane: bool = False) -> int:
+               config_sha: str | None = None, cfg: dict | None = None, frontend_lane: bool = False,
+               preboard_notes: list | None = None) -> int:
     def log(line: str) -> None:
         _append_log(logfile, line)
 
@@ -4990,7 +5007,8 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             preboard_load = {"suite": bool(suite), "signatures": signatures, "wait": _load_wait,
                              "backstop": _backstop,
                              "held": lambda v, b: _load_ledger(v, "stopped", [b])}
-            kept, _c = timed("preboard", lambda *a: pre_board(*a, shas=shas, load=preboard_load), root, base,
+            kept, _c = timed("preboard", lambda *a: pre_board(*a, shas=shas, load=preboard_load,
+                                                                       notes=preboard_notes), root, base,
                              aboard, stamp, preboard, preboard_timeout, log, preflight, preflight_timeout, checks)
         except EnvironmentRed:
             # the preflight on the base's tree stopped it: an environment round, counts kept (a
