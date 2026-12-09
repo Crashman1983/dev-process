@@ -601,3 +601,129 @@ def test_boarding_accepts_landed_base(tmp_path, monkeypatch, case):
     problem = train._origin_pass_problem(root, boarding, tip, always, branch_passes, branch_passes,
                                          {"stacked"}, 2)
     assert (problem is None) is (case == "S2"), problem
+
+
+# --- consumers, the walk cap, the memo ----------------------------------------------------
+
+
+def _attest_block_then_pass(root: Path, base: str, head: str) -> str:
+    d = root / JOURNAL
+    d.mkdir(parents=True, exist_ok=True)
+    common = "tier=2 reviewer=fresh model=cross independence=bundle,non-implementing"
+    (d / "2026-12-09.md").write_text(
+        f"REVIEW work=stacked {common} verdict=block round=1 base={base} head={head}\n"
+        f"REVIEW work=stacked {common} verdict=pass round=2 base={base} head={head}\n", encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "docs: attest (#540)")
+    return _sha(root)
+
+
+def test_landed_base_consumers_and_strict_rest(tmp_path):
+    """AC-13 (T3): the relaxation reaches invalid_full_rounds, unchecked_full_rounds,
+    standing_block_findings and valid_passes; superseded_records and the writers'
+    question stay strict."""
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack(root)
+    _land(root, s, "rebase-ff")
+    tip = _attest_block_then_pass(root, s["a"], s["b"])
+    records = _records(cr, s["a"], s["b"])
+    assert cr.invalid_full_rounds(root, records, tip) == {}
+    assert [r["head"] for r in cr.valid_passes(root, records, tip)] == [s["b"]]
+    assert cr.standing_block_findings(root, tip) == []
+    # a stale branch's record (head outside this push's history) is no unchecked one
+    _git(root, "checkout", "-q", "-b", "next", "origin/main")
+    _commit(root, "n.py", "n = 1\n")
+    assert cr.unchecked_full_rounds(root, records, "HEAD") == 0
+    _git(root, "checkout", "-q", "b")
+    # strict: a later E1 round supersedes nothing; the writers refuse it
+    common = "tier=2 reviewer=fresh model=cross independence=bundle,non-implementing"
+    text = (f"REVIEW work=stacked {common} verdict=block round=1 base={s['a1']} head={s['b']}\n"
+            f"REVIEW work=stacked {common} verdict=pass round=2 base={s['a']} head={s['b']}\n")
+    pair = [f for _ln, f in cr.parse_review_lines(text)[0]]
+    off = {id(pair[0]): "off the fork point"}
+    assert cr.superseded_records(root, pair, off) == {}
+    assert "is not the fork point" in cr.full_round_base_problem(root, s["a"], s["b"])
+
+
+def test_landed_base_consumers_strict_control(tmp_path):
+    """The same consumers refuse the line where E1 does not hold (a local landing)."""
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack(root)
+    _land(root, s, "rebase-ff")
+    _git(root, "update-ref", "refs/remotes/origin/main", s["fork"])
+    _git(root, "update-ref", "refs/heads/main", s["fork"])
+    tip = _attest_block_then_pass(root, s["a"], s["b"])
+    records = _records(cr, s["a"], s["b"])
+    assert id(records[0]) in cr.invalid_full_rounds(root, records, tip)
+    assert cr.valid_passes(root, records, tip) == []
+    assert cr.standing_block_findings(root, tip)
+
+
+def test_landed_walk_cap(tmp_path, monkeypatch):
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack(root)
+    _land(root, s, "rebase-ff")
+    monkeypatch.setattr(cr, "_LANDED_WALK_CAP", 2)  # the walk has three commits
+    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
+    cr.clear_memo()
+    monkeypatch.setattr(cr, "_LANDED_WALK_CAP", 3)
+    assert _invalid(cr, root, s["a"], s["b"]) is None
+    cr, root = _cr(), tmp_path / "q"
+    s = _stack(root)
+    _land(root, s, "rebase-ff")
+    monkeypatch.setattr(cr, "_LANDED_DIGEST_BUDGET", 0)
+    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
+
+
+def test_landed_base_cache_follows_refs(tmp_path, monkeypatch):
+    """AC-13: one module, no clear_memo between the steps — each change of the
+    preconditions at the same SHAs turns the answer; clear_memo drops the E1 entry."""
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack(root)
+    _land(root, s, "rebase-ff")
+
+    def valid() -> bool:
+        return _invalid(cr, root, s["a"], s["b"]) is None
+
+    assert valid()
+    assert any(k[0] == "landed" for k in cr._PURE)
+    # origin/main deleted, local main still at the landing (same SHA)
+    _git(root, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+    _git(root, "update-ref", "-d", "refs/remotes/origin/main")
+    assert _sha(root, "main") == s["landed"]
+    assert not valid()
+    _publish(root)
+    assert valid()
+    graft = tmp_path / "grafts"
+    graft.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GIT_GRAFT_FILE", str(graft))
+    assert not valid()
+    monkeypatch.delenv("GIT_GRAFT_FILE")
+    assert valid()
+    (root / ".git/info").mkdir(exist_ok=True)
+    (root / ".git/info/grafts").write_text("", encoding="utf-8")
+    assert not valid()
+    (root / ".git/info/grafts").unlink()
+    assert valid()
+    first = _git(root, "rev-list", "--max-parents=0", "HEAD").stdout.split()[0]
+    (root / ".git/shallow").write_text(first + "\n", encoding="utf-8")
+    assert not valid()
+    (root / ".git/shallow").unlink()
+    assert valid()
+    cr.clear_memo()
+    assert not any(k[0] == "landed" for k in cr._PURE)
+
+
+def test_landed_base_refused_on_a_failed_shallow_read(tmp_path, monkeypatch):
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack(root)
+    _land(root, s, "rebase-ff")
+    real = cr._git_base
+
+    def failing(root_, *args):
+        return None if "--is-shallow-repository" in args else real(root_, *args)
+
+    monkeypatch.setattr(cr, "_git_base", failing)
+    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
+    monkeypatch.setattr(cr, "_git_base", real)
+    assert _invalid(cr, root, s["a"], s["b"]) is None
