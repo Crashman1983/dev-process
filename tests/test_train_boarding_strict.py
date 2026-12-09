@@ -1170,3 +1170,60 @@ def test_the_local_report_arm_reads_only_the_local_source(published_origin, _tra
     rows = {c["branch"]: c for c in _train_mod.candidates(
         root, "main", "main", pinned=pinned, origin_reports=dict(reversed(list(sources.items()))))}
     _boards(rows["remote-only"])
+
+
+@pytest.mark.parametrize("resolved", ["docs/guide.md", "src/shared.py"])
+def test_boarding_and_finish_docs_resolution(root, resolved):
+    """#539 (AC-14): a merge of main whose conflict was resolved in a doc boards on
+    the review; the same resolution in code does not."""
+    fork = _commit(root, "base files", {"docs/guide.md": "intro\nline\nend\n",
+                                        "src/shared.py": "intro = 1\nline = 1\nend = 1\n"})
+    _git(root, "checkout", "-qb", "w")
+    head = _commit(root, "feat: w", {"src/w.py": "value = 1\n", resolved: "intro\nfeat line\nend\n"})
+    _journal(root, "w-pass", _head_pass(root, "w", head, fork))
+    _git(root, "checkout", "-q", "main")
+    base = _commit(root, "main edits the same line", {resolved: "intro\nmain line\nend\n"})
+    _git(root, "checkout", "-q", "w")
+    merged = subprocess.run(["git", "merge", "--no-edit", "main"], cwd=root, capture_output=True, text=True)
+    assert merged.returncode != 0, merged.stdout
+    (root / resolved).write_text("intro\nfeat line\nmain line\nend\n")
+    _git(root, "add", "--", resolved)
+    _git(root, "commit", "-q", "--no-edit")
+    _git(root, "checkout", "-q", "main")
+    _report(root, "w")
+    row = _candidates(root)["w"]
+    if resolved.startswith("docs/"):
+        _boards(row)
+    else:
+        assert not row["eligible"] and row["by"] is None, row
+        assert any("code after the reviewed head" in reason for reason in row["reasons"]), row["reasons"]
+        assert base
+
+
+def test_boarding_reads_config_at_judged_tip_and_integ(root, _train_mod):
+    """#539 (AC-12): coverage reads the configuration at the judged tip and at the
+    integration ref, never this checkout's working tree."""
+    fork = _commit(root, "base files", {"docs/guide.md": "intro\nline\nend\n"})
+    _git(root, "checkout", "-qb", "w")
+    head = _commit(root, "feat: w", {"src/w.py": "value = 1\n", "docs/guide.md": "intro\nfeat line\nend\n"})
+    _git(root, "checkout", "-q", "main")
+    _commit(root, "main edits the same line", {"docs/guide.md": "intro\nmain line\nend\n"})
+    _git(root, "checkout", "-q", "w")
+    merged = subprocess.run(["git", "merge", "--no-edit", "main"], cwd=root, capture_output=True, text=True)
+    assert merged.returncode != 0, merged.stdout
+    (root / "docs/guide.md").write_text("intro\nfeat line\nmain line\nend\n")
+    _git(root, "add", "--", "docs/guide.md")
+    _git(root, "commit", "-q", "--no-edit")
+    tip = _sha(root)
+    # a train checkout elsewhere: its working tree opts out, the tip does not
+    _git(root, "checkout", "-q", "main")
+    cfg = root / "docs/process/testing.local.json"
+    cfg.write_text(json.dumps({"docs_conflict_review": True}))
+    cr = _train_mod._review
+    cr.clear_memo()
+    assert cr._unreviewed_paths(root, head, tip, base=fork) == set()
+    # the opt-out on the integration ref counts
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "main opts out")
+    cr.clear_memo()
+    assert cr._unreviewed_paths(root, head, tip, base=fork) == {"docs/guide.md"}
