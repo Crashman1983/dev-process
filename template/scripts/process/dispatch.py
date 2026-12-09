@@ -118,6 +118,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -5811,8 +5812,58 @@ def phase_attestation(root: Path, rec: dict, tip: str) -> PhaseAttestation | str
     return PhaseAttestation(tip, canonical_work, identity)
 
 
-def _train_offer_hold(root: Path, branch: str, tip: str) -> str | None:
-    """Return the reason to keep the session for retry, if any."""
+class _TrainOffered(str):
+    """An armed offer the train decided (boarded or held); the session stays as evidence."""
+
+
+_OFFER_IDENTITY = ("branch", "started", "phase", "issue", "worktree", "pid", "pid_start", "tmux_window",
+                   "evidence", "plan_review", "quick")
+
+
+def _offer_review(root: Path, rec: dict | None, tip: str) -> dict | None:
+    """C's session identity plus O's positive pass for the exact tip, or None.
+
+    O's `phase_attestation` supplies the pass; without one the armed train
+    receives no review identity and refuses to board."""
+    if rec is None:
+        return None
+    proof = phase_attestation(root, rec, tip)
+    if isinstance(proof, str) or getattr(proof, "tip", None) != tip:
+        return None
+    identity = getattr(proof, "identity", None)
+    if not isinstance(identity, tuple):
+        return None
+    return {"session": {key: rec.get(key) for key in _OFFER_IDENTITY},
+            "work": getattr(proof, "work", None),
+            "attestation": [list(pair) for pair in identity]}
+
+
+def armed_review_current(root: Path, review: object, tip: str) -> bool:
+    """A's departure and its frame re-prove a boarded decision, read-only: the same
+    completed local session (C's strict read) with O's same pass for the exact tip.
+    A replaced, live, remote or unreadable session never authorizes a departure."""
+    session = review.get("session") if isinstance(review, dict) else None
+    branch = session.get("branch") if isinstance(session, dict) else None
+    if not isinstance(branch, str) or not branch:
+        return False
+    try:
+        with _strict_record_reads():
+            loaded = _load_record(root, branch)
+        if loaded is None:
+            return False
+        current = loaded[1]
+        if current.get("remote") or current.get("state") not in ("dead", "gone"):
+            return False
+        return _offer_review(root, current, tip) == review
+    except (Exception, SystemExit):  # noqa: BLE001 — unknown never authorizes
+        return False
+
+
+def _train_offer_hold(root: Path, branch: str, tip: str, rec: dict | None = None) -> str | None:
+    """Return the reason to keep the session for retry, if any.
+
+    An armed `offered` outcome returns a `_TrainOffered` note: boarded and held
+    sessions stay as evidence for the departure and the owner."""
     try:
         import train
 
@@ -5821,16 +5872,49 @@ def _train_offer_hold(root: Path, branch: str, tip: str) -> str | None:
             return None  # dispatch can run before the train ships its offer entry
         if not callable(offer):
             return "train.offer is not callable"
-        result = offer(root, branch=branch, tip=tip)
+        review = _offer_review(root, rec, tip) if _offer_arm_hold(root) else None
+        result = (offer(root, branch=branch, tip=tip) if review is None
+                  else offer(root, branch=branch, tip=tip, review=review))
         if isinstance(result, dict) and isinstance(reason := result.get("reason"), str):
             state = result.get("state")
-            if state in ("comparison", "offered"):
+            if state == "comparison":
                 return None
+            if state == "offered" and result.get("outcome") in ("boarded", "held"):
+                paths = result.get("paths") or []
+                where = f" ({', '.join(map(str, paths))})" if isinstance(paths, list) and paths else ""
+                return _TrainOffered(f"{result['outcome']}: {reason}{where}")
             if state == "refused":
                 return reason or "train.offer refused"
         return "train.offer returned an invalid result"
     except (Exception, SystemExit) as exc:
         return f"{type(exc).__name__}: {exc}"
+
+
+def _offer_arm_hold(root: Path) -> str | None:
+    """A's armed or unknown train keeps a refused offer's session for an exact-tip retry.
+
+    Genuine absence of the arm record is the unarmed comparison route (L-Z4),
+    also for an installed train without arming. Any other state is read by
+    the train itself, and every failure to read it holds."""
+    try:
+        directory = common_dir(root, strict=True) / "process-train"
+        # a linked or replaced directory is the train's unknown state, not absence
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            return "train arm directory is not a plain directory"
+        directory.joinpath("train-arm.json").lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"train arm state unreadable: {exc}"
+    try:
+        import train
+
+        hold = getattr(train, "arm_hold", None)
+        if not callable(hold):
+            return "train arm record present, but this train cannot read it"
+        return None if hold(root) is False else "train armed or its arm state is unknown"
+    except (Exception, SystemExit) as exc:
+        return f"train arm state unknown: {type(exc).__name__}: {exc}"
 
 
 def session_report(rec: dict, reports: list[dict]) -> dict | None:
@@ -7029,9 +7113,15 @@ def _chain_offer(state: ChainProgress) -> ChainProgress | None:
     ctx = state.ctx
     rec = ctx.record
     branch = rec["branch"]
-    if reason := _train_offer_hold(ctx.root, branch, tip):
+    if reason := _train_offer_hold(ctx.root, branch, tip, rec):
+        if isinstance(reason, _TrainOffered):
+            # Boarded stays as departure evidence; held waits for the owner (C has no terminal write yet).
+            print(f"dispatch: train offer for {branch} at {tip} {reason} — session kept")
+            return None
         print(f"dispatch: train comparison not recorded for {branch} at {tip} — {reason}", file=sys.stderr)
-        if state.row.hold_offer and HOLD_REFUSED_OFFERS:
+        if state.row.hold_offer and (HOLD_REFUSED_OFFERS or (held := _offer_arm_hold(ctx.root))):
+            if not HOLD_REFUSED_OFFERS:
+                print(f"dispatch: {branch} kept for a retry at {tip} — {held}", file=sys.stderr)
             return None
     # The session can change while the train answers the offer.
     if not _same_chain_session(ctx.root, rec, for_offer=True):

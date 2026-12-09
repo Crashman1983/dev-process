@@ -961,6 +961,99 @@ def test_chain_notes_failed_offer_and_ends_the_phase(offer_session, monkeypatch,
     assert calls == [(work, "w", tip)] * called
 
 
+def _arm_record(work, text="{}"):
+    path = Path(_git(work, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
+    path = path / "process-train" / "train-arm.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+@pytest.mark.parametrize("arm", ["armed", "unknown", "raising", "no reader", "unreadable", "linked"])
+def test_armed_offer_retry_keeps_exact_tip(offer_session, tmp_path, monkeypatch, capsys, arm):
+    """AC-8: an armed or unknown train keeps a refused session; each tick retries its exact tip."""
+    mod, work, tip, record = offer_session
+    rec = record()
+    path = _arm_record(work)
+    if arm == "unreadable":
+        path.unlink()
+        path.parent.rmdir()
+        path.parent.write_text("not a directory")
+    if arm == "linked":  # the train reads a linked directory as unknown, never as absence
+        path.unlink()
+        path.parent.rmdir()
+        (tmp_path / "elsewhere").mkdir()
+        path.parent.symlink_to(tmp_path / "elsewhere")
+    offers = []
+
+    def offer(root, *, branch, tip, review=None):
+        offers.append((branch, tip, review))
+        return {"state": "refused", "reason": "train armed: no boarding authority yet"}
+
+    def arm_hold(_root):
+        if arm == "raising":
+            raise RuntimeError("arm read failed")
+        return True
+
+    train = SimpleNamespace(offer=offer)
+    if arm != "no reader":
+        train.arm_hold = arm_hold
+    monkeypatch.setitem(sys.modules, "train", train)
+    monkeypatch.setattr(mod, "stop", lambda *_a, **_kw: pytest.fail("an armed refusal stopped the session"))
+    assert mod.chain(work) == 0
+    assert mod.chain(work) == 0
+    assert offers == [("w", tip, None)] * 2
+    assert mod._load_record(work, "w")[1] == {**rec, "state": "gone"}
+    err = capsys.readouterr().err
+    assert f"comparison not recorded for w at {tip}" in err and "kept for a retry" in err
+
+    # A moved tip is no longer the attested origin head: the session waits, it is not offered.
+    _commit_file(work, "a.py", "a = 1\n", "advance local branch")
+    assert mod.chain(work) == 0
+    assert len(offers) == 2 and mod._load_record(work, "w")[1]["started"] == rec["started"]
+
+
+@pytest.mark.parametrize("outcome", ["boarded", "held"])
+def test_armed_offer_outcome_keeps_the_session_with_its_reason(offer_session, monkeypatch, capsys, outcome):
+    """AC-8: a decided armed offer keeps the record as evidence and shows held paths."""
+    mod, work, tip, record = offer_session
+    rec = record()
+    _arm_record(work)
+    proof = SimpleNamespace(tip=tip, work="w", identity=(("work", "w"), ("head", "base")))
+    monkeypatch.setattr(mod, "phase_attestation", lambda root, r, t: proof, raising=False)
+    offers = []
+
+    def offer(root, *, branch, tip, review=None):
+        offers.append(review)
+        return {"state": "offered", "outcome": outcome, "reason": "protected history" if outcome == "held"
+                else "boarded", **({"paths": ["db/migrations/1.sql"]} if outcome == "held" else {})}
+
+    monkeypatch.setitem(sys.modules, "train", SimpleNamespace(offer=offer, arm_hold=lambda _r: True))
+    monkeypatch.setattr(mod, "stop", lambda *_a, **_kw: pytest.fail("an armed outcome stopped the session"))
+    assert mod.chain(work) == 0
+    (review,) = offers
+    assert review["session"]["started"] == rec["started"] and review["session"]["branch"] == "w"
+    assert review["attestation"] == [["work", "w"], ["head", "base"]]
+    assert mod._load_record(work, "w")[1] == {**rec, "state": "gone"}
+    out = capsys.readouterr().out
+    assert f"train offer for w at {tip} {outcome}" in out
+    assert ("db/migrations/1.sql" in out) is (outcome == "held")
+    assert "train candidate" not in out
+
+
+def test_disarmed_offer_keeps_the_comparison_note_and_stop(offer_session, monkeypatch, capsys):
+    """AC-8: a valid off decision keeps L-Z4: the refused offer is a note and the phase ends."""
+    mod, work, tip, record = offer_session
+    record()
+    _arm_record(work)
+    monkeypatch.setitem(sys.modules, "train", SimpleNamespace(
+        offer=lambda root, *, branch, tip: {"state": "refused", "reason": "busy"},
+        arm_hold=lambda _r: False))
+    assert mod.chain(work) == 0
+    assert mod._load_record(work, "w") is None
+    assert "train candidate" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("guard", [
     "dry run", "unreachable origin", "tip mismatch", "not an attestation",
     "dirty", "replaced", "remote", "unknown", "no report",

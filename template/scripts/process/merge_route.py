@@ -499,6 +499,8 @@ def guard_verdict(root: Path, env: dict[str, str], folder_name: str = STAMP_DIR)
 
 
 INSTALL_HINT = "python3 scripts/process/install_hooks.py"
+# The armed train's internal context for its one push (owner of the name: train.py).
+ARMED_CONTEXT_ENV = "PROCESS_TRAIN_ARMED_CONTEXT"
 
 
 def hook_check(root: Path, env: dict[str, str]) -> int:
@@ -533,9 +535,11 @@ def main(argv: list[str]) -> int:
     bypass = bypass or _skipped_gates(env)
     lines: list[RefLine] = []
     from_stdin = argv[:1] == ["--stdin"]
+    armed = ARMED_CONTEXT_ENV in env
+    os.environ.pop(ARMED_CONTEXT_ENV, None)
     if from_stdin:
         # the remaining arguments are git's (remote name, url), no refs
-        argv = []
+        hook_args, argv = argv[1:], []
         try:
             lines = parse_ref_lines(sys.stdin.read())
         except ValueError as exc:
@@ -546,8 +550,14 @@ def main(argv: list[str]) -> int:
             # goes through the frame, without reinstalling a hook (#206)
             import pre_push  # noqa: PLC0415
 
-            return pre_push.run(root, lines, env)
+            return pre_push.run(root, lines, env, url=hook_args[1] if len(hook_args) > 1 else None)
+        if armed:
+            print("merge_route: an armed train push needs the pre-push frame — refused", file=sys.stderr)
+            return 1
         stamp_guard_run(root, lines)
+    elif armed:
+        print("merge_route: an armed train push runs only through the installed guard — refused", file=sys.stderr)
+        return 1
     return guard(root, lines, " ".join(argv).split(), env, bypass)
 
 

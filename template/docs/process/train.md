@@ -190,24 +190,97 @@ branches. A report that has yet to be published cannot supply a remote hold.
 
 Exit 0 means the comparison row was recorded, including an empty or waiting
 board. Exit 75 means the train lock was busy. Exit 2 means the comparison
-was refused. Actual departures still use the manual train, with deploy an
-explicit owner decision. The comparison record supplies no gate evidence.
+was refused. During comparison, departures use the manual train, with
+deploy an explicit owner decision. The comparison record supplies no gate
+evidence.
 
 To collect a week of comparisons with the systemd user timer:
 
 1. Follow the [tower guide](tower.md) to install the project-local user timer
-   and paired oneshot service. Set `PROCESS_TRAIN_HOME` in the service to the
-   absolute path of this project's existing integration checkout, locked if
-   linked. The tick runs autopilot and then that checkout's own `depart`
-   command. Keep `SuccessExitStatus=75` in the unit.
-2. Run `systemctl --user daemon-reload` and start the oneshot when dispatch
-   is idle. Check its status with `systemctl --user status` and its journal
-   with `journalctl --user -u`, using your service's name. Verify one new
-   comparison row in the common-directory record. Enable the timer with
-   `systemctl --user enable --now` and check `systemctl --user list-timers`.
+   and paired departure oneshot service. Set `PROCESS_TRAIN_HOME` in both
+   services to the absolute path of this project's existing integration
+   checkout, locked if linked. Keep `SuccessExitStatus=75` in the units.
+2. Verify a new comparison row in the common-directory record after a
+   scheduled tick. Check the departure unit's journal and both timer
+   registrations with `systemctl --user list-timers`.
 3. Keep the comparison rows for one week and review departures, path holds,
-   threshold waits and lane waits alongside manual use. End the comparison
-   schedule with `systemctl --user disable --now` on the timer.
+   threshold waits and lane waits alongside manual use.
+
+### Arm and disarm the train
+
+Confirm that the same direct origin endpoint served the comparison week.
+Use one identical fetch and push URL, with direct HTTPS, `ssh://` or the
+canonical absolute path of a local repository. Before arming, check the
+standalone installer hook, commit the merge suite configuration and leave
+both the staging and preboard worktree paths unused. Split or rewritten
+origins, wrapped hooks, configured preboard checks and existing staging
+checkouts use the manual train.
+
+Run `uv run scripts/process/train.py arm --why "<reason>"` from the train
+checkout on a terminal, read the preview and type `arm` to confirm. The
+evidence needs at least seven elapsed days of departure comparisons on seven
+UTC dates, with the latest departure within 24 hours. The integration branch
+must be `main` or `master`. Run `uv run scripts/process/train.py arm --status`.
+Exit 0 means armed. Exit 1 prints off or unknown.
+
+An armed offer needs the session's review identity from dispatch, and that
+session must be the completed one whose pass is still current. It refreshes
+branches and reports from the pinned endpoint, reads every local and
+published report strictly, and takes the base only from `origin/<main>`; a
+missing or ambiguous base ref refuses. It walks every incoming commit. A passenger merge, a carried branch head, a changed symlink
+or gitlink, or a path under `migration`, `migrations`, `migrate`, `data`,
+`secret` or `secrets`, a `.env` or `.env.*` file, a `.pem`, `.key`, `.p12`,
+`.pfx` or `.sql` file, the testing configuration or the process gate code
+records a `held` row with those paths for the owner. A clean, eligible
+passenger records a `boarded` row only when the session's own attestation is
+an independent pass at tier 2 (or the plan's higher tier) that still covers
+the tip, with no standing block and no hold in any report. An archived plan,
+a report or a waiver alone does not clear an armed passenger. Dispatch keeps the session in both cases,
+and keeps a refused session for a retry at the same tip. Deploy remains an
+owner action.
+
+The dedicated departure leg (`service_tick.py --leg depart`, which runs
+`train.py depart --allow-armed`) departs with one passenger. Under the train
+lock it requires a clean integration checkout at origin's integration tip,
+the committed testing configuration with a `merge_suite` and no preboard,
+no `PROCESS_SKIP`, an unaltered suite environment, the verified standalone
+pre-push guard, and absent, unregistered staging and preboard paths. It
+refreshes branches and reports from the pinned endpoint, rechecks each
+boarded offer of the current arm generation (exact local and origin tip,
+eligibility, the whole history, the reports, the same completed review
+session with the same attested pass and its coverage), and reads the red ledger strictly. With nobody
+eligible, a red gate or a busy lane it records a `wait` row and exits 0.
+
+Otherwise it records a `depart` row before staging. That attempt consumes the
+session and tip for good, also across disarm and re-arm. The train merges the
+passenger into a new `train/armed-<stamp>` checkout at the pinned base, checks
+that the result is the offered commits plus one merge with parents
+`[base, passenger tip]` and no protected path, then runs the configured
+preflight, the process gates fresh (`--no-cache --dispatch-verdict`) and one
+full merge suite, and certifies that run. A red or aborted gate, a `git`
+judgement, any other runner exit, a red or aborted suite, a tracked edit or a
+missing certificate ends the attempt without a retry. The train pushes the
+judged SHA to the pinned endpoint with
+`--force-with-lease=refs/heads/<main>:<base>`, no tags and no submodules,
+through a private copy of the verified guard. The pre-push frame adds only
+refusals in this case: fresh gates, no stamp or tree reuse, a full merge
+certificate from the staging run, then a final check of the review decision,
+the passenger's reports and the staged tree. The re-read of the same arm
+generation comes last. A disarm seen there stops the push; once that check
+passed, Git may still update origin. After a successful push the local
+integration branch fast-forwards to the same SHA and the staging checkout is
+removed. Deploy, branch and worktree cleanup stay with the owner.
+
+Exit 0 means a recorded wait or a published departure, 75 a busy train lock,
+2 a refusal before any attempt (no row), and 1 a failed or rejected attempt.
+A refused attempt leaves its staging checkout and `train/armed-<stamp>` ref
+for inspection. The next armed departure refuses until the owner removes
+them, and the passenger then goes through the manual train. The
+`<stamp>-armed.log` in the train directory records each step.
+
+Run `uv run scripts/process/train.py disarm` to revoke the owner decision
+without restarting the project. Verify that `arm --status` prints off and
+returns 1. Dedicated ticks resume comparisons.
 
 ## Run settings
 
