@@ -899,8 +899,8 @@ rebase that needs a conflict resolution normally makes the review stale: the
 resolution is content nobody reviewed. One kind is exempt by default. Prose
 and media under `docs/` (the inert file types above) count as non-code for
 this check, without an `inert` declaration. The review gate, finish and train
-boarding then keep the review across the resolution. They say so in one
-note, and the gates still run on that push. The exemption needs all of
+boarding then keep the review across the resolution. The review gate says so
+in one note on the push, and the gates still run on it. The exemption needs all of
 these:
 
 - git reported a conflict on the path when it merged the reviewed head with

@@ -1611,6 +1611,16 @@ def test_protected_record_and_registry_paths_stay_code(tmp_path, rel):
     assert verdict == "stale" and rel in h.late and not h.resolved, h
 
 
+def test_the_same_configuration_keeps_a_plain_doc_resolution(tmp_path):
+    # the control of the cases above: their configuration parses, and a doc it
+    # does not single out keeps the review
+    cfg = {"stacks": {"s": _STACK}, "areas": {"inert": "default"}}
+    root, head, fork = _docs_repo(tmp_path, ["docs/guide.md"], main_cfg=cfg)
+    _resolve(root, ["docs/guide.md"])
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "fresh" and h.resolved == {"docs/guide.md"}, h
+
+
 def _mode_repo(tmp_path, *, base_mode=None, main_change=None, feat_change=None):
     """docs/guide.md conflicts; `*_mode`/`*_change` alter its type on one side or the base."""
     root, head, fork = None, None, None
@@ -1865,3 +1875,6 @@ def test_rename_into_docs_stays_stale(tmp_path, shape):
     conflicted = _mod()._auto_merge(root, _git(root, "rev-parse", "HEAD^2"), head)
     verdict, h = _judge(root, head, fork)
     assert verdict == "stale" and "docs/a.md" in h.late and not h.resolved, (shape, h, conflicted)
+    # the rename or copy itself is seen, source and destination
+    side = head if shape == "rename-on-branch" else _git(root, "rev-parse", "main")
+    assert {"src/a.py", "docs/a.md"} <= _mod()._copied_or_renamed(root, fork, side), shape
