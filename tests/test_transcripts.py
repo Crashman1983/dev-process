@@ -384,9 +384,10 @@ def test_an_unreadable_history_still_refuses_start_and_keeps_the_brainstorm_gate
     assert d.start(out, phase="plan", **args) == 3
 
 
-def test_a_history_unreadable_after_starts_check_is_rewritten_and_start_succeeds(render, tmp_path, monkeypatch):
+def test_a_history_unreadable_after_starts_check_is_kept_and_start_succeeds(render, tmp_path, monkeypatch, capsys):
     """Ab dem Worker-Start wirft das Mischen nie: eine Historie, die nach der Prüfung in
-    `start` unlesbar wurde, gilt als leer und wird neu geschrieben."""
+    `start` unlesbar wurde, bleibt unverändert liegen (sie kann Haltezustände tragen, die ein
+    Überschreiben löschen würde), und der Start gelingt mit einem Hinweis (L-B4)."""
     out = _live_repo(render, tmp_path)
     d = _load_dispatch(out)
     monkeypatch.setattr(d, "disk_refusal", lambda p: None)
@@ -401,8 +402,8 @@ def test_a_history_unreadable_after_starts_check_is_rewritten_and_start_succeeds
     monkeypatch.setattr(d, "load_policy", corrupting)
     try:
         assert d.start(out, issue=42, phase="execute", tier=2, branch="work", title=None, dry_run=False) == 0
-        got = json.loads(history.read_text())
-        assert got["phase"] == "execute" and list(got["branches"]) == ["work"]
+        assert history.read_text() == "{not json"
+        assert "the phase history of #42 was not written" in capsys.readouterr().err
     finally:
         d.stop(out, "work", force=True)
 
