@@ -781,6 +781,7 @@ def _runner(code):
     ("late-hold", 1, "push"), ("preflight-edit", 1, "preflight"), ("dirty-run", 1, "suite"),
     ("preboard", 2, None), ("makeflags", 2, None), ("malformed-report", 2, None), ("missing-guard", 2, None),
     ("skip", 2, None), ("dirty-staging", 2, None), ("red-ledger", 0, None), ("unreadable-config", 2, None),
+    ("replaced-session", 0, None),
 ])
 def test_armed_publication_refuses_unknowns(render, tmp_path, monkeypatch, fault, rc, stage):
     """AC-6: every unknown or red input stops the attempt; nothing is published or retried."""
@@ -826,6 +827,12 @@ def test_armed_publication_refuses_unknowns(render, tmp_path, monkeypatch, fault
         (repo / ".git/process-red-ledger").write_text("armed-probe 2026-12-01 red\n")
     if fault == "unreadable-config":
         (repo / "docs/process/testing.local.json").write_text("{")
+    if fault == "replaced-session":
+        from _helpers import load_script
+
+        dispatch = load_script(repo / "scripts/process/dispatch.py")
+        record = json.loads(dispatch._record_path(repo, "alpha").read_text())
+        dispatch._write_record(repo, "alpha", {**record, "started": record["started"] + 1})
     before = _armed_rows(repo)
     said = _depart_armed(repo, env, rc)
     assert _remote_main(remote) == base and _sha(repo, "main") == base, said
@@ -833,8 +840,9 @@ def test_armed_publication_refuses_unknowns(render, tmp_path, monkeypatch, fault
     if stage is None:
         assert not any(row["kind"] == "depart" for row in rows), said
         assert _suite_runs(tmp_path) == [] and _staging_refs(repo) == []
-        if fault == "red-ledger":
-            assert rows[-1]["kind"] == "wait" and "gate red" in rows[-1]["reason"]
+        if fault in ("red-ledger", "replaced-session"):
+            reason = "gate red" if fault == "red-ledger" else "review decision is no longer current"
+            assert rows[-1]["kind"] == "wait" and reason in rows[-1]["reason"], rows[-1]
         else:
             assert rows == before
         if fault == "dirty-staging":
