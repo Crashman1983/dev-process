@@ -300,8 +300,11 @@ steward still writes no REVIEW line and no report.
 
 *Recommendation and veto window.* A worker that has a question for the owner
 does not wait for the steward: in brainstorm, plan or execute (not quick) it
-writes the owner form into the plan's `## Decisions` and runs
-`owner_questions.py ask --plan <plan> --stdin`:
+writes the owner form with its Write tool to a scratch file (the prompt's
+temp space, never the plan) and runs `owner_questions.py ask --plan <plan>
+--file <file>` (`--stdin` for a caller that may pipe); `ask` inserts the
+block into the plan's `## Decisions` and commits it, so the plan stays
+unedited until then (a plan with uncommitted edits is refused):
 
 ```
 - DECISION NEEDED <date> owner: <question in plain words>
@@ -338,9 +341,13 @@ returns the phase to a new session once the running one ended (it never
 types into a live one). A veto after the merge (W2) makes a local branch
 `owner-veto/<id>` with a follow-up plan holding a steward question; there is
 no automatic revert. A late veto (after the window) is recorded the same way
-and marked ` (late)`. When a reversible question was asked the old way (a
-plain `blocked`), the controller converts it to a proceed once and queues the
-phase again.
+and marked ` (late)`. Two controller rows act on these lines:
+`owner-veto.return` stops an ended session of a vetoed branch and queues the
+phase named in the rework line once — never the rework session itself — and
+`owner-proceed.blocked` takes a `blocked` worker whose only open question is
+one reversible owner question in the owner form written by hand (not through
+`ask`), converts it to a proceed once and queues the phase again. A fact
+either row cannot read shows as `unknown: <why>` for the steward.
 
 The tower flags a live worker that printed
 nothing for 30 minutes while its phase is not over: `waiting-for-input`
