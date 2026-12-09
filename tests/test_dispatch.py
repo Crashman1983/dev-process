@@ -2609,6 +2609,46 @@ def test_foreground_repair_requires_an_existing_runner(service_plan, monkeypatch
     assert p.history.read_bytes() == before
 
 
+@pytest.mark.parametrize("history", ["absent", "other-branch", "damaged", "dangling", "unreadable"])
+def test_foreground_repair_treats_damaged_history_as_unknown(service_plan, monkeypatch, history):
+    """AC-B2: only a genuinely absent history lets foreground recovery skip the runner."""
+    p = service_plan
+    if history == "unreadable" and os.geteuid() == 0:
+        pytest.skip("root reads a mode-0 file")
+    monkeypatch.setenv("TEST_GATE_STATUS", "22")
+    assert p.tick() == p.tick() == 0
+    p.runner.unlink()
+    _git(p.root, "update-index", "--skip-worktree", str(p.runner.relative_to(p.root)))
+    if history in ("absent", "dangling"):
+        p.history.unlink()
+    if history == "other-branch":
+        p.history.write_text(json.dumps({"branches": {"x": {}}}))
+    elif history == "damaged":
+        p.history.write_text("{")
+    elif history == "dangling":
+        p.history.symlink_to("missing-history.json")
+    elif history == "unreadable":
+        p.history.chmod(0)
+    try:
+        assert p.d.chain(p.root) == 0
+    finally:
+        if history == "unreadable":
+            p.history.chmod(0o644)
+    assert p.launches == (["execute"] if history in ("absent", "other-branch") else [])
+
+
+def test_pending_projection_names_the_unresolved_attempt(service_plan):
+    """AC-B4: the held alarm says a parked attempt is unresolved, as the guard does."""
+    p = service_plan
+    session = p.d._blocked.session_identity(p.rec)
+    slot = {"head": "a" * 40, "session": session, "attempt": 1, "outcome": "pending",
+            "retry_spent": False, "diagnostic": ""}
+    history = {"plan_gate_actions": {"b": slot}}
+    assert p.d._blocked.project(history, p.rec)["diagnostic"] == "a prior plan-gate attempt is unresolved"
+    named = {"plan_gate_actions": {"b": {**slot, "diagnostic": "runner timed out"}}}
+    assert p.d._blocked.project(named, p.rec)["diagnostic"] == "runner timed out"
+
+
 def test_service_plan_preserves_an_invalid_legacy_memo(service_plan, monkeypatch):
     """AC-B2: an unreadable dispatch record memo supplies no advancement."""
     p = service_plan

@@ -11,6 +11,7 @@ FULL_HEAD = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 SESSION_FIELDS = ("branch", "started", "phase", "issue", "worktree", "pid", "pid_start",
                   "tmux_window", "evidence", "plan_review", "quick")
 OUTCOMES = ("pending", "green", "red", "git-red", "abort", "unknown")
+UNRESOLVED = "a prior plan-gate attempt is unresolved"
 
 
 def session_identity(record: dict) -> dict:
@@ -82,8 +83,11 @@ def _slot(history: dict, branch: str) -> dict | None:
 
 
 def requires_runner_for_repair(path: Path, branch: str, head: str | None) -> bool:
-    """Use the saved attempt itself to guard foreground recovery."""
-    slot = _slot(active_history(path, branch), branch)
+    """Use the saved attempt itself to guard foreground recovery.
+
+    Only a genuinely absent history (or one without this branch's attempt) needs no runner;
+    a damaged, unreadable or dangling one raises, and the caller then requires the runner."""
+    slot = _slot(read_history(path, allow_missing=True), branch)
     return slot is not None and (slot["outcome"] == "pending" or (
         slot["head"] == head and slot["outcome"] != "green"
     ))
@@ -120,7 +124,8 @@ def project(history: dict, rec: dict, head: str | None = None) -> dict | None:
     if slot is not None and head is not None and (slot["head"] != head or not same):
         slot = None
     if slot is not None and slot["outcome"] == "pending":
-        return _display(slot, slot["session"]["phase"])
+        return {**_display(slot, slot["session"]["phase"]),
+                "diagnostic": slot["diagnostic"] or UNRESOLVED}
     legacy = _legacy_red(rec, head)
     if legacy is not None:
         return _display(legacy, rec.get("phase"))
@@ -139,7 +144,7 @@ class Attempt(NamedTuple):
 def choose(history: dict, rec: dict, head: str) -> Attempt | dict:
     slot = _slot(history, rec["branch"])
     if slot is not None and slot["outcome"] == "pending":
-        return {**_display(slot, rec.get("phase")), "diagnostic": "a prior plan-gate attempt is unresolved"}
+        return {**_display(slot, rec.get("phase")), "diagnostic": UNRESOLVED}
     legacy = _legacy_red(rec, head)
     if legacy is not None:
         return _display(legacy, rec.get("phase"))

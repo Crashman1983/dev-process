@@ -1,6 +1,7 @@
 import subprocess
 import time
 from itertools import product
+from types import SimpleNamespace
 
 import pytest
 
@@ -226,6 +227,14 @@ def test_remote_review_outcome_contract(chain_case, monkeypatch, outcome, change
     if not dry:
         expected.append(("drain",))
     assert events == expected
+
+
+def test_remote_review_hold_names_the_rows_actor(chain_case):
+    """The remote-review hold carries its row's actor, like every other hold."""
+    d = chain_case[0]
+    row = next(r for r in d.CHAIN_ROWS if r.name == "remote.review")
+    ctx = SimpleNamespace(row=row, dry_run=True)
+    assert d.judge_remote_review(ctx).actor == row.actor == "elsewhere"
 
 
 def test_tick_steps_order_and_exit_code(chain_case, monkeypatch):

@@ -6559,7 +6559,7 @@ def judge_remote_review(ctx: ChainContext) -> Hold:
             and isinstance(outcome.evidence, dict) and outcome.evidence
             and _same_chain_session(ctx.root, ctx.record, for_offer=False, for_remote_review=True)):
         _publish_remote_review_outcome(ctx, outcome)
-    return Hold()
+    return Hold(actor=ctx.row.actor if ctx.row is not None else "elsewhere")
 
 
 def judge_no_issue(ctx: ChainContext) -> Hold:
@@ -6876,7 +6876,7 @@ def _chain_plan_gates(state: ChainProgress) -> ChainProgress | None:
             path = _plan_gate_history(ctx.root, ctx.issue)
             repair = _blocked.requires_runner_for_repair(path, ctx.record["branch"], ctx.head)
         except (OSError, ValueError):
-            repair = False
+            repair = True  # a damaged or unreadable history is unknown: only a runner verdict repairs it
 
         def legacy_gate(wt: Path) -> str | None:
             return plan_gates(wt, require_runner=True) if repair else plan_gates(wt)
