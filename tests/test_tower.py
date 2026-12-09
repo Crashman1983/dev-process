@@ -1846,3 +1846,78 @@ def test_tower_train_arm_findings(render_git, tmp_path, mode, kind, severity):
     findings = json.loads(result.stdout)["findings"]
     found, = [f for f in findings if f["kind"] == kind]
     assert found["severity"] == severity
+
+
+# --- Q (T6): decisions taken on the recommendation, with their veto window -------------------------
+
+_Q_BLOCK = """- DECISION NEEDED 2026-12-09 owner: Which list order does the overview use?
+  - frame: the overview lists items; the worker stopped at the sort order
+  - option A: newest first effect: you see fresh items at once
+  - option B: by name effect: you find a known item faster
+  - recommendation: A fresh items matter most in daily use
+  - reversible: yes — the order is one line of code
+"""
+_Q_PLAN = "# Feature\n\ntier: 1\nissue: #7\n\n## Decisions\n\n- DECISION 2026-12-09 dev-process: start.\n"
+
+
+def test_vetoable(render, tmp_path):
+    import datetime as dt
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    tower = load_script(out / "scripts/process/tower.py")
+    oq = load_script(out / "scripts/process/owner_questions.py")
+    now = dt.datetime(2026, 12, 9, 12, 0, tzinfo=dt.timezone.utc)
+    wt = _worktree(out, "7-feature", {}, plan=_Q_PLAN)
+    rel = ".process-work/plans/2026-09-20-7-feature.md"
+    assert oq.ask(wt, rel, _Q_BLOCK.encode(), now=now) == 0
+    qid = _git(wt, "log", "-1", "--format=%s").stdout.strip().rsplit("=", 1)[1]
+    second = _Q_BLOCK.replace("Which list order", "Which colour")
+    assert oq.ask(wt, rel, second.encode(), now=now) == 0
+    q2 = _git(wt, "log", "-1", "--format=%s").stdout.strip().rsplit("=", 1)[1]
+    rows = {r["id"]: r for r in tower.vetoable(out, now + dt.timedelta(hours=1))}
+    row = rows[qid]
+    assert row["state"] == "open" and not row["merged"] and row["branch"] == "7-feature" and row["plan"] == rel
+    assert row["recommendation"].startswith("A") and row["chosen"] == "A" and row["until"] == "2026-12-10T1200Z"
+    assert [o["key"] for o in row["options"]] == ["A", "B"] and row["options"][1]["effect"]
+    assert row["frame"].startswith("the overview") and [c.split()[0] for c in row["commands"]] == ["veto", "answer"]
+    assert tower.vetoable(out, now + dt.timedelta(hours=30))[0]["state"] == "closed"
+    # a bad stamp is unknown, never closed
+    path = wt / rel
+    good = path.read_text()
+    path.write_text(good.replace("veto until 2026-12-10T1200Z", "veto until 2026-12-99T1200Z", 1))
+    rows = {r["id"]: r for r in tower.vetoable(out, now + dt.timedelta(days=30))}
+    assert rows[qid]["state"] == "unknown" and rows[q2]["state"] == "closed"
+    path.write_text(good)
+    # vetoed and confirmed; the veto is held until a session or a queue entry takes it
+    assert oq.veto(wt, qid, b"by name", now=now) == 0
+    assert oq.answer(wt, q2, b"fine", now=now) == 0
+    rows = {r["id"]: r for r in tower.vetoable(out, now)}
+    assert rows[qid]["state"] == "vetoed" and rows[q2]["state"] == "confirmed"
+    table = tower.build(out, sections=["vetoable", "findings"])
+    kinds = [f["kind"] for f in table["findings"]]
+    assert "owner-veto-held" in kinds and table["vetoable"]
+
+
+def test_vetoable_merged_rows_close_only_from_the_integration_ref(render, tmp_path):
+    import datetime as dt
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    tower = load_script(out / "scripts/process/tower.py")
+    oq = load_script(out / "scripts/process/owner_questions.py")
+    now = dt.datetime(2026, 12, 9, 12, 0, tzinfo=dt.timezone.utc)
+    wt = _worktree(out, "7-feature", {}, plan=_Q_PLAN)
+    rel = ".process-work/plans/2026-09-20-7-feature.md"
+    assert oq.ask(wt, rel, _Q_BLOCK.encode(), now=now) == 0
+    qid = _git(wt, "log", "-1", "--format=%s").stdout.strip().rsplit("=", 1)[1]
+    asked = _git(wt, "rev-parse", "HEAD").stdout.strip()
+    assert oq.veto(wt, qid, b"no", now=now) == 0  # a local W1 veto, then the branch departs without it
+    _git(out, "merge", "-q", "--no-ff", asked, "-m", "train merge")
+    [row] = [r for r in tower.vetoable(out, now) if r["id"] == qid]
+    assert row["merged"] and row["state"] == "open" and [c.split()[0] for c in row["commands"]] == ["veto"]
+    kinds = [f["kind"] for f in tower.build(out, sections=["findings"])["findings"]]
+    assert "owner-veto-raced" in kinds
+    assert oq.veto(out, qid, b"no", now=now) == 0  # the rerun takes W2: a follow-up branch
+    rows = [r for r in tower.vetoable(out, now) if r["id"] == qid]
+    assert rows and all(r["state"] == "vetoed" for r in rows if r["merged"])
+    kinds = [f["kind"] for f in tower.build(out, sections=["findings"])["findings"]]
+    assert "owner-veto-followup" in kinds and "owner-veto-raced" not in kinds
