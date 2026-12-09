@@ -343,11 +343,15 @@ types into a live one). A veto after the merge (W2) makes a local branch
 no automatic revert. A late veto (after the window) is recorded the same way
 and marked ` (late)`. Two controller rows act on these lines:
 `owner-veto.return` stops an ended session of a vetoed branch and queues the
-phase named in the rework line once — never the rework session itself — and
-`owner-proceed.blocked` takes a `blocked` worker whose only open question is
-one reversible owner question in the owner form written by hand (not through
-`ask`), converts it to a proceed once and queues the phase again. A fact
-either row cannot read shows as `unknown: <why>` for the steward.
+phase named in the rework line once — never the rework session itself, and
+never forward: a session before that phase (a plan before an execute veto)
+runs its own row with its review and gates, and the next session of the
+vetoed phase is the rework session — and `owner-proceed.blocked` takes a
+`blocked` worker whose only open question is one reversible owner question,
+spelled exactly as the form above (`- DECISION NEEDED <date> owner:`; any
+other spelling stays the steward's), converts it to a proceed once and
+queues the phase again. A fact either row cannot read shows as
+`unknown: <why>` for the steward.
 
 The tower flags a live worker that printed
 nothing for 30 minutes while its phase is not over: `waiting-for-input`
