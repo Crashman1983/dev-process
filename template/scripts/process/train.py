@@ -865,7 +865,9 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
     if pinned is None or frontend_lane:
         origin_reports = None
     rows = [r for source in origin_reports.values() for r in source] if origin_reports is not None else None
-    local_rows = next(iter(origin_reports.values()), []) if origin_reports is not None else None
+    local_rows = ([r for key, source in origin_reports.items()
+                   if not key.startswith(_report.REPORT_REFS + "/") for r in source]
+                  if origin_reports is not None else None)
     snap = _snapshot(root, base, local) if pinned is None else pinned
     tips, base_sha = snap.tips, snap.base_sha  # origin's tip where the local head lags (#445)
     # the reports first: a hold written after this read is new to the run's check,
@@ -971,6 +973,7 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
         if skip_legacy and origin_path is None:
             # nothing below could board it (#426): say why from what is read, read no further
             c["skipped"] = True
+            hold = origin_holds.get(b) or hold  # a same-epoch veto across hosts is said too
             c["reasons"] += ([_hold_reason(hold)] if hold else []) + [
                 DONE_BOARDS_NOTHING if rep and rep["state"] == "done" else NOT_FINISHED]
             if unreadable:  # what git could not read for every branch (the base's archive): said here too
@@ -5526,7 +5529,10 @@ def _run_batch(root: Path, local: str, p: dict, aboard: list[str], stamp: str, l
             if origin_passengers.intersection(aboard):
                 if origin_sources is None:
                     raise EnvironmentRed("origin pass recheck: the boarding report snapshot is missing")
-                rows = _recheck_origin_passengers(root, {b: shas.get(b, "") for b in aboard}, origin_sources)
+                # only the pointer's passengers boarded at origin's tip; a legacy peer may
+                # board at a local SHA origin never had
+                rows = _recheck_origin_passengers(
+                    root, {b: shas.get(b, "") for b in aboard if b in origin_passengers}, origin_sources)
                 found = (_tower.held_since(root, seen, rows=rows) if seen is not None
                          else _tower.train_holds(root, rows=rows))
             else:

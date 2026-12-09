@@ -3699,10 +3699,10 @@ def own_plans(root: Path, base: str, tip: str, issues: set[str], read, pathspec:
             # a plan for other issues is a new plan, not the old one moved
             if fork is None:
                 if strict:
-                    bases = (_git_bytes(root, "merge-base", "--all", base, tip) or b"").split()
-                    if len(bases) != 1:
+                    bases = (_git_bytes(root, "merge-base", "--all", "--", base, tip) or b"").split()
+                    fork = bases[0].decode("ascii", "replace") if len(bases) == 1 else ""
+                    if not GIT_SHA.fullmatch(fork):
                         return None
-                    fork = bases[0].decode("ascii")
                 else:
                     fork = (_git_bytes(root, "merge-base", base, tip) or b"").decode().strip() or base
             data = _git_bytes(root, "show", f"{fork}:{source}")

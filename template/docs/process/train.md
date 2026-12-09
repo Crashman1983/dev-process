@@ -389,8 +389,10 @@ A local branch boards when it is ahead of the integration branch and
   the one window left.
 - **Published passes before landing.** When a passenger boards on a
   published pass, the hold check refreshes the branch tracking refs and
-  report refs together after the green verdict. Every remaining passenger's
-  published tip must still match its boarded SHA. A moved or missing tip, a
+  report refs together after the green verdict. Each remaining passenger
+  that boarded on a published pass must still have its published tip at
+  its boarded SHA; a passenger that boarded the usual way may sit at a
+  local SHA origin never had and is not checked. A moved or missing tip, a
   changed report snapshot or an unreadable refresh stops the batch before
   push or local fast-forward. Changes published after that refresh are
   picked up on a subsequent check.

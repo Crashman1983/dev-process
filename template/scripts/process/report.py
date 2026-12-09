@@ -250,7 +250,10 @@ def _parse(text: str, host: str | None, *, strict: bool = False) -> list[dict]:
 
 def _checked_git(root: Path, *args: str) -> str:
     try:
-        r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, timeout=10)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")}
+        r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, timeout=10,
+                           env={**env, "GIT_TERMINAL_PROMPT": "0"})
         if r.returncode or r.stderr:
             raise ReportReadError(f"git {args[0]}: {r.stderr.decode('utf-8', 'replace').strip() or r.returncode}")
         return r.stdout.decode("utf-8")
