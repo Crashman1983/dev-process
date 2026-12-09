@@ -4,7 +4,6 @@ S1: the base lands at its exact tip (valid already). S2: the base is rewritten
 (rebased or squashed) before it lands, as the same change (E1). S3: the base
 lands by merge and the head merged it (stays refused, dropped as a residual)."""
 import importlib.util
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -160,10 +159,9 @@ def test_rewritten_base_landed_as_the_same_change_is_valid(tmp_path, monkeypatch
     cr, root = _cr(), tmp_path / "p"
     s = _stack(root)
     _land(root, s, how)
-    # characterisation: refused today (#540) — E1 turns this valid
-    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
+    assert _invalid(cr, root, s["a"], s["b"]) is None
     _journal(root, s["a"], s["b"])
-    assert _gate_refuses(cr, root, monkeypatch)
+    assert not _gate_refuses(cr, root, monkeypatch)
 
 
 def test_merge_landed_base_with_merged_head_stays_refused(tmp_path, monkeypatch):
@@ -176,3 +174,337 @@ def test_merge_landed_base_with_merged_head_stays_refused(tmp_path, monkeypatch)
     assert "is not the fork point" in _invalid(cr, root, s["a"], s["b2"])
     _journal(root, s["a"], s["b2"])
     assert _gate_refuses(cr, root, monkeypatch)
+
+
+# --- the writers and the coverage judge stay as they are ------------------------------
+
+
+def test_writers_still_refuse_stacked_base(tmp_path):
+    """AC-3: the writers' question (`full_round_base_problem`) stays strict, text
+    unchanged; attest, the review bundle and form ask it and nothing relaxed."""
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack(root)
+    _land(root, s, "rebase-ff")
+    why = cr.full_round_base_problem(root, s["a"], s["b"])
+    assert why == (f"base {s['a'][:12]} is not the fork point {s['fork'][:12]} of {s['b'][:12]} from "
+                   f"origin/main — a full round reviews the whole branch from the integration branch "
+                   f"(Tier 3 needs one); a stacked branch rebases onto origin/main first — a review "
+                   f"always covers the whole branch from its fork point")
+    assert _invalid(cr, root, s["a"], s["b"]) is None  # the gate's reading only
+    scripts = _CR.parent
+    for name in ("attest.py", "make_review_bundle.py", "form.py"):
+        text = (scripts / name).read_text(encoding="utf-8")
+        assert "full_round_base_problem" in text and "_landed_base" not in text, name
+        assert "_base_problem(" not in text.replace("full_round_base_problem(", ""), name
+
+
+def test_landed_base_keeps_code_coverage_rules(tmp_path):
+    """AC-4: `_history` judges an E1 record as it judges the same tree's record
+    from the fork; a later code commit is stale; an absent head with a wrong
+    `patch=` is stale."""
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack(root)
+    _land(root, s, "rebase-ff")
+    stacked = cr.decide(cr._history(root, s["b"], s["b"], (), s["a"]), s["b"])
+    forked = cr.decide(cr._history(root, s["b"], s["b"], (), s["fork"]), s["b"])
+    assert stacked == forked
+    late = _commit(root, "b.py", "b = 2\n", "unreviewed")
+    verdict, why = cr.decide(cr._history(root, s["b"], late, (), s["a"]), s["b"])
+    assert verdict == "stale" and "b.py" in why, why
+    absent = "1" * 40
+    verdict, _why = cr.decide(cr._history(root, absent, late, (), s["a"], "0" * 32), absent)
+    assert verdict == "stale"
+
+
+# --- forged refs, shallow and grafted history ------------------------------------------
+
+
+@pytest.mark.parametrize("shape", ["local-main", "forged-local-main", "heads-origin-main",
+                                   "heads-origin-main-shadowing", "other-remote"])
+def test_landed_base_refused_on_local_ref_only(tmp_path, shape):
+    """AC-5: only a remote-tracking integration ref (read as refs/remotes/<ref>)
+    may hold the landing."""
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack(root)
+    _land(root, s, "rebase-ff")
+    landed = s["landed"]
+    if shape != "heads-origin-main-shadowing":
+        _git(root, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+        _git(root, "update-ref", "-d", "refs/remotes/origin/main")
+    if shape == "forged-local-main":
+        _git(root, "update-ref", "refs/heads/main", landed)
+    elif shape.startswith("heads-origin-main"):
+        _git(root, "update-ref", "refs/heads/origin/main", landed)
+        _git(root, "update-ref", "refs/heads/main", s["fork"])
+        if shape == "heads-origin-main-shadowing":  # the real remote ref never saw the landing
+            _git(root, "update-ref", "refs/remotes/origin/main", s["fork"])
+    elif shape == "other-remote":  # a crafted remote ref that is no remote's default
+        _git(root, "update-ref", "refs/remotes/fork/main", landed)
+        _git(root, "update-ref", "refs/heads/main", s["fork"])
+    why = _invalid(cr, root, s["a"], s["b"])
+    assert why and "is not the fork point" in why, why
+
+
+@pytest.mark.parametrize("how", ["shallow-file", "env"])
+def test_landed_base_refused_in_shallow_clone(tmp_path, monkeypatch, how):
+    """AC-6: a shallow clone, or GIT_SHALLOW_FILE in the environment, refuses."""
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack(root)
+    _land(root, s, "rebase-ff")
+    first = _git(root, "rev-list", "--max-parents=0", "HEAD").stdout.split()[0]
+    if how == "shallow-file":
+        (root / ".git/shallow").write_text(first + "\n", encoding="utf-8")
+    else:
+        shallow = tmp_path / "shallow"
+        shallow.write_text(first + "\n", encoding="utf-8")
+        monkeypatch.setenv("GIT_SHALLOW_FILE", str(shallow))
+    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
+
+
+def test_landed_base_ignores_replace_refs_and_grafts(tmp_path, monkeypatch):
+    """AC-9: replace refs are never read; GIT_GRAFT_FILE and info/grafts (also in a
+    linked worktree's common git dir) refuse."""
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack(root)
+    # the landed change differs from A (a gained line) — then a replace ref swaps in
+    # an honest rebase for the landed commit
+    _git(root, "checkout", "-q", "-B", "honest", "a")
+    _git(root, "checkout", "-q", "main")
+    _commit(root, "other.py", "other = 1\n", "main moves on")
+    _git(root, "checkout", "-q", "-B", "a2", "a")
+    _git(root, "rebase", "-q", "main")
+    honest = _sha(root)
+    _git(root, "checkout", "-q", "main")
+    _git(root, "merge", "-q", "--ff-only", "a2")
+    _commit(root, "lib.py", "tampered\n", "landed, edited")
+    _publish(root)
+    _git(root, "checkout", "-q", "b")
+    _git(root, "replace", _sha(root, "origin/main"), honest)
+    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
+
+    cr, root = _cr(), tmp_path / "q"
+    s = _stack(root)
+    _land(root, s, "rebase-ff")
+    assert _invalid(cr, root, s["a"], s["b"]) is None  # control
+    graft = tmp_path / "grafts"
+    graft.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GIT_GRAFT_FILE", str(graft))
+    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
+    monkeypatch.delenv("GIT_GRAFT_FILE")
+
+    wt = tmp_path / "wt"
+    _git(root, "worktree", "add", "-q", "--detach", str(wt), s["b"])
+    cr = _cr()
+    assert _invalid(cr, wt, s["a"], s["b"]) is None  # control in the linked worktree
+    (root / ".git/info").mkdir(exist_ok=True)
+    (root / ".git/info/grafts").write_text("", encoding="utf-8")
+    assert "is not the fork point" in _invalid(cr, wt, s["a"], s["b"])
+    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
+
+
+def test_ambiguous_fork_unchanged(tmp_path):
+    """AC-10: a criss-cross head keeps today's refusal and text."""
+    cr, root = _cr(), tmp_path / "p"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    _identity(root)
+    base = _commit(root, "README.md", "base\n")
+    _git(root, "checkout", "-q", "-b", "feature")
+    a1 = _commit(root, "feature.md", "a1\n")
+    _git(root, "checkout", "-q", "main")
+    b1 = _commit(root, "main.md", "b1\n")
+    _git(root, "merge", "-q", "--no-ff", "-m", "main takes feature", a1)
+    _publish(root)
+    _git(root, "checkout", "-q", "feature")
+    _git(root, "merge", "-q", "--no-ff", "-m", "feature takes main", b1)
+    why = _invalid(cr, root, base, _sha(root))
+    assert why.startswith("a full round's base must be the one fork point of the head: ")
+    assert "merge bases" in why, why
+
+
+# --- head shapes ------------------------------------------------------------------------
+
+
+def test_landed_base_refused_when_head_merged_main(tmp_path):
+    """AC-7: a head that merged the rewritten landing (`-s ours`) or any later main
+    commit is refused; the earlier head's record stands after the tip merged main."""
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack(root)
+    _land(root, s, "rebase-ff")
+    _git(root, "checkout", "-q", "--detach", s["a"])
+    _git(root, "merge", "-q", "-s", "ours", "-m", "keep A", s["landed"])
+    b2 = _sha(root)
+    assert _git(root, "rev-list", "--parents", "-n1", b2).stdout.split()[1:] == [s["a"], s["landed"]]
+    assert "is not the fork point" in _invalid(cr, root, s["a"], b2, b2)
+    _git(root, "checkout", "-q", "b")
+    _git(root, "checkout", "-q", "main")
+    _commit(root, "later.py", "later = 1\n", "main moves on again")
+    _publish(root)
+    _git(root, "checkout", "-q", "b")
+    _git(root, "merge", "-q", "--no-ff", "-m", "b takes main", "origin/main")
+    b3 = _sha(root)
+    assert "is not the fork point" in _invalid(cr, root, s["a"], b3, b3)
+    assert _invalid(cr, root, s["a"], s["b"], b3) is None
+
+
+def test_landed_base_refused_when_base_not_ancestor_of_head(tmp_path):
+    """AC-8: a forged record — base not an ancestor of its head, or base == head."""
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack(root)
+    _git(root, "checkout", "-q", "-b", "c", s["fork"])
+    c = _commit(root, "c.py", "c = 1\n")
+    _git(root, "checkout", "-q", "b")
+    _land(root, s, "rebase-ff")
+    _git(root, "checkout", "-q", "c")
+    assert "is not the fork point" in _invalid(cr, root, s["a"], c, c)
+    _git(root, "checkout", "-q", "b")
+    assert "is not the fork point" in _invalid(cr, root, s["a"], s["a"], s["b"])
+
+
+# --- E1: what counts as the same change ---------------------------------------------------
+
+
+def _stack_with(root: Path, a_commits: list[tuple[str, str | None]]) -> dict:
+    """As `_stack`, with branch `a` made of these (path, text or None = delete) commits."""
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    _identity(root)
+    _commit(root, "README.md", "base\n")
+    s = {"fork": _commit(root, "lib.py", "".join(f"line {i}\n" for i in range(20)))}
+    _git(root, "checkout", "-q", "-b", "a")
+    for rel, text in a_commits:
+        if text is None:
+            _git(root, "rm", "-q", rel)
+            _git(root, "commit", "-q", "-m", f"rm {rel}")
+        else:
+            _commit(root, rel, text)
+    s["a"] = _sha(root)
+    _git(root, "checkout", "-q", "-b", "b")
+    s["b"] = _commit(root, "b.py", "b = 1\n")
+    _publish(root)
+    return s
+
+
+def test_rewritten_base_with_added_then_deleted_file(tmp_path):
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack_with(root, [("tmp.py", "t = 1\n"), ("a.py", "a = 1\n"), ("tmp.py", None)])
+    _land(root, s, "rebase-ff")
+    assert _invalid(cr, root, s["a"], s["b"]) is None
+    cr, root = _cr(), tmp_path / "q"
+    s = _stack_with(root, [("tmp.py", "t = 1\n"), ("a.py", "a = 1\n"), ("tmp.py", None)])
+    _land(root, s, "squash")
+    assert _invalid(cr, root, s["a"], s["b"]) is None
+
+
+def test_rewritten_base_with_bookkeeping_conflict(tmp_path):
+    """The plan is archived and CHANGELOG.md resolved at landing: bookkeeping only."""
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack_with(root, [(".process-work/plans/a.md", "# a\n"), ("CHANGELOG.md", "- a\n"),
+                           ("a.py", "a = 1\n")])
+    _git(root, "checkout", "-q", "main")
+    _commit(root, "CHANGELOG.md", "- other\n", "main: changelog")
+    _git(root, "checkout", "-q", "-B", "a2", "a")
+    rebase = _git(root, "rebase", "-q", "main", check=False)
+    assert rebase.returncode != 0  # CHANGELOG.md conflicts
+    (root / "CHANGELOG.md").write_text("- other\n- a\n", encoding="utf-8")
+    _git(root, "add", "CHANGELOG.md")
+    _git(root, "-c", "core.editor=true", "rebase", "--continue")
+    _commit(root, ".process-work/plans/archive/a.md", "# a\n", "archive the plan")
+    _git(root, "rm", "-q", ".process-work/plans/a.md")
+    _git(root, "commit", "-q", "-m", "archive: a")
+    _git(root, "checkout", "-q", "main")
+    _git(root, "merge", "-q", "--ff-only", "a2")
+    _publish(root)
+    _git(root, "checkout", "-q", "b")
+    assert _invalid(cr, root, s["a"], s["b"]) is None
+
+
+@pytest.mark.parametrize("how", ["squash", "rebase-noff"])
+def test_rewritten_base_refused_when_base_gained_commits(tmp_path, how):
+    """The base branch gained a commit after the stacked branch forked; it landed
+    as one squash or merge — not the reviewed base's change."""
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack(root)
+    _git(root, "checkout", "-q", "a")
+    _commit(root, "a3.py", "a3 = 1\n", "a gains a commit")
+    _git(root, "checkout", "-q", "b")
+    _land(root, s, how)
+    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
+
+
+def test_rewritten_base_refused_for_a_bookkeeping_only_base(tmp_path):
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack_with(root, [("CHANGELOG.md", "- a\n"), (".process-work/plans/a.md", "# a\n")])
+    _land(root, s, "rebase-ff")
+    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
+
+
+def test_rewritten_base_refused_for_an_evil_landing_merge(tmp_path):
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack(root)
+    _git(root, "checkout", "-q", "main")
+    _commit(root, "other.py", "other = 1\n", "main moves on")
+    _git(root, "checkout", "-q", "-B", "a2", "a")
+    _git(root, "rebase", "-q", "main")
+    _git(root, "checkout", "-q", "main")
+    _git(root, "merge", "-q", "-s", "ours", "-m", "merge a2, keep main", "a2")
+    _publish(root)
+    _git(root, "checkout", "-q", "b")
+    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
+
+
+def test_rewritten_base_refused_when_the_landing_was_reverted(tmp_path):
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack(root)
+    _land(root, s, "squash")
+    _git(root, "checkout", "-q", "main")
+    _git(root, "revert", "--no-edit", s["landed"])
+    _publish(root)
+    _git(root, "checkout", "-q", "b")
+    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
+
+
+def test_rewritten_base_refused_for_a_criss_cross_fork_of_the_base(tmp_path):
+    """`_landed_base` on a base with two merge bases against the ref refuses."""
+    cr, root = _cr(), tmp_path / "p"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    _identity(root)
+    _commit(root, "README.md", "base\n")
+    _git(root, "checkout", "-q", "-b", "a")
+    a1 = _commit(root, "a.py", "a = 1\n")
+    _git(root, "checkout", "-q", "main")
+    m1 = _commit(root, "m.py", "m = 1\n")
+    _git(root, "merge", "-q", "--no-ff", "-m", "main takes a1", a1)
+    ref = _sha(root)
+    _git(root, "checkout", "-q", "a")
+    _git(root, "merge", "-q", "--no-ff", "-m", "a takes m1", m1)
+    base = _commit(root, "a2.py", "a2 = 1\n")
+    head = _commit(root, "b.py", "b = 1\n")
+    with pytest.raises(ValueError):
+        cr.fork_point(root, ref, base)
+    assert cr._landed_base(root, base, head, ref) is False
+
+
+def test_rewritten_base_refused_when_the_landing_carries_more(tmp_path):
+    """The landed squash edits the same files with one more hunk: git merges the
+    base in with nothing to add, the names match — only the digest tells."""
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack(root)
+    _git(root, "checkout", "-q", "main")
+    _commit(root, "other.py", "other = 1\n", "main moves on")
+    _git(root, "merge", "-q", "--squash", "a")
+    lib = (root / "lib.py").read_text(encoding="utf-8").replace("line 1\n", "line one\n")
+    (root / "lib.py").write_text(lib, encoding="utf-8")
+    _git(root, "commit", "-q", "-am", "a, squashed, plus a hunk")
+    _publish(root)
+    _git(root, "checkout", "-q", "b")
+    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
+
+
+def test_landed_base_refuses_a_base_already_on_the_ref(tmp_path):
+    """S1 needs no relaxation; `_landed_base` itself refuses a base the ref holds."""
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack(root)
+    _land(root, s, "exact")
+    assert cr._landed_base(root, s["a"], s["b"], _sha(root, "origin/main")) is False

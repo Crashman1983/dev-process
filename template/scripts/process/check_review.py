@@ -1048,10 +1048,28 @@ def _unmerged_history(root_s: str, tip_sha: str, merged: tuple[str, ...]) -> fro
 
 
 @functools.lru_cache(maxsize=1024)
+def _strict_split(root_s: str, base: str, head: str, merged: tuple[str, ...]
+                  ) -> tuple[str | None, str | None, str | None, str | None]:
+    """`_fork_split`, once per (base, head) and integration state. No merge-push
+    switch in the key: that answer skips no lagging ref (#429)."""
+    return _fork_split(Path(root_s), base, head)
+
+
 def _base_problem(root_s: str, base: str, head: str, merged: tuple[str, ...]) -> str | None:
-    """`full_round_base_problem`, once per (base, head) and integration state. No
-    merge-push switch in the key: that answer skips no lagging ref (#429)."""
-    return full_round_base_problem(Path(root_s), base, head)
+    """Why the gate refuses this full round, None when it stands: the strict fork
+    rule (`_strict_split`), except a base that landed rewritten as the same change
+    (`_landed_base`, #540). Not cached: the landing's preconditions (a remote ref,
+    unaltered history) are read fresh on every call; only the pure E1 answer is
+    memoized by SHA (`_PURE`)."""
+    why, ref, _fork, kind = _strict_split(root_s, base, head, merged)
+    if kind != "mismatch":
+        return why
+    root = Path(root_s)
+    ref_sha = landing_ref(root, ref)
+    base_sha, head_sha = _commit_sha(root, base), _commit_sha(root, head)
+    if ref_sha and base_sha and head_sha and _landed_base(root, base_sha, head_sha, ref_sha):
+        return None
+    return why
 
 
 NO_INTEGRATION_REF = (
@@ -1107,11 +1125,15 @@ def _full_rounds_split(root: Path, records: list[dict], tip: str
     pushed = (_unmerged_history(str(root), tip_sha, merged) if merged else frozenset())
     invalid: dict[int, str] = {}
     outside: list[dict] = []
+    seen: dict[tuple[str, str], str | None] = {}  # one answer per (base, head) in this call
     for r in full:
         if pushed is not None and r["head"] not in pushed:
             outside.append(r)  # merged, missing or another branch's: not this push's range
             continue
-        why = _base_problem(str(root), r["base"], r["head"], merged)
+        pair = (r["base"], r["head"])
+        if pair not in seen:
+            seen[pair] = _base_problem(str(root), r["base"], r["head"], merged)
+        why = seen[pair]
         if why and not _judged_delta_review(root, r, tip_sha):
             invalid[id(r)] = why
     return invalid, outside, merged, False
@@ -1154,8 +1176,11 @@ def unchecked_full_rounds(root: Path, records: list[dict], tip: str = "HEAD") ->
         return 0
     listed = _git_bytes(root, "rev-list", "--all", "--not", *merged, "--")
     unmerged = set((listed or b"").decode().split())
-    return sum(1 for r in outside if r["head"] in unmerged
-               and _base_problem(str(root), r["base"], r["head"], merged))
+    seen: dict[tuple[str, str], str | None] = {}  # one answer per (base, head) in this call
+    for r in outside:
+        if r["head"] in unmerged and (r["base"], r["head"]) not in seen:
+            seen[(r["base"], r["head"])] = _base_problem(str(root), r["base"], r["head"], merged)
+    return sum(1 for r in outside if r["head"] in unmerged and seen[(r["base"], r["head"])])
 
 
 def invalid_records(root: Path, records: list[dict], tip: str = "HEAD") -> dict[int, str]:
@@ -1655,28 +1680,194 @@ def full_round_base_problem(root: Path, base: str, head: str) -> str | None:
     the head must not turn the branch into an audit with any base (refute 2,
     test_attest). On the gate side nothing changes: a head an integration ref
     contains is outside the pushed range (`_integration_bounds`)."""
+    return _fork_split(root, base, head)[0]
+
+
+def _fork_split(root: Path, base: str, head: str
+                ) -> tuple[str | None, str | None, str | None, str | None]:
+    """`full_round_base_problem` as (why, ref, fork, kind): kind "ambiguous" (no one
+    fork point), "unresolved" (no integration ref), "mismatch" (base is not the
+    fork `fork` of head from `ref`), None when the base stands. The writers keep
+    the text; only the gate's reading of a "mismatch" asks `_landed_base` (#540)."""
     try:
         found = _integration_base(root, head, lagging=False)
     except GitReadError as exc:
-        return (f"a full round's base must be the one fork point of the head: {exc}")
+        return (f"a full round's base must be the one fork point of the head: {exc}",
+                None, None, "ambiguous")
     if found is None and any(
             _git_bytes(root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}") is not None
             and _git_bytes(root, "merge-base", "--is-ancestor", head, ref) is not None
             for ref in integration_refs(root)):
-        return None  # no ref forks it, one contains it: an audit of a merged range
+        return None, None, None, None  # no ref forks it, one contains it: an audit of a merged range
     if found is None:
-        return (f"a full round's base must be the fork point of {head[:12]} from the "
-                f"integration branch, and no integration ref resolves — fetch it; if the "
-                f"remote's default branch is not main/master, run `git remote set-head "
-                f"origin -a` so origin/HEAD names it")
+        return ((f"a full round's base must be the fork point of {head[:12]} from the "
+                 f"integration branch, and no integration ref resolves — fetch it; if the "
+                 f"remote's default branch is not main/master, run `git remote set-head "
+                 f"origin -a` so origin/HEAD names it"), None, None, "unresolved")
     ref, fork = found
     resolved = (_git_bytes(root, "rev-parse", "--verify", "-q", f"{base}^{{commit}}") or b"").strip()
     if resolved.decode(errors="replace") != fork:
-        return (f"base {base[:12]} is not the fork point {fork[:12]} of {head[:12]} from {ref} "
-                f"— a full round reviews the whole branch from the integration branch (Tier 3 "
-                f"needs one); a stacked branch rebases onto {ref} first — a review always "
-                f"covers the whole branch from its fork point")
-    return None
+        return ((f"base {base[:12]} is not the fork point {fork[:12]} of {head[:12]} from {ref} "
+                 f"— a full round reviews the whole branch from the integration branch (Tier 3 "
+                 f"needs one); a stacked branch rebases onto {ref} first — a review always "
+                 f"covers the whole branch from its fork point"), ref, fork, "mismatch")
+    return None, ref, fork, None
+
+
+# --- a stacked base that landed rewritten (#540, E1) ------------------------------
+# A stacked branch B reviewed from its base branch A's tip keeps that REVIEW line
+# once A has landed — also when A was rebased or squashed before it landed, as long
+# as the landed change is provably the same: an equal canonical patch digest of a
+# landed first-parent span. Read only by the gate's and the train's reading of
+# existing records; the writers stay strict (`full_round_base_problem`).
+_LANDED_WALK_CAP = 2000  # first-parent commits walked on the integration ref
+_LANDED_DIGEST_BUDGET = 256  # span digests per record
+_LANDED_SPAN_SLACK = 8  # a span may be this many commits longer than the base's range
+_EMPTY_DIGEST = hashlib.sha256(b"").hexdigest()[:32]
+
+
+def landing_ref(root: Path, ref: str | None) -> str | None:
+    """The SHA of `ref` when it is a remote-tracking integration ref the base search
+    trusts (a remote's default, `origin/main`, `origin/master`), read strictly as
+    `refs/remotes/<ref>` — a local `refs/heads/origin/main` shadows the short name
+    and never decides. None for any other ref, or when it does not resolve."""
+    if not ref or ref not in {*_remote_defaults(root), *(f"origin/{n}" for n in INTEGRATION_NAMES)}:
+        return None
+    return _commit_sha(root, f"refs/remotes/{ref}")
+
+
+def _history_unaltered(root: Path) -> bool:
+    """Is the history git shows here the stored one? Not shallow (an explicit
+    `false`), no graft or shallow file named in the environment, no `info/grafts`
+    in the (common) git dir. Read fresh on every call; any failed read: no."""
+    if any(name in os.environ for name in ("GIT_GRAFT_FILE", "GIT_SHALLOW_FILE")):
+        return False
+    if (_git_base(root, "rev-parse", "--is-shallow-repository") or b"").strip() != b"false":
+        return False
+    grafts = (_git_base(root, "rev-parse", "--git-path", "info/grafts") or b"").decode(
+        errors="surrogateescape").strip()
+    return bool(grafts) and not os.path.lexists(os.path.join(str(root), grafts))
+
+
+def _ancestry(root: Path, ancestor: str, descendant: str) -> bool | None:
+    """`merge-base --is-ancestor`, unmemoized: True, False, or None when git did
+    not answer (exit other than 0 or 1). git that cannot run raises."""
+    try:
+        r = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", ancestor, descendant],
+                           capture_output=True, timeout=60, env=git_environment())
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise start_failure("merge-base --is-ancestor", exc) from exc
+    return {0: True, 1: False}.get(r.returncode)
+
+
+def _landed_base(root: Path, base_sha: str, head_sha: str, ref_sha: str) -> bool:
+    """Does a full round `base_sha..head_sha` stand although its base is not the
+    head's fork point from the integration ref pinned at `ref_sha` — the base
+    branch landed there rewritten, as the same change (#540, E1)? The caller pins
+    `ref_sha` (`landing_ref`; the train: its boarding base).
+
+    The preconditions are read fresh on every call: unaltered history
+    (`_history_unaltered`), base != head, base an ancestor of head, and base NOT
+    an ancestor of the ref (an exact-tip landing is valid already; a merge-landed
+    base stays refused). Then the pure check `_landed_change`, memoized in `_PURE`
+    by the three SHAs. git that cannot run raises GitUnavailable; every other
+    failure refuses."""
+    if not all(GIT_SHA.fullmatch(s or "") for s in (base_sha, head_sha, ref_sha)) or base_sha == head_sha:
+        return False
+    if not _history_unaltered(root):
+        return False
+    if _ancestry(root, base_sha, head_sha) is not True or _ancestry(root, base_sha, ref_sha) is not False:
+        return False
+    key = ("landed", _addressed(root, (base_sha, head_sha, ref_sha)))
+    if key in _PURE:
+        return _PURE[key]  # type: ignore[return-value]
+    try:
+        answer = _landed_change(root, base_sha, head_sha, ref_sha)
+    except GitUnavailable:
+        raise
+    except (NoForkPoint, ValueError, GitReadError):
+        answer = False  # an ambiguous or missing fork: refused, and definite
+    if answer is not None:
+        _PURE[key] = answer
+    return bool(answer)
+
+
+def _bookkeeping_only(names: set[str] | None) -> bool:
+    return names is not None and all(_is_post_review_bookkeeping(n) for n in names)
+
+
+def _landed_change(root: Path, base: str, head: str, ref: str) -> bool | None:
+    """E1 on full SHAs: True — the change `fork_of_base..base` landed on `ref` as one
+    first-parent span with the same non-empty canonical digest and is still there;
+    False — it did not; None — a git read failed (refused, never memoized)."""
+    fork_of_base = fork_point(root, ref, base)
+    if fork_point(root, ref, head) != fork_of_base:
+        return False  # the head carries an integration commit newer than the base's fork
+    base_digest = canonical_diff_digest(root, fork_of_base, base)
+    if base_digest is None:
+        return None
+    if base_digest == _EMPTY_DIGEST:
+        return False  # a bookkeeping-only base proves nothing
+    names = _names(_git_pure(root, (fork_of_base, base), "diff", "--name-only", "--no-renames",
+                             "--ignore-submodules=none", "-z", fork_of_base, base))
+    if names is None:
+        return None
+    base_names = {n for n in names if not _is_post_review_bookkeeping(n)}
+    # the change is still on the ref: git merges the base into it with nothing to add
+    auto = _auto_merge(root, ref, base)
+    if auto is None:
+        return None
+    if not _bookkeeping_only(auto[1]):
+        return False
+    left = _names(_git_bytes(root, "diff", "--name-only", "--no-renames", "--ignore-submodules=none",
+                             "-z", auto[0], ref))
+    if left is None:
+        return None
+    if not _bookkeeping_only(left):
+        return False  # reverted or edited again on the ref
+    count = (_git_pure(root, (fork_of_base, base), "rev-list", "--count", f"{fork_of_base}..{base}")
+             or b"").strip()
+    if not count.isdigit():
+        return None
+    cap = _LANDED_WALK_CAP
+    steps = min(int(count) + _LANDED_SPAN_SLACK, cap)
+    walked = _git_pure(root, (ref, fork_of_base), "rev-list", "--first-parent", "--parents",
+                       f"--max-count={cap + 1}", ref, f"^{fork_of_base}", "--")
+    if walked is None:
+        return None
+    rows = [line.split() for line in walked.decode().splitlines() if line.strip()]
+    if not rows or len(rows) > cap or len(rows[-1]) < 2:
+        return False  # nothing landed, past the cap, or a root commit on the chain
+    chain = [rows[-1][1], *(row[0] for row in reversed(rows))]  # oldest span start first
+    touched: list[set[str]] = []
+    for at in range(1, len(chain)):
+        got = _names(_git_pure(root, (chain[at - 1], chain[at]), "diff", "--name-only", "--no-renames",
+                               "--ignore-submodules=none", "-z", chain[at - 1], chain[at]))
+        if got is None:
+            return None
+        touched.append(got)
+    budget = _LANDED_DIGEST_BUDGET
+    for end in range(1, len(chain)):
+        union: set[str] = set()
+        for start in range(end - 1, max(-1, end - 1 - steps), -1):
+            union |= touched[start]
+            if not base_names <= union:
+                continue
+            span = _names(_git_pure(root, (chain[start], chain[end]), "diff", "--name-only", "--no-renames",
+                                    "--ignore-submodules=none", "-z", chain[start], chain[end]))
+            if span is None:
+                return None
+            if {n for n in span if not _is_post_review_bookkeeping(n)} != base_names:
+                continue
+            if budget <= 0:
+                return False
+            budget -= 1
+            digest = canonical_diff_digest(root, chain[start], chain[end])
+            if digest is None:
+                return None
+            if digest == base_digest:
+                return True
+    return False
 
 
 def push_base(root: Path, tip: str, remote_sha: str) -> str | None:
