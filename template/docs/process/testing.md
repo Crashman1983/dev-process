@@ -894,6 +894,32 @@ config, scripts, or code), listed in the integration branch's `inert` area
 `.copier-answers.yml`), and not matched by any stack's `paths`/`tests`/pin
 target (renames check both sides).
 
+**A conflict resolved in prose keeps the code review.** A merge of main or a
+rebase that needs a conflict resolution normally makes the review stale: the
+resolution is content nobody reviewed. One kind is exempt by default. Prose
+and media under `docs/` (the inert file types above) count as non-code for
+this check, without an `inert` declaration. The review gate, finish and train
+boarding then keep the review across the resolution. They say so in one
+note, and the gates still run on that push. The exemption needs all of
+these:
+
+- git reported a conflict on the path when it merged the reviewed head with
+  main;
+- it is an in-place content conflict: a regular file on every side and at
+  the merge base, no rename or copy, no add/add or modify/delete, no
+  conflict marker left (`<<<<<<<` or `>>>>>>>` at a line start);
+- the path is no code for `quiet.py`, with `docs/**` added to `inert` on
+  both sides. Paths outside `docs/` need `inert` as the integration branch
+  declares it;
+- the path is not under `docs/process/` (ADRs included), and is no record,
+  Spec Kit plan or spec.
+
+A project whose docs are built or tested sets `"docs_conflict_review": true`
+in `testing.local.json`. Then every resolution under `docs/` needs a review
+again, whatever `inert` names. Either side may set it: the integration
+branch or the pushed tip. An unreadable configuration on either side also
+means no exemption. Registry files under `docs/process/` stay code.
+
 ## Ratchets — a threshold that only ever tightens
 
 For legacy debt you cannot gate from day one, pin existing findings by exact
