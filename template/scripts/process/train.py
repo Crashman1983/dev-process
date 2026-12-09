@@ -3161,6 +3161,32 @@ def _resolve_id(wt: Path, rootkey, node_id: str) -> tuple[str, str] | None:
     return rel, name
 
 
+def _resolve_red_ids(wt: Path, plan, ids: list[str]):
+    """Each red id in order: `(id, sessions, hit)` — in how many pytest sessions of the heal
+    plan `plan` it is, and `_resolve_id`'s answer at `wt`'s HEAD with that session's rootdir.
+    An id in more than one session is not resolved (`hit` None): which one failed again is
+    unknown (Neon cr1-7). Lazy: a caller that stops at the first bad id resolves no more."""
+    for tid in ids:
+        sessions = [i for i, k in enumerate(plan.keep) if k and tid in k]
+        if len(sessions) > 1:
+            yield tid, len(sessions), None
+            continue
+        n = sessions[0] if sessions else None
+        key = (plan.first[n].get("key") or [None]) if n is not None else [None]
+        yield tid, len(sessions), _resolve_id(wt, key[0] if key else None, tid)
+
+
+def _red_files(wt: Path, plan, ids: list[str]) -> set[str] | None:
+    """#535 T2: the files of the red tests at `wt`'s HEAD — None (unknown) unless every id
+    is in exactly one pytest session and resolves there."""
+    files: set[str] = set()
+    for _tid, sessions, hit in _resolve_red_ids(wt, plan, ids):
+        if sessions != 1 or hit is None:
+            return None
+        files.add(hit[0])
+    return files or None
+
+
 def _attribute_new(root: Path, base: str, wt: Path, aboard: list[str], shas: dict[str, str],
                    plan, ids: list[str]) -> tuple[str | None, str]:
     """#378 rule 1 (v2.120): the passenger that adds every red test, or None and why not.
@@ -3172,14 +3198,10 @@ def _attribute_new(root: Path, base: str, wt: Path, aboard: list[str], shas: dic
     if not ids:
         return None, "no red ids"
     where: list[tuple[str, str]] = []
-    for tid in ids:
-        sessions = [i for i, k in enumerate(plan.keep) if k and tid in k]
-        if len(sessions) > 1:
+    for tid, sessions, hit in _resolve_red_ids(wt, plan, ids):
+        if sessions > 1:
             # two sessions share the relative id: which one failed again is unknown (Neon cr1-7)
-            return None, f"{tid}: in {len(sessions)} pytest sessions"
-        n = sessions[0] if sessions else None
-        key = (plan.first[n].get("key") or [None]) if n is not None else [None]
-        hit = _resolve_id(wt, key[0] if key else None, tid)
+            return None, f"{tid}: in {sessions} pytest sessions"
         if hit is None:
             return None, f"{tid}: file or function unknown"
         where.append(hit)
