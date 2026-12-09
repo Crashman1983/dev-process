@@ -371,6 +371,18 @@ def test_armed_offer_pins_current_review(repo, tmp_path):
     assert row["kind"] == "boarded" and row["trigger"] == {"kind": "offer", "branch": "alpha", "tip": tip}
     assert row["generation"] == "c" * 32 and row["review"] == _review("alpha")
 
+    # A malformed local report refuses the whole decision without a row.
+    reports = train._report.reports_path(repo)
+    saved = reports.read_bytes() if reports.exists() else None
+    with reports.open("a") as stream:
+        stream.write("{not json\n")
+    assert train.offer(repo, branch="beta", tip=_sha(repo, "beta"), review=_review("beta"))["state"] == "refused"
+    assert len(_armed_rows(repo)) == 1
+    if saved is None:
+        reports.unlink()
+    else:
+        reports.write_bytes(saved)
+
     # A moved local head, an origin-only branch and a changed endpoint refuse.
     _git(repo, "checkout", "-q", "beta")
     (repo / "src/b2").write_text("b2")
@@ -497,3 +509,60 @@ def test_armed_history_parses_by_structure_and_refuses_rewritten_history(repo, t
     assert train._armed_repository_problem(repo) is None
     _git(repo, "replace", _sha(repo, "alpha"), base)
     assert "replacement" in train._armed_repository_problem(repo)
+
+
+@pytest.mark.parametrize("setup", ["rewrite", "scoped redirect"])
+def test_armed_offer_rechecks_origin_wiring_at_offer_time(repo, tmp_path, setup):
+    """Config seen while arming can differ from the service: each offer re-resolves the endpoint."""
+    from test_train import _branch
+
+    _branch(repo, "alpha", {"src/a": "a"})
+    remote = _with_origin(repo, tmp_path)
+    _git(repo, "push", "-q", "origin", "alpha")
+    _armed(repo, remote)
+    if setup == "rewrite":
+        _git(repo, "config", f"url.{remote}.insteadOf", "elsewhere:")
+    else:
+        _git(repo, "config", "http.https://example.test/.followRedirects", "true")
+    result = _module(repo).offer(repo, branch="alpha", tip=_sha(repo, "alpha"), review=_review("alpha"))
+    assert result["state"] == "refused"
+    assert _armed_rows(repo) == []
+
+
+def test_armed_offer_holds_a_child_of_origins_newer_parent(repo, tmp_path):
+    """AC-4: the stack check reads origin heads too, not only the local copy."""
+    from test_train import _branch, _origin_moves
+
+    _branch(repo, "parent", {"src/p": "p"})
+    remote = _with_origin(repo, tmp_path)
+    _git(repo, "push", "-q", "origin", "parent")
+    moved = _origin_moves(repo, "parent", {"src/p2": "p2"})
+    # The local copy diverges with work of its own; only origin's head is in alpha's history.
+    _git(repo, "checkout", "-q", "parent")
+    (repo / "src/local").write_text("local")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "local work")
+    _git(repo, "checkout", "-q", "main")
+    _branch(repo, "alpha", {"src/a": "a"}, start=moved)
+    _git(repo, "push", "-q", "origin", "alpha")
+    assert _sha(repo, "parent") != moved
+    _armed(repo, remote)
+    result = _module(repo).offer(repo, branch="alpha", tip=_sha(repo, "alpha"), review=_review("alpha"))
+    assert result["outcome"] == "held" and "parent" in result["reason"], result
+
+
+def test_comparison_retention_keeps_the_newest_observations(repo, monkeypatch):
+    train = _module(repo)
+    now = dt.datetime.now(dt.timezone.utc)
+    rows = _evidence(repo, now - dt.timedelta(days=20))  # all anchors fall outside the window
+    old = {**rows[-1], "timestamp": (now - dt.timedelta(days=12)).isoformat(), "trigger": {
+        "kind": "offer", "branch": "a", "tip": _sha(repo)}}
+    big = {**old, "timestamp": (now - dt.timedelta(days=11)).isoformat(), "reason": "x" * 400}
+    small = {**old, "timestamp": (now - dt.timedelta(days=10)).isoformat()}
+    path = _write(repo, [old, big, small])
+    new_row = {**small, "timestamp": now.isoformat(), "reason": "y" * 200}
+    monkeypatch.setattr(train, "COMPARISON_MAX_BYTES", path.stat().st_size)
+    train._append_comparison(path, new_row)
+    kept = [json.loads(line)["timestamp"] for line in path.read_text().splitlines()]
+    # The older small row may not slip in behind the newer row that did not fit.
+    assert kept == [small["timestamp"], new_row["timestamp"]]

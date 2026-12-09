@@ -3811,13 +3811,12 @@ def _comparison_thresholds() -> tuple[int, float]:
     return minimum, hours
 
 
-def _comparison_board(root: Path, local: str, pin: tuple[str, str] | None, *,
-                      fetched: bool = False) -> tuple[str, list[dict]]:
+def _comparison_board(root: Path, local: str, pin: tuple[str, str] | None) -> tuple[str, list[dict]]:
     remotes = _git(root, "remote")
     if remotes.returncode:
         raise _review.GitReadError("cannot list Git remotes")
     has_origin = "origin" in remotes.stdout.splitlines()
-    if has_origin and not fetched:
+    if has_origin:
         if problem := _fetch_branches(root, origin_configured=True):
             raise _review.GitReadError(problem)
         if not _report.fetch_reports(root):
@@ -3950,6 +3949,9 @@ def _armed_origin(root: Path) -> str:
     rewrites = _git(root, "config", "--includes", "--get-regexp", r"^url\..*\.(insteadof|pushinsteadof)$")
     if rewrites.returncode != 1:
         raise ValueError("Git URL rewrites are configured or cannot be checked")
+    scoped = _git(root, "config", "--includes", "--get-regexp", r"^http\..+\.followredirects$")
+    if scoped.returncode != 1:
+        raise ValueError("URL-scoped HTTP redirect settings are configured or cannot be checked")
     helper = _git(root, "config", "--includes", "--get-regexp", r"^remote\.origin\.vcs$")
     if helper.returncode != 1:
         raise ValueError("a remote helper transport is configured for origin or cannot be checked")
@@ -4306,17 +4308,17 @@ def _armed_protected(path: str, config: str) -> bool:
             or any(folded.startswith(prefix.casefold()) for prefix in PROCESS_PATHS))
 
 
-def _armed_holds(history: _History, others: dict[str, str]) -> tuple[list[str], str | None]:
+def _armed_holds(history: _History, others: list[tuple[str, str]]) -> tuple[list[str], str | None]:
     """The protected or linked paths of the incoming history, and a shape reason.
 
-    `others` maps every other passenger head in the pinned listing to its SHA."""
+    `others` lists every other local or origin passenger head in the pinned listing."""
     import testing_config  # noqa: PLC0415
 
     paths = sorted({path for _commit, old, new, path in history.entries
                     if old in _LINK_MODES or new in _LINK_MODES or _armed_protected(path, testing_config.CONFIG)})
     if any(len(parents) != 1 for parents in history.parents.values()):
         return paths, "a passenger merge commit needs the manual train"
-    carried = sorted(name for name, sha in others.items() if sha in history.parents)
+    carried = sorted({name for name, sha in others if sha in history.parents})
     if carried:
         return paths, f"the passenger carries other branch heads ({', '.join(carried)}); use the manual train"
     if paths:
@@ -4330,7 +4332,10 @@ def _armed_refresh(root: Path, endpoint: str) -> None:
              "--no-write-fetch-head", "--no-auto-maintenance", endpoint, ORIGIN_REFSPEC)
     if r.returncode:
         raise _review.GitReadError(f"could not fetch the branches from {endpoint}")
-    if not _report.fetch_reports(root, remote=endpoint):
+    r = _git(root, *_ARMED_GIT, "fetch", "--quiet", "--prune", "--no-tags", "--no-recurse-submodules",
+             "--no-write-fetch-head", "--no-auto-maintenance", endpoint,
+             f"+{_report.REPORT_REFS}/*:{_report.REPORT_REFS}/*")
+    if r.returncode:
         raise _review.GitReadError(f"could not fetch the published reports from {endpoint}")
 
 
@@ -4365,15 +4370,18 @@ def _armed_offer(root: Path, common: Path, local: str, state: dict, pin: tuple[s
     _report.read_reports(root, strict=True)  # a malformed or unreadable report refuses the decision
     if _out(root, "rev-parse", "--verify", "-q", f"refs/heads/{branch}") != tip:
         raise ValueError("the local branch head is not the offered tip")
-    sha, board = _comparison_board(root, local, pin, fetched=True)
-    pinned = _snapshot(root, base_ref(root, local), local, require_listing=True)
-    if pinned.base_sha != sha or pinned.origin.get(branch) != tip:
-        raise ValueError("origin moved while the offer was judged")
+    base = base_ref(root, local)
+    pinned = _snapshot(root, base, local, require_listing=True)
+    sha = pinned.base_sha
+    if (not _comparison_sha(sha) or _out(root, "rev-parse", "--verify", f"{sha}^{{commit}}") != sha
+            or pinned.origin.get(branch) != tip):
+        raise ValueError("cannot verify the pinned base and the offered origin tip")
     history = _armed_history(root, sha, tip)
     if not history.parents:
         raise ValueError("the passenger has no incoming commits")
-    others = {name: head for name, head in {**pinned.origin, **pinned.seen}.items()
-              if name not in (branch, local) and not name.startswith("train/")}
+    # Local and origin heads both count: a child of origin's copy carries it while the local one lags.
+    others = [(name, head) for listing in (pinned.origin, pinned.seen) for name, head in listing.items()
+              if name not in (branch, local) and not name.startswith("train/")]
     paths, held = _armed_holds(history, others)
     row = {"timestamp": _dt.datetime.now(_dt.timezone.utc).isoformat(),
            "trigger": {"kind": "offer", "branch": branch, "tip": tip}, "base_sha": sha,
@@ -4381,7 +4389,7 @@ def _armed_offer(root: Path, common: Path, local: str, state: dict, pin: tuple[s
     if held:
         _append_comparison(path, {"kind": "held", **row, "reason": held, "paths": paths}, state)
         return {"state": "offered", "outcome": "held", "reason": held, "paths": paths}
-    candidate = next((c for c in board if c["branch"] == branch), None)
+    candidate = next((c for c in candidates(root, local, base, pinned=pinned) if c["branch"] == branch), None)
     if candidate is None or candidate["sha"] != tip or not candidate["eligible"]:
         why = "; ".join(candidate["reasons"]) if candidate else "not on the board"
         raise ValueError(f"the passenger is not eligible: {why}")
