@@ -3221,3 +3221,67 @@ def test_live_acceptance_branch_cannot_disable_ui_fallback(project):
     _commit(project, "feat: change undeclared UI", **{"app/ui/button.tsx": "revised"})
     found = ue.live_acceptance(project, LIVE_PLAN, "HEAD", base="origin/main")
     assert not found.counts and "stale" in " ".join(found.reasons), found
+
+
+# --- D8 groups reviewed plans by work, not by a shared issue number (downstream #3282) ---------
+
+REVIEW2_ISSUE = REVIEW3.replace("work=btn", "work=1").replace("tier=3", "tier=2")
+
+
+def _rule_on_main(project, *more_plans):
+    """The plan `rule` (Tier 2, `issue: #1`, a ui-check block, no pair of its own) merged on main,
+    with any of `more_plans` beside it."""
+    plans = {f".process-work/plans/2026-12-01-{s}.md": PLAN.format(tier=2, body=UI_BLOCK)
+             for s in ("rule", *more_plans)}
+    _commit(project, "docs: plans", **plans)
+    _git(project, "push", "-q", "origin", "feature:main")
+    _git(project, "fetch", "-q", "origin")
+
+
+def test_d8_issue_review_skips_merged_sibling_plan(project):
+    """AC-1: the push carries the plan `code` of issue #1 and `REVIEW work=1`; the merged plan
+    `rule` of the same issue is neither changed nor reviewed here — D8 judges `code` only."""
+    _rule_on_main(project)
+    _tier2(project, slug="code", msg=_usable_commit(),
+           **{".process-work/journal/2026-12-02.md": REVIEW2_ISSUE + "\n"})
+    r = _check(project)
+    assert r.returncode == 0 and "rule" not in r.stdout, r.stdout
+
+
+def test_d8_own_work_id_still_judges_merged_plan(project):
+    """AC-3: a REVIEW line naming the merged plan's own work id still judges it."""
+    _rule_on_main(project)
+    _tier2(project, slug="code", msg=_usable_commit(),
+           **{".process-work/journal/2026-12-02.md": REVIEW2_ISSUE.replace("work=1", "work=rule") + "\n"})
+    r = _check(project)
+    assert r.returncode == 1 and "2026-12-01-rule.md" in r.stdout, r.stdout
+
+
+def test_d8_issue_review_ambiguous_on_main_judges_all(project):
+    """Fail closed: `REVIEW work=1` while every plan of issue #1 is already on main and the push
+    changes none of them — the line cannot tell which one it means, so all are judged."""
+    _rule_on_main(project, "code")
+    files = _pair("code")
+    _commit(project, _usable_commit(), **{"app/ui/button.tsx": "new code\n", **files,
+                                          **_usable_report("code", files),
+                                          ".process-work/journal/2026-12-02.md": REVIEW2_ISSUE + "\n"})
+    r = _check(project)
+    assert r.returncode == 1 and "2026-12-01-rule.md" in r.stdout, r.stdout
+
+
+def test_d8_review_of_unknown_work_is_unresolved(project):
+    """A Tier 2+ REVIEW line that names no plan stays reported."""
+    _tier2(project, slug="code", msg=_usable_commit(),
+           **{".process-work/journal/2026-12-02.md": REVIEW2_ISSUE.replace("work=1", "work=nowhere") + "\n"})
+    r = _check(project)
+    assert r.returncode == 1 and "`nowhere`" in r.stdout and "no plan at the tip" in r.stdout, r.stdout
+
+
+def test_d8_issue_review_single_plan_on_main_still_judged(project):
+    """Backward compatibility: `REVIEW work=1` names the one plan of issue #1, already on main —
+    it is judged as before, though the push does not change it."""
+    _rule_on_main(project)
+    _commit(project, _usable_commit(), **{"app/ui/button.tsx": "new\n",
+                                          ".process-work/journal/2026-12-02.md": REVIEW2_ISSUE + "\n"})
+    r = _check(project)
+    assert r.returncode == 1 and "2026-12-01-rule.md" in r.stdout, r.stdout

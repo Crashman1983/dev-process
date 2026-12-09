@@ -1429,7 +1429,8 @@ class _Commits:
 def _reviewed_plans(root: Path, frm: str, to: str, check_review) -> tuple[list[tuple[str, str, int]], list[str]]:
     """([(plan, text, tier)], unresolved works) of the Tier 2+ REVIEW lines this leg adds to
     the journal: a plan already on main whose pass the leg records is judged by its reports.
-    A plan review (`work=<id>-plan`, no plan of that literal name) judges no screen."""
+    A plan review (`work=<id>-plan`, no plan of that literal name) judges no screen. An issue
+    number several plans declare names those of them this leg changes, else all of them."""
     shards = [(p, p) for m, _s, p in tree_entries(root, to, check_review.JOURNAL_DIR)
               if p.endswith(".md") and m in REGULAR_MODES]
     added = added_lines(root, frm, to, shards)
@@ -1448,11 +1449,18 @@ def _reviewed_plans(root: Path, frm: str, to: str, check_review) -> tuple[list[t
         raise GitFailed(f"the plans at {to}")
     found: dict[str, tuple[str, int]] = {}
     unresolved: list[str] = []
+    changed: set[str] | None = None
     for w, t in works.items():
         key = check_review.work_key(w)
         hits = [(rel, text) for rel, text in plans
                 if key in {check_review.work_key(i) for i in check_review._plan_work_ids(
                     check_review.plan_stem(rel), check_review._unfenced(text), include_dedated=True)}]
+        if len(hits) > 1 and isinstance(key, tuple):
+            # an issue number several plans declare (downstream #3282): the line means the plans this leg
+            # changes, not a sibling already merged; when it changes none, all of them (fail closed)
+            if changed is None:
+                changed = set(_changed(root, frm, to))
+            hits = [h for h in hits if h[0] in changed] or hits
         if not hits and not w.endswith("-plan"):
             unresolved.append(w)  # `<id>-plan` without a plan of that name is a plan review
         for rel, text in hits:
