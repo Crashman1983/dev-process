@@ -3187,6 +3187,59 @@ def _red_files(wt: Path, plan, ids: list[str]) -> set[str] | None:
     return files or None
 
 
+_FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def _commit_sha(root: Path, ref: str) -> str | None:
+    """`ref` as a full commit SHA, or None."""
+    r = _git(root, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}")
+    sha = r.stdout.strip() if r.returncode == 0 else ""
+    return sha if _FULL_SHA.fullmatch(sha) else None
+
+
+def _reaches(root: Path, base: str, tip: str, red_files, cfg) -> bool | None:
+    """#535 T2: does the passenger at `tip` reach a red test? Its own diff — from its one
+    fork off the train's `base` to `tip` — through the train's guarded selection
+    (`test_select._select_core`, as the armed selection asks it). False only when every red
+    file has exactly one owning stack whose selection is a list, no listed target of any
+    stack holds a red file, and no pin of a stack that runs full names one. None —
+    unknown — for no red files, no `train_select`, refs that are no commits, a criss-cross
+    or missing fork, a selection that is off or full, and any error: the caller then
+    blames as today."""
+    if not red_files or not cfg or "train_select" not in cfg:
+        return None
+    try:
+        import test_select  # noqa: PLC0415
+        import testing_config  # noqa: PLC0415
+        base_sha, tip_sha = _commit_sha(root, base), _commit_sha(root, tip)
+        if base_sha is None or tip_sha is None:
+            return None
+        r = _git(root, "merge-base", "--all", base_sha, tip_sha)
+        forks = r.stdout.split() if r.returncode == 0 else []
+        if len(forks) != 1 or not _FULL_SHA.fullmatch(forks[0]):
+            return None
+        selected, _why, _ = test_select._select_core(
+            root, tip_sha, forks[0], cfg, testing_config.train_select_settings(cfg),
+            say=lambda _m: None, config_tree=tip_sha, armed=True)
+        if selected is None:
+            return None
+        stacks = cfg["stacks"]
+        red = sorted(red_files)
+        owners = test_select._train_owner_map(stacks, set(red))
+        for path in red:
+            names = owners.get(path) or []
+            if len(names) != 1 or not isinstance(selected.get(names[0]), list):
+                return None
+        listed = [t for value in selected.values() if isinstance(value, list) for t in value]
+        pinned = [t for s in stacks if selected.get(s["name"]) == "full"
+                  for targets in (s.get("pins") or {}).values() for t in targets]
+        if any(test_select._dir_contains(t, path) for t in (*listed, *pinned) for path in red):
+            return True
+        return False
+    except Exception:  # noqa: BLE001 — an unknown reach blames as today
+        return None
+
+
 def _attribute_new(root: Path, base: str, wt: Path, aboard: list[str], shas: dict[str, str],
                    plan, ids: list[str]) -> tuple[str | None, str]:
     """#378 rule 1 (v2.120): the passenger that adds every red test, or None and why not.
