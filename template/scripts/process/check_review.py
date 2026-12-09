@@ -2912,6 +2912,8 @@ class History(NamedTuple):
     late: frozenset = frozenset()     # content at the tip that is no reviewed state
     fellow: tuple = ()                # (merge, paths): a train merge of another
     #                                   passenger that adds code of its own
+    resolved: frozenset = frozenset()  # conflict resolutions in non-code paths the
+    #                                    review keeps (#539, `_conflict_resolved`)
 
 
 def decide(h: History, head: str) -> tuple[str, str]:
@@ -2971,6 +2973,7 @@ def _reviewed_merge(root: Path, base: str, heads: list[str]) -> tuple[str, froze
     if key[1] is not None and key in _PURE:
         return _PURE[key]  # type: ignore[return-value]
     current, conflicted = base, set()
+    steps: list[tuple[str, str]] = []
     heads = list(dict.fromkeys(heads))
     # a head another reviewed head contains adds nothing — merging it first
     # would fix its conflicts with main in place before the later review
@@ -2987,6 +2990,8 @@ def _reviewed_merge(root: Path, base: str, heads: list[str]) -> tuple[str, froze
         if auto is None:
             return None
         conflicted |= auto[1]
+        if auto[1]:
+            steps.append((current, head))
         made = _git_bytes(root, "-c", "user.name=review-gate", "-c", "user.email=review-gate@localhost",
                           "commit-tree", "--no-gpg-sign", auto[0], "-p", current, "-p", head,
                           "-m", "review gate: reviewed state")
@@ -2999,14 +3004,27 @@ def _reviewed_merge(root: Path, base: str, heads: list[str]) -> tuple[str, froze
     result = (out.decode().strip(), frozenset(conflicted))
     if key[1] is not None:
         _PURE[key] = result
+        _PURE[("merged-steps", key[1])] = tuple(steps)
     return result
 
 
+def _reviewed_merge_steps(root: Path, base: str, heads: list[str]) -> tuple[tuple[str, str], ...] | None:
+    """The (ours, other) pair of every `_auto_merge` step that conflicted in the
+    last `_reviewed_merge(root, base, heads)`; None when it is not known (a
+    question by ref names is never kept)."""
+    where = _addressed(root, (base, *heads))
+    return _PURE.get(("merged-steps", where)) if where is not None else None  # type: ignore[return-value]
+
+
 def _unreviewed_at(root: Path, head: str, head_base: str, judged: str, integ: str | None,
-                   reviewed: tuple[tuple[str, str], ...]) -> set[str] | None:
+                   reviewed: tuple[tuple[str, str], ...], *,
+                   resolved: set[str] | None = None) -> set[str] | None:
     """The paths of `judged` whose content is no reviewed state (see
-    `_history`), bookkeeping aside; None when git cannot tell."""
+    `_history`), bookkeeping aside; None when git cannot tell. With
+    `resolved`, a conflict resolution in a non-code path moves from the answer
+    into that set (#539, `_conflict_resolved`)."""
     met: list[str] = []
+    whole_state: tuple | None = None  # (base, whole heads, state) where this head counts whole
     if integ:
         bases_out = _git_bytes(root, "merge-base", "--all", judged, integ)
         if bases_out is None:
@@ -3068,6 +3086,9 @@ def _unreviewed_at(root: Path, head: str, head_base: str, judged: str, integ: st
         merged = _reviewed_merge(root, base, whole)
         if merged is None:
             return None
+        if head in whole:
+            # git's own conflicts only: the synthetic `own` paths below are none
+            whole_state = (base, tuple(whole), merged)
         if head not in whole:
             # without this head the state is main's for the paths it
             # changed: those must not pass as main's version (a revert)
@@ -3120,7 +3141,118 @@ def _unreviewed_at(root: Path, head: str, head_base: str, judged: str, integ: st
     for p in sorted(p for p in left if record_kind(p) == "spec-plan"):
         if _records_since_review(root, p, judged, states):
             left.discard(p)
+    if resolved is not None and left and integ and len(met) == 1 and whole_state is not None:
+        moved = _conflict_resolved(root, judged, integ, whole_state, left, at_tip)
+        left -= moved
+        resolved |= moved
     return left
+
+
+CONFLICT_MARKER = re.compile(rb"^(?:<{7,}|>{7,})(?: |$)")
+DOCS_DIR = "docs/"
+
+
+def _conflict_resolved(root: Path, judged: str, integ: str, whole_state: tuple,
+                       left: set[str], at_tip: dict[str, str]) -> set[str]:
+    """The paths of `left` whose conflict resolution keeps the review (#539):
+    git reported an in-place content conflict there when it merged the reviewed
+    heads with main, and the path is no code for this check. Prose and media
+    under `docs/` count as declared inert unless either side's configuration
+    sets `docs_conflict_review: true`; other paths need `areas.inert` as the
+    integration branch has it. Never `docs/process/` (ADRs included), a record,
+    a Spec Kit plan or spec. Every doubt, and any error, keeps the path."""
+    try:
+        return _conflict_resolved_unguarded(root, judged, integ, whole_state, left, at_tip)
+    except Exception:  # noqa: BLE001 — the rule only grants; it never decides on an error
+        return set()
+
+
+def _conflict_resolved_unguarded(root: Path, judged: str, integ: str, whole_state: tuple,
+                                 left: set[str], at_tip: dict[str, str]) -> set[str]:
+    import quiet  # noqa: PLC0415 — quiet imports this module at its top
+    import testing_config  # noqa: PLC0415
+
+    base, whole, state = whole_state
+    candidates = set()
+    for p in left & state[1]:
+        parts = p.split("/")
+        if p.startswith(quiet.PROTECTED_PATHS) or record_kind(p) is not None:
+            continue
+        if len(parts) == 3 and parts[0] == SPECS_DIR and parts[2] in (SPEC_PLAN, "spec.md"):
+            continue
+        candidates.add(p)
+    if not candidates:
+        return set()
+    ref = _commit_id(root, integ)  # one ref for both configurations and `classify`
+    if not ref:
+        return set()
+    configs = [testing_config.config_at_strict(root, ref), testing_config.config_at_strict(root, judged)]
+    if any(cfg is None for cfg in configs):
+        return set()
+    if any(cfg.get("docs_conflict_review") is True for cfg in configs):
+        candidates = {p for p in candidates if not p.startswith(DOCS_DIR)}
+        implied: tuple[str, ...] = ()
+    else:
+        implied = ("docs/**",)
+    if not candidates:
+        return set()
+    classes = quiet.classify(root, candidates, tip=judged, config_tree=judged, ref=ref,
+                             implied_inert=implied, strict_config=True)
+    candidates = {p for p in candidates if classes.get(p) == quiet.INERT_CLASS}
+    if not candidates:
+        return set()
+    # an in-place content conflict: a regular file everywhere git merged it, no rename or copy
+    steps = _reviewed_merge_steps(root, base, list(whole))
+    if not steps:
+        return set()
+    trees = [base, state[0], *whole]
+    for ours, other in steps:
+        bases = _git_pure(root, (ours, other), "merge-base", "--all", ours, other)
+        found = bases.decode(errors="replace").split() if bases is not None else []
+        if len(found) != 1:
+            return set()
+        trees += [ours, other, found[0]]
+        for side in (ours, other):
+            moved = _copied_or_renamed(root, found[0], side)
+            if moved is None:
+                return set()
+            candidates -= moved
+    for tree in dict.fromkeys(trees):
+        entries = _entries(root, tree, candidates)
+        if entries is None:
+            return set()
+        candidates = {p for p in candidates if entries.get(p, "").startswith("100644 ")}
+    kept = set()
+    for p in candidates:
+        mode, _sp, oid = at_tip.get(p, "").partition(" ")
+        if mode != "100644" or not GIT_SHA.fullmatch(oid):
+            continue
+        raw = _git_pure(root, (oid,), "cat-file", "blob", oid)
+        if raw is None or any(CONFLICT_MARKER.match(line) for line in raw.splitlines()):
+            continue
+        kept.add(p)
+    return kept
+
+
+def _copied_or_renamed(root: Path, old: str, new: str) -> set[str] | None:
+    """Every source and destination of a rename or copy git finds from `old` to `new`."""
+    out = _git_pure(root, (old, new), "diff-tree", "-r", "-z", "-M", "-C", "--name-status", old, new)
+    if out is None:
+        return None
+    fields = out.decode(errors="surrogateescape").split("\0")
+    named: set[str] = set()
+    i = 0
+    while i < len(fields):
+        status = fields[i]
+        if not status:
+            i += 1
+            continue
+        if status[0] in "RC":
+            named.update(fields[i + 1:i + 3])
+            i += 3
+        else:
+            i += 2
+    return named
 
 
 def _records_since_review(root: Path, rel: str, judged: str,
@@ -3264,8 +3396,9 @@ def _history(root: Path, head: str, tip: str = "HEAD",
                     elif added:
                         fellow.append((merge, frozenset(added)))
     left: set[str] = set()
+    resolved: set[str] = set()
     for one in judged:
-        found = _unreviewed_at(root, head_id, head_base, one, integ, reviewed)
+        found = _unreviewed_at(root, head_id, head_base, one, integ, reviewed, resolved=resolved)
         if found is None:
             return error
         left |= found
@@ -3278,7 +3411,8 @@ def _history(root: Path, head: str, tip: str = "HEAD",
                 left -= set(update['identical'])
     except (GitReadError, ValueError, OSError, subprocess.TimeoutExpired):
         pass  # unverifiable provenance never grants coverage
-    return History(late=frozenset(left), fellow=tuple(fellow))
+    # a path one carrier resolved and another left unreviewed is unreviewed
+    return History(late=frozenset(left), fellow=tuple(fellow), resolved=frozenset(resolved - left))
 
 
 def _unreviewed_paths(root: Path, head: str, tip: str = "HEAD",
