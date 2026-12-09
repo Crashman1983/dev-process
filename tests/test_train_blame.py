@@ -273,3 +273,340 @@ def test_reach_of_a_criss_cross_tip_is_unknown(tmp_path):
     _g(root, "checkout", "-q", "main")
     assert len(_g(root, "merge-base", "--all", "x", "y").split()) == 2
     assert train._reaches(root, "x", "y", {RED}, cfg) is None
+
+
+# --- T3: solo evidence and the unattributed outcome (real trees, real red ids) ----------------
+
+PAY_TEST = "tests_app/pay/test_pay.py"
+PAY_ID = f"{PAY_TEST}::test_pay"
+UNIT = {"stage": "unit", "narrow": True}
+
+
+def _red_when(pattern: str, n: int = 1) -> str:
+    """A red test in `tests_app/pay`, red when `n` or more files named `pattern` exist in the
+    tree. It names no changed file, so no mention widens the selection to it."""
+    return ("from pathlib import Path\nROOT = Path(__file__).resolve().parents[2]\n\n\ndef test_pay():\n"
+            f"    found = [p for p in ROOT.rglob({pattern!r}) if '.git' not in p.parts]\n"
+            f"    assert len(found) < {n}, 'interaction red'\n")
+
+
+def _blame_world(render, tmp_path, monkeypatch, passengers, *, red_test, select=True):
+    """`main`: stack `app` (parts pay, ship; `app/{part}/**` maps to `tests_app/{part}`), the
+    red test `PAY_TEST`. `passengers`: [(name, files)] off main. Returns (out, train, cfg)."""
+    import json
+    from test_train import _UNIT_STAGE, _branch, _load_train, _repo
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    (out / ".gitignore").open("a").write("\n.pytest_cache/\n__pycache__/\n")
+    script = tmp_path / "stage.py"
+    script.write_text(_UNIT_STAGE)
+    (tmp_path / "heal-state").mkdir(exist_ok=True)
+    suite = f"{sys.executable} {script} tests_app"
+    files = {"app/pay/pricing.py": "PRICE = 1\n", "app/ship/ship.py": "SHIP = 1\n", PAY_TEST: red_test,
+             "tests_app/ship/test_ship.py": "def test_ship():\n    pass\n", "scope.sh": "echo app\n"}
+    for rel, text in files.items():
+        (out / rel).parent.mkdir(parents=True, exist_ok=True)
+        (out / rel).write_text(text)
+    config = {"red_ids": [UNIT], "merge_suite": suite, "merge_scope": ["sh", "scope.sh"],
+              "stacks": {"app": {"paths": ["app/", "tests_app/"], "cwd": ".", "runner": ["sh", "-c", "true", "{paths}"],
+                                 "tests": ["tests_app/**/test_*.py"], "unmapped": "skip",
+                                 "map": [{"from": "app/{part}/**", "to": ["tests_app/{part}"]}]}}}
+    if select:
+        config["train_select"] = {"full_paths": [], "select_stacks": ["app"], "full_stages": ["unit"]}
+    (out / "docs/process/testing.local.json").write_text(json.dumps(config))
+    _repo(out)
+    for name, changed in passengers:
+        _branch(out, name, changed, start="main", tier=1, reviewed=False)
+    for k in ("PYTEST_ADDOPTS", "PYTEST_XDIST_WORKER", "PYTHONPATH", "PYTEST_PLUGINS"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("HEAL_STATE", str(tmp_path / "heal-state"))
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    train = _load_train(out)
+    monkeypatch.setattr(train, "_run_gates", lambda *a, **k: True)
+    import testing_config
+    return out, train, testing_config.load(out), suite
+
+
+def _go(out, train, monkeypatch, order, cfg, suite):
+    """One train over `order` (boarding order). Returns (rc, row, notes, log)."""
+    import json
+    notes: list = []
+    monkeypatch.setattr(train, "_write", lambda root, state, note, worker: notes.append((state, worker, note)))
+    real_plan = train.plan
+
+    def plan(root, **kw):
+        p = real_plan(root, **kw)
+        for c in p["candidates"]:
+            c["hours_waiting"] = len(order) - order.index(c["branch"]) if c["branch"] in order else 0
+        return p
+    monkeypatch.setattr(train, "plan", plan)
+    rc = train.run(out, suite=suite, deploy=None, push=False, min_candidates=1, max_wait_hours=0,
+                   force=True, keep_branches=False, dry_run=False, red_ids=[dict(UNIT)], cfg=cfg)
+    rows = (out / ".git/process-train/phases.jsonl").read_text().splitlines()
+    logs = sorted((out / ".git/process-train").glob("2*.log"))
+    return rc, json.loads(rows[-1]), notes, logs[-1].read_text() if logs else ""
+
+
+def _runs(row, i=0) -> dict:
+    return {k: v["n"] for k, v in row["rounds"][i]["runs"].items()}
+
+
+A, B = "app/ship/alphaflag.txt", "app/ship/betaflag.txt"
+BOTH = _red_when("*flag.txt", 2)
+BETA = _red_when("beta*")
+
+
+def test_non_reaching_offender_green_alone_is_not_blamed(render, tmp_path, monkeypatch):
+    """AC-5 and AC-12: alpha and beta change `app/ship`, the map sends that to
+    `tests_app/ship`; the pay test is red only with both. Bisection names beta; its diff
+    reaches no red test, it runs green alone: unattributed, no `blocked`, and the rest runs
+    green before it merges — the red combined tree is never merged."""
+    out, train, cfg, suite = _blame_world(render, tmp_path, monkeypatch,
+                                          [("alpha", {A: "a\n"}), ("beta", {B: "b\n"})], red_test=BOTH)
+    beta = train._out(out, "rev-parse", "beta")
+    rc, row, notes, log = _go(out, train, monkeypatch, ["alpha", "beta"], cfg, suite)
+    assert rc == 0, log
+    first = row["rounds"][0]
+    assert first["offender"] == {"rule": "unattributed", "candidate": "beta"}, (row["rounds"], log)
+    assert first["red_path"] == "dropped:beta"
+    assert row["unattributed"] == [{"branch": "beta", "sha": beta}], row
+    assert notes == [], notes  # no `blocked`: beta rides the next train
+    assert _runs(row) == {"first": 1, "retry_unit": 1, "base": 1, "probe": 2}, row["rounds"]  # [alpha], [beta]
+    assert row["rounds"][1]["red_path"] == "green" and row["branches"] == ["alpha"], row
+    assert "beta reaches no red test (tests_app/pay/test_pay.py) — one run of it alone decides" in log, log
+    assert "left unattributed" in log
+    assert (out / A).exists() and not (out / B).exists()  # alpha merged, beta did not
+    assert train._out(out, "rev-parse", "--verify", "--quiet", "refs/heads/beta") == beta  # its branch stays
+    # the failure text of the red combined run is in the log (T1)
+    assert "| E       AssertionError: interaction red" in log, log
+
+
+def test_non_reaching_offender_red_alone_is_blamed(render, tmp_path, monkeypatch):
+    """AC-6: beta alone is red (the pay test reads `app/ship/b.txt`): rule `solo`."""
+    out, train, cfg, suite = _blame_world(render, tmp_path, monkeypatch,
+                                          [("alpha", {A: "a\n"}), ("beta", {B: "b\n"})], red_test=BETA)
+    rc, row, notes, log = _go(out, train, monkeypatch, ["alpha", "beta"], cfg, suite)
+    assert row["rounds"][0]["offender"] == {"rule": "solo", "candidate": "beta"}, (row["rounds"], log)
+    assert _runs(row)["probe"] == 2 and "unattributed" not in row
+    assert [(s, w) for s, w, _n in notes] == [("blocked", "beta")]
+    assert notes[0][2].startswith(train._tower.TRAIN_DROP_NOTE) and notes[0][2].endswith("red with it aboard")
+    assert row["branches"] == ["alpha"]
+
+
+def test_reaching_offender_blamed_without_extra_run(render, tmp_path, monkeypatch):
+    """AC-7: beta changes `app/pay`, which the map sends to the red test: bisect as today,
+    one probe."""
+    out, train, cfg, suite = _blame_world(render, tmp_path, monkeypatch,
+                                          [("alpha", {A: "a\n"}), ("beta", {"app/pay/betaflag.txt": "b\n"})],
+                                          red_test=BOTH)
+    rc, row, notes, log = _go(out, train, monkeypatch, ["alpha", "beta"], cfg, suite)
+    assert row["rounds"][0]["offender"] == {"rule": "bisect", "candidate": "beta"}, (row["rounds"], log)
+    assert _runs(row) == {"first": 1, "retry_unit": 1, "base": 1, "probe": 1}, row["rounds"]
+    assert [(s, w) for s, w, _n in notes] == [("blocked", "beta")]
+    assert "reaches no red test" not in log
+
+
+def test_unknown_reach_blames_as_today(render, tmp_path, monkeypatch):
+    """AC-8 (train part): no `train_select` — unknown, bisect as today, one probe."""
+    out, train, cfg, suite = _blame_world(render, tmp_path, monkeypatch,
+                                          [("alpha", {A: "a\n"}), ("beta", {B: "b\n"})],
+                                          red_test=BOTH, select=False)
+    rc, row, notes, log = _go(out, train, monkeypatch, ["alpha", "beta"], cfg, suite)
+    assert row["rounds"][0]["offender"] == {"rule": "bisect", "candidate": "beta"}, (row["rounds"], log)
+    assert _runs(row)["probe"] == 1 and [(s, w) for s, w, _n in notes] == [("blocked", "beta")]
+
+
+def test_unknown_reach_when_rule1_does_not_hold(render, tmp_path, monkeypatch):
+    """AC-8: no red ids (the stage is not opted in): rule 1's preconditions do not hold —
+    no red files, bisect as today."""
+    out, train, cfg, suite = _blame_world(render, tmp_path, monkeypatch,
+                                          [("alpha", {A: "a\n"}), ("beta", {B: "b\n"})], red_test=BOTH)
+    import json
+    notes: list = []
+    monkeypatch.setattr(train, "_write", lambda root, state, note, worker: notes.append((state, worker)))
+    monkeypatch.setattr(train, "plan", (lambda real: lambda root, **kw: {
+        **(p := real(root, **kw)), "candidates": [{**c, "hours_waiting": {"alpha": 2, "beta": 1}[c["branch"]]}
+                                                  for c in p["candidates"]]})(train.plan))
+    train.run(out, suite=suite, deploy=None, push=False, min_candidates=1, max_wait_hours=0,
+              force=True, keep_branches=False, dry_run=False, red_ids=[], cfg=cfg)
+    row = json.loads((out / ".git/process-train/phases.jsonl").read_text().splitlines()[-1])
+    assert row["rounds"][0]["offender"] == {"rule": "bisect", "candidate": "beta"}, row["rounds"]
+    assert notes == [("blocked", "beta")]
+
+
+def test_first_prefix_red_is_solo_evidence(render, tmp_path, monkeypatch):
+    """AC-10: boarding order beta, alpha — the first prefix [beta] is red alone: rule
+    `solo`, no extra run; a single passenger aboard likewise."""
+    out, train, cfg, suite = _blame_world(render, tmp_path, monkeypatch,
+                                          [("alpha", {A: "a\n"}), ("beta", {B: "b\n"})], red_test=BETA)
+    rc, row, notes, log = _go(out, train, monkeypatch, ["beta", "alpha"], cfg, suite)
+    assert row["rounds"][0]["offender"] == {"rule": "solo", "candidate": "beta"}, (row["rounds"], log)
+    assert _runs(row)["probe"] == 1 and [(s, w) for s, w, _n in notes] == [("blocked", "beta")]
+
+
+def test_a_single_non_reaching_passenger_is_solo_evidence(render, tmp_path, monkeypatch):
+    """AC-10: one passenger aboard — the combined tree is its solo run."""
+    out, train, cfg, suite = _blame_world(render, tmp_path, monkeypatch, [("beta", {B: "b\n"})],
+                                          red_test=BETA)
+    rc, row, notes, log = _go(out, train, monkeypatch, ["beta"], cfg, suite)
+    assert row["rounds"][0]["offender"] == {"rule": "solo", "candidate": "beta"}, (row["rounds"], log)
+    assert "probe" not in _runs(row) and [(s, w) for s, w, _n in notes] == [("blocked", "beta")]
+
+
+def _rows_file(out: Path) -> Path:
+    path = out / ".git/process-train/phases.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def test_second_unattributed_drop_of_same_tip_is_blamed(render, tmp_path, monkeypatch):
+    """AC-9: an earlier train left beta's tip unattributed — blamed as today, no solo run."""
+    import json
+    out, train, cfg, suite = _blame_world(render, tmp_path, monkeypatch,
+                                          [("alpha", {A: "a\n"}), ("beta", {B: "b\n"})], red_test=BOTH)
+    beta = train._out(out, "rev-parse", "beta")
+    _rows_file(out).write_text(json.dumps({"stamp": "earlier", "unattributed": [{"branch": "beta", "sha": beta}]})
+                               + "\n")
+    rc, row, notes, log = _go(out, train, monkeypatch, ["alpha", "beta"], cfg, suite)
+    assert row["rounds"][0]["offender"] == {"rule": "bisect", "candidate": "beta"}, (row["rounds"], log)
+    assert _runs(row)["probe"] == 1, row["rounds"]
+    assert "the train of earlier left this tip unattributed already" in log, log
+    assert [(s, w) for s, w, _n in notes] == [("blocked", "beta")]
+    assert notes[0][2].startswith(train._tower.TRAIN_DROP_NOTE)
+
+
+def test_the_cap_reads_the_train_rows_fail_closed(tmp_path):
+    """AC-9: a truncated or corrupt row, no UTF-8, a symlink, a non-regular file, a file
+    over 8 MiB and a malformed `unattributed` each refuse the drop; a missing file and
+    unrelated rows allow it."""
+    import json
+    import os
+    train = _proc_train()
+    root = tmp_path / "r"
+    _g(tmp_path, "init", "-q", str(root))
+    rows = root / ".git/process-train/phases.jsonl"
+    tip = "a" * 40
+    assert train._unattributed_before(root, tip) is None  # the first train
+    ok = json.dumps({"stamp": "s", "unattributed": [{"branch": "x", "sha": "b" * 40}]}) + "\n"
+    rows.write_text(ok + json.dumps({"stamp": "t", "result": "green"}) + "\n\n")
+    assert train._unattributed_before(root, tip) is None
+    bad = {
+        "truncated": ok + '{"stamp": "u", "unattr',
+        "not an object": ok + "[1, 2]\n",
+        "list": json.dumps({"unattributed": {"sha": tip}}) + "\n",
+        "element": json.dumps({"unattributed": ["x"]}) + "\n",
+        "sha": json.dumps({"unattributed": [{"branch": "x", "sha": 1}]}) + "\n",
+        "no sha": json.dumps({"unattributed": [{"branch": "x"}]}) + "\n",
+        "same tip": ok + json.dumps({"stamp": "s2", "unattributed": [{"branch": "y", "sha": tip}]}) + "\n",
+    }
+    for name, text in bad.items():
+        rows.write_text(text)
+        assert train._unattributed_before(root, tip) is not None, name
+    rows.write_bytes(b'{"stamp": "\xff"}\n')
+    assert "UTF-8" in train._unattributed_before(root, tip)
+    with rows.open("wb") as fh:
+        fh.truncate(train.UNATTRIBUTED_ROWS_MAX + 1)
+    assert "MiB" in train._unattributed_before(root, tip)
+    rows.unlink()
+    target = tmp_path / "elsewhere.jsonl"
+    target.write_text(ok)
+    os.symlink(target, rows)
+    assert train._unattributed_before(root, tip) is not None  # a symlink
+    rows.unlink()
+    os.mkfifo(rows)
+    assert "no regular file" in train._unattributed_before(root, tip)  # never blocks on a FIFO
+    rows.unlink()
+    rows.mkdir()
+    assert train._unattributed_before(root, tip) is not None
+
+
+def test_a_corrupt_row_file_blames_without_a_solo_run(render, tmp_path, monkeypatch):
+    """AC-9 (train part): a truncated row — blamed as today, no extra run, one `blocked`."""
+    out, train, cfg, suite = _blame_world(render, tmp_path, monkeypatch,
+                                          [("alpha", {A: "a\n"}), ("beta", {B: "b\n"})], red_test=BOTH)
+    _rows_file(out).write_text('{"stamp": "x", "unattr\n')  # a cut line; this train appends after it
+    rc, row, notes, log = _go(out, train, monkeypatch, ["alpha", "beta"], cfg, suite)
+    assert row["rounds"][0]["offender"] == {"rule": "bisect", "candidate": "beta"}, (row["rounds"], log)
+    assert _runs(row)["probe"] == 1 and "no JSON (truncated or corrupt)" in log
+    assert [(s, w) for s, w, _n in notes] == [("blocked", "beta")] and notes[0][2].startswith(train._tower.TRAIN_DROP_NOTE)
+
+
+def _solo_builds(train, monkeypatch, on_solo):
+    """`on_solo(real, args, kw)` builds the solo run of beta (the subset ["beta"])."""
+    real = train.build_train
+
+    def build(root, base, subset, *a, **kw):
+        if list(subset) == ["beta"]:
+            return on_solo(real, (root, base, subset, *a), kw)
+        return real(root, base, subset, *a, **kw)
+    monkeypatch.setattr(train, "build_train", build)
+
+
+def test_solo_run_under_load_stops_without_blame(render, tmp_path, monkeypatch):
+    """AC-11: the solo run stops for the load (`LoadRed`) — nobody blamed, nothing merged."""
+    out, train, cfg, suite = _blame_world(render, tmp_path, monkeypatch,
+                                          [("alpha", {A: "a\n"}), ("beta", {B: "b\n"})], red_test=BOTH)
+    main = train._out(out, "rev-parse", "main")
+
+    def loaded(real, args, kw):
+        raise train.LoadRed("red under load, and red again at 9.0/CPU")
+    _solo_builds(train, monkeypatch, loaded)
+    rc, row, notes, log = _go(out, train, monkeypatch, ["alpha", "beta"], cfg, suite)
+    assert rc != 0 and notes == [], (notes, log)
+    assert row["branches"] == [] and "unattributed" not in row, row
+    assert row["rounds"][0].get("offender") is None, row["rounds"]
+    assert train._out(out, "rev-parse", "main") == main
+
+
+def test_solo_probe_not_alone_or_quiet_blames(render, tmp_path, monkeypatch):
+    """AC-14: a solo build that does not merge alone blames as today (rule `bisect`), one
+    `blocked`, and the solo conflict is no conflict with the batch."""
+    out, train, cfg, suite = _blame_world(render, tmp_path, monkeypatch,
+                                          [("alpha", {A: "a\n"}), ("beta", {B: "b\n"})], red_test=BOTH)
+
+    def conflicts(real, args, kw):
+        root, base, _subset, *rest = args
+        wt, br, _merged, _dropped = real(root, base, [], *rest, **kw)
+        return wt, br, [], ["beta"]
+    _solo_builds(train, monkeypatch, conflicts)
+    rc, row, notes, log = _go(out, train, monkeypatch, ["alpha", "beta"], cfg, suite)
+    assert row["rounds"][0]["offender"] == {"rule": "bisect", "candidate": "beta"}, (row["rounds"], log)
+    assert "it did not merge alone" in log, log
+    assert [(s, w) for s, w, _n in notes] == [("blocked", "beta")], notes
+    assert "merge conflict" not in notes[0][2]
+
+
+def test_solo_probe_undefined_blames(render, tmp_path, monkeypatch):
+    """AC-14: the solo run's suite is undefined — blamed as today."""
+    out, train, cfg, suite = _blame_world(render, tmp_path, monkeypatch,
+                                          [("alpha", {A: "a\n"}), ("beta", {B: "b\n"})], red_test=BOTH)
+    current: list = []
+
+    def remember(real, args, kw):
+        current.append("solo")
+        return real(*args, **kw)
+    _solo_builds(train, monkeypatch, remember)
+    real_sh = train._sh
+
+    def sh(cwd, cmd, log, *a, **kw):
+        if current and cmd == suite:
+            current.clear()
+            cmd = "./scripts/not-on-this-tree.sh"
+        return real_sh(cwd, cmd, log, *a, **kw)
+    monkeypatch.setattr(train, "_sh", sh)
+    rc, row, notes, log = _go(out, train, monkeypatch, ["alpha", "beta"], cfg, suite)
+    assert row["rounds"][0]["offender"] == {"rule": "bisect", "candidate": "beta"}, (row["rounds"], log)
+    assert "beta alone: undefined" in log, log
+    assert [(s, w) for s, w, _n in notes] == [("blocked", "beta")]
+
+
+def test_solo_probe_green_without_a_suite_run_blames(render, tmp_path, monkeypatch):
+    """AC-14: beta's diff is bookkeeping only — its solo run is quiet, green without a suite
+    run: no evidence, blamed as today. (Reach is forced False: a quiet diff is unknown.)"""
+    q = ".process-work/notes/betaflag.txt"
+    out, train, cfg, suite = _blame_world(render, tmp_path, monkeypatch,
+                                          [("alpha", {A: "a\n"}), ("beta", {q: "b\n"})], red_test=BOTH)
+    monkeypatch.setattr(train, "_reaches", lambda *a, **k: False)
+    rc, row, notes, log = _go(out, train, monkeypatch, ["alpha", "beta"], cfg, suite)
+    assert row["rounds"][0]["offender"] == {"rule": "bisect", "candidate": "beta"}, (row["rounds"], log)
+    assert "beta alone: green (quiet, no suite run)" in log, log
+    assert [(s, w) for s, w, _n in notes] == [("blocked", "beta")]

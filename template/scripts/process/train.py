@@ -3240,6 +3240,61 @@ def _reaches(root: Path, base: str, tip: str, red_files, cfg) -> bool | None:
         return None
 
 
+UNATTRIBUTED_ROWS_MAX = 8 << 20
+
+
+def _unattributed_before(root: Path, tip: str) -> str | None:
+    """#535 T3, the cap: why the passenger at `tip` cannot leave unattributed — an earlier
+    train left this tip unattributed already, or the train rows cannot be trusted (a
+    symlink, no regular file, over UNATTRIBUTED_ROWS_MAX bytes, unreadable, no UTF-8, a
+    row that is no object, a malformed `unattributed`). None: it may (no rows yet, the
+    first train, included)."""
+    try:
+        path = _train_dir(root) / PHASES_FILE
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"the train rows cannot be opened ({exc.strerror or exc})"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return "the train rows are no regular file"
+        if st.st_size > UNATTRIBUTED_ROWS_MAX:
+            return f"the train rows are over {UNATTRIBUTED_ROWS_MAX >> 20} MiB"
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            raw = fh.read(UNATTRIBUTED_ROWS_MAX + 1)
+    except OSError as exc:
+        return f"the train rows cannot be read ({exc.strerror or exc})"
+    finally:
+        os.close(fd)
+    if len(raw) > UNATTRIBUTED_ROWS_MAX:
+        return f"the train rows are over {UNATTRIBUTED_ROWS_MAX >> 20} MiB"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return "the train rows are no UTF-8"
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            return f"train row {n} is no JSON (truncated or corrupt)"
+        if not isinstance(row, dict):
+            return f"train row {n} is no object"
+        if "unattributed" not in row:
+            continue
+        left = row["unattributed"]
+        if not isinstance(left, list) or not all(isinstance(e, dict) and isinstance(e.get("sha"), str)
+                                                 for e in left):
+            return f"train row {n} has a malformed `unattributed`"
+        if any(e["sha"] == tip for e in left):
+            stamp = row.get("stamp") if isinstance(row.get("stamp"), str) else f"row {n}"
+            return f"the train of {_clean_output(stamp)[:40]} left this tip unattributed already"
+    return None
+
+
 def _attribute_new(root: Path, base: str, wt: Path, aboard: list[str], shas: dict[str, str],
                    plan, ids: list[str]) -> tuple[str | None, str]:
     """#378 rule 1 (v2.120): the passenger that adds every red test, or None and why not.
@@ -3378,7 +3433,8 @@ def _record_phases(root: Path, stamp: str, phases: dict[str, float], result: str
     red path's runs per kind and round (`docs/process/train.md`), `[]` when none ran.
     `preboard_checks`: what the preboard check decided (`pre_board`) — only when it was
     configured, so a row without it reads as before. `held`: who left before the push
-    on a hold set during the run (#335), `[]` when nobody did."""
+    on a hold set during the run (#335), `[]` when nobody did. `unattributed`: who left a
+    round unblamed (#535: `{branch, sha}`) — only when somebody did."""
     spent = {k: round(phases.get(k, 0.0), 1) for k in PHASES}
     with contextlib.suppress(OSError):  # the log line is best effort: the row below matters more
         log(f"phases ({result}): " + ", ".join(f"{k} {v:.0f} s" for k, v in spent.items() if v))
@@ -3393,6 +3449,9 @@ def _record_phases(root: Path, stamp: str, phases: dict[str, float], result: str
         row.update(shadow=True, departure_id=departure_id)
     if "preboard_checks" in outcome:
         row["preboard_checks"] = outcome["preboard_checks"]
+    if outcome.get("unattributed"):
+        # #535 T3: who left unblamed — the next train's cap reads it (`_unattributed_before`)
+        row["unattributed"] = [dict(e) for e in outcome["unattributed"]]
     for flag in ("selected", "quiet"):
         if outcome.get(flag):
             row[flag] = True
@@ -6846,6 +6905,11 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
     retried = told = False
     # who left before the push: a hold set during the run (#335) — on the row as `held`
     held: list[str] = outcome.setdefault("held", []) if outcome is not None else []
+    # #535 T3: who left a round unblamed — red with it aboard, but its own diff reaches no red
+    # test and it ran green alone; on the row as `unattributed` ({branch, sha}), no `blocked`
+    unattributed: list[dict] = outcome.setdefault("unattributed", []) if outcome is not None else []
+    # the files of this round's red tests, read at rule 1 (#535 T2); None: unknown
+    red_files: set[str] | None = None
     seen = p.get("reports_seen")  # the report identities at boarding; None: no check
     origin_sources = p.get("origin_reports_seen")
     origin_passengers = {c["branch"] for c in p["candidates"] if (c.get("by") or "").startswith(ORIGIN_PASS)}
@@ -6901,7 +6965,10 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
 
     def _new_test_offender(state: str, ran: str | None, again: bool, heal, rerun: list
                            ) -> tuple[str, list[str]] | None:
-        """Rule 1's preconditions (plan Z, Decisions #378), then `_attribute_new`."""
+        """Rule 1's preconditions (plan Z, Decisions #378), then `_attribute_new`. Where they
+        hold, the red tests' files on the red tree go to `red_files` first (#535 T2) —
+        before `check_base` or a probe rebuilds `last_wt`."""
+        nonlocal red_files
         if state != "red" or ran != "unit" or not again or heal is None or last_wt is None:
             return None
         if heal_v is not None and heal_v.load:
@@ -6915,11 +6982,47 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         ids = flakes.red_again(heal, rerun)
         if not ids:
             return None
+        try:
+            red_files = _red_files(last_wt, heal, ids)
+        except Exception:  # noqa: BLE001 — unknown red files blame as today
+            red_files = None
         owner, why = _attribute_new(root, base, last_wt, aboard, shas, heal, ids)
         if owner is None:
             log(f"rule 1: no new-test offender — {why}")
             return None
         return owner, ids
+
+    def solo_verdict(offender: str, *, solo_ran: bool) -> str | None:
+        """#535 T3, for a bisected offender whose own diff reaches no red test: its rule —
+        "solo" (it ran red alone), "bisect" (as before: no evidence either way) — or None:
+        it ran green alone with the suite run, and leaves this departure unattributed.
+        A load or environment stop of the solo run passes through: nobody is blamed."""
+        files = ", ".join(sorted(red_files or ()))
+        if solo_ran:
+            log(f"{offender} reaches no red test ({files}), but it already ran red alone — blamed")
+            return "solo"
+        tip = shas.get(offender)
+        if not (isinstance(tip, str) and _FULL_SHA.fullmatch(tip)):
+            log(f"{offender} reaches no red test ({files}); no commit SHA to name it by — blamed as before")
+            return "bisect"
+        if (why := _unattributed_before(root, tip)) is not None:
+            log(f"{offender} reaches no red test ({files}), but {why} — blamed as before, no solo run")
+            return "bisect"
+        log(f"{offender} reaches no red test ({files}) — one run of it alone decides")
+        saved = list(conflicted)
+        try:
+            sstate, smerged, _br = judged_load([offender], kind="probe", memo=False)
+            how = green_how
+        finally:
+            conflicted[:] = saved  # a solo build that conflicts is no conflict with the batch
+        if sstate == "red" and smerged == [offender]:
+            log(f"{offender} alone: red — blamed")
+            return "solo"
+        if sstate == "green" and how is None and smerged == [offender]:
+            return None
+        log(f"{offender} alone: {sstate}" + (f" ({how}, no suite run)" if sstate == "green" and how else "")
+            + ("" if smerged == [offender] else " — it did not merge alone") + " — blamed as before")
+        return "bisect"
 
     def _known_base() -> str:
         """The base verdict this round reads: a Selection round's own, else the train's."""
@@ -6985,6 +7088,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             # what the retry below ran and proved is this round's only (refute r3-3): a round
             # whose retry is skipped (the abort rule counted it red) reads nothing stale
             ran, again, heal, rerun = None, False, None, []
+            red_files = None
             round_sel = search_sel = round_base = None
             round_base_memo = False
             selected_verdict = quiet_verdict = False
@@ -7336,8 +7440,26 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                 if guard_state != "green":
                     raise EnvironmentRed("the base's suite was remembered green; run now it reads "
                                          f"{guard_state} — nobody is blamed (the host or the suite's command changed)")
+            # #535 T3: an offender whose own diff provably reaches no red test is blamed only
+            # on a red of its own: a first red prefix or a single passenger already is that
+            # run; else one solo run decides — green, it leaves this departure unattributed
+            rule = "bisect"
+            if _reaches(root, base, shas.get(offender, offender), red_files, cfg) is False:
+                rule = solo_verdict(offender, solo_ran=lo == 1 or len(aboard) == 1)
+            if rule is None:
+                unattributed.append({"branch": offender, "sha": shas[offender]})
+                rounds[-1]["offender"] = {"rule": "unattributed", "candidate": offender}
+                retried = False
+                searching = ""
+                log(f"red with {offender} aboard, but its own diff reaches no red test and it ran green alone "
+                    "— left unattributed (no `blocked`: it rides the next train); rebuilding without it")
+                print(f"train: red with {offender} aboard, but it does not reach the red test and runs green "
+                      "alone — not blamed; it rides the next train. Rebuilding without it")
+                aboard = [b for b in aboard if b != offender]
+                _end_round(measure, f"dropped:{offender}")
+                continue
             blamed.append(offender)
-            rounds[-1]["offender"] = {"rule": "bisect", "candidate": offender}
+            rounds[-1]["offender"] = {"rule": rule, "candidate": offender}
             # the rest is a new combination: it earns its own flake re-run (the
             # base does not change — its verdict is kept)
             retried = False
