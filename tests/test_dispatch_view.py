@@ -91,6 +91,73 @@ def test_view_and_chain_hold_damaged_input(local, monkeypatch, damage):
     assert d._chain(root) == (0 if damaged_record else 1)
 
 
+@pytest.mark.parametrize("command", ["watch-prompts", "autopilot", "stop"])
+def test_legacy_record_stays_operable(local, monkeypatch, command):
+    d, root, _ = local
+    now = int(time.time())
+    rec = {"branch": "w", "phase": "execute", "issue": 42, "started": now,
+           "tier": "2-light", "tmux_window": "@9"}
+    d._write_record(root, "w", rec)
+    path = d._record_path(root, "w")
+    monkeypatch.setattr(d, "_pane_state", lambda _window: "live")
+    monkeypatch.setattr(d, "_screen", lambda _window: [
+        "Do you trust the contents of this project?", "> Yes, I trust this folder",
+        "No, exit", "↑/↓ Navigate · Enter select",
+    ])
+    if command == "stop":
+        killed = []
+        monkeypatch.setattr(d, "_tmux", lambda *args: killed.append(args))
+        assert d.stop(root, "w", force=True, keep_report=True) == 0
+        assert killed == [("kill-window", "-t", "@9")]
+        assert not path.exists()
+        return
+
+    if command == "autopilot":
+        monkeypatch.setattr(d, "_run_chain_unlocked", lambda *_a, **_kw: 7)
+        assert d.autopilot(root) == 7
+    else:
+        assert [row["target"] for row in d.watch_prompts(root)] == ["trust"]
+    assert json.loads(path.read_bytes())["pending_prompt"]["target"] == "trust"
+
+
+@pytest.mark.parametrize("changed_at", ["plan-gates", "same-session", "stop", "common-dir-at-stop"])
+def test_chain_reloads_records_strictly(local, monkeypatch, changed_at):
+    d, root, _ = local
+    _session(d, root)
+    path, rec = d._load_record(root, "w")
+    rec.update(worktree=str(root), tmux_window="@9")
+    original = json.dumps(rec)
+    path.write_text(original)
+    damaged = json.dumps({**rec, "tier": "2-light"})
+
+    def gate(_worktree):
+        if changed_at in ("plan-gates", "same-session"):
+            path.write_text(damaged)
+        return "FAILED gates: form" if changed_at == "plan-gates" else None
+
+    if changed_at in ("stop", "common-dir-at-stop"):
+        stop = d.stop
+        out = d._out
+
+        def stop_after_change(*args, **kwargs):
+            if changed_at == "stop":
+                path.write_text(damaged)
+                return stop(*args, **kwargs)
+            with monkeypatch.context() as patch:
+                patch.setattr(d, "_out", lambda repo, *git_args: ""
+                              if git_args == ("rev-parse", "--git-common-dir") else out(repo, *git_args))
+                return stop(*args, **kwargs)
+
+        monkeypatch.setattr(d, "stop", stop_after_change)
+    monkeypatch.setattr(d, "_pane_state", lambda _window: "live")
+    monkeypatch.setattr(d, "fork_problem", lambda *_a: None)
+    monkeypatch.setattr(d, "plan_gates", gate)
+    monkeypatch.setattr(d, "_tmux", lambda *_a: pytest.fail("stopped a damaged record"))
+    monkeypatch.setattr(d, "queue_add", lambda *_a, **_kw: pytest.fail("queued a damaged record"))
+    assert d._chain(root) == 0
+    assert path.read_text() == (original if changed_at == "common-dir-at-stop" else damaged)
+
+
 def test_writer_report_with_unicode_separator_preserves_transitions(local, monkeypatch):
     d, root, _ = local
     monkeypatch.setattr(d._report, "MAX_REPORT_LINES", 2)

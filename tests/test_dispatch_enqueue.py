@@ -36,6 +36,17 @@ def test_default_start_and_dry_run_unchanged(local, monkeypatch):
     assert not (d.common_dir(root) / d.DISPATCH_DIR).exists()
 
 
+def test_legacy_drain_explains_a_silent_refusal(local, monkeypatch, capsys):
+    d, root = local
+    d.queue_add(root, issue=42, phase="plan", tier=None, branch=None)
+    queued = d.queue_load(root)
+    monkeypatch.setattr(d, "start", lambda *_a, **_kw: 3)
+
+    assert d.drain(root) == 0
+    assert capsys.readouterr().err == "dispatch: queued #42 plan waits — refused (no reason printed)\n"
+    assert d.queue_load(root) == queued
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_enqueue_returns_busy_without_acknowledgement(local, capsys, legacy):
     d, root = local
@@ -346,6 +357,17 @@ def test_legacy_start_holds_its_damaged_record_slot(local, monkeypatch, capsys):
     assert _chain_drain(d, root) == 0
     assert "dispatch record unknown" in capsys.readouterr().err
     assert d.queue_load(root)[0]["branch"] == "42-work"
+
+
+def test_foreground_start_checks_liveness_of_legacy_records(local, monkeypatch, capsys):
+    d, root = local
+    now = int(time.time())
+    d._write_record(root, "42-work", {"branch": "42-work", "issue": 42, "phase": "plan",
+                                     "tier": "2-light", "started": now, "tmux_window": "@9"})
+    monkeypatch.setattr(d, "_pane_state", lambda _window: "live")
+
+    assert _start_cli(d, root, "--branch", "42-work", "--tier", "1") == 3
+    assert "already has a live session" in capsys.readouterr().err
 
 
 def test_preexisting_collision_is_held_before_legacy_launch(local, monkeypatch):

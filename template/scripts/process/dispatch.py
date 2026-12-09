@@ -3217,8 +3217,13 @@ def _valid_record(rec: object) -> bool:
     return True
 
 
+def _record_owns_slot(path: Path, rec: object) -> bool:
+    branch = rec.get("branch") if isinstance(rec, dict) else None
+    return isinstance(branch, str) and bool(branch) and _record_filename(branch) == path.name
+
+
 def _validate_record_slot(path: Path, rec: object) -> None:
-    if not _valid_record(rec) or _record_filename(rec["branch"]) != path.name:
+    if not _record_owns_slot(path, rec) or not _valid_record(rec):
         raise ValueError("invalid dispatch record or branch slot")
 
 
@@ -3274,13 +3279,22 @@ def record_anchor_defect(rec: dict) -> str:
     return ""
 
 
-# The chain opts in at its existing records(root) call. Pre-push and other
-# callers rely on seeing legacy records even if the controller cannot use them.
-_STRICT_RECORD_SCAN = ContextVar("strict_dispatch_record_scan", default=False)
+# The chain opts in through the existing record readers. Other callers
+# rely on seeing legacy records even if the controller cannot use them.
+_STRICT_RECORD_READ = ContextVar("strict_dispatch_record_read", default=False)
+
+
+@contextlib.contextmanager
+def _strict_record_reads():
+    token = _STRICT_RECORD_READ.set(True)
+    try:
+        yield
+    finally:
+        _STRICT_RECORD_READ.reset(token)
 
 
 def records(root: Path) -> list[dict]:
-    out = _record_files(root, strict=True) if _STRICT_RECORD_SCAN.get() else _record_files(root)
+    out = _record_files(root, strict=True) if _STRICT_RECORD_READ.get() else _record_files(root)
     for rec in out:
         defect = record_anchor_defect(rec)
         if defect:
@@ -3842,11 +3856,13 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             print(f"dispatch: not starting — #{issue} or {branch} already has a dispatch record", file=sys.stderr)
             return 3
     elif not dry_run and _record_filename(branch) != QUEUE_FILE:
+        # Protect the slot from overwrite without applying the controller's
+        # field validation to a legacy session.
         path = common_dir(root) / DISPATCH_DIR / _record_filename(branch)
         try:
             rec = _read_optional_json(path)
-            if rec is not _ABSENT_JSON:
-                _validate_record_slot(path, rec)
+            if rec is not _ABSENT_JSON and not _record_owns_slot(path, rec):
+                raise ValueError("invalid dispatch record or branch slot")
         except (OSError, ValueError) as exc:
             print(f"dispatch: not starting — {branch} dispatch record unknown: {exc}", file=sys.stderr)
             return 3
@@ -4392,11 +4408,19 @@ def list_sessions(root: Path) -> int:
 
 
 def _load_record(root: Path, branch: str) -> tuple[Path, dict] | None:
-    p = _record_path(root, branch)
-    if not p.is_file():
-        return None
-    rec = json.loads(p.read_text(encoding="utf-8"))
-    _validate_record_slot(p, rec)
+    if _STRICT_RECORD_READ.get():
+        p = common_dir(root, strict=True) / DISPATCH_DIR / _record_filename(branch)
+        rec = _read_optional_json(p)
+        if rec is _ABSENT_JSON:
+            return None
+        _validate_record_slot(p, rec)
+    else:
+        p = _record_path(root, branch)
+        if not p.is_file():
+            return None
+        rec = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(rec, dict):
+            return None
     rec["state"] = ("remote" if rec.get("remote") else
                     _pane_state(rec["tmux_window"]) if rec.get("tmux_window") else
                     "live" if _same_process(rec) else "gone")
@@ -4776,7 +4800,13 @@ def _phase_over_by_report(root: Path, rec: dict) -> bool:
 
 
 def stop(root: Path, branch: str, *, force: bool, keep_report: bool = False) -> int:
-    found = _load_record(root, branch)
+    try:
+        found = _load_record(root, branch)
+    except (OSError, ValueError) as exc:
+        if not _STRICT_RECORD_READ.get():
+            raise
+        print(f"dispatch: {branch} — record unknown: {exc}; chain waits", file=sys.stderr)
+        return 3
     if found is None:
         print(f"dispatch: {branch} was not started by this tool — stop only what you started", file=sys.stderr)
         return 2
@@ -5444,8 +5474,8 @@ def _drain(root: Path, queued_starts: bool) -> int:
                 rc = 1
             sys.stderr.write(said.getvalue())
             if rc != 0:
-                print(f"dispatch: queued #{e['issue']} {e['phase']} waits — {_refusal_of(said.getvalue())}",
-                      file=sys.stderr)
+                reason = _refusal_of(said.getvalue()) or "refused (no reason printed)"
+                print(f"dispatch: queued #{e['issue']} {e['phase']} waits — {reason}", file=sys.stderr)
             if rc == 0:
                 entries.remove(e)
                 started += 1
@@ -6584,7 +6614,8 @@ def judge_plan_gates(ctx: ChainContext, run_gate) -> GateResult:
           f"no execute queued: the plan session fixes its plan (`dispatch.py say {branch} …`) "
           "or the steward decides", file=sys.stderr)
     try:
-        current = _load_record(root, branch)
+        with _strict_record_reads():
+            current = _load_record(root, branch)
     except (OSError, ValueError):
         current = None
     if red.startswith("FAILED gates:"):
@@ -6707,7 +6738,9 @@ def _chain_stop(state: ChainProgress) -> ChainProgress | None:
     if state.advance.effect is not None:
         globals()[state.advance.effect](ctx)
         return None
-    return state if stop(ctx.root, ctx.record["branch"], force=False, keep_report=True) == 0 else None
+    with _strict_record_reads():
+        rc = stop(ctx.root, ctx.record["branch"], force=False, keep_report=True)
+    return state if rc == 0 else None
 
 
 def _chain_queue(state: ChainProgress) -> ChainProgress:
@@ -6751,11 +6784,8 @@ def _chain(root: Path, *, dry_run: bool = False) -> int:
     except _report.ReportReadError as exc:
         print(f"dispatch: report snapshot unknown — {exc}", file=sys.stderr)
         return 1
-    token = _STRICT_RECORD_SCAN.set(True)
-    try:
+    with _strict_record_reads():
         snapshot = records(root)
-    finally:
-        _STRICT_RECORD_SCAN.reset(token)
     if error := getattr(snapshot, "scan_error", None):
         print(f"dispatch: record scan failed — {error}", file=sys.stderr)
         return 1
@@ -6774,7 +6804,8 @@ def _chain(root: Path, *, dry_run: bool = False) -> int:
 
 def _same_chain_session(root: Path, rec: dict, *, for_offer: bool, for_remote_review: bool = False) -> bool:
     try:
-        loaded = _load_record(root, rec["branch"])
+        with _strict_record_reads():
+            loaded = _load_record(root, rec["branch"])
     except (OSError, ValueError):
         return False
     if loaded is None:
