@@ -40,9 +40,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import socket
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -56,17 +58,19 @@ STATES = ("planned", "pushed", "review-pass", "blocked", "failed", "done", "idle
 REPORTS_DIR = "process-tower"
 REPORTS_FILE = "reports.jsonl"
 REPORT_REFS = "refs/process/reports"
+REPORT_REFSPEC = f"+{REPORT_REFS}/*:{REPORT_REFS}/*"
 
 
-def _git(root: Path, *args: str) -> str:
+def _git(root: Path, *args: str, errors: str = "strict") -> str:
     try:
-        r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=10)
+        r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, errors=errors,
+                           timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
-def reports_path(root: Path) -> Path | None:
+def reports_path(root: Path, *, create: bool = True) -> Path | None:
     common = _git(root, "rev-parse", "--git-common-dir")
     if not common:
         return None
@@ -74,7 +78,8 @@ def reports_path(root: Path) -> Path | None:
     if not p.is_absolute():
         p = root / p
     d = p / REPORTS_DIR
-    d.mkdir(parents=True, exist_ok=True)
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
     return d / REPORTS_FILE
 
 
@@ -178,6 +183,10 @@ MAX_REPORT_LINES = 500
 MAX_REPORT_BYTES = 512 * 1024
 
 
+def _report_lines(text: str) -> list[str]:
+    return text.removesuffix("\n").split("\n") if text else []
+
+
 def _trim_reports(path: Path) -> None:
     """Keep `reports.jsonl` bounded in lines and bytes so sync blobs never grow unboundedly."""
     try:
@@ -187,7 +196,8 @@ def _trim_reports(path: Path) -> None:
     if size == 0:
         return
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        with path.open(encoding="utf-8", errors="replace", newline="") as stream:
+            lines = [line.removesuffix("\r") for line in _report_lines(stream.read())]
     except OSError:
         return
     if len(lines) <= MAX_REPORT_LINES and size <= MAX_REPORT_BYTES:
@@ -209,44 +219,104 @@ def _append_report(p: Path, record: dict) -> None:
     _trim_reports(p)
 
 
-def _parse(text: str, host: str | None) -> list[dict]:
-    """The records of one file or published ref. A record its readers cannot key or
-    order — no non-empty `worker` string, an `epoch` that is no number (a bool is
-    none) — is skipped like an unparsable line: another host's ref is data. A record
-    without `epoch` stays: its readers order it first (`get("epoch", 0)`) and read
-    `ts`, as older ledgers carry it."""
+class ReportReadError(ValueError):
+    """A report snapshot cannot be used for a decision."""
+
+
+def _parse(text: str, host: str | None, *, strict: bool = False) -> list[dict]:
+    """Parse physical JSONL records, keeping legacy rows without an epoch."""
     out: list[dict] = []
-    for line in text.splitlines():
+    for index, line in enumerate(_report_lines(text), 1):
         try:
             rec = json.loads(line)
-        except ValueError:
+            if not isinstance(rec, dict):
+                raise ValueError("expected an object")
+            worker, epoch = rec.get("worker"), rec.get("epoch", 0)
+            if not isinstance(worker, str) or not worker:
+                raise ValueError("invalid worker")
+            if (not isinstance(epoch, (int, float)) or isinstance(epoch, bool)
+                    or (isinstance(epoch, float) and not math.isfinite(epoch))):
+                raise ValueError("invalid epoch")
+            if rec.get("state") not in STATES:
+                raise ValueError("invalid state")
+        except ValueError as exc:
+            if strict:
+                raise ReportReadError(f"line {index}: {exc}") from exc
             continue
-        if not isinstance(rec, dict):
-            continue
-        worker, epoch = rec.get("worker"), rec.get("epoch", 0)
-        if not (isinstance(worker, str) and worker
-                and isinstance(epoch, (int, float)) and not isinstance(epoch, bool)):
-            continue
-        if rec.get("state") in STATES:
-            rec.setdefault("host", host or "?")
-            out.append(rec)
+        rec.setdefault("host", host or "?")
+        out.append(rec)
     return out
 
 
-def read_reports(root: Path, *, remote: bool = False) -> list[dict]:
-    """This host's file, plus — with `remote` — every other host's published
-    ref (fetch them first: `fetch_reports`). Own host: the file wins."""
+def _checked_git(root: Path, *args: str) -> str:
+    try:
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")}
+        r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, timeout=10,
+                           env={**env, "GIT_TERMINAL_PROMPT": "0"})
+        if r.returncode or r.stderr:
+            raise ReportReadError(f"git {args[0]}: {r.stderr.decode('utf-8', 'replace').strip() or r.returncode}")
+        return r.stdout.decode("utf-8")
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
+        raise ReportReadError(f"git {args[0]}: {exc}") from exc
+
+
+def strict_report_sources(root: Path, *, remote: bool = False) -> dict[str, list[dict]]:
+    """Read ordered rows per source, with the local file taking precedence for this host."""
+    common = _checked_git(root, "rev-parse", "--git-common-dir").removesuffix("\n")
+    if not common or "\0" in common:
+        raise ReportReadError("cannot resolve the Git common directory for reports")
+    p = root / common / REPORTS_DIR / REPORTS_FILE
+    local_host = host_name()
+    sources: dict[str, list[dict]] = {str(p): []}
+    try:
+        if not stat.S_ISREG(p.stat().st_mode):
+            raise ReportReadError("expected a regular file")
+        with p.open(encoding="utf-8", newline="") as stream:
+            sources[str(p)] = _parse(stream.read(), local_host, strict=True)
+    except FileNotFoundError as exc:
+        if p.is_symlink() or (p.parent.is_symlink() and not p.parent.exists()):
+            raise ReportReadError(f"{p}: {exc}") from exc
+    except (OSError, ValueError) as exc:
+        raise ReportReadError(f"{p}: {exc}") from exc
+    if not remote:
+        return sources
+
+    refs = _checked_git(root, "for-each-ref", "--format=%(refname) %(objectname)", REPORT_REFS + "/")
+    for line in _report_lines(refs):
+        ref, sep, oid = line.partition(" ")
+        host = ref.removeprefix(REPORT_REFS + "/")
+        if (not sep or host == ref or not host or "/" in host or ref in sources
+                or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", oid)):
+            raise ReportReadError("invalid published report ref listing")
+        if host == local_host:
+            continue
+        try:
+            sources[ref] = _parse(_checked_git(root, "cat-file", "blob", oid), host, strict=True)
+        except ReportReadError as exc:
+            raise ReportReadError(f"{ref}: {exc}") from exc
+    return sources
+
+
+def read_reports(root: Path, *, remote: bool = False, strict: bool = False) -> list[dict]:
+    """Read local and optionally published reports, in their usual precedence order."""
+    if strict:
+        return [r for source in strict_report_sources(root, remote=remote).values() for r in source]
     p = reports_path(root)
     out: list[dict] = []
     if p is not None and p.is_file():
-        out += _parse(p.read_text(encoding="utf-8", errors="replace"), host_name())
+        with p.open(encoding="utf-8", errors="replace", newline="") as stream:
+            out = _parse(stream.read(), host_name())
     if remote:
-        refs = _git(root, "for-each-ref", "--format=%(refname)", REPORT_REFS + "/")
+        try:
+            refs = _git(root, "for-each-ref", "--format=%(refname)", REPORT_REFS + "/")
+        except UnicodeDecodeError:
+            return out
         for ref in refs.splitlines():
             host = ref.rsplit("/", 1)[-1]
             if host == host_name():
                 continue
-            out += _parse(_git(root, "cat-file", "-p", ref), host)
+            out += _parse(_git(root, "cat-file", "-p", ref, errors="replace"), host)
     return out
 
 
@@ -266,7 +336,7 @@ def fetch_reports(root: Path, remote: str = "origin", timeout: float = 60) -> bo
     with 15 before it counts the work in progress). `--prune` removes stale host refs deleted
     on the remote."""
     return _run(["git", "-C", str(root), "fetch", "--quiet", "--prune", remote,
-                 f"+{REPORT_REFS}/*:{REPORT_REFS}/*"], timeout)
+                 REPORT_REFSPEC], timeout)
 
 
 def sync_reports(root: Path, remote: str = "origin", timeout: float = 60) -> bool:

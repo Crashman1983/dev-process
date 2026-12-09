@@ -10,6 +10,7 @@ import pytest
 
 from _helpers import load_script
 from test_train import _branch, _git, _main_commit, _origin_moves, _train, _with_origin
+from test_train_boarding_strict import published_origin as published_origin
 
 
 @pytest.fixture
@@ -350,12 +351,12 @@ def test_record_failures_preserve_existing_bytes(repo, monkeypatch, capsys, prob
     train = _module(repo)
     with monkeypatch.context() as patch:
         if problem == "unreadable":
-            read = Path.open
+            read = train.os.open
             def reject_read(file, *args, **kwargs):
                 if file == path:
                     raise PermissionError("record is unreadable")
                 return read(file, *args, **kwargs)
-            patch.setattr(Path, "open", reject_read)
+            patch.setattr(train.os, "open", reject_read)
         elif problem == "replace":
             def reject_replace(src, dest):
                 assert Path(dest) == path and Path(src).parent == path.parent
@@ -397,3 +398,13 @@ def test_comparison_has_no_execution_or_gate_side_effects(repo, tmp_path, monkey
     assert _git(remote, "show-ref").stdout == origin_refs
     assert _git(repo, "worktree", "list", "--porcelain").stdout == worktrees
     assert all(row["would_depart"] for row in _rows(repo))
+
+
+def test_published_origin_pointer_records_the_exact_comparison_tip(published_origin):
+    """O AC-4: comparison keeps the pinned SHA and the origin pointer's reason."""
+    root, _, _, branch, publish = published_origin
+    _, _, tip = publish()
+    _depart(root)
+    row, = _rows(root)[0]["candidates"]
+    assert row["branch"] == branch and row["sha"] == tip
+    assert row["eligible"] and f"origin pass at {tip[:12]}" in row["reasons"]

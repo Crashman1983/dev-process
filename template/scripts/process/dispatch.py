@@ -118,10 +118,13 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
 import time
+import uuid
+from contextvars import ContextVar
 from pathlib import Path
 from collections import Counter
 from typing import NamedTuple
@@ -131,10 +134,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling imports
 import report as _report  # noqa: E402
 import check_review as _review  # noqa: E402
 import umbrella as _umbrella  # noqa: E402
+import blocked as _blocked  # noqa: E402
 
 import process_git  # noqa: E402
 from process_git import git_environment  # noqa: E402
-from gate_invoke import RUNNER_REL, gate_runner_argv, not_runnable_reason  # noqa: E402
+from gate_invoke import (  # noqa: E402
+    DISPATCH_ABORT, DISPATCH_GIT_RED, DISPATCH_RED, RUNNER_REL, checked_gate_runner_argv,
+    gate_runner_argv, not_runnable_reason,
+)
 
 POLICY = "docs/process/model-policy.json"
 # the project's own choices over the template's policy, mapping by mapping — so a
@@ -175,8 +182,15 @@ def _out(root: Path, *args: str) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
-def common_dir(root: Path) -> Path:
-    c = Path(_out(root, "rev-parse", "--git-common-dir") or ".git")
+def common_dir(root: Path, *, strict: bool = False) -> Path:
+    if strict:
+        result = _git(root, "rev-parse", "--git-common-dir")
+        common = result.stdout.strip()
+        if result.returncode != 0 or not common:
+            raise OSError("cannot resolve the Git common directory")
+    else:
+        common = _out(root, "rev-parse", "--git-common-dir")
+    c = Path(common or ".git")
     return c if c.is_absolute() else root / c
 
 
@@ -230,9 +244,10 @@ def load_policy(root: Path, harness: str | None = None) -> dict:
     _check_review_routing(data.get("review_routing"), name)
     if harness == "antigravity" or "allow_extra" in data:
         check_allow_extra(data.get("allow_extra"), name)
-    for key in ("stale_minutes", "prompt_minutes", "grant_grace_minutes"):
+    for key in ("stale_minutes", "prompt_minutes", "grant_grace_minutes", "hold_alarm_minutes"):
         quiet = data.get(key)
-        if quiet is not None and (isinstance(quiet, bool) or not isinstance(quiet, int) or quiet <= 0):
+        if (quiet is not None or key == "hold_alarm_minutes" and key in data) and (
+                isinstance(quiet, bool) or not isinstance(quiet, int) or quiet <= 0):
             raise SystemExit(f"dispatch: {name} `{key}` must be a positive integer, got {quiet!r}")
     for key in ("phases", "tiers", "default"):
         if not isinstance(data.get(key) or {}, dict):
@@ -397,17 +412,17 @@ _REMOTE_HEAD_CACHE: dict[tuple[str, str], str | None] | None = None
 
 
 @contextlib.contextmanager
-def _remote_heads_scope(root: Path, branches: list[str] | tuple[str, ...] = ()):
+def _remote_heads_scope(root: Path, branches: list[str] | tuple[str, ...] = (), *, fresh: bool = False):
     """Memoize `_remote_head_or_none()` strictly within one `start()` or `chain()`
     invocation (never a global cache across calls — v2.105 P4.5). When `branches`
     is non-empty, prefetches all of them in a single `git ls-remote` round-trip."""
     global _REMOTE_HEAD_CACHE
     outer = _REMOTE_HEAD_CACHE
-    cache: dict[tuple[str, str], str | None] = {} if outer is None else outer
+    cache: dict[tuple[str, str], str | None] = {} if outer is None or fresh else outer
     _REMOTE_HEAD_CACHE = cache
     try:
         uniq = sorted({b for b in branches if b})
-        if uniq and outer is None:
+        if uniq and (outer is None or fresh):
             rkey = str(root.resolve())
             refs = [f"refs/heads/{b}" for b in uniq]
             r = _git(root, "ls-remote", "origin", *refs)
@@ -1033,6 +1048,10 @@ def prompt_minutes(root: Path) -> int | None:
     """The policy's `prompt_minutes`: how long a tmux worker may sit at a
     permission prompt before the tower says so (#377); read as `stale_minutes`."""
     return _policy_minutes(root, "prompt_minutes", "permission-prompt")
+
+
+def hold_alarm_minutes(root: Path) -> int | None:
+    return _policy_minutes(root, "hold_alarm_minutes", "held alarm")
 
 
 def _policy_minutes(root: Path, key: str, what: str) -> int | None:
@@ -2216,8 +2235,24 @@ def _records_dir(root: Path) -> Path:
     return d
 
 
+def _record_filename(branch: str) -> str:
+    return branch.replace("/", "__") + ".json"
+
+
 def _record_path(root: Path, branch: str) -> Path:
-    return _records_dir(root) / (branch.replace("/", "__") + ".json")
+    return _records_dir(root) / _record_filename(branch)
+
+
+_ABSENT_JSON = object()
+
+
+def _read_optional_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if path.is_symlink() or (path.parent.is_symlink() and not path.parent.exists()):
+            raise
+        return _ABSENT_JSON
 
 
 def _write_record(root: Path, branch: str, rec: dict) -> None:
@@ -2314,15 +2349,13 @@ def _note_phase(phases: Path, issue: int, branch: str, rec: dict) -> None:
     windows at them), its worktree joins the list,
     `remote` stays once set, and the open windows of the branch's other issues
     close at this start. One lock per file, taken one after the other, never
-    nested. `start` refused an unreadable history before the worker started;
-    one that became unreadable since is rewritten here — from the worker's
-    start on, this never raises."""
+    nested. A damaged history is left in place for the steward."""
     started = rec.get("started") or int(time.time())
     try:
         phases.mkdir(exist_ok=True)
         with _FileLock(phases / f"{issue}.lock"):
             path = phases / f"{issue}.json"
-            history = _load_json_dict(path)
+            history = _blocked.read_history(path, allow_missing=True)
             entry = _branch_entry(history, branch)
             if rec.get("worktree") and str(rec["worktree"]) not in entry["worktrees"]:
                 entry["worktrees"].append(str(rec["worktree"]))
@@ -3157,20 +3190,90 @@ def session_pid(rec: dict) -> int:
         return 0
 
 
-def _record_files(root: Path) -> list[dict]:
-    """The dispatch records as written — no liveness asked, nothing created;
-    an unreadable entry (bad JSON, a directory named *.json) is skipped."""
-    d = common_dir(root) / DISPATCH_DIR
-    out = []
-    for p in sorted(d.glob("*.json")) if d.is_dir() else []:
-        if p.name == ISSUES_FILE:
+class _RecordSnapshot(list):
+    def __init__(self):
+        super().__init__()
+        self.invalid: dict[str, str] = {}
+        self.scan_error: str | None = None
+
+
+def _valid_record(rec: object) -> bool:
+    if not isinstance(rec, dict) or not isinstance(rec.get("branch"), str) or not rec["branch"]:
+        return False
+    for name in ("branch", "phase", "worktree", "tmux_window", "pid_start", "evidence", "invocation",
+                 "harness", "harness_source", "cls"):
+        value = rec.get(name)
+        if value is not None and (not isinstance(value, str) or "\0" in value):
+            return False
+    for name in ("remote", "quick", "plan_review"):
+        if rec.get(name) is not None and not isinstance(rec[name], (bool, int, str)):
+            return False
+    lens = rec.get("lens")
+    if lens is not None:
+        if not isinstance(lens, dict):
+            return False
+        blobs = lens.get("plan_blobs")
+        if blobs is not None and not (isinstance(blobs, dict) and all(
+                isinstance(blob, str) for blob in blobs.values())):
+            return False
+        if any(lens.get(key) is not None and not isinstance(lens[key], str)
+               for key in ("work", "tip", "harness")):
+            return False
+    for name in ("started", "pid", "tier"):
+        value = rec.get(name)
+        if value is not None:
+            try:
+                int(value)
+            except (ValueError, TypeError, OverflowError):
+                return False
+    return True
+
+
+def _record_owns_slot(path: Path, rec: object) -> bool:
+    branch = rec.get("branch") if isinstance(rec, dict) else None
+    return isinstance(branch, str) and bool(branch) and _record_filename(branch) == path.name
+
+
+def _validate_record_slot(path: Path, rec: object) -> None:
+    if not _record_owns_slot(path, rec) or not _valid_record(rec):
+        raise ValueError("invalid dispatch record or branch slot")
+
+
+def _record_files(root: Path, *, strict: bool = False) -> _RecordSnapshot:
+    """Read local dispatch records without creating metadata or probing liveness."""
+    out = _RecordSnapshot()
+    try:
+        directory = common_dir(root, strict=strict) / DISPATCH_DIR
+        try:
+            paths = sorted(directory.iterdir())
+        except FileNotFoundError:
+            if directory.is_symlink():
+                raise
+            return out
+    except OSError as exc:
+        out.scan_error = str(exc)
+        return out
+    for path in paths:
+        if not fnmatch.fnmatch(path.name, "*.json") or path.name == ISSUES_FILE:
             continue
         try:
-            rec = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            if strict and path.name == QUEUE_FILE:
+                kind, rec = _legacy_queue_slot(path)
+                if kind != "record":
+                    continue
+            else:
+                rec = _read_optional_json(path)
+                if rec is _ABSENT_JSON:
+                    continue
+            if strict:
+                _validate_record_slot(path, rec)
+            elif not isinstance(rec, dict) or not isinstance(rec.get("branch"), str) or not rec["branch"]:
+                continue
+        except (OSError, ValueError) as exc:
+            if strict:
+                out.invalid[path.name] = str(exc)
             continue
-        if isinstance(rec, dict) and isinstance(rec.get("branch"), str) and rec["branch"]:
-            out.append(rec)
+        out.append(rec)
     return out
 
 
@@ -3188,9 +3291,23 @@ def record_anchor_defect(rec: dict) -> str:
     return ""
 
 
+# The chain opts in through the existing record readers. Other callers
+# rely on seeing legacy records even if the controller cannot use them.
+_STRICT_RECORD_READ = ContextVar("strict_dispatch_record_read", default=False)
+
+
+@contextlib.contextmanager
+def _strict_record_reads():
+    token = _STRICT_RECORD_READ.set(True)
+    try:
+        yield
+    finally:
+        _STRICT_RECORD_READ.reset(token)
+
+
 def records(root: Path) -> list[dict]:
-    out = []
-    for rec in _record_files(root):
+    out = _record_files(root, strict=True) if _STRICT_RECORD_READ.get() else _record_files(root)
+    for rec in out:
         defect = record_anchor_defect(rec)
         if defect:
             rec["state"], rec["defect"] = "unknown", defect
@@ -3203,7 +3320,6 @@ def records(root: Path) -> list[dict]:
         if supervised_run(rec) and rec["state"] != "unknown":
             _codex_state(rec)
         rec["alive"] = rec["state"] == "live"
-        out.append(rec)
     return out
 
 
@@ -3495,11 +3611,12 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
           warm: bool = False, fix: bool = False, brief: str | None = None,
           refs: list[str] | tuple[str, ...] = (),
           net: tuple[bool | None, bool | None] | None = None, lens: dict | None = None,
-          umbrella: str | None = None, part: str | None = None) -> int:
-    """Start a phase. With the mandate's `steering` block, a start the local history has no phase
-    start for may be the issue's first: the reports are published and fetched first (`net`, when
-    `drain` did that once already), outside the start lock; then the lock (`dispatch-start.lock`)
-    holds from the WIP check to the record, so two first starts never pass a limit together."""
+          umbrella: str | None = None, part: str | None = None,
+          _queued_intent: bool = False) -> int:
+    """Serialize real starts through worker record publication.
+
+    The first-start WIP network prefetch remains outside the lock.
+    """
     phase, warm = _normalize_phase_warm(phase, warm)
     settings = steering_settings(root)
     kw = {"issue": issue, "phase": phase, "tier": tier, "branch": branch, "title": title, "dry_run": dry_run,
@@ -3507,13 +3624,14 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
           "harness": harness, "cls": cls, "track": track, "over_wip": over_wip,
           "warm": warm, "fix": fix, "brief": brief, "refs": refs, "settings": settings, "lens": lens,
           "umbrella": umbrella, "part": part}
-    import mandate as optimize  # noqa: PLC0415
-    with _remote_heads_scope(root):
-        if not optimize.holds_wip(settings) or history_starts(issue_history(root, issue)):
-            return _start(root, **kw, net=None)
-        net = net if net is not None else report_network(root, dry_run=dry_run)
-        with _FileLock(_records_dir(root) / START_LOCK):
-            return _start(root, **kw, net=net)
+    needs_wip = _holds_wip(settings) and not history_starts(issue_history(root, issue))
+    net = (net if net is not None else report_network(root, dry_run=dry_run)) if needs_wip else None
+    if _queued_intent:
+        kw["_queued_intent"] = True
+    lock = (_FileLock(_records_dir(root) / START_LOCK)
+            if not dry_run or needs_wip else contextlib.nullcontext())
+    with lock, _remote_heads_scope(root, fresh=_queued_intent):
+        return _start(root, **kw, net=net)
 
 
 def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str | None, title: str | None,
@@ -3523,7 +3641,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
            refs: list[str] | tuple[str, ...] = (),
            net: tuple[bool | None, bool | None] | None = None, lens: dict | None = None,
            route_exclude: tuple[str, ...] = (), route_skips: tuple[str, ...] = (),
-           umbrella: str | None = None, part: str | None = None) -> int:
+           umbrella: str | None = None, part: str | None = None,
+           _queued_intent: bool = False) -> int:
     # every argument, for one re-route after a refused provider probe (`route_review`)
     again = {k: v for k, v in locals().items() if k not in ("root", "route_exclude", "route_skips")}
     phase, warm = _normalize_phase_warm(phase, warm)
@@ -3686,6 +3805,9 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     elif harness_source == "flag" and phase == "review" and not remote and not lens:
         route = {"preferred": None, "chosen": harness, "reason": "steward", "author_models": [],
                  "skips": []}
+    if _queued_intent and remote:
+        print("dispatch: not starting — remote runner requires foreground start", file=sys.stderr)
+        return 3
     if binding and binding.rounds is not None:
         try:
             if remote:
@@ -3726,6 +3848,36 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     label = labelled(model, effort)
     if fix_round:
         print(f"dispatch: post-block fix round on {branch} — using {cell_key} cell {label}")
+    if not dry_run and _record_filename(branch) == QUEUE_FILE:
+        try:
+            slot, _ = _legacy_queue_slot(_record_path(root, branch))
+        except (OSError, ValueError) as exc:
+            print(f"dispatch: not starting — queue branch slot unknown: {exc}", file=sys.stderr)
+            return 3
+        if slot == "queue":
+            print("dispatch: not starting — queue branch slot holds a legacy queue", file=sys.stderr)
+            return 3
+    if _queued_intent:
+        snapshot = _record_files(root, strict=True)
+        if snapshot.scan_error or snapshot.invalid:
+            unknown = snapshot.scan_error or ", ".join(snapshot.invalid)
+            print(f"dispatch: not starting — dispatch records unknown: {unknown}", file=sys.stderr)
+            return 3
+        slot = _record_filename(branch)
+        if any(_chain_issue(rec) == issue or _record_filename(rec["branch"]) == slot for rec in snapshot):
+            print(f"dispatch: not starting — #{issue} or {branch} already has a dispatch record", file=sys.stderr)
+            return 3
+    elif not dry_run and _record_filename(branch) != QUEUE_FILE:
+        # Protect the slot from overwrite without applying the controller's
+        # field validation to a legacy session.
+        path = common_dir(root) / DISPATCH_DIR / _record_filename(branch)
+        try:
+            rec = _read_optional_json(path)
+            if rec is not _ABSENT_JSON and not _record_owns_slot(path, rec):
+                raise ValueError("invalid dispatch record or branch slot")
+        except (OSError, ValueError) as exc:
+            print(f"dispatch: not starting — {branch} dispatch record unknown: {exc}", file=sys.stderr)
+            return 3
     all_records = records(root)
     if any(r.get("branch") == branch and r.get("state") == "unknown" for r in all_records):
         print(f"dispatch: {branch} has unknown liveness — run dispatch.py stop {branch} first", file=sys.stderr)
@@ -4017,7 +4169,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         except ValueError as exc:
             return codex_refused(exc)
     log = _records_dir(root) / f"{branch.replace('/', '__')}-{phase}-{_dt.datetime.now():%Y%m%d-%H%M%S}.log"
-    extra = {**worker_vars, "PROCESS_PHASE_BASE": phase_base(root, branch)}
+    bind_phase_base = supervised and phase == "review" and not plan_review and not lens
+    extra = {**worker_vars, "PROCESS_PHASE_BASE": "" if bind_phase_base else phase_base(root, branch)}
     rec = {"branch": branch, "issue": issue, "phase": phase, "tier": tier, "model": model, "effort": effort,
            "worktree": str(wt), "log": str(log), "started": int(time.time()),
            "ts": _dt.datetime.now().isoformat(timespec="seconds"), "runner": runner, "plan_review": plan_review,
@@ -4054,6 +4207,13 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                     rec["scratch"] = str(scratch)
                     argv = codex_run.agy_review_argv(argv, review["schema"], codex_run.review_prompt(review),
                                                      scratch)
+                if bind_phase_base:
+                    with _remote_heads_scope(root, fresh=True):
+                        published = phase_base(root, branch)
+                    if _review.GIT_SHA.fullmatch(published):
+                        extra["PROCESS_PHASE_BASE"] = published
+                        if published == head0:
+                            rec["phase_base"] = published
             minutes = policy.get("review_timeout_minutes", 15) if phase == "review" else policy.get("timeout_minutes", 120)
             rec.update(codex_run.launch(_records_dir(root) / "codex", argv, wt,
                                         git_environment(_codex_env(extra)), rec, deadline_s=60 * int(minutes)))
@@ -4268,10 +4428,19 @@ def list_sessions(root: Path) -> int:
 
 
 def _load_record(root: Path, branch: str) -> tuple[Path, dict] | None:
-    p = _record_path(root, branch)
-    if not p.is_file():
-        return None
-    rec = json.loads(p.read_text(encoding="utf-8"))
+    if _STRICT_RECORD_READ.get():
+        p = common_dir(root, strict=True) / DISPATCH_DIR / _record_filename(branch)
+        rec = _read_optional_json(p)
+        if rec is _ABSENT_JSON:
+            return None
+        _validate_record_slot(p, rec)
+    else:
+        p = _record_path(root, branch)
+        if not p.is_file():
+            return None
+        rec = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(rec, dict):
+            return None
     rec["state"] = ("remote" if rec.get("remote") else
                     _pane_state(rec["tmux_window"]) if rec.get("tmux_window") else
                     "live" if _same_process(rec) else "gone")
@@ -4437,6 +4606,8 @@ def watch_prompts(root: Path, *, dry_run: bool = False) -> list[dict]:
     Returns one row per open dialog: worker, issue, phase, target, since, stopped."""
     seen: list[dict] = []
     pattern = prompt_pattern(root)
+    # Prompt watching keeps its legacy record lookup. The transition pass
+    # and tagged admission use the strict snapshot.
     for listed in records(root):
         if listed.get("remote") or not listed.get("tmux_window"):
             continue
@@ -4649,7 +4820,13 @@ def _phase_over_by_report(root: Path, rec: dict) -> bool:
 
 
 def stop(root: Path, branch: str, *, force: bool, keep_report: bool = False) -> int:
-    found = _load_record(root, branch)
+    try:
+        found = _load_record(root, branch)
+    except (OSError, ValueError) as exc:
+        if not _STRICT_RECORD_READ.get():
+            raise
+        print(f"dispatch: {branch} — record unknown: {exc}; chain waits", file=sys.stderr)
+        return 3
     if found is None:
         print(f"dispatch: {branch} was not started by this tool — stop only what you started", file=sys.stderr)
         return 2
@@ -4757,54 +4934,130 @@ def _queue_dir(root: Path) -> Path:
     return d
 
 
-def _migrate_queue(root: Path) -> None:
-    """The queue of an older dispatch (beside the records): carried over, not
-    dropped — under the queue lock, so two processes do not race on it."""
-    old, new = _records_dir(root) / QUEUE_FILE, _queue_path(root)
-    if new.exists() or not old.exists():
-        return
+class _QueueReadError(SystemExit):
+    """An incomplete queue cannot be used to admit or settle work."""
+
+
+def _legacy_queue_slot(path: Path) -> tuple[str, object]:
+    raw = _read_optional_json(path)
+    if raw is _ABSENT_JSON:
+        return "absent", raw
+    if isinstance(raw, list):
+        return "queue", raw
+    if _valid_record(raw) and raw["branch"] == "queue":
+        return "record", raw
+    raise ValueError(f"{path}: ambiguous legacy queue slot")
+
+
+def _queue_snapshot(root: Path) -> tuple[Path, object]:
     try:
-        data = json.loads(old.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        base = common_dir(root, strict=True) / DISPATCH_DIR
+    except OSError as exc:
+        raise _QueueReadError(f"dispatch: queue unknown — {exc}") from exc
+    path = base / "queue" / QUEUE_FILE
+    try:
+        raw = _read_optional_json(path)
+        if raw is _ABSENT_JSON:
+            path = base / QUEUE_FILE
+            kind, raw = _legacy_queue_slot(path)
+            if kind != "queue":
+                return base / "queue" / QUEUE_FILE, []
+        return path, raw
+    except (OSError, ValueError) as exc:
+        raise _QueueReadError(f"dispatch: queue unknown — {path}: {exc}") from exc
+
+
+def _migrate_queue(root: Path, *, nonblocking: bool = False) -> None:
+    """Move a complete legacy list under the queue lock and start lock."""
+    path, raw = _queue_snapshot(root)
+    if path.parent.name == "queue":
         return
-    if isinstance(data, list):
-        new.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        old.unlink(missing_ok=True)
+    # Only move a list after re-reading the slot while holding the same lock
+    # used by start to publish the branch record.
+    with _FileLock(path.parent / START_LOCK, nonblocking=nonblocking):
+        current, raw = _queue_snapshot(root)
+        if current == path:
+            _queue_save(root, _decode_queue(root, path, raw, read_only=False))
+            path.unlink()
 
 
 def _queue_path(root: Path) -> Path:
     return _queue_dir(root) / QUEUE_FILE
 
 
-def _queue_file_read_only(root: Path) -> Path | None:
-    """Resolve the existing queue file without creating directories or migrating."""
-    base = common_dir(root) / DISPATCH_DIR
-    new = base / "queue" / QUEUE_FILE
-    if new.is_file():
-        return new
-    old = base / QUEUE_FILE
-    return old if old.is_file() else None
-
-
 _FileLock = process_git.FileLock
 
 
 class _QueueLock(_FileLock):
-    """One writer at a time for the queue — a steward tick, a manual `queue
-    add` and a second drain would otherwise lose lines or start one twice."""
+    """Serialize legacy queue writes and tagged attempts."""
 
-    def __init__(self, root: Path):
-        super().__init__(_queue_dir(root) / "queue.lock")
+    def __init__(self, root: Path, *, nonblocking: bool = False):
+        try:
+            path = common_dir(root, strict=True) / DISPATCH_DIR / "queue" / "queue.lock"
+        except OSError as exc:
+            raise _QueueReadError(f"dispatch: queue unknown — {exc}") from exc
+        super().__init__(path, nonblocking=nonblocking)
         self.root = root
 
     def __enter__(self):
         super().__enter__()
         try:
-            _migrate_queue(self.root)
+            _migrate_queue(self.root, nonblocking=self.nonblocking)
         except BaseException:
             super().__exit__(None, None, None)
             raise
         return self
+
+
+_INTENT_BOOLS = ("owner_approved", "plan_review", "stale_plan_ok", "warm", "fix")
+_INTENT_TEXT = ("branch", "title", "harness", "cls", "track", "over_wip", "brief", "umbrella", "part")
+_START_INPUTS = ("issue", "phase", "tier", "refs", *_INTENT_BOOLS, *_INTENT_TEXT)
+
+
+def _valid_intent(entry: dict) -> bool:
+    intent = entry.get("intent")
+    if set(entry) != {"intent"} or not isinstance(intent, dict):
+        return False
+    state, key, at, payload = (intent.get(k) for k in ("state", "id", "at", "start"))
+    if state not in ("pending", "attempting", "held"):
+        return False
+    required = {"id", "at", "state", "start"}
+    if state == "held":
+        required.add("reason")
+        reason = intent.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            return False
+    if set(intent) != required or not isinstance(key, str) or not key.strip():
+        return False
+    if not _is_strict_int(at) or at < 0:
+        return False
+    if not isinstance(payload, dict) or set(payload) != set(_START_INPUTS):
+        return False
+    if not _is_strict_int(payload["issue"]) or payload["issue"] <= 0:
+        return False
+    if payload["phase"] not in (*PHASES, "build"):
+        return False
+    if payload["tier"] is not None and not _is_strict_int(payload["tier"]):
+        return False
+    if any(not isinstance(payload[k], bool) for k in _INTENT_BOOLS):
+        return False
+    if any(payload[k] is not None and not isinstance(payload[k], str) for k in _INTENT_TEXT):
+        return False
+    if any(payload[k] is not None and not payload[k].strip() for k in ("track", "over_wip")):
+        return False
+    if payload["harness"] is not None and payload["harness"] not in HARNESSES:
+        return False
+    return isinstance(payload["refs"], list) and all(isinstance(ref, str) for ref in payload["refs"])
+
+
+def _queue_entry(entry: dict) -> dict:
+    """The selector and presentation fields for either storage shape."""
+    if "intent" not in entry:
+        return entry
+    start = entry["intent"]["start"]
+    phase, warm = _normalize_phase_warm(start["phase"], start["warm"])
+    plan_review = start["plan_review"] and phase == "review"
+    return {**start, "phase": phase, "warm": warm, "plan_review": plan_review, **entry}
 
 
 def _valid_entry(e: object, root: Path | None = None) -> dict | None:
@@ -4813,9 +5066,8 @@ def _valid_entry(e: object, root: Path | None = None) -> dict | None:
     raw_phase = e.get("phase")
     if raw_phase not in (*PHASES, "build"):
         return None
-    if e.get("warm") is not None and not isinstance(e.get("warm"), bool):
-        return None
-    if e.get("fix") is not None and not isinstance(e.get("fix"), bool):
+    if any(e.get(key) is not None and not isinstance(e[key], bool)
+           for key in ("warm", "fix", "plan_review")):
         return None
     phase, warm = _normalize_phase_warm(raw_phase, bool(e.get("warm")))
     fix = bool(e.get("fix"))
@@ -4878,32 +5130,67 @@ def _valid_entry(e: object, root: Path | None = None) -> dict | None:
     return entry
 
 
-def queue_load(root: Path, *, read_only: bool = False) -> list[dict]:
-    path = _queue_file_read_only(root) if read_only else _queue_path(root)
-    if path is None:
-        return []
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except OSError:
-        return []
-    except ValueError:
-        data = None
-    if not isinstance(data, list):
+def _decode_queue(root: Path, path: Path, raw: object, *, read_only: bool) -> list[dict]:
+    if not isinstance(raw, list):
         if read_only:
             return []
-        aside = path.with_name(f"queue.corrupt-{time.time_ns()}-{os.getpid()}.json")
-        path.replace(aside)
-        print(f"dispatch: the queue was unreadable — kept as {aside.name}, starting empty", file=sys.stderr)
-        return []
-    out = []
-    for e in data:
-        v = _valid_entry(e, root=root)
-        if v is None:
-            if not read_only:
-                print(f"dispatch: dropping an invalid queue line: {e!r}", file=sys.stderr)
-        else:
-            out.append(v)
+        raise _QueueReadError(f"dispatch: queue unknown — {path}: expected a list")
+    out, ids = [], set()
+    for index, row in enumerate(raw, 1):
+        try:
+            if isinstance(row, dict) and "intent" in row:
+                valid = row if _valid_intent(row) and row["intent"]["id"] not in ids else None
+                if valid:
+                    ids.add(row["intent"]["id"])
+            else:
+                valid = _valid_entry(row, root=root)
+        except ValueError:
+            valid = None
+        if valid is not None:
+            out.append(valid)
+        elif not read_only:
+            raise _QueueReadError(f"dispatch: queue unknown — {path}: invalid row {index}")
     return out
+
+
+def queue_load(root: Path, *, read_only: bool = False) -> list[dict]:
+    """Strict by default. Legacy diagnostics opt into a forgiving projection."""
+    try:
+        path, raw = _queue_snapshot(root)
+        entries = _decode_queue(root, path, raw, read_only=read_only)
+    except _QueueReadError:
+        if read_only:
+            return []
+        raise
+    return [_queue_entry(entry) for entry in entries] if read_only else entries
+
+
+def _enqueue_start(root: Path, payload: dict) -> int:
+    intent = {"id": uuid.uuid4().hex, "at": int(time.time()), "state": "pending", "start": payload}
+    if not _valid_intent({"intent": intent}):
+        print("dispatch: not queued — invalid start request", file=sys.stderr)
+        return 2
+    try:
+        with _QueueLock(root, nonblocking=True):
+            entries = queue_load(root)
+            conflicts = [entry for entry in entries if _queue_entry(entry)["issue"] == payload["issue"]]
+            if conflicts:
+                existing = conflicts[0].get("intent")
+                if (len(conflicts) != 1 or not existing or existing["state"] != "pending"
+                        or existing["start"] != payload):
+                    print(f"dispatch: not queued — #{payload['issue']} already has queued work", file=sys.stderr)
+                    return 2
+                intent = existing
+            else:
+                _queue_save(root, [*entries, {"intent": intent}])
+    except BlockingIOError as exc:
+        print(f"dispatch: queue busy — {exc}", file=sys.stderr)
+        return 75
+    except (_QueueReadError, OSError, ValueError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    print(f"dispatch: queued start #{payload['issue']} ({intent['id']})")
+    return 0
 
 
 def _queue_save(root: Path, entries: list[dict]) -> None:
@@ -4944,7 +5231,7 @@ def _select_queue_index(entries: list[dict], *, index: int | None = None, issue:
     if phase is None:
         if plan_review or warm or fix:
             return None, "--plan-review, --warm, and --fix require --phase"
-        matches = [i for i, e in enumerate(entries) if e["issue"] == issue]
+        matches = [i for i, e in enumerate(entries) if _queue_entry(e)["issue"] == issue]
         if not matches:
             return None, f"no queued entry for #{issue}"
         if len(matches) > 1:
@@ -4963,7 +5250,7 @@ def _select_queue_index(entries: list[dict], *, index: int | None = None, issue:
     target = {"issue": issue, "phase": norm_phase, "plan_review": bool(plan_review),
               "warm": norm_warm, "fix": bool(fix)}
     # a plan review matches a queued second lens too (`queue list` marks it)
-    matches = [i for i, e in enumerate(entries)
+    matches = [i for i, e in enumerate(map(_queue_entry, entries))
                if _same_line(e, {**target, "lens": e.get("lens")} if plan_review else target)]
     if not matches:
         return None, f"no matching queued entry for #{issue} {norm_phase}"
@@ -4984,7 +5271,7 @@ def queue_drop(root: Path, *, index: int | None = None, issue: int | None = None
         if why is not None or idx is None:
             print(f"dispatch: queue drop failed — {why}", file=sys.stderr)
             return 2
-        removed = entries.pop(idx)
+        removed = _queue_entry(entries.pop(idx))
         _queue_save(root, entries)
     print(f"dispatch: dropped #{removed['issue']} {removed['phase']} from queue")
     return 0
@@ -5025,6 +5312,7 @@ def queue_move(root: Path, *, index: int | None = None, issue: int | None = None
             entries.pop(idx)
             entries.insert(dest, entry)
             _queue_save(root, entries)
+    entry = _queue_entry(entry)
     print(f"dispatch: #{entry['issue']} {entry['phase']} is at queue position {dest + 1}")
     return 0
 
@@ -5096,38 +5384,98 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
             entry["lens"] = lens
             if _valid_entry(entry, root=root) is None:
                 raise SystemExit(f"dispatch: not queued — an invalid plan-review lens {lens!r}")
-        if not any(_same_line(entry, e) for e in entries):  # one line per issue and phase
+        if not any("intent" not in e and _same_line(entry, e) for e in entries):
             entries.append(entry)
+            _hold_conflicting_intents(entries)
             _queue_save(root, entries)
 
 
 def _refusal_of(text: str) -> str:
-    """The last `dispatch:` line a refused start printed, without its prefix — the line's reason."""
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("dispatch:")]
-    if not lines:
-        return "refused (no reason printed)"
-    return lines[-1].removeprefix("dispatch:").strip().removeprefix("not starting —").strip()
+    """Return the last nonempty `dispatch:` diagnostic without its prefix."""
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if line.startswith("dispatch:"):
+            reason = line.removeprefix("dispatch:").strip().removeprefix("not starting —").strip()
+            if reason:
+                return reason
+    return ""
 
 
-def drain(root: Path) -> int:
-    """Start every queued line the caps and lanes allow now, in order; a
-    refused line stays queued and does not hold the ones behind it, and drain
-    names why it waits. Each start is saved at once, under the queue lock.
-    With the mandate's `steering` block, the reports are published and
-    fetched once per drain; each line counts the work in progress anew."""
+def _hold_conflicting_intents(entries: list[dict]) -> bool:
+    issues = {entry["issue"] for entry in entries if "intent" not in entry}
+    changed = False
+    for entry in entries:
+        intent = entry.get("intent")
+        if intent and intent["state"] == "pending" and intent["start"]["issue"] in issues:
+            intent.update(state="held", reason="a legacy queue entry owns this issue")
+            changed = True
+    return changed
+
+
+def _attempt_intent(root: Path, entries: list[dict], entry: dict) -> bool:
+    import io  # noqa: PLC0415
+
+    intent = entry["intent"]
+    intent["state"] = "attempting"
+    _queue_save(root, entries)
+    said, reason, exit_reason = io.StringIO(), "", ""
+    try:
+        with contextlib.redirect_stderr(said):
+            rc = start(root, dry_run=False, _queued_intent=True, **intent["start"])
+    except SystemExit as exc:
+        # Only a returned zero confirms launch. SystemExit always holds.
+        rc = 1
+        if isinstance(exc.code, str):
+            reason = exc.code.strip()
+        elif isinstance(exc.code, int):
+            exit_reason = f"start exited {exc.code} without confirming a launch"
+    finally:
+        sys.stderr.write(said.getvalue())
+    if rc == 0:
+        entries.remove(entry)
+    else:
+        reason = reason or _refusal_of(said.getvalue()) or exit_reason or "refused (no reason printed)"
+        intent.update(state="held", reason=reason)
+        print(f"dispatch: queued start {intent['id']} held — {intent['reason']}", file=sys.stderr)
+    _queue_save(root, entries)
+    return rc == 0
+
+
+def drain(root: Path, queued_starts: bool = False) -> int:
+    """Drain legacy work and, from the chain, attempt eligible tagged starts once."""
+    try:
+        return _drain(root, queued_starts)
+    except (_QueueReadError, OSError) as exc:
+        print(f"dispatch: queue drain held — {exc}", file=sys.stderr)
+        return 1
+
+
+def _drain(root: Path, queued_starts: bool) -> int:
     import contextlib  # noqa: PLC0415
     import io  # noqa: PLC0415
     with _QueueLock(root):
         entries = queue_load(root)
         started = 0
-        net = report_network(root, dry_run=False) if entries and _holds_wip(steering_settings(root)) else None
+        if queued_starts and _hold_conflicting_intents(entries):
+            _queue_save(root, entries)
+        pending_issues = {e["intent"]["start"]["issue"] for e in entries
+                          if "intent" in e and e["intent"]["state"] == "pending"}
+        has_legacy = any("intent" not in entry for entry in entries)
+        net = report_network(root, dry_run=False) if has_legacy and _holds_wip(steering_settings(root)) else None
         for e in list(entries):
+            if intent := e.get("intent"):
+                if queued_starts and intent["state"] == "pending":
+                    started += _attempt_intent(root, entries, e)
+                continue
+            if e["issue"] in pending_issues:
+                # Only a chain drain can settle the conflict before launching the legacy entry.
+                continue
             if e.get("lens") and e.get("branch") and lens_changed(root, e["branch"], e["lens"]):
                 # the plan moved since the first lens passed: this lens would read another plan —
                 # replaced, in this same save, by a plain plan review of the new text
                 fresh = {k: v for k, v in e.items() if k not in ("lens", "harness")}  # routed anew
                 at = entries.index(e)
-                entries[at:at + 1] = [] if any(_same_line(fresh, x) for x in entries) else [fresh]
+                entries[at:at + 1] = [] if any("intent" not in x and _same_line(fresh, x) for x in entries) else [fresh]
                 _queue_save(root, entries)
                 print(f"dispatch: queued #{e['issue']} plan-review lens ({e['lens']['harness']}) is stale — "
                       "the plan changed; replaced by a new plan review", file=sys.stderr)
@@ -5147,8 +5495,8 @@ def drain(root: Path) -> int:
                 rc = 1
             sys.stderr.write(said.getvalue())
             if rc != 0:
-                print(f"dispatch: queued #{e['issue']} {e['phase']} waits — {_refusal_of(said.getvalue())}",
-                      file=sys.stderr)
+                reason = _refusal_of(said.getvalue()) or "refused (no reason printed)"
+                print(f"dispatch: queued #{e['issue']} {e['phase']} waits — {reason}", file=sys.stderr)
             if rc == 0:
                 entries.remove(e)
                 started += 1
@@ -5261,6 +5609,11 @@ _OPEN_TASK = _review.OPEN_TASK  # the one open-task grammar (`- [ ]`, `* [ ]`, `
 _FENCE = re.compile(r"^(```|~~~).*?^\1[^\n]*$", re.MULTILINE | re.DOTALL)
 
 
+def _plan_tip_on_origin(root: Path, branch: str, local: bool) -> str:
+    return (_out(root, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}") if local
+            else _remote_head(root, branch))
+
+
 def _own_plans_on_origin(root: Path, branch: str, local: bool = False) -> tuple[str, list[str]]:
     """(origin's tip — or, with `local`, origin's tip as last fetched, no
     network — and the plans this branch added: active, archived or Spec Kit
@@ -5268,8 +5621,7 @@ def _own_plans_on_origin(root: Path, branch: str, local: bool = False) -> tuple[
     task ticked but not pushed is open for both: what counts is what origin
     holds (refutation: the local branch read a worker finished that chain
     never advanced)."""
-    tip = (_out(root, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}") if local
-           else _remote_head(root, branch))
+    tip = _plan_tip_on_origin(root, branch, local)
     return tip, own_plans_at(root, tip) if tip else []
 
 
@@ -5282,13 +5634,33 @@ def own_plans_at(root: Path, tip: str, branch: str = "", *, include_base: bool =
     review). Completion and the next phase's tier ask without it: an epic's
     plan a package ticks is not the package's to finish. Another work's plan
     it only touched is never its own."""
+    return list(_own_plan_texts_at(root, tip, branch, include_base=include_base) or ())
+
+
+def _own_plan_texts_at(root: Path, tip: str, branch: str = "", *, include_base: bool = False,
+                       strict: bool = False) -> dict[str, str] | None:
     base = _integration_base(root, tip)
     if not base:
-        return []
+        return None
+
+    texts: dict[str, str] = {}
 
     def read(rel: str) -> str | None:
-        shown = _git(root, "show", f"{tip}:{rel}")
-        return shown.stdout if shown.returncode == 0 else None
+        if strict:
+            blob = _review._git_bytes(root, "show", f"{tip}:{rel}")
+            if blob is None:
+                return None
+            try:
+                text = blob.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            except UnicodeDecodeError:
+                return None
+        else:
+            shown = _git(root, "show", f"{tip}:{rel}")
+            if shown.returncode != 0:
+                return None
+            text = shown.stdout
+        texts[rel] = text
+        return text
 
     def is_plan(rel: str) -> bool:
         return bool((rel.startswith(".process-work/plans/") and "/archive/" not in rel and rel.endswith(".md"))
@@ -5296,8 +5668,9 @@ def own_plans_at(root: Path, tip: str, branch: str = "", *, include_base: bool =
 
     # without the branch's issues no plan on the base can be its own
     issues = review_issues(root, branch) if include_base and branch else set()
-    own = _review.own_plans(root, base, tip, issues, read, (".process-work/plans", "specs"), is_plan) or []
-    return [rel for rel, _plain, _added in own]
+    own = _review.own_plans(root, base, tip, issues, read, (".process-work/plans", "specs"), is_plan,
+                            strict=strict, fork=base if strict else None)
+    return None if own is None else {rel: texts[rel] for rel, _plain, _added in own}
 
 
 def review_work(root: Path, head: str, branch: str, issue: int, plan_paths: list[str]) -> str:
@@ -5328,10 +5701,11 @@ def work_complete_on_origin(root: Path, branch: str, local: bool = False) -> boo
     (with `local`: origin's tip as last fetched — no network)? `pushed` is reported at the FIRST push — the tasks tell when
     the work is done. A task inside a fenced example does not count. None
     when the branch added no plan to read, or git cannot tell."""
-    tip, plans = _own_plans_on_origin(root, branch, local)
+    tip = _plan_tip_on_origin(root, branch, local)
+    plans = _own_plan_texts_at(root, tip, strict=True) if _review.GIT_SHA.fullmatch(tip) else None
     if not plans:
         return None
-    return not any(_OPEN_TASK.search(_FENCE.sub("", _out(root, "show", f"{tip}:{f}"))) for f in plans)
+    return not any(_OPEN_TASK.search(_FENCE.sub("", text)) for text in plans.values())
 
 
 def plan_tier_on_origin(root: Path, branch: str) -> int | None:
@@ -5358,8 +5732,138 @@ def attest_on_origin(root: Path, branch: str) -> bool:
     return _attested_origin_tip(root, branch) is not None
 
 
-def _train_offer_hold(root: Path, branch: str, tip: str) -> str | None:
-    """Return the reason to keep the session for retry, if any."""
+class PhaseAttestation(NamedTuple):
+    tip: str
+    work: str
+    identity: tuple[tuple[str, str], ...]
+
+
+def phase_attestation(root: Path, rec: dict, tip: str) -> PhaseAttestation | str:
+    """Prove a pass for a validated local review session and the caller's pinned tip."""
+    from attest_evidence import _plan
+
+    if (rec.get("phase") != "review" or rec.get("plan_review") or rec.get("lens") is not None
+            or rec.get("remote") or rec.get("quick") or rec.get("state") == "unknown"
+            or not supervised_run(rec) or not rec.get("invocation")):
+        return "session is not a local supervised code review"
+    base, binding = rec.get("phase_base"), rec.get("binding")
+    if (not isinstance(base, str) or not _review.GIT_SHA.fullmatch(base)
+            or not isinstance(binding, dict) or binding.get("head") != base):
+        return "session has no published phase base bound to the review"
+    if not isinstance(tip, str) or not _review.GIT_SHA.fullmatch(tip):
+        return "review tip is not a full Git SHA"
+    work = rec.get("work")
+    from_issue = work is None
+    if from_issue:
+        work = str(rec.get("issue", ""))
+    if not isinstance(work, str) or not work or work.startswith("-") or any(c.isspace() for c in work):
+        return "session has no readable review work"
+
+    try:
+        if _out(root, "rev-list", "--parents", "-n", "1", tip, "--").split() != [tip, base]:
+            return "review tip is not a single attestation commit on the phase base"
+        key = _review.work_key(work)
+        if from_issue and (not isinstance(key, tuple) or key[1] <= 0):
+            return "session has no readable review work"
+        state, rel, text, _ = _plan(root, {key}, base, work=work, strict_identity=True)
+        issue_only = isinstance(key, tuple)
+        ids = {work}
+        aliases: set[str] = set()
+        if state == "ok":
+            stem = _review.plan_stem(rel)
+            if not issue_only and work != stem:
+                return "review work does not name the plan's full stem"
+            ids = _review._plan_work_ids(stem, _review._unfenced(text), include_dedated=False)
+            aliases.add(_review.DATE_PREFIX.sub("", stem))
+        elif state != "missing" or not issue_only:
+            return f"review work identity is {state}"
+        canonical_work = _review._verdict_key(work)
+        eligible = {_review._verdict_key(w) for w in ids}
+        if canonical_work not in eligible:
+            return "review work only matches a de-dated plan alias"
+        standing_keys = eligible | {_review._verdict_key(w) for w in aliases}
+
+        compared = _review.range_records(root, base, tip)
+        if not compared.cap_readable:
+            return "review journal is unreadable"
+        relevant = [r for _loc, r in compared.seen if _review._verdict_key(r["work"]) in standing_keys]
+        if not relevant:
+            return "review work has no attestation"
+        rank = max(map(_review._verdict_rank, relevant))
+        if rank[1]:
+            return "review work has a standing block"
+        winners = {_review._record_identity(r): r for r in relevant if _review._verdict_rank(r) == rank}
+        if len(winners) != 1:
+            return "review work has ambiguous winning passes"
+        (identity, selected), = winners.items()
+        if (_review._verdict_key(selected["work"]) not in eligible or selected.get("mode") == "delta"
+                or selected.get("head") != base or selected not in compared.added):
+            return "winning code pass does not attest the published phase base"
+        if (plan_key := _review._plan_cap_key(selected["work"])) is not None:
+            plan_state, *_ = _plan(root, {plan_key}, base, work=selected["work"][:-5], strict_identity=True)
+            if plan_state != "missing":
+                return "winning pass could be a plan review"
+        if _review.independence_problems(int(selected["tier"]), "pass", selected["independence"].split(",")):
+            return "winning pass does not meet its tier's independence requirements"
+        if _review._unreviewed_at(root, base, "", tip, None, ()) != set():
+            return "attestation changes reviewed paths or its coverage is unreadable"
+    except (_review.GitReadError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        return f"cannot read the phase attestation: {exc}"
+    return PhaseAttestation(tip, canonical_work, identity)
+
+
+class _TrainOffered(str):
+    """An armed offer the train decided (boarded or held); the session stays as evidence."""
+
+
+_OFFER_IDENTITY = ("branch", "started", "phase", "issue", "worktree", "pid", "pid_start", "tmux_window",
+                   "evidence", "plan_review", "quick")
+
+
+def _offer_review(root: Path, rec: dict | None, tip: str) -> dict | None:
+    """C's session identity plus O's positive pass for the exact tip, or None.
+
+    O's `phase_attestation` supplies the pass; without one the armed train
+    receives no review identity and refuses to board."""
+    if rec is None:
+        return None
+    proof = phase_attestation(root, rec, tip)
+    if isinstance(proof, str) or getattr(proof, "tip", None) != tip:
+        return None
+    identity = getattr(proof, "identity", None)
+    if not isinstance(identity, tuple):
+        return None
+    return {"session": {key: rec.get(key) for key in _OFFER_IDENTITY},
+            "work": getattr(proof, "work", None),
+            "attestation": [list(pair) for pair in identity]}
+
+
+def armed_review_current(root: Path, review: object, tip: str) -> bool:
+    """A's departure and its frame re-prove a boarded decision, read-only: the same
+    completed local session (C's strict read) with O's same pass for the exact tip.
+    A replaced, live, remote or unreadable session never authorizes a departure."""
+    session = review.get("session") if isinstance(review, dict) else None
+    branch = session.get("branch") if isinstance(session, dict) else None
+    if not isinstance(branch, str) or not branch:
+        return False
+    try:
+        with _strict_record_reads():
+            loaded = _load_record(root, branch)
+        if loaded is None:
+            return False
+        current = loaded[1]
+        if current.get("remote") or current.get("state") not in ("dead", "gone"):
+            return False
+        return _offer_review(root, current, tip) == review
+    except (Exception, SystemExit):  # noqa: BLE001 — unknown never authorizes
+        return False
+
+
+def _train_offer_hold(root: Path, branch: str, tip: str, rec: dict | None = None) -> str | None:
+    """Return the reason to keep the session for retry, if any.
+
+    An armed `offered` outcome returns a `_TrainOffered` note: boarded and held
+    sessions stay as evidence for the departure and the owner."""
     try:
         import train
 
@@ -5368,16 +5872,49 @@ def _train_offer_hold(root: Path, branch: str, tip: str) -> str | None:
             return None  # dispatch can run before the train ships its offer entry
         if not callable(offer):
             return "train.offer is not callable"
-        result = offer(root, branch=branch, tip=tip)
+        review = _offer_review(root, rec, tip) if _offer_arm_hold(root) else None
+        result = (offer(root, branch=branch, tip=tip) if review is None
+                  else offer(root, branch=branch, tip=tip, review=review))
         if isinstance(result, dict) and isinstance(reason := result.get("reason"), str):
             state = result.get("state")
-            if state in ("comparison", "offered"):
+            if state == "comparison":
                 return None
+            if state == "offered" and result.get("outcome") in ("boarded", "held"):
+                paths = result.get("paths") or []
+                where = f" ({', '.join(map(str, paths))})" if isinstance(paths, list) and paths else ""
+                return _TrainOffered(f"{result['outcome']}: {reason}{where}")
             if state == "refused":
                 return reason or "train.offer refused"
         return "train.offer returned an invalid result"
     except (Exception, SystemExit) as exc:
         return f"{type(exc).__name__}: {exc}"
+
+
+def _offer_arm_hold(root: Path) -> str | None:
+    """A's armed or unknown train keeps a refused offer's session for an exact-tip retry.
+
+    Genuine absence of the arm record is the unarmed comparison route (L-Z4),
+    also for an installed train without arming. Any other state is read by
+    the train itself, and every failure to read it holds."""
+    try:
+        directory = common_dir(root, strict=True) / "process-train"
+        # a linked or replaced directory is the train's unknown state, not absence
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            return "train arm directory is not a plain directory"
+        directory.joinpath("train-arm.json").lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"train arm state unreadable: {exc}"
+    try:
+        import train
+
+        hold = getattr(train, "arm_hold", None)
+        if not callable(hold):
+            return "train arm record present, but this train cannot read it"
+        return None if hold(root) is False else "train armed or its arm state is unknown"
+    except (Exception, SystemExit) as exc:
+        return f"train arm state unknown: {type(exc).__name__}: {exc}"
 
 
 def session_report(rec: dict, reports: list[dict]) -> dict | None:
@@ -5797,15 +6334,23 @@ def plan_review_due_plans(root: Path, branch: str, *, remote: bool = False,
 PLAN_GATES_TIMEOUT = 900  # the gate runner's own per-gate cap is 600 s
 
 
-def plan_gates(wt: Path) -> str | None:
+def plan_gates(wt: Path, *, require_runner: bool = False) -> str | None:
     """None when the process gates are green on a plan's worktree, else why
     not. A plan session need not push, so without this the gates
     first saw a plan at the execute push — downstream a missing
     `design-contract:` line turned that push red thirty times per branch. Not
     runnable is a verdict too: the execute push would not run them either."""
-    if not (wt / RUNNER_REL).is_file():
-        return None  # the project has no gates
-    argv = gate_runner_argv(wt)
+    if require_runner:
+        try:
+            argv = checked_gate_runner_argv(wt)
+        except (OSError, ValueError) as exc:
+            return str(exc)
+        if argv is None:
+            return "the held phase requires a fresh verdict, and the gate runner is absent"
+    else:
+        if not (wt / RUNNER_REL).is_file():
+            return None  # the project has no gates
+        argv = gate_runner_argv(wt)
     if argv is None:
         return f"the gates cannot run: {not_runnable_reason(wt)}"
     try:
@@ -5829,14 +6374,14 @@ class _ChainLock(process_git.FileLock):
                          busy_exc=lambda _msg: _ChainBusy("another `dispatch.py chain` run is already in progress"))
 
 
-def _run_chain_unlocked(root: Path, *, dry_run: bool = False) -> int:
+def _run_chain_unlocked(root: Path, *, dry_run: bool = False, service_tick: bool = False) -> int:
     """Internal chain+drain run called while `_ChainLock` is already held."""
     if not dry_run:
         auto_reap_worktrees(root)
     branches = [r["branch"] for r in records(root)
                 if not r.get("remote") and r.get("state") != "unknown" and r.get("branch")]
     with _remote_heads_scope(root, branches=branches):
-        return _chain(root, dry_run=dry_run)
+        return _chain(root, dry_run=dry_run, service_tick=service_tick)
 
 
 def chain(root: Path, *, dry_run: bool = False) -> int:
@@ -5992,8 +6537,16 @@ def _autopilot_host_tidy(root: Path, *, dry_run: bool = False, tidy_hours: float
     return True
 
 
+TICK_STEPS = (
+    ("review_handoffs", "_autopilot_review_handoffs", "controller"),
+    ("watch_prompts", "watch_prompts", "controller"),
+    ("chain", "_run_chain_unlocked", "controller"),
+    ("tidy", "_autopilot_host_tidy", "controller"),
+)
+
+
 def autopilot(root: Path, *, dry_run: bool = False, tidy: bool = False,
-              tidy_hours: float = 24.0, purge_caches: bool = False) -> int:
+              tidy_hours: float = 24.0, purge_caches: bool = False, service_tick: bool = False) -> int:
     """Zero-LLM mechanical tick under `_ChainLock`: completed Codex review handoffs ->
     fresh `_remote_heads_scope` chain+drain -> optional interval-gated host-only tidy."""
     if isinstance(tidy_hours, bool) or not math.isfinite(tidy_hours) or tidy_hours <= 0:
@@ -6001,11 +6554,16 @@ def autopilot(root: Path, *, dry_run: bool = False, tidy: bool = False,
         return 2
     try:
         with _ChainLock(root):
-            handoffs = _autopilot_review_handoffs(root, dry_run=dry_run)
-            watch_prompts(root, dry_run=dry_run)
-            rc = _run_chain_unlocked(root, dry_run=dry_run)
-            tidied = _autopilot_host_tidy(root, dry_run=dry_run, tidy_hours=tidy_hours,
-                                          purge_caches=purge_caches) if tidy else False
+            results = {}
+            for name, run, _actor in TICK_STEPS:
+                if name == "tidy":
+                    results[name] = globals()[run](root, dry_run=dry_run, tidy_hours=tidy_hours,
+                                                   purge_caches=purge_caches) if tidy else False
+                elif name == "chain":
+                    results[name] = globals()[run](root, dry_run=dry_run, service_tick=service_tick)
+                else:
+                    results[name] = globals()[run](root, dry_run=dry_run)
+            handoffs, tidied, rc = results["review_handoffs"], results["tidy"], results["chain"]
             if handoffs or tidied or dry_run:
                 print(f"dispatch: autopilot — {handoffs} codex handoff(s), host tidy={'yes' if tidied else 'no'}")
             return rc
@@ -6014,194 +6572,713 @@ def autopilot(root: Path, *, dry_run: bool = False, tidy: bool = False,
         return 75
 
 
-def _chain(root: Path, *, dry_run: bool = False) -> int:
-    reports = _report.read_reports(root)
-    for rec in records(root):
-        lens: dict | None = None  # a second plan-review lens due after this pass (#478)
-        plan_review_next = False
-        offer_tip: str | None = None
-        if rec.get("remote") or rec.get("state") == "unknown":
-            continue  # liveness lives elsewhere, or cannot be asked: act on nothing
-        branch, phase = rec["branch"], rec.get("phase")
-        rep = session_report(rec, reports)
-        if rep is None:
-            continue  # a report from before this session started is not this session's word
-        try:
-            issue = int(rec["issue"])
-        except (KeyError, TypeError, ValueError):
-            print(f"dispatch: {branch} — record without an issue, chain skips it", file=sys.stderr)
+class Row(NamedTuple):
+    name: str
+    kind: str | None
+    phase: str | None
+    states: tuple[str, ...] | None
+    quick: bool | None
+    plan_review: bool | None
+    facts: tuple[str, ...]
+    action: str
+    actor: str
+    judge: str
+    hold_offer: bool = False
+
+
+HOLD_REFUSED_OFFERS = False
+
+# O owns _session_state and the terminal remote.review fact. B owns the gate
+# handler. Q may add an explicit Advance.effect to a free cell. A arms the
+# offer hold for the two attested rows. Extend these declarations in source.
+CHAIN_ROWS = (
+    Row("remote.review", "remote", "review", None, None, False,
+        ("_remote_review_outcome",), "hold", "elsewhere", "judge_remote_review"),
+    Row("remote", "remote", None, None, None, None, (), "hold", "elsewhere", "judge_hold"),
+    Row("unknown", "unknown", None, None, None, None, (), "hold", "steward", "judge_hold"),
+    Row("no-report", "local", None, ("no-report",), None, None, (), "hold", "worker", "judge_hold"),
+    Row("no-issue", "local", None, None, None, None, (), "hold", "steward", "judge_no_issue"),
+    Row("plan.planned", "local", "plan", ("planned",), None, None, (),
+        "queue execute", "controller", "judge_planned"),
+    Row("execute.quick.pushed", "local", "execute", ("pushed",), True, None, (),
+        "hold", "worker", "judge_hold"),
+    Row("execute.quick.review-pass", "local", "execute", ("review-pass",), True, None,
+        ("_attested_origin_tip",), "offer, stop", "train", "judge_attestation", True),
+    Row("execute.quick.done", "local", "execute", ("done",), True, None, (),
+        "stop", "controller", "judge_quick_done"),
+    Row("execute.pushed", "local", "execute", ("pushed",), None, None,
+        ("dry_run", "work_complete_on_origin", "new_code_on_origin", "_tip_on_origin",
+         "rebuild_needs_plan_review", "review_conflict"),
+        "queue review", "controller", "judge_pushed"),
+    Row("review.plan.review-pass", "local", "review", ("review-pass",), None, True,
+        ("plan_review_state", "_out", "uncleared_plans", "lens_passed", "plan_review_state", "second_lens"),
+        "queue execute or second review", "controller", "judge_plan_review"),
+    Row("review.review-pass", "local", "review", ("review-pass",), None, None,
+        ("_attested_origin_tip",), "offer, stop", "train", "judge_attestation", True),
+    Row("default", None, None, None, None, None, (), "steward", "steward", "judge_hold"),
+)
+
+class TailStep(NamedTuple):
+    checks: tuple[str, ...]
+    run: str
+
+
+CHAIN_TAIL = (
+    TailStep(("worktree_clean",), "_chain_worktree_clean"),
+    TailStep(("dry_run",), "_chain_dry_run"),
+    TailStep(("fork_point",), "_chain_fork_point"),
+    TailStep(("plan_review_tier",), "_chain_plan_review_tier"),
+    TailStep(("gates_memo", "plan_gates"), "_chain_plan_gates"),
+    TailStep(("queue_load", "same_session"), "_chain_same_session"),
+    TailStep(("offer",), "_chain_offer"),
+    TailStep(("stop",), "_chain_stop"),
+    TailStep(("queue",), "_chain_queue"),
+)
+
+
+def _chain_select(kind: str, phase: str | None, state: str, quick: bool,
+                  plan_review: bool, has_issue: bool) -> Row:
+    """Select the first matching declaration, including explicit pre-check cells."""
+    if kind not in ("remote", "local"):
+        kind = "unknown"
+    for row in CHAIN_ROWS:
+        if row.name == "no-issue":
+            if kind == "local" and not has_issue:
+                return row
             continue
-        state, nxt = rep.get("state"), None
-        wt_rec = Path(rec["worktree"]) if rec.get("worktree") else None  # Path("") would be the cwd
-        if state == "planned" and phase == "plan":
-            nxt = "execute"
-        elif phase == "execute" and rec.get("quick") and state in ("pushed", "review-pass", "done"):
-            # a quick run (#376) has no plan to read: its own final report ends the phase
-            if state == "pushed":
-                continue  # the self-check and its `review-pass` are still to come
-            if state == "review-pass":
-                offer_tip = _attested_origin_tip(root, branch)
-                if offer_tip is None:
-                    print(f"dispatch: {branch} finished its quick run — waiting for its attestation on origin")
-                    continue
-            else:
-                print(f"dispatch: {branch} finished its quick run ({state})")
-        elif state == "pushed" and phase == "execute":
-            if dry_run:
-                print(f"dispatch: would check {branch} on origin (tasks done, code beyond the attestation)")
-                continue
-            done, code = work_complete_on_origin(root, branch), new_code_on_origin(root, branch)
-            if code is None or done is None:
-                print(f"dispatch: {branch} reported pushed — cannot read its plan or code on origin; "
-                      "not queuing a review", file=sys.stderr)
-                continue
-            if not done:
-                print(f"dispatch: {branch} reported pushed — its plan still has open tasks; the worker is at it")
-                continue  # `pushed` comes at the first push
-            if not code:
-                print(f"dispatch: {branch} reported pushed, but origin has no code beyond its last "
-                      "attestation — not queuing a review")
-                continue
-            origin_tip = _tip_on_origin(root, branch, fetch=False)
-            rebuilds = rebuild_needs_plan_review(root, branch, origin_tip)
-            if rebuilds:
-                print(f"dispatch: {branch} reported pushed — {', '.join(rebuilds)} recorded `REPLAN … rebuild` "
-                      "and needs a new plan review before code review; not queuing a review", file=sys.stderr)
-                continue
-            why = review_conflict(root, branch, origin_tip)
-            if why:
-                print(f"dispatch: {branch} reported pushed — {why}; not queuing a review", file=sys.stderr)
-                continue
-            nxt = "review"
-        elif state == "review-pass" and phase == "review" and rec.get("plan_review"):
-            if wt_rec is None or not plan_review_state(root, wt_rec, branch)[1]:
-                waiting = uncleared_plans(root, _out(wt_rec, "rev-parse", "HEAD"), branch) if wt_rec else []
-                print(f"dispatch: {branch} passed its plan review — waiting for the `-plan` pass on its "
-                      f"worktree" + (f" for {', '.join(waiting)}" if waiting else ""))
-                continue
-            if rec.get("lens"):
-                why = lens_passed(wt_rec, rec)
-                if why:
-                    print(f"dispatch: {branch} — the second plan-review lens reported review-pass, but {why}; "
-                          f"{NO_EXECUTE} (the steward decides)", file=sys.stderr)
-                    continue
-            lens, why = second_lens(root, rec, branch, plan_review_state(root, wt_rec, branch)[0])
-            if why:
-                print(f"dispatch: {branch} — {why}")
-                if why.endswith(NO_EXECUTE):
-                    continue
-            nxt = "review" if lens else "execute"
-            plan_review_next = bool(lens)
-        elif state == "review-pass" and phase == "review":
-            offer_tip = _attested_origin_tip(root, branch)
-            if offer_tip is None:
-                print(f"dispatch: {branch} passed review — waiting for its attestation on origin")
-                continue
-        else:
-            continue  # blocked and everything else: the steward decides
-        wt = wt_rec
-        if wt is not None and wt.is_dir() and _out(wt, "status", "--porcelain"):
+        if ((row.kind is None or row.kind == kind)
+                and (row.phase is None or row.phase == phase)
+                and (row.states is None or state in row.states)
+                and (row.quick is None or row.quick == quick)
+                and (row.plan_review is None or row.plan_review == plan_review)):
+            return row
+    raise AssertionError("chain table has no default")
+
+
+def _chain_rows_check() -> None:
+    assert CHAIN_ROWS[-1].name == "default"
+    assert len({row.name for row in CHAIN_ROWS}) == len(CHAIN_ROWS)
+    for row in CHAIN_ROWS:
+        for reader in (*row.facts, row.judge):
+            assert callable(globals().get(reader)), reader
+    for step in CHAIN_TAIL:
+        assert callable(globals().get(step.run)), step.run
+
+
+class Hold(NamedTuple):
+    msg: str = ""
+    stream: str = "stdout"
+    reason: str = "judgement"
+    actor: str = "steward"
+
+
+class Continue(NamedTuple):
+    attempt: _blocked.Attempt | None = None
+
+
+class Advance(NamedTuple):
+    phase: str | None = None
+    plan_review: bool = False
+    lens: dict | None = None
+    offer_tip: str | None = None
+    note: str | None = None
+    effect: str | None = None
+
+
+class ChainContext(NamedTuple):
+    root: Path
+    record: dict
+    report: dict | None
+    issue: int | None
+    worktree: Path | None
+    dry_run: bool
+    head: str = ""
+    service_tick: bool = False
+    row: Row | None = None
+
+
+class GateResult(NamedTuple):
+    status: str
+    reason: str = ""
+
+
+def _session_state(root: Path, rec: dict, reports: list[dict]) -> dict | None:
+    return session_report(rec, reports)
+
+
+def _chain_issue(rec: dict) -> int | None:
+    """Keep the chain's legacy issue coercion separate from placement bookkeeping."""
+    try:
+        return int(rec["issue"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def _chain_context(root: Path, rec: dict, reports: list[dict], dry: bool, *,
+                   actor: bool = True, service_tick: bool = False) -> tuple[Row, ChainContext]:
+    kind = "remote" if rec.get("remote") else "unknown" if rec.get("state") == "unknown" else "local"
+    rep = None
+    if kind == "local":
+        rep = _session_state(root, rec, reports) if actor else session_report(rec, reports)
+    issue = None
+    if rep is not None:
+        issue = _chain_issue(rec)
+    row = _chain_select(kind, rec.get("phase"), rep.get("state") if rep is not None else "no-report",
+                        bool(rec.get("quick")), bool(rec.get("plan_review")), issue is not None)
+    wt = Path(rec["worktree"]) if kind == "local" and rep is not None and issue is not None and rec.get("worktree") else None
+    return row, ChainContext(root, rec, rep, issue, wt, dry, service_tick=service_tick, row=row)
+
+
+def judge_hold(ctx: ChainContext) -> Hold:
+    if ctx.record.get("state") == "unknown" or (ctx.report or {}).get("state") == "unknown":
+        return Hold(reason="unknown")
+    return Hold(actor=ctx.row.actor if ctx.row is not None else "steward")
+
+
+class RemoteReviewOutcome(NamedTuple):
+    status: str
+    evidence: dict
+
+
+def _remote_review_outcome(ctx: ChainContext) -> RemoteReviewOutcome | None:
+    """Actor-only slot for the origin-backed terminal review outcome."""
+    return None
+
+
+def _publish_remote_review_outcome(ctx: ChainContext, outcome: RemoteReviewOutcome) -> None:
+    """Reserved for O, which supplies the proof and publication."""
+    return None
+
+
+def judge_remote_review(ctx: ChainContext) -> Hold:
+    outcome = _remote_review_outcome(ctx)
+    if (not ctx.dry_run and isinstance(outcome, RemoteReviewOutcome)
+            and outcome.status in ("pass", "block")
+            and isinstance(outcome.evidence, dict) and outcome.evidence
+            and _same_chain_session(ctx.root, ctx.record, for_offer=False, for_remote_review=True)):
+        _publish_remote_review_outcome(ctx, outcome)
+    return Hold(actor=ctx.row.actor if ctx.row is not None else "elsewhere")
+
+
+def judge_no_issue(ctx: ChainContext) -> Hold:
+    return Hold(f"dispatch: {ctx.record['branch']} — record without an issue, chain skips it", "stderr")
+
+
+def judge_planned(ctx: ChainContext) -> Advance:
+    return Advance("execute")
+
+
+def judge_quick_done(ctx: ChainContext) -> Advance:
+    return Advance(note=f"dispatch: {ctx.record['branch']} finished its quick run (done)")
+
+
+def judge_attestation(ctx: ChainContext) -> Hold | Advance:
+    branch = ctx.record["branch"]
+    tip = _attested_origin_tip(ctx.root, branch)
+    if not tip:
+        passed = "finished its quick run" if ctx.record["phase"] == "execute" else "passed review"
+        return Hold(f"dispatch: {branch} {passed} — waiting for its attestation on origin")
+    return Advance(offer_tip=tip)
+
+
+def dry_run(ctx: ChainContext) -> bool:
+    return ctx.dry_run
+
+
+def judge_pushed(ctx: ChainContext) -> Hold | Advance:
+    root, branch = ctx.root, ctx.record["branch"]
+    if dry_run(ctx):
+        return Hold(f"dispatch: would check {branch} on origin (tasks done, code beyond the attestation)")
+    done, code = work_complete_on_origin(root, branch), new_code_on_origin(root, branch)
+    if code is None or done is None:
+        return Hold(f"dispatch: {branch} reported pushed — cannot read its plan or code on origin; "
+                    "not queuing a review", "stderr", reason="unknown")
+    if not done:
+        return Hold(f"dispatch: {branch} reported pushed — its plan still has open tasks; the worker is at it")
+    if not code:
+        return Hold(f"dispatch: {branch} reported pushed, but origin has no code beyond its last "
+              "attestation — not queuing a review")
+    origin_tip = _tip_on_origin(root, branch, fetch=False)
+    rebuilds = rebuild_needs_plan_review(root, branch, origin_tip)
+    if rebuilds:
+        return Hold(f"dispatch: {branch} reported pushed — {', '.join(rebuilds)} recorded `REPLAN … rebuild` "
+              "and needs a new plan review before code review; not queuing a review", "stderr")
+    why = review_conflict(root, branch, origin_tip)
+    if why:
+        return Hold(f"dispatch: {branch} reported pushed — {why}; not queuing a review", "stderr")
+    return Advance("review")
+
+
+def judge_plan_review(ctx: ChainContext) -> Hold | Advance:
+    root, rec, wt_rec = ctx.root, ctx.record, ctx.worktree
+    branch = rec["branch"]
+    if wt_rec is None or not plan_review_state(root, wt_rec, branch)[1]:
+        waiting = uncleared_plans(root, _out(wt_rec, "rev-parse", "HEAD"), branch) if wt_rec else []
+        return Hold(f"dispatch: {branch} passed its plan review — waiting for the `-plan` pass on its "
+              f"worktree" + (f" for {', '.join(waiting)}" if waiting else ""))
+    if rec.get("lens"):
+        why = lens_passed(wt_rec, rec)
+        if why:
+            return Hold(f"dispatch: {branch} — the second plan-review lens reported review-pass, but {why}; "
+                  f"{NO_EXECUTE} (the steward decides)", "stderr")
+    lens, why = second_lens(root, rec, branch, plan_review_state(root, wt_rec, branch)[0])
+    if why and why.endswith(NO_EXECUTE):
+        return Hold(f"dispatch: {branch} — {why}")
+    return Advance("review" if lens else "execute", bool(lens), lens,
+                   note=f"dispatch: {branch} — {why}" if why else None)
+
+
+def judge_plan_gates(ctx: ChainContext, run_gate) -> GateResult:
+    root, rec, wt, head = ctx.root, ctx.record, ctx.worktree, ctx.head
+    branch = rec["branch"]
+    if head and rec.get("plan_gates_red") == head:
+        reason = rec.get("plan_gates_reason", "")
+        print(f"dispatch: {branch} — gates still red on its plan ({head[:12]}): {reason}", file=sys.stderr)
+        return GateResult("red", reason)
+    red = run_gate(wt)
+    if red is None:
+        return GateResult("green")
+    if not isinstance(red, str) or not red:
+        return GateResult("unknown", "invalid plan gate result")
+    print(f"dispatch: {branch} reported planned, but the gates are red on its plan — {red}; "
+          f"no execute queued: the plan session fixes its plan (`dispatch.py say {branch} …`) "
+          "or the steward decides", file=sys.stderr)
+    try:
+        with _strict_record_reads():
+            current = _load_record(root, branch)
+    except (OSError, ValueError):
+        current = None
+    if red.startswith("FAILED gates:"):
+        if (head and current is not None and _chain_identity_matches(rec, current[1], remote=False)
+                and _out(wt, "rev-parse", "HEAD") == head):
+            kept = {k: v for k, v in current[1].items() if k != "state"}
+            _write_record(root, branch, {**kept, "plan_gates_red": head, "plan_gates_reason": red})
+        return GateResult("red", red)
+    return GateResult("unjudged", red)
+
+
+def _plan_gate_history(root: Path, issue: int | None) -> Path:
+    if issue is None:
+        raise ValueError("the session has no issue")
+    return common_dir(root, strict=True) / DISPATCH_DIR / "phases" / f"{issue}.json"
+
+
+def plan_gate_projection(root: Path, rec: dict, *, head: str | None = None) -> dict | None:
+    """Local phase-history evidence for the controller and held alarm."""
+    try:
+        path = _plan_gate_history(root, _chain_issue(rec))
+        return _blocked.project(_blocked.active_history(path, rec["branch"]), rec, head)
+    except (OSError, ValueError) as exc:
+        return _blocked.unknown(str(exc))
+
+
+def _saved_plan_gate_view(root: Path, rec: dict) -> dict | None:
+    saved = plan_gate_projection(root, rec)
+    if saved is None:
+        return None
+    fields = ("last_observed_head", "outcome", "actor", "retry_spent")
+    return {key: saved[key] for key in fields}
+
+
+def _plan_gate_hold(ctx: ChainContext, reason: str, actor: str, diagnostic: str) -> Hold:
+    return Hold(f"dispatch: {ctx.record['branch']} — plan gates [{reason}; {actor}]: {diagnostic}",
+                "stderr", reason, actor)
+
+
+def check_plan_gate_memo(ctx: ChainContext) -> Hold | Continue:
+    """The read-only gates_memo step of the opted-in controller."""
+    try:
+        if not _blocked.FULL_HEAD.fullmatch(ctx.head):
+            raise ValueError("no checked full HEAD")
+        path = _plan_gate_history(ctx.root, ctx.issue)
+        history = _blocked.active_history(path, ctx.record["branch"])
+        action = _blocked.choose(history, ctx.record, ctx.head)
+    except (OSError, ValueError) as exc:
+        return _plan_gate_hold(ctx, "unknown", "steward", str(exc))
+    if isinstance(action, _blocked.Attempt):
+        return Continue(action)
+    return _plan_gate_hold(ctx, action["reason"], action["actor"], action["diagnostic"])
+
+
+def _validate_plan_gate_context(ctx: ChainContext) -> None:
+    rec, wt = ctx.record, ctx.worktree
+    # Gate effects use the same full local identity as a train offer.
+    if not _same_chain_session(ctx.root, rec, for_offer=True):
+        raise ValueError("the checked session changed or could not be read")
+    if wt is None or not wt.is_dir() or _toplevel(wt) != wt.resolve():
+        raise ValueError("the checked worktree is unavailable")
+    status = _git(wt, "--no-optional-locks", "status", "--porcelain")
+    if status.returncode != 0 or status.stdout.strip():
+        raise ValueError("the checked worktree is dirty or could not be read")
+    if (_out(wt, "rev-parse", "HEAD") != ctx.head
+            or _out(wt, "symbolic-ref", "HEAD") != f"refs/heads/{rec['branch']}"
+            or common_dir(wt, strict=True).resolve() != common_dir(ctx.root, strict=True).resolve()):
+        raise ValueError("the checked worktree, branch or HEAD changed")
+
+
+_DISPATCH_GATE_OUTCOMES = {0: "green", DISPATCH_RED: "red", DISPATCH_GIT_RED: "git-red", DISPATCH_ABORT: "abort"}
+
+
+def _dispatch_gate_result(wt: Path, argv: list[str]) -> tuple[str, str]:
+    try:
+        proc = process_git.run_isolated(argv, cwd=wt, capture_output=True, text=True, timeout=PLAN_GATES_TIMEOUT,
+                                        encoding="utf-8", errors="replace", env=git_environment())
+    except OSError as exc:
+        return "unknown", f"the gate runner did not finish ({exc})"
+    outcome = _DISPATCH_GATE_OUTCOMES.get(proc.returncode, "unknown")
+    if outcome == "green":
+        return outcome, ""
+    if outcome == "git-red":
+        return outcome, "FAILED gates: git"
+    fallback = f"the gate runner exited {proc.returncode}"
+    if outcome in ("abort", "red"):
+        prefix = "ABORTED gates:" if outcome == "abort" else "FAILED gates:"
+        fallback = next((ln for ln in reversed(proc.stdout.splitlines()) if ln.startswith(prefix)), fallback)
+    return outcome, fallback[:500]
+
+
+def run_plan_gate(ctx: ChainContext, attempt: _blocked.Attempt) -> Hold | Continue:
+    """Reserve and settle under the history lock. The chain lock spans the run."""
+    rec, wt = ctx.record, ctx.worktree
+    branch = rec["branch"]
+    try:
+        path = _plan_gate_history(ctx.root, ctx.issue)
+        with _FileLock(path.with_suffix(".lock")):
+            history = _blocked.active_history(path, branch)
+            if _blocked.choose(history, rec, ctx.head) != attempt:
+                raise ValueError("the plan-gate memo changed")
+            _validate_plan_gate_context(ctx)
+            slot = {"head": ctx.head, "session": _blocked.session_identity(rec), "attempt": attempt.number,
+                    "outcome": "pending", "retry_spent": attempt.retry_spent, "diagnostic": ""}
+            try:
+                argv = checked_gate_runner_argv(wt)
+                if argv is None and not attempt.require_runner:
+                    return Continue()
+                if argv is None:
+                    raise OSError("the held head requires a fresh verdict, and the gate runner is absent")
+            except (OSError, ValueError) as exc:
+                diagnostic = str(exc)
+                history.setdefault("plan_gate_actions", {})[branch] = {
+                    **slot, "outcome": "unknown", "diagnostic": diagnostic,
+                }
+                _save_json(path, history)
+                return _plan_gate_hold(ctx, "unknown", "steward", diagnostic)
+            slot["retry_spent"] |= attempt.retry
+            history.setdefault("plan_gate_actions", {})[branch] = slot
+            _save_json(path, history)
+        outcome, diagnostic = _dispatch_gate_result(wt, [*argv, "--dispatch-verdict"])
+        with _FileLock(path.with_suffix(".lock")):
+            history = _blocked.active_history(path, branch)
+            actions = history.get("plan_gate_actions", {})
+            if actions.get(branch) != slot:
+                raise ValueError("the plan-gate reservation changed")
+            _validate_plan_gate_context(ctx)
+            actions[branch] = {**slot, "outcome": outcome, "diagnostic": diagnostic}
+            _save_json(path, history)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return _plan_gate_hold(ctx, "unknown", "steward", str(exc))
+    if outcome == "green":
+        return Continue()
+    reason = _blocked.hold_reason(outcome, rec.get("phase"), retry_available=not slot["retry_spent"])
+    return _plan_gate_hold(ctx, reason["reason"], reason["actor"], diagnostic)
+
+
+class ChainProgress(NamedTuple):
+    row: Row
+    ctx: ChainContext
+    advance: Advance
+    runs_gates: bool = False
+    redirect: bool = False
+
+
+def _chain_worktree_clean(state: ChainProgress) -> ChainProgress | None:
+    wt = state.ctx.worktree
+    if wt is not None and wt.is_dir():
+        branch = state.ctx.record["branch"]
+        status = _git(wt, "--no-optional-locks", "status", "--porcelain")
+        if status.returncode != 0:
+            print(f"dispatch: {branch} — git status failed; chain waits: {status.stderr.strip()}", file=sys.stderr)
+            return None
+        if status.stdout.strip():
             print(f"dispatch: {branch} has uncommitted work — the worker commits first; chain waits",
                   file=sys.stderr)
-            continue
-        if dry_run:
-            print(f"dispatch: would stop {branch} ({phase})" + (f" and queue {nxt}" if nxt else ""))
-            continue
-        plan_review = plan_review_next
-        if nxt == "execute" and wt is not None and wt.is_dir():
-            # without one fork point its own plans cannot be told: no plan reads as no
-            # plan review due (refute v2.75 r3, a criss-cross merge) — fail closed
-            head = _out(wt, "rev-parse", "HEAD")
-            fork = fork_problem(root, head) if head else None
-            if fork:
-                print(f"dispatch: {branch} — {fork}; its own plans cannot be told, no execute queued "
-                      "(merge the integration branch into it, or the steward decides)", file=sys.stderr)
-                continue
-            # a Tier 2+ plan is read once, independently, before any code (#192) —
-            # asked first: it is a few git reads, the gates below take minutes
-            tier_of_plan, plan_cleared = plan_review_state(
-                root, wt, branch, allow_cap=phase == "plan" and state == "planned")
-            uncleared = tier_of_plan is not None and tier_of_plan >= 2 and not plan_cleared
-            if uncleared and tier_of_plan < 3:
-                print(f"dispatch: {branch} reported planned without a plan review — its Tier 2 plan "
-                      "session reviews the plan with a fresh subagent (refute.md, \"Refuting a plan\") "
-                      "and attests `attest.py --plan-review` (or records `skipped plan-review "
-                      "work=<id>-plan: tier-2-light, ...` for a qualifying Tier-2-Light parcel, "
-                      "risk-tiers.md); no execute queued", file=sys.stderr)
-                continue
-            if head and rec.get("plan_gates_red") == head:
-                # judged red on this commit: say it again, do not re-run; a new plan commit is judged again
-                print(f"dispatch: {branch} — gates still red on its plan ({head[:12]}): "
-                      f"{rec.get('plan_gates_reason', '')}", file=sys.stderr)
-                continue
-            red = plan_gates(wt)
-            if red:
-                print(f"dispatch: {branch} reported planned, but the gates are red on its plan — {red}; "
-                      f"no execute queued: the plan session fixes its plan (`dispatch.py say {branch} …`) "
-                      "or the steward decides", file=sys.stderr)
-                # only the runner's own verdict is kept: a timeout or a runner that cannot
-                # start says nothing about the plan and is judged again next time
-                current = _load_record(root, branch)
-                if red.startswith("FAILED gates:") and current is not None \
-                        and current[1].get("started") == rec.get("started"):
-                    kept = {k: v for k, v in current[1].items() if k != "state"}  # state is read live
-                    _write_record(root, branch, {**kept, "plan_gates_red": head, "plan_gates_reason": red})
-                continue
-            if uncleared:
-                nxt, plan_review = "review", True  # Tier 3: a dispatched plan review, then execute
-        if not _same_chain_session(root, rec, for_offer=offer_tip is not None):
-            continue  # the session changed since it was judged
-        if offer_tip is not None:
-            # L-Z3: the train only records a comparison this release, so an offer it cannot
-            # record is a note — it never holds the review-pass session (arming changes this)
-            if reason := _train_offer_hold(root, branch, offer_tip):
-                print(f"dispatch: train comparison not recorded for {branch} at {offer_tip} — {reason}",
-                      file=sys.stderr)
-            # An operator can replace a session while the train answers the offer.
-            if not _same_chain_session(root, rec, for_offer=True):
-                continue
-            passed = "finished its quick run (review-pass)" if phase == "execute" else "passed review"
-            print(f"dispatch: {branch} {passed}, attestation on origin — a train candidate")
-        if stop(root, branch, force=False, keep_report=True) != 0:
-            continue
-        if nxt:
-            tier = rec.get("tier") if rec.get("tier") is not None else plan_tier_on_origin(root, branch)
-            try:
-                # a harness travels with the work, never across a review: a Codex review's fix
-                # round on Codex, or a Codex execute reviewed by Codex, leaves the review
-                # single-family — the other side of the review takes the default harness
-                # — and only a harness the steward chose (`--harness`, or a record from before v2.117):
-                # a cell's or the route's choice is made again for the next phase (#477, #478)
-                carried = carried_harness(rec, nxt)
-                # the task class is the work's, so it travels to the next phase (#270)
-                queue_add(root, issue=issue, phase=nxt, tier=tier, branch=branch, plan_review=plan_review,
-                          harness=carried if lens is None else
-                          (None if lens["harness"] == runtime_harness(load_policy(root), "review")
-                           else lens["harness"]),
-                          cls=rec.get("cls"), lens=lens)
-            except (OSError, SystemExit) as exc:  # a policy that lost the class refuses here
-                print(f"dispatch: {branch} stopped, but {nxt} could not be queued ({exc}) — queue it by hand: "
-                      f"dispatch.py queue add --issue {issue} --phase {nxt}"
-                      + (" --plan-review" if plan_review else "")
-                      + (f" --class {rec['cls']}" if rec.get("cls") else "")
-                      + (f" --tier {tier}" if tier is not None else "") + f" --branch {branch}", file=sys.stderr)
-    return 0 if dry_run else drain(root)
+            return None
+    return state
 
 
-def _same_chain_session(root: Path, rec: dict, *, for_offer: bool) -> bool:
-    loaded = _load_record(root, rec["branch"])
+def _chain_dry_run(state: ChainProgress) -> ChainProgress | None:
+    ctx, nxt = state.ctx, state.advance.phase
+    if dry_run(ctx):
+        if ctx.service_tick and nxt == "execute":
+            saved = _saved_plan_gate_view(ctx.root, ctx.record)
+            print(f"dispatch: {ctx.record['branch']} — saved plan-gate evidence "
+                  f"{json.dumps(saved, ensure_ascii=False)}")
+            return None
+        print(f"dispatch: would stop {ctx.record['branch']} ({ctx.record.get('phase')})"
+              + (f" and queue {nxt}" if nxt else ""))
+        return None
+    return state
+
+
+def _chain_fork_point(state: ChainProgress) -> ChainProgress | None:
+    ctx = state.ctx
+    wt = ctx.worktree
+    if state.advance.phase != "execute":
+        return state
+    if wt is None or not wt.is_dir():
+        if ctx.service_tick:
+            hold = _plan_gate_hold(ctx, "unknown", "steward", "the worktree is unavailable")
+            print(hold.msg, file=sys.stderr)
+            return None
+        return state
+    head = _out(wt, "rev-parse", "HEAD")
+    fork = fork_problem(ctx.root, head) if head else None
+    if fork:
+        print(f"dispatch: {ctx.record['branch']} — {fork}; its own plans cannot be told, no execute queued "
+              "(merge the integration branch into it, or the steward decides)", file=sys.stderr)
+        return None
+    return state._replace(ctx=ctx._replace(head=head), runs_gates=True)
+
+
+def _chain_plan_review_tier(state: ChainProgress) -> ChainProgress | None:
+    if not state.runs_gates:
+        return state
+    ctx = state.ctx
+    branch = ctx.record["branch"]
+    tier, cleared = plan_review_state(ctx.root, ctx.worktree, branch, allow_cap=state.row.name == "plan.planned")
+    if tier is None or tier < 2 or cleared:
+        return state
+    if tier < 3:
+        print(f"dispatch: {branch} reported planned without a plan review — its Tier 2 plan "
+              "session reviews the plan with a fresh subagent (refute.md, \"Refuting a plan\") "
+              "and attests `attest.py --plan-review` (or records `skipped plan-review "
+              "work=<id>-plan: tier-2-light, ...` for a qualifying Tier-2-Light parcel, "
+              "risk-tiers.md); no execute queued", file=sys.stderr)
+        return None
+    return state._replace(redirect=True)
+
+
+def _chain_plan_gates(state: ChainProgress) -> ChainProgress | None:
+    if not state.runs_gates:
+        return state
+    ctx = state.ctx
+    if ctx.service_tick:
+        gate = check_plan_gate_memo(ctx)
+        if isinstance(gate, Continue):
+            gate = run_plan_gate(ctx, gate.attempt)
+        if isinstance(gate, Hold):
+            print(gate.msg, file=sys.stderr)
+            return None
+    else:
+        try:
+            path = _plan_gate_history(ctx.root, ctx.issue)
+            repair = _blocked.requires_runner_for_repair(path, ctx.record["branch"], ctx.head)
+        except (OSError, ValueError):
+            repair = True  # a damaged or unreadable history is unknown: only a runner verdict repairs it
+
+        def legacy_gate(wt: Path) -> str | None:
+            return plan_gates(wt, require_runner=True) if repair else plan_gates(wt)
+
+        verdict = judge_plan_gates(ctx, legacy_gate)
+        if verdict.status == "unknown" and verdict.reason:
+            print(f"dispatch: {ctx.record['branch']} — plan gates unknown: {verdict.reason}", file=sys.stderr)
+        if verdict.status != "green":
+            return None
+    if state.redirect:
+        return state._replace(advance=state.advance._replace(phase="review", plan_review=True))
+    return state
+
+
+def _chain_same_session(state: ChainProgress) -> ChainProgress | None:
+    ctx, advance = state.ctx, state.advance
+    if advance.phase:
+        try:
+            queue_load(ctx.root)
+        except _QueueReadError as exc:
+            print(exc, file=sys.stderr)
+            return None
+    if ctx.service_tick and state.runs_gates:
+        try:
+            _validate_plan_gate_context(ctx)
+        except (OSError, ValueError) as exc:
+            print(_plan_gate_hold(ctx, "unknown", "steward", str(exc)).msg, file=sys.stderr)
+            return None
+        return state
+    return state if _same_chain_session(ctx.root, ctx.record, for_offer=advance.offer_tip is not None) else None
+
+
+def _chain_offer(state: ChainProgress) -> ChainProgress | None:
+    if (tip := state.advance.offer_tip) is None:
+        return state
+    ctx = state.ctx
+    rec = ctx.record
+    branch = rec["branch"]
+    if reason := _train_offer_hold(ctx.root, branch, tip, rec):
+        if isinstance(reason, _TrainOffered):
+            # Boarded stays as departure evidence; held waits for the owner (C has no terminal write yet).
+            print(f"dispatch: train offer for {branch} at {tip} {reason} — session kept")
+            return None
+        print(f"dispatch: train comparison not recorded for {branch} at {tip} — {reason}", file=sys.stderr)
+        if state.row.hold_offer and (HOLD_REFUSED_OFFERS or (held := _offer_arm_hold(ctx.root))):
+            if not HOLD_REFUSED_OFFERS:
+                print(f"dispatch: {branch} kept for a retry at {tip} — {held}", file=sys.stderr)
+            return None
+    # The session can change while the train answers the offer.
+    if not _same_chain_session(ctx.root, rec, for_offer=True):
+        return None
+    passed = "finished its quick run (review-pass)" if rec["phase"] == "execute" else "passed review"
+    print(f"dispatch: {branch} {passed}, attestation on origin — a train candidate")
+    return state
+
+
+def _chain_stop(state: ChainProgress) -> ChainProgress | None:
+    ctx = state.ctx
+    if state.advance.effect is not None:
+        globals()[state.advance.effect](ctx)
+        return None
+    with _strict_record_reads():
+        rc = stop(ctx.root, ctx.record["branch"], force=False, keep_report=True)
+    return state if rc == 0 else None
+
+
+def _chain_queue(state: ChainProgress) -> ChainProgress:
+    nxt, plan_review, lens = state.advance[:3]
+    if not nxt:
+        return state
+    ctx = state.ctx
+    root, rec, issue = ctx.root, ctx.record, ctx.issue
+    branch = rec["branch"]
+    tier = rec.get("tier") if rec.get("tier") is not None else plan_tier_on_origin(root, branch)
+    try:
+        # Only a steward-selected harness travels with the work, and it
+        # never crosses a code review. The task class travels with the work.
+        carried = carried_harness(rec, nxt)
+        queue_add(root, issue=issue, phase=nxt, tier=tier, branch=branch, plan_review=plan_review,
+                  harness=carried if lens is None else
+                  (None if lens["harness"] == runtime_harness(load_policy(root), "review")
+                   else lens["harness"]), cls=rec.get("cls"), lens=lens)
+    except (OSError, SystemExit) as exc:
+        print(f"dispatch: {branch} stopped, but {nxt} could not be queued ({exc}) — queue it by hand: "
+              f"dispatch.py queue add --issue {issue} --phase {nxt}"
+              + (" --plan-review" if plan_review else "")
+              + (f" --class {rec['cls']}" if rec.get("cls") else "")
+              + (f" --tier {tier}" if tier is not None else "") + f" --branch {branch}", file=sys.stderr)
+    return state
+
+
+def _chain_tail(row: Row, ctx: ChainContext, advance: Advance) -> None:
+    if advance.note:
+        print(advance.note)
+    state = ChainProgress(row, ctx, advance)
+    for step in CHAIN_TAIL:
+        state = globals()[step.run](state)
+        if state is None:
+            break
+
+
+def _chain(root: Path, *, dry_run: bool = False, service_tick: bool = False) -> int:
+    try:
+        reports = _report.read_reports(root, strict=True)
+    except _report.ReportReadError as exc:
+        print(f"dispatch: report snapshot unknown — {exc}", file=sys.stderr)
+        return 1
+    with _strict_record_reads():
+        snapshot = records(root)
+    if error := getattr(snapshot, "scan_error", None):
+        print(f"dispatch: record scan failed — {error}", file=sys.stderr)
+        return 1
+    for name, why in getattr(snapshot, "invalid", {}).items():
+        print(f"dispatch: {name} — record unknown: {why}", file=sys.stderr)
+    for rec in snapshot:
+        row, ctx = _chain_context(root, rec, reports, dry_run, service_tick=service_tick)
+        result = globals()[row.judge](ctx)
+        if isinstance(result, Hold):
+            if result.msg:
+                print(result.msg, file=sys.stderr if result.stream == "stderr" else sys.stdout)
+        else:
+            _chain_tail(row, ctx, result)
+    return 0 if dry_run else drain(root, True)
+
+
+def _same_chain_session(root: Path, rec: dict, *, for_offer: bool, for_remote_review: bool = False) -> bool:
+    try:
+        with _strict_record_reads():
+            loaded = _load_record(root, rec["branch"])
+    except (OSError, ValueError):
+        return False
     if loaded is None:
         return False
     _, current = loaded
-    if current.get("started") != rec.get("started") or current.get("phase") != rec.get("phase"):
+    if any(current.get(key) != rec.get(key) for key in ("started", "phase", "branch")):
         return False
-    if not for_offer:
-        return True
+    if current.get("state") == "unknown":
+        return False
+    if not (for_offer or for_remote_review):
+        return not current.get("remote")
+    return _chain_identity_matches(rec, current, remote=for_remote_review)
+
+
+def _chain_identity_matches(rec: dict, current: dict, *, remote: bool) -> bool:
     # A replacement can have the same second-resolution start time.
-    identity = ("branch", "issue", "worktree", "pid", "pid_start", "tmux_window",
-                "evidence", "plan_review", "quick")
-    return (not current.get("remote") and current.get("state") != "unknown"
-            and all(current.get(key) == rec.get(key) for key in identity))
+    return (bool(current.get("remote")) == remote and current.get("state") != "unknown"
+            and _blocked.session_identity(current) == _blocked.session_identity(rec))
+
+
+def controller_view(root: Path) -> dict:
+    """Project the declared rows and their pending checks from local snapshots."""
+    now = time.time()
+    items, errors = [], []
+    snapshot = _record_files(root, strict=True)
+    if snapshot.scan_error:
+        errors.append(snapshot.scan_error)
+    for name, why in snapshot.invalid.items():
+        errors.append(f"{name}: {why}")
+        items.append({"subject": name, "status": "unknown", "why": why, **_blocked.hold_reason("unknown")})
+    report_error = None
+    try:
+        reports = _report.read_reports(root, strict=True)
+    except _report.ReportReadError as exc:
+        report_error = str(exc)
+        errors.append(report_error)
+        reports = []
+    for rec in snapshot:
+        row, ctx = _chain_context(root, rec, reports, True, actor=False)
+        guard = next((name for name in row.facts if name != "dry_run"), None)
+        if guard is None and row.action not in ("hold", "steward"):
+            guard = CHAIN_TAIL[0].checks[0]
+        if report_error and not rec.get("remote"):
+            row = _chain_select("unknown", None, "no-report", False, False, False)
+            guard = None
+        why = (report_error or "record state unknown") if row.name == "unknown" else (
+            f"awaiting {guard}" if guard else row.name)
+        reason = "unknown" if row.name == "unknown" else "judgement"
+        items.append({"subject": rec["branch"], "branch": rec["branch"], "issue": ctx.issue if ctx.issue is not None else rec.get("issue"),
+                      "phase": rec.get("phase"), "report": ctx.report, "row": row.name,
+                      "actor": row.actor, "reason": reason, "status": "unknown" if row.name == "unknown" else "hold",
+                      "why": why, "row_action": row.action, "next_guard": guard})
+        if row.name in ("plan.planned", "review.plan.review-pass"):
+            saved = _saved_plan_gate_view(root, rec)
+            if saved is not None:
+                items[-1]["plan_gate"] = saved
+    try:
+        entries = queue_load(root)
+    except _QueueReadError as exc:
+        errors.append(str(exc))
+        items.append({"subject": "queue", "status": "unknown", "why": str(exc), **_blocked.hold_reason("unknown")})
+        entries = []
+    for entry in entries:
+        item = _queue_entry(entry)
+        intent = entry.get("intent")
+        next_guard = "start" if not intent or intent["state"] == "pending" else None
+        status = "unknown" if intent and intent["state"] == "attempting" else "hold"
+        row = {"subject": f"queue #{item['issue']}", "issue": item["issue"], "branch": item["branch"],
+               "phase": item["phase"], "actor": "controller", "status": status, "next_guard": next_guard,
+               "why": "awaiting drain" if next_guard else intent.get("reason", "launch outcome unknown")}
+        if intent:
+            row.update(id=intent["id"], state=intent["state"], age=max(0, int(now) - intent["at"]),
+                       reason=intent.get("reason"))
+        items.append(row)
+    return {"as_of": now, "items": items, "errors": errors}
 
 
 def main(argv: list[str]) -> int:
@@ -6210,6 +7287,7 @@ def main(argv: list[str]) -> int:
     sub = p.add_subparsers(dest="command", required=True)
     s = sub.add_parser("start")
     s.add_argument("--issue", type=int, required=True)
+    s.add_argument("--enqueue", action="store_true", help="queue one deferred attempt for a local runner")
     s.add_argument("--phase", choices=(*PHASES, "build"), required=True)
     s.add_argument("--owner-approved", action="store_true", help="owner approved the brainstorm; start plan")
     s.add_argument("--tier", type=int)
@@ -6242,6 +7320,8 @@ def main(argv: list[str]) -> int:
     tr.add_argument("--issue", type=int, required=True)
     tr.add_argument("--track", required=True)
     sub.add_parser("list")
+    state = sub.add_parser("state", help="show local controller rows and pending checks")
+    state.add_argument("--json", action="store_true")
     ho = sub.add_parser("handoff", help="verify a finished Codex review, attest it and push")
     ho.add_argument("branch")
     ho.add_argument("--implementer", help="the model that wrote what was reviewed, when no report names it")
@@ -6261,6 +7341,7 @@ def main(argv: list[str]) -> int:
     ap = sub.add_parser("autopilot",
                         help="zero-LLM mechanical tick: completed Codex handoffs, chain, drain, optional host tidy")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--service-tick", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--tidy", action="store_true",
                     help="also run interval-gated host-only tidy (never touches tracked repo files)")
     ap.add_argument("--tidy-hours", type=float, default=24.0,
@@ -6316,15 +7397,29 @@ def main(argv: list[str]) -> int:
         if getattr(a, name, None) is not None and not getattr(a, name).strip():
             p.error(f"--{name.replace('_', '-')} needs a value")
     if a.command == "start":
-        return start(root, issue=a.issue, phase=a.phase, tier=a.tier, branch=a.branch, title=a.title,
-                     dry_run=a.dry_run, owner_approved=a.owner_approved, plan_review=a.plan_review,
-                     stale_plan_ok=a.stale_plan_ok, harness=a.harness, cls=a.cls, track=a.track,
-                     over_wip=a.over_wip, warm=a.warm, fix=a.fix, brief=a.brief, refs=a.refs,
-                     umbrella=a.umbrella, part=a.part)
+        payload = {name: getattr(a, name) for name in _START_INPUTS}
+        if a.enqueue and not a.dry_run:
+            return _enqueue_start(root, payload)
+        return start(root, dry_run=a.dry_run, **payload)
     if a.command == "track":
         return set_track(root, a.issue, a.track)
     if a.command == "handoff":
         return handoff(root, a.branch, a.implementer)
+    if a.command == "state":
+        view = controller_view(root)
+        if a.json:
+            print(json.dumps(view, indent=2, ensure_ascii=False))
+        else:
+            for item in view["items"]:
+                if "id" in item:
+                    print(f"{item['subject']} — intent {item['id']} {item['state']} ({item['age']}s): {item['why']}")
+                elif "row" in item:
+                    print(f"{item['subject']} — {item['row']} ({item['actor']}): {item['why']}")
+                else:
+                    print(f"{item['subject']} — {item['status']}: {item['why']}")
+            for error in view["errors"]:
+                print(f"dispatch: {error}", file=sys.stderr)
+        return int(bool(view["errors"]))
     if a.command == "list":
         return list_sessions(root)
     if a.command == "log":
@@ -6345,7 +7440,7 @@ def main(argv: list[str]) -> int:
         return 0
     if a.command == "autopilot":
         return autopilot(root, dry_run=a.dry_run, tidy=a.tidy, tidy_hours=a.tidy_hours,
-                         purge_caches=a.purge_caches)
+                         purge_caches=a.purge_caches, service_tick=a.service_tick)
     if a.command == "queue":
         if a.queue_command == "drop":
             return queue_drop(root, index=a.index, issue=a.issue, phase=a.phase,
@@ -6366,7 +7461,9 @@ def main(argv: list[str]) -> int:
                 print(json.dumps(entries, indent=2))
                 return 0
         for e in entries:
+            intent = e.get("intent")
             print(f"#{e['issue']} {e['phase']}"
+                  + (f" (intent {intent['id']}: {intent['state']})" if intent else "")
                   + (" (plan-review)" if e.get("plan_review") else "")
                   + (f" (lens {e['lens'].get('harness')})" if isinstance(e.get("lens"), dict) else "")
                   + (" (warm)" if e.get("warm") else "")

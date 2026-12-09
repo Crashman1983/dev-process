@@ -1278,8 +1278,11 @@ def _plan(root: Path, ids: set, head: str, snapshot: Snapshot | None = None, *, 
     plan's last line (E1, the gate's `records_only`); the worktree and the index are read
     for that refusal apart (`_plan_differs`), never for what counts. Without a snapshot
     (`dispatch`'s preview) nothing rides."""
-    records = _records_at(root, head, PLAN_KINDS + ("plan-archive",), "", ignore_design=ignore_design,
-                          decode_errors="surrogateescape" if strict_identity else "replace")
+    try:
+        records = _records_at(root, head, PLAN_KINDS + ("plan-archive",), "", ignore_design=ignore_design,
+                              decode_errors="strict" if strict_identity else "replace")
+    except UnicodeDecodeError:
+        return "unreadable", "", "", ""
     if records is None:
         return "unreadable", "", "", ""
     found = [(rel, text) for rel, text in records
@@ -1303,11 +1306,6 @@ def _plan(root: Path, ids: set, head: str, snapshot: Snapshot | None = None, *, 
     if len(found) > 1:
         return "ambiguous", ", ".join(rel for rel, _t in found), "", ""
     rel, text = found[0]
-    if strict_identity:
-        try:
-            text.encode("utf-8")
-        except UnicodeEncodeError:
-            return "unreadable", rel, "", ""
     if snapshot is None:
         return "ok", rel, text, ""
     # a plan archived by its own commit after a first lens rides at its archive path

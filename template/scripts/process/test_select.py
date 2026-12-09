@@ -1633,21 +1633,29 @@ NIGHTLY_CERT_WRITER = "test_select --class merge --certify"
 
 def selection_guard(wt: Path) -> bool:
     """Verify the effective hook in the push checkout against the standalone installer."""
+    return standalone_guard(wt) is not None
+
+
+def standalone_guard(wt: Path) -> bytes | None:
+    """The exact standalone installer bytes when the effective hook in the push checkout
+    is that installer, else None (missing, wrapped, unreadable or another hook)."""
     try:
         from install_hooks import GUARD  # noqa: PLC0415
 
         raw = _git_bytes(wt, "rev-parse", "--git-path", "hooks/pre-push")
         if not raw:
-            return False
+            return None
         path = (wt / os.fsdecode(raw.removesuffix(b"\n"))).resolve(strict=True)
         if not path.is_file() or not os.access(path, os.X_OK):
-            return False
+            return None
         expected = GUARD.encode("utf-8")
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as stream:
-            return stat.S_ISREG(os.fstat(stream.fileno()).st_mode) and stream.read(len(expected) + 1) == expected
+            if stat.S_ISREG(os.fstat(stream.fileno()).st_mode) and stream.read(len(expected) + 1) == expected:
+                return expected
+            return None
     except (ImportError, OSError, RuntimeError, ValueError):
-        return False
+        return None
 
 
 def _selection_hit(root: Path, cfg: dict, tree: str | None, push_range: tuple[str, str]) -> dict | None:

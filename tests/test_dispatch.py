@@ -961,6 +961,99 @@ def test_chain_notes_failed_offer_and_ends_the_phase(offer_session, monkeypatch,
     assert calls == [(work, "w", tip)] * called
 
 
+def _arm_record(work, text="{}"):
+    path = Path(_git(work, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
+    path = path / "process-train" / "train-arm.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+@pytest.mark.parametrize("arm", ["armed", "unknown", "raising", "no reader", "unreadable", "linked"])
+def test_armed_offer_retry_keeps_exact_tip(offer_session, tmp_path, monkeypatch, capsys, arm):
+    """AC-8: an armed or unknown train keeps a refused session; each tick retries its exact tip."""
+    mod, work, tip, record = offer_session
+    rec = record()
+    path = _arm_record(work)
+    if arm == "unreadable":
+        path.unlink()
+        path.parent.rmdir()
+        path.parent.write_text("not a directory")
+    if arm == "linked":  # the train reads a linked directory as unknown, never as absence
+        path.unlink()
+        path.parent.rmdir()
+        (tmp_path / "elsewhere").mkdir()
+        path.parent.symlink_to(tmp_path / "elsewhere")
+    offers = []
+
+    def offer(root, *, branch, tip, review=None):
+        offers.append((branch, tip, review))
+        return {"state": "refused", "reason": "train armed: no boarding authority yet"}
+
+    def arm_hold(_root):
+        if arm == "raising":
+            raise RuntimeError("arm read failed")
+        return True
+
+    train = SimpleNamespace(offer=offer)
+    if arm != "no reader":
+        train.arm_hold = arm_hold
+    monkeypatch.setitem(sys.modules, "train", train)
+    monkeypatch.setattr(mod, "stop", lambda *_a, **_kw: pytest.fail("an armed refusal stopped the session"))
+    assert mod.chain(work) == 0
+    assert mod.chain(work) == 0
+    assert offers == [("w", tip, None)] * 2
+    assert mod._load_record(work, "w")[1] == {**rec, "state": "gone"}
+    err = capsys.readouterr().err
+    assert f"comparison not recorded for w at {tip}" in err and "kept for a retry" in err
+
+    # A moved tip is no longer the attested origin head: the session waits, it is not offered.
+    _commit_file(work, "a.py", "a = 1\n", "advance local branch")
+    assert mod.chain(work) == 0
+    assert len(offers) == 2 and mod._load_record(work, "w")[1]["started"] == rec["started"]
+
+
+@pytest.mark.parametrize("outcome", ["boarded", "held"])
+def test_armed_offer_outcome_keeps_the_session_with_its_reason(offer_session, monkeypatch, capsys, outcome):
+    """AC-8: a decided armed offer keeps the record as evidence and shows held paths."""
+    mod, work, tip, record = offer_session
+    rec = record()
+    _arm_record(work)
+    proof = SimpleNamespace(tip=tip, work="w", identity=(("work", "w"), ("head", "base")))
+    monkeypatch.setattr(mod, "phase_attestation", lambda root, r, t: proof, raising=False)
+    offers = []
+
+    def offer(root, *, branch, tip, review=None):
+        offers.append(review)
+        return {"state": "offered", "outcome": outcome, "reason": "protected history" if outcome == "held"
+                else "boarded", **({"paths": ["db/migrations/1.sql"]} if outcome == "held" else {})}
+
+    monkeypatch.setitem(sys.modules, "train", SimpleNamespace(offer=offer, arm_hold=lambda _r: True))
+    monkeypatch.setattr(mod, "stop", lambda *_a, **_kw: pytest.fail("an armed outcome stopped the session"))
+    assert mod.chain(work) == 0
+    (review,) = offers
+    assert review["session"]["started"] == rec["started"] and review["session"]["branch"] == "w"
+    assert review["attestation"] == [["work", "w"], ["head", "base"]]
+    assert mod._load_record(work, "w")[1] == {**rec, "state": "gone"}
+    out = capsys.readouterr().out
+    assert f"train offer for w at {tip} {outcome}" in out
+    assert ("db/migrations/1.sql" in out) is (outcome == "held")
+    assert "train candidate" not in out
+
+
+def test_disarmed_offer_keeps_the_comparison_note_and_stop(offer_session, monkeypatch, capsys):
+    """AC-8: a valid off decision keeps L-Z4: the refused offer is a note and the phase ends."""
+    mod, work, tip, record = offer_session
+    record()
+    _arm_record(work)
+    monkeypatch.setitem(sys.modules, "train", SimpleNamespace(
+        offer=lambda root, *, branch, tip: {"state": "refused", "reason": "busy"},
+        arm_hold=lambda _r: False))
+    assert mod.chain(work) == 0
+    assert mod._load_record(work, "w") is None
+    assert "train candidate" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("guard", [
     "dry run", "unreachable origin", "tip mismatch", "not an attestation",
     "dirty", "replaced", "remote", "unknown", "no report",
@@ -1179,17 +1272,24 @@ def test_two_drains_start_each_line_once_and_adds_are_not_lost(render, tmp_path,
     assert all(i in set(started) | left for i in range(100, 120))  # no add lost
 
 
-def test_a_corrupt_queue_is_kept_aside_not_dropped(render, tmp_path, capsys):
+def test_a_corrupt_queue_is_kept_aside_not_dropped(render, tmp_path):
     out = render(tmp_path, {"project_name": "d", "modules": {}})
     _repo(out)
     mod = _load_dispatch(out)
     q = mod._queue_path(out)
     q.write_text("{not json")
-    assert mod.queue_load(out) == []
-    assert list(q.parent.glob("queue.corrupt-*.json")) and "kept as" in capsys.readouterr().err
+    original = q.read_bytes()
+    with pytest.raises(SystemExit, match="queue unknown"):
+        mod.queue_load(out)
+    assert q.read_bytes() == original
+    assert mod.queue_load(out, read_only=True) == []
     q.write_text(json.dumps([{"issue": "abc", "phase": "plan"}, {"issue": 2, "phase": "plan", "tier": "zz"},
                              {"issue": 3, "phase": "plan", "branch": 5}, {"issue": 4, "phase": "plan"}]))
-    assert [e["issue"] for e in mod.queue_load(out)] == [4]
+    original = q.read_bytes()
+    with pytest.raises(SystemExit, match="invalid row 1"):
+        mod.queue_load(out)
+    assert q.read_bytes() == original
+    assert [e["issue"] for e in mod.queue_load(out, read_only=True)] == [4]
 
 
 def test_a_journal_note_is_no_attestation_and_a_merge_counts_its_own_code(render, tmp_path):
@@ -1324,9 +1424,16 @@ def test_queue_lines_are_strict_and_a_branch_named_queue_does_not_collide(render
     q = mod._queue_path(out)
     q.write_text(json.dumps([{"issue": True, "phase": "plan"}, {"issue": 7.9, "phase": "plan"},
                              {"issue": "8", "phase": "plan"}]))
-    assert [e["issue"] for e in mod.queue_load(out)] == [8]
+    original = q.read_bytes()
+    with pytest.raises(SystemExit, match="invalid row 1"):
+        mod.queue_load(out)
+    assert q.read_bytes() == original
+    assert [e["issue"] for e in mod.queue_load(out, read_only=True)] == [8]
     q.write_text(json.dumps({"not": "a list"}))
-    assert mod.queue_load(out) == [] and list(q.parent.glob("queue.corrupt-*.json"))
+    original = q.read_bytes()
+    with pytest.raises(SystemExit, match="expected a list"):
+        mod.queue_load(out)
+    assert q.read_bytes() == original
     assert mod._record_path(out, "queue") != q
     rec = mod._record_path(out, "queue")
     rec.write_text(json.dumps({"branch": "queue", "issue": 1, "phase": "plan", "pid": 0}))
@@ -2309,9 +2416,15 @@ def test_a_session_starts_on_what_origin_holds(render, tmp_path):
     assert r.returncode == 3 and "diverged" in r.stderr
 
 
-def test_chain_queues_no_execute_while_the_plan_gates_are_red(render, tmp_path, monkeypatch):
+@pytest.mark.parametrize("service_tick", [False, True])
+def test_chain_queues_no_execute_while_the_plan_gates_are_red(render, tmp_path, monkeypatch, capsys,
+                                                               request, service_tick):
     # a plan session stops before it pushes: downstream a missing
     # `design-contract:` line first turned the execute push red, thirty times
+    if service_tick:
+        p = request.getfixturevalue("service_plan")
+        _assert_service_red(p, monkeypatch, capsys, "red", "form")
+        return
     out = render(tmp_path, {"project_name": "d", "modules": {}})
     _repo(out)
     mod = _load_dispatch(out)
@@ -2349,6 +2462,410 @@ def test_plan_gates_reads_the_runner_verdict(render, tmp_path):
     assert mod.plan_gates(out) is None
     runner.unlink()
     assert mod.plan_gates(out) is None  # no gates in this project
+
+
+@pytest.fixture
+def service_plan(render, tmp_path, monkeypatch):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    runner = out / "scripts/process/gate_runner.py"
+    bundled_runner = runner.read_text()
+    runner.write_text(
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "with (Path.cwd() / '.git' / 'gate-calls').open('a') as log:\n"
+        "    print(' '.join(sys.argv[1:]), file=log)\n"
+        "print('ABORTED gates: child text')\n"
+        "print('FAILED gates: git', file=sys.stderr)\n"
+        "raise SystemExit(int(os.environ['TEST_GATE_STATUS']))\n"
+    )
+    _repo(out)
+    _git(out, "checkout", "-qb", "b")
+    d = _load_dispatch(out)
+    now = int(time.time())
+    rec = {"branch": "b", "issue": 7, "tier": 1, "phase": "plan",
+           "started": now, "worktree": str(out), "pid": 1, "pid_start": "original"}
+    d._write_record(out, "b", rec)
+    d._report.reports_path(out).write_text(
+        json.dumps({"worker": "b", "state": "planned", "epoch": now}) + "\n")
+    launches = []
+    monkeypatch.setattr(d, "start", lambda _root, *, phase, **_kw: launches.append(phase) or 0)
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda _root: [])
+    monkeypatch.setattr(d, "say", lambda *_a: pytest.fail("the controller must not send to the pane"))
+    monkeypatch.setattr(d, "_tmux", lambda *_a: pytest.fail("the fixture has no pane"))
+    return SimpleNamespace(
+        root=out, d=d, rec=rec, launches=launches, runner=runner, bundled_runner=bundled_runner,
+        history=out / ".git/process-dispatch/phases/7.json",
+        record=d._record_path(out, "b"), calls=out / ".git/gate-calls",
+        tick=lambda *args: d.main(["--root", str(out), "autopilot", "--service-tick", *args]),
+        head=lambda: _git(out, "rev-parse", "HEAD").stdout.strip(),
+        memo=lambda: d.issue_history(out, 7)["plan_gate_actions"]["b"],
+        replace=lambda: d._write_record(out, "b", {**rec, "pid_start": "replacement"}),
+    )
+
+
+@pytest.mark.parametrize(("exit_status", "outcome"), [(0, "green"), (3, "red"), (75, "abort")])
+def test_service_plan_reads_the_bundled_runners_verdict(service_plan, exit_status, outcome):
+    """AC-B1: a child verdict on either stream has no effect on B's classification."""
+    p = service_plan
+    p.runner.write_text(p.bundled_runner)
+    probe = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "print('ABORTED gates: child stdout')\n"
+        "print('FAILED gates: git', file=sys.stderr)\n"
+        "with Path(os.environ['PROCESS_SUITE_ABORT']).open('a') as marker:\n"
+        "    if sys.argv[1] == '75': marker.write('lane-busy full held by another run\\n')\n"
+        "raise SystemExit(int(sys.argv[1]))\n"
+    )
+    (p.root / "probe.py").write_text(probe)
+    (p.root / "docs/process/gates.local.json").write_text(json.dumps({
+        "probe": {"module": None, "exec": [sys.executable, "probe.py", str(exit_status)]},
+    }))
+    _git(p.root, "add", "-A")
+    _git(p.root, "commit", "-qm", "configure one gate")
+    assert p.tick() == 0
+    assert p.memo()["outcome"] == outcome
+    assert p.launches == (["execute"] if outcome == "green" else [])
+
+
+@pytest.mark.parametrize(("phase", "verdict", "reason"), [
+    ("review", "red", "judgement"), ("plan", "git-red", "judgement"),
+])
+def test_service_plan_red_is_saved_for_the_checking_session(service_plan, monkeypatch, capsys,
+                                                            phase, verdict, reason):
+    """AC-B1/B2: a judged red never reruns or queues execute in either gate context."""
+    p = service_plan
+    if phase == "review":
+        p.d._write_record(p.root, "b", {**p.rec, "phase": "review", "plan_review": True})
+        p.d._report.reports_path(p.root).write_text(
+            json.dumps({"worker": "b", "state": "review-pass", "epoch": p.rec["started"]}) + "\n")
+        monkeypatch.setattr(p.d, "plan_review_state", lambda *_a, **_kw: (1, True))
+    _assert_service_red(p, monkeypatch, capsys, verdict, reason)
+
+
+def _assert_service_red(p, monkeypatch, capsys, verdict, reason):
+    monkeypatch.setenv("TEST_GATE_STATUS", "21" if verdict == "git-red" else "20")
+    assert p.tick() == 0
+    assert p.memo()["outcome"] == verdict
+    assert p.memo()["head"] == p.head()
+    before = p.history.read_bytes()
+    assert p.tick() == 0
+    assert p.calls.read_text().splitlines() == ["--dispatch-verdict"]
+    assert p.history.read_bytes() == before and not p.launches
+    assert f"[{reason}; steward]" in capsys.readouterr().err
+    assert "plan_gates_red" not in json.loads(p.record.read_text())
+
+
+@pytest.mark.parametrize("conclusion", ["green", "abort", "missing", "replacement", "dirty"])
+def test_service_plan_has_one_same_head_retry(service_plan, monkeypatch, conclusion):
+    """AC-B2: only a confirmed abort opens the one retry, and it is spent first."""
+    p = service_plan
+    monkeypatch.setenv("TEST_GATE_STATUS", "22")
+    assert p.tick() == 0
+    assert p.memo()["outcome"] == "abort" and not p.memo()["retry_spent"]
+    if conclusion == "missing":
+        p.runner.unlink()
+        _git(p.root, "update-index", "--skip-worktree", str(p.runner.relative_to(p.root)))
+    elif conclusion == "replacement":
+        p.replace()
+    elif conclusion == "dirty":
+        run = p.d.process_git.run_isolated
+
+        def dirty(*a, **kw):
+            result = run(*a, **kw)
+            (p.root / "dirty.txt").write_text("worker editing")
+            return result
+
+        monkeypatch.setattr(p.d.process_git, "run_isolated", dirty)
+    elif conclusion == "green":
+        monkeypatch.setenv("TEST_GATE_STATUS", "0")
+    assert p.tick() == 0
+    if conclusion == "green":
+        assert p.launches == ["execute"]
+        assert p.memo()["outcome"] == "green" and p.memo()["retry_spent"]
+        p.replace()
+        monkeypatch.setenv("TEST_GATE_STATUS", "22")
+        assert p.tick() == 0
+        assert p.memo()["outcome"] == "abort" and p.memo()["retry_spent"]
+        assert p.tick() == 0
+        assert len(p.calls.read_text().splitlines()) == 3
+        return
+    assert not p.launches
+    if conclusion == "abort":
+        assert p.memo()["outcome"] == "abort" and p.memo()["retry_spent"]
+        p.replace()
+        assert p.tick() == p.tick() == 0
+        assert len(p.calls.read_text().splitlines()) == 2
+        _git(p.root, "commit", "--allow-empty", "-qm", "new head")
+        assert p.tick() == 0
+        assert p.memo()["head"] == p.head() and not p.memo()["retry_spent"]
+    elif conclusion == "dirty":
+        assert p.memo()["outcome"] == "pending" and p.memo()["retry_spent"]
+    else:
+        assert len(p.calls.read_text().splitlines()) == 1
+        assert p.tick() == 0 and not p.launches
+
+
+@pytest.mark.parametrize("fault", ["timeout", "interrupt", "reservation", "result", "replaced", "moved"])
+def test_service_plan_keeps_uncertain_reservations_parked(service_plan, monkeypatch, fault):
+    """AC-B2: failures cannot create an advancement or reset an uncertain budget."""
+    p = service_plan
+    monkeypatch.setenv("TEST_GATE_STATUS", "0")
+    save, run = p.d._save_json, p.d.process_git.run_isolated
+
+    def save_history(path, data):
+        if path == p.history:
+            outcome = data.get("plan_gate_actions", {}).get("b", {}).get("outcome")
+            if (fault == "reservation" and outcome == "pending") or (fault == "result" and outcome == "green"):
+                raise OSError("history write failed")
+        save(path, data)
+
+    def run_gate(*a, **kw):
+        if fault == "timeout":
+            raise subprocess.TimeoutExpired(a[0], 1)
+        if fault == "interrupt":
+            raise KeyboardInterrupt
+        result = run(*a, **kw)
+        if fault == "replaced":
+            p.replace()
+        if fault == "moved":
+            _git(p.root, "commit", "--allow-empty", "-qm", "new head")
+        return result
+
+    with monkeypatch.context() as m:
+        m.setattr(p.d, "_save_json", save_history)
+        m.setattr(p.d.process_git, "run_isolated", run_gate)
+        if fault == "interrupt":
+            with pytest.raises(KeyboardInterrupt):
+                p.tick()
+        else:
+            assert p.tick() == 0
+    assert not p.launches
+    if fault == "reservation":
+        assert not p.calls.exists() and "plan_gate_actions" not in json.loads(p.history.read_text())
+        return
+    before = p.history.read_bytes()
+    assert p.memo()["outcome"] == "pending"
+    p.replace()
+    _git(p.root, "commit", "--allow-empty", "-qm", "repair")
+    assert p.tick() == 0 and not p.launches and p.history.read_bytes() == before
+    assert p.d.chain(p.root) == 0 and p.launches == ["execute"]
+    assert p.history.read_bytes() == before
+
+
+@pytest.mark.parametrize("status", ["1", "75", "13", "21"])
+def test_service_plan_requires_a_fresh_verdict_after_a_same_head_repair(service_plan, monkeypatch, status):
+    """AC-B1/B2: exit status owns verdict provenance and re-dispatch can repair a Git red."""
+    p = service_plan
+    monkeypatch.setenv("TEST_GATE_STATUS", status)
+    assert p.tick() == 0 and not p.launches
+    assert p.memo()["outcome"] == ("git-red" if status == "21" else "unknown")
+    p.replace()
+    monkeypatch.setenv("TEST_GATE_STATUS", "0")
+    assert p.tick() == 0
+    if status == "21":
+        assert p.launches == ["execute"] and p.memo()["outcome"] == "green"
+    else:
+        assert not p.launches and p.memo()["outcome"] == "unknown"
+
+
+@pytest.mark.parametrize("history", [None, "{", "[]", '{"plan_gate_actions": []}', '{"branches": null}'])
+def test_service_plan_holds_on_missing_or_damaged_history(service_plan, monkeypatch, history):
+    """AC-B2: damaged history cannot replenish an automatic retry."""
+    p = service_plan
+    if history is None:
+        p.history.unlink()
+    else:
+        p.history.write_text(history)
+        p.replace()
+        assert p.history.read_text() == history
+    monkeypatch.setenv("TEST_GATE_STATUS", "0")
+    assert p.tick() == 0 and not p.calls.exists() and not p.launches
+
+
+@pytest.mark.parametrize("legacy", ["absent", "older", "damaged"])
+def test_foreground_repair_requires_an_existing_runner(service_plan, monkeypatch, legacy):
+    """AC-B2: confirmed absence is safe for an ordinary first check only."""
+    p = service_plan
+    if legacy == "older":
+        legacy_head = p.head()
+        _git(p.root, "commit", "--allow-empty", "-qm", "new head")
+    monkeypatch.setenv("TEST_GATE_STATUS", "22")
+    assert p.tick() == p.tick() == 0
+    assert p.memo()["retry_spent"]
+    if legacy != "absent":
+        p.d._write_record(p.root, "b", {**p.rec, "plan_gates_red": legacy_head if legacy == "older" else []})
+    before = p.history.read_bytes()
+    p.runner.unlink()
+    _git(p.root, "update-index", "--skip-worktree", str(p.runner.relative_to(p.root)))
+    assert p.d.chain(p.root) == 0 and not p.launches
+    assert p.history.read_bytes() == before
+
+
+@pytest.mark.parametrize("history", ["absent", "other-branch", "damaged", "dangling", "unreadable"])
+def test_foreground_repair_treats_damaged_history_as_unknown(service_plan, monkeypatch, history):
+    """AC-B2: only a genuinely absent history lets foreground recovery skip the runner."""
+    p = service_plan
+    if history == "unreadable" and os.geteuid() == 0:
+        pytest.skip("root reads a mode-0 file")
+    monkeypatch.setenv("TEST_GATE_STATUS", "22")
+    assert p.tick() == p.tick() == 0
+    p.runner.unlink()
+    _git(p.root, "update-index", "--skip-worktree", str(p.runner.relative_to(p.root)))
+    if history in ("absent", "dangling"):
+        p.history.unlink()
+    if history == "other-branch":
+        p.history.write_text(json.dumps({"branches": {"x": {}}}))
+    elif history == "damaged":
+        p.history.write_text("{")
+    elif history == "dangling":
+        p.history.symlink_to("missing-history.json")
+    elif history == "unreadable":
+        p.history.chmod(0)
+    try:
+        assert p.d.chain(p.root) == 0
+    finally:
+        if history == "unreadable":
+            p.history.chmod(0o644)
+    assert p.launches == (["execute"] if history in ("absent", "other-branch") else [])
+
+
+def test_pending_projection_names_the_unresolved_attempt(service_plan):
+    """AC-B4: the held alarm says a parked attempt is unresolved, as the guard does."""
+    p = service_plan
+    session = p.d._blocked.session_identity(p.rec)
+    slot = {"head": "a" * 40, "session": session, "attempt": 1, "outcome": "pending",
+            "retry_spent": False, "diagnostic": ""}
+    history = {"plan_gate_actions": {"b": slot}}
+    assert p.d._blocked.project(history, p.rec)["diagnostic"] == "a prior plan-gate attempt is unresolved"
+    named = {"plan_gate_actions": {"b": {**slot, "diagnostic": "runner timed out"}}}
+    assert p.d._blocked.project(named, p.rec)["diagnostic"] == "runner timed out"
+
+
+def test_service_plan_preserves_an_invalid_legacy_memo(service_plan, monkeypatch):
+    """AC-B2: an unreadable dispatch record memo supplies no advancement."""
+    p = service_plan
+    p.d._write_record(p.root, "b", {**p.rec, "plan_gates_red": []})
+    monkeypatch.setenv("TEST_GATE_STATUS", "0")
+    assert p.tick() == 0 and not p.calls.exists() and not p.launches
+
+
+@pytest.mark.parametrize("runner_state", ["absent", "dangling", "unrunnable", "absent-after-red"])
+def test_service_plan_checks_runner_availability(service_plan, monkeypatch, capsys, runner_state):
+    """AC-B2: only confirmed first-check absence can advance without a runner verdict."""
+    p = service_plan
+    spent = runner_state == "absent-after-red"
+    if spent:
+        monkeypatch.setenv("TEST_GATE_STATUS", "22")
+        assert p.tick() == 0
+        monkeypatch.setenv("TEST_GATE_STATUS", "20")
+        assert p.tick() == 0
+        assert p.memo()["outcome"] == "red" and p.memo()["retry_spent"]
+        p.replace()
+        _git(p.root, "update-index", "--skip-worktree", str(p.runner.relative_to(p.root)))
+        p.runner.unlink()
+    elif runner_state == "unrunnable":
+        monkeypatch.setattr(sys.modules["gate_invoke"], "gate_runner_argv", lambda _root: None)
+    else:
+        p.runner.unlink()
+        if runner_state == "dangling":
+            p.runner.symlink_to("missing-runner.py")
+        _git(p.root, "add", "-A")
+        _git(p.root, "commit", "-qm", "change runner availability")
+
+    before_calls = p.calls.read_bytes() if spent else None
+    capsys.readouterr()
+    assert p.tick() == 0
+    assert (p.calls.read_bytes() if p.calls.exists() else None) == before_calls
+    if runner_state == "absent":
+        assert p.launches == ["execute"]
+        assert "plan_gate_actions" not in json.loads(p.history.read_text())
+    else:
+        assert not p.launches
+        assert p.memo()["outcome"] == "unknown" and p.memo()["retry_spent"] is spent
+        assert "[unknown; steward]" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("memo", "outcome"), [("matching", "legacy-red"), ("damaged", "unknown")])
+def test_service_plan_projects_a_legacy_memo_ahead_of_settled_evidence(service_plan, monkeypatch,
+                                                                      capsys, memo, outcome):
+    """AC-B3: saved projections agree with the guard when both memo formats exist."""
+    p = service_plan
+    monkeypatch.setenv("TEST_GATE_STATUS", "20")
+    assert p.tick() == 0
+    rec = {**p.rec, "plan_gates_red": p.head() if memo == "matching" else []}
+    p.d._write_record(p.root, "b", rec)
+    capsys.readouterr()
+    before = p.history.read_bytes(), p.record.read_bytes(), p.calls.read_bytes()
+    assert p.tick("--dry-run") == 0
+    assert f'"outcome": "{outcome}"' in capsys.readouterr().out
+    item = next(i for i in p.d.controller_view(p.root)["items"] if i["subject"] == "b")
+    assert item["plan_gate"]["outcome"] == outcome
+    projection = p.d.plan_gate_projection(p.root, rec, head=p.head())
+    assert projection["outcome"] == outcome
+    assert (p.history.read_bytes(), p.record.read_bytes(), p.calls.read_bytes()) == before
+
+
+@pytest.mark.parametrize("missing", ["plan", "code"])
+def test_pushed_judgement_holds_unknown_when_origin_facts_cannot_be_read(service_plan, monkeypatch, missing):
+    """AC-B3: the reason follows the origin fact without changing the chain transition."""
+    p = service_plan
+    monkeypatch.setattr(p.d, "work_complete_on_origin", lambda *_: None if missing == "plan" else True)
+    monkeypatch.setattr(p.d, "new_code_on_origin", lambda *_: None if missing == "code" else True)
+    rec = {**p.rec, "phase": "execute"}
+    reports = [{"worker": "b", "state": "pushed", "epoch": p.rec["started"]}]
+    row, ctx = p.d._chain_context(p.root, rec, reports, False)
+    assert row.judge == "judge_pushed"
+    hold = p.d.judge_pushed(ctx)
+    assert isinstance(hold, p.d.Hold)
+    assert (hold.reason, hold.actor) == ("unknown", "steward")
+
+
+def test_service_plan_does_not_stop_a_same_second_replacement_after_green(service_plan, monkeypatch):
+    """AC-B2: the ordinary tail still checks the full identity after a verdict."""
+    p = service_plan
+    monkeypatch.setenv("TEST_GATE_STATUS", "0")
+    queue_load = p.d.queue_load
+
+    def replace_before_queue_read(root, **kw):
+        if p.memo()["outcome"] == "green":
+            p.replace()
+        return queue_load(root, **kw)
+
+    monkeypatch.setattr(p.d, "queue_load", replace_before_queue_read)
+    assert p.tick() == 0 and not p.launches and p.record.exists()
+
+
+def test_service_plan_projects_only_saved_evidence(service_plan, monkeypatch, capsys):
+    """AC-B3: dry-run and controller view read saved state, including the full head."""
+    p = service_plan
+    monkeypatch.setenv("TEST_GATE_STATUS", "22")
+    assert p.tick() == 0
+    saved = p.head()
+    _git(p.root, "commit", "--allow-empty", "-qm", "unobserved head")
+    before = p.history.read_bytes(), p.record.read_bytes(), p.calls.read_bytes()
+    assert p.tick("--dry-run") == 0
+    dry = capsys.readouterr().out
+    assert saved in dry and "abort" in dry and p.head() not in dry
+    item = next(i for i in p.d.controller_view(p.root)["items"] if i["subject"] == "b")
+    assert item["plan_gate"]["last_observed_head"] == saved
+    assert item["plan_gate"]["outcome"] == "abort"
+    assert item["plan_gate"]["actor"] == "controller" and not item["plan_gate"]["retry_spent"]
+    assert set(item["plan_gate"]) == {"last_observed_head", "outcome", "actor", "retry_spent"}
+    assert "child text" not in dry
+    assert (p.history.read_bytes(), p.record.read_bytes(), p.calls.read_bytes()) == before
+
+
+def test_plain_autopilot_keeps_the_legacy_plan_memo(service_plan, monkeypatch):
+    """AC-B3: foreground autopilot uses the legacy diagnostic and record."""
+    p = service_plan
+    monkeypatch.setenv("TEST_GATE_STATUS", "1")
+    assert p.d.autopilot(p.root) == 0
+    assert p.calls.read_text().splitlines() == [""]
+    assert json.loads(p.record.read_text())["plan_gates_red"] == p.head()
+    assert "plan_gate_actions" not in json.loads(p.history.read_text())
+    assert p.tick() == 0  # legacy red at this head is held without inventing retry authority
+    assert p.calls.read_text().splitlines() == [""] and not p.launches
 
 
 def _plan_pass(out: Path, tier: int, work: str = "2026-10-09-fetch") -> None:
@@ -3810,7 +4327,8 @@ def test_v2107_auto_fix_round_canonical_and_epic_isolation(render, tmp_path, cap
     head = _git(out, "rev-parse", "HEAD").stdout.strip()
     j.write_text(f"REVIEW work=42 tier=2 reviewer=fresh model=claude-opus-5 "
                  f"independence=bundle,non-implementing verdict=block round=1 "
-                 f"base={base} head={head} diff={'0' * 64}\n")
+                 f"base={base} head={head} diff={'0' * 64}\n"
+                 "REVIEW work=unrelated verdict=block round=broken\n")
     _git(out, "add", "-A")
     _git(out, "commit", "-q", "-m", "review: block 42")
     _git(out, "push", "-q", "origin", "42-feat")
@@ -4276,6 +4794,10 @@ def test_v2108_queue_drop_move_and_read_only_load(render, tmp_path):
     ]), encoding="utf-8")
     loaded = mod.queue_load(out, read_only=True)
     assert len(loaded) == 2
+    original = qfile.read_bytes()
+    assert _dispatch(out, "queue", "drop", "--index", "1").returncode != 0
+    assert qfile.read_bytes() == original
+    qfile.write_text(json.dumps(loaded), encoding="utf-8")
     assert mod.queue_drop(out, issue=50, phase="plan") == 2  # duplicate canonical lines refused
     assert mod.queue_drop(out, index=1) == 0
     assert mod.queue_drop(out, index=1) == 0
@@ -4791,3 +5313,316 @@ def test_register_failure_is_visible_and_harmless_at_start(risk_start, monkeypat
     prompt = start()
     assert "Open risks unknown" in prompt and "risks.py list" in prompt
     assert "internal register failure" not in prompt
+
+
+@pytest.mark.parametrize("damage", ["listing", "plan", "utf8", "rename-source", "open", "none"])
+def test_origin_completion_in_the_explicit_pushed_chain(offer_session, monkeypatch, capsys, damage):
+    """O AC-1 and AC-3: unreadable discovery holds the real execute transition."""
+    mod, work, _, record = offer_session
+    destination = ".process-work/plans/2026-12-08-new.md"
+    source = ".process-work/plans/2026-12-08-old.md"
+    if damage == "rename-source":
+        _git(work, "checkout", "-q", "main")
+        _commit_file(work, source, "# Old\nissue: #8\n" + "Context\n" * 30, "old plan")
+        _git(work, "push", "-q", "origin", "main")
+        _git(work, "checkout", "-q", "-B", "w", "main")
+        _git(work, "mv", source, destination)
+        _commit_file(work, destination, "# Old\nissue: #7\n" + "Context\n" * 30, "rename with new issue")
+    else:
+        _commit_file(work, destination, "# New\nissue: #7\n- [x] done\n", "new plan")
+    second = ".process-work/plans/2026-12-08-second.md"
+    task = "- [ ] open\n" if damage == "open" else "- [x] done\n"
+    _commit_file(work, second, "# Second\n" + task + "\n```md\n- [ ] example\n```\n", "second plan")
+    if damage == "utf8":
+        (work / second).write_bytes(b"# Invalid\n\xff\n")
+        _git(work, "commit", "-qam", "unreadable plan")
+    _commit_file(work, "a.py", "a = 1\n", "implement")
+    _git(work, "push", "-q", "--force", "origin", "w")
+    record(phase="execute", state="pushed")
+    if damage in ("listing", "plan", "rename-source"):
+        read_bytes = mod._review._git_bytes
+
+        def read(root, *argv):
+            if (damage == "listing" and argv[:2] == ("diff", "--name-status")
+                    or damage == "plan" and argv[0] == "show" and argv[1].endswith(":" + second)
+                    or damage == "rename-source" and argv[0] == "show" and argv[1].endswith(":" + source)):
+                return None
+            return read_bytes(root, *argv)
+
+        git = mod._git
+
+        def git_read(root, *argv):
+            if damage == "plan" and argv[0] == "show" and argv[1].endswith(":" + second):
+                return subprocess.CompletedProcess(argv, 1, "", "missing plan blob")
+            return git(root, *argv)
+
+        monkeypatch.setattr(mod._review, "_git_bytes", read)
+        monkeypatch.setattr(mod, "_git", git_read)
+
+    assert mod.chain(work) == 0
+    queue = mod.queue_load(work)
+    if damage == "none":
+        assert [(row["issue"], row["phase"]) for row in queue] == [(7, "review")]
+    else:
+        assert queue == []
+        said = capsys.readouterr()
+        if damage == "open":
+            assert "still has open tasks" in said.out
+        else:
+            assert "cannot read its plan or code on origin" in said.err
+
+
+@pytest.mark.parametrize("publication", ["same", "moved", "deleted"])
+def test_origin_phase_base_follows_bundle_in_chain(render, tmp_path, monkeypatch, capsys, publication):
+    """O AC-2: a second host can move origin between chain prefetch and launch."""
+    root = render(tmp_path / "controller", {"project_name": "d", "modules": {}})
+    policy = root / "docs/process/model-policy.json"
+    values = json.loads(policy.read_text())
+    values["tiers"]["3"]["review"] = {"model": "gpt-6-astra", "harness": "codex"}
+    policy.write_text(json.dumps(values))
+    _repo(root)
+    origin = tmp_path / "origin.git"
+    _git(root, "clone", "-q", "--bare", str(root), str(origin))
+    _git(root, "remote", "add", "origin", str(origin))
+    _git(root, "checkout", "-qb", "w")
+    _commit_file(root, ".process-work/plans/2026-12-08-work.md",
+                 "# Work\ntier: 3\nissue: #7\n- [x] done\n", "completed plan")
+    _commit_file(root, "src/a.py", "a = 1\n", "code")
+    head = _git(root, "rev-parse", "HEAD").stdout.strip()
+    base = _git(root, "rev-parse", "main").stdout.strip()
+    _git(root, "push", "-q", "origin", "w")
+    _git(root, "checkout", "-q", "main")
+    _git(root, "fetch", "-q", "origin")
+    other = tmp_path / "reviewer"
+    _git(root, "clone", "-q", "-b", "w", str(origin), str(other))
+    _git(other, "config", "user.email", "t@t")
+    _git(other, "config", "user.name", "t")
+
+    d = _load_dispatch(root)
+    import _dispatch_codex as codex
+
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_kw: [])
+    monkeypatch.setattr(codex, "executable", lambda *_a, **_kw: sys.executable)
+    monkeypatch.setattr(codex, "probe", lambda *_a: None)
+    monkeypatch.setattr(codex, "activate", lambda *_: None)
+    prepare = codex.prepare_review
+    line = (f"REVIEW work=7 tier=3 reviewer=fresh model=cross "
+            f"independence=bundle,non-implementing,cross-model verdict=pass round=1 base={base} head={head}\n")
+
+    def build(wt, *args, **kwargs):
+        bundle = prepare(wt, *args, **kwargs)
+        assert d._remote_head(root, "w") == head
+        if publication == "moved":
+            _commit_file(other, ".process-work/journal/pass.md", line, "attestation")
+            _git(other, "push", "-q", "origin", "w")
+        elif publication == "deleted":
+            _git(other, "push", "-q", "origin", "--delete", "w")
+        return bundle
+
+    launches = []
+
+    def launch(_parent, _argv, _wt, env, rec, **_kwargs):
+        launches.append(env["PROCESS_PHASE_BASE"])
+        assert d._remote_head(root, "w") == head  # the surrounding cache was restored
+        evidence = Path(rec["schema"]).parent
+        receipt = {"pid": os.getpid(), "invocation": "fixture"}
+        (evidence / "terminal.json").write_text(json.dumps({**receipt, "outcome": "completed", "exit_code": 0}))
+        return {**receipt, "evidence": str(evidence)}
+
+    monkeypatch.setattr(codex, "prepare_review", build)
+    monkeypatch.setattr(codex, "launch", launch)
+    d._write_record(root, "w", {"branch": "w", "issue": 7, "tier": 3, "phase": "execute",
+                                "started": int(time.time()), "worktree": str(root)})
+    d._report.write_report(root, "pushed", issue=7, note="", worker="w", model="fixture")
+    assert d.chain(root) == 0
+    said = capsys.readouterr()
+    assert len(launches) == 1, said.out + said.err
+    rec = d._load_record(root, "w")[1]
+    assert rec["binding"]["head"] == head
+    if publication == "same":
+        assert launches == [head] and rec["phase_base"] == head
+        wt = Path(rec["worktree"])
+        _commit_file(wt, ".process-work/journal/pass.md", line, "attestation")
+        _git(wt, "push", "-q", "origin", "w")
+        tip = _git(wt, "rev-parse", "HEAD").stdout.strip()
+        d._report.write_report(root, "review-pass", issue=7, note="", worker="w", model="fixture")
+        offered = []
+
+        def offer(root, *, branch, tip):
+            with d._strict_record_reads():
+                current = d._load_record(root, branch)[1]
+            offered.append(d.phase_attestation(root, current, tip))
+            return {"state": "comparison", "reason": "observed"}
+
+        monkeypatch.setitem(sys.modules, "train", SimpleNamespace(offer=offer))
+        monkeypatch.setattr(d, "stop", lambda *_a, **_kw: 0)
+        assert d.chain(root) == 0
+        assert offered == [d.PhaseAttestation(tip, "#7", d._review._record_identity(
+            d._review.parse_review_lines(line)[0][0][1]))]
+    else:
+        expected = _git(other, "rev-parse", "HEAD").stdout.strip() if publication == "moved" else ""
+        assert launches == [expected] and "phase_base" not in rec
+
+
+@pytest.mark.parametrize("condition", [
+    "pass", "higher-block", "equal-block", "alias-block", "stale-head", "code-changed", "moved-tip",
+    "malformed", "plan-lens", "legacy", "unknown-base", "quick", "delta", "alias-pass", "tied",
+    "invalid-other-plan", "ambiguous", "issue-only", "full-stem", "bad-issue", "independence", "plan-key",
+    "issue-matches-only-alias",
+])
+def test_phase_attestation_identity_is_bound_to_the_review(offer_session, condition):
+    """O AC-2: proof comes from one published attestation shape, independently of authorization."""
+    d, work, _, record = offer_session
+    _git(work, "reset", "--hard", "main")
+    slug = {"plan-key": "2026-12-08-work-plan", "issue-matches-only-alias": "2026-12-08-7"}.get(
+        condition, "2026-12-08-work")
+    base = _git(work, "rev-parse", "main").stdout.strip()
+    if condition != "issue-only":
+        issue = 8 if condition == "issue-matches-only-alias" else 7
+        _commit_file(work, f".process-work/plans/{slug}.md", f"# Work\nissue: #{issue}\n", "plan")
+    if condition == "ambiguous":
+        _commit_file(work, ".process-work/plans/other.md", "# Also #7\nissue: #7\n", "other plan")
+    if condition == "plan-key":
+        _commit_file(work, f".process-work/plans/{slug.removesuffix('-plan')}.md",
+                     "# Other work\nissue: #8\n", "plan whose plan-review key collides")
+    if condition == "invalid-other-plan":
+        rel = work / ".process-work/plans/other.md"
+        rel.write_bytes(b"# Unrelated\nissue: #8\n\xff\n")
+        _git(work, "add", str(rel))
+        _git(work, "commit", "-qm", "unreadable identity")
+    journal = ".process-work/journal/review.md"
+
+    def review(work_id, head, *, verdict="pass", round_=1):
+        return (f"REVIEW work={work_id} tier=3 reviewer=fresh model=cross independence=bundle,non-implementing,cross-model "
+                f"verdict={verdict} round={round_} base={base} head={head}\n")
+
+    if condition in ("higher-block", "equal-block", "alias-block"):
+        block = review("work" if condition == "alias-block" else slug, base, verdict="block",
+                       round_=2 if condition == "higher-block" else 1)
+        _commit_file(work, journal, block, "standing block")
+    _commit_file(work, "a.py", "a = 1\n", "code")
+    head = _git(work, "rev-parse", "HEAD").stdout.strip()
+    work_id = {"alias-pass": "work", "full-stem": slug, "plan-key": slug,
+               "issue-matches-only-alias": slug}.get(condition, "#7")
+    line = review(work_id, base if condition == "stale-head" else head)
+    if condition == "delta":
+        line = line.rstrip() + " mode=delta\n"
+    if condition == "tied":
+        line += review("7", head).replace("reviewer=fresh", "reviewer=second")
+    if condition == "malformed":
+        line += "REVIEW work=7 verdict=unknown\n"
+    if condition == "independence":
+        line = line.replace(",cross-model", "")
+    if condition == "code-changed":
+        (work / "a.py").write_text("a = 2\n")
+    _commit_file(work, journal, line, "attest")  # removes any standing block at the base
+    if condition == "moved-tip":
+        _git(work, "commit", "--allow-empty", "-qm", "bookkeeping after attest")
+    tip = _git(work, "rev-parse", "HEAD").stdout.strip()
+    session = {"phase_base": head if condition != "unknown-base" else "", "binding": {"head": head},
+               "harness": "codex", "invocation": "review-run"}
+    if condition == "legacy":
+        session.pop("phase_base")
+    if condition == "plan-lens":
+        session.update(lens={"work": "7"}, plan_review=True)
+    if condition in ("full-stem", "alias-pass", "plan-key"):
+        session["work"] = work_id
+    quick = condition == "quick"
+    rec = record(phase="execute" if quick else "review", quick=quick, state=None, **session)
+    if condition == "bad-issue":
+        rec["issue"] = 7.5
+    result = d.phase_attestation(work, rec, tip)
+    if condition in ("pass", "issue-only", "full-stem"):
+        fields = d._review.parse_review_lines(line)[0][0][1]
+        assert result == d.PhaseAttestation(tip, "slug:" + slug if condition == "full-stem" else "#7",
+                                            d._review._record_identity(fields))
+    else:
+        reason = {
+            "higher-block": "standing block", "equal-block": "standing block", "alias-block": "standing block",
+            "stale-head": "does not attest", "code-changed": "changes reviewed paths",
+            "moved-tip": "single attestation commit", "malformed": "journal is unreadable",
+            "plan-lens": "local supervised code review", "quick": "local supervised code review",
+            "legacy": "no published phase base", "unknown-base": "no published phase base",
+            "delta": "does not attest", "alias-pass": "full stem", "tied": "ambiguous winning passes",
+            "invalid-other-plan": "identity is unreadable", "ambiguous": "identity is ambiguous",
+            "bad-issue": "no readable review work", "independence": "independence", "plan-key": "plan review",
+            "issue-matches-only-alias": "only matches a de-dated plan alias",
+        }[condition]
+        assert isinstance(result, str) and reason in result, result
+
+
+def test_quick_execute_still_offers_an_explicit_self_check_without_phase_proof(
+        render, tmp_path, monkeypatch, capsys):
+    """O AC-2: a quick execute takes its established report path after implementing."""
+    root = render(tmp_path / "controller", {"project_name": "d", "modules": {}})
+    _fake_command(root, "exit 0\n")
+    _repo(root)
+    origin = tmp_path / "origin.git"
+    _git(root, "clone", "-q", "--bare", str(root), str(origin))
+    _git(root, "remote", "add", "origin", str(origin))
+    _git(root, "fetch", "-q", "origin")
+    d = _load_dispatch(root)
+    assert d.start(root, issue=7, tier=1, phase="execute", branch="7-work", title=None, dry_run=False) == 0
+    rec = d._load_record(root, "7-work")[1]
+    assert rec["quick"] is True and "phase_base" not in rec
+    wt = Path(rec["worktree"])
+    _commit_file(wt, "src/quick.py", "value = 1\n", "quick implementation")
+    head = _git(wt, "rev-parse", "HEAD").stdout.strip()
+    base = _git(root, "rev-parse", "main").stdout.strip()
+    _commit_file(wt, ".process-work/journal/self.md",
+                 f"REVIEW work=7 tier=1 reviewer=self model=fixture independence=self "
+                 f"verdict=pass round=1 base={base} head={head}\n", "self-check")
+    tip = _git(wt, "rev-parse", "HEAD").stdout.strip()
+    _git(wt, "push", "-q", "origin", "7-work")
+    d._report.write_report(root, "review-pass", issue=7, note="", worker="7-work", model="fixture")
+    offered = []
+
+    def offer(root, *, branch, tip):
+        with d._strict_record_reads():
+            current = d._load_record(root, branch)[1]
+        offered.append((tip, d.phase_attestation(root, current, tip)))
+        return {"state": "comparison", "reason": "observed"}
+
+    monkeypatch.setitem(sys.modules, "train", SimpleNamespace(offer=offer))
+    assert d.chain(root) == 0
+    assert offered == [(tip, "session is not a local supervised code review")], capsys.readouterr()
+    assert d._load_record(root, "7-work") is None
+
+
+@pytest.mark.parametrize("event", ["worker-veto", "deleted-task", "bookkeeping", "remote-terminal", "damaged"])
+def test_origin_evidence_alone_does_not_change_controller_reports_or_rows(
+        offer_session, monkeypatch, tmp_path, event):
+    """O AC-3: explicit session inputs stay authoritative, including unreadable input."""
+    d, work, _, record = offer_session
+    if event == "deleted-task":
+        plan = ".process-work/plans/work.md"
+        _commit_file(work, plan, "# Work\n- [ ] task\n", "task")
+        _commit_file(work, "a.py", "a = 1\n", "code")
+        _commit_file(work, plan, "# Work\n", "task deleted")
+        _git(work, "push", "-q", "origin", "w")
+    record(phase="execute" if event == "deleted-task" else "review",
+           state="blocked" if event == "worker-veto" else None, remote=event == "remote-terminal")
+    path = d._report.reports_path(work)
+    if event == "damaged":
+        path.write_bytes(b"bad report\n")
+    before = path.read_bytes() if path.exists() else None
+
+    def unexpected(*_a, **_kw):
+        pytest.fail(f"{event} unexpectedly stopped, queued, published or offered")
+
+    monkeypatch.setattr(d, "stop", unexpected)
+    monkeypatch.setattr(d, "queue_add", unexpected)
+    monkeypatch.setattr(d, "_publish_remote_review_outcome", unexpected)
+    monkeypatch.setitem(sys.modules, "train", SimpleNamespace(offer=unexpected))
+    assert d.chain(work) == (1 if event == "damaged" else 0)
+    assert d.queue_load(work) == []
+    assert (path.read_bytes() if path.exists() else None) == before
+
+    trace = tmp_path / "tower-git.trace"
+    monkeypatch.setenv("GIT_TRACE", str(trace))
+    result = subprocess.run([sys.executable, str(Path(d.__file__).with_name("tower.py")), str(work),
+                             "--remote", "--json", "--section", "controller"],
+                            capture_output=True, text=True, check=True)
+    controller = json.loads(result.stdout)["controller"]
+    assert bool(controller["errors"]) == (event == "damaged")
+    assert "ls-remote" not in trace.read_text() and "fetch" not in trace.read_text()

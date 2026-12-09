@@ -47,6 +47,12 @@ unknown independently of the review rows. The driver reads both
 - **chronic-red** — a gate red for two days or more
 - **stale-worker** — a branch with work (ahead or dirty) but no commit and no report for an hour (`--stale-minutes`, else `PROCESS_STALE_MINUTES`, else the policy's `stale_minutes`); a worker whose latest report is `review-pass`, `done` or `idle` is parked, not stale. When processes run in the worktree, `what` names them ("busy: claude"): a busy process is no sign of progress, so the finding stays `medium`
 - **permission-prompt** (high) — a live `runner: tmux` worker whose screen shows a permission dialog (its last 30 lines below the input line: `Do you want to …`, `Allow …?`, `(y/n)`, numbered Yes/No — `dispatch.dialog_line`, the recogniser `say` uses) and printed nothing for 3 minutes (`--prompt-minutes`, else `PROCESS_PROMPT_MINUTES`, else the policy's `prompt_minutes`); names the dialog line; approve it in the session or put that one simple command on the allowlist — never a wait loop, a worker runs one simple command per Bash call. No `question-unrouted` for that session: a prompt is no question for the steward. A detached `claude -p` run never shows a prompt (a tool it may not use is refused there), so it never has this finding
+- **held** (high, or medium if the phase end is unreadable) marks a local
+  session whose phase ended and whose report is at least four hours old.
+  The finding can appear alongside a permission prompt. Set the threshold
+  with `--hold-alarm-minutes`, `PROCESS_HOLD_ALARM_MINUTES`, or the policy's
+  `hold_alarm_minutes`, in that order. CLI and environment accept zero for
+  an immediate check. The policy requires a positive integer.
 - **remote-unreachable** — `--remote` could not fetch; the table may be stale
 - **remote-residue** — unmerged branches on origin untouched for 14 days, counted not listed
 - **train-hold** (medium) — a live local branch ahead of the base that the train holds by its own rule (`tower.train_holds`, the one owner the train reads too), while a later report (`idle`, `planned`) hides the hold from the reports list; a `blocked` that is the latest report is the `blocked` finding instead
@@ -295,20 +301,18 @@ acts on — the tasks read at origin as last fetched, no network. When the
 phase end cannot be read, the finding is still raised, at medium. A worker
 on another host shows no screen here; its reports speak for it.
 
-Phases chain themselves: `dispatch.py chain` (from the steward's tick or
-`dispatch.py autopilot`) stops a `planned` plan session and queues `execute`
-once the process gates are green on the plan's worktree (a red verdict is said
-on every tick until a new plan commit) and a Tier 2+ plan carries its plan
+The controller stops a `planned` plan session and queues `execute`
+once the process gates are green on the plan's worktree and a Tier 2+ plan carries its plan
 pass — at Tier 3 it first queues a plan review (`review --plan-review`), whose
 pass queues execute. A `start --phase review` without the flag is a plan review
 on its own when the branch changes nothing beyond plans and bookkeeping and an
 own Tier 2+ plan has no pass for its current text (`plan_review_due`;
 downstream two sessions started for a changed plan stopped with "no code");
 stops a `pushed` execute session and queues `review` once the branch's plan on
-origin has no open task (`pushed` comes at the first push) and origin carries
+origin is readable and has no open task (`pushed` comes at the first push) and origin carries
 code beyond the last attestation (a commit recording a REVIEW line — an
 attestation-only push reviews nothing); stops a `review-pass` review session
-once its attestation is on origin — the report is the train's ticket. `blocked`
+once its attestation is on origin. `blocked`
 queues nothing: the steward decides. A plan that gained `REPLAN … rebuild`
 after a blocked round invalidates its prior plan review pass and requires a
 new plan review before execute resumes (mandatory rule 4): `dispatch.py start`
@@ -322,8 +326,68 @@ and `dispatch.py queue drop` reorder or remove one entry under the same queue lo
 (selected by 1-based `--index` or canonical `--issue` + `--phase` + flags, failing closed
 when ambiguous), and `dispatch.py drain` starts what may start now, in order, under a lock
 (two steward ticks never start a line twice): a line the caps or lanes refuse,
-or whose start fails, stays queued and does not hold the lines behind it; one
-line per issue and phase.
+or whose start fails, stays queued and does not hold the lines behind it.
+Legacy entries are deduplicated by issue, phase and flags.
+
+`service_tick.py` enables the plan-gate retry and holds. A runner-confirmed
+blocking abort gets one retry on the next eligible tick at the same commit.
+The controller holds a judged red for the steward and caches it against the
+checked commit and session. A plan-gate form failure goes through manual
+`dispatch.py say <branch>`. Ask the writer to correct the plan and report
+`planned`. Use the reviewer's `class=mechanical`, named `rule=`, and
+`kind=process` or `kind=test-gap` to identify a code-review form finding.
+Pass the selected review report to a manual fix with `--ref <path>`.
+
+For a Git red, repair Git and re-dispatch if checking the same commit.
+For an unknown, interrupted or exhausted attempt, pause the service timer
+and let the active tick finish. For an interrupted attempt, verify the
+prior runner and its children have stopped. Repair the checkout, then use
+foreground `dispatch.py chain` to obtain a fresh verdict. Stop and re-dispatch
+as needed. Foreground checks use the legacy gate path and leave the saved
+retry budget intact. The saved hold still governs later service ticks.
+
+A code REVIEW pass published from another host can board one completed own
+active plan through the train's origin route. The branch must already be in
+the train snapshot, and local and published reports must be readable. The train
+refreshes branch and report inputs at boarding and before landing. Keep
+writing explicit phase reports for the controller and follow the existing
+closing checks and `blocked`, `failed` and `done` instructions.
+
+`dispatch.py state --json` and `tower.py --json --section controller` show
+the rule selected for each local dispatch record. Each rule declares who acts,
+its checks in order and the action those checks allow. The view names the first
+pending check and reads local files without refreshing origin or probing
+workers. Saved gate evidence includes the full last observed HEAD, outcome,
+actor and retry state. The timer evaluates the checks and performs the transition.
+`CHAIN_ROWS` declares each per-session rule. New rules can use the default
+and no-report cells. The actor reads `_session_state` for local sessions and
+`_remote_review_outcome` for the terminal remote code-review row. The
+plan-gate step uses `judge_plan_gates`, where only a green verdict advances.
+A resume row can declare an `Advance.effect` after the clean-worktree,
+dry-run and same-session checks. The attested rows use
+`HOLD_REFUSED_OFFERS` to decide whether an offer refusal holds the session.
+Routine tick steps belong in `TICK_STEPS` and run under the chain lock.
+
+To queue one deferred attempt for a local runner, add `--enqueue` to
+`dispatch.py start`. The command prints the intent ID after saving it. Exit
+75 means the queue or its legacy migration lock is busy. The existing timer,
+or a manual `dispatch.py chain`, applies the ordinary start checks when its
+drain reaches the request. Plain `start`, remote handoff and `--dry-run` use
+the foreground path. Real starts that share a Git common directory serialize
+admission through launch and record publication.
+
+Read the saved intent in `dispatch.py state` or `queue list`. A held request
+carries the refusal reason. An `attempting` request left after interruption
+means launch is uncertain. Check the session and worktree before using
+`queue drop --index N` to clear it and submitting a new request. Reconcile
+or clear tagged requests before using an older queue writer.
+
+Queue writers refuse damaged files and identify the path or row. This applies
+to legacy queues too. Pause the timer and other queue writers, back up the
+named file, then correct the damaged row or restore a known-good copy.
+Preserve valid entries and any `queue` branch record. Reconcile an
+`attempting` entry before changing its state. Check the repaired queue with
+`dispatch.py state --json` before restarting the timer.
 
 **Zero-LLM autopilot (`dispatch.py autopilot`).** Routine transitions need no
 LLM session: `dispatch.py autopilot [--dry-run] [--tidy] [--tidy-hours N]
@@ -340,18 +404,18 @@ touches tracked working-tree files or the git index). Run it on a schedule or
 hook so the Steward watches only exception/judgment events
 (`blocked,failed,stale,prompt,review-pass`).
 
-### Project step for a systemd user timer
+### Project step for systemd user timers
 
 On the dispatch host, use the dispatch account and its controller checkout.
-Choose a unit basename unique to the project, shown here as
-`process-autopilot-PROJECT`. Write both files under `~/.config/systemd/user/`
-with that basename and the actual absolute paths. Set `PATH` for `uv`, Git,
-tmux and the project's worker commands. The account needs its usual
-noninteractive Git and worker credentials.
+Write the units under `~/.config/systemd/user/` with unique project names
+and the actual absolute paths. Set `PATH` for `uv`, Git, tmux and the
+project's worker commands. The account needs its usual noninteractive Git
+and worker credentials.
 
-On the train host, set `PROCESS_TRAIN_HOME` to the project's existing train
-checkout. It must share the controller's Git common directory and meet the
-train's location rules. On a dispatch-only host, replace the
+On the train host, set `PROCESS_TRAIN_HOME` in both services to the
+project's existing train checkout. It must share the controller's Git common
+directory and meet the train's location rules. On a dispatch-only host,
+install just the autopilot units and replace the
 `Environment="PROCESS_TRAIN_HOME=…"` line with
 `UnsetEnvironment=PROCESS_TRAIN_HOME`.
 
@@ -366,20 +430,12 @@ Type=oneshot
 WorkingDirectory=/absolute/controller
 Environment="PATH=/absolute/user/bin:/usr/local/bin:/usr/bin:/bin"
 Environment="PROCESS_TRAIN_HOME=/absolute/train-home"
-ExecStart="/absolute/user/bin/uv" run "/absolute/controller/scripts/process/service_tick.py" --root "/absolute/controller"
+ExecStart="/absolute/user/bin/uv" run "/absolute/controller/scripts/process/service_tick.py" --root "/absolute/controller" --leg autopilot
 SuccessExitStatus=75
 KillMode=process
 StandardOutput=journal
 StandardError=journal
 ```
-
-Each tick waits for autopilot, then calls `train.py depart` in the configured
-checkout. This command records the comparison when the train supports it.
-`KillMode=process` lets detached dispatch workers and tmux servers survive the
-tick. Leave `RemainAfterExit` at its default so the timer can start a fresh
-oneshot after completion. Exit 75 means contention and counts as success for
-systemd. A refused departure or other hard failure appears in the unit status
-and journal.
 
 `process-autopilot-PROJECT.timer`
 
@@ -397,20 +453,60 @@ Unit=process-autopilot-PROJECT.service
 WantedBy=timers.target
 ```
 
-1. Run `systemd-analyze --user verify` with both unit file paths, then run
+`process-train-PROJECT.service`
+
+```ini
+[Unit]
+Description=Process train departure tick for PROJECT
+
+[Service]
+Type=oneshot
+WorkingDirectory=/absolute/controller
+Environment="PATH=/absolute/user/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="PROCESS_TRAIN_HOME=/absolute/train-home"
+ExecStart="/absolute/user/bin/uv" run "/absolute/controller/scripts/process/service_tick.py" --root "/absolute/controller" --leg depart
+SuccessExitStatus=75
+StandardOutput=journal
+StandardError=journal
+```
+
+`process-train-PROJECT.timer`
+
+```ini
+[Unit]
+Description=Schedule process train departure for PROJECT
+
+[Timer]
+OnActiveSec=2min
+OnUnitInactiveSec=2min
+AccuracySec=1s
+Unit=process-train-PROJECT.service
+
+[Install]
+WantedBy=timers.target
+```
+
+`KillMode=process` lets detached dispatch workers and tmux servers survive
+their dispatch tick. Leave `RemainAfterExit` at its default so each timer
+can start a fresh oneshot after completion. Exit 75 means contention and
+counts as success for systemd. The departure journal shows comparisons,
+armed waits, attempts and refusals. A legacy service without `--leg` still calls dispatch
+and the comparison entry. Once armed, that entry directs the owner to the
+dedicated departure leg.
+
+1. Run `systemd-analyze --user verify` with the unit file paths, then run
    `systemctl --user daemon-reload` and
-   `systemctl --user enable --now process-autopilot-PROJECT.timer`.
-   Enabling the timer opts the project in. The user manager must stay
-   running for unattended ticks.
-2. Check `systemctl --user status process-autopilot-PROJECT.service`,
-   `systemctl --user list-timers process-autopilot-PROJECT.timer` and
-   `journalctl --user -u process-autopilot-PROJECT.service`. Once the train
-   supports departure comparisons, check the departure decision on a tick
-   with no local review-pass.
+   `systemctl --user enable --now process-autopilot-PROJECT.timer process-train-PROJECT.timer`.
+   Enable only the autopilot timer on a dispatch-only host. The user manager
+   must stay running for unattended ticks.
+2. Check both timer registrations with
+   `systemctl --user list-timers process-autopilot-PROJECT.timer process-train-PROJECT.timer`.
+   Use `journalctl --user -u process-train-PROJECT.service` to verify a
+   scheduled comparison in the departure service while the train is off.
 3. To opt out, run
-   `systemctl --user disable --now process-autopilot-PROJECT.timer`.
-   Let any active tick finish, then remove the two files and reload the user
-   manager.
+   `systemctl --user disable --now process-autopilot-PROJECT.timer process-train-PROJECT.timer`
+   for the installed timers. Let active ticks finish, remove the units and
+   reload the user manager.
 
 **Warm builds, post-block `fix` cells, Steward briefs, and `track_refs`.** For Tier 1 and
 Tier-2-Light parcels, `dispatch.py start --issue N --phase build --tier 2 [--track <name>]` (alias for `--phase execute --warm`; `--track` is required once `steering.tracks` is set) runs plan and execute warm in one session without a cold-start handoff (refused without explicit Tier 1–2, on branches carrying a Tier 3+ plan, or on an uncleared `REPLAN … rebuild`, and never bypassing `brainstorm` approval); Tier 2 either runs a fresh subagent plan check before coding or — for a qualifying Tier-2-Light single-parcel change without gate code, `REPLAN … rebuild`, or a standing plan block (`risk-tiers.md`) — records `skipped plan-review work=<id>-plan: tier-2-light, 1 parcel, <=200 LOC, no risk triggers` in the plan (recognized by `dispatch.py chain` strictly for Tier 2), then hands off to an independent `review` on `pushed`. Optional policy cells `fix` and `build` in `model-policy*.json` fall back to `execute` when omitted (and never widen `PHASES` or `merge_route.KNOWN_PHASES`): on a non-warm `execute` after a blocking `REVIEW` verdict on the branch's own work IDs (or with `--fix`), `dispatch.py` selects the `fix` cell (unless overridden by `--class`) so Tier 2+ post-block fixes stay at reviewer strength. Pass `--brief "<text>"` for compact brainstorm decisions and repeatable `--ref <repo-relative-path>` for committed repo files visible inside the worker's worktree (both refused on `review` to preserve reviewer independence; untracked local drafts travel via `--brief` or issue comment). Projects may also configure `"track_refs": {"<track>": ["<repo-relative-path>", ...]}` in `model-policy*.json` / `model-policy*.local.json` (e.g. `{"ui": ["docs/design/components.md", "docs/design/tokens.md"]}`) so non-review starts on that track automatically merge and deduplicate those refs ahead of CLI `--ref` (still capped at 10 and strictly never injected on `review`).

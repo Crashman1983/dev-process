@@ -3,9 +3,10 @@ import pytest
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-from _helpers import init_repo
+from _helpers import init_repo, load_script
 
 
 def _git(root: Path, *args: str):
@@ -1164,7 +1165,7 @@ def test_a_hold_behind_a_later_idle_is_a_train_hold_in_tower_and_train(render, t
     by = {c["branch"]: c for c in train.candidates(out, "main", "main")}
     assert all(any("latest report `blocked`" in why for why in by[b]["reasons"]) for b in ("alpha", "gamma")), by
     assert set(train._tower.train_holds(out)) == {"alpha", "gamma"}
-    monkeypatch.setattr(train._tower, "train_holds", lambda root: {})
+    monkeypatch.setattr(train._tower, "train_holds", lambda root, **_: {})
     by = {c["branch"]: c for c in train.candidates(out, "main", "main")}
     assert not any("latest report `blocked`" in why for b in ("alpha", "gamma") for why in by[b]["reasons"])
 
@@ -1304,6 +1305,143 @@ def _put_history(out: Path, issue: int, history: dict) -> None:
     d = _common(out) / "process-dispatch" / "phases"
     d.mkdir(parents=True, exist_ok=True)
     (d / f"{issue}.json").write_text(json.dumps(history))
+
+
+@pytest.fixture
+def hold_alarm(render, tmp_path, monkeypatch):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {"tower_ui": True}})
+    _repo(out)
+    wt = _worktree(out, "b", {"work.md": "work"})
+    tower = _load_tower(out)
+    import dispatch as d
+    now = int(time.time())
+    monkeypatch.setattr(tower.time, "time", lambda: now)
+    monkeypatch.setattr(d, "_pane_state", lambda _pane: "live")
+    monkeypatch.setattr(d, "last_output", lambda *_a, **_kw: ("working", 0))
+    monkeypatch.delenv("PROCESS_HOLD_ALARM_MINUTES", raising=False)
+    rec = {"branch": "b", "issue": 7, "phase": "plan", "started": now - 60 * 1000,
+           "worktree": str(wt), "tmux_window": "@7",
+           "pending_prompt": {"since": now - 600, "text": "Allow edit?", "target": "edit"}}
+    d._write_record(out, "b", rec)
+    return out, tower, d, now, rec
+
+
+@pytest.mark.parametrize("minutes", [239, 240])
+def test_held_alarm_threshold_reaches_json_cli_and_fast_ui(hold_alarm, minutes, capsys, monkeypatch):
+    """AC-B4: a recent screen and an old permission prompt can coexist with held."""
+    out, tower, _, now, _ = hold_alarm
+    _put_reports(out, {"worker": "b", "state": "planned", "epoch": now - minutes * 60})
+    assert tower.main(["--json", "--section", "findings", str(out)]) == 0
+    cli = json.loads(capsys.readouterr().out)
+    ui = load_script(out / "scripts/process/tower_ui.py")
+    monkeypatch.setattr(ui, "_tower", tower)
+    fast = ui.build_table(out, slow=False)
+    for data in (cli, fast):
+        found = {f["kind"]: f for f in data["findings"] if f.get("branch") == "b"}
+        assert found["permission-prompt"]["severity"] == "high"
+        assert ("held" in found) == (minutes == 240)
+        if minutes == 240:
+            assert found["held"]["severity"] == "high" and found["held"]["actor"] == "steward"
+    assert fast["sessions"][0].get("hold_phase_over") is (True if minutes == 240 else None)
+    assert fast["sessions"][0]["phase_over"] is None
+
+
+def test_hold_alarm_policy_cli_and_environment_precedence(hold_alarm, monkeypatch, capsys):
+    """AC-B4: absent policy is unchanged and CLI/env zero means immediate."""
+    out, tower, d, now, _ = hold_alarm
+    _put_reports(out, {"worker": "b", "state": "planned", "epoch": now})
+    assert "hold_alarm_minutes" not in d.load_policy(out)
+
+    def held(*args):
+        tower.main(["--json", "--section", "findings", *args, str(out)])
+        return any(f["kind"] == "held" for f in json.loads(capsys.readouterr().out)["findings"])
+
+    assert not held()
+    policy = out / d.LOCAL_POLICY
+    policy.write_text(json.dumps({"hold_alarm_minutes": 0}))
+    with pytest.raises(SystemExit, match="hold_alarm_minutes.*positive integer"):
+        d.load_policy(out)
+    assert tower.resolve_hold_alarm_minutes(out) == 240
+    assert "hold_alarm_minutes" in capsys.readouterr().err
+    policy.write_text(json.dumps({"hold_alarm_minutes": 5}))
+    assert d.load_policy(out)["hold_alarm_minutes"] == 5
+    assert tower.resolve_hold_alarm_minutes(out) == 5
+    monkeypatch.setenv("PROCESS_HOLD_ALARM_MINUTES", "0")
+    assert held() and not held("--hold-alarm-minutes", "1")
+    monkeypatch.setenv("PROCESS_HOLD_ALARM_MINUTES", "-1")
+    assert held("--hold-alarm-minutes", "0")
+    with pytest.raises(SystemExit, match="PROCESS_HOLD_ALARM_MINUTES.*0 or more"):
+        tower.main(["--json", "--section", "worktrees", str(out)])
+
+
+def test_hold_alarm_isolates_unknown_phase_and_filters_other_reports(hold_alarm, monkeypatch):
+    """AC-B4: ask locally, isolate unreadable phase ends, preserve legacy finding filters."""
+    out, tower, d, now, rec = hold_alarm
+    epoch = now - 240 * 60
+    states = {"b": "planned", "remote": "planned", "missing-epoch": "planned",
+              "malformed-epoch": "planned", "blocked": "blocked", "failed": "failed",
+              "done": "done", "running": "started"}
+    for issue, (branch, state) in enumerate(states.items(), 8):
+        if branch != "failed" and branch != "b":
+            d._write_record(out, branch, {**rec, "branch": branch, "issue": issue, "started": 0,
+                                          "remote": branch == "remote"})
+        facts = ({} if branch == "missing-epoch" else
+                 {"epoch": float("inf") if branch == "malformed-epoch" else epoch})
+        _put_reports(out, {"worker": branch, "state": state, **facts})
+
+    calls = []
+
+    def phase(_root, record, _report, *, local):
+        calls.append((record["branch"], local))
+        if record["branch"] == "b":
+            raise OSError("phase unreadable")
+        return False
+
+    monkeypatch.setattr(d, "phase_over", phase)
+    table = tower.build(out, sections=["findings", "reports", "sessions"], slow=False)
+    assert sorted(calls) == [("b", True), ("remote", True), ("running", True)]
+    alarms = {(f["kind"], f.get("branch")): f for f in table["findings"]}
+    assert {key for key in alarms if key[0] == "held"} == {("held", "b")}
+    assert alarms["held", "b"]["severity"] == "medium"
+    assert alarms["held", "b"]["reason"] == "unknown"
+    assert alarms["failed", "failed"]["severity"] == "high"
+    assert alarms["blocked", "blocked"]["severity"] == "high"
+    assert "malformed-epoch" not in {r["worker"] for r in table["reports"]}
+    rows = {r["branch"]: r for r in table["sessions"]}
+    assert "hold_phase_over" not in rows["missing-epoch"]
+    assert rows["running"]["hold_phase_over"] is False
+
+
+@pytest.mark.parametrize("match", ["full", "alias", "prefix", "session", "worktree", "record"])
+def test_hold_alarm_binds_saved_reason_to_full_worktree_head_and_session(hold_alarm, monkeypatch, tmp_path, match):
+    """AC-B4: a saved reason for a different head or session is historical."""
+    out, tower, d, now, rec = hold_alarm
+    _put_reports(out, {"worker": "b", "state": "planned", "epoch": now - 240 * 60})
+    head = _git(Path(rec["worktree"]), "rev-parse", "HEAD").stdout.strip()
+    if match == "alias":
+        alias = tmp_path / "worktree-alias"
+        alias.symlink_to(rec["worktree"], target_is_directory=True)
+        rec = {**rec, "worktree": str(alias)}
+        d._write_record(out, "b", rec)
+    memo_head = head if match != "prefix" else head[:-1] + ("0" if head[-1] != "0" else "1")
+    session = d._blocked.session_identity(rec)
+    if match == "session":
+        session["tmux_window"] = "@8"
+    if match == "worktree":
+        inventory = tower.worktrees(out)
+        monkeypatch.setattr(tower, "worktrees", lambda _root: [w for w in inventory if w.get("branch") != "b"])
+    if match == "record":
+        monkeypatch.setattr(d, "_pane_state", lambda _pane: "unknown")
+    history = d.issue_history(out, 7)
+    history["plan_gate_actions"] = {"b": {"head": memo_head, "session": session, "attempt": 1,
+                                          "outcome": "red", "retry_spent": False, "diagnostic": "form verdict"}}
+    _put_history(out, 7, history)
+    table = tower.build(out, sections=["findings"], slow=False)
+    alarm = next(f for f in table["findings"] if f["kind"] == "held")
+    reason = {"full": "form", "alias": "form", "prefix": "judgement", "session": "judgement",
+              "worktree": "unknown", "record": "unknown"}
+    assert alarm["severity"] == "high" and alarm["reason"] == reason[match]
+    assert (alarm["because"] == "form verdict") == (match in ("full", "alias"))
 
 
 def test_in_progress_is_the_last_report_per_worker_or_a_record_without_one(render, tmp_path, monkeypatch):
@@ -1686,3 +1824,25 @@ def test_flow_cli_day_range_is_shared_with_telemetry(flow_repo, days, status, mo
         expected = json.loads(direct.stdout)
         assert actual.pop("now") and expected.pop("now")
         assert actual == expected and actual["days"] == int(days)
+
+
+@pytest.mark.parametrize("mode,kind,severity", [("armed", "train-armed", "low"),
+                                               ("unknown", "train-arm-unknown", "high")])
+def test_tower_train_arm_findings(render_git, tmp_path, mode, kind, severity):
+    from datetime import datetime, timedelta, timezone
+
+    out = render_git(tmp_path / "repo", {"project_name": "t", "modules": {}})
+    path = out / ".git/process-train/train-arm.json"
+    last = datetime.now(timezone.utc) - timedelta(minutes=10)
+    path.parent.mkdir()
+    path.write_text(json.dumps({
+        "v": 1, "mode": mode, "timestamp": (last + timedelta(minutes=1)).isoformat(),
+        "reason": "week checked", "generation": "a" * 32, "endpoint_digest": "b" * 64,
+        "evidence": {"first": (last - timedelta(days=7)).isoformat(),
+                     "last": last.isoformat(), "dates": 8, "rows": 8},
+    }))
+    result = _tower(out, "--json", "--section", "findings")
+    assert result.returncode == 0, result.stderr
+    findings = json.loads(result.stdout)["findings"]
+    found, = [f for f in findings if f["kind"] == kind]
+    assert found["severity"] == severity

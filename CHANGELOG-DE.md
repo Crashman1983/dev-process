@@ -9,6 +9,60 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.128.0 — Eine Übergangstabelle für den Controller, Review-Freigaben über Origin, Haltegründe und ein aktivierbarer Merge-Zug · 2026-12-09
+
+**Warum.**
+- **Controller.** Die Autopilot-Kette war über Verzweigungen in `dispatch.py` verteilt. Tower und Steward konnten nicht ablesen, warum eine Sitzung an ihrer Stelle stand, und `dispatch start` ließ den Aufrufer auf die Gates warten.
+- **Review-Freigaben von anderen Rechnern.** Ein auf einem anderen Rechner bestandenes Review erreichte den Merge-Zug nur, wenn jemand es als lokalen Bericht weitergab.
+- **Festgehaltene Arbeit.** Bei festgehaltener Arbeit war nicht erkennbar, ob ein Formfehler, ein Infrastrukturfehler oder eine Ermessensfrage vorlag. Eine beendete Phase, die der Controller nicht weiterbewegt hatte, fiel nicht auf.
+- **Merge-Zug.** Nach der Vergleichswoche aus v2.127 blieben die Stunden zwischen bestandenem Review und Merge der gemessene Engpass.
+
+**Was sich ändert.**
+
+*Controller (C)*
+
+- [recommended] **Den Zustand des Controllers mit `dispatch.py state` oder `tower.py --json --section controller` ablesen.** Beide zeigen je Sitzung die ausgewählte Regel, den zuständigen Akteur und die nächste offene Prüfung aus derselben Übergangstabelle, die auch der Service-Timer verwendet. Das Verhalten bleibt unverändert. Ein unlesbarer Dispatch-Eintrag erscheint als unbekannt und hält an.
+- [optional] **Einen Start mit `dispatch.py start --enqueue` einreihen.** Der Befehl hält einen einmaligen lokalen Startversuch fest und kehrt sofort zurück. Der Service-Timer oder `dispatch.py chain` startet ihn. Rückgabecode 75 steht für eine belegte Sperre. Remote-Übergaben laufen weiter im Vordergrund.
+- [required] **Eine beschädigte Startwarteschlange vor der Nutzung reparieren.** Alle schreibenden Prozesse anhalten, die genannte Datei sichern und reparieren, dann mit `dispatch.py state --json` prüfen. Einen angehaltenen oder unklaren Startversuch vor dem Entfernen und erneuten Einreihen abgleichen.
+
+*Review-Freigaben über Origin (O)*
+
+- [recommended] **Den vollständigen Code-REVIEW-Pass im Tier des Plans veröffentlichen.** Ein Branch, der schon im Checkout des Zuges liegt und einen eigenen aktiven Plan mit erledigten Aufgaben hat, kann mit dieser veröffentlichten Freigabe ohne lokalen `review-pass`-Bericht einsteigen. Vor der Landung prüft der Zug den veröffentlichten Stand und die Berichte erneut. Hat sich etwas geändert, hält er an.
+- [required] **Phasenergebnisse und Sperren weiter wie gewohnt melden.** Der Controller schließt Phasen weiterhin anhand dieser Berichte ab.
+
+*Haltegründe und Alarm (B)*
+
+- [recommended] **Grund und Zuständigkeit festgehaltener Arbeit mit `tower.py --json` oder in der Controller-Sicht ablesen.** Befunde zu festgehaltener Arbeit nennen eine Grundklasse (`form`, `infra`, `judgement`, `unknown`) und den Handelnden (`controller` oder `steward`). Die Textansicht zeigt die Zeile `held` mit ihrer Ursache. Einen vom Runner bestätigten blockierenden Abbruch wiederholt der Service-Timer einmal am selben Commit.
+- [required] **Einen unterbrochenen oder ausgeschöpften Gate-Versuch nur bei pausiertem Service-Timer wieder aufnehmen.** Siehe Update.
+- [optional] **Den Alarm für festgehaltene Arbeit einstellen.** Der Tower markiert eine lokale Sitzung, deren Phase beendet ist oder sich nicht prüfen lässt, sobald ihr Bericht vier Stunden alt ist. Einstellbar über `hold_alarm_minutes`, `PROCESS_HOLD_ALARM_MINUTES` oder `--hold-alarm-minutes`.
+
+*Aktivierbarer Merge-Zug (A)*
+
+- [optional] **Den Zug nach der Vergleichswoche mit `train.py arm --why "<Grund>"` aktivieren.** Voraussetzungen sind Vergleiche über sieben Tage an sieben UTC-Daten, genau ein direkter Origin-Endpunkt, `main` oder `master` und kein Preboard. Für die Abfahrt braucht es zusätzlich den Guard des Moduls `git_hooks` und eine eingecheckte `merge_suite`. Der Abfahrtszweig (`service_tick.py --leg depart`) nimmt einen Branch mit unabhängiger, attestierter Freigabe genau an seinem geprüften Commit, führt in einem eigenen Staging-Checkout frische Gates und eine vollständige Merge-Suite aus und pusht mit Lease auf die Basis. Änderungen an Migrationen, Daten und Geheimnissen werden über die gesamte Historie zurückgehalten. Die Bereitstellung bleibt Sache des Owners. `train.py arm --status` und `train.py disarm` prüfen und widerrufen die Aktivierung. Der Tower zeigt `train-armed` und `train-arm-unknown`. Ohne Aktivierung ändert sich nichts.
+
+**Bekannte Einschränkungen.**
+- Nach einer erfolgreichen automatischen Abfahrt wird kein `done`-Bericht geschrieben. Der Vier-Stunden-Alarm kann daher bei einer bereits gemergten Sitzung auslösen (nur bei aktiviertem Zug).
+- Formfehler gehen noch nicht automatisch an ihren Verfasser zurück. Der Steward meldet sie über `dispatch.py say` (Plan) oder übergibt den Review-Bericht per `--ref` (Code). Das folgt in v2.129.
+- Phasenenden stammen weiter aus den Berichten der Worker und werden nicht aus Origin abgeleitet. Die Attest-Angaben werden nicht aus dem Dispatch-Eintrag übernommen. Der Einstieg über eine veröffentlichte Freigabe gilt nur für einen eigenen aktiven Plan.
+- Der aktivierte Zug nimmt je Abfahrt einen lokalen Branch mit. Mehrere Branches je Abfahrt, Preboard-Prüfungen und Branches nur auf Origin laufen über den manuellen Zug. Einen eigenen Klon für den Zug gibt es nicht. Ein zurückgehaltenes Angebot wird bei jedem Tick erneut angeboten und wieder zurückgehalten, ohne abzufahren.
+- Der Alarm gilt nur für lokale Dispatch-Sitzungen. Ein `dispatch.py chain` im Vordergrund bei fehlendem Worktree überspringt die Gates weiterhin, wie schon vor diesem Release.
+- Remote-Übergaben, eine strengere Bereinigung vor der Kette und strengere Prüfungen älterer Felder in Dispatch-Einträgen bleiben unverändert.
+
+**Wirkung.** Die regelbasierten Schritte stehen in einer Tabelle, die der Controller ausführt und Steward und Tower lesen, und ein Start lässt sich einreihen, statt auf die Gates zu warten. Reviews von anderen Rechnern erreichen den Zug selbstständig, festgehaltene Arbeit nennt den Zuständigen, und ein Projekt mit aktiviertem Zug kann einen geprüften Branch ohne manuelle Abfahrt mergen.
+
+**Geänderte Abschnitte.**
+- `docs/process/tower.md`, `.claude/commands/tower.md`, `.agents/skills/tower/SKILL.md`, `scripts/process/dispatch.py`, `scripts/process/tower.py`
+- `docs/process/train.md`, `scripts/process/train.py`, `scripts/process/service_tick.py`, `scripts/process/pre_push.py`, `scripts/process/report.py`, `scripts/process/check_review.py`
+- `scripts/process/blocked.py`
+
+**Update.** `template_update.py` wie gewohnt.
+
+- Ein Overlay, das sich auf die Überschrift „Project step for a systemd user timer“ der Tower-Anleitung bezieht, muss die neue Überschrift „Project step for systemd user timers“ verwenden.
+- Vor der Wiederaufnahme eines unterbrochenen oder ausgeschöpften Gate-Versuchs den Service-Timer pausieren, den laufenden Tick beenden lassen und prüfen, dass der frühere Runner beendet ist. Den Checkout reparieren und mit vorhandenem Runner im Vordergrund `dispatch.py chain` für ein frisches Urteil ausführen.
+- Zum Aktivieren des Zuges den Abfahrtsdienst mit Timer aus der Tower-Anleitung (`process-train-PROJECT` auf `--leg depart`) einrichten und `PROCESS_TRAIN_HOME` in beiden Units setzen. `train.py arm --why "<Grund>"` mit Zustimmung des Owners in einem Terminal im Checkout des Zuges ausführen und mit `arm --status` prüfen. Geerbte Git-Repository-Variablen wie `GIT_ALTERNATE_OBJECT_DIRECTORIES` für den Dienst entfernen. Ein abgelehnter Versuch hinterlässt seinen Checkout und die Ref `train/armed-<stamp>`. Beides entfernen und den Branch mit dem manuellen Zug mergen.
+
+Details: [Plan](docs/analysis/2026-12-08-v2.128.md) mit den Teilen [Controller](docs/analysis/2026-12-08-v2.128-core.md), [Review-Freigaben über Origin](docs/analysis/2026-12-08-v2.128-origin.md), [Haltegründe](docs/analysis/2026-12-08-v2.128-blocked.md) und [aktivierbarer Merge-Zug](docs/analysis/2026-12-08-v2.128-arm.md).
+
 ## v2.127.0 — Geprüfte Formate, Zugvergleiche, Testauswahl und Zeit bis zur Produktion · 2026-12-08
 
 **Warum.**

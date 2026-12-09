@@ -56,12 +56,21 @@ def _departure(controller: Path, configured: str) -> tuple[Path, Path]:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=".")
-    controller = Path(parser.parse_args(argv).root).resolve()
-    dispatch = _run("autopilot", controller, [
-        str(controller / SCRIPTS / "dispatch.py"), "--root", str(controller), "autopilot",
-    ], launch_failure=1)
+    parser.add_argument("--leg", choices=("autopilot", "depart", "both"), default="both")
+    options = parser.parse_args(argv)
+    controller = Path(options.root).resolve()
+    dispatch = 0
+    if options.leg != "depart":
+        dispatch = _run("autopilot", controller, [
+            str(controller / SCRIPTS / "dispatch.py"), "--root", str(controller), "autopilot", "--service-tick",
+        ], launch_failure=1)
+    if options.leg == "autopilot":
+        return dispatch
     configured = os.environ.get("PROCESS_TRAIN_HOME")
     if configured is None:
+        if options.leg == "depart":
+            print("service tick: depart requires PROCESS_TRAIN_HOME", file=sys.stderr)
+            return 2
         return dispatch
     try:
         home, script = _departure(controller, configured)
@@ -69,7 +78,10 @@ def main(argv: list[str]) -> int:
         print(f"service tick: depart refused for {configured!r}: {exc}", file=sys.stderr)
         depart = 2
     else:
-        depart = _run("depart", home, [str(script), "depart", "--root", str(home)], launch_failure=2)
+        args = [str(script), "depart", "--root", str(home)]
+        if options.leg == "depart":
+            args.append("--allow-armed")
+        depart = _run("depart", home, args, launch_failure=2)
     if dispatch not in (0, 75):
         return dispatch
     if depart not in (0, 75):
