@@ -969,8 +969,8 @@ def _arm_record(work, text="{}"):
     return path
 
 
-@pytest.mark.parametrize("arm", ["armed", "unknown", "raising", "no reader", "unreadable"])
-def test_armed_offer_retry_keeps_exact_tip(offer_session, monkeypatch, capsys, arm):
+@pytest.mark.parametrize("arm", ["armed", "unknown", "raising", "no reader", "unreadable", "linked"])
+def test_armed_offer_retry_keeps_exact_tip(offer_session, tmp_path, monkeypatch, capsys, arm):
     """AC-8: an armed or unknown train keeps a refused session; each tick retries its exact tip."""
     mod, work, tip, record = offer_session
     rec = record()
@@ -979,6 +979,11 @@ def test_armed_offer_retry_keeps_exact_tip(offer_session, monkeypatch, capsys, a
         path.unlink()
         path.parent.rmdir()
         path.parent.write_text("not a directory")
+    if arm == "linked":  # the train reads a linked directory as unknown, never as absence
+        path.unlink()
+        path.parent.rmdir()
+        (tmp_path / "elsewhere").mkdir()
+        path.parent.symlink_to(tmp_path / "elsewhere")
     offers = []
 
     def offer(root, *, branch, tip, review=None):

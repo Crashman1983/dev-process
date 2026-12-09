@@ -118,6 +118,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -5896,7 +5897,11 @@ def _offer_arm_hold(root: Path) -> str | None:
     also for an installed train without arming. Any other state is read by
     the train itself, and every failure to read it holds."""
     try:
-        common_dir(root, strict=True).joinpath("process-train", "train-arm.json").lstat()
+        directory = common_dir(root, strict=True) / "process-train"
+        # a linked or replaced directory is the train's unknown state, not absence
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            return "train arm directory is not a plain directory"
+        directory.joinpath("train-arm.json").lstat()
     except FileNotFoundError:
         return None
     except OSError as exc:

@@ -4479,8 +4479,18 @@ class _History(NamedTuple):
     entries: list[tuple[str, bytes, bytes, str]]  # commit, old mode, new mode, path
 
 
+def _armed_env_problem() -> str | None:
+    """An inherited graft file, shallow file, replace base, alternate store or repository
+    override reshapes every armed read: the armed train refuses it, so no child sees one."""
+    if names := process_git.repository_overrides(os.environ, _GIT_ENV):
+        return f"inherited Git repository environment: {', '.join(names)}; unset it for the armed train"
+    return None
+
+
 def _armed_repository_problem(root: Path) -> str | None:
     """Shallow history, grafts and replacement refs make an incoming walk incomplete."""
+    if problem := _armed_env_problem():
+        return problem
     shallow = _out(root, "rev-parse", "--is-shallow-repository")
     if shallow != "false":
         return "shallow or unreadable history"
@@ -5146,6 +5156,8 @@ def _armed_authorize(context: dict) -> str | None:
     Runs after the frame's gates and proof check. The re-read of the same arm
     generation comes last; it is the cancellation boundary for a disarm."""
     try:
+        if problem := _armed_env_problem():
+            return problem
         home = Path(context["home"])
         wt = Path(context["worktree"])
         branch, tip, staged = context["branch"], context["tip"], context["new"]

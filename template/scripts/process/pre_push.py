@@ -63,7 +63,7 @@ from check_review import GitReadError, PUSH_TARGETS_ENV, integration_targets  # 
 
 import quiet  # noqa: E402
 from check_review import BOOKKEEPING, paths_in_flight  # noqa: E402
-from process_git import drop_local_env, git_environment, pushed_commit_problem, run_isolated  # noqa: E402
+from process_git import drop_local_env, git_environment, pushed_commit_problem, repository_overrides, run_isolated  # noqa: E402,E501
 
 STAMP = "process-push-ok"
 STAMPS_KEPT = 400
@@ -671,6 +671,8 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
 
 ARMED_CONTEXT_ENV = merge_route.ARMED_CONTEXT_ENV
 _ARMED_CONFIG_ENV = ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+# what git hands a hook itself, besides the push's private config
+_ARMED_HOOK_ENV = ("GIT_DIR", "GIT_INDEX_FILE", *_ARMED_CONFIG_ENV)
 
 
 def _armed_child_env(env: dict[str, str], *, route: bool = False) -> dict[str, str]:
@@ -776,7 +778,13 @@ def run(root: Path, lines: list, env: dict[str, str], url: str | None = None) ->
         # git hands the hook GIT_DIR, GIT_INDEX_FILE, …: a gate or test that
         # builds its own repo would write into this one. Ordinary suites inherit
         # this process's environment. Gates and the frontend suite use `env`.
+        # The armed push's own history-shaping variables, beyond the ones git hands every
+        # hook and the push's private config (`_armed_child_env`), refuse before the drop.
+        overrides = [] if armed is None else repository_overrides(env, os.environ, allow=_ARMED_HOOK_ENV)
         drop_local_env(env, os.environ)
+        if overrides:
+            _say(f"armed push: inherited Git repository environment {', '.join(overrides)} — refused")
+            return rc
         rc = _run(root, lines, env, ran) if armed is None else _run_armed(root, lines, env, ran, armed, url)
         return rc
     except Exception as exc:  # noqa: BLE001 — a crash is a refusal, never a pass

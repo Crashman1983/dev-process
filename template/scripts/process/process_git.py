@@ -209,6 +209,19 @@ def local_env_vars() -> tuple[str, ...]:
     return names if r.returncode == 0 and names else LOCAL_ENV_VARS
 
 
+# set by git for any hook (GIT_PREFIX) or by the process itself (no replace objects):
+# neither changes which repository or history a reader sees
+_NOT_AN_OVERRIDE = ('GIT_NO_REPLACE_OBJECTS', 'GIT_PREFIX')
+
+
+def repository_overrides(*envs, allow=()) -> list[str]:
+    """The repo-local variables (grafts, shallow file, replace base, alternates, repository
+    and config overrides) set in any of `envs`: an armed train judges history only
+    without them (A, T3), never minus a reader that ignores one."""
+    names = (set(LOCAL_ENV_VARS) | set(local_env_vars())) - set(_NOT_AN_OVERRIDE) - set(allow)
+    return sorted(name for name in names if any(name in env for env in envs))
+
+
 # config handed down through the environment (`git -c`, `GIT_CONFIG_COUNT`):
 # git keeps it for a child in another repository (prepare_other_repo_env), and
 # containers inject credentials, URL rewrites and safe.directory this way

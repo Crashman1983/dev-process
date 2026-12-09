@@ -522,6 +522,55 @@ def test_armed_history_parses_by_structure_and_refuses_rewritten_history(repo, t
     assert "replacement" in train._armed_repository_problem(repo)
 
 
+@pytest.mark.parametrize("name", ["GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_REPLACE_REF_BASE",
+                                  "GIT_ALTERNATE_OBJECT_DIRECTORIES"])
+def test_armed_train_refuses_inherited_history_overrides(repo, tmp_path, monkeypatch, name):
+    """T3: a graft handed in by the environment hides the protected commit from every
+    armed read (`--no-replace-objects` does not undo it); the armed train refuses it."""
+    from test_train import _branch
+
+    _branch(repo, "alpha", {"db/Migrations/0001.sql": "x"})
+    _git(repo, "checkout", "-q", "alpha")
+    _git(repo, "rm", "-q", "db/Migrations/0001.sql")
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src/a").write_text("a")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "drop it again")
+    _git(repo, "checkout", "-q", "main")
+    remote = _with_origin(repo, tmp_path)
+    _git(repo, "push", "-q", "origin", "--all")
+    _armed(repo, remote)
+    tip = _sha(repo, "alpha")
+    train = _history_only(repo, monkeypatch)
+    value = str(tmp_path / "override")
+    if name == "GIT_GRAFT_FILE":
+        (tmp_path / "override").write_text(f"{tip} {_sha(repo, 'main')}\n")
+    monkeypatch.setenv(name, value)
+    monkeypatch.setitem(train._GIT_ENV, name, value)
+    result = train.offer(repo, branch="alpha", tip=tip, review=_review("alpha"))
+    assert result["state"] == "refused" and name in result["reason"], result
+    assert _armed_rows(repo) == []
+    assert name in train._armed_repository_problem(repo)
+    assert name in train._armed_authorize({"home": str(repo)})
+
+
+def test_armed_push_frame_refuses_inherited_history_overrides(repo, monkeypatch, capsys):
+    """The frame refuses a graft the armed push inherits before it drops git's hook variables."""
+    from _helpers import load_script
+
+    pre_push = load_script(repo / "scripts/process/pre_push.py")
+    calls = []
+    monkeypatch.setattr(pre_push, "_run_armed", lambda *args: calls.append(args) or 0)
+    monkeypatch.setattr(pre_push.merge_route, "stamp_guard_run", lambda *_a, **_kw: None)
+    env = {pre_push.ARMED_CONTEXT_ENV: "{}", "GIT_GRAFT_FILE": "/elsewhere/grafts", "GIT_DIR": ".git",
+           "GIT_PREFIX": ""}
+    monkeypatch.delenv("GIT_GRAFT_FILE", raising=False)
+    assert pre_push.run(repo, [], env) == 1
+    assert calls == [] and "GIT_GRAFT_FILE" in capsys.readouterr().err
+    assert pre_push.run(repo, [], {pre_push.ARMED_CONTEXT_ENV: "{}", "GIT_DIR": ".git", "GIT_PREFIX": ""}) == 0
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize("setup", ["rewrite", "scoped redirect"])
 def test_armed_offer_rechecks_origin_wiring_at_offer_time(repo, tmp_path, setup):
     """Config seen while arming can differ from the service: each offer re-resolves the endpoint."""
