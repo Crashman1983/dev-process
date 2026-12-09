@@ -5833,10 +5833,13 @@ def test_owner_proceed_fallback(q_case):
     assert q.d._chain(q.root) == 0 and q.events == [("drain",)]
 
 
-@pytest.mark.parametrize("case", ["two", "irreversible", "worker", "none", "old-ask"])
+@pytest.mark.parametrize("case", ["two", "irreversible", "worker", "none", "old-ask", "Owner", "styled"])
 def test_owner_proceed_fallback_leaves_other_blocks_to_the_steward(q_case, case):
     q = q_case
     block = {
+        # review R1 F3/A2 (L-Q12): another spelling of the owner form is never converted
+        "Owner": Q_BLOCK.replace("2026-12-09 owner:", "2026-12-09 Owner:"),
+        "styled": Q_BLOCK.replace("- DECISION NEEDED", "- **DECISION NEEDED**"),
         "two": Q_BLOCK + Q_BLOCK.replace("Which list order", "Which colour"),
         "irreversible": Q_BLOCK.replace("one line of code", "one line; then deploy"),
         "worker": Q_BLOCK.replace("2026-12-09 owner:", "2026-12-09 api:"),
@@ -5853,6 +5856,34 @@ def test_owner_proceed_fallback_leaves_other_blocks_to_the_steward(q_case, case)
     head = _qgit(q.root, "rev-parse", "HEAD")
     assert q.d._chain(q.root) == 0 and q.events == [("drain",)]
     assert _qgit(q.root, "rev-parse", "HEAD") == head
+
+
+def test_owner_proceed_fallback_after_a_blank_line(q_case):
+    """The question's own line is found when a blank line stands above it."""
+    q = q_case
+    _q_blocked(q, "\n" + Q_BLOCK)
+    q.d.stop = lambda *_a, **_kw: q.events.append(("stop",)) or 1
+    assert q.d._chain(q.root) == 0
+    assert _qgit(q.root, "log", "-1", "--format=%s").startswith("decision: controller-proceeded q=")
+
+
+def test_owner_proceed_converts_an_asked_question_and_the_owner_still_vetoes(q_case):
+    """Review R1 F2/A1: an `ask`ed question that waited (`— q=<id>`) is converted under its
+    id; the owner's veto and answer still reach it."""
+    q = q_case
+    q.oq._dispatch()._write_record(q.root, "7-feature", {"branch": "7-feature", "phase": "execute", "issue": 7})
+    (q.root / "scratch.key").write_text("tmp\n")  # an untracked protected file: the ask waits
+    assert q.oq.ask(q.root, Q_PLAN, Q_BLOCK.encode(), now=q.now) == 3
+    (q.root / "scratch.key").unlink()
+    qid = _qgit(q.root, "log", "-1", "--format=%s").rsplit("=", 1)[1]
+    q.rec.update(phase="execute", start_head=_qgit(q.root, "rev-parse", "HEAD~1"))
+    q.rep["state"] = "blocked"
+    q.d.stop = lambda *_a, **_kw: q.events.append(("stop",)) or 1
+    assert q.d._chain(q.root) == 0
+    assert _qgit(q.root, "log", "-1", "--format=%s") == f"decision: controller-proceeded q={qid}"
+    assert q.oq.veto(q.root, qid, b"by name, please", now=q.now) == 0
+    roles = q.oq.find(q.oq.q_lines((q.root / Q_PLAN).read_text()), qid)
+    assert roles["owner"].action == "veto" and roles["rework"].open
 
 
 def test_owner_proceed_fallback_spec_kit(q_case):

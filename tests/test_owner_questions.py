@@ -454,6 +454,46 @@ def test_answer_confirms_or_answers(oq, repo, capsys):
     assert not oq._review.open_questions(text)
 
 
+def test_veto_into_an_unclosed_fence_writes_nothing(oq, repo, capsys):
+    """Review R1 A7: a line written inside a fence left open would read as a quotation —
+    the veto (and `ask`) refuse, nothing written."""
+    assert _ask(oq, repo) == 0
+    qid = _qid(oq)
+    text = (repo / PLAN).read_text().replace("\n## Tasks", "\n```text\nx = 1\n\n## Tasks")
+    head = commit(repo, PLAN, text, "a snippet, its fence left open")
+    assert _veto(oq, repo, qid, "no") == 2
+    assert git_out(repo, "rev-parse", "HEAD") == head and (repo / PLAN).read_text() == text
+    assert _ask(oq, repo, BLOCK.replace("Which list order", "Which colour")) == 2
+    assert git_out(repo, "rev-parse", "HEAD") == head
+
+
+def test_veto_reads_the_plan_after_the_wait(oq, repo, monkeypatch):
+    """Review R1 F6: a worker's commit during the wait for a clean plan is read — the line
+    numbers and the owner lines come from the plan as it is then."""
+    assert _ask(oq, repo, BLOCK.replace("one line of code", "the deploy")) == 3
+    qid = _qid(oq)
+
+    def worker_commits(wt, rel):
+        text = (wt / rel).read_text().replace("## Decisions\n", "## Decisions\n\n- DECISION 2026-12-09 dev-process: more.\n")
+        commit(wt, rel, text, "worker")
+        return True
+
+    monkeypatch.setattr(oq, "_wait_clean", worker_commits)
+    assert _answer(oq, repo, qid, "by name", option="B") == 0
+    roles = oq.find(oq.q_lines((repo / PLAN).read_text()), qid)
+    assert not roles["waiting"].open and roles["owner"].option == "B"
+
+
+def test_veto_ignores_a_stray_copy_of_a_plan(oq, repo):
+    """Review R1 F6/A6 (L-Q4): W1 finds the id in the branch's own plans at HEAD — an
+    untracked copy of the plan in the worktree is neither a second hit nor a target."""
+    assert _ask(oq, repo) == 0
+    write(repo, ".process-work/plans/2026-12-09-feature-copy.md", (repo / PLAN).read_text())
+    assert _veto(oq, repo, _qid(oq), "no") == 0
+    assert "rework: owner veto" in (repo / PLAN).read_text()
+    assert "rework: owner veto" not in (repo / ".process-work/plans/2026-12-09-feature-copy.md").read_text()
+
+
 def _merge(repo: Path) -> None:
     git(repo, "checkout", "-q", "main")
     git(repo, "merge", "-q", "--no-ff", "7-feature", "-m", "merge feature")

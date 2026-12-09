@@ -431,9 +431,12 @@ _DECISIONS = re.compile(r"^ {0,3}(#{2,4})[ \t]+Decisions\b", re.IGNORECASE)
 
 def decisions_end(text: str) -> int | None:
     """The line index after the last line of the plan's `## Decisions` section (trailing
-    blank lines left out), or None without one outside a fence."""
+    blank lines left out), or None without one outside a fence — or with a fence left open
+    (a line written there would read as a quotation: review R1 A7)."""
     lines = text.splitlines()
-    rows = fenced_lines(text)[0]
+    rows, unclosed = fenced_lines(text)
+    if unclosed is not None:
+        return None
     start = level = None
     for n, line in rows:
         if start is None:
@@ -466,6 +469,13 @@ def append_lines(text: str, new: list[str]) -> str:
     if at is None:
         raise ValueError("the plan has no `## Decisions` section")
     return insert_lines(text, at, new)
+
+
+def _reads_back(after: str, qid: str, want) -> bool:
+    """Write-then-verify (review R1): the new text, read back by Q's one parser, holds what
+    the writer meant — else nothing is written (a fence, a look-alike line, a duplicate)."""
+    roles = find(q_lines(after), qid)
+    return isinstance(roles, dict) and bool(want(roles))
 
 
 def _commit_plan(root: Path, rel: str, before: bytes, after: str, subject: str, body: str = "") -> bool:
@@ -601,6 +611,10 @@ def ask(root: Path, plan: str, data: bytes, *, now: _dt.datetime | None = None) 
     else:
         head_line = f"- DECISION NEEDED {date} owner: {block.question} — q={qid}"
     after = append_lines(current, [head_line, *block.items])
+    role = "proceeded" if cls == "reversible" else "waiting"
+    if not _reads_back(after, qid, lambda r: role in r and (role == "proceeded" or r[role].open)):
+        _say(f"q={qid}: the written line does not read back in {plan} — nothing written")
+        return EXIT_REFUSED
     if not _commit_plan(root, plan, before, after, f"decision: ask q={qid}"):
         return EXIT_COMMIT
     if cls == "reversible":
@@ -792,9 +806,10 @@ def _local(root: Path, qid: str) -> list[Hit] | str:
     for branch, wt in d._worktrees(root).items():
         if f"refs/heads/{branch}" in targets or not Path(wt).is_dir():
             continue
-        found = _scan(_review.record_texts(Path(wt), PLAN_KINDS), qid)
+        # the branch's own plans at HEAD (L-Q4), never every file of the worktree
+        found = _scan(own_plan_texts(Path(wt), "HEAD", branch, d), qid)
         if isinstance(found, str):
-            return found
+            return f"{found} (in {branch})"
         hits += [Hit("local", str(wt), branch, rel, text, roles) for rel, text, roles in found]
     return hits
 
@@ -900,13 +915,31 @@ def _record_owner(root: Path, qid: str, data: bytes, *, action: str, option: str
 
 def _w1(root: Path, hit: Hit, qid: str, words: str, raw: str, action: str, option: str | None, via: str | None,
         now: _dt.datetime) -> int:
-    wt, rel, roles = Path(hit.ref), hit.rel, hit.roles
-    proceeded, waiting = roles.get("proceeded"), roles.get("waiting")
+    wt, rel = Path(hit.ref), hit.rel
+    # the plan is read, parsed and judged only once it is clean: a worker's commit during
+    # the wait never leaves a stale line number or a missed owner line (review R1 F6)
+    if not _wait_clean(wt, rel):
+        _say(f"{rel} in {wt} has uncommitted edits — the worker commits first; nothing written")
+        return EXIT_DIRTY
+    path = wt / rel
+    try:
+        before = path.read_bytes()
+        text = before.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        _say(f"{rel} cannot be read as UTF-8 — nothing written")
+        return EXIT_REFUSED
+    roles = find(q_lines(text), qid)
+    if isinstance(roles, str):
+        _say(f"q={qid} is {roles} in {rel} — nothing written")
+        return EXIT_REFUSED
+    proceeded = roles.get("proceeded")
+    # a converted question keeps its id on the resolved line: the proceeded line decides
+    waiting = roles.get("waiting") if proceeded is None else None
     head = proceeded or waiting
     if head is None:
         _say(f"q={qid} has no question line in {rel} — nothing written")
         return EXIT_REFUSED
-    labels = _labels(hit.text, head.line)
+    labels = _labels(text, head.line)
     want = "veto" if action == "veto" else "option"
     if action == "answer":
         option = (option or (proceeded.option if proceeded else "")).upper()
@@ -927,16 +960,6 @@ def _w1(root: Path, hit: Hit, qid: str, words: str, raw: str, action: str, optio
         return EXIT_REFUSED
     if waiting is not None and not waiting.open:
         _say(f"q={qid} is already answered in {rel} — nothing written")
-        return EXIT_REFUSED
-    if not _wait_clean(wt, rel):
-        _say(f"{rel} in {wt} has uncommitted edits — the worker commits first; nothing written")
-        return EXIT_DIRTY
-    path = wt / rel
-    before = path.read_bytes()
-    try:
-        text = before.decode("utf-8")
-    except UnicodeDecodeError:
-        _say(f"{rel} is not UTF-8 — nothing written")
         return EXIT_REFUSED
     date = now.strftime("%Y-%m-%d")
     if action == "veto":
@@ -959,6 +982,20 @@ def _w1(root: Path, hit: Hit, qid: str, words: str, raw: str, action: str, optio
         after = append_lines(text, new)
     except ValueError as exc:
         _say(f"{exc} — nothing written")
+        return EXIT_REFUSED
+
+    def written(r: dict) -> bool:
+        owner = r.get("owner")
+        if owner is None or not _same(owner, want, option or "", words):
+            return False
+        if action == "veto":
+            return "rework" in r and bool(r["rework"].open)
+        return "waiting" not in r or proceeded is not None or not r["waiting"].open
+
+    if not _reads_back(after, qid, written):
+        _say(f"q={qid}: the owner's line does not read back in {rel} (an open fence, a look-alike line?) — "
+             "nothing written")
+        print("\n".join(new))
         return EXIT_REFUSED
     if not _commit_plan(wt, rel, before, after, f"decision: {action} q={qid}", _commit_body(raw, via)):
         print("\n".join(new))
@@ -1185,19 +1222,25 @@ def proceed_state(root: Path, rec: dict, rep: dict | None, d) -> ProceedState | 
         return f"the own plans of {branch} at {head[:12]} cannot be read"
     opened = [(rel, text, m) for rel, text in texts for m in _review.open_questions(text)]
     if not opened:
+        if resumed and d._chain_issue(rec) is None:
+            return "a converted owner question on a record without an issue"
         return ProceedState("resume", subject.group(1)) if resumed else False
     if len(opened) != 1:
         return False
     rel, text, m = opened[0]
-    if (m.group(2) or "").strip().casefold() != "owner":
+    # the question's own line (the pattern's `^\s*` may start on a blank line above it)
+    lines = text.splitlines()
+    at = text.count("\n", 0, m.start(1))
+    line = lines[at] if at < len(lines) else ""
+    # fail closed (L-Q12): only the owner form exactly as `ask` and tower.md write it is
+    # converted — another spelling (`Owner:`, `**DECISION NEEDED**`) keeps today's route
+    if (m.group(2) or "").strip() != "owner" or _HEAD.match(line) is None:
         return False
     rest = m.group(3)
     tail = _TAIL.search(rest)
     question = rest[:tail.start()] if tail else rest
-    lines = text.splitlines()
-    at = next((i for i, ln in enumerate(lines) if ln == m.group(0)), None)
-    items = _items_after(text, at + 1) if at is not None else []
-    block = parse_block("\n".join([f"- DECISION NEEDED {m.group(1)} owner: {question}", *items]))
+    block = parse_block("\n".join([f"- DECISION NEEDED {m.group(1)} owner: {question}",
+                                   *_items_after(text, at + 1)]))
     if isinstance(block, str):
         return False
     fork = d._integration_base(wt, head)
@@ -1210,7 +1253,7 @@ def proceed_state(root: Path, rec: dict, rep: dict | None, d) -> ProceedState | 
     if d._chain_issue(rec) is None:
         return "a reversible owner question on a record without an issue"
     qid = tail.group(1) if tail else question_id(branch, rel, m.group(1), question)
-    return ProceedState("convert", qid, rel, m.group(0), block, m.group(1))
+    return ProceedState("convert", qid, rel, line, block, m.group(1))
 
 
 def proceed_fact(root: Path, rec: dict, rep: dict | None, d) -> bool | str:
@@ -1262,6 +1305,9 @@ def convert(wt: Path, state: ProceedState, phase: str, d, *, now: _dt.datetime |
         return None
     marked = re.sub(r"(DECISION NEEDED\s+\d{4}-\d{2}-\d{2}\s+owner)(\s*:)",
                     r"\1 (resolved → proceeded-on-recommendation)\2", lines[idx[0]], count=1)
+    if marked == lines[idx[0]]:
+        return None
+    opened = len(_review.open_questions(text))
     lines[idx[0]] = marked
     block = state.block
     until = (now + _dt.timedelta(hours=veto_hours(d.load_policy(wt)))).strftime(STAMP)
@@ -1271,6 +1317,10 @@ def convert(wt: Path, state: ProceedState, phase: str, d, *, now: _dt.datetime |
     try:
         after = append_lines("".join(lines), [head, *block.items])
     except ValueError:
+        return None
+    # read back: one proceeded line for the id, and the question no longer open
+    if (not _reads_back(after, state.id, lambda r: "proceeded" in r)
+            or len(_review.open_questions(after)) != opened - 1):
         return None
     if not _commit_plan(wt, state.plan, before, after, f"decision: controller-proceeded q={state.id}"):
         return None
