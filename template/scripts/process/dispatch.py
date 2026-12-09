@@ -249,6 +249,16 @@ def load_policy(root: Path, harness: str | None = None) -> dict:
         if (quiet is not None or key == "hold_alarm_minutes" and key in data) and (
                 isinstance(quiet, bool) or not isinstance(quiet, int) or quiet <= 0):
             raise SystemExit(f"dispatch: {name} `{key}` must be a positive integer, got {quiet!r}")
+    # Q: the veto window of a decision taken on the recommendation, and the words that keep a
+    # question the owner's (owner_questions.py); absent keys change nothing
+    hours = data.get("owner_veto_hours")
+    if "owner_veto_hours" in data and (isinstance(hours, bool) or not isinstance(hours, int)
+                                       or not 1 <= hours <= 336):
+        raise SystemExit(f"dispatch: {name} `owner_veto_hours` must be an integer from 1 to 336, got {hours!r}")
+    words = data.get("owner_veto_words")
+    if "owner_veto_words" in data and not (isinstance(words, list) and all(
+            isinstance(w, str) and w.strip() for w in words)):
+        raise SystemExit(f"dispatch: {name} `owner_veto_words` must be a list of non-empty words, got {words!r}")
     for key in ("phases", "tiers", "default"):
         if not isinstance(data.get(key) or {}, dict):
             raise SystemExit(f"dispatch: {name} `{key}` must be an object")

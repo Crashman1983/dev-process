@@ -132,3 +132,21 @@ def test_the_local_file_changes_one_class_cell(render, tmp_path):
 
     assert design.returncode == 0 and "execute: my-large" in design.stdout, design.stdout + design.stderr
     assert mech.returncode == 0 and "execute: claude-haiku-5" in mech.stdout, mech.stdout + mech.stderr
+
+
+def test_owner_veto_keys_absent_change_nothing_and_invalid_refuse(render, tmp_path):
+    """Q (AC-15): `owner_veto_hours` (1–336, default 24) and `owner_veto_words` (a list of
+    words) are optional; a wrong type or range refuses naming the key."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    before = _dispatch(out, "policy")
+    assert before.returncode == 0, before.stderr
+    _local(out, {"owner_veto_hours": 48, "owner_veto_words": ["banner", "Preisliste"]})
+    ok = _dispatch(out, "policy")
+    assert ok.returncode == 0 and ok.stdout == before.stdout, ok.stderr
+    for bad in ({"owner_veto_hours": 0}, {"owner_veto_hours": 337}, {"owner_veto_hours": True},
+                {"owner_veto_hours": "24"}, {"owner_veto_words": "banner"}, {"owner_veto_words": [""]},
+                {"owner_veto_words": [3]}):
+        _local(out, bad)
+        r = _dispatch(out, "policy")
+        key = next(iter(bad))
+        assert r.returncode != 0 and key in r.stderr, (bad, r.stderr)
