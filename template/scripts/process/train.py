@@ -4557,6 +4557,14 @@ def _armed_protected(path: str, config: str) -> bool:
             or any(folded.startswith(prefix.casefold()) for prefix in PROCESS_PATHS))
 
 
+def protected_path(path: str) -> bool:
+    """The armed train's protected-path rule for one repo path — what an owner question's
+    reversibility asks (`owner_questions.classify`); one rule, read here."""
+    import testing_config  # noqa: PLC0415
+
+    return _armed_protected(path, testing_config.CONFIG)
+
+
 def _armed_holds(history: _History, others: list[tuple[str, str]]) -> tuple[list[str], str | None]:
     """The protected or linked paths of the incoming history, and a shape reason.
 
