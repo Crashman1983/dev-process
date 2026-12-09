@@ -2655,9 +2655,32 @@ def _owner_decisions(root: Path) -> dict[int, int]:
 
     out: dict[int, int] = defaultdict(int)
     for _rel, text in _review.record_texts(root, ("plan", "plan-archive", "spec-plan")) or []:
-        owners = sum(1 for m in DECISION.finditer(text) if m.group(2).strip().lower() == "owner")
+        owners = sum(1 for m in DECISION.finditer(text) if _is_owner(m.group(2)))
         for n in set(_review.declared_issue_numbers(text)):
             out[n] += owners
+    return out
+
+
+def _is_owner(who: str) -> bool:
+    """`owner`, also with the owner's words or a note in parentheses after it (`owner ("…")`,
+    read up to the first colon) — never `owner-team` or `owners`."""
+    return re.fullmatch(r"owner(?:\s*\(.*)?", who.strip(), re.IGNORECASE) is not None
+
+
+def _q_counts(root: Path) -> dict[int, tuple[int, int]]:
+    """issue → (decisions proceeded on the recommendation, owner vetoes) in its plans —
+    read by Q's own line parser (`owner_questions.q_lines`), never the ledger's colon split."""
+    import check_review as _review  # noqa: PLC0415
+    import owner_questions  # noqa: PLC0415
+
+    out: dict[int, tuple[int, int]] = {}
+    for _rel, text in _review.record_texts(root, ("plan", "plan-archive", "spec-plan")) or []:
+        lines = owner_questions.q_lines(_review.readable(text))
+        proceeded = sum(ln.role == "proceeded" for ln in lines)
+        vetoed = sum(ln.role == "owner" and ln.action == "veto" for ln in lines)
+        for n in set(_review.declared_issue_numbers(text)):
+            p, v = out.get(n, (0, 0))
+            out[n] = (p + proceeded, v + vetoed)
     return out
 
 
@@ -3251,6 +3274,7 @@ def flow_items(root: Path, *, issue: int | None = None, branch: str | None = Non
     wanted = [issue] if issue is not None else sorted(set(branches_of) | set(gw))
     regressions = _regressions(root, integration)
     decisions = _owner_decisions(root)
+    q_counts = _q_counts(root)
     try:
         import dispatch as _dispatch  # noqa: PLC0415 — one reader of transcripts
     except ImportError:  # pragma: no cover — dispatch is core
@@ -3404,6 +3428,8 @@ def flow_items(root: Path, *, issue: int | None = None, branch: str | None = Non
                        "quality": ("missing" if not (tokens and tokens[0]) else
                                    "estimated" if partial else "measured")},
             "owner_decisions": {"value": decisions.get(n, 0), "quality": "proxy"},
+            "proceeded": {"value": q_counts.get(n, (0, 0))[0], "quality": "proxy"},
+            "vetoed": {"value": q_counts.get(n, (0, 0))[1], "quality": "proxy"},
             "escapes": {"value": escapes,
                         "quality": ("missing" if escapes is None else
                                     "measured" if first_deploy or merge_by_design else "estimated"),
@@ -5066,7 +5092,7 @@ def _panel_plans(records: list[tuple[str, str]] | None) -> dict[int, str]:
 def _panel_owner(issues: set[int], plans: dict, plans_unread: bool) -> dict:
     from process_context import DECISION
 
-    known = [sum(m[2].strip().lower() == "owner" for m in DECISION.finditer(text))
+    known = [sum(_is_owner(m[2]) for m in DECISION.finditer(text))
              for issue, text in plans.items() if issue in issues]
     unknown = len(issues) - len(known)
     return {"known": len(known), "unknown": unknown, "total": sum(known) if known else None,
