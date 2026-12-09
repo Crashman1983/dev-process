@@ -626,7 +626,8 @@ Git remote.
    and aborts; its suite runs fresh before blaming a passenger), then bisection
    over boarding-order prefixes drops the first offender (with a `blocked`
    report) and rebuilds the rest. Each such round records how its offender
-   was found: `offender` = `{"rule": "new-test" | "bisect", "candidate", …}`
+   was found: `offender` = `{"rule": "new-test" | "bisect" | "solo" | "unattributed", "candidate", …}`
+   (reach before blame, #535, below)
    (`process_kpis.py train-phases` counts the rounds by rule). A suite that does not exist on a tree reads
    *undefined* (not comparable; if present on base, a passenger broke it ->
    red); exit 0 is green; `train.py:decide()` classifies red vs. undefined vs.
@@ -644,7 +645,9 @@ Git remote.
 See “Where the train runs” for the checkout setup. Logs live in
 `<git-common-dir>/process-train/<stamp>.log` with per-phase timings
 appended to `phases.jsonl` (`process_kpis.py train-phases`, including per-round
-`red_path`, `runs`, `aborts`, and optional `red_ids` from pytest `lastfailed`).
+`red_path`, `runs`, `aborts`, and optional `red_ids` from pytest `lastfailed`;
+`unattributed` lists `{branch, sha}` of each passenger a round left unblamed,
+only when there is one).
 
 ## Red, undefined, aborted
 
@@ -698,6 +701,50 @@ renamed or moved test is not new). Then that passenger is dropped as the
 offender, without a probe or a base run. Any doubt — a git error, a
 parametrized id, two authors — and the base check and the bisection run as
 before; the log names why.
+
+**Reach before blame (#535).** Where rule 1's preconditions hold but it
+names nobody, the red test ids of the re-run are resolved to their files on the
+red tree (each id in exactly one pytest session, its file defining the test).
+When bisection then names an offender, its own diff — from its one fork off
+the train's base to its tip — goes through the train's guarded selection
+(`train_select`, as the armed selection asks it, armed or not). The offender
+**provably does not reach** a red test only when every red file has exactly
+one owning stack whose selection is a list of targets, no listed target of
+any stack holds a red file, and no pin of a stack selected full names one.
+Such an offender is blamed only on a red of its own: a first red prefix or a
+single passenger aboard already is that run (rule `solo`); otherwise it runs
+once alone (a bisection probe, memo off). Red alone: blamed, rule `solo`.
+Green alone, with the suite run: it leaves this departure **unattributed** —
+no `blocked` report (its review-pass report stands, so it rides the next
+train), the round's `red_path` stays `dropped:<branch>`, the row's
+`unattributed` list names it, and the rest runs as a new round; the red
+combined tree is never merged. A load or environment stop of that run is
+today's stop: nobody blamed, nothing merged. Any other answer (undefined,
+green without a suite run, a build that does not merge alone) blames as
+before. **The cap:** a tip an earlier train left unattributed is blamed as
+before, without the solo run; the train rows (`phases.jsonl`) are read
+before it, and a symlink, a non-regular file, a file over 8 MiB, an
+unreadable or non-UTF-8 file, a cut or corrupt row, or a malformed
+`unattributed` also blame as before (a missing file is the first train).
+**Unknown means today's behaviour:** no `train_select`, unresolved or
+ambiguous red ids, rule 1's preconditions not holding, a selection that is
+off or full (a changed `conftest.py` or `testing.local.json`, a quiet-only
+diff), a criss-cross fork, a tip that is no full commit SHA, or any error —
+bisection blames as it always did. The rule trusts the selection map exactly
+as far as the armed selection does: a wrong map can mis-attribute a red, but
+never merges a red tree.
+
+**The failure text in the log (#535).** Every command the train runs
+(suite, retry, preflight, preboard check, gates, deploy) that does not end green (red, undefined, aborted, killed at
+its timeout) and printed anything adds a block to the run log after its
+`$ cmd → …` line: `failure text of <cmd>: last N of M lines`, then each kept
+line after `| `. The lines are cleaned first — escape sequences (CSI, OSC,
+DCS, APC, PM, SOS, other two-byte ones, an unterminated string to the end of
+the line), control characters but tab, C1 and the Unicode line separators —
+then cut to 500 characters; the block keeps the last 200 lines or 32 KiB,
+whichever is smaller. No output line can read as a train line. The block is
+what the terminal already showed, in the local, unshared log; nothing else
+is redacted.
 
 **Load: a timeout under host load is the environment (v2.119, #501).** Every
 suite run samples the host's one-minute load (start, end, every 10 s) and
