@@ -3917,14 +3917,6 @@ _ARM_FRESH = _dt.timedelta(days=1)
 _ENDPOINT_DIGEST = re.compile(r"[0-9a-f]{64}")
 _ARM_GENERATION = re.compile(r"[0-9a-f]{32}")
 _ARMED_INTEGRATION = ("main", "master")
-# T4 (staged single-passenger publication through the pinned pre-push frame) is
-# not in this build. While it is missing, arming refuses and a dedicated
-# departure refuses: an armed project would otherwise hold every passed session.
-_ARMED_PUBLICATION_MISSING = "armed publication (staged departure and guarded push) is not in this build"
-
-
-def _armed_publication_problem() -> str | None:
-    return _ARMED_PUBLICATION_MISSING
 _COMPARISON_HOLD_COMPONENTS = frozenset({"migration", "migrations", "data", "secret", "secrets"})
 
 
@@ -4412,8 +4404,6 @@ def _change_arm(args: argparse.Namespace) -> int:
         row = {"v": 1, "mode": "armed" if arm else "off", "reason": reason}
         if arm:
             root, common, local = _comparison_location(args.root, None)
-            if problem := _armed_publication_problem():
-                raise ValueError(problem)
             if local not in _ARMED_INTEGRATION:
                 raise ValueError("the armed train supports only the integration names main and master")
             directory = _arm_directory(common)
@@ -4658,7 +4648,11 @@ def _compare_departure(caller: str | os.PathLike[str], *, pin: tuple[str, str] |
                 if pin is None and not allow_armed:
                     return 0, "train armed: departure runs on the dedicated service leg"
                 if pin is None:
-                    return _armed_depart(root, common, local, state)
+                    try:
+                        return _armed_depart(root, common, local, state)
+                    except (OSError, ValueError, _review.GitReadError, subprocess.SubprocessError,
+                            RecursionError) as exc:
+                        return 2, f"train armed: departure refused before any attempt — {exc}"
                 return 0, _armed_offer(root, common, local, state, pin, review)
             minimum, hours = _comparison_thresholds()
             sha, board = _comparison_board(root, local, pin)
@@ -4895,6 +4889,12 @@ def _armed_depart(root: Path, common: Path, local: str, state: dict) -> tuple[in
         raise ValueError("an armed departure needs a committed merge_suite")
     if cfg["preboard"]:
         raise ValueError("configured preboard requires the manual train")
+    if problem := certificate.env_problem(cfg["certificate_env"] or []):
+        raise ValueError(f"{problem} — an armed departure needs an unaltered suite environment")
+    import test_select  # noqa: PLC0415
+
+    if test_select.standalone_guard(root) is None:
+        raise ValueError("an armed departure needs the verified standalone pre-push guard (install_hooks.py)")
     if problem := _armed_paths_problem(root):
         raise ValueError(problem)
     path = _arm_directory(common) / COMPARISON_FILE

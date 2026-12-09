@@ -29,10 +29,7 @@ def _write(repo, rows):
 
 
 def _armed_module(repo, monkeypatch):
-    """The train with T4's publication treated as present, so arming is reachable."""
-    train = _module(repo)
-    monkeypatch.setattr(train, "_armed_publication_problem", lambda: None)
-    return train
+    return _module(repo)
 
 
 def _owner(monkeypatch, callback=lambda _: "arm"):
@@ -228,7 +225,6 @@ def test_arm_lock_errors_and_double_disarm_failure_refuse(repo, tmp_path, monkey
     assert not path.exists()
     monkeypatch.undo()
 
-    monkeypatch.setattr(train, "_armed_publication_problem", lambda: None)
     _owner(monkeypatch)
     assert train.main(["arm", "--root", str(repo), "--why", "week checked"]) == 0
 
@@ -308,15 +304,25 @@ def test_armed_origin_refuses_helpers_links_and_other_integration_names(repo, tm
     assert not _record(repo).with_name("train-arm.json").exists()
 
 
-def test_arm_refuses_while_armed_publication_is_missing(repo, tmp_path, monkeypatch, capsys):
-    """Until T4 ships, an armed project would hold every passed session: arming refuses."""
+def test_arm_writes_a_generation_and_departure_needs_the_standalone_guard(repo, tmp_path, monkeypatch, capsys):
+    """With T4 in the build, arming works; a project without the standalone guard stays manual."""
+    import sys
+
+    (repo / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": sys.executable, "stacks": {}}))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "suite")
     _with_origin(repo, tmp_path)
     path = _write(repo, _evidence(repo, dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=1)))
     train = _module(repo)
-    _owner(monkeypatch, lambda _: pytest.fail("refused arming must not prompt"))
-    assert train.main(["arm", "--root", str(repo), "--why", "week checked"]) == 2
-    assert "armed publication" in capsys.readouterr().err
-    assert not path.with_name("train-arm.json").exists()
+    _owner(monkeypatch)
+    assert train.main(["arm", "--root", str(repo), "--why", "week checked"]) == 0
+    state = train.arm_state(repo)
+    assert state["state"] == "armed" and len(state["generation"]) == 32
+    assert train.main(["arm", "--root", str(repo), "--status"]) == 0
+    before = path.read_bytes()
+    assert train.main(["depart", "--allow-armed", "--root", str(repo)]) == 2
+    assert "standalone pre-push guard" in capsys.readouterr().err
+    assert path.read_bytes() == before  # refused before any attempt: no row
 
 
 def _armed(repo, remote):
@@ -596,9 +602,9 @@ if mode == "late-hold":
     import report
     report.write_report(home, "blocked", issue=1, note="late hold", worker=os.environ["ARMED_PASSENGER"])
 if mode == "lose-hook":
-    hook = home / ".git/hooks/pre-push"
-    hook.write_text("#!/bin/sh\\nexit 0\\n")
-    subprocess.check_call(["git", "-C", str(home), "config", "core.hooksPath", "/nonexistent"], env=clean)
+    (home / ".git/hooks/pre-push").write_text("#!/bin/sh\\nexit 0\\n")
+if mode == "hooks-path":
+    subprocess.check_call(["git", "-C", str(home), "config", "core.hooksPath", str(home / "nowhere")], env=clean)
 sys.exit(1 if mode == "red" else 0)
 """
 
@@ -623,7 +629,10 @@ if n == 2 and mode == "regenerate":
     path = Path(home) / ".git/process-train/train-arm.json"
     row = json.loads(path.read_text())
     path.write_text(json.dumps({**row, "generation": "d" * 32}))
-sys.exit(1 if mode == "red" or (mode == "frame-red" and n == 2) else 0)
+if n == 2 and mode == "drop-cert":
+    import shutil
+    shutil.rmtree(Path(home) / ".git/process-certificates/merge")
+sys.exit(75 if mode == "abort" else 1 if mode == "red" or (mode == "frame-red" and n == 2) else 0)
 """
 
 
@@ -760,3 +769,190 @@ def test_armed_push_uses_one_judged_sha(render, tmp_path, monkeypatch, move):
     # The consumed attempt never reruns: the next tick waits.
     assert "waiting" in _depart_armed(repo, env, 0)
     assert _suite_runs(tmp_path) == [staged] and _armed_rows(repo)[-1]["kind"] == "wait"
+
+
+def _runner(code):
+    return f'import sys\nprint("FAILED gates: lookalike")\nsys.exit({code})\n'
+
+
+@pytest.mark.parametrize(("fault", "rc", "stage"), [
+    ("red-suite", 1, "suite"), ("red-gate", 1, "gates"), ("abort-runner", 1, "gates"), ("git-runner", 1, "gates"),
+    ("unknown-runner", 1, "gates"), ("frame-red", 1, "push"), ("drop-cert", 1, "push"),
+    ("late-hold", 1, "push"), ("preflight-edit", 1, "preflight"), ("dirty-run", 1, "suite"),
+    ("preboard", 2, None), ("makeflags", 2, None), ("malformed-report", 2, None), ("missing-guard", 2, None),
+    ("skip", 2, None), ("dirty-staging", 2, None), ("red-ledger", 0, None), ("unreadable-config", 2, None),
+])
+def test_armed_publication_refuses_unknowns(render, tmp_path, monkeypatch, fault, rc, stage):
+    """AC-6: every unknown or red input stops the attempt; nothing is published or retried."""
+    import sys
+
+    config = {}
+    if fault == "preboard":
+        config["preboard"] = [sys.executable, "-c", "pass"]
+    if fault == "preflight-edit":
+        config["preflight"] = [sys.executable, "-c", "open('suite_check.py', 'a').write('# edited')"]
+    if fault == "dirty-run":
+        config["merge_suite"] = f"{sys.executable} suite_check.py && touch left-behind.txt"
+    repo, env, remote = _publish_world(render, tmp_path, monkeypatch, config=config)
+    runners = {"abort-runner": 22, "git-runner": 21, "unknown-runner": 3}
+    if fault in runners:
+        (repo / "scripts/process/gate_runner.py").write_text(_runner(runners[fault]))
+        _git(repo, "commit", "-qam", "a runner that answers no verdict")
+        _git(repo, "push", "-q", "--no-verify", "origin", "main")
+    base = _sha(repo, "main")
+    tip, _review_id = _boarded(repo, remote)
+    if fault == "red-suite":
+        env["ARMED_SUITE_MODE"] = "red"
+    if fault == "late-hold":
+        env["ARMED_SUITE_MODE"] = "late-hold"
+    if fault in ("red-gate", "frame-red", "drop-cert"):
+        env["ARMED_GATE_MODE"] = {"red-gate": "red"}.get(fault, fault)
+    if fault == "makeflags":
+        env["MAKEFLAGS"] = "-i"
+    if fault == "skip":
+        env["PROCESS_SKIP"] = "gates"
+    if fault == "malformed-report":
+        reports = _module(repo)._report.reports_path(repo)
+        reports.parent.mkdir(parents=True, exist_ok=True)
+        with reports.open("a") as stream:
+            stream.write("{not json\n")
+    if fault == "missing-guard":
+        (repo / ".git/hooks/pre-push").unlink()
+    if fault == "dirty-staging":
+        staging = repo.parent / f"{repo.name}-train"
+        staging.mkdir()
+        (staging / "work.txt").write_text("owner's")
+    if fault == "red-ledger":
+        (repo / ".git/process-red-ledger").write_text("armed-probe 2026-12-01 red\n")
+    if fault == "unreadable-config":
+        (repo / "docs/process/testing.local.json").write_text("{")
+    before = _armed_rows(repo)
+    said = _depart_armed(repo, env, rc)
+    assert _remote_main(remote) == base and _sha(repo, "main") == base, said
+    rows = _armed_rows(repo)
+    if stage is None:
+        assert not any(row["kind"] == "depart" for row in rows), said
+        assert _suite_runs(tmp_path) == [] and _staging_refs(repo) == []
+        if fault == "red-ledger":
+            assert rows[-1]["kind"] == "wait" and "gate red" in rows[-1]["reason"]
+        else:
+            assert rows == before
+        if fault == "dirty-staging":
+            assert (repo.parent / f"{repo.name}-train/work.txt").read_text() == "owner's"
+        return
+    assert [row["kind"] for row in rows].count("depart") == 1, said
+    staging_refs = _staging_refs(repo)
+    assert len(staging_refs) == 2, said  # the judged stage stays for the owner
+    runs = _suite_runs(tmp_path)
+    assert runs == ([] if stage in ("gates", "preflight") else [staging_refs[1]]), said
+    verdicts = {"red-gate": "red", "abort-runner": "abort", "git-runner": "git", "unknown-runner": "unknown"}
+    if fault in verdicts:
+        assert f"the process gates are {verdicts[fault]}" in said, said
+    expected = {"frame-red": "FAILED gates", "drop-cert": "no full merge certificate from this staging run",
+                "late-hold": "alpha is held", "dirty-run": "no full merge certificate for the staged tree",
+                "preflight-edit": "after the preflight", "red-suite": "the merge suite is red"}
+    assert expected.get(fault, "") in said, said
+    # The stage blocks the next tick until the owner clears it (R23) ...
+    env.pop("ARMED_SUITE_MODE", None)
+    env.pop("ARMED_GATE_MODE", None)
+    (tmp_path / "gate-count").unlink(missing_ok=True)
+    (tmp_path / "suite.log").unlink(missing_ok=True)
+    assert "exists" in _depart_armed(repo, env, 2)
+    # ... and once cleared, the consumed attempt is never retried: the tick waits.
+    _git(repo, "worktree", "remove", "--force", str(repo.parent / f"{repo.name}-train"))
+    _git(repo, "branch", "-D", staging_refs[0])
+    _git(repo, "checkout", "-q", "--", ".")
+    assert "waiting" in _depart_armed(repo, env, 0)
+    assert _suite_runs(tmp_path) == [] and _remote_main(remote) == base
+
+
+@pytest.mark.parametrize("change", ["disarm", "regenerate", "lose-hook", "hooks-path"])
+def test_disarm_during_pre_push(render, tmp_path, monkeypatch, change):
+    """AC-7: the generation re-read after the frame's gates is the cancellation boundary, and
+    the push runs the verified guard copy whatever happens to the installed hook later."""
+    repo, env, remote = _publish_world(render, tmp_path, monkeypatch)
+    base = _sha(repo, "main")
+    _boarded(repo, remote)
+    if change == "lose-hook":
+        env["ARMED_SUITE_MODE"] = "lose-hook"
+        said = _depart_armed(repo, env, 0)
+        (staged,) = _suite_runs(tmp_path)
+        # The real frame still ran from the private copy: its own gate run is the second.
+        assert (tmp_path / "gate-count").read_text() == "2" and _remote_main(remote) == staged, said
+        return
+    if change == "hooks-path":
+        env["ARMED_SUITE_MODE"] = "hooks-path"
+        said = _depart_armed(repo, env, 1)
+        # Git ran the private copy, and the real frame's own gates refused the rewired checkout.
+        assert (tmp_path / "gate-count").read_text() == "2" and "hook-wiring" in said, said
+        assert _remote_main(remote) == base and _sha(repo, "main") == base
+        return
+    env["ARMED_GATE_MODE"] = change
+    said = _depart_armed(repo, env, 1)
+    assert (tmp_path / "gate-count").read_text() == "2", said  # the frame's gate passed first
+    assert "no longer armed for this attempt" in said, said
+    assert _remote_main(remote) == base and _sha(repo, "main") == base
+    (staged,) = _suite_runs(tmp_path)
+    assert _staging_refs(repo)[1::2] == [staged]
+    if change == "disarm":
+        assert _module(repo).arm_state(repo)["state"] == "off"
+
+
+def test_consumed_attempt_survives_rearm_and_retention(render, tmp_path, monkeypatch):
+    """AC-1: a recorded attempt consumes its session and tip across disarm and re-arm, its rows
+    survive retention, and a departure without its boarded offer invalidates the record."""
+    import hashlib
+
+    repo, env, remote = _publish_world(render, tmp_path, monkeypatch)
+    base = _sha(repo, "main")
+    tip, review = _boarded(repo, remote)
+    env["ARMED_SUITE_MODE"] = "red"
+    _depart_armed(repo, env, 1)
+    env.pop("ARMED_SUITE_MODE")
+    (tmp_path / "suite.log").unlink()
+    _git(repo, "worktree", "remove", "--force", str(repo.parent / f"{repo.name}-train"))
+    _git(repo, "branch", "-D", _staging_refs(repo)[0])
+    train = _module(repo)
+    assert train.main(["disarm", "--root", str(repo)]) == 0
+    arm = _armed(repo, remote)
+    arm.write_text(arm.read_text().replace("c" * 32, "d" * 32))  # a new owner decision
+    assert train.offer(repo, branch="alpha", tip=tip, review=review)["outcome"] == "boarded"
+    assert "no unconsumed boarded offer" in _depart_armed(repo, env, 0)
+    assert _suite_runs(tmp_path) == [] and _remote_main(remote) == base
+
+    # Retention keeps every attempt with the offer it references, whatever the generation.
+    path = _record(repo)
+    rows = _armed_rows(repo)
+    kinds = [(row["kind"], row["generation"]) for row in rows if row["kind"] in ("boarded", "depart")]
+    assert kinds == [("boarded", "c" * 32), ("depart", "c" * 32), ("boarded", "d" * 32)]
+    now = dt.datetime.now(dt.timezone.utc)
+    filler = [{**row, "timestamp": now.isoformat(), "reason": "w" * 300} for row in rows if row["kind"] == "wait"]
+    path.write_text(path.read_text() + "".join(json.dumps(row) + "\n" for row in filler * 20))
+    monkeypatch.setattr(train, "COMPARISON_MAX_BYTES", path.stat().st_size + 100)
+    train._append_comparison(path, {**filler[0], "timestamp": now.isoformat()}, train.arm_state(repo))
+    after = _armed_rows(repo)
+    assert len(after) < len(rows) + len(filler) * 20  # observations were pruned ...
+    kept = [(row["kind"], row["generation"]) for row in after if row["kind"] in ("boarded", "depart")]
+    assert kept == kinds  # ... the attempt and both offers were not
+
+    # A departure that references no boarded offer refuses the whole record and keeps its bytes.
+    depart = next(row for row in rows if row["kind"] == "depart")
+    orphan = {**depart, "passenger": {**depart["passenger"], "tip": hashlib.sha1(b"x").hexdigest()}}
+    path.write_text(path.read_text() + json.dumps(orphan) + "\n")
+    previous = path.read_bytes()
+    assert "without its preceding boarded offer" in _depart_armed(repo, env, 2)
+    assert path.read_bytes() == previous
+
+
+def test_armed_departure_refuses_split_or_multiple_push_endpoints(render, tmp_path, monkeypatch):
+    """AC-5: two bare origins at the same base; split fetch/push or two push URLs never depart."""
+    repo, env, remote = _publish_world(render, tmp_path, monkeypatch)
+    base = _sha(repo, "main")
+    _boarded(repo, remote)
+    other = tmp_path / "other.git"
+    _git(repo, "clone", "-q", "--bare", str(remote), str(other))
+    for setup in (("set-url", "--push", "origin", str(other)), ("set-url", "--add", "--push", "origin", str(remote))):
+        _git(repo, "remote", *setup)
+        assert "endpoint" in _depart_armed(repo, env, 2)
+        assert _remote_main(remote) == base == _remote_main(other) and _sha(repo, "main") == base
+        assert _suite_runs(tmp_path) == []

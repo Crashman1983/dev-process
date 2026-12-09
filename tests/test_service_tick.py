@@ -430,7 +430,7 @@ with events.with_suffix(".lock").open("a") as lock:
 @pytest.mark.parametrize("leg,state,status,diagnostic", [
     (None, "armed", 0, "dedicated"),
     (None, "unknown", 2, "unknown"),
-    ("depart", "armed", 2, "armed publication"),
+    ("depart", "armed", 2, "departure refused before any attempt"),
     ("depart", "off", 0, "comparison recorded"),
     ("depart", None, 2, "PROCESS_TRAIN_HOME"),
     ("autopilot", "armed", 0, "dispatch stdout"),
