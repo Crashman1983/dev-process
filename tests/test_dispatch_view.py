@@ -137,16 +137,18 @@ def test_chain_reloads_records_strictly(local, monkeypatch, changed_at):
 
     if changed_at in ("stop", "common-dir-at-stop"):
         stop = d.stop
-        out = d._out
 
         def stop_after_change(*args, **kwargs):
             if changed_at == "stop":
                 path.write_text(damaged)
                 return stop(*args, **kwargs)
-            with monkeypatch.context() as patch:
-                patch.setattr(d, "_out", lambda repo, *git_args: ""
-                              if git_args == ("rev-parse", "--git-common-dir") else out(repo, *git_args))
+            # Make Git discovery fail while the record is still reachable at the fallback path.
+            head = root / ".git" / "HEAD"
+            hidden = head.rename(head.with_name("HEAD.hidden"))
+            try:
                 return stop(*args, **kwargs)
+            finally:
+                hidden.rename(head)
 
         monkeypatch.setattr(d, "stop", stop_after_change)
     monkeypatch.setattr(d, "_pane_state", lambda _window: "live")
