@@ -5837,6 +5837,27 @@ def _offer_review(root: Path, rec: dict | None, tip: str) -> dict | None:
             "attestation": [list(pair) for pair in identity]}
 
 
+def armed_review_current(root: Path, review: object, tip: str) -> bool:
+    """A's departure and its frame re-prove a boarded decision, read-only: the same
+    completed local session (C's strict read) with O's same pass for the exact tip.
+    A replaced, live, remote or unreadable session never authorizes a departure."""
+    session = review.get("session") if isinstance(review, dict) else None
+    branch = session.get("branch") if isinstance(session, dict) else None
+    if not isinstance(branch, str) or not branch:
+        return False
+    try:
+        with _strict_record_reads():
+            loaded = _load_record(root, branch)
+        if loaded is None:
+            return False
+        current = loaded[1]
+        if current.get("remote") or current.get("state") not in ("dead", "gone"):
+            return False
+        return _offer_review(root, current, tip) == review
+    except (Exception, SystemExit):  # noqa: BLE001 — unknown never authorizes
+        return False
+
+
 def _train_offer_hold(root: Path, branch: str, tip: str, rec: dict | None = None) -> str | None:
     """Return the reason to keep the session for retry, if any.
 

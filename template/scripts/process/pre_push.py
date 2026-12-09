@@ -154,7 +154,7 @@ def _changed(root: Path, updates: list) -> set[str]:
 
 
 def _gates(root: Path, env: dict[str, str], targets: list[str], *,
-           lane_pins: tuple[str, str] | None = None) -> int:
+           lane_pins: tuple[str, str] | None = None, fresh_verdict: bool = False) -> int:
     """The process gates, launched as every other caller launches them
     (`gate_invoke`: the runner's PEP-723 dependencies resolved), told where
     the push goes — the merge-only checks are hard only on a merge push."""
@@ -166,6 +166,9 @@ def _gates(root: Path, env: dict[str, str], targets: list[str], *,
         return 1
     if lane_pins is not None:
         argv = [*argv, "--frontend-lane", *lane_pins]
+    if fresh_verdict:
+        # the armed push: no clean-HEAD cache, and B's runner verdict, never a lookalike text
+        argv = [*argv, "--no-cache", "--dispatch-verdict"]
     told = " ".join(dict.fromkeys([*env.get(PUSH_TARGETS_ENV, "").split(), *targets]))
     try:
         r = run_isolated(argv, cwd=root, timeout=GATES_TIMEOUT_S,
@@ -666,19 +669,109 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     return 0
 
 
+ARMED_CONTEXT_ENV = merge_route.ARMED_CONTEXT_ENV
+_ARMED_CONFIG_ENV = ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+
+
+def _armed_child_env(env: dict[str, str], *, route: bool = False) -> dict[str, str]:
+    """A child of the armed push sees no command-scope Git config (the push's private
+    `core.hooksPath` is the push's alone); the authorization also no route marker."""
+    out = {k: v for k, v in env.items()
+           if k not in _ARMED_CONFIG_ENV and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
+    if not route:
+        out.pop(merge_route.ROUTE_ENV, None)
+    out.pop(ARMED_CONTEXT_ENV, None)
+    return out
+
+
+def _run_armed(root: Path, lines: list, env: dict[str, str], ran: dict, raw: str, url: str | None) -> int:
+    """The armed train's one push (A, T4.5/T4.6). Only refusals are added to the ordinary
+    frame: no skip, no stamp or tree reuse, no frontend or selected route, fresh gates,
+    a matching full merge certificate from the staging run, then the train's last
+    authorization — the generation re-read is the cancellation boundary."""
+    import hashlib  # noqa: PLC0415
+
+    try:
+        ctx = json.loads(raw)
+        if not isinstance(ctx, dict):
+            raise ValueError("not an object")
+        ref, old, new, home = ctx["ref"], ctx["old"], ctx["new"], ctx["home"]
+        endpoint_digest, evidence = ctx["endpoint_digest"], ctx["evidence"]
+    except (ValueError, KeyError, TypeError) as exc:
+        _say(f"armed push: unreadable context ({exc}) — refused")
+        return 1
+    if merge_route.process_skips(env):
+        _say("armed push: PROCESS_SKIP is set — refused")
+        return 1
+    env = _armed_child_env(env, route=True)
+    for name in [*_ARMED_CONFIG_ENV, *(k for k in os.environ if k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")))]:
+        os.environ.pop(name, None)
+    rc = merge_route.guard(root, lines, [], env, "")
+    if rc:
+        return rc
+    if [(ln.remote_ref, ln.remote_sha, ln.local_sha) for ln in lines] != [(ref, old, new)]:
+        _say("armed push: the ref lines are not the attempt's one exact update — refused")
+        return 1
+    if not url or hashlib.sha256(os.fsencode(url)).hexdigest() != endpoint_digest:
+        _say("armed push: the hook's remote URL is not the armed endpoint — refused")
+        return 1
+    if ref not in set(integration_targets(root)):
+        _say("armed push: the target is not the integration branch — refused")
+        return 1
+    if problem := pushed_commit_problem(root, new) or _frontend_checkout_problem(root, new):
+        _say(f"armed push: {problem} — refused")
+        return 1
+    try:
+        cfg = testing_config.load(root)
+    except testing_config.ConfigError as exc:
+        _say(f"armed push: {exc} — refused")
+        return 2
+    if not cfg or not cfg.get("merge_suite"):
+        _say("armed push: no merge_suite configured — refused")
+        return 1
+    ran["gates"] = True
+    if _gates(root, env, [ref], fresh_verdict=True):
+        return 1
+    import test_select  # noqa: PLC0415
+
+    if problem := certificate.env_problem(cfg["certificate_env"]) or _frontend_checkout_problem(root, new):
+        _say(f"armed push: {problem} — refused")
+        return 1
+    tree = certificate.evidence_tree(root)
+    wanted = test_select.merge_certificate_evidence(root, cfg)
+    hit = certificate.find(root, ("merge",), {"merge": wanted}, tree=tree) if tree and wanted else None
+    if hit is None or wanted != evidence or hit.get("head") != new or hit.get("writer") != "train":
+        _say("armed push: no full merge certificate from this staging run — use the manual train")
+        return 1
+    _say(f"armed push: {certificate.describe(hit)}")
+    train = Path(home) / "scripts/process/train.py"
+    try:
+        done = subprocess.run([sys.executable, str(train), "armed-authorize"], input=raw, text=True,
+                              capture_output=True, cwd=home, env=_armed_child_env(env), timeout=GATES_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError) as exc:
+        _say(f"armed push: the final authorization could not run ({exc}) — refused")
+        return 1
+    if done.returncode != 0:
+        _say((done.stderr.strip() or done.stdout.strip() or "the final authorization refused") + " — refused")
+        return 1
+    return 0
+
+
 VERDICTS = {0: "ok", 2: "unjudgeable", 75: "busy"}
 
 
-def run(root: Path, lines: list, env: dict[str, str]) -> int:
+def run(root: Path, lines: list, env: dict[str, str], url: str | None = None) -> int:
     """The frame for git's ref lines. Stamps that it ran, and its verdict, whatever the exit."""
     ran = {"gates": False}
     rc = 1
+    armed = env.pop(ARMED_CONTEXT_ENV, None)
+    os.environ.pop(ARMED_CONTEXT_ENV, None)  # never inherited by a gate, a suite or a test
     try:
         # git hands the hook GIT_DIR, GIT_INDEX_FILE, …: a gate or test that
         # builds its own repo would write into this one. Ordinary suites inherit
         # this process's environment. Gates and the frontend suite use `env`.
         drop_local_env(env, os.environ)
-        rc = _run(root, lines, env, ran)
+        rc = _run(root, lines, env, ran) if armed is None else _run_armed(root, lines, env, ran, armed, url)
         return rc
     except Exception as exc:  # noqa: BLE001 — a crash is a refusal, never a pass
         _say(f"the frame failed ({type(exc).__name__}: {exc}) — the push is refused")
@@ -700,7 +793,7 @@ def main(argv: list[str]) -> int:
     except ValueError as exc:
         _say(f"{exc} — the push is refused")
         return 1
-    return run(root, lines, dict(os.environ))
+    return run(root, lines, dict(os.environ), url=argv[1] if len(argv) > 1 else None)
 
 
 if __name__ == "__main__":

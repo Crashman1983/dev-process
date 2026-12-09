@@ -566,3 +566,197 @@ def test_comparison_retention_keeps_the_newest_observations(repo, monkeypatch):
     kept = [json.loads(line)["timestamp"] for line in path.read_text().splitlines()]
     # The older small row may not slip in behind the newer row that did not fit.
     assert kept == [small["timestamp"], new_row["timestamp"]]
+
+
+# --- T4: staged departure and guarded push through the real frame ------------------------------
+
+PUBLISH_SUITE = """\
+import json, os, subprocess, sys
+from pathlib import Path
+git = lambda *a: subprocess.check_output(["git", *a], text=True).strip()
+with open(os.environ["ARMED_SUITE_LOG"], "a") as log:
+    log.write(git("rev-parse", "HEAD") + "\\n")
+home = Path(os.environ["ARMED_HOME"])
+mode = os.environ.get("ARMED_SUITE_MODE", "")
+clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+if mode in ("advance", "rewind"):
+    other = Path(os.environ["ARMED_TMP"]) / "elsewhere"
+    subprocess.check_call(["git", "clone", "-q", os.environ["ARMED_ORIGIN"], str(other)], env=clean)
+    if mode == "advance":
+        (other / "elsewhere.txt").write_text("x")
+        subprocess.check_call(["git", "-C", str(other), "add", "-A"], env=clean)
+        subprocess.check_call(["git", "-C", str(other), "-c", "user.name=t", "-c", "user.email=t@t",
+                               "commit", "-qm", "elsewhere"], env=clean)
+        subprocess.check_call(["git", "-C", str(other), "push", "-q", "--no-verify", "origin", "main"], env=clean)
+    else:
+        subprocess.check_call(["git", "-C", str(other), "push", "-q", "--no-verify", "--force", "origin",
+                               "HEAD~1:main"], env=clean)
+if mode == "late-hold":
+    sys.path.insert(0, str(home / "scripts/process"))
+    import report
+    report.write_report(home, "blocked", issue=1, note="late hold", worker=os.environ["ARMED_PASSENGER"])
+if mode == "lose-hook":
+    hook = home / ".git/hooks/pre-push"
+    hook.write_text("#!/bin/sh\\nexit 0\\n")
+    subprocess.check_call(["git", "-C", str(home), "config", "core.hooksPath", "/nonexistent"], env=clean)
+sys.exit(1 if mode == "red" else 0)
+"""
+
+PUBLISH_GATE = """\
+import os, subprocess, sys
+from pathlib import Path
+count = Path(os.environ["ARMED_TMP"]) / "gate-count"
+n = int(count.read_text()) + 1 if count.exists() else 1
+count.write_text(str(n))
+mode = os.environ.get("ARMED_GATE_MODE", "")
+home = os.environ["ARMED_HOME"]
+clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+if n == 2 and mode == "disarm":
+    # The frame's own gate run: the owner disarms while the push is in flight.
+    subprocess.check_call([sys.executable, f"{home}/scripts/process/train.py", "disarm", "--root", home], env=clean)
+    lock = ("import sys; sys.path.insert(0, %r); import train\\n"
+            "try:\\n    train._TrainLock(train.Path(%r)).__enter__()\\nexcept train._TrainBusy:\\n    sys.exit(75)\\n"
+            "sys.exit(0)") % (f"{home}/scripts/process", home)
+    assert subprocess.run([sys.executable, "-c", lock], env=clean).returncode == 75
+if n == 2 and mode == "regenerate":
+    import json
+    path = Path(home) / ".git/process-train/train-arm.json"
+    row = json.loads(path.read_text())
+    path.write_text(json.dumps({**row, "generation": "d" * 32}))
+sys.exit(1 if mode == "red" or (mode == "frame-red" and n == 2) else 0)
+"""
+
+
+def _publish_world(render, tmp_path, monkeypatch, *, config=None, gate=True):
+    import os
+    import sys
+
+    from test_select_armed_train import _call
+
+    for name in ("PROCESS_TRAIN_HOME", "PROCESS_TRAIN_MIN", "PROCESS_TRAIN_MAX_WAIT_H"):
+        monkeypatch.delenv(name, raising=False)
+    repo = render(tmp_path / "repo", {"project_name": "armed", "modules": {"git_hooks": True}})
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("PROCESS_", "GIT_"))}
+    env.update(PYTHONDONTWRITEBYTECODE="1", PROCESS_LANE_DIR=str(tmp_path / "lanes"), PROCESS_LANE_HERE="1",
+               ARMED_SUITE_LOG=str(tmp_path / "suite.log"), ARMED_HOME=str(repo), ARMED_TMP=str(tmp_path),
+               ARMED_PASSENGER="alpha")
+    (repo / "suite_check.py").write_text(PUBLISH_SUITE)
+    (repo / "docs/process/testing.local.json").write_text(json.dumps(
+        {"merge_suite": f"{sys.executable} suite_check.py", "stacks": {}, **(config or {})}))
+    if gate:
+        (repo / "probe_gate.py").write_text(PUBLISH_GATE)
+        (repo / "docs/process/gates.local.json").write_text(json.dumps(
+            {"armed-probe": {"module": None, "exec": [sys.executable, "probe_gate.py"]}}))
+    from test_train import _repo
+
+    _repo(repo)
+    remote = _with_origin(repo, tmp_path)
+    env["ARMED_ORIGIN"] = str(remote)
+    _call(repo, env, "install_hooks")
+    return repo, env, remote
+
+
+def _attested(repo, name="alpha", files=None):
+    """A passenger whose tip is a real O attestation of a completed local C review session."""
+    import time
+
+    from _helpers import load_script
+    from test_train import _branch
+
+    _branch(repo, name, files or {f"src/{name}.py": f"{name}\n"})
+    head = _sha(repo, name)
+    base = _sha(repo, "main")
+    _git(repo, "checkout", "-q", name)
+    journal = repo / f".process-work/journal/attest-{name}.md"
+    journal.write_text(f"REVIEW work=#7 tier=3 reviewer=fresh model=cross "
+                       f"independence=bundle,non-implementing,cross-model verdict=pass round=1 "
+                       f"base={base} head={head}\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", f"attest {name}")
+    _git(repo, "checkout", "-q", "main")
+    tip = _sha(repo, name)
+    _git(repo, "push", "-q", "--no-verify", "origin", name)
+    dispatch = load_script(repo / "scripts/process/dispatch.py")
+    evidence = repo / f".git/fixture-evidence-{name}"
+    evidence.mkdir()
+    (evidence / "terminal.json").write_text(json.dumps(
+        {"invocation": f"fixture-{name}", "pid": 1, "pid_start": "fixture-start", "outcome": "completed",
+         "exit_code": 0}))
+    dispatch._write_record(repo, name, {
+        "branch": name, "issue": 7, "tier": 3, "phase": "review", "started": int(time.time()),
+        "worktree": str(repo), "harness": "codex", "invocation": f"fixture-{name}", "evidence": str(evidence),
+        "pid": 1, "pid_start": "fixture-start",
+        "phase_base": head, "binding": {"head": head}})
+    with dispatch._strict_record_reads():
+        current = dispatch._load_record(repo, name)[1]
+    review = dispatch._offer_review(repo, current, tip)
+    assert review is not None, dispatch.phase_attestation(repo, current, tip)
+    return tip, review
+
+
+def _boarded(repo, remote, name="alpha"):
+    tip, review = _attested(repo, name)
+    _armed(repo, remote)
+    result = _module(repo).offer(repo, branch=name, tip=tip, review=review)
+    assert result["outcome"] == "boarded", result
+    return tip, review
+
+
+def _depart_armed(repo, env, rc):
+    import subprocess
+    import sys
+
+    result = subprocess.run([sys.executable, "scripts/process/train.py", "depart", "--allow-armed",
+                             "--root", str(repo)], cwd=repo, env=env, text=True, capture_output=True)
+    assert result.returncode == rc, result.stdout + result.stderr
+    return result.stdout + result.stderr
+
+
+def _remote_main(remote):
+    return _git(remote, "rev-parse", "refs/heads/main").stdout.strip()
+
+
+def _suite_runs(tmp_path):
+    path = tmp_path / "suite.log"
+    return path.read_text().split() if path.exists() else []
+
+
+def _staging_refs(repo):
+    return _git(repo, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/train/").stdout.split()
+
+
+@pytest.mark.parametrize("move", [None, "advance", "rewind"])
+def test_armed_push_uses_one_judged_sha(render, tmp_path, monkeypatch, move):
+    """AC-5: one passenger, one fresh full suite on the staged SHA, pushed under a base lease."""
+    repo, env, remote = _publish_world(render, tmp_path, monkeypatch)
+    base = _sha(repo, "main")
+    if move == "rewind":
+        from test_train import _main_commit
+
+        _main_commit(repo, {"README.md": "second\n"}, "second")
+        _git(repo, "push", "-q", "--no-verify", "origin", "main")
+        base = _sha(repo, "main")
+    tip, review = _boarded(repo, remote)
+    _git(repo, "tag", "incidental", tip)
+    if move:
+        env["ARMED_SUITE_MODE"] = move
+        said = _depart_armed(repo, env, 1)
+        assert _remote_main(remote) != base and _sha(repo, "main") == base, said
+        (staged,) = _suite_runs(tmp_path)
+        assert _staging_refs(repo)[1::2] == [staged]  # the judged stage stays for the owner
+        assert "lease" in said or "rejected" in said or "stale" in said, said
+        return
+    said = _depart_armed(repo, env, 0)
+    (staged,) = _suite_runs(tmp_path)
+    assert _remote_main(remote) == staged == _sha(repo, "main"), said
+    assert _git(repo, "rev-list", "--parents", "-n", "1", staged).stdout.split() == [staged, base, tip]
+    assert _git(remote, "tag", "--list").stdout.strip() == ""
+    assert (tmp_path / "gate-count").read_text() == "2"  # staging gates, then the frame's own
+    assert not (repo.parent / f"{repo.name}-train").exists() and _staging_refs(repo) == []
+    rows = _armed_rows(repo)
+    (depart,) = [row for row in rows if row["kind"] == "depart"]
+    assert depart["passenger"]["branch"] == "alpha" and depart["passenger"]["tip"] == tip
+    assert depart["passenger"]["review"] == review and depart["base_sha"] == base
+    # The consumed attempt never reruns: the next tick waits.
+    assert "waiting" in _depart_armed(repo, env, 0)
+    assert _suite_runs(tmp_path) == [staged] and _armed_rows(repo)[-1]["kind"] == "wait"
