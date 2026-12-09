@@ -5690,8 +5690,38 @@ def attest_on_origin(root: Path, branch: str) -> bool:
     return _attested_origin_tip(root, branch) is not None
 
 
-def _train_offer_hold(root: Path, branch: str, tip: str) -> str | None:
-    """Return the reason to keep the session for retry, if any."""
+class _TrainOffered(str):
+    """An armed offer the train decided (boarded or held); the session stays as evidence."""
+
+
+_OFFER_IDENTITY = ("branch", "started", "phase", "issue", "worktree", "pid", "pid_start", "tmux_window",
+                   "evidence", "plan_review", "quick")
+
+
+def _offer_review(root: Path, rec: dict | None, tip: str) -> dict | None:
+    """C's session identity plus O's positive pass for the exact tip, or None.
+
+    O's `phase_attestation` supplies the pass. Without it (a base before O) the
+    armed train receives no review identity and refuses to board."""
+    fact = globals().get("phase_attestation")
+    if rec is None or not callable(fact):
+        return None
+    proof = fact(root, rec, tip)
+    if isinstance(proof, str) or getattr(proof, "tip", None) != tip:
+        return None
+    identity = getattr(proof, "identity", None)
+    if not isinstance(identity, tuple):
+        return None
+    return {"session": {key: rec.get(key) for key in _OFFER_IDENTITY},
+            "work": getattr(proof, "work", None),
+            "attestation": [list(pair) for pair in identity]}
+
+
+def _train_offer_hold(root: Path, branch: str, tip: str, rec: dict | None = None) -> str | None:
+    """Return the reason to keep the session for retry, if any.
+
+    An armed `offered` outcome returns a `_TrainOffered` note: boarded and held
+    sessions stay as evidence for the departure and the owner."""
     try:
         import train
 
@@ -5700,16 +5730,45 @@ def _train_offer_hold(root: Path, branch: str, tip: str) -> str | None:
             return None  # dispatch can run before the train ships its offer entry
         if not callable(offer):
             return "train.offer is not callable"
-        result = offer(root, branch=branch, tip=tip)
+        review = _offer_review(root, rec, tip) if _offer_arm_hold(root) else None
+        result = (offer(root, branch=branch, tip=tip) if review is None
+                  else offer(root, branch=branch, tip=tip, review=review))
         if isinstance(result, dict) and isinstance(reason := result.get("reason"), str):
             state = result.get("state")
-            if state in ("comparison", "offered"):
+            if state == "comparison":
                 return None
+            if state == "offered" and result.get("outcome") in ("boarded", "held"):
+                paths = result.get("paths") or []
+                where = f" ({', '.join(map(str, paths))})" if isinstance(paths, list) and paths else ""
+                return _TrainOffered(f"{result['outcome']}: {reason}{where}")
             if state == "refused":
                 return reason or "train.offer refused"
         return "train.offer returned an invalid result"
     except (Exception, SystemExit) as exc:
         return f"{type(exc).__name__}: {exc}"
+
+
+def _offer_arm_hold(root: Path) -> str | None:
+    """A's armed or unknown train keeps a refused offer's session for an exact-tip retry.
+
+    Genuine absence of the arm record is the unarmed comparison route (L-Z4),
+    also for an installed train without arming. Any other state is read by
+    the train itself, and every failure to read it holds."""
+    try:
+        common_dir(root).joinpath("process-train", "train-arm.json").lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"train arm state unreadable: {exc}"
+    try:
+        import train
+
+        hold = getattr(train, "arm_hold", None)
+        if not callable(hold):
+            return "train arm record present, but this train cannot read it"
+        return None if hold(root) is False else "train armed or its arm state is unknown"
+    except (Exception, SystemExit) as exc:
+        return f"train arm state unknown: {type(exc).__name__}: {exc}"
 
 
 def session_report(rec: dict, reports: list[dict]) -> dict | None:
@@ -6726,9 +6785,15 @@ def _chain_offer(state: ChainProgress) -> ChainProgress | None:
     ctx = state.ctx
     rec = ctx.record
     branch = rec["branch"]
-    if reason := _train_offer_hold(ctx.root, branch, tip):
+    if reason := _train_offer_hold(ctx.root, branch, tip, rec):
+        if isinstance(reason, _TrainOffered):
+            # Boarded stays as departure evidence; held waits for the owner (C has no terminal write yet).
+            print(f"dispatch: train offer for {branch} at {tip} {reason} — session kept")
+            return None
         print(f"dispatch: train comparison not recorded for {branch} at {tip} — {reason}", file=sys.stderr)
-        if state.row.hold_offer and HOLD_REFUSED_OFFERS:
+        if state.row.hold_offer and (HOLD_REFUSED_OFFERS or (held := _offer_arm_hold(ctx.root))):
+            if not HOLD_REFUSED_OFFERS:
+                print(f"dispatch: {branch} kept for a retry at {tip} — {held}", file=sys.stderr)
             return None
     # The session can change while the train answers the offer.
     if not _same_chain_session(ctx.root, rec, for_offer=True):
