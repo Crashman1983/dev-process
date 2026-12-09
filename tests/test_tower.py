@@ -1165,7 +1165,7 @@ def test_a_hold_behind_a_later_idle_is_a_train_hold_in_tower_and_train(render, t
     by = {c["branch"]: c for c in train.candidates(out, "main", "main")}
     assert all(any("latest report `blocked`" in why for why in by[b]["reasons"]) for b in ("alpha", "gamma")), by
     assert set(train._tower.train_holds(out)) == {"alpha", "gamma"}
-    monkeypatch.setattr(train._tower, "train_holds", lambda root: {})
+    monkeypatch.setattr(train._tower, "train_holds", lambda root, **_: {})
     by = {c["branch"]: c for c in train.candidates(out, "main", "main")}
     assert not any("latest report `blocked`" in why for b in ("alpha", "gamma") for why in by[b]["reasons"])
 
