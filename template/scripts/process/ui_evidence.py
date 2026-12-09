@@ -1171,9 +1171,10 @@ def d8_findings(root: Path, base: str, tip: str = "HEAD") -> tuple[list[str], li
     accepted: list[tuple[str, str, str, str, str, str, list[Pair], dict[str, tuple[str, str, str]]]] = []
     try:
         leg_list = legs(root, base, tip)
-        # a shared issue number is narrowed only in a push of one leg, judged from the real
-        # fork point (lead ruling L-D2): a later leg's start already carries the earlier legs
-        fork = _commit_id(root, base, "the fork point") if len(leg_list) == 1 else None
+        # a shared issue number is narrowed only in the leg that starts at the push's real fork
+        # point (lead rulings L-D2, L-D3): a later leg's start already carries the earlier legs,
+        # and leg 1's verdict must not change when a later passenger rides behind it
+        fork = _commit_id(root, base, "the fork point")
         for frm, to, label in leg_list:
             findings += _leg_findings(root, frm, to, label, globs, check_review, check_ui, fork=fork,
                                       fixture=fixture if fixture and "generator" in fixture else None,
@@ -1442,7 +1443,7 @@ class _Scope(NamedTuple):
     """What a leg's narrowing of a shared issue number reads (`_droppable`): the pushed UI
     paths, the plans `plan_moves` judges with evidence ({plan: tier}), the design-contract
     registries of both ends (`paths` united) and of the fork point alone, and `areas.ui` there;
-    the push's fork point when the push is this one leg (else None: nothing is narrowed), the
+    the push's fork point (only a leg starting there narrows; None: nothing is narrowed), the
     leg's tip, the paths it changes and the blob ids of its start tree."""
     ui: list[str]
     owed: dict[str, int]
@@ -1483,10 +1484,10 @@ def _droppable(root: Path, frm: str, rel: str, text: str, tier: int, hits: list[
     fork point (a branch can neither shrink `rel`'s contract nor widen its own), or `areas.ui` at
     the fork point outside every contract `rel` declares. Anything unproven keeps `rel`.
 
-    Lead ruling L-D2 narrows it further: only in a push of one leg judged from its real fork
+    Lead rulings L-D2/L-D3 narrow it further: only in the leg that starts at the push's real fork
     point (a `train: merge` split hands later legs a start that earlier legs changed), and never
     when the leg adds or changes evidence under `rel`'s own pair dirs or a review report that
-    names `rel` — those are `rel`'s to be judged by, not the implementer's verdict."""
+    matches `rel` and no owner — those are `rel`'s to be judged by, not the implementer's verdict."""
     if scope.fork is None or frm != scope.fork:
         return False
     if rel in changed or _show(root, frm, rel) is None:
@@ -1494,13 +1495,16 @@ def _droppable(root: Path, frm: str, rel: str, text: str, tier: int, hits: list[
     own = tuple(f"{EVIDENCE_DIR}/{s}/" for s in plan_slugs(rel))
     if any(p.startswith(own) for p in changed):
         return False
-    if plan_reports(root, rel, text, scope.base_blobs, scope.to):
-        return False
     need = max(tier, _plan_tier(text))
-    owners = [qtext for q, qtext in hits if q != rel and q in changed and scope.owed.get(q, -1) >= need]
+    owners = [(q, qtext) for q, qtext in hits if q != rel and q in changed and scope.owed.get(q, -1) >= need]
     if not owners:
         return False
-    owned = [g for qtext in owners for g in _contract_globs(qtext, scope.regs_frm)]
+    # a report that matches `rel` keeps it, unless an owner matches it too (a bare `work: <issue>`
+    # report of the changed plan): the owner is judged by it at a tier ≥ `need` (lead ruling L-D3)
+    reports = {p for p, _ in plan_reports(root, rel, text, scope.base_blobs, scope.to)}
+    if reports - {p for q, qtext in owners for p, _ in plan_reports(root, q, qtext, scope.base_blobs, scope.to)}:
+        return False
+    owned = [g for _q, qtext in owners for g in _contract_globs(qtext, scope.regs_frm)]
     own_contract = _contract_globs(text, scope.regs)
     return all(_is_ui_path(owned, p) or (_is_ui_path(scope.areas_frm, p) and not _is_ui_path(own_contract, p))
                for p in scope.ui)

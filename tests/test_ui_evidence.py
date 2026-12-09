@@ -3442,3 +3442,53 @@ def test_d8_issue_review_multi_leg_push_keeps_merged_plan(render, tmp_path, atta
     _git(out, "merge", "-q", "--no-ff", "-m", "train: merge side", "side")
     r = _check(out)
     assert r.returncode == 1 and "2026-12-01-rule.md" in r.stdout, r.stdout
+
+
+# --- code review round 3 (lead ruling L-D3): only the leg at the push's fork point narrows, and
+# --- a bare-issue report of the changed plan does not keep the merged sibling ---------------
+
+@pytest.mark.parametrize("aboard", [("kenni",), ("kenni", "other"), ("other", "kenni")])
+def test_d8_issue_review_train_staging(project, aboard):
+    """Refute r3 attack 1 / neon 2-3: a `train.py` staging branch merges each passenger with a
+    `train: merge` commit. The Kenni-shape passenger (plan `code` of issue #1, its pair, a usable
+    report, `REVIEW work=1`; `rule` merged on main) rides alone or first: its leg starts at the
+    fork point and narrows, so the verdict does not change when `other` rides behind it
+    (bisection stays monotonic). Riding second its leg starts at `other`'s merge and stays fail
+    closed — the batch is red and D8 blames the Kenni leg, not `other`."""
+    _rule_on_main(project)
+    _git(project, "checkout", "-q", "-b", "kenni")
+    _tier2(project, slug="code", msg=_usable_commit(),
+           **{".process-work/journal/2026-12-02.md": REVIEW2_ISSUE + "\n"})
+    _git(project, "checkout", "-q", "feature")
+    _git(project, "checkout", "-q", "-b", "other")
+    _commit(project, "feat: backend", **{"srv/api.py": "x = 1\n"})
+    _git(project, "checkout", "-q", "feature")
+    for b in aboard:
+        _git(project, "merge", "-q", "--no-ff", "-m", f"train: merge {b}", b)
+    r = _check(project)
+    if aboard[0] == "kenni":
+        assert r.returncode == 0 and "FAILED" not in r.stdout, r.stdout
+    else:
+        sha = _git(project, "rev-parse", "HEAD").strip()
+        assert r.returncode == 1 and f"D8 (train merge {sha[:10]}): " in r.stdout, r.stdout
+        assert "2026-12-01-rule.md" in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("verdict", ["usable", "not usable"])
+def test_d8_issue_review_bare_issue_report_judges_changed_plan(project, verdict):
+    """Neon r3 finding 1 (AC-1): the reviewer writes `form.py report --work 1` — header `work: 1`,
+    no slug. That report matches both `code` and the merged `rule`; it is `code`'s to be judged
+    by, so `rule` is dropped: a usable verdict passes, a `not usable` one blocks via `code`."""
+    _rule_on_main(project)
+    files = _pair("code")
+    head = "work: 1\nreview: gemini\nround: 1\n"
+    report = head + "\n## Verdict\n\n" + _block(files, verdict=verdict) + "\n"
+    _tier2(project, slug="code", report=False, msg=_usable_commit(),
+           **{".process-work/journal/2026-12-02.md": REVIEW2_ISSUE + "\n",
+              ".process-work/reviews/2026-12-02-1-gemini-r1.md": report})
+    r = _check(project)
+    if verdict == "usable":
+        assert r.returncode == 0 and "FAILED" not in r.stdout, r.stdout
+    else:
+        assert r.returncode == 1 and "2026-12-01-code.md" in r.stdout, r.stdout
+        assert not [ln for ln in r.stdout.splitlines() if "FAILED" in ln and "rule.md" in ln], r.stdout
