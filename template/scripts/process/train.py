@@ -4715,7 +4715,7 @@ def _armed_reports(root: Path, endpoint: str, branch: str) -> tuple[str, str | N
     return _armed_report_digest(sources, branch), veto
 
 
-_RED_LINE = re.compile(r"(\S+) (\d{4}-\d{2}-\d{2})(?: .*)?")
+_RED_LEDGER_LINE = re.compile(r"(\S+) (\d{4}-\d{2}-\d{2})(?: .*)?")
 
 
 def _armed_red_ledger(root: Path) -> list[str]:
@@ -4732,7 +4732,7 @@ def _armed_red_ledger(root: Path) -> list[str]:
         raise _review.GitReadError(f"cannot read the red ledger: {exc}") from exc
     reds = []
     for line in text.splitlines():
-        if not (match := _RED_LINE.fullmatch(line)):
+        if not (match := _RED_LEDGER_LINE.fullmatch(line)):
             raise _review.GitReadError("malformed red ledger line")
         _dt.date.fromisoformat(match.group(2))
         reds.append(match.group(1))
