@@ -232,6 +232,7 @@ def test_landed_base_keeps_code_coverage_rules(tmp_path):
     stacked = cr.decide(cr._history(root, s["b"], s["b"], (), s["a"]), s["b"])
     forked = cr.decide(cr._history(root, s["b"], s["b"], (), s["fork"]), s["b"])
     assert stacked == forked
+    assert stacked[0] == "fresh", stacked
     late = _commit(root, "b.py", "b = 2\n", "unreviewed")
     verdict, why = cr.decide(cr._history(root, s["b"], late, (), s["a"]), s["b"])
     assert verdict == "stale" and "b.py" in why, why
@@ -420,8 +421,9 @@ def test_rewritten_base_with_added_then_deleted_file(tmp_path):
     assert _invalid(cr, root, s["a"], s["b"]) is None
 
 
-def test_rewritten_base_with_bookkeeping_conflict(tmp_path):
+def test_rewritten_base_with_bookkeeping_conflict(tmp_path, monkeypatch):
     """The plan is archived and CHANGELOG.md resolved at landing: bookkeeping only."""
+    monkeypatch.setenv("GIT_EDITOR", "true")  # GIT_EDITOR outranks core.editor
     cr, root = _cr(), tmp_path / "p"
     s = _stack_with(root, [(".process-work/plans/a.md", "# a\n"), ("CHANGELOG.md", "- a\n"),
                            ("a.py", "a = 1\n")])
@@ -432,7 +434,7 @@ def test_rewritten_base_with_bookkeeping_conflict(tmp_path):
     assert rebase.returncode != 0  # CHANGELOG.md conflicts
     (root / "CHANGELOG.md").write_text("- other\n- a\n", encoding="utf-8")
     _git(root, "add", "CHANGELOG.md")
-    _git(root, "-c", "core.editor=true", "rebase", "--continue")
+    _git(root, "rebase", "--continue")
     _commit(root, ".process-work/plans/archive/a.md", "# a\n", "archive the plan")
     _git(root, "rm", "-q", ".process-work/plans/a.md")
     _git(root, "commit", "-q", "-m", "archive: a")
@@ -548,6 +550,7 @@ def _train():
         spec.loader.exec_module(module)
     finally:
         sys.dont_write_bytecode = before
+        sys.path.remove(scripts)
     return module
 
 
@@ -699,6 +702,61 @@ def test_landed_walk_cap(tmp_path, monkeypatch):
     assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
 
 
+def _hot_main(tmp_path: Path, name: str, how: str) -> tuple[Path, dict]:
+    """Base `a` edits only lib.py; main then moves on twelve times, each commit
+    touching lib.py and one shared hot file, before `a` lands at the tip."""
+    root = tmp_path / name
+    s = _stack_with(root, [("lib.py", "".join(f"line {i}\n" if i != 10 else "line ten\n"
+                                              for i in range(20)))])
+    _git(root, "checkout", "-q", "main")
+    for i in range(12):
+        lib = (root / "lib.py").read_text(encoding="utf-8") + f"extra {i}\n"
+        (root / "lib.py").write_text(lib, encoding="utf-8")
+        _commit(root, "hot.py", f"hot = {i}\n", f"main moves on {i}")
+    if how == "squash-plus":
+        _git(root, "merge", "-q", "--squash", "a")
+        lib = (root / "lib.py").read_text(encoding="utf-8").replace("line 1\n", "line one\n")
+        (root / "lib.py").write_text(lib, encoding="utf-8")
+        _git(root, "commit", "-q", "-am", "a, squashed, plus a hunk")
+    else:
+        _git(root, "checkout", "-q", "-B", "a2", "a")
+        _git(root, "rebase", "-q", "main")
+        _git(root, "checkout", "-q", "main")
+        _git(root, "merge", "-q", "--ff-only", "a2")
+    _publish(root)
+    _git(root, "checkout", "-q", "b")
+    return root, s
+
+
+def test_landed_span_name_reads_stay_under_the_budget(tmp_path, monkeypatch):
+    """Attack R1-2: on a hot file every span holds the base's names; the span name
+    reads share the digest budget, so the search stops (refuses) instead of
+    asking git about every span of the walk."""
+    cr = _cr()
+    real = cr._git_bytes
+    calls: list[tuple] = []
+
+    def counting(root_, *args):
+        if "--name-only" in args:
+            calls.append(args)
+        return real(root_, *args)
+
+    monkeypatch.setattr(cr, "_git_bytes", counting)
+    monkeypatch.setattr(cr, "_LANDED_DIGEST_BUDGET", 4)
+    root, s = _hot_main(tmp_path, "p", "squash-plus")
+    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
+    walk = 13  # one name read per first-parent step
+    assert len(calls) <= walk + 2 + 4, len(calls)  # + base names, what is left on the ref
+
+    calls.clear()
+    root, s = _hot_main(tmp_path, "q", "rebase-ff")
+    assert _invalid(cr, root, s["a"], s["b"]) is None  # the landing at the tip is found first
+    assert len(calls) <= walk + 2 + 4, len(calls)
+    cr.clear_memo()
+    monkeypatch.setattr(cr, "_LANDED_DIGEST_BUDGET", 1)  # one name read, no digest left
+    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
+
+
 def test_landed_base_cache_follows_refs(tmp_path, monkeypatch):
     """AC-13: one module, no clear_memo between the steps — each change of the
     preconditions at the same SHAs turns the answer; clear_memo drops the E1 entry."""
@@ -736,6 +794,51 @@ def test_landed_base_cache_follows_refs(tmp_path, monkeypatch):
     assert valid()
     cr.clear_memo()
     assert not any(k[0] == "landed" for k in cr._PURE)
+
+
+def test_strict_fork_answer_follows_grafts_and_refs(tmp_path, monkeypatch):
+    """AC-13 (review R1): the strict fork answer is read fresh too — no clear_memo
+    between the steps. A graft that makes the base the fork, removed at the same
+    SHAs, refuses again; a local-only main later published as origin/main at the
+    same SHA turns a refusal into the landed answer."""
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack(root)
+    _git(root, "checkout", "-q", "main")
+    moved = _commit(root, "other.py", "other = 1\n", "main moves on")
+    _publish(root)
+    _git(root, "checkout", "-q", "b")
+    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
+    graft = tmp_path / "grafts"
+    graft.write_text(f"{moved} {s['a']}\n", encoding="utf-8")  # main moved on from a
+    monkeypatch.setenv("GIT_GRAFT_FILE", str(graft))
+    assert _invalid(cr, root, s["a"], s["b"]) is None  # the strict rule, under the graft
+    monkeypatch.delenv("GIT_GRAFT_FILE")
+    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])
+
+    cr, root = _cr(), tmp_path / "q"
+    s = _stack(root)
+    _land(root, s, "rebase-ff")
+    _git(root, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+    _git(root, "update-ref", "-d", "refs/remotes/origin/main")
+    assert "is not the fork point" in _invalid(cr, root, s["a"], s["b"])  # local main only
+    _publish(root)
+    assert _sha(root, "origin/main") == _sha(root, "main")
+    assert _invalid(cr, root, s["a"], s["b"]) is None
+
+
+def test_landed_base_raises_when_git_cannot_run(tmp_path, monkeypatch):
+    """Ruling 7: git that cannot run is not a refusal — it raises (the gate's
+    GitUnavailable path), although GitUnavailable is also a ValueError."""
+    cr, root = _cr(), tmp_path / "p"
+    s = _stack(root)
+    _land(root, s, "rebase-ff")
+
+    def broken(*_a, **_k):
+        raise cr.GitUnavailable("git cannot run")
+
+    monkeypatch.setattr(cr, "fork_point", broken)
+    with pytest.raises(cr.GitUnavailable):
+        cr._landed_base(root, s["a"], s["b"], _sha(root, "origin/main"))
 
 
 def test_landed_base_refused_on_a_failed_shallow_read(tmp_path, monkeypatch):

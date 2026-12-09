@@ -1047,24 +1047,18 @@ def _unmerged_history(root_s: str, tip_sha: str, merged: tuple[str, ...]) -> fro
     return None if out is None else frozenset(out.decode().split())
 
 
-@functools.lru_cache(maxsize=1024)
-def _strict_split(root_s: str, base: str, head: str, merged: tuple[str, ...]
-                  ) -> tuple[str | None, str | None, str | None, str | None]:
-    """`_fork_split`, once per (base, head) and integration state. No merge-push
-    switch in the key: that answer skips no lagging ref (#429)."""
-    return _fork_split(Path(root_s), base, head)
-
-
 def _base_problem(root_s: str, base: str, head: str, merged: tuple[str, ...]) -> str | None:
     """Why the gate refuses this full round, None when it stands: the strict fork
-    rule (`_strict_split`), except a base that landed rewritten as the same change
-    (`_landed_base`, #540). Not cached: the landing's preconditions (a remote ref,
-    unaltered history) are read fresh on every call; only the pure E1 answer is
-    memoized by SHA (`_PURE`)."""
-    why, ref, _fork, kind = _strict_split(root_s, base, head, merged)
+    rule (`_fork_split`), except a base that landed rewritten as the same change
+    (`_landed_base`, #540). Not cached across calls (the callers ask once per
+    (base, head) within one call): the fork answer, the landing ref and unaltered
+    history all follow ref, graft and shallow changes at the same SHAs; only the
+    pure E1 answer is memoized by SHA (`_PURE`). `merged` stays in the signature
+    for the callers; no merge-push switch: that answer skips no lagging ref (#429)."""
+    root = Path(root_s)
+    why, ref, _fork, kind = _fork_split(root, base, head)
     if kind != "mismatch":
         return why
-    root = Path(root_s)
     ref_sha = landing_ref(root, ref)
     base_sha, head_sha = _commit_sha(root, base), _commit_sha(root, head)
     if ref_sha and base_sha and head_sha and _landed_base(root, base_sha, head_sha, ref_sha):
@@ -1745,7 +1739,7 @@ def _history_unaltered(root: Path) -> bool:
     if (_git_base(root, "rev-parse", "--is-shallow-repository") or b"").strip() != b"false":
         return False
     grafts = (_git_base(root, "rev-parse", "--git-path", "info/grafts") or b"").decode(
-        errors="surrogateescape").strip()
+        errors="surrogateescape").rstrip("\r\n")
     return bool(grafts) and not os.path.lexists(os.path.join(str(root), grafts))
 
 
@@ -1809,7 +1803,7 @@ def _landed_change(root: Path, base: str, head: str, ref: str) -> bool | None:
     if base_digest == _EMPTY_DIGEST:
         return False  # a bookkeeping-only base proves nothing
     names = _names(_git_pure(root, (fork_of_base, base), "diff", "--name-only", "--no-renames",
-                             "--ignore-submodules=none", "-z", fork_of_base, base))
+                             "--ignore-submodules=none", "-z", fork_of_base, base, "--"))
     if names is None:
         return None
     base_names = {n for n in names if not _is_post_review_bookkeeping(n)}
@@ -1820,7 +1814,7 @@ def _landed_change(root: Path, base: str, head: str, ref: str) -> bool | None:
     if not _bookkeeping_only(auto[1]):
         return False
     left = _names(_git_bytes(root, "diff", "--name-only", "--no-renames", "--ignore-submodules=none",
-                             "-z", auto[0], ref))
+                             "-z", auto[0], ref, "--"))
     if left is None:
         return None
     if not _bookkeeping_only(left):
@@ -1842,19 +1836,32 @@ def _landed_change(root: Path, base: str, head: str, ref: str) -> bool | None:
     touched: list[set[str]] = []
     for at in range(1, len(chain)):
         got = _names(_git_pure(root, (chain[at - 1], chain[at]), "diff", "--name-only", "--no-renames",
-                               "--ignore-submodules=none", "-z", chain[at - 1], chain[at]))
+                               "--ignore-submodules=none", "-z", chain[at - 1], chain[at], "--"))
         if got is None:
             return None
         touched.append(got)
+    # every span name read and every span digest spends the budget; spent: refused.
+    # A path outside the base's touched by one step of the span cannot cancel out,
+    # so such a span is skipped without asking git. Newest landing first.
     budget = _LANDED_DIGEST_BUDGET
-    for end in range(1, len(chain)):
+    for end in range(len(chain) - 1, 0, -1):
         union: set[str] = set()
+        counts: dict[str, int] = {}
+        singles = 0  # paths outside the base's touched exactly once in the span
         for start in range(end - 1, max(-1, end - 1 - steps), -1):
             union |= touched[start]
-            if not base_names <= union:
+            for n in touched[start]:
+                if n in base_names or _is_post_review_bookkeeping(n):
+                    continue
+                counts[n] = counts.get(n, 0) + 1
+                singles += 1 if counts[n] == 1 else -1 if counts[n] == 2 else 0
+            if singles or not base_names <= union:
                 continue
+            if budget <= 0:
+                return False
+            budget -= 1
             span = _names(_git_pure(root, (chain[start], chain[end]), "diff", "--name-only", "--no-renames",
-                                    "--ignore-submodules=none", "-z", chain[start], chain[end]))
+                                    "--ignore-submodules=none", "-z", chain[start], chain[end], "--"))
             if span is None:
                 return None
             if {n for n in span if not _is_post_review_bookkeeping(n)} != base_names:
