@@ -223,14 +223,19 @@ UTC dates, with the latest departure within 24 hours. The integration branch
 must be `main` or `master`. Run `uv run scripts/process/train.py arm --status`.
 Exit 0 means armed. Exit 1 prints off or unknown.
 
-An armed offer needs the session's review identity from dispatch. It
-refreshes branches and reports from the pinned endpoint and walks every
-incoming commit. A passenger merge, a carried branch head, a changed symlink
+An armed offer needs the session's review identity from dispatch, and that
+session must be the completed one whose pass is still current. It refreshes
+branches and reports from the pinned endpoint, reads every local and
+published report strictly, and takes the base only from `origin/<main>`; a
+missing or ambiguous base ref refuses. It walks every incoming commit. A passenger merge, a carried branch head, a changed symlink
 or gitlink, or a path under `migration`, `migrations`, `migrate`, `data`,
 `secret` or `secrets`, a `.env` or `.env.*` file, a `.pem`, `.key`, `.p12`,
 `.pfx` or `.sql` file, the testing configuration or the process gate code
 records a `held` row with those paths for the owner. A clean, eligible
-passenger records a `boarded` row. Dispatch keeps the session in both cases,
+passenger records a `boarded` row only when the session's own attestation is
+an independent pass at tier 2 (or the plan's higher tier) that still covers
+the tip, with no standing block and no hold in any report. An archived plan,
+a report or a waiver alone does not clear an armed passenger. Dispatch keeps the session in both cases,
 and keeps a refused session for a retry at the same tip. Deploy remains an
 owner action.
 
@@ -242,8 +247,8 @@ no `PROCESS_SKIP`, an unaltered suite environment, the verified standalone
 pre-push guard, and absent, unregistered staging and preboard paths. It
 refreshes branches and reports from the pinned endpoint, rechecks each
 boarded offer of the current arm generation (exact local and origin tip,
-eligibility, the whole history, and the same completed review session with
-the same attested pass), and reads the red ledger strictly. With nobody
+eligibility, the whole history, the reports, the same completed review
+session with the same attested pass and its coverage), and reads the red ledger strictly. With nobody
 eligible, a red gate or a busy lane it records a `wait` row and exits 0.
 
 Otherwise it records a `depart` row before staging. That attempt consumes the
