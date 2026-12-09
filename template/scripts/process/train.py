@@ -106,7 +106,7 @@ process already cleared. Sibling imports; stdlib only."""
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 import contextlib
 import datetime as _dt
 import errno
@@ -2309,6 +2309,58 @@ def _echo(text: str, end: str = "\n") -> None:
         print(text.encode(enc, "replace").decode(enc), end=end, flush=True)
 
 
+# #535 T1: the failure text of a run that is not green, in the run log. Whole escape
+# sequences go first — CSI; OSC, DCS, SOS, PM and APC strings up to their ST or BEL, an
+# unterminated one to the end of the line; then any other two-byte ESC sequence — then
+# single C0 controls (tab kept), C1 and DEL, and the Unicode line and paragraph separators
+_ESC_SEQ = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]?"
+                      r"|\x1b[\]PX^_](?:[^\x07\x1b]|\x1b(?!\\))*(?:\x07|\x1b\\|$)"
+                      r"|\x1b[ -/]*[0-~]?")
+_CONTROL = re.compile("[\x00-\x08\x0a-\x1f\x7f-\x9f  ]")
+FAILURE_LINE_CHARS = 500
+FAILURE_LINES = 200
+FAILURE_BYTES = 32 * 1024
+FAILURE_CMD_CHARS = 200
+
+
+def _clean_output(line: str) -> str:
+    """One output line as the log may hold it: no escape sequence, no control character,
+    at most FAILURE_LINE_CHARS characters."""
+    return _CONTROL.sub("", _ESC_SEQ.sub("", line))[:FAILURE_LINE_CHARS]
+
+
+class _FailureTail:
+    """The last lines of a run's output, cleaned, bounded to FAILURE_LINES lines and
+    FAILURE_BYTES bytes of UTF-8 — whichever is smaller; `seen` counts every line fed."""
+
+    def __init__(self) -> None:
+        self.lines: deque[str] = deque()
+        self.seen = 0
+        self._bytes = 0
+
+    def feed(self, line: str) -> None:
+        self.seen += 1
+        line = _clean_output(line)
+        self.lines.append(line)
+        self._bytes += len(line.encode("utf-8", "replace"))
+        while len(self.lines) > FAILURE_LINES or (self._bytes > FAILURE_BYTES and self.lines):
+            self._bytes -= len(self.lines.popleft().encode("utf-8", "replace"))
+
+
+def _failure_block(lines, cmd: str, *, seen: int | None = None) -> list[str]:
+    """The log lines of a failure text: a header, then each kept line after `| ` — no
+    output line can read as a train line. `seen`: how many lines the run printed (default:
+    `lines`). Nothing when the run printed nothing."""
+    tail = _FailureTail()
+    for line in lines:
+        tail.feed(line)
+    total = tail.seen if seen is None else seen
+    if not total:
+        return []
+    head = _clean_output(cmd)[:FAILURE_CMD_CHARS]
+    return [f"failure text of {head}: last {len(tail.lines)} of {total} lines", *(f"| {x}" for x in tail.lines)]
+
+
 def _sh(cwd: Path, cmd: str, log, timeout: float | None = None, *, verdict: bool = False, **kw):
     """`_sh_verdict`'s state alone; with `verdict` the whole `(state, reason, cause)` —
     `_marked_verdict` asks here, so one seam runs every suite command."""
@@ -2358,6 +2410,7 @@ def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeo
     scan = flakes.TimeoutScan(signatures) if observe is not None else None
     remote: list[float] = []
     began = _load_wall()
+    tail = _FailureTail()  # #535 T1: what a run that is not green said last
 
     def _observed(killed: bool) -> None:
         if observe is None or load_watch is None or scan is None:
@@ -2389,6 +2442,7 @@ def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeo
             for line in proc.stdout:
                 _echo(line, end="")
                 line = line.rstrip("\n")
+                tail.feed(line)
                 if keep is not None and len(keep) < flakes.KEEP_LINES \
                         and flakes._kept(line):
                     keep.append(line)
@@ -2410,6 +2464,8 @@ def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeo
         if expired.is_set():
             _observed(True)
             log(f"$ {cmd} → killed after {timeout:g} s ({timeout_state})")
+            for said in _failure_block(tail.lines, cmd, seen=tail.seen):
+                log(said)
             _echo(f"train: `{cmd}` did not finish in {timeout:g} s — killed")
             return timeout_state, "timeout", None
         facts = read_facts(cmd, rc, [*red, *kept], os.environ.get("MAKELEVEL", "0"),
@@ -2419,6 +2475,9 @@ def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeo
         state, why = decide(facts)
         _observed(False)
         log(f"$ {cmd} → exit {rc} ({state}{'' if rc == 0 else ' — ' + why + ', ' + _load()})")
+        if state != "green":
+            for said in _failure_block(tail.lines, cmd, seen=tail.seen):
+                log(said)
         return state, why, abort_cause(facts)
     finally:
         if disk_watch is not None:
