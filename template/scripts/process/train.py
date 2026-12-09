@@ -4644,6 +4644,29 @@ def _armed_required_tier(root: Path, base_sha: str, tip: str, candidate: dict) -
     return max(tiers)
 
 
+def _armed_work_keys(root: Path, reviewed: str, base: object) -> set[str]:
+    """The REVIEW keys that attest O's reviewed work, as `dispatch.phase_attestation` reads them.
+
+    `reviewed` is already canonical (`#<n>` or `slug:<stem>`). An issue or a plan's
+    full stem resolves its plan at the attestation's phase base; that plan's ids
+    (stem and declared issues, never the de-dated alias) are one work. Anything
+    else is only itself, so an attestation for other work never clears."""
+    keys = {reviewed}
+    if not isinstance(reviewed, str) or not isinstance(base, str) or not _review.GIT_SHA.fullmatch(base):
+        return keys
+    from attest_evidence import _plan  # noqa: PLC0415
+
+    raw = reviewed.removeprefix("slug:")
+    state, rel, text, _ = _plan(root, {_review.work_key(raw)}, base, work=raw, strict_identity=True)
+    if state != "ok":
+        return keys
+    stem = _review.plan_stem(rel)
+    if not isinstance(_review.work_key(raw), tuple) and raw != stem:
+        return keys  # a de-dated alias names no plan here
+    return keys | {_review._verdict_key(w)
+                   for w in _review._plan_work_ids(stem, _review._unfenced(text), include_dedated=False)}
+
+
 def _armed_clearance(root: Path, base_sha: str, tip: str, review: dict, candidate: dict) -> str | None:
     """None when O's one identified attestation clears the passenger for armed boarding.
 
@@ -4654,8 +4677,9 @@ def _armed_clearance(root: Path, base_sha: str, tip: str, review: dict, candidat
         identity = tuple(tuple(pair) for pair in review["attestation"])
         record = dict(identity)
         work = record.get("work")
+        attested = _armed_work_keys(root, review["work"], record.get("head"))
         if (record.get("verdict") != "pass" or not isinstance(work, str) or not work
-                or _review._verdict_key(work) != _review._verdict_key(review["work"])):
+                or _review._verdict_key(work) not in attested):
             return "the identified attestation is not a pass for the reviewed work"
         tier = _armed_required_tier(root, base_sha, tip, candidate)
         fr = _fresh_pass(root, base_sha, tip)

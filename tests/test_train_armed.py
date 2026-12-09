@@ -811,7 +811,8 @@ def _publish_world(render, tmp_path, monkeypatch, *, config=None, gate=True):
     return repo, env, remote
 
 
-def _attested(repo, name="alpha", files=None, *, tier=3, independence="bundle,non-implementing,cross-model"):
+def _attested(repo, name="alpha", files=None, *, tier=3, independence="bundle,non-implementing,cross-model",
+              session_work=None, attest_work="#7"):
     """A passenger whose tip is a real O attestation of a completed local C review session."""
     import time
 
@@ -823,7 +824,7 @@ def _attested(repo, name="alpha", files=None, *, tier=3, independence="bundle,no
     base = _sha(repo, "main")
     _git(repo, "checkout", "-q", name)
     journal = repo / f".process-work/journal/attest-{name}.md"
-    journal.write_text(f"REVIEW work=#7 tier={tier} reviewer=fresh model=cross "
+    journal.write_text(f"REVIEW work={attest_work} tier={tier} reviewer=fresh model=cross "
                        f"independence={independence} verdict=pass round=1 "
                        f"base={base} head={head}\n")
     _git(repo, "add", "-A")
@@ -841,12 +842,46 @@ def _attested(repo, name="alpha", files=None, *, tier=3, independence="bundle,no
         "branch": name, "issue": 7, "tier": 3, "phase": "review", "started": int(time.time()),
         "worktree": str(repo), "harness": "codex", "invocation": f"fixture-{name}", "evidence": str(evidence),
         "pid": 1, "pid_start": "fixture-start",
-        "phase_base": head, "binding": {"head": head}})
+        "phase_base": head, "binding": {"head": head},
+        **({"work": session_work} if session_work is not None else {})})
     with dispatch._strict_record_reads():
         current = dispatch._load_record(repo, name)[1]
     review = dispatch._offer_review(repo, current, tip)
     assert review is not None, dispatch.phase_attestation(repo, current, tip)
     return tip, review
+
+
+_PLAN_STEM = "2026-12-09-feat"
+_PLAN_FILES = {"src/feat.py": "feat\n", f".process-work/plans/{_PLAN_STEM}.md": "# feat\n\nissue: #7\n",
+               ".process-work/plans/2026-12-09-other.md": "# other\n\nissue: #9\n"}
+
+
+@pytest.mark.parametrize("session_work, attest_work", [(_PLAN_STEM, _PLAN_STEM), (None, _PLAN_STEM), (_PLAN_STEM, "#7")],
+                         ids=["plan-stem-session", "issue-session-stem-attested", "stem-session-issue-attested"])
+def test_armed_offer_boards_a_plan_stem_attestation(repo, tmp_path, session_work, attest_work):
+    """O's plan/issue equivalence holds at armed clearance: a plan-stem session, and an
+    issue-started one attested with the plan's full stem, board (Neon round 3)."""
+    remote = _with_origin(repo, tmp_path)
+    tip, review = _attested(repo, files=_PLAN_FILES, session_work=session_work, attest_work=attest_work)
+    _armed(repo, remote)
+    train = _module(repo)
+    result = train.offer(repo, branch="alpha", tip=tip, review=review)
+    assert result["outcome"] == "boarded", result
+    # the stored row carries the canonical slug work and reads back as the same decision
+    assert train.offer(repo, branch="alpha", tip=tip, review=review)["outcome"] == "boarded"
+    assert [row["review"]["work"] for row in _armed_rows(repo)] == [review["work"]]
+
+
+@pytest.mark.parametrize("other", ["#8", "slug:2026-12-09-other", "slug:feat"])
+def test_armed_clearance_refuses_an_attestation_for_other_work(repo, tmp_path, other):
+    """The equivalence does not widen: a pass for one plan clears neither another plan,
+    an unrelated issue nor the plan's de-dated alias."""
+    _with_origin(repo, tmp_path)
+    tip, review = _attested(repo, files=_PLAN_FILES, attest_work=_PLAN_STEM)
+    train = _module(repo)
+    base = _sha(repo, "main")
+    assert train._armed_clearance(repo, base, tip, {**review, "work": other}, {"plans": []}) == \
+        "the identified attestation is not a pass for the reviewed work"
 
 
 def _boarded(repo, remote, name="alpha"):
