@@ -2387,3 +2387,19 @@ def test_bare_issue_low_tier_pass_has_no_note(render, tmp_path):
     _git(out, "commit", "-q", "-m", "feat: code")
     r = _run(out)
     assert "names an issue that" not in r.stdout, r.stdout
+
+
+def test_bare_issue_pushed_low_tier_pass_beside_old_pass_has_no_note(render, tmp_path):
+    # neon r2 minor: a Tier 2 `work=99` pass is already on main; the push adds only a Tier 1
+    # one, which clears neither plan — the push brings no line that clears both: no note
+    out = render(tmp_path, {"project_name": "demo"})
+    _archived_plan(out, "2026-07-04-rule.md", "tier: 2\nissue: #99\n")
+    _archived_plan(out, "2026-07-05-code.md", "tier: 2\nissue: #99\n")
+    _journal(out, _review(work="99", tier="2"))
+    init_repo(out)
+    _git(out, "checkout", "-q", "-b", "feature")
+    _journal(out, _review(work="99", tier="1", rnd="2"), name="2026-07-06.md")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "docs: review")
+    r = _run(out)
+    assert "names an issue that" not in r.stdout, r.stdout

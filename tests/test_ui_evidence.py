@@ -3248,7 +3248,7 @@ def test_d8_issue_review_skips_merged_sibling_plan(project):
     assert r.returncode == 0 and "FAILED" not in r.stdout, r.stdout
     # AC-2: the one line matched two plans — said by D8 itself, not silent
     assert "`REVIEW work=1` names an issue that 2 plans declare" in r.stdout, r.stdout
-    assert "D8 (this push): `REVIEW work=1`" in r.stdout and "— D8 judges" in r.stdout, r.stdout
+    assert "D8 (this push): `REVIEW work=1`" in r.stdout and "— D8 keeps" in r.stdout, r.stdout
 
 
 def test_d8_own_work_id_still_judges_merged_plan(project):
@@ -3374,4 +3374,71 @@ def test_d8_issue_review_branch_cannot_widen_sibling_contract(render, tmp_path):
                       "id_prefixes": ["D"], "paths": ["web/**"]})
     r = _contract_sibling(render, tmp_path, "design-contract: code\n\n" + UI_BLOCK,
                           **{"docs/process/design-contracts/code.json": reg, "docs/design/code.md": "# code\n"})
+    assert r.returncode == 1 and "2026-12-01-rule.md" in r.stdout, r.stdout
+
+
+# --- code review round 2 (lead ruling L-D2): narrowing only in a single-leg push, and never
+# --- past the sibling's own evidence ---------------------------------------------------------
+
+@pytest.mark.parametrize("report", [True, False])
+def test_d8_issue_review_sibling_own_evidence_keeps_merged_plan(project, report):
+    """Refute r2 attack 1: the leg carries fresh screenshots for the merged plan `rule` (and a
+    reviewer report naming it `not usable`, or none at all). Dropping `rule` would demote its
+    pair to the implementer's own verdict — `rule` keeps its duty and its report decides."""
+    _rule_on_main(project)
+    ruled = _pair("rule", rest="y-375-light")
+    more = {**ruled, ".process-work/journal/2026-12-02.md": REVIEW2_ISSUE + "\n"}
+    if report:
+        more.update(_usable_report("rule", ruled, verdict="not usable"))
+    _tier2(project, slug="code", msg=_usable_commit(), **more)
+    r = _check(project)
+    assert r.returncode == 1 and "2026-12-01-rule.md" in r.stdout, r.stdout
+
+
+def test_d8_issue_review_sibling_report_alone_keeps_merged_plan(project):
+    """L-D2: a review report this leg adds that names the merged plan `rule` keeps `rule`."""
+    _rule_on_main(project)
+    _tier2(project, slug="code", msg=_usable_commit(),
+           **{".process-work/journal/2026-12-02.md": REVIEW2_ISSUE + "\n",
+              **_usable_report("rule", _pair("rule"), verdict="not usable")})
+    r = _check(project)
+    assert r.returncode == 1 and "2026-12-01-rule.md" in r.stdout, r.stdout
+
+
+_WEB_EMPTY = json.dumps({"surface": "web", "contract": "docs/design/web.md", "status": "draft", "pin": "x",
+                         "id_prefixes": ["C"], "paths": []})
+_CODE_REG = json.dumps({"surface": "code", "contract": "docs/design/code.md", "status": "draft", "pin": "x",
+                        "id_prefixes": ["D"], "paths": ["web/**"]})
+
+
+@pytest.mark.parametrize("attack", ["2a-narrow", "2b-widen", "2c-edit-sibling"])
+def test_d8_issue_review_multi_leg_push_keeps_merged_plan(render, tmp_path, attack):
+    """Refute r2 attack 2: a non-UI first leg narrows `rule`'s contract (2a), registers a contract
+    over `web/**` for the sibling (2b) or strips `rule`'s contract line (2c); a `train: merge`
+    leg then carries the UI, the sibling `code` and `REVIEW work=1`. A push of more than one leg
+    never narrows (L-D2), so `rule` keeps its evidence duty."""
+    out = _contract_repo(render, tmp_path)
+    rule = ".process-work/plans/2026-12-01-rule.md"
+    _commit(out, "docs: rule", **{rule: PLAN.format(tier=2, body="design-contract: web\n\n" + UI_BLOCK),
+                                  "docs/process/testing.local.json": json.dumps({"areas": {"ui": ["web/**"]}})})
+    _git(out, "push", "-q", "origin", "feature:main")
+    _git(out, "fetch", "-q", "origin")
+    code_body = UI_BLOCK
+    if attack == "2a-narrow":
+        leg1 = {"docs/process/design-contracts/web.json": _WEB_EMPTY}
+    elif attack == "2b-widen":
+        leg1 = {"docs/process/design-contracts/code.json": _CODE_REG, "docs/design/code.md": "# code\n",
+                "docs/process/testing.local.json": json.dumps({"areas": {}})}
+        code_body = "design-contract: code\n\n" + UI_BLOCK
+    else:
+        leg1 = {rule: PLAN.format(tier=2, body=UI_BLOCK)}
+    _commit(out, "docs: housekeeping", **leg1)
+    _git(out, "checkout", "-q", "-b", "side")
+    files = _pair("code")
+    _commit(out, _usable_commit(), **{"web/page.tsx": "new\n", **files, **_usable_report("code", files),
+                                      ".process-work/plans/2026-12-02-code.md": PLAN.format(tier=2, body=code_body),
+                                      ".process-work/journal/2026-12-02.md": REVIEW2_ISSUE + "\n"})
+    _git(out, "checkout", "-q", "feature")
+    _git(out, "merge", "-q", "--no-ff", "-m", "train: merge side", "side")
+    r = _check(out)
     assert r.returncode == 1 and "2026-12-01-rule.md" in r.stdout, r.stdout

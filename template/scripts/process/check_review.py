@@ -1374,13 +1374,13 @@ def delta_diff(root: Path, base: str, head: str, *, binary: bool = True,
 
 
 def _pushed_pass_works(root: Path, located: list[tuple[str, int, dict]], pass_ids: set[int],
-                       carried: set[str] | None, base: str | None) -> set[str]:
-    """The work ids of the passing REVIEW lines this push adds: in a journal shard it carries,
-    and not among that shard's records at `base`."""
+                       carried: set[str] | None, base: str | None) -> dict[str, int]:
+    """{work id: highest tier} of the passing REVIEW lines this push adds: in a journal shard
+    it carries, and not among that shard's records at `base`."""
     if not carried or not base:
-        return set()
+        return {}
     before: dict[str, list[dict]] = {}
-    out: set[str] = set()
+    out: dict[str, int] = {}
     for rel, _ln, f in located:
         if id(f) not in pass_ids or rel not in carried:
             continue
@@ -1389,7 +1389,7 @@ def _pushed_pass_works(root: Path, located: list[tuple[str, int, dict]], pass_id
             text = raw.decode("utf-8", "replace") if raw is not None else ""
             before[rel] = [old for _l, old in parse_review_lines(text)[0]]
         if f not in before[rel]:
-            out.add(f["work"])
+            out[f["work"]] = max(int(f["tier"]), out.get(f["work"], 0))
     return out
 
 
@@ -4382,7 +4382,10 @@ def check(root: Path) -> tuple[list[str], list[str]]:
         top = max(int(r["tier"]) for r in passes if r["work"] == work)
         shared = sorted({rel for rel, text, tier, ids in tiered_plans
                          if work in ids and tier >= 2 and not review_waived(text) and top >= min(tier, 3)})
-        if len(shared) > 1 and (carried is None or work in fresh or any(rel in carried for rel in shared)):
+        # a pushed line counts only where its own tier clears more than one of them
+        pushed = sum(1 for rel, _text, tier, _ids in tiered_plans
+                     if rel in shared and fresh.get(work, 0) >= min(tier, 3))
+        if len(shared) > 1 and (carried is None or pushed > 1 or any(rel in carried for rel in shared)):
             soft.append(f"`REVIEW work={work}` names an issue that {len(shared)} plans declare "
                         f"({', '.join(shared)}) — the one line clears each of them; write "
                         f"`work=<plan slug>` to name the plan it reviews")
