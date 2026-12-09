@@ -1921,3 +1921,56 @@ def test_vetoable_merged_rows_close_only_from_the_integration_ref(render, tmp_pa
     assert rows and all(r["state"] == "vetoed" for r in rows if r["merged"])
     kinds = [f["kind"] for f in tower.build(out, sections=["findings"])["findings"]]
     assert "owner-veto-followup" in kinds and "owner-veto-raced" not in kinds
+
+
+def test_vetoable_held_unless_the_rework_session_takes_it(render, tmp_path, monkeypatch):
+    """Review R1 F4/A3 (L-Q1): a veto is held until the rework session — the one whose own
+    plans at its start already held the open rework line — takes it; a pre-veto session of
+    the same phase, or an ended one, does not."""
+    import datetime as dt
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    tower = load_script(out / "scripts/process/tower.py")
+    oq = load_script(out / "scripts/process/owner_questions.py")
+    d = oq._dispatch()
+    now = dt.datetime(2026, 12, 9, 12, 0, tzinfo=dt.timezone.utc)
+    wt = _worktree(out, "7-feature", {}, plan=_Q_PLAN)
+    rel = ".process-work/plans/2026-09-20-7-feature.md"
+    rec = {"branch": "7-feature", "phase": "plan", "issue": 7, "worktree": str(wt), "state": "live"}
+    d._write_record(out, "7-feature", rec)
+    assert oq.ask(wt, rel, _Q_BLOCK.encode(), now=now) == 0
+    qid = _git(wt, "log", "-1", "--format=%s").stdout.strip().rsplit("=", 1)[1]
+    asked = _git(wt, "rev-parse", "HEAD").stdout.strip()
+    assert oq.veto(wt, qid, b"by name", now=now) == 0
+    vetoed = _git(wt, "rev-parse", "HEAD").stdout.strip()
+
+    def held(live=True, **change):
+        monkeypatch.setattr(d, "_same_process", lambda _rec: live)
+        d._write_record(out, "7-feature", {**rec, **change})
+        [row] = [r for r in tower.vetoable(out, now) if r["id"] == qid]
+        return "owner-veto-held" in [f["kind"] for f in row["flags"]]
+
+    assert held(start_head=asked)  # the session that decided, started before the veto
+    assert not held(start_head=vetoed)  # the rework session
+    assert held(start_head=vetoed, live=False)  # it ended: nothing takes the veto now
+    assert held(start_head="nonsense")
+
+
+def test_vetoable_follow_up_veto_reads_as_vetoed(render, tmp_path):
+    """Review R1 A9: the follow-up branch's owner line is read with the question from the
+    integration ref — a question carrying `"): option …` still reads as a veto."""
+    import datetime as dt
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    tower = load_script(out / "scripts/process/tower.py")
+    oq = load_script(out / "scripts/process/owner_questions.py")
+    now = dt.datetime(2026, 12, 9, 12, 0, tzinfo=dt.timezone.utc)
+    wt = _worktree(out, "7-feature", {}, plan=_Q_PLAN)
+    rel = ".process-work/plans/2026-09-20-7-feature.md"
+    block = _Q_BLOCK.replace("Which list order does the overview use?", 'Keep "): option B (fast) — old?')
+    assert oq.ask(wt, rel, block.encode(), now=now) == 0
+    qid = _git(wt, "log", "-1", "--format=%s").stdout.strip().rsplit("=", 1)[1]
+    _git(out, "merge", "-q", "--no-ff", "7-feature", "-m", "train merge")
+    assert oq.veto(out, qid, b"no", now=now) == 0
+    rows = [r for r in tower.vetoable(out, now) if r["id"] == qid and r["merged"]]
+    assert [r["state"] for r in rows] == ["vetoed"]

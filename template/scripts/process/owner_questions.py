@@ -1088,6 +1088,22 @@ def ended(root: Path, rec: dict, rep: dict | None, d) -> bool:
             or (rep or {}).get("state") == "blocked")
 
 
+def rework_session(wt: Path, rec: dict, branch: str, ids, d) -> bool | str:
+    """L-Q1's tree check: is `rec` the rework session of these vetoes — did the branch's own
+    plans at its `start_head` already hold each open rework line? A record without a
+    start is none; a malformed or unreadable start is unknown (a string)."""
+    start = rec.get("start_head")
+    if start is None:
+        return False
+    if not isinstance(start, str) or not _review.GIT_SHA.fullmatch(start):
+        return f"the record's start_head {start!r} is malformed"
+    then = own_plan_texts(wt, start, branch, d)
+    if then is None:
+        return f"the own plans of {branch} at its start {start[:12]} cannot be read"
+    opened = {ln.id for _rel, t in then for ln in q_lines(t) if ln.role == "rework" and ln.open}
+    return all(i in opened for i in ids)
+
+
 def veto_state(root: Path, rec: dict, rep: dict | None, d) -> VetoState | bool | str:
     """The open owner vetoes of a record's own plans at its worktree's HEAD (False: none)."""
     got = _worktree_head(rec, d)
@@ -1139,17 +1155,12 @@ def veto_state(root: Path, rec: dict, rep: dict | None, d) -> VetoState | bool |
         return f"the record's phase {rec.get('phase')!r} is not one a veto can return from"
     if stage < _STAGE[target]:
         return False
-    rework = False
     start = rec.get("start_head")
-    if start is not None:
-        if not isinstance(start, str) or not _review.GIT_SHA.fullmatch(start):
-            return f"the record's start_head {start!r} is malformed"
-        if rec.get("phase") == target:
-            then = own_plan_texts(wt, start, branch, d)
-            if then is None:
-                return f"the own plans of {branch} at its start {start[:12]} cannot be read"
-            opened = {ln.id for _rel, t in then for ln in q_lines(t) if ln.role == "rework" and ln.open}
-            rework = all(v.id in opened for v in mine)
+    if start is not None and (not isinstance(start, str) or not _review.GIT_SHA.fullmatch(start)):
+        return f"the record's start_head {start!r} is malformed"
+    rework = rework_session(wt, rec, branch, [v.id for v in mine], d) if rec.get("phase") == target else False
+    if isinstance(rework, str):
+        return rework
     return VetoState(target, mine, rework, ended(root, rec, rep, d))
 
 
@@ -1346,13 +1357,21 @@ def _row(qid: str, rel: str, branch: str, text: str, roles: dict | str, merged_:
     proceeded = roles.get("proceeded") if isinstance(roles, dict) else None
     items = block_after(fenced_lines(text)[0], proceeded.line) if proceeded else BlockItems("", (), "")
     commands = [f'veto {qid} --text "<the owner\'s words>"']
-    if not merged_:
+    if merged_ is False:
         commands.append(f'answer {qid} --text "<the owner\'s words>"')
     return {"id": qid, "plan": rel, "branch": branch, "question": proceeded.question if proceeded else "",
             "frame": items.frame, "options": [o._asdict() for o in items.options],
             "recommendation": items.recommendation, "chosen": proceeded.option if proceeded else "",
             "until": proceeded.until if proceeded else "", "merged": merged_, "state": state,
             "commands": commands, "flags": []}
+
+
+def _unknown_row(branch: str, why: str) -> dict:
+    """A source that cannot be read is a row in `unknown`, never a silent gap."""
+    return {"id": "", "plan": "", "branch": branch, "question": "", "frame": "", "options": [],
+            "recommendation": "", "chosen": "", "until": "", "merged": None, "state": "unknown",
+            "commands": [], "flags": [{"kind": "vetoable-unreadable", "severity": "medium", "branch": branch,
+                                       "what": why, "because": "a decision there may still be open"}]}
 
 
 def _proceeded_ids(texts: list[tuple[str, str]]) -> list[tuple[str, str, str]]:
@@ -1372,14 +1391,21 @@ def vetoable(root: Path, now: _dt.datetime | None = None) -> list[dict]:
     rows: dict[str, dict] = {}
     for qid, rel, text in _proceeded_ids(on_ref or []):
         roles = find(q_lines(text), qid)
-        owner = followup_owner_line(root, qid, {})
+        if qid in rows:  # the same id in two plans on the integration ref
+            rows[qid]["state"] = "unknown"
+            continue
+        known = {}
+        if isinstance(roles, dict) and (p := roles.get("proceeded")) is not None:
+            # the question and labels from the ref: the owner's line never splits (review R1 A9)
+            known = {qid: (p.question, _labels(text, p.line))}
+        owner = followup_owner_line(root, qid, known)
         followed = isinstance(owner, QLine)
         if owner == "unknown":
             state = "unknown"
         else:
             state = _row_state(roles, now, owner=roles.get("owner") if isinstance(roles, dict) and roles.get("owner")
                                else owner if followed else None)
-        row = rows.setdefault(qid, _row(qid, rel, ref or "", text, roles, True, state))
+        row = rows[qid] = _row(qid, rel, ref or "", text, roles, True, state)
         if followed:
             row["flags"].append({"kind": "owner-veto-followup", "severity": "medium",
                                  "what": f"owner veto q={qid} after the merge: branch owner-veto/{qid} (local)",
@@ -1393,7 +1419,10 @@ def vetoable(root: Path, now: _dt.datetime | None = None) -> list[dict]:
     for branch, wt in sorted(d._worktrees(root).items()):
         if f"refs/heads/{branch}" in targets or branch.startswith("owner-veto/") or not Path(wt).is_dir():
             continue
-        texts = _review.record_texts(Path(wt), PLAN_KINDS) or []
+        texts = _review.record_texts(Path(wt), PLAN_KINDS)
+        if texts is None:
+            rows[f"?{branch}"] = _unknown_row(branch, f"the plans of {branch} cannot be read")
+            continue
         for qid, rel, text in _proceeded_ids(texts):
             roles = find(q_lines(text), qid)
             if qid in rows and rows[qid]["merged"]:
@@ -1419,7 +1448,11 @@ def vetoable(root: Path, now: _dt.datetime | None = None) -> list[dict]:
                     rec = _record(root, branch)
                 except ValueError:
                     pass
-                if rec is None or rec.get("phase") != rework.phase or not rec.get("start_head"):
+                # held unless the live rework session takes it (L-Q1's tree check, review R1 F4)
+                takes = (rec is not None and rec.get("state") not in ("gone", "dead")
+                         and rec.get("phase") == rework.phase
+                         and rework_session(Path(wt), rec, branch, [qid], d) is True)
+                if not takes:
                     row["flags"].append({"kind": "owner-veto-held", "severity": "high", "branch": branch,
                                          "plan": rel,
                                          "what": f"owner veto q={qid} on {branch}: the {rework.phase} phase is not "
@@ -1437,6 +1470,8 @@ def vetoable(root: Path, now: _dt.datetime | None = None) -> list[dict]:
                                                  "paths",
                                          "because": "the armed train holds such a branch for the manual train; the "
                                                     "owner sees it before the window closes"})
+    if ref is not None and on_ref is None:
+        rows["?ref"] = _unknown_row(ref, f"the plans on {ref} cannot be read: merged decisions are not shown")
     order = {"open": 0, "unknown": 1, "vetoed": 2, "closed": 3, "confirmed": 4}
     return sorted(rows.values(), key=lambda r: (order.get(r["state"], 9), r["until"], r["id"]))
 
