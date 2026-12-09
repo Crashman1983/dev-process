@@ -3743,6 +3743,14 @@ _ARM_FRESH = _dt.timedelta(days=1)
 _ENDPOINT_DIGEST = re.compile(r"[0-9a-f]{64}")
 _ARM_GENERATION = re.compile(r"[0-9a-f]{32}")
 _ARMED_INTEGRATION = ("main", "master")
+# T4 (staged single-passenger publication through the pinned pre-push frame) is
+# not in this build. While it is missing, arming refuses and a dedicated
+# departure refuses: an armed project would otherwise hold every passed session.
+_ARMED_PUBLICATION_MISSING = "armed publication (staged departure and guarded push) is not in this build"
+
+
+def _armed_publication_problem() -> str | None:
+    return _ARMED_PUBLICATION_MISSING
 _COMPARISON_HOLD_COMPONENTS = frozenset({"migration", "migrations", "data", "secret", "secrets"})
 
 
@@ -3803,12 +3811,13 @@ def _comparison_thresholds() -> tuple[int, float]:
     return minimum, hours
 
 
-def _comparison_board(root: Path, local: str, pin: tuple[str, str] | None) -> tuple[str, list[dict]]:
+def _comparison_board(root: Path, local: str, pin: tuple[str, str] | None, *,
+                      fetched: bool = False) -> tuple[str, list[dict]]:
     remotes = _git(root, "remote")
     if remotes.returncode:
         raise _review.GitReadError("cannot list Git remotes")
     has_origin = "origin" in remotes.stdout.splitlines()
-    if has_origin:
+    if has_origin and not fetched:
         if problem := _fetch_branches(root, origin_configured=True):
             raise _review.GitReadError(problem)
         if not _report.fetch_reports(root):
@@ -3995,6 +4004,9 @@ def _check_comparison_row(row: object) -> None:
     def strings(values: object) -> bool:
         return isinstance(values, list) and all(isinstance(value, str) for value in values)
 
+    if row["kind"] in _ARMED_KINDS:
+        _check_armed_row(row)
+        return
     if (row["kind"] != "comparison" or not _comparison_sha(row["base_sha"])
             or not isinstance(row["would_depart"], bool) or not isinstance(row["reason"], str)
             or not isinstance(row["timestamp"], str)):
@@ -4015,10 +4027,50 @@ def _check_comparison_row(row: object) -> None:
             raise ValueError("invalid comparison candidate")
 
 
+_ARMED_KINDS = ("boarded", "held")
+_REVIEW_SESSION = ("branch", "started", "phase", "issue", "worktree", "pid", "pid_start", "tmux_window",
+                   "evidence", "plan_review", "quick")
+
+
+def _armed_review(review: object, branch: str) -> dict:
+    """C's session identity and O's attestation identity, as dispatch supplies them."""
+    if not (isinstance(review, dict) and review.keys() == {"session", "work", "attestation"}
+            and isinstance(review["session"], dict) and review["session"].keys() == set(_REVIEW_SESSION)
+            and review["session"]["branch"] == branch and type(review["session"]["started"]) is int
+            and isinstance(review["work"], str) and review["work"]
+            and isinstance(review["attestation"], list) and review["attestation"]
+            and all(isinstance(pair, list) and len(pair) == 2 and all(isinstance(v, str) for v in pair)
+                    for pair in review["attestation"])):
+        raise ValueError("invalid review identity")
+    json.dumps(review, allow_nan=False)
+    return review
+
+
+def _check_armed_row(row: dict) -> None:
+    common = {"kind", "timestamp", "trigger", "base_sha", "reason", "generation"}
+    extra = {"boarded": {"endpoint_digest", "review"}, "held": {"paths"}}[row["kind"]]
+    trigger = row["trigger"]
+    if (row.keys() != common | extra or not isinstance(row["timestamp"], str)
+            or not _comparison_sha(row["base_sha"]) or not isinstance(row["reason"], str) or not row["reason"]
+            or not isinstance(row["generation"], str) or not _ARM_GENERATION.fullmatch(row["generation"])
+            or not isinstance(trigger, dict) or trigger.keys() != {"kind", "branch", "tip"}
+            or trigger["kind"] != "offer" or not isinstance(trigger["branch"], str) or not trigger["branch"]
+            or not _comparison_sha(trigger["tip"])):
+        raise ValueError(f"invalid {row['kind']} fields")
+    if row["kind"] == "held":
+        if not isinstance(row["paths"], list) or not all(isinstance(p, str) and p for p in row["paths"]):
+            raise ValueError("invalid held paths")
+        return
+    if not isinstance(row["endpoint_digest"], str) or not _ENDPOINT_DIGEST.fullmatch(row["endpoint_digest"]):
+        raise ValueError("invalid boarded endpoint")
+    _armed_review(row["review"], trigger["branch"])
+
+
 class _ComparisonLine(NamedTuple):
     raw: bytes
     timestamp: _dt.datetime
     departure: bool
+    row: dict
 
 
 def _comparison_line(raw: bytes) -> _ComparisonLine:
@@ -4026,7 +4078,8 @@ def _comparison_line(raw: bytes) -> _ComparisonLine:
         raise ValueError("unfinished comparison line")
     row = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
     _check_comparison_row(row)
-    return _ComparisonLine(raw, _utc_timestamp(row["timestamp"]), row["trigger"]["kind"] == "depart")
+    return _ComparisonLine(raw, _utc_timestamp(row["timestamp"]),
+                           row["kind"] == "comparison" and row["trigger"]["kind"] == "depart", row)
 
 
 def _read_comparison(path: Path) -> list[_ComparisonLine]:
@@ -4051,7 +4104,7 @@ def _read_comparison(path: Path) -> list[_ComparisonLine]:
     return lines
 
 
-def _append_comparison(path: Path, row: dict) -> None:
+def _append_comparison(path: Path, row: dict, arm_state_row: dict | None = None) -> None:
     previous = _read_comparison(path)
     new = _comparison_line((json.dumps(row, allow_nan=False) + "\n").encode("utf-8"))
     lines = [*previous, new]
@@ -4066,15 +4119,22 @@ def _append_comparison(path: Path, row: dict) -> None:
             if line.timestamp >= lines[last].timestamp:
                 last = index
             anchors[day] = (first, last)
-    kept = {len(previous), *(index for pair in anchors.values() for index in pair)}
+    # Boarded offers of the current generation are live authority; they stay with the anchors.
+    generation = (arm_state_row or {}).get("generation")
+    live = {index for index, line in enumerate(previous)
+            if line.row["kind"] == "boarded" and line.row["generation"] == generation}
+    kept = {len(previous), *live, *(index for pair in anchors.values() for index in pair)}
     available = COMPARISON_MAX_BYTES - sum(len(lines[index].raw) for index in kept)
     if available < 0:
         raise ValueError("comparison anchors and the new row exceed the byte limit")
     for index in reversed(range(len(previous))):
+        if index in kept:
+            continue
         size = len(lines[index].raw)
-        if index not in kept and size <= available:
-            kept.add(index)
-            available -= size
+        if size > available:
+            break  # the newest observations win; an older, smaller row never displaces them
+        kept.add(index)
+        available -= size
     process_git.atomic_write_text(path, b"".join(lines[index].raw for index in sorted(kept)).decode("utf-8"))
 
 
@@ -4115,6 +4175,8 @@ def _change_arm(args: argparse.Namespace) -> int:
         row = {"v": 1, "mode": "armed" if arm else "off", "reason": reason}
         if arm:
             root, common, local = _comparison_location(args.root, None)
+            if problem := _armed_publication_problem():
+                raise ValueError(problem)
             if local not in _ARMED_INTEGRATION:
                 raise ValueError("the armed train supports only the integration names main and master")
             directory = _arm_directory(common)
@@ -4159,8 +4221,177 @@ def _change_arm(args: argparse.Namespace) -> int:
     return 0
 
 
+_ARMED_PROTECTED_COMPONENTS = _COMPARISON_HOLD_COMPONENTS | {"migrate"}
+_ARMED_PROTECTED_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".sql")
+_OID = rb"[0-9a-f]{40}(?:[0-9a-f]{24})?"
+_RAW_ENTRY = re.compile(rb"\n?:([0-7]{6}) ([0-7]{6}) " + _OID + rb" " + _OID + rb" ([ADMT])")
+_COMMIT_HEADER = re.compile(rb"commit (" + _OID + rb")")
+_PARENT_LIST = re.compile(rb"(?:" + _OID + rb"(?: " + _OID + rb")*)?")
+_LINK_MODES = (b"120000", b"160000")
+# Armed Git reads ignore replacement objects and the user's log/diff presentation config.
+_ARMED_GIT = ("--no-replace-objects", "-c", "log.showSignature=false", "-c", "diff.external=",
+              "-c", "http.followRedirects=false")
+
+
+class _History(NamedTuple):
+    parents: dict[str, tuple[str, ...]]
+    entries: list[tuple[str, bytes, bytes, str]]  # commit, old mode, new mode, path
+
+
+def _armed_repository_problem(root: Path) -> str | None:
+    """Shallow history, grafts and replacement refs make an incoming walk incomplete."""
+    shallow = _out(root, "rev-parse", "--is-shallow-repository")
+    if shallow != "false":
+        return "shallow or unreadable history"
+    common = _git_directory(root, "--git-common-dir")
+    if common is None:
+        return "cannot verify the Git common directory"
+    for path in (common / "info" / "grafts", common / "shallow"):
+        if os.path.lexists(path):
+            return f"{path.name} present in the repository"
+    replace = _git(root, "for-each-ref", "--count=1", "--format=%(refname)", "refs/replace/")
+    if replace.returncode or replace.stdout.strip():
+        return "replacement refs are present or cannot be listed"
+    return None
+
+
+def _armed_history(root: Path, base: str, tip: str) -> _History:
+    """Every incoming commit of `base..tip` with its parents and raw changes, from one walk.
+
+    NUL-delimited raw records are parsed by structure: a raw header is always
+    followed by exactly one path, so no file name can pose as a commit header.
+    Renames are split into their delete and add sides. Gitlinks are compared."""
+    raw = _git_bytes(root, *_ARMED_GIT, "log", "-z", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff",
+                     "--no-textconv", "--ignore-submodules=none", "--diff-merges=first-parent", "--no-color",
+                     "--format=commit %H%x00%P", f"{base}..{tip}", "--")
+    count = _out(root, *_ARMED_GIT, "rev-list", "--count", f"{base}..{tip}", "--")
+    if raw is None or not count.isdigit():
+        raise _review.GitReadError("cannot read the incoming history")
+    tokens = raw.split(b"\0")
+    if tokens and tokens[-1] in (b"", b"\n"):
+        tokens.pop()
+    parents: dict[str, tuple[str, ...]] = {}
+    entries: list[tuple[str, bytes, bytes, str]] = []
+    commit, index = None, 0
+    while index < len(tokens):
+        token = tokens[index]
+        if (header := _COMMIT_HEADER.fullmatch(token)) and index + 1 < len(tokens):
+            listed = tokens[index + 1]
+            if not _PARENT_LIST.fullmatch(listed):
+                raise _review.GitReadError("malformed parents in the incoming history")
+            commit = header.group(1).decode()
+            if commit in parents:
+                raise _review.GitReadError("repeated commit in the incoming history")
+            parents[commit] = tuple(p.decode() for p in listed.split())
+            index += 2
+        elif (entry := _RAW_ENTRY.fullmatch(token)) and commit is not None and index + 1 < len(tokens):
+            path = os.fsdecode(tokens[index + 1])
+            if not path:
+                raise _review.GitReadError("empty path in the incoming history")
+            entries.append((commit, entry.group(1), entry.group(2), path))
+            index += 2
+        else:
+            raise _review.GitReadError("malformed record in the incoming history")
+    if len(parents) != int(count):
+        raise _review.GitReadError("incomplete incoming history")
+    return _History(parents, entries)
+
+
+def _armed_protected(path: str, config: str) -> bool:
+    folded = path.casefold()
+    parts = folded.split("/")
+    name = parts[-1]
+    return (bool(_ARMED_PROTECTED_COMPONENTS.intersection(parts)) or name == ".env" or name.startswith(".env.")
+            or name.endswith(_ARMED_PROTECTED_SUFFIXES) or folded == config.casefold()
+            or any(folded.startswith(prefix.casefold()) for prefix in PROCESS_PATHS))
+
+
+def _armed_holds(history: _History, others: dict[str, str]) -> tuple[list[str], str | None]:
+    """The protected or linked paths of the incoming history, and a shape reason.
+
+    `others` maps every other passenger head in the pinned listing to its SHA."""
+    import testing_config  # noqa: PLC0415
+
+    paths = sorted({path for _commit, old, new, path in history.entries
+                    if old in _LINK_MODES or new in _LINK_MODES or _armed_protected(path, testing_config.CONFIG)})
+    if any(len(parents) != 1 for parents in history.parents.values()):
+        return paths, "a passenger merge commit needs the manual train"
+    carried = sorted(name for name, sha in others.items() if sha in history.parents)
+    if carried:
+        return paths, f"the passenger carries other branch heads ({', '.join(carried)}); use the manual train"
+    if paths:
+        return paths, "protected, symlink or gitlink paths in the incoming history need the manual train"
+    return paths, None
+
+
+def _armed_refresh(root: Path, endpoint: str) -> None:
+    """Refresh branch and report refs from the literal pinned endpoint."""
+    r = _git(root, *_ARMED_GIT, "fetch", "--quiet", "--prune", "--refmap=", "--no-tags", "--no-recurse-submodules",
+             "--no-write-fetch-head", "--no-auto-maintenance", endpoint, ORIGIN_REFSPEC)
+    if r.returncode:
+        raise _review.GitReadError(f"could not fetch the branches from {endpoint}")
+    if not _report.fetch_reports(root, remote=endpoint):
+        raise _review.GitReadError(f"could not fetch the published reports from {endpoint}")
+
+
+def _armed_offer(root: Path, common: Path, local: str, state: dict, pin: tuple[str, str],
+                 review: object) -> dict:
+    """Decide one armed offer: boarded, held, or refused without a row."""
+    branch, tip = pin
+    if local not in _ARMED_INTEGRATION:
+        raise ValueError("the armed train supports only the integration names main and master")
+    if not (isinstance(branch, str) and branch and _comparison_sha(tip)):
+        raise ValueError("offer needs a branch and its full SHA")
+    endpoint = _armed_origin(root)
+    digest = hashlib.sha256(os.fsencode(endpoint)).hexdigest()
+    if digest != state["endpoint_digest"]:
+        raise ValueError("the origin endpoint changed since arming")
+    if problem := _armed_repository_problem(root):
+        raise ValueError(problem)
+    if review is None:
+        raise ValueError("no current review identity for this session (C/O)")
+    review = _armed_review(review, branch)
+    path = _arm_directory(common) / COMPARISON_FILE
+    previous = _read_comparison(path)
+    for line in previous:
+        row = line.row
+        if (row["kind"] in _ARMED_KINDS and row["generation"] == state["generation"]
+                and row["trigger"] == {"kind": "offer", "branch": branch, "tip": tip}
+                and (row["kind"] == "held" or row["review"] == review)):
+            # The same decision for this generation and review is idempotent.
+            return {"state": "offered", "outcome": row["kind"], "reason": row["reason"],
+                    **({"paths": row["paths"]} if row["kind"] == "held" else {})}
+    _armed_refresh(root, endpoint)
+    _report.read_reports(root, strict=True)  # a malformed or unreadable report refuses the decision
+    if _out(root, "rev-parse", "--verify", "-q", f"refs/heads/{branch}") != tip:
+        raise ValueError("the local branch head is not the offered tip")
+    sha, board = _comparison_board(root, local, pin, fetched=True)
+    pinned = _snapshot(root, base_ref(root, local), local, require_listing=True)
+    if pinned.base_sha != sha or pinned.origin.get(branch) != tip:
+        raise ValueError("origin moved while the offer was judged")
+    history = _armed_history(root, sha, tip)
+    if not history.parents:
+        raise ValueError("the passenger has no incoming commits")
+    others = {name: head for name, head in {**pinned.origin, **pinned.seen}.items()
+              if name not in (branch, local) and not name.startswith("train/")}
+    paths, held = _armed_holds(history, others)
+    row = {"timestamp": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+           "trigger": {"kind": "offer", "branch": branch, "tip": tip}, "base_sha": sha,
+           "generation": state["generation"]}
+    if held:
+        _append_comparison(path, {"kind": "held", **row, "reason": held, "paths": paths}, state)
+        return {"state": "offered", "outcome": "held", "reason": held, "paths": paths}
+    candidate = next((c for c in board if c["branch"] == branch), None)
+    if candidate is None or candidate["sha"] != tip or not candidate["eligible"]:
+        why = "; ".join(candidate["reasons"]) if candidate else "not on the board"
+        raise ValueError(f"the passenger is not eligible: {why}")
+    _append_comparison(path, {"kind": "boarded", **row, "reason": "boarded at its attested tip",
+                              "endpoint_digest": digest, "review": review}, state)
+    return {"state": "offered", "outcome": "boarded", "reason": "boarded at its attested tip"}
+
+
 def _compare_departure(caller: str | os.PathLike[str], *, pin: tuple[str, str] | None = None,
-                       allow_armed: bool = False) -> tuple[int, str]:
+                       allow_armed: bool = False, review: object = None) -> tuple[int, str | dict]:
     import testing_config  # noqa: PLC0415
 
     try:
@@ -4183,7 +4414,9 @@ def _compare_departure(caller: str | os.PathLike[str], *, pin: tuple[str, str] |
             if state["state"] == "armed":
                 if pin is None and not allow_armed:
                     return 0, "train armed: departure runs on the dedicated service leg"
-                return 2, "train armed: current review and gate authorization interfaces unavailable"
+                if pin is None:
+                    return 2, f"train armed: {_ARMED_PUBLICATION_MISSING}"
+                return 0, _armed_offer(root, common, local, state, pin, review)
             minimum, hours = _comparison_thresholds()
             sha, board = _comparison_board(root, local, pin)
             lanes = (testing_config.lane_status(root, env=git_environment(), checked=True)
@@ -4204,8 +4437,13 @@ def _compare_departure(caller: str | os.PathLike[str], *, pin: tuple[str, str] |
 
 
 def offer(root: str | os.PathLike[str], *, branch: str, tip: str, review: object = None) -> dict[str, str]:
-    """Record a comparison triggered by the exact published review-pass pin."""
-    status, reason = _compare_departure(root, pin=(branch, tip))
+    """Record a comparison triggered by the exact published review-pass pin.
+
+    When armed, decide the offer instead: `offered` with `outcome` boarded or
+    held (held carries `paths`), or `refused` without a decision row."""
+    status, reason = _compare_departure(root, pin=(branch, tip), review=review)
+    if isinstance(reason, dict):
+        return reason
     return {"state": "comparison" if status == 0 else "refused", "reason": reason}
 
 

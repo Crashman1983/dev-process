@@ -216,20 +216,28 @@ both the staging and preboard worktree paths unused. Split or rewritten
 origins, wrapped hooks, configured preboard checks and existing staging
 checkouts use the manual train.
 
-Enable arming once dispatch can preserve the exact review tip on a refused
-offer and the dedicated service has the current review and gate
-authorization interfaces. From the train checkout on a terminal, run
-`uv run scripts/process/train.py arm --why "<reason>"`. Read the preview and
-type `arm` to confirm. The evidence needs at least seven elapsed days of
-departure comparisons on seven UTC dates, with the latest departure within
-24 hours. Run `uv run scripts/process/train.py arm --status`. Exit 0 means
-armed. Exit 1 prints off or unknown.
+Arming is not yet available: this train decides armed offers and judges
+their whole incoming history, but its staged departure and guarded push are
+still missing. Until they ship, `train.py arm` refuses and names the missing
+publication, and a dedicated departure leg that finds an armed record exits
+2. A project stays in its comparison loop. When arming ships, run
+`uv run scripts/process/train.py arm --why "<reason>"` from the train
+checkout on a terminal, read the preview and type `arm` to confirm. The
+evidence needs at least seven elapsed days of departure comparisons on seven
+UTC dates, with the latest departure within 24 hours. The integration branch
+must be `main` or `master`. Run `uv run scripts/process/train.py arm --status`.
+Exit 0 means armed. Exit 1 prints off or unknown.
 
-The dedicated departure leg reports a refusal when authorization is
-unavailable. The armed publication cutoff is the pre-push frame's final
-authorization check. A disarm observed at that check prevents the update.
-Git may submit an update already authorized at the cutoff. Deploy remains
-an owner action.
+An armed offer needs the session's review identity from dispatch. It
+refreshes branches and reports from the pinned endpoint and walks every
+incoming commit. A passenger merge, a carried branch head, a changed symlink
+or gitlink, or a path under `migration`, `migrations`, `migrate`, `data`,
+`secret` or `secrets`, a `.env` or `.env.*` file, a `.pem`, `.key`, `.p12`,
+`.pfx` or `.sql` file, the testing configuration or the process gate code
+records a `held` row with those paths for the owner. A clean, eligible
+passenger records a `boarded` row. Dispatch keeps the session in both cases,
+and keeps a refused session for a retry at the same tip. Deploy remains an
+owner action.
 
 Run `uv run scripts/process/train.py disarm` to revoke the owner decision
 without restarting the project. Verify that `arm --status` prints off and

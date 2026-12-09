@@ -28,6 +28,13 @@ def _write(repo, rows):
     return path
 
 
+def _armed_module(repo, monkeypatch):
+    """The train with T4's publication treated as present, so arming is reachable."""
+    train = _module(repo)
+    monkeypatch.setattr(train, "_armed_publication_problem", lambda: None)
+    return train
+
+
 def _owner(monkeypatch, callback=lambda _: "arm"):
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("sys.stdout.isatty", lambda: True)
@@ -72,7 +79,7 @@ def test_arm_requires_current_departure_week(repo, tmp_path, monkeypatch, capsys
     if problem == "truncated":
         path.write_bytes(path.read_bytes().rstrip(b"\n"))
     previous = path.read_bytes()
-    train = _module(repo)
+    train = _armed_module(repo, monkeypatch)
     prompted = []
 
     class Clock(dt.datetime):
@@ -102,7 +109,7 @@ def test_arm_state_and_disarm(repo, tmp_path, monkeypatch, capsys):
     _with_origin(repo, tmp_path)
     now = dt.datetime.now(dt.timezone.utc)
     path = _write(repo, _evidence(repo, now - dt.timedelta(minutes=1))).with_name("train-arm.json")
-    train = _module(repo)
+    train = _armed_module(repo, monkeypatch)
     arm = ["arm", "--root", str(repo)]
     assert train.main([*arm, "--status"]) == 1
     assert train.main([*arm, "--why", "week checked"]) == 2
@@ -166,7 +173,7 @@ def test_arm_status_refuses_out_of_range_evidence(repo, capsys):
 
 
 def test_comparison_rollover_preserves_week_and_refuses_oversized_input(repo, monkeypatch):
-    train = _module(repo)
+    train = _armed_module(repo, monkeypatch)
     now = dt.datetime.now(dt.timezone.utc)
     rows = _evidence(repo, now - dt.timedelta(minutes=20))
     rows.extend({**rows[-1], "timestamp": (now - dt.timedelta(minutes=minute)).isoformat()}
@@ -185,7 +192,7 @@ def test_comparison_rollover_preserves_week_and_refuses_oversized_input(repo, mo
 
 
 def test_comparison_refusal_preserves_mandatory_anchors_and_symlink(repo, tmp_path, monkeypatch):
-    train = _module(repo)
+    train = _armed_module(repo, monkeypatch)
     now = dt.datetime.now(dt.timezone.utc)
     path = _write(repo, _evidence(repo, now - dt.timedelta(minutes=1)))
     previous = path.read_bytes()
@@ -206,7 +213,7 @@ def test_arm_lock_errors_and_double_disarm_failure_refuse(repo, tmp_path, monkey
     _with_origin(repo, tmp_path)
     now = dt.datetime.now(dt.timezone.utc)
     path = _write(repo, _evidence(repo, now - dt.timedelta(minutes=1))).with_name("train-arm.json")
-    train = _module(repo)
+    train = _armed_module(repo, monkeypatch)
     _owner(monkeypatch)
 
     def broken_lock(self):
@@ -221,6 +228,7 @@ def test_arm_lock_errors_and_double_disarm_failure_refuse(repo, tmp_path, monkey
     assert not path.exists()
     monkeypatch.undo()
 
+    monkeypatch.setattr(train, "_armed_publication_problem", lambda: None)
     _owner(monkeypatch)
     assert train.main(["arm", "--root", str(repo), "--why", "week checked"]) == 0
 
@@ -234,7 +242,7 @@ def test_arm_lock_errors_and_double_disarm_failure_refuse(repo, tmp_path, monkey
 
 
 def test_arm_unknown_reason_is_never_blank(repo, monkeypatch):
-    train = _module(repo)
+    train = _armed_module(repo, monkeypatch)
 
     def silent(_path):
         raise ValueError("")
@@ -276,7 +284,7 @@ def test_armed_origin_accepts_only_direct_endpoints(repo, url, accepted):
 @pytest.mark.parametrize("setup", ["helper", "symlinked local", "integration name"])
 def test_armed_origin_refuses_helpers_links_and_other_integration_names(repo, tmp_path, monkeypatch, setup):
     remote = _with_origin(repo, tmp_path)
-    train = _module(repo)
+    train = _armed_module(repo, monkeypatch)
     if setup == "helper":
         _git(repo, "config", "remote.origin.vcs", "customhelper")
         with pytest.raises(ValueError, match="helper"):
@@ -298,3 +306,194 @@ def test_armed_origin_refuses_helpers_links_and_other_integration_names(repo, tm
     _owner(monkeypatch)
     assert train.main(["arm", "--root", str(repo), "--why", "week checked"]) == 2
     assert not _record(repo).with_name("train-arm.json").exists()
+
+
+def test_arm_refuses_while_armed_publication_is_missing(repo, tmp_path, monkeypatch, capsys):
+    """Until T4 ships, an armed project would hold every passed session: arming refuses."""
+    _with_origin(repo, tmp_path)
+    path = _write(repo, _evidence(repo, dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=1)))
+    train = _module(repo)
+    _owner(monkeypatch, lambda _: pytest.fail("refused arming must not prompt"))
+    assert train.main(["arm", "--root", str(repo), "--why", "week checked"]) == 2
+    assert "armed publication" in capsys.readouterr().err
+    assert not path.with_name("train-arm.json").exists()
+
+
+def _armed(repo, remote):
+    """A hand-written armed decision bound to this origin endpoint."""
+    import hashlib
+
+    now = dt.datetime.now(dt.timezone.utc)
+    path = _record(repo).with_name("train-arm.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "v": 1, "mode": "armed", "timestamp": now.isoformat(), "reason": "week checked",
+        "generation": "c" * 32, "endpoint_digest": hashlib.sha256(str(remote).encode()).hexdigest(),
+        "evidence": {"first": (now - dt.timedelta(days=8)).isoformat(),
+                     "last": (now - dt.timedelta(hours=1)).isoformat(), "dates": 8, "rows": 8},
+    }))
+    return path
+
+
+def _review(branch, started=1):
+    session = {key: None for key in ("branch", "started", "phase", "issue", "worktree", "pid", "pid_start",
+                                     "tmux_window", "evidence", "plan_review", "quick")}
+    return {"session": {**session, "branch": branch, "started": started, "phase": "review", "issue": 1},
+            "work": branch, "attestation": [["work", branch], ["head", "f" * 40]]}
+
+
+def _armed_rows(repo):
+    path = _record(repo)
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def test_armed_offer_pins_current_review(repo, tmp_path):
+    """AC-3: one idempotent boarding at the exact tip; every unproven input refuses without a row."""
+    from test_train import _branch
+
+    _branch(repo, "alpha", {"src/a": "a"})
+    _branch(repo, "beta", {"src/b": "b"})
+    remote = _with_origin(repo, tmp_path)
+    _git(repo, "push", "-q", "origin", "alpha", "beta")
+    _armed(repo, remote)
+    train = _module(repo)
+    tip = _sha(repo, "alpha")
+
+    for review in (None, {"session": {}, "work": "alpha", "attestation": []}, _review("beta")):
+        result = train.offer(repo, branch="alpha", tip=tip, review=review)
+        assert result["state"] == "refused", result
+    assert _armed_rows(repo) == []
+
+    result = train.offer(repo, branch="alpha", tip=tip, review=_review("alpha"))
+    assert result == {"state": "offered", "outcome": "boarded", "reason": "boarded at its attested tip"}
+    assert train.offer(repo, branch="alpha", tip=tip, review=_review("alpha")) == result
+    (row,) = _armed_rows(repo)
+    assert row["kind"] == "boarded" and row["trigger"] == {"kind": "offer", "branch": "alpha", "tip": tip}
+    assert row["generation"] == "c" * 32 and row["review"] == _review("alpha")
+
+    # A moved local head, an origin-only branch and a changed endpoint refuse.
+    _git(repo, "checkout", "-q", "beta")
+    (repo / "src/b2").write_text("b2")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "local only")
+    _git(repo, "checkout", "-q", "main")
+    beta = _sha(repo, "origin/beta")
+    assert train.offer(repo, branch="beta", tip=beta, review=_review("beta"))["state"] == "refused"
+    _git(repo, "branch", "-D", "beta")
+    assert train.offer(repo, branch="beta", tip=beta, review=_review("beta"))["state"] == "refused"
+    moved = tmp_path / "moved.git"
+    _git(repo, "clone", "-q", "--bare", str(remote), str(moved))
+    _git(repo, "remote", "set-url", "origin", str(moved))
+    assert train.offer(repo, branch="alpha", tip=tip, review=_review("alpha", 2))["state"] == "refused"
+    assert len(_armed_rows(repo)) == 1
+
+    # A malformed armed row invalidates every later armed decision and keeps the bytes.
+    _git(repo, "remote", "set-url", "origin", str(remote))
+    path = _record(repo)
+    path.write_text(path.read_text() + json.dumps({**row, "review": {"session": {}}}) + "\n")
+    previous = path.read_bytes()
+    assert train.offer(repo, branch="alpha", tip=tip, review=_review("alpha", 3))["state"] == "refused"
+    assert path.read_bytes() == previous
+
+
+@pytest.mark.parametrize(("shape", "held"), [
+    ("added then removed", ["db/Migrations/0001.sql"]),
+    ("rename out of protected", ["Secrets/token"]),
+    ("non-ascii case", ["Données/DATA/x"]),
+    ("env", [".env.local", "cfg/.env"]),
+    ("suffix", ["certs/site.PEM"]),
+    ("testing config", ["docs/process/testing.local.json"]),
+    ("gate code", ["scripts/process/gate_runner.py"]),
+    ("symlink", ["src/link"]),
+    ("gitlink", ["vendor/lib"]),
+    ("merge", []),
+    ("stack", []),
+    ("base-side protected", None),
+])
+def test_protected_history_and_shapes(repo, tmp_path, shape, held):
+    """AC-4: the whole incoming history decides a typed owner hold; a clean range boards."""
+    from test_train import _branch
+
+    _main_commit(repo, {"Secrets/token": "t", "db/migrations/keep.sql": "base"}, "base files")
+    start = _sha(repo, "main")
+    if shape == "added then removed":
+        _branch(repo, "alpha", {"db/Migrations/0001.sql": "x"})
+        _git(repo, "checkout", "-q", "alpha")
+        _git(repo, "rm", "-q", "db/Migrations/0001.sql")
+        _git(repo, "commit", "-qm", "drop it again")
+    elif shape == "rename out of protected":
+        _git(repo, "checkout", "-q", "-b", "alpha")
+        (repo / "src").mkdir(exist_ok=True)
+        _git(repo, "mv", "Secrets/token", "src/token")
+        _git(repo, "commit", "-qm", "rename")
+        _git(repo, "checkout", "-q", "main")
+        _branch(repo, "tmp", {"src/x": "x"})
+        _git(repo, "checkout", "-q", "alpha")
+        _git(repo, "checkout", "-q", "tmp", "--", ".process-work")
+        _git(repo, "commit", "-qm", "review")
+        _git(repo, "branch", "-D", "tmp")
+    elif shape == "non-ascii case":
+        _branch(repo, "alpha", {"Données/DATA/x": "x"})
+    elif shape == "env":
+        _branch(repo, "alpha", {".env.local": "x", "cfg/.env": "y"})
+    elif shape == "suffix":
+        _branch(repo, "alpha", {"certs/site.PEM": "x"})
+    elif shape == "testing config":
+        _branch(repo, "alpha", {"docs/process/testing.local.json": "{}"})
+    elif shape == "gate code":
+        _branch(repo, "alpha", {"scripts/process/gate_runner.py": "# changed\n"})
+    elif shape == "symlink":
+        _branch(repo, "alpha", {"src/a": "a"})
+        _git(repo, "checkout", "-q", "alpha")
+        (repo / "src/link").symlink_to("a")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", "link")
+    elif shape == "gitlink":
+        _branch(repo, "alpha", {"src/a": "a"})
+        _git(repo, "checkout", "-q", "alpha")
+        _git(repo, "config", "diff.ignoreSubmodules", "all")
+        _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{start},vendor/lib")
+        _git(repo, "commit", "-qm", "gitlink")
+    elif shape == "merge":
+        _branch(repo, "side", {"src/side": "s"})
+        _branch(repo, "alpha", {"src/a": "a"})
+        _git(repo, "checkout", "-q", "alpha")
+        _git(repo, "merge", "-q", "--no-edit", "side")
+    elif shape == "stack":
+        _branch(repo, "parent", {"src/p": "p"})
+        _branch(repo, "alpha", {"src/a": "a"}, start="parent")
+    else:
+        _branch(repo, "alpha", {"src/a": "a"})
+    _git(repo, "checkout", "-q", "main")
+    remote = _with_origin(repo, tmp_path)
+    _git(repo, "push", "-q", "origin", "--all")
+    _armed(repo, remote)
+    tip = _sha(repo, "alpha")
+    result = _module(repo).offer(repo, branch="alpha", tip=tip, review=_review("alpha"))
+    rows = _armed_rows(repo)
+    if held is None:
+        assert result["outcome"] == "boarded", result
+        return
+    assert result["state"] == "offered" and result["outcome"] == "held", result
+    assert result["paths"] == sorted(held)
+    (row,) = rows
+    assert row["kind"] == "held" and row["paths"] == sorted(held) and "review" not in row
+    if shape in ("merge", "stack"):
+        assert "manual train" in result["reason"]
+
+
+def test_armed_history_parses_by_structure_and_refuses_rewritten_history(repo, tmp_path):
+    from test_train import _branch
+
+    base = _sha(repo, "main")
+    fake = f"commit {base}"
+    raw = f":000000 100644 {'0' * 40} {'1' * 40} A"
+    _branch(repo, "alpha", {fake: "x", raw: "y", "src/a": "a"})
+    train = _module(repo)
+    history = train._armed_history(repo, base, _sha(repo, "alpha"))
+    assert list(history.parents) == [_sha(repo, "alpha")]
+    assert sorted(path for *_rest, path in history.entries if not path.startswith(".process-work")) == sorted(
+        [fake, raw, "src/a"])
+    assert train._armed_repository_problem(repo) is None
+    _git(repo, "replace", _sha(repo, "alpha"), base)
+    assert "replacement" in train._armed_repository_problem(repo)
