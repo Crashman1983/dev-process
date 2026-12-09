@@ -2316,7 +2316,7 @@ def _echo(text: str, end: str = "\n") -> None:
 _ESC_SEQ = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]?"
                       r"|\x1b[\]PX^_](?:[^\x07\x1b]|\x1b(?!\\))*(?:\x07|\x1b\\|$)"
                       r"|\x1b[ -/]*[0-~]?")
-_CONTROL = re.compile("[\x00-\x08\x0a-\x1f\x7f-\x9f  ]")
+_CONTROL = re.compile("[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029]")
 FAILURE_LINE_CHARS = 500
 FAILURE_LINES = 200
 FAILURE_BYTES = 32 * 1024

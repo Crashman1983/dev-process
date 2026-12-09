@@ -17,9 +17,17 @@ def _proc_train():
 
 
 def _py(tmp_path: Path, body: str) -> str:
-    script = tmp_path / "out.py"
+    """A command that runs `body`. Its script sits deep, so the command is always longer
+    than the header keeps — the tests hold on short and on long (CI) checkout paths alike."""
+    script = tmp_path / ("d" * 210) / "out.py"
+    script.parent.mkdir()
     script.write_text(body)
     return f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
+
+
+def _head(train, cmd: str) -> str:
+    """The command as the failure-text header names it: cleaned, cut to its bound."""
+    return train._clean_output(cmd)[:train.FAILURE_CMD_CHARS]
 
 
 def _block(lines: list[str]) -> list[str]:
@@ -37,7 +45,8 @@ def test_red_run_log_keeps_failure_text(tmp_path):
     lines: list[str] = []
     assert train._sh(tmp_path, cmd, lines.append) == "red"
     assert lines[0].startswith(f"$ {cmd} → exit 1 (red"), lines
-    assert _block(lines) == [f"failure text of {cmd}: last 5 of 5 lines",
+    assert len(cmd) > train.FAILURE_CMD_CHARS
+    assert _block(lines) == [f"failure text of {_head(train, cmd)}: last 5 of 5 lines",
                              *(f"| line {i}" for i in range(5))], lines
     lines.clear()
     undefined = "./scripts/not-on-this-tree.sh"
@@ -104,7 +113,7 @@ def test_timeout_and_abort_keep_failure_text(tmp_path):
     cmd = _py(tmp_path, "import time\nprint('before the hang', flush=True)\ntime.sleep(30)\n")
     assert train._sh(tmp_path, cmd, lines.append, 1.0) == "red"
     assert lines == [f"$ {cmd} → killed after 1 s (red)",
-                     f"failure text of {cmd}: last 1 of 1 lines", "| before the hang"], lines
+                     f"failure text of {_head(train, cmd)}: last 1 of 1 lines", "| before the hang"], lines
     lines.clear()
     assert train._sh(tmp_path, "sleep 5", lines.append, 0.3) == "red"
     assert lines == ["$ sleep 5 → killed after 0.3 s (red)"]
@@ -242,8 +251,6 @@ def test_unknown_reach_blames_as_today_reach(tmp_path, monkeypatch):
         "config": ({"docs/process/testing.local.json": "{}"}, (), None),
         "quiet": ({"docs/notes/n.md": "n\n"}, (), None),
         "delete": ({}, (RED,), None),
-        "mention": ({"app/ship/ship.py": "SHIP = 2\n",
-                     RED: "import app.ship.ship\n\ndef test_pricing():\n    pass\n"}, (), None),
         # a link the passenger adds into the red test's directory
         "new-link": ({}, (), {"tests/app/pay/data.txt": "../../../app/ship/ship.py"}),
     }
@@ -258,6 +265,31 @@ def test_unknown_reach_blames_as_today_reach(tmp_path, monkeypatch):
     _g(root, "commit", "-qm", "a test input linked into ship")
     tip = _passenger(root, "symlink", {"app/ship/data.txt": "e\n"})
     assert train._reaches(root, "main", tip, {RED}, cfg) is not False
+    # main's red test mentions `app.ship.ship`: a passenger that changes only that module
+    # reaches it through the mention, not through a change to the test itself
+    (root / RED).write_text("import app.ship.ship\n\ndef test_pricing():\n    pass\n")
+    _g(root, "commit", "-qam", "the red test imports ship")
+    tip = _passenger(root, "mention", {"app/ship/ship.py": "SHIP = 2\n"})
+    assert train._reaches(root, "main", tip, {RED}, cfg) is not False
+
+
+def test_red_files_need_one_session_and_a_resolved_id(tmp_path):
+    """AC-8 (red ids): a red id in two pytest sessions (ambiguous), in none, or that does
+    not resolve (a parameter id, a name the file does not define) — no red files, unknown."""
+    from types import SimpleNamespace
+    root, train, _cfg = _reach_repo(tmp_path)
+    tid = f"{RED}::test_pricing"
+    session = {"key": [str(root)]}
+
+    def plan(*keep):
+        return SimpleNamespace(keep=list(keep), first=[session] * len(keep))
+    assert train._red_files(root, plan([tid]), [tid]) == {RED}  # the control: one session, resolved
+    assert train._red_files(root, plan([tid], [tid]), [tid]) is None  # two sessions
+    assert train._red_files(root, plan([]), [tid]) is None  # in no session
+    assert train._red_files(root, plan([f"{tid}[1]"]), [f"{tid}[1]"]) is None  # a parameter id
+    assert train._red_files(root, plan([f"{RED}::test_gone"]), [f"{RED}::test_gone"]) is None
+    # one bad id among good ones: unknown as a whole
+    assert train._red_files(root, plan([tid, f"{tid}[1]"]), [tid, f"{tid}[1]"]) is None
 
 
 def test_reach_of_a_criss_cross_tip_is_unknown(tmp_path):
@@ -413,6 +445,20 @@ def test_unknown_reach_blames_as_today(render, tmp_path, monkeypatch):
     rc, row, notes, log = _go(out, train, monkeypatch, ["alpha", "beta"], cfg, suite)
     assert row["rounds"][0]["offender"] == {"rule": "bisect", "candidate": "beta"}, (row["rounds"], log)
     assert _runs(row)["probe"] == 1 and [(s, w) for s, w, _n in notes] == [("blocked", "beta")]
+
+
+def test_unresolved_red_id_blames_as_today(render, tmp_path, monkeypatch):
+    """AC-8: the red test is parametrized — its id `…::test_pay[1]` does not resolve, so
+    no red files: bisect as today, one probe, no solo run."""
+    red = BOTH.replace("\n\n\ndef test_pay():", "\nimport pytest\n\n\n@pytest.mark.parametrize('k', [1])\n"
+                                                "def test_pay(k):")
+    assert red != BOTH
+    out, train, cfg, suite = _blame_world(render, tmp_path, monkeypatch,
+                                          [("alpha", {A: "a\n"}), ("beta", {B: "b\n"})], red_test=red)
+    rc, row, notes, log = _go(out, train, monkeypatch, ["alpha", "beta"], cfg, suite)
+    assert row["rounds"][0]["offender"] == {"rule": "bisect", "candidate": "beta"}, (row["rounds"], log)
+    assert _runs(row)["probe"] == 1 and [(s, w) for s, w, _n in notes] == [("blocked", "beta")]
+    assert "reaches no red test" not in log
 
 
 def test_unknown_reach_when_rule1_does_not_hold(render, tmp_path, monkeypatch):
