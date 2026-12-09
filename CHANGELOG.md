@@ -10,6 +10,60 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.128.0 — A controller transition table, review passes through origin, hold reasons, and an armed merge train · 2026-12-09
+
+**Why.**
+- **Controller.** The autopilot chain was spread over branches in `dispatch.py`, the tower and the steward could not read why a session sat where it did, and `dispatch start` ran the gates in front of the caller.
+- **Review passes from other hosts.** A review pass written on another host reached the train only when someone relayed it as a local report.
+- **Held work.** A hold did not say whether it was a form error, an infrastructure failure or a judgement, and an ended phase the controller had not moved went unnoticed.
+- **Merge train.** After the v2.127 comparison week the hours between a review pass and the merge were still the measured bottleneck.
+
+**What changes.**
+
+*Controller (C)*
+
+- [recommended] **Read the controller's state with `dispatch.py state` or `tower.py --json --section controller`.** Both show, per session, the selected rule, the actor and the next pending check from the same declared transition table that drives the service tick. Behaviour is unchanged. An unreadable dispatch record shows as unknown and holds.
+- [optional] **Queue a start with `dispatch.py start --enqueue`.** It records one deferred local launch attempt and returns; the service tick or `dispatch.py chain` launches it. Exit 75 means a busy lock. Remote handoff stays a foreground command.
+- [required] **Repair a damaged start queue before using it.** Pause its writers, back up and repair the named file, then check with `dispatch.py state --json`. Reconcile a held or ambiguous attempt before dropping and resubmitting it.
+
+*Review passes through origin (O)*
+
+- [recommended] **Publish the full code REVIEW pass at the plan's tier.** A branch already in the train checkout, with one own active plan whose tasks are complete, can board on that published pass without a local `review-pass` report. Before landing, the train rechecks the published tip and the report snapshot; a change stops the batch.
+- [required] **Keep reporting phase outcomes and holds through the usual worker workflow.** The controller still closes phases from those reports.
+
+*Hold reasons and alarm (B)*
+
+- [recommended] **Read the reason and actor of a hold with `tower.py --json` or the controller view.** Held findings carry a reason class (`form`, `infra`, `judgement`, `unknown`) and who acts (`controller` or `steward`). The text view shows the `held` line with its cause. A runner-confirmed blocking abort is retried once on the same commit by the service tick.
+- [required] **Recover an interrupted or exhausted gate attempt only with the service timer paused.** See Update.
+- [optional] **Tune the held alarm.** The tower marks a local session whose phase has ended, or cannot be checked, after its report is four hours old. Set `hold_alarm_minutes`, `PROCESS_HOLD_ALARM_MINUTES` or `--hold-alarm-minutes`.
+
+*Armed merge train (A)*
+
+- [optional] **Arm the train after the comparison week with `train.py arm --why "<reason>"`.** Arming needs seven days of comparisons on seven UTC dates, one direct origin endpoint, `main` or `master` and no preboard. The departure leg also needs the `git_hooks` guard and a committed `merge_suite`. It (`service_tick.py --leg depart`) takes one passenger with an independent attested pass at its exact tip, runs fresh gates and one full merge suite in a staging checkout and pushes under a lease on the base. Migration, data and secrets paths are held over the whole history. Deploy stays the owner's. `train.py arm --status` and `train.py disarm` check and revoke it; the tower shows `train-armed` and `train-arm-unknown`. Without arming nothing changes.
+
+**Known limitations.**
+- After a successful armed departure no `done` report is written, so the four-hour held alarm can fire on a session that is already merged (armed projects only).
+- Form failures are not yet returned to their writer automatically. The steward sends them with `dispatch.py say` (plan) or passes the review report with `--ref` (code). This follows in v2.129.
+- Phase ends are still taken from worker reports, not derived from origin, and attest flags are not filled from the dispatch record. Boarding on a published pass covers one own active plan only.
+- The armed train takes one local passenger per departure. Multi-passenger departures, preboard checks and origin-only branches use the manual train, and there is no dedicated train clone. A held offer is offered again each tick and held again, without departing.
+- The held alarm covers local dispatch sessions only. A foreground `dispatch.py chain` on a missing worktree still skips the gates, as before this release.
+- Remote handoff, stricter cleanup before the chain and stricter checks of older record fields stay as they were.
+
+**Effect.** The rule-based steps sit in one table that the controller runs and the steward and tower read, and a start can be queued instead of waiting for the gates. Reviews on other hosts reach the train on their own, holds say who acts, and an armed project can merge a reviewed branch without a manual departure.
+
+**Changed sections.**
+- `docs/process/tower.md`, `.claude/commands/tower.md`, `.agents/skills/tower/SKILL.md`, `scripts/process/dispatch.py`, `scripts/process/tower.py`
+- `docs/process/train.md`, `scripts/process/train.py`, `scripts/process/service_tick.py`, `scripts/process/pre_push.py`, `scripts/process/report.py`, `scripts/process/check_review.py`
+- `scripts/process/blocked.py`
+
+**Update.** `template_update.py` as usual.
+
+- An overlay anchored to the tower guide's heading "Project step for a systemd user timer" must use the new heading "Project step for systemd user timers".
+- Before recovering an interrupted or exhausted gate attempt, pause the service timer, let the active tick finish and confirm the old runner has stopped. Repair the checkout and run foreground `dispatch.py chain` with the runner present for a fresh verdict.
+- To arm the train, add the departure service and timer from the tower guide (`process-train-PROJECT` on `--leg depart`) with `PROCESS_TRAIN_HOME` set in both units. Run `train.py arm --why "<reason>"` on a terminal in the train checkout with the owner's consent and confirm with `arm --status`. Unset inherited Git repository variables such as `GIT_ALTERNATE_OBJECT_DIRECTORIES` for the armed service. A refused attempt leaves its `train/armed-<stamp>` checkout and ref; remove them and land the passenger with the manual train.
+
+Details: [Plan](docs/analysis/2026-12-08-v2.128.md) with its parts [controller](docs/analysis/2026-12-08-v2.128-core.md), [review passes through origin](docs/analysis/2026-12-08-v2.128-origin.md), [hold reasons](docs/analysis/2026-12-08-v2.128-blocked.md) and [armed train](docs/analysis/2026-12-08-v2.128-arm.md).
+
 ## v2.127.0 — Checked forms, train comparisons, test selection, and time to production · 2026-12-08
 
 **Why.**

@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.128.0 — A controller transition table, review passes through origin, hold reasons, and an armed merge train
+
+The autopilot's rules now sit in one table, and the tower and steward can read for each session which rule applies, who acts next and what is checked next. A start can be queued and returns at once instead of waiting for the gates. A review passed on another computer reaches the merge train through origin without anyone relaying it. Held work says why it is held and who acts, an infrastructure abort is retried once, and the tower raises an alarm when an ended phase has not moved for four hours. After its comparison week a project can arm the merge train: a reviewed branch is then merged automatically, one at a time, with all checks and without deploying. Migrations, data and secrets still wait for the owner, and so does deploy. Known limitation: on an armed project the four-hour alarm can also fire for a branch that was already merged.
+
 ## v2.127.0 — Checked forms, train comparisons, test selection, and time to production
 
 The template writes acceptance criteria, evidence and review headers in a consistent format and can check them at commit. Projects can schedule autopilot and collect a week of records showing when the merge train would have departed. The comparison only records decisions, and automatic departures are planned for v2.128. Projects can enable selected tests for eligible manual departures now and schedule the full suite every night. A failed overnight run makes the next eligible departure run the whole suite. The tower shows how long work takes to reach production, where it waits, and which times are estimates.

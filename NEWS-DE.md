@@ -7,6 +7,10 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.128.0 — Eine Übergangstabelle für den Controller, Review-Freigaben über Origin, Haltegründe und ein aktivierbarer Merge-Zug
+
+Die Regeln des Autopiloten stehen jetzt in einer Tabelle. Tower und Steward können je Sitzung ablesen, welche Regel gilt, wer als Nächstes handelt und was als Nächstes geprüft wird. Ein Start lässt sich einreihen und kehrt sofort zurück, statt auf die Gates zu warten. Ein auf einem anderen Rechner bestandenes Review erreicht den Merge-Zug über Origin, ohne dass jemand es weitergeben muss. Festgehaltene Arbeit nennt den Grund und den Zuständigen, ein Infrastrukturabbruch wird einmal wiederholt, und der Tower schlägt Alarm, wenn sich eine beendete Phase vier Stunden lang nicht bewegt hat. Nach der Vergleichswoche kann ein Projekt den Merge-Zug aktivieren: Ein geprüfter Branch wird dann automatisch gemergt, einer nach dem anderen, mit allen Prüfungen und ohne Bereitstellung. Migrationen, Daten und Geheimnisse warten weiter auf den Owner, ebenso die Bereitstellung. Bekannte Einschränkung: Bei aktiviertem Zug kann der Vier-Stunden-Alarm auch für einen bereits gemergten Branch auslösen.
+
 ## v2.127.0 — Geprüfte Formate, Zugvergleiche, Testauswahl und Zeit bis zur Produktion
 
 Die Vorlage schreibt Akzeptanzkriterien, Nachweise und Berichtsköpfe in einem einheitlichen Format und kann sie beim Commit prüfen. Projekte können den Autopiloten regelmäßig laufen lassen und eine Woche lang aufzeichnen, wann der Merge-Zug abgefahren wäre. Die automatische Abfahrt ist für v2.128 vorgesehen. Für geeignete manuelle Abfahrten können Projekte schon jetzt eine Testauswahl aktivieren und nachts die vollständige Suite laufen lassen. Schlägt der Nachtlauf fehl, führt der nächste Zug mit testpflichtigen Änderungen alle Tests aus. Der Tower zeigt, wie lange Änderungen bis zur Produktion brauchen, wo sie warten und welche Zeiten geschätzt sind.
