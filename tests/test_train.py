@@ -6972,3 +6972,53 @@ def test_an_unopted_quiet_landing_keeps_its_output(render, tmp_path):
     done = [note for name, state, note in _states_of(_load_train(out), out)
             if name == "alpha" and state == "done"]
     assert len(done) == 1 and done[0].startswith("merged by train ") and "no tests" not in done[0]
+
+
+def test_published_origin_keeps_the_cheap_skip_and_existing_boarding_routes(render, tmp_path, monkeypatch):
+    """O AC-5: a refreshed origin adds no main-loop reads for code-only branches."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    _branch(out, "archived", {"src/archived.py": "archived\n"}, tier=1)
+    _branch(out, "reported", {"src/reported.py": "reported\n"}, archive=False)
+    _report(out, "reported")
+    _git(out, "checkout", "-qb", "origin-work")
+    plan = out / ".process-work/plans/2026-12-08-origin-work.md"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text("# Origin work\n\ntier: 2\n\n- [x] done\n")
+    (out / "src").mkdir(exist_ok=True)
+    (out / "src/origin.py").write_text("value = 1\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "completed plan and code")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    journal = out / ".process-work/journal/origin.md"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text(_head_pass(out, "origin-work", head))
+    _git(out, "add", str(journal))
+    _git(out, "commit", "-qm", "published attestation")
+    _git(out, "checkout", "-q", "main")
+    unfinished = [f"code-only-{n}" for n in range(12)]
+    for branch in unfinished:
+        _branch(out, branch, {f"src/{branch}.py": "code\n"}, reviewed=False, archive=False)
+    _with_origin(out, tmp_path)
+
+    train = _load_train(out)
+    calls = _git_calls(monkeypatch)
+    plan = train.plan(out, min_candidates=1, max_wait_hours=0)
+    by = {c["branch"]: c for c in plan["candidates"]}
+    assert by["archived"]["eligible"] and by["archived"]["by"].startswith("archived plan")
+    assert by["reported"]["eligible"] and by["reported"]["by"].startswith("worker report")
+    assert by["origin-work"]["eligible"] and by["origin-work"]["by"] == f"origin pass at {by['origin-work']['sha'][:12]}"
+    for branch in unfinished:
+        row = by[branch]
+        assert row["skipped"] and not row["eligible"]
+        named = [argv for argv in calls if any(row["sha"] in arg for arg in argv)]
+        assert all(argv[0] in ("diff", "rev-list", "merge-base") for argv in named)
+        assert not any(argv[:2] == ["diff", "--name-only"] and argv[-1] != train.ARCHIVE for argv in named)
+
+    base = plan["base"]
+    pinned = train._snapshot(out, base, "main")
+    legacy = train.candidates(out, "main", base, frontend_lane=True, pinned=pinned)
+    refreshed = train.candidates(out, "main", base, frontend_lane=True, pinned=pinned,
+                                 origin_reports=plan["origin_reports_seen"])
+    assert _decisions(refreshed) == _decisions(legacy)
+    assert all(not c["eligible"] for c in refreshed)  # these branches have no frontend lane evidence

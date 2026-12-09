@@ -4161,7 +4161,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         except ValueError as exc:
             return codex_refused(exc)
     log = _records_dir(root) / f"{branch.replace('/', '__')}-{phase}-{_dt.datetime.now():%Y%m%d-%H%M%S}.log"
-    extra = {**worker_vars, "PROCESS_PHASE_BASE": phase_base(root, branch)}
+    bind_phase_base = supervised and phase == "review" and not plan_review and not lens
+    extra = {**worker_vars, "PROCESS_PHASE_BASE": "" if bind_phase_base else phase_base(root, branch)}
     rec = {"branch": branch, "issue": issue, "phase": phase, "tier": tier, "model": model, "effort": effort,
            "worktree": str(wt), "log": str(log), "started": int(time.time()),
            "ts": _dt.datetime.now().isoformat(timespec="seconds"), "runner": runner, "plan_review": plan_review,
@@ -4198,6 +4199,13 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                     rec["scratch"] = str(scratch)
                     argv = codex_run.agy_review_argv(argv, review["schema"], codex_run.review_prompt(review),
                                                      scratch)
+                if bind_phase_base:
+                    with _remote_heads_scope(root, fresh=True):
+                        published = phase_base(root, branch)
+                    if _review.GIT_SHA.fullmatch(published):
+                        extra["PROCESS_PHASE_BASE"] = published
+                        if published == head0:
+                            rec["phase_base"] = published
             minutes = policy.get("review_timeout_minutes", 15) if phase == "review" else policy.get("timeout_minutes", 120)
             rec.update(codex_run.launch(_records_dir(root) / "codex", argv, wt,
                                         git_environment(_codex_env(extra)), rec, deadline_s=60 * int(minutes)))
@@ -5593,6 +5601,11 @@ _OPEN_TASK = _review.OPEN_TASK  # the one open-task grammar (`- [ ]`, `* [ ]`, `
 _FENCE = re.compile(r"^(```|~~~).*?^\1[^\n]*$", re.MULTILINE | re.DOTALL)
 
 
+def _plan_tip_on_origin(root: Path, branch: str, local: bool) -> str:
+    return (_out(root, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}") if local
+            else _remote_head(root, branch))
+
+
 def _own_plans_on_origin(root: Path, branch: str, local: bool = False) -> tuple[str, list[str]]:
     """(origin's tip — or, with `local`, origin's tip as last fetched, no
     network — and the plans this branch added: active, archived or Spec Kit
@@ -5600,8 +5613,7 @@ def _own_plans_on_origin(root: Path, branch: str, local: bool = False) -> tuple[
     task ticked but not pushed is open for both: what counts is what origin
     holds (refutation: the local branch read a worker finished that chain
     never advanced)."""
-    tip = (_out(root, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}") if local
-           else _remote_head(root, branch))
+    tip = _plan_tip_on_origin(root, branch, local)
     return tip, own_plans_at(root, tip) if tip else []
 
 
@@ -5614,13 +5626,33 @@ def own_plans_at(root: Path, tip: str, branch: str = "", *, include_base: bool =
     review). Completion and the next phase's tier ask without it: an epic's
     plan a package ticks is not the package's to finish. Another work's plan
     it only touched is never its own."""
+    return list(_own_plan_texts_at(root, tip, branch, include_base=include_base) or ())
+
+
+def _own_plan_texts_at(root: Path, tip: str, branch: str = "", *, include_base: bool = False,
+                       strict: bool = False) -> dict[str, str] | None:
     base = _integration_base(root, tip)
     if not base:
-        return []
+        return None
+
+    texts: dict[str, str] = {}
 
     def read(rel: str) -> str | None:
-        shown = _git(root, "show", f"{tip}:{rel}")
-        return shown.stdout if shown.returncode == 0 else None
+        if strict:
+            blob = _review._git_bytes(root, "show", f"{tip}:{rel}")
+            if blob is None:
+                return None
+            try:
+                text = blob.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            except UnicodeDecodeError:
+                return None
+        else:
+            shown = _git(root, "show", f"{tip}:{rel}")
+            if shown.returncode != 0:
+                return None
+            text = shown.stdout
+        texts[rel] = text
+        return text
 
     def is_plan(rel: str) -> bool:
         return bool((rel.startswith(".process-work/plans/") and "/archive/" not in rel and rel.endswith(".md"))
@@ -5628,8 +5660,9 @@ def own_plans_at(root: Path, tip: str, branch: str = "", *, include_base: bool =
 
     # without the branch's issues no plan on the base can be its own
     issues = review_issues(root, branch) if include_base and branch else set()
-    own = _review.own_plans(root, base, tip, issues, read, (".process-work/plans", "specs"), is_plan) or []
-    return [rel for rel, _plain, _added in own]
+    own = _review.own_plans(root, base, tip, issues, read, (".process-work/plans", "specs"), is_plan,
+                            strict=strict, fork=base if strict else None)
+    return None if own is None else {rel: texts[rel] for rel, _plain, _added in own}
 
 
 def review_work(root: Path, head: str, branch: str, issue: int, plan_paths: list[str]) -> str:
@@ -5660,10 +5693,11 @@ def work_complete_on_origin(root: Path, branch: str, local: bool = False) -> boo
     (with `local`: origin's tip as last fetched — no network)? `pushed` is reported at the FIRST push — the tasks tell when
     the work is done. A task inside a fenced example does not count. None
     when the branch added no plan to read, or git cannot tell."""
-    tip, plans = _own_plans_on_origin(root, branch, local)
+    tip = _plan_tip_on_origin(root, branch, local)
+    plans = _own_plan_texts_at(root, tip, strict=True) if _review.GIT_SHA.fullmatch(tip) else None
     if not plans:
         return None
-    return not any(_OPEN_TASK.search(_FENCE.sub("", _out(root, "show", f"{tip}:{f}"))) for f in plans)
+    return not any(_OPEN_TASK.search(_FENCE.sub("", text)) for text in plans.values())
 
 
 def plan_tier_on_origin(root: Path, branch: str) -> int | None:
@@ -5688,6 +5722,86 @@ def _attested_origin_tip(root: Path, branch: str) -> str | None:
 def attest_on_origin(root: Path, branch: str) -> bool:
     """Is the branch's local head — its attestation — what origin holds?"""
     return _attested_origin_tip(root, branch) is not None
+
+
+class PhaseAttestation(NamedTuple):
+    tip: str
+    work: str
+    identity: tuple[tuple[str, str], ...]
+
+
+def phase_attestation(root: Path, rec: dict, tip: str) -> PhaseAttestation | str:
+    """Prove a pass for a validated local review session and the caller's pinned tip."""
+    from attest_evidence import _plan
+
+    if (rec.get("phase") != "review" or rec.get("plan_review") or rec.get("lens") is not None
+            or rec.get("remote") or rec.get("quick") or rec.get("state") == "unknown"
+            or not supervised_run(rec) or not rec.get("invocation")):
+        return "session is not a local supervised code review"
+    base, binding = rec.get("phase_base"), rec.get("binding")
+    if (not isinstance(base, str) or not _review.GIT_SHA.fullmatch(base)
+            or not isinstance(binding, dict) or binding.get("head") != base):
+        return "session has no published phase base bound to the review"
+    if not isinstance(tip, str) or not _review.GIT_SHA.fullmatch(tip):
+        return "review tip is not a full Git SHA"
+    work = rec.get("work")
+    from_issue = work is None
+    if from_issue:
+        work = str(rec.get("issue", ""))
+    if not isinstance(work, str) or not work or work.startswith("-") or any(c.isspace() for c in work):
+        return "session has no readable review work"
+
+    try:
+        if _out(root, "rev-list", "--parents", "-n", "1", tip, "--").split() != [tip, base]:
+            return "review tip is not a single attestation commit on the phase base"
+        key = _review.work_key(work)
+        if from_issue and (not isinstance(key, tuple) or key[1] <= 0):
+            return "session has no readable review work"
+        state, rel, text, _ = _plan(root, {key}, base, work=work, strict_identity=True)
+        issue_only = isinstance(key, tuple)
+        ids = {work}
+        aliases: set[str] = set()
+        if state == "ok":
+            stem = _review.plan_stem(rel)
+            if not issue_only and work != stem:
+                return "review work does not name the plan's full stem"
+            ids = _review._plan_work_ids(stem, _review._unfenced(text), include_dedated=False)
+            aliases.add(_review.DATE_PREFIX.sub("", stem))
+        elif state != "missing" or not issue_only:
+            return f"review work identity is {state}"
+        canonical_work = _review._verdict_key(work)
+        eligible = {_review._verdict_key(w) for w in ids}
+        if canonical_work not in eligible:
+            return "review work only matches a de-dated plan alias"
+        standing_keys = eligible | {_review._verdict_key(w) for w in aliases}
+
+        compared = _review.range_records(root, base, tip)
+        if not compared.cap_readable:
+            return "review journal is unreadable"
+        relevant = [r for _loc, r in compared.seen if _review._verdict_key(r["work"]) in standing_keys]
+        if not relevant:
+            return "review work has no attestation"
+        rank = max(map(_review._verdict_rank, relevant))
+        if rank[1]:
+            return "review work has a standing block"
+        winners = {_review._record_identity(r): r for r in relevant if _review._verdict_rank(r) == rank}
+        if len(winners) != 1:
+            return "review work has ambiguous winning passes"
+        (identity, selected), = winners.items()
+        if (_review._verdict_key(selected["work"]) not in eligible or selected.get("mode") == "delta"
+                or selected.get("head") != base or selected not in compared.added):
+            return "winning code pass does not attest the published phase base"
+        if (plan_key := _review._plan_cap_key(selected["work"])) is not None:
+            plan_state, *_ = _plan(root, {plan_key}, base, work=selected["work"][:-5], strict_identity=True)
+            if plan_state != "missing":
+                return "winning pass could be a plan review"
+        if _review.independence_problems(int(selected["tier"]), "pass", selected["independence"].split(",")):
+            return "winning pass does not meet its tier's independence requirements"
+        if _review._unreviewed_at(root, base, "", tip, None, ()) != set():
+            return "attestation changes reviewed paths or its coverage is unreadable"
+    except (_review.GitReadError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        return f"cannot read the phase attestation: {exc}"
+    return PhaseAttestation(tip, canonical_work, identity)
 
 
 def _train_offer_hold(root: Path, branch: str, tip: str) -> str | None:

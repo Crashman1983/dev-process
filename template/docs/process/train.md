@@ -287,7 +287,7 @@ A local branch boards when it is ahead of the integration branch and
 
 - carries an **archived plan** added on the branch (the `/finish` archive
   step) whose Tier 2+ plan is **cleared by a REVIEW pass** on the branch's
-  journal, or is waived; a worker report `review-pass`/`done`
+  journal, or is waived; a worker report `review-pass`
   (`report.py`) is accepted as the pointer when no archived plan exists,
   never as a substitute for a missing pass. The report needs a code review
   whose pass is new on the branch and whose reviewed head is outside the
@@ -306,6 +306,15 @@ A local branch boards when it is ahead of the integration branch and
   no other plan the merged tree may hold — the base's, active or archived,
   or another candidate's new one — shares that slug (downstream, such a branch was refused until the
   pass said its issue number);
+- can also board on a **published code REVIEW pass** for one changed own
+  ordinary active plan with all tasks complete and a declared tier. The pass
+  must be fresh, cover the pinned branch tip and meet the plan's tier. This
+  route applies to a branch already in the train checkout's snapshot at the
+  tip selected from origin. It requires successful branch and report
+  refreshes and readable local and published report sources. An effective
+  `blocked` report, a latest `done` or `failed` report, an open decision or a
+  standing review block holds boarding. The plan and comparison output
+  identify the route as `origin pass at <tip12>`.
 - changes the gates' code (`scripts/process/`, `.githooks/`) only with a
   **REVIEW pass for its own work**, whatever its tier — no Tier 0-1 plan,
   waiver or report lets unreviewed gate code onto main;
@@ -378,6 +387,13 @@ A local branch boards when it is ahead of the integration branch and
   names them in `held`. The train compares report sets, never another
   host's clock. A hold written while the push's own pre-push gates run is
   the one window left.
+- **Published passes before landing.** When a passenger boards on a
+  published pass, the hold check refreshes the branch tracking refs and
+  report refs together after the green verdict. Every remaining passenger's
+  published tip must still match its boarded SHA. A moved or missing tip, a
+  changed report snapshot or an unreadable refresh stops the batch before
+  push or local fast-forward. Changes published after that refresh are
+  picked up on a subsequent check.
 
 (The root worktree's red ledger must show no red gate for the train to depart.
 This applies to the whole train.)
@@ -425,8 +441,8 @@ out with one `for-each-ref --merged`, before any diff; `plan --json` counts
 them in `no_lead`. Record texts are read once per blob, the conflict notes
 of `plan` come from one `merge-tree --stdin` for all pairs, and two
 candidates that share no commit beyond the base cost no `merge-base`.
-A branch that cannot board — it archives no plan and its latest report is
-not `review-pass` — is read no further than its lead (#426): `plan` shows
+A branch with no archived plan, `review-pass` report or possible published
+pass for a changed own active plan is read no further than its lead (#426). `plan` shows
 it on a short line, `· <branch> (+ahead/-behind, not read further: it
 cannot board)`, without files, hours or DoD deviations, and with a short
 reason from what is already read: its hold, a `done` report, or "no

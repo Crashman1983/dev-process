@@ -3669,25 +3669,28 @@ def local_issue_numbers(text: str) -> set[int]:
 
 
 def own_plans(root: Path, base: str, tip: str, issues: set[str], read, pathspec: tuple[str, ...],
-              is_plan) -> list[tuple[str, str, bool]] | None:
+              is_plan, *, strict: bool = False, fork: str | None = None) -> list[tuple[str, str, bool]] | None:
     """The plans `tip` changes over `base` that are the branch's own, as
     (path, unfenced text, added) — the one rule dispatch and the train ask
     (#204). Own is a plan the branch adds (git's rename detection: one it only
     renamed is new only when its issues changed), or one already on the base
     that declares one of the branch's `issues` (`added` False); a deleted plan
     never. `read(rel)` gives the text at the tip, None when there is none (the
-    caller records an unreadable plan); None when git cannot list the plans."""
+    caller records an unreadable plan); None when git cannot list the plans.
+    Strict discovery refuses unreadable candidates and rename sources. A
+    caller that already resolved the fork can supply it."""
     entries = name_status(_git_bytes(root, "diff", "--name-status", "-M", "-z", f"{base}...{tip}",
                                      "--", *pathspec))
     if entries is None:
         return None
     own: list[tuple[str, str, bool]] = []
-    fork = None
     for letter, source, rel in entries:
         if letter == "D" or not is_plan(rel):
             continue
         text = read(rel)
         if text is None:
+            if strict:
+                return None
             continue
         plain = _unfenced(text)
         added = letter == "A"
@@ -3695,8 +3698,20 @@ def own_plans(root: Path, base: str, tip: str, issues: set[str], read, pathspec:
             # git pairs a deleted old plan with a new, similar one as a rename:
             # a plan for other issues is a new plan, not the old one moved
             if fork is None:
-                fork = (_git_bytes(root, "merge-base", base, tip) or b"").decode().strip() or base
-            old = _unfenced((_git_bytes(root, "show", f"{fork}:{source}") or b"").decode("utf-8", "replace"))
+                if strict:
+                    bases = (_git_bytes(root, "merge-base", "--all", base, tip) or b"").split()
+                    if len(bases) != 1:
+                        return None
+                    fork = bases[0].decode("ascii")
+                else:
+                    fork = (_git_bytes(root, "merge-base", base, tip) or b"").decode().strip() or base
+            data = _git_bytes(root, "show", f"{fork}:{source}")
+            if strict and data is None:
+                return None
+            try:
+                old = _unfenced((data or b"").decode("utf-8", "strict" if strict else "replace"))
+            except UnicodeDecodeError:
+                return None
             added = local_issue_numbers(old) != local_issue_numbers(plain)
         if added or {str(n) for n in local_issue_numbers(plain)} & issues:
             own.append((rel, plain, added))

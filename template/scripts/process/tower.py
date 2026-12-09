@@ -901,13 +901,15 @@ def lanes(root: Path) -> list[str]:
 
 
 def latest_reports(root: Path, *, remote: bool = False, states: tuple[str, ...] | None = None,
-                   skip=None) -> list[dict]:
+                   skip=None, rows: list[dict] | None = None) -> list[dict]:
     """The latest report per worker, newest first. With `states`, the latest
     among those states only — the train's hold reads `blocked` past a later
     `idle` or `planned` (#326). `skip(rec)` true leaves a record out as if it
     were never written — the hold reads past the train's own `blocked`."""
     latest: dict[str, dict] = {}
-    for rec in sorted(_report.read_reports(root, remote=remote), key=lambda r: r.get("epoch", 0)):
+    if rows is None:
+        rows = _report.read_reports(root, remote=remote)
+    for rec in sorted(rows, key=lambda r: r.get("epoch", 0)):
         if (states is None or rec.get("state") in states) and not (skip and skip(rec)):
             latest[rec["worker"]] = rec
     now = time.time()
@@ -1101,7 +1103,7 @@ def _train_written(rec: dict) -> bool:
     return rec.get("state") == "blocked" and str(rec.get("note") or "").startswith(TRAIN_DROP_NOTE)
 
 
-def train_holds(root: Path) -> dict[str, dict]:
+def train_holds(root: Path, *, rows: list[dict] | None = None) -> dict[str, dict]:
     """The branches the train holds, as {worker: its `blocked` record}: the latest
     word among `blocked`, `pushed` and `review-pass` is `blocked` — this host's
     reports and the ones other hosts published (`refs/process/reports/*`, local
@@ -1109,7 +1111,8 @@ def train_holds(root: Path) -> dict[str, dict]:
     writes) and `planned` neither hold nor release, nor does the train's own
     `blocked` (TRAIN_DROP_NOTE). Always with the published refs: a tower without
     `--remote` showed `idle` where the train held (#336)."""
-    return {r["worker"]: r for r in latest_reports(root, remote=True, states=HOLD_STATES, skip=_train_written)
+    return {r["worker"]: r for r in latest_reports(root, remote=True, states=HOLD_STATES, skip=_train_written,
+                                                   rows=rows)
             if r["state"] == "blocked"}
 
 
@@ -1122,15 +1125,15 @@ def report_identity(rec: dict) -> tuple:
             str(rec.get("host") or ""))
 
 
-def report_ids(root: Path) -> frozenset:
+def report_ids(root: Path, *, rows: list[dict] | None = None) -> frozenset:
     """The identities of every report the hold reads (`train_holds`'s sources), plus a
     marker per host whose reports were read — a host first seen later brings its whole
     history, which is no news of this run (refute v2.90)."""
-    recs = _report.read_reports(root, remote=True)
+    recs = _report.read_reports(root, remote=True) if rows is None else rows
     return frozenset([report_identity(r) for r in recs] + [("@host", str(r.get("host") or "")) for r in recs])
 
 
-def held_since(root: Path, seen: frozenset) -> dict[str, dict]:
+def held_since(root: Path, seen: frozenset, *, rows: list[dict] | None = None) -> dict[str, dict]:
     """Who must leave a train before its push (#335), as {worker: the record that
     holds it}: an effective hold now (`train_holds`), or a `blocked` that was not
     among `seen` (`report_ids` at boarding), from a host whose reports boarding read —
@@ -1139,8 +1142,10 @@ def held_since(root: Path, seen: frozenset) -> dict[str, dict]:
     only. The
     sets are compared, never another host's clock. The train's own `blocked`
     holds nothing."""
-    held = dict(train_holds(root))
-    for rec in sorted(_report.read_reports(root, remote=True), key=lambda r: r.get("epoch", 0)):
+    held = dict(train_holds(root, rows=rows))
+    if rows is None:
+        rows = _report.read_reports(root, remote=True)
+    for rec in sorted(rows, key=lambda r: r.get("epoch", 0)):
         host = str(rec.get("host") or "")
         # this host's own file is always read: its records are never "first seen"
         known_host = host == _report.host_name() or ("@host", host) in seen
