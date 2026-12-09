@@ -5865,3 +5865,39 @@ def test_owner_proceed_fallback_spec_kit(q_case):
     _q_blocked(q, plan=spec_plan)
     assert q.d._chain(q.root) == 0
     assert [e[:2] for e in q.events] == [("stop",), ("queue", "execute"), ("drain",)]
+
+
+# --- v2.129 Q: the worker's own question for the owner (T9, L-Q9) ---------------------
+
+_ASK = "a question for the owner goes through `owner_questions.py ask`"
+
+
+@pytest.mark.parametrize("phase", ["brainstorm", "plan", "execute"])
+def test_the_ask_sentence_is_in_the_planning_and_build_prompts(render, tmp_path, phase):
+    mod = _load_dispatch(render(tmp_path, {"project_name": "d", "modules": {}}))
+    text = " ".join(mod.prompt_for(phase, 7, 2, "7-work", "m").split())
+    assert _ASK in text
+    assert "proceeds on your recommendation only when it is reversible" in text
+    assert "never decided by yourself (mandatory rule 4)" in text  # the old assertion stays
+
+
+@pytest.mark.parametrize("phase, kw", [("execute", {"quick": True}), ("review", {}),
+                                       ("review", {"plan_review": True})])
+def test_the_ask_sentence_is_absent_in_quick_and_review_prompts(render, tmp_path, phase, kw):
+    mod = _load_dispatch(render(tmp_path, {"project_name": "d", "modules": {}}))
+    text = " ".join(mod.prompt_for(phase, 7, 2, "7-work", "m", **kw).split())
+    assert _ASK not in text and "owner_questions.py" not in text
+
+
+def test_ask_is_granted_in_three_phases_and_veto_answer_never(render, tmp_path):
+    mod = _load_dispatch(render(tmp_path, {"project_name": "d", "modules": {}}))
+    for key, scripts in mod._PHASE_SCRIPTS.items():
+        named = [s for s in scripts if s.startswith("owner_questions.py")]
+        assert named == (["owner_questions.py ask"] if key in ("brainstorm", "plan", "execute") else []), key
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    for key in mod.GRANT_KEYS:
+        grants = mod.agy_grants(wt, "7-w", key)
+        oq = [g for g in grants if "owner_questions.py" in g]
+        assert all(g.endswith("owner_questions.py ask)") for g in oq), (key, oq)
+        assert not any(w in g for g in grants for w in ("owner_questions.py veto", "owner_questions.py answer"))

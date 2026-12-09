@@ -1153,12 +1153,14 @@ _TEXT_TOOLS = ("grep", "rg", "ls", "head", "tail", "wc", "sed -n", "cat")
 # the process scripts each phase's prompt (`prompt_for`) and agy skill (.agents/skills) tell
 # the worker to run — granted in every spelling the shipped text uses (round-2 finding 3)
 _PHASE_SCRIPTS = {
-    "brainstorm": ("report.py",),
+    # `owner_questions.py ask` only: `veto` and `answer` are the owner's, never a worker's
+    "brainstorm": ("report.py", "owner_questions.py ask"),
     "plan": ("report.py", "gate_runner.py", "process_context.py", "make_review_bundle.py", "attest.py",
-             "check_ui.py", "news.py new", "form.py"),
+             "check_ui.py", "news.py new", "form.py", "owner_questions.py ask"),
     # `dispatch.py policy` only: the read-only cell lookup a delegating execute names, never `start`
     "execute": ("report.py", "gate_runner.py", "process_context.py", "make_review_bundle.py", "attest.py",
-                "red_evidence.py", "news.py new", "dispatch.py policy", "ui_evidence.py check"),
+                "red_evidence.py", "news.py new", "dispatch.py policy", "ui_evidence.py check",
+                "owner_questions.py ask"),
     # `form.py`: the review bundle tells the reviewer to write the report header, verdict and evidence with it
     "review": ("report.py", "make_review_bundle.py", "attest.py", "form.py"),
     "plan_review": ("report.py", "make_review_bundle.py", "attest.py", "form.py"),
@@ -2134,6 +2136,11 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
             f"as {needed} (a quick run has no plan to hold it)" if quick else
             f"question you cannot answer from the plan, the issue or the rules goes into the plan's "
             f"`## Decisions` as {needed}, committed, then `report.py blocked`")
+    # the worker's own question for the owner: the form and the window are in tower.md
+    if phase in ("brainstorm", "plan", "execute") and not quick:
+        asks += ("; a question for the owner goes through `owner_questions.py ask`, which proceeds on "
+                 "your recommendation only when it is reversible; otherwise, and for every other "
+                 "question")
     tail = (f" You are the {phase} session for issue #{issue} on branch `{branch}` ({tier_s}), running as "
             f"{labelled(model, effort)}; {where}. Report each state transition with "
             f"`python3 scripts/process/report.py <state> --issue {issue} --model {model}"
