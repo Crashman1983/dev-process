@@ -350,7 +350,7 @@ if sys.argv[1:] == ["worker"]:
         event(f"worker survived {{invocation}}")
     sys.exit(0)
 
-assert sys.argv[1:] == ["--root", os.getcwd(), "autopilot"]
+assert sys.argv[1:] == ["--root", os.getcwd(), "autopilot", "--service-tick"]
 with events.with_suffix(".lock").open("a") as lock:
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
