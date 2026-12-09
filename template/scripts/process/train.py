@@ -4717,6 +4717,8 @@ def _armed_offer(root: Path, common: Path, local: str, state: dict, pin: tuple[s
     if review is None:
         raise ValueError("no current review identity for this session (C/O)")
     review = _armed_review(review, branch)
+    if not _armed_review_current(root, review, tip):
+        raise ValueError("the review decision is not the current completed session's pass for this tip (C/O)")
     path = _arm_directory(common) / COMPARISON_FILE
     previous = _read_comparison(path)
     for line in previous:
@@ -4727,8 +4729,6 @@ def _armed_offer(root: Path, common: Path, local: str, state: dict, pin: tuple[s
             # The same decision for this generation and review is idempotent.
             return {"state": "offered", "outcome": row["kind"], "reason": row["reason"],
                     **({"paths": row["paths"]} if row["kind"] == "held" else {})}
-    if not _armed_review_current(root, review, tip):
-        raise ValueError("the review decision is not the current completed session's pass for this tip (C/O)")
     _armed_refresh(root, endpoint)
     sources = _armed_sources(root)  # a malformed or unreadable report, local or published, refuses
     if _out(root, "rev-parse", "--verify", "-q", f"refs/heads/{branch}") != tip:
