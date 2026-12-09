@@ -4354,6 +4354,15 @@ def check(root: Path) -> tuple[list[str], list[str]]:
             # its merge is now, as for a plan archived by this push (#241)
             presence(own_family_missing(rel, tier, own_from))
 
+    # one bare-issue REVIEW line clears every plan declaring that issue (`_plan_work_ids`):
+    # say so where this push carries one of them (downstream #3282 AC-2; a note, no block)
+    for work in sorted({r["work"] for r in passes if issue_key(r["work"]) is not None}):
+        shared = sorted({rel for rel, _t, _tier, ids in tiered_plans if work in ids})
+        if len(shared) > 1 and (carried is None or any(rel in carried for rel in shared)):
+            soft.append(f"`REVIEW work={work}` names an issue that {len(shared)} plans declare "
+                        f"({', '.join(shared)}) — the one line clears each of them; write "
+                        f"`work=<plan slug>` to name the plan it reviews")
+
     # the commit-anchored arm: what exists at every merge is the issue plus
     # the commits that CLAIM it (a closing trailer or the `… (#N)` subject —
     # a bare mention is somebody else's business, see issue_claims_in_range).

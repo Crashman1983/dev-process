@@ -1174,7 +1174,7 @@ def d8_findings(root: Path, base: str, tip: str = "HEAD") -> tuple[list[str], li
         for frm, to, label in leg_list:
             findings += _leg_findings(root, frm, to, label, globs, check_review, check_ui,
                                       fixture=fixture if fixture and "generator" in fixture else None,
-                                      touched=touched, accepted=accepted)
+                                      touched=touched, accepted=accepted, notes=notes)
         if accepted:
             final = {p: (mode, sha, p) for mode, sha, p in tree_entries(root, tip)}
             for label, rel, raw, fork, passed, to, pairs, tracked in accepted:
@@ -1200,7 +1200,7 @@ def d8_findings(root: Path, base: str, tip: str = "HEAD") -> tuple[list[str], li
 
 def _leg_findings(root, frm, to, label, globs, check_review, check_ui, *,
                   fixture: dict | None = None, touched: list | None = None,
-                  accepted: list | None = None) -> list[str]:
+                  accepted: list | None = None, notes: list | None = None) -> list[str]:
     def is_ui(p: str) -> bool:
         return _is_ui_path(globs, p)
 
@@ -1242,7 +1242,8 @@ def _leg_findings(root, frm, to, label, globs, check_review, check_ui, *,
     out: list[str] = []
     # a Tier 2+ plan already on main whose pass this leg records judges its own pairs (R2),
     # whatever else the leg carries (code review r1: before every early return)
-    reviewed, unresolved = _reviewed_plans(root, frm, to, check_review)
+    reviewed, unresolved = _reviewed_plans(root, frm, to, check_review, ui=ui, regs=list(regs.values()),
+                                           label=label, notes=notes)
     out += [f"D8 ({label}): a REVIEW line of tier ≥ 2 for `{w}` is added here, but no plan at the tip is "
             f"that work's — its usability verdict cannot be read, and unknown is no pass" for w in unresolved]
     for rel, text, tier in reviewed:
@@ -1426,11 +1427,23 @@ class _Commits:
         return [f"`usability: not usable` in {sha[:10]} — the screen blocks until it is fixed"]
 
 
-def _reviewed_plans(root: Path, frm: str, to: str, check_review) -> tuple[list[tuple[str, str, int]], list[str]]:
+def _contract_ui(text: str, ui: list[str], regs: list[dict]) -> set[str]:
+    """The pushed UI paths `ui` that lie in a design contract the plan `text` declares."""
+    import check_ui  # noqa: PLC0415
+
+    globs = [g for s in check_ui.declared_contracts(check_ui._readable(text), list(regs))
+             for r in regs if r["surface"] == s for g in r["paths"]]
+    return {p for p in ui if globs and _is_ui_path(globs, p)}
+
+
+def _reviewed_plans(root: Path, frm: str, to: str, check_review, *, ui: list[str] = (),
+                    regs: list[dict] = (), label: str = "", notes: list[str] | None = None
+                    ) -> tuple[list[tuple[str, str, int]], list[str]]:
     """([(plan, text, tier)], unresolved works) of the Tier 2+ REVIEW lines this leg adds to
     the journal: a plan already on main whose pass the leg records is judged by its reports.
     A plan review (`work=<id>-plan`, no plan of that literal name) judges no screen. An issue
-    number several plans declare names those of them this leg changes, else all of them."""
+    number several plans declare names those of them this leg changes, else all of them; a
+    merged one stays when its design contract holds pushed UI (`ui`) no changed one claims."""
     shards = [(p, p) for m, _s, p in tree_entries(root, to, check_review.JOURNAL_DIR)
               if p.endswith(".md") and m in REGULAR_MODES]
     added = added_lines(root, frm, to, shards)
@@ -1457,10 +1470,20 @@ def _reviewed_plans(root: Path, frm: str, to: str, check_review) -> tuple[list[t
                     check_review.plan_stem(rel), check_review._unfenced(text), include_dedated=True)}]
         if len(hits) > 1 and isinstance(key, tuple):
             # an issue number several plans declare (downstream #3282): the line means the plans this leg
-            # changes, not a sibling already merged; when it changes none, all of them (fail closed)
+            # changes, not a sibling already merged — unless the sibling's contract holds pushed UI no
+            # changed plan claims (AC-3); when the leg changes none of them, all of them (fail closed)
             if changed is None:
                 changed = set(_changed(root, frm, to))
-            hits = [h for h in hits if h[0] in changed] or hits
+            mine = [h for h in hits if h[0] in changed]
+            if mine:
+                claimed = set().union(*(_contract_ui(h[1], ui, regs) for h in mine))
+                mine += [h for h in hits if h not in mine and _contract_ui(h[1], ui, regs) - claimed]
+            if notes is not None:
+                judged = mine or hits
+                notes.append(f"D8 ({label}): `REVIEW work={w}` names an issue that {len(hits)} plans declare "
+                             f"({', '.join(rel for rel, _t in hits)}) — D8 judges "
+                             f"{', '.join(rel for rel, _t in judged)}; write `work=<plan slug>` to name one")
+            hits = mine or hits
         if not hits and not w.endswith("-plan"):
             unresolved.append(w)  # `<id>-plan` without a plan of that name is a plan review
         for rel, text in hits:

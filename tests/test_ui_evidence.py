@@ -3245,7 +3245,9 @@ def test_d8_issue_review_skips_merged_sibling_plan(project):
     _tier2(project, slug="code", msg=_usable_commit(),
            **{".process-work/journal/2026-12-02.md": REVIEW2_ISSUE + "\n"})
     r = _check(project)
-    assert r.returncode == 0 and "rule" not in r.stdout, r.stdout
+    assert r.returncode == 0 and "FAILED" not in r.stdout, r.stdout
+    # AC-2: the one line matched two plans — said, not silent
+    assert "`REVIEW work=1` names an issue that 2 plans declare" in r.stdout, r.stdout
 
 
 def test_d8_own_work_id_still_judges_merged_plan(project):
@@ -3285,3 +3287,31 @@ def test_d8_issue_review_single_plan_on_main_still_judged(project):
                                           ".process-work/journal/2026-12-02.md": REVIEW2_ISSUE + "\n"})
     r = _check(project)
     assert r.returncode == 1 and "2026-12-01-rule.md" in r.stdout, r.stdout
+
+
+def _contract_sibling(render, tmp_path, code_body):
+    """Plan `rule` (issue #1, `design-contract: web`, no pair) merged on main; the push changes
+    `web/page.tsx`, adds plan `code` (issue #1, `code_body`) with its pair and `REVIEW work=1`."""
+    out = _contract_repo(render, tmp_path)
+    _commit(out, "docs: rule", **{".process-work/plans/2026-12-01-rule.md":
+                                  PLAN.format(tier=2, body="design-contract: web\n\n" + UI_BLOCK)})
+    _git(out, "push", "-q", "origin", "feature:main")
+    _git(out, "fetch", "-q", "origin")
+    files = _pair("code")
+    _commit(out, _usable_commit(), **{"web/page.tsx": "new\n", **files, **_usable_report("code", files),
+                                      ".process-work/plans/2026-12-01-code.md": PLAN.format(tier=2, body=code_body),
+                                      ".process-work/journal/2026-12-02.md": REVIEW2_ISSUE + "\n"})
+    return _check(out)
+
+
+def test_d8_issue_review_keeps_merged_plan_owning_pushed_ui(render, tmp_path):
+    """AC-3: the leg changes plan `code`, but the pushed UI lies in the contract only the merged
+    plan `rule` declares — `rule` keeps its evidence duty (no false green)."""
+    r = _contract_sibling(render, tmp_path, UI_BLOCK)
+    assert r.returncode == 1 and "2026-12-01-rule.md" in r.stdout, r.stdout
+
+
+def test_d8_issue_review_changed_plan_sharing_contract_wins(render, tmp_path):
+    """Both plans declare the contract the pushed UI lies in: the changed plan owns it."""
+    r = _contract_sibling(render, tmp_path, "design-contract: web\n\n" + UI_BLOCK)
+    assert r.returncode == 0 and "FAILED" not in r.stdout, r.stdout

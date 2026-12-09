@@ -2330,3 +2330,32 @@ def test_plan_cap_checks_aliases_from_both_reviewed_heads(render, tmp_path, prio
     assert bool(gate.committed_plan_caps(out, tip)) is (prior == "none")
     standing = gate.standing_block_findings(out, tip, allow_non_fast_forward=False)
     assert any("work fetch-plan:" in finding for finding in standing) is (prior != "none"), standing
+
+
+
+def _sibling_push(root, code_issue: str) -> None:
+    """`rule` (#99) merged on main; the branch adds `code` (`code_issue`) and REVIEW lines."""
+    _archived_plan(root, "2026-07-04-rule.md", "tier: 2\nissue: #99\n")
+    init_repo(root)
+    _git(root, "checkout", "-q", "-b", "feature")
+    _archived_plan(root, "2026-07-05-code.md", f"tier: 2\nissue: #{code_issue}\n")
+    _journal(root, *{_review(work="99", tier="2"), _review(work=code_issue, tier="2")})
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "feat: code")
+
+
+def test_bare_issue_review_clearing_several_plans_is_noted(render, tmp_path):
+    # downstream #3282 AC-2: `work=99` clears every plan declaring #99 — said, not silent;
+    # behaviour unchanged (a note, no block)
+    out = render(tmp_path, {"project_name": "demo"})
+    _sibling_push(out, "99")
+    r = _run(out)
+    assert "`REVIEW work=99` names an issue that 2 plans declare" in r.stdout, r.stdout
+    assert "no clearing REVIEW" not in r.stdout, r.stdout
+
+
+def test_bare_issue_review_of_one_plan_has_no_note(render, tmp_path):
+    out = render(tmp_path, {"project_name": "demo"})
+    _sibling_push(out, "98")
+    r = _run(out)
+    assert "names an issue that" not in r.stdout and "no clearing REVIEW" not in r.stdout, r.stdout
