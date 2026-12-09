@@ -118,6 +118,30 @@ def test_open_question_keeps_a_branch_off_the_train(render, tmp_path):
     assert by["asked"]["eligible"]
 
 
+def test_owner_veto_keeps_a_branch_off_the_train(render, tmp_path):
+    # Q: a proceeded decision does not hold the branch; the owner's veto writes an open rework line that does
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    _branch(out, "asked", {"src/q.py": "q\n"})
+    _git(out, "checkout", "-q", "asked")
+    a = out / ".process-work/plans/archive/2026-09-20-asked.md"
+    a.write_text(a.read_text() + "\n- DECISION 2026-09-21 proceeded-on-recommendation (veto until "
+                 "2026-09-22T1200Z, phase execute): option A (keep) — keep the flag? — q=0123456789\n"
+                 "  - option A: keep effect: nothing changes\n  - option B: drop effect: less code\n")
+    _git(out, "commit", "-q", "-am", "decision: ask q=0123456789")
+    _git(out, "checkout", "-q", "main")
+    by = {c["branch"]: c for c in json.loads(_train(out, "plan", "--json").stdout)["candidates"]}
+    assert by["asked"]["eligible"], by["asked"]
+    _git(out, "checkout", "-q", "asked")
+    r = subprocess.run([sys.executable, "scripts/process/owner_questions.py", "veto", "0123456789", "--text",
+                        "drop it"], cwd=out, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    _git(out, "checkout", "-q", "main")
+    by = {c["branch"]: c for c in json.loads(_train(out, "plan", "--json").stdout)["candidates"]}
+    assert not by["asked"]["eligible"] and "open DECISION NEEDED" in by["asked"]["reasons"][0]
+    assert "rework: owner veto" in by["asked"]["reasons"][0]
+
+
 def test_who_or_why_in_parentheses_is_no_answer_marker(render, tmp_path):
     # refutation: `(decided by owner)` names who decides — the question is still open
     import importlib.util

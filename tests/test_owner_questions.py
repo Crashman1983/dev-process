@@ -344,3 +344,172 @@ def test_ask_cli(repo):
                        cwd=repo, input=BLOCK, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert "proceeded on recommendation A" in r.stdout
+
+
+# --- T4: veto and answer — the owner's words only ---------------------------------------------
+
+LATER = NOW + dt.timedelta(hours=2)
+QUESTION = "Which list order does the overview use?"
+
+
+def _qid(oq, plan=PLAN, date="2026-12-09", question=QUESTION, branch="7-feature"):
+    return oq.question_id(branch, plan, date, question)
+
+
+def _veto(oq, root, qid, text, *, now=LATER, via=None):
+    return oq.veto(root, qid, text.encode() if isinstance(text, str) else text, now=now, via=via)
+
+
+def _answer(oq, root, qid, text, option=None, *, now=LATER):
+    return oq.answer(root, qid, text.encode(), option=option, now=now)
+
+
+def test_veto_w1(oq, repo, capsys):
+    assert _ask(oq, repo) == 0
+    qid, before = _qid(oq), git_out(repo, "rev-parse", "HEAD")
+    words = 'Nein:  by name,\t"please"): veto — q=abc'
+    assert _veto(oq, repo, qid, words + "\n") == 0
+    text = (repo / PLAN).read_text()
+    collapsed = " ".join(words.split())
+    assert f'- DECISION 2026-12-09 owner ("{collapsed}"): veto — {QUESTION} — q={qid}' in text
+    assert ("- DECISION NEEDED 2026-12-09 rework: owner veto — redo the unknown phase without option A; "
+            f"the owner's words are in the line above — q={qid}") in text
+    assert git_out(repo, "diff", "--name-only", f"{before}..HEAD") == PLAN
+    body = git_out(repo, "log", "-1", "--format=%B")
+    assert body.startswith(f"decision: veto q={qid}") and words in body and "answered-via: cli" in body
+    lines = oq.find(oq.q_lines(text), qid)
+    assert lines["owner"].words == collapsed and lines["rework"].open
+    # the controller-facing record: the rework line is an open question, the train holds the branch
+    assert any((m.group(2) or "").startswith("rework") for m in oq._review.open_questions(text))
+    # same words again: recorded; other words: refused
+    assert _veto(oq, repo, qid, words) == 0 and git_out(repo, "rev-parse", "HEAD~1") == before
+    assert _veto(oq, repo, qid, "something else") == 6
+
+
+def test_veto_w1_failed_commit_restores(oq, repo, capsys):
+    assert _ask(oq, repo) == 0
+    before = (repo / PLAN).read_bytes()
+    _fail_hook(repo)
+    assert _veto(oq, repo, _qid(oq), "no") == 5
+    assert (repo / PLAN).read_bytes() == before
+    assert "no" in capsys.readouterr().out
+
+
+def test_veto_late_reads_late(oq, repo):
+    assert _ask(oq, repo) == 0
+    assert _veto(oq, repo, _qid(oq), "too late?", now=NOW + dt.timedelta(hours=30)) == 0
+    assert f"q={_qid(oq)} (late)" in (repo / PLAN).read_text()
+
+
+@pytest.mark.parametrize("text, ok", [
+    ("", False), ("   \n", False), ("a\x00b", False), ("a\x1bb", False), ("a b", False),
+    ("x" * 2001, False), ("the round-cap is mine", False), ("REVIEW-EXCEPTION work=x", False),
+    ("tab\tand\r\nnewline: q=0123456789 \"): ok", True), ("ÄÖÜ ß — fine", True),
+])
+def test_owner_text_rules(oq, text, ok):
+    got = oq.owner_text(text.encode())
+    if ok:
+        assert got[0] is not None and got[0] == " ".join(text.split())
+    else:
+        assert got[0] is None and got[1]
+    assert oq.owner_text(b"\xff")[0] is None
+
+
+def test_veto_idempotent_and_locations(oq, repo, capsys):
+    assert _veto(oq, repo, "0123456789", "no") == 2  # not found
+    assert _veto(oq, repo, "XYZ", "no") == 2  # not an id
+    assert _ask(oq, repo) == 0
+    qid = _qid(oq)
+    # another host's branch: only on a remote-tracking ref, no worktree here carries it
+    git(repo, "update-ref", "refs/remotes/origin/7-feature", "HEAD")
+    git(repo, "reset", "-q", "--hard", "HEAD~1")
+    assert _veto(oq, repo, qid, "no") == 3
+    assert "origin/7-feature" in capsys.readouterr().err
+
+
+def test_veto_on_a_waiting_question_is_refused(oq, repo):
+    assert _ask(oq, repo, BLOCK.replace("one line of code", "the deploy")) == 3
+    assert _veto(oq, repo, _qid(oq), "no") == 2
+
+
+def test_answer_confirms_or_answers(oq, repo, capsys):
+    assert _ask(oq, repo) == 0
+    qid = _qid(oq)
+    assert _answer(oq, repo, qid, "ok", option="B") == 2  # another option on a proceeded id: veto
+    assert _answer(oq, repo, qid, "fine, keep A") == 0
+    text = (repo / PLAN).read_text()
+    assert f'- DECISION 2026-12-09 owner ("fine, keep A"): option A (newest first) — {QUESTION} — q={qid}' in text
+    assert "rework" not in text
+    # a waiting question: --option must name a block option; the question is marked answered
+    q2 = "Ship the export now?"
+    block2 = BLOCK.replace(QUESTION, q2).replace("one line of code", "the deploy")
+    assert _ask(oq, repo, block2) == 3
+    q2id = _qid(oq, question=q2)
+    assert _answer(oq, repo, q2id, "yes") == 2
+    assert _answer(oq, repo, q2id, "yes", option="C") == 2
+    assert _answer(oq, repo, q2id, "by name please", option="B") == 0
+    text = (repo / PLAN).read_text()
+    assert f"- DECISION NEEDED 2026-12-09 owner (answered 2026-12-09): {q2} — q={q2id}" in text
+    assert f'owner ("by name please"): option B (by name) — {q2} — q={q2id}' in text
+    assert not oq._review.open_questions(text)
+
+
+def _merge(repo: Path) -> None:
+    git(repo, "checkout", "-q", "main")
+    git(repo, "merge", "-q", "--no-ff", "7-feature", "-m", "merge feature")
+
+
+def test_veto_after_merge(oq, repo, capsys):
+    assert _ask(oq, repo) == 0
+    qid = _qid(oq)
+    _merge(repo)
+    assert _answer(oq, repo, qid, "keep") == 2  # merged: only a veto
+    assert "already merged" in capsys.readouterr().err
+    assert _veto(oq, repo, qid, "Nein, nach Name") == 0
+    branch = f"owner-veto/{qid}"
+    assert git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0
+    assert git(repo, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}",
+               check=False).returncode != 0  # never pushed
+    rel = f".process-work/plans/2026-12-09-owner-veto-{qid}.md"
+    shown = git_out(repo, "show", f"{branch}:{rel}")
+    assert "tier: 1" in shown and "## Decisions" in shown
+    assert f'- DECISION 2026-12-09 owner ("Nein, nach Name"): veto — {QUESTION} — q={qid}' in shown
+    assert "steward: follow-up for owner veto" in shown and shown.rstrip().endswith(f"q={qid}")
+    assert git_out(repo, "rev-parse", f"{branch}~1") == git_out(repo, "rev-parse", "main")
+    # rerun: the same words are recorded, other words refused
+    assert _veto(oq, repo, qid, "Nein, nach Name") == 0
+    assert _veto(oq, repo, qid, "anders") == 6
+
+
+def test_veto_after_merge_failure_removes_what_it_made(oq, repo, capsys):
+    assert _ask(oq, repo) == 0
+    qid = _qid(oq)
+    _merge(repo)
+    _fail_hook(repo)
+    assert _veto(oq, repo, qid, "Nein") == 7
+    assert 'owner ("Nein"): veto' in capsys.readouterr().out
+    assert git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/owner-veto/{qid}",
+               check=False).returncode != 0
+    assert not any("owner-veto" in ln for ln in git_out(repo, "worktree", "list").splitlines())
+
+
+def test_raced_veto_rerun(oq, repo, capsys):
+    assert _ask(oq, repo) == 0
+    qid, asked = _qid(oq), git_out(repo, "rev-parse", "HEAD")
+    assert _veto(oq, repo, qid, "Nein") == 0  # local W1 veto, then the branch departs without it
+    git(repo, "checkout", "-q", "main")
+    git(repo, "merge", "-q", "--no-ff", asked, "-m", "train merge")
+    assert _veto(oq, repo, qid, "Nein") == 0  # the rerun takes W2
+    assert git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/owner-veto/{qid}",
+               check=False).returncode == 0
+
+
+def test_veto_cli(repo):
+    py = [sys.executable, "scripts/process/owner_questions.py"]
+    assert subprocess.run([*py, "ask", "--plan", PLAN, "--stdin"], cwd=repo, input=BLOCK,
+                          capture_output=True, text=True).returncode == 0
+    qid = git_out(repo, "log", "-1", "--format=%s").rsplit("=", 1)[1]
+    r = subprocess.run([*py, "veto", qid, "--text", "nein", "--via", "session"], cwd=repo,
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "answered-via: session" in git_out(repo, "log", "-1", "--format=%B")

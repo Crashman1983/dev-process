@@ -25,6 +25,8 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import hashlib
+import time
+import unicodedata
 import re
 import subprocess
 import sys
@@ -604,6 +606,374 @@ def ask(root: Path, plan: str, data: bytes, *, now: _dt.datetime | None = None) 
     return EXIT_WAITS
 
 
+# --- T4: veto and answer — the owner's words only -----------------------------------------------
+
+DIRTY_WAIT = 30.0  # seconds a veto waits for a plan with uncommitted edits
+_VIA = re.compile(r"[a-z][a-z0-9-]{0,30}")
+_FORBIDDEN = re.compile(r"round-cap|REVIEW-EXCEPTION", re.IGNORECASE)
+
+
+def owner_text(data: bytes) -> tuple[str | None, str]:
+    """(collapsed words, raw text) or (None, why). Strict UTF-8, not empty, no control or
+    line-separator characters but tab, CR and LF, at most 2000 characters; quotes, colons
+    and `q=` are kept. A cap or an exception is never granted through a question."""
+    try:
+        raw = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "the owner's text is not UTF-8"
+    if not raw.strip():
+        return None, "the owner's text is empty"
+    if any(unicodedata.category(c) in ("Cc", "Zl", "Zp") and c not in "\t\r\n" for c in raw):
+        return None, "the owner's text carries a control or line-separator character"
+    if len(raw.strip()) > MAX_TEXT:
+        return None, f"the owner's text exceeds {MAX_TEXT} characters"
+    if _FORBIDDEN.search(raw):
+        return None, "a round cap or a review exception is not granted through a question (attest.py, tower.md)"
+    return collapse(raw), raw
+
+
+class Hit(NamedTuple):
+    where: str          # merged | local | elsewhere
+    ref: str            # the integration ref, the worktree path, or the remote ref
+    branch: str
+    rel: str
+    text: str
+    roles: dict
+
+
+def _scan(texts: list[tuple[str, str]] | None, qid: str, known=None) -> list[tuple[str, str, dict]] | str:
+    if texts is None:
+        return "unreadable"
+    out = []
+    for rel, text in texts:
+        found = find(q_lines(text, known), qid)
+        if isinstance(found, str):
+            return found
+        if found:
+            out.append((rel, text, found))
+    return out
+
+
+def known_of(roles: dict) -> dict[str, tuple[str, dict[str, str]]]:
+    head = roles.get("proceeded") or roles.get("waiting")
+    return {} if head is None else {head.id: (head.question, roles.get("_labels", {}))}
+
+
+def _labels(text: str, line: int) -> dict[str, str]:
+    return _block_labels(fenced_lines(text)[0], line)
+
+
+def integration_ref(root: Path) -> str | None:
+    import tower  # noqa: PLC0415  (one integration ref, also local-only)
+    return tower.integration_ref(root)
+
+
+def merged(root: Path, qid: str) -> tuple[str, str, str, dict] | str | None:
+    """(ref, plan, text, roles) when the id's proceeded line is on the integration ref,
+    None when it is not, `unknown`/`ambiguous`/`malformed` when that cannot be told."""
+    ref = integration_ref(root)
+    if ref is None:
+        return None
+    hits = _scan(_review.record_texts(root, PLAN_KINDS, ref=ref), qid)
+    if isinstance(hits, str):
+        return "unknown" if hits == "unreadable" else hits
+    hits = [h for h in hits if "proceeded" in h[2]]
+    if len(hits) > 1:
+        return "ambiguous"
+    return (ref, *hits[0]) if hits else None
+
+
+def _followup_rel(date: str, qid: str) -> str:
+    return f".process-work/plans/{date}-owner-veto-{qid}.md"
+
+
+def followup_owner_line(root: Path, qid: str, known) -> QLine | str | None:
+    """The owner line on `refs/heads/owner-veto/<id>`, None without the branch."""
+    branch = f"refs/heads/owner-veto/{qid}"
+    if _git(root, "rev-parse", "--verify", "--quiet", branch).returncode != 0:
+        return None
+    hits = _scan(_review.record_texts(root, ("plan",), ref=branch), qid, known)
+    if not isinstance(hits, str):
+        hits = [h for h in hits if h[0].endswith(f"-owner-veto-{qid}.md")]
+    if isinstance(hits, str) or len(hits) != 1 or "owner" not in hits[0][2]:
+        return "unknown"
+    return hits[0][2]["owner"]
+
+
+def _owner_line_text(date: str, words: str, action: str, question: str, qid: str, option: str = "",
+                     label: str = "", late: bool = False) -> str:
+    what = "veto" if action == "veto" else f"option {option} ({label})"
+    return f'- DECISION {date} owner ("{words}"): {what} — {question} — q={qid}' + (" (late)" if late else "")
+
+
+def _same(line: QLine, action: str, option: str, words: str) -> bool:
+    return line.action == action and (action == "veto" or line.option == option) and line.words == words
+
+
+def _late(proceeded: QLine | None, now: _dt.datetime) -> bool:
+    if proceeded is None:
+        return False
+    try:
+        until = _dt.datetime.strptime(proceeded.until, STAMP).replace(tzinfo=_dt.timezone.utc)
+    except ValueError:
+        return True
+    return now >= until
+
+
+def _commit_body(raw: str, via: str | None) -> str:
+    return f"{raw.strip()}\n\nanswered-via: {via or 'cli'}"
+
+
+def _w2(root: Path, qid: str, words: str, raw: str, via: str | None, now: _dt.datetime,
+        found: tuple[str, str, str, dict], action: str) -> int:
+    ref, plan, text, roles = found
+    proceeded = roles["proceeded"]
+    labels = _labels(text, proceeded.line)
+    known = {qid: (proceeded.question, labels)}
+    on_ref = find(q_lines(text, known), qid)
+    existing = on_ref.get("owner") if isinstance(on_ref, dict) else None
+    if existing is None:
+        existing = followup_owner_line(root, qid, known)
+    if existing == "unknown":
+        _say(f"refs/heads/owner-veto/{qid} exists but its plan cannot be read — the steward looks")
+        return EXIT_REFUSED
+    if action == "answer":
+        _say(f"q={qid} is already merged; the window closes on its own; `veto` still opens a follow-up")
+        return EXIT_REFUSED
+    if existing is not None:
+        if _same(existing, "veto", "", words):
+            print(f"q={qid}: this veto is already recorded")
+            return 0
+        _say(f"q={qid} already carries another owner record — nothing written")
+        return EXIT_OTHER
+    date = now.strftime("%Y-%m-%d")
+    line = _owner_line_text(date, words, "veto", proceeded.question, qid, late=_late(proceeded, now))
+    followup = (f"- DECISION NEEDED {date} steward: follow-up for owner veto — options: A a work item that "
+                f"changes it as the owner says, B keep it and explain why; recommendation: A — q={qid}")
+    rel = _followup_rel(date, qid)
+    body = (f"# Owner veto q={qid}\n\ntier: 1\n\nThe owner vetoed the decision `{proceeded.question}` "
+            f"(`{plan}`, option {proceeded.option}) after its work merged. Nothing reverts on its own: "
+            f"the steward turns this into a work item.\n\n## Decisions\n\n{line}\n{followup}\n")
+    branch = f"owner-veto/{qid}"
+    d = _dispatch()
+    wt = None
+    try:
+        wt = d.ensure_worktree(root, branch, base=ref)
+        (wt / rel).parent.mkdir(parents=True, exist_ok=True)
+        (wt / rel).write_text(body, encoding="utf-8")
+        if _git(wt, "add", "--", rel).returncode != 0:
+            raise OSError("git add failed")
+        msg = f"decision: veto q={qid} (after merge)\n\n" + _commit_body(raw, via)
+        r = _git(wt, "commit", "-q", "-F", "-", stdin=msg.encode("utf-8"))
+        if r.returncode != 0:
+            raise OSError(r.stderr.decode(errors="replace").strip()[-300:] or "git commit failed")
+    except (OSError, SystemExit) as exc:
+        if wt is not None:
+            _git(root, "worktree", "remove", "--force", str(wt))
+        _git(root, "branch", "-D", branch)
+        _say(f"the follow-up branch {branch} could not be made ({exc}) — record the owner's line by hand:")
+        print(line)
+        return EXIT_FOLLOWUP
+    print(f"q={qid} vetoed after its merge: follow-up branch {branch} at {wt} (local, not pushed); "
+          "the steward turns it into a work item")
+    return 0
+
+
+def _local(root: Path, qid: str) -> list[Hit] | str:
+    d = _dispatch()
+    targets = set(_review.integration_targets(root))
+    hits: list[Hit] = []
+    for branch, wt in d._worktrees(root).items():
+        if f"refs/heads/{branch}" in targets or not Path(wt).is_dir():
+            continue
+        found = _scan(_review.record_texts(Path(wt), PLAN_KINDS), qid)
+        if isinstance(found, str):
+            return found
+        hits += [Hit("local", str(wt), branch, rel, text, roles) for rel, text, roles in found]
+    return hits
+
+
+def _elsewhere(root: Path, qid: str) -> list[str]:
+    refs = _out(root, "for-each-ref", "--format=%(refname)", "refs/remotes") or ""
+    out = []
+    for ref in refs.splitlines():
+        if ref.endswith("/HEAD"):
+            continue
+        found = _scan(_review.record_texts(root, PLAN_KINDS, ref=ref), qid)
+        if isinstance(found, list) and found:
+            out.append(ref.removeprefix("refs/remotes/"))
+    return out
+
+
+def _wait_clean(wt: Path, rel: str) -> bool:
+    deadline = time.monotonic() + DIRTY_WAIT
+    while True:
+        status = _git(wt, "--no-optional-locks", "status", "--porcelain", "-z", "--", rel)
+        if status.returncode == 0 and not status.stdout.strip(b"\0"):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(1)
+
+
+def veto_brief(qid: str, question: str, words: str, phase: str, option: str, plan: str, date: str) -> str:
+    brief = (f'Owner veto q={qid} on "{question}": "{words}". Redo the {phase} phase without option {option}; '
+             f"mark the rework line (answered {date}) when done.")
+    if len(brief) > MAX_TEXT:
+        brief = (f'Owner veto q={qid} on "{question[:200]}": the owner\'s words are in {plan}, line q={qid}. '
+                 f"Redo the {phase} phase without option {option}; mark the rework line (answered {date}) when done.")
+    return brief
+
+
+def _enqueue_return(root: Path, branch: str, wt: Path, qid: str, proceeded: QLine, words: str, plan: str,
+                    date: str) -> None:
+    """A veto of work without a dispatch record queues the return itself (once)."""
+    d = _dispatch()
+    try:
+        if _record(root, branch) is not None:
+            return  # the controller's row returns it
+        if proceeded.phase not in ("brainstorm", "plan", "execute"):
+            print(f"q={qid}: the deciding phase is unknown — the steward queues the rework")
+            return
+        issues = d.issues_of(root, branch)
+        if len(issues) != 1:
+            print(f"q={qid}: {branch} maps to {len(issues)} issues — the steward queues the rework")
+            return
+        if any(e.get("branch") == branch for e in d.queue_load(root)):
+            return  # a queued phase returns when it ends
+        tier = highest_tier(own_plan_texts(wt, "HEAD", branch) or [])
+        d.queue_add(root, issue=next(iter(issues)), phase=proceeded.phase, tier=tier, branch=branch,
+                    brief=veto_brief(qid, proceeded.question, words, proceeded.phase, proceeded.option, plan, date))
+        print(f"q={qid}: {proceeded.phase} of {branch} queued again")
+    except (OSError, ValueError, SystemExit) as exc:
+        print(f"q={qid}: the veto is committed, but the rework could not be queued ({exc}) — "
+              "the steward queues it (the tower shows owner-veto-held)")
+
+
+def highest_tier(texts: list[tuple[str, str]]) -> int | None:
+    tiers = [int(m.group(1)) for _rel, text in texts
+             for m in re.finditer(r"^tier:\s*([0-3])\b", text, re.MULTILINE)]
+    return max(tiers) if tiers else None
+
+
+def _record_owner(root: Path, qid: str, data: bytes, *, action: str, option: str | None, via: str | None,
+                  now: _dt.datetime | None) -> int:
+    now = _utc(now)
+    if not ID.fullmatch(qid):
+        _say(f"{qid!r} is not a question id (10 hex characters)")
+        return EXIT_REFUSED
+    if via is not None and not _VIA.fullmatch(via):
+        _say(f"--via {via!r} must be one lowercase word")
+        return EXIT_REFUSED
+    words, raw = owner_text(data)
+    if words is None:
+        _say(f"{raw} — nothing written")
+        return EXIT_REFUSED
+    found = merged(root, qid)
+    if isinstance(found, str):
+        _say(f"q={qid} on the integration ref is {found} — nothing written")
+        return EXIT_REFUSED
+    if found is not None:
+        return _w2(root, qid, words, raw, via, now, found, action)
+    hits = _local(root, qid)
+    if isinstance(hits, str):
+        _say(f"q={qid} is {hits} in a local worktree — nothing written")
+        return EXIT_REFUSED
+    if not hits:
+        refs = _elsewhere(root, qid)
+        if refs:
+            _say(f"q={qid} lives on {', '.join(refs)}, another host's branch — the {action} goes there")
+            return EXIT_WAITS
+        _say(f"q={qid} not found in any plan here — nothing written")
+        return EXIT_REFUSED
+    if len(hits) > 1:
+        _say(f"q={qid} is ambiguous ({', '.join(f'{h.branch}:{h.rel}' for h in hits)}) — nothing written")
+        return EXIT_REFUSED
+    return _w1(root, hits[0], qid, words, raw, action, option, via, now)
+
+
+def _w1(root: Path, hit: Hit, qid: str, words: str, raw: str, action: str, option: str | None, via: str | None,
+        now: _dt.datetime) -> int:
+    wt, rel, roles = Path(hit.ref), hit.rel, hit.roles
+    proceeded, waiting = roles.get("proceeded"), roles.get("waiting")
+    head = proceeded or waiting
+    if head is None:
+        _say(f"q={qid} has no question line in {rel} — nothing written")
+        return EXIT_REFUSED
+    labels = _labels(hit.text, head.line)
+    want = "veto" if action == "veto" else "option"
+    if action == "answer":
+        option = (option or (proceeded.option if proceeded else "")).upper()
+        if proceeded is not None and option != proceeded.option:
+            _say(f"q={qid} proceeded on option {proceeded.option}; another option is a veto — use `veto`")
+            return EXIT_REFUSED
+        if waiting is not None and option not in labels:
+            _say(f"q={qid} waits for the owner: `--option` must name one of {', '.join(labels) or 'its options'}")
+            return EXIT_REFUSED
+    if (existing := roles.get("owner")) is not None:
+        if _same(existing, want, option or "", words):
+            print(f"q={qid}: this {action} is already recorded")
+            return 0
+        _say(f"q={qid} already carries another owner record — nothing written")
+        return EXIT_OTHER
+    if action == "veto" and proceeded is None:
+        _say(f"q={qid} waits for the owner: nothing proceeded to veto — answer it with `answer --option`")
+        return EXIT_REFUSED
+    if waiting is not None and not waiting.open:
+        _say(f"q={qid} is already answered in {rel} — nothing written")
+        return EXIT_REFUSED
+    if not _wait_clean(wt, rel):
+        _say(f"{rel} in {wt} has uncommitted edits — the worker commits first; nothing written")
+        return EXIT_DIRTY
+    path = wt / rel
+    before = path.read_bytes()
+    try:
+        text = before.decode("utf-8")
+    except UnicodeDecodeError:
+        _say(f"{rel} is not UTF-8 — nothing written")
+        return EXIT_REFUSED
+    date = now.strftime("%Y-%m-%d")
+    if action == "veto":
+        new = [_owner_line_text(date, words, "veto", proceeded.question, qid, late=_late(proceeded, now)),
+               f"- DECISION NEEDED {date} rework: owner veto — redo the {proceeded.phase} phase without option "
+               f"{proceeded.option}; the owner's words are in the line above — q={qid}"]
+    else:
+        new = [_owner_line_text(date, words, "option", head.question, qid, option, labels.get(option, ""))]
+    if waiting is not None:
+        lines = text.splitlines(keepends=True)
+        idx = waiting.line - 1
+        marked = re.sub(r"(DECISION NEEDED\s+\d{4}-\d{2}-\d{2}\s+owner)(\s*:)", rf"\1 (answered {date})\2",
+                        lines[idx], count=1)
+        if marked == lines[idx]:
+            _say(f"q={qid}: the question line in {rel} cannot be marked — nothing written")
+            return EXIT_REFUSED
+        lines[idx] = marked
+        text = "".join(lines)
+    try:
+        after = append_lines(text, new)
+    except ValueError as exc:
+        _say(f"{exc} — nothing written")
+        return EXIT_REFUSED
+    if not _commit_plan(wt, rel, before, after, f"decision: {action} q={qid}", _commit_body(raw, via)):
+        print("\n".join(new))
+        return EXIT_COMMIT
+    print(f"q={qid}: {action} recorded in {hit.branch}:{rel}")
+    if action == "veto":
+        _enqueue_return(root, hit.branch, wt, qid, proceeded, words, rel, date)
+    return 0
+
+
+def veto(root: Path, qid: str, data: bytes, *, via: str | None = None, now: _dt.datetime | None = None) -> int:
+    """The owner vetoes a question that proceeded on the recommendation."""
+    return _record_owner(root, qid, data, action="veto", option=None, via=via, now=now)
+
+
+def answer(root: Path, qid: str, data: bytes, *, option: str | None = None, via: str | None = None,
+           now: _dt.datetime | None = None) -> int:
+    """The owner confirms a proceeded question or answers a waiting one with `option`."""
+    return _record_owner(root, qid, data, action="answer", option=option, via=via, now=now)
+
+
 # --- CLI --------------------------------------------------------------------------------------
 
 def _input(args) -> bytes | None:
@@ -625,11 +995,22 @@ def main(argv: list[str]) -> int:
     src = a.add_mutually_exclusive_group(required=True)
     src.add_argument("--stdin", action="store_true")
     src.add_argument("--file")
+    for name in ("veto", "answer"):
+        v = sub.add_parser(name, help=f"the owner's {name} of a question id, in his own words")
+        v.add_argument("id")
+        src = v.add_mutually_exclusive_group(required=True)
+        src.add_argument("--text")
+        src.add_argument("--stdin", action="store_true")
+        if name == "answer":
+            v.add_argument("--option")
+        v.add_argument("--via", help="how the words reached the tool: session, bridge, steward, …")
     args = p.parse_args(argv)
     root = Path(args.root).resolve()
     if args.command == "ask":
         return ask(root, args.plan, _input(args) or b"")
-    return EXIT_REFUSED
+    if args.command == "veto":
+        return veto(root, args.id, _input(args) or b"", via=args.via)
+    return answer(root, args.id, _input(args) or b"", option=args.option, via=args.via)
 
 
 if __name__ == "__main__":
