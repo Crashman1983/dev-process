@@ -15,7 +15,7 @@ Check `uv run scripts/process/dispatch.py policy`. When `decision_channel` is se
 
 ## Loop
 
-Schedule `uv run scripts/process/service_tick.py` for zero-LLM mechanical transitions (`planned → execute`, `pushed → review`, Codex handoffs, queue drain, safe host tidy). Arm the watch on every wake: `uv run scripts/process/tower.py --wait --timeout 1800 --states blocked,failed,stale,prompt,review-pass` (include `planned,pushed,done` if autopilot is not scheduled externally), paired with `/loop 30m /tower`. On each wake:
+Schedule `uv run scripts/process/service_tick.py` for zero-LLM mechanical transitions (`planned → execute`, `pushed → review`, Codex handoffs, queue drain). Arm the watch on every wake: `uv run scripts/process/tower.py --wait --timeout 1800 --states blocked,failed,stale,prompt,review-pass` (include `planned,pushed,done` if autopilot is not scheduled externally), paired with `/loop 30m /tower`. On each wake:
 
 1. Read `uv run scripts/process/tower.py --json --section findings --section questions --section sessions --section wip` (full `--json` on demand; `dispatch.py log <branch>` for detail — never guess).
 2. Act on findings in severity order:
@@ -35,7 +35,7 @@ Workers claim, heartbeat, and close their issues (`github-issues` module, DoD D6
 
 ## Housekeeping — the repo stays clean
 
-Once daily run `uv run scripts/process/tidy.py` and `tidy.py --apply` for safe repository cleanup, check `tower.py --remote --min-severity low` for stale unmerged branches (ask owner before deleting), and check `uv run scripts/process/template_update.py --dry-run` against `steering.kit_update_cadence_days` (`[required]` updates at once).
+Host-local residue runs via `dispatch.py autopilot --tidy`. Once daily run `uv run scripts/process/tidy.py` and `tidy.py --apply` for safe repository cleanup, check `tower.py --remote --min-severity low` for stale unmerged branches (ask owner before deleting), and check `uv run scripts/process/template_update.py --dry-run` against `steering.kit_update_cadence_days` (`[required]` updates at once).
 
 ## Improvement loop — the process gets measurably better
 

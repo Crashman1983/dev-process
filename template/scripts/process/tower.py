@@ -623,9 +623,14 @@ def _hold_evidence(root: Path, dispatch, rec: dict, inventory: list[dict]) -> di
     if rec.get("state") == "unknown":
         return _blocked.unknown(str(rec.get("defect") or "the dispatch record could not be verified"))
     try:
+        path = rec.get("worktree")
+        if not isinstance(path, str) or not path:
+            return _blocked.unknown("the session's worktree path is missing or invalid")
+        resolved = os.path.realpath(path, strict=True)
         matches = [wt for wt in inventory if wt.get("branch") == rec["branch"]
-                   and wt.get("path") == rec.get("worktree") and not wt.get("bare")]
-        if len(matches) != 1 or not Path(matches[0]["path"]).is_dir():
+                   and not wt.get("bare") and isinstance(wt.get("path"), str) and wt["path"]
+                   and os.path.realpath(wt["path"], strict=True) == resolved]
+        if len(matches) != 1 or not os.path.isdir(resolved):
             return _blocked.unknown("the session's worktree is unavailable in the local inventory")
         head = matches[0].get("head")
         if not isinstance(head, str) or not _blocked.FULL_HEAD.fullmatch(head):

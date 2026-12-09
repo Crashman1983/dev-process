@@ -6594,7 +6594,7 @@ def judge_pushed(ctx: ChainContext) -> Hold | Advance:
     done, code = work_complete_on_origin(root, branch), new_code_on_origin(root, branch)
     if code is None or done is None:
         return Hold(f"dispatch: {branch} reported pushed — cannot read its plan or code on origin; "
-              "not queuing a review", "stderr")
+                    "not queuing a review", "stderr", reason="unknown")
     if not done:
         return Hold(f"dispatch: {branch} reported pushed — its plan still has open tasks; the worker is at it")
     if not code:
@@ -6872,11 +6872,11 @@ def _chain_plan_gates(state: ChainProgress) -> ChainProgress | None:
             print(gate.msg, file=sys.stderr)
             return None
     else:
-        saved = plan_gate_projection(ctx.root, ctx.record) or {}
-        repair = (saved.get("outcome") == "pending" or (
-            saved.get("last_observed_head") == ctx.head
-            and saved.get("outcome") in ("abort", "unknown", "red", "git-red")
-        ))
+        try:
+            path = _plan_gate_history(ctx.root, ctx.issue)
+            repair = _blocked.requires_runner_for_repair(path, ctx.record["branch"], ctx.head)
+        except (OSError, ValueError):
+            repair = False
 
         def legacy_gate(wt: Path) -> str | None:
             return plan_gates(wt, require_runner=True) if repair else plan_gates(wt)

@@ -77,8 +77,16 @@ def active_history(path: Path, branch: str) -> dict:
     return history
 
 
-def _slot(history: dict, rec: dict) -> dict | None:
-    return history.get("plan_gate_actions", {}).get(rec["branch"])
+def _slot(history: dict, branch: str) -> dict | None:
+    return history.get("plan_gate_actions", {}).get(branch)
+
+
+def requires_runner_for_repair(path: Path, branch: str, head: str | None) -> bool:
+    """Use the saved attempt itself to guard foreground recovery."""
+    slot = _slot(active_history(path, branch), branch)
+    return slot is not None and (slot["outcome"] == "pending" or (
+        slot["head"] == head and slot["outcome"] != "green"
+    ))
 
 
 def _legacy_red(rec: dict, head: str | None) -> dict | None:
@@ -107,12 +115,18 @@ def unknown(diagnostic: str) -> dict:
 
 def project(history: dict, rec: dict, head: str | None = None) -> dict | None:
     """Display historical evidence, or only evidence matching a supplied head and session."""
-    slot = _slot(history, rec)
-    if slot is not None and (head is None or (slot["head"] == head and slot["session"] == session_identity(rec))):
-        available = not slot["retry_spent"] and slot["session"] == session_identity(rec)
-        return _display(slot, slot["session"]["phase"], retry_available=available)
+    slot = _slot(history, rec["branch"])
+    same = slot is not None and slot["session"] == session_identity(rec)
+    if slot is not None and head is not None and (slot["head"] != head or not same):
+        slot = None
+    if slot is not None and slot["outcome"] == "pending":
+        return _display(slot, slot["session"]["phase"])
     legacy = _legacy_red(rec, head)
-    return _display(legacy, rec.get("phase")) if legacy is not None else None
+    if legacy is not None:
+        return _display(legacy, rec.get("phase"))
+    if slot is not None:
+        return _display(slot, slot["session"]["phase"], retry_available=same and not slot["retry_spent"])
+    return None
 
 
 class Attempt(NamedTuple):
@@ -123,7 +137,7 @@ class Attempt(NamedTuple):
 
 
 def choose(history: dict, rec: dict, head: str) -> Attempt | dict:
-    slot = _slot(history, rec)
+    slot = _slot(history, rec["branch"])
     if slot is not None and slot["outcome"] == "pending":
         return {**_display(slot, rec.get("phase")), "diagnostic": "a prior plan-gate attempt is unresolved"}
     legacy = _legacy_red(rec, head)

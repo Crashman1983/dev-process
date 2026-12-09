@@ -2590,12 +2590,18 @@ def test_service_plan_holds_on_missing_or_damaged_history(service_plan, monkeypa
     assert p.tick() == 0 and not p.calls.exists() and not p.launches
 
 
-def test_foreground_repair_requires_an_existing_runner(service_plan, monkeypatch):
+@pytest.mark.parametrize("legacy", ["absent", "older", "damaged"])
+def test_foreground_repair_requires_an_existing_runner(service_plan, monkeypatch, legacy):
     """AC-B2: confirmed absence is safe for an ordinary first check only."""
     p = service_plan
+    if legacy == "older":
+        legacy_head = p.head()
+        _git(p.root, "commit", "--allow-empty", "-qm", "new head")
     monkeypatch.setenv("TEST_GATE_STATUS", "22")
     assert p.tick() == p.tick() == 0
     assert p.memo()["retry_spent"]
+    if legacy != "absent":
+        p.d._write_record(p.root, "b", {**p.rec, "plan_gates_red": legacy_head if legacy == "older" else []})
     before = p.history.read_bytes()
     p.runner.unlink()
     _git(p.root, "update-index", "--skip-worktree", str(p.runner.relative_to(p.root)))
@@ -2609,6 +2615,77 @@ def test_service_plan_preserves_an_invalid_legacy_memo(service_plan, monkeypatch
     p.d._write_record(p.root, "b", {**p.rec, "plan_gates_red": []})
     monkeypatch.setenv("TEST_GATE_STATUS", "0")
     assert p.tick() == 0 and not p.calls.exists() and not p.launches
+
+
+@pytest.mark.parametrize("runner_state", ["absent", "dangling", "unrunnable", "absent-after-red"])
+def test_service_plan_checks_runner_availability(service_plan, monkeypatch, capsys, runner_state):
+    """AC-B2: only confirmed first-check absence can advance without a runner verdict."""
+    p = service_plan
+    spent = runner_state == "absent-after-red"
+    if spent:
+        monkeypatch.setenv("TEST_GATE_STATUS", "22")
+        assert p.tick() == 0
+        monkeypatch.setenv("TEST_GATE_STATUS", "20")
+        assert p.tick() == 0
+        assert p.memo()["outcome"] == "red" and p.memo()["retry_spent"]
+        p.replace()
+        _git(p.root, "update-index", "--skip-worktree", str(p.runner.relative_to(p.root)))
+        p.runner.unlink()
+    elif runner_state == "unrunnable":
+        monkeypatch.setattr(sys.modules["gate_invoke"], "gate_runner_argv", lambda _root: None)
+    else:
+        p.runner.unlink()
+        if runner_state == "dangling":
+            p.runner.symlink_to("missing-runner.py")
+        _git(p.root, "add", "-A")
+        _git(p.root, "commit", "-qm", "change runner availability")
+
+    before_calls = p.calls.read_bytes() if spent else None
+    capsys.readouterr()
+    assert p.tick() == 0
+    assert (p.calls.read_bytes() if p.calls.exists() else None) == before_calls
+    if runner_state == "absent":
+        assert p.launches == ["execute"]
+        assert "plan_gate_actions" not in json.loads(p.history.read_text())
+    else:
+        assert not p.launches
+        assert p.memo()["outcome"] == "unknown" and p.memo()["retry_spent"] is spent
+        assert "[unknown; steward]" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("memo", "outcome"), [("matching", "legacy-red"), ("damaged", "unknown")])
+def test_service_plan_projects_a_legacy_memo_ahead_of_settled_evidence(service_plan, monkeypatch,
+                                                                      capsys, memo, outcome):
+    """AC-B3: saved projections agree with the guard when both memo formats exist."""
+    p = service_plan
+    monkeypatch.setenv("TEST_GATE_STATUS", "20")
+    assert p.tick() == 0
+    rec = {**p.rec, "plan_gates_red": p.head() if memo == "matching" else []}
+    p.d._write_record(p.root, "b", rec)
+    capsys.readouterr()
+    before = p.history.read_bytes(), p.record.read_bytes(), p.calls.read_bytes()
+    assert p.tick("--dry-run") == 0
+    assert f'"outcome": "{outcome}"' in capsys.readouterr().out
+    item = next(i for i in p.d.controller_view(p.root)["items"] if i["subject"] == "b")
+    assert item["plan_gate"]["outcome"] == outcome
+    projection = p.d.plan_gate_projection(p.root, rec, head=p.head())
+    assert projection["outcome"] == outcome
+    assert (p.history.read_bytes(), p.record.read_bytes(), p.calls.read_bytes()) == before
+
+
+@pytest.mark.parametrize("missing", ["plan", "code"])
+def test_pushed_judgement_holds_unknown_when_origin_facts_cannot_be_read(service_plan, monkeypatch, missing):
+    """AC-B3: the reason follows the origin fact without changing the chain transition."""
+    p = service_plan
+    monkeypatch.setattr(p.d, "work_complete_on_origin", lambda *_: None if missing == "plan" else True)
+    monkeypatch.setattr(p.d, "new_code_on_origin", lambda *_: None if missing == "code" else True)
+    rec = {**p.rec, "phase": "execute"}
+    reports = [{"worker": "b", "state": "pushed", "epoch": p.rec["started"]}]
+    row, ctx = p.d._chain_context(p.root, rec, reports, False)
+    assert row.judge == "judge_pushed"
+    hold = p.d.judge_pushed(ctx)
+    assert isinstance(hold, p.d.Hold)
+    assert (hold.reason, hold.actor) == ("unknown", "steward")
 
 
 def test_service_plan_does_not_stop_a_same_second_replacement_after_green(service_plan, monkeypatch):

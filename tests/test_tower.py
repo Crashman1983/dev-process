@@ -1412,12 +1412,17 @@ def test_hold_alarm_isolates_unknown_phase_and_filters_other_reports(hold_alarm,
     assert rows["running"]["hold_phase_over"] is False
 
 
-@pytest.mark.parametrize("match", ["full", "prefix", "session", "worktree", "record"])
-def test_hold_alarm_binds_saved_reason_to_full_worktree_head_and_session(hold_alarm, monkeypatch, match):
+@pytest.mark.parametrize("match", ["full", "alias", "prefix", "session", "worktree", "record"])
+def test_hold_alarm_binds_saved_reason_to_full_worktree_head_and_session(hold_alarm, monkeypatch, tmp_path, match):
     """AC-B4: a saved reason for a different head or session is historical."""
     out, tower, d, now, rec = hold_alarm
     _put_reports(out, {"worker": "b", "state": "planned", "epoch": now - 240 * 60})
     head = _git(Path(rec["worktree"]), "rev-parse", "HEAD").stdout.strip()
+    if match == "alias":
+        alias = tmp_path / "worktree-alias"
+        alias.symlink_to(rec["worktree"], target_is_directory=True)
+        rec = {**rec, "worktree": str(alias)}
+        d._write_record(out, "b", rec)
     memo_head = head if match != "prefix" else head[:-1] + ("0" if head[-1] != "0" else "1")
     session = d._blocked.session_identity(rec)
     if match == "session":
@@ -1433,10 +1438,10 @@ def test_hold_alarm_binds_saved_reason_to_full_worktree_head_and_session(hold_al
     _put_history(out, 7, history)
     table = tower.build(out, sections=["findings"], slow=False)
     alarm = next(f for f in table["findings"] if f["kind"] == "held")
-    reason = {"full": "form", "prefix": "judgement", "session": "judgement",
+    reason = {"full": "form", "alias": "form", "prefix": "judgement", "session": "judgement",
               "worktree": "unknown", "record": "unknown"}
     assert alarm["severity"] == "high" and alarm["reason"] == reason[match]
-    assert (alarm["because"] == "form verdict") == (match == "full")
+    assert (alarm["because"] == "form verdict") == (match in ("full", "alias"))
 
 
 def test_in_progress_is_the_last_report_per_worker_or_a_record_without_one(render, tmp_path, monkeypatch):
