@@ -81,6 +81,18 @@ def test_deferred_start_matches_foreground_inputs(local, monkeypatch, phase, ext
     assert seen[0] == seen[1]
 
 
+@pytest.mark.parametrize("phase", ["plan", "build", "review"])
+def test_drop_tagged_start_by_effective_phase(local, phase):
+    d, root = local
+    assert _start_cli(d, root, "--plan-review", "--enqueue", phase=phase) == 0
+    payload = json.loads(d._queue_path(root).read_bytes())[0]["intent"]["start"]
+    assert payload["phase"] == phase and payload["plan_review"] is True
+
+    selector = ["--plan-review"] if phase == "review" else []
+    assert d.main(["--root", str(root), "queue", "drop", "--issue", "42", "--phase", phase, *selector]) == 0
+    assert d.queue_load(root) == []
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("damage", ["json", "row", "read", "injected_kw", "track", "over_wip"])
 def test_queue_damage_preserves_bytes_and_pending_rows(local, monkeypatch, legacy, damage):

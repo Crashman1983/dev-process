@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from _helpers import init_repo
+
 sys.dont_write_bytecode = True
 
 MODULES = ("dispatch", "_dispatch_codex", "attest", "attest_evidence", "check_review", "report", "process_git",
@@ -152,6 +154,7 @@ def test_the_variant_files_are_gate_files(mods):
 
 def test_the_harness_travels_through_queue_and_drain(mods, monkeypatch):
     mod, out = mods
+    init_repo(out)
     d = mod("dispatch")
     base = {"issue": 7, "phase": "execute", "tier": 3, "branch": "7-x"}
     assert d._valid_entry({**base, "harness": "codex"}) == {**base, "harness": "codex"}
@@ -730,6 +733,7 @@ def test_a_harness_never_crosses_a_review_in_the_chain(mods, monkeypatch):
     """A Codex review's fix round on Codex, or a Codex execute reviewed by Codex, would leave
     the review single-family: the other side of a review takes the default harness."""
     mod, out = mods
+    init_repo(out)
     d = mod("dispatch")
     calls = []
     monkeypatch.setattr(d, "queue_add", lambda *a, **k: calls.append(k))

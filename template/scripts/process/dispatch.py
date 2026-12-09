@@ -178,9 +178,13 @@ def _out(root: Path, *args: str) -> str:
 
 
 def common_dir(root: Path, *, strict: bool = False) -> Path:
-    common = _out(root, "rev-parse", "--git-common-dir")
-    if strict and not common:
-        raise OSError("cannot resolve the Git common directory")
+    if strict:
+        result = _git(root, "rev-parse", "--git-common-dir")
+        common = result.stdout.strip()
+        if result.returncode != 0 or not common:
+            raise OSError("cannot resolve the Git common directory")
+    else:
+        common = _out(root, "rev-parse", "--git-common-dir")
     c = Path(common or ".git")
     return c if c.is_absolute() else root / c
 
@@ -5036,7 +5040,8 @@ def _queue_entry(entry: dict) -> dict:
         return entry
     start = entry["intent"]["start"]
     phase, warm = _normalize_phase_warm(start["phase"], start["warm"])
-    return {**start, "phase": phase, "warm": warm, **entry}
+    plan_review = start["plan_review"] and phase == "review"
+    return {**start, "phase": phase, "warm": warm, "plan_review": plan_review, **entry}
 
 
 def _valid_entry(e: object, root: Path | None = None) -> dict | None:
