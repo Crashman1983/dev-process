@@ -5896,7 +5896,7 @@ def _offer_arm_hold(root: Path) -> str | None:
     also for an installed train without arming. Any other state is read by
     the train itself, and every failure to read it holds."""
     try:
-        common_dir(root).joinpath("process-train", "train-arm.json").lstat()
+        common_dir(root, strict=True).joinpath("process-train", "train-arm.json").lstat()
     except FileNotFoundError:
         return None
     except OSError as exc:

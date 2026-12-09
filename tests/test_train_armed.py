@@ -355,34 +355,30 @@ def _armed_rows(repo):
 
 def test_armed_offer_pins_current_review(repo, tmp_path):
     """AC-3: one idempotent boarding at the exact tip; every unproven input refuses without a row."""
-    from test_train import _branch
-
-    _branch(repo, "alpha", {"src/a": "a"})
-    _branch(repo, "beta", {"src/b": "b"})
     remote = _with_origin(repo, tmp_path)
-    _git(repo, "push", "-q", "origin", "alpha", "beta")
+    tip, alpha = _attested(repo, "alpha", {"src/a": "a"})
+    beta_tip, beta = _attested(repo, "beta", {"src/b": "b"})
     _armed(repo, remote)
     train = _module(repo)
-    tip = _sha(repo, "alpha")
 
-    for review in (None, {"session": {}, "work": "alpha", "attestation": []}, _review("beta")):
+    for review in (None, {"session": {}, "work": "alpha", "attestation": []}, beta, _review("alpha")):
         result = train.offer(repo, branch="alpha", tip=tip, review=review)
         assert result["state"] == "refused", result
     assert _armed_rows(repo) == []
 
-    result = train.offer(repo, branch="alpha", tip=tip, review=_review("alpha"))
+    result = train.offer(repo, branch="alpha", tip=tip, review=alpha)
     assert result == {"state": "offered", "outcome": "boarded", "reason": "boarded at its attested tip"}
-    assert train.offer(repo, branch="alpha", tip=tip, review=_review("alpha")) == result
+    assert train.offer(repo, branch="alpha", tip=tip, review=alpha) == result
     (row,) = _armed_rows(repo)
     assert row["kind"] == "boarded" and row["trigger"] == {"kind": "offer", "branch": "alpha", "tip": tip}
-    assert row["generation"] == "c" * 32 and row["review"] == _review("alpha")
+    assert row["generation"] == "c" * 32 and row["review"] == alpha
 
     # A malformed local report refuses the whole decision without a row.
     reports = train._report.reports_path(repo)
     saved = reports.read_bytes() if reports.exists() else None
     with reports.open("a") as stream:
         stream.write("{not json\n")
-    assert train.offer(repo, branch="beta", tip=_sha(repo, "beta"), review=_review("beta"))["state"] == "refused"
+    assert train.offer(repo, branch="beta", tip=beta_tip, review=beta)["state"] == "refused"
     assert len(_armed_rows(repo)) == 1
     if saved is None:
         reports.unlink()
@@ -395,14 +391,14 @@ def test_armed_offer_pins_current_review(repo, tmp_path):
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "local only")
     _git(repo, "checkout", "-q", "main")
-    beta = _sha(repo, "origin/beta")
-    assert train.offer(repo, branch="beta", tip=beta, review=_review("beta"))["state"] == "refused"
+    assert _sha(repo, "origin/beta") == beta_tip
+    assert train.offer(repo, branch="beta", tip=beta_tip, review=beta)["state"] == "refused"
     _git(repo, "branch", "-D", "beta")
-    assert train.offer(repo, branch="beta", tip=beta, review=_review("beta"))["state"] == "refused"
+    assert train.offer(repo, branch="beta", tip=beta_tip, review=beta)["state"] == "refused"
     moved = tmp_path / "moved.git"
     _git(repo, "clone", "-q", "--bare", str(remote), str(moved))
     _git(repo, "remote", "set-url", "origin", str(moved))
-    assert train.offer(repo, branch="alpha", tip=tip, review=_review("alpha", 2))["state"] == "refused"
+    assert train.offer(repo, branch="alpha", tip=tip, review=alpha)["state"] == "refused"
     assert len(_armed_rows(repo)) == 1
 
     # A malformed armed row invalidates every later armed decision and keeps the bytes.
@@ -410,8 +406,17 @@ def test_armed_offer_pins_current_review(repo, tmp_path):
     path = _record(repo)
     path.write_text(path.read_text() + json.dumps({**row, "review": {"session": {}}}) + "\n")
     previous = path.read_bytes()
-    assert train.offer(repo, branch="alpha", tip=tip, review=_review("alpha", 3))["state"] == "refused"
+    assert train.offer(repo, branch="alpha", tip=tip, review=alpha)["state"] == "refused"
     assert path.read_bytes() == previous
+
+
+def _history_only(repo, monkeypatch):
+    """The train with C/O's review proof stubbed: these cases test the history rules alone
+    (the proof itself: `test_armed_offer_proves_review_reports_and_base`)."""
+    train = _module(repo)
+    monkeypatch.setattr(train, "_armed_review_current", lambda *_args: True)
+    monkeypatch.setattr(train, "_armed_clearance", lambda *_args: None)
+    return train
 
 
 @pytest.mark.parametrize(("shape", "held"), [
@@ -428,7 +433,7 @@ def test_armed_offer_pins_current_review(repo, tmp_path):
     ("stack", []),
     ("base-side protected", None),
 ])
-def test_protected_history_and_shapes(repo, tmp_path, shape, held):
+def test_protected_history_and_shapes(repo, tmp_path, monkeypatch, shape, held):
     """AC-4: the whole incoming history decides a typed owner hold; a clean range boards."""
     from test_train import _branch
 
@@ -487,7 +492,7 @@ def test_protected_history_and_shapes(repo, tmp_path, shape, held):
     _git(repo, "push", "-q", "origin", "--all")
     _armed(repo, remote)
     tip = _sha(repo, "alpha")
-    result = _module(repo).offer(repo, branch="alpha", tip=tip, review=_review("alpha"))
+    result = _history_only(repo, monkeypatch).offer(repo, branch="alpha", tip=tip, review=_review("alpha"))
     rows = _armed_rows(repo)
     if held is None:
         assert result["outcome"] == "boarded", result
@@ -535,7 +540,7 @@ def test_armed_offer_rechecks_origin_wiring_at_offer_time(repo, tmp_path, setup)
     assert _armed_rows(repo) == []
 
 
-def test_armed_offer_holds_a_child_of_origins_newer_parent(repo, tmp_path):
+def test_armed_offer_holds_a_child_of_origins_newer_parent(repo, tmp_path, monkeypatch):
     """AC-4: the stack check reads origin heads too, not only the local copy."""
     from test_train import _branch, _origin_moves
 
@@ -553,8 +558,100 @@ def test_armed_offer_holds_a_child_of_origins_newer_parent(repo, tmp_path):
     _git(repo, "push", "-q", "origin", "alpha")
     assert _sha(repo, "parent") != moved
     _armed(repo, remote)
-    result = _module(repo).offer(repo, branch="alpha", tip=_sha(repo, "alpha"), review=_review("alpha"))
+    result = _history_only(repo, monkeypatch).offer(repo, branch="alpha", tip=_sha(repo, "alpha"),
+                                                    review=_review("alpha"))
     assert result["outcome"] == "held" and "parent" in result["reason"], result
+
+
+def _publish_report(remote, host, text):
+    import subprocess
+
+    blob = subprocess.run(["git", "-C", str(remote), "hash-object", "-w", "--stdin"], input=text,
+                          capture_output=True, text=True, check=True).stdout.strip()
+    _git(remote, "update-ref", f"refs/process/reports/{host}", blob)
+
+
+@pytest.mark.parametrize("fault", [None, "fabricated", "replaced-session", "self-pass", "remote-report",
+                                   "same-epoch-hold", "colliding-base", "missing-base"])
+def test_armed_offer_proves_review_reports_and_base(repo, tmp_path, fault):
+    """AC-3: an offer boards only on O's current independent attestation, one strict report
+    snapshot (local and published) and origin's exact base ref; anything unproven refuses
+    without a row, a held one included."""
+    import time
+
+    remote = _with_origin(repo, tmp_path)
+    tip, review = _attested(repo, **({"tier": 1, "independence": "single-family"} if fault == "self-pass" else {}))
+    _armed(repo, remote)
+    train = _module(repo)
+    if fault == "fabricated":
+        review = _review("alpha")
+    if fault == "replaced-session":
+        from _helpers import load_script
+
+        dispatch = load_script(repo / "scripts/process/dispatch.py")
+        record = json.loads(dispatch._record_path(repo, "alpha").read_text())
+        dispatch._write_record(repo, "alpha", {**record, "started": record["started"] + 1})
+    if fault == "remote-report":
+        _publish_report(remote, "elsewhere", "{not json\n")
+    if fault == "same-epoch-hold":
+        row = {"ts": "2026-12-09T00:00:00+0000", "epoch": int(time.time()), "worker": "alpha", "issue": 7,
+               "state": "blocked", "model": "m", "phase": "review", "note": "owner hold"}
+        reports = train._report.reports_path(repo)
+        reports.parent.mkdir(parents=True, exist_ok=True)
+        reports.write_text(json.dumps(row) + "\n")
+        _publish_report(remote, "elsewhere", json.dumps({**row, "state": "review-pass", "host": "elsewhere"}) + "\n")
+    if fault == "colliding-base":
+        _git(repo, "branch", "origin/main", "main")
+    if fault == "missing-base":
+        _git(remote, "update-ref", "-d", "refs/heads/main")
+    result = train.offer(repo, branch="alpha", tip=tip, review=review)
+    if fault is None:
+        assert result["outcome"] == "boarded", result
+        return
+    assert result["state"] == "refused", result
+    expected = {"fabricated": "current completed session", "replaced-session": "current completed session",
+                "self-pass": "no armed clearance", "remote-report": "refs/process/reports/elsewhere",
+                "same-epoch-hold": "alpha is held", "colliding-base": "ambiguous",
+                "missing-base": "origin has no main"}
+    assert expected[fault] in result["reason"], result
+    assert _armed_rows(repo) == []
+
+
+def test_armed_offer_refuses_a_review_before_a_held_decision(repo, tmp_path):
+    """AC-3/AC-4: a protected history with an unproven review refuses; it is no owner hold."""
+    remote = _with_origin(repo, tmp_path)
+    tip, _review_id = _attested(repo, files={"db/migrations/0001.sql": "x"})
+    _armed(repo, remote)
+    result = _module(repo).offer(repo, branch="alpha", tip=tip, review=_review("alpha"))
+    assert result["state"] == "refused", result
+    assert _armed_rows(repo) == []
+
+
+def test_armed_report_digest_ignores_other_workers_sources(repo):
+    """A new host publishing only another worker's rows does not change the passenger's digest."""
+    train = _module(repo)
+    one = {"local": [{"worker": "alpha", "state": "review-pass", "epoch": 1}]}
+    two = {**one, "refs/process/reports/other": [{"worker": "beta", "state": "blocked", "epoch": 2}]}
+    assert train._armed_report_digest(one, "alpha") == train._armed_report_digest(two, "alpha")
+    three = {**two, "refs/process/reports/third": [{"worker": "alpha", "state": "blocked", "epoch": 3}]}
+    assert train._armed_report_digest(three, "alpha") != train._armed_report_digest(one, "alpha")
+
+
+def test_push_timeout_survives_leading_git_options(repo, monkeypatch):
+    """The push keeps its long timeout behind the armed global options."""
+    train = _module(repo)
+    seen = []
+
+    def run(argv, **kwargs):
+        seen.append(kwargs["timeout"])
+        return train.subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(train.subprocess, "run", run)
+    monkeypatch.delenv("PROCESS_TRAIN_PUSH_TIMEOUT_SECONDS", raising=False)
+    train._git(repo, *train._ARMED_GIT, "-c", "core.hooksPath=/x", "push", "origin", "x")
+    train._git(repo, "-c", "a=b", "push", "origin", "x")
+    train._git(repo, *train._ARMED_GIT, "fetch", "origin")
+    assert seen == [1800, 1800, 300]
 
 
 def test_comparison_retention_keeps_the_newest_observations(repo, monkeypatch):
@@ -665,7 +762,7 @@ def _publish_world(render, tmp_path, monkeypatch, *, config=None, gate=True):
     return repo, env, remote
 
 
-def _attested(repo, name="alpha", files=None):
+def _attested(repo, name="alpha", files=None, *, tier=3, independence="bundle,non-implementing,cross-model"):
     """A passenger whose tip is a real O attestation of a completed local C review session."""
     import time
 
@@ -677,8 +774,8 @@ def _attested(repo, name="alpha", files=None):
     base = _sha(repo, "main")
     _git(repo, "checkout", "-q", name)
     journal = repo / f".process-work/journal/attest-{name}.md"
-    journal.write_text(f"REVIEW work=#7 tier=3 reviewer=fresh model=cross "
-                       f"independence=bundle,non-implementing,cross-model verdict=pass round=1 "
+    journal.write_text(f"REVIEW work=#7 tier={tier} reviewer=fresh model=cross "
+                       f"independence={independence} verdict=pass round=1 "
                        f"base={base} head={head}\n")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", f"attest {name}")
@@ -964,3 +1061,19 @@ def test_armed_departure_refuses_split_or_multiple_push_endpoints(render, tmp_pa
         assert "endpoint" in _depart_armed(repo, env, 2)
         assert _remote_main(remote) == base == _remote_main(other) and _sha(repo, "main") == base
         assert _suite_runs(tmp_path) == []
+
+
+def test_armed_push_rechecks_the_staging_checkouts_git_config(render, tmp_path, monkeypatch):
+    """T3: config active only in the staging checkout (an include on the train branch) cannot
+    rewrite where the armed push goes."""
+    repo, env, remote = _publish_world(render, tmp_path, monkeypatch)
+    base = _sha(repo, "main")
+    _boarded(repo, remote)
+    other = tmp_path / "other.git"
+    _git(repo, "clone", "-q", "--bare", str(remote), str(other))
+    include = tmp_path / "train-only.gitconfig"
+    include.write_text(f'[url "{other}"]\n\tpushInsteadOf = {remote}\n')
+    _git(repo, "config", "includeIf.onbranch:train/**.path", str(include))
+    said = _depart_armed(repo, env, 1)
+    assert "rewrite" in said, said
+    assert _remote_main(remote) == base == _remote_main(other) and _sha(repo, "main") == base

@@ -697,8 +697,12 @@ def _run_armed(root: Path, lines: list, env: dict[str, str], ran: dict, raw: str
             raise ValueError("not an object")
         ref, old, new, home = ctx["ref"], ctx["old"], ctx["new"], ctx["home"]
         endpoint_digest, evidence = ctx["endpoint_digest"], ctx["evidence"]
-    except (ValueError, KeyError, TypeError) as exc:
+        same_checkout = Path(ctx["worktree"]).resolve() == root.resolve()
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
         _say(f"armed push: unreadable context ({exc}) — refused")
+        return 1
+    if not same_checkout:
+        _say("armed push: this is not the attempt's staging checkout — refused")
         return 1
     if merge_route.process_skips(env):
         _say("armed push: PROCESS_SKIP is set — refused")

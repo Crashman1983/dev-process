@@ -193,10 +193,23 @@ def _refuse_git_overrides() -> bool:
     return False
 
 
+def _git_subcommand(args: tuple[str, ...]) -> str | None:
+    """The Git subcommand behind leading global options (`-c k=v`, `--no-replace-objects`)."""
+    index = 0
+    while index < len(args):
+        if args[index] == "-c":
+            index += 2
+        elif args[index].startswith("--") and "=" not in args[index] and args[index] != "--":
+            index += 1
+        else:
+            return args[index]
+    return None
+
+
 def _git(root: Path, *args: str, check: bool = False,
          env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     timeout = 300
-    if args[:1] == ("push",) or (args[:1] == ("-c",) and args[2:3] == ("push",)):
+    if _git_subcommand(args) == "push":
         try:
             timeout = int(os.environ.get("PROCESS_TRAIN_PUSH_TIMEOUT_SECONDS", "1800"))
             if timeout <= 0:
@@ -633,7 +646,7 @@ REBASED_ORIGIN = "boards origin's tip: origin is a rebase of local's commits"
 
 
 def _snapshot(root: Path, base: str, local: str | None = None, *,
-              require_listing: bool = False, local_only: bool = False) -> Snapshot:
+              require_listing: bool = False, local_only: bool = False, substitute: bool = True) -> Snapshot:
     """Every local branch's SHA, and the base's, from ONE `for-each-ref` (#391): what
     boarding judges is what the train merges — a commit after it, a fetch that moves
     the base, rides no run of this train. The base by `rev-parse` only where the
@@ -645,7 +658,8 @@ def _snapshot(root: Path, base: str, local: str | None = None, *,
     this host over an older push); else every local one has one on origin, origin's tip
     boards (another host's force-pushed rebase, a stale local copy); only where both
     carry patches of their own is the branch held. The integration branch `local` is
-    never swapped (its tip feeds the archive and the base's passes)."""
+    never swapped (its tip feeds the archive and the base's passes). The armed train
+    (`substitute=False`) boards only exact matching heads and swaps nothing."""
     namespaces = ("refs/heads/",) if local_only else ("refs/heads/", "refs/remotes/")
     refs = _listed_refs(root, *namespaces, checked=require_listing)
     seen = {name.removeprefix("refs/heads/"): sha for name, sha in refs.items() if name.startswith("refs/heads/")}
@@ -658,7 +672,7 @@ def _snapshot(root: Path, base: str, local: str | None = None, *,
     diverged: dict[str, str] = {}
     rebased: dict[str, str] = {}
     origin_seen: dict[str, str] = {}
-    for b, head in seen.items():
+    for b, head in seen.items() if substitute else ():
         theirs = origin.get(b)
         if not theirs or theirs == head or b == local or b.startswith("train/"):
             continue
@@ -4564,6 +4578,94 @@ def _armed_refresh(root: Path, endpoint: str) -> None:
         raise _review.GitReadError(f"could not fetch the published reports from {endpoint}")
 
 
+def _armed_snapshot(root: Path, local: str) -> tuple[str, Snapshot]:
+    """(base name, pinned snapshot) with the base taken only from origin's exact ref (T3).
+
+    A missing `refs/remotes/origin/<local>`, or another ref the name `origin/<local>`
+    could resolve to, refuses; no local branch stands in for origin's base."""
+    exact = f"{ORIGIN_REFS}{local}"
+    refs = _listed_refs(root, "refs/", checked=True)
+    if exact not in refs:
+        raise _review.GitReadError(f"origin has no {local} after the refresh")
+    clashes = sorted(ref for ref in (f"refs/origin/{local}", f"refs/tags/origin/{local}",
+                                     f"refs/heads/origin/{local}", f"refs/remotes/origin/{local}/HEAD")
+                     if ref in refs)
+    if clashes:
+        raise ValueError(f"origin/{local} is ambiguous ({', '.join(clashes)}); remove the colliding ref")
+    base = f"origin/{local}"
+    pinned = _snapshot(root, base, local, require_listing=True, substitute=False)
+    if pinned.base_sha != refs[exact] or not _comparison_sha(pinned.base_sha) \
+            or _out(root, "rev-parse", "--verify", f"{pinned.base_sha}^{{commit}}") != pinned.base_sha:
+        raise _review.GitReadError(f"cannot verify the pinned base {base}")
+    return base, pinned
+
+
+def _armed_sources(root: Path) -> dict[str, list[dict]]:
+    """One strict snapshot of the local and published reports."""
+    try:
+        return _report.strict_report_sources(root, remote=True)
+    except _report.ReportReadError as exc:
+        raise _review.GitReadError(f"cannot read the reports: {exc}") from exc
+
+
+def _armed_veto(root: Path, sources: dict[str, list[dict]], branch: str) -> str | None:
+    """The effective hold or terminal report of one passenger, across every source."""
+    rows = [row for source in sources.values() for row in source]
+    holds, refused = _origin_report_vetoes(root, sources, rows, _tower.train_holds(root, rows=rows))
+    hold = holds.get(branch)
+    return (f"{branch} is held: {_hold_reason(hold)}" if hold is not None
+            else f"{branch} has a terminal report" if branch in refused else None)
+
+
+def _armed_required_tier(root: Path, base_sha: str, tip: str, candidate: dict) -> int:
+    """The tier an armed clearance needs: at least 2, and every plan the passenger carries."""
+    tiers = [2, *(int(p["tier"] or 0) for p in candidate.get("plans") or ())]
+    changed = _paths(root, "diff", "--name-only", "-z", "--diff-filter=d", f"{base_sha}...{tip}", "--",
+                     _tower.PLANS_ACTIVE, _tower.SPECS_DIR)
+    if changed is None:
+        raise _review.GitReadError("cannot read the passenger's plans")
+    for rel in changed:
+        if not rel.endswith(".md") or _review.record_kind(rel) not in ("plan", "spec-plan"):
+            continue
+        data = _git_bytes(root, "show", f"{tip}:{rel}")
+        if data is None:
+            raise _review.GitReadError(f"cannot read {rel} at the passenger tip")
+        tiers.append(_review.plan_tier(_review._unfenced(data.decode("utf-8"))) or 0)
+    return max(tiers)
+
+
+def _armed_clearance(root: Path, base_sha: str, tip: str, review: dict, candidate: dict) -> str | None:
+    """None when O's one identified attestation clears the passenger for armed boarding.
+
+    The same fresh full-pass coverage as O's origin route, restricted to that one
+    record, at tier 2 or the passenger's plan tier, with no standing block on the
+    pinned range. An archived plan, a report or a waiver clears nothing here."""
+    try:
+        identity = tuple(tuple(pair) for pair in review["attestation"])
+        record = dict(identity)
+        work = record.get("work")
+        if (record.get("verdict") != "pass" or not isinstance(work, str) or not work
+                or _review._verdict_key(work) != _review._verdict_key(review["work"])):
+            return "the identified attestation is not a pass for the reviewed work"
+        tier = _armed_required_tier(root, base_sha, tip, candidate)
+        fr = _fresh_pass(root, base_sha, tip)
+        if isinstance(fr, str):
+            return fr
+        branch_passes = _journal_passes_branch(root, base_sha, tip)
+        own = [r for r in branch_passes if _review._record_identity(r) == identity]
+        if not own:
+            return "the identified attestation is not among the passenger's passes"
+        passes = _journal_passes_tree(root, base_sha) + branch_passes
+        if problem := _origin_pass_problem(root, base_sha, tip, fr, own, passes, {work}, tier):
+            return problem
+        if blocks := _standing_blocks(root, base_sha, tip, fr):
+            return blocks[0][:300]
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError, OSError, subprocess.SubprocessError,
+            _review.GitReadError) as exc:
+        return f"cannot verify the attestation's coverage: {exc}"
+    return None
+
+
 def _armed_offer(root: Path, common: Path, local: str, state: dict, pin: tuple[str, str],
                  review: object) -> dict:
     """Decide one armed offer: boarded, held, or refused without a row."""
@@ -4591,16 +4693,16 @@ def _armed_offer(root: Path, common: Path, local: str, state: dict, pin: tuple[s
             # The same decision for this generation and review is idempotent.
             return {"state": "offered", "outcome": row["kind"], "reason": row["reason"],
                     **({"paths": row["paths"]} if row["kind"] == "held" else {})}
+    if not _armed_review_current(root, review, tip):
+        raise ValueError("the review decision is not the current completed session's pass for this tip (C/O)")
     _armed_refresh(root, endpoint)
-    _report.read_reports(root, strict=True)  # a malformed or unreadable report refuses the decision
+    sources = _armed_sources(root)  # a malformed or unreadable report, local or published, refuses
     if _out(root, "rev-parse", "--verify", "-q", f"refs/heads/{branch}") != tip:
         raise ValueError("the local branch head is not the offered tip")
-    base = base_ref(root, local)
-    pinned = _snapshot(root, base, local, require_listing=True)
+    base, pinned = _armed_snapshot(root, local)
     sha = pinned.base_sha
-    if (not _comparison_sha(sha) or _out(root, "rev-parse", "--verify", f"{sha}^{{commit}}") != sha
-            or pinned.origin.get(branch) != tip):
-        raise ValueError("cannot verify the pinned base and the offered origin tip")
+    if pinned.origin.get(branch) != tip:
+        raise ValueError("cannot verify the offered origin tip")
     history = _armed_history(root, sha, tip)
     if not history.parents:
         raise ValueError("the passenger has no incoming commits")
@@ -4614,10 +4716,15 @@ def _armed_offer(root: Path, common: Path, local: str, state: dict, pin: tuple[s
     if held:
         _append_comparison(path, {"kind": "held", **row, "reason": held, "paths": paths}, state)
         return {"state": "offered", "outcome": "held", "reason": held, "paths": paths}
-    candidate = next((c for c in candidates(root, local, base, pinned=pinned) if c["branch"] == branch), None)
+    candidate = next((c for c in candidates(root, local, base, pinned=pinned, origin_reports=sources)
+                      if c["branch"] == branch), None)
     if candidate is None or candidate["sha"] != tip or not candidate["eligible"]:
         why = "; ".join(candidate["reasons"]) if candidate else "not on the board"
         raise ValueError(f"the passenger is not eligible: {why}")
+    if veto := _armed_veto(root, sources, branch):
+        raise ValueError(veto)
+    if problem := _armed_clearance(root, sha, tip, review, candidate):
+        raise ValueError(f"no armed clearance: {problem}")
     _append_comparison(path, {"kind": "boarded", **row, "reason": "boarded at its attested tip",
                               "endpoint_digest": digest, "review": review}, state)
     return {"state": "offered", "outcome": "boarded", "reason": "boarded at its attested tip"}
@@ -4696,23 +4803,16 @@ class _ArmedRefusal(Exception):
 
 def _armed_report_digest(sources: dict[str, list[dict]], branch: str) -> str:
     """The passenger's rows per source, in each source's order (T3)."""
-    rows = {source: [row for row in found if row.get("worker") == branch] for source, found in sources.items()}
+    rows = {source: matched for source, found in sources.items()
+            if (matched := [row for row in found if row.get("worker") == branch])}
     return hashlib.sha256(json.dumps(rows, sort_keys=True, allow_nan=False).encode("utf-8")).hexdigest()
 
 
 def _armed_reports(root: Path, endpoint: str, branch: str) -> tuple[str, str | None]:
     """Refresh from the pinned endpoint, read every report strictly: (digest, effective hold)."""
     _armed_refresh(root, endpoint)
-    try:
-        sources = _report.strict_report_sources(root, remote=True)
-    except _report.ReportReadError as exc:
-        raise _review.GitReadError(f"cannot read the reports: {exc}") from exc
-    rows = [row for source in sources.values() for row in source]
-    holds, refused = _origin_report_vetoes(root, sources, rows, _tower.train_holds(root, rows=rows))
-    hold = holds.get(branch)
-    veto = (f"{branch} is held: {_hold_reason(hold)}" if hold is not None
-            else f"{branch} has a terminal report" if branch in refused else None)
-    return _armed_report_digest(sources, branch), veto
+    sources = _armed_sources(root)
+    return _armed_report_digest(sources, branch), _armed_veto(root, sources, branch)
 
 
 _RED_LEDGER_LINE = re.compile(r"(\S+) (\d{4}-\d{2}-\d{2})(?: .*)?")
@@ -4771,9 +4871,9 @@ def _armed_gates(wt: Path, log, target: str) -> str:
         return "unknown"
     argv = [*argv, "--no-cache", "--dispatch-verdict"]
     try:
-        r = subprocess.run(argv, cwd=str(wt), capture_output=True, text=True, timeout=3600,
-                           env={**git_environment(_GIT_ENV), _review.PUSH_TARGETS_ENV: target,
-                                "PYTHONDONTWRITEBYTECODE": "1"})
+        r = process_git.run_isolated(argv, cwd=str(wt), capture_output=True, text=True, timeout=3600,
+                                     env={**git_environment(_GIT_ENV), _review.PUSH_TARGETS_ENV: target,
+                                          "PYTHONDONTWRITEBYTECODE": "1"})
     except (OSError, subprocess.SubprocessError) as exc:
         log(f"armed gates: launch failed — {exc}")
         return "unknown"
@@ -4806,15 +4906,9 @@ def _armed_select(root: Path, local: str, state: dict, endpoint: str, digest: st
             if key not in consumed:
                 offers.setdefault(key, row)
     _armed_refresh(root, endpoint)
-    try:
-        sources = _report.strict_report_sources(root, remote=True)
-    except _report.ReportReadError as exc:
-        raise _review.GitReadError(f"cannot read the reports: {exc}") from exc
-    base = base_ref(root, local)
-    pinned = _snapshot(root, base, local, require_listing=True)
+    sources = _armed_sources(root)
+    base, pinned = _armed_snapshot(root, local)
     sha = pinned.base_sha
-    if not _comparison_sha(sha) or _out(root, "rev-parse", "--verify", f"{sha}^{{commit}}") != sha:
-        raise _review.GitReadError(f"cannot verify the pinned base {base}")
     if _out(root, "rev-parse", "--verify", "HEAD^{commit}") != sha:
         raise ValueError(f"the integration checkout is not at origin's {local}; fast-forward it first")
     if not offers:
@@ -4824,7 +4918,7 @@ def _armed_select(root: Path, local: str, state: dict, endpoint: str, digest: st
     import testing_config  # noqa: PLC0415
 
     lanes = testing_config.lane_status(root, env=git_environment(), checked=True)
-    board = {c["branch"]: c for c in candidates(root, local, base, pinned=pinned)}
+    board = {c["branch"]: c for c in candidates(root, local, base, pinned=pinned, origin_reports=sources)}
     others = [(name, head) for listing in (pinned.origin, pinned.seen) for name, head in listing.items()
               if not name.startswith("train/") and name != local]
     eligible, skipped = [], []
@@ -4843,6 +4937,12 @@ def _armed_select(root: Path, local: str, state: dict, endpoint: str, digest: st
             continue
         if not _armed_review_current(root, row["review"], tip):
             skipped.append(f"{branch}: its review decision is no longer current")
+            continue
+        if veto := _armed_veto(root, sources, branch):
+            skipped.append(f"{branch}: {veto}")
+            continue
+        if problem := _armed_clearance(root, sha, tip, row["review"], candidate):
+            skipped.append(f"{branch}: no armed clearance — {problem}")
             continue
         eligible.append((candidate, row))
     for note in skipped:
@@ -4921,9 +5021,8 @@ def _armed_depart(root: Path, common: Path, local: str, state: dict) -> tuple[in
     except _ArmedRefusal as refusal:
         log(f"armed departure refused: {refusal}")
         return 1, f"train armed: departure of {passenger['branch']} refused — {refusal} (see {logfile})"
-    except (OSError, ValueError, _review.GitReadError, subprocess.SubprocessError, EnvironmentRed,
-            _TrainPathRefusal, SystemExit) as exc:
-        log(f"armed departure refused: {exc}")
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 — after the depart row every failure is exit 1
+        log(f"armed departure refused: {type(exc).__name__}: {exc}")
         return 1, f"train armed: departure of {passenger['branch']} refused — {exc} (see {logfile})"
 
 
@@ -4939,6 +5038,17 @@ def _armed_publish(root: Path, local: str, cfg: dict, state: dict, endpoint: str
         raise _ArmedRefusal("the staging path or ref is taken", 1) from None
     if merged != [branch] or dropped:
         raise _ArmedRefusal("the passenger did not merge cleanly", 1)
+
+    def same_origin(moment: str) -> None:
+        # Config active only in the staging checkout (an include, a rewrite) counts too (T3).
+        try:
+            here = _armed_origin(wt)
+        except ValueError as exc:
+            raise _ArmedRefusal(f"the staging checkout's Git config {moment}: {exc}", 1) from None
+        if here != endpoint:
+            raise _ArmedRefusal(f"the staging checkout resolves another origin endpoint {moment}", 1)
+
+    same_origin("after staging")
     staged = _out(wt, "rev-parse", "--verify", "HEAD^{commit}")
     # The exact standalone installer bytes, read once here; the push runs this copy (T4.5).
     guard = test_select.standalone_guard(wt)
@@ -4977,6 +5087,7 @@ def _armed_publish(root: Path, local: str, cfg: dict, state: dict, endpoint: str
     suite = cfg["merge_suite"]
     with _hold_full(root, stamp, log):
         before = certificate.evidence_tree(wt)
+        before_suffix = certificate.lane_suffix(wt)
         if not certificate.clear_run(wt):
             raise _ArmedRefusal("cannot clear the last run's stage markers", 1)
         timeout = _timeout_from_env(SUITE_TIMEOUT_ENV, cfg.get("merge_suite_timeout") or DEFAULT_SUITE_TIMEOUT)
@@ -4986,7 +5097,8 @@ def _armed_publish(root: Path, local: str, cfg: dict, state: dict, endpoint: str
             raise _ArmedRefusal(f"the merge suite is {suite_state}; no retry", 1)
         if problem := certificate.noop_problem():
             raise _ArmedRefusal(f"the suite ran no recipe ({problem})", 1)
-        ok, evidence = _certify_merge(wt, suite, before, env_names, log, cfg.get("merge_scope"))
+        ok, evidence = _certify_merge(wt, suite, before, env_names, log, cfg.get("merge_scope"),
+                                      before_suffix=before_suffix)
         if not ok or evidence is None:
             raise _ArmedRefusal("no full merge certificate for the staged tree — use the manual train", 1)
     checked("after the suite")
@@ -4998,11 +5110,13 @@ def _armed_publish(root: Path, local: str, cfg: dict, state: dict, endpoint: str
                "ref": target, "old": sha, "new": staged, "attempt": f"{stamp}-{uuid.uuid4().hex}",
                "branch": branch, "tip": tip, "review": passenger["review"],
                "report_digest": passenger["report_digest"], "evidence": evidence}
+    same_origin("before the push")
     with tempfile.TemporaryDirectory(prefix="train-armed-hooks-") as hooks:
         hook = Path(hooks) / "pre-push"
         hook.write_bytes(guard)
         hook.chmod(0o700)
-        r = _git(wt, "-c", f"core.hooksPath={hooks}", "push", "--porcelain", "--no-follow-tags",
+        # The armed Git options disable HTTP redirects and replacement objects for the push too.
+        r = _git(wt, *_ARMED_GIT, "-c", f"core.hooksPath={hooks}", "push", "--porcelain", "--no-follow-tags",
                  "--recurse-submodules=no", f"--force-with-lease={target}:{sha}", endpoint, f"{staged}:{target}",
                  env={MERGE_ROUTE_ENV: MERGE_ROUTE, ARMED_CONTEXT_ENV: json.dumps(context)})
     for line in (r.stdout + "\n" + r.stderr).strip().splitlines()[-40:]:
