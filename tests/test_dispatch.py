@@ -5895,6 +5895,28 @@ def test_owner_proceed_fresh_branch_on_main_with_an_archived_question_is_default
     assert "unknown" not in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("edit", ["Rework", "malformed"])
+def test_owner_veto_prefilter_misses_no_q_line(q_case, capsys, edit):
+    """Review R1 F5/A4: every line `q_lines` reads reaches it — a rework line in another
+    spelling still returns the work, a malformed Q line is unknown (never "no veto")."""
+    q = q_case
+    _qid, asked, _vetoed = _q_ask_and_veto(q)
+    plan = q.root / Q_PLAN
+    text = plan.read_text()
+    if edit == "Rework":
+        text = text.replace(" rework: owner veto", " Rework: owner veto")
+    else:
+        text = text.replace(" rework: owner veto — redo the", " rework: owner-veto — redo the")
+    plan.write_text(text)
+    _qgit(q.root, "commit", "-qam", "edited")
+    q.rec["start_head"] = asked
+    assert q.d._chain(q.root) == 0
+    if edit == "Rework":
+        assert [e[:2] for e in q.events] == [("stop",), ("queue", "plan"), ("drain",)]
+    else:
+        assert q.events == [("drain",)] and "unknown: a malformed Q line" in capsys.readouterr().err
+
+
 def test_own_plan_texts_unknown_for_a_missing_commit(q_case):
     """An unreadable `start_head` (gone from history) is unknown, never "no plans"."""
     q = q_case

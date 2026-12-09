@@ -1798,3 +1798,19 @@ def test_owner_veto_blocks_finish(render, tmp_path):
                     encoding="utf-8")
     _git(out, "commit", "-qam", "rework done")
     assert "owner veto q=" not in _run(out).stdout
+
+
+@pytest.mark.parametrize("line, says", [
+    ("- DECISION NEEDED 2026-12-09 Rework: owner veto — redo the execute phase without option A; "
+     "the owner's words are in the line above — q=0123456789", "owner veto q=0123456789 is open"),
+    ("- DECISION 2026-12-09 something else — q=0123456789", "reads as none of the owner question lines"),
+])
+def test_owner_veto_blocks_finish_in_any_spelling(render, tmp_path, line, says):
+    """Review R1 F5/A4: every Q line reaches the parser — a rework line in another spelling
+    and a malformed Q line refuse the finish."""
+    out, _bare = _repo_with_origin(render, tmp_path)
+    plan = out / PLANS / "2026-09-07-tiny.md"
+    plan.write_text(plan.read_text() + "\n## Decisions\n\n" + line + "\n", encoding="utf-8")
+    _git(out, "commit", "-qam", "a q line")
+    r = _run(out)
+    assert r.returncode == 1 and says in r.stdout, r.stdout + r.stderr

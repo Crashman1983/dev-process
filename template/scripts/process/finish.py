@@ -271,23 +271,33 @@ def _journal_passes(root: Path) -> list[dict]:
 def _owner_veto_blockers(root: Path, branch: str) -> list[str]:
     """Q: an open owner-veto rework line in the branch's own plans (archive and Spec Kit
     included, `owner_questions.own_plan_texts`) refuses the finish — the owner sent the work
-    back. Unreadable own plans refuse too, once a rework line is there at all."""
+    back. A malformed Q line refuses, and unreadable own plans refuse too, once any plan
+    carries a question id at all."""
     import owner_questions as _oq  # noqa: PLC0415  (Q's lines and the one own-plan helper)
 
     head = _git("rev-parse", "--verify", "--quiet", "HEAD")
     if not head:
         return []
-    found = subprocess.run(["git", "-C", str(root), "grep", "-q", "-E", "-e", "rework: owner veto .* — q=[0-9a-f]{10}",
+    # the exhaustive prefilter (`owner_questions.Q_MARK`): no plan carries a Q line at all
+    found = subprocess.run(["git", "-C", str(root), "grep", "-q", "-F", "-e", _oq.Q_MARK,
                             head, "--", *_oq.PLAN_HOMES], capture_output=True, env=git_environment())
     if found.returncode == 1:
         return []
     texts = _oq.own_plan_texts(root, head, branch) if found.returncode == 0 else None
     if texts is None:
-        return ["owner veto: git cannot tell this branch's own plans, and a plan carries a rework line — "
+        return ["owner veto: git cannot tell this branch's own plans, and a plan carries a question id — "
                 "the steward looks before anything merges"]
-    return [f"{rel}: owner veto q={ln.id} is open — redo the {ln.phase} phase without option {ln.option} "
-            f"(the owner's words are in the line above it), then mark the rework line `(answered <date>)`"
-            for rel, text in texts for ln in _oq.q_lines(text) if ln.role == "rework" and ln.open]
+    out = []
+    for rel, text in texts:
+        for ln in _oq.q_lines(text):
+            if ln.role == "rework" and ln.open:
+                out.append(f"{rel}: owner veto q={ln.id} is open — redo the {ln.phase} phase without option "
+                           f"{ln.option} (the owner's words are in the line above it), then mark the rework "
+                           "line `(answered <date>)`")
+            elif ln.role == "malformed":
+                out.append(f"{rel}:{ln.line}: a line ends in a question id but reads as none of the owner "
+                           "question lines (docs/process/tower.md) — fix it before anything merges")
+    return out
 
 
 def check(root: Path, *, snapshot: umbrella.Snapshot | None = None,

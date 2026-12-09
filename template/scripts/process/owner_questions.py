@@ -1027,8 +1027,18 @@ def _worktree_head(rec: dict, d) -> tuple[Path, str] | bool | str:
     return Path(wt), head
 
 
-def _grep(d, wt: Path, head: str, pattern: str) -> bool | str:
-    r = d._git(wt, "grep", "-q", "-E", "-e", pattern, head, "--", *PLAN_HOMES)
+# Exhaustive prefilters (review R1, deviation 3): a fixed string that every line the parser
+# reads must contain, searched in every file under the plan homes at the same tree — a
+# superset of `own_plan_texts`' files, read as raw bytes. A miss proves the parser would find
+# nothing; a hit always goes on to the parser. Every Q line ends in ` — q=<id>` (`_TAIL`), so
+# it contains Q_MARK; every `DECISION_NEEDED` match contains NEED_MARK. Without a Q line, a
+# project that never asks keeps today's rows even where git cannot tell its own plans.
+Q_MARK = " q="
+NEED_MARK = "DECISION NEEDED"
+
+
+def _grep(d, wt: Path, head: str, fixed: str) -> bool | str:
+    r = d._git(wt, "grep", "-q", "-F", "-e", fixed, head, "--", *PLAN_HOMES)
     if r.returncode in (0, 1):
         return r.returncode == 0
     return f"git grep failed in {wt} ({(r.stderr or '').strip()[:200] or r.returncode})"
@@ -1046,7 +1056,7 @@ def veto_state(root: Path, rec: dict, rep: dict | None, d) -> VetoState | bool |
     if not isinstance(got, tuple):
         return got
     wt, head = got
-    hit = _grep(d, wt, head, r"rework: owner veto .* — q=[0-9a-f]{10}")
+    hit = _grep(d, wt, head, Q_MARK)
     if hit is not True:
         return hit
     branch = rec["branch"]
@@ -1158,7 +1168,7 @@ def proceed_state(root: Path, rec: dict, rep: dict | None, d) -> ProceedState | 
     subject = _CONTROLLER_SUBJECT.match(d._out(wt, "log", "-1", "--format=%s", head) or "")
     resumed = subject is not None and head != rec.get("start_head")
     if not resumed:
-        hit = _grep(d, wt, head, "DECISION NEEDED")
+        hit = _grep(d, wt, head, NEED_MARK)
         if hit is not True:
             return hit
     texts = own_plan_texts(wt, head, branch, d)
