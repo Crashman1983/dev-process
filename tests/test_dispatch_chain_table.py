@@ -110,9 +110,25 @@ def test_rows_select_and_are_reachable(chain_case):
             expected = "remote.review"
         assert row.name == expected
         seen.add(row.name)
-    assert seen == {row.name for row in d.CHAIN_ROWS}
+    # Q's `when` rows never select without their fact (AC-11): the grid above is unchanged
+    assert seen == {row.name for row in d.CHAIN_ROWS if row.when is None}
     assert d.CHAIN_ROWS[-1].actor == "steward"
     d._chain_rows_check()
+    asked = []
+    for verdict, name in ((True, "owner-veto.return"), ("git failed", "unknown")):
+        row = d._chain_select("local", "plan", "planned", False, False, True,
+                              lambda r, v=verdict: asked.append(r.name) or v)
+        assert row.name == name
+    proceed = d._chain_select("local", "plan", "blocked", False, False, True,
+                              lambda r: r.name == "owner-proceed.blocked")
+    assert proceed.name == "owner-proceed.blocked" and proceed.reason == "owner-proceed"
+    # a fact is asked only after its row's other fields match: quick and remote records never ask
+    asked.clear()
+    assert d._chain_select("local", "execute", "blocked", True, False, True, lambda r: asked.append(r) or True).name \
+        == "default"
+    assert d._chain_select("remote", "plan", "blocked", False, False, True, lambda r: asked.append(r) or True).name \
+        == "remote"
+    assert asked == []
 
 
 def test_protected_cells_keep_their_rows(chain_case):

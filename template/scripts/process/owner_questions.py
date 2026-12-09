@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import hashlib
+import json
 import time
 import unicodedata
 import re
@@ -972,6 +973,398 @@ def answer(root: Path, qid: str, data: bytes, *, option: str | None = None, via:
            now: _dt.datetime | None = None) -> int:
     """The owner confirms a proceeded question or answers a waiting one with `option`."""
     return _record_owner(root, qid, data, action="answer", option=option, via=via, now=now)
+
+
+# --- T5: the controller's facts and effects (dispatch's rows call these with itself) -------------
+
+PHASES = ("brainstorm", "plan", "execute")
+_CONTROLLER_SUBJECT = re.compile(r"^decision: controller-proceeded q=([0-9a-f]{10})$")
+
+
+class Veto(NamedTuple):
+    id: str
+    plan: str
+    phase: str
+    option: str
+    question: str
+    words: str
+    date: str
+
+
+class VetoState(NamedTuple):
+    target: str
+    vetoes: tuple[Veto, ...]
+    rework: bool    # this session is the rework session of the target phase
+    ended: bool
+
+
+class ProceedState(NamedTuple):
+    kind: str       # convert | resume
+    id: str
+    plan: str = ""
+    line: str = ""
+    block: Block | None = None
+    date: str = ""
+
+
+def _worktree_head(rec: dict, d) -> tuple[Path, str] | bool | str:
+    """(worktree, HEAD) of a record, False without a worktree directory (no git call), an
+    unborn or empty HEAD; a string (unknown) when git fails."""
+    wt = rec.get("worktree")
+    if not isinstance(wt, str) or not wt or not Path(wt).is_dir():
+        return False
+    r = d._git(Path(wt), "rev-parse", "--verify", "--quiet", "HEAD")
+    head = (r.stdout or "").strip()
+    if not head and r.returncode in (0, 1):
+        return False
+    if r.returncode != 0 or not _review.GIT_SHA.fullmatch(head):
+        return f"git cannot read HEAD of {wt} ({(r.stderr or '').strip()[:200] or r.returncode})"
+    return Path(wt), head
+
+
+def _grep(d, wt: Path, head: str, pattern: str) -> bool | str:
+    r = d._git(wt, "grep", "-q", "-E", "-e", pattern, head, "--", *PLAN_HOMES)
+    if r.returncode in (0, 1):
+        return r.returncode == 0
+    return f"git grep failed in {wt} ({(r.stderr or '').strip()[:200] or r.returncode})"
+
+
+def ended(root: Path, rec: dict, rep: dict | None, d) -> bool:
+    """The session is over: its phase ended, its process is gone, or it parked `blocked`."""
+    return (d.phase_over(root, rec, rep, local=True) is True or rec.get("state") in ("gone", "dead")
+            or (rep or {}).get("state") == "blocked")
+
+
+def veto_state(root: Path, rec: dict, rep: dict | None, d) -> VetoState | bool | str:
+    """The open owner vetoes of a record's own plans at its worktree's HEAD (False: none)."""
+    got = _worktree_head(rec, d)
+    if not isinstance(got, tuple):
+        return got
+    wt, head = got
+    hit = _grep(d, wt, head, r"rework: owner veto .* — q=[0-9a-f]{10}")
+    if hit is not True:
+        return hit
+    branch = rec["branch"]
+    texts = own_plan_texts(wt, head, branch, d)
+    if texts is None:
+        return f"the own plans of {branch} at {head[:12]} cannot be read"
+    vetoes: list[Veto] = []
+    for rel, text in texts:
+        lines = q_lines(text)
+        if any(ln.role == "malformed" for ln in lines):
+            return f"a malformed Q line in {rel}"
+        for rw in (ln for ln in lines if ln.role == "rework" and ln.open):
+            roles = find(lines, rw.id)
+            if isinstance(roles, str):
+                return f"q={rw.id} is {roles} in {rel}"
+            owner, proceeded = roles.get("owner"), roles.get("proceeded")
+            if owner is None or owner.action != "veto" or proceeded is None:
+                return f"q={rw.id}: a rework line without its owner veto and proceeded line in {rel}"
+            if rw.phase not in PHASES:
+                return f"q={rw.id}: the deciding phase `{rw.phase}` is not brainstorm, plan or execute"
+            vetoes.append(Veto(rw.id, rel, rw.phase, rw.option, proceeded.question, owner.words, rw.date))
+    if not vetoes:
+        return False
+    if d._chain_issue(rec) is None:
+        return "an open owner veto on a record without an issue"
+    live = []
+    for v in vetoes:
+        state = merged(root, v.id)
+        if isinstance(state, str):
+            return f"q={v.id}: the integration ref is {state}"
+        if state is None:
+            live.append(v)  # merged: the steward reruns `veto` (the tower's owner-veto-raced)
+    if not live:
+        return False
+    target = min((v.phase for v in live), key=PHASES.index)
+    mine = tuple(v for v in live if v.phase == target)
+    rework = False
+    start = rec.get("start_head")
+    if start is not None:
+        if not isinstance(start, str) or not _review.GIT_SHA.fullmatch(start):
+            return f"the record's start_head {start!r} is malformed"
+        if rec.get("phase") == target:
+            then = own_plan_texts(wt, start, branch, d)
+            if then is None:
+                return f"the own plans of {branch} at its start {start[:12]} cannot be read"
+            opened = {ln.id for _rel, t in then for ln in q_lines(t) if ln.role == "rework" and ln.open}
+            rework = all(v.id in opened for v in mine)
+    return VetoState(target, mine, rework, ended(root, rec, rep, d))
+
+
+def veto_fact(root: Path, rec: dict, rep: dict | None, d) -> bool | str:
+    state = veto_state(root, rec, rep, d)
+    if isinstance(state, VetoState):
+        return not state.rework or state.ended
+    return state
+
+
+def return_brief(vetoes: tuple[Veto, ...]) -> str:
+    briefs = [veto_brief(v.id, v.question, v.words, v.phase, v.option, v.plan, v.date) for v in vetoes]
+    brief = " ".join(briefs)
+    if len(brief) > MAX_TEXT:
+        brief = " ".join(f"Owner veto q={v.id}: the owner's words are in {v.plan}, line q={v.id}." for v in vetoes)
+        brief += f" Redo the {vetoes[0].phase} phase without the vetoed options; mark each rework line answered."
+    return brief[:MAX_TEXT]
+
+
+def _requeue(ctx, d, phase: str, brief: str) -> None:
+    rec, branch = ctx.record, ctx.record["branch"]
+    with d._strict_record_reads():
+        rc = d.stop(ctx.root, branch, force=False, keep_report=True)
+    if rc != 0:
+        print(f"dispatch: {branch} — the session could not be stopped (exit {rc}); nothing queued, "
+              "retried next tick", file=sys.stderr)
+        return
+    tier = rec.get("tier")
+    if tier is None and ctx.worktree is not None:
+        tier = highest_tier(own_plan_texts(ctx.worktree, "HEAD", branch, d) or [])
+    try:
+        d.queue_add(ctx.root, issue=ctx.issue, phase=phase, tier=tier, branch=branch, plan_review=False,
+                    brief=brief, cls=rec.get("cls"), harness=d.carried_harness(rec, phase))
+    except (OSError, SystemExit) as exc:
+        print(f"dispatch: {branch} stopped, but {phase} could not be queued ({exc}) — queue it by hand: "
+              f"dispatch.py queue add --issue {ctx.issue} --phase {phase} --branch {branch} --brief "
+              f"{json.dumps(brief, ensure_ascii=False)}", file=sys.stderr)
+        return
+    print(f"dispatch: {branch} — {phase} queued again ({brief[:120]})")
+
+
+def veto_return(ctx, d) -> None:
+    """`owner-veto.return`: stop the ended session, queue the deciding phase with the owner's words."""
+    state = veto_state(ctx.root, ctx.record, ctx.report, d)
+    if not isinstance(state, VetoState) or state.rework or not state.ended:
+        print(f"dispatch: {ctx.record['branch']} — the owner veto changed under the tick; retried next tick",
+              file=sys.stderr)
+        return
+    _requeue(ctx, d, state.target, return_brief(state.vetoes))
+
+
+def proceed_state(root: Path, rec: dict, rep: dict | None, d) -> ProceedState | bool | str:
+    """A parked worker whose only open question is one reversible owner question in the
+    owner's form (or a conversion already committed and not yet resumed)."""
+    got = _worktree_head(rec, d)
+    if not isinstance(got, tuple):
+        return got
+    wt, head = got
+    if rec.get("phase") not in PHASES:
+        return False
+    branch = rec["branch"]
+    subject = _CONTROLLER_SUBJECT.match(d._out(wt, "log", "-1", "--format=%s", head) or "")
+    resumed = subject is not None and head != rec.get("start_head")
+    if not resumed:
+        hit = _grep(d, wt, head, "DECISION NEEDED")
+        if hit is not True:
+            return hit
+    texts = own_plan_texts(wt, head, branch, d)
+    if texts is None:
+        return f"the own plans of {branch} at {head[:12]} cannot be read"
+    opened = [(rel, text, m) for rel, text in texts for m in _review.open_questions(text)]
+    if not opened:
+        return ProceedState("resume", subject.group(1)) if resumed else False
+    if len(opened) != 1:
+        return False
+    rel, text, m = opened[0]
+    if (m.group(2) or "").strip().casefold() != "owner":
+        return False
+    rest = m.group(3)
+    tail = _TAIL.search(rest)
+    question = rest[:tail.start()] if tail else rest
+    lines = text.splitlines()
+    at = next((i for i, ln in enumerate(lines) if ln == m.group(0)), None)
+    items = _items_after(text, at + 1) if at is not None else []
+    block = parse_block("\n".join([f"- DECISION NEEDED {m.group(1)} owner: {question}", *items]))
+    if isinstance(block, str):
+        return False
+    fork = d._integration_base(wt, head)
+    try:
+        policy = d.load_policy(wt)
+    except SystemExit as exc:
+        return f"the policy cannot be read ({exc})"
+    if classify(block, changed_paths(wt, fork) if fork else None, policy)[0] != "reversible":
+        return False
+    if d._chain_issue(rec) is None:
+        return "a reversible owner question on a record without an issue"
+    qid = tail.group(1) if tail else question_id(branch, rel, m.group(1), question)
+    return ProceedState("convert", qid, rel, m.group(0), block, m.group(1))
+
+
+def proceed_fact(root: Path, rec: dict, rep: dict | None, d) -> bool | str:
+    state = proceed_state(root, rec, rep, d)
+    return True if isinstance(state, ProceedState) else state
+
+
+def proceed_brief(qid: str, option: str, phase: str) -> str:
+    return f"Owner question q={qid} proceeded on recommendation {option}; continue the {phase} phase with it."
+
+
+def proceed_resume(ctx, d, *, now: _dt.datetime | None = None) -> None:
+    """`owner-proceed.blocked`: convert the question, stop the parked session, queue the same phase."""
+    rec, branch = ctx.record, ctx.record["branch"]
+    state = proceed_state(ctx.root, rec, ctx.report, d)
+    if not isinstance(state, ProceedState):
+        print(f"dispatch: {branch} — the owner question changed under the tick; retried next tick", file=sys.stderr)
+        return
+    phase = rec["phase"]
+    if state.kind == "convert":
+        option = convert(ctx.worktree, state, phase, d, now=now)
+        if option is None:
+            print(f"dispatch: {branch} — owner-proceed [steward]: the conversion of q={state.id} could not be "
+                  "committed; the plan is restored", file=sys.stderr)
+            return
+    else:
+        option = _proceeded_option(ctx.worktree, state.id, branch, d)
+    _requeue(ctx, d, phase, proceed_brief(state.id, option, phase))
+
+
+def _proceeded_option(wt: Path, qid: str, branch: str, d) -> str:
+    for _rel, text in own_plan_texts(wt, "HEAD", branch, d) or []:
+        found = find(q_lines(text), qid)
+        if isinstance(found, dict) and "proceeded" in found:
+            return found["proceeded"].option
+    return "?"
+
+
+def convert(wt: Path, state: ProceedState, phase: str, d, *, now: _dt.datetime | None = None) -> str | None:
+    """Write the proceeded line, mark the question resolved, commit only the plan."""
+    now = _utc(now)
+    path = wt / state.plan
+    before = path.read_bytes()
+    text = before.decode("utf-8", "strict")
+    lines = text.splitlines(keepends=True)
+    rows = {n for n, _ln in fenced_lines(text)[0]}
+    idx = [i for i, ln in enumerate(lines) if i + 1 in rows and ln.rstrip("\r\n") == state.line]
+    if len(idx) != 1:
+        return None
+    marked = re.sub(r"(DECISION NEEDED\s+\d{4}-\d{2}-\d{2}\s+owner)(\s*:)",
+                    r"\1 (resolved → proceeded-on-recommendation)\2", lines[idx[0]], count=1)
+    lines[idx[0]] = marked
+    block = state.block
+    until = (now + _dt.timedelta(hours=veto_hours(d.load_policy(wt)))).strftime(STAMP)
+    date = now.strftime("%Y-%m-%d")
+    head = (f"- DECISION {date} proceeded-on-recommendation (veto until {until}, phase {phase}): option "
+            f"{block.recommendation} ({block.option(block.recommendation).label}) — {block.question} — q={state.id}")
+    try:
+        after = append_lines("".join(lines), [head, *block.items])
+    except ValueError:
+        return None
+    if not _commit_plan(wt, state.plan, before, after, f"decision: controller-proceeded q={state.id}"):
+        return None
+    return block.recommendation
+
+
+# --- T6: the tower's `vetoable` section -------------------------------------------------------------
+
+def _row_state(roles: dict | str, now: _dt.datetime, *, owner: QLine | None = None) -> str:
+    if isinstance(roles, str):
+        return "unknown"
+    owner = owner if owner is not None else roles.get("owner")
+    if owner is not None:
+        return "vetoed" if owner.action == "veto" else "confirmed"
+    try:
+        until = _dt.datetime.strptime(roles["proceeded"].until, STAMP).replace(tzinfo=_dt.timezone.utc)
+    except ValueError:
+        return "unknown"
+    return "open" if now < until else "closed"
+
+
+def _row(qid: str, rel: str, branch: str, text: str, roles: dict | str, merged_: bool | None, state: str) -> dict:
+    proceeded = roles.get("proceeded") if isinstance(roles, dict) else None
+    items = block_after(fenced_lines(text)[0], proceeded.line) if proceeded else BlockItems("", (), "")
+    commands = [f'veto {qid} --text "<the owner\'s words>"']
+    if not merged_:
+        commands.append(f'answer {qid} --text "<the owner\'s words>"')
+    return {"id": qid, "plan": rel, "branch": branch, "question": proceeded.question if proceeded else "",
+            "frame": items.frame, "options": [o._asdict() for o in items.options],
+            "recommendation": items.recommendation, "chosen": proceeded.option if proceeded else "",
+            "until": proceeded.until if proceeded else "", "merged": merged_, "state": state,
+            "commands": commands, "flags": []}
+
+
+def _proceeded_ids(texts: list[tuple[str, str]]) -> list[tuple[str, str, str]]:
+    return [(ln.id, rel, text) for rel, text in texts for ln in q_lines(text) if ln.role == "proceeded"]
+
+
+def vetoable(root: Path, now: _dt.datetime | None = None) -> list[dict]:
+    """Every decision taken on the recommendation that this clone can see: the worktrees'
+    plans, the integration ref's active, archived and Spec Kit plans, and every local
+    `owner-veto/<id>` branch. A merged id closes only by an owner line on the integration
+    ref or its follow-up branch; an unreadable source makes a row `unknown`, never `closed`."""
+    now = _utc(now)
+    d = _dispatch()
+    ref = integration_ref(root)
+    on_ref = _review.record_texts(root, PLAN_KINDS, ref=ref) if ref else []
+    ref_unknown = on_ref is None  # merged or not cannot be told: every local row is unknown
+    rows: dict[str, dict] = {}
+    for qid, rel, text in _proceeded_ids(on_ref or []):
+        roles = find(q_lines(text), qid)
+        owner = followup_owner_line(root, qid, {})
+        followed = isinstance(owner, QLine)
+        if owner == "unknown":
+            state = "unknown"
+        else:
+            state = _row_state(roles, now, owner=roles.get("owner") if isinstance(roles, dict) and roles.get("owner")
+                               else owner if followed else None)
+        row = rows.setdefault(qid, _row(qid, rel, ref or "", text, roles, True, state))
+        if followed:
+            row["flags"].append({"kind": "owner-veto-followup", "severity": "medium",
+                                 "what": f"owner veto q={qid} after the merge: branch owner-veto/{qid} (local)",
+                                 "because": "nothing reverts on its own — the steward turns the follow-up plan "
+                                            "into a work item (tower.md, \"A worker's decision partner\")"})
+    targets = set(_review.integration_targets(root))
+    try:
+        queued = {e.get("branch") for e in d.queue_load(root, read_only=True)}
+    except Exception:  # noqa: BLE001 — an unreadable queue holds nothing: every veto shows as held
+        queued = set()
+    for branch, wt in sorted(d._worktrees(root).items()):
+        if f"refs/heads/{branch}" in targets or branch.startswith("owner-veto/") or not Path(wt).is_dir():
+            continue
+        texts = _review.record_texts(Path(wt), PLAN_KINDS) or []
+        for qid, rel, text in _proceeded_ids(texts):
+            roles = find(q_lines(text), qid)
+            if qid in rows and rows[qid]["merged"]:
+                local_owner = isinstance(roles, dict) and roles.get("owner") is not None
+                row = rows[qid]
+                if local_owner and row["state"] in ("open", "closed"):
+                    row["flags"].append({"kind": "owner-veto-raced", "severity": "high", "branch": branch,
+                                         "what": f"q={qid}: the owner's line on {branch} did not merge with the work",
+                                         "because": f"rerun `owner_questions.py veto {qid}` with the owner's words — "
+                                                    "it opens the follow-up branch from the integration ref"})
+                continue
+            if qid in rows:
+                rows[qid]["state"] = "unknown"  # the same id on two branches
+                continue
+            row = rows[qid] = _row(qid, rel, branch, text, roles, None if ref_unknown else False,
+                                   "unknown" if ref_unknown else _row_state(roles, now))
+            if not isinstance(roles, dict):
+                continue
+            rework = roles.get("rework")
+            if row["state"] == "vetoed" and rework is not None and rework.open and branch not in queued:
+                rec = None
+                try:
+                    rec = _record(root, branch)
+                except ValueError:
+                    pass
+                if rec is None or rec.get("phase") != rework.phase or not rec.get("start_head"):
+                    row["flags"].append({"kind": "owner-veto-held", "severity": "high", "branch": branch,
+                                         "plan": rel,
+                                         "what": f"owner veto q={qid} on {branch}: the {rework.phase} phase is not "
+                                                 "queued and no session takes it",
+                                         "because": f"queue it with the owner's words: dispatch.py queue add --phase "
+                                                    f"{rework.phase} --branch {branch} --brief …"})
+            if row["state"] == "open":
+                fork = d._integration_base(Path(wt), "HEAD")
+                paths = changed_paths(Path(wt), fork) if fork else None
+                hit = [p for p in paths or () if protected(p)]
+                if hit:
+                    row["flags"].append({"kind": "proceeded-touches-protected", "severity": "low", "branch": branch,
+                                         "plan": rel, "paths": hit[:20],
+                                         "what": f"q={qid} proceeded on {branch}, and the branch changes protected "
+                                                 "paths",
+                                         "because": "the armed train holds such a branch for the manual train; the "
+                                                    "owner sees it before the window closes"})
+    order = {"open": 0, "unknown": 1, "vetoed": 2, "closed": 3, "confirmed": 4}
+    return sorted(rows.values(), key=lambda r: (order.get(r["state"], 9), r["until"], r["id"]))
 
 
 # --- CLI --------------------------------------------------------------------------------------

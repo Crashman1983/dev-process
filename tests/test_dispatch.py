@@ -5626,3 +5626,242 @@ def test_origin_evidence_alone_does_not_change_controller_reports_or_rows(
     controller = json.loads(result.stdout)["controller"]
     assert bool(controller["errors"]) == (event == "damaged")
     assert "ls-remote" not in trace.read_text() and "fetch" not in trace.read_text()
+
+
+# --- Q: an owner veto returns the work; a reversible owner question proceeds (T5) ----------------
+
+Q_PLAN = ".process-work/plans/2026-12-09-feature.md"
+Q_PLAN_TEXT = "# Feature\n\ntier: 1\nissue: #7\n\n## Decisions\n\n- DECISION 2026-12-09 dev-process: start.\n"
+Q_BLOCK = """- DECISION NEEDED 2026-12-09 owner: Which list order does the overview use?
+  - frame: the overview lists items; the worker stopped at the sort order
+  - option A: newest first effect: you see fresh items at once
+  - option B: by name effect: you find a known item faster
+  - recommendation: A fresh items matter most in daily use
+  - reversible: yes — the order is one line of code
+"""
+
+
+def _qgit(root, *args):
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+
+
+@pytest.fixture
+def q_case(render_git, tmp_path, monkeypatch):
+    import datetime as dt
+    import importlib.util
+    out = render_git(tmp_path / "r", {"project_name": "q", "modules": {}})
+    d = _load_dispatch(out)
+    spec = importlib.util.spec_from_file_location("oq_dispatch_test", out / "scripts/process/owner_questions.py")
+    oq = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(oq)
+    _qgit(out, "checkout", "-q", "-b", "7-feature")
+    (out / ".process-work/plans").mkdir(parents=True, exist_ok=True)
+    (out / Q_PLAN).write_text(Q_PLAN_TEXT)
+    _qgit(out, "add", "-A")
+    _qgit(out, "commit", "-qm", "plan")
+    now = int(time.time())
+    rec = {"branch": "7-feature", "phase": "plan", "issue": 7, "started": now, "tier": 1,
+           "worktree": str(out), "state": "live"}
+    rep = {"worker": "7-feature", "state": "planned", "epoch": now}
+    records, reports, events = [rec], [rep], []
+    monkeypatch.setattr(d, "records", lambda *_a, **_kw: records)
+    monkeypatch.setattr(d._report, "read_reports", lambda *_a, **_kw: reports)
+    monkeypatch.setattr(d, "_load_record", lambda *_a: (out, dict(rec)))
+    monkeypatch.setattr(d, "stop", lambda *_a, **_kw: events.append(("stop",)) or 0)
+    monkeypatch.setattr(d, "queue_add", lambda *_a, **kw: events.append(("queue", kw["phase"], kw.get("brief"))))
+    monkeypatch.setattr(d, "drain", lambda *_a: events.append(("drain",)) or 0)
+    when = dt.datetime(2026, 12, 9, 12, 0, tzinfo=dt.timezone.utc)
+    ns = SimpleNamespace(d=d, oq=oq, root=out, rec=rec, rep=rep, records=records, reports=reports,
+                         events=events, now=when)
+    # the dispatch record `ask` reads its phase from (the chain reads the patched one)
+    oq._dispatch()._write_record(out, "7-feature", {"branch": "7-feature", "phase": "plan", "issue": 7})
+    return ns
+
+
+def _q_ask_and_veto(q, words="by name, please"):
+    assert q.oq.ask(q.root, Q_PLAN, Q_BLOCK.encode(), now=q.now) == 0
+    asked = _qgit(q.root, "rev-parse", "HEAD")
+    qid = _qgit(q.root, "log", "-1", "--format=%s").rsplit("=", 1)[1]
+    assert q.oq.veto(q.root, qid, words.encode(), now=q.now) == 0
+    return qid, asked, _qgit(q.root, "rev-parse", "HEAD")
+
+
+def test_owner_veto_returns_an_ended_session_once(q_case, capsys):
+    q = q_case
+    qid, asked, _vetoed = _q_ask_and_veto(q)
+    q.rec["start_head"] = asked  # started before the veto
+    q.d.stop = lambda *_a, **_kw: q.events.append(("stop",)) or q.records.clear() or 0
+    assert q.d._chain(q.root) == 0
+    [stop, (kind, phase, brief), drain] = q.events
+    assert stop == ("stop",) and kind == "queue" and phase == "plan" and drain == ("drain",)
+    assert f"Owner veto q={qid}" in brief and '"by name, please"' in brief and "without option A" in brief
+    q.events.clear()
+    assert q.d._chain(q.root) == 0 and q.events == [("drain",)]  # queued once
+
+
+@pytest.mark.parametrize("phase, state", [("review", "review-pass"), ("execute", "done")])
+def test_owner_veto_returns_a_later_phase_started_on_the_veto(q_case, phase, state):
+    q = q_case
+    _qid, _asked, vetoed = _q_ask_and_veto(q)
+    q.rec.update(phase=phase, start_head=vetoed)
+    q.rep["state"] = state
+    assert q.d._chain(q.root) == 0
+    assert [e[:2] for e in q.events] == [("stop",), ("queue", "plan"), ("drain",)]
+
+
+def test_owner_veto_rework_session_is_not_returned(q_case, capsys):
+    q = q_case
+    qid, _asked, vetoed = _q_ask_and_veto(q)
+    # the rework session starts on the veto commit; a rebase later does not change what it is
+    _qgit(q.root, "checkout", "-q", "main")
+    (q.root / "other.txt").write_text("x\n")
+    _qgit(q.root, "add", "-A")
+    _qgit(q.root, "commit", "-qm", "main moves")
+    _qgit(q.root, "checkout", "-q", "7-feature")
+    _qgit(q.root, "rebase", "-q", "main")
+    q.rec.update(start_head=vetoed)
+    q.reports.clear()  # live, no report yet
+    assert q.d._chain(q.root) == 0 and q.events == [("drain",)]
+    q.reports.append(q.rep)  # ended (planned) with the rework line still open: held, no loop
+    q.events.clear()
+    assert q.d._chain(q.root) == 0 and q.events == [("drain",)]
+    assert f"rework ended without marking q={qid} answered" in capsys.readouterr().err
+    plan = q.root / Q_PLAN
+    plan.write_text(plan.read_text().replace(" rework: owner veto", " rework (answered 2026-12-09): owner veto"))
+    _qgit(q.root, "commit", "-qam", "rework done")
+    q.events.clear()
+    assert q.d._chain(q.root) == 0
+    assert [e[:2] for e in q.events] == [("stop",), ("queue", "execute"), ("drain",)]  # plan.planned again
+
+
+def test_owner_veto_live_session_or_refused_stop_holds(q_case, capsys):
+    q = q_case
+    _qid, asked, _vetoed = _q_ask_and_veto(q)
+    q.rec["start_head"] = asked
+    q.reports.clear()
+    assert q.d._chain(q.root) == 0 and q.events == [("drain",)]
+    assert "the session still runs" in capsys.readouterr().err
+    q.reports.append(q.rep)
+    q.d.stop = lambda *_a, **_kw: q.events.append(("stop",)) or 1
+    assert q.d._chain(q.root) == 0 and q.events[-2:] == [("stop",), ("drain",)]
+
+
+def test_owner_veto_without_a_record_queues_once(q_case, monkeypatch):
+    q = q_case
+    d = q.oq._dispatch()
+    assert q.oq.ask(q.root, Q_PLAN, Q_BLOCK.encode(), now=q.now) == 0  # asked in the plan phase
+    qid = _qgit(q.root, "log", "-1", "--format=%s").rsplit("=", 1)[1]
+    (d._records_dir(q.root) / d._record_filename("7-feature")).unlink()  # the session is gone
+    d._remember_issue(q.root, 7, "7-feature")
+    queued = []
+    monkeypatch.setattr(d, "queue_add", lambda *_a, **kw: queued.append((kw["phase"], kw["issue"], kw["brief"])))
+    assert q.oq.veto(q.root, qid, b"no", now=q.now) == 0
+    assert len(queued) == 1 and queued[0][:2] == ("plan", 7) and f"q={qid}" in queued[0][2]
+    monkeypatch.setattr(d, "queue_load", lambda *_a, **_kw: [{"branch": "7-feature", "phase": "plan"}])
+    assert q.oq.veto(q.root, qid, b"no", now=q.now) == 0  # recorded already: nothing queued twice
+    assert len(queued) == 1
+
+
+def test_owner_veto_spec_kit_returns(q_case):
+    q = q_case
+    spec_plan = "specs/7-feature/plan.md"
+    (q.root / "specs/7-feature").mkdir(parents=True)
+    (q.root / spec_plan).write_text(Q_PLAN_TEXT)
+    _qgit(q.root, "add", "-A")
+    _qgit(q.root, "commit", "-qm", "spec")
+    assert q.oq.ask(q.root, spec_plan, Q_BLOCK.encode(), now=q.now) == 0
+    asked = _qgit(q.root, "rev-parse", "HEAD")
+    qid = _qgit(q.root, "log", "-1", "--format=%s").rsplit("=", 1)[1]
+    assert q.oq.veto(q.root, qid, b"no", now=q.now) == 0
+    q.rec["start_head"] = asked
+    assert q.d._chain(q.root) == 0
+    assert [e[:2] for e in q.events] == [("stop",), ("queue", "plan"), ("drain",)]
+
+
+def test_owner_veto_git_error_is_unknown_in_chain_and_view(q_case, monkeypatch, capsys):
+    q = q_case
+    _q_ask_and_veto(q)
+    real = q.d._git
+    monkeypatch.setattr(q.d, "_git", lambda r, *a: subprocess.CompletedProcess(a, 128, "", "fatal: broken")
+                        if a[:3] == ("rev-parse", "--verify", "--quiet") else real(r, *a))
+    assert q.d._chain(q.root) == 0 and q.events == [("drain",)]
+    assert "unknown: git cannot read HEAD" in capsys.readouterr().err
+    q.oq._dispatch()._write_record(q.root, "7-feature", q.rec)
+    [item] = [i for i in q.d.controller_view(q.root)["items"] if i.get("branch") == "7-feature"]
+    assert item["row"] == "unknown" and item["reason"] == "unknown" and "git cannot read HEAD" in item["why"]
+
+
+def test_owner_veto_view_names_the_row_and_its_reason(q_case):
+    q = q_case
+    _qid, asked, _vetoed = _q_ask_and_veto(q)
+    q.rec["start_head"] = asked
+    q.oq._dispatch()._write_record(q.root, "7-feature", q.rec)
+    [item] = [i for i in q.d.controller_view(q.root)["items"] if i.get("branch") == "7-feature"]
+    assert item["row"] == "owner-veto.return" and item["reason"] == "owner-veto"
+    assert q.events == []  # the view has no effects
+
+
+def _q_blocked(q, block=Q_BLOCK, plan=Q_PLAN):
+    path = q.root / plan
+    path.write_text(path.read_text() + block)
+    _qgit(q.root, "add", "-A")
+    _qgit(q.root, "commit", "-qm", "worker: a question for the owner")
+    q.rec.update(phase="execute", start_head=_qgit(q.root, "rev-parse", "HEAD~1"))
+    q.rep["state"] = "blocked"
+
+
+def test_owner_proceed_fallback(q_case):
+    q = q_case
+    _q_blocked(q)
+    q.d.stop = lambda *_a, **_kw: q.events.append(("stop",)) or 1  # refused: converted, not queued
+    assert q.d._chain(q.root) == 0
+    assert q.events == [("stop",), ("drain",)]
+    assert _qgit(q.root, "log", "-1", "--format=%s").startswith("decision: controller-proceeded q=")
+    text = (q.root / Q_PLAN).read_text()
+    assert "owner (resolved → proceeded-on-recommendation): Which list order" in text
+    assert "proceeded-on-recommendation (veto until " in text and ", phase execute): option A (newest first)" in text
+    assert not q.oq._review.open_questions(text)
+    converted = _qgit(q.root, "rev-parse", "HEAD")
+    q.events.clear()
+    q.d.stop = lambda *_a, **_kw: q.events.append(("stop",)) or 0  # retried without converting again
+    assert q.d._chain(q.root) == 0
+    [stop, (kind, phase, brief), drain] = q.events
+    assert kind == "queue" and phase == "execute" and "proceeded on recommendation A" in brief
+    assert _qgit(q.root, "rev-parse", "HEAD") == converted
+    q.rec["start_head"] = converted  # the resumed session: nothing to do
+    q.events.clear()
+    assert q.d._chain(q.root) == 0 and q.events == [("drain",)]
+
+
+@pytest.mark.parametrize("case", ["two", "irreversible", "worker", "none", "old-ask"])
+def test_owner_proceed_fallback_leaves_other_blocks_to_the_steward(q_case, case):
+    q = q_case
+    block = {
+        "two": Q_BLOCK + Q_BLOCK.replace("Which list order", "Which colour"),
+        "irreversible": Q_BLOCK.replace("one line of code", "one line; then deploy"),
+        "worker": Q_BLOCK.replace("2026-12-09 owner:", "2026-12-09 api:"),
+        "none": "- DECISION 2026-12-09 dev-process: nothing open.\n",
+        "old-ask": "",
+    }[case]
+    if case == "old-ask":
+        q.rec["phase"] = "execute"
+        assert q.oq.ask(q.root, Q_PLAN, Q_BLOCK.encode(), now=q.now) == 0
+        q.rec["start_head"] = _qgit(q.root, "rev-parse", "HEAD~1")
+        q.rep["state"] = "blocked"
+    else:
+        _q_blocked(q, block)
+    head = _qgit(q.root, "rev-parse", "HEAD")
+    assert q.d._chain(q.root) == 0 and q.events == [("drain",)]
+    assert _qgit(q.root, "rev-parse", "HEAD") == head
+
+
+def test_owner_proceed_fallback_spec_kit(q_case):
+    q = q_case
+    spec_plan = "specs/7-feature/plan.md"
+    (q.root / "specs/7-feature").mkdir(parents=True)
+    (q.root / spec_plan).write_text(Q_PLAN_TEXT)
+    _qgit(q.root, "add", "-A")
+    _qgit(q.root, "commit", "-qm", "spec")
+    _q_blocked(q, plan=spec_plan)
+    assert q.d._chain(q.root) == 0
+    assert [e[:2] for e in q.events] == [("stop",), ("queue", "execute"), ("drain",)]

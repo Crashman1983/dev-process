@@ -268,6 +268,28 @@ def _journal_passes(root: Path) -> list[dict]:
     return review_passes(root, texts)
 
 
+def _owner_veto_blockers(root: Path, branch: str) -> list[str]:
+    """Q: an open owner-veto rework line in the branch's own plans (archive and Spec Kit
+    included, `owner_questions.own_plan_texts`) refuses the finish — the owner sent the work
+    back. Unreadable own plans refuse too, once a rework line is there at all."""
+    import owner_questions as _oq  # noqa: PLC0415  (Q's lines and the one own-plan helper)
+
+    head = _git("rev-parse", "--verify", "--quiet", "HEAD")
+    if not head:
+        return []
+    found = subprocess.run(["git", "-C", str(root), "grep", "-q", "-E", "-e", "rework: owner veto .* — q=[0-9a-f]{10}",
+                            head, "--", *_oq.PLAN_HOMES], capture_output=True, env=git_environment())
+    if found.returncode == 1:
+        return []
+    texts = _oq.own_plan_texts(root, head, branch) if found.returncode == 0 else None
+    if texts is None:
+        return ["owner veto: git cannot tell this branch's own plans, and a plan carries a rework line — "
+                "the steward looks before anything merges"]
+    return [f"{rel}: owner veto q={ln.id} is open — redo the {ln.phase} phase without option {ln.option} "
+            f"(the owner's words are in the line above it), then mark the rework line `(answered <date>)`"
+            for rel, text in texts for ln in _oq.q_lines(text) if ln.role == "rework" and ln.open]
+
+
 def check(root: Path, *, snapshot: umbrella.Snapshot | None = None,
           keep_umbrella_route: bool = False) -> tuple[list[str], list[str]]:
     """(blockers, tail) — tail is the printable remaining ritual."""
@@ -289,6 +311,7 @@ def check(root: Path, *, snapshot: umbrella.Snapshot | None = None,
     if dirty:
         blockers.append(f"worktree not clean ({len(dirty.splitlines())} "
                         f"entr(y/ies)) — commit or stash before finishing")
+    blockers += _owner_veto_blockers(root, branch)
     try:
         snapshot = snapshot or umbrella.probe(root)
     except (GitReadError, umbrella.PolicyError) as exc:

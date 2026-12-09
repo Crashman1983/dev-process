@@ -1768,3 +1768,33 @@ def test_finish_without_a_narrow_entry_stays_red(render, tmp_path):
 def test_finish_exits_75_when_memory_kills_the_suite_twice(render, tmp_path):
     _out, _suite, r = _heal_repo(render, tmp_path, extra={"SUITE_EXIT": "137"})
     assert r.returncode == 75 and "killed (memory)" in r.stderr, r.stdout + r.stderr
+
+
+def test_owner_veto_blocks_finish(render, tmp_path):
+    """Q (T5, AC-9): an open owner-veto rework line in the branch's own plans — the archive
+    included — refuses finish and `--apply` before it acts; marked answered, finish goes on."""
+    out, _bare = _repo_with_origin(render, tmp_path)
+    q = "keep the flag?"
+    lines = ("\n## Decisions\n\n"
+             "- DECISION 2026-12-09 proceeded-on-recommendation (veto until 2026-12-10T1200Z, phase execute): "
+             f"option A (keep) — {q} — q=0123456789\n"
+             "  - option A: keep effect: same\n  - option B: drop effect: less\n"
+             f'- DECISION 2026-12-09 owner ("drop it"): veto — {q} — q=0123456789\n'
+             "- DECISION NEEDED 2026-12-09 rework: owner veto — redo the execute phase without option A; "
+             "the owner's words are in the line above — q=0123456789\n")
+    archive = out / PLANS / "archive"
+    archive.mkdir(parents=True, exist_ok=True)
+    _git(out, "mv", f"{PLANS}/2026-09-07-tiny.md", f"{PLANS}/archive/2026-09-07-tiny.md")
+    plan = archive / "2026-09-07-tiny.md"
+    plan.write_text(plan.read_text() + lines, encoding="utf-8")
+    _git(out, "commit", "-qam", "decision: veto q=0123456789")
+    head = _git(out, "rev-parse", "HEAD").stdout
+    r = _run(out)
+    assert r.returncode == 1 and "owner veto q=0123456789" in r.stdout, r.stdout + r.stderr
+    r = _run_args(out, "--apply", "--tests-passed")
+    assert r.returncode != 0 and "owner veto q=0123456789" in r.stdout, r.stdout + r.stderr
+    assert _git(out, "rev-parse", "HEAD").stdout == head
+    plan.write_text(plan.read_text().replace(" rework: owner veto", " rework (answered 2026-12-10): owner veto"),
+                    encoding="utf-8")
+    _git(out, "commit", "-qam", "rework done")
+    assert "owner veto q=" not in _run(out).stdout
