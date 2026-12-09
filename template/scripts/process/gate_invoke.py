@@ -38,6 +38,9 @@ from importlib.util import find_spec, module_from_spec, spec_from_file_location
 from pathlib import Path
 
 RUNNER_REL = "scripts/process/gate_runner.py"
+DISPATCH_RED = 20
+DISPATCH_GIT_RED = 21
+DISPATCH_ABORT = 22
 PRE_COMMIT_CONFIG = ".pre-commit-config.yaml"
 GITHOOKS_DIR = ".githooks"
 INSTALL_HOOKS_REL = "scripts/process/install_hooks.py"
@@ -346,6 +349,22 @@ def gate_runner_argv(root: Path) -> list[str] | None:
     if shutil.which("uv"):
         return ["uv", "run", str(runner)]
     return None
+
+
+def checked_gate_runner_argv(root: Path) -> list[str] | None:
+    """Return None only for confirmed absence. An unreadable path is a hold."""
+    path = root
+    for part in Path(RUNNER_REL).parts:
+        path /= part
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return None
+        path.stat()  # a dangling link is a path error
+    argv = gate_runner_argv(root)
+    if argv is None:
+        raise OSError(f"the gates cannot run: {not_runnable_reason(root)}")
+    return argv
 
 
 def not_runnable_reason(root: Path) -> str:

@@ -58,7 +58,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--root", default=".")
     controller = Path(parser.parse_args(argv).root).resolve()
     dispatch = _run("autopilot", controller, [
-        str(controller / SCRIPTS / "dispatch.py"), "--root", str(controller), "autopilot",
+        str(controller / SCRIPTS / "dispatch.py"), "--root", str(controller), "autopilot", "--service-tick",
     ], launch_failure=1)
     configured = os.environ.get("PROCESS_TRAIN_HOME")
     if configured is None:

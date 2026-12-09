@@ -133,10 +133,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling imports
 import report as _report  # noqa: E402
 import check_review as _review  # noqa: E402
 import umbrella as _umbrella  # noqa: E402
+import blocked as _blocked  # noqa: E402
 
 import process_git  # noqa: E402
 from process_git import git_environment  # noqa: E402
-from gate_invoke import RUNNER_REL, gate_runner_argv, not_runnable_reason  # noqa: E402
+from gate_invoke import (  # noqa: E402
+    DISPATCH_ABORT, DISPATCH_GIT_RED, DISPATCH_RED, RUNNER_REL, checked_gate_runner_argv,
+    gate_runner_argv, not_runnable_reason,
+)
 
 POLICY = "docs/process/model-policy.json"
 # the project's own choices over the template's policy, mapping by mapping — so a
@@ -239,9 +243,10 @@ def load_policy(root: Path, harness: str | None = None) -> dict:
     _check_review_routing(data.get("review_routing"), name)
     if harness == "antigravity" or "allow_extra" in data:
         check_allow_extra(data.get("allow_extra"), name)
-    for key in ("stale_minutes", "prompt_minutes", "grant_grace_minutes"):
+    for key in ("stale_minutes", "prompt_minutes", "grant_grace_minutes", "hold_alarm_minutes"):
         quiet = data.get(key)
-        if quiet is not None and (isinstance(quiet, bool) or not isinstance(quiet, int) or quiet <= 0):
+        if (quiet is not None or key == "hold_alarm_minutes" and key in data) and (
+                isinstance(quiet, bool) or not isinstance(quiet, int) or quiet <= 0):
             raise SystemExit(f"dispatch: {name} `{key}` must be a positive integer, got {quiet!r}")
     for key in ("phases", "tiers", "default"):
         if not isinstance(data.get(key) or {}, dict):
@@ -1042,6 +1047,10 @@ def prompt_minutes(root: Path) -> int | None:
     """The policy's `prompt_minutes`: how long a tmux worker may sit at a
     permission prompt before the tower says so (#377); read as `stale_minutes`."""
     return _policy_minutes(root, "prompt_minutes", "permission-prompt")
+
+
+def hold_alarm_minutes(root: Path) -> int | None:
+    return _policy_minutes(root, "hold_alarm_minutes", "held alarm")
 
 
 def _policy_minutes(root: Path, key: str, what: str) -> int | None:
@@ -2339,15 +2348,13 @@ def _note_phase(phases: Path, issue: int, branch: str, rec: dict) -> None:
     windows at them), its worktree joins the list,
     `remote` stays once set, and the open windows of the branch's other issues
     close at this start. One lock per file, taken one after the other, never
-    nested. `start` refused an unreadable history before the worker started;
-    one that became unreadable since is rewritten here — from the worker's
-    start on, this never raises."""
+    nested. A damaged history is left in place for the steward."""
     started = rec.get("started") or int(time.time())
     try:
         phases.mkdir(exist_ok=True)
         with _FileLock(phases / f"{issue}.lock"):
             path = phases / f"{issue}.json"
-            history = _load_json_dict(path)
+            history = _blocked.read_history(path, allow_missing=True)
             entry = _branch_entry(history, branch)
             if rec.get("worktree") and str(rec["worktree"]) not in entry["worktrees"]:
                 entry["worktrees"].append(str(rec["worktree"]))
@@ -6129,15 +6136,23 @@ def plan_review_due_plans(root: Path, branch: str, *, remote: bool = False,
 PLAN_GATES_TIMEOUT = 900  # the gate runner's own per-gate cap is 600 s
 
 
-def plan_gates(wt: Path) -> str | None:
+def plan_gates(wt: Path, *, require_runner: bool = False) -> str | None:
     """None when the process gates are green on a plan's worktree, else why
     not. A plan session need not push, so without this the gates
     first saw a plan at the execute push — downstream a missing
     `design-contract:` line turned that push red thirty times per branch. Not
     runnable is a verdict too: the execute push would not run them either."""
-    if not (wt / RUNNER_REL).is_file():
-        return None  # the project has no gates
-    argv = gate_runner_argv(wt)
+    if require_runner:
+        try:
+            argv = checked_gate_runner_argv(wt)
+        except (OSError, ValueError) as exc:
+            return str(exc)
+        if argv is None:
+            return "the held phase requires a fresh verdict, and the gate runner is absent"
+    else:
+        if not (wt / RUNNER_REL).is_file():
+            return None  # the project has no gates
+        argv = gate_runner_argv(wt)
     if argv is None:
         return f"the gates cannot run: {not_runnable_reason(wt)}"
     try:
@@ -6161,14 +6176,14 @@ class _ChainLock(process_git.FileLock):
                          busy_exc=lambda _msg: _ChainBusy("another `dispatch.py chain` run is already in progress"))
 
 
-def _run_chain_unlocked(root: Path, *, dry_run: bool = False) -> int:
+def _run_chain_unlocked(root: Path, *, dry_run: bool = False, service_tick: bool = False) -> int:
     """Internal chain+drain run called while `_ChainLock` is already held."""
     if not dry_run:
         auto_reap_worktrees(root)
     branches = [r["branch"] for r in records(root)
                 if not r.get("remote") and r.get("state") != "unknown" and r.get("branch")]
     with _remote_heads_scope(root, branches=branches):
-        return _chain(root, dry_run=dry_run)
+        return _chain(root, dry_run=dry_run, service_tick=service_tick)
 
 
 def chain(root: Path, *, dry_run: bool = False) -> int:
@@ -6333,7 +6348,7 @@ TICK_STEPS = (
 
 
 def autopilot(root: Path, *, dry_run: bool = False, tidy: bool = False,
-              tidy_hours: float = 24.0, purge_caches: bool = False) -> int:
+              tidy_hours: float = 24.0, purge_caches: bool = False, service_tick: bool = False) -> int:
     """Zero-LLM mechanical tick under `_ChainLock`: completed Codex review handoffs ->
     fresh `_remote_heads_scope` chain+drain -> optional interval-gated host-only tidy."""
     if isinstance(tidy_hours, bool) or not math.isfinite(tidy_hours) or tidy_hours <= 0:
@@ -6346,6 +6361,8 @@ def autopilot(root: Path, *, dry_run: bool = False, tidy: bool = False,
                 if name == "tidy":
                     results[name] = globals()[run](root, dry_run=dry_run, tidy_hours=tidy_hours,
                                                    purge_caches=purge_caches) if tidy else False
+                elif name == "chain":
+                    results[name] = globals()[run](root, dry_run=dry_run, service_tick=service_tick)
                 else:
                     results[name] = globals()[run](root, dry_run=dry_run)
             handoffs, tidied, rc = results["review_handoffs"], results["tidy"], results["chain"]
@@ -6453,6 +6470,12 @@ def _chain_rows_check() -> None:
 class Hold(NamedTuple):
     msg: str = ""
     stream: str = "stdout"
+    reason: str = "judgement"
+    actor: str = "steward"
+
+
+class Continue(NamedTuple):
+    attempt: _blocked.Attempt | None = None
 
 
 class Advance(NamedTuple):
@@ -6472,6 +6495,8 @@ class ChainContext(NamedTuple):
     worktree: Path | None
     dry_run: bool
     head: str = ""
+    service_tick: bool = False
+    row: Row | None = None
 
 
 class GateResult(NamedTuple):
@@ -6492,7 +6517,7 @@ def _chain_issue(rec: dict) -> int | None:
 
 
 def _chain_context(root: Path, rec: dict, reports: list[dict], dry: bool, *,
-                   actor: bool = True) -> tuple[Row, ChainContext]:
+                   actor: bool = True, service_tick: bool = False) -> tuple[Row, ChainContext]:
     kind = "remote" if rec.get("remote") else "unknown" if rec.get("state") == "unknown" else "local"
     rep = None
     if kind == "local":
@@ -6503,11 +6528,13 @@ def _chain_context(root: Path, rec: dict, reports: list[dict], dry: bool, *,
     row = _chain_select(kind, rec.get("phase"), rep.get("state") if rep is not None else "no-report",
                         bool(rec.get("quick")), bool(rec.get("plan_review")), issue is not None)
     wt = Path(rec["worktree"]) if kind == "local" and rep is not None and issue is not None and rec.get("worktree") else None
-    return row, ChainContext(root, rec, rep, issue, wt, dry)
+    return row, ChainContext(root, rec, rep, issue, wt, dry, service_tick=service_tick, row=row)
 
 
 def judge_hold(ctx: ChainContext) -> Hold:
-    return Hold()
+    if ctx.record.get("state") == "unknown" or (ctx.report or {}).get("state") == "unknown":
+        return Hold(reason="unknown")
+    return Hold(actor=ctx.row.actor if ctx.row is not None else "steward")
 
 
 class RemoteReviewOutcome(NamedTuple):
@@ -6532,7 +6559,7 @@ def judge_remote_review(ctx: ChainContext) -> Hold:
             and isinstance(outcome.evidence, dict) and outcome.evidence
             and _same_chain_session(ctx.root, ctx.record, for_offer=False, for_remote_review=True)):
         _publish_remote_review_outcome(ctx, outcome)
-    return Hold()
+    return Hold(actor=ctx.row.actor if ctx.row is not None else "elsewhere")
 
 
 def judge_no_issue(ctx: ChainContext) -> Hold:
@@ -6567,7 +6594,7 @@ def judge_pushed(ctx: ChainContext) -> Hold | Advance:
     done, code = work_complete_on_origin(root, branch), new_code_on_origin(root, branch)
     if code is None or done is None:
         return Hold(f"dispatch: {branch} reported pushed — cannot read its plan or code on origin; "
-              "not queuing a review", "stderr")
+                    "not queuing a review", "stderr", reason="unknown")
     if not done:
         return Hold(f"dispatch: {branch} reported pushed — its plan still has open tasks; the worker is at it")
     if not code:
@@ -6632,6 +6659,132 @@ def judge_plan_gates(ctx: ChainContext, run_gate) -> GateResult:
     return GateResult("unjudged", red)
 
 
+def _plan_gate_history(root: Path, issue: int | None) -> Path:
+    if issue is None:
+        raise ValueError("the session has no issue")
+    return common_dir(root, strict=True) / DISPATCH_DIR / "phases" / f"{issue}.json"
+
+
+def plan_gate_projection(root: Path, rec: dict, *, head: str | None = None) -> dict | None:
+    """Local phase-history evidence for the controller and held alarm."""
+    try:
+        path = _plan_gate_history(root, _chain_issue(rec))
+        return _blocked.project(_blocked.active_history(path, rec["branch"]), rec, head)
+    except (OSError, ValueError) as exc:
+        return _blocked.unknown(str(exc))
+
+
+def _saved_plan_gate_view(root: Path, rec: dict) -> dict | None:
+    saved = plan_gate_projection(root, rec)
+    if saved is None:
+        return None
+    fields = ("last_observed_head", "outcome", "actor", "retry_spent")
+    return {key: saved[key] for key in fields}
+
+
+def _plan_gate_hold(ctx: ChainContext, reason: str, actor: str, diagnostic: str) -> Hold:
+    return Hold(f"dispatch: {ctx.record['branch']} — plan gates [{reason}; {actor}]: {diagnostic}",
+                "stderr", reason, actor)
+
+
+def check_plan_gate_memo(ctx: ChainContext) -> Hold | Continue:
+    """The read-only gates_memo step of the opted-in controller."""
+    try:
+        if not _blocked.FULL_HEAD.fullmatch(ctx.head):
+            raise ValueError("no checked full HEAD")
+        path = _plan_gate_history(ctx.root, ctx.issue)
+        history = _blocked.active_history(path, ctx.record["branch"])
+        action = _blocked.choose(history, ctx.record, ctx.head)
+    except (OSError, ValueError) as exc:
+        return _plan_gate_hold(ctx, "unknown", "steward", str(exc))
+    if isinstance(action, _blocked.Attempt):
+        return Continue(action)
+    return _plan_gate_hold(ctx, action["reason"], action["actor"], action["diagnostic"])
+
+
+def _validate_plan_gate_context(ctx: ChainContext) -> None:
+    rec, wt = ctx.record, ctx.worktree
+    # Gate effects use the same full local identity as a train offer.
+    if not _same_chain_session(ctx.root, rec, for_offer=True):
+        raise ValueError("the checked session changed or could not be read")
+    if wt is None or not wt.is_dir() or _toplevel(wt) != wt.resolve():
+        raise ValueError("the checked worktree is unavailable")
+    status = _git(wt, "--no-optional-locks", "status", "--porcelain")
+    if status.returncode != 0 or status.stdout.strip():
+        raise ValueError("the checked worktree is dirty or could not be read")
+    if (_out(wt, "rev-parse", "HEAD") != ctx.head
+            or _out(wt, "symbolic-ref", "HEAD") != f"refs/heads/{rec['branch']}"
+            or common_dir(wt, strict=True).resolve() != common_dir(ctx.root, strict=True).resolve()):
+        raise ValueError("the checked worktree, branch or HEAD changed")
+
+
+_DISPATCH_GATE_OUTCOMES = {0: "green", DISPATCH_RED: "red", DISPATCH_GIT_RED: "git-red", DISPATCH_ABORT: "abort"}
+
+
+def _dispatch_gate_result(wt: Path, argv: list[str]) -> tuple[str, str]:
+    try:
+        proc = process_git.run_isolated(argv, cwd=wt, capture_output=True, text=True, timeout=PLAN_GATES_TIMEOUT,
+                                        encoding="utf-8", errors="replace", env=git_environment())
+    except OSError as exc:
+        return "unknown", f"the gate runner did not finish ({exc})"
+    outcome = _DISPATCH_GATE_OUTCOMES.get(proc.returncode, "unknown")
+    if outcome == "green":
+        return outcome, ""
+    if outcome == "git-red":
+        return outcome, "FAILED gates: git"
+    fallback = f"the gate runner exited {proc.returncode}"
+    if outcome in ("abort", "red"):
+        prefix = "ABORTED gates:" if outcome == "abort" else "FAILED gates:"
+        fallback = next((ln for ln in reversed(proc.stdout.splitlines()) if ln.startswith(prefix)), fallback)
+    return outcome, fallback[:500]
+
+
+def run_plan_gate(ctx: ChainContext, attempt: _blocked.Attempt) -> Hold | Continue:
+    """Reserve and settle under the history lock. The chain lock spans the run."""
+    rec, wt = ctx.record, ctx.worktree
+    branch = rec["branch"]
+    try:
+        path = _plan_gate_history(ctx.root, ctx.issue)
+        with _FileLock(path.with_suffix(".lock")):
+            history = _blocked.active_history(path, branch)
+            if _blocked.choose(history, rec, ctx.head) != attempt:
+                raise ValueError("the plan-gate memo changed")
+            _validate_plan_gate_context(ctx)
+            slot = {"head": ctx.head, "session": _blocked.session_identity(rec), "attempt": attempt.number,
+                    "outcome": "pending", "retry_spent": attempt.retry_spent, "diagnostic": ""}
+            try:
+                argv = checked_gate_runner_argv(wt)
+                if argv is None and not attempt.require_runner:
+                    return Continue()
+                if argv is None:
+                    raise OSError("the held head requires a fresh verdict, and the gate runner is absent")
+            except (OSError, ValueError) as exc:
+                diagnostic = str(exc)
+                history.setdefault("plan_gate_actions", {})[branch] = {
+                    **slot, "outcome": "unknown", "diagnostic": diagnostic,
+                }
+                _save_json(path, history)
+                return _plan_gate_hold(ctx, "unknown", "steward", diagnostic)
+            slot["retry_spent"] |= attempt.retry
+            history.setdefault("plan_gate_actions", {})[branch] = slot
+            _save_json(path, history)
+        outcome, diagnostic = _dispatch_gate_result(wt, [*argv, "--dispatch-verdict"])
+        with _FileLock(path.with_suffix(".lock")):
+            history = _blocked.active_history(path, branch)
+            actions = history.get("plan_gate_actions", {})
+            if actions.get(branch) != slot:
+                raise ValueError("the plan-gate reservation changed")
+            _validate_plan_gate_context(ctx)
+            actions[branch] = {**slot, "outcome": outcome, "diagnostic": diagnostic}
+            _save_json(path, history)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return _plan_gate_hold(ctx, "unknown", "steward", str(exc))
+    if outcome == "green":
+        return Continue()
+    reason = _blocked.hold_reason(outcome, rec.get("phase"), retry_available=not slot["retry_spent"])
+    return _plan_gate_hold(ctx, reason["reason"], reason["actor"], diagnostic)
+
+
 class ChainProgress(NamedTuple):
     row: Row
     ctx: ChainContext
@@ -6658,6 +6811,11 @@ def _chain_worktree_clean(state: ChainProgress) -> ChainProgress | None:
 def _chain_dry_run(state: ChainProgress) -> ChainProgress | None:
     ctx, nxt = state.ctx, state.advance.phase
     if dry_run(ctx):
+        if ctx.service_tick and nxt == "execute":
+            saved = _saved_plan_gate_view(ctx.root, ctx.record)
+            print(f"dispatch: {ctx.record['branch']} — saved plan-gate evidence "
+                  f"{json.dumps(saved, ensure_ascii=False)}")
+            return None
         print(f"dispatch: would stop {ctx.record['branch']} ({ctx.record.get('phase')})"
               + (f" and queue {nxt}" if nxt else ""))
         return None
@@ -6667,7 +6825,13 @@ def _chain_dry_run(state: ChainProgress) -> ChainProgress | None:
 def _chain_fork_point(state: ChainProgress) -> ChainProgress | None:
     ctx = state.ctx
     wt = ctx.worktree
-    if state.advance.phase != "execute" or wt is None or not wt.is_dir():
+    if state.advance.phase != "execute":
+        return state
+    if wt is None or not wt.is_dir():
+        if ctx.service_tick:
+            hold = _plan_gate_hold(ctx, "unknown", "steward", "the worktree is unavailable")
+            print(hold.msg, file=sys.stderr)
+            return None
         return state
     head = _out(wt, "rev-parse", "HEAD")
     fork = fork_problem(ctx.root, head) if head else None
@@ -6699,11 +6863,29 @@ def _chain_plan_review_tier(state: ChainProgress) -> ChainProgress | None:
 def _chain_plan_gates(state: ChainProgress) -> ChainProgress | None:
     if not state.runs_gates:
         return state
-    verdict = judge_plan_gates(state.ctx, plan_gates)
-    if verdict.status == "unknown" and verdict.reason:
-        print(f"dispatch: {state.ctx.record['branch']} — plan gates unknown: {verdict.reason}", file=sys.stderr)
-    if verdict.status != "green":
-        return None
+    ctx = state.ctx
+    if ctx.service_tick:
+        gate = check_plan_gate_memo(ctx)
+        if isinstance(gate, Continue):
+            gate = run_plan_gate(ctx, gate.attempt)
+        if isinstance(gate, Hold):
+            print(gate.msg, file=sys.stderr)
+            return None
+    else:
+        try:
+            path = _plan_gate_history(ctx.root, ctx.issue)
+            repair = _blocked.requires_runner_for_repair(path, ctx.record["branch"], ctx.head)
+        except (OSError, ValueError):
+            repair = True  # a damaged or unreadable history is unknown: only a runner verdict repairs it
+
+        def legacy_gate(wt: Path) -> str | None:
+            return plan_gates(wt, require_runner=True) if repair else plan_gates(wt)
+
+        verdict = judge_plan_gates(ctx, legacy_gate)
+        if verdict.status == "unknown" and verdict.reason:
+            print(f"dispatch: {ctx.record['branch']} — plan gates unknown: {verdict.reason}", file=sys.stderr)
+        if verdict.status != "green":
+            return None
     if state.redirect:
         return state._replace(advance=state.advance._replace(phase="review", plan_review=True))
     return state
@@ -6717,6 +6899,13 @@ def _chain_same_session(state: ChainProgress) -> ChainProgress | None:
         except _QueueReadError as exc:
             print(exc, file=sys.stderr)
             return None
+    if ctx.service_tick and state.runs_gates:
+        try:
+            _validate_plan_gate_context(ctx)
+        except (OSError, ValueError) as exc:
+            print(_plan_gate_hold(ctx, "unknown", "steward", str(exc)).msg, file=sys.stderr)
+            return None
+        return state
     return state if _same_chain_session(ctx.root, ctx.record, for_offer=advance.offer_tip is not None) else None
 
 
@@ -6783,7 +6972,7 @@ def _chain_tail(row: Row, ctx: ChainContext, advance: Advance) -> None:
             break
 
 
-def _chain(root: Path, *, dry_run: bool = False) -> int:
+def _chain(root: Path, *, dry_run: bool = False, service_tick: bool = False) -> int:
     try:
         reports = _report.read_reports(root, strict=True)
     except _report.ReportReadError as exc:
@@ -6797,7 +6986,7 @@ def _chain(root: Path, *, dry_run: bool = False) -> int:
     for name, why in getattr(snapshot, "invalid", {}).items():
         print(f"dispatch: {name} — record unknown: {why}", file=sys.stderr)
     for rec in snapshot:
-        row, ctx = _chain_context(root, rec, reports, dry_run)
+        row, ctx = _chain_context(root, rec, reports, dry_run, service_tick=service_tick)
         result = globals()[row.judge](ctx)
         if isinstance(result, Hold):
             if result.msg:
@@ -6827,10 +7016,8 @@ def _same_chain_session(root: Path, rec: dict, *, for_offer: bool, for_remote_re
 
 def _chain_identity_matches(rec: dict, current: dict, *, remote: bool) -> bool:
     # A replacement can have the same second-resolution start time.
-    identity = ("branch", "started", "phase", "issue", "worktree", "pid", "pid_start", "tmux_window",
-                "evidence", "plan_review", "quick")
     return (bool(current.get("remote")) == remote and current.get("state") != "unknown"
-            and all(current.get(key) == rec.get(key) for key in identity))
+            and _blocked.session_identity(current) == _blocked.session_identity(rec))
 
 
 def controller_view(root: Path) -> dict:
@@ -6842,7 +7029,7 @@ def controller_view(root: Path) -> dict:
         errors.append(snapshot.scan_error)
     for name, why in snapshot.invalid.items():
         errors.append(f"{name}: {why}")
-        items.append({"subject": name, "status": "unknown", "why": why})
+        items.append({"subject": name, "status": "unknown", "why": why, **_blocked.hold_reason("unknown")})
     report_error = None
     try:
         reports = _report.read_reports(root, strict=True)
@@ -6860,15 +7047,20 @@ def controller_view(root: Path) -> dict:
             guard = None
         why = (report_error or "record state unknown") if row.name == "unknown" else (
             f"awaiting {guard}" if guard else row.name)
+        reason = "unknown" if row.name == "unknown" else "judgement"
         items.append({"subject": rec["branch"], "branch": rec["branch"], "issue": ctx.issue if ctx.issue is not None else rec.get("issue"),
                       "phase": rec.get("phase"), "report": ctx.report, "row": row.name,
-                      "actor": row.actor, "status": "unknown" if row.name == "unknown" else "hold",
+                      "actor": row.actor, "reason": reason, "status": "unknown" if row.name == "unknown" else "hold",
                       "why": why, "row_action": row.action, "next_guard": guard})
+        if row.name in ("plan.planned", "review.plan.review-pass"):
+            saved = _saved_plan_gate_view(root, rec)
+            if saved is not None:
+                items[-1]["plan_gate"] = saved
     try:
         entries = queue_load(root)
     except _QueueReadError as exc:
         errors.append(str(exc))
-        items.append({"subject": "queue", "status": "unknown", "why": str(exc)})
+        items.append({"subject": "queue", "status": "unknown", "why": str(exc), **_blocked.hold_reason("unknown")})
         entries = []
     for entry in entries:
         item = _queue_entry(entry)
@@ -6945,6 +7137,7 @@ def main(argv: list[str]) -> int:
     ap = sub.add_parser("autopilot",
                         help="zero-LLM mechanical tick: completed Codex handoffs, chain, drain, optional host tidy")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--service-tick", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--tidy", action="store_true",
                     help="also run interval-gated host-only tidy (never touches tracked repo files)")
     ap.add_argument("--tidy-hours", type=float, default=24.0,
@@ -7043,7 +7236,7 @@ def main(argv: list[str]) -> int:
         return 0
     if a.command == "autopilot":
         return autopilot(root, dry_run=a.dry_run, tidy=a.tidy, tidy_hours=a.tidy_hours,
-                         purge_caches=a.purge_caches)
+                         purge_caches=a.purge_caches, service_tick=a.service_tick)
     if a.command == "queue":
         if a.queue_command == "drop":
             return queue_drop(root, index=a.index, issue=a.issue, phase=a.phase,
