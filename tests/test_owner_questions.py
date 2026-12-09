@@ -1,6 +1,8 @@
 """Q (questions): a reversible owner decision proceeds on the recommendation, the owner keeps a veto."""
 import datetime as dt
 import importlib.util
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -204,3 +206,141 @@ def test_changed_paths_reads_committed_and_untracked_files(render_git, tmp_path,
     assert "daten/löschung.sql" in paths and "new dir/deep/x.key" in paths
     assert oq.classify(_block(oq), paths, {})[0] == "irreversible"
     assert oq.changed_paths(out, "0" * 40) is None
+
+
+# --- T3: ask (the worker) -----------------------------------------------------------------
+
+PLAN_TEXT = """# Feature
+
+tier: 1
+issue: #7
+
+## Decisions
+
+- DECISION 2026-12-09 dev-process: start small.
+
+## Tasks
+
+- [ ] T1 the list
+"""
+
+
+@pytest.fixture
+def repo(render_git, tmp_path):
+    out = render_git(tmp_path / "r", {"project_name": "oq"})
+    git(out, "checkout", "-q", "-b", "7-feature")
+    commit(out, PLAN, PLAN_TEXT, "plan")
+    return out
+
+
+def _ask(oq, root, block=BLOCK, *, plan=PLAN, now=NOW):
+    return oq.ask(root, plan, block.encode() if isinstance(block, str) else block, now=now)
+
+
+def _fail_hook(root: Path) -> None:
+    hooks = Path(git_out(root, "rev-parse", "--absolute-git-dir")) / "hooks"
+    hooks.mkdir(exist_ok=True)
+    (hooks / "pre-commit").write_text("#!/bin/sh\nexit 1\n")
+    (hooks / "pre-commit").chmod(0o755)
+
+
+def test_ask_reversible_proceeds_and_commits_only_the_plan(oq, repo, capsys):
+    write(repo, "notes.txt", "untracked, stays out\n")
+    before = git_out(repo, "rev-parse", "HEAD")
+    assert _ask(oq, repo) == 0
+    out = capsys.readouterr().out
+    assert "proceeded on recommendation A; veto until 2026-12-10T1200Z; continue" in out
+    text = (repo / PLAN).read_text()
+    qid = oq.question_id("7-feature", PLAN, "2026-12-09", "Which list order does the overview use?")
+    assert (f"- DECISION 2026-12-09 proceeded-on-recommendation (veto until 2026-12-10T1200Z, phase unknown): "
+            f"option A (newest first) — Which list order does the overview use? — q={qid}") in text
+    assert "  - option B: by name effect: you find a known item faster" in text
+    assert text.index("proceeded-on-recommendation") < text.index("## Tasks")
+    assert not oq._review.open_questions(text)
+    assert not any(oq._review.OWNER_DECISION.match(ln) for ln in text.splitlines())
+    assert git_out(repo, "log", "-1", "--format=%s") == f"decision: ask q={qid}"
+    assert git_out(repo, "diff", "--name-only", f"{before}..HEAD") == PLAN
+    assert git_out(repo, "status", "--porcelain") == "?? notes.txt"
+    # the same block again is the same record; another block for the id is refused
+    assert _ask(oq, repo) == 0 and git_out(repo, "rev-parse", "HEAD~1") == before
+    assert _ask(oq, repo, BLOCK.replace("fresh items at once", "new ones")) == 6
+
+
+def test_ask_irreversible_waits(oq, repo, capsys):
+    assert _ask(oq, repo, BLOCK.replace("one line of code", "one line of code; the deploy")) == 3
+    out = capsys.readouterr().out
+    assert "deploy" in out and "waits for the owner" in out
+    text = (repo / PLAN).read_text()
+    opened = oq._review.open_questions(text)
+    assert len(opened) == 1 and opened[0].group(2) == "owner" and " — q=" in opened[0].group(3)
+
+
+def test_ask_hours_from_the_policy(oq, repo, capsys):
+    pol = repo / "docs/process/model-policy.local.json"
+    pol.write_text('{"owner_veto_hours": 2}')
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "policy")
+    assert _ask(oq, repo) == 0
+    assert "veto until 2026-12-09T1400Z" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("case", ["malformed", "not-utf8", "quick", "not-own", "integration", "detached",
+                                  "dirty", "no-decisions", "archive", "symlink"])
+def test_ask_refusals_write_nothing(oq, repo, case, capsys):
+    plan, block = PLAN, BLOCK
+    if case == "malformed":
+        block = BLOCK.replace("  - option B: by name effect: you find a known item faster\n", "")
+    elif case == "not-utf8":
+        block = BLOCK.encode() + b"\xff"
+    elif case == "quick":
+        d = oq._dispatch()
+        d._write_record(repo, "7-feature", {"branch": "7-feature", "phase": "execute", "quick": True})
+    elif case == "not-own":
+        plan = ".process-work/plans/2026-12-09-other.md"
+        git(repo, "checkout", "-q", "main")
+        commit(repo, plan, PLAN_TEXT.replace("#7", "#9"), "other")
+        git(repo, "checkout", "-q", "7-feature")
+        git(repo, "merge", "-q", "main", "-m", "m")
+    elif case == "integration":
+        git(repo, "checkout", "-q", "main")
+        git(repo, "merge", "-q", "7-feature")
+    elif case == "detached":
+        git(repo, "checkout", "-q", "--detach")
+    elif case == "dirty":
+        (repo / PLAN).write_text(PLAN_TEXT + "\nedit\n")
+    elif case == "no-decisions":
+        commit(repo, PLAN, PLAN_TEXT.replace("## Decisions", "## Notes"), "no ledger")
+    elif case == "archive":
+        plan = ".process-work/plans/archive/2026-12-09-feature.md"
+        git(repo, "mv", PLAN, plan)
+        git(repo, "commit", "-qm", "archive")
+    elif case == "symlink":
+        plan = ".process-work/plans/2026-12-09-link.md"
+        (repo / plan).symlink_to("2026-12-09-feature.md")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "link")
+    head, status = git_out(repo, "rev-parse", "HEAD"), git_out(repo, "status", "--porcelain")
+    assert _ask(oq, repo, block, plan=plan) == 2
+    assert capsys.readouterr().err
+    assert git_out(repo, "rev-parse", "HEAD") == head and git_out(repo, "status", "--porcelain") == status
+
+
+def test_ask_hook_failure_restores(oq, repo, capsys):
+    before = (repo / PLAN).read_bytes()
+    _fail_hook(repo)
+    assert _ask(oq, repo) == 5
+    assert (repo / PLAN).read_bytes() == before
+    assert git_out(repo, "status", "--porcelain") == ""
+
+
+def test_ask_phase_from_the_dispatch_record(oq, repo, capsys):
+    oq._dispatch()._write_record(repo, "7-feature", {"branch": "7-feature", "phase": "plan", "issue": 7})
+    assert _ask(oq, repo) == 0
+    assert ", phase plan): option A" in (repo / PLAN).read_text()
+
+
+def test_ask_cli(repo):
+    r = subprocess.run([sys.executable, "scripts/process/owner_questions.py", "ask", "--plan", PLAN, "--stdin"],
+                       cwd=repo, input=BLOCK, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "proceeded on recommendation A" in r.stdout
