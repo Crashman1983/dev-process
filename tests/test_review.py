@@ -2330,3 +2330,61 @@ def test_plan_cap_checks_aliases_from_both_reviewed_heads(render, tmp_path, prio
     assert bool(gate.committed_plan_caps(out, tip)) is (prior == "none")
     standing = gate.standing_block_findings(out, tip, allow_non_fast_forward=False)
     assert any("work fetch-plan:" in finding for finding in standing) is (prior != "none"), standing
+
+
+def test_soft_note_once(render, tmp_path):
+    """#539 (AC-13): a merge of main whose conflict was resolved in docs/ keeps the
+    review and says so once; a stale review never carries the note."""
+    import os
+    out = render(tmp_path, {"project_name": "demo"})
+    _git(out, "init", "-q", "-b", "main")
+    _git(out, "config", "user.email", "t@example.com")
+    _git(out, "config", "user.name", "Test")
+    (out / "app.py").write_text("x = 1\n")
+    (out / "docs").mkdir(exist_ok=True)
+    (out / "docs/guide.md").write_text("intro\nline\nend\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "base")
+    _git(out, "checkout", "-q", "-b", "feat")
+    base = _git(out, "rev-parse", "HEAD").stdout.strip()
+    pdir = out / ".process-work/plans"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "2026-12-09-feat.md").write_text(
+        "# Feat\n\ntier: 2\nissue: #11\n\n## Decisions\n\n- ok\n\nAC-1: The reviewed change returns 2.\n")
+    (out / "app.py").write_text("x = 2\n")
+    (out / "docs/guide.md").write_text("intro\nfeat line\nend\n")
+    (out / "tests").mkdir(exist_ok=True)
+    (out / "tests/test_reviewed_change.py").write_text(
+        'from app import x\n\ndef test_reviewed_change():\n    assert x == 2\n')
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: change (#11)")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    rep = out / ".process-work/reviews/r1.md"
+    rep.parent.mkdir(parents=True, exist_ok=True)
+    rep.write_text("review: feat\nwork: #11\n\nAC-1: tests/test_reviewed_change.py::test_reviewed_change\n")
+    att = subprocess.run(
+        [sys.executable, str(out / "scripts/process/attest.py"),
+         "--work", "11", "--tier", "2", "--reviewer", "r", "--model", "claude-opus",
+         "--independence", "bundle,non-implementing,cross-model", "--verdict", "pass",
+         "--base", base, "--head", head, "--with", ".process-work/reviews/r1.md", "--commit"],
+        cwd=out, capture_output=True, text=True)
+    assert att.returncode == 0, att.stdout + att.stderr
+    _git(out, "checkout", "-q", "main")
+    (out / "docs/guide.md").write_text("intro\nmain line\nend\n")
+    _git(out, "commit", "-qam", "main edits the guide")
+    _git(out, "checkout", "-q", "feat")
+    merged = subprocess.run(["git", "merge", "--no-edit", "main"], cwd=out, capture_output=True, text=True)
+    assert merged.returncode != 0, merged.stdout
+    (out / "docs/guide.md").write_text("intro\nfeat line\nmain line\nend\n")
+    _git(out, "add", "docs/guide.md")
+    _git(out, "commit", "-q", "--no-edit")
+    env = {**os.environ, "PROCESS_PUSH_TARGETS": "refs/heads/main"}
+    script = str(out / "scripts/process/check_review.py")
+    ok = subprocess.run([sys.executable, script, str(out)], capture_output=True, text=True, env=env)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    note = "conflict resolution in non-code paths kept the review: docs/guide.md"
+    assert (ok.stdout + ok.stderr).count(note) == 1, ok.stdout + ok.stderr
+    (out / "app.py").write_text("x = 3\n")
+    _git(out, "commit", "-qam", "feat: unreviewed code")
+    stale = subprocess.run([sys.executable, script, str(out)], capture_output=True, text=True, env=env)
+    assert stale.returncode == 1 and note not in stale.stdout + stale.stderr, stale.stdout

@@ -1768,3 +1768,47 @@ def test_finish_without_a_narrow_entry_stays_red(render, tmp_path):
 def test_finish_exits_75_when_memory_kills_the_suite_twice(render, tmp_path):
     _out, _suite, r = _heal_repo(render, tmp_path, extra={"SUITE_EXIT": "137"})
     assert r.returncode == 75 and "killed (memory)" in r.stderr, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("resolved", ["docs/guide.md", "src/shared.py"])
+def test_boarding_and_finish_docs_resolution(render, tmp_path, resolved):
+    """#539 (AC-14): a merge of main whose conflict was resolved in a doc finishes on
+    the review; the same resolution in code is stale, and `--apply` refuses it."""
+    out = render(tmp_path, {"project_name": "demo"})
+    init_repo(out)
+    for rel in ("docs/guide.md", "src/shared.py"):
+        (out / rel).parent.mkdir(parents=True, exist_ok=True)
+        (out / rel).write_text("intro\nline\nend\n", encoding="utf-8")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "base files")
+    fork = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _git(out, "checkout", "-q", "-b", "feature")
+    _active_plan(out, "2026-12-09-widget.md", "# Plan\n\ntier: 2\nissue: none\n")
+    (out / "src/widget.py").write_text("w = 1\n", encoding="utf-8")
+    (out / resolved).write_text("intro\nfeat line\nend\n", encoding="utf-8")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: widget")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _journal(out, f"REVIEW work=widget tier=2 reviewer=fresh model=cross "
+                  f"independence=bundle,non-implementing verdict=pass round=1 base={fork} head={head}")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "docs: attest")
+    _git(out, "checkout", "-q", "main")
+    (out / resolved).write_text("intro\nmain line\nend\n", encoding="utf-8")
+    _git(out, "commit", "-qam", "main edits the same line")
+    _git(out, "checkout", "-q", "feature")
+    merged = subprocess.run(["git", "merge", "--no-edit", "main"], cwd=out, capture_output=True, text=True)
+    assert merged.returncode != 0, merged.stdout
+    (out / resolved).write_text("intro\nfeat line\nmain line\nend\n", encoding="utf-8")
+    _git(out, "add", "--", resolved)
+    _git(out, "commit", "-q", "--no-edit")
+    _git(out, "remote", "add", "origin", str(tmp_path / "origin.git"))  # the push tail (#330)
+    r = _run(out)
+    if resolved.startswith("docs/"):
+        assert r.returncode == 0 and "finish: ready" in r.stdout, r.stdout + r.stderr
+        return
+    assert r.returncode == 1 and "code changed after the reviewed head" in r.stdout, r.stdout
+    main_before = _git(out, "rev-parse", "main").stdout.strip()
+    applied = _run_args(out, "--apply", "--tests-passed")
+    assert applied.returncode != 0, applied.stdout
+    assert _git(out, "rev-parse", "main").stdout.strip() == main_before
