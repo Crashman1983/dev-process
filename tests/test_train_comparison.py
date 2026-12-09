@@ -350,12 +350,12 @@ def test_record_failures_preserve_existing_bytes(repo, monkeypatch, capsys, prob
     train = _module(repo)
     with monkeypatch.context() as patch:
         if problem == "unreadable":
-            read = Path.open
+            read = train.os.open
             def reject_read(file, *args, **kwargs):
                 if file == path:
                     raise PermissionError("record is unreadable")
                 return read(file, *args, **kwargs)
-            patch.setattr(Path, "open", reject_read)
+            patch.setattr(train.os, "open", reject_read)
         elif problem == "replace":
             def reject_replace(src, dest):
                 assert Path(dest) == path and Path(src).parent == path.parent

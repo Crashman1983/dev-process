@@ -1,0 +1,200 @@
+"""Owner arming and its comparison evidence through the rendered train."""
+import datetime as dt
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from test_train import _git, _main_commit, _with_origin
+from test_train_comparison import _module, _record, _sha, repo as repo  # noqa: F401
+
+
+def _evidence(repo, now, *, span=7, latest=None):
+    base = _sha(repo)
+    rows = [
+        {"kind": "comparison", "timestamp": (now - dt.timedelta(days=day)).isoformat(),
+         "base_sha": base, "trigger": {"kind": "depart"}, "reason": "waiting",
+         "would_depart": False, "candidates": []}
+        for day in range(span, 0, -1)
+    ]
+    rows.append({**rows[-1], "timestamp": (latest or now).isoformat()})
+    return rows
+
+
+def _write(repo, rows):
+    path = _record(repo)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return path
+
+
+def _owner(monkeypatch, callback=lambda _: "arm"):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", callback)
+
+
+@pytest.mark.parametrize("problem", [
+    "short", "few-dates", "bad-row", "future", "stale-offer", "expired-after-prompt",
+    "rewired-after-prompt", "preboard", "split-origin", "multiple-push", "rewrite", "truncated",
+])
+def test_arm_requires_current_departure_week(repo, tmp_path, monkeypatch, capsys, problem):
+    if problem == "preboard":
+        _main_commit(repo, {"docs/process/testing.local.json":
+                           '{"merge_suite":"make test","preboard":["true"]}'}, "configure preboard")
+    remote = _with_origin(repo, tmp_path)
+    now = dt.datetime.now(dt.timezone.utc)
+    rows = _evidence(repo, now - dt.timedelta(minutes=1))
+    moved = tmp_path / "another.git"
+    if problem == "short":
+        rows = _evidence(repo, now, span=6)
+    elif problem == "few-dates":
+        rows = rows[::7]
+    elif problem == "bad-row":
+        rows[0]["candidates"] = [{}]
+    elif problem == "future":
+        rows[-1]["timestamp"] = (now + dt.timedelta(hours=1)).isoformat()
+    elif problem == "stale-offer":
+        rows = rows[:-1]  # the previous dates remain, but the latest is over a day old
+        rows.append({**rows[-1], "timestamp": now.isoformat(),
+                     "trigger": {"kind": "offer", "branch": "alpha", "tip": _sha(repo)}})
+    elif problem == "rewired-after-prompt":
+        _git(tmp_path, "init", "--bare", str(moved))
+    elif problem == "split-origin":
+        _git(repo, "remote", "set-url", "--push", "origin", "https://example.test/other")
+    elif problem == "multiple-push":
+        _git(repo, "remote", "set-url", "--add", "--push", "origin", str(remote))
+        _git(repo, "remote", "set-url", "--add", "--push", "origin", str(remote))
+    elif problem == "rewrite":
+        _git(repo, "config", f"url.{remote}.insteadOf", "alias:")
+        _git(repo, "remote", "set-url", "origin", "alias:")
+    path = _write(repo, rows)
+    if problem == "truncated":
+        path.write_bytes(path.read_bytes().rstrip(b"\n"))
+    previous = path.read_bytes()
+    train = _module(repo)
+    prompted = []
+
+    class Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now + (dt.timedelta(days=1) if prompted and problem == "expired-after-prompt"
+                          else dt.timedelta())
+
+    monkeypatch.setattr(train, "_dt", SimpleNamespace(datetime=Clock, timedelta=dt.timedelta,
+                                                       timezone=dt.timezone))
+
+    def confirm(_):
+        prompted.append(True)
+        if problem == "rewired-after-prompt":
+            _git(repo, "remote", "set-url", "origin", str(moved))
+        return "arm"
+
+    _owner(monkeypatch, confirm)
+    assert train.main(["arm", "--root", str(repo), "--why", "week checked"]) == 2
+    assert bool(prompted) == (problem in {"expired-after-prompt", "rewired-after-prompt"})
+    assert "refused" in capsys.readouterr().err
+    assert path.read_bytes() == previous
+    assert not path.with_name("train-arm.json").exists()
+
+
+def test_arm_state_and_disarm(repo, tmp_path, monkeypatch, capsys):
+    _with_origin(repo, tmp_path)
+    now = dt.datetime.now(dt.timezone.utc)
+    path = _write(repo, _evidence(repo, now - dt.timedelta(minutes=1))).with_name("train-arm.json")
+    train = _module(repo)
+    arm = ["arm", "--root", str(repo)]
+    assert train.main([*arm, "--status"]) == 1
+    assert train.main([*arm, "--why", "week checked"]) == 2
+    _owner(monkeypatch)
+    assert train.main([*arm, "--why", "  "]) == 2
+    assert train.main([*arm, "--why", "week checked"]) == 0
+    first = json.loads(path.read_text())
+    assert train.main([*arm, "--why", "confirmed again"]) == 0
+    second = json.loads(path.read_text())
+    assert second["generation"] != first["generation"]
+    assert train.main([*arm, "--status"]) == 0
+    assert "confirmed again" in capsys.readouterr().out
+
+    linked, clone = tmp_path / "linked", tmp_path / "clone"
+    _git(repo, "worktree", "add", "--detach", str(linked))
+    _git(repo, "clone", "-q", str(repo), str(clone))
+    assert train.arm_state(linked)["state"] == "armed" and train.arm_hold(linked)
+    assert train.arm_state(clone)["state"] == "off" and not train.arm_hold(clone)
+    for payload in [
+        b"{", b"x" * (64 * 1024 + 1),
+        json.dumps({**second, "timestamp": (now + dt.timedelta(hours=1)).isoformat()}).encode(),
+    ]:
+        path.write_bytes(payload)
+        assert train.arm_state(repo)["state"] == "unknown" and train.arm_hold(repo)
+
+    path.unlink()
+    path.symlink_to(tmp_path / "missing")
+    assert train.arm_state(repo)["state"] == "unknown"
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    with train._TrainLock(repo):
+        assert train.main(["disarm", "--root", str(linked), "--why", "owner pause"]) == 0
+    assert train.main([*arm, "--status"]) == 1
+    assert train.arm_state(linked)["reason"] == "owner pause"
+    assert train.main(["depart", "--root", str(repo), "--allow-armed"]) == 0
+    _owner(monkeypatch)
+    assert train.main([*arm, "--why", "resume"]) == 0
+    assert train.arm_state(repo)["generation"] != second["generation"]
+    path.write_text(json.dumps(second))
+
+    def reject_replace(_source, _destination):
+        raise PermissionError("write blocked")
+
+    monkeypatch.setattr(train.os, "replace", reject_replace)
+    assert train.main(["disarm", "--root", str(repo)]) == 0
+    assert train.arm_state(repo)["state"] == "off"
+
+
+def test_arm_status_refuses_out_of_range_evidence(repo, capsys):
+    path = _record(repo).with_name("train-arm.json")
+    path.parent.mkdir()
+    now = dt.datetime.now(dt.timezone.utc)
+    path.write_text(json.dumps({
+        "v": 1, "mode": "armed", "timestamp": "0001-01-01T00:00:00+00:00",
+        "reason": "week checked", "generation": "a" * 32, "endpoint_digest": "b" * 64,
+        "evidence": {"first": (now - dt.timedelta(days=7)).isoformat(),
+                     "last": now.isoformat(), "dates": 8, "rows": 8},
+    }))
+    train = _module(repo)
+    assert train.main(["arm", "--root", str(repo), "--status"]) == 1
+    assert "unknown" in capsys.readouterr().out
+
+
+def test_comparison_rollover_preserves_week_and_refuses_oversized_input(repo, monkeypatch):
+    train = _module(repo)
+    now = dt.datetime.now(dt.timezone.utc)
+    rows = _evidence(repo, now - dt.timedelta(minutes=20))
+    rows.extend({**rows[-1], "timestamp": (now - dt.timedelta(minutes=minute)).isoformat()}
+                for minute in range(18, 0, -2))
+    path = _write(repo, rows)
+    # Force turnover without a giant test fixture, and retain today's first row and new latest row.
+    monkeypatch.setattr(train, "COMPARISON_MAX_BYTES", path.stat().st_size + 100)
+    assert train.main(["depart", "--root", str(repo)]) == 0
+    retained = [json.loads(line) for line in path.read_text().splitlines()]
+    assert retained[:8] == rows[:8]
+    assert len(retained) <= len(rows)
+    previous = path.read_bytes()
+    monkeypatch.setattr(train, "COMPARISON_MAX_BYTES", len(previous) - 1)
+    assert train.main(["depart", "--root", str(repo)]) == 2
+    assert path.read_bytes() == previous
+
+
+def test_comparison_refusal_preserves_mandatory_anchors_and_symlink(repo, tmp_path, monkeypatch):
+    train = _module(repo)
+    now = dt.datetime.now(dt.timezone.utc)
+    path = _write(repo, _evidence(repo, now - dt.timedelta(minutes=1)))
+    previous = path.read_bytes()
+    monkeypatch.setattr(train, "COMPARISON_MAX_BYTES", len(previous))
+    assert train.main(["depart", "--root", str(repo)]) == 2
+    assert path.read_bytes() == previous
+
+    target = tmp_path / "other.jsonl"
+    path.rename(target)
+    path.symlink_to(target)
+    assert train.main(["depart", "--root", str(repo)]) == 2
+    assert path.is_symlink() and target.read_bytes() == previous

@@ -1686,3 +1686,25 @@ def test_flow_cli_day_range_is_shared_with_telemetry(flow_repo, days, status, mo
         expected = json.loads(direct.stdout)
         assert actual.pop("now") and expected.pop("now")
         assert actual == expected and actual["days"] == int(days)
+
+
+@pytest.mark.parametrize("mode,kind,severity", [("armed", "train-armed", "low"),
+                                               ("unknown", "train-arm-unknown", "high")])
+def test_tower_train_arm_findings(render_git, tmp_path, mode, kind, severity):
+    from datetime import datetime, timedelta, timezone
+
+    out = render_git(tmp_path / "repo", {"project_name": "t", "modules": {}})
+    path = out / ".git/process-train/train-arm.json"
+    last = datetime.now(timezone.utc) - timedelta(minutes=10)
+    path.parent.mkdir()
+    path.write_text(json.dumps({
+        "v": 1, "mode": mode, "timestamp": (last + timedelta(minutes=1)).isoformat(),
+        "reason": "week checked", "generation": "a" * 32, "endpoint_digest": "b" * 64,
+        "evidence": {"first": (last - timedelta(days=7)).isoformat(),
+                     "last": last.isoformat(), "dates": 8, "rows": 8},
+    }))
+    result = _tower(out, "--json", "--section", "findings")
+    assert result.returncode == 0, result.stderr
+    findings = json.loads(result.stdout)["findings"]
+    found, = [f for f in findings if f["kind"] == kind]
+    assert found["severity"] == severity

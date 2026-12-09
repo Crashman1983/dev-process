@@ -190,24 +190,50 @@ branches. A report that has yet to be published cannot supply a remote hold.
 
 Exit 0 means the comparison row was recorded, including an empty or waiting
 board. Exit 75 means the train lock was busy. Exit 2 means the comparison
-was refused. Actual departures still use the manual train, with deploy an
-explicit owner decision. The comparison record supplies no gate evidence.
+was refused. During comparison, departures use the manual train, with
+deploy an explicit owner decision. The comparison record supplies no gate
+evidence.
 
 To collect a week of comparisons with the systemd user timer:
 
 1. Follow the [tower guide](tower.md) to install the project-local user timer
-   and paired oneshot service. Set `PROCESS_TRAIN_HOME` in the service to the
-   absolute path of this project's existing integration checkout, locked if
-   linked. The tick runs autopilot and then that checkout's own `depart`
-   command. Keep `SuccessExitStatus=75` in the unit.
-2. Run `systemctl --user daemon-reload` and start the oneshot when dispatch
-   is idle. Check its status with `systemctl --user status` and its journal
-   with `journalctl --user -u`, using your service's name. Verify one new
-   comparison row in the common-directory record. Enable the timer with
-   `systemctl --user enable --now` and check `systemctl --user list-timers`.
+   and paired departure oneshot service. Set `PROCESS_TRAIN_HOME` in both
+   services to the absolute path of this project's existing integration
+   checkout, locked if linked. Keep `SuccessExitStatus=75` in the units.
+2. Verify a new comparison row in the common-directory record after a
+   scheduled tick. Check the departure unit's journal and both timer
+   registrations with `systemctl --user list-timers`.
 3. Keep the comparison rows for one week and review departures, path holds,
-   threshold waits and lane waits alongside manual use. End the comparison
-   schedule with `systemctl --user disable --now` on the timer.
+   threshold waits and lane waits alongside manual use.
+
+### Arm and disarm the train
+
+Confirm that the same direct origin endpoint served the comparison week.
+Use one identical fetch and push URL, with direct HTTPS, `ssh://` or the
+canonical absolute path of a local repository. Before arming, check the
+standalone installer hook, commit the merge suite configuration and leave
+both the staging and preboard worktree paths unused. Split or rewritten
+origins, wrapped hooks, configured preboard checks and existing staging
+checkouts use the manual train.
+
+Enable arming once dispatch can preserve the exact review tip on a refused
+offer and the dedicated service has the current review and gate
+authorization interfaces. From the train checkout on a terminal, run
+`uv run scripts/process/train.py arm --why "<reason>"`. Read the preview and
+type `arm` to confirm. The evidence needs at least seven elapsed days of
+departure comparisons on seven UTC dates, with the latest departure within
+24 hours. Run `uv run scripts/process/train.py arm --status`. Exit 0 means
+armed. Exit 1 prints off or unknown.
+
+The dedicated departure leg reports a refusal when authorization is
+unavailable. The armed publication cutoff is the pre-push frame's final
+authorization check. A disarm observed at that check prevents the update.
+Git may submit an update already authorized at the cutoff. Deploy remains
+an owner action.
+
+Run `uv run scripts/process/train.py disarm` to revoke the owner decision
+without restarting the project. Verify that `arm --status` prints off and
+returns 1. Dedicated ticks resume comparisons.
 
 ## Run settings
 

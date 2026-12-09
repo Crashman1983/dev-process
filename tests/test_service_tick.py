@@ -263,7 +263,7 @@ def test_documented_user_units_configure_oneshot(tick_checkouts, tmp_path):
     service_text, timer_text = service.read_text(), timer.read_text()
     assert all(f"\n{line}\n" in service_text for line in [
         f"WorkingDirectory={controller}",
-        f'ExecStart="{commands}/uv" run "{controller}/{SCRIPTS}/service_tick.py" --root "{controller}"',
+        f'ExecStart="{commands}/uv" run "{controller}/{SCRIPTS}/service_tick.py" --root "{controller}" --leg autopilot',
         "UnsetEnvironment=PROCESS_TRAIN_HOME",
         "Type=oneshot", "SuccessExitStatus=75", "KillMode=process",
         "StandardOutput=journal", "StandardError=journal",
@@ -272,6 +272,19 @@ def test_documented_user_units_configure_oneshot(tick_checkouts, tmp_path):
     assert all(f"\n{line}\n" in timer_text for line in [
         "OnActiveSec=2min", "OnUnitInactiveSec=2min", f"Unit={service.name}",
     ])
+
+
+def test_documented_departure_timer_is_dedicated(tick_checkouts):
+    controller, _, _ = tick_checkouts
+    doc = (controller / "docs/process/tower.md").read_text()
+    service = re.search(r"`process-train-PROJECT\.service`\n\n```ini\n(.*?)\n```", doc, re.S)
+    timer = re.search(r"`process-train-PROJECT\.timer`\n\n```ini\n(.*?)\n```", doc, re.S)
+    assert service and timer
+    assert 'Environment="PROCESS_TRAIN_HOME=/absolute/train-home"' in service[1]
+    assert "SuccessExitStatus=75" in service[1]
+    assert any(line.startswith("ExecStart=") and line.endswith("--leg depart")
+               for line in service[1].splitlines())
+    assert "Unit=process-train-PROJECT.service" in timer[1]
 
 
 def test_documented_user_units_verify(tick_checkouts, tmp_path, monkeypatch):
@@ -410,3 +423,49 @@ with events.with_suffix(".lock").open("a") as lock:
         systemctl("stop", timer.name, service.name, check=False)
         systemctl("reset-failed", service.name, check=False)
         systemctl("disable", "--runtime", timer.name, service.name, check=False)
+
+
+@pytest.mark.parametrize("leg,state,status,diagnostic", [
+    (None, "armed", 0, "dedicated"),
+    (None, "unknown", 2, "unknown"),
+    ("depart", "armed", 2, "authorization"),
+    ("depart", "off", 0, "comparison recorded"),
+    ("depart", None, 2, "PROCESS_TRAIN_HOME"),
+    ("autopilot", "armed", 0, "dispatch stdout"),
+])
+def test_armed_default_tick_never_runs_train(
+        tick_checkouts, tmp_path, monkeypatch, leg, state, status, diagnostic):
+    controller, _, commands = tick_checkouts
+    uv = commands / "uv"
+    uv.write_text(
+        '#!/bin/sh\n[ "$1" = run ] || exit 99\nshift\n'
+        'printf "%s\\n" "$*" >> "$TICK_COMMAND_LOG"\n'
+        'case "$1" in */dispatch.py) echo "dispatch stdout"; exit 0;; esac\n'
+        f'exec {shlex.quote(sys.executable)} "$@"\n'
+    )
+    state_path = controller / ".git/process-train/train-arm.json"
+    if state is not None:
+        monkeypatch.setenv("PROCESS_TRAIN_HOME", str(controller))
+    if state in ("armed", "unknown"):
+        from datetime import datetime, timedelta, timezone
+
+        last = datetime.now(timezone.utc) - timedelta(minutes=10)
+        state_path.parent.mkdir()
+        state_path.write_text(json.dumps({
+            "v": 1, "mode": "armed", "timestamp": (last + timedelta(minutes=1)).isoformat(),
+            "reason": "week confirmed", "generation": "a" * 32, "endpoint_digest": "b" * 64,
+            "evidence": {"first": (last - timedelta(days=7)).isoformat(),
+                         "last": last.isoformat(), "dates": 8, "rows": 8},
+        }) if state == "armed" else "{")
+
+    result = subprocess.run(
+        [sys.executable, str(controller / SCRIPTS / "service_tick.py"), "--root", str(controller),
+         *(["--leg", leg] if leg else [])], cwd=controller, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == status, result.stdout + result.stderr
+    assert diagnostic in result.stdout + result.stderr
+    log = tmp_path / "legs.jsonl"
+    invocations = log.read_text().splitlines() if log.exists() else []
+    assert sum("dispatch.py" in line for line in invocations) == (leg != "depart")
+    assert sum("--allow-armed" in line for line in invocations) == (leg == "depart" and state is not None)
+    assert state_path.with_name("comparison.jsonl").exists() == (state == "off")

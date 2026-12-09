@@ -128,6 +128,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Callable, NamedTuple
+from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling imports
@@ -3656,32 +3657,44 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"{value} is not valid JSON")
 
 
-def _declared(root: Path) -> bool | str:
-    """Read only the location declaration from the regular config blob at HEAD."""
+def _committed_testing(root: Path, ref: str) -> dict | None:
+    """Read the regular testing config blob, allowing genuine absence."""
     import testing_config  # noqa: PLC0415
 
     path = testing_config.CONFIG
-    refusal = f"cannot read the train declaration at HEAD ({path})"
-    raw = _git_bytes(root, "ls-tree", "-z", "--full-tree", "HEAD", "--", path)
+    raw = _git_bytes(root, "ls-tree", "-z", "--full-tree", ref, "--", path)
     if raw is None:
-        return f"{refusal}: git ls-tree failed"
+        raise ValueError("git ls-tree failed")
     if not raw:
-        return False
+        return None
     metadata, _, name = raw.partition(b"\t")
     fields = metadata.split()
     if (name != os.fsencode(path) + b"\0" or len(fields) != 3
             or fields[0] not in (b"100644", b"100755") or fields[1] != b"blob"):
-        return f"{refusal}: expected a regular file"
+        raise ValueError("expected a regular file")
     blob = _git_bytes(root, "cat-file", "blob", os.fsdecode(fields[2]))
     if blob is None:
-        return f"{refusal}: git cat-file failed"
-
+        raise ValueError("git cat-file failed")
     try:
         data = json.loads(blob.decode("utf-8"), parse_constant=_reject_json_constant)
-    except (ValueError, RecursionError):
-        return f"{refusal}: expected valid UTF-8 JSON"
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("expected valid UTF-8 JSON") from exc
     if not isinstance(data, dict):
-        return f"{refusal}: expected a JSON object"
+        raise ValueError("expected a JSON object")
+    return data
+
+
+def _declared(root: Path) -> bool | str:
+    """Read only the location declaration from the regular config blob at HEAD."""
+    import testing_config  # noqa: PLC0415
+
+    refusal = f"cannot read the train declaration at HEAD ({testing_config.CONFIG})"
+    try:
+        data = _committed_testing(root, "HEAD")
+    except ValueError as exc:
+        return f"{refusal}: {exc}"
+    if data is None:
+        return False
     value = data.get("train_worktree", False)
     if not isinstance(value, bool):
         return f"{refusal}: train_worktree must be true or false"
@@ -3715,6 +3728,14 @@ def _train_location(root: Path) -> str | None:
 
 
 COMPARISON_FILE = "comparison.jsonl"
+COMPARISON_MAX_BYTES = 64 * 1024 * 1024
+TRAIN_ARM_FILE = "train-arm.json"
+_ARM_REASON_LIMIT = 300
+_ARM_FUTURE = _dt.timedelta(minutes=5)
+_ARM_WEEK = _dt.timedelta(days=7)
+_ARM_FRESH = _dt.timedelta(days=1)
+_ENDPOINT_DIGEST = re.compile(r"[0-9a-f]{64}")
+_ARM_GENERATION = re.compile(r"[0-9a-f]{32}")
 _COMPARISON_HOLD_COMPONENTS = frozenset({"migration", "migrations", "data", "secret", "secrets"})
 
 
@@ -3732,11 +3753,16 @@ def _checkout_root(path: str | os.PathLike[str]) -> Path:
     return Path(os.fsdecode(top.removesuffix(b"\n"))).resolve()
 
 
-def _comparison_location(caller: str | os.PathLike[str], home: str | None) -> tuple[Path, Path, str]:
+def _checkout_common(caller: str | os.PathLike[str]) -> tuple[Path, Path]:
     root = _checkout_root(caller)
     common = _git_directory(root, "--git-common-dir")
     if common is None or not common.is_dir():
         raise ValueError(f"cannot verify the Git common directory at {root}")
+    return root, common
+
+
+def _comparison_location(caller: str | os.PathLike[str], home: str | None) -> tuple[Path, Path, str]:
+    root, common = _checkout_common(caller)
     if home is not None:
         try:
             root = _checkout_root(home)
@@ -3814,13 +3840,151 @@ def _comparison_sha(value: object) -> bool:
     return isinstance(value, str) and bool(_review.GIT_SHA.fullmatch(value))
 
 
+def _utc_timestamp(value: object) -> _dt.datetime:
+    if not isinstance(value, str):
+        raise ValueError("invalid timestamp")
+    parsed = _dt.datetime.fromisoformat(value)
+    if parsed.utcoffset() != _dt.timedelta(0):
+        raise ValueError("timestamp must be UTC")
+    return parsed
+
+
+def _arm_directory(common: Path) -> Path:
+    directory = common / TRAIN_DIR
+    try:
+        mode = directory.lstat().st_mode
+    except FileNotFoundError:
+        return directory
+    if not stat.S_ISDIR(mode):
+        raise ValueError(f"{directory} is not a real train directory")
+    return directory
+
+
+def _arm_evidence_record(evidence: object, armed_at: _dt.datetime) -> None:
+    if not isinstance(evidence, dict) or evidence.keys() != {"first", "last", "dates", "rows"}:
+        raise ValueError("invalid comparison evidence summary")
+    first = _utc_timestamp(evidence["first"])
+    last = _utc_timestamp(evidence["last"])
+    dates, rows = evidence["dates"], evidence["rows"]
+    if (type(dates) is not int or type(rows) is not int
+            or not 7 <= dates <= min(rows, (last.date() - first.date()).days + 1)
+            or not armed_at - _ARM_FRESH <= last <= armed_at + _ARM_FUTURE
+            or armed_at - first < _ARM_WEEK):
+        raise ValueError("invalid comparison evidence summary")
+
+
+def _arm_reason(value: object) -> bool:
+    return (isinstance(value, str) and 0 < len(value) <= _ARM_REASON_LIMIT
+            and bool(value.strip()) and not any(ord(char) < 32 or ord(char) == 127 for char in value))
+
+
+def arm_state(root: str | os.PathLike[str]) -> dict:
+    """Read the owner decision in the verified Git common directory."""
+    from test_select import _read_state  # noqa: PLC0415
+
+    try:
+        if problem := _git_override_problem(_report._GIT_ENV):
+            raise ValueError(problem)
+        _, common = _checkout_common(root)
+        path = _arm_directory(common) / TRAIN_ARM_FILE
+        try:
+            row = _read_state(path)
+        except FileNotFoundError:
+            return {"state": "off", "reason": "no owner arm decision"}
+        mode = row.get("mode")
+        timestamp = _utc_timestamp(row.get("timestamp"))
+        if (mode not in ("armed", "off") or not _arm_reason(row.get("reason"))
+                or timestamp > _dt.datetime.now(_dt.timezone.utc) + _ARM_FUTURE):
+            raise ValueError("invalid arm mode, reason or timestamp")
+        expected = {"v", "mode", "timestamp", "reason"}
+        if mode == "armed":
+            expected |= {"generation", "evidence", "endpoint_digest"}
+            if not (isinstance(row.get("generation"), str) and _ARM_GENERATION.fullmatch(row["generation"])
+                    and isinstance(row.get("endpoint_digest"), str)
+                    and _ENDPOINT_DIGEST.fullmatch(row["endpoint_digest"])):
+                raise ValueError("invalid arm generation or endpoint digest")
+            _arm_evidence_record(row.get("evidence"), timestamp)
+        if row.keys() != expected:
+            raise ValueError("invalid arm fields")
+        return {"state": mode, **{key: row[key] for key in expected - {"v", "mode"}}}
+    except (OSError, ValueError, subprocess.SubprocessError, RecursionError) as exc:
+        return {"state": "unknown", "reason": str(exc)}
+
+
+def arm_hold(root: str | os.PathLike[str]) -> bool:
+    return arm_state(root)["state"] != "off"
+
+
+def arm_findings(root: Path) -> list[dict]:
+    state = arm_state(root)
+    if state["state"] == "off":
+        return []
+    if state["state"] == "unknown":
+        return [{"kind": "train-arm-unknown", "severity": "high",
+                 "what": "train arm state is unknown", "because": state["reason"]}]
+    return [{"kind": "train-armed", "severity": "low",
+             "what": "train is armed", "because": state["reason"]}]
+
+
+def _armed_origin(root: Path) -> str:
+    """Resolve the single direct endpoint without exposing rejected URL credentials."""
+    overrides = {"GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_NAMESPACE"}
+    if overrides.intersection(os.environ) or overrides.intersection(_GIT_ENV):
+        raise ValueError("inherited Git configuration can change the origin")
+    rewrites = _git(root, "config", "--includes", "--get-regexp", r"^url\..*\.(insteadof|pushinsteadof)$")
+    if rewrites.returncode != 1:
+        raise ValueError("Git URL rewrites are configured or cannot be checked")
+    fetch = _git(root, "remote", "get-url", "--all", "origin")
+    push = _git(root, "remote", "get-url", "--push", "--all", "origin")
+    urls = fetch.stdout.splitlines()
+    if fetch.returncode or push.returncode or len(urls) != 1 or push.stdout.splitlines() != urls:
+        raise ValueError("the train needs one identical fetch and push origin endpoint")
+
+    endpoint = urls[0]
+    if not endpoint or any(ord(char) < 32 or ord(char) == 127 for char in endpoint):
+        raise ValueError("unsupported origin endpoint")
+    path = Path(endpoint)
+    if path.is_absolute():
+        try:
+            canonical = path.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError("the local origin must be a canonical absolute Git repository path") from exc
+        if str(canonical) == endpoint and canonical.is_dir() and any(
+            _git(root, "rev-parse", "--resolve-git-dir", str(candidate)).returncode == 0
+            for candidate in (canonical, canonical / ".git")
+        ):
+            return endpoint
+    else:
+        try:
+            parsed = urlsplit(endpoint)
+            if (parsed.scheme in ("https", "ssh") and parsed.hostname and parsed.path.startswith("/")
+                    and not parsed.query and not parsed.fragment and parsed.password is None
+                    and (parsed.scheme == "ssh" or parsed.username is None)
+                    and (parsed.port is None or parsed.port > 0)
+                    and not any(char.isspace() or char == "\\" for char in endpoint)):
+                return endpoint
+        except ValueError:
+            pass
+    raise ValueError("unsupported origin endpoint; use direct HTTPS, ssh:// or a canonical local repository")
+
+
+def _arm_preboard(root: Path) -> list[str] | None:
+    import testing_config  # noqa: PLC0415
+
+    head = _out(root, "rev-parse", "--verify", "HEAD^{commit}")
+    if not _comparison_sha(head):
+        raise ValueError("cannot verify the committed testing configuration")
+    data = _committed_testing(root, head)
+    return testing_config.parse(data or {})["preboard"]
+
+
 def _check_comparison_row(row: object) -> None:
     def strings(values: object) -> bool:
         return isinstance(values, list) and all(isinstance(value, str) for value in values)
 
     if (row["kind"] != "comparison" or not _comparison_sha(row["base_sha"])
             or not isinstance(row["would_depart"], bool) or not isinstance(row["reason"], str)
-            or _dt.datetime.fromisoformat(row["timestamp"]).utcoffset() != _dt.timedelta(0)):
+            or not isinstance(row["timestamp"], str)):
         raise ValueError("invalid comparison fields")
     trigger = row["trigger"]
     if trigger != {"kind": "depart"} and not (
@@ -3838,36 +4002,177 @@ def _check_comparison_row(row: object) -> None:
             raise ValueError("invalid comparison candidate")
 
 
-def _append_comparison(path: Path, row: dict) -> None:
+class _ComparisonLine(NamedTuple):
+    raw: bytes
+    timestamp: _dt.datetime
+    departure: bool
+
+
+def _comparison_line(raw: bytes) -> _ComparisonLine:
+    if not raw.endswith(b"\n"):
+        raise ValueError("unfinished comparison line")
+    row = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+    _check_comparison_row(row)
+    return _ComparisonLine(raw, _utc_timestamp(row["timestamp"]), row["trigger"]["kind"] == "depart")
+
+
+def _read_comparison(path: Path) -> list[_ComparisonLine]:
     try:
-        previous = path.read_bytes().decode("utf-8")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        previous = ""
-    for line_no, line in enumerate(previous.splitlines(), 1):
-        try:
-            _check_comparison_row(json.loads(line, parse_constant=_reject_json_constant))
-        except (ValueError, KeyError, TypeError, RecursionError) as exc:
-            raise ValueError(f"invalid comparison record {path}, line {line_no}") from exc
-    sep = "\n" if previous and not previous.endswith("\n") else ""
-    process_git.atomic_write_text(path, previous + sep + json.dumps(row, allow_nan=False) + "\n")
+        return []
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > COMPARISON_MAX_BYTES:
+            raise ValueError(f"{path} must be a bounded regular comparison record")
+        available = COMPARISON_MAX_BYTES
+        lines = []
+        while raw := stream.readline(available + 1):
+            available -= len(raw)
+            if available < 0:
+                raise ValueError(f"{path} exceeds the comparison byte limit")
+            try:
+                lines.append(_comparison_line(raw))
+            except (ValueError, KeyError, TypeError, RecursionError) as exc:
+                raise ValueError(f"invalid comparison record {path}, line {len(lines) + 1}") from exc
+    return lines
 
 
-def _compare_departure(caller: str | os.PathLike[str], *, pin: tuple[str, str] | None = None) -> tuple[int, str]:
+def _append_comparison(path: Path, row: dict) -> None:
+    previous = _read_comparison(path)
+    new = _comparison_line((json.dumps(row, allow_nan=False) + "\n").encode("utf-8"))
+    lines = [*previous, new]
+    first_date = new.timestamp.date() - _dt.timedelta(days=8)
+    anchors: dict[_dt.date, tuple[int, int]] = {}
+    for index, line in enumerate(lines):
+        day = line.timestamp.date()
+        if line.departure and first_date <= day <= new.timestamp.date():
+            first, last = anchors.get(day, (index, index))
+            if line.timestamp < lines[first].timestamp:
+                first = index
+            if line.timestamp >= lines[last].timestamp:
+                last = index
+            anchors[day] = (first, last)
+    kept = {len(previous), *(index for pair in anchors.values() for index in pair)}
+    available = COMPARISON_MAX_BYTES - sum(len(lines[index].raw) for index in kept)
+    if available < 0:
+        raise ValueError("comparison anchors and the new row exceed the byte limit")
+    for index in reversed(range(len(previous))):
+        size = len(lines[index].raw)
+        if index not in kept and size <= available:
+            kept.add(index)
+            available -= size
+    process_git.atomic_write_text(path, b"".join(lines[index].raw for index in sorted(kept)).decode("utf-8"))
+
+
+def _comparison_week(path: Path, now: _dt.datetime) -> dict:
+    departures = []
+    for line in _read_comparison(path):
+        if line.timestamp > now + _ARM_FUTURE:
+            raise ValueError("a comparison row is more than five minutes ahead")
+        if line.departure:
+            departures.append(line.timestamp)
+    dates = len({stamp.date() for stamp in departures})
+    if dates < 7 or now - min(departures) < _ARM_WEEK:
+        raise ValueError("need seven elapsed days of departures on at least seven UTC dates")
+    if now - max(departures) > _ARM_FRESH:
+        raise ValueError("the latest departure comparison is over 24 hours old")
+    return {"first": min(departures).isoformat(), "last": max(departures).isoformat(),
+            "dates": dates, "rows": len(departures)}
+
+
+def _change_arm(args: argparse.Namespace) -> int:
+    if args.command == "arm" and args.status:
+        state = arm_state(args.root)
+        print(f"train {state['state']}: {state['reason']}")
+        if "evidence" in state:
+            print(f"comparison evidence: {json.dumps(state['evidence'], sort_keys=True)}")
+        return 0 if state["state"] == "armed" else 1
+
+    arm = args.command == "arm"
+    reason = args.why if arm or args.why is not None else "owner disarmed"
+    try:
+        if problem := _git_override_problem(_report._GIT_ENV):
+            raise ValueError(problem)
+        if not _arm_reason(reason):
+            raise ValueError(f"provide a nonblank reason of at most {_ARM_REASON_LIMIT} characters")
+        if arm and not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise ValueError("arming requires stdin and stdout on a TTY")
+        now = _dt.datetime.now(_dt.timezone.utc)
+        row = {"v": 1, "mode": "armed" if arm else "off", "reason": reason}
+        if arm:
+            root, common, local = _comparison_location(args.root, None)
+            directory = _arm_directory(common)
+            path = directory / TRAIN_ARM_FILE
+            endpoint = _armed_origin(root)
+            if _arm_preboard(root):
+                raise ValueError("configured preboard requires the manual train")
+            evidence = _comparison_week(directory / COMPARISON_FILE, now)
+            print(f"origin: {endpoint}\ncommitted preboard: off")
+            print(f"comparison evidence: {json.dumps(evidence, sort_keys=True)}")
+            if input("Type arm to confirm: ") != "arm":
+                raise ValueError("owner confirmation did not match")
+            with _TrainLock(root, common=common):
+                if _comparison_location(args.root, None) != (root, common, local):
+                    raise ValueError("the train checkout changed after confirmation")
+                if _armed_origin(root) != endpoint or _arm_preboard(root):
+                    raise ValueError("the origin or preboard wiring changed after confirmation")
+                now = _dt.datetime.now(_dt.timezone.utc)
+                evidence = _comparison_week(_arm_directory(common) / COMPARISON_FILE, now)
+                process_git.atomic_write_json(path, {
+                    **row, "timestamp": now.isoformat(), "generation": uuid.uuid4().hex,
+                    "endpoint_digest": hashlib.sha256(os.fsencode(endpoint)).hexdigest(),
+                    "evidence": evidence,
+                })
+        else:
+            _, common = _checkout_common(args.root)
+            path = _arm_directory(common) / TRAIN_ARM_FILE
+            try:
+                process_git.atomic_write_json(path, {**row, "timestamp": now.isoformat()})
+            except OSError:
+                path.unlink(missing_ok=True)
+    except _TrainBusy as exc:
+        print(f"train {args.command} busy: {exc}", file=sys.stderr)
+        return 75
+    except (EOFError, OSError, ValueError, subprocess.SubprocessError, RecursionError) as exc:
+        print(f"train {args.command} refused: {exc}", file=sys.stderr)
+        return 2
+    print(f"train {row['mode']}: {reason}")
+    return 0
+
+
+def _compare_departure(caller: str | os.PathLike[str], *, pin: tuple[str, str] | None = None,
+                       allow_armed: bool = False) -> tuple[int, str]:
     import testing_config  # noqa: PLC0415
 
     try:
         if problem := _git_override_problem(_report._GIT_ENV):
             raise ValueError(problem)
-        minimum, hours = _comparison_thresholds()
         home = os.environ.get("PROCESS_TRAIN_HOME") if pin is not None else None
         root, common, local = _comparison_location(caller, home)
+        # Keep the legacy service leg short when an armed departure owns the lock.
+        if pin is None and not allow_armed:
+            state = arm_state(root)
+            if state["state"] == "armed":
+                return 0, "train armed: departure runs on the dedicated service leg"
+            if state["state"] == "unknown":
+                return 2, f"train arm state unknown: {state['reason']}"
+        directory = _arm_directory(common)
         with _TrainLock(root, common=common):
+            state = arm_state(root)
+            if state["state"] == "unknown":
+                return 2, f"train arm state unknown: {state['reason']}"
+            if state["state"] == "armed":
+                if pin is None and not allow_armed:
+                    return 0, "train armed: departure runs on the dedicated service leg"
+                return 2, "train armed: current review and gate authorization interfaces unavailable"
+            minimum, hours = _comparison_thresholds()
             sha, board = _comparison_board(root, local, pin)
             lanes = (testing_config.lane_status(root, env=git_environment(), checked=True)
                      if any(c["eligible"] for c in board) else [])
             ready, reason = departure(board, root, min_candidates=minimum, max_wait_hours=hours, lane_lines=lanes)
             trigger = {"kind": "depart"} if pin is None else {"kind": "offer", "branch": pin[0], "tip": pin[1]}
-            _append_comparison(common / TRAIN_DIR / COMPARISON_FILE, {
+            _append_comparison(directory / COMPARISON_FILE, {
                 "kind": "comparison", "timestamp": _dt.datetime.now(_dt.timezone.utc).isoformat(),
                 "trigger": trigger, "base_sha": sha, "candidates": board, "would_depart": ready, "reason": reason,
             })
@@ -3882,7 +4187,7 @@ def _compare_departure(caller: str | os.PathLike[str], *, pin: tuple[str, str] |
     return 0, f"train comparison recorded: {'would depart' if ready else 'would wait'} — {reason}"
 
 
-def offer(root: str | os.PathLike[str], *, branch: str, tip: str) -> dict[str, str]:
+def offer(root: str | os.PathLike[str], *, branch: str, tip: str, review: object = None) -> dict[str, str]:
     """Record a comparison triggered by the exact published review-pass pin."""
     status, reason = _compare_departure(root, pin=(branch, tip))
     return {"state": "comparison" if status == 0 else "refused", "reason": reason}
@@ -6355,6 +6660,15 @@ def main(argv: list[str]) -> int:
     sub = p.add_subparsers(dest="command", required=True)
     comparison = sub.add_parser("depart", help="record a comparison decision")
     comparison.add_argument("--root", default=".")
+    comparison.add_argument("--allow-armed", action="store_true")
+    arm = sub.add_parser("arm", help="arm departure after a comparison week")
+    arm.add_argument("--root", default=".")
+    mode = arm.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--why")
+    mode.add_argument("--status", action="store_true")
+    disarm = sub.add_parser("disarm", help="revoke the current arm decision")
+    disarm.add_argument("--root", default=".")
+    disarm.add_argument("--why")
     for name in ("plan", "run"):
         s = sub.add_parser(name)
         s.add_argument("--min-candidates", type=int)
@@ -6383,8 +6697,10 @@ def main(argv: list[str]) -> int:
     r.add_argument("--keep-branches", action="store_true")
     r.add_argument("--dry-run", action="store_true")
     a = p.parse_args(argv)
+    if a.command in ("arm", "disarm"):
+        return _change_arm(a)
     if a.command == "depart":
-        status, message = _compare_departure(a.root)
+        status, message = _compare_departure(a.root, allow_armed=a.allow_armed)
         print(message, file=sys.stderr if status else sys.stdout)
         return status
     if a.command == "run" and a.frontend_lane:
