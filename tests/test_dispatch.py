@@ -5867,6 +5867,41 @@ def test_owner_proceed_fallback_spec_kit(q_case):
     assert [e[:2] for e in q.events] == [("stop",), ("queue", "execute"), ("drain",)]
 
 
+def test_owner_veto_returns_a_session_started_on_the_integration_branch(q_case):
+    """Review R1 F1: a fresh plan session starts at main's tip (0 commits ahead) — its own
+    plans there are none, not unknown, so the vetoed session returns."""
+    q = q_case
+    _qid, _asked, _vetoed = _q_ask_and_veto(q)
+    q.rec["start_head"] = _qgit(q.root, "rev-parse", "main")
+    assert q.d._chain(q.root) == 0
+    assert [e[:2] for e in q.events] == [("stop",), ("queue", "plan"), ("drain",)]
+
+
+def test_owner_proceed_fresh_branch_on_main_with_an_archived_question_is_default(q_case, capsys):
+    """Review R1 F1: a blocked session at main's tip, where main archives an answered owner
+    question, keeps today's route (default), never `unknown`."""
+    q = q_case
+    _qgit(q.root, "checkout", "-q", "main")
+    archive = q.root / ".process-work/plans/archive"
+    archive.mkdir(parents=True, exist_ok=True)
+    (archive / "2026-01-01-old.md").write_text(
+        "# Old\n\n## Decisions\n\n- DECISION NEEDED 2026-01-01 owner (answered 2026-01-02): which?\n")
+    _qgit(q.root, "add", "-A")
+    _qgit(q.root, "commit", "-qm", "archive")
+    _qgit(q.root, "checkout", "-q", "-B", "7-feature", "main")
+    q.rec.update(phase="plan", start_head=_qgit(q.root, "rev-parse", "HEAD"))
+    q.rep["state"] = "blocked"
+    assert q.d._chain(q.root) == 0 and q.events == [("drain",)]
+    assert "unknown" not in capsys.readouterr().err
+
+
+def test_own_plan_texts_unknown_for_a_missing_commit(q_case):
+    """An unreadable `start_head` (gone from history) is unknown, never "no plans"."""
+    q = q_case
+    assert q.oq.own_plan_texts(q.root, "main", "7-feature", q.d) == []
+    assert q.oq.own_plan_texts(q.root, "0" * 40, "7-feature", q.d) is None
+
+
 # --- v2.129 Q: the worker's own question for the owner (T9, L-Q9) ---------------------
 
 _ASK = "a question for the owner goes through `owner_questions.py ask`"

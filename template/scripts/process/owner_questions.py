@@ -305,12 +305,17 @@ def find(lines: list[QLine], qid: str) -> dict[str, QLine] | str:
 def own_plan_texts(root: Path, tip: str, branch: str, dispatch=None) -> list[tuple[str, str]] | None:
     """(path, unfenced text) of the plans `tip` changes over its fork that are the branch's own
     — train's rule (`check_review.own_plans`, strict), archive and Spec Kit included. None when
-    git cannot tell: the caller reads that as unknown, never as "no plans"."""
+    git cannot tell: the caller reads that as unknown, never as "no plans". A tip on the
+    integration ref itself (a fresh branch, 0 commits ahead) has no range and no own plans."""
     if dispatch is None:
         import dispatch  # noqa: PLC0415  (the owner of a branch's issues and its fork)
     base = dispatch._integration_base(root, tip)
     if not base:
-        return None
+        # no range is no plans only for a real commit with no fork problem (`fork_problem`:
+        # on the integration ref, or without one); a missing commit or a shallow clone is unknown
+        if _git(root, "rev-parse", "--verify", "--quiet", f"{tip}^{{commit}}").returncode != 0:
+            return None
+        return [] if dispatch.fork_problem(root, tip) is None else None
 
     def read(rel: str) -> str | None:
         shown = _git(root, "show", f"{tip}:{rel}")
