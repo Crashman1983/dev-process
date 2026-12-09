@@ -61,6 +61,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling imports
 import check_review as _review  # noqa: E402
 import report as _report  # noqa: E402
+import blocked as _blocked  # noqa: E402
 
 import process_git  # noqa: E402
 import umbrella as _umbrella  # noqa: E402
@@ -87,6 +88,7 @@ PARKED = ("review-pass", "done", "idle", "failed")
 # not on the steward (#377) — unless --prompt-minutes, PROCESS_PROMPT_MINUTES
 # or the policy's `prompt_minutes` say otherwise
 PROMPT_MINUTES = 3
+HOLD_ALARM_MINUTES = 240
 PROMPT_LINES = 30  # the screen tail a dialog is looked for in: an agy dialog with a wrapped command spans many
 DONE_REPORT_DAYS = 7  # hide historical `done` reports older than this (unless --all-reports)
 MAX_IN_FLIGHT_PATHS = 20  # cap per-worktree `in_flight` paths in JSON output (unless --full-paths)
@@ -611,7 +613,30 @@ def questions(root: Path, wts: list[dict], elsewhere: list[dict] | None = None) 
     return out
 
 
-def sessions(root: Path) -> list[dict]:
+def _hold_age(epoch: object, now: float) -> int | None:
+    if type(epoch) not in (int, float) or not 0 < epoch <= now:
+        return None
+    return int((now - epoch) // 60)
+
+
+def _hold_evidence(root: Path, dispatch, rec: dict, inventory: list[dict]) -> dict | None:
+    if rec.get("state") == "unknown":
+        return _blocked.unknown(str(rec.get("defect") or "the dispatch record could not be verified"))
+    try:
+        matches = [wt for wt in inventory if wt.get("branch") == rec["branch"]
+                   and wt.get("path") == rec.get("worktree") and not wt.get("bare")]
+        if len(matches) != 1 or not Path(matches[0]["path"]).is_dir():
+            return _blocked.unknown("the session's worktree is unavailable in the local inventory")
+        head = matches[0].get("head")
+        if not isinstance(head, str) or not _blocked.FULL_HEAD.fullmatch(head):
+            return _blocked.unknown("the session's worktree HEAD is unreadable")
+        return dispatch.plan_gate_projection(root, rec, head=head)
+    except (OSError, ValueError, TypeError) as exc:
+        return _blocked.unknown(str(exc))
+
+
+def sessions(root: Path, *, hold_alarm_minutes: int | None = None, now: float | None = None,
+             inventory: list[dict] | None = None) -> list[dict]:
     """Dispatched worker sessions with their last printed line — the look at
     the workers the steward otherwise lacks."""
     try:
@@ -623,10 +648,29 @@ def sessions(root: Path) -> list[dict]:
     # model drift is read only where the policy names the harness's transcripts
     pattern = _dispatch.transcripts_pattern(root) if hasattr(_dispatch, "model_drift") else None
     input_line = _dispatch.prompt_pattern(root) if hasattr(_dispatch, "prompt_pattern") else None
-    now = time.time()
+    now = time.time() if now is None else now
     for rec in _dispatch.records(root):
         last, since, dialog, tail = _screen_tail(_dispatch, rec, input_line)
         rep = _dispatch.session_report(rec, reports) if hasattr(_dispatch, "session_report") else None
+        report_state = (rep or {}).get("state")
+        report_epoch = (rep or {}).get("epoch")
+        age = _hold_age(report_epoch, now)
+        aged = (hold_alarm_minutes is not None and age is not None and age >= hold_alarm_minutes
+                and not rec.get("remote") and report_state not in ("done", "blocked", "failed"))
+        legacy_check = not rec["alive"] or (since is not None and since >= WAIT_MINUTES)
+        phase_over = None
+        held = {}
+        try:
+            if (legacy_check or aged) and hasattr(_dispatch, "phase_over"):
+                phase_over = _dispatch.phase_over(root, rec, rep, local=True)
+        except (OSError, ValueError, TypeError) as exc:
+            if not aged:
+                raise
+            held["hold_evidence"] = _blocked.unknown(str(exc))
+        if aged:
+            held["hold_phase_over"] = phase_over
+            if phase_over is not False and "hold_evidence" not in held:
+                held["hold_evidence"] = _hold_evidence(root, _dispatch, rec, inventory or [])
         asked = _prompt_of(_dispatch, rec, dialog, tail, since, _failed_epoch(rep), now=now)
         sid = _dispatch.handover_session(rec) if hasattr(_dispatch, "handover_session") else ""
         where = (f"another host (reports via origin{', session ' + sid if sid else ''})" if rec.get("remote") else
@@ -650,13 +694,11 @@ def sessions(root: Path) -> list[dict]:
                     # the session's own word and whether its phase is over — dispatch's
                     # answer, the one chain acts on; asked of a quiet live worker and
                     # of one that ended (a finished phase is no dead worker)
-                    "report_state": (rep or {}).get("state"),
-                    "report_epoch": int((rep or {}).get("epoch") or 0) or None,
+                    "report_state": report_state,
+                    "report_epoch": report_epoch or None,
                     "report_note": str((rep or {}).get("note") or "")[:400],
                     "status_minutes_ago": status_age(rec.get("status_file"), time.time()),
-                    "phase_over": (_dispatch.phase_over(root, rec, rep, local=True)
-                                   if (not rec["alive"] or (since is not None and since >= WAIT_MINUTES))
-                                   and hasattr(_dispatch, "phase_over") else None)})
+                    "phase_over": phase_over if legacy_check else None, **held})
     return out
 
 
@@ -1263,6 +1305,10 @@ def resolve_prompt_minutes(root: Path, given: int | None = None) -> int:
     return _resolve_minutes(root, given, "PROCESS_PROMPT_MINUTES", "prompt_minutes", PROMPT_MINUTES)
 
 
+def resolve_hold_alarm_minutes(root: Path, given: int | None = None) -> int:
+    return _resolve_minutes(root, given, "PROCESS_HOLD_ALARM_MINUTES", "hold_alarm_minutes", HOLD_ALARM_MINUTES)
+
+
 def _resolve_minutes(root: Path, given: int | None, env_name: str, policy_key: str, default: int) -> int:
     """A threshold in minutes from whichever source sets it. A negative one is
     refused (refute v2.87: it read as "at once"); 0 is "at once" on purpose, a
@@ -1428,8 +1474,10 @@ def _announce(seen_path: Path, what: str, collect) -> list[dict]:
 # --- findings -----------------------------------------------------------------------
 
 def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUTES, *,
-             share_max: float = PROCESS_HEAVY_SHARE) -> list[dict]:
+             share_max: float = PROCESS_HEAVY_SHARE, hold_alarm_minutes: int = HOLD_ALARM_MINUTES,
+             now: float | None = None) -> list[dict]:
     out: list[dict] = []
+    now = time.time() if now is None else now
     b = table.get("balance")
     if b and b["commits"] >= BALANCE_MIN_COMMITS and b["process"] / b["commits"] > share_max:
         out.append({"kind": "process-heavy", "severity": "low",
@@ -1520,6 +1568,19 @@ def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUT
     # on another host shows no screen here: its reports speak for it
     asked = {q.get("branch") for q in table.get("questions", [])}
     for s in table.get("sessions", []):
+        if "hold_phase_over" in s and s["hold_phase_over"] is not False:
+            age = _hold_age(s.get("report_epoch"), now)
+            if age is not None and age >= hold_alarm_minutes:
+                ended = s["hold_phase_over"] is True
+                evidence = s.get("hold_evidence") or {}
+                reason = evidence.get("reason") or "judgement"
+                actor = evidence.get("actor", "steward") if evidence.get("reason") else "steward"
+                out.append({"kind": "held", "severity": "high" if ended else "medium",
+                            "branch": s["branch"], "reason": reason if ended else "unknown",
+                            "actor": actor if ended else "steward",
+                            "what": f"{s['branch']} ({s.get('phase')}): report is {age} min old; "
+                                    + ("phase ended" if ended else "phase end could not be checked"),
+                            "because": evidence.get("diagnostic") or "inspect the held phase and its next guard"})
         # a session that ended after its phase was over is done with it, not
         # dead (#161); cannot be told (None) still reports
         if (s.get("state") in ("dead", "gone") and s.get("report_state") != "done"
@@ -1546,6 +1607,7 @@ def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUT
             # steward's answer: no question-unrouted beside it (#377)
             if quiet is not None and quiet >= prompt_minutes:
                 out.append({"kind": "permission-prompt", "severity": "high", "branch": s["branch"],
+                            **_blocked.hold_reason("permission-prompt"),
                             "what": f"{s['branch']} ({s.get('phase')}) sits at a permission prompt for "
                                     f"{quiet} min: {s['prompt'][:160]}",
                             "because": f"a tmux worker stops at a tool it may not use until someone answers — "
@@ -1577,12 +1639,14 @@ def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUT
         if rep["state"] == "failed":
             # a broken run waits for nobody's answer — every minute is lost (#270)
             out.append({"kind": "failed", "severity": "high", "branch": rep["worker"],
+                        **_blocked.hold_reason("failed"),
                         "what": f"{rep['worker']} failed {rep['minutes_ago']} min ago: "
                                 f"{rep.get('note') or 'no reason given'}",
                         "because": "the run crashed, timed out or was killed — restart it or hand the work on; "
                                    "a failure is no question to answer"})
         if rep["state"] == "blocked" and rep["minutes_ago"] >= stale_minutes:
             out.append({"kind": "blocked", "severity": "high", "branch": rep["worker"],
+                        **_blocked.hold_reason("blocked"),
                         "what": f"{rep['worker']} blocked for {rep['minutes_ago']} min: {rep.get('note') or 'no reason given'}",
                         "because": "a blocked worker burns nothing but delivers nothing — unblock or reassign"})
     # a hold the reports above hide (#336): an `idle` or `planned` after the `blocked`, or
@@ -1594,6 +1658,7 @@ def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUT
         if latest == "blocked":
             continue
         out.append({"kind": "train-hold", "severity": "medium", "branch": rec["worker"],
+                    **_blocked.hold_reason("train-hold"),
                     "what": f"{rec['worker']}: the train holds it — `blocked` {rec['minutes_ago']} min ago"
                             f"{' on ' + rec['host'] if rec.get('host') else ''} "
                             f"({rec.get('note') or 'no reason given'}); latest report here: {latest or 'none'}",
@@ -1962,7 +2027,7 @@ def slow_sections(root: Path, table: dict) -> dict:
 def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
           prompt_minutes: int = PROMPT_MINUTES, all_reports: bool = False,
           full_paths: bool = False, sections: list[str] | tuple[str, ...] | None = None,
-          slow: bool = True) -> dict:
+          slow: bool = True, hold_alarm_minutes: int | None = None) -> dict:
     need = _expand_sections(sections)
     controller = None
     if "controller" in need:
@@ -1970,11 +2035,14 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
         controller = controller_view(root)
         if need == {"controller"}:
             return {"controller": controller}
+    hold_alarm_minutes = resolve_hold_alarm_minutes(root, hold_alarm_minutes)
     fetch_ok = True
     if remote:
         fetch_ok = _git(root, "fetch", "--quiet", "origin") is not None and _report.fetch_reports(root)
     ref = integration_ref(root)
-    wts = [describe_worktree(w, ref) for w in worktrees(root)] if "worktrees" in need else []
+    inventory = worktrees(root) if need & {"worktrees", "sessions"} else []
+    wts = [describe_worktree(w, ref) for w in inventory] if "worktrees" in need else []
+    now = time.time()
     if wts:
         procs = worktree_processes(wts)
         for w in wts:
@@ -2005,7 +2073,7 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
     if "questions" in need:
         table["questions"] = questions(root, wts, elsewhere)
     if "sessions" in need:
-        table["sessions"] = sessions(root)
+        table["sessions"] = sessions(root, hold_alarm_minutes=hold_alarm_minutes, now=now, inventory=inventory)
     if "reviews" in need:
         table["reviews"] = reviews_today(root)
     if "gates" in need:
@@ -2029,6 +2097,7 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
             table["umbrellas"] = groups
     if "findings" in need:
         table["findings"] = findings(table, stale_minutes, prompt_minutes,
+                                     hold_alarm_minutes=hold_alarm_minutes, now=now,
                                      share_max=process_share_limit(root)[0])
         table["findings"] += umbrella_findings
         if slow:
@@ -2514,6 +2583,9 @@ def main(argv: list[str]) -> int:
     p.add_argument("--prompt-minutes", type=int, default=None,
                    help="how long a tmux worker may sit at a permission prompt (default: "
                         "PROCESS_PROMPT_MINUTES, else the policy's `prompt_minutes`, else 3)")
+    p.add_argument("--hold-alarm-minutes", type=int, default=None,
+                   help="age of an ended local phase (default: PROCESS_HOLD_ALARM_MINUTES, else the "
+                        "policy's `hold_alarm_minutes`, else 240)")
     p.add_argument("--min-severity", choices=("high", "medium", "low"), default="low",
                    help="drop findings below this severity")
     p.add_argument("--remote", action="store_true",
@@ -2564,7 +2636,7 @@ def main(argv: list[str]) -> int:
     remote = a.remote or os.environ.get("PROCESS_TOWER_REMOTE") == "1"
     table = build(root, stale_minutes, remote=remote, prompt_minutes=prompt_minutes,
                   all_reports=a.all_reports, full_paths=a.full_paths,
-                  sections=a.section or None)
+                  sections=a.section or None, hold_alarm_minutes=a.hold_alarm_minutes)
     keep = {"high": ("high",), "medium": ("high", "medium"), "low": ("high", "medium", "low")}[a.min_severity]
     if "findings" in table:
         table["findings"] = [f for f in table["findings"] if f["severity"] in keep]

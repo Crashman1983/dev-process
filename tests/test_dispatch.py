@@ -2323,9 +2323,15 @@ def test_a_session_starts_on_what_origin_holds(render, tmp_path):
     assert r.returncode == 3 and "diverged" in r.stderr
 
 
-def test_chain_queues_no_execute_while_the_plan_gates_are_red(render, tmp_path, monkeypatch):
+@pytest.mark.parametrize("service_tick", [False, True])
+def test_chain_queues_no_execute_while_the_plan_gates_are_red(render, tmp_path, monkeypatch, capsys,
+                                                               request, service_tick):
     # a plan session stops before it pushes: downstream a missing
     # `design-contract:` line first turned the execute push red, thirty times
+    if service_tick:
+        p = request.getfixturevalue("service_plan")
+        _assert_service_red(p, monkeypatch, capsys, "red", "form")
+        return
     out = render(tmp_path, {"project_name": "d", "modules": {}})
     _repo(out)
     mod = _load_dispatch(out)
@@ -2363,6 +2369,293 @@ def test_plan_gates_reads_the_runner_verdict(render, tmp_path):
     assert mod.plan_gates(out) is None
     runner.unlink()
     assert mod.plan_gates(out) is None  # no gates in this project
+
+
+@pytest.fixture
+def service_plan(render, tmp_path, monkeypatch):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    runner = out / "scripts/process/gate_runner.py"
+    bundled_runner = runner.read_text()
+    runner.write_text(
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "with (Path.cwd() / '.git' / 'gate-calls').open('a') as log:\n"
+        "    print(' '.join(sys.argv[1:]), file=log)\n"
+        "print('ABORTED gates: child text')\n"
+        "print('FAILED gates: git', file=sys.stderr)\n"
+        "raise SystemExit(int(os.environ['TEST_GATE_STATUS']))\n"
+    )
+    _repo(out)
+    _git(out, "checkout", "-qb", "b")
+    d = _load_dispatch(out)
+    now = int(time.time())
+    rec = {"branch": "b", "issue": 7, "tier": 1, "phase": "plan",
+           "started": now, "worktree": str(out), "pid": 1, "pid_start": "original"}
+    d._write_record(out, "b", rec)
+    d._report.reports_path(out).write_text(
+        json.dumps({"worker": "b", "state": "planned", "epoch": now}) + "\n")
+    launches = []
+    monkeypatch.setattr(d, "start", lambda _root, *, phase, **_kw: launches.append(phase) or 0)
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda _root: [])
+    monkeypatch.setattr(d, "say", lambda *_a: pytest.fail("the controller must not send to the pane"))
+    monkeypatch.setattr(d, "_tmux", lambda *_a: pytest.fail("the fixture has no pane"))
+    return SimpleNamespace(
+        root=out, d=d, rec=rec, launches=launches, runner=runner, bundled_runner=bundled_runner,
+        history=out / ".git/process-dispatch/phases/7.json",
+        record=d._record_path(out, "b"), calls=out / ".git/gate-calls",
+        tick=lambda *args: d.main(["--root", str(out), "autopilot", "--service-tick", *args]),
+        head=lambda: _git(out, "rev-parse", "HEAD").stdout.strip(),
+        memo=lambda: d.issue_history(out, 7)["plan_gate_actions"]["b"],
+        replace=lambda: d._write_record(out, "b", {**rec, "pid_start": "replacement"}),
+    )
+
+
+@pytest.mark.parametrize(("exit_status", "outcome"), [(0, "green"), (3, "red"), (75, "abort")])
+def test_service_plan_reads_the_bundled_runners_verdict(service_plan, exit_status, outcome):
+    """AC-B1: a child verdict on either stream has no effect on B's classification."""
+    p = service_plan
+    p.runner.write_text(p.bundled_runner)
+    probe = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "print('ABORTED gates: child stdout')\n"
+        "print('FAILED gates: git', file=sys.stderr)\n"
+        "with Path(os.environ['PROCESS_SUITE_ABORT']).open('a') as marker:\n"
+        "    if sys.argv[1] == '75': marker.write('lane-busy full held by another run\\n')\n"
+        "raise SystemExit(int(sys.argv[1]))\n"
+    )
+    (p.root / "probe.py").write_text(probe)
+    (p.root / "docs/process/gates.local.json").write_text(json.dumps({
+        "probe": {"module": None, "exec": [sys.executable, "probe.py", str(exit_status)]},
+    }))
+    _git(p.root, "add", "-A")
+    _git(p.root, "commit", "-qm", "configure one gate")
+    assert p.tick() == 0
+    assert p.memo()["outcome"] == outcome
+    assert p.launches == (["execute"] if outcome == "green" else [])
+
+
+@pytest.mark.parametrize(("phase", "verdict", "reason"), [
+    ("review", "red", "judgement"), ("plan", "git-red", "judgement"),
+])
+def test_service_plan_red_is_saved_for_the_checking_session(service_plan, monkeypatch, capsys,
+                                                            phase, verdict, reason):
+    """AC-B1/B2: a judged red never reruns or queues execute in either gate context."""
+    p = service_plan
+    if phase == "review":
+        p.d._write_record(p.root, "b", {**p.rec, "phase": "review", "plan_review": True})
+        p.d._report.reports_path(p.root).write_text(
+            json.dumps({"worker": "b", "state": "review-pass", "epoch": p.rec["started"]}) + "\n")
+        monkeypatch.setattr(p.d, "plan_review_state", lambda *_a, **_kw: (1, True))
+    _assert_service_red(p, monkeypatch, capsys, verdict, reason)
+
+
+def _assert_service_red(p, monkeypatch, capsys, verdict, reason):
+    monkeypatch.setenv("TEST_GATE_STATUS", "21" if verdict == "git-red" else "20")
+    assert p.tick() == 0
+    assert p.memo()["outcome"] == verdict
+    assert p.memo()["head"] == p.head()
+    before = p.history.read_bytes()
+    assert p.tick() == 0
+    assert p.calls.read_text().splitlines() == ["--dispatch-verdict"]
+    assert p.history.read_bytes() == before and not p.launches
+    assert f"[{reason}; steward]" in capsys.readouterr().err
+    assert "plan_gates_red" not in json.loads(p.record.read_text())
+
+
+@pytest.mark.parametrize("conclusion", ["green", "abort", "missing", "replacement", "dirty"])
+def test_service_plan_has_one_same_head_retry(service_plan, monkeypatch, conclusion):
+    """AC-B2: only a confirmed abort opens the one retry, and it is spent first."""
+    p = service_plan
+    monkeypatch.setenv("TEST_GATE_STATUS", "22")
+    assert p.tick() == 0
+    assert p.memo()["outcome"] == "abort" and not p.memo()["retry_spent"]
+    if conclusion == "missing":
+        p.runner.unlink()
+        _git(p.root, "update-index", "--skip-worktree", str(p.runner.relative_to(p.root)))
+    elif conclusion == "replacement":
+        p.replace()
+    elif conclusion == "dirty":
+        run = p.d.process_git.run_isolated
+
+        def dirty(*a, **kw):
+            result = run(*a, **kw)
+            (p.root / "dirty.txt").write_text("worker editing")
+            return result
+
+        monkeypatch.setattr(p.d.process_git, "run_isolated", dirty)
+    elif conclusion == "green":
+        monkeypatch.setenv("TEST_GATE_STATUS", "0")
+    assert p.tick() == 0
+    if conclusion == "green":
+        assert p.launches == ["execute"]
+        assert p.memo()["outcome"] == "green" and p.memo()["retry_spent"]
+        p.replace()
+        monkeypatch.setenv("TEST_GATE_STATUS", "22")
+        assert p.tick() == 0
+        assert p.memo()["outcome"] == "abort" and p.memo()["retry_spent"]
+        assert p.tick() == 0
+        assert len(p.calls.read_text().splitlines()) == 3
+        return
+    assert not p.launches
+    if conclusion == "abort":
+        assert p.memo()["outcome"] == "abort" and p.memo()["retry_spent"]
+        p.replace()
+        assert p.tick() == p.tick() == 0
+        assert len(p.calls.read_text().splitlines()) == 2
+        _git(p.root, "commit", "--allow-empty", "-qm", "new head")
+        assert p.tick() == 0
+        assert p.memo()["head"] == p.head() and not p.memo()["retry_spent"]
+    elif conclusion == "dirty":
+        assert p.memo()["outcome"] == "pending" and p.memo()["retry_spent"]
+    else:
+        assert len(p.calls.read_text().splitlines()) == 1
+        assert p.tick() == 0 and not p.launches
+
+
+@pytest.mark.parametrize("fault", ["timeout", "interrupt", "reservation", "result", "replaced", "moved"])
+def test_service_plan_keeps_uncertain_reservations_parked(service_plan, monkeypatch, fault):
+    """AC-B2: failures cannot create an advancement or reset an uncertain budget."""
+    p = service_plan
+    monkeypatch.setenv("TEST_GATE_STATUS", "0")
+    save, run = p.d._save_json, p.d.process_git.run_isolated
+
+    def save_history(path, data):
+        if path == p.history:
+            outcome = data.get("plan_gate_actions", {}).get("b", {}).get("outcome")
+            if (fault == "reservation" and outcome == "pending") or (fault == "result" and outcome == "green"):
+                raise OSError("history write failed")
+        save(path, data)
+
+    def run_gate(*a, **kw):
+        if fault == "timeout":
+            raise subprocess.TimeoutExpired(a[0], 1)
+        if fault == "interrupt":
+            raise KeyboardInterrupt
+        result = run(*a, **kw)
+        if fault == "replaced":
+            p.replace()
+        if fault == "moved":
+            _git(p.root, "commit", "--allow-empty", "-qm", "new head")
+        return result
+
+    with monkeypatch.context() as m:
+        m.setattr(p.d, "_save_json", save_history)
+        m.setattr(p.d.process_git, "run_isolated", run_gate)
+        if fault == "interrupt":
+            with pytest.raises(KeyboardInterrupt):
+                p.tick()
+        else:
+            assert p.tick() == 0
+    assert not p.launches
+    if fault == "reservation":
+        assert not p.calls.exists() and "plan_gate_actions" not in json.loads(p.history.read_text())
+        return
+    before = p.history.read_bytes()
+    assert p.memo()["outcome"] == "pending"
+    p.replace()
+    _git(p.root, "commit", "--allow-empty", "-qm", "repair")
+    assert p.tick() == 0 and not p.launches and p.history.read_bytes() == before
+    assert p.d.chain(p.root) == 0 and p.launches == ["execute"]
+    assert p.history.read_bytes() == before
+
+
+@pytest.mark.parametrize("status", ["1", "75", "13", "21"])
+def test_service_plan_requires_a_fresh_verdict_after_a_same_head_repair(service_plan, monkeypatch, status):
+    """AC-B1/B2: exit status owns verdict provenance and re-dispatch can repair a Git red."""
+    p = service_plan
+    monkeypatch.setenv("TEST_GATE_STATUS", status)
+    assert p.tick() == 0 and not p.launches
+    assert p.memo()["outcome"] == ("git-red" if status == "21" else "unknown")
+    p.replace()
+    monkeypatch.setenv("TEST_GATE_STATUS", "0")
+    assert p.tick() == 0
+    if status == "21":
+        assert p.launches == ["execute"] and p.memo()["outcome"] == "green"
+    else:
+        assert not p.launches and p.memo()["outcome"] == "unknown"
+
+
+@pytest.mark.parametrize("history", [None, "{", "[]", '{"plan_gate_actions": []}', '{"branches": null}'])
+def test_service_plan_holds_on_missing_or_damaged_history(service_plan, monkeypatch, history):
+    """AC-B2: damaged history cannot replenish an automatic retry."""
+    p = service_plan
+    if history is None:
+        p.history.unlink()
+    else:
+        p.history.write_text(history)
+        p.replace()
+        assert p.history.read_text() == history
+    monkeypatch.setenv("TEST_GATE_STATUS", "0")
+    assert p.tick() == 0 and not p.calls.exists() and not p.launches
+
+
+def test_foreground_repair_requires_an_existing_runner(service_plan, monkeypatch):
+    """AC-B2: confirmed absence is safe for an ordinary first check only."""
+    p = service_plan
+    monkeypatch.setenv("TEST_GATE_STATUS", "22")
+    assert p.tick() == p.tick() == 0
+    assert p.memo()["retry_spent"]
+    before = p.history.read_bytes()
+    p.runner.unlink()
+    _git(p.root, "update-index", "--skip-worktree", str(p.runner.relative_to(p.root)))
+    assert p.d.chain(p.root) == 0 and not p.launches
+    assert p.history.read_bytes() == before
+
+
+def test_service_plan_preserves_an_invalid_legacy_memo(service_plan, monkeypatch):
+    """AC-B2: an unreadable dispatch record memo supplies no advancement."""
+    p = service_plan
+    p.d._write_record(p.root, "b", {**p.rec, "plan_gates_red": []})
+    monkeypatch.setenv("TEST_GATE_STATUS", "0")
+    assert p.tick() == 0 and not p.calls.exists() and not p.launches
+
+
+def test_service_plan_does_not_stop_a_same_second_replacement_after_green(service_plan, monkeypatch):
+    """AC-B2: the ordinary tail still checks the full identity after a verdict."""
+    p = service_plan
+    monkeypatch.setenv("TEST_GATE_STATUS", "0")
+    queue_load = p.d.queue_load
+
+    def replace_before_queue_read(root, **kw):
+        if p.memo()["outcome"] == "green":
+            p.replace()
+        return queue_load(root, **kw)
+
+    monkeypatch.setattr(p.d, "queue_load", replace_before_queue_read)
+    assert p.tick() == 0 and not p.launches and p.record.exists()
+
+
+def test_service_plan_projects_only_saved_evidence(service_plan, monkeypatch, capsys):
+    """AC-B3: dry-run and controller view read saved state, including the full head."""
+    p = service_plan
+    monkeypatch.setenv("TEST_GATE_STATUS", "22")
+    assert p.tick() == 0
+    saved = p.head()
+    _git(p.root, "commit", "--allow-empty", "-qm", "unobserved head")
+    before = p.history.read_bytes(), p.record.read_bytes(), p.calls.read_bytes()
+    assert p.tick("--dry-run") == 0
+    dry = capsys.readouterr().out
+    assert saved in dry and "abort" in dry and p.head() not in dry
+    item = next(i for i in p.d.controller_view(p.root)["items"] if i["subject"] == "b")
+    assert item["plan_gate"]["last_observed_head"] == saved
+    assert item["plan_gate"]["outcome"] == "abort"
+    assert item["plan_gate"]["actor"] == "controller" and not item["plan_gate"]["retry_spent"]
+    assert set(item["plan_gate"]) == {"last_observed_head", "outcome", "actor", "retry_spent"}
+    assert "child text" not in dry
+    assert (p.history.read_bytes(), p.record.read_bytes(), p.calls.read_bytes()) == before
+
+
+def test_plain_autopilot_keeps_the_legacy_plan_memo(service_plan, monkeypatch):
+    """AC-B3: foreground autopilot uses the legacy diagnostic and record."""
+    p = service_plan
+    monkeypatch.setenv("TEST_GATE_STATUS", "1")
+    assert p.d.autopilot(p.root) == 0
+    assert p.calls.read_text().splitlines() == [""]
+    assert json.loads(p.record.read_text())["plan_gates_red"] == p.head()
+    assert "plan_gate_actions" not in json.loads(p.history.read_text())
+    assert p.tick() == 0  # legacy red at this head is held without inventing retry authority
+    assert p.calls.read_text().splitlines() == [""] and not p.launches
 
 
 def _plan_pass(out: Path, tier: int, work: str = "2026-10-09-fetch") -> None:
@@ -3824,7 +4117,8 @@ def test_v2107_auto_fix_round_canonical_and_epic_isolation(render, tmp_path, cap
     head = _git(out, "rev-parse", "HEAD").stdout.strip()
     j.write_text(f"REVIEW work=42 tier=2 reviewer=fresh model=claude-opus-5 "
                  f"independence=bundle,non-implementing verdict=block round=1 "
-                 f"base={base} head={head} diff={'0' * 64}\n")
+                 f"base={base} head={head} diff={'0' * 64}\n"
+                 "REVIEW work=unrelated verdict=block round=broken\n")
     _git(out, "add", "-A")
     _git(out, "commit", "-q", "-m", "review: block 42")
     _git(out, "push", "-q", "origin", "42-feat")
