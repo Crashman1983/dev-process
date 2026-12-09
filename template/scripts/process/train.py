@@ -2345,6 +2345,12 @@ class _TrainBusy(Exception):
     """Another `train run` already holds `train.lock` (v2.105 P4.3 M4)."""
 
 
+def _lock_contention(exc: _TrainBusy) -> bool:
+    """FileLock's nonblocking path also wraps OS locking errors in _TrainBusy."""
+    cause = exc.__cause__
+    return not isinstance(cause, OSError) or cause.errno in (errno.EAGAIN, errno.EACCES, errno.EDEADLK)
+
+
 class _TrainPathRefusal(SystemExit):
     """A reserved worktree path cannot be safely used."""
 
@@ -3868,7 +3874,7 @@ def _arm_evidence_record(evidence: object, armed_at: _dt.datetime) -> None:
     dates, rows = evidence["dates"], evidence["rows"]
     if (type(dates) is not int or type(rows) is not int
             or not 7 <= dates <= min(rows, (last.date() - first.date()).days + 1)
-            or not armed_at - _ARM_FRESH <= last <= armed_at + _ARM_FUTURE
+            or not -_ARM_FUTURE <= armed_at - last <= _ARM_FRESH
             or armed_at - first < _ARM_WEEK):
         raise ValueError("invalid comparison evidence summary")
 
@@ -3907,8 +3913,8 @@ def arm_state(root: str | os.PathLike[str]) -> dict:
         if row.keys() != expected:
             raise ValueError("invalid arm fields")
         return {"state": mode, **{key: row[key] for key in expected - {"v", "mode"}}}
-    except (OSError, ValueError, subprocess.SubprocessError, RecursionError) as exc:
-        return {"state": "unknown", "reason": str(exc)}
+    except (OSError, ValueError, ArithmeticError, subprocess.SubprocessError, RecursionError) as exc:
+        return {"state": "unknown", "reason": str(exc).strip() or type(exc).__name__}
 
 
 def arm_hold(root: str | os.PathLike[str]) -> bool:
@@ -4132,6 +4138,9 @@ def _change_arm(args: argparse.Namespace) -> int:
             except OSError:
                 path.unlink(missing_ok=True)
     except _TrainBusy as exc:
+        if not _lock_contention(exc):
+            print(f"train {args.command} refused: {exc.__cause__}", file=sys.stderr)
+            return 2
         print(f"train {args.command} busy: {exc}", file=sys.stderr)
         return 75
     except (EOFError, OSError, ValueError, subprocess.SubprocessError, RecursionError) as exc:
@@ -4177,10 +4186,8 @@ def _compare_departure(caller: str | os.PathLike[str], *, pin: tuple[str, str] |
                 "trigger": trigger, "base_sha": sha, "candidates": board, "would_depart": ready, "reason": reason,
             })
     except _TrainBusy as exc:
-        # FileLock's nonblocking path also wraps OS locking errors in _TrainBusy.
-        cause = exc.__cause__
-        if isinstance(cause, OSError) and cause.errno not in (errno.EAGAIN, errno.EACCES, errno.EDEADLK):
-            return 2, f"train comparison refused: {cause}"
+        if not _lock_contention(exc):
+            return 2, f"train comparison refused: {exc.__cause__}"
         return 75, f"train comparison busy: {exc}"
     except (OSError, ValueError, _review.GitReadError, subprocess.SubprocessError, RecursionError) as exc:
         return 2, f"train comparison refused: {exc}"

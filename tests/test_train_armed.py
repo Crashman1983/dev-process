@@ -198,3 +198,51 @@ def test_comparison_refusal_preserves_mandatory_anchors_and_symlink(repo, tmp_pa
     path.symlink_to(target)
     assert train.main(["depart", "--root", str(repo)]) == 2
     assert path.is_symlink() and target.read_bytes() == previous
+
+
+def test_arm_lock_errors_and_double_disarm_failure_refuse(repo, tmp_path, monkeypatch, capsys):
+    import errno
+
+    _with_origin(repo, tmp_path)
+    now = dt.datetime.now(dt.timezone.utc)
+    path = _write(repo, _evidence(repo, now - dt.timedelta(minutes=1))).with_name("train-arm.json")
+    train = _module(repo)
+    _owner(monkeypatch)
+
+    def broken_lock(self):
+        try:
+            raise OSError(errno.ENOSYS, "locking unsupported")
+        except OSError as cause:
+            raise train._TrainBusy("lock failed") from cause
+
+    monkeypatch.setattr(train._TrainLock, "__enter__", broken_lock)
+    assert train.main(["arm", "--root", str(repo), "--why", "week checked"]) == 2
+    assert "locking unsupported" in capsys.readouterr().err
+    assert not path.exists()
+    monkeypatch.undo()
+
+    _owner(monkeypatch)
+    assert train.main(["arm", "--root", str(repo), "--why", "week checked"]) == 0
+
+    def reject(*_args, **_kwargs):
+        raise PermissionError("write blocked")
+
+    monkeypatch.setattr(train.os, "replace", reject)
+    monkeypatch.setattr(type(path), "unlink", reject)
+    assert train.main(["disarm", "--root", str(repo)]) == 2
+    assert "refused" in capsys.readouterr().err
+
+
+def test_arm_unknown_reason_is_never_blank(repo, monkeypatch):
+    train = _module(repo)
+
+    def silent(_path):
+        raise ValueError("")
+
+    import sys
+
+    monkeypatch.setattr(sys.modules["test_select"], "_read_state", silent)
+    state = train.arm_state(repo)
+    assert state == {"state": "unknown", "reason": "ValueError"}
+    (finding,) = train.arm_findings(repo)
+    assert finding["kind"] == "train-arm-unknown" and finding["severity"] == "high" and finding["because"]
