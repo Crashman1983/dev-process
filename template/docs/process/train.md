@@ -216,12 +216,7 @@ both the staging and preboard worktree paths unused. Split or rewritten
 origins, wrapped hooks, configured preboard checks and existing staging
 checkouts use the manual train.
 
-Arming is not yet available: this train decides armed offers and judges
-their whole incoming history, but its staged departure and guarded push are
-still missing. Until they ship, `train.py arm` refuses and names the missing
-publication, and a dedicated departure leg that finds an armed record exits
-2. A project stays in its comparison loop. When arming ships, run
-`uv run scripts/process/train.py arm --why "<reason>"` from the train
+Run `uv run scripts/process/train.py arm --why "<reason>"` from the train
 checkout on a terminal, read the preview and type `arm` to confirm. The
 evidence needs at least seven elapsed days of departure comparisons on seven
 UTC dates, with the latest departure within 24 hours. The integration branch
@@ -238,6 +233,45 @@ records a `held` row with those paths for the owner. A clean, eligible
 passenger records a `boarded` row. Dispatch keeps the session in both cases,
 and keeps a refused session for a retry at the same tip. Deploy remains an
 owner action.
+
+The dedicated departure leg (`service_tick.py --leg depart`, which runs
+`train.py depart --allow-armed`) departs with one passenger. Under the train
+lock it requires a clean integration checkout at origin's integration tip,
+the committed testing configuration with a `merge_suite` and no preboard,
+no `PROCESS_SKIP`, an unaltered suite environment, the verified standalone
+pre-push guard, and absent, unregistered staging and preboard paths. It
+refreshes branches and reports from the pinned endpoint, rechecks each
+boarded offer of the current arm generation (exact local and origin tip,
+eligibility, the whole history, and the same completed review session with
+the same attested pass), and reads the red ledger strictly. With nobody
+eligible, a red gate or a busy lane it records a `wait` row and exits 0.
+
+Otherwise it records a `depart` row before staging. That attempt consumes the
+session and tip for good, also across disarm and re-arm. The train merges the
+passenger into a new `train/armed-<stamp>` checkout at the pinned base, checks
+that the result is the offered commits plus one merge with parents
+`[base, passenger tip]` and no protected path, then runs the configured
+preflight, the process gates fresh (`--no-cache --dispatch-verdict`) and one
+full merge suite, and certifies that run. A red or aborted gate, a `git`
+judgement, any other runner exit, a red or aborted suite, a tracked edit or a
+missing certificate ends the attempt without a retry. The train pushes the
+judged SHA to the pinned endpoint with
+`--force-with-lease=refs/heads/<main>:<base>`, no tags and no submodules,
+through a private copy of the verified guard. The pre-push frame adds only
+refusals in this case: fresh gates, no stamp or tree reuse, a full merge
+certificate from the staging run, then a final check of the review decision,
+the passenger's reports and the staged tree. The re-read of the same arm
+generation comes last. A disarm seen there stops the push; once that check
+passed, Git may still update origin. After a successful push the local
+integration branch fast-forwards to the same SHA and the staging checkout is
+removed. Deploy, branch and worktree cleanup stay with the owner.
+
+Exit 0 means a recorded wait or a published departure, 75 a busy train lock,
+2 a refusal before any attempt (no row), and 1 a failed or rejected attempt.
+A refused attempt leaves its staging checkout and `train/armed-<stamp>` ref
+for inspection. The next armed departure refuses until the owner removes
+them, and the passenger then goes through the manual train. The
+`<stamp>-armed.log` in the train directory records each step.
 
 Run `uv run scripts/process/train.py disarm` to revoke the owner decision
 without restarting the project. Verify that `arm --status` prints off and

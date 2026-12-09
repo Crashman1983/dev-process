@@ -490,7 +490,7 @@ WantedBy=timers.target
 their dispatch tick. Leave `RemainAfterExit` at its default so each timer
 can start a fresh oneshot after completion. Exit 75 means contention and
 counts as success for systemd. The departure journal shows comparisons,
-waits and refusals. A legacy service without `--leg` still calls dispatch
+armed waits, attempts and refusals. A legacy service without `--leg` still calls dispatch
 and the comparison entry. Once armed, that entry directs the owner to the
 dedicated departure leg.
 
