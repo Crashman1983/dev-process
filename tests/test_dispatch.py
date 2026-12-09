@@ -5220,3 +5220,316 @@ def test_register_failure_is_visible_and_harmless_at_start(risk_start, monkeypat
     prompt = start()
     assert "Open risks unknown" in prompt and "risks.py list" in prompt
     assert "internal register failure" not in prompt
+
+
+@pytest.mark.parametrize("damage", ["listing", "plan", "utf8", "rename-source", "open", "none"])
+def test_origin_completion_in_the_explicit_pushed_chain(offer_session, monkeypatch, capsys, damage):
+    """O AC-1 and AC-3: unreadable discovery holds the real execute transition."""
+    mod, work, _, record = offer_session
+    destination = ".process-work/plans/2026-12-08-new.md"
+    source = ".process-work/plans/2026-12-08-old.md"
+    if damage == "rename-source":
+        _git(work, "checkout", "-q", "main")
+        _commit_file(work, source, "# Old\nissue: #8\n" + "Context\n" * 30, "old plan")
+        _git(work, "push", "-q", "origin", "main")
+        _git(work, "checkout", "-q", "-B", "w", "main")
+        _git(work, "mv", source, destination)
+        _commit_file(work, destination, "# Old\nissue: #7\n" + "Context\n" * 30, "rename with new issue")
+    else:
+        _commit_file(work, destination, "# New\nissue: #7\n- [x] done\n", "new plan")
+    second = ".process-work/plans/2026-12-08-second.md"
+    task = "- [ ] open\n" if damage == "open" else "- [x] done\n"
+    _commit_file(work, second, "# Second\n" + task + "\n```md\n- [ ] example\n```\n", "second plan")
+    if damage == "utf8":
+        (work / second).write_bytes(b"# Invalid\n\xff\n")
+        _git(work, "commit", "-qam", "unreadable plan")
+    _commit_file(work, "a.py", "a = 1\n", "implement")
+    _git(work, "push", "-q", "--force", "origin", "w")
+    record(phase="execute", state="pushed")
+    if damage in ("listing", "plan", "rename-source"):
+        read_bytes = mod._review._git_bytes
+
+        def read(root, *argv):
+            if (damage == "listing" and argv[:2] == ("diff", "--name-status")
+                    or damage == "plan" and argv[0] == "show" and argv[1].endswith(":" + second)
+                    or damage == "rename-source" and argv[0] == "show" and argv[1].endswith(":" + source)):
+                return None
+            return read_bytes(root, *argv)
+
+        git = mod._git
+
+        def git_read(root, *argv):
+            if damage == "plan" and argv[0] == "show" and argv[1].endswith(":" + second):
+                return subprocess.CompletedProcess(argv, 1, "", "missing plan blob")
+            return git(root, *argv)
+
+        monkeypatch.setattr(mod._review, "_git_bytes", read)
+        monkeypatch.setattr(mod, "_git", git_read)
+
+    assert mod.chain(work) == 0
+    queue = mod.queue_load(work)
+    if damage == "none":
+        assert [(row["issue"], row["phase"]) for row in queue] == [(7, "review")]
+    else:
+        assert queue == []
+        said = capsys.readouterr()
+        if damage == "open":
+            assert "still has open tasks" in said.out
+        else:
+            assert "cannot read its plan or code on origin" in said.err
+
+
+@pytest.mark.parametrize("publication", ["same", "moved", "deleted"])
+def test_origin_phase_base_follows_bundle_in_chain(render, tmp_path, monkeypatch, capsys, publication):
+    """O AC-2: a second host can move origin between chain prefetch and launch."""
+    root = render(tmp_path / "controller", {"project_name": "d", "modules": {}})
+    policy = root / "docs/process/model-policy.json"
+    values = json.loads(policy.read_text())
+    values["tiers"]["3"]["review"] = {"model": "gpt-6-astra", "harness": "codex"}
+    policy.write_text(json.dumps(values))
+    _repo(root)
+    origin = tmp_path / "origin.git"
+    _git(root, "clone", "-q", "--bare", str(root), str(origin))
+    _git(root, "remote", "add", "origin", str(origin))
+    _git(root, "checkout", "-qb", "w")
+    _commit_file(root, ".process-work/plans/2026-12-08-work.md",
+                 "# Work\ntier: 3\nissue: #7\n- [x] done\n", "completed plan")
+    _commit_file(root, "src/a.py", "a = 1\n", "code")
+    head = _git(root, "rev-parse", "HEAD").stdout.strip()
+    base = _git(root, "rev-parse", "main").stdout.strip()
+    _git(root, "push", "-q", "origin", "w")
+    _git(root, "checkout", "-q", "main")
+    _git(root, "fetch", "-q", "origin")
+    other = tmp_path / "reviewer"
+    _git(root, "clone", "-q", "-b", "w", str(origin), str(other))
+    _git(other, "config", "user.email", "t@t")
+    _git(other, "config", "user.name", "t")
+
+    d = _load_dispatch(root)
+    import _dispatch_codex as codex
+
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_kw: [])
+    monkeypatch.setattr(codex, "executable", lambda *_a, **_kw: sys.executable)
+    monkeypatch.setattr(codex, "probe", lambda *_a: None)
+    monkeypatch.setattr(codex, "activate", lambda *_: None)
+    prepare = codex.prepare_review
+    line = (f"REVIEW work=7 tier=3 reviewer=fresh model=cross "
+            f"independence=bundle,non-implementing,cross-model verdict=pass round=1 base={base} head={head}\n")
+
+    def build(wt, *args, **kwargs):
+        bundle = prepare(wt, *args, **kwargs)
+        assert d._remote_head(root, "w") == head
+        if publication == "moved":
+            _commit_file(other, ".process-work/journal/pass.md", line, "attestation")
+            _git(other, "push", "-q", "origin", "w")
+        elif publication == "deleted":
+            _git(other, "push", "-q", "origin", "--delete", "w")
+        return bundle
+
+    launches = []
+
+    def launch(_parent, _argv, _wt, env, rec, **_kwargs):
+        launches.append(env["PROCESS_PHASE_BASE"])
+        assert d._remote_head(root, "w") == head  # the surrounding cache was restored
+        evidence = Path(rec["schema"]).parent
+        receipt = {"pid": os.getpid(), "invocation": "fixture"}
+        (evidence / "terminal.json").write_text(json.dumps({**receipt, "outcome": "completed", "exit_code": 0}))
+        return {**receipt, "evidence": str(evidence)}
+
+    monkeypatch.setattr(codex, "prepare_review", build)
+    monkeypatch.setattr(codex, "launch", launch)
+    d._write_record(root, "w", {"branch": "w", "issue": 7, "tier": 3, "phase": "execute",
+                                "started": int(time.time()), "worktree": str(root)})
+    d._report.write_report(root, "pushed", issue=7, note="", worker="w", model="fixture")
+    assert d.chain(root) == 0
+    said = capsys.readouterr()
+    assert len(launches) == 1, said.out + said.err
+    rec = d._load_record(root, "w")[1]
+    assert rec["binding"]["head"] == head
+    if publication == "same":
+        assert launches == [head] and rec["phase_base"] == head
+        wt = Path(rec["worktree"])
+        _commit_file(wt, ".process-work/journal/pass.md", line, "attestation")
+        _git(wt, "push", "-q", "origin", "w")
+        tip = _git(wt, "rev-parse", "HEAD").stdout.strip()
+        d._report.write_report(root, "review-pass", issue=7, note="", worker="w", model="fixture")
+        offered = []
+
+        def offer(root, *, branch, tip):
+            with d._strict_record_reads():
+                current = d._load_record(root, branch)[1]
+            offered.append(d.phase_attestation(root, current, tip))
+            return {"state": "comparison", "reason": "observed"}
+
+        monkeypatch.setitem(sys.modules, "train", SimpleNamespace(offer=offer))
+        monkeypatch.setattr(d, "stop", lambda *_a, **_kw: 0)
+        assert d.chain(root) == 0
+        assert offered == [d.PhaseAttestation(tip, "#7", d._review._record_identity(
+            d._review.parse_review_lines(line)[0][0][1]))]
+    else:
+        expected = _git(other, "rev-parse", "HEAD").stdout.strip() if publication == "moved" else ""
+        assert launches == [expected] and "phase_base" not in rec
+
+
+@pytest.mark.parametrize("condition", [
+    "pass", "higher-block", "equal-block", "alias-block", "stale-head", "code-changed", "moved-tip",
+    "malformed", "plan-lens", "legacy", "unknown-base", "quick", "delta", "alias-pass", "tied",
+    "invalid-other-plan", "ambiguous", "issue-only", "full-stem", "bad-issue", "independence", "plan-key",
+    "issue-matches-only-alias",
+])
+def test_phase_attestation_identity_is_bound_to_the_review(offer_session, condition):
+    """O AC-2: proof comes from one published attestation shape, independently of authorization."""
+    d, work, _, record = offer_session
+    _git(work, "reset", "--hard", "main")
+    slug = {"plan-key": "2026-12-08-work-plan", "issue-matches-only-alias": "2026-12-08-7"}.get(
+        condition, "2026-12-08-work")
+    base = _git(work, "rev-parse", "main").stdout.strip()
+    if condition != "issue-only":
+        issue = 8 if condition == "issue-matches-only-alias" else 7
+        _commit_file(work, f".process-work/plans/{slug}.md", f"# Work\nissue: #{issue}\n", "plan")
+    if condition == "ambiguous":
+        _commit_file(work, ".process-work/plans/other.md", "# Also #7\nissue: #7\n", "other plan")
+    if condition == "plan-key":
+        _commit_file(work, f".process-work/plans/{slug.removesuffix('-plan')}.md",
+                     "# Other work\nissue: #8\n", "plan whose plan-review key collides")
+    if condition == "invalid-other-plan":
+        rel = work / ".process-work/plans/other.md"
+        rel.write_bytes(b"# Unrelated\nissue: #8\n\xff\n")
+        _git(work, "add", str(rel))
+        _git(work, "commit", "-qm", "unreadable identity")
+    journal = ".process-work/journal/review.md"
+
+    def review(work_id, head, *, verdict="pass", round_=1):
+        return (f"REVIEW work={work_id} tier=3 reviewer=fresh model=cross independence=bundle,non-implementing,cross-model "
+                f"verdict={verdict} round={round_} base={base} head={head}\n")
+
+    if condition in ("higher-block", "equal-block", "alias-block"):
+        block = review("work" if condition == "alias-block" else slug, base, verdict="block",
+                       round_=2 if condition == "higher-block" else 1)
+        _commit_file(work, journal, block, "standing block")
+    _commit_file(work, "a.py", "a = 1\n", "code")
+    head = _git(work, "rev-parse", "HEAD").stdout.strip()
+    work_id = {"alias-pass": "work", "full-stem": slug, "plan-key": slug,
+               "issue-matches-only-alias": slug}.get(condition, "#7")
+    line = review(work_id, base if condition == "stale-head" else head)
+    if condition == "delta":
+        line = line.rstrip() + " mode=delta\n"
+    if condition == "tied":
+        line += review("7", head).replace("reviewer=fresh", "reviewer=second")
+    if condition == "malformed":
+        line += "REVIEW work=7 verdict=unknown\n"
+    if condition == "independence":
+        line = line.replace(",cross-model", "")
+    if condition == "code-changed":
+        (work / "a.py").write_text("a = 2\n")
+    _commit_file(work, journal, line, "attest")  # removes any standing block at the base
+    if condition == "moved-tip":
+        _git(work, "commit", "--allow-empty", "-qm", "bookkeeping after attest")
+    tip = _git(work, "rev-parse", "HEAD").stdout.strip()
+    session = {"phase_base": head if condition != "unknown-base" else "", "binding": {"head": head},
+               "harness": "codex", "invocation": "review-run"}
+    if condition == "legacy":
+        session.pop("phase_base")
+    if condition == "plan-lens":
+        session.update(lens={"work": "7"}, plan_review=True)
+    if condition in ("full-stem", "alias-pass", "plan-key"):
+        session["work"] = work_id
+    quick = condition == "quick"
+    rec = record(phase="execute" if quick else "review", quick=quick, state=None, **session)
+    if condition == "bad-issue":
+        rec["issue"] = 7.5
+    result = d.phase_attestation(work, rec, tip)
+    if condition in ("pass", "issue-only", "full-stem"):
+        fields = d._review.parse_review_lines(line)[0][0][1]
+        assert result == d.PhaseAttestation(tip, "slug:" + slug if condition == "full-stem" else "#7",
+                                            d._review._record_identity(fields))
+    else:
+        reason = {
+            "higher-block": "standing block", "equal-block": "standing block", "alias-block": "standing block",
+            "stale-head": "does not attest", "code-changed": "changes reviewed paths",
+            "moved-tip": "single attestation commit", "malformed": "journal is unreadable",
+            "plan-lens": "local supervised code review", "quick": "local supervised code review",
+            "legacy": "no published phase base", "unknown-base": "no published phase base",
+            "delta": "does not attest", "alias-pass": "full stem", "tied": "ambiguous winning passes",
+            "invalid-other-plan": "identity is unreadable", "ambiguous": "identity is ambiguous",
+            "bad-issue": "no readable review work", "independence": "independence", "plan-key": "plan review",
+            "issue-matches-only-alias": "only matches a de-dated plan alias",
+        }[condition]
+        assert isinstance(result, str) and reason in result, result
+
+
+def test_quick_execute_still_offers_an_explicit_self_check_without_phase_proof(
+        render, tmp_path, monkeypatch, capsys):
+    """O AC-2: a quick execute takes its established report path after implementing."""
+    root = render(tmp_path / "controller", {"project_name": "d", "modules": {}})
+    _fake_command(root, "exit 0\n")
+    _repo(root)
+    origin = tmp_path / "origin.git"
+    _git(root, "clone", "-q", "--bare", str(root), str(origin))
+    _git(root, "remote", "add", "origin", str(origin))
+    _git(root, "fetch", "-q", "origin")
+    d = _load_dispatch(root)
+    assert d.start(root, issue=7, tier=1, phase="execute", branch="7-work", title=None, dry_run=False) == 0
+    rec = d._load_record(root, "7-work")[1]
+    assert rec["quick"] is True and "phase_base" not in rec
+    wt = Path(rec["worktree"])
+    _commit_file(wt, "src/quick.py", "value = 1\n", "quick implementation")
+    head = _git(wt, "rev-parse", "HEAD").stdout.strip()
+    base = _git(root, "rev-parse", "main").stdout.strip()
+    _commit_file(wt, ".process-work/journal/self.md",
+                 f"REVIEW work=7 tier=1 reviewer=self model=fixture independence=self "
+                 f"verdict=pass round=1 base={base} head={head}\n", "self-check")
+    tip = _git(wt, "rev-parse", "HEAD").stdout.strip()
+    _git(wt, "push", "-q", "origin", "7-work")
+    d._report.write_report(root, "review-pass", issue=7, note="", worker="7-work", model="fixture")
+    offered = []
+
+    def offer(root, *, branch, tip):
+        with d._strict_record_reads():
+            current = d._load_record(root, branch)[1]
+        offered.append((tip, d.phase_attestation(root, current, tip)))
+        return {"state": "comparison", "reason": "observed"}
+
+    monkeypatch.setitem(sys.modules, "train", SimpleNamespace(offer=offer))
+    assert d.chain(root) == 0
+    assert offered == [(tip, "session is not a local supervised code review")], capsys.readouterr()
+    assert d._load_record(root, "7-work") is None
+
+
+@pytest.mark.parametrize("event", ["worker-veto", "deleted-task", "bookkeeping", "remote-terminal", "damaged"])
+def test_origin_evidence_alone_does_not_change_controller_reports_or_rows(
+        offer_session, monkeypatch, tmp_path, event):
+    """O AC-3: explicit session inputs stay authoritative, including unreadable input."""
+    d, work, _, record = offer_session
+    if event == "deleted-task":
+        plan = ".process-work/plans/work.md"
+        _commit_file(work, plan, "# Work\n- [ ] task\n", "task")
+        _commit_file(work, "a.py", "a = 1\n", "code")
+        _commit_file(work, plan, "# Work\n", "task deleted")
+        _git(work, "push", "-q", "origin", "w")
+    record(phase="execute" if event == "deleted-task" else "review",
+           state="blocked" if event == "worker-veto" else None, remote=event == "remote-terminal")
+    path = d._report.reports_path(work)
+    if event == "damaged":
+        path.write_bytes(b"bad report\n")
+    before = path.read_bytes() if path.exists() else None
+
+    def unexpected(*_a, **_kw):
+        pytest.fail(f"{event} unexpectedly stopped, queued, published or offered")
+
+    monkeypatch.setattr(d, "stop", unexpected)
+    monkeypatch.setattr(d, "queue_add", unexpected)
+    monkeypatch.setattr(d, "_publish_remote_review_outcome", unexpected)
+    monkeypatch.setitem(sys.modules, "train", SimpleNamespace(offer=unexpected))
+    assert d.chain(work) == (1 if event == "damaged" else 0)
+    assert d.queue_load(work) == []
+    assert (path.read_bytes() if path.exists() else None) == before
+
+    trace = tmp_path / "tower-git.trace"
+    monkeypatch.setenv("GIT_TRACE", str(trace))
+    result = subprocess.run([sys.executable, str(Path(d.__file__).with_name("tower.py")), str(work),
+                             "--remote", "--json", "--section", "controller"],
+                            capture_output=True, text=True, check=True)
+    controller = json.loads(result.stdout)["controller"]
+    assert bool(controller["errors"]) == (event == "damaged")
+    assert "ls-remote" not in trace.read_text() and "fetch" not in trace.read_text()

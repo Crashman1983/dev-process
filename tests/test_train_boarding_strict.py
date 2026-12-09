@@ -1,6 +1,9 @@
 """Report clearance and stacked holds at the train's pinned boarding range."""
 
 import json
+import os
+import shlex
+import time
 import subprocess
 import sys
 from pathlib import Path
@@ -859,3 +862,311 @@ def test_real_suffixed_code_blocks_cannot_cap_a_plan(root, _train_mod):
     assert any("verdict=block" in reason for reason in row["reasons"]), row
     assert _train_mod._review.standing_block_findings(root, tip, remote_sha=base,
                                                       allow_non_fast_forward=False)
+
+
+@pytest.fixture
+def published_origin(render_git, tmp_path, monkeypatch):
+    """The train has a local branch at the input; another host publishes the review."""
+    root = render_git(tmp_path / "project", {"project_name": "d", "modules": {}})
+    monkeypatch.setenv("PROCESS_HOST", "train-host")
+    origin = tmp_path / "origin.git"
+    _git(root, "clone", "-q", "--bare", str(root), str(origin))
+    _git(root, "remote", "add", "origin", str(origin))
+    _git(root, "fetch", "-q", "origin")
+    other = tmp_path / "reviewer"
+    branch = "7-work"
+
+    def publish(*, tier=3, review_tier=None, variant="pass"):
+        path = f"{PLANS}/2026-12-08-work.md"
+        issue = 8 if variant == "foreign" else 7
+        plan = f"# Work\n\ntier: {tier}\nissue: #{issue}\n\n- [x] done\n"
+        if variant == "foreign":
+            _commit(root, "another work on main", {path: plan})
+            _git(root, "push", "-q", "origin", "main")
+        base = _sha(root, "main")
+        _git(root, "checkout", "-qb", branch)
+        files = {path: plan + "\n## Notes\n", "src/work.py": "value = 1\n"}
+        if variant == "mixed":
+            files["specs/work/tasks.md"] = "# Another plan\n"
+        if variant == "multi":
+            files[f"{PLANS}/other.md"] = plan
+        if variant == "stays-active":
+            files[path] += "plan-stays-active: more to do later\n"
+        if variant == "waived":
+            files[path] += "review-waived: owner waived the review\n"
+        if variant == "gate-code":
+            files["scripts/process/work_helper.py"] = "value = 1\n"
+        head = _commit(root, "feat: work (#7)", files)
+        _git(root, "push", "-q", "origin", branch)
+        _git(root, "checkout", "-q", "main")
+        _git(root, "clone", "-q", "-b", branch, str(origin), str(other))
+        _git(other, "config", "user.email", "reviewer@fixture")
+        _git(other, "config", "user.name", "Reviewer fixture")
+        work_id = {"unrelated": "9", "plan": "7-plan"}.get(variant, "7")
+        line = _line(other, work_id, head, base=base, tier=review_tier if review_tier is not None else tier)
+        if (review_tier if review_tier is not None else tier) == 3:
+            line = line.replace("independence=bundle,", "independence=bundle,cross-model,")
+        if variant == "malformed":
+            line += "REVIEW work=7 verdict=unknown\n"
+        elif variant == "delta":
+            line = line.rstrip() + " mode=delta\n"
+        elif variant == "independence":
+            line = line.replace("cross-model,", "")
+        tip = _sha(other) if variant == "waived" else _journal(other, "published-pass", line)
+        if variant == "reopened":
+            tip = _commit(other, "reopen task", {path: plan.replace("[x]", "[ ]")})
+        if variant == "stale":
+            tip = _commit(other, "unreviewed code", {"src/work.py": "value = 2\n"})
+        if variant == "invalid-plan":
+            (other / path).write_bytes(plan.encode() + b"\xff\n")
+            _git(other, "commit", "-qam", "unreadable plan")
+            tip = _sha(other)
+        if variant != "local-only":
+            _git(other, "push", "-q", "origin", branch)
+        if variant in ("local-only", "local-ahead"):
+            _git(root, "fetch", "-q", str(other), branch)
+            _git(root, "branch", "-f", branch, tip)
+            if variant == "local-ahead":
+                _git(root, "checkout", "-q", branch)
+                _git(root, "commit", "--allow-empty", "-qm", "only local")
+                _git(root, "checkout", "-q", "main")
+        return base, head, tip
+
+    return root, origin, other, branch, publish
+
+
+def _published_report(other, worker, state, *, host="review-host"):
+    subprocess.run([sys.executable, str(other / "scripts/process/report.py"), state,
+                    "--worker", worker, "--model", "fixture", "--sync"], cwd=other,
+                   env={**os.environ, "PROCESS_HOST": host}, check=True, capture_output=True)
+
+
+def _report_blob(root, host, data):
+    blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=root, input=data,
+                          capture_output=True, check=True).stdout.decode().strip()
+    _git(root, "update-ref", f"refs/process/reports/{host}", blob)
+
+
+@pytest.mark.parametrize("tier", [1, 3])
+def test_published_pass_boards_and_lands_without_worker_report(published_origin, tier):
+    """O AC-4: a pinned published pass is a pointer for an ordinary departure."""
+    root, origin, _, branch, publish = published_origin
+    _, _, tip = publish(tier=tier)
+    row = _candidates(root)[branch]
+    _boards(row, f"origin pass at {tip[:12]}")
+    assert row["sha"] == tip
+    result = _train(root, "run", "--push", "--force", "--suite", "true")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _sha(root, "main") == _sha(origin, "main")
+    _git(root, "merge-base", "--is-ancestor", tip, "main")
+    assert (root / f"{PLANS}/archive/2026-12-08-work.md").exists()
+
+
+@pytest.mark.parametrize("variant", [
+    "foreign", "below-tier", "reopened", "mixed", "multi", "stays-active", "invalid-plan",
+    "local-only", "local-ahead", "unrelated", "plan", "malformed", "stale", "delta", "independence",
+    "blocked", "done", "failed", "malformed-report", "invalid-report", "same-epoch-veto",
+    "reports-fetch-failed", "branches-fetch-failed", "waived", "gate-code",
+])
+def test_published_pass_refuses_unqualified_plan_or_snapshot(published_origin, _train_mod, monkeypatch, variant):
+    """O AC-4: wrong work, incomplete plans or unproved inputs supply no pointer."""
+    root, origin, other, branch, publish = published_origin
+    base, _, _ = publish(tier=1 if variant in ("reopened", "gate-code") else 3,
+                         review_tier=1 if variant == "below-tier" else None, variant=variant)
+    if variant in ("blocked", "done", "failed"):
+        _published_report(other, branch, variant)
+    if variant in ("malformed-report", "invalid-report"):
+        _report_blob(origin, "review-host", b"broken json\n" if variant == "malformed-report" else b"\xff\n")
+    if variant == "same-epoch-veto":
+        now = int(time.time())
+        for host, state in (("alpha-host", "blocked"), ("omega-host", "pushed")):
+            _report_blob(origin, host, json.dumps({"worker": branch, "state": state, "epoch": now}).encode() + b"\n")
+    if variant == "reports-fetch-failed":
+        monkeypatch.setattr(_train_mod._report, "fetch_reports", lambda *_a, **_kw: False)
+    if variant == "branches-fetch-failed":
+        git = _train_mod._git
+
+        def fail_fetch(root, *args, **kwargs):
+            if args[0] == "fetch" and _train_mod.ORIGIN_REFSPEC in args:
+                return subprocess.CompletedProcess(args, 1, "", "broken branch refresh")
+            return git(root, *args, **kwargs)
+
+        monkeypatch.setattr(_train_mod, "_git", fail_fetch)
+        _git(root, "fetch", "-q", "origin")  # the stale refs would otherwise qualify
+    planned = _train_mod.plan(root, min_candidates=1, max_wait_hours=0)
+    row, = [c for c in planned["candidates"] if c["branch"] == branch]
+    assert not row["eligible"] and row["by"] is None, row
+    if variant == "gate-code":
+        assert any("at tier 2" in reason for reason in row["reasons"]), row
+    if variant == "same-epoch-veto":  # the ambiguous block is said, not only "not finished"
+        assert any("blocked" in reason for reason in row["reasons"]), row
+    if variant == "reopened":
+        result = _train(root, "run", "--push", "--force", "--suite", "true")
+        assert result.returncode == 0 and "nothing to do" in result.stdout, result.stdout + result.stderr
+        assert _sha(root, "main") == _sha(origin, "main") == base
+
+
+@pytest.mark.parametrize("change", [
+    "block", "delete", "late-report", "fetch-failed", "listing-failed", "no-legacy-seen",
+])
+def test_origin_passenger_is_revalidated_after_the_suite(
+        published_origin, _train_mod, monkeypatch, tmp_path, capsys, change):
+    """O AC-6: the actual suite moves a published input after boarding."""
+    root, origin, other, branch, publish = published_origin
+    base, head, tip = publish(tier=1)
+    ran = tmp_path / "suite-ran"
+    suite_file = tmp_path / "suite.sh"
+    commands = []
+    if change in ("block", "no-legacy-seen"):
+        journal = other / f"{JOURNAL}/late-block.md"
+        journal.write_text(_line(other, "7", head, base=base, tier=1, verdict="block", round_=2))
+        commands += [["git", "-C", str(other), "add", str(journal)],
+                     ["git", "-C", str(other), "commit", "-qm", "block"],
+                     ["git", "-C", str(other), "push", "-q", "origin", branch]]
+    if change == "delete":
+        commands.append(["git", "-C", str(other), "push", "-q", "origin", "--delete", branch])
+    if change == "late-report":
+        commands.append(["env", "PROCESS_HOST=review-host", sys.executable,
+                         str(other / "scripts/process/report.py"), "blocked", "--worker", branch,
+                         "--model", "fixture", "--root", str(other), "--sync"])
+    suite_file.write_text("set -eu\n" + "\n".join(shlex.join(args) for args in commands + [["touch", str(ran)]]) + "\n")
+    before = _git(origin, "for-each-ref", "refs/process/reports/").stdout
+    git = _train_mod._git
+
+    def final_git(root, *args, **kwargs):
+        if ran.exists() and (change == "fetch-failed" and args[0] == "fetch"
+                             or change == "listing-failed" and args[0] == "for-each-ref"
+                             and _train_mod.ORIGIN_REFS in args):
+            return subprocess.CompletedProcess(args, 1, "", "unreadable final input")
+        return git(root, *args, **kwargs)
+
+    monkeypatch.setattr(_train_mod, "_git", final_git)
+    if change == "no-legacy-seen":
+        plan = _train_mod.plan
+
+        def without_legacy_seen(*args, **kwargs):
+            return {**plan(*args, **kwargs), "reports_seen": None}
+
+        monkeypatch.setattr(_train_mod, "plan", without_legacy_seen)
+    result = _train_mod.main(["run", "--root", str(root), "--push", "--force",
+                             "--suite", shlex.join(["sh", str(suite_file)])])
+    said = capsys.readouterr()
+    assert ran.exists(), said.out + said.err
+    assert result == 1 and "nobody is blamed" in said.err, said.out + said.err
+    assert _sha(root, "main") == _sha(origin, "main") == base
+    after = _git(origin, "for-each-ref", "refs/process/reports/").stdout
+    assert (after != before) == (change == "late-report")
+    if change in ("block", "no-legacy-seen"):
+        assert _sha(origin, branch) != tip
+
+
+@pytest.mark.parametrize("peer", ["local-only", "local-ahead"])
+def test_a_local_legacy_peer_lands_beside_an_origin_passenger(published_origin, peer):
+    """O code review: the final origin check covers the pointer's passengers only — a
+    legacy peer boards at a local SHA origin never had and must not wedge the batch."""
+    root, origin, _, branch, publish = published_origin
+    _, _, tip = publish(tier=1)
+    if peer == "local-ahead":
+        _branch(root, "legacy-local", {"src/legacy.py": "pushed\n"}, tier=1, archive=False, reviewed=False)
+        _git(root, "push", "-q", "origin", "legacy-local")
+        _git(root, "checkout", "-q", "legacy-local")
+        (root / "src/legacy.py").write_text("local\n")
+        a = root / ".process-work/plans/archive"
+        a.mkdir(parents=True, exist_ok=True)
+        (a / "2026-09-20-legacy-local.md").write_text("# legacy-local\n\ntier: 1\nissue: #1\n\n## Decisions\n")
+        j = root / JOURNAL
+        j.mkdir(parents=True, exist_ok=True)
+        (j / "2026-09-20-legacy-local.md").write_text(
+            "REVIEW work=legacy-local tier=1 reviewer=fresh model=cross "
+            "independence=bundle,non-implementing verdict=pass round=1\n")
+        _git(root, "add", "-A")
+        _git(root, "commit", "-qm", "finish locally")
+        _git(root, "checkout", "-q", "main")
+    else:
+        _branch(root, "legacy-local", {"src/legacy.py": "local\n"}, tier=1)
+    rows = _candidates(root)
+    _boards(rows[branch], f"origin pass at {tip[:12]}")
+    assert rows["legacy-local"]["eligible"], rows["legacy-local"]
+    legacy = _sha(root, "legacy-local")
+    result = _train(root, "run", "--push", "--force", "--suite", "true")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _sha(root, "main") == _sha(origin, "main")
+    assert _git(root, "merge-base", "--is-ancestor", tip, "main").returncode == 0
+    assert _git(root, "merge-base", "--is-ancestor", legacy, "main").returncode == 0
+
+
+def test_a_preboard_drop_does_not_abort_an_origin_passengers_recheck(published_origin):
+    """O code review r2 (refute 1): the train's own preboard drop note is no report change —
+    it is written after the final origin recheck, and the origin passenger lands."""
+    root, origin, _, branch, publish = published_origin
+    _, _, tip = publish(tier=1)
+    _branch(root, "bad", {"src/BROKEN": "x\n"}, tier=1)
+    rows = _candidates(root)
+    _boards(rows[branch], f"origin pass at {tip[:12]}")
+    assert rows["bad"]["eligible"], rows["bad"]
+    result = _train(root, "run", "--push", "--force", "--suite", "true", "--preboard", "test ! -e src/BROKEN")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "report snapshot changed" not in result.stderr, result.stderr
+    assert _sha(root, "main") == _sha(origin, "main")
+    assert _git(root, "merge-base", "--is-ancestor", tip, "main").returncode == 0
+    reports = root / ".git/process-tower/reports.jsonl"
+    rows = [json.loads(line) for line in reports.read_text().splitlines()]
+    assert any(r["worker"] == "bad" and r["state"] == "blocked" and "preboard red" in (r.get("note") or "")
+               for r in rows), rows
+
+
+def test_strict_report_sources_read_the_given_root_under_an_ambient_git_dir(
+        published_origin, _train_mod, monkeypatch, tmp_path):
+    """O code review: a hook's GIT_DIR must not redirect the strict report reader."""
+    root = published_origin[0]
+    elsewhere = tmp_path / "elsewhere"
+    _git(tmp_path, "init", "-q", str(elsewhere))
+    monkeypatch.setenv("GIT_DIR", str(elsewhere / ".git"))
+    local = next(iter(_train_mod._report.strict_report_sources(root)))
+    assert Path(local).resolve().is_relative_to((root / ".git").resolve()), local
+
+
+def test_strict_plan_discovery_treats_an_unnamed_fork_as_unknown(_train_mod, tmp_path, monkeypatch):
+    """O code review: a rename's fork that is no commit name is unknown, not a crash."""
+    root = tmp_path / "renamed"
+    _git(tmp_path, "init", "-q", "-b", "main", str(root))
+    _git(root, "config", "user.email", "t@example.com")
+    _git(root, "config", "user.name", "t")
+    old, new = f"{PLANS}/2026-12-08-old.md", f"{PLANS}/2026-12-08-new.md"
+    _commit(root, "old plan", {old: "# Old\nissue: #8\n" + "Context\n" * 30})
+    _git(root, "checkout", "-qb", "w")
+    _git(root, "mv", old, new)
+    _commit(root, "renamed with a new issue", {new: "# Old\nissue: #7\n" + "Context\n" * 30})
+    review = _train_mod._review
+    real = review._git_bytes
+    monkeypatch.setattr(review, "_git_bytes", lambda r, *a: b"\xff\n" if a[:2] == ("merge-base", "--all")
+                        else real(r, *a))
+    found = review.own_plans(root, "main", "w", set(), lambda rel: (root / rel).read_text(), (PLANS,),
+                             lambda rel: True, strict=True)
+    assert found is None
+    monkeypatch.setattr(review, "_git_bytes", real)
+    assert [rel for rel, _plain, added in review.own_plans(
+        root, "main", "w", set(), lambda rel: (root / rel).read_text(), (PLANS,), lambda rel: True,
+        strict=True)] == [new]
+
+
+def test_the_local_report_arm_reads_only_the_local_source(published_origin, _train_mod):
+    """O code review: another host's `review-pass` never feeds the local report arm,
+    whatever order the strict sources come in."""
+    root, origin, _, _, publish = published_origin
+    publish(tier=1)
+    _branch(root, "remote-only", {"src/remote.py": "r\n"}, tier=1, archive=False)
+    _report_blob(origin, "review-host", json.dumps(
+        {"worker": "remote-only", "state": "review-pass", "epoch": int(time.time())}).encode() + b"\n")
+    _git(root, "fetch", "-q", "origin", _train_mod._report.REPORT_REFSPEC)
+    sources = _train_mod._report.strict_report_sources(root, remote=True)
+    assert len(sources) == 2
+    pinned = _train_mod._snapshot(root, "main", "main", require_listing=True)
+    rows = {c["branch"]: c for c in _train_mod.candidates(
+        root, "main", "main", pinned=pinned, origin_reports=dict(reversed(list(sources.items()))))}
+    assert not rows["remote-only"]["eligible"], rows["remote-only"]
+    _report(root, "remote-only")  # the same report on this host boards it
+    sources = _train_mod._report.strict_report_sources(root, remote=True)
+    rows = {c["branch"]: c for c in _train_mod.candidates(
+        root, "main", "main", pinned=pinned, origin_reports=dict(reversed(list(sources.items()))))}
+    _boards(rows["remote-only"])

@@ -309,10 +309,10 @@ on its own when the branch changes nothing beyond plans and bookkeeping and an
 own Tier 2+ plan has no pass for its current text (`plan_review_due`;
 downstream two sessions started for a changed plan stopped with "no code");
 stops a `pushed` execute session and queues `review` once the branch's plan on
-origin has no open task (`pushed` comes at the first push) and origin carries
+origin is readable and has no open task (`pushed` comes at the first push) and origin carries
 code beyond the last attestation (a commit recording a REVIEW line — an
 attestation-only push reviews nothing); stops a `review-pass` review session
-once its attestation is on origin — the report is the train's ticket. `blocked`
+once its attestation is on origin. `blocked`
 queues nothing: the steward decides. A plan that gained `REPLAN … rebuild`
 after a blocked round invalidates its prior plan review pass and requires a
 new plan review before execute resumes (mandatory rule 4): `dispatch.py start`
@@ -345,6 +345,13 @@ prior runner and its children have stopped. Repair the checkout, then use
 foreground `dispatch.py chain` to obtain a fresh verdict. Stop and re-dispatch
 as needed. Foreground checks use the legacy gate path and leave the saved
 retry budget intact. The saved hold still governs later service ticks.
+
+A code REVIEW pass published from another host can board one completed own
+active plan through the train's origin route. The branch must already be in
+the train snapshot, and local and published reports must be readable. The train
+refreshes branch and report inputs at boarding and before landing. Keep
+writing explicit phase reports for the controller and follow the existing
+closing checks and `blocked`, `failed` and `done` instructions.
 
 `dispatch.py state --json` and `tower.py --json --section controller` show
 the rule selected for each local dispatch record. Each rule declares who acts,
