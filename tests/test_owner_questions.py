@@ -592,6 +592,64 @@ def test_raced_veto_rerun(oq, repo, capsys):
                check=False).returncode == 0
 
 
+@pytest.mark.parametrize("trail", ["  ", " \t", "\u00a0"])
+def test_a_q_line_with_trailing_whitespace_stays_a_q_line(oq, repo, trail):
+    """Review R2 attack 1: trailing whitespace (a Markdown hard break, an editor's space) on a
+    proceeded line keeps it vetoable — the parser reads it as `DECISION_NEEDED` does."""
+    assert _ask(oq, repo) == 0
+    qid = _qid(oq)
+    text = (repo / PLAN).read_text().replace(f"— q={qid}\n", f"— q={qid}{trail}\n")
+    commit(repo, PLAN, text, "a trailing space")
+    assert oq.find(oq.q_lines(text), qid)["proceeded"].option == "A"
+    assert [r["state"] for r in oq.vetoable(repo, LATER) if r["id"] == qid] == ["open"]
+    assert _veto(oq, repo, qid, "no") == 0
+    text = (repo / PLAN).read_text().replace(f"the line above — q={qid}\n", f"the line above — q={qid}{trail}\n")
+    roles = oq.find(oq.q_lines(text), qid)
+    assert roles["rework"].open and roles["owner"].action == "veto"
+
+
+def _merge_followup(repo: Path, qid: str) -> None:
+    """The steward finishes the follow-up: archives its plan, merges it, drops the branch."""
+    branch = f"owner-veto/{qid}"
+    wt = Path([ln.split()[0] for ln in git_out(repo, "worktree", "list").splitlines() if f"[{branch}]" in ln][0])
+    rel = f".process-work/plans/2026-12-09-owner-veto-{qid}.md"
+    (wt / ".process-work/plans/archive").mkdir(parents=True, exist_ok=True)
+    git(wt, "mv", rel, rel.replace("plans/", "plans/archive/"))
+    git(wt, "commit", "-qm", "archive the follow-up")
+    git(repo, "merge", "-q", "--no-ff", branch, "-m", "merge follow-up")
+    git(repo, "worktree", "remove", "--force", str(wt))
+    git(repo, "branch", "-D", branch)
+
+
+def test_veto_after_a_merged_follow_up_stays_vetoed(oq, repo, capsys):
+    """Review R2 attack 2: once `owner-veto/<id>` merged and is gone, the id stays vetoed —
+    a second veto is refused (other words) or already recorded (same words), nothing new is
+    made, and the tower shows it vetoed without a follow-up finding."""
+    assert _ask(oq, repo) == 0
+    qid = _qid(oq)
+    _merge(repo)
+    assert _veto(oq, repo, qid, "Nein, nach Name") == 0
+    _merge_followup(repo, qid)
+    head, refs = git_out(repo, "rev-parse", "HEAD"), git_out(repo, "for-each-ref", "refs/heads")
+    for now in (LATER, NOW + dt.timedelta(days=3)):
+        [row] = [r for r in oq.vetoable(repo, now) if r["id"] == qid]
+        assert row["state"] == "vetoed" and row["flags"] == []
+    assert _veto(oq, repo, qid, "ganz andere Worte") == 6
+    assert _veto(oq, repo, qid, "Nein, nach Name") == 0
+    assert git_out(repo, "rev-parse", "HEAD") == head and git_out(repo, "for-each-ref", "refs/heads") == refs
+
+
+def test_answer_on_a_proceeded_id_without_its_items_keeps_the_label(oq, repo):
+    """Review R2 F6: the block's items removed, the confirmation still names the label."""
+    assert _ask(oq, repo) == 0
+    qid = _qid(oq)
+    text = "".join(ln for ln in (repo / PLAN).read_text().splitlines(keepends=True)
+                   if not ln.startswith("  - "))
+    commit(repo, PLAN, text, "items gone")
+    assert _answer(oq, repo, qid, "fine") == 0
+    assert f'owner ("fine"): option A (newest first) — {QUESTION} — q={qid}' in (repo / PLAN).read_text()
+
+
 def test_veto_cli(repo):
     py = [sys.executable, "scripts/process/owner_questions.py"]
     assert subprocess.run([*py, "ask", "--plan", PLAN, "--stdin"], cwd=repo, input=BLOCK,

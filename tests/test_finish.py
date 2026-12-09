@@ -1803,7 +1803,11 @@ def test_owner_veto_blocks_finish(render, tmp_path):
 @pytest.mark.parametrize("line, says", [
     ("- DECISION NEEDED 2026-12-09 Rework: owner veto — redo the execute phase without option A; "
      "the owner's words are in the line above — q=0123456789", "owner veto q=0123456789 is open"),
-    ("- DECISION 2026-12-09 something else — q=0123456789", "reads as none of the owner question lines"),
+    ("- DECISION NEEDED 2026-12-09 rework: owner veto — redo the execute phase without option A; "
+     "the owner's words are in the line above — q=0123456789 \t", "owner veto q=0123456789 is open"),
+    # review R2 F7: the line itself is quoted, never the unfenced text's line number
+    ("- DECISION 2026-12-09 something else — q=0123456789",
+     "reads as none of the owner question lines (docs/process/tower.md): '- DECISION 2026-12-09 something"),
 ])
 def test_owner_veto_blocks_finish_in_any_spelling(render, tmp_path, line, says):
     """Review R1 F5/A4: every Q line reaches the parser — a rework line in another spelling

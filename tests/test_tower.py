@@ -1954,6 +1954,26 @@ def test_vetoable_held_unless_the_rework_session_takes_it(render, tmp_path, monk
     assert not held(start_head=vetoed)  # the rework session
     assert held(start_head=vetoed, live=False)  # it ended: nothing takes the veto now
     assert held(start_head="nonsense")
+    # review R2 F1: a remote or unknown record takes nothing; nor does a live session that
+    # ended its phase (a tmux window parked at its prompt) or whose reports cannot be read
+    assert held(start_head=vetoed, remote=True)
+    load = d._load_record
+    monkeypatch.setattr(d, "_load_record", lambda *a: (lambda got: got and (got[0], {**got[1], "state": "unknown"}))(
+        load(*a)))
+    assert held(start_head=vetoed)
+    monkeypatch.setattr(d, "_load_record", load)
+    for state in ("planned", "blocked"):
+        monkeypatch.setattr(d._report, "read_reports",
+                            lambda *_a, state=state, **_kw: [{"worker": "7-feature", "state": state, "epoch": 1}])
+        assert held(start_head=vetoed)
+    monkeypatch.setattr(d._report, "read_reports", lambda *_a, **_kw: [])
+    assert not held(start_head=vetoed)
+
+    def unreadable(*_a, **_kw):
+        raise d._report.ReportReadError("bad report")
+
+    monkeypatch.setattr(d._report, "read_reports", unreadable)
+    assert held(start_head=vetoed)
 
 
 def test_vetoable_follow_up_veto_reads_as_vetoed(render, tmp_path):

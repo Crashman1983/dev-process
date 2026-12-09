@@ -5926,26 +5926,56 @@ def test_owner_proceed_fresh_branch_on_main_with_an_archived_question_is_default
     assert "unknown" not in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("edit", ["Rework", "malformed"])
+@pytest.mark.parametrize("edit", ["Rework", "trailing", "malformed"])
 def test_owner_veto_prefilter_misses_no_q_line(q_case, capsys, edit):
     """Review R1 F5/A4: every line `q_lines` reads reaches it — a rework line in another
-    spelling still returns the work, a malformed Q line is unknown (never "no veto")."""
+    spelling (or with trailing whitespace, review R2) still returns the work, a malformed Q
+    line is unknown (never "no veto")."""
     q = q_case
-    _qid, asked, _vetoed = _q_ask_and_veto(q)
+    qid, asked, _vetoed = _q_ask_and_veto(q)
     plan = q.root / Q_PLAN
     text = plan.read_text()
     if edit == "Rework":
         text = text.replace(" rework: owner veto", " Rework: owner veto")
+    elif edit == "trailing":
+        text = text.replace(f"the line above — q={qid}\n", f"the line above — q={qid}  \n")
     else:
         text = text.replace(" rework: owner veto — redo the", " rework: owner-veto — redo the")
     plan.write_text(text)
     _qgit(q.root, "commit", "-qam", "edited")
     q.rec["start_head"] = asked
     assert q.d._chain(q.root) == 0
-    if edit == "Rework":
+    if edit != "malformed":
         assert [e[:2] for e in q.events] == [("stop",), ("queue", "plan"), ("drain",)]
     else:
         assert q.events == [("drain",)] and "unknown: a malformed Q line" in capsys.readouterr().err
+
+
+def test_owner_proceed_without_a_decisions_section_is_unknown(q_case, capsys):
+    """Review R2 F4: a reversible owner question in a plan without `## Decisions` can never
+    be converted — unknown (the controller holds), never a conversion retried every tick."""
+    q = q_case
+    plan = q.root / Q_PLAN
+    plan.write_text(plan.read_text().replace("## Decisions", "## Notes"))
+    _q_blocked(q)
+    head = _qgit(q.root, "rev-parse", "HEAD")
+    assert "## Decisions" not in plan.read_text()
+    assert q.d._chain(q.root) == 0 and q.events == [("drain",)]
+    assert _qgit(q.root, "rev-parse", "HEAD") == head
+    assert "no `## Decisions` section" in capsys.readouterr().err
+
+
+def test_owner_proceed_malformed_start_head_after_a_conversion_is_unknown(q_case):
+    """Review R2 F3: at a `controller-proceeded` commit a malformed `start_head` is unknown,
+    as in `veto_state` — never a resume."""
+    q = q_case
+    _q_blocked(q)
+    q.d.stop = lambda *_a, **_kw: q.events.append(("stop",)) or 1
+    assert q.d._chain(q.root) == 0
+    assert _qgit(q.root, "log", "-1", "--format=%s").startswith("decision: controller-proceeded q=")
+    q.rec["start_head"] = "nonsense"
+    got = q.oq.proceed_state(q.root, q.rec, q.rep, q.d)
+    assert isinstance(got, str) and "start_head" in got
 
 
 @pytest.mark.parametrize("rec_phase, plan_review, decided", [

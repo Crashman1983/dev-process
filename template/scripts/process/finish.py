@@ -295,8 +295,10 @@ def _owner_veto_blockers(root: Path, branch: str) -> list[str]:
                            f"{ln.option} (the owner's words are in the line above it), then mark the rework "
                            "line `(answered <date>)`")
             elif ln.role == "malformed":
-                out.append(f"{rel}:{ln.line}: a line ends in a question id but reads as none of the owner "
-                           "question lines (docs/process/tower.md) — fix it before anything merges")
+                # the line number of the unfenced text is not the file's (review R2 F7): quote the line
+                out.append(f"{rel}: a line ends in a question id but reads as none of the owner question "
+                           f"lines (docs/process/tower.md): {ln.raw.strip()[:120]!r} — fix it before anything "
+                           "merges")
     return out
 
 

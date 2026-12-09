@@ -215,13 +215,16 @@ def q_lines(text: str, known: dict[str, tuple[str, dict[str, str]]] | None = Non
     rows = fenced_lines(text)[0]
     known = dict(known or {})
     out: list[QLine] = []
-    owners: list[tuple[int, str]] = []
-    for n, line in rows:
+    owners: list[tuple[int, str, str]] = []
+    for n, raw in rows:
+        # trailing whitespace (a Markdown hard break, an editor's space) is no part of the
+        # line, as `DECISION_NEEDED`'s `\s*$` reads it: the line stays a Q line (review R2)
+        line = raw.rstrip()
         tail = _TAIL.search(line)
         if tail is None:
             continue
         qid = tail.group(1)
-        base = dict(id=qid, line=n, raw=line)
+        base = dict(id=qid, line=n, raw=raw)
         if (m := _PROCEEDED.match(line[:tail.start()])) and not tail.group(2):
             labels = _block_labels(rows, n)
             known.setdefault(qid, (m.group(6), labels or {m.group(4): m.group(5)}))
@@ -246,11 +249,12 @@ def q_lines(text: str, known: dict[str, tuple[str, dict[str, str]]] | None = Non
                 out.append(QLine("followup", date=need.group(1), open=is_open, **base))
                 continue
         if _OWNER_LEFT.match(line):
-            owners.append((n, line))
+            owners.append((n, line, raw))
             out.append(None)  # type: ignore[arg-type]  (filled below, once every block is known)
             continue
         out.append(QLine("malformed", **base))
-    filled = iter(_owner_line(line, n, known) or QLine("malformed", "", n, line) for n, line in owners)
+    filled = iter((_owner_line(line, n, known) or QLine("malformed", "", n, line))._replace(raw=raw)
+                  for n, line, raw in owners)
     return [ln if ln is not None else next(filled) for ln in out]
 
 
@@ -708,12 +712,25 @@ def _followup_rel(date: str, qid: str) -> str:
     return f".process-work/plans/{date}-owner-veto-{qid}.md"
 
 
+def ref_owner_line(texts: list[tuple[str, str]] | None, qid: str, known) -> QLine | str | None:
+    """The id's owner line in the integration ref's plans — its own plan's, or a follow-up
+    plan's once `owner-veto/<id>` merged (archived too): None without one, `unknown` when
+    they cannot be read or carry it twice (review R2: a merged follow-up keeps the veto)."""
+    hits = _scan(None if texts is None else [(rel, t) for rel, t in texts if f"q={qid}" in t], qid, known)
+    if isinstance(hits, str):
+        return "unknown"
+    owners = [roles["owner"] for _rel, _text, roles in hits if "owner" in roles]
+    if len(owners) > 1:
+        return "unknown"
+    return owners[0] if owners else None
+
+
 def followup_owner_line(root: Path, qid: str, known) -> QLine | str | None:
     """The owner line on `refs/heads/owner-veto/<id>`, None without the branch."""
     branch = f"refs/heads/owner-veto/{qid}"
     if _git(root, "rev-parse", "--verify", "--quiet", branch).returncode != 0:
         return None
-    hits = _scan(_review.record_texts(root, ("plan",), ref=branch), qid, known)
+    hits = _scan(_review.record_texts(root, ("plan", "plan-archive"), ref=branch), qid, known)
     if not isinstance(hits, str):
         hits = [h for h in hits if h[0].endswith(f"-owner-veto-{qid}.md")]
     if isinstance(hits, str) or len(hits) != 1 or "owner" not in hits[0][2]:
@@ -751,12 +768,13 @@ def _w2(root: Path, qid: str, words: str, raw: str, via: str | None, now: _dt.da
     proceeded = roles["proceeded"]
     labels = _labels(text, proceeded.line)
     known = {qid: (proceeded.question, labels)}
-    on_ref = find(q_lines(text, known), qid)
-    existing = on_ref.get("owner") if isinstance(on_ref, dict) else None
+    # the ref's plans first: a merged follow-up keeps the veto (review R2), then the branch
+    existing = ref_owner_line(_review.record_texts(root, PLAN_KINDS, ref=ref), qid, known)
     if existing is None:
         existing = followup_owner_line(root, qid, known)
     if existing == "unknown":
-        _say(f"refs/heads/owner-veto/{qid} exists but its plan cannot be read — the steward looks")
+        _say(f"the owner record of q={qid} on {ref} or refs/heads/owner-veto/{qid} cannot be read — "
+             "the steward looks")
         return EXIT_REFUSED
     if action == "answer":
         _say(f"q={qid} is already merged; the window closes on its own; `veto` still opens a follow-up")
@@ -968,7 +986,10 @@ def _w1(root: Path, hit: Hit, qid: str, words: str, raw: str, action: str, optio
                f"- DECISION NEEDED {date} rework: owner veto — redo the {proceeded.phase} phase without option "
                f"{proceeded.option}; the owner's words are in the line above — q={qid}"]
     else:
-        new = [_owner_line_text(date, words, "option", head.question, qid, option, labels.get(option, ""))]
+        # the block's items may be gone: the proceeded line still names the label (review R2 F6)
+        label = labels.get(option) or (proceeded.label if proceeded is not None and option == proceeded.option
+                                       else "")
+        new = [_owner_line_text(date, words, "option", head.question, qid, option, label)]
     if waiting is not None:
         lines = text.splitlines(keepends=True)
         idx = waiting.line - 1
@@ -1069,9 +1090,10 @@ def _worktree_head(rec: dict, d) -> tuple[Path, str] | bool | str:
 # Exhaustive prefilters (review R1, deviation 3): a fixed string that every line the parser
 # reads must contain, searched in every file under the plan homes at the same tree — a
 # superset of `own_plan_texts`' files, read as raw bytes. A miss proves the parser would find
-# nothing; a hit always goes on to the parser. Every Q line ends in ` — q=<id>` (`_TAIL`), so
-# it contains Q_MARK; every `DECISION_NEEDED` match contains NEED_MARK. Without a Q line, a
-# project that never asks keeps today's rows even where git cannot tell its own plans.
+# nothing; a hit always goes on to the parser. Every Q line ends in ` — q=<id>` (`_TAIL`, once
+# trailing whitespace is stripped), so it contains Q_MARK; every `DECISION_NEEDED` match
+# contains NEED_MARK. Without a Q line, a project that never asks keeps today's rows even
+# where git cannot tell its own plans.
 Q_MARK = " q="
 NEED_MARK = "DECISION NEEDED"
 
@@ -1224,7 +1246,11 @@ def proceed_state(root: Path, rec: dict, rep: dict | None, d) -> ProceedState | 
         return False
     branch = rec["branch"]
     subject = _CONTROLLER_SUBJECT.match(d._out(wt, "log", "-1", "--format=%s", head) or "")
-    resumed = subject is not None and head != rec.get("start_head")
+    start = rec.get("start_head")
+    if subject is not None and start is not None and (not isinstance(start, str)
+                                                      or not _review.GIT_SHA.fullmatch(start)):
+        return f"the record's start_head {start!r} is malformed"  # review R2 F3, as `veto_state`
+    resumed = subject is not None and head != start
     if not resumed:
         hit = _grep(d, wt, head, NEED_MARK)
         if hit is not True:
@@ -1265,6 +1291,11 @@ def proceed_state(root: Path, rec: dict, rep: dict | None, d) -> ProceedState | 
     if d._chain_issue(rec) is None:
         return "a reversible owner question on a record without an issue"
     qid = tail.group(1) if tail else question_id(branch, rel, m.group(1), question)
+    # the proceeded line needs a `## Decisions` section outside a fence (review R2 F4): without
+    # one the conversion could never be written — unknown, the controller holds, never a retry loop
+    shown = d._git(wt, "show", f"{head}:{rel}")
+    if shown.returncode != 0 or decisions_end(shown.stdout or "") is None:
+        return f"q={qid}: {rel} has no `## Decisions` section outside a fence for the proceeded line"
     return ProceedState("convert", qid, rel, line, block, m.group(1))
 
 
@@ -1399,13 +1430,17 @@ def vetoable(root: Path, now: _dt.datetime | None = None) -> list[dict]:
         if isinstance(roles, dict) and (p := roles.get("proceeded")) is not None:
             # the question and labels from the ref: the owner's line never splits (review R1 A9)
             known = {qid: (p.question, _labels(text, p.line))}
-        owner = followup_owner_line(root, qid, known)
-        followed = isinstance(owner, QLine)
+        # an owner line on the ref (its own plan or a merged follow-up) closes it for good;
+        # else the local follow-up branch's (review R2: a merged follow-up never reopens it)
+        owner = ref_owner_line(on_ref, qid, known)
+        followed = False
+        if owner is None:
+            owner = followup_owner_line(root, qid, known)
+            followed = isinstance(owner, QLine)
         if owner == "unknown":
             state = "unknown"
         else:
-            state = _row_state(roles, now, owner=roles.get("owner") if isinstance(roles, dict) and roles.get("owner")
-                               else owner if followed else None)
+            state = _row_state(roles, now, owner=owner if isinstance(owner, QLine) else None)
         row = rows[qid] = _row(qid, rel, ref or "", text, roles, True, state)
         if followed:
             row["flags"].append({"kind": "owner-veto-followup", "severity": "medium",
@@ -1417,6 +1452,8 @@ def vetoable(root: Path, now: _dt.datetime | None = None) -> list[dict]:
         queued = {e.get("branch") for e in d.queue_load(root, read_only=True)}
     except Exception:  # noqa: BLE001 — an unreadable queue holds nothing: every veto shows as held
         queued = set()
+    reports: list[dict] | None = None  # read once, only for a rework session that may take a veto
+    unread = False
     for branch, wt in sorted(d._worktrees(root).items()):
         if f"refs/heads/{branch}" in targets or branch.startswith("owner-veto/") or not Path(wt).is_dir():
             continue
@@ -1446,10 +1483,20 @@ def vetoable(root: Path, now: _dt.datetime | None = None) -> list[dict]:
                     rec = _record(root, branch)
                 except ValueError:
                     pass
-                # held unless the live rework session takes it (L-Q1's tree check, review R1 F4)
-                takes = (rec is not None and rec.get("state") not in ("gone", "dead")
+                # held unless the live rework session takes it (L-Q1's tree check, review R1 F4):
+                # only a `live` record that has not ended its phase — `unknown`, `remote` or a
+                # parked session takes nothing (review R2 F1); unreadable reports hold too
+                takes = (rec is not None and rec.get("state") == "live"
                          and rec.get("phase") == rework.phase
                          and rework_session(Path(wt), rec, branch, [qid], d) is True)
+                if takes:
+                    if reports is None:
+                        try:
+                            reports = d._report.read_reports(root, strict=True)
+                        except (OSError, ValueError):  # ReportReadError is a ValueError
+                            reports = []
+                            unread = True
+                    takes = not unread and not ended(root, rec, d.session_report(rec, reports), d)
                 if not takes:
                     row["flags"].append({"kind": "owner-veto-held", "severity": "high", "branch": branch,
                                          "plan": rel,
