@@ -610,3 +610,19 @@ def test_solo_probe_green_without_a_suite_run_blames(render, tmp_path, monkeypat
     assert row["rounds"][0]["offender"] == {"rule": "bisect", "candidate": "beta"}, (row["rounds"], log)
     assert "beta alone: green (quiet, no suite run)" in log, log
     assert [(s, w) for s, w, _n in notes] == [("blocked", "beta")]
+
+
+def test_a_first_prefix_that_did_not_merge_alone_is_no_solo_evidence(render, tmp_path, monkeypatch):
+    """AC-10's edge: the first prefix [beta] did not merge alone — no red of its own; blamed
+    as before (rule `bisect`), no extra run."""
+    out, train, cfg, suite = _blame_world(render, tmp_path, monkeypatch,
+                                          [("alpha", {A: "a\n"}), ("beta", {B: "b\n"})], red_test=BETA)
+
+    def conflicts(real, args, kw):
+        root, base, _subset, *rest = args
+        wt, br, _merged, _dropped = real(root, base, [], *rest, **kw)
+        return wt, br, [], ["beta"]
+    _solo_builds(train, monkeypatch, conflicts)
+    rc, row, notes, log = _go(out, train, monkeypatch, ["beta", "alpha"], cfg, suite)
+    assert row["rounds"][0]["offender"] == {"rule": "bisect", "candidate": "beta"}, (row["rounds"], log)
+    assert _runs(row)["probe"] == 1 and "its run alone was no clean red" in log, log

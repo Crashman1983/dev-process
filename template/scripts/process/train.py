@@ -6992,7 +6992,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             return None
         return owner, ids
 
-    def solo_verdict(offender: str, *, solo_ran: bool) -> str | None:
+    def solo_verdict(offender: str, *, solo_ran: bool, unclear: bool = False) -> str | None:
         """#535 T3, for a bisected offender whose own diff reaches no red test: its rule —
         "solo" (it ran red alone), "bisect" (as before: no evidence either way) — or None:
         it ran green alone with the suite run, and leaves this departure unattributed.
@@ -7001,6 +7001,10 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         if solo_ran:
             log(f"{offender} reaches no red test ({files}), but it already ran red alone — blamed")
             return "solo"
+        if unclear:
+            # the first prefix, it alone, was no clean red (undefined, or it did not merge alone)
+            log(f"{offender} reaches no red test ({files}); its run alone was no clean red — blamed as before")
+            return "bisect"
         tip = shas.get(offender)
         if not (isinstance(tip, str) and _FULL_SHA.fullmatch(tip)):
             log(f"{offender} reaches no red test ({files}); no commit SHA to name it by — blamed as before")
@@ -7401,9 +7405,12 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             # prefix" names the offender, not whoever happened to board last.
             lo, hi = 1, len(aboard)
             prefix_how = None  # source of the green without a suite run for aboard[:lo-1]
+            first_red_alone = False  # #535: the prefix [aboard[0]] ran red, merged alone
             while lo < hi:
                 mid = (lo + hi) // 2
                 pstate, pmerged, _br = judged_load(aboard[:mid], kind="probe")
+                if mid == 1:
+                    first_red_alone = pstate == "red" and len(pmerged) == 1
                 # a prefix without the passenger that defines the suite cannot be
                 # judged by it — it is not the offender; where the base has the
                 # suite, a prefix without it lost it: red
@@ -7445,7 +7452,8 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             # run; else one solo run decides — green, it leaves this departure unattributed
             rule = "bisect"
             if _reaches(root, base, shas.get(offender, offender), red_files, cfg) is False:
-                rule = solo_verdict(offender, solo_ran=lo == 1 or len(aboard) == 1)
+                rule = solo_verdict(offender, solo_ran=(lo == 1 and first_red_alone) or len(aboard) == 1,
+                                    unclear=lo == 1 and not first_red_alone)
             if rule is None:
                 unattributed.append({"branch": offender, "sha": shas[offender]})
                 rounds[-1]["offender"] = {"rule": "unattributed", "candidate": offender}
