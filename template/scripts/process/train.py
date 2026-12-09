@@ -493,8 +493,14 @@ def _fresh_pass(root: Path, base_sha: str, tip: str) -> Freshness | str:
     return Freshness(fresh, plan_review, unknown_heads, compared)
 
 
-def _pinned_invalid(root: Path, base_sha: str, tip: str, records: list[dict]) -> dict[int, str]:
-    """Validate full rounds carried by tip against boarding's pinned base."""
+def _pinned_invalid(root: Path, base_sha: str, tip: str,
+                    records: list[dict]) -> tuple[dict[int, str], dict[int, str]]:
+    """Validate full rounds carried by tip against boarding's pinned base:
+    (relaxed, strict). Strict: every base off the fork point. Relaxed, for pass
+    filtering and coverage: minus a stacked base that landed rewritten as the same
+    change (`_review._landed_base`, #540) — only when the pinned base is, right now,
+    a remote-tracking integration ref (`_review.landing_ref`); a local boarding
+    base stays strict. Plan caps keep the strict dict."""
     if not base_sha or not tip or base_sha.startswith("-") or tip.startswith("-"):
         raise _review.GitReadError("invalid boarding revision")
 
@@ -511,6 +517,8 @@ def _pinned_invalid(root: Path, base_sha: str, tip: str, records: list[dict]) ->
     in_range = set(read("rev-list", resolved_tip, "--not", resolved_base, "--").split())
     forks: dict[str, str] = {}
     invalid = {}
+    relaxed = {}
+    landing: list[bool] = []  # is the pinned base a remote integration ref? asked once, on need
     for record in records:
         base, head = record.get("base"), record.get("head")
         if not base or head not in in_range:
@@ -522,7 +530,12 @@ def _pinned_invalid(root: Path, base_sha: str, tip: str, records: list[dict]) ->
             forks[head] = bases[0]
         if base != forks[head]:
             invalid[id(record)] = f"base {base[:12]} is not the fork point {forks[head][:12]}"
-    return invalid
+            if not landing:
+                landing.append(any(_review.landing_ref(root, ref) == resolved_base
+                                   for ref in _review.integration_refs(root)))
+            if not (landing[0] and _review._landed_base(root, base, head, resolved_base)):
+                relaxed[id(record)] = invalid[id(record)]
+    return relaxed, invalid
 
 
 def _standing_blocks(root: Path, base_sha: str, tip: str, fr: Freshness, *,
@@ -549,7 +562,7 @@ def _standing_blocks(root: Path, base_sha: str, tip: str, fr: Freshness, *,
             return malformed
         compared = fr.compared
         # A base-side pass can name a head that is still in the boarding range.
-        bad = _pinned_invalid(root, base_sha, tip, [r for _loc, r in at_tip] + compared.at_base)
+        bad, strict_bad = _pinned_invalid(root, base_sha, tip, [r for _loc, r in at_tip] + compared.at_base)
         at_tip = [(loc, r) for loc, r in at_tip if r["verdict"] != "pass" or id(r) not in bad]
         blocked_keys = {_review._verdict_key(r["work"]) for _loc, r in at_tip + compared.seen
                         if r["verdict"] == "block"}
@@ -563,7 +576,7 @@ def _standing_blocks(root: Path, base_sha: str, tip: str, fr: Freshness, *,
                        and id(r) not in bad]
         standing = _review._blocks(
             at_tip + history_blocks + base_passes, canonical=True,
-            capped=_review.plan_cap_identities(root, base_sha, tip, compared, at_tip, invalid=bad))
+            capped=_review.plan_cap_identities(root, base_sha, tip, compared, at_tip, invalid=strict_bad))
         if not standing:
             return []
         in_flight = _review.paths_in_flight(root, tip, base=base_sha, strict=True)
@@ -1366,7 +1379,7 @@ def _origin_pass_problem(root: Path, base: str, tip: str, fr: Freshness, branch_
                and not _review.independence_problems(int(r["tier"]), "pass", r["independence"].split(","))
                and fr.fresh(r)]
     try:
-        invalid = _pinned_invalid(root, base, tip, records) if records else {}
+        invalid = _pinned_invalid(root, base, tip, records)[0] if records else {}
         proof = {_review._record_identity(r) for r in records if id(r) not in invalid}
         if not proof or not _covers(root, passes, ids, tier, tip, branch_passes, base,
                                     fresh=lambda r: _review._record_identity(r) in proof):
