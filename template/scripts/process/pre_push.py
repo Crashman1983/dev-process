@@ -744,7 +744,9 @@ def _run_armed(root: Path, lines: list, env: dict[str, str], ran: dict, raw: str
         _say("armed push: no full merge certificate from this staging run — use the manual train")
         return 1
     _say(f"armed push: {certificate.describe(hit)}")
-    train = Path(home) / "scripts/process/train.py"
+    # The frame's own train (the staged tree's, whose process code no armed passenger
+    # may change), never a path the context names.
+    train = Path(__file__).resolve().parent / "train.py"
     try:
         done = subprocess.run([sys.executable, str(train), "armed-authorize"], input=raw, text=True,
                               capture_output=True, cwd=home, env=_armed_child_env(env), timeout=GATES_TIMEOUT_S)

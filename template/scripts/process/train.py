@@ -4922,7 +4922,7 @@ def _armed_depart(root: Path, common: Path, local: str, state: dict) -> tuple[in
         log(f"armed departure refused: {refusal}")
         return 1, f"train armed: departure of {passenger['branch']} refused — {refusal} (see {logfile})"
     except (OSError, ValueError, _review.GitReadError, subprocess.SubprocessError, EnvironmentRed,
-            _TrainPathRefusal) as exc:
+            _TrainPathRefusal, SystemExit) as exc:
         log(f"armed departure refused: {exc}")
         return 1, f"train armed: departure of {passenger['branch']} refused — {exc} (see {logfile})"
 
@@ -5015,16 +5015,15 @@ def _armed_publish(root: Path, local: str, cfg: dict, state: dict, endpoint: str
             or _out(root, "rev-parse", "HEAD") != sha or certificate.clean_tree_problem(root)):
         return 1, (f"train armed: pushed {staged} to {local}; origin advanced, but the local integration "
                    "checkout changed during the push — no local fast-forward was attempted")
-    _git(root, "merge", "--ff-only", staged, check=True)
+    if _git(root, "merge", "--ff-only", staged).returncode != 0:
+        return 1, (f"train armed: pushed {staged} to {local}; the local fast-forward failed — "
+                   f"run `git merge --ff-only {staged}` in the integration checkout")
     if _git(root, "worktree", "remove", str(wt)).returncode == 0:
         _git(root, "update-ref", "-d", f"refs/heads/{staging}", staged)
     else:
         log(f"the staging checkout {wt} stays for the owner")
     log(f"{local} fast-forwarded to {staged}")
     return 0, f"train armed: {local} → {staged[:12]} with {branch} (pushed)"
-
-
-_ARMED_FRESH_ENV = ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
 
 
 def _armed_authorize(context: dict) -> str | None:
