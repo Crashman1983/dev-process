@@ -41,9 +41,9 @@ English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 - Die Weiterarbeit nach einer Owner-Antwort gilt nur für lokale Sitzungen. Abgesetzte Sitzungen bleiben beim Steward (v2.132).
 - Eine veraltete `blocked`-Meldung hebt eine Sperre nie von selbst auf; das tun nur Steward oder Owner.
 
-**Geänderte Bereiche.**
-- `scripts/process/dispatch.py`, `scripts/process/tower.py`, `scripts/process/tower_ui.py`, `scripts/process/report.py`, `scripts/process/owner_questions.py`, `scripts/process/train.py`, `docs/process/tower.md`, `docs/process/train.md`, `.claude/commands/tower.md`, `.agents/skills/tower/SKILL.md`
-- `scripts/process/form.py`, `scripts/process/attest.py`, `scripts/process/attest_evidence.py`, `scripts/process/check_review.py`, `scripts/process/gate_runner.py`, `scripts/process/make_review_bundle.py`, `.claude/commands/{execute,plan,report,review}.md`, `.agents/skills/{execute,report,review}/SKILL.md`, `.github/prompts/review.prompt.md`, `AGENTS.md`
+**Geänderte Abschnitte.**
+- `scripts/process/dispatch.py`, `scripts/process/tower.py`, `scripts/process/tower_ui.py`, `scripts/process/report.py`, `scripts/process/owner_questions.py`, `scripts/process/train.py`, `docs/process/tower.md` (Findings, worker protocol, dispatch), `docs/process/train.md` (where the train runs, migrate a separate train clone), `.claude/commands/tower.md`, `.agents/skills/tower/SKILL.md`
+- `scripts/process/form.py`, `scripts/process/attest.py`, `scripts/process/attest_evidence.py`, `scripts/process/check_review.py`, `scripts/process/gate_runner.py`, `scripts/process/make_review_bundle.py`, `.claude/commands/execute.md`, `.claude/commands/plan.md`, `.claude/commands/report.md`, `.claude/commands/review.md`, `.agents/skills/execute/SKILL.md`, `.agents/skills/report/SKILL.md`, `.agents/skills/review/SKILL.md`, `.github/prompts/review.prompt.md`, `AGENTS.md`
 
 **Update.** `template_update.py` wie gewohnt. Projektskripte, die `report.py blocked` aufrufen, ergänzen `--class` und `--note`.
 
@@ -206,7 +206,7 @@ Details: [Plan](docs/analysis/2026-12-08-v2.128.md) mit den Teilen [Controller](
 
 **Geänderte Abschnitte.**
 - `docs/process/journal-state-plans.md`, `docs/process/review-checklist.md`, `docs/process/modules/feature-registry.md`, `docs/process/modules/git-hooks.md`, `scripts/process/form.py`
-- `docs/process/tower.md`, `docs/process/train.md`, `scripts/process/service_tick.py`, `scripts/process/train.py`
+- `docs/process/tower.md` (Findings, worker protocol, dispatch), `docs/process/train.md` (where the train runs, migrate a separate train clone), `scripts/process/service_tick.py`, `scripts/process/train.py`
 - `docs/process/testing.md`, `scripts/process/test_select.py`
 - `docs/process/modules/telemetry.md`, `docs/process/optimization.md`, `scripts/process/deploy_record.py`, `scripts/process/process_kpis.py`
 

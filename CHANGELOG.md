@@ -45,8 +45,8 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 - A stale `blocked` never releases a hold by itself; only the steward or the owner lifts it.
 
 **Changed sections.**
-- `scripts/process/dispatch.py`, `scripts/process/tower.py`, `scripts/process/tower_ui.py`, `scripts/process/report.py`, `scripts/process/owner_questions.py`, `scripts/process/train.py`, `docs/process/tower.md`, `docs/process/train.md`, `.claude/commands/tower.md`, `.agents/skills/tower/SKILL.md`
-- `scripts/process/form.py`, `scripts/process/attest.py`, `scripts/process/attest_evidence.py`, `scripts/process/check_review.py`, `scripts/process/gate_runner.py`, `scripts/process/make_review_bundle.py`, `.claude/commands/{execute,plan,report,review}.md`, `.agents/skills/{execute,report,review}/SKILL.md`, `.github/prompts/review.prompt.md`, `AGENTS.md`
+- `scripts/process/dispatch.py`, `scripts/process/tower.py`, `scripts/process/tower_ui.py`, `scripts/process/report.py`, `scripts/process/owner_questions.py`, `scripts/process/train.py`, `docs/process/tower.md` (Findings, worker protocol, dispatch), `docs/process/train.md` (where the train runs, migrate a separate train clone), `.claude/commands/tower.md`, `.agents/skills/tower/SKILL.md`
+- `scripts/process/form.py`, `scripts/process/attest.py`, `scripts/process/attest_evidence.py`, `scripts/process/check_review.py`, `scripts/process/gate_runner.py`, `scripts/process/make_review_bundle.py`, `.claude/commands/execute.md`, `.claude/commands/plan.md`, `.claude/commands/report.md`, `.claude/commands/review.md`, `.agents/skills/execute/SKILL.md`, `.agents/skills/report/SKILL.md`, `.agents/skills/review/SKILL.md`, `.github/prompts/review.prompt.md`, `AGENTS.md`
 
 **Update.** `template_update.py` as usual. Project scripts that call `report.py blocked` add `--class` and `--note`.
 
@@ -209,7 +209,7 @@ Details: [Plan](docs/analysis/2026-12-08-v2.128.md) with its parts [controller](
 
 **Changed sections.**
 - `docs/process/journal-state-plans.md`, `docs/process/review-checklist.md`, `docs/process/modules/feature-registry.md`, `docs/process/modules/git-hooks.md`, `scripts/process/form.py`
-- `docs/process/tower.md`, `docs/process/train.md`, `scripts/process/service_tick.py`, `scripts/process/train.py`
+- `docs/process/tower.md` (Findings, worker protocol, dispatch), `docs/process/train.md` (where the train runs, migrate a separate train clone), `scripts/process/service_tick.py`, `scripts/process/train.py`
 - `docs/process/testing.md`, `scripts/process/test_select.py`
 - `docs/process/modules/telemetry.md`, `docs/process/optimization.md`, `scripts/process/deploy_record.py`, `scripts/process/process_kpis.py`
 
