@@ -9,6 +9,46 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.130.0 — Status aus Fakten, Weiterarbeit nach Owner-Antwort und Formular-Helfer für Reviewberichte · 2026-12-10
+
+**Warum.**
+- **Status.** Ein gemergter Branch behielt seinen Arbeitsplatz, wenn sein Worker-Branch nach dem Merge auf origin gelöscht wurde. Eine `blocked`-Meldung stand im Tower, lange nachdem neuere Fakten sie überholt hatten, und brauchte keinen Grund. Nach der Antwort des Owners auf eine wartende Frage musste der Steward die Phase von Hand neu starten.
+- **Formulare.** Reviewberichte und Pläne wurden von Hand geschrieben und scheiterten an Formfehlern im Attest. Eine Ablehnung sagte nicht, wie man sie behebt, und das Gate-Ereignis hielt eine pytest-Kopfzeile statt des Fehlers fest.
+
+**Was sich ändert.**
+
+*Status aus Fakten*
+
+
+- [required] Projektskripte, die `report.py blocked` aufrufen, müssen `--class` und eine nicht leere `--note` angeben. Ältere Meldungen bleiben lesbar.
+- [recommended] Die WIP-Diagnose zeigt, warum ein integrierter Branch weiter zählt. Dispatch prüft den gemeldeten Commit, alle vorhandenen lokalen Branch- und Tracking-Spitzen sowie eine von `origin` gelistete Spitze. Ein integrierter Branch kann seinen Platz nach dem Löschen auf `origin` freigeben. Eine nicht lesbare Branch-Liste von `origin`, ein aktiver Plan oder ein Commit mit `Refs #N` hält den Platz belegt. Intake zählt weiterhin ohne geprüften Integrationsstand.
+- [recommended] Der Tower-Befund `stale-blocked` zeigt das Alter der Sperre, neuere Fakten und die Zuständigkeit. Die Sperre bleibt wirksam.
+- [optional] Nach der Antwort auf eine eindeutig referenzierte Frage reiht der Controller dieselbe Phase erneut ein, sobald die wartende lokale Sitzung beendet ist. Vor dem Start prüft er Antwort und Meldung erneut.
+
+*Formular-Helfer für Reviewberichte und Pläne*
+
+
+- [recommended] Mit `form.py evidence set` alle Zeilen eines Akzeptanzkriteriums in einem markierten Reviewbericht ersetzen. Beim Hinzufügen oder Ersetzen einer Testreferenz prüft das Werkzeug den im Bericht festgehaltenen Head mit derselben Policy-Auswahl wie Attest. Ist der Forkpunkt nicht lesbar, gilt die Artefaktbasis.
+- [recommended] Die von Attest genannte Korrektur anwenden. `form.py skip` schreibt die Begründung zur Arbeits-ID des Plans, bei Planreviews mit dem Suffix `-plan`. Mit `form.py plan qualify` Registry-Verweise im Plantext qualifizieren, die Änderung committen und das Bundle neu bauen.
+- [recommended] Base und Head mit `--bundle` aus dem Review-Bundle übernehmen. Das Urteil im Bericht setzen und `attest.py --dry-run` mit denselben Argumenten und Dateien wie beim späteren Commit ausführen. Nach jeder Änderung erneut prüfen.
+- [recommended] Die Formularregel oder den ersten aussagekräftigen Befund im Feld `reason` des Gate-Ereignisses nachlesen. Formularereignisse erfassen auch die betroffenen Pfade.
+- [recommended] Die Korrekturrunde über Dispatch starten. Dispatch reicht den blockierenden Reviewbericht weiter, wenn genau ein eingecheckter Bericht zur Arbeits-ID und zum geprüften Stand passt (#480).
+
+**Wirkung.** Tower und Controller handeln nach dem, was geschehen ist (gemergt, beantwortet, beendet), statt nach dem, was ein Worker zuletzt geschrieben hat, und ein Formfehler kostet einen genannten Befehl statt einer Review-Runde.
+
+**Bekannte Einschränkungen.**
+- Handgeschriebene neue Reviewberichte und Pläne werden noch nicht abgelehnt; die strenge Formularpflicht kommt in v2.131.
+- Die Weiterarbeit nach einer Owner-Antwort gilt nur für lokale Sitzungen. Abgesetzte Sitzungen bleiben beim Steward (v2.132).
+- Eine veraltete `blocked`-Meldung hebt eine Sperre nie von selbst auf; das tun nur Steward oder Owner.
+
+**Geänderte Bereiche.**
+- `scripts/process/dispatch.py`, `scripts/process/tower.py`, `scripts/process/tower_ui.py`, `scripts/process/report.py`, `scripts/process/owner_questions.py`, `scripts/process/train.py`, `docs/process/tower.md`, `docs/process/train.md`, `.claude/commands/tower.md`, `.agents/skills/tower/SKILL.md`
+- `scripts/process/form.py`, `scripts/process/attest.py`, `scripts/process/attest_evidence.py`, `scripts/process/check_review.py`, `scripts/process/gate_runner.py`, `scripts/process/make_review_bundle.py`, `.claude/commands/{execute,plan,report,review}.md`, `.agents/skills/{execute,report,review}/SKILL.md`, `.github/prompts/review.prompt.md`, `AGENTS.md`
+
+**Update.** `template_update.py` wie gewohnt. Projektskripte, die `report.py blocked` aufrufen, ergänzen `--class` und `--note`.
+
+**Details.** [docs/analysis/2026-12-10-v2.130.md](docs/analysis/2026-12-10-v2.130.md) mit den Teilen [Status](docs/analysis/2026-12-10-v2.130-status.md) und [Formulare](docs/analysis/2026-12-10-v2.130-forms.md); #480.
+
 ## v2.129.0 — Owner-Fragen mit Vetofrist, gestapelte Branches behalten ihr Review, docs-Konflikte ohne neues Review, D8 nach Plan und gerechtere Zugschuld · 2026-12-10
 
 **Warum.**

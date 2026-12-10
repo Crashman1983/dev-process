@@ -10,6 +10,48 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.130.0 — Status from facts, resume after an owner answer, and form helpers for review reports · 2026-12-10
+
+**Why.**
+- **Status.** A merged branch kept its work slot when its worker branch was deleted on origin after the merge. A `blocked` report stayed in the tower long after newer facts had overtaken it, and it could carry no reason. After the owner answered a waiting question, the steward had to restart the phase by hand.
+- **Forms.** Review reports and plans were written by hand and failed attest on form errors. A refusal did not say how to fix it, and the gate event recorded a pytest header instead of the failure.
+
+**What changes.**
+
+*Status from facts*
+
+
+- [required] Project scripts that call `report.py blocked` must supply `--class` and a non-empty `--note`. Legacy report rows remain readable.
+- [recommended] Use the WIP diagnostic to check why a merged branch still counts. Dispatch checks the reported head, every existing local or tracking tip and any worker tip listed by origin. A merged branch can free its slot after deletion on origin. An unreadable origin advertisement, an active plan or a `Refs #N` commit keeps the slot occupied. Intake continues to count without a verified merge snapshot.
+- [recommended] Use the tower's stale-blocked finding to see the hold's age, superseding facts and who acts. The hold stays in force.
+- [optional] The controller queues the same phase after the owner answers a pinned question and the waiting local session has ended. The queue checks the answer and report again at launch.
+
+
+*Form helpers for review reports and plans*
+
+
+- [recommended] Use `form.py evidence set` to replace the rows of one acceptance criterion in a marked review report. When adding or replacing a test reference, the writer checks the report's artifact head using attest's policy selection, including its fallback to the artifact base if the fork is unreadable.
+- [recommended] Use the repair named by attest. `form.py skip` writes a reasoned record for the plan's work id, with `-plan` for a plan review. Use `form.py plan qualify` for eligible plan prose, then commit the edit and rebuild the bundle.
+- [recommended] Use `--bundle` to take base and head from the review bundle. Set the report's verdict and run `attest.py --dry-run` with the same arguments and files as the final commit. Run the probe again after each edit.
+- [recommended] Read the form rule or first meaningful diagnostic in the gate event's `reason` field. Form events also record affected paths.
+- [recommended] Start a fix round through dispatch to receive the blocking review's report when exactly one committed report matches its work and reviewed artifact (#480).
+
+
+**Effect.** The tower and the controller act on what has happened (merged, answered, ended) instead of on what a worker last wrote, and a form error costs one named command instead of a review round.
+
+**Known limitations.**
+- New review reports and plans written by hand are not refused yet; the strict form duty comes in v2.131.
+- The resume after an owner answer covers local sessions only. Remote sessions stay with the steward (v2.132).
+- A stale `blocked` never releases a hold by itself; only the steward or the owner lifts it.
+
+**Changed sections.**
+- `scripts/process/dispatch.py`, `scripts/process/tower.py`, `scripts/process/tower_ui.py`, `scripts/process/report.py`, `scripts/process/owner_questions.py`, `scripts/process/train.py`, `docs/process/tower.md`, `docs/process/train.md`, `.claude/commands/tower.md`, `.agents/skills/tower/SKILL.md`
+- `scripts/process/form.py`, `scripts/process/attest.py`, `scripts/process/attest_evidence.py`, `scripts/process/check_review.py`, `scripts/process/gate_runner.py`, `scripts/process/make_review_bundle.py`, `.claude/commands/{execute,plan,report,review}.md`, `.agents/skills/{execute,report,review}/SKILL.md`, `.github/prompts/review.prompt.md`, `AGENTS.md`
+
+**Update.** `template_update.py` as usual. Project scripts that call `report.py blocked` add `--class` and `--note`.
+
+**Details.** [docs/analysis/2026-12-10-v2.130.md](docs/analysis/2026-12-10-v2.130.md) with its parts [status](docs/analysis/2026-12-10-v2.130-status.md) and [forms](docs/analysis/2026-12-10-v2.130-forms.md); #480.
+
 ## v2.129.0 — Owner questions with a veto window, stacked branches that keep their review, docs conflicts without a new review, D8 by plan, and fairer train blame · 2026-12-10
 
 **Why.**
