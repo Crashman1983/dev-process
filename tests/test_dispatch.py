@@ -5848,6 +5848,34 @@ def test_owner_veto_view_names_the_row_and_its_reason(q_case):
     assert q.events == []  # the view has no effects
 
 
+@pytest.mark.parametrize("case", ["live-before-veto", "rework-ended-open", "rework-gone-no-report"])
+def test_owner_veto_view_says_the_steward_holds_as_the_chain_does(q_case, monkeypatch, capsys, case):
+    """Audit problem 2: where the controller holds a vetoed branch for the steward, `state`
+    and the tower's controller section say so — actor `steward`, reason `owner-veto`, the
+    chain's own sentence — never `controller: awaiting worktree_clean` or `no-report (worker)`."""
+    q = q_case
+    qid, asked, vetoed = _q_ask_and_veto(q)
+    live = case == "live-before-veto"
+    q.rec.update(start_head=asked if live else vetoed, state="live" if live else "gone")
+    if case != "rework-ended-open":
+        q.reports.clear()  # no report yet
+    monkeypatch.setattr(q.d, "_same_process", lambda _rec: live)
+    capsys.readouterr()
+    assert q.d._chain(q.root, dry_run=True) == 0
+    said = capsys.readouterr().err.strip()
+    assert said.startswith("dispatch: 7-feature — ") and q.events == []
+    stored = {k: v for k, v in q.rec.items() if k != "state"}  # the file holds no liveness
+    q.oq._dispatch()._write_record(q.root, "7-feature", stored)
+    [item] = [i for i in q.d.controller_view(q.root)["items"] if i.get("branch") == "7-feature"]
+    assert item["row"] == "owner-veto.return", item
+    assert item["actor"] == "steward" and item["reason"] == "owner-veto" and item["status"] == "hold", item
+    assert item["why"] == said.removeprefix("dispatch: 7-feature — "), item
+    assert ("the session still runs" if live else f"rework ended without marking q={qid}") in item["why"]
+    assert q.d.main(["--root", str(q.root), "state"]) == 0
+    assert f"7-feature — owner-veto.return (steward): {item['why']}" in capsys.readouterr().out
+    assert q.events == []  # the view has no effects
+
+
 def _worker_blocked(q):
     """A `blocked` as the dispatched worker writes it: from its own checkout (`branch`) with
     the phase dispatch exported (`PROCESS_PHASE`)."""
