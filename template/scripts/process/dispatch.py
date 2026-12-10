@@ -3322,21 +3322,27 @@ def _strict_record_reads():
         _STRICT_RECORD_READ.reset(token)
 
 
+def _probe_liveness(rec: dict) -> dict:
+    """Set a record's `state` (and `alive`) as the chain reads it; returns the record."""
+    defect = record_anchor_defect(rec)
+    if defect:
+        rec["state"], rec["defect"] = "unknown", defect
+    elif rec.get("remote"):
+        rec["state"] = "remote"  # liveness lives on the other host; its reports say
+    elif rec.get("tmux_window"):
+        rec["state"] = _pane_state(rec["tmux_window"])
+    else:
+        rec["state"] = "live" if _same_process(rec) else "gone"
+    if supervised_run(rec) and rec["state"] != "unknown":
+        _codex_state(rec)
+    rec["alive"] = rec["state"] == "live"
+    return rec
+
+
 def records(root: Path) -> list[dict]:
     out = _record_files(root, strict=True) if _STRICT_RECORD_READ.get() else _record_files(root)
     for rec in out:
-        defect = record_anchor_defect(rec)
-        if defect:
-            rec["state"], rec["defect"] = "unknown", defect
-        elif rec.get("remote"):
-            rec["state"] = "remote"  # liveness lives on the other host; its reports say
-        elif rec.get("tmux_window"):
-            rec["state"] = _pane_state(rec["tmux_window"])
-        else:
-            rec["state"] = "live" if _same_process(rec) else "gone"
-        if supervised_run(rec) and rec["state"] != "unknown":
-            _codex_state(rec)
-        rec["alive"] = rec["state"] == "live"
+        _probe_liveness(rec)
     return out
 
 
@@ -7343,6 +7349,15 @@ def _chain_identity_matches(rec: dict, current: dict, *, remote: bool) -> bool:
             and _blocked.session_identity(current) == _blocked.session_identity(rec))
 
 
+def _veto_needs_liveness(root: Path, rec: dict, reports: list[dict]) -> bool:
+    """A local record whose branch carries an open owner veto: only then does the view
+    probe the session's liveness (the snapshot has none) — every other row reads as before."""
+    if rec.get("remote") or rec.get("state") == "unknown" or not rec.get("worktree"):
+        return False
+    oq = _owner_questions()
+    return isinstance(oq.veto_state(root, rec, session_report(rec, reports), _this()), oq.VetoState)
+
+
 def controller_view(root: Path) -> dict:
     """Project the declared rows and their pending checks from local snapshots."""
     now = time.time()
@@ -7362,6 +7377,14 @@ def controller_view(root: Path) -> dict:
         reports = []
     for rec in snapshot:
         row, ctx = _chain_context(root, rec, reports, True, actor=False)
+        held = None
+        if not report_error and _veto_needs_liveness(root, rec, reports):
+            # audit problem 2: an open veto's row and hold turn on whether the session ended —
+            # read it as the chain does, and say the chain's own hold (actor, reason, sentence)
+            row, ctx = _chain_context(root, _probe_liveness(dict(rec)), reports, True, actor=False)
+        if not report_error and row.when is not None:
+            verdict = globals()[row.judge](ctx)  # Q's judges only read git
+            held = verdict if isinstance(verdict, Hold) else None
         guard = next((name for name in row.facts if name != "dry_run"), None)
         if guard is None and row.action not in ("hold", "steward"):
             guard = CHAIN_TAIL[0].checks[0]
@@ -7371,9 +7394,13 @@ def controller_view(root: Path) -> dict:
         why = (report_error or ctx.why or "record state unknown") if row.name == "unknown" else (
             f"awaiting {guard}" if guard else row.name)
         reason = "unknown" if row.name == "unknown" else row.reason
+        actor = row.actor
+        if held is not None:
+            guard, actor, reason = None, held.actor, held.reason
+            why = held.msg.removeprefix(f"dispatch: {rec['branch']} — ") or reason
         items.append({"subject": rec["branch"], "branch": rec["branch"], "issue": ctx.issue if ctx.issue is not None else rec.get("issue"),
                       "phase": rec.get("phase"), "report": ctx.report, "row": row.name,
-                      "actor": row.actor, "reason": reason, "status": "unknown" if row.name == "unknown" else "hold",
+                      "actor": actor, "reason": reason, "status": "unknown" if reason == "unknown" else "hold",
                       "why": why, "row_action": row.action, "next_guard": guard})
         if row.name in ("plan.planned", "review.plan.review-pass"):
             saved = _saved_plan_gate_view(root, rec)

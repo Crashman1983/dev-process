@@ -342,6 +342,26 @@ def test_a_report_never_records_an_empty_model(render, tmp_path):
     assert models == ["not measured", "env-model", "flag-model"]
 
 
+def test_a_report_records_who_wrote_it_only_when_told(render, tmp_path):
+    """Audit problem 5: `--by steward` marks a steward's hold (optional; without it a line
+    stays as before, no `by` field), and the branch it ran on is recorded either way."""
+    import os
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    env = {k: v for k, v in os.environ.items() if k not in ("PROCESS_MODEL", "PROCESS_PHASE")}
+    run = lambda *a: subprocess.run(  # noqa: E731
+        [sys.executable, str(out / "scripts/process/report.py"), *a, "--model", "m"],
+        cwd=out, capture_output=True, text=True, env=env)
+    assert run("blocked", "--note", "worker").returncode == 0
+    assert run("blocked", "--note", "hold", "--by", "steward").returncode == 0
+    assert run("blocked", "--by", "someone").returncode == 2
+    common = _git(out, "rev-parse", "--git-common-dir").stdout.strip()
+    ledger = Path(common if Path(common).is_absolute() else out / common) / "process-tower/reports.jsonl"
+    lines = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert [ln.get("by") for ln in lines] == [None, "steward"] and "by" not in lines[0]
+    assert all(ln["branch"] == "main" for ln in lines)
+
+
 def test_report_rejects_unknown_state(render, tmp_path):
     out = render(tmp_path, {"project_name": "d", "modules": {}})
     _repo(out)
@@ -663,6 +683,28 @@ def test_a_quiet_worker_with_no_routed_question_is_unrouted(render, tmp_path):
     f = [x for x in tower.findings(_table([_session()]), 60) if x["kind"] == "question-unrouted"]
     assert len(f) == 1 and f[0]["severity"] == "high" and "Which option, A or B?" in f[0]["what"]
     assert "DECISION NEEDED" in f[0]["because"]
+
+
+def test_a_rework_line_is_never_offered_for_the_steward_to_decide(render, tmp_path):
+    """Audit problem 6: an owner veto's open `rework:` line is closed only by the rework
+    session — the tower never invites the steward to decide or mark it; an ordinary
+    question keeps the steward's advice."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    tower = _load_tower(out)
+    q = {"plan": "p.md", "branch": "7-work", "issue": "#7", "date": "2026-12-10"}
+    rework = dict(q, who="rework", question="owner veto — redo the plan phase without option A — q=0123456789")
+    steward = dict(q, who="steward", question="Which cache?")
+    found = {f["who"]: f for f in [dict(f, who=w) for w in ("rework", "steward")
+                                   for f in tower.findings(_table([], [rework if w == "rework" else steward]), 60)
+                                   if f["kind"] == "question"]}
+    assert "DECISION … steward" in found["steward"]["because"]
+    because = found["rework"]["because"]
+    assert "steward:" not in because and "decide" not in because
+    assert "only the rework session" in because
+    # review F3: the role word only — an author named `reworker` asks an ordinary question
+    other = dict(q, who="reworker", question="Which cache?")
+    [f] = [f for f in tower.findings(_table([], [other]), 60) if f["kind"] == "question"]
+    assert "DECISION … steward" in f["because"]
 
 
 def test_a_routed_question_is_waiting_for_the_steward(render, tmp_path):
@@ -1950,7 +1992,10 @@ def test_vetoable_held_unless_the_rework_session_takes_it(render, tmp_path, monk
         [row] = [r for r in tower.vetoable(out, now) if r["id"] == qid]
         return "owner-veto-held" in [f["kind"] for f in row["flags"]]
 
-    assert held(start_head=asked)  # the session that decided, started before the veto
+    # audit problem 3: the session that decided (started before the veto) is the controller's
+    # to return — live it waits for the end, ended it is returned: no manual advice either way
+    assert not held(start_head=asked)
+    assert not held(start_head=asked, live=False)
     assert not held(start_head=vetoed)  # the rework session
     assert held(start_head=vetoed, live=False)  # it ended: nothing takes the veto now
     assert held(start_head="nonsense")
@@ -1974,6 +2019,108 @@ def test_vetoable_held_unless_the_rework_session_takes_it(render, tmp_path, monk
 
     monkeypatch.setattr(d._report, "read_reports", unreadable)
     assert held(start_head=vetoed)
+
+
+def test_owner_veto_held_advice_is_a_working_command_with_the_owners_words(render, tmp_path, monkeypatch):
+    """Audit problem 3: where nothing returns a veto, the tower's advice is one complete command
+    (issue, tier, branch, the controller's own brief) that queues the rework with the owner's
+    words; where the controller returns the work itself, there is no manual advice."""
+    import datetime as dt
+    import shlex
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    tower = load_script(out / "scripts/process/tower.py")
+    oq = load_script(out / "scripts/process/owner_questions.py")
+    d = oq._dispatch()
+    now = dt.datetime(2026, 12, 9, 12, 0, tzinfo=dt.timezone.utc)
+    wt = _worktree(out, "7-feature", {}, plan=_Q_PLAN)
+    rel = ".process-work/plans/2026-09-20-7-feature.md"
+    d._write_record(out, "7-feature", {"branch": "7-feature", "phase": "plan", "issue": 7})  # `ask` reads the phase
+    assert oq.ask(wt, rel, _Q_BLOCK.encode(), now=now) == 0
+    qid = _git(wt, "log", "-1", "--format=%s").stdout.strip().rsplit("=", 1)[1]
+    assert oq.veto(wt, qid, b"B please, by name", now=now) == 0
+    d._record_path(out, "7-feature").unlink()  # the session is gone and nothing queued the rework
+    vetoed = _git(wt, "rev-parse", "HEAD").stdout.strip()
+
+    def flags():
+        [row] = [r for r in tower.vetoable(out, now) if r["id"] == qid]
+        return [f for f in row["flags"] if f["kind"] == "owner-veto-held"]
+
+    [flag] = flags()
+    cmd = flag["command"]
+    assert flag["because"].endswith(cmd) and not cmd.startswith("dispatch.py stop")
+    argv = shlex.split(cmd)
+    assert argv[:3] == ["dispatch.py", "queue", "add"]
+    r = subprocess.run([sys.executable, str(out / "scripts/process/dispatch.py"), *argv[1:]],
+                       cwd=out, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    [entry] = d.queue_load(out)
+    assert (entry["issue"], entry["phase"], entry["tier"], entry["branch"]) == (7, "plan", 1, "7-feature")
+    assert '"B please, by name"' in entry["brief"] and f"Owner veto q={qid}" in entry["brief"]
+    assert flags() == []  # queued: held no more
+    # the rework session ended with the line open: the controller holds for the steward, who
+    # returns it to a new rework session — stop first, then the same queue line
+    d.queue_drop(out, issue=7, phase="plan")
+    rec = {"branch": "7-feature", "phase": "plan", "issue": 7, "tier": 1, "worktree": str(wt), "start_head": vetoed}
+    d._write_record(out, "7-feature", rec)
+    monkeypatch.setattr(d, "_same_process", lambda _rec: False)
+    def run(line):
+        argv = shlex.split(line)
+        assert argv[0] == "dispatch.py"
+        return subprocess.run([sys.executable, str(out / "scripts/process/dispatch.py"), *argv[1:]],
+                              cwd=out, capture_output=True, text=True)
+
+    # review F1: a remote session gets no runnable stop — its record keeps a second session out
+    d._write_record(out, "7-feature", {**rec, "remote": True})
+    [flag] = flags()
+    assert " && " not in flag["command"] and "stop" not in shlex.split(flag["command"])[:2]
+    assert flag["because"].startswith("stop the session first, on its host")
+    assert run(flag["command"]).returncode == 0
+    assert d._record_path(out, "7-feature").is_file()  # the record stays: no local start
+    d.queue_drop(out, issue=7, phase="plan")
+    # a gone rework session that ended with the line open: stop, then queue — end to end
+    d._write_record(out, "7-feature", rec)
+    [flag] = flags()
+    stop, _, queue = flag["command"].partition(" && ")
+    assert stop == "dispatch.py stop 7-feature" and shlex.split(queue)[:3] == ["dispatch.py", "queue", "add"]
+    assert run(stop).returncode == 0 and not d._record_path(out, "7-feature").exists()
+    assert run(queue).returncode == 0
+    [entry] = d.queue_load(out)
+    assert entry["branch"] == "7-feature" and '"B please, by name"' in entry["brief"]
+    d.queue_drop(out, issue=7, phase="plan")
+    d._write_record(out, "7-feature", rec)
+    # a session that started before the veto: the controller returns it — no advice, live or ended
+    d._write_record(out, "7-feature", {**rec, "start_head": _git(wt, "rev-parse", "HEAD~1").stdout.strip()})
+    assert flags() == []
+    monkeypatch.setattr(d, "_same_process", lambda _rec: True)
+    assert flags() == []
+
+
+def test_owner_veto_held_advice_carries_every_veto_of_the_phase(render, tmp_path):
+    """Review F2: two vetoes of one branch and phase give one advice whose brief carries both
+    owners' words, as the controller's own return would."""
+    import datetime as dt
+    import shlex
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    tower = load_script(out / "scripts/process/tower.py")
+    oq = load_script(out / "scripts/process/owner_questions.py")
+    d = oq._dispatch()
+    now = dt.datetime(2026, 12, 9, 12, 0, tzinfo=dt.timezone.utc)
+    wt = _worktree(out, "7-feature", {}, plan=_Q_PLAN)
+    rel = ".process-work/plans/2026-09-20-7-feature.md"
+    d._write_record(out, "7-feature", {"branch": "7-feature", "phase": "plan", "issue": 7})
+    ids = []
+    for block, words in ((_Q_BLOCK, b"by name"), (_Q_BLOCK.replace("Which list order", "Which colour"), b"blue")):
+        assert oq.ask(wt, rel, block.encode(), now=now) == 0
+        ids.append(_git(wt, "log", "-1", "--format=%s").stdout.strip().rsplit("=", 1)[1])
+        assert oq.veto(wt, ids[-1], words, now=now) == 0
+    d._record_path(out, "7-feature").unlink()
+    flags = [f for r in tower.vetoable(out, now) if r["id"] in ids for f in r["flags"]
+             if f["kind"] == "owner-veto-held"]
+    assert len(flags) == 1
+    brief = shlex.split(flags[0]["command"])[-1]
+    assert '"by name"' in brief and '"blue"' in brief and all(f"q={i}" in brief for i in ids)
 
 
 def test_vetoable_held_when_an_execute_rework_reports_pushed(render, tmp_path, monkeypatch):

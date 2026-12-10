@@ -43,7 +43,7 @@ unknown independently of the review rows. The driver reads both
 - **question** (high) — a worker wrote `DECISION NEEDED … — options: …; recommendation: …` into its plan: sort it now — decide or ask the owner ("A worker's decision partner") — and answer in the plan
 - **owner-veto-followup** (medium) — the owner vetoed a question after its work merged: the local branch `owner-veto/<id>` holds a follow-up plan with an open steward question; nothing reverts on its own — turn it into a work item ("A worker's decision partner")
 - **owner-veto-raced** (high) — the owner's line on a branch did not merge with its work: rerun `owner_questions.py veto <id>` with the owner's words (it is idempotent and opens the follow-up branch from the integration ref)
-- **owner-veto-held** (high) — a vetoed branch has an open rework line, its phase is not queued and no session takes it: queue the phase with the owner's words (`dispatch.py queue add --phase <p> --branch <b> --brief …`)
+- **owner-veto-held** (high) — a vetoed branch has an open rework line, its phase is not queued and the controller will not return it (no dispatch record, a rework session that ended with the line open, a record that is `unknown` or `remote`, unreadable reports); never shown while a live rework session takes the veto or the controller returns the session itself. Its `command` is the complete line the controller would run — `dispatch.py queue add` with issue, phase, tier, branch and the controller's brief carrying the owner's words, for every open veto of that phase on the branch; it chains `dispatch.py stop <b> &&` in front only when the local session has positively ended — for a `remote` session (stop it on its host first) or one that may still run (check it first) the finding says so and gives the queue line alone, since the record is what keeps a second session off the branch
 - **proceeded-touches-protected** (low) — a question proceeded on a branch that changes protected paths: the armed train holds it for the manual train; the owner sees it before the window closes
 - **overlap** (high for a shared file, low for a shared directory) — never with the integration branch, and `.process-work/` (which every branch writes) is not a shared directory
 - **plan-without-issue** — Tier 2+ plan, no issue, not waived
@@ -98,7 +98,9 @@ is evidence for a steward, not a security boundary.
 
 Workers report state transitions with `/report` (`scripts/process/report.py`):
 `planned`, `pushed`, `review-pass`, `blocked`, `failed`, `done`, `idle`. One line per
-transition, the reason on `blocked` and `failed`. `failed` is a run that broke —
+transition, the reason on `blocked` and `failed`. A steward that writes a
+line for a worker's branch adds `--by steward` (optional; see the controller's
+`owner-proceed.blocked` row below). `failed` is a run that broke —
 a crash, a timeout, a signal — and the tower lists it at high severity; `blocked`
 is a question or a red gate handed over (#270). A harness whose tokens no
 transcript records states them with `--usage input=<n>,cached=<n>,output=<n>[,cost_usd=<x>]`
@@ -341,7 +343,9 @@ returns the phase to a new session once the running one ended (it never
 types into a live one). The rework session marks the line answered in one
 spelling only, the mark right after `rework` and the rest of the line kept:
 `DECISION NEEDED <date> rework (answered <date>): owner veto — …`; a mark
-anywhere else reads as malformed (`unknown` for the steward). A veto after the merge (W2) makes a local branch
+anywhere else reads as malformed (`unknown` for the steward). Only the rework session marks it: the
+steward never decides, marks or rewrites a `rework` line (the tower's `question`
+finding for one says so), since a mark alone closes the veto with no rework done. A veto after the merge (W2) makes a local branch
 `owner-veto/<id>` with a follow-up plan holding a steward question; there is
 no automatic revert. A late veto (after the window) is recorded the same way
 and marked ` (late)`. Two controller rows act on these lines:
@@ -353,7 +357,14 @@ vetoed phase is the rework session — and `owner-proceed.blocked` takes a
 `blocked` worker whose only open question is one reversible owner question,
 spelled exactly as the form above (`- DECISION NEEDED <date> owner:`; any
 other spelling stays the steward's), converts it to a proceed once and
-queues the phase again. A fact either row cannot read shows as
+queues the phase again. It takes only the worker's own `blocked`: the line
+`report.py` wrote from the branch's checkout (its `branch`) in the phase
+dispatch started (`PROCESS_PHASE`). A steward that holds a branch for the owner
+reports `report.py blocked --worker <branch> --by steward` (`--by` is optional
+and recorded only when given), and that hold — like any line that cannot show
+it is the worker's — is never converted. Only the latest report counts, so the
+firm stop stays `dispatch.py stop <branch>`; a question that must wait for the
+owner is written `reversible: no`. A fact either row cannot read shows as
 `unknown: <why>` for the steward.
 
 The tower flags a live worker that printed

@@ -972,7 +972,13 @@ def _w1(root: Path, hit: Hit, qid: str, words: str, raw: str, action: str, optio
     # the plan is read, parsed and judged only once it is clean: a worker's commit during
     # the wait never leaves a stale line number or a missed owner line (review R1 F6)
     if not _wait_clean(wt, rel):
-        _say(f"{rel} in {wt} has uncommitted edits — the worker commits first; nothing written")
+        # audit problem 4: nothing is kept for later — the owner (or whoever relayed his words)
+        # must see that the words did not land and run the same command again
+        again = f'owner_questions.py {action} {qid} --text "<the owner\'s words>"' + (
+            f" --option {option}" if action == "answer" and option else "") + (f" --via {via}" if via else "")
+        _say(f"the {action} of q={qid} was NOT recorded: {rel} in {wt} still had uncommitted edits after "
+             f"{DIRTY_WAIT:g} s (the worker commits first). Nothing was written and nothing is kept — "
+             f"retry once the worker has committed: {again}")
         return EXIT_DIRTY
     path = wt / rel
     try:
@@ -1260,7 +1266,8 @@ def _requeue(ctx, d, phase: str, brief: str) -> None:
                     brief=brief, cls=rec.get("cls"), harness=d.carried_harness(rec, phase))
     except (OSError, SystemExit) as exc:
         print(f"dispatch: {branch} stopped, but {phase} could not be queued ({exc}) — queue it by hand: "
-              f"dispatch.py queue add --issue {ctx.issue} --phase {phase} --branch {branch} --brief "
+              f"dispatch.py queue add --issue {ctx.issue} --phase {phase}"
+              + (f" --tier {tier}" if tier is not None else "") + f" --branch {branch} --brief "
               f"{json.dumps(brief, ensure_ascii=False)}", file=sys.stderr)
         return
     print(f"dispatch: {branch} — {phase} queued again ({brief[:120]})")
@@ -1276,9 +1283,23 @@ def veto_return(ctx, d) -> None:
     _requeue(ctx, d, state.target, return_brief(state.vetoes))
 
 
+def worker_wrote(rec: dict, rep: dict | None) -> bool:
+    """Audit problem 5: is this `blocked` positively the session's own worker's? A dispatched
+    worker reports from its own checkout (`report.py` records the `branch` it ran on) in the
+    phase dispatch exported (`PROCESS_PHASE`). A steward's hold — `report.py blocked --worker
+    <b>` from its own checkout, or `--by steward` anywhere — and a line that cannot say (legacy,
+    another phase) are not: the controller never converts against the steward."""
+    return (isinstance(rep, dict) and rep.get("by") != "steward"
+            and isinstance(rep.get("branch"), str) and rep.get("branch") == rec.get("branch")
+            and isinstance(rep.get("phase"), str) and rep.get("phase") == rec.get("phase"))
+
+
 def proceed_state(root: Path, rec: dict, rep: dict | None, d) -> ProceedState | bool | str:
     """A parked worker whose only open question is one reversible owner question in the
-    owner's form (or a conversion already committed and not yet resumed)."""
+    owner's form (or a conversion already committed and not yet resumed). Only the worker's
+    own `blocked` is taken (`worker_wrote`): a steward's hold keeps today's route."""
+    if not worker_wrote(rec, rep):
+        return False
     got = _worktree_head(rec, d)
     if not isinstance(got, tuple):
         return got
@@ -1452,6 +1473,77 @@ def _proceeded_ids(texts: list[tuple[str, str]]) -> list[tuple[str, str, str]]:
     return [(ln.id, rel, text) for rel, text in texts for ln in q_lines(text) if ln.role == "proceeded"]
 
 
+REWORK_ENDED = "the rework session ended with the line open"
+
+
+def held_why(root: Path, rec: dict | None, rework: QLine, d, reports: list[dict]) -> str:
+    """Why nothing returns a vetoed phase — "" when the controller acts on its own (audit
+    problem 3): a live rework session takes it, any other session of a known local record is
+    returned by `owner-veto.return` once it ended, and a session before the vetoed phase runs
+    its own row (the next session of that phase is the rework session)."""
+    if rec is None:
+        return "no dispatch record"
+    if rec.get("state") not in ("live", "gone", "dead"):
+        return f"its record is {rec.get('state') or 'unknown'}"
+    state = veto_state(root, rec, d.session_report(rec, reports), d)
+    if isinstance(state, VetoState):
+        return REWORK_ENDED if state.rework and state.ended else ""
+    if state is False:
+        stage = 2 if rec.get("phase") == "review" and rec.get("plan_review") else _STAGE.get(rec.get("phase"))
+        if stage is not None and rework.phase in _STAGE and stage < _STAGE[rework.phase]:
+            return ""
+        return "the controller does not see the veto on this record"
+    return f"unknown: {state}"
+
+
+def held_command(root: Path, branch: str, wt: Path, texts: list[tuple[str, str]], phase: str,
+                 rec: dict | None, d, *, ended: bool) -> tuple[str, str]:
+    """(command, instruction) that returns a held veto as the controller would (`_requeue`):
+    the issue, phase, tier, class and harness, and the controller's brief with the owner's
+    words of every open veto of that phase on the branch (review F2). `dispatch.py stop` is
+    chained in only for a local session that positively ended (`ended`); a remote, unknown or
+    possibly live session gets the queue line alone with an instruction first (review F1) —
+    its record is what keeps a second session from starting on the branch."""
+    import shlex  # noqa: PLC0415
+    vetoes, text = [], ""
+    for rel, body in texts:
+        lines = q_lines(body)
+        for rw in (ln for ln in lines if ln.role == "rework" and ln.open and ln.phase == phase):
+            roles = find(lines, rw.id)
+            if not isinstance(roles, dict):
+                continue
+            owner, proceeded = roles.get("owner"), roles.get("proceeded")
+            vetoes.append(Veto(rw.id, rel, rw.phase, rw.option, proceeded.question if proceeded else "",
+                               owner.words if owner else "", rw.date))
+            text = text or body
+    brief = return_brief(tuple(vetoes))
+    issue = d._chain_issue(rec) if rec is not None else None
+    if issue is None:
+        placed = d.issues_of(root, branch)
+        found = re.search(r"^issue:\s*#?(\d+)\b", text, re.MULTILINE)
+        issue = next(iter(placed)) if len(placed) == 1 else int(found.group(1)) if found else None
+    tier = (rec or {}).get("tier")
+    if not isinstance(tier, int) or isinstance(tier, bool):
+        tier = highest_tier(own_plan_texts(wt, "HEAD", branch, d) or [])
+    args = ["dispatch.py", "queue", "add", "--issue", str(issue) if issue is not None else "<issue>",
+            "--phase", phase if phase in PHASES else "<brainstorm|plan|execute>",
+            *(("--tier", str(tier)) if tier is not None else ()), "--branch", branch]
+    if rec is not None and rec.get("cls"):
+        args += ["--class", rec["cls"]]
+    harness = d.carried_harness(rec, phase) if rec is not None else None
+    if harness:
+        args += ["--harness", harness]
+    cmd = shlex.join([*args, "--brief", brief])
+    if rec is None:
+        return cmd, ""
+    if ended:
+        return f"dispatch.py stop {shlex.quote(branch)} && {cmd}", ""
+    if rec.get("remote") or rec.get("state") == "remote":
+        return cmd, f"stop the session first, on its host (then `dispatch.py stop {branch}` here removes its record); then "
+    return cmd, (f"check the session first (`dispatch.py state`, `dispatch.py log {branch}`); once it has ended, "
+                 f"`dispatch.py stop {branch}`; then ")
+
+
 def vetoable(root: Path, now: _dt.datetime | None = None) -> list[dict]:
     """Every decision taken on the recommendation that this clone can see: the worktrees'
     plans, the integration ref's active, archived and Spec Kit plans, and every local
@@ -1496,6 +1588,7 @@ def vetoable(root: Path, now: _dt.datetime | None = None) -> list[dict]:
         queued = set()
     reports: list[dict] | None = None  # read once, only for a rework session that may take a veto
     unread = False
+    advised: set[tuple[str, str]] = set()
     for branch, wt in sorted(d._worktrees(root).items()):
         if f"refs/heads/{branch}" in targets or branch.startswith("owner-veto/") or not Path(wt).is_dir():
             continue
@@ -1525,27 +1618,30 @@ def vetoable(root: Path, now: _dt.datetime | None = None) -> list[dict]:
                     rec = _record(root, branch)
                 except ValueError:
                     pass
-                # held unless the live rework session takes it (L-Q1's tree check, review R1 F4):
-                # only a `live` record that has not ended its phase — `unknown`, `remote` or a
-                # parked session takes nothing (review R2 F1); unreadable reports hold too
-                takes = (rec is not None and rec.get("state") == "live"
-                         and rec.get("phase") == rework.phase
-                         and rework_session(Path(wt), rec, branch, [qid], d) is True)
-                if takes:
+                # held unless the controller acts (audit problem 3): a live rework session takes
+                # it (L-Q1's tree check, review R1 F4), and the controller returns any other
+                # session of a known local record itself; `unknown`, `remote`, no record, an
+                # ended rework and unreadable reports are the steward's (review R2 F1)
+                if rec is not None and rec.get("state") in ("live", "gone", "dead"):
                     if reports is None:
                         try:
                             reports = d._report.read_reports(root, strict=True)
                         except (OSError, ValueError):  # ReportReadError is a ValueError
                             reports = []
                             unread = True
-                    takes = not unread and not rework_ended(root, rec, d.session_report(rec, reports), d)
-                if not takes:
+                why = ("the reports cannot be read" if unread and rec is not None
+                       and rec.get("state") in ("live", "gone", "dead")
+                       else held_why(root, rec, rework, d, reports or []))
+                if why and (branch, rework.phase) not in advised:  # one advice per branch and phase (F2)
+                    advised.add((branch, rework.phase))
+                    ended = rec is not None and not unread and (
+                        rec.get("state") in ("gone", "dead") or why == REWORK_ENDED)
+                    cmd, first = held_command(root, branch, Path(wt), texts, rework.phase, rec, d, ended=ended)
                     row["flags"].append({"kind": "owner-veto-held", "severity": "high", "branch": branch,
-                                         "plan": rel,
+                                         "plan": rel, "command": cmd,
                                          "what": f"owner veto q={qid} on {branch}: the {rework.phase} phase is not "
-                                                 "queued and no session takes it",
-                                         "because": f"queue it with the owner's words: dispatch.py queue add --phase "
-                                                    f"{rework.phase} --branch {branch} --brief …"})
+                                                 f"queued and the controller will not return it ({why})",
+                                         "because": f"{first}queue it with the owner's words: {cmd}"})
             if row["state"] == "open":
                 fork = d._integration_base(Path(wt), "HEAD")
                 paths = changed_paths(Path(wt), fork) if fork else None

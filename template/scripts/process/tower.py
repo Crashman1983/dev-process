@@ -1513,14 +1513,22 @@ def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUT
                                "(process_kpis.py rounds) and whether bookkeeping is batched one commit per "
                                "round (testing.md, bookkeeping-only push)"})
     for q in table.get("questions", []):
+        # audit problem 6: an owner veto's rework line is no question for the steward — a
+        # steward mark would close the veto with no rework done (the controller reads the mark)
+        rework = str(q.get("who") or "").strip().lower() == "rework"  # the role word, never a prefix (review F3)
+        because = ("the owner vetoed a decision taken on the recommendation — only the rework session "
+                   "marks this line answered, after it redid the phase; the steward never marks or "
+                   "rewrites it (dispatch.py state and the vetoable section show who acts next)"
+                   if rework else
+                   "a worker is waiting for a decision — sort it as tower.md says (\"A worker's "
+                   "decision partner\"): decide a technical one as a DECISION … steward: line and "
+                   "tell the owner in two plain sentences, or ask the owner the rest in the owner's "
+                   "terms; write the answer back as a DECISION line")
         out.append({"kind": "question", "severity": "high", "branch": q.get("branch"), "plan": q.get("plan"),
                     "what": f"{q['who']} asks on {q['plan']}"
                             f"{' [' + q['branch'] + (', another host' if q.get('remote') else '') + ']' if q.get('branch') else ''}"
                             f"{' (' + q['issue'] + ')' if q.get('issue') else ''}: {q['question']}",
-                    "because": "a worker is waiting for a decision — sort it as tower.md says (\"A worker's "
-                               "decision partner\"): decide a technical one as a DECISION … steward: line and "
-                               "tell the owner in two plain sentences, or ask the owner the rest in the owner's "
-                               "terms; write the answer back as a DECISION line"})
+                    "because": because})
     for row in table.get("vetoable", []):
         for flag in row.get("flags") or []:
             out.append({"plan": row.get("plan"), "branch": row.get("branch"), **flag})
