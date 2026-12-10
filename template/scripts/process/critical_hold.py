@@ -5,7 +5,8 @@ import datetime as dt
 import hashlib
 import json
 import re
-from functools import lru_cache
+from dataclasses import dataclass, replace
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
@@ -17,14 +18,14 @@ HOMES = (review.PLANS_ACTIVE, review.SPECS_DIR, review.JOURNAL_DIR)
 RISKS = ("unset", "low", "elevated", "critical")
 RECORDS = review.CONFIRMATIONS_DIR
 REGULAR = ("100644", "100755")
-_HEADER_KEY = re.compile(r"^[a-z][a-z0-9-]*:")
-_RISK = re.compile(r"^risk:[ \t]*(.*?)$")
+_RISK = re.compile(r"^\s*[-*]??\s*(\**)risk(\**)\s*:", re.IGNORECASE)
 _HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 _EXAMPLE = re.compile(r"^(?:[-*+]\s+)?(EX-[1-9][0-9]*):\s*(.+?)\s*→\s*(.+)$")
 _PLACEHOLDER = re.compile(r"^(?:<[^>]+>|\[[^]]+\]|\.{3}|…|[-—]+|TODO\b.*|TBD\b.*|N/A)$", re.I)
 
 
-class Plan(NamedTuple):
+@dataclass(frozen=True)
+class Plan:
     work: str
     issue: int | None
     rel: str
@@ -33,6 +34,8 @@ class Plan(NamedTuple):
     risk_line: str
     examples: tuple[str, ...]
     valid_examples: bool
+    valid_risk: bool
+    issue_ids: frozenset[str]
 
     @property
     def digest(self) -> str:
@@ -40,17 +43,15 @@ class Plan(NamedTuple):
         return hashlib.sha256("\n".join((self.work, self.risk_line, *self.examples)).encode()).hexdigest()
 
     @property
-    def valid_risk(self) -> bool:
-        declared = _RISK.fullmatch(self.risk_line)
-        return self.risk == "unset" or (declared is not None and declared[1].lower() == self.risk)
-
-    @property
     def example_ids(self) -> tuple[str, ...]:
         return tuple(_EXAMPLE.fullmatch(line)[1] for line in self.examples) if self.valid_examples else ()
 
-    @property
-    def ids(self) -> set[str]:
-        return review._plan_work_ids(self.work, review.readable(self.text), include_dedated=True)
+    @cached_property
+    def ids(self) -> frozenset[str]:
+        return self.issue_ids | {self.work, review.DATE_PREFIX.sub("", self.work)}
+
+
+_PlanCache = dict[str, dict[str, Plan]]
 
 
 class Hold(NamedTuple):
@@ -119,25 +120,33 @@ def section(text: str, heading: str) -> tuple[str, ...]:
     return tuple(found[0]) if len(found) == 1 else ()
 
 
-def parse_plan(rel: str, text: str) -> Plan:
-    plain = review.readable(text)
-    risk_lines = []
-    has_title = has_fields = False
-    for line in plain.splitlines():
-        if not has_fields and not line.strip():
-            continue
-        if not (has_title or has_fields) and re.match(r"^ {0,3}#[ \t]+", line):
-            has_title = True
-            continue
-        if not _HEADER_KEY.match(line):
+def _risk_header(text: str) -> tuple[str | None, str, bool]:
+    lines = []
+    values = set()
+    for line in text.splitlines():
+        if line.startswith("## "):
             break
-        has_fields = True
-        if _RISK.fullmatch(line):
-            risk_lines.append(line.rstrip())
-    value = _RISK.fullmatch(risk_lines[0])[1].lower() if len(risk_lines) == 1 else ""
-    risk = "unset" if not risk_lines else value if value in RISKS[1:] else "critical"
-    # Preserve the actual visible declaration in the digest, including malformed duplicates.
-    risk_line = "\n".join(risk_lines)
+        match = _RISK.match(line)
+        if match:
+            lines.append(line.rstrip())
+            # Asterisks can close the key after its colon, as in **Risk:**.
+            closing = "*" * (len(match[1]) - len(match[2]))
+            values.add(line[match.end():].removeprefix(closing).strip())
+    if not values:
+        return None, "", True
+    value = next(iter(values)) if len(values) == 1 else ""
+    valid = value in RISKS[1:]
+    return value if valid else "critical", "\n".join(lines), valid
+
+
+def header_risk(text: str) -> str | None:
+    """Return the risk declared before the first `## ` line, if any."""
+    return _risk_header(text)[0]
+
+
+def parse_plan(rel: str, text: str) -> Plan:
+    risk, risk_line, valid_risk = _risk_header(text)
+    plain = review.readable(text)
     examples = tuple(line for line in section(plain, "Owner examples")
                      if re.match(r"^(?:[-*+]\s+)?EX-", line, re.I))
     parsed = [_EXAMPLE.fullmatch(line) for line in examples]
@@ -146,8 +155,20 @@ def parse_plan(rel: str, text: str) -> Plan:
              and len({" ".join(m[2].lower().split()) for m in parsed}) == len(parsed)
              and all(not _PLACEHOLDER.fullmatch(m[i].strip()) for m in parsed for i in (2, 3)))
     _slugs, issues = review.plan_report_keys(rel, text)
+    issue_ids = review._plan_work_ids("", plain, include_dedated=False) - {""}
     return Plan(review.plan_stem(rel), issues[0][1] if len(issues) == 1 else None,
-                rel, text, risk, risk_line, examples, valid)
+                rel, text, risk or "unset", risk_line, examples, valid, valid_risk, frozenset(issue_ids))
+
+
+def _parsed_blob(rel: str, oid: str, text: str, cache: _PlanCache) -> Plan:
+    copies = cache.setdefault(oid, {})
+    if rel not in copies:
+        if copies:
+            # Identical blobs may be renamed or copied to work with a different stem.
+            copies[rel] = replace(next(iter(copies.values())), rel=rel, work=review.plan_stem(rel))
+        else:
+            copies[rel] = parse_plan(rel, text)
+    return copies[rel]
 
 
 def _entries(root: Path, sha: str) -> dict[str, tuple[str, str]]:
@@ -163,7 +184,8 @@ def _entries(root: Path, sha: str) -> dict[str, tuple[str, str]]:
     return entries
 
 
-def _plans(root: Path, entries: dict[str, tuple[str, str]]) -> tuple[dict[str, Plan], list[Observation]]:
+def _plans(root: Path, entries: dict[str, tuple[str, str]],
+           cache: _PlanCache) -> tuple[dict[str, Plan], list[Observation]]:
     plans = {}
     errors = []
     paths = {p: entry for p, entry in entries.items() if _is_plan(p)}
@@ -176,7 +198,7 @@ def _plans(root: Path, entries: dict[str, tuple[str, str]]) -> tuple[dict[str, P
         if raw is None or "\ufffd" in raw or "\0" in raw:
             errors.append(Observation(review.plan_stem(rel), None, "critical", "held", "plan-unreadable", True))
             continue
-        plan = parse_plan(rel, raw)
+        plan = _parsed_blob(rel, oid, raw, cache)
         if plan.work in plans and plans[plan.work].text != plan.text:
             other = plans[plan.work]
             if any(p.risk != "unset" for p in (plan, other)):
@@ -190,7 +212,7 @@ def find_plan(root: Path, tip: str, work: str) -> Plan:
     sha = review._commit_id(root, tip)
     if not sha:
         raise ValueError(f"cannot read {tip}")
-    plans, errors = _plans(root, _entries(root, sha))
+    plans, errors = _plans(root, _entries(root, sha), {})
     matches = ([plans[work]] if work in plans else
                [p for p in plans.values() if review.work_key(work) in {review.work_key(i) for i in p.ids}])
     if len(matches) != 1 or errors:
@@ -234,7 +256,7 @@ def _range_versions(root: Path, tip: str, base: str) -> dict[str, set[tuple[str,
 
 
 def _plan_reviews(root: Path, versions: dict[str, set[tuple[str, str]]],
-                  previous: dict[str, tuple[str, str]]) -> tuple[list[dict], list[Plan]]:
+                  previous: dict[str, tuple[str, str]], cache: _PlanCache) -> tuple[list[dict], list[Plan]]:
     baseline = {oid for mode, oid in previous.values() if mode in REGULAR}
     incoming = {oid for entries in versions.values() for _, oid in entries} - baseline
     if not incoming:
@@ -248,7 +270,8 @@ def _plan_reviews(root: Path, versions: dict[str, set[tuple[str, str]]],
 
     inherited = records(baseline)
     fresh = [row for key, row in records(incoming).items() if key not in inherited]
-    history = [parse_plan(rel, blobs[oid]) for rel, entries in sorted(versions.items()) if fresh and _is_plan(rel)
+    history = [_parsed_blob(rel, oid, blobs[oid], cache)
+               for rel, entries in sorted(versions.items()) if fresh and _is_plan(rel)
                for _, oid in sorted(entries) if "\ufffd" not in blobs[oid] and "\0" not in blobs[oid]]
     return fresh, history
 
@@ -261,7 +284,7 @@ def _named_plan_paths(work: str) -> set[str]:
 
 
 def _reviewed_plans(root: Path, tip: str, base: str, records: list[dict],
-                    history: list[Plan], present: list[Plan]) -> dict[str, Plan]:
+                    history: list[Plan], present: list[Plan], cache: _PlanCache) -> dict[str, Plan]:
     if not records:
         return {}
     raw = review._git_pure(root, (tip, base), "rev-list", f"{base}..{tip}")
@@ -286,7 +309,7 @@ def _reviewed_plans(root: Path, tip: str, base: str, records: list[dict],
         if review._commit_id(root, head):
             # The REVIEW line is reachable from the tip. Its referenced object
             # can predate a rebase. Read work identity at that reviewed tree.
-            plans, errors = _plans(root, _selected_entries(root, head, paths))
+            plans, errors = _plans(root, _selected_entries(root, head, paths), cache)
             if errors:
                 raise ValueError(f"unreadable plan at reviewed head {head}")
             versions = list(plans.values())
@@ -355,15 +378,16 @@ def _inspect_at(root: Path, tree: str, base_sha: str) -> tuple[Observation, ...]
     paths = {path for path in versions if _is_plan(path)}
     tree_entries = _selected_entries(root, tree, paths)
     changed = {path for path in paths if tree_entries.get(path) != base_entries.get(path)}
-    current, errors = _plans(root, {path: tree_entries[path] for path in changed & tree_entries.keys()})
-    previous, bad_base = _plans(root, {path: base_entries[path] for path in changed & base_entries.keys()})
+    cache: _PlanCache = {}
+    current, errors = _plans(root, {path: tree_entries[path] for path in changed & tree_entries.keys()}, cache)
+    previous, bad_base = _plans(root, {path: base_entries[path] for path in changed & base_entries.keys()}, cache)
     if errors or bad_base:
         return tuple(dict.fromkeys([*errors, *bad_base]))
-    records, history = _plan_reviews(root, versions, base_entries)
-    reviewed = _reviewed_plans(root, tree, base, records, history, [*current.values(), *previous.values()])
+    records, history = _plan_reviews(root, versions, base_entries, cache)
+    reviewed = _reviewed_plans(root, tree, base, records, history, [*current.values(), *previous.values()], cache)
     extra = {path for work, past in reviewed.items() if work not in current
              for path in {past.rel, *_named_plan_paths(work)}} - changed
-    still_present, errors = _plans(root, _selected_entries(root, tree, extra))
+    still_present, errors = _plans(root, _selected_entries(root, tree, extra), cache)
     if errors:
         return tuple(errors)
     current.update({work: plan for work, plan in still_present.items() if work in reviewed})

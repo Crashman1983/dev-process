@@ -230,13 +230,50 @@ def test_body_risk_prose_is_ignored_even_in_a_changed_plan(render, tmp_path, lin
     assert (observation.risk, observation.outcome) == ("unset", "clear")
 
 
-def test_risk_after_header_paragraph_is_prose(render, tmp_path):
+def test_risk_after_header_paragraph_is_held(render, tmp_path):
     out = _risk_repo(render, tmp_path)
     _branch(out, "incoming", {
         RISK_PLAN: "# Incoming\n\ntier: 1\n\nDiscussion follows.\n\nrisk: critical\n"
     }, archive=False)
-    observation, = _hold_module(out).inspect(out, "incoming", "main")
-    assert observation.risk == "unset"
+    assert [h.reason for h in _hold_module(out).status(out, "incoming", "main")] == ["unconfirmed"]
+
+
+@pytest.mark.parametrize("header", [
+    pytest.param("tier: 2\n\nrisk: critical", id="blank-line"),
+    pytest.param("Tier: 3\nrisk: critical", id="capitalized-tier"),
+    pytest.param("- tier: 3\nrisk: critical", id="bulleted-tier"),
+    pytest.param("tier: 3. Explanation\n  continued here.\nrisk: critical", id="continued-tier"),
+    pytest.param("tier: 2\n**Risk:** critical", id="bold-risk"),
+])
+def test_header_risk_variants_are_held(render, tmp_path, header):
+    out = _risk_repo(render, tmp_path)
+    _branch(out, "incoming", {RISK_PLAN: f"# Incoming\n\n{header}\n\n## Review\n"}, archive=False)
+    assert [h.reason for h in _hold_module(out).status(out, "incoming", "main")] == ["unconfirmed"]
+
+
+@pytest.mark.parametrize("header", [
+    "risk: low\nrisk: low",
+    "risk: low\n- **Risk:** low",
+    "-   RiSk : low",
+])
+def test_agreeing_and_formatted_header_risk_keeps_its_value(render, tmp_path, header):
+    out = _risk_repo(render, tmp_path)
+    hold = _hold_module(out)
+    text = f"# Incoming\n\ntier: 2\n{header}\n\n## Review\nrisk: critical\n"
+    plan = hold.parse_plan(RISK_PLAN, text)
+
+    assert (plan.risk, plan.valid_risk) == ("low", True)
+    assert hold.header_risk(text) == "low"
+
+
+def test_invalid_formatted_header_risk_cannot_be_confirmed(render, tmp_path):
+    out = _risk_repo(render, tmp_path)
+    hold = _hold_module(out)
+    text = "# Incoming\n\n**Risk:** high\n"
+    plan = hold.parse_plan(RISK_PLAN, text)
+
+    assert (plan.risk, plan.valid_risk) == ("critical", False)
+    assert hold.header_risk(text) == "critical"
 
 
 def test_review_with_in_range_head_checks_an_unchanged_named_plan(render, tmp_path):
@@ -321,6 +358,50 @@ def test_inspect_reads_only_incoming_blobs_and_memoises_pinned_pair(render, tmp_
     first.clear()
     assert [row.reason for row in hold.inspect(out, head, base)] == ["unconfirmed"]
     assert reads == []
+
+
+def test_inspect_parses_each_blob_once_and_preserves_its_plan_aliases(render, tmp_path, monkeypatch):
+    out = _risk_repo(render, tmp_path)
+    copy = RISK_PLAN.replace("-risky.md", "-copy.md")
+    _branch(out, "incoming", {RISK_PLAN: RISK_TEXT, copy: RISK_TEXT}, reviewed=False, archive=False)
+    _git(out, "checkout", "-q", "incoming")
+    base = _git(out, "rev-parse", "main").stdout.strip()
+    first = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _git(out, "commit", "--allow-empty", "-qm", "second reviewed head")
+    second = _git(out, "rev-parse", "HEAD").stdout.strip()
+    journal = out / ".process-work/journal/incoming.md"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text("".join(f"REVIEW work={work}-plan {PLAN_REVIEW} base={base} head={head}\n"
+                               for work, head in [("risky", first), ("copy", second)]))
+    low = RISK_TEXT.replace("risk: critical", "risk: low")
+    for path in (RISK_PLAN, copy):
+        (out / path).write_text(low)
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "record the reviews and lower both risks")
+
+    hold = _hold_module(out)
+    parse_plan = hold.parse_plan
+    plan_work_ids = hold.review._plan_work_ids
+    parsed = []
+    indexed = []
+
+    def count_parse(rel, text):
+        parsed.append(text)
+        return parse_plan(rel, text)
+
+    def count_ids(stem, text, **kwargs):
+        indexed.append(text)
+        return plan_work_ids(stem, text, **kwargs)
+
+    monkeypatch.setattr(hold, "parse_plan", count_parse)
+    monkeypatch.setattr(hold.review, "_plan_work_ids", count_ids)
+
+    assert [(h.work, h.reason) for h in hold.status(out, "HEAD", base)] == [
+        ("2026-09-20-copy", "downgrade-unconfirmed"), ("2026-09-20-risky", "downgrade-unconfirmed"),
+    ]
+    assert len(parsed) == len(indexed) == 2
+    assert sorted(parsed) == sorted([RISK_TEXT, low])
+    assert sorted(indexed) == sorted(map(hold.review.readable, [RISK_TEXT, low]))
 
 
 def test_headless_plan_review_does_not_keep_earlier_risk(render, tmp_path):
