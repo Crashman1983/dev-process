@@ -929,7 +929,7 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
             landing = _tower.merge_snapshot(root, refreshed=False)
             if pinned is not None and origin_reports is not None:
                 # The origin boarding snapshot was already read and pinned for this run.
-                landing = (base, base_sha)
+                landing = _tower.VerifiedMerge(base, base_sha, pinned.origin)
             stale_of = _tower.blocked_views(root, [*holds.values(), *origin_holds.values()],
                                             now=time.time(), ref=landing)
         except Exception:

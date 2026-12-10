@@ -6220,7 +6220,8 @@ def test_ask_is_granted_in_three_phases_and_veto_answer_never(render, tmp_path):
         assert not any(w in g for g in grants for w in ("owner_questions.py veto", "owner_questions.py answer"))
 
 
-@pytest.mark.parametrize("event", ["landed", "moved", "failed", "deleted", "custom"])
+@pytest.mark.parametrize("event", ["landed", "moved", "origin-moved", "origin-untracked",
+                                   "origin-absent", "failed", "deleted", "custom"])
 def test_wip_fetches_missing_tracking_ref_and_counts_unknown_or_moved(render, tmp_path, event):
     out = _wip_repo(render, tmp_path, **TRACKS)
     _git(out, "checkout", "-qb", "7-work")
@@ -6236,11 +6237,23 @@ def test_wip_fetches_missing_tracking_ref_and_counts_unknown_or_moved(render, tm
     _git(out, "init", "--bare", str(bare))
     _git(out, "remote", "add", "origin", str(bare))
     _git(out, "push", "origin", "main")
+    if event != "origin-absent":
+        _git(out, "push", "origin", "7-work")
+    if event in ("origin-moved", "origin-untracked"):
+        other = tmp_path / "other"
+        _git(out, "clone", "--branch", "7-work", str(bare), str(other))
+        _git(other, "-c", "user.name=Worker", "-c", "user.email=worker@example.com",
+             "commit", "-qm", "More work with no new report", "--allow-empty")
+        _git(other, "push", "origin", "7-work")
+        assert _qgit(out, "rev-parse", "refs/remotes/origin/7-work") != _qgit(other, "rev-parse", "HEAD")
+    if event == "origin-untracked":
+        _git(out, "branch", "-D", "7-work")
+        _git(out, "update-ref", "-d", "refs/remotes/origin/7-work")
     if event == "moved":
         _git(out, "checkout", "7-work")
         _git(out, "commit", "-qm", "Moved since boarding", "--allow-empty")
         _git(out, "checkout", "main")
-    if event in ("landed", "moved"):
+    if event in ("landed", "moved", "origin-moved", "origin-untracked", "origin-absent"):
         _git(out, "update-ref", "-d", "refs/remotes/origin/main")
     elif event == "failed":
         _git(bare, "update-ref", "refs/heads/main", _qgit(out, "rev-parse", "7-work^"))
@@ -6266,6 +6279,8 @@ def test_wip_fetches_missing_tracking_ref_and_counts_unknown_or_moved(render, tm
             assert "refresh failed" in result.stderr
         if event in ("deleted", "custom"):
             assert "no integration ref" in result.stderr
+        if event == "origin-absent":
+            assert "merge fact unknown for #7" in result.stderr and "origin/7-work" in result.stderr
 
 
 @pytest.fixture
@@ -6445,6 +6460,90 @@ def test_owner_answer_drops_when_origin_would_fast_forward_the_answer(answered_s
     assert _qgit(out, "rev-parse", "HEAD") == q.answer
     assert d.queue_load(out) == []
     assert "owner-answer resume of 7-feature dropped" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("change", ["none", "head", "worktree", "steward"])
+def test_owner_answer_checks_the_real_launch_after_the_drain_recheck(
+        answered_session, monkeypatch, capsys, change):
+    q = answered_session
+    out, d = q.root, q.d
+    wt = out.with_name("waiting worktree")
+    _git(out, "checkout", "main")
+    _git(out, "worktree", "add", str(wt), "7-feature")
+    q.rec["worktree"] = str(wt)
+    d._write_record(out, q.rec["branch"], q.rec)
+    _fake_command(out, "exit 0\n")
+    check = d._answer_launch_problem
+
+    def intervene_after_check(root, entry):
+        assert check(root, entry) is None
+        if change == "worktree":
+            _git(out, "worktree", "move", str(wt), str(wt.with_name("moved worktree")))
+        elif change == "steward":
+            result = subprocess.run(
+                [sys.executable, str(out / "scripts/process/report.py"), "blocked", "--class", "wait",
+                 "--by", "steward", "--note", "Firm hold"],
+                cwd=wt, env={**os.environ, "PROCESS_PHASE": "plan"}, capture_output=True, text=True)
+            assert result.returncode == 0, result.stderr
+            # Move the written line past the blocked second without waiting for the clock.
+            ledger = d._report.reports_path(out)
+            blocked, firm = map(json.loads, ledger.read_text().splitlines())
+            firm["epoch"] = blocked["epoch"] + 1
+            ledger.write_text(json.dumps(blocked) + "\n" + json.dumps(firm) + "\n")
+        return None
+
+    if change == "head":
+        phase_base = d.phase_base
+
+        def intervene_at_launch(root, branch):
+            base = phase_base(root, branch)
+            _git(wt, "commit", "--allow-empty", "-m", "New work after start synchronized")
+            return base
+
+        monkeypatch.setattr(d, "phase_base", intervene_at_launch)
+    elif change != "none":
+        monkeypatch.setattr(d, "_answer_launch_problem", intervene_after_check)
+    with d._ChainLock(out):
+        assert d._chain(out) == 0
+    assert d.queue_load(out) == []
+    [record] = d.records(out)
+    captured = capsys.readouterr()
+    if change == "none":
+        assert record["start_head"] == q.answer and record["pid"] > 0
+        assert record["worktree"] == str(wt) and record["phase"] == "plan"
+        assert "1 started, 0 waiting" in captured.out
+    else:
+        assert record["start_head"] == q.rec["start_head"] and "pid" not in record
+        assert "owner-answer resume of 7-feature dropped" in captured.err
+        assert _events(out)[-1]["outcome"] == "dropped"
+        assert _events(out)[-1]["reason"] == {
+            "head": "the answer checkout changed before launch",
+            "worktree": "the waiting worktree or its answer commit changed",
+            "steward": "blocked report changed or tied before launch",
+        }[change]
+
+
+def test_owner_answer_waiting_queue_entry_is_announced_once(answered_session, capsys):
+    q = answered_session
+    out, d = q.root, q.d
+    tree = _qgit(out, "rev-parse", "HEAD^{tree}")
+    other = _qgit(out, "commit-tree", tree, "-p", q.rec["start_head"], "-m", "Diverged on origin")
+    _git(out, "push", "origin", f"{other}:refs/heads/7-feature")
+
+    with d._ChainLock(out):
+        assert d._chain(out) == 0
+    [entry] = d.queue_load(out)
+    assert entry["resume"]["answer"] == q.answer
+    first = capsys.readouterr()
+    assert "plan queued again" in first.out and "queued #7 plan waits" in first.err
+
+    with d._ChainLock(out):
+        assert d._chain(out) == 0
+    assert d.queue_load(out) == [entry]
+    second = capsys.readouterr()
+    assert "plan queued again" not in second.out
+    assert "owner answer not queued" not in second.err
+    assert "queued #7 plan waits" not in second.err
 
 
 def test_owner_answer_respects_concurrent_queue_add(answered_session, monkeypatch, capsys):

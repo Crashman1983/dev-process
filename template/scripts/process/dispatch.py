@@ -127,7 +127,7 @@ import uuid
 from contextvars import ContextVar
 from pathlib import Path
 from collections import Counter
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling imports
@@ -142,6 +142,9 @@ from gate_invoke import (  # noqa: E402
     DISPATCH_ABORT, DISPATCH_GIT_RED, DISPATCH_RED, RUNNER_REL, checked_gate_runner_argv,
     gate_runner_argv, not_runnable_reason,
 )
+
+if TYPE_CHECKING:
+    from tower import MergeSnapshot
 
 POLICY = "docs/process/model-policy.json"
 # the project's own choices over the template's policy, mapping by mapping — so a
@@ -3489,7 +3492,7 @@ def track_refusal(settings: dict, track: str | None) -> str | None:
             f"{', '.join([*tracks, optimize.PROCESS_TRACK])}")
 
 
-ReportNetwork = tuple[bool | None, bool, tuple[str, str] | str]
+ReportNetwork = tuple[bool | None, bool, "MergeSnapshot"]
 
 
 def report_network(root: Path, *, dry_run: bool) -> ReportNetwork:
@@ -4187,7 +4190,9 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         return 0
     if _resume is not None:
         wt = _worktrees(root).get(branch)
-        if wt is None or _out(wt, "rev-parse", "HEAD") != _resume["answer"]:
+        prior = next((r for r in all_records if r.get("branch") == branch), None)
+        if (wt is None or prior is None or str(wt) != prior.get("worktree")
+                or _out(wt, "rev-parse", "HEAD") != _resume["answer"]):
             raise _AnswerResumeChanged("the waiting worktree or its answer commit changed")
         refusal = sync_worktree(root, wt, branch, phase, fast_forward=False)
     else:
@@ -5212,6 +5217,10 @@ def _valid_entry(e: object, root: Path | None = None) -> dict | None:
         if not _valid_resume(e["resume"], entry):
             return None
         entry["resume"] = e["resume"]
+        if "resume_wait" in e:
+            if not isinstance(e["resume_wait"], str):
+                return None
+            entry["resume_wait"] = e["resume_wait"]
     return entry
 
 
@@ -5421,7 +5430,7 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
               track: str | None = None, over_wip: str | None = None,
               warm: bool = False, fix: bool = False, brief: str | None = None,
               refs: list[str] | tuple[str, ...] = (), lens: dict | None = None,
-              resume: dict | None = None, resume_check=None) -> None:
+              resume: dict | None = None, resume_check=None) -> bool:
     phase, warm = _normalize_phase_warm(phase, warm)
     why = _warm_refusal(phase, tier, warm)
     if why:
@@ -5475,6 +5484,8 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
                 raise SystemExit("dispatch: not queued — invalid owner-answer resume")
             for existing in entries:
                 other = _queue_entry(existing)
+                if _same_line(entry, other) and other["branch"] == branch and other.get("resume") == resume:
+                    return False  # this exact answer is already queued
                 if (other["branch"] == branch or _same_line(entry, other)
                         or "intent" in existing and other["issue"] == issue):
                     raise SystemExit(f"dispatch: not queued — conflicting queued work for {branch} or #{issue}")
@@ -5485,6 +5496,8 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
             entries.append(entry)
             _hold_conflicting_intents(entries)
             _queue_save(root, entries)
+            return True
+        return False
 
 
 def _refusal_of(text: str) -> str:
@@ -5644,11 +5657,16 @@ def _drain(root: Path, queued_starts: bool) -> int:
             except SystemExit as exc:
                 print(f"dispatch: queued #{e['issue']} {e['phase']} could not start: {exc}", file=said)
                 rc = 1
-            sys.stderr.write(said.getvalue())
             if rc != 0:
                 reason = _refusal_of(said.getvalue()) or "refused (no reason printed)"
-                print(f"dispatch: queued #{e['issue']} {e['phase']} waits — {reason}", file=sys.stderr)
-            if rc == 0:
+                if not e.get("resume") or e.get("resume_wait") != reason:
+                    if e.get("resume"):
+                        e["resume_wait"] = reason
+                        _queue_save(root, entries)
+                    sys.stderr.write(said.getvalue())
+                    print(f"dispatch: queued #{e['issue']} {e['phase']} waits — {reason}", file=sys.stderr)
+            else:
+                sys.stderr.write(said.getvalue())
                 entries.remove(e)
                 started += 1
                 _queue_save(root, entries)

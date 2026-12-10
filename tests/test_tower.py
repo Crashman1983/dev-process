@@ -2230,7 +2230,53 @@ def test_merge_snapshot_requires_refresh_and_ignores_local_origin_main(render, t
     assert "no integration ref" in tower.merge_snapshot(out, refreshed=True)
     head = _git(out, "rev-parse", "HEAD").stdout.strip()
     _git(out, "update-ref", "refs/remotes/origin/main", head)
-    assert tower.merge_snapshot(out, refreshed=True) == ("origin/main", head)
+    assert tower.merge_snapshot(out, refreshed=True) == tower.VerifiedMerge("origin/main", head, {})
+
+
+@pytest.mark.parametrize("event", ["label-moved", "origin-worker-missing"])
+def test_merge_snapshot_uses_pinned_facts_and_names_unreadable_words(render, tmp_path, event):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    base = _git(out, "rev-parse", "main").stdout.strip()
+    worker = _worktree(out, "7-work", {"work": "change"})
+    assert _report(worker, "pushed", "--force", "--issue", "7").returncode == 0
+    _git(out, "merge", "--no-ff", "7-work")
+    bare = tmp_path / "bare"
+    _git(out, "init", "--bare", str(bare))
+    _git(out, "remote", "add", "origin", str(bare))
+    _git(out, "push", "origin", "main")
+    if event == "label-moved":
+        _git(out, "push", "origin", "7-work")
+    tower = _load_tower(out)
+    if event == "origin-worker-missing":
+        _mandate(out, {"wip_per_track": 1})
+        result = _tower(out, "--remote")
+        assert result.returncode == 0, result.stderr
+        assert "merge fact unknown for #7 7-work" in result.stdout
+        assert "landed (" not in result.stdout
+        return
+    snapshot = tower.refresh_merge_snapshot(out)
+    _git(out, "update-ref", "refs/remotes/origin/main", base)
+
+    seen = tower.in_progress(out, fetch=False, snapshot=snapshot, now=time.time())
+    assert seen["in_progress"] == []
+    [landed] = seen["landed"]
+    integrated = _git(out, "rev-parse", "main").stdout.strip()
+    assert landed["fact"].endswith(integrated[:10])
+
+
+def test_plain_tower_wip_has_no_merge_notes_without_a_snapshot(render, tmp_path):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    _mandate(out, {"wip_per_track": 1})
+    _published(out, "other-host", {"worker": "7-work", "state": "pushed",
+                                  "epoch": int(time.time()), "issue": 7, "track": "product"})
+
+    result = _tower(out)
+    assert result.returncode == 0, result.stderr
+    assert "product 1/1 (#7)" in result.stdout
+    assert "landing not checked" not in result.stdout
+    assert "host other-host as of" not in result.stdout
 
 
 def test_report_head_capture_without_baseline_or_across_checkout_move(render, tmp_path, monkeypatch):

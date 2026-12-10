@@ -1439,9 +1439,11 @@ def answer_resume(ctx, d) -> None:
         return None
 
     try:
-        d.queue_add(ctx.root, issue=ctx.issue, phase=phase, tier=rec.get("tier"), branch=branch,
-                    brief=answer_brief(state, phase), cls=rec.get("cls"), track=rec.get("track"),
-                    harness=d.carried_harness(rec, phase), resume=resume, resume_check=recheck)
+        added = d.queue_add(ctx.root, issue=ctx.issue, phase=phase, tier=rec.get("tier"), branch=branch,
+                            brief=answer_brief(state, phase), cls=rec.get("cls"), track=rec.get("track"),
+                            harness=d.carried_harness(rec, phase), resume=resume, resume_check=recheck)
+        if not added:
+            return  # the same answer is already queued; the drain still verifies it
         if not any(row.get("resume") == resume and row.get("branch") == branch for row in d.queue_load(ctx.root)):
             raise ValueError("the resume entry could not be verified")
     except (OSError, ValueError, SystemExit) as exc:

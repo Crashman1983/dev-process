@@ -996,7 +996,15 @@ FETCH_TIMEOUT_S = 15  # the deadline of the fetch before the count (dispatch: al
 UNDERCOUNT_NOTE = "other hosts not read — may undercount"
 MERGE_WALK_CAP = 2000
 MERGE_READ_ERRORS = (process_git.GitReadError, OSError, subprocess.TimeoutExpired, UnicodeError)
-MergeSnapshot = tuple[str, str] | str
+
+
+class VerifiedMerge(NamedTuple):
+    label: str
+    sha: str
+    origin_heads: dict[str, str] | None  # None only in a repository without origin
+
+
+MergeSnapshot = VerifiedMerge | str
 
 
 class Landing(NamedTuple):
@@ -1028,9 +1036,9 @@ def merge_snapshot(root: Path, *, refreshed: bool) -> MergeSnapshot:
 
 
 def _merge_snapshot(root: Path, *, refreshed: bool,
-                    fetched: tuple[str, ...] | None = None) -> MergeSnapshot:
+                    advertised: dict[str, str] | None = None) -> MergeSnapshot:
     origin = _has_origin(root)
-    if fetched is not None and not origin:
+    if advertised is not None and not origin:
         return "origin changed during refresh — counted; check git remote -v"
     if origin and not refreshed:
         return "refresh failed — counted; check git fetch origin"
@@ -1038,32 +1046,39 @@ def _merge_snapshot(root: Path, *, refreshed: bool,
         return "shallow or grafted history — git fetch --unshallow; check info/grafts"
     for label in _landing_candidates(root):
         if origin:
-            if fetched is not None and label not in fetched:
+            branch = label.removeprefix("origin/")
+            if advertised is not None and branch not in advertised:
                 continue
             sha = _review.landing_ref(root, label)
+            if sha and advertised is not None and sha != advertised[branch]:
+                return f"refresh failed — {label} changed during refresh; check git fetch origin"
         else:
             label = label.removeprefix("origin/")
             sha = _review._commit_sha(root, f"refs/heads/{label}")
         if sha and _review.GIT_SHA.fullmatch(sha):
-            return label, sha
+            return VerifiedMerge(label, sha, (advertised or {}) if origin else None)
     return "no integration ref landing_ref accepts — counted (custom default: R1); check git remote set-head origin -a"
 
 
 def refresh_merge_snapshot(root: Path) -> MergeSnapshot:
-    """Fetch integration candidates once. Absent remote branches cannot authorize landing."""
+    """Pin origin's integration and worker tips from the same advertisement."""
     try:
         if not _has_origin(root):
             return merge_snapshot(root, refreshed=False)
         names = _landing_candidates(root)
-        refs = {label: f"refs/heads/{label.removeprefix('origin/')}" for label in names}
+        advertised = {}
+        for line in _merge_git(root, "ls-remote", "--refs", "origin", "refs/heads/*").splitlines():
+            sha, _, ref = line.partition("\t")
+            branch = ref.removeprefix("refs/heads/")
+            if not _review.GIT_SHA.fullmatch(sha) or branch == ref or not branch or branch in advertised:
+                raise process_git.GitReadError("invalid origin branch advertisement")
+            advertised[branch] = sha
         # An explicit refspec for an absent main/master makes the whole fetch fail.
-        advertised = {line.partition("\t")[2] for line in
-                      _merge_git(root, "ls-remote", "--refs", "origin", *refs.values()).splitlines()}
-        fetched = tuple(label for label, ref in refs.items() if ref in advertised)
-        if fetched:
-            _merge_git(root, "fetch", "--quiet", "--atomic", "origin",
-                       *(f"+{refs[label]}:refs/remotes/{label}" for label in fetched))
-        return _merge_snapshot(root, refreshed=True, fetched=fetched)
+        refspecs = [f"+refs/heads/{branch}:refs/remotes/{label}" for label in names
+                    if (branch := label.removeprefix("origin/")) in advertised]
+        if refspecs:
+            _merge_git(root, "fetch", "--quiet", "--atomic", "origin", *refspecs)
+        return _merge_snapshot(root, refreshed=True, advertised=advertised)
     except MERGE_READ_ERRORS as exc:
         return f"refresh failed — counted ({exc}); check git fetch origin"
 
@@ -1081,20 +1096,29 @@ def _branch_tip_refs(root: Path, worker: str) -> list[str]:
     return sorted(tips)
 
 
-def landed(root: Path, word: dict, snap: tuple[str, str]) -> Landing | None | str:
+def landed(root: Path, word: dict, snap: VerifiedMerge) -> Landing | None | str:
     """Positive ancestry of both the reported and current tips, with keep-open checks."""
     head = word.get("head")
     if not isinstance(head, str) or not _review.GIT_SHA.fullmatch(head) or word.get("own") is not True:
         return None
-    label, sha = snap
+    label, sha, origin_heads = snap
+    worker = word["worker"]
     try:
         ancestry = _review._ancestry(root, head, sha)
         if ancestry is False:
             return None
         if ancestry is None:
             return "reported head ancestry unreadable; check git fetch origin"
-        for ref in _branch_tip_refs(root, word["worker"]):
-            tip = _review._commit_sha(root, ref)
+        refs = _branch_tip_refs(root, worker)
+        tips = [(ref, _review._commit_sha(root, ref)) for ref in refs]
+        if origin_heads is not None:
+            tip = origin_heads.get(worker)
+            if tip is None:
+                return f"current tip origin/{worker} not advertised; check git ls-remote origin"
+            tips.append((f"origin/{worker}", tip))
+        elif f"refs/heads/{worker}" not in refs:
+            return f"current tip {worker} absent; check git show-ref"
+        for ref, tip in tips:
             ancestry = _review._ancestry(root, tip, sha) if tip else None
             if ancestry is False:
                 return None
@@ -1181,6 +1205,7 @@ def in_progress(root: Path, *, fetch: bool = True, now: float | None = None,
         latest[rec["worker"]] = rec
     word: dict[int, dict] = {}
     overtaken: list[dict] = []
+    landing_notes: list[str] = []
     notes = [UNDERCOUNT_NOTE] if fetched is False else []
     if snapshot is None:
         notes.append("landing not checked (no fresh fetch)")
@@ -1198,14 +1223,17 @@ def in_progress(root: Path, *, fetch: bool = True, now: float | None = None,
         if n is None or rec.get("state") in REPORT_OVER:
             continue
         host = str(rec.get("host") or "")
-        if isinstance(snapshot, tuple):
+        if isinstance(snapshot, VerifiedMerge):
             fact = landed(root, {**rec, "issue": n}, snapshot)
             if isinstance(fact, Landing):
                 overtaken.append({"issue": n, "worker": worker, "host": host, "state": rec["state"],
                                    "epoch": _epoch_of(rec.get("epoch")), "fact": fact.fact})
                 continue
             if isinstance(fact, str):
-                notes.append(f"merge fact unknown for #{n} ({fact})")
+                landing_notes.append(f"merge fact unknown for #{n} {worker} ({fact})")
+        elif (isinstance(snapshot, str) and rec.get("own") is True
+              and isinstance(rec.get("head"), str) and _review.GIT_SHA.fullmatch(rec["head"])):
+            landing_notes.append(f"merge fact unknown for #{n} {worker} ({snapshot})")
         take(n, {"state": rec.get("state"), "worker": worker, "host": host, "source": "report",
                  "remote": host != own, "last": _epoch_of(rec.get("epoch"))})
     for rec in recs:
@@ -1229,9 +1257,10 @@ def in_progress(root: Path, *, fetch: bool = True, now: float | None = None,
         host = str(rec.get("host") or "")
         if host and host != own:
             hosts[host] = max(0, int((now - _epoch_of(rec.get("epoch"))) // 60))
-    notes += [f"host {h} as of {m} min ago" for h, m in sorted(hosts.items())]
+    notes += landing_notes + [f"host {h} as of {m} min ago" for h, m in sorted(hosts.items())]
     return {"in_progress": counted, "dormant": dormant, "fetched": fetched, "hosts": hosts, "notes": notes,
-            "landed": overtaken, "merge_ref": snapshot[0] if isinstance(snapshot, tuple) else None}
+            "landed": overtaken, "landing_notes": landing_notes,
+            "merge_ref": snapshot.label if isinstance(snapshot, VerifiedMerge) else None}
 
 
 WIP_OVERRIDE_DAYS = 7
@@ -1270,7 +1299,7 @@ def wip(root: Path, *, snapshot: MergeSnapshot | None = None, notes: list[str] |
         return []
     seen = in_progress(root, fetch=False, snapshot=snapshot)
     if notes is not None:
-        notes.extend(seen["notes"])
+        notes.extend(seen["landing_notes"])
     work = seen["in_progress"]
     overrides = _wip_overrides(root)
     by_track: dict[str, list[dict]] = {}
@@ -1395,7 +1424,7 @@ def blocked_view(root: Path, rec: dict, *, now: float, reports: list[dict] | Non
                     superseded.append(f"commits after reported head on {tip}")
         except (*MERGE_READ_ERRORS, ValueError):
             unread.append("branch commits: unreadable")
-    if isinstance(ref, tuple):
+    if isinstance(ref, VerifiedMerge):
         fact = landed(root, rec, ref)
         if isinstance(fact, Landing):
             superseded.append(fact.fact)
