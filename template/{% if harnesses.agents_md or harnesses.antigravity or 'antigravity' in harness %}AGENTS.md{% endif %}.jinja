@@ -44,9 +44,9 @@ process file.
 {%- endif %}
 
 - **brainstorm** — idea -> approved design (`docs/process/workflow.md`)
-- **plan** — design -> task plan (`docs/process/workflow.md`)
+- **plan** — design -> task plan (`docs/process/workflow.md`). Create new regular plans with `form.py plan new` and fill the named placeholders before building the bundle.
 - **execute** — build the plan test-driven (`docs/process/workflow.md`)
-- **review** — merge gate (`docs/process/workflow.md`, `docs/process/review-checklist.md`); dispatch independent reviewers via `make_review_bundle.py` and record the gate-parsed `REVIEW` attestation line with `attest.py` from that bundle, never by hand (`docs/process/verification-independence.md`). Write evidence using the bundle, with `form.py evidence set` to replace a criterion's rows. Set the verdict with `form.py report verdict`, then run `attest.py --dry-run` on those files. Probe again after edits and use the same arguments and `--with` files with `--commit` once the probe accepts.
+- **review** — merge gate (`docs/process/workflow.md`, `docs/process/review-checklist.md`); dispatch independent reviewers via `make_review_bundle.py` and record the gate-parsed `REVIEW` attestation line with `attest.py` from that bundle, never by hand (`docs/process/verification-independence.md`). Create new reports with the bundle's `form.py report new` command and pass the same bundle to attest. Use `form.py evidence set` to replace a criterion's rows. Set the verdict with `form.py report verdict`, then run `attest.py --dry-run` on those files. Probe again after edits and use the same arguments and `--with` files with `--commit` once the probe accepts.
 - **quick** — Tier 0/1 shortcut (`docs/process/workflow.md`)
 - **debug** — root cause before fix (`docs/process/workflow.md`)
 - **commit** — atomic conventional commit (`docs/process/commits.md`)

@@ -102,7 +102,7 @@ from check_review import (  # noqa: E402  (sibling import; the guard above keeps
     root_cause_parts,
     work_key,
 )
-from markdown_read import _comment_spans, ambiguity_problem, visible, visible_lines  # noqa: E402
+from markdown_read import _comment_spans, ambiguity_problem, headings, visible, visible_lines  # noqa: E402
 import required_records  # noqa: E402
 from process_git import git_environment  # noqa: E402
 
@@ -212,6 +212,7 @@ class Evidence:
     # a bare `AC<n>` the registry resolves to an item of a named story (#423): (id, file,
     # line, stories) — refused until qualified, never demanded as a report line
     plan_unqualified: tuple = ()
+    seal_problems: tuple = ()
     plan_session: str | None = None  # None: no source names it
     plan_session_source: str = "none"  # report | plan-line | none
     light_report: bool = False
@@ -1425,9 +1426,73 @@ _NAMES_A_TEST = re.compile(r"[\w./-]+\.\w+::\w")
 _STRUCK_CONFIRMED = re.compile(r"(?:struck|dropped)(?:[ \t]*[—–:]|[ \t]+--?[ \t]|[ \t]*$)|" + _MOVED)
 
 
+class CriterionRow(NamedTuple):
+    line: int
+    key: str
+    body: str = ""
+    proof: str = ""
+    struck: bool = False
+    table: bool = False
+    malformed: bool = False
+
+    @property
+    def requirement(self) -> bool:
+        return bool(self.body) and (self.table or not _NAMES_A_TEST.search(self.body))
+
+
+_TABLE_ID = re.compile(_AC)
+_TABLE_STRIKE = re.compile(r"~~" + _AC + r"~~")
+
+
+def _table_criterion(n: int, cells: list[str]) -> CriterionRow:
+    first = cells[0]
+    while len(cells) > 1 and not cells[-1]:
+        cells.pop()
+    if strike := _TABLE_STRIKE.fullmatch(first):
+        key = ac_key(strike)
+        valid = len(cells) == 2 and STRUCK_LINE.match(f"AC-{key}: {cells[1]}") is not None
+        return CriterionRow(n, key, struck=valid, table=True, malformed=not valid)
+    if match := AC_LINE.fullmatch(first):
+        if match["body"] and len(cells) <= 2:
+            return CriterionRow(n, ac_key(match), match["body"], cells[1] if len(cells) == 2 else "",
+                                table=True)
+    if match := _TABLE_ID.fullmatch(first.strip("`*_")):
+        if len(cells) in (2, 3) and cells[1]:
+            return CriterionRow(n, ac_key(match), cells[1], cells[2] if len(cells) == 3 else "", table=True)
+    if match := _TABLE_ID.match(first.lstrip("~`*_")):
+        return CriterionRow(n, ac_key(match), table=True, malformed=True)
+    return CriterionRow(n, "", table=True)
+
+
+def criteria_rows(text: str):
+    """List criteria everywhere, and pipe rows only in visible Acceptance criteria sections."""
+    lines = text.split("\n")
+    in_acceptance = False
+    if "|" in text:
+        from check_plan_structure import _cells, _is_delimiter, _is_row
+
+        boundaries = {h.lineno: h.level == 2 and h.text.casefold() == "acceptance criteria"
+                      for h in headings(text) if h.level <= 2}
+        shown = dict(visible_lines(text))
+    else:
+        boundaries, shown = {}, {}
+    for n, line in enumerate(lines, 1):
+        if n in boundaries:
+            in_acceptance = boundaries[n]
+        if match := AC_LINE.fullmatch(line):
+            yield CriterionRow(n, ac_key(match), match["body"], struck=bool(STRUCK_LINE.match(line)))
+        elif in_acceptance and "|" in line and shown.get(n) == line and _is_row(line):
+            if _is_delimiter(line) or (n < len(lines) and _is_delimiter(lines[n])):
+                yield CriterionRow(n, "", table=True)
+            else:
+                yield _table_criterion(n, _cells(line))
+
+
 def struck(text: str) -> set[str]:
     """The criteria a text strikes, each with a reason."""
-    return {ac_key(m) for m in STRUCK_LINE.finditer(text)}
+    rows = list(criteria_rows(text))
+    live_list = {row.key for row in rows if not row.table and row.requirement and not row.struck}
+    return {row.key for row in rows if row.struck and (not row.table or row.key not in live_list)}
 
 
 # another issue's criterion, cited qualified: `#2659/AC-11`, `owner/repo#9/AC-2` (#287).
@@ -1509,12 +1574,20 @@ def _named_criteria(plan: str, spec: str) -> tuple[str, str, set[str], set[str],
     """The legacy view before strikes, held-open and registry ambiguity exclusions."""
     plan, spec = (_registry_refs_blanked(_EXAMPLE_SPAN.sub(" ", t)) for t in (plan, spec))
     spec, cited_in_spec = _cited_elsewhere(spec, declared_in=plan)
-    in_spec = {ac_key(m) for m in AC_ID.finditer(spec)}
+    in_spec, _ = _criteria_mentions(spec)
     plan, cited = _cited_elsewhere(plan)
     cited |= cited_in_spec
-    bare = {ac_key(m) for m in _BARE_MENTION.finditer(plan)}
-    named = {ac_key(m) for m in AC_ID.finditer(plan)} | in_spec | (cited & bare)
+    named, bare = _criteria_mentions(plan)
+    named |= in_spec | (cited & bare)
     return plan, spec, named, in_spec, cited - named
+
+
+def _criteria_mentions(text: str) -> tuple[set[str], set[str]]:
+    table = {row.line: row.key for row in criteria_rows(text) if row.table}
+    prose = "\n".join(line for n, line in enumerate(text.split("\n"), 1) if n not in table)
+    names = {key for key in table.values() if key}
+    return (names | {ac_key(m) for m in AC_ID.finditer(prose)},
+            names | {ac_key(m) for m in _BARE_MENTION.finditer(prose)})
 
 
 CRITERIA_MARKER = "<!-- form:criteria v1 seal={seal} -->"
@@ -1656,13 +1729,25 @@ def criteria_block(raw: str, rel: str = "plan", *, reseal: bool = False
                 outside[-1] = previous, text + line
             else:
                 outside.append((n, line))
+    table = {row.line: row.key for row in criteria_rows(raw) if row.table}
     for n, line in outside:
+        if n in table:
+            if key := table[n]:
+                findings.append(f"{rel}:{n}: form criteria declare AC-{key} outside the sealed block")
+            continue
         match = (AC_LINE.fullmatch(line) or _FORM_DECLARATION.match(_EXAMPLE_SPAN.sub(" ", line))
                  or _TICKED_DECLARATION.search(line)
                  or ("|" in line and AC_ID.search(line)))
         if match:
             findings.append(f"{rel}:{n}: form criteria declare AC-{ac_key(match)} outside the sealed block")
     return (None, findings) if findings else (CriteriaBlock(start, end, ids), [])
+
+
+def seal_issue_findings(rel: str, plan: str, block: CriteriaBlock) -> list[str]:
+    local, _ = _cited_elsewhere(readable(plan))
+    missing = {ac_key(m) for m in _QUALIFIED.finditer(local)} - block.ids
+    return [f"{rel}:{block.start}: form criteria: AC-{key} is missing from the seal — "
+            "declare it with form.py ac add" for key in sorted(missing)]
 
 
 class Unqualified(NamedTuple):
@@ -1729,7 +1814,7 @@ def _criteria(plan: str, spec: str, items: dict[str, set[str]] | None = None, *,
     # mention to its own criterion (#287; plan review r2 B1, r3 M4)
     unqualified: list[Unqualified] = []
     if named_stories:
-        declared = {ac_key(m) for m in AC_LINE.finditer(plan)} | {ac_key(m) for m in AC_LINE.finditer(spec)}
+        declared = {row.key for text in (plan, spec) for row in criteria_rows(text) if row.key}
         unqualified = (_unqualified(plan, "plan", declared, items, named_stories)
                        + _unqualified(spec, "spec", declared, items, named_stories))
     ambiguous = {u.key for u in unqualified}
@@ -2930,6 +3015,7 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         records=tuple(required_records.table(policy)),
         plan_state=state, plan_rel=rel, plan_gate_code=bool(mentions), plan_gate_mentions=mentions,
         plan_acs=crit[0], plan_struck=crit[1], plan_foreign=crit[2],
+        seal_problems=tuple(seal_issue_findings(rel, plan_text, marked)) if marked else (),
         plan_unqualified=tuple(
             (u.key, rel if u.where == "plan" else spec_rel,
              _source_line(plan_text if u.where == "plan" else spec, u.line), u.stories) for u in crit[3]),
@@ -3351,7 +3437,7 @@ def decide(ev: Evidence) -> list[str]:
         return [ev.policy_problem]
     plan = _plan_problem(ev)
     rest = _decide_plan_review(ev) if ev.plan_review else _decide_code(ev)
-    return ([plan] if plan else []) + _family_problem(ev) + rest
+    return ([plan] if plan else []) + list(ev.seal_problems) + _family_problem(ev) + rest
 
 
 TEMPLATE_UPDATE = re.compile(r"^template-update:\s*true\s*$", re.MULTILINE)

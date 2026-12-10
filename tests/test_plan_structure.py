@@ -1028,3 +1028,48 @@ def test_marked_plan_form_is_checked_only_in_the_bound_push_loop(render, tmp_pat
     _git(out, "checkout", "-q", "main")
     r = _run(out)
     assert r.returncode == 0 and "no branch range" in r.stdout, r.stdout
+
+
+def test_289_table_row_layouts():
+    """AC-11: both layouts, duplicates, malformed rows, strikes and citations."""
+    from _helpers import TEMPLATE_SCRIPTS, load_script
+
+    mod = load_script(TEMPLATE_SCRIPTS / "check_plan_structure.py")
+    table = ("## Acceptance criteria\n\n| Id | Requirement | Proof |\n| --- | --- | --- |\n"
+             "| AC-1: When opened, the app shall load | tests/test_app.py::test_open |\n"
+             "| AC-2 | When closed, the app shall stop | tests/test_app.py::test_close |\n"
+             "| ~~AC-3~~ | struck — superseded |\n"
+             "| See also | AC-9 is cited in another cell |\n")
+    assert not mod.criteria_findings("plan.md", table, ["shall"], need_tests=True)
+    table += ("| AC-4: Broken |\n| AC-5 invalid cell | unrecognised layout |\n"
+              "- AC-2: When closed, the app shall stop\n"
+              "## Notes\n| AC-6: Not an acceptance row |\n")
+    findings = "\n".join(mod.criteria_findings("plan.md", table, ["shall"], need_tests=True))
+    assert "AC-4 has 0" in findings and "AC-4 names no planned test" in findings
+    assert "AC-2 is named twice" in findings and "AC-5" in findings
+    assert all(f"AC-{n}" not in findings for n in (3, 6, 9))
+
+
+def test_289_later_cells_only_cite_other_ids(monkeypatch):
+    from _helpers import TEMPLATE_SCRIPTS
+
+    monkeypatch.syspath_prepend(str(TEMPLATE_SCRIPTS))
+    import attest_evidence as mod
+    text = ("## Acceptance criteria\n| Criterion | Requirement |\n| --- | --- |\n"
+            "| AC-1 | When asked, the app shall answer (see AC-9). |\n"
+            "| Notes | AC-8 is a citation here. |\n")
+    assert mod.required_criteria(text, "") == {"1"}
+
+
+def test_289_mixed_list_and_table_declarations_cannot_hide_a_requirement(monkeypatch):
+    from _helpers import TEMPLATE_SCRIPTS
+
+    monkeypatch.syspath_prepend(str(TEMPLATE_SCRIPTS))
+    from attest_evidence import required_criteria
+    from check_plan_structure import criteria_findings
+
+    plan = ("## Acceptance criteria\n\n- AC-1: When opened, the app shall load.\n\n"
+            "| Id | Requirement |\n| --- | --- |\n| ~~AC-1~~ | struck — obsolete |\n")
+    findings = criteria_findings("plan.md", plan, ["shall"], need_tests=True)
+    assert any("AC-1 is named twice" in finding for finding in findings)
+    assert required_criteria(plan, "") == {"1"}

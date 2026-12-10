@@ -4,6 +4,10 @@ Overlay: read `docs/process/commands/plan.local.md` first if present (`docs/proc
 
 Turn an approved design into a testable task breakdown. Read
 `docs/process/workflow.md` (Plan) and `docs/process/journal-state-plans.md`.
+Create new regular plans with
+`python scripts/process/form.py plan new --path "$plan" --title "$title" --issue "#$issue" --tier "$tier" --risk "$risk" --ac "$criterion" --test "AC-1=$path::$test"`.
+Fill the named placeholders and use the AC writer for later changes.
+
 {% if modules.speckit %}Run `/speckit-plan` + `/speckit-tasks`; add `tier: N` and `issue: <ref>`
 lines to `specs/<feature>/plan.md`; `/speckit-analyze` is optional, on demand, like `-checklist`
 (`docs/process/modules/speckit.md`).

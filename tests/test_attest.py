@@ -1866,3 +1866,121 @@ def test_output_identical_with_and_without_writer(render, tmp_path, scenario):
     assert result() == with_writer
     path.unlink()
     assert result() == with_writer
+
+
+def test_mode_lookup_without_site_packages(render, tmp_path):
+    """AC-7, R2-5: the bundled mode reader and attest require only the stdlib."""
+    out, base, head = _repo(render, tmp_path)
+    result = subprocess.run(
+        [sys.executable, "-S", "-c",
+         "import sys; from pathlib import Path; sys.path.insert(0, 'scripts/process'); "
+         "from gate_modes_core import form_mode; print(form_mode(Path.cwd())[0])"],
+        cwd=out, capture_output=True, text=True)
+    assert result.returncode == 0 and result.stdout.strip() == "shadow", result.stderr
+    report = _artifact_report(out, base, head)
+    result = subprocess.run(
+        [sys.executable, "-S", "scripts/process/attest.py", "--work", "widget", "--tier", "2",
+         "--model", "cross", "--independence", "bundle,non-implementing,cross-model",
+         "--verdict", "pass", "--with", report, "--dry-run"],
+        cwd=out, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr + result.stdout
+
+
+@pytest.mark.parametrize("shape", ["digest", "unmarked", "no-bundle"])
+@pytest.mark.parametrize("armed", [False, True])
+def test_bundle_digest_mismatch_by_mode(render, tmp_path, shape, armed):
+    """AC-4/7: new origin checks are shadowed unless explicitly armed."""
+    import hashlib
+
+    out, base, head = _repo(render, tmp_path, {"telemetry": True})
+    bundle = out / "bundle.md"
+    data = f"# Review bundle — read-only\nform: required\n\nREVIEW_ARTIFACT base={base} head={head}\n".encode()
+    bundle.write_bytes(data)
+    report = out / _artifact_report(out, base, head)
+    if shape != "unmarked":
+        digest = hashlib.sha256(data).hexdigest()
+        report.write_text(f"work: widget\nreview: fresh\nmodel: cross\nartifact: base={base} head={head}\n"
+                          f"bundle: sha256={digest}\n\n<!-- form:report v1 required -->\n"
+                          f"# Review\n\n## Acceptance\n{EVIDENCE}")
+    if shape == "digest":
+        bundle.write_bytes(data + b"Different raw bytes\r\n")
+    if armed:
+        restored = subprocess.run([sys.executable, "scripts/process/gate_modes.py",
+                                   "restore", "form-strict", "--reason", "pilot"], cwd=out,
+                                  capture_output=True, text=True)
+        assert restored.returncode == 0, restored.stderr
+    source = ("--bundle", str(bundle)) if shape != "no-bundle" else ()
+    result = _attest_raw(out, "--with", str(report), "--dry-run", *source)
+    rules = {"digest": "form.bundle-mismatch", "unmarked": "form.report-unmarked",
+             "no-bundle": "form.bundle-unchecked"}
+    assert result.returncode == (1 if armed and shape != "no-bundle" else 0), result.stderr
+    assert rules[shape] in result.stderr
+    [row] = [json.loads(line) for path in (out / ".git").glob("observations-*.jsonl")
+             for line in path.read_text().splitlines()]
+    assert [rules[shape], "mechanical"] in row["codes"]
+
+
+@pytest.mark.parametrize("shape", ["preserved-full", "preserved-short", "normalised-case",
+                                  "normalised-whitespace", "residual-ref"])
+def test_487_corpus_shapes(render, tmp_path, shape):
+    out, base, head = _repo(render, tmp_path)
+    work = "widget"
+    if shape == "preserved-short":
+        base, head = base[:10], head[:10]
+    if shape == "normalised-case":
+        base, head = base.upper(), head.upper()
+    if shape == "normalised-whitespace":
+        base, head, work = f" {base} ", f"\t{head} ", " widget "
+    if shape == "residual-ref":
+        head = "HEAD"
+    run = _attest(out, "--work", work, "--base", base, "--head", head, "--dry-run")
+    assert run.returncode == (1 if shape == "residual-ref" else 0), run.stderr
+
+
+def test_487_case_and_whitespace_normalised(render, tmp_path):
+    out, base, head = _repo(render, tmp_path)
+    result = _attest(out, "--base", f" {base.upper()} ", "--head", f" {head[:10].upper()} ",
+                     "--work", " widget ", "--dry-run")
+    assert result.returncode == 0 and f"base={base} head={head}" in result.stdout, result.stderr
+
+
+def test_289_table_strike_needs_confirmation(render, tmp_path):
+    """AC-11, R2-7: table strikes use the report's existing strike confirmation."""
+    out, base, _ = _repo(render, tmp_path)
+    plan = next((out / ".process-work/plans").glob("*.md"))
+    plan.write_text("# Plan\n\ntier: 2\n\n## Acceptance criteria\n\n| Id | Requirement |\n"
+                    "| -- | -- |\n| ~~AC-1~~ | struck — no longer needed |\n")
+    _commit_path(out, plan)
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    report = out / _artifact_report(out, base, head)
+    run = _attest_raw(out, "--with", str(report), "--dry-run")
+    assert run.returncode == 1 and "AC-1 is struck" in run.stderr, run.stderr
+    report.write_text(report.read_text().replace(EVIDENCE, "AC-1: struck\n"))
+    run = _attest_raw(out, "--with", str(report), "--dry-run")
+    assert run.returncode == 0, run.stderr
+
+
+@pytest.mark.parametrize("sealed_plan", [False, True])
+def test_291_bold_issue_header_at_attest(render, tmp_path, sealed_plan):
+    """AC-12, R2-6: own qualified ids bind, while foreign ones remain citations."""
+    import hashlib
+
+    out, base, _ = _repo(render, tmp_path)
+    plan = next((out / ".process-work/plans").glob("*.md"))
+    content = "# Plan\n\ntier: 2\n**Issue:** #2696\n\nSee #2696/AC-2 and #2697/AC-9.\n"
+    if sealed_plan:
+        rows = ("- AC-1: When asked, the widget shall answer 42.\n"
+                "- AC-1: `tests/test_widget.py::test_widget`\n")
+        digest = hashlib.sha256(rows.encode()).hexdigest()[:16]
+        content += f"\n## Acceptance criteria\n\n<!-- form:criteria v1 seal={digest} -->\n{rows}<!-- /form:criteria -->\n"
+    plan.write_text(content)
+    _commit_path(out, plan)
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    report = out / _artifact_report(out, base, head)
+    run = _attest_raw(out, "--with", str(report), "--dry-run")
+    expected = "AC-2 is missing from the seal" if sealed_plan else "AC-2 has no line in the report"
+    assert run.returncode == 1 and expected in run.stderr, run.stderr
+    if not sealed_plan:
+        report.write_text(report.read_text() + EVIDENCE.replace("AC-1", "AC-2"))
+        run = _attest_raw(out, "--with", str(report), "--dry-run")
+        assert run.returncode == 0 and "AC-9" in run.stderr + run.stdout, run.stderr

@@ -49,12 +49,15 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import certificate  # noqa: E402
+from form_strict import RECEIPT_ENV, comparison_base, mode_report  # noqa: E402
+from gate_modes_core import form_mode  # noqa: E402
 import merge_route  # noqa: E402
 import process_git  # noqa: E402
 import testing_config  # noqa: E402
@@ -203,7 +206,7 @@ def _run_frontend_lane(root: Path, env: dict[str, str], line: merge_route.RefLin
         _say(f"frontend lane: {problem} before the gates — refused")
         return 1
     ran["gates"] = True
-    if _gates(root, env, [line.remote_ref], lane_pins=pins):
+    if _gates(root, {**env, "PRE_COMMIT_TO_REF": line.local_sha}, [line.remote_ref], lane_pins=pins):
         return 1
     if problem := certificate.noop_problem() or _frontend_checkout_problem(root, line.local_sha):
         _say(f"frontend lane: {problem} before the suite — refused")
@@ -583,6 +586,9 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     for line in quiet.report(classes):
         _say(line)
     head, tree = _fingerprint(root)
+    if head != updates[0].local_sha:
+        _say("the checkout moved while preparing the pushed commit — retry from its worktree")
+        return 1
     # the configuration is part of what a stamp proves: an untracked (excluded)
     # testing.local.json changes no tree. So is a remote lane's host fingerprint
     # (`lane.evidence_suffix`, v2.117 #488): "" without one; None when unknown — then
@@ -591,24 +597,42 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
 
     suffix = lane.evidence_suffix(root) if cfg else ""
     proved = certificate.evidence_hash(json.dumps(cfg, sort_keys=True) + (suffix or "")) if cfg else "none"
-    sha_key = f"sha {head} {klass} {scope} {proved}"
-    tree_key = f"tree {tree} {klass} {scope} {proved}" if tree else ""
+    expected_mode, _ = form_mode(root)
+    expected_base = comparison_base(root, head)
+    mode_digest = certificate.evidence_hash(expected_mode)
+    form_key = f"modes={mode_digest} base={expected_base}"
+    sha_key = f"sha {head} {klass} {scope} {proved} {form_key}"
+    tree_proof = f"tree {tree} {klass} {scope} {proved}" if tree else ""
+    tree_key = f"{tree_proof} {form_key}" if tree_proof else ""
     # #499: what a green selection run of this push proved — the configuration and
     # lane (`proved`) and the code paths since the fork. Only a branch push writes it
     reach = None
     if klass == "branch" and changed is not None and head:
         code_paths = sorted(p for p, c in classes.items() if c not in (quiet.BOOKKEEPING_CLASS, quiet.INERT_CLASS))
         reach = certificate.evidence_hash(proved + "\0" + "\0".join(code_paths))
-    stamps = _stamps(root) if not skips and suffix is not None else set()
+    stamps = _stamps(root) if not skips and suffix is not None and expected_base else set()
     if head and sha_key in stamps:
         _say(f"{head[:10]} passed this push before ({klass}, {scope}) — nothing to run")
         ran["gates"] = True
         return 0
-    tree_hit = bool(tree_key) and tree_key in stamps
+    # A tree hit only reuses tests. Every gate still runs with current inputs.
+    # Require the new key format so stamps from before this check rerun once.
+    tree_hit = bool(tree_proof) and any(
+        re.fullmatch(r"modes=[0-9a-f]{16} base=(?:[0-9a-f]{40}|[0-9a-f]{64})", key[len(tree_proof) + 1:])
+        for key in stamps if key.startswith(tree_proof + " ")
+    )
+    gate_report = ""
     if "gates" not in skips:
         ran["gates"] = True
-        if _gates(root, env, [ln.remote_ref for ln in lines]):
-            return 1
+        with tempfile.TemporaryDirectory(prefix="process-form-receipt-") as directory:
+            receipt = Path(directory) / "form"
+            gate_env = {**env, RECEIPT_ENV: str(receipt), "PRE_COMMIT_TO_REF": updates[0].local_sha}
+            if _gates(root, gate_env, [ln.remote_ref for ln in lines]):
+                return 1
+            try:
+                gate_report = receipt.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeError):
+                pass  # a missing receipt cannot produce a stamp
     testable = bool(cfg) and bool(cfg["stacks"] or (klass == "merge" and cfg["merge_suite"]))
     owed: list[str] = []
     selected = False  # this push ran its own selection, green, with no certificate hit
@@ -652,6 +676,10 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
         problem = (unclean
                    or certificate.env_problem(cfg["certificate_env"] if cfg else ())
                    or moved_problem
+                   or ("form-strict mode or comparison base did not match the push key"
+                       if not expected_base or gate_report != mode_report(expected_mode, expected_base)
+                       or expected_mode != form_mode(root)[0]
+                       or expected_base != comparison_base(root, head) else None)
                    or ("the remote lane's fingerprint is unknown" if suffix is None or after is None else None)
                    or ("the remote lane's fingerprint changed during the run" if after != suffix else None))
         if problem:
@@ -736,7 +764,7 @@ def _run_armed(root: Path, lines: list, env: dict[str, str], ran: dict, raw: str
         _say("armed push: no merge_suite configured — refused")
         return 1
     ran["gates"] = True
-    if _gates(root, env, [ref], fresh_verdict=True):
+    if _gates(root, {**env, "PRE_COMMIT_TO_REF": new}, [ref], fresh_verdict=True):
         return 1
     import test_select  # noqa: PLC0415
 

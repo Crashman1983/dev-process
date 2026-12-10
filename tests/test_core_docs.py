@@ -471,3 +471,18 @@ def test_capture_commands_documented(render_ro):
     bug = (root / ".github/ISSUE_TEMPLATE/bug.md").read_text(encoding="utf-8")
     for marker in ("Introduced-by:", "Duplicate-of:", "severity:critical", "severity:major", "severity:minor"):
         assert marker in bug
+
+
+def test_new_plan_and_report_commands_use_forms_in_all_harnesses(render_ro):
+    out = render_ro({"project_name": "d", "harnesses": {
+        "claude": True, "agents_md": True, "copilot": True, "antigravity": True,
+    }})
+    for rel in (".claude/commands/plan.md", ".agents/skills/plan/SKILL.md",
+                ".github/prompts/plan.prompt.md", "AGENTS.md"):
+        assert "form.py plan new" in _read(out, rel), rel
+    for rel in (".claude/commands/review.md", ".agents/skills/review/SKILL.md",
+                ".github/prompts/review.prompt.md", "AGENTS.md"):
+        assert "form.py report new" in _read(out, rel), rel
+    optimization = _read(out, "docs/process/optimization.md")
+    for term in ("restore form-strict", "weaken form-strict", "--hold-until", "status form-strict", "40 chains"):
+        assert term in optimization

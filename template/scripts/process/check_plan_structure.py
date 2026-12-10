@@ -71,7 +71,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling import
 from attest_evidence import (  # noqa: E402
-    AC_LINE, STRUCK_LINE, _NAMES_A_TEST, _STRUCK_MARK, ac_key, criteria_block,
+    _NAMES_A_TEST, _STRUCK_MARK, criteria_block, criteria_rows, seal_issue_findings,
 )
 from check_review import (  # noqa: E402  (one owner for plan grammar and fences)
     DECISION_LINE,
@@ -176,19 +176,30 @@ def criteria_findings(rel: str, text: str, shall_words: list[str], *, need_tests
     """The criterion and planned-test findings of one plan (unfenced text)."""
     out: list[str] = []
     shall = re.compile(r"\b(?:" + "|".join(re.escape(w) for w in shall_words) + r")\b", re.IGNORECASE)
-    struck = {ac_key(m) for m in STRUCK_LINE.finditer(text)}
+    rows = list(criteria_rows(text))
+    struck = {row.key for row in rows if row.struck}
     criteria: dict[str, int] = {}
     proven: set[str] = set()
-    for m in AC_LINE.finditer(text):
-        key, body = ac_key(m), m.group("body").strip()
+    layouts: dict[str, bool] = {}
+    for row in rows:
+        key, body, line = row.key, row.body.strip(), row.line
+        if row.malformed:
+            out.append(f"{rel}:{line}: AC-{key} is in an unrecognised table layout — {AC_FORMS}")
+            continue
+        if (row.requirement or row.struck) and layouts.setdefault(key, row.table) != row.table:
+            out.append(f"{rel}:{line}: AC-{key} is named twice as a criterion — one id, one requirement")
+            continue
+        if row.struck or not key:
+            continue
+        if row.proof and _is_proof(row.proof):
+            proven.add(key)
         if key in struck and not _is_proof(body):
             continue
-        if _is_proof(body):
+        if not row.table and _is_proof(body):
             proven.add(key)
             continue
         if not body:
             continue
-        line = text.count("\n", 0, m.start()) + 1
         if key in criteria:
             out.append(f"{rel}:{line}: AC-{key} is named twice as a criterion — one id, one requirement")
             continue
@@ -685,8 +696,10 @@ def check(root: Path, env: dict[str, str] | None = None) -> tuple[list[str], lis
         # whose plan owed them only at the merge passed branch push and review and failed at main
         need_tests = True
         hard += _ambiguity(rel, raw)
-        _, form_findings = criteria_block(raw, rel)
+        seal, form_findings = criteria_block(raw, rel)
         hard += form_findings
+        if seal:
+            hard += seal_issue_findings(rel, raw, seal)
         hard += criteria_findings(rel, text, shall_words, need_tests=need_tests)
         hard += transitions_findings(rel, raw, need_tests=need_tests)
         seen = [h.text for h in headings(raw) if h.level in (2, 3)]  # as rendered (#443)

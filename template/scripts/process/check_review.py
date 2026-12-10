@@ -252,7 +252,7 @@ VERDICTS = {"pass", "block"}
 # imports these matchers instead of keeping a copy in sync.
 _LEAD = r"^\s*(?:[-*+]\s+)?[*_]*"
 TIER_DECL = re.compile(_LEAD + r"tier[*_]*\s*:\s*[*_]*\s*(\d+)\b", re.IGNORECASE | re.MULTILINE)
-ISSUE_DECL = re.compile(_LEAD + r"issue[*_]*\s*:\s*(\S+)", re.IGNORECASE | re.MULTILINE)
+ISSUE_DECL = re.compile(_LEAD + r"issue[*_]*\s*:\s*[*_]*\s*(\S+)", re.IGNORECASE | re.MULTILINE)
 WAIVED = re.compile(_LEAD + r"review-waived[*_]*\s*:\s*\S", re.IGNORECASE | re.MULTILINE)
 RETIRED_BINDING = re.compile(_LEAD + r"review-binding[*_]*\s*:", re.IGNORECASE | re.MULTILINE)
 DATE_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}-")

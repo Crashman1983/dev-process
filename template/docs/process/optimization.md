@@ -359,3 +359,36 @@ decided once real experiments have run.
 reviewed, and proven for the affected generic scope.** A positive trial in
 one project does not prove portability; a correct release of the process
 does not prove value in the project.
+
+### Arming the form gate
+
+`form-strict` starts in shadow. New plans and reports carry the marker from
+`form.py plan new` and `form.py report new`. The bundle diagnoses incomplete
+legacy plans and records them as ineligible. A project with its own gate
+named `form-strict` needs to rename it. Push stamps from before the update
+are renewed on the next push.
+
+1. Wait until the critical hold has run for 14 days. Commit the cohort from
+   `process_kpis.py cohort freeze` and verify it with `cohort check`.
+2. Save the previous 14 days as JSON with
+   `process_kpis.py attest --since START --until END --json`. Require at
+   least 40 chains from at least five issues, a positive baseline rate and
+   at most 10% unclassified. Use `process_kpis.py owner-touch` to capture
+   owner touches per exposed issue. Keep shadow when telemetry is absent
+   or the baseline is inconclusive, and record the reason in the weekly report.
+3. Arm with `gate_modes.py restore form-strict --reason "form gate pilot, baseline RATE"`.
+   Measure the next 14 days with `attest --baseline FILE`, then observe for
+   30 days. Compare with the baseline for a 50% reduction in mechanical
+   refusals per chain and no increase in owner touches per exposed issue.
+   The weekly report shows the rate, `would_refuse`, and owner touches.
+4. A rollback trigger gives the owner
+   `gate_modes.py weaken form-strict --to shadow --decision "owner …" [--hold-until YYYY-MM-DD]`.
+   Commit the owner record to the integration branch. The sentinel respects
+   the hold date in UTC, which defaults to 30 days after the record.
+   `gate_modes.py status form-strict` shows the effective mode, its source
+   record and the hold date.
+
+Record judge metadata with `form.py finding effect REPORT --n N --property PROPERTY
+--effect EFFECT` or `form.py ac meta PLAN AC-N --source SOURCE --verified LEVEL --kind KIND`.
+An optional `--repeat-of` records a finding ID. The judge counts unresolved
+IDs and incomplete metadata without using them to decide a verdict.

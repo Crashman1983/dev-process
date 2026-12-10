@@ -62,6 +62,7 @@ from process_git import (  # noqa: E402
     repo_probe,
 )
 from testing_config import export_suite_deadline  # noqa: E402
+from gate_modes_core import FORM_GATE, form_label  # noqa: E402
 
 # gate-name -> (module answer key, command relative to repo root).
 # A module key of None marks a *core* gate: it ships in core and always runs,
@@ -73,7 +74,7 @@ from testing_config import export_suite_deadline  # noqa: E402
 ALWAYS = "always"
 # template gates that start as `shadow --observe` (gate_modes.observe_defaults):
 # a new gate earns blocking — `gate_modes.py restore NAME` arms it
-OBSERVE_FIRST = ("ui-check",)
+OBSERVE_FIRST = ("ui-check", FORM_GATE)
 GATES = {
     "kernel": (None, [sys.executable, "scripts/process/check_kernel.py", "."]),
     "decision-records": (None, [sys.executable, "scripts/process/check_decisions.py", "."]),
@@ -90,6 +91,7 @@ GATES = {
     "sbom": ("sbom", [sys.executable, "scripts/process/check_sbom.py", "."]),
     "design-contracts": ("design_contracts", [sys.executable, "scripts/process/check_design_contracts.py", "."]),
     "ui-check": (ALWAYS, [sys.executable, "scripts/process/check_ui.py", "."]),
+    FORM_GATE: (ALWAYS, [sys.executable, "scripts/process/form_strict.py"]),
 }
 # modules without a gate of their own: git_hooks installs hooks, telemetry
 # ships the read-only KPI cockpit (its GRADE gate is retired)
@@ -133,6 +135,9 @@ def with_local_gates(root: Path) -> tuple[dict, dict]:
         raise _local_refused("must be a mapping {name: {module, command or exec}}")
     gates, local = {}, {}
     for name, entry in data.items():
+        if name == FORM_GATE:
+            raise _local_refused("form-strict is reserved for the template's form gate — "
+                                 "rename the project's gate")
         if name == "feature-registry":
             raise _local_refused("feature-registry is reserved for the template — add the project's "
                                  "check under its own name and configure template rules in "
@@ -937,6 +942,24 @@ def main() -> int:
     if handover:
         failed.append("gate-handover")
 
+    form_base = ""
+    if FORM_GATE in active:
+        from form_strict import RECEIPT_ENV, comparison_base, mode_report
+
+        form_head = pushed or (_git_run(root, "rev-parse", "--verify", "-q", "HEAD") or "")
+        form_base = comparison_base(root, form_head, gm_base)
+        form_mode = form_label(modes.get(FORM_GATE, {}).get("mode", "block"))
+        report = mode_report(form_mode, form_base)
+        print(report, flush=True)
+        receipt = env.pop(RECEIPT_ENV, None)
+        if receipt:
+            try:
+                Path(receipt).write_text(report + "\n", encoding="utf-8")
+            except OSError as exc:
+                print(f"gate-runner: form-strict receipt unavailable: {exc}", file=sys.stderr)
+        key, command = gates[FORM_GATE]
+        gates[FORM_GATE] = (key, [*command, "--mode", form_mode, "--base", form_base, "--head", form_head])
+
     weakened: list[str] = []
     for name in active:
         node_mode = modes.get(name, {}).get("mode", "block")
@@ -999,7 +1022,8 @@ def main() -> int:
         plan.append(("run", name, node, mode, argv, fresh))
 
     runnable_names = [plan[i][1] for i in runnable_indices]
-    stamp_ctx = (None if (warn or show_all or no_cache or failed or plan_problem)
+    stamp_ctx = (None if (warn or show_all or no_cache or failed or plan_problem
+                          or (FORM_GATE in active and not form_base))
                  else _stamp_context(root, runnable_names, gates, local, modes, env, gm_base))
     if stamp_ctx is not None:
         hit, cached_shadow = _stamp_hit(stamp_ctx[0], stamp_ctx[1])
@@ -1174,7 +1198,7 @@ def main() -> int:
         return DISPATCH_ABORT if dispatch_verdict else 75
     # Write clean-HEAD stamp after verifying the worktree and HEAD stayed unchanged
     # throughout the run; shadow_failed names are stored and replayed on cache hit.
-    if stamp_ctx is not None and not aborted:
+    if stamp_ctx is not None and not aborted and FORM_GATE not in shadow_failed:
         try:
             import certificate  # noqa: PLC0415
             store, key, s_head, s_branch, s_mode = stamp_ctx
