@@ -565,11 +565,13 @@ def test_veto_on_a_dirty_plan_says_it_was_not_recorded(oq, repo, monkeypatch, ca
     write(repo, PLAN, (repo / PLAN).read_text() + "\nworker edits in flight\n")
     monkeypatch.setattr(oq, "DIRTY_WAIT", 0.0)
     capsys.readouterr()
-    rc = _veto(oq, repo, qid, "by name") if action == "veto" else _answer(oq, repo, qid, "fine")
+    rc = (_veto(oq, repo, qid, "by name", via="bridge") if action == "veto"
+          else oq.answer(repo, qid, b"fine", now=LATER, via="bridge"))
     assert rc == oq.EXIT_DIRTY != 0
     err = capsys.readouterr().err
     assert f"the {action} of q={qid} was NOT recorded" in err
     assert f"owner_questions.py {action} {qid}" in err and "retry" in err
+    assert "--via bridge" in err  # review F4: the retry keeps the route mark
     assert git_out(repo, "rev-parse", "HEAD") == head
     assert "owner (" not in (repo / PLAN).read_text()
 

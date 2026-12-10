@@ -5876,6 +5876,22 @@ def test_owner_veto_view_says_the_steward_holds_as_the_chain_does(q_case, monkey
     assert q.events == []  # the view has no effects
 
 
+def test_report_by_steward_never_touches_the_veto_row(q_case, capsys):
+    """Review F5: `report.py --by` gates only the conversion of an owner question — a
+    `--by steward` report on a rework session that ended with its line open still holds
+    with the veto row's own sentence, and a pre-veto session is still returned."""
+    q = q_case
+    qid, asked, vetoed = _q_ask_and_veto(q)
+    q.rec.update(start_head=vetoed)
+    q.rep.update(state="blocked", by="steward", branch="main", phase="")
+    capsys.readouterr()
+    assert q.d._chain(q.root) == 0 and q.events == [("drain",)]
+    assert f"rework ended without marking q={qid} answered" in capsys.readouterr().err
+    q.rec.update(start_head=asked)
+    assert q.d._chain(q.root) == 0
+    assert [e[:2] for e in q.events[1:]] == [("stop",), ("queue", "plan"), ("drain",)]
+
+
 def _worker_blocked(q):
     """A `blocked` as the dispatched worker writes it: from its own checkout (`branch`) with
     the phase dispatch exported (`PROCESS_PHASE`)."""

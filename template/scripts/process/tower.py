@@ -1515,7 +1515,7 @@ def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUT
     for q in table.get("questions", []):
         # audit problem 6: an owner veto's rework line is no question for the steward — a
         # steward mark would close the veto with no rework done (the controller reads the mark)
-        rework = str(q.get("who") or "").lower().startswith("rework")
+        rework = str(q.get("who") or "").strip().lower() == "rework"  # the role word, never a prefix (review F3)
         because = ("the owner vetoed a decision taken on the recommendation — only the rework session "
                    "marks this line answered, after it redid the phase; the steward never marks or "
                    "rewrites it (dispatch.py state and the vetoable section show who acts next)"
