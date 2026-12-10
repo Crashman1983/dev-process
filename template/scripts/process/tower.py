@@ -1001,7 +1001,7 @@ MERGE_READ_ERRORS = (process_git.GitReadError, OSError, subprocess.TimeoutExpire
 class VerifiedMerge(NamedTuple):
     label: str
     sha: str
-    origin_heads: dict[str, str] | None  # None only in a repository without origin
+    origin_heads: dict[str, str] | None  # successful advertisement, or None without origin
 
 
 MergeSnapshot = VerifiedMerge | str
@@ -1056,7 +1056,9 @@ def _merge_snapshot(root: Path, *, refreshed: bool,
             label = label.removeprefix("origin/")
             sha = _review._commit_sha(root, f"refs/heads/{label}")
         if sha and _review.GIT_SHA.fullmatch(sha):
-            return VerifiedMerge(label, sha, (advertised or {}) if origin else None)
+            if origin and advertised is None:
+                return "origin advertisement unreadable — counted; check git ls-remote origin"
+            return VerifiedMerge(label, sha, advertised)
     return "no integration ref landing_ref accepts — counted (custom default: R1); check git remote set-head origin -a"
 
 
@@ -1113,9 +1115,8 @@ def landed(root: Path, word: dict, snap: VerifiedMerge) -> Landing | None | str:
         tips = [(ref, _review._commit_sha(root, ref)) for ref in refs]
         if origin_heads is not None:
             tip = origin_heads.get(worker)
-            if tip is None:
-                return f"current tip origin/{worker} not advertised; check git ls-remote origin"
-            tips.append((f"origin/{worker}", tip))
+            if tip is not None:
+                tips.append((f"origin/{worker}", tip))
         elif f"refs/heads/{worker}" not in refs:
             return f"current tip {worker} absent; check git show-ref"
         for ref, tip in tips:

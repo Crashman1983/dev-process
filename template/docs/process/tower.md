@@ -723,14 +723,18 @@ to another host), so the other host counts it before the worker's first report;
 
 ### Merged means done
 
-Before a WIP check, dispatch reads origin's advertised branch tips and pins one
-verified integration commit. A report frees its slot when its recorded tip contains work
-of its own and that tip, the tip advertised by origin and every existing local
-or tracking tip are ancestors of the pinned commit. An active plan for the issue or a `Refs #N` commit on the
-ancestry path keeps the issue open. A live sibling branch of the issue still counts.
+Before a WIP check, dispatch reads origin's branch advertisement and pins one
+verified integration commit. A report frees its slot when its recorded tip
+contains work of its own and that tip and every existing local or tracking tip
+are ancestors of the pinned commit. If origin lists a tip for the worker, that
+tip must also be an ancestor. After the worker branch is deleted on origin,
+a successful advertisement without the branch leaves only the reported and
+any remaining local or tracking tips to check. An active plan for the issue or
+a `Refs #N` commit on the ancestry path keeps the issue open. A live sibling
+branch of the issue still counts.
 
-A missing origin worker branch or an unreadable fact keeps the work counted
-and appears in the WIP diagnostic.
+An unreadable origin advertisement or another unreadable merge fact keeps the
+work counted and appears in the WIP diagnostic.
 Check the remote with `git fetch origin`, set a missing remote default with
 `git remote set-head origin -a`, or complete a shallow clone with
 `git fetch --unshallow`. Use `tower.py --remote` to refresh before displaying

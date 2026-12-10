@@ -2230,10 +2230,11 @@ def test_merge_snapshot_requires_refresh_and_ignores_local_origin_main(render, t
     assert "no integration ref" in tower.merge_snapshot(out, refreshed=True)
     head = _git(out, "rev-parse", "HEAD").stdout.strip()
     _git(out, "update-ref", "refs/remotes/origin/main", head)
-    assert tower.merge_snapshot(out, refreshed=True) == tower.VerifiedMerge("origin/main", head, {})
+    assert "origin advertisement unreadable" in tower.merge_snapshot(out, refreshed=True)
 
 
-@pytest.mark.parametrize("event", ["label-moved", "origin-worker-missing"])
+@pytest.mark.parametrize("event", ["label-moved", "origin-absent", "origin-absent-local-moved",
+                                   "origin-unreadable"])
 def test_merge_snapshot_uses_pinned_facts_and_names_unreadable_words(render, tmp_path, event):
     out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
     _repo(out)
@@ -2245,16 +2246,25 @@ def test_merge_snapshot_uses_pinned_facts_and_names_unreadable_words(render, tmp
     _git(out, "init", "--bare", str(bare))
     _git(out, "remote", "add", "origin", str(bare))
     _git(out, "push", "origin", "main")
-    if event == "label-moved":
-        _git(out, "push", "origin", "7-work")
-    tower = _load_tower(out)
-    if event == "origin-worker-missing":
+    _git(out, "push", "origin", "7-work")
+    if event != "label-moved":
+        _git(out, "push", "origin", "--delete", "7-work")
+        if event == "origin-absent-local-moved":
+            _git(worker, "commit", "--allow-empty", "-m", "Unmerged work after origin deletion")
+        if event == "origin-unreadable":
+            _git(out, "remote", "set-url", "origin", str(tmp_path / "offline.git"))
         _mandate(out, {"wip_per_track": 1})
-        result = _tower(out, "--remote")
+        result = _tower(out, "--remote", "--json")
         assert result.returncode == 0, result.stderr
-        assert "merge fact unknown for #7 7-work" in result.stdout
-        assert "landed (" not in result.stdout
+        table = json.loads(result.stdout)
+        counted = [issue for row in table["wip"] for issue in row["in_progress"]]
+        landed = [word["worker"] for row in table["wip"] for word in row.get("landed", [])]
+        assert counted == ([] if event == "origin-absent" else [7])
+        assert landed == (["7-work"] if event == "origin-absent" else [])
+        if event == "origin-unreadable":
+            assert any("git ls-remote" in note for note in table["wip_notes"])
         return
+    tower = _load_tower(out)
     snapshot = tower.refresh_merge_snapshot(out)
     _git(out, "update-ref", "refs/remotes/origin/main", base)
 

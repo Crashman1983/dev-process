@@ -6221,7 +6221,8 @@ def test_ask_is_granted_in_three_phases_and_veto_answer_never(render, tmp_path):
 
 
 @pytest.mark.parametrize("event", ["landed", "moved", "origin-moved", "origin-untracked",
-                                   "origin-absent", "failed", "deleted", "custom"])
+                                   "origin-absent", "origin-absent-local-moved", "origin-unreadable",
+                                   "failed", "deleted", "custom"])
 def test_wip_fetches_missing_tracking_ref_and_counts_unknown_or_moved(render, tmp_path, event):
     out = _wip_repo(render, tmp_path, **TRACKS)
     _git(out, "checkout", "-qb", "7-work")
@@ -6237,8 +6238,7 @@ def test_wip_fetches_missing_tracking_ref_and_counts_unknown_or_moved(render, tm
     _git(out, "init", "--bare", str(bare))
     _git(out, "remote", "add", "origin", str(bare))
     _git(out, "push", "origin", "main")
-    if event != "origin-absent":
-        _git(out, "push", "origin", "7-work")
+    _git(out, "push", "origin", "7-work")
     if event in ("origin-moved", "origin-untracked"):
         other = tmp_path / "other"
         _git(out, "clone", "--branch", "7-work", str(bare), str(other))
@@ -6249,21 +6249,23 @@ def test_wip_fetches_missing_tracking_ref_and_counts_unknown_or_moved(render, tm
     if event == "origin-untracked":
         _git(out, "branch", "-D", "7-work")
         _git(out, "update-ref", "-d", "refs/remotes/origin/7-work")
-    if event == "moved":
+    if event in ("origin-absent", "origin-absent-local-moved", "origin-unreadable"):
+        _git(out, "push", "origin", "--delete", "7-work")
+    if event in ("moved", "origin-absent-local-moved"):
         _git(out, "checkout", "7-work")
         _git(out, "commit", "-qm", "Moved since boarding", "--allow-empty")
         _git(out, "checkout", "main")
-    if event in ("landed", "moved", "origin-moved", "origin-untracked", "origin-absent"):
-        _git(out, "update-ref", "-d", "refs/remotes/origin/main")
-    elif event == "failed":
-        _git(bare, "update-ref", "refs/heads/main", _qgit(out, "rev-parse", "7-work^"))
+    if event in ("failed", "origin-unreadable"):
+        if event == "failed":
+            _git(bare, "update-ref", "refs/heads/main", _qgit(out, "rev-parse", "7-work^"))
         _git(out, "remote", "set-url", "origin", str(tmp_path / "offline.git"))
+    elif event == "custom":
+        _git(bare, "branch", "-m", "main", "integration")
+        _git(bare, "symbolic-ref", "HEAD", "refs/heads/integration")
+    elif event == "deleted":
+        _git(bare, "update-ref", "-d", "refs/heads/main")
     else:
-        if event == "custom":
-            _git(bare, "branch", "-m", "main", "integration")
-            _git(bare, "symbolic-ref", "HEAD", "refs/heads/integration")
-        else:
-            _git(bare, "update-ref", "-d", "refs/heads/main")
+        _git(out, "update-ref", "-d", "refs/remotes/origin/main")
     args = ("start", "--issue", "8", "--phase", "plan", "--branch", "8-work", "--track", "A")
     if event == "landed":
         try:
@@ -6272,15 +6274,18 @@ def test_wip_fetches_missing_tracking_ref_and_counts_unknown_or_moved(render, tm
             assert _qgit(out, "rev-parse", "refs/remotes/origin/main") == _qgit(out, "rev-parse", "main")
         finally:
             _stop_all(out, "8-work")
+    elif event == "origin-absent":
+        result = _dispatch(out, *args, "--dry-run")
+        assert result.returncode == 0 and "#7 7-work landed" in result.stdout, result.stderr
     else:
         result = _dispatch(out, *args, "--dry-run")
         assert result.returncode == 3 and "at its limit 1" in result.stderr, result.stderr
         if event == "failed":
             assert "refresh failed" in result.stderr
+        if event == "origin-unreadable":
+            assert "refresh failed" in result.stderr and "git ls-remote" in result.stderr
         if event in ("deleted", "custom"):
             assert "no integration ref" in result.stderr
-        if event == "origin-absent":
-            assert "merge fact unknown for #7" in result.stderr and "origin/7-work" in result.stderr
 
 
 @pytest.fixture
