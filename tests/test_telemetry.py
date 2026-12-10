@@ -4527,3 +4527,308 @@ def test_owner_wait_blocking_vs_response(capture_kpis):
     assert unknown["by_issue"][0]["blocking_share"] == "unavailable: no timed q= records for this work"
     item["wait_s"]["value"] = 0
     assert kpis.owner_wait(root, [item], t(0), t(11))["by_issue"][0]["blocking_share"].startswith("unavailable:")
+
+
+def test_landing_observation_fields_and_unverified(render, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from test_train import _branch, _git, _load_train, _repo, _run_in_process, _with_origin
+
+    out = render(tmp_path / "hold-report", {"project_name": "demo", "modules": {}})
+    _repo(out)
+    origin = _with_origin(out, tmp_path)
+    rel = ".process-work/plans/archive/2026-09-20-risky.md"
+    _branch(out, "risky", {rel: "# Risky\n\ntier: 2\nissue: #7\nrisk: elevated\n"}, archive=False)
+    train = _load_train(out)
+    seen = []
+    monkeypatch.setitem(sys.modules, "observe_events",
+                        SimpleNamespace(append=lambda _root, event: seen.append(event) or True))
+    original = train._git
+
+    def git(root, *args, **kwargs):
+        if root == out and args[:2] == ("merge", "--ff-only"):
+            raise RuntimeError("local refresh failed after publication")
+        return original(root, *args, **kwargs)
+
+    monkeypatch.setattr(train, "_git", git)
+    with pytest.raises(RuntimeError, match="local refresh failed after publication"):
+        _run_in_process(train, out, push=True, keep_branches=True)
+
+    sha = _git(origin, "rev-parse", "main").stdout.strip()
+    assert _git(out, "rev-parse", "main").stdout.strip() != sha
+    lists = [row for row in seen if row["kind"] == "hold.landed"]
+    assert [{key: row[key] for key in ("work", "issue", "sha", "route", "risk", "confirmed")}
+            for row in lists] == [{"work": "2026-09-20-risky", "issue": 7, "sha": sha,
+                                   "route": "train", "risk": "elevated", "confirmed": False}]
+    assert any(row.get("outcome") == "would-hold" for row in seen)
+
+
+def test_product_report_levels_and_evidence_snapshot(capture_kpis, render, tmp_path, monkeypatch):
+    import shutil
+
+    root, _, _ = capture_kpis
+    _fake_gh(tmp_path, monkeypatch, {"since": None, "pages": {}, "issues": {}})
+    marker = tmp_path / "ran"
+    row = {"name": "accepted orders", "value": 4, "unit": "orders",
+           "when": "2026-03-03T08:00:00Z", "source": "project fixture"}
+    config = {"commands": [
+        [sys.executable, "-c", f"from pathlib import Path; Path({str(marker)!r}).touch(); print({json.dumps(row)!r})"],
+        [sys.executable, "-c", "print('not JSON')"],
+        [sys.executable, "-c", "raise SystemExit(4)"],
+    ]}
+    rel = "docs/process/product-evidence.json"
+    assert _kpis(root, "product", "--week", "2026-W10", "--json").returncode == 0
+    assert not marker.exists()
+    _capture_commit(root, rel, json.dumps(config), _dt(3))
+
+    def evidence():
+        result = _kpis(root, "product", "--week", "2026-W10", "--json")
+        assert result.returncode == 0, result.stderr
+        report = json.loads(result.stdout)
+        assert {"effectiveness", "correctness", "efficiency"} <= report.keys()
+        return report["effectiveness"]["project_evidence"]
+
+    replacement = tmp_path / "replacement.json"
+    replacement.write_text('{"commands": []}', encoding="utf-8")
+    original_blob = _capture_git(root, "rev-parse", f"HEAD:{rel}")
+    replacement_blob = _capture_git(root, "hash-object", "-w", str(replacement))
+    _capture_git(root, "replace", original_blob, replacement_blob)
+    blocks = evidence()
+    assert blocks[0] == row and marker.exists()
+    assert all(block.startswith("unavailable:") for block in blocks[1:])
+    _capture_git(root, "replace", "-d", original_blob)
+    marker.unlink()
+    shadow = tmp_path / "clean-copy"
+    shutil.copytree(root, shadow, ignore=shutil.ignore_patterns(".git"))
+    (root / rel).write_text(json.dumps({"commands": []}), encoding="utf-8")
+    with monkeypatch.context() as override:
+        override.setenv("GIT_WORK_TREE", str(shadow))
+        assert evidence() == ["unavailable: checkout not at main"]
+    assert evidence() == ["unavailable: checkout not at main"]
+    assert not marker.exists()
+    _capture_git(root, "restore", rel)
+    _capture_git(root, "checkout", "-qb", "different-tree")
+    _capture_git(root, "commit", "-qm", "other tree", "--allow-empty")
+    assert evidence() == ["unavailable: checkout not at main"]
+    assert not marker.exists()
+    off = _render(render, tmp_path / "off", telemetry=False)
+    assert not (off / "scripts/process/process_kpis.py").is_file()
+
+
+def _product_merge(root, number, day, *, branch=None):
+    branch = branch or f"work-{number}"
+    plan = f".process-work/plans/archive/{branch}.md"
+    _train_merge(root, branch, [("feat: work", {plan: f"# Work\n\nissue: #{number}\n",
+                                                f"src/{branch}.py": str(number)}, _at(day))],
+                 f"train: merge {branch}\n\nCloses #{number}", _at(day, 12))
+    return _g(root, "rev-parse", "HEAD")
+
+
+def test_product_week_population_merge_vs_deploy(capture_kpis):
+    root, kpis, _ = capture_kpis
+    journal = ".process-work/journal/product.md"
+    _capture_commit(root, journal, _review_line("12", 2, "claude"), _dt(7))
+    _product_merge(root, 12, 8)
+    _product_merge(root, 13, 9)
+    _capture_commit(root, journal, _review_line("12", 5, "claude"), _dt(10))
+    (root / journal).write_text(_review_line("12", 99, "claude"), encoding="utf-8")
+    train = root / ".git/process-train/phases.jsonl"
+    train.parent.mkdir(exist_ok=True)
+    train.write_text(json.dumps({"branches": ["work-12"], "ended": _dt(10).isoformat(),
+                                 "deployed": True}) + "\n", encoding="utf-8")
+    bug = {**_issue(112, "bug", labels=["type:bug"], created=_dt(11).isoformat()),
+           "body": "Introduced-by: #12"}
+    gh = _fetch([_issue(12, "First"), _issue(13, "Second"), bug])
+    before = kpis.product_table(root, "2026-W10", now=_dt(20), fetch=gh)
+    after = kpis.product_table(root, "2026-W11", now=_dt(20), fetch=gh)
+    assert [row["issue"] for row in before["population"]] == [12]
+    assert [row["issue"] for row in after["population"]] == [13]
+    assert before["effectiveness"]["verdicts"]["unanswered"] == 0
+    assert [row["number"] for row in before["correctness"]["shipped_defects"]["defects"]] == [112]
+    assert before["correctness"]["shipped_defects"]["defects"][0]["delivery_source"] == "deploy"
+    assert before["correctness"]["shipped_defects"]["preliminary"] == [12]
+    assert after["correctness"]["shipped_defects"]["defects"] == []
+    assert [row["issue"] for row in before["efficiency"]["works"]] == [12]
+    assert before["efficiency"]["works"][0]["code_rounds"] == 2
+    assert before["efficiency"]["owner_touch"]["exposed_issues"] == 1
+
+
+def test_product_landing_unmatched_and_dropped_are_unverified(capture_kpis):
+    from datetime import timedelta
+
+    root, kpis, events = capture_kpis
+    first = _product_merge(root, 12, 4)
+    sha = _product_merge(root, 13, 4)
+    following = _product_merge(root, 99, 9)
+    start = _dt(2, 0)
+    row = {"at": start.isoformat(), "kind": "hold.landed", "work": "work-12", "issue": 12,
+           "sha": first, "route": "train", "risk": "elevated", "confirmed": False}
+    bug = {**_issue(112, "bug", labels=["type:bug"], created=_dt(11).isoformat()),
+           "body": "Introduced-by: #12"}
+    gh = _fetch([_issue(12, "First"), _issue(13, "Second"), bug])
+
+    def report():
+        return kpis.product_table(root, "2026-W10", now=_dt(20), fetch=gh)["correctness"]["hold"]
+
+    assert report()["status"] == "unverified"
+    assert events.append(root, row) and events.append(root, row)
+    assert events.append(root, {**row, "at": (start + timedelta(days=7)).isoformat(), "work": "work-99",
+                                "issue": 99, "sha": following, "risk": "critical"})
+    assert events.append(root, {**row, "work": "work-13", "issue": 404, "sha": sha, "risk": "critical"})
+    got = report()
+    assert got["coverage"] == "observed" and got["status"] == "unverified"
+    assert got["missing_issues"] == [13] and got["unmatched"] == 1
+    assert got["elevated_landed"] == got["elevated_landed_unconfirmed"] == 1
+    assert got["critical_landed"] == got["critical_landed_unconfirmed"] == 0
+    assert [defect["number"] for defect in got["elevated_defects"]] == [112]
+    assert got["elevated_preliminary"] == [12]
+    (root / ".git/observations-2026-03.jsonl").write_text(
+        json.dumps({**row, "w": 1}) + "\n" + json.dumps({**row, "work": "work-13", "issue": 13,
+                                                             "sha": sha, "risk": "low", "w": 1}) + "\n",
+        encoding="utf-8")
+    assert report()["status"] == "observed"
+    with (root / ".git/observations-2026-03.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write('{"kind": "hold.landed",')
+    assert report()["status"] == "unverified"
+
+
+def test_product_verdict_select_cap_and_rerun(capture_kpis, tmp_path, monkeypatch):
+    root, _, _ = capture_kpis
+    _capture_commit(root, "docs/process/kpi.json", '{"product_labels":["feature"]}\n', _dt(1))
+    for number, day in [(8, 2), (9, 3), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 8)]:
+        _product_merge(root, number, day)
+    nodes = [_node(number, f"Title: {number}", labels=["feature"] if number != 8 else ["type:process", "feature"])
+             for number in range(2, 10)]
+    _fake_gh(tmp_path, monkeypatch, {"since": None, "pages": {"open:": [nodes, None]}, "issues": {}})
+    path = root / ".process-work/improvement/2026-W10.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    hidden = "# Improvement 2026-W10\n\n```\nunterminated draft\n"
+    path.write_text(hidden, encoding="utf-8")
+    assert _kpis(root, "product", "select", "--week", "2026-W10").returncode == 2
+    assert path.read_text() == hidden
+    path.write_text("# Improvement 2026-W10\n\n- For the owner: a decision\n", encoding="utf-8")
+    assert _kpis(root, "product", "select", "--week", "2026-W10").returncode == 0
+    assert path.read_text().split("## Product verdicts\n\n")[1].splitlines() == [
+        f"- #{n} Title: {n}: unanswered" for n in (2, 9, 3, 4, 5)
+    ]
+    result = _kpis(root, "product", "verdict", "#2", "teils", "--week", "2026-W10",
+                   "--workaround", "manual retry: ja")
+    assert result.returncode == 0, result.stderr
+    selected = path.read_text()
+    assert "- #2 Title: 2: teils" in selected and "manual retry" in selected
+    assert "- For the owner: a decision" in selected
+    assert _kpis(root, "product", "select", "--week", "2026-W10").returncode == 0
+    assert _kpis(root, "product", "verdict", "#6", "nein", "--week", "2026-W10").returncode == 2
+    assert path.read_text() == selected
+    report = json.loads(_kpis(root, "product", "--week", "2026-W10", "--json").stdout)
+    assert report["effectiveness"]["verdicts"] == {"ja": 0, "teils": 1, "nein": 0, "unanswered": 4}
+    assert report["effectiveness"]["workarounds"] == [{"issue": 2, "text": "manual retry: ja"}]
+
+
+def test_reality_counts_archive_move_once(capture_kpis):
+    root, kpis, _ = capture_kpis
+    prior = ".process-work/plans/widget.md"
+    text = ("# Widget\n\nissue: #12\n\n## Reality check\n\nexists: a script\nsolved: lint\n"
+            "reuse: that script\ncut: flags\nsystemic: shared runner\noutcome: reuse\n")
+    _capture_commit(root, prior, text, _dt(3))
+    after = ".process-work/plans/archive/widget-archived.md"
+    _capture_git(root, "mv", prior, after)
+    (root / after).write_text(text.replace("outcome: reuse", "outcome: consolidate"), encoding="utf-8")
+    _capture_git(root, "add", "-A")
+    _capture_git(root, "commit", "-qm", "archive", at=_dt(4))
+    _capture_commit(root, ".process-work/plans/legacy.md", "# Legacy\n", _dt(5))
+    rewrite = ".process-work/plans/full-rewrite.md"
+    _capture_commit(root, rewrite, "previous plan details\n" * 50, _dt(5, 10))
+    rewritten = ".process-work/plans/archive/full-rewrite.md"
+    _capture_git(root, "mv", rewrite, rewritten)
+    (root / rewritten).write_text(text.replace("outcome: reuse", "outcome: recut"), encoding="utf-8")
+    _capture_git(root, "add", "-A")
+    _capture_git(root, "commit", "-qm", "archive with full rewrite", at=_dt(6))
+    _capture_commit(root, ".process-work/plans/later.md", text.replace("outcome: reuse", "outcome: build"), _dt(9, 0))
+    got = kpis.product_table(root, "2026-W10", now=_dt(20), fetch=_fetch([]))["effectiveness"]["reality"]
+    assert got == {"build": 0, "no-build": 0, "reuse": 0, "recut": 1, "consolidate": 1, "unset": 1}
+
+
+def test_judge_fill_rates(capture_kpis):
+    root, kpis, _ = capture_kpis
+    plan = ".process-work/plans/archive/widget.md"
+    rows = ["- AC-1: The system shall update the widget.", "- AC-1: `tests/test_widget.py::test_update`",
+            "- AC-2: The system shall accept a blank widget.", "- AC-2: `tests/test_widget.py::test_blank`"]
+    import attest_evidence as evidence
+
+    sealed = "\n".join(["# Plan\n\nissue: #12\n\n## Acceptance criteria\n",
+                        evidence.CRITERIA_MARKER.format(seal=evidence.criteria_seal(rows)),
+                        *rows, evidence.CRITERIA_END, ""])
+    _capture_commit(root, plan, "<!-- form:plan v1 required -->\n" + sealed, _dt(2))
+    _capture_commit(root, ".process-work/plans/legacy.md", sealed, _dt(2, 1))
+    _capture_commit(root, ".process-work/widget/ac-provenance.json", json.dumps({
+        "work": "widget", "plan": plan, "rows": {
+            "AC-1": {"source": "EX-1", "verified": "red-green", "kind": "unit"},
+            "AC-2": {"source": "EX-2", "verified": "present", "kind": "unknown"},
+            "AC-9": {"source": "EX-9", "verified": "passed", "kind": "unit"},
+        }}), _dt(2, 10))
+    header = "review: codex\nwork: widget\nround: 1\nmodel: codex\n"
+    table = "\n## Finding effects\n\n| finding | repeat-of | property | effect |\n| --- | --- | --- | --- |\n"
+    planning = (header + "phase: plan\n\n## Findings\n" + _BLOCKER + table
+                + "| widget-plan-r1-codex-1 | | retry | clear |\n\n## Acceptance\n")
+    implementation = (header + "\n## Findings\n" + _BLOCKER + _BLOCKER + _BLOCKER + table
+                      + "| widget-code-r1-codex-1 | widget-plan-r1-codex-1 | retry | clear |\n"
+                      + "| widget-code-r1-codex-2 | widget-code-r2-codex-1 | rename | clear |\n"
+                      + "| widget-code-r1-codex-3 | | | clear |\n\n## Acceptance\n")
+    _capture_commit(root, ".process-work/reviews/planning.md", planning, _dt(3))
+    _capture_commit(root, ".process-work/reviews/implementation.md", implementation, _dt(4))
+    _capture_commit(root, ".process-work/reviews/future.md", planning, _dt(9, 0))
+    report = kpis.judge_table(root, _dt(2, 0), _dt(9, 0))
+    assert report["finding_effects"] == {"total": 4, "filled": 3, "rate": 0.75, "unresolved": 1}
+    assert report["ac_provenance"] == {"total": 2, "filled": 1, "rate": 0.5}
+
+
+def test_product_landing_cannot_cover_an_earlier_publication(capture_kpis):
+    root, kpis, events = capture_kpis
+    _product_merge(root, 12, 4)
+    later = _capture_commit(root, "docs/process/confirmations/work-12.json", "{}", _dt(5))
+    assert events.append(root, {"at": _dt(5).isoformat(), "kind": "hold.landed", "work": "work-12",
+                                "issue": 12, "sha": later, "route": "train", "risk": "critical", "confirmed": True})
+    report = kpis.product_table(root, "2026-W10", now=_dt(20), fetch=_fetch([_issue(12, "First")]))
+    block = report["correctness"]["hold"]
+    assert block["status"] == "unverified" and block["missing_issues"] == [12]
+    assert block["unmatched"] == 1 and block["critical_landed"] == 0
+
+
+def test_product_landing_after_monday_counts_on_its_merge_week(capture_kpis):
+    root, kpis, events = capture_kpis
+    sha = _product_merge(root, 12, 8)
+    assert events.append(root, {"at": _dt(9, 0).isoformat(), "kind": "hold.landed", "work": "work-12",
+                                "issue": 12, "sha": sha, "route": "train", "risk": "critical", "confirmed": True})
+    fetch = _fetch([_issue(12, "Sunday merge")])
+    previous = kpis.product_table(root, "2026-W10", now=_dt(10), fetch=fetch)["correctness"]["hold"]
+    current = kpis.product_table(root, "2026-W11", now=_dt(10), fetch=fetch)["correctness"]["hold"]
+    assert previous["status"] == "observed" and previous["critical_landed"] == 1
+    assert current["unmatched"] == current["critical_landed"] == 0
+
+
+def test_product_claim_on_introduced_commit_and_ambiguous_finish(capture_kpis):
+    root, kpis, _ = capture_kpis
+    _train_merge(root, "side", [("feat: side\n\nCloses #12", {"src/side.py": "pass\n"}, _at(3))],
+                 "Merge branch side", _at(4))
+    _put(root, "feat: directly landed\n\nCloses #13", {"src/direct.py": "pass\n"}, _at(5))
+    report = kpis.product_table(root, "2026-W10", now=_dt(10), fetch=_fetch([_issue(12, "Side"), _issue(13, "FF")]))
+    assert [(row["issue"], row["merged_at"]) for row in report["population"]] == [(12, _dt(4).isoformat())]
+    assert report["population_status"].startswith("incomplete:")
+    assert report["correctness"]["hold"]["outside_routes"] == 1
+    assert report["correctness"]["hold"]["missing_issues"] == []
+
+
+def test_product_landing_matches_a_proven_train_batch(capture_kpis):
+    root, kpis, events = capture_kpis
+    prior = _g(root, "rev-parse", "HEAD")
+    _product_merge(root, 12, 4)
+    published = _product_merge(root, 13, 4)
+    ref = "refs/remotes/origin/main"
+    _capture_git(root, "update-ref", "--create-reflog", ref, prior)
+    _capture_git(root, "update-ref", "--create-reflog", "-m", "update by push", ref, published, prior)
+    for issue in (12, 13):
+        assert events.append(root, {"at": _dt(4, 13).isoformat(), "kind": "hold.landed", "work": f"work-{issue}",
+                                    "issue": issue, "sha": published, "route": "train", "risk": "low", "confirmed": False})
+    report = kpis.product_table(root, "2026-W10", now=_dt(10), fetch=_fetch([_issue(n, str(n)) for n in (12, 13)]))
+    assert report["correctness"]["hold"]["status"] == "observed"
+    assert report["correctness"]["hold"]["observed_landings"] == 2

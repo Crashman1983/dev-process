@@ -1862,3 +1862,83 @@ def test_owner_veto_blocks_finish_in_any_spelling(render, tmp_path, line, says):
     _git(out, "commit", "-qam", "a q line")
     r = _run(out)
     assert r.returncode == 1 and says in r.stdout, r.stdout + r.stderr
+
+
+def test_finish_refuses_unconfirmed_critical_on_head(render, tmp_path):
+    out = _repo_on_feature(render, tmp_path)
+    _active_plan(out, "widget.md", """# Widget
+
+tier: 1
+issue: #7
+risk: critical
+
+## Owner examples
+
+- EX-1: cancel paid order → preserve the receipt
+- EX-2: cancel unpaid order → release the reservation
+""")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "feat: critical plan")
+    result = _run(out)
+    assert result.returncode == 1
+    assert "critical hold: widget" in result.stdout and "unconfirmed" in result.stdout
+
+
+@pytest.mark.parametrize("plan", [True, False])
+def test_finish_landing_observed_before_cleanup(render, tmp_path, monkeypatch, plan):
+    from types import SimpleNamespace
+
+    out = _repo_on_feature(render, tmp_path)
+    if plan:
+        _active_plan(out, "widget.md", "# Widget\n\ntier: 1\nissue: #7\nrisk: elevated\n")
+    else:
+        _git(out, "branch", "-m", "7-widget")
+        (out / "README.md").write_text("# Change without a plan\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "feat: elevated plan")
+    finish = _finish_module(out)
+    seen = []
+    monkeypatch.setitem(sys.modules, "observe_events",
+                        SimpleNamespace(append=lambda _root, event: seen.append(event) or True))
+
+    def fail_cleanup(*_):
+        raise RuntimeError("cleanup failed after landing")
+
+    monkeypatch.setattr(finish, "_done", fail_cleanup)
+    with pytest.raises(RuntimeError, match="cleanup failed after landing"):
+        finish.apply(out, tests="true", tests_passed=False)
+
+    sha = _git(out, "rev-parse", "main").stdout.strip()
+    row, = [event for event in seen if event["kind"] == "hold.landed"]
+    assert row["work"] == ("widget" if plan else "7-widget")
+    assert row["issue"] == 7 and row["sha"] == sha
+    assert row["route"] == "finish" and row["risk"] == ("elevated" if plan else "unset")
+    assert row["confirmed"] is False
+
+
+def test_hold_does_not_block_an_already_integrated_legacy_master_branch(render, tmp_path):
+    out = _repo_on_feature(render, tmp_path)
+    _git(out, "branch", "-m", "main", "master")
+
+    result = _run(out)
+    assert "critical hold:" not in result.stdout, result.stdout
+
+
+def test_finish_refuses_if_live_head_acquires_a_hold_during_the_suite(render, tmp_path):
+    out = _repo_on_feature(render, tmp_path / "repo")
+    _active_plan(out, "widget.md", "# Widget\n\ntier: 1\nissue: #7\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "feat: widget")
+    base = _git(out, "rev-parse", "main").stdout
+    change = tmp_path / "change.py"
+    change.write_text(
+        "from pathlib import Path\n"
+        "import subprocess\n"
+        'plan = Path(".process-work/plans/archive/widget.md")\n'
+        'plan.write_text(plan.read_text() + "risk: critical\\n")\n'
+        'subprocess.run(["git", "commit", "-qam", "raise risk"], check=True)\n'
+    )
+
+    result = _finish(out, "--apply", "--tests", f"{sys.executable} {change}")
+    assert result.returncode == 1 and "critical hold:" in result.stdout + result.stderr
+    assert _git(out, "rev-parse", "main").stdout == base

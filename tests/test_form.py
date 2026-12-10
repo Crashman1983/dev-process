@@ -60,6 +60,46 @@ def add_ac(root, test="web/a.spec.ts::Titel (dark)"):
     return ok(root, "ac", "add", "--plan", PLAN, "--text", TITLE, "--test", test)
 
 
+def test_ex_unmapped_finding(repo):
+    mod = load_script(repo / "scripts/process/form.py")
+    text = (BASE_TEXT + "risk: critical\n\n## Owner examples\n\n"
+            "- EX-1: Open the widget → The summary appears.\n"
+            "- EX-2: Close the widget → The summary disappears.\n\n"
+            "## Acceptance criteria\n\n" + sealed(TRACES +
+                "- AC-2: When closed, the widget shall hide the summary.\n"
+                "- AC-2: `web/a.spec.ts::Close the widget`\n"))
+    work = "2026-10-14-widget"
+    sidecar = f".process-work/{work}/ac-provenance.json"
+    provenance = {"work": work, "plan": PLAN, "rows": {"AC-1": {"source": "EX-1"}}}
+    findings = mod.example_findings(PLAN, text.encode(), read={sidecar: json.dumps(provenance)}.get)
+    assert len(findings) == 1
+    assert "form.ex-unmapped" in findings[0] and "EX-2" in findings[0]
+    provenance["rows"]["AC-2"] = {"source": "EX-2"}
+    assert mod.example_findings(PLAN, text.encode(), read={sidecar: json.dumps(provenance)}.get) == []
+
+
+@pytest.mark.parametrize("incomplete", ["missing-section", "missing-field", "invalid-outcome",
+                                         "duplicate-outcome", "placeholder"])
+def test_reality_unset_only_produces_an_observation(repo, incomplete):
+    mod = load_script(repo / "scripts/process/form.py")
+    reality = ("\n## Reality check\n\n- exists: A summary\n- solved: The contents are present\n"
+               "- reuse: Existing summary\n- cut: Duplicate tab\n- systemic: Two paths disagree\n"
+               "- outcome: reuse\n")
+    incomplete_reality = {
+        "missing-section": "",
+        "missing-field": reality.replace("- cut: Duplicate tab\n", ""),
+        "invalid-outcome": reality.replace("outcome: reuse", "outcome: later"),
+        "duplicate-outcome": reality + "- outcome: build\n",
+        "placeholder": reality.replace("Two paths disagree", "TODO"),
+    }[incomplete]
+    assert mod.reality_outcome(BASE_TEXT + reality) == "reuse"
+    assert mod.reality_findings(PLAN, (BASE_TEXT + reality).encode()) == []
+    data = (BASE_TEXT + incomplete_reality).encode()
+    findings = mod.reality_findings(PLAN, data)
+    assert len(findings) == 1 and "form.reality-unset" in findings[0]
+    assert mod.form_findings(PLAN, data) == []
+
+
 def test_ac_writers_round_trip_and_preserve_crlf(repo):
     """AC-3/4."""
     path = repo / PLAN

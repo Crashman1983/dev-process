@@ -104,6 +104,7 @@ PLANS_ACTIVE = ".process-work/plans"
 PLANS_ARCHIVE = ".process-work/plans/archive"
 SPECS_DIR = "specs"
 SPEC_PLAN = "plan.md"
+CONFIRMATIONS_DIR = "docs/process/confirmations"
 
 # --- where the process records live: ONE owner ------------------------------
 # REVIEW, ROOT-CAUSE and REFUTE lines are written into journal shards, into
@@ -2756,13 +2757,15 @@ def _split_lf_lines(data: bytes) -> list[bytes]:
     return out
 
 
-def canonical_diff_digest(root: Path, base: str, tip: str) -> str | None:
+def canonical_diff_digest(root: Path, base: str, tip: str, *, ignore_confirmations: bool = False) -> str | None:
     """Strict 32-hex SHA-256 digest of the non-bookkeeping diff `base..tip` that survives
     clean rebases without losing precision: pins canonical git diff settings across hosts,
     splits strictly on LF (no CR smuggling), preserves exact whitespace/indentation, file
     modes, symlinks, new/delete headers, hunk function context and binary hunks, normalizing
     ONLY header blob-hash pairs (`index <old>..<new>`) while keeping the mode suffix and
-    hunk line numbers (`@@ -a,b +c,d @@`). Returns None if git cannot read the range."""
+    hunk line numbers (`@@ -a,b +c,d @@`). An optional second comparison can leave out
+    valid confirmation records added or edited after the review. Returns None if git
+    cannot read the range."""
     base_id = _commit_id(root, base)
     tip_id = _commit_id(root, tip)
     if not base_id or not tip_id:
@@ -2772,7 +2775,10 @@ def canonical_diff_digest(root: Path, base: str, tip: str) -> str | None:
     changed = _names(raw_names)
     if changed is None:
         return None
-    paths = sorted(p for p in changed if not _is_post_review_bookkeeping(p))
+    changed = {p for p in changed if not _is_post_review_bookkeeping(p)}
+    if ignore_confirmations:
+        changed -= _confirmation_paths(root, changed, tree=tip_id)
+    paths = sorted(changed)
     if not paths:
         return hashlib.sha256(b"").hexdigest()[:32]
     diff = _git_pure(
@@ -3039,6 +3045,40 @@ def _entries(root: Path, tree: str, paths) -> dict[str, str] | None:
     return out
 
 
+def _confirmation_paths(root: Path, paths: set[str], entries: dict[str, str] | None = None,
+                        *, tree: str = "") -> set[str]:
+    """The regular files whose committed contents are owner confirmation records."""
+    prefix = CONFIRMATIONS_DIR + "/"
+    possible = {path: path[len(prefix):-len(".json")] for path in paths
+                if path.startswith(prefix) and path.endswith(".json")}
+    if not possible:
+        return set()
+    import critical_hold  # noqa: PLC0415 — uses the plan readers in this module
+
+    candidates = {}
+    for path, work in possible.items():
+        try:
+            if critical_hold.record_path(work) == path:
+                candidates[path] = work
+        except ValueError:
+            continue
+    if not candidates:
+        return set()
+    if entries is None:
+        entries = _entries(root, tree, candidates)
+        if entries is None:
+            return set()
+    valid = set()
+    for path, work in candidates.items():
+        mode, _, oid = entries.get(path, "").partition(" ")
+        if mode != "100644" or not GIT_SHA.fullmatch(oid):
+            continue
+        raw = _git_pure(root, (oid,), "cat-file", "blob", oid)
+        if raw is not None and critical_hold.valid_record(raw, work) is not None:
+            valid.add(path)
+    return valid
+
+
 def _reviewed_merge(root: Path, base: str, heads: list[str]) -> tuple[str, frozenset[str]] | None:
     """(tree, conflicted paths) git makes of `base` merged with each of
     `heads` in turn — the state these reviews saw their change land in. A
@@ -3220,6 +3260,7 @@ def _unreviewed_at(root: Path, head: str, head_base: str, judged: str, integ: st
     for p in sorted(p for p in left if record_kind(p) == "spec-plan"):
         if _records_since_review(root, p, judged, states):
             left.discard(p)
+    left -= _confirmation_paths(root, left, at_tip)
     if resolved is not None and left and integ and len(met) == 1 and whole_state is not None:
         moved = _conflict_resolved(root, judged, integ, whole_state, left, at_tip)
         left -= moved
@@ -3355,6 +3396,11 @@ def _records_since_review(root: Path, rel: str, judged: str,
     return False
 
 
+def _matches_review_patch(root: Path, base: str, tip: str, patch: str) -> bool:
+    return (canonical_diff_digest(root, base, tip) == patch
+            or canonical_diff_digest(root, base, tip, ignore_confirmations=True) == patch)
+
+
 def _history(root: Path, head: str, tip: str = "HEAD",
              reviewed: tuple[tuple[str, str], ...] = (), base: str = "",
              patch: str = "") -> History:
@@ -3415,7 +3461,7 @@ def _history(root: Path, head: str, tip: str = "HEAD",
                         for c in chain:
                             mb = _git_bytes(root, "merge-base", "--all", c[2], integ)
                             met_c = mb.decode(errors="replace").split() if mb is not None else []
-                            if len(met_c) == 1 and canonical_diff_digest(root, met_c[0], c[2]) == patch:
+                            if len(met_c) == 1 and _matches_review_patch(root, met_c[0], c[2], patch):
                                 carriers.append(c)
                         if carriers:
                             fellow_p, carrier_own_p = [], set()
@@ -3436,7 +3482,7 @@ def _history(root: Path, head: str, tip: str = "HEAD",
                 else:
                     mb = _git_bytes(root, "merge-base", "--all", tip_id, integ)
                     met = mb.decode(errors="replace").split() if mb is not None else []
-                    if len(met) == 1 and canonical_diff_digest(root, met[0], tip_id) == patch:
+                    if len(met) == 1 and _matches_review_patch(root, met[0], tip_id, patch):
                         return History()
         return History(shallow_missing=True) if is_shallow(root) else History(in_history=False)
     tip_id = _commit_id(root, tip)

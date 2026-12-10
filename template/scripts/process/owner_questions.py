@@ -4,6 +4,7 @@
     uv run scripts/process/owner_questions.py ask --plan <rel> (--stdin | --file F)
     uv run scripts/process/owner_questions.py veto <id> (--text T | --stdin) [--via WORD]
     uv run scripts/process/owner_questions.py answer <id> (--text T | --stdin) [--option L] [--via WORD]
+    uv run scripts/process/owner_questions.py confirm <work> --examples [--risk CLASS] [--digest HEX] [--via WORD]
 
 A worker that needs an owner decision writes the question in the owner's form
 (docs/process/tower.md, "A worker's decision partner") and runs `ask`. A reversible
@@ -16,10 +17,13 @@ around the owner's own words. A veto of unmerged work sends it back to the phase
 decided (the controller's `owner-veto.return` row); a veto after the merge opens a
 local follow-up branch `owner-veto/<id>`. Nothing reverts on its own.
 
+`confirm` previews the risk and examples from the current branch's committed plan.
+Supply the previewed digest to record the confirmation in a separate commit.
+
 Exit codes: 0 done (or already recorded the same way), 2 refused (nothing written; also
 `ask` again for a question the owner vetoed), 3 waits for the owner (`ask`, also when asked
-again while the question still waits) or lives on another host's branch, 4 the plan has
-uncommitted edits, 5 the commit failed (the plan restored), 6 the id already carries
+again while the question still waits) or lives on another host's branch, 4 dirty or moved
+branch tip, 5 the commit failed (previous record restored), 6 the id already carries
 another record, 7 the follow-up branch could not be made. Sibling imports; stdlib only."""
 from __future__ import annotations
 
@@ -27,6 +31,10 @@ import argparse
 import datetime as _dt
 import hashlib
 import json
+import os
+import shutil
+import stat
+import tempfile
 import time
 import unicodedata
 import re
@@ -38,8 +46,9 @@ from typing import NamedTuple
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling imports
 import check_review as _review  # noqa: E402
+import critical_hold as _hold  # noqa: E402
 from markdown_read import fenced_lines  # noqa: E402
-from process_git import git_environment, worktree_list  # noqa: E402
+from process_git import FileLock, git_environment, worktree_list  # noqa: E402
 
 HOURS_DEFAULT = 24
 HOURS_RANGE = (1, 336)
@@ -50,11 +59,13 @@ ID = re.compile(r"[0-9a-f]{10}")
 STAMP = "%Y-%m-%dT%H%MZ"
 EXIT_REFUSED, EXIT_WAITS, EXIT_DIRTY, EXIT_COMMIT, EXIT_OTHER, EXIT_FOLLOWUP = 2, 3, 4, 5, 6, 7
 
-def _git(root: Path, *args: str, stdin: bytes | None = None) -> subprocess.CompletedProcess:
+def _git(root: Path, *args: str, stdin: bytes | None = None,
+         index: Path | None = None) -> subprocess.CompletedProcess:
     """git as bytes; a missing binary or a hang reads as a failed call (fail closed)."""
     try:
         return subprocess.run(["git", "-C", str(root), *args], capture_output=True, input=stdin, timeout=60,
-                              env=git_environment())
+                              env=git_environment({**os.environ, "GIT_INDEX_FILE": str(index),
+                                                   "GIT_EDITOR": ":"} if index else None))
     except (OSError, subprocess.TimeoutExpired) as exc:
         return subprocess.CompletedProcess(args, 1, b"", str(exc).encode())
 
@@ -879,15 +890,26 @@ def _elsewhere(root: Path, qid: str) -> list[str]:
     return out
 
 
+def _path_clean(wt: Path, rel: str) -> bool:
+    status = _git(wt, "--no-optional-locks", "--literal-pathspecs", "status", "--porcelain", "-z", "--", rel)
+    return status.returncode == 0 and not status.stdout.strip(b"\0")
+
+
 def _wait_clean(wt: Path, rel: str) -> bool:
     deadline = time.monotonic() + DIRTY_WAIT
     while True:
-        status = _git(wt, "--no-optional-locks", "status", "--porcelain", "-z", "--", rel)
-        if status.returncode == 0 and not status.stdout.strip(b"\0"):
+        if _path_clean(wt, rel):
             return True
         if time.monotonic() >= deadline:
             return False
         time.sleep(1)
+
+
+def _owner_record_lock(root: Path) -> FileLock:
+    common = _out(root, "rev-parse", "--git-common-dir")
+    if common is None:
+        raise OSError("cannot locate the shared Git directory")
+    return FileLock((root / common).resolve() / "process-owner-record.lock")
 
 
 def veto_brief(qid: str, question: str, words: str, phase: str, option: str, plan: str, date: str) -> str:
@@ -943,6 +965,16 @@ def _record_owner(root: Path, qid: str, data: bytes, *, action: str, option: str
     if words is None:
         _say(f"{raw} — nothing written")
         return EXIT_REFUSED
+    try:
+        with _owner_record_lock(root):
+            return _record_owner_locked(root, qid, words, raw, action, option, via, now)
+    except OSError as exc:
+        _say(f"the {action} of q={qid} failed: {exc}")
+        return EXIT_COMMIT
+
+
+def _record_owner_locked(root: Path, qid: str, words: str, raw: str, action: str, option: str | None,
+                         via: str | None, now: _dt.datetime) -> int:
     found = merged(root, qid)
     if isinstance(found, str):
         _say(f"q={qid} on the integration ref is {found} — nothing written")
@@ -1077,6 +1109,225 @@ def answer(root: Path, qid: str, data: bytes, *, option: str | None = None, via:
            now: _dt.datetime | None = None) -> int:
     """The owner confirms a proceeded question or answers a waiting one with `option`."""
     return _record_owner(root, qid, data, action="answer", option=option, via=via, now=now)
+
+
+def _replace_bytes(path: Path, data: bytes, *, mode: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as tmp:
+            tmp.write(data)
+        if mode is not None:
+            temporary.chmod(mode)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _git_failure(result: subprocess.CompletedProcess) -> str:
+    detail = (result.stderr or result.stdout).decode(errors="replace").strip()
+    return detail[-300:] or f"git exited {result.returncode}"
+
+
+def _confirmation_git(root: Path, *args: str, index: Path) -> bytes:
+    result = _git(root, "--literal-pathspecs", *args, index=index)
+    if result.returncode:
+        raise OSError(f"git {args[0]} failed: {_git_failure(result)}")
+    return result.stdout
+
+
+def _confirmation_candidate(root: Path, directory: Path, rel: str, record: dict,
+                            tip: str, subject: str) -> tuple[str, str]:
+    """Build a single-path commit with commit hooks and an explicit parent."""
+    index = directory / "candidate-index"
+    _confirmation_git(root, "read-tree", tip, index=index)
+    _confirmation_git(root, "add", "--", rel, index=index)
+    _confirmation_git(root, "update-index", "--chmod=-x", "--", rel, index=index)
+    _confirmation_git(root, "hook", "run", "--ignore-missing", "pre-commit", index=index)
+    message = directory / "COMMIT_EDITMSG"
+    message.write_text(subject + "\n", encoding="utf-8")
+    _confirmation_git(root, "hook", "run", "--ignore-missing", "prepare-commit-msg", "--",
+                      str(message), "message", index=index)
+    _confirmation_git(root, "hook", "run", "--ignore-missing", "commit-msg", "--", str(message), index=index)
+    tree = _confirmation_git(root, "write-tree", index=index).decode("ascii").strip()
+    changed = _confirmation_git(root, "diff-tree", "--name-only", "--no-renames", "--ignore-submodules=none",
+                                "-r", "-z", tip, tree, index=index)
+    if changed != os.fsencode(rel) + b"\0":
+        raise OSError("the candidate commit does not change just the confirmation record")
+    meta = _confirmation_git(root, "ls-tree", "-z", tree, "--", rel, index=index).partition(b"\t")[0].split()
+    if len(meta) != 3 or meta[:2] != [b"100644", b"blob"]:
+        raise OSError("the candidate confirmation is not a regular file")
+    oid = meta[2].decode("ascii")
+    content = _confirmation_git(root, "cat-file", "blob", oid, index=index)
+    if _hold.valid_record(content, record["work"]) != record:
+        raise OSError("the candidate confirmation contents changed while preparing the commit")
+    _confirmation_git(root, "diff-files", "--quiet", "--", rel, index=index)
+    signing = _git(root, "config", "--bool", "--get", "commit.gpgSign")
+    if signing.returncode not in (0, 1):
+        raise OSError(f"cannot read commit signing configuration: {_git_failure(signing)}")
+    sign = ("-S",) if signing.stdout.strip() == b"true" else ()
+    commit = _confirmation_git(root, "commit-tree", tree, "-p", tip, *sign, "-F", str(message), index=index)
+    return commit.decode("ascii").strip(), oid
+
+
+def _confirmation_commit(root: Path, rel: str, record: dict, plan_rel: str, branch: str, tip: str) -> int:
+    """Prepare the next index under its Git lock and publish by old-SHA compare-and-swap."""
+    path = root / rel
+    git_paths = _out(root, "rev-parse", "--git-path", "index", "--git-path", "MERGE_HEAD",
+                     "--git-path", "CHERRY_PICK_HEAD", "--git-path", "REVERT_HEAD",
+                     "--git-path", "rebase-merge", "--git-path", "rebase-apply", "--git-path", "sequencer")
+    if not git_paths:
+        raise OSError("cannot locate the worktree index")
+    index_name, *operations = git_paths.splitlines()
+    index = root / index_name
+    index_lock = index.with_name(index.name + ".lock")
+    try:
+        lock_fd = os.open(index_lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        _say("the Git index is busy. Retry once the worker has committed")
+        return EXIT_DIRTY
+    os.close(lock_fd)
+
+    def tip_matches() -> bool:
+        return _current_branch(root) == branch and _out(root, "rev-parse", "HEAD") == tip
+
+    keep_lock = False
+    installed = False
+    try:
+        if not tip_matches():
+            _say("the branch tip moved. Preview and try again")
+            return EXIT_DIRTY
+        if any((root / p).exists() for p in operations):
+            _say("a Git operation is in progress. Retry when it is finished")
+            return EXIT_DIRTY
+        if not _path_clean(root, plan_rel) or not _path_clean(root, rel):
+            _say("the plan or confirmation changed. Retry once it is clean")
+            return EXIT_DIRTY
+        if path.resolve() != path:
+            raise ValueError(f"{rel} traverses a symbolic link")
+        old_entry = _out(root, "--literal-pathspecs", "ls-tree", tip, "--", rel)
+        if old_entry is None:
+            raise OSError(f"cannot read the previous confirmation entry at {tip[:12]}")
+        previous = path.read_bytes() if path.exists() else None
+        previous_mode = stat.S_IMODE(path.stat().st_mode) if previous is not None else None
+        if (previous is not None) != bool(old_entry):
+            _say(f"{rel} changed in the worktree. Retry once it is clean")
+            return EXIT_DIRTY
+        old = _hold.valid_record(previous, record["work"]) if previous is not None else None
+        if (old is not None and old_entry.startswith("100644 blob ")
+                and {k: v for k, v in old.items() if k != "confirmed_at"}
+                == {k: v for k, v in record.items() if k != "confirmed_at"}):
+            print(f"{record['work']}: this confirmation is already recorded")
+            return 0
+        subject = f"decision: confirm owner examples for {record['work']}"
+        with tempfile.TemporaryDirectory(dir=index.parent, prefix="owner-confirm-") as temporary:
+            directory = Path(temporary)
+            isolated = directory / "next-index"
+            shutil.copyfile(index, isolated)
+            _replace_bytes(path, (json.dumps(record, indent=2) + "\n").encode("utf-8"))
+            published = False
+            try:
+                candidate, oid = _confirmation_candidate(root, directory, rel, record, tip, subject)
+                _confirmation_git(root, "update-index", "--add", "--cacheinfo", "100644", oid, rel, index=isolated)
+                os.replace(isolated, index_lock)
+                if not tip_matches():
+                    _say("the branch tip moved. Preview and try again")
+                    return EXIT_DIRTY
+                ref = f"refs/heads/{branch}"
+                result = _git(root, "update-ref", "-m", subject, ref, candidate, tip)
+                if result.returncode and _out(root, "rev-parse", "--verify", ref) != candidate:
+                    raise OSError(f"cannot publish confirmation: {_git_failure(result)}")
+                published = True
+                try:
+                    os.replace(index_lock, index)
+                except OSError as exc:
+                    keep_lock = True
+                    _say(f"confirmation {candidate} was committed, but Git could not install its index ({exc}). "
+                         f"The original index is unchanged and the prepared index is at {index_lock}")
+                    return EXIT_COMMIT
+                installed = True
+            except OSError:
+                if not tip_matches():
+                    _say("the branch tip moved. Preview and try again")
+                    return EXIT_DIRTY
+                raise
+            finally:
+                if not published:
+                    if previous is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        _replace_bytes(path, previous, mode=previous_mode)
+    finally:
+        if not (installed or keep_lock):
+            index_lock.unlink()
+    _git(root, "hook", "run", "--ignore-missing", "post-commit")
+    print(f"{record['work']}: confirmation committed in {rel}")
+    return 0
+
+
+def _confirm_at_tip(root: Path, work: str, risk: str | None, digest: str | None,
+                    via: str | None) -> int:
+    branch = _current_branch(root)
+    tip = _out(root, "rev-parse", "--verify", "HEAD^{commit}")
+    if tip is None or (digest is not None and branch is None):
+        raise ValueError("a branch with a committed plan is required")
+    plan = _hold.find_plan(root, tip, work)
+    rel = _hold.record_path(plan.work)
+    if digest is not None:
+        if not _wait_clean(root, plan.rel) or not _wait_clean(root, rel):
+            _say(f"the confirmation of {plan.work} was NOT recorded. Retry once the plan and record are clean")
+            return EXIT_DIRTY
+        latest = _out(root, "rev-parse", "--verify", "HEAD^{commit}")
+        if latest is None or _current_branch(root) != branch:
+            _say("the branch tip moved. Preview and try again")
+            return EXIT_DIRTY
+        if latest != tip:
+            try:
+                current = _hold.find_plan(root, latest, work)
+            except ValueError as exc:
+                _say(f"the branch tip moved: {exc}. Preview and try again")
+                return EXIT_DIRTY
+            if (current.rel, current.work) != (plan.rel, plan.work):
+                _say("the plan moved. Preview and try again")
+                return EXIT_DIRTY
+            plan, tip = current, latest
+    if not plan.valid_examples:
+        raise ValueError(f"{plan.rel} needs two or three distinct, well-formed owner examples")
+    if not plan.valid_risk or plan.risk == "unset":
+        raise ValueError(f"{plan.rel} needs one valid risk declaration")
+    if risk is not None and risk != plan.risk:
+        raise ValueError(f"the plan declares {plan.risk} risk. Change the plan risk before confirming {risk}")
+    if digest is None:
+        print(f"work: {plan.work}\nrisk: {plan.risk}")
+        print(*plan.examples, f"digest: {plan.digest}", sep="\n")
+        return 0
+    if digest != plan.digest:
+        raise ValueError(f"the digest has changed for {plan.work}. Preview and try again")
+    record = {"work": plan.work, "issue": plan.issue, "risk": plan.risk, "digest": plan.digest,
+              "confirmed_at": _utc(None).isoformat(timespec="seconds"), "via": via or "cli"}
+    if risk is not None:
+        record["risk_override"] = True
+    return _confirmation_commit(root, rel, record, plan.rel, branch, tip)
+
+
+def confirm(root: Path, work: str, *, risk: str | None = None, digest: str | None = None,
+            via: str | None = None) -> int:
+    """Preview the committed examples or record the supplied digest as the owner."""
+    try:
+        root = root.resolve()
+        if via is not None and not _VIA.fullmatch(via):
+            raise ValueError(f"--via {via!r} must be one lowercase word")
+        if digest is None:
+            return _confirm_at_tip(root, work, risk, digest, via)
+        with _owner_record_lock(root):
+            return _confirm_at_tip(root, work, risk, digest, via)
+    except ValueError as exc:
+        _say(f"confirmation refused: {exc}")
+        return EXIT_REFUSED
+    except OSError as exc:
+        _say(f"confirmation failed: {exc}")
+        return EXIT_COMMIT
 
 
 # --- T5: the controller's facts and effects (dispatch's rows call these with itself) -------------
@@ -1851,9 +2102,17 @@ def main(argv: list[str]) -> int:
         if name == "answer":
             v.add_argument("--option")
         v.add_argument("--via", help="how the words reached the tool: session, bridge, steward, …")
+    c = sub.add_parser("confirm", help="preview or confirm a plan's owner examples")
+    c.add_argument("work")
+    c.add_argument("--examples", action="store_true", required=True)
+    c.add_argument("--risk", choices=_hold.RISKS[1:])
+    c.add_argument("--digest", help="digest printed by the preview")
+    c.add_argument("--via", help="how the confirmation reached the tool: session, bridge, steward, …")
     args = p.parse_args(argv)
     root = Path(args.root).resolve()
     root = Path(_out(root, "rev-parse", "--show-toplevel") or root)  # from a subdirectory too
+    if args.command == "confirm":
+        return confirm(root, args.work, risk=args.risk, digest=args.digest, via=args.via)
     data = _input(args)
     if data is None:
         return EXIT_REFUSED

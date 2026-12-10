@@ -25,6 +25,7 @@ conversations.
 | `sessions` | every worker `dispatch.py` started: phase, model, where (tmux window or pid), alive, last printed line and when | the look at the workers; `dispatch.py log <branch>` for more |
 | `questions` | open `DECISION NEEDED` lines in active plans | what a worker cannot decide — the steward decides a technical one or asks the owner ("A worker's decision partner", below), answered as a `DECISION` line (a question kept in place and marked `(answered …)` before its colon counts as answered too) |
 | `vetoable` | questions a worker proceeded on its recommendation (`owner_questions.py ask`): question, options, the chosen one, the veto window, merged or not, state, the owner's commands | what the owner can still veto ("A worker's decision partner", below) |
+| `owner_examples` | committed branch tips with critical holds, pending elevated examples or read failures | give the owner the example lines and the confirmation preview ("Confirming owner examples") |
 | `findings` | deterministic, each with a *because* | the list to act on |
 | `umbrellas` | committed umbrella groups with part states, local caps, observed plan and code verdicts, and local runtime | coordinate each open part and archive closed packages |
 | `--wait`, `--section` (flags) | `--wait [--timeout S] [--states a,b]` blocks on this host's reports file and prints each new matching line as JSON (exit 0; 3 on timeout; 2 outside a clone); with `stale` among the states it also ends on a live session silent too long, with `prompt` on a tmux session at a permission prompt (below); `--json --section NAME` (repeatable) prints only those keys | the steward's harness-neutral watch (`/tower`); a small read instead of the whole table |
@@ -742,6 +743,31 @@ landing facts. Older reports and Codex handoff reports from the main checkout
 carry no worker head pin. Those reports, squash merges, rewritten tips and
 custom defaults without a recognized tracking ref keep counting until a
 later report settles the work. The intake panel counts reports without a merge snapshot.
+
+## Confirming owner examples
+
+The **Owner examples** box reads committed plans on branch tips against the
+integration ref. `tower.py --json --section owner_examples` extracts those rows.
+Run Tower with `--remote` to include work in flight on other hosts. A
+`held` row identifies work whose critical risk holds delivery. A
+`would-hold` row shows the elevated case in shadow.
+
+Run the displayed preview for the work. If the branch has no checkout here,
+run it in a worktree on that branch. The read-only preview prints the
+committed examples, risk and digest. Check the examples against the intended
+outcomes before confirming.
+
+```sh
+uv run scripts/process/owner_questions.py confirm <work> --examples
+uv run scripts/process/owner_questions.py confirm <work> --examples --digest <hex>
+```
+
+Only the owner runs the second command. It commits
+`docs/process/confirmations/<work>.json` on the work's branch when the
+previewed digest still matches. If the risk declaration or examples change,
+preview and confirm again. To approve a changed risk class explicitly,
+commit the new `risk:` line and pass the same `--risk <class>` to both
+commands. From another checkout, put `--root <worktree>` before `confirm`.
 
 ## What the tower is not
 

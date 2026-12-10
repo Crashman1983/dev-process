@@ -53,6 +53,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from itertools import groupby
 from typing import NamedTuple
@@ -240,6 +241,7 @@ class Evidence:
     # stand (`ui_evidence.decisive`); () when no pair is judged or it stands
     usability: tuple = ()
     ac_ambiguous: tuple[tuple[str, str], ...] = ()
+    example_notes: tuple[str, ...] = ()  # advisory at attest
 
 
 # --- git -------------------------------------------------------------------------
@@ -256,6 +258,17 @@ def _resolvable(root: Path, sha: str | None) -> bool:
 def _show(root: Path, ref: str, rel: str) -> str | None:
     r = _git(root, "show", f"{ref}:{rel}")
     return r.stdout if r.returncode == 0 else None
+
+
+def _regular_blob_at(root: Path, ref: str, rel: str) -> str | None:
+    listing = _git(root, "--literal-pathspecs", "ls-tree", "-z", ref, "--", rel)
+    if listing.returncode:
+        return None
+    mode, oid = _entries(listing.stdout).get(rel, ("", ""))
+    if mode not in ("100644", "100755"):
+        return None
+    blob = _git(root, "cat-file", "blob", oid)
+    return blob.stdout if blob.returncode == 0 and form_encoding_ok(blob.stdout) else None
 
 
 def _changed(root: Path, base: str, head: str) -> list[str] | None:
@@ -1665,6 +1678,77 @@ def criteria_block(raw: str, rel: str = "plan", *, reseal: bool = False
     return (None, findings) if findings else (CriteriaBlock(start, end, ids), [])
 
 
+def _example_plan_stem(rel: object) -> str | None:
+    if not isinstance(rel, str) or any(c in rel for c in "\\\0\n\r"):
+        return None
+    if any(part in ("", ".", "..") for part in rel.split("/")):
+        return None
+    kind = record_kind(rel)
+    if kind == "spec-plan" or (kind in ("plan", "plan-archive")
+                              and not Path(rel).name.startswith(DESIGN_DOC_PREFIX)):
+        return plan_stem(rel)
+    return None
+
+
+def unproven_examples(plan_rel: str, work: str, text: str, examples: Iterable[str], *,
+                      read: Callable[[str], str | None], rules: dict | None = None) -> list[str]:
+    """Examples missing a live sealed criterion with a test reference.
+
+    `read` reads regular repo-relative files from the same snapshot. Plan review
+    omits `rules` to accept a planned test, while code and merge checks supply
+    the evidence policy and verify the referenced test in that snapshot.
+    """
+    ids = list(examples)
+    if not ids:
+        return []
+    if _example_plan_stem(plan_rel) != work or work in ("", ".", ".."):
+        return ids
+    block, _ = criteria_block(text, plan_rel)
+    if block is None:
+        return ids
+    raw = read(f".process-work/{work}/ac-provenance.json")
+    try:
+        provenance = json.loads(raw) if raw is not None else None
+    except (ValueError, RecursionError):
+        return ids
+    if (not isinstance(provenance, dict) or provenance.get("work") != work
+            or not isinstance(rows := provenance.get("rows"), dict)):
+        return ids
+    origin = provenance.get("plan")
+    if _example_plan_stem(origin) != work:
+        return ids
+    if origin != plan_rel and "spec-plan" in (record_kind(plan_rel), record_kind(origin)):
+        return ids
+    proven = set()
+    for line in text.splitlines()[block.start:block.end - 1]:
+        match = AC_LINE.fullmatch(line)
+        # A valid seal prevents a strike and a proof from sharing an ID.
+        if not match or STRUCK_LINE.match(line) or not form_test_ref(match["body"], quoted=True):
+            continue
+        row = rows.get(f"AC-{ac_key(match)}")
+        source = row.get("source") if isinstance(row, dict) else None
+        if source not in ids or source in proven:
+            continue
+        file, name = claimed_tests(match["body"])[0]
+        if rules is None or text_status(read(file), file, name, rules) is None:
+            proven.add(source)
+    return [example for example in ids if example not in proven]
+
+
+def _example_notes(root: Path, head: str, rel: str, text: str, policy: dict) -> tuple[str, ...]:
+    from critical_hold import parse_plan
+
+    plan = parse_plan(rel, text)
+    if plan.risk not in {"critical", "elevated"}:
+        return ()
+    if not plan.valid_examples:
+        return (f"ex-unproven: {rel} needs 2–3 distinct, well-formed owner examples",)
+    missing = unproven_examples(rel, plan.work, text, plan.example_ids,
+                                read=lambda path: _regular_blob_at(root, head, path), rules=policy)
+    return tuple(f"ex-unproven: {rel} {example} needs a live sealed AC with a test at head — "
+                 "bind it using form.py ac meta and commit the provenance and test" for example in missing)
+
+
 class Unqualified(NamedTuple):
     """A bare `AC<n>` the feature registry resolves to an item of a story the work names
     (#423): `where` is "plan" or "spec", `line` its line in the text read, `stories` the
@@ -2912,6 +2996,8 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
     if not plan_review and tier == 2 and verdict == "pass" and gate_code is False and state == "ok":
         light_report, light_problem = _light_report(root, report_files, report_texts, rel, plan_text, base, head)
         proved = light_report and _merge_certificate(root, head, tree)
+    examples = (_example_notes(root, head, rel, plan_text, policy)
+                if not plan_review and verdict == "pass" and tier >= 2 and state == "ok" else ())
     return Evidence(
         work=work, tier=tier, verdict=verdict, plan_review=plan_review, model=model,
         cross_model_from=policy["cross_model_from_tier"], ranks=dict(policy["ranks"]),
@@ -2940,7 +3026,7 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         report_sources=tuple((f.rel, f.data.decode("utf-8", errors="replace")) for f in report_files),
         journal_keys=journal_keys, reviewer_family=reviewer, author_families=tuple(authors),
         relation=relation(reviewer, authors), panel=panel, tree=tree, carry_problems=tuple(carry_problems),
-        usability=tuple(usability), ac_ambiguous=ac_ambiguous)
+        usability=tuple(usability), ac_ambiguous=ac_ambiguous, example_notes=examples)
 
 
 def usability_problems(root: Path, rel: str, head: str, snapshot, plan_text: str,
@@ -3453,6 +3539,8 @@ def evidence_problems(root: Path, *, work: str, ids: set[str], tier: int, verdic
     # under an owner's exception attest writes the line as declared: no rewrite to name (Neon 7)
     for note in family_notes(ev) if ev.head_ok and not ev.policy_problem and not (
             exception and family_rewrite(ev)) else []:
+        print(f"attest: note — {note}", file=sys.stderr)
+    for note in ev.example_notes:
         print(f"attest: note — {note}", file=sys.stderr)
     if ev.plan_state == "ok" and ev.plan_rel and _plan_differs(root, ev.plan_rel, ev.plan_text):
         ev = replace(ev, plan_state="differs")

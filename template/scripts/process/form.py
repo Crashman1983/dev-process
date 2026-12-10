@@ -20,6 +20,7 @@ sys.dont_write_bytecode = True
 import attest  # noqa: E402
 import attest_evidence as ev  # noqa: E402
 import check_review as review  # noqa: E402
+from critical_hold import parse_plan, section  # noqa: E402
 import gate_events  # noqa: E402
 from check_plan_structure import _heading_level, _is_proof  # noqa: E402
 from markdown_read import ambiguity_problem, blanked, headings, visible_lines  # noqa: E402
@@ -35,6 +36,9 @@ _BUNDLE_ROUND = re.compile(r"(?:^|[ \t])--round[ \t]+([0-9]+)(?=[ \t]|$)")
 _UNSAFE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029\ufeff\ufffd]|<!--|-->")
 _PLACEHOLDER = re.compile(review.PLACEHOLDER + r"\S")
 _FIELD_PLACEHOLDER = re.compile(r"<(?:trigger|system|response|path|test|id|issue|reason|name|model|why)>")
+_REALITY_FIELDS = {"exists", "solved", "reuse", "cut", "systemic", "outcome"}
+_REALITY_OUTCOMES = {"build", "no-build", "reuse", "recut", "consolidate"}
+_REALITY_FIELD = re.compile(r"^(?:[-*+]\s+)?([a-z]+):[ \t]*(.*)$")
 _CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\n[ \t]*\n)[\s\S])*?(?<!`)\1(?!`)")
 
 
@@ -141,6 +145,49 @@ def form_findings(rel: str, data: bytes) -> list[str]:
                 return [str(Finding("form.report.layout", rel, str(exc),
                                     "correct the named report header or Acceptance row"))]
     return []
+
+
+def example_findings(rel: str, data: bytes, *, read=None) -> list[str]:
+    """The owner-example part of the plan contract, with optional snapshot reads."""
+    if not ev.plan_form_path(rel):
+        return []
+    plan = parse_plan(rel, data.decode("utf-8", errors="replace"))
+    if plan.risk not in {"critical", "elevated"}:
+        return []
+    if not plan.valid_examples:
+        return [str(Finding("form.owner-examples", rel, "a risky plan needs 2–3 distinct owner examples",
+                            "write `EX-<n>: <input> → <expected output>` lines under `## Owner examples`"))]
+    if read is None:
+        return []
+    missing = ev.unproven_examples(rel, plan.work, plan.text, plan.example_ids, read=read)
+    return [str(Finding("form.ex-unmapped", rel, f"{example} has no live sealed AC with a planned test",
+                        "bind a live criterion with a test reference using form.py ac meta"))
+            for example in missing]
+
+
+def reality_outcome(text: str) -> str:
+    """The outcome of one complete, visible Reality check, or `unset`."""
+    fields = {}
+    for line in section(review.readable(text), "Reality check"):
+        match = _REALITY_FIELD.fullmatch(line)
+        if match is None or match[1] not in _REALITY_FIELDS:
+            continue
+        key, value = match[1], match[2].strip()
+        if key in fields or not _PLACEHOLDER.match(value):
+            return "unset"
+        fields[key] = value
+    outcome = fields.get("outcome")
+    if fields.keys() != _REALITY_FIELDS or outcome not in _REALITY_OUTCOMES:
+        return "unset"
+    return outcome
+
+
+def reality_findings(rel: str, data: bytes) -> list[str]:
+    """Advisory findings for the form observer, separate from the form gate."""
+    if not ev.plan_form_path(rel) or reality_outcome(data.decode("utf-8", errors="replace")) != "unset":
+        return []
+    return [str(Finding("form.reality-unset", rel, "the Reality check is incomplete or invalid",
+                        "fill exists, solved, reuse, cut, systemic and outcome under `## Reality check`"))]
 
 
 def _pinned_plan(root: Path, work: str, tip: str) -> tuple[str, str]:

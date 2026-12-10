@@ -3,6 +3,7 @@ cross-model or a reasoned single-family, a refute for gate code, one test per
 acceptance criterion, a plan reviewer not below the plan session's class, and
 the plan's own lines committed before the attested head."""
 import datetime as dt
+import hashlib
 import importlib
 import inspect
 import json
@@ -462,6 +463,80 @@ def test_a_complete_pass_is_written(repo):
     r = _attest(repo, "--with", _report(repo), "--commit")
     assert r.returncode == 0, r.stderr
     assert "REVIEW work=widget" in r.stdout
+
+
+def _risky_plan(repo, first, *, archive=False, risk="elevated"):
+    work = "2026-10-14-widget"
+    active = f".process-work/plans/{work}.md"
+    rel = f".process-work/plans/archive/{work}.md" if archive else active
+    rows = (first + "- AC-2: When closed, the widget shall stop.\n"
+            "- AC-2: `tests/test_widget.py::test_widget`\n")
+    seal = hashlib.sha256(rows.encode()).hexdigest()[:16]
+    text = (f"# Widget\n\nissue: #7\ntier: 2\nrisk: {risk}\n\n"
+            "## Owner examples\n\n- EX-1: Open the widget → The widget starts.\n"
+            "- EX-2: Close the widget → The widget stops.\n\n## Acceptance criteria\n\n"
+            f"<!-- form:criteria v1 seal={seal} -->\n{rows}<!-- /form:criteria -->\n")
+    (repo / rel).parent.mkdir(exist_ok=True)
+    if archive:
+        (repo / active).unlink()
+    (repo / rel).write_text(text)
+    meta = repo / ".process-work" / work / "ac-provenance.json"
+    meta.parent.mkdir()
+    meta.write_text(json.dumps({"work": work, "plan": active, "rows": {
+        "AC-1": {"source": "EX-1", "confirmed": False, "verified": "named", "kind": "unit"},
+        "AC-2": {"source": "EX-2", "confirmed": False, "verified": "present", "kind": "unit"},
+    }}))
+    _git(repo, "add", "-A")
+    _git(repo, "add", "-f", str(meta))
+    _git(repo, "commit", "-qm", "feat: bind widget requirements to owner examples")
+
+
+@pytest.mark.parametrize("risk", ["critical", "elevated"])
+def test_ex_mapped_to_struck_ac_is_unproven(repo, risk):
+    _risky_plan(repo, "- AC-1: struck — The opening check moved.\n", risk=risk)
+    report = _report(repo, "- AC-1: struck\n- AC-2: `tests/test_widget.py::test_widget`\n")
+    r = _attest(repo, "--with", report)
+    assert r.returncode == 0 and "ex-unproven" in r.stderr and "EX-1" in r.stderr, r.stderr
+    assert "EX-2" not in r.stderr
+
+
+def test_ex_mapped_to_test_only_in_worktree_is_unproven(repo):
+    _risky_plan(repo, "- AC-1: When opened, the widget shall start.\n"
+                "- AC-1: `tests/test_late.py::test_late`\n")
+    (repo / "tests/test_late.py").write_text("def test_late():\n    assert True\n")
+    report = _report(repo, "- AC-1: `tests/test_widget.py::test_widget`\n"
+                     "- AC-2: `tests/test_widget.py::test_widget`\n")
+    r = _attest(repo, "--with", report)
+    assert r.returncode == 0 and "ex-unproven" in r.stderr and "EX-1" in r.stderr, r.stderr
+    assert "EX-2" not in r.stderr
+
+
+def test_active_ex_provenance_matches_archived_plan(repo):
+    _risky_plan(repo, "- AC-1: When opened, the widget shall start.\n"
+                "- AC-1: `tests/test_widget.py::test_widget`\n", archive=True)
+    report = _report(repo, "- AC-1: `tests/test_widget.py::test_widget`\n"
+                     "- AC-2: `tests/test_widget.py::test_widget`\n")
+    r = _attest(repo, "--with", report)
+    assert r.returncode == 0, r.stderr
+    assert "ex-unproven" not in r.stderr
+
+
+@pytest.mark.parametrize("rel,origin,expected", [
+    (".process-work/plans/archive/2026/widget.md", ".process-work/plans/widget.md", []),
+    ("specs/widget/plan.md", "specs/widget/plan.md", []),
+    ("specs/widget/plan.md", ".process-work/plans/widget.md", ["EX-1"]),
+    (".process-work/plans/archive/2026/widget.md", ".process-work/plans/other.md", ["EX-1"]),
+])
+def test_ex_mapping_respects_plan_locations(ev_mod, rel, origin, expected):
+    ev, _ = ev_mod
+    rows = ("- AC-1: When opened, the widget shall start.\n"
+            "- AC-1: `tests/test_widget.py::test_widget`\n")
+    seal = hashlib.sha256(rows.encode()).hexdigest()[:16]
+    text = f"<!-- form:criteria v1 seal={seal} -->\n{rows}<!-- /form:criteria -->\n"
+    read = {".process-work/widget/ac-provenance.json": json.dumps({
+        "work": "widget", "plan": origin, "rows": {"AC-1": {"source": "EX-1"}},
+    })}.get
+    assert ev.unproven_examples(rel, "widget", text, ["EX-1"], read=read) == expected
 
 
 def test_a_pass_without_its_report_is_refused_and_nothing_written(repo):

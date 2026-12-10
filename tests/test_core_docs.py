@@ -45,6 +45,20 @@ def test_core_docs_present_clean_and_no_leaks(render_ro):
             assert k not in text, f"reference-project term '{k}' leaked in {rel}"
 
 
+def test_product_contract_in_core_process_docs(render_ro):
+    out = render_ro({"project_name": "demo"})
+    workflow = _read(out, "docs/process/workflow.md")
+    for token in ("## Reality check", "build|no-build|reuse|recut|consolidate",
+                  "## Owner examples", "EX-<n>", "ac-provenance.json", "ex-unproven"):
+        assert token in workflow, token
+    tower = _read(out, "docs/process/tower.md")
+    for token in ("--section owner_examples", "confirm <work> --examples", "--digest", "--risk"):
+        assert token in tower, token
+    optimization = _read(out, "docs/process/optimization.md")
+    for token in ("Effectiveness", "Correctness", "Efficiency", "process_kpis.py product"):
+        assert token in optimization, token
+
+
 def test_kernel_and_dynamic_module_lists(render_ro):
     out = render_ro({
         "project_name": "demo",
