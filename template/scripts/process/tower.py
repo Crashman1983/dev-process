@@ -2118,11 +2118,44 @@ FINDING_SOURCES: tuple[tuple[str, str, int, float], ...] = (
     ("train", "arm_findings", 0, 3.0),
 )
 
-_SOURCE_STATE: dict[tuple[str, str, str], dict] = {}  # (root, module, function) -> {"at", "result", "running_since", "skipped"}
+_SOURCE_STATE: dict[tuple[str, str, str, datetime | None], dict] = {}
 _SOURCE_LOCK = threading.Lock()
 
 
-def source_findings(root: Path) -> list[dict]:
+def form_armed_at(root: Path) -> datetime | None:
+    """Read explicit form-strict arming records without loading the gate runner."""
+    import gate_modes
+
+    gate = "form-strict"
+    base = gate_modes.base_ref(root)
+    protected = gate_modes.protected_gates(root, base)
+
+    def form_record(ref: str | None) -> dict:
+        rows, problems = gate_modes.read_changes(root, ref)
+        # A bad line for another gate is independent. If the file itself
+        # cannot be read, there is no trustworthy absence of an arming record.
+        state, invalid = gate_modes.fold([row for row in rows if row["gate"] == gate],
+                                         frozenset(), protected)
+        problems = invalid + [why for why in problems if ": unreadable (" in why]
+        if problems:
+            raise ValueError(f"{gate}: " + "; ".join(problems))
+        return state.get(gate, {})
+
+    local = form_record(None)
+    integrated = form_record(base) if base else {}
+    form = local if local.get("mode") == "block" else integrated
+    if form.get("mode") != "block" or not form.get("armed"):
+        return None
+    try:
+        when = datetime.fromisoformat(form.get("since"))
+        if when.utcoffset() is not None:
+            return when.astimezone(_dt.timezone.utc)
+    except (TypeError, ValueError):
+        pass
+    raise ValueError(f"{gate}: arming time unavailable")
+
+
+def source_findings(root: Path, *, include_owner_touch: bool = True) -> list[dict]:
     import importlib  # noqa: PLC0415
 
     def error(name: str, why: str) -> dict:
@@ -2131,10 +2164,17 @@ def source_findings(root: Path) -> list[dict]:
     out: list[dict] = []
     now = time.time()
     sources = FINDING_SOURCES
-    if (root / "scripts/process/process_kpis.py").is_file():
-        sources += (("process_kpis", "owner_touch_findings", 0, 15.0),)
+    armed = None
+    if include_owner_touch and (root / "scripts/process/process_kpis.py").is_file():
+        try:
+            armed = form_armed_at(root)
+        except Exception as exc:  # an unreadable advisory source costs a finding
+            out.append(error("owner_touch", f"{type(exc).__name__}: {exc}"))
+        if armed is not None and armed.timestamp() < now:
+            sources += (("owner_touch", "owner_touch_findings", 300, 30.0),)
     for name, fn_name, ttl, timeout in sources:
-        key = (str(root), name, fn_name)
+        kwargs = {"armed": armed} if name == "owner_touch" else {}
+        key = (str(root), name, fn_name, kwargs.get("armed"))
         with _SOURCE_LOCK:  # the state a timed-out call's thread also writes
             st = _SOURCE_STATE.setdefault(key, {"at": None, "result": None, "running_since": None, "skipped": 0})
             since = st["running_since"]
@@ -2154,7 +2194,7 @@ def source_findings(root: Path) -> list[dict]:
         else:
             box: dict = {}
 
-            def run(box=box, st=st, name=name, fn_name=fn_name) -> None:
+            def run(box=box, st=st, name=name, fn_name=fn_name, kwargs=kwargs) -> None:
                 # the import runs here too: a module that fails or hangs on import
                 # is contained by the same timeout as the call (R1 refute A3)
                 try:
@@ -2163,7 +2203,7 @@ def source_findings(root: Path) -> list[dict]:
                     except Exception as exc:  # noqa: BLE001 — SyntaxError, NameError … at import
                         box["error"] = f"registered source cannot be loaded: {type(exc).__name__}: {exc}"
                         return
-                    box["result"] = fn(root)
+                    box["result"] = fn(root, **kwargs)
                 except Exception as exc:  # noqa: BLE001 — a broken source costs a finding
                     box["error"] = f"{type(exc).__name__}: {exc}"
                 finally:
@@ -2465,7 +2505,8 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
             except Exception as exc:  # noqa: BLE001 — a trace that cannot be read costs a finding, never the table
                 table["findings"].append({"kind": "local-findings-error", "severity": "low",
                                           "what": "codex traces", "because": str(exc)})
-            table["findings"] += source_findings(root)
+            source_options = {"include_owner_touch": False} if remote else {}
+            table["findings"] += source_findings(root, **source_options)
         if remote and not fetch_ok:
             table["findings"].insert(0, {"kind": "remote-unreachable", "severity": "high",
                                          "what": "fetch from origin failed or timed out — `elsewhere` and "

@@ -18,7 +18,11 @@ _FAMILIES = (
      r"is (?:skipped|empty)))"),
     ("ac-unqualified", "mechanical", r"[^\n]+?: qualify `AC\d+` as "),
     ("ac-row", "mechanical", r"AC-\S+ (?:has no line in the report|is struck in )|"
-     r"AC-\S+: `[^\n]*?` names no `<path>::<test>`|a pass without its review report"),
+     r"AC-\S+: `[^\n]*?` names no `<path>::<test>`|a pass without its review report|"
+     r"the note carries REVIEW-looking lines|"
+     r"a carrying report rides alone|an earlier pass's carrying report rides again|"
+     r"[^\n]+? has \d+ `carries:` lines|"
+     r"[^\n]+?:\d+: `[^\n]*?` is neither at \S+ nor carried by this attestation"),
     ("range", "mechanical",
      r"no reviewed range\b|no REVIEW_ARTIFACT line\b|--base and --head go together|"
      r"a Tier 2\+ pass reads its evidence at the reviewed range|a full round's base must be |"
@@ -29,8 +33,19 @@ _FAMILIES = (
      r"--(?:base|head) \S+ names \S+ — a ref counts only |"
      r"malformed: (?:base|head) must be .*?SHA|commit \S+ does not exist in this clone|"
      r"[^\n]+?: its `artifact:` (?:base|head) is no full "),
+    ("usage", "mechanical", r"malformed: "),
     ("work-id", "mechanical", r"work=\S+ names no plan or issue|"
-     r"(?:no|several) plans? of work \S+ at head"),
+     r"(?:no|several) plans? of work \S+ at head|"
+     r"`[^\n]*?` (?:does not belong to the attested work|carries `phase: plan` in a code review)"),
+    ("snapshot", "mechanical",
+     r"--journal-dir [^\n]+? is the shard attest adds itself|"
+     r"--with: [^\n]+? is not a process record|"
+     r"(?:git cannot build the snapshot's trees|the records of the snapshot cannot be read)|"
+     r"[^\n]+? (?:is outside this repository|cannot be (?:checked|read) \(|"
+     r"is a symlink|lies under the symlink|is no directory — |is no file in this repository|"
+     r"is not a regular file|is no journal shard|is named twice and read with different bytes|"
+     r"is in conflict in the index|is at HEAD but missing in the worktree|"
+     r"is staged as removed|is staged with other bytes)|[^\n]+?: git hash-object failed"),
     ("skip-missing", "mechanical", r"(?:a pass at tier \d+|a plan naming gate code[^\n]*?, reviewed)"
      r" declares single-family without a reason"),
     ("round-cap", "substantive", r"work=\S+ has \S+ prior blocking round\(s\) [^\n]*? — reached the "

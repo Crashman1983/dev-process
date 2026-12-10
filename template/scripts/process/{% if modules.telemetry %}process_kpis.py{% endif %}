@@ -95,6 +95,14 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling import
 
+from owner_touch import (  # noqa: E402
+    is_owner as _is_owner,
+    owner_touch_findings as owner_touch_findings,
+    owner_touch_table as owner_touch_table,
+    owner_touch_triggers as owner_touch_triggers,
+    plan_history as _plan_history,
+)
+
 # --- thresholds, with their honesty labels -------------------------------
 _N_THRESHOLD = 20
 # Cycle-time p90 threshold (days): an UNCALIBRATED heuristic — the output says
@@ -2669,12 +2677,6 @@ def _owner_decisions(root: Path) -> dict[int, int]:
     return out
 
 
-def _is_owner(who: str) -> bool:
-    """`owner`, also with the owner's words or a note in parentheses after it (`owner ("…")`,
-    read up to the first colon) — never `owner-team` or `owners`."""
-    return re.fullmatch(r"owner(?:\s*\(.*)?", who.strip(), re.IGNORECASE) is not None
-
-
 def _q_counts(root: Path) -> dict[int, tuple[int, int]]:
     """issue → (decisions proceeded on the recommendation, owner vetoes) in its plans —
     read by Q's own line parser (`owner_questions.q_lines`), never the ledger's colon split."""
@@ -4143,7 +4145,7 @@ def _batch_query(refs: list[tuple[str, int]], body: str) -> str:
     return "query{rateLimit{remaining} " + " ".join(parts) + "}"
 
 
-def _gh_issues(root: Path, since: datetime, *, resolve_subs: bool
+def _gh_issues(root: Path, since: datetime, *, resolve_subs: bool, require_complete: bool = False
                ) -> tuple[list[dict] | None, str | None, dict | None]:
     """(issues, why, cut): the closed issues changed since `since`, then every open one, then the
     ones closed while the run read — merged by number, the newer `updatedAt` winning. Each
@@ -4199,7 +4201,7 @@ def _gh_issues(root: Path, since: datetime, *, resolve_subs: bool
                 # a page without its paging facts cannot say the list ended: a cut, never complete
                 cut = {"pages": budget.pages, "reason": why or "a page without pageInfo", "list": label}
                 break
-            if why:
+            if require_complete and why:
                 cut = {"pages": budget.pages, "reason": why, "list": label}
                 break
             cursor = info.get("endCursor") if info["hasNextPage"] else None
@@ -4299,7 +4301,8 @@ def _days(a: datetime | None, b: datetime | None) -> float | None:
 
 
 _BUG_LINKS = {
-    key: re.compile(r"^ {0,3}(?:[-*+]\s+)?"+key+r":[ \t]*#([1-9]\d*)[ \t]*$", re.MULTILINE)
+    key: re.compile(r"^ {0,3}(?:[-*+]\s+)?"+key.replace("-", "[ -]")
+                    + r":[ \t]*#([1-9]\d*)[ \t]*$", re.MULTILINE)
     for key in ("Introduced-by", "Duplicate-of")
 }
 _SEVERITIES = ("critical", "major", "minor")
@@ -5554,7 +5557,10 @@ def attest_table(root: Path, since: datetime, until: datetime, *, baseline: dict
         head = row.get("head") if outcome != "usage" else None
         head = head if isinstance(head, str) and review.GIT_SHA.fullmatch(head) else "unknown"
         if isinstance(work, str) and work.strip():
-            key, issue_keys = identity(work.strip(), head)
+            work = work.strip()
+            if row.get("plan_review") is True and not work.endswith("-plan"):
+                work += "-plan"
+            key, issue_keys = identity(work, head)
             chains.add(key)
             issues.update(issue_keys)
             if not issue_keys:
@@ -5610,7 +5616,17 @@ def _capture_result(name: str, result: dict, as_json: bool) -> int:
     else:
         print(f"[{name}]")
         for key, value in result.items():
-            shown = "unavailable" if value is None else value
+            shown = value
+            if value is None:
+                shown = "unavailable"
+                if name == "owner-touch" and key == "command":
+                    shown = "none"
+                elif name == "owner-touch" and key == "baseline":
+                    shown = _unavailable(result["baseline_reason"])
+                elif name == "attest" and key in ("rate", "delta"):
+                    shown = _unavailable(", ".join(result["reasons"]))
+                elif name == "attest" and key == "unobserved":
+                    shown = _unavailable("committed REVIEW lines could not be read")
             print(f"  {key}: {shown}")
     return 0
 
@@ -5650,131 +5666,6 @@ def _changed_snapshots(root: Path, ref: str, *paths: str, first_parent: bool = T
         if when is None:
             raise ValueError(f"{sha}: commit timestamp unreadable")
         yield sha, when.astimezone(timezone.utc), files.removeprefix("\n").strip("\0").split("\0")
-
-
-def _plan_history(root: Path, ref: str, until: datetime, *, first_parent: bool = True):
-    import check_review as review
-
-    for sha, when, paths in _changed_snapshots(root, ref, review.PLANS_ACTIVE, review.SPECS_DIR,
-                                              first_parent=first_parent):
-        if when >= until:
-            continue
-        for path in paths:
-            if review.record_kind(path) not in (*review.PLAN_KINDS, "plan-archive"):
-                continue
-            raw = _git_out(root, "show", f"{sha}:{path}")
-            if raw is None:
-                raise ValueError(f"cannot read plan {path} at {sha}")
-            stem = review.plan_stem(path)
-            _, keys = review.plan_report_keys(path, raw)
-            if not keys:
-                _, (_, keys) = review.expand_work(root, {stem}, sha)
-            yield when, stem, keys, review.readable(raw)
-
-
-def _owner_activity(root: Path, ref: str, until: datetime) -> list:
-    import owner_questions
-    from process_context import DECISION
-
-    added = []
-    seen = set()
-    for when, stem, keys, text in _plan_history(root, ref, until):
-        decisions = {m.group(0).strip() for m in DECISION.finditer(text)
-                     if _is_owner(m.group(2)) and " — q=" not in m.group(0)}
-        decisions.update(line.raw.strip() for line in owner_questions.q_lines(text) if line.role == "owner")
-        first = {(stem, line) for line in decisions} - seen
-        added.append((when, keys, len(first)))
-        seen.update(first)
-    return added
-
-
-def _week_start(when: datetime) -> datetime:
-    day = when.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    return day - timedelta(days=day.weekday())
-
-
-def _owner_week(activity: list, lo: datetime, hi: datetime) -> dict:
-    lines = 0
-    exposed = set()
-    for when, keys, n in activity:
-        if lo <= when < hi:
-            lines += n
-            exposed.update(keys)
-    calendar = lo.isocalendar()
-    return {"week": f"{calendar.year}-W{calendar.week:02d}", "owner_lines": lines,
-            "exposed_issues": len(exposed), "per_issue": lines / len(exposed) if exposed else None,
-            "inconclusive": len(exposed) < 5}
-
-
-_OWNER_WEAKEN = 'gate_modes.py weaken form-strict --to shadow --decision "owner …"'
-
-
-def _form_armed_at(root: Path) -> datetime | None:
-    import gate_modes
-
-    state, problems = gate_modes.effective(root)
-    form = state.get("form-strict", {})
-    if problems:
-        raise ValueError("; ".join(problems))
-    when = form.get("since")
-    try:
-        when = datetime.fromisoformat(when) if when else None
-    except (TypeError, ValueError):
-        when = None
-    if form.get("mode") == "block" and form.get("armed"):
-        if when is None or when.utcoffset() is None:
-            raise ValueError("form-strict arming time unavailable")
-        return when.astimezone(timezone.utc)
-    return None
-
-
-def owner_touch_triggers(activity: list, armed: datetime | None, now: datetime) -> dict:
-    """Return advisory triggers for the weekly report and tower, using only eligible weeks."""
-    if armed is None or armed >= now:
-        return {"baseline": None, "triggers": [], "command": None}
-    week = timedelta(days=7)
-    before = [_owner_week(activity, armed - k * week, armed - (k - 1) * week) for k in (2, 1)]
-    if any(row["inconclusive"] for row in before):
-        return {"baseline": None, "triggers": [], "command": None}
-    baseline = statistics.mean(row["per_issue"] for row in before)
-    start = _week_start(now)
-    after = [_owner_week(activity, max(armed, start - k * week), min(now, start + (1 - k) * week))
-             for k in (1, 0)]
-    previous, latest = [None if row["inconclusive"] else row["per_issue"] for row in after]
-    triggers = []
-    if latest is not None and latest > 1.2 * baseline:
-        triggers.append("tower")
-    if previous is not None and latest is not None and min(previous, latest) > baseline:
-        triggers.append("weekly")
-    return {"baseline": baseline, "triggers": triggers, "command": _OWNER_WEAKEN if triggers else None}
-
-
-def owner_touch_table(root: Path, *, weeks: int = 4, now: datetime | None = None) -> dict:
-    if weeks < 1:
-        raise ValueError("--weeks must be positive")
-    now = now or datetime.now(timezone.utc)
-    activity = _owner_activity(root, _capture_ref(root), now)
-    week = timedelta(days=7)
-    monday = _week_start(now)
-    return {
-        "weeks": [_owner_week(activity, monday - i * week, min(now, monday + (1 - i) * week))
-                  for i in reversed(range(weeks))],
-        **owner_touch_triggers(activity, _form_armed_at(root), now),
-    }
-
-
-def owner_touch_findings(root: Path, *, now: datetime | None = None) -> list[dict]:
-    """Tower adapter. It has no gate-mode write path."""
-    armed = _form_armed_at(root)
-    if armed is None:
-        return []
-    now = now or datetime.now(timezone.utc)
-    result = owner_touch_triggers(_owner_activity(root, _capture_ref(root), now), armed, now)
-    if "tower" not in result["triggers"]:
-        return []
-    return [{"kind": "owner-touch", "severity": "high", "what": "form-strict",
-             "because": f"Owner touches per exposed issue exceed the pre-arming mean by >20%. "
-                        f"Owner decision: {result['command']}"}]
 
 
 _COHORT_CONFIG = "docs/process/kpi.json"
@@ -5835,7 +5726,10 @@ def cohort(root: Path, action: str, path: Path, *, fetch=None) -> int:
             changed = [key for key, value in result.items() if old.get(key) != value]
             if changed:
                 raise ValueError("changed " + ", ".join(changed))
-        issues, why, cut = (fetch or _gh_issues)(root, when, resolve_subs=False)
+        if fetch is None:
+            issues, why, cut = _gh_issues(root, when, resolve_subs=False, require_complete=True)
+        else:
+            issues, why, cut = fetch(root, when, resolve_subs=False)
         if issues is None or why or cut is not None:
             raise ValueError(why or f"issue reader incomplete ({cut})")
         product, exclude = (set(config[key]) for key in ("product_labels", "exclude_labels"))
@@ -5988,16 +5882,17 @@ def _seconds(spans: list) -> float:
 
 
 def owner_wait(root: Path, items: list[dict], since: datetime, until: datetime) -> dict:
-    import check_review as review
-    import owner_questions
-
     try:
+        import check_review as review
+        import owner_questions
+
         # Owner answers often land on the worker branch before the plan merges.
         # Read timestamps from the commits that introduced each q= record on
         # reachable refs, rather than charging the merge's timestamp to both.
         activity = {}
         legacy = False
-        for when, _stem, keys, text in _plan_history(root, "--all", until, first_parent=False):
+        history = _plan_history(root, "--all", since, until, first_parent=False) if items else ()
+        for when, _stem, keys, text in history:
             legacy |= any(" — q=" not in line.group(0) for line in review.DECISION_NEEDED.finditer(text))
             for line in owner_questions.q_lines(text):
                 if line.role not in ("waiting", "proceeded", "owner"):
@@ -6007,8 +5902,8 @@ def owner_wait(root: Path, items: list[dict], since: datetime, until: datetime) 
                 previous = q.get(line.role)
                 if previous is None or when < previous:
                     q[line.role] = when
-    except (OSError, ValueError) as exc:
-        return {"status": _unavailable(str(exc))}
+    except Exception as exc:
+        return {"status": _unavailable(str(exc) or type(exc).__name__)}
     questions = []
     by_issue = []
     proceeded, response, blocking = [], [], []

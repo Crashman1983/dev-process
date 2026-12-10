@@ -2,13 +2,14 @@
 with the reviewed range (base, head); the gate reads what is committed after it."""
 import importlib.util
 import json
+import re
 import subprocess
 from pathlib import Path
 
 import pytest
 import sys
 
-from _helpers import init_repo
+from _helpers import git, init_repo
 
 sys.dont_write_bytecode = True
 
@@ -1866,3 +1867,52 @@ def test_output_identical_with_and_without_writer(render, tmp_path, scenario):
     assert result() == with_writer
     path.unlink()
     assert result() == with_writer
+    classifier = path.with_name("attest_codes.py")
+    good_classifier = classifier.read_bytes()
+    for broken in ("def broken(:\n", "raise RuntimeError('broken import')\n"):
+        for module in (path, classifier):
+            path.write_text("def append(*args): pass\n", encoding="utf-8")
+            classifier.write_bytes(good_classifier)
+            module.write_text(broken, encoding="utf-8")
+            assert result() == with_writer
+
+
+@pytest.mark.parametrize("scenario", ["dry-pass", "refused"])
+def test_observed_attest_matches_pre_capture_output(render, tmp_path, scenario):
+    """AC-2: replay the full CLI result captured with the pre-capture attest.py."""
+    out, base, head = _repo(render, tmp_path, {"telemetry": True})
+    flags = ("--base", base, "--head", head, "--dry-run") if scenario == "dry-pass" else ("--dry-run",)
+    observed = _attest(out, *flags)
+    # Captured by running attest.py from 1e6265cb on this fixture. Keep the
+    # output inline so shallow CI checkouts can check it without fetching.
+    if scenario == "dry-pass":
+        expected = (
+            0,
+            "REVIEW work=widget tier=2 reviewer=fresh model=cross "
+            "independence=bundle,non-implementing,cross-model verdict=pass round=1 "
+            f"base={base} head={head} patch=b0ed80e9bc06bd5e9d079d856ef12596\n"
+            "attest: dry run — would append to .process-work/journal/feature/<date>.md\n",
+            "attest: note — the reviewer's model cross is of no known family (model-policy.json) "
+            "— 'cross-model' stands as declared\n",
+        )
+    else:
+        expected = (
+            1, "",
+            "attest: REFUSED — nothing written:\n"
+            "  - no reviewed range — pass --bundle, --base/--head, or a review report with its "
+            "`artifact: base=… head=…` header; check that this is the reviewed range, then: "
+            f"attest.py … --base {base} --head {head}\n"
+            "  - a Tier 2+ pass reads its evidence at the reviewed range — name it (--bundle, "
+            "or --base/--head) with both commits present in this clone\n",
+        )
+    stdout = re.sub(r"(?<=/feature/)\d{4}-\d{2}-\d{2}(?=\.md\n)", "<date>", observed.stdout)
+    assert (observed.returncode, stdout, observed.stderr) == expected
+
+    baseline = git(Path(__file__).resolve().parents[1], "show",
+                   "1e6265cbbe329ea8087668e1dcb50e73675fb8ad:template/scripts/process/attest.py",
+                   check=False)
+    if baseline.returncode == 0:
+        (out / "scripts/process/attest.py").write_text(baseline.stdout, encoding="utf-8")
+        previous = _attest(out, *flags)
+        previous_stdout = re.sub(r"(?<=/feature/)\d{4}-\d{2}-\d{2}(?=\.md\n)", "<date>", previous.stdout)
+        assert (previous.returncode, previous_stdout, previous.stderr) == expected

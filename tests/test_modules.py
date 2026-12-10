@@ -236,6 +236,7 @@ def test_telemetry_off_attest_unchanged(render_git, tmp_path):
     scripts = out / "scripts/process"
     assert not (scripts / "observe_events.py").exists()
     assert not (scripts / "attest_codes.py").exists()
+    assert not (scripts / "owner_touch.py").exists()
     done = subprocess.run([sys.executable, str(scripts / "attest.py"), "--work", "widget"],
                           cwd=out, capture_output=True, text=True)
     assert done.returncode == 2

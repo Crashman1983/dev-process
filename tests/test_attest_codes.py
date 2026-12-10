@@ -20,6 +20,7 @@ def classify(render_ro):
 _PLACEHOLDERS = {
     "n": "1", "key": "head", "value": "HEAD", "ROUND_CAP": "3", "ev.tier": "2",
     "what": "a pass at tier 2", "why": "not checked at head", "len(heads)": "2", "bad[0]": "head",
+    "len(c)": "2", "data": "report.md is a symlink — refused, not followed",
 }
 
 
@@ -62,42 +63,57 @@ def test_every_problem_prefix_has_a_code(classify, filename, fragment, code, nat
     assert {classify(message) for message in messages} == {(code, nature)}
 
 
-# Existing diagnostics which deliberately use the substantive catch-all. A
-# new direct diagnostic must either match the table or get an explicit review.
-_KNOWN_UNCLASSIFIED = (
-    "plan-review pass for work=", "round sample claimed,", "cannot determine whether another plan round",
-    "the note carries REVIEW-looking lines", "--with: ", "sample is no journal shard",
-    "sample is named twice and read with different bytes", "sample: git hash-object failed",
-    "sample is in conflict in the index", "sample is at HEAD but missing in the worktree",
-    "sample is staged as removed", "sample is staged with other bytes", "git cannot build the snapshot",
-    "sample: sample", "sample:1: `sample` is neither at ", "an earlier pass's carrying report rides again",
-    "sample has sample `carries:` lines", "a carrying report rides alone",
-    "`sample` does not belong to the attested work", "`sample` carries `phase: plan`",
-    "`sample` lends AC lines but names screens not judged",
-    "the newest `planned` report of the work", "no `planned` report with a measured model",
-    "AC-1 is struck, yet its report line names a test", "AC-1: the report includes another plan's screens",
-    "sample names no acceptance criterion", "malformed: sample",
-)
+# These refusals require new evidence or a substantive review decision.
+_KNOWN_UNCLASSIFIED = {
+    "plan-review pass for work=": "Predecessor blocking verdicts must be attested.",
+    "round sample claimed,": "A verdict on the older round must be revisited against current work.",
+    "cannot determine whether another plan round": "The owner's authority for another round cannot be established.",
+    "`sample` lends AC lines but names screens not judged": "The claimed screens need fresh review at this head.",
+    "the newest `planned` report of the work": "The plan session's actual reviewer family is unproven.",
+    "no `planned` report with a measured model": "The plan session's model is unproven.",
+    "AC-1 is struck, yet its report line names a test": "A struck criterion conflicts with the coverage claim.",
+    "AC-1: the report includes another plan's screens": "Evidence must be deliberated for the correct criterion.",
+    "sample names no acceptance criterion": "The plan lacks a criterion to substantiate the verdict.",
+}
+
+# Include message-producing helpers that feed snap.problems and the early
+# journal-directory refusal, as well as messages appended directly.
+_PROBLEM_RETURNS = {"journal_dir_problem", "_lexical_rel", "_link_problem", "_repo_file"}
+
+
+def _literal_parts(node):
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return (message for child in node.elts for message in _literal_parts(child))
+    if isinstance(node, ast.IfExp):
+        return (*_literal_parts(node.body), *_literal_parts(node.orelse))
+    return (_interpolate(node),)
 
 
 def test_new_problem_prefixes_require_classification_review(classify):
     unreviewed = set()
     for filename in ("attest.py", "attest_evidence.py"):
         tree = ast.parse((SCRIPTS / filename).read_text(encoding="utf-8"))
-        for fn in (node for node in tree.body if isinstance(node, ast.FunctionDef)):
+        for fn in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)):
             decision = fn.name in {"_decide_plan_review", "_decide_code"}
             for node in ast.walk(fn):
-                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
-                    continue
-                sink = node.func.value
-                if node.func.attr != "append" or not isinstance(sink, ast.Name) or not node.args:
-                    continue
-                if sink.id not in {"problems", "refusals", "round_issues", "carry_problems"} \
-                        and not (decision and sink.id == "out"):
-                    continue
-                message = _interpolate(node.args[0])
-                if message and classify(message)[0] == "unclassified" and not message.startswith(_KNOWN_UNCLASSIFIED):
-                    unreviewed.add(f"{filename}:{node.lineno}: {message}")
+                candidates = ()
+                if isinstance(node, ast.Return) and fn.name in _PROBLEM_RETURNS:
+                    candidates = _literal_parts(node.value)
+                elif isinstance(node, ast.Assign) and isinstance(node.value, ast.List) and any(
+                    isinstance(item, ast.Starred) and ast.unparse(item.value) == "snap.problems"
+                    for item in node.value.elts
+                ):
+                    candidates = _literal_parts(node.value)
+                elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args:
+                    sink = ast.unparse(node.func.value)
+                    if node.func.attr == "append" and (sink in {
+                        "problems", "refusals", "round_issues", "carry_problems", "snap.problems",
+                    } or (decision and sink == "out") or (fn.name == "with_problems" and sink == "out")):
+                        candidates = (_interpolate(node.args[0]),)
+                for message in candidates:
+                    if (message and classify(message)[0] == "unclassified"
+                            and not message.startswith(tuple(_KNOWN_UNCLASSIFIED))):
+                        unreviewed.add(f"{filename}:{node.lineno}: {message}")
     assert not unreviewed, "\n".join(sorted(unreviewed))
 
 
@@ -110,6 +126,13 @@ def test_new_problem_prefixes_require_classification_review(classify):
     ("AC-7 is unproven — no test goes red when it breaks", "ac-unproven", "substantive"),
     ("work=issue-22 has no ROOT-CAUSE line (its plan at head)", "root-cause", "substantive"),
     ("a pass without its review report — `--with …`", "ac-row", "mechanical"),
+    ("--journal-dir .process-work/journal/widget is the shard attest adds itself", "snapshot", "mechanical"),
+    ("--with: source.py is not a process record (under .process-work/ or a plan)", "snapshot", "mechanical"),
+    ("report.md is staged with other bytes than the worktree and HEAD hold", "snapshot", "mechanical"),
+    ("git cannot build the snapshot's trees — refused", "snapshot", "mechanical"),
+    ("a carrying report rides alone — one new review report", "ac-row", "mechanical"),
+    ("`report.md` does not belong to the attested work", "work-id", "mechanical"),
+    ("malformed: REVIEW needs key=value", "usage", "mechanical"),
     ("usage", "usage", "mechanical"),
     ("write-failed", "write-failed", "substantive"),
     ("unexpected: malicious text says form.plan-tier in a note", "unclassified", "substantive"),

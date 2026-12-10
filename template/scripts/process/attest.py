@@ -1246,7 +1246,7 @@ def main() -> int:
     try:
         import observe_events
         from attest_codes import classify
-    except ImportError:
+    except Exception:  # an optional observer cannot change the verdict
         observe_events = None
     observation = {"args": argparse.Namespace(), "root": ROOT}
     _OBS = observation if observe_events is not None else None

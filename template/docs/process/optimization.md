@@ -309,11 +309,15 @@ committed REVIEW lines without a matching write observation as `unobserved`.
   refusals per `(work, head)` chain. It includes dry runs and eligible armed
   bundle and push refusals and shows shadow observations separately. Save
   the baseline as JSON and pass it to the later window with `--baseline`.
+  A successful dry run records the outcome `would-write`. It counts in the
+  chain denominator and leaves the REVIEW line unwritten.
 - `process_kpis.py owner-touch` counts newly committed owner lines on the
   integration branch by UTC ISO week and divides by the issues whose plans
-  changed that week. Five exposed issues are required per sample. When the
-  threshold is crossed, the weekly report or tower shows the weaken command
-  for the owner to decide on.
+  changed that week. Five exposed issues are required per sample.
+  Compare the last two completed ISO weeks before arming with completed
+  weeks after arming. Two weeks above the baseline produce a weekly advisory.
+  The local tower shows the weaken command for the owner to decide on when
+  the last completed week exceeds the baseline by more than 20%.
 - Run `process_kpis.py cohort freeze` after 25 qualifying product issues close
   following adoption. Commit `cohort.json` in `docs/process` and validate it with
   `process_kpis.py cohort check`. The optional tracked `kpi.json` in that directory
@@ -324,6 +328,11 @@ committed REVIEW lines without a matching write observation as `unobserved`.
   and within 30 days, and marks deliveries still inside that horizon
   preliminary. Device AC waiver counts use the plan and provenance at issue
   closure.
+- `process_kpis.py yield` joins review findings with their report authors,
+  grouping ambiguous joins. `process_kpis.py waste` shows recorded train
+  attempts and suite time. `process_kpis.py losses` shows blocking owner wait
+  within measured idle spans and reports response time after proceeding
+  separately. Missing measurements carry a reason.
 
 These commands and observations require the `telemetry` module.
 

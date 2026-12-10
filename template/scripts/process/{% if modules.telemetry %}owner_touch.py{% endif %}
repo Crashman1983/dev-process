@@ -1,0 +1,192 @@
+"""Owner-touch evidence for the KPI command and the tower's advisory finding."""
+from __future__ import annotations
+
+import re
+import statistics
+import subprocess
+import time
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from pathlib import Path
+
+import check_review as review
+from process_git import git_run
+
+_WEEK = timedelta(days=7)
+_HISTORY_BUDGET = 12.0
+_OWNER_WEAKEN = 'gate_modes.py weaken form-strict --to shadow --decision "owner …"'
+
+
+def is_owner(who: str) -> bool:
+    """Match the owner, including a parenthesized note before the colon."""
+    return re.fullmatch(r"owner(?:\s*\(.*)?", who.strip(), re.IGNORECASE) is not None
+
+
+def plan_history(root: Path, ref: str, since: datetime, until: datetime, *, first_parent: bool = True):
+    """Yield the plans touched in the window and their newly added, readable lines."""
+    deadline = time.monotonic() + _HISTORY_BUDGET
+
+    def remaining() -> float:
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise ValueError(f"{ref} plan history exceeded {_HISTORY_BUDGET:g} s")
+        return seconds
+
+    def read(*args: str) -> str:
+        try:
+            result = git_run(root, *args, timeout=remaining())
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(f"{ref} plan history exceeded {_HISTORY_BUDGET:g} s") from exc
+        if result.returncode:
+            raise ValueError(result.stderr.strip() or f"cannot read {ref} plan history")
+        return result.stdout
+
+    @lru_cache(maxsize=256)
+    def plan(rev: str, path: str) -> str:
+        return read("show", f"{rev}:{path}")
+
+    traversal = ("--first-parent",) if first_parent else ()
+    # --since-as-filter also keeps recent commits behind a backdated commit.
+    log = read("log", ref, *traversal, "--reverse",
+               f"--since-as-filter={since.isoformat()}", f"--until={until.isoformat()}",
+               "--format=%x1e%H%x1f%P%x1f%cI", "-z", "--name-status", "--diff-merges=first-parent",
+               "--find-renames", "--diff-filter=AMRT", "--", review.PLANS_ACTIVE, review.SPECS_DIR)
+    for entry in log.split("\x1e")[1:]:
+        marker, _, files = entry.partition("\0")
+        sha, parents, stamp = marker.split("\x1f")
+        when = datetime.fromisoformat(stamp).astimezone(timezone.utc)
+        if not since <= when < until:
+            continue
+        paths = iter(files.removeprefix("\n").strip("\0").split("\0")) if files else iter(())
+        keys_by_stem = {}
+        for status in paths:
+            old_path = path = next(paths)
+            if status.startswith("R"):
+                path = next(paths)
+            if review.record_kind(path) not in (*review.PLAN_KINDS, "plan-archive"):
+                continue
+            raw = plan(sha, path)
+            stem = review.plan_stem(path)
+            _, keys = review.plan_report_keys(path, raw)
+            if not keys:
+                if stem not in keys_by_stem:
+                    _, (_, keys_by_stem[stem]) = review.expand_work(root, {stem}, sha)
+                keys = keys_by_stem[stem]
+            # Compare to the previous blob even when its commit is outside
+            # the window. An archive move or an old question is no new event.
+            before = (set() if status == "A" else
+                      set(review.readable(plan(parents.split()[0], old_path)).splitlines()))
+            added = "\n".join(line for line in review.readable(raw).splitlines() if line not in before)
+            yield when, stem, keys, added
+
+
+def _owner_activity(root: Path, windows: list[tuple[datetime, datetime]]) -> list:
+    import owner_questions
+    from process_context import DECISION
+    from tower import integration_ref
+
+    ref = integration_ref(root)
+    if ref is None:
+        raise ValueError("integration branch unavailable")
+    spans: list[tuple[datetime, datetime]] = []
+    for lo, hi in sorted(windows):
+        if spans and lo <= spans[-1][1]:
+            lo, previous_end = spans.pop()
+            hi = max(hi, previous_end)
+        spans.append((lo, hi))
+    added = []
+    seen = set()
+    for since, until in spans:
+        for when, stem, keys, text in plan_history(root, ref, since, until):
+            decisions = {m.group(0).strip() for m in DECISION.finditer(text)
+                         if is_owner(m.group(2)) and " — q=" not in m.group(0)}
+            decisions.update(line.raw.strip() for line in owner_questions.q_lines(text) if line.role == "owner")
+            first = {(stem, line) for line in decisions} - seen
+            added.append((when, keys, len(first)))
+            seen.update(first)
+    return added
+
+
+def _week_start(when: datetime) -> datetime:
+    day = when.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    return day - timedelta(days=day.weekday())
+
+
+def _owner_week(activity: list, lo: datetime, hi: datetime) -> dict:
+    lines = 0
+    exposed = set()
+    for when, keys, n in activity:
+        if lo <= when < hi:
+            lines += n
+            exposed.update(keys)
+    calendar = lo.isocalendar()
+    return {"week": f"{calendar.year}-W{calendar.week:02d}", "owner_lines": lines,
+            "exposed_issues": len(exposed), "per_issue": lines / len(exposed) if exposed else None,
+            "inconclusive": len(exposed) < 5}
+
+
+def owner_touch_triggers(activity: list, armed: datetime | None, now: datetime) -> dict:
+    """Advisories from completed UTC ISO weeks wholly before or after arming."""
+    result = {"baseline": None, "triggers": [], "command": None}
+    if armed is None or armed >= now:
+        return {**result, "baseline_reason": "form-strict not armed in this window"}
+    baseline_end = _week_start(armed)
+    before = [_owner_week(activity, baseline_end - k * _WEEK, baseline_end - (k - 1) * _WEEK)
+              for k in (2, 1)]
+    missing = [f"pre-arming week {row['week']} inconclusive (exposure {row['exposed_issues']})"
+               for row in before if row["inconclusive"]]
+    if missing:
+        return {**result, "baseline_reason": "; ".join(missing)}
+    baseline = statistics.mean(row["per_issue"] for row in before)
+    start = _week_start(now)
+    after = [_owner_week(activity, lo, lo + _WEEK) if lo >= armed else {"inconclusive": True}
+             for lo in (start - 2 * _WEEK, start - _WEEK)]
+    previous, latest = [None if row["inconclusive"] else row["per_issue"] for row in after]
+    triggers = []
+    if latest is not None and latest > 1.2 * baseline:
+        triggers.append("tower")
+    if previous is not None and latest is not None and min(previous, latest) > baseline:
+        triggers.append("weekly")
+    return {"baseline": baseline, "triggers": triggers, "command": _OWNER_WEAKEN if triggers else None}
+
+
+def _trigger_windows(armed: datetime, now: datetime) -> list[tuple[datetime, datetime]]:
+    baseline_end, latest_end = _week_start(armed), _week_start(now)
+    return [(baseline_end - 2 * _WEEK, baseline_end), (latest_end - 2 * _WEEK, latest_end)]
+
+
+def owner_touch_table(root: Path, *, weeks: int = 4, now: datetime | None = None) -> dict:
+    from tower import form_armed_at
+
+    if weeks < 1:
+        raise ValueError("--weeks must be positive")
+    now = now or datetime.now(timezone.utc)
+    armed = form_armed_at(root)
+    monday = _week_start(now)
+    windows = [(monday - (weeks - 1) * _WEEK, now)]
+    if armed is not None and armed < now:
+        windows += _trigger_windows(armed, now)
+    activity = _owner_activity(root, windows)
+    return {
+        "weeks": [_owner_week(activity, monday - i * _WEEK, min(now, monday + (1 - i) * _WEEK))
+                  for i in reversed(range(weeks))],
+        **owner_touch_triggers(activity, armed, now),
+    }
+
+
+def owner_touch_findings(root: Path, *, armed: datetime | None = None, now: datetime | None = None) -> list[dict]:
+    """Tower adapter. It has no gate-mode write path."""
+    if armed is None:
+        from tower import form_armed_at
+
+        armed = form_armed_at(root)
+    now = now or datetime.now(timezone.utc)
+    if armed is None or armed >= now:
+        return []
+    activity = _owner_activity(root, _trigger_windows(armed, now))
+    result = owner_touch_triggers(activity, armed, now)
+    if "tower" not in result["triggers"]:
+        return []
+    return [{"kind": "owner-touch", "severity": "high", "what": "form-strict",
+             "because": f"Owner touches per exposed issue exceed the pre-arming mean by >20%. "
+                        f"Owner decision: {result['command']}"}]

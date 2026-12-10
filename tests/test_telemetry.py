@@ -4232,14 +4232,15 @@ def test_attest_chains_upstream_move_no_credit(capture_kpis):
     assert json.loads(done.stdout) == before
 
 
-def test_attest_plan_work_and_armed_form_use_one_chain(capture_kpis):
+@pytest.mark.parametrize("plan_work", ["#1", "#1-plan"])
+def test_attest_plan_work_and_armed_form_use_one_chain(capture_kpis, plan_work):
     from datetime import datetime, timedelta, timezone
 
     root, kpis, events = capture_kpis
     now = datetime.now(timezone.utc)
-    review = _capture_row(now, work="#1-plan", plan_review=True)
+    review = _capture_row(now, work=plan_work, plan_review=True)
     assert events.append(root, review)
-    assert events.append(root, {**review, "kind": "form", "entry": "push", "mode": "armed",
+    assert events.append(root, {**review, "kind": "form", "work": "#1-plan", "entry": "push", "mode": "armed",
                                 "plan_review": None, "eligible": True, "rules": ["form.plan-tier"]})
     result = kpis.attest_table(root, now, now + timedelta(days=1))
     assert result["issues"] == 1
@@ -4267,6 +4268,21 @@ def test_attest_inconclusive_and_zero_pilot(capture_kpis):
     assert {"fewer than 5 issues", "over 10% unclassified codes", "zero baseline rate"} <= set(bad["reasons"])
     assert "fewer than 40 chains" in kpis.attest_table(root, now - day, now)["reasons"]
     assert kpis.attest_table(root, now + day, now + 2 * day, baseline={})["status"] == "inconclusive"
+
+
+def test_capture_text_explains_missing_attest_rate_and_delta(capture_kpis, tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    root, _, _ = capture_kpis
+    now = datetime.now(timezone.utc)
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text('{"rate": 0}')
+    result = _kpis(root, "attest", "--since", (now - timedelta(days=1)).isoformat(),
+                   "--until", now.isoformat(), "--baseline", str(baseline))
+    assert result.returncode == 0, result.stderr
+    assert "rate: unavailable: fewer than 40 chains" in result.stdout
+    assert "delta: unavailable: " in result.stdout and "zero baseline rate" in next(
+        line for line in result.stdout.splitlines() if "delta:" in line)
 
 
 def test_attest_issue_aliases(capture_kpis):
@@ -4340,11 +4356,82 @@ def test_owner_touch_weekly_triggers(capture_kpis):
     second = kpis.owner_touch_table(root, weeks=4, now=armed + 13 * day)
     assert second["weeks"][-1]["owner_lines"] == 8
     assert second["weeks"][-1]["exposed_issues"] == 5
-    assert second["triggers"] == ["tower", "weekly"]
-    assert 'gate_modes.py weaken form-strict --to shadow --decision "owner …"' in second["command"]
+    assert not second["triggers"]
+    monday = armed + 14 * day + timedelta(hours=9)
+    completed = kpis.owner_touch_table(root, weeks=4, now=monday)
+    assert completed["weeks"][-1]["inconclusive"]
+    assert completed["triggers"] == ["tower", "weekly"]
+    assert 'gate_modes.py weaken form-strict --to shadow --decision "owner …"' in completed["command"]
     last = kpis.owner_touch_table(root, weeks=4, now=armed + 20 * day)
-    assert last["weeks"][-1]["inconclusive"] and not last["triggers"]
-    assert kpis.owner_touch_findings(root, now=armed + 13 * day)[0]["kind"] == "owner-touch"
+    assert last["weeks"][-1]["inconclusive"] and last["triggers"] == ["tower", "weekly"]
+    assert kpis.owner_touch_findings(root, now=monday)[0]["kind"] == "owner-touch"
+
+
+def test_owner_touch_text_explains_missing_baseline_and_command(capture_kpis):
+    from datetime import datetime, timedelta, timezone
+
+    root, kpis, _ = capture_kpis
+    now = datetime.now(timezone.utc)
+    result = _kpis(root, "owner-touch")
+    assert result.returncode == 0, result.stderr
+    assert "baseline: unavailable: form-strict not armed" in result.stdout
+    assert "command: none" in result.stdout
+    armed = now - timedelta(days=8)
+    report = kpis.owner_touch_triggers([], armed, now)
+    assert report["baseline"] is None
+    assert "pre-arming week" in report["baseline_reason"]
+    assert "exposure 0" in report["baseline_reason"]
+
+
+def test_owner_touch_ignores_unrelated_gate_modes_problems(capture_kpis):
+    from datetime import datetime, timedelta, timezone
+
+    root, kpis, _ = capture_kpis
+    now = datetime.now(timezone.utc)
+    path = root / "docs/process/gate-changes.local.jsonl"
+    armed = now - timedelta(days=1)
+    restore = {"gate": "form-strict", "action": "restore", "ts": armed.isoformat()}
+    unrelated = {"gate": "another", "action": "unknown"}
+    path.write_text("\n".join(map(json.dumps, [restore, unrelated])) + "\nmalformed json\n")
+    assert kpis.owner_touch_table(root, now=now)["baseline_reason"].startswith("pre-arming week")
+    bad = {**unrelated, "gate": "form-strict"}
+    with path.open("a") as out:
+        out.write(json.dumps(bad) + "\n")
+    result = _kpis(root, "owner-touch")
+    assert result.returncode == 2 and "form-strict: unknown action" in result.stderr
+
+
+def test_armed_owner_touch_tower_source_is_small_and_cached(capture_kpis, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from _helpers import load_script
+
+    root, _, _ = capture_kpis
+    scripts = root / "scripts/process"
+    path = root / "docs/process/gate-changes.local.jsonl"
+    now = datetime.now(timezone.utc)
+    armed = now - timedelta(days=1)
+    path.write_text(json.dumps({"gate": "form-strict", "action": "restore",
+                                "ts": armed.isoformat()}) + "\n")
+    (scripts / "process_kpis.py").write_text("raise AssertionError('cockpit imported')\n")
+    tower = load_script(scripts / "tower.py")
+    monkeypatch.setattr(tower, "FINDING_SOURCES", ())
+    # The dated Git fixture above verifies the real adapter's calculation.
+    calls = []
+
+    def find(root, *, armed):
+        calls.append((root, armed))
+        return [{"kind": "owner-touch", "what": "form-strict", "because": "trigger", "severity": "high"}]
+
+    monkeypatch.setitem(sys.modules, "owner_touch", SimpleNamespace(owner_touch_findings=find))
+    assert tower.source_findings(root, include_owner_touch=False) == []
+    assert calls == []
+    assert [row["kind"] for row in tower.source_findings(root)] == ["owner-touch"]
+    assert [row["kind"] for row in tower.source_findings(root)] == ["owner-touch"]
+    assert calls == [(root, armed)]
+    path.unlink()
+    assert tower.source_findings(root) == []
 
 
 def test_cohort_config_freeze_check(capture_kpis, tmp_path, capsys):
@@ -4389,6 +4476,32 @@ def test_cohort_config_freeze_check(capture_kpis, tmp_path, capsys):
     assert "shallow" in capsys.readouterr().err
 
 
+def test_partial_graphql_with_paging_facts_cuts_only_cohort(capture_kpis, monkeypatch, capsys):
+    import shutil
+    from datetime import datetime, timedelta, timezone
+
+    root, kpis, _ = capture_kpis
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(shutil, "which", lambda _name: "/fake/gh")
+    monkeypatch.setattr(kpis, "_gh_repo", lambda *_args: ("owner", "repo"))
+    monkeypatch.setattr(kpis, "_cohort_adoption", lambda _root: ("a" * 40, now - timedelta(days=1), "v2.131.0"))
+    calls = []
+
+    def graphql(_gh, _root, query, _args):
+        calls.append(query)
+        page = {"nodes": [], "pageInfo": {"hasNextPage": False}}
+        return {"repository": {"issues": page}}, "partial GraphQL page"
+
+    monkeypatch.setattr(kpis, "_gh_graphql", graphql)
+    assert kpis.cohort(root, "freeze", root / "cohort.json") == 2
+    assert "partial GraphQL page" in capsys.readouterr().err
+    assert len(calls) == 1
+    for resolve_subs in (False, True):
+        calls.clear()
+        assert kpis._gh_issues(root, now, resolve_subs=resolve_subs) == ([], None, None)
+        assert len(calls) == 3
+
+
 def test_shipped_defects_window_and_roots(capture_kpis, monkeypatch):
     from datetime import datetime, timedelta, timezone
 
@@ -4416,7 +4529,7 @@ def test_shipped_defects_window_and_roots(capture_kpis, monkeypatch):
     link = "Introduced-by: #12"
     issues = [
         bug(100, delivered, link), bug(101, delivered + 30 * day, link, "severity:major"),
-        bug(102, delivered + 31 * day, link), bug(103, delivered + day, "Duplicate-of: #90",
+        bug(102, delivered + 31 * day, "Introduced by: #12"), bug(103, delivered + day, "Duplicate-of: #90",
                                                 "channel:agent"),
         bug(104, delivered + day, "Duplicate-of: #404"), bug(105, delivered + day, ""),
         bug(106, delivered + day, "Duplicate-of: #107"), bug(107, delivered + day, "Duplicate-of: #106"),
@@ -4527,3 +4640,36 @@ def test_owner_wait_blocking_vs_response(capture_kpis):
     assert unknown["by_issue"][0]["blocking_share"] == "unavailable: no timed q= records for this work"
     item["wait_s"]["value"] = 0
     assert kpis.owner_wait(root, [item], t(0), t(11))["by_issue"][0]["blocking_share"].startswith("unavailable:")
+
+
+def test_owner_wait_history_stops_at_window_and_keeps_old_questions_unknown(capture_kpis):
+    from datetime import datetime, timedelta, timezone
+
+    root, kpis, _ = capture_kpis
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    hour = timedelta(hours=1)
+    plan = ".process-work/plans/widget.md"
+    ask = "issue: #12\n\n- DECISION NEEDED 2026-01-01 owner: A? — q=1111111111\n"
+    _capture_commit(root, plan, ask, now - 20 * hour)
+    _capture_commit(root, plan, ask + '\n- DECISION 2026-01-01 owner ("yes"): option a (A) — A? — q=1111111111\n',
+                    now - hour)
+    item = {"issue": 12, "start": {"value": now - 3 * hour}, "wait_s": {"value": 3600},
+            "idle_spans": [(now - 3 * hour, now - 2 * hour)]}
+    report = kpis.owner_wait(root, [item], now - 4 * hour, now)
+    assert report["questions"] == []
+    assert report["by_issue"][0]["blocking_wait_s"].startswith("unavailable:")
+
+
+def test_owner_wait_reader_errors_are_reported(capture_kpis, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    root, kpis, _ = capture_kpis
+    now = datetime.now(timezone.utc)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("plan evidence unreadable")
+
+    monkeypatch.setattr(kpis, "_plan_history", broken)
+    assert kpis.owner_wait(root, [{"issue": 12}], now - timedelta(days=1), now) == {
+        "status": "unavailable: plan evidence unreadable",
+    }
