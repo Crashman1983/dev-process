@@ -1709,6 +1709,50 @@ def test_add_add_doc_stays_code(tmp_path):
     assert verdict == "stale" and "docs/new.md" in h.late and not h.resolved, h
 
 
+def test_modify_delete_doc_kept_stays_code(tmp_path):
+    # main deletes the doc, the reviewed head edits it; keeping the file is no
+    # in-place content conflict
+    root, head, fork = _docs_repo(tmp_path, [], base_files={"docs/guide.md": "intro\nline\nend\n"})
+    _git(root, "checkout", "-q", "main")
+    _git(root, "rm", "-q", "docs/guide.md")
+    _git(root, "commit", "-q", "-m", "main deletes")
+    _git(root, "checkout", "-q", "feat")
+    _git(root, "reset", "-q", "--hard", head)
+    head = _commit(root, "docs/guide.md", "intro\nfeat line\nend\n", "feat edits")
+    _resolve(root, ["docs/guide.md"])
+    assert _git(root, "ls-tree", "HEAD", "--", "docs/guide.md").startswith("100644 ")
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "stale" and "docs/guide.md" in h.late and not h.resolved, h
+
+
+_PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+
+
+@pytest.mark.parametrize("tail, verdict", [(b"\x00resolved\x00", "fresh"),
+                                           (b"\x00\n<<<<<<< HEAD\n\x00", "stale")])
+def test_binary_media_doc_conflict(tmp_path, tail, verdict):
+    # an in-place conflict on a binary under docs/: a clean resolution keeps the
+    # review, conflict marker bytes left in it do not
+    rel = "docs/diagram.png"
+    root, head, fork = _docs_repo(tmp_path, [], base_files={rel: _PNG + b"\x00base\x00"})
+    _git(root, "checkout", "-q", "main")
+    _put(root, rel, _PNG + b"\x00main\x00")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "main edits")
+    _git(root, "checkout", "-q", "feat")
+    _git(root, "reset", "-q", "--hard", head)
+    _put(root, rel, _PNG + b"\x00feat\x00")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "feat edits")
+    head = _git(root, "rev-parse", "HEAD")
+    _resolve(root, [rel], _PNG + tail)
+    got, h = _judge(root, head, fork)
+    if verdict == "fresh":
+        assert got == "fresh" and h.resolved == {rel}, h
+    else:
+        assert got == "stale" and rel in h.late and not h.resolved, h
+
+
 @pytest.mark.parametrize("marker", ["<<<<<<< HEAD", "<<<<<<<<<< ours", ">>>>>>>", ">>>>>>> main"])
 def test_a_doc_with_a_leftover_marker_stays_code(tmp_path, marker):
     root, head, fork = _docs_repo(tmp_path, ["docs/guide.md"])

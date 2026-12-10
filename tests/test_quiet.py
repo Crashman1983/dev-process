@@ -426,6 +426,34 @@ def test_config_at_strict(tmp_path):
     assert tc.config_at_strict(root, tip) is None
 
 
+def test_config_at_strict_needs_a_regular_blob_at_a_commit(tmp_path):
+    tc = _proc("testing_config")
+    root, git = _plain(tmp_path)
+    _write(root, tc.CONFIG, json.dumps({"docs_conflict_review": True}))
+    git("add", "-A")
+    git("commit", "-qm", "opt out")
+    opted = git("rev-parse", "HEAD")
+    assert tc.config_at_strict(root, opted)["docs_conflict_review"] is True
+    # an index stage or a path in a tree is no commit, even where the file is staged
+    for ref in (":0", ":1", f"{opted}:docs", "HEAD:docs/process"):
+        assert tc.config_at_strict(root, ref) is None, ref
+    # a symlink whose target parses as JSON is no configuration
+    (root / tc.CONFIG).unlink()
+    (root / tc.CONFIG).symlink_to("{}")
+    git("add", "-A")
+    git("commit", "-qm", "symlink")
+    linked = git("rev-parse", "HEAD")
+    assert git("ls-tree", linked, "--", tc.CONFIG).startswith("120000 ")
+    assert tc.config_at_strict(root, linked) is None
+    # an executable file is no regular 100644 blob either
+    (root / tc.CONFIG).unlink()
+    _write(root, tc.CONFIG, "{}")
+    (root / tc.CONFIG).chmod(0o755)
+    git("add", "-A")
+    git("commit", "-qm", "exec")
+    assert tc.config_at_strict(root, git("rev-parse", "HEAD")) is None
+
+
 def test_docs_conflict_review_key_only_when_present():
     tc = _proc("testing_config")
     assert "docs_conflict_review" not in tc.parse({})

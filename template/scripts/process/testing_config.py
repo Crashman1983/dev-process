@@ -651,14 +651,16 @@ def config_at_strict(root: Path, ref: str | None) -> dict | None:
     """`config_at` for a gate that grants coverage (#539): the file as it stands
     at `ref`, read past replace refs and with a deadline. No file there — proven
     by `ls-tree` — is the empty configuration; anything git, UTF-8, JSON or
-    `parse` cannot read is None, never an empty one. `ref=None`: the working tree."""
+    `parse` cannot read is None, never an empty one, and so is a file that is no
+    regular 100644 blob (a symlink, say) or a `ref` that is no commit (an option,
+    an index stage such as `:0`). `ref=None`: the working tree."""
     if ref is None:
         try:
             cfg = load(root)
         except ConfigError:
             return None
         return cfg if cfg else parse({})
-    if not isinstance(ref, str) or not ref or ref.startswith("-"):
+    if not isinstance(ref, str) or not ref or ref.startswith("-") or ":" in ref:
         return None
     import subprocess  # noqa: PLC0415
 
@@ -668,11 +670,20 @@ def config_at_strict(root: Path, ref: str | None) -> dict | None:
         return subprocess.run(["git", *args], cwd=root, env=git_environment(),
                               capture_output=True, timeout=30)
     try:
-        shown = git("show", f"{ref}:{CONFIG}")
-        if shown.returncode:
-            tree = git("ls-tree", "-z", f"{ref}^{{commit}}", "--", CONFIG)
-            return parse({}) if tree.returncode == 0 and not tree.stdout else None
-        return parse(json.loads(shown.stdout.decode("utf-8")))
+        tree = git("ls-tree", "-z", f"{ref}^{{commit}}", "--", CONFIG)
+        if tree.returncode:
+            return None
+        if not tree.stdout:
+            return parse({})  # proven absence at a real commit
+        entry, _tab, path = tree.stdout.rstrip(b"\0").decode("utf-8").partition("\t")
+        mode, kind, oid = (entry.split(" ") + ["", "", ""])[:3]
+        if (path != CONFIG or mode != "100644" or kind != "blob"
+                or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid)):
+            return None
+        blob = git("cat-file", "blob", oid)
+        if blob.returncode:
+            return None
+        return parse(json.loads(blob.stdout.decode("utf-8")))
     except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError, ValueError, ConfigError):
         return None
 
