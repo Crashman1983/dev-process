@@ -10,6 +10,72 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.129.0 — Owner questions with a veto window, stacked branches that keep their review, docs conflicts without a new review, D8 by plan, and fairer train blame · 2026-12-10
+
+**Why.**
+- **Owner questions.** Every owner question stopped its session until the owner answered, even when the decision could be reversed later. The owner's availability, not the session, was the measured bottleneck.
+- **Stacked branches (#540).** A branch stacked on a parent lost its review as soon as the parent was rebased or squashed before landing, although the landed change was the same.
+- **Docs conflicts (#539).** A merge conflict resolved only in prose or images under `docs/` dropped the code review.
+- **D8 (downstream #3282).** A bare-issue REVIEW line pulled an already merged earlier phase of the same issue into the UI-evidence check.
+- **Train blame (#535).** A red train run could blame a passenger whose change does not reach the red test, and the train log did not keep the failure text.
+
+**What changes.**
+
+*Owner questions with a veto window (Q)*
+
+- [recommended] **A reversible owner question no longer waits for the owner.** In brainstorm, plan and execute (not quick) the worker passes the owner form (frame, options with their effect, recommendation, reversible yes/no) to `scripts/process/owner_questions.py ask --plan <plan> --file <file>` (or `--stdin`). It writes the question into the plan's `## Decisions` and commits the plan. A well-formed question that the worker declares reversible, whose text names no owner step or irreversible class (cap, waiver, exception, release, budget, goal/scope, data and migrations, secrets, cost, deploy, publication, owner-approved basis) and whose branch changes no protected path, proceeds on the recommendation with a veto window. Everything else waits as before. The merge does not wait for the window. `ask` judges with the project's policy from the main checkout, never the branch's copy; if that policy cannot be read, the question waits. Asking the same question again reports its state: exit 3 while it waits, exit 2 (refused) once the owner vetoed it, exit 0 when it proceeded or was answered.
+- [recommended] **The owner answers or vetoes by question id.** `owner_questions.py veto <id> --text "…"` or `answer <id> [--option <L>] --text "…"` (`--via session|bridge|…`) are the only writers of a q-id `owner` line. Such a line never counts as a round cap, a review waiver or an owner decision in the attest evidence.
+  - A veto before the merge writes a rework line. Train and `finish.py` hold the branch, and the controller returns the phase to a fresh session once the running one has ended. A veto never moves a session forward past its plan review and gates. The rework session marks the line answered as `DECISION NEEDED <date> rework (answered <date>): …`; any other spelling reads as malformed.
+  - A veto after the merge creates a local branch `owner-veto/<id>` with a follow-up plan; nothing is reverted automatically. Once the follow-up merges, the decision stays vetoed and a second veto with other words is refused.
+  - A veto after the window is recorded and marked `(late)`.
+  - A `veto` or `answer` on a plan the worker is still editing waits 30 s and then exits 4. The message says the veto or answer was NOT recorded and gives the retry command with the same `--via`.
+- [recommended] **The tower shows what was decided on the recommendation.** A new `vetoable` section (text, JSON and the LAN view box "Decided on the recommendation") lists each proceeded question with its options, the chosen one, the window, merged or not, and the commands. New findings: `owner-veto-followup`, `owner-veto-raced`, `owner-veto-held`, `proceeded-touches-protected`.
+- [recommended] **The controller returns a vetoed phase on its own.** Two new rows: `owner-veto.return` requeues a vetoed phase once its session has ended. `owner-proceed.blocked` converts a worker's `blocked` report into a proceed once, when its only open question is one reversible question spelled exactly `- DECISION NEEDED <date> owner:`; any other spelling stays with the steward. `dispatch.py state` and the tower's `controller` section show when and why the steward holds a vetoed branch (actor `steward`, reason `owner-veto`). An unreadable fact shows as `unknown: <why>`.
+- [recommended] **The steward gets one complete command for a held veto.** `owner-veto-held` appears only when the controller will not return the phase itself: no dispatch record, a rework that ended with its line open, an `unknown` or `remote` record, or unreadable reports. Its advice (also in `command`) is the `dispatch.py queue add` line the controller would queue, with tier, branch and the owner's words of every open veto of that phase. It starts with `dispatch.py stop <branch> &&` only when the local session has positively ended. For a remote session, or one that may still run, it first says to stop or check that session on its host.
+- [required] **A steward's `blocked` always stops the controller.** `owner-proceed.blocked` converts only the worker's own `blocked`: the line written from the branch's own checkout in the phase dispatch started. A steward's `report.py blocked --worker <branch>`, a line marked with the new optional `report.py --by steward`, and older lines without these fields are never converted. Without `--by`, reports are written exactly as before. `dispatch.py stop <branch>` stays the firm stop.
+- [recommended] The tower no longer invites the steward to decide an owner veto's `rework` line; only the rework session marks it answered. `tower.md`, `/tower` and the antigravity tower skill say the same.
+- [optional] **New policy keys** `owner_veto_hours` (default 24, 1–336) and `owner_veto_words` (extra words that always make a question wait). Absent keys change nothing; invalid values are refused at load. The controller reads them from the project root.
+- [optional] The flow panel counts proceeded and vetoed questions; a quoted owner line (`owner ("…")`) now counts as an owner decision there. Worker grants include `owner_questions.py ask` for brainstorm, plan and execute; `veto` and `answer` are never granted to a worker.
+
+*Stacked branches keep their review (#540)*
+
+- [recommended] **A stacked branch keeps its review after its parent lands.** A full-round REVIEW line whose base is the parent's tip stays valid when the parent was rebased or squashed before it landed and the landed change is provably the same: an equal canonical patch digest of a landed first-parent span on the remote-tracking integration ref, the change still there, and the child's reviewed head has not merged the integration branch since. No force-push, no new branch, no new review. The gate (`check_review.py`) and train boarding read it. A parent that gained commits and landed them in one squash or merge, a landing edited or reverted on main, a local-only `main`, a shallow clone or grafted history still refuse as before. `docs/process/commits.md` describes the rule.
+
+*Docs conflicts keep the review (#539)*
+
+- [optional] **A merge conflict resolved in prose or media under `docs/` no longer drops the code review.** After a merge of main or a rebase, the review gate, `finish` and train boarding keep the review for an in-place content conflict in a `docs/` file of an inert type (Markdown, reStructuredText, AsciiDoc, PDF, images, audio, video). The push prints a note, and the gates still run on it. Still reviewed: `docs/process/**` (ADRs included), records, Spec Kit plans and specs, registry files, every rename, copy, add/add or modify/delete conflict, a file that is not a regular file on every side, a leftover conflict marker and a criss-cross merge base. Paths outside `docs/` need `areas.inert` on the integration branch, as before.
+- [recommended] **Projects whose `docs/` are built or tested opt out** with `"docs_conflict_review": true` in `docs/process/testing.local.json`. The key wins over `areas.inert` and counts on either side. A broken or unreadable configuration on either side also means no exemption. Commit the key in its own commit after the updated scripts are on the integration branch: older scripts reject unknown keys.
+
+*D8 judges the reviewed plan (downstream #3282)*
+
+- [required] **A bare-issue REVIEW line no longer pulls a merged sibling plan into D8 when that is provably safe.** For a Tier 2+ `REVIEW work=<issue number>` line that several plans declare, `ui_evidence.py` leaves out an already merged sibling plan when all of these hold: the sibling stood on main at the fork point and the push leaves it unchanged; a plan of the same issue that the push changes is judged with real evidence (no `ui-check: n/a`) at the same or a higher tier; all pushed UI lies within that plan's ownership as declared on main; and the push carries no screenshots or review report for the sibling. In every other case all matched plans are judged as before (fail closed). Nothing to do in projects.
+- [recommended] A bare-issue REVIEW line that matches several plans is now named in a note (D8 and the review gate). Notes only, nothing blocks.
+- [optional] Prefer `work=<plan slug>` over a bare issue number when one issue has several plans (phases).
+
+*Fairer train blame (#535)*
+
+- [recommended] **A red train run blames a passenger only when its change reaches the red test.** When bisection names an offender whose own diff provably reaches no red test (by the `train_select` map, as the armed selection reads it), the train runs it once alone. Red alone: blamed as before. Green alone: not blamed, it rides the next train, and the train row lists it under `unattributed`. A tip left unattributed once is blamed the next time. Wherever reach is unknown, the train blames exactly as before. A red tree is never merged. Projects without `train_select` and `red_ids` see no change.
+- [optional] **The train log keeps the failure text.** Every train command that does not end green (also when killed at its timeout) writes the last 200 lines (at most 32 KiB) of its output into the local run log under `<git-common-dir>/process-train/`, cleaned of escape and control characters.
+
+**Known limitations.**
+- Q: after the owner answers a question that waited (irreversible), the session is not resumed automatically; the steward requeues it. This follows in v2.130.
+- Q: a decision whose work is already merged can only be vetoed, not confirmed. Two vetoes in different phases of one branch give two findings. Two simultaneous `veto` calls on the same question are not serialised.
+- #540: with a fast-forward landing, a commit the parent gained after the child forked reads as a separate later landing, and the child keeps its review (its content is still judged by the coverage check). A parent that landed by merge while the child already merged main ("S3") is still refused. The search for the landed span is bounded; past the bound the line is refused. In those cases, rebase the child onto the integration branch.
+- #539: a later edit of a resolved doc in a commit of its own is not told apart from the resolution.
+- D8: only the first leg of a push or train can narrow. A train passenger with a bare-issue REVIEW line that does not ride first may still be asked for the merged sibling's evidence; write `work=<plan slug>` there.
+- #535: the reach rule trusts the selection map as far as the armed selection does; a wrong map can misattribute a red but never merges one. A single non-reaching passenger that is red twice under load is still blamed.
+
+**Effect.** Reversible owner questions no longer stop the work; the owner reviews them when available and can still send the work back. Stacked branches, docs-only conflicts and phased issues no longer cost a new review or evidence for work that is already reviewed, and a red train names the change that actually broke the test.
+
+**Changed sections.**
+- `scripts/process/owner_questions.py` (new), `scripts/process/dispatch.py`, `scripts/process/finish.py`, `scripts/process/tower.py`, `scripts/process/tower_ui.py`, `scripts/process/report.py`, `docs/process/tower.md`, `.claude/commands/tower.md`, `.agents/skills/tower/SKILL.md`
+- `scripts/process/check_review.py`, `scripts/process/train.py`, `scripts/process/quiet.py`, `scripts/process/testing_config.py`, `scripts/process/ui_evidence.py`, `scripts/process/attest_evidence.py`, `docs/process/commits.md`, `docs/process/train.md`, `docs/process/testing.md`, `docs/process/review-checklist.md`
+- `docs/process/workflow.md`, `AGENTS.md`, `.github/copilot-instructions.md`
+
+**Update.** `template_update.py` as usual. Projects whose `docs/` are built or tested add `"docs_conflict_review": true` afterwards (see above).
+
+**Details.** [docs/analysis/2026-12-09-v2.129.md](docs/analysis/2026-12-09-v2.129.md) and its part plans; #535, #539, #540.
+
 ## v2.128.0 — A controller transition table, review passes through origin, hold reasons, and an armed merge train · 2026-12-09
 
 **Why.**
