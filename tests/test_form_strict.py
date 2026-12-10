@@ -99,3 +99,32 @@ def test_marker_removed_and_archive_move(render_git, tmp_path):
     head = _commit(root, str(archive))
     result = _runner(root, head)
     assert result.returncode == 1 and "form.marker-removed" in result.stdout + result.stderr
+
+
+def test_deleting_a_marked_file_is_not_marker_removal(render_git, tmp_path):
+    root = _setup(render_git, tmp_path)
+    main = _commit(root, PLAN)
+    git(root, "update-ref", "refs/remotes/origin/main", main)
+    assert _run(root, "gate_modes", "restore", "form-strict", "--reason", "pilot").returncode == 0
+    git(root, "rm", "--", PLAN)
+    git(root, "commit", "-qm", "docs: delete plan")
+    result = _runner(root, git_out(root, "rev-parse", "HEAD"))
+    assert result.returncode == 0 and "form.marker-removed" not in result.stdout + result.stderr
+    assert _observations(root) == []
+
+
+def test_missing_base_shadow_observation_is_once_per_head(render_git, tmp_path):
+    root = _setup(render_git, tmp_path)
+    head = _commit(root, PLAN)
+
+    for mode in ("shadow", "shadow", "armed"):
+        result = _run(root, "form_strict", "--base", "", "--head", head, "--mode", mode)
+        assert "no unique comparison base" in result.stdout + result.stderr
+        if mode == "armed":
+            assert result.returncode == 1
+    git(root, "commit", "--allow-empty", "-qm", "chore: new tip")
+    other = git_out(root, "rev-parse", "HEAD")
+    _run(root, "form_strict", "--base", "", "--head", other, "--mode", "shadow")
+    assert [(row["head"], row["outcome"]) for row in _observations(root)] == [
+        (head, "would-refuse"), (head, "refused"), (other, "would-refuse"),
+    ]

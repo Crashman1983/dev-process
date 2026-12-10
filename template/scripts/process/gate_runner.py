@@ -943,12 +943,14 @@ def main() -> int:
         failed.append("gate-handover")
 
     form_base = ""
+    form_missing_in_shadow = False
     if FORM_GATE in active:
-        from form_strict import RECEIPT_ENV, comparison_base, mode_report
+        from form_strict import NO_BASE, RECEIPT_ENV, comparison_base, mode_report
 
         form_head = pushed or (_git_run(root, "rev-parse", "--verify", "-q", "HEAD") or "")
         form_base = comparison_base(root, form_head, gm_base)
         form_mode = form_label(modes.get(FORM_GATE, {}).get("mode", "block"))
+        form_missing_in_shadow = not form_base and form_mode == "shadow"
         report = mode_report(form_mode, form_base)
         print(report, flush=True)
         receipt = env.pop(RECEIPT_ENV, None)
@@ -958,7 +960,8 @@ def main() -> int:
             except OSError as exc:
                 print(f"gate-runner: form-strict receipt unavailable: {exc}", file=sys.stderr)
         key, command = gates[FORM_GATE]
-        gates[FORM_GATE] = (key, [*command, "--mode", form_mode, "--base", form_base, "--head", form_head])
+        gates[FORM_GATE] = (key, [*command, "--mode", form_mode,
+                                 "--base", form_base or NO_BASE, "--head", form_head])
 
     weakened: list[str] = []
     for name in active:
@@ -1023,7 +1026,7 @@ def main() -> int:
 
     runnable_names = [plan[i][1] for i in runnable_indices]
     stamp_ctx = (None if (warn or show_all or no_cache or failed or plan_problem
-                          or (FORM_GATE in active and not form_base))
+                          or (FORM_GATE in active and not form_base and not form_missing_in_shadow))
                  else _stamp_context(root, runnable_names, gates, local, modes, env, gm_base))
     if stamp_ctx is not None:
         hit, cached_shadow = _stamp_hit(stamp_ctx[0], stamp_ctx[1])
@@ -1198,7 +1201,7 @@ def main() -> int:
         return DISPATCH_ABORT if dispatch_verdict else 75
     # Write clean-HEAD stamp after verifying the worktree and HEAD stayed unchanged
     # throughout the run; shadow_failed names are stored and replayed on cache hit.
-    if stamp_ctx is not None and not aborted and FORM_GATE not in shadow_failed:
+    if stamp_ctx is not None and not aborted and (FORM_GATE not in shadow_failed or form_missing_in_shadow):
         try:
             import certificate  # noqa: PLC0415
             store, key, s_head, s_branch, s_mode = stamp_ctx

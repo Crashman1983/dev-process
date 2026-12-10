@@ -238,13 +238,16 @@ def form_label(mode: str) -> str:
 
 
 def form_mode(root: Path) -> tuple[str, list[str]]:
-    """Resolve the reserved gate with the same trust rules as the full runner."""
+    """Resolve the reserved gate for readers outside the runner's config check."""
     ref = base_ref(root)
     here = local_names(root)
     there = local_names(root, ref) if ref else set()
-    defaults = ({FORM_GATE} if here is not None and there is not None
-                and FORM_GATE not in here | there else set())
+    unreadable = [label for label, names in ((LOCAL_GATES, here), (f"{ref}:{LOCAL_GATES}", there))
+                  if names is None]
+    defaults = {FORM_GATE} if FORM_GATE not in (here or set()) | (there or set()) else set()
     state, problems = effective_records(root, set(), ref=ref, protected=protected_gates(root, ref),
                                         defaults=defaults)
+    problems.extend(f"{label}: unreadable — {FORM_GATE} uses its template default and gate-change records"
+                    for label in unreadable)
     return form_label(state.get(FORM_GATE, {}).get("mode", "block")), problems
 

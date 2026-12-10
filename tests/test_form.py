@@ -748,6 +748,26 @@ def test_missing_section_and_seal_are_findings(repo):
     assert any("form.seal-missing" in f and "form.py ac" in f for f in findings)
 
 
+@pytest.mark.parametrize(("line", "placeholder"), [
+    ("<details>More details</details>", False),
+    ("<details>\nMore details\n</details>", False),
+    ("<https://example.test/>", False),
+    ("...the remainder follows.", False),
+    ("TODO is the name of the imported field.", False),
+    ("<replace this>", True),
+    ("...", True),
+    ("TODO", True),
+])
+def test_contract_placeholders_are_whole_values(repo, line, placeholder):
+    ok(repo, "plan", "new", "--path", PLAN.replace("widget", "sample"), "--title", "Sample",
+       "--issue", "#7", "--tier", "1", "--risk", "low", "--ac", TITLE,
+       "--test", "AC-1=tests/test_app.py::test_open")
+    sample = PLAN.replace("widget", "sample")
+    data = (repo / sample).read_text().replace("TODO: describe the outcome.", line, 1).encode()
+    findings = load_script(repo / "scripts/process/form.py").contract_findings(sample, data)
+    assert any("form.placeholder" in f and "## Core goal" in f for f in findings) is placeholder
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_finding_ids_differ_by_phase(repo, legacy):
     """R2-11: matching work, ordinal, family and round remain distinct by phase."""
@@ -795,7 +815,7 @@ def test_ac_meta_sidecar_leaves_seal_valid(repo):
               "--independence", "bundle,non-implementing,cross-model", "--dry-run"]
     before = subprocess.run(attest, cwd=repo, capture_output=True, text=True)
     assert before.returncode == 0, before.stderr
-    rel = ".process-work/widget/ac-provenance.json"
+    rel = ".process-work/ac-provenance/widget/ac-provenance.json"
     sidecar = repo / rel
     ok(repo, "ac", "meta", PLAN, "AC-1", "--source", "EX-1", "--confirmed", "yes",
        "--verified", "red-green", "--kind", "integration")
@@ -818,6 +838,18 @@ def test_ac_meta_sidecar_leaves_seal_valid(repo):
     denied = form(repo, "ac", "meta", PLAN, "AC-1", "--source", "EX-2")
     assert denied.returncode != 0 and "struck" in denied.stderr
     assert sidecar.read_bytes() == prior
+
+
+@pytest.mark.parametrize("work", ["reviews", "reports", "journal", "plans"])
+def test_ac_meta_namespaces_slugs_outside_record_directories(repo, work):
+    add_ac(repo)
+    plan = PLAN.replace("widget", work)
+    (repo / PLAN).rename(repo / plan)
+    result = ok(repo, "ac", "meta", plan, "AC-1", "--kind", "integration")
+    sidecar = f".process-work/ac-provenance/{work}/ac-provenance.json"
+    assert sidecar in result.stdout
+    assert json.loads((repo / sidecar).read_text())["plan"] == plan
+    assert not (repo / ".process-work" / work / "ac-provenance.json").exists()
 
 
 @pytest.mark.parametrize("tier", ["0", "4"])

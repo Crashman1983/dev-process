@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 PLANS = ".process-work/plans"
 GOOD = ("# Plan\n\ntier: 2\nissue: #7\n\n## Decisions\n\n"
         "- AC-1: When the user saves, the editor shall keep the cursor.\n"
@@ -1050,7 +1052,7 @@ def test_289_table_row_layouts():
     assert all(f"AC-{n}" not in findings for n in (3, 6, 9))
 
 
-def test_289_later_cells_only_cite_other_ids(monkeypatch):
+def test_289_only_keyed_rows_treat_later_ids_as_citations(monkeypatch):
     from _helpers import TEMPLATE_SCRIPTS
 
     monkeypatch.syspath_prepend(str(TEMPLATE_SCRIPTS))
@@ -1058,7 +1060,48 @@ def test_289_later_cells_only_cite_other_ids(monkeypatch):
     text = ("## Acceptance criteria\n| Criterion | Requirement |\n| --- | --- |\n"
             "| AC-1 | When asked, the app shall answer (see AC-9). |\n"
             "| Notes | AC-8 is a citation here. |\n")
-    assert mod.required_criteria(text, "") == {"1"}
+    assert mod.required_criteria(text, "") == {"1", "8"}
+
+
+@pytest.mark.parametrize(("plan", "expected"), [
+    ("| 1 | AC-1: When opened, the app shall load |\n", {"1"}),
+    ("- AC-1: When opened, the app shall load.\n\n"
+     "| 2 | AC-2: When closed, the app shall stop | tests/test_app.py::test_close |\n", {"1", "2"}),
+])
+def test_289_keyless_rows_keep_legacy_criteria(monkeypatch, plan, expected):
+    from _helpers import TEMPLATE_SCRIPTS
+
+    monkeypatch.syspath_prepend(str(TEMPLATE_SCRIPTS))
+    from attest_evidence import required_criteria
+
+    assert required_criteria("## Acceptance criteria\n\n" + plan, "") == expected
+
+
+@pytest.mark.parametrize("proof", ["`tests/test_app.py::test_open`", "tests/test_app.py"])
+def test_289_legacy_proof_table_does_not_duplicate_a_list_requirement(render, tmp_path, proof):
+    out = _repo(render(tmp_path, {"project_name": "demo"}))
+    _plan(out, GOOD + "\n## Acceptance criteria\n\n| Id | Proof |\n| --- | --- |\n"
+          f"| AC-1 | {proof} |\n")
+    result = _run(out, merge=True)
+    assert result.returncode == 0, result.stdout
+
+
+@pytest.mark.parametrize("proof", ["", "\n- AC-1: tests/test_app.py::test_open\n"])
+def test_289_labelled_key_preserves_legacy_plan_pass(render, tmp_path, proof):
+    out = _repo(render(tmp_path, {"project_name": "demo"}))
+    _plan(out, "# Plan\n\ntier: 2\nissue: #7\n\n## Acceptance criteria\n\n"
+          "| Id | Requirement |\n| --- | --- |\n"
+          "| AC-1 (load) | When opened, the app shall load |\n" + proof)
+    result = _run(out, merge=True)
+    assert result.returncode == 0, result.stdout
+
+
+def test_289_legacy_list_requirement_still_owes_its_planned_test(render, tmp_path):
+    out = _repo(render(tmp_path, {"project_name": "demo"}))
+    _plan(out, GOOD.split("\n- AC-1: `")[0] + "\n\n## Acceptance criteria\n\n"
+          "| Id | Proof |\n| --- | --- |\n| AC-1 | tests/test_editor.py |\n")
+    result = _run(out, merge=True)
+    assert result.returncode == 1 and "AC-1 names no planned test" in result.stdout, result.stdout
 
 
 def test_289_mixed_list_and_table_declarations_cannot_hide_a_requirement(monkeypatch):

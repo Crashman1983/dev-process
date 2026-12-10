@@ -100,6 +100,7 @@ from attest_evidence import (  # noqa: E402  (one file-set owner)
     _rev,
     evidence_problems,
     family_line,
+    report_carries,
     riding_report_path,
     snapshot,
     with_head,
@@ -591,18 +592,25 @@ def _form_range_arg(value: str | None) -> str | None:
     return value.lower() if re.fullmatch(r"[a-fA-F0-9]{4,64}", value) else value
 
 
-def _report_origin_findings(root: Path, args, carried) -> tuple[list[str], list[str]]:
-    from form import Finding, required_marker
+def _report_origin_findings(root: Path, args, carried, head: str | None) -> tuple[list[str], list[str]]:
+    from form import Finding, form_observation, required_marker
     from gate_modes_core import form_mode
 
     findings, notes = [], []
-    for rel, data in carried:
-        if data is None or not riding_report_path(rel):
+    reports = [(rel, data) for rel, data in carried if data is not None and riding_report_path(rel)]
+    targets: set[str] = set()
+    if not args.plan_review and not args.exception and args.verdict == "pass" and args.tier in ("2", "3"):
+        # The evidence checker requires the carrier to ride alone and reads the old
+        # claims from their original attest commit. Keep checking the carrier's digest.
+        targets = {links[0] for rel, data in reports if len(links := report_carries(data)) == 1
+                   and links[0] != rel}
+    for rel, data in reports:
+        if rel in targets and not report_carries(data):
             continue
         marked = required_marker(rel, data)
         if args.bundle and getattr(args, "bundle_requires_form", False) and not marked:
-            findings.append(str(Finding("form.report-unmarked", rel, "the bundle requires a form report",
-                                        "use form.py report new --bundle on the reviewed bundle")))
+            findings.append(Finding("form.report-unmarked", rel, "the bundle requires a form report",
+                                    "use form.py report new --bundle on the reviewed bundle"))
         if not marked:
             continue
         if not args.bundle:
@@ -613,16 +621,20 @@ def _report_origin_findings(root: Path, args, carried) -> tuple[list[str], list[
         hashes = [line.partition(":")[2].strip() for line in header[:end]
                   if line.lower().startswith("bundle:")]
         if hashes != [f"sha256={args.bundle_digest}"]:
-            findings.append(str(Finding("form.bundle-mismatch", rel, "the report names different bundle bytes",
-                                        "use the reviewed bundle or regenerate with form.py report new --bundle")))
+            findings.append(Finding("form.bundle-mismatch", rel, "the report names different bundle bytes",
+                                    "use the reviewed bundle or regenerate with form.py report new --bundle"))
     if findings:
         mode, problems = form_mode(root)
         for problem in problems:
             print(f"attest: note — {problem}", file=sys.stderr)
         if mode == "shadow":
-            notes.extend(findings)
-            findings = []
-    return findings, notes
+            for finding in findings:
+                note = str(finding)
+                notes.append(note)
+                form_observation(root, entry="attest", mode=mode, work=args.work, head=head,
+                                 eligible=True, findings=[note], rel=finding.rel)
+            return [], notes
+    return [str(finding) for finding in findings], notes
 
 
 _HEX_PREFIX = re.compile(r"[0-9a-f]{4,63}")
@@ -1190,7 +1202,7 @@ def _main() -> int:
     for rel, data in carried:
         if data is not None:
             carried_problems += form_findings(rel, data)
-    origin_problems, origin_notes = _report_origin_findings(root, args, carried)
+    origin_problems, origin_notes = _report_origin_findings(root, args, carried, resolved_head or None)
     carried_problems += origin_problems
     for note in origin_notes:
         print(f"attest: note — {note}", file=sys.stderr)

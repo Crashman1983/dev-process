@@ -1915,9 +1915,45 @@ def test_bundle_digest_mismatch_by_mode(render, tmp_path, shape, armed):
              "no-bundle": "form.bundle-unchecked"}
     assert result.returncode == (1 if armed and shape != "no-bundle" else 0), result.stderr
     assert rules[shape] in result.stderr
-    [row] = [json.loads(line) for path in (out / ".git").glob("observations-*.jsonl")
-             for line in path.read_text().splitlines()]
+    rows = [json.loads(line) for path in (out / ".git").glob("observations-*.jsonl")
+            for line in path.read_text().splitlines()]
+    [row] = [row for row in rows if row["kind"] == "attest"]
     assert [rules[shape], "mechanical"] in row["codes"]
+    if not armed and shape != "no-bundle":
+        [form_row] = [row for row in rows if row["kind"] == "form"]
+        assert form_row["entry"] == "attest" and form_row["mode"] == "shadow"
+        assert form_row["eligible"] and form_row["outcome"] == "would-refuse"
+        assert (form_row["work"], form_row["head"], form_row["rules"]) == ("widget", head, [rules[shape]])
+
+
+@pytest.mark.parametrize("current_matches", [True, False])
+def test_carried_report_digest_is_not_compared_with_the_new_bundle(render, tmp_path, current_matches):
+    """AC-4: only the new report binds to the new bundle. A carrier still rides alone."""
+    import hashlib
+
+    out, base, head = _repo(render, tmp_path)
+    restored = subprocess.run([sys.executable, "scripts/process/gate_modes.py",
+                               "restore", "form-strict", "--reason", "pilot"], cwd=out,
+                              capture_output=True, text=True)
+    assert restored.returncode == 0, restored.stderr
+    header = f"# Review bundle — read-only\nform: required\n\nREVIEW_ARTIFACT base={base} head={head}\n"
+    previous_bytes = (header + "Previous review.\n").encode()
+    current_bytes = (header + "Current review.\n").encode()
+    bundle = out / "bundle.md"
+    bundle.write_bytes(current_bytes)
+    previous = _artifact_report(out, base, head, name="previous.md")
+    current = _artifact_report(out, base, head, name="current.md")
+    for path, data, carry in ((previous, previous_bytes, ""),
+                              (current, current_bytes if current_matches else previous_bytes,
+                               f"carries: {previous}\n")):
+        digest = hashlib.sha256(data).hexdigest()
+        (out / path).write_text(f"work: widget\nreview: fresh\nmodel: cross\nartifact: base={base} head={head}\n"
+                                f"bundle: sha256={digest}\n{carry}\n<!-- form:report v1 required -->\n"
+                                f"# Review\n\n## Acceptance\n{EVIDENCE}")
+    result = _attest_raw(out, "--with", current, "--with", previous, "--bundle", str(bundle), "--dry-run")
+    assert result.returncode == 1 and "rides alone" in result.stderr, result.stderr
+    assert f"{previous}: form.bundle-mismatch" not in result.stderr
+    assert (f"{current}: form.bundle-mismatch" in result.stderr) is (not current_matches)
 
 
 @pytest.mark.parametrize("shape", ["preserved-full", "preserved-short", "normalised-case",
@@ -1958,6 +1994,20 @@ def test_289_table_strike_needs_confirmation(render, tmp_path):
     report.write_text(report.read_text().replace(EVIDENCE, "AC-1: struck\n"))
     run = _attest_raw(out, "--with", str(report), "--dry-run")
     assert run.returncode == 0, run.stderr
+
+
+def test_289_code_attest_requires_evidence_for_numbered_table_row(render, tmp_path):
+    """AC-11: a report for only the list criterion cannot certify the plan."""
+    out, base, _ = _repo(render, tmp_path)
+    plan = next((out / ".process-work/plans").glob("*.md"))
+    plan.write_text(PLAN + "\n## Acceptance criteria\n\n| # | Criterion | Proof |\n"
+                    "| --- | --- | --- |\n"
+                    "| 2 | AC-2: When closed, the widget shall stop | tests/test_widget.py::test_widget |\n")
+    _commit_path(out, plan)
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    report = _artifact_report(out, base, head)
+    result = _attest_raw(out, "--with", report, "--dry-run")
+    assert result.returncode == 1 and "AC-2 has no line in the report" in result.stderr, result.stderr
 
 
 @pytest.mark.parametrize("sealed_plan", [False, True])

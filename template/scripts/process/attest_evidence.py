@@ -1441,7 +1441,18 @@ class CriterionRow(NamedTuple):
 
 
 _TABLE_ID = re.compile(_AC)
+_TABLE_KEY = re.compile(_AC + r"(?:[ \t]+\([^()\n]+\))?")
 _TABLE_STRIKE = re.compile(r"~~" + _AC + r"~~")
+_TABLE_TEST_FILE = re.compile(
+    r"(?:[\w.-]+/)*(?:(?:tests?|specs?|__tests__)/[\w./-]+|"
+    r"(?:test_[\w.-]+|[\w.-]+[._-](?:test|spec|tests)))\.[\w]+",
+    re.IGNORECASE,
+)
+
+
+def table_test_reference(cell: str) -> bool:
+    value = cell.strip("`*_").strip()
+    return bool(_NAMES_A_TEST.match(value) or _TABLE_TEST_FILE.fullmatch(value))
 
 
 def _table_criterion(n: int, cells: list[str]) -> CriterionRow:
@@ -1454,9 +1465,13 @@ def _table_criterion(n: int, cells: list[str]) -> CriterionRow:
         return CriterionRow(n, key, struck=valid, table=True, malformed=not valid)
     if match := AC_LINE.fullmatch(first):
         if match["body"] and len(cells) <= 2:
+            if table_test_reference(match["body"]):
+                return CriterionRow(n, ac_key(match), proof=match["body"], table=True)
             return CriterionRow(n, ac_key(match), match["body"], cells[1] if len(cells) == 2 else "",
                                 table=True)
-    if match := _TABLE_ID.fullmatch(first.strip("`*_")):
+    if match := _TABLE_KEY.fullmatch(first.strip("`*_")):
+        if len(cells) >= 2 and table_test_reference(cells[1]):
+            return CriterionRow(n, ac_key(match), proof=cells[1], table=True)
         if len(cells) in (2, 3) and cells[1]:
             return CriterionRow(n, ac_key(match), cells[1], cells[2] if len(cells) == 3 else "", table=True)
     if match := _TABLE_ID.match(first.lstrip("~`*_")):
@@ -1583,9 +1598,9 @@ def _named_criteria(plan: str, spec: str) -> tuple[str, str, set[str], set[str],
 
 
 def _criteria_mentions(text: str) -> tuple[set[str], set[str]]:
-    table = {row.line: row.key for row in criteria_rows(text) if row.table}
+    table = {row.line: row.key for row in criteria_rows(text) if row.table and row.key}
     prose = "\n".join(line for n, line in enumerate(text.split("\n"), 1) if n not in table)
-    names = {key for key in table.values() if key}
+    names = set(table.values())
     return (names | {ac_key(m) for m in AC_ID.finditer(prose)},
             names | {ac_key(m) for m in _BARE_MENTION.finditer(prose)})
 

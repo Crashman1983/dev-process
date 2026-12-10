@@ -56,7 +56,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import certificate  # noqa: E402
-from form_strict import RECEIPT_ENV, comparison_base, mode_report  # noqa: E402
+from form_strict import NO_BASE, RECEIPT_ENV, comparison_base, mode_report  # noqa: E402
 from gate_modes_core import form_mode  # noqa: E402
 import merge_route  # noqa: E402
 import process_git  # noqa: E402
@@ -599,8 +599,9 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     proved = certificate.evidence_hash(json.dumps(cfg, sort_keys=True) + (suffix or "")) if cfg else "none"
     expected_mode, _ = form_mode(root)
     expected_base = comparison_base(root, head)
+    cacheable_base = bool(expected_base) or expected_mode == "shadow"
     mode_digest = certificate.evidence_hash(expected_mode)
-    form_key = f"modes={mode_digest} base={expected_base}"
+    form_key = f"modes={mode_digest} base={expected_base or NO_BASE}"
     sha_key = f"sha {head} {klass} {scope} {proved} {form_key}"
     tree_proof = f"tree {tree} {klass} {scope} {proved}" if tree else ""
     tree_key = f"{tree_proof} {form_key}" if tree_proof else ""
@@ -610,7 +611,7 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     if klass == "branch" and changed is not None and head:
         code_paths = sorted(p for p, c in classes.items() if c not in (quiet.BOOKKEEPING_CLASS, quiet.INERT_CLASS))
         reach = certificate.evidence_hash(proved + "\0" + "\0".join(code_paths))
-    stamps = _stamps(root) if not skips and suffix is not None and expected_base else set()
+    stamps = _stamps(root) if not skips and suffix is not None and cacheable_base else set()
     if head and sha_key in stamps:
         _say(f"{head[:10]} passed this push before ({klass}, {scope}) — nothing to run")
         ran["gates"] = True
@@ -618,7 +619,7 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     # A tree hit only reuses tests. Every gate still runs with current inputs.
     # Require the new key format so stamps from before this check rerun once.
     tree_hit = bool(tree_proof) and any(
-        re.fullmatch(r"modes=[0-9a-f]{16} base=(?:[0-9a-f]{40}|[0-9a-f]{64})", key[len(tree_proof) + 1:])
+        re.fullmatch(r"modes=[0-9a-f]{16} base=(?:[0-9a-f]{40}|[0-9a-f]{64}|none)", key[len(tree_proof) + 1:])
         for key in stamps if key.startswith(tree_proof + " ")
     )
     gate_report = ""
@@ -677,7 +678,7 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
                    or certificate.env_problem(cfg["certificate_env"] if cfg else ())
                    or moved_problem
                    or ("form-strict mode or comparison base did not match the push key"
-                       if not expected_base or gate_report != mode_report(expected_mode, expected_base)
+                       if not cacheable_base or gate_report != mode_report(expected_mode, expected_base)
                        or expected_mode != form_mode(root)[0]
                        or expected_base != comparison_base(root, head) else None)
                    or ("the remote lane's fingerprint is unknown" if suffix is None or after is None else None)

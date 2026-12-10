@@ -525,6 +525,28 @@ def test_the_remote_side_of_an_update_bounds_the_change_without_a_base(project, 
     assert _probe(tmp_path) == ["g", "t app_tests"]
 
 
+def test_push_stamps_a_shadow_comparison_without_a_base(project, tmp_path):
+    """AC-5: a repeat of the same single-branch push can reuse the shadow result."""
+    out, _bare, git = project
+    assert _push(git, "origin", "feature").returncode == 0
+    _probe(tmp_path)
+    _drop_integration_refs(out, git)
+    _write(out, "app/code.py", "x = 4\n")
+    git("commit", "-qam", "more")
+
+    first = _push(git, "--dry-run", "origin", "feature")
+    assert first.returncode == 0, first.stderr
+    assert "form-strict: mode=shadow base=none" in first.stderr + first.stdout
+    head = git("rev-parse", "HEAD").stdout.strip()
+    stamps = (out / ".git/process-push-ok").read_text().splitlines()
+    assert any(line.startswith(f"sha {head} ") and line.endswith(" base=none") for line in stamps)
+    assert _probe(tmp_path) == ["g", "t app_tests"]
+
+    second = _push(git, "--dry-run", "origin", "feature")
+    assert second.returncode == 0 and "passed this push before" in second.stderr, second.stderr
+    assert _probe(tmp_path) == []
+
+
 def test_a_failing_selector_cannot_judge_the_push(project, tmp_path):
     """Refute m3: exit 2, not a frame crash."""
     out, bare, git = project

@@ -16,10 +16,11 @@ from gate_modes_core import base_ref  # noqa: E402
 from process_git import fork_point, git_environment, git_out  # noqa: E402
 
 RECEIPT_ENV = "PROCESS_FORM_GATE_RECEIPT"
+NO_BASE = "none"
 
 
 def mode_report(mode: str, base: str) -> str:
-    return f"form-strict: mode={mode} base={base or 'unavailable'}"
+    return f"form-strict: mode={mode} base={base or NO_BASE}"
 
 
 def comparison_base(root: Path, head: str, integration: str | None = None) -> str:
@@ -78,24 +79,29 @@ def _work(rel: str, data: bytes) -> str | None:
     return f"{work}-plan" if work and fields.get("phase") == ["plan"] else work
 
 
-def _show(root: Path, head: str, mode: str, rel: str, work: str | None, findings: list[str]) -> None:
+def _show(root: Path, head: str, mode: str, rel: str, work: str | None, findings: list[str],
+          *, once: bool = False) -> None:
     for finding in findings:
         rule, _, message = finding.removeprefix(f"{rel}: ").partition(": ")
         print(f"{rule}: {rel}: {message}")
     form_observation(root, entry="push", mode=mode, work=work, head=head or None,
-                     eligible=True, findings=findings, rel=rel)
+                     eligible=True, findings=findings, rel=rel, once=once)
 
 
 def check(root: Path, base: str, head: str, mode: str) -> int:
     if not head and not git_out(root, "rev-parse", "--verify", "-q", "HEAD"):
         print("form-strict: no commit to check")
         return 0
+    if not base:
+        rel = "<pushed tree>"
+        finding = Finding("form.base-unavailable", rel, "no unique comparison base with the integration ref",
+                          "fetch the integration ref and verify the pushed objects with git")
+        _show(root, head, mode, rel, None, [str(finding)], once=mode == "shadow")
+        return 1
     failed = False
     try:
-        if not base:
-            raise ValueError("no unique comparison base with the integration ref")
         for (old, old_mode, old_oid), (rel, new_mode, new_oid) in _changes(root, base, head):
-            if not (_record(old) or _record(rel)):
+            if new_mode == b"000000" or not (_record(old) or _record(rel)):
                 continue
             before = _blob(root, old_mode, old_oid, old)
             data = _blob(root, new_mode, new_oid, rel)
@@ -126,7 +132,8 @@ def main() -> int:
     parser.add_argument("--head", required=True)
     parser.add_argument("--mode", choices=("shadow", "armed"), required=True)
     args = parser.parse_args()
-    return check(Path(__file__).resolve().parents[2], args.base, args.head, args.mode)
+    return check(Path(__file__).resolve().parents[2],
+                 "" if args.base == NO_BASE else args.base, args.head, args.mode)
 
 
 if __name__ == "__main__":

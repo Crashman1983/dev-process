@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 _PASS = "import sys; sys.exit(0)\n"
 _FAIL = "import sys; print('nope'); sys.exit(1)\n"
 
@@ -291,6 +293,26 @@ def test_an_observed_new_gate_keeps_its_failures_and_weakened_gates_are_named(re
     # ui-check observes by template default (v2.84) and is named beside it
     assert "3 not blocking: ui-check shadow, form-strict shadow, bad shadow" in g.stdout and "not blocking by record" in g.stderr
     assert "nothing to restore" in _modes(out, "sentinel", "--dry-run").stdout
+
+
+@pytest.mark.parametrize("at_ref", [False, True])
+def test_form_mode_names_unreadable_local_gates_and_uses_default(render, tmp_path, at_ref):
+    out = _project(render, tmp_path)
+    path = out / "docs/process/gates.local.json"
+    original = path.read_bytes()
+    path.write_bytes(b"\xff")
+    if at_ref:
+        _land(out, "unreadable integration config")
+        path.write_bytes(original)
+    code = ("import sys; from pathlib import Path; sys.path.insert(0, 'scripts/process'); "
+            "from gate_modes_core import form_mode; mode, problems = form_mode(Path.cwd()); "
+            "print(mode); print(*problems, sep='\\n')")
+    result = subprocess.run([sys.executable, "-S", "-c", code], cwd=out,
+                            capture_output=True, text=True, check=True)
+    assert result.stdout.splitlines()[0] == "shadow", result.stdout
+    assert "gates.local.json" in result.stdout and "unreadable" in result.stdout
+    if at_ref:
+        assert "origin/main" in result.stdout
 
 
 def test_weaken_hold_until_blocks_restore(render, tmp_path):

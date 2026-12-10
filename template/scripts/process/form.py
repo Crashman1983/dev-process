@@ -25,7 +25,7 @@ import check_review as review  # noqa: E402
 import gate_events  # noqa: E402
 from check_plan_structure import _heading_level, _is_proof  # noqa: E402
 from markdown_read import ambiguity_problem, blanked, headings, visible_lines  # noqa: E402
-from process_git import FileLock, git_environment  # noqa: E402
+from process_git import FileLock, git_environment, git_out  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 REPORT_MARKERS = ("<!-- form:report v1 -->", "<!-- form:report v1 required -->")
@@ -42,6 +42,8 @@ _BUNDLE_WRITER = re.compile(
 _BUNDLE_ROUND = re.compile(r"(?:^|[ \t])--round[ \t]+([0-9]+)(?=[ \t]|$)")
 _UNSAFE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029\ufeff\ufffd]|<!--|-->")
 _PLACEHOLDER = re.compile(review.PLACEHOLDER + r"\S")
+_SECTION_PLACEHOLDER = re.compile(r"<[\w.…][^<>:/=@]*>|\.{3}|…|(?i:TODO)(?::[ \t]+.*)?")
+_CLOSING_TAG = re.compile(r"</[A-Za-z][\w-]*>")
 _FIELD_PLACEHOLDER = re.compile(r"<(?:trigger|system|response|path|test|id|issue|reason|name|model|why)>")
 _CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\n[ \t]*\n)[\s\S])*?(?<!`)\1(?!`)")
 
@@ -200,7 +202,9 @@ def contract_findings(rel: str, data: bytes) -> list[str]:
         start = matches[0]
         end = next((h.lineno for h in sections if h.lineno > start and h.level <= 2), len(lines) + 1)
         body = [visible[n].strip() for n in range(start + 1, end) if visible.get(n, "").strip()]
-        if not body or any(not _PLACEHOLDER.match(line) for line in body):
+        opening_tags = {"<" + line[2:].casefold() for line in body if _CLOSING_TAG.fullmatch(line)}
+        if not body or any(_SECTION_PLACEHOLDER.fullmatch(line) and line.casefold() not in opening_tags
+                           for line in body):
             finding("placeholder", f"unfinished ## {name} section", f"fill ## {name}")
     block, _ = ev.criteria_block(raw, rel)
     acceptance = next((h.lineno for h in sections if h.level == 2
@@ -217,19 +221,42 @@ def contract_findings(rel: str, data: bytes) -> list[str]:
 
 
 def form_observation(root: Path, *, entry: str, mode: str, work: str | None,
-                     head: str | None, eligible: bool, findings: list[str], rel: str) -> None:
+                     head: str | None, eligible: bool, findings: list[str], rel: str,
+                     once: bool = False) -> None:
     """Write the capture plan's passive observation when telemetry is present."""
     try:
         import observe_events
     except ImportError:
         return
     rules = sorted({line.removeprefix(f"{rel}: ").partition(":")[0] for line in findings})
-    observe_events.append(root, {
+    row = {
         "at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "kind": "form", "entry": entry, "mode": mode,
         "outcome": "refused" if eligible and mode == "armed" else "would-refuse",
         "work": work, "head": head, "eligible": eligible, "rules": rules,
-    })
+    }
+    if not once:
+        observe_events.append(root, row)
+        return
+    # Serialize the lookup and append with other form gates. The observation
+    # stream itself supplies the deduplication history across worktrees.
+    try:
+        git_common = git_out(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if not git_common:
+            return
+        common = Path(git_common)
+        with FileLock(common / "form-observation.lock"):
+            months = sorted(common.glob("observations-????-??.jsonl"))
+            if months:
+                first, last = (dt.datetime.fromisoformat(path.stem.removeprefix("observations-") + "-01")
+                               .replace(tzinfo=dt.timezone.utc) for path in (months[0], months[-1]))
+                rows, _ = observe_events.read(root, first, last + dt.timedelta(days=32))
+                keys = ("kind", "entry", "outcome", "head", "rules")
+                if any(all(old.get(key) == row[key] for key in keys) for old in rows):
+                    return
+            observe_events.append(root, row)
+    except (OSError, ValueError) as exc:
+        print(f"form: observation unavailable: {exc}", file=sys.stderr)
 
 
 def _pinned_plan(root: Path, work: str, tip: str) -> tuple[str, str]:
@@ -448,7 +475,7 @@ def _ac_meta(args, root: Path) -> str:
     work = review.DATE_PREFIX.sub("", review.plan_stem(rel))
     if not work or work in (".", ".."):
         raise Findings(f"{rel}: use a plan name with a work slug")
-    sidecar, why = ev._repo_rel(root, Path(".process-work") / work / "ac-provenance.json")
+    sidecar, why = ev._repo_rel(root, Path(".process-work/ac-provenance") / work / "ac-provenance.json")
     if sidecar is None:
         raise OSError(why)
     old = _source(root, sidecar) if (root / sidecar).exists() else None

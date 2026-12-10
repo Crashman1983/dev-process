@@ -71,7 +71,8 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling import
 from attest_evidence import (  # noqa: E402
-    _NAMES_A_TEST, _STRUCK_MARK, criteria_block, criteria_rows, seal_issue_findings,
+    _NAMES_A_TEST, _STRUCK_MARK, CriterionRow, criteria_block, criteria_rows, seal_issue_findings,
+    table_test_reference,
 )
 from check_review import (  # noqa: E402  (one owner for plan grammar and fences)
     DECISION_LINE,
@@ -174,9 +175,13 @@ AC_FORMS = ("accepted AC forms: `AC-<id>: When <trigger>, <system> shall <respon
 
 def criteria_findings(rel: str, text: str, shall_words: list[str], *, need_tests: bool) -> list[str]:
     """The criterion and planned-test findings of one plan (unfenced text)."""
+    return _criteria_findings(rel, list(criteria_rows(text)), shall_words, need_tests=need_tests)
+
+
+def _criteria_findings(rel: str, rows: list[CriterionRow], shall_words: list[str],
+                       *, need_tests: bool) -> list[str]:
     out: list[str] = []
     shall = re.compile(r"\b(?:" + "|".join(re.escape(w) for w in shall_words) + r")\b", re.IGNORECASE)
-    rows = list(criteria_rows(text))
     struck = {row.key for row in rows if row.struck}
     criteria: dict[str, int] = {}
     proven: set[str] = set()
@@ -191,7 +196,7 @@ def criteria_findings(rel: str, text: str, shall_words: list[str], *, need_tests
             continue
         if row.struck or not key:
             continue
-        if row.proof and _is_proof(row.proof):
+        if row.proof and (_is_proof(row.proof) or table_test_reference(row.proof)):
             proven.add(key)
         if key in struck and not _is_proof(body):
             continue
@@ -700,7 +705,19 @@ def check(root: Path, env: dict[str, str] | None = None) -> tuple[list[str], lis
         hard += form_findings
         if seal:
             hard += seal_issue_findings(rel, raw, seal)
-        hard += criteria_findings(rel, text, shall_words, need_tests=need_tests)
+        rows = list(criteria_rows(text))
+        findings = _criteria_findings(rel, rows, shall_words, need_tests=need_tests)
+        if any(row.table and row.key for row in rows):
+            from form import required_marker
+
+            if not required_marker(rel, raw.encode("utf-8")):
+                # Table diagnostics are advisory for legacy plans. List evidence
+                # still has to meet the same requirements it had before tables.
+                legacy = _criteria_findings(rel, [row for row in rows if not row.table],
+                                            shall_words, need_tests=need_tests)
+                soft.extend(finding for finding in findings if finding not in legacy)
+                findings = legacy
+        hard += findings
         hard += transitions_findings(rel, raw, need_tests=need_tests)
         seen = [h.text for h in headings(raw) if h.level in (2, 3)]  # as rendered (#443)
         for name in sections:
