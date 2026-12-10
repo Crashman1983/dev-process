@@ -106,7 +106,7 @@ process already cleared. Sibling imports; stdlib only."""
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 import contextlib
 import datetime as _dt
 import errno
@@ -493,8 +493,14 @@ def _fresh_pass(root: Path, base_sha: str, tip: str) -> Freshness | str:
     return Freshness(fresh, plan_review, unknown_heads, compared)
 
 
-def _pinned_invalid(root: Path, base_sha: str, tip: str, records: list[dict]) -> dict[int, str]:
-    """Validate full rounds carried by tip against boarding's pinned base."""
+def _pinned_invalid(root: Path, base_sha: str, tip: str,
+                    records: list[dict]) -> tuple[dict[int, str], dict[int, str]]:
+    """Validate full rounds carried by tip against boarding's pinned base:
+    (relaxed, strict). Strict: every base off the fork point. Relaxed, for pass
+    filtering and coverage: minus a stacked base that landed rewritten as the same
+    change (`_review._landed_base`, #540) — only when the pinned base is, right now,
+    a remote-tracking integration ref (`_review.landing_ref`); a local boarding
+    base stays strict. Plan caps keep the strict dict."""
     if not base_sha or not tip or base_sha.startswith("-") or tip.startswith("-"):
         raise _review.GitReadError("invalid boarding revision")
 
@@ -511,6 +517,8 @@ def _pinned_invalid(root: Path, base_sha: str, tip: str, records: list[dict]) ->
     in_range = set(read("rev-list", resolved_tip, "--not", resolved_base, "--").split())
     forks: dict[str, str] = {}
     invalid = {}
+    relaxed = {}
+    landing: list[bool] = []  # is the pinned base a remote integration ref? asked once, on need
     for record in records:
         base, head = record.get("base"), record.get("head")
         if not base or head not in in_range:
@@ -522,7 +530,12 @@ def _pinned_invalid(root: Path, base_sha: str, tip: str, records: list[dict]) ->
             forks[head] = bases[0]
         if base != forks[head]:
             invalid[id(record)] = f"base {base[:12]} is not the fork point {forks[head][:12]}"
-    return invalid
+            if not landing:
+                landing.append(any(_review.landing_ref(root, ref) == resolved_base
+                                   for ref in _review.integration_refs(root)))
+            if not (landing[0] and _review._landed_base(root, base, head, resolved_base)):
+                relaxed[id(record)] = invalid[id(record)]
+    return relaxed, invalid
 
 
 def _standing_blocks(root: Path, base_sha: str, tip: str, fr: Freshness, *,
@@ -549,7 +562,7 @@ def _standing_blocks(root: Path, base_sha: str, tip: str, fr: Freshness, *,
             return malformed
         compared = fr.compared
         # A base-side pass can name a head that is still in the boarding range.
-        bad = _pinned_invalid(root, base_sha, tip, [r for _loc, r in at_tip] + compared.at_base)
+        bad, strict_bad = _pinned_invalid(root, base_sha, tip, [r for _loc, r in at_tip] + compared.at_base)
         at_tip = [(loc, r) for loc, r in at_tip if r["verdict"] != "pass" or id(r) not in bad]
         blocked_keys = {_review._verdict_key(r["work"]) for _loc, r in at_tip + compared.seen
                         if r["verdict"] == "block"}
@@ -563,7 +576,7 @@ def _standing_blocks(root: Path, base_sha: str, tip: str, fr: Freshness, *,
                        and id(r) not in bad]
         standing = _review._blocks(
             at_tip + history_blocks + base_passes, canonical=True,
-            capped=_review.plan_cap_identities(root, base_sha, tip, compared, at_tip, invalid=bad))
+            capped=_review.plan_cap_identities(root, base_sha, tip, compared, at_tip, invalid=strict_bad))
         if not standing:
             return []
         in_flight = _review.paths_in_flight(root, tip, base=base_sha, strict=True)
@@ -1366,7 +1379,7 @@ def _origin_pass_problem(root: Path, base: str, tip: str, fr: Freshness, branch_
                and not _review.independence_problems(int(r["tier"]), "pass", r["independence"].split(","))
                and fr.fresh(r)]
     try:
-        invalid = _pinned_invalid(root, base, tip, records) if records else {}
+        invalid = _pinned_invalid(root, base, tip, records)[0] if records else {}
         proof = {_review._record_identity(r) for r in records if id(r) not in invalid}
         if not proof or not _covers(root, passes, ids, tier, tip, branch_passes, base,
                                     fresh=lambda r: _review._record_identity(r) in proof):
@@ -2296,6 +2309,58 @@ def _echo(text: str, end: str = "\n") -> None:
         print(text.encode(enc, "replace").decode(enc), end=end, flush=True)
 
 
+# #535 T1: the failure text of a run that is not green, in the run log. Whole escape
+# sequences go first — CSI; OSC, DCS, SOS, PM and APC strings up to their ST or BEL, an
+# unterminated one to the end of the line; then any other two-byte ESC sequence — then
+# single C0 controls (tab kept), C1 and DEL, and the Unicode line and paragraph separators
+_ESC_SEQ = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]?"
+                      r"|\x1b[\]PX^_](?:[^\x07\x1b]|\x1b(?!\\))*(?:\x07|\x1b\\|$)"
+                      r"|\x1b[ -/]*[0-~]?")
+_CONTROL = re.compile("[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029]")
+FAILURE_LINE_CHARS = 500
+FAILURE_LINES = 200
+FAILURE_BYTES = 32 * 1024
+FAILURE_CMD_CHARS = 200
+
+
+def _clean_output(line: str) -> str:
+    """One output line as the log may hold it: no escape sequence, no control character,
+    at most FAILURE_LINE_CHARS characters."""
+    return _CONTROL.sub("", _ESC_SEQ.sub("", line))[:FAILURE_LINE_CHARS]
+
+
+class _FailureTail:
+    """The last lines of a run's output, cleaned, bounded to FAILURE_LINES lines and
+    FAILURE_BYTES bytes of UTF-8 — whichever is smaller; `seen` counts every line fed."""
+
+    def __init__(self) -> None:
+        self.lines: deque[str] = deque()
+        self.seen = 0
+        self._bytes = 0
+
+    def feed(self, line: str) -> None:
+        self.seen += 1
+        line = _clean_output(line)
+        self.lines.append(line)
+        self._bytes += len(line.encode("utf-8", "replace"))
+        while len(self.lines) > FAILURE_LINES or (self._bytes > FAILURE_BYTES and self.lines):
+            self._bytes -= len(self.lines.popleft().encode("utf-8", "replace"))
+
+
+def _failure_block(lines, cmd: str, *, seen: int | None = None) -> list[str]:
+    """The log lines of a failure text: a header, then each kept line after `| ` — no
+    output line can read as a train line. `seen`: how many lines the run printed (default:
+    `lines`). Nothing when the run printed nothing."""
+    tail = _FailureTail()
+    for line in lines:
+        tail.feed(line)
+    total = tail.seen if seen is None else seen
+    if not total:
+        return []
+    head = _clean_output(cmd)[:FAILURE_CMD_CHARS]
+    return [f"failure text of {head}: last {len(tail.lines)} of {total} lines", *(f"| {x}" for x in tail.lines)]
+
+
 def _sh(cwd: Path, cmd: str, log, timeout: float | None = None, *, verdict: bool = False, **kw):
     """`_sh_verdict`'s state alone; with `verdict` the whole `(state, reason, cause)` —
     `_marked_verdict` asks here, so one seam runs every suite command."""
@@ -2345,6 +2410,7 @@ def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeo
     scan = flakes.TimeoutScan(signatures) if observe is not None else None
     remote: list[float] = []
     began = _load_wall()
+    tail = _FailureTail()  # #535 T1: what a run that is not green said last
 
     def _observed(killed: bool) -> None:
         if observe is None or load_watch is None or scan is None:
@@ -2376,6 +2442,7 @@ def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeo
             for line in proc.stdout:
                 _echo(line, end="")
                 line = line.rstrip("\n")
+                tail.feed(line)
                 if keep is not None and len(keep) < flakes.KEEP_LINES \
                         and flakes._kept(line):
                     keep.append(line)
@@ -2397,6 +2464,8 @@ def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeo
         if expired.is_set():
             _observed(True)
             log(f"$ {cmd} → killed after {timeout:g} s ({timeout_state})")
+            for said in _failure_block(tail.lines, cmd, seen=tail.seen):
+                log(said)
             _echo(f"train: `{cmd}` did not finish in {timeout:g} s — killed")
             return timeout_state, "timeout", None
         facts = read_facts(cmd, rc, [*red, *kept], os.environ.get("MAKELEVEL", "0"),
@@ -2406,6 +2475,9 @@ def _sh_verdict(cwd: Path, cmd: str, log, timeout: float | None = None, *, timeo
         state, why = decide(facts)
         _observed(False)
         log(f"$ {cmd} → exit {rc} ({state}{'' if rc == 0 else ' — ' + why + ', ' + _load()})")
+        if state != "green":
+            for said in _failure_block(tail.lines, cmd, seen=tail.seen):
+                log(said)
         return state, why, abort_cause(facts)
     finally:
         if disk_watch is not None:
@@ -3089,6 +3161,140 @@ def _resolve_id(wt: Path, rootkey, node_id: str) -> tuple[str, str] | None:
     return rel, name
 
 
+def _resolve_red_ids(wt: Path, plan, ids: list[str]):
+    """Each red id in order: `(id, sessions, hit)` — in how many pytest sessions of the heal
+    plan `plan` it is, and `_resolve_id`'s answer at `wt`'s HEAD with that session's rootdir.
+    An id in more than one session is not resolved (`hit` None): which one failed again is
+    unknown (Neon cr1-7). Lazy: a caller that stops at the first bad id resolves no more."""
+    for tid in ids:
+        sessions = [i for i, k in enumerate(plan.keep) if k and tid in k]
+        if len(sessions) > 1:
+            yield tid, len(sessions), None
+            continue
+        n = sessions[0] if sessions else None
+        key = (plan.first[n].get("key") or [None]) if n is not None else [None]
+        yield tid, len(sessions), _resolve_id(wt, key[0] if key else None, tid)
+
+
+def _red_files(wt: Path, plan, ids: list[str]) -> set[str] | None:
+    """#535 T2: the files of the red tests at `wt`'s HEAD — None (unknown) unless every id
+    is in exactly one pytest session and resolves there."""
+    files: set[str] = set()
+    for _tid, sessions, hit in _resolve_red_ids(wt, plan, ids):
+        if sessions != 1 or hit is None:
+            return None
+        files.add(hit[0])
+    return files or None
+
+
+_FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def _commit_sha(root: Path, ref: str) -> str | None:
+    """`ref` as a full commit SHA, or None."""
+    r = _git(root, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}")
+    sha = r.stdout.strip() if r.returncode == 0 else ""
+    return sha if _FULL_SHA.fullmatch(sha) else None
+
+
+def _reaches(root: Path, base: str, tip: str, red_files, cfg) -> bool | None:
+    """#535 T2: does the passenger at `tip` reach a red test? Its own diff — from its one
+    fork off the train's `base` to `tip` — through the train's guarded selection
+    (`test_select._select_core`, as the armed selection asks it). False only when every red
+    file has exactly one owning stack whose selection is a list, no listed target of any
+    stack holds a red file, and no pin of a stack that runs full names one. None —
+    unknown — for no red files, no `train_select`, refs that are no commits, a criss-cross
+    or missing fork, a selection that is off or full, and any error: the caller then
+    blames as today."""
+    if not red_files or not cfg or "train_select" not in cfg:
+        return None
+    try:
+        import test_select  # noqa: PLC0415
+        import testing_config  # noqa: PLC0415
+        base_sha, tip_sha = _commit_sha(root, base), _commit_sha(root, tip)
+        if base_sha is None or tip_sha is None:
+            return None
+        r = _git(root, "merge-base", "--all", base_sha, tip_sha)
+        forks = r.stdout.split() if r.returncode == 0 else []
+        if len(forks) != 1 or not _FULL_SHA.fullmatch(forks[0]):
+            return None
+        selected, _why, _ = test_select._select_core(
+            root, tip_sha, forks[0], cfg, testing_config.train_select_settings(cfg),
+            say=lambda _m: None, config_tree=tip_sha, armed=True)
+        if selected is None:
+            return None
+        stacks = cfg["stacks"]
+        red = sorted(red_files)
+        owners = test_select._train_owner_map(stacks, set(red))
+        for path in red:
+            names = owners.get(path) or []
+            if len(names) != 1 or not isinstance(selected.get(names[0]), list):
+                return None
+        listed = [t for value in selected.values() if isinstance(value, list) for t in value]
+        pinned = [t for s in stacks if selected.get(s["name"]) == "full"
+                  for targets in (s.get("pins") or {}).values() for t in targets]
+        if any(test_select._dir_contains(t, path) for t in (*listed, *pinned) for path in red):
+            return True
+        return False
+    except Exception:  # noqa: BLE001 — an unknown reach blames as today
+        return None
+
+
+UNATTRIBUTED_ROWS_MAX = 8 << 20
+
+
+def _unattributed_before(root: Path, tip: str) -> str | None:
+    """#535 T3, the cap: why the passenger at `tip` cannot leave unattributed — an earlier
+    train left this tip unattributed already, or the train rows cannot be trusted (a
+    symlink, no regular file, over UNATTRIBUTED_ROWS_MAX bytes, unreadable, no UTF-8, a
+    row that is no object, a malformed `unattributed`). None: it may (no rows yet, the
+    first train, included)."""
+    try:
+        path = _train_dir(root) / PHASES_FILE
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"the train rows cannot be opened ({exc.strerror or exc})"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return "the train rows are no regular file"
+        if st.st_size > UNATTRIBUTED_ROWS_MAX:
+            return f"the train rows are over {UNATTRIBUTED_ROWS_MAX >> 20} MiB"
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            raw = fh.read(UNATTRIBUTED_ROWS_MAX + 1)
+    except OSError as exc:
+        return f"the train rows cannot be read ({exc.strerror or exc})"
+    finally:
+        os.close(fd)
+    if len(raw) > UNATTRIBUTED_ROWS_MAX:
+        return f"the train rows are over {UNATTRIBUTED_ROWS_MAX >> 20} MiB"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return "the train rows are no UTF-8"
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            return f"train row {n} is no JSON (truncated or corrupt)"
+        if not isinstance(row, dict):
+            return f"train row {n} is no object"
+        if "unattributed" not in row:
+            continue
+        left = row["unattributed"]
+        if not isinstance(left, list) or not all(isinstance(e, dict) and isinstance(e.get("sha"), str)
+                                                 for e in left):
+            return f"train row {n} has a malformed `unattributed`"
+        if any(e["sha"] == tip for e in left):
+            stamp = row.get("stamp") if isinstance(row.get("stamp"), str) else f"row {n}"
+            return f"the train of {_clean_output(stamp)[:40]} left this tip unattributed already"
+    return None
+
+
 def _attribute_new(root: Path, base: str, wt: Path, aboard: list[str], shas: dict[str, str],
                    plan, ids: list[str]) -> tuple[str | None, str]:
     """#378 rule 1 (v2.120): the passenger that adds every red test, or None and why not.
@@ -3100,14 +3306,10 @@ def _attribute_new(root: Path, base: str, wt: Path, aboard: list[str], shas: dic
     if not ids:
         return None, "no red ids"
     where: list[tuple[str, str]] = []
-    for tid in ids:
-        sessions = [i for i, k in enumerate(plan.keep) if k and tid in k]
-        if len(sessions) > 1:
+    for tid, sessions, hit in _resolve_red_ids(wt, plan, ids):
+        if sessions > 1:
             # two sessions share the relative id: which one failed again is unknown (Neon cr1-7)
-            return None, f"{tid}: in {len(sessions)} pytest sessions"
-        n = sessions[0] if sessions else None
-        key = (plan.first[n].get("key") or [None]) if n is not None else [None]
-        hit = _resolve_id(wt, key[0] if key else None, tid)
+            return None, f"{tid}: in {sessions} pytest sessions"
         if hit is None:
             return None, f"{tid}: file or function unknown"
         where.append(hit)
@@ -3231,7 +3433,8 @@ def _record_phases(root: Path, stamp: str, phases: dict[str, float], result: str
     red path's runs per kind and round (`docs/process/train.md`), `[]` when none ran.
     `preboard_checks`: what the preboard check decided (`pre_board`) — only when it was
     configured, so a row without it reads as before. `held`: who left before the push
-    on a hold set during the run (#335), `[]` when nobody did."""
+    on a hold set during the run (#335), `[]` when nobody did. `unattributed`: who left a
+    round unblamed (#535: `{branch, sha}`) — only when somebody did."""
     spent = {k: round(phases.get(k, 0.0), 1) for k in PHASES}
     with contextlib.suppress(OSError):  # the log line is best effort: the row below matters more
         log(f"phases ({result}): " + ", ".join(f"{k} {v:.0f} s" for k, v in spent.items() if v))
@@ -3246,6 +3449,9 @@ def _record_phases(root: Path, stamp: str, phases: dict[str, float], result: str
         row.update(shadow=True, departure_id=departure_id)
     if "preboard_checks" in outcome:
         row["preboard_checks"] = outcome["preboard_checks"]
+    if outcome.get("unattributed"):
+        # #535 T3: who left unblamed — the next train's cap reads it (`_unattributed_before`)
+        row["unattributed"] = [dict(e) for e in outcome["unattributed"]]
     for flag in ("selected", "quiet"):
         if outcome.get(flag):
             row[flag] = True
@@ -4555,6 +4761,14 @@ def _armed_protected(path: str, config: str) -> bool:
     return (bool(_ARMED_PROTECTED_COMPONENTS.intersection(parts)) or name == ".env" or name.startswith(".env.")
             or name.endswith(_ARMED_PROTECTED_SUFFIXES) or folded == config.casefold()
             or any(folded.startswith(prefix.casefold()) for prefix in PROCESS_PATHS))
+
+
+def protected_path(path: str) -> bool:
+    """The armed train's protected-path rule for one repo path — what an owner question's
+    reversibility asks (`owner_questions.classify`); one rule, read here."""
+    import testing_config  # noqa: PLC0415
+
+    return _armed_protected(path, testing_config.CONFIG)
 
 
 def _armed_holds(history: _History, others: list[tuple[str, str]]) -> tuple[list[str], str | None]:
@@ -6699,6 +6913,11 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
     retried = told = False
     # who left before the push: a hold set during the run (#335) — on the row as `held`
     held: list[str] = outcome.setdefault("held", []) if outcome is not None else []
+    # #535 T3: who left a round unblamed — red with it aboard, but its own diff reaches no red
+    # test and it ran green alone; on the row as `unattributed` ({branch, sha}), no `blocked`
+    unattributed: list[dict] = outcome.setdefault("unattributed", []) if outcome is not None else []
+    # the files of this round's red tests, read at rule 1 (#535 T2); None: unknown
+    red_files: set[str] | None = None
     seen = p.get("reports_seen")  # the report identities at boarding; None: no check
     origin_sources = p.get("origin_reports_seen")
     origin_passengers = {c["branch"] for c in p["candidates"] if (c.get("by") or "").startswith(ORIGIN_PASS)}
@@ -6754,7 +6973,10 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
 
     def _new_test_offender(state: str, ran: str | None, again: bool, heal, rerun: list
                            ) -> tuple[str, list[str]] | None:
-        """Rule 1's preconditions (plan Z, Decisions #378), then `_attribute_new`."""
+        """Rule 1's preconditions (plan Z, Decisions #378), then `_attribute_new`. Where they
+        hold, the red tests' files on the red tree go to `red_files` first (#535 T2) —
+        before `check_base` or a probe rebuilds `last_wt`."""
+        nonlocal red_files
         if state != "red" or ran != "unit" or not again or heal is None or last_wt is None:
             return None
         if heal_v is not None and heal_v.load:
@@ -6768,11 +6990,51 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         ids = flakes.red_again(heal, rerun)
         if not ids:
             return None
+        try:
+            red_files = _red_files(last_wt, heal, ids)
+        except Exception:  # noqa: BLE001 — unknown red files blame as today
+            red_files = None
         owner, why = _attribute_new(root, base, last_wt, aboard, shas, heal, ids)
         if owner is None:
             log(f"rule 1: no new-test offender — {why}")
             return None
         return owner, ids
+
+    def solo_verdict(offender: str, *, solo_ran: bool, unclear: bool = False) -> str | None:
+        """#535 T3, for a bisected offender whose own diff reaches no red test: its rule —
+        "solo" (it ran red alone), "bisect" (as before: no evidence either way) — or None:
+        it ran green alone with the suite run, and leaves this departure unattributed.
+        A load or environment stop of the solo run passes through: nobody is blamed."""
+        files = ", ".join(sorted(red_files or ()))
+        if solo_ran:
+            log(f"{offender} reaches no red test ({files}), but it already ran red alone — blamed")
+            return "solo"
+        if unclear:
+            # the first prefix, it alone, was no clean red (undefined, or it did not merge alone)
+            log(f"{offender} reaches no red test ({files}); its run alone was no clean red — blamed as before")
+            return "bisect"
+        tip = shas.get(offender)
+        if not (isinstance(tip, str) and _FULL_SHA.fullmatch(tip)):
+            log(f"{offender} reaches no red test ({files}); no commit SHA to name it by — blamed as before")
+            return "bisect"
+        if (why := _unattributed_before(root, tip)) is not None:
+            log(f"{offender} reaches no red test ({files}), but {why} — blamed as before, no solo run")
+            return "bisect"
+        log(f"{offender} reaches no red test ({files}) — one run of it alone decides")
+        saved = list(conflicted)
+        try:
+            sstate, smerged, _br = judged_load([offender], kind="probe", memo=False)
+            how = green_how
+        finally:
+            conflicted[:] = saved  # a solo build that conflicts is no conflict with the batch
+        if sstate == "red" and smerged == [offender]:
+            log(f"{offender} alone: red — blamed")
+            return "solo"
+        if sstate == "green" and how is None and smerged == [offender]:
+            return None
+        log(f"{offender} alone: {sstate}" + (f" ({how}, no suite run)" if sstate == "green" and how else "")
+            + ("" if smerged == [offender] else " — it did not merge alone") + " — blamed as before")
+        return "bisect"
 
     def _known_base() -> str:
         """The base verdict this round reads: a Selection round's own, else the train's."""
@@ -6838,6 +7100,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             # what the retry below ran and proved is this round's only (refute r3-3): a round
             # whose retry is skipped (the abort rule counted it red) reads nothing stale
             ran, again, heal, rerun = None, False, None, []
+            red_files = None
             round_sel = search_sel = round_base = None
             round_base_memo = False
             selected_verdict = quiet_verdict = False
@@ -7150,9 +7413,12 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             # prefix" names the offender, not whoever happened to board last.
             lo, hi = 1, len(aboard)
             prefix_how = None  # source of the green without a suite run for aboard[:lo-1]
+            first_red_alone = False  # #535: the prefix [aboard[0]] ran red, merged alone
             while lo < hi:
                 mid = (lo + hi) // 2
                 pstate, pmerged, _br = judged_load(aboard[:mid], kind="probe")
+                if mid == 1:
+                    first_red_alone = pstate == "red" and len(pmerged) == 1
                 # a prefix without the passenger that defines the suite cannot be
                 # judged by it — it is not the offender; where the base has the
                 # suite, a prefix without it lost it: red
@@ -7189,8 +7455,27 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                 if guard_state != "green":
                     raise EnvironmentRed("the base's suite was remembered green; run now it reads "
                                          f"{guard_state} — nobody is blamed (the host or the suite's command changed)")
+            # #535 T3: an offender whose own diff provably reaches no red test is blamed only
+            # on a red of its own: a first red prefix or a single passenger already is that
+            # run; else one solo run decides — green, it leaves this departure unattributed
+            rule = "bisect"
+            if _reaches(root, base, shas.get(offender, offender), red_files, cfg) is False:
+                rule = solo_verdict(offender, solo_ran=(lo == 1 and first_red_alone) or len(aboard) == 1,
+                                    unclear=lo == 1 and not first_red_alone)
+            if rule is None:
+                unattributed.append({"branch": offender, "sha": shas[offender]})
+                rounds[-1]["offender"] = {"rule": "unattributed", "candidate": offender}
+                retried = False
+                searching = ""
+                log(f"red with {offender} aboard, but its own diff reaches no red test and it ran green alone "
+                    "— left unattributed (no `blocked`: it rides the next train); rebuilding without it")
+                print(f"train: red with {offender} aboard, but it does not reach the red test and runs green "
+                      "alone — not blamed; it rides the next train. Rebuilding without it")
+                aboard = [b for b in aboard if b != offender]
+                _end_round(measure, f"dropped:{offender}")
+                continue
             blamed.append(offender)
-            rounds[-1]["offender"] = {"rule": "bisect", "candidate": offender}
+            rounds[-1]["offender"] = {"rule": rule, "candidate": offender}
             # the rest is a new combination: it earns its own flake re-run (the
             # base does not change — its verdict is kept)
             retried = False

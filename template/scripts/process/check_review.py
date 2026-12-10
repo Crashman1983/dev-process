@@ -414,6 +414,16 @@ DECISION_LINE = re.compile(_RECORD_LEAD + r"[*_]*DECISION[*_]*[ \t]+\d{4}-\d{2}-
 # — what a `review-waived:` line stands on (required_records, #282)
 OWNER_DECISION = re.compile(_RECORD_LEAD + r"[*_]*DECISION[*_]*[ \t]+\d{4}-\d{2}-\d{2}[ \t]+owner\b",
                             re.MULTILINE)
+# an owner line that answers one question (`owner_questions.py veto|answer`, ` — q=<id>`): it
+# answers that question only and backs no cap, waiver or owner decision (read anywhere: fail closed)
+OWNER_Q = re.compile(r"\sq=[0-9a-f]{10}\b")
+
+
+def genuine_owner_line(line: str) -> bool:
+    """Is `line` the owner's own word — an owner DECISION that is no question-id line?"""
+    return bool(OWNER_DECISION.match(line)) and not OWNER_Q.search(line)
+
+
 # an owner's override written by `attest.py --exception`: `REVIEW-EXCEPTION work=<id> round=<r>: …`
 REVIEW_EXCEPTION_LINE = re.compile(
     _RECORD_LEAD + r"REVIEW-EXCEPTION[ \t]+work=(?P<work>(?!<)(?!TODO\b)[^\s:]+)[ \t]+round=(?P<round>\d+):",
@@ -442,7 +452,7 @@ def has_cap_owner_decision(texts: list[str], work_ids: set[str]) -> bool:
         return False
     for text in texts:
         for line in readable(text).splitlines():
-            if not (OWNER_DECISION.match(line) and _CAP_TAG.search(line)):
+            if not (genuine_owner_line(line) and _CAP_TAG.search(line)):
                 continue
             explicit = [m.group("work").rstrip(".,;:)`'\"") for m in _CAP_EXPLICIT_WORK.finditer(line)]
             tokens = explicit if explicit else [m.group("num") for m in _CAP_ISSUE_REF.finditer(line)]
@@ -1047,11 +1057,23 @@ def _unmerged_history(root_s: str, tip_sha: str, merged: tuple[str, ...]) -> fro
     return None if out is None else frozenset(out.decode().split())
 
 
-@functools.lru_cache(maxsize=1024)
 def _base_problem(root_s: str, base: str, head: str, merged: tuple[str, ...]) -> str | None:
-    """`full_round_base_problem`, once per (base, head) and integration state. No
-    merge-push switch in the key: that answer skips no lagging ref (#429)."""
-    return full_round_base_problem(Path(root_s), base, head)
+    """Why the gate refuses this full round, None when it stands: the strict fork
+    rule (`_fork_split`), except a base that landed rewritten as the same change
+    (`_landed_base`, #540). Not cached across calls (the callers ask once per
+    (base, head) within one call): the fork answer, the landing ref and unaltered
+    history all follow ref, graft and shallow changes at the same SHAs; only the
+    pure E1 answer is memoized by SHA (`_PURE`). `merged` stays in the signature
+    for the callers; no merge-push switch: that answer skips no lagging ref (#429)."""
+    root = Path(root_s)
+    why, ref, _fork, kind = _fork_split(root, base, head)
+    if kind != "mismatch":
+        return why
+    ref_sha = landing_ref(root, ref)
+    base_sha, head_sha = _commit_sha(root, base), _commit_sha(root, head)
+    if ref_sha and base_sha and head_sha and _landed_base(root, base_sha, head_sha, ref_sha):
+        return None
+    return why
 
 
 NO_INTEGRATION_REF = (
@@ -1107,11 +1129,15 @@ def _full_rounds_split(root: Path, records: list[dict], tip: str
     pushed = (_unmerged_history(str(root), tip_sha, merged) if merged else frozenset())
     invalid: dict[int, str] = {}
     outside: list[dict] = []
+    seen: dict[tuple[str, str], str | None] = {}  # one answer per (base, head) in this call
     for r in full:
         if pushed is not None and r["head"] not in pushed:
             outside.append(r)  # merged, missing or another branch's: not this push's range
             continue
-        why = _base_problem(str(root), r["base"], r["head"], merged)
+        pair = (r["base"], r["head"])
+        if pair not in seen:
+            seen[pair] = _base_problem(str(root), r["base"], r["head"], merged)
+        why = seen[pair]
         if why and not _judged_delta_review(root, r, tip_sha):
             invalid[id(r)] = why
     return invalid, outside, merged, False
@@ -1154,8 +1180,11 @@ def unchecked_full_rounds(root: Path, records: list[dict], tip: str = "HEAD") ->
         return 0
     listed = _git_bytes(root, "rev-list", "--all", "--not", *merged, "--")
     unmerged = set((listed or b"").decode().split())
-    return sum(1 for r in outside if r["head"] in unmerged
-               and _base_problem(str(root), r["base"], r["head"], merged))
+    seen: dict[tuple[str, str], str | None] = {}  # one answer per (base, head) in this call
+    for r in outside:
+        if r["head"] in unmerged and (r["base"], r["head"]) not in seen:
+            seen[(r["base"], r["head"])] = _base_problem(str(root), r["base"], r["head"], merged)
+    return sum(1 for r in outside if r["head"] in unmerged and seen[(r["base"], r["head"])])
 
 
 def invalid_records(root: Path, records: list[dict], tip: str = "HEAD") -> dict[int, str]:
@@ -1371,6 +1400,26 @@ def delta_diff(root: Path, base: str, head: str, *, binary: bool = True,
             return None
         parts.append(out)
     return b"".join(parts)
+
+
+def _pushed_pass_works(root: Path, located: list[tuple[str, int, dict]], pass_ids: set[int],
+                       carried: set[str] | None, base: str | None) -> dict[str, int]:
+    """{work id: highest tier} of the passing REVIEW lines this push adds: in a journal shard
+    it carries, and not among that shard's records at `base`."""
+    if not carried or not base:
+        return {}
+    before: dict[str, list[dict]] = {}
+    out: dict[str, int] = {}
+    for rel, _ln, f in located:
+        if id(f) not in pass_ids or rel not in carried:
+            continue
+        if rel not in before:
+            raw = _git_bytes(root, "show", f"{base}:{rel}")
+            text = raw.decode("utf-8", "replace") if raw is not None else ""
+            before[rel] = [old for _l, old in parse_review_lines(text)[0]]
+        if f not in before[rel]:
+            out[f["work"]] = max(int(f["tier"]), out.get(f["work"], 0))
+    return out
 
 
 def _cleared(passes: list[dict], ids: set[str], tier: int) -> bool:
@@ -1655,28 +1704,207 @@ def full_round_base_problem(root: Path, base: str, head: str) -> str | None:
     the head must not turn the branch into an audit with any base (refute 2,
     test_attest). On the gate side nothing changes: a head an integration ref
     contains is outside the pushed range (`_integration_bounds`)."""
+    return _fork_split(root, base, head)[0]
+
+
+def _fork_split(root: Path, base: str, head: str
+                ) -> tuple[str | None, str | None, str | None, str | None]:
+    """`full_round_base_problem` as (why, ref, fork, kind): kind "ambiguous" (no one
+    fork point), "unresolved" (no integration ref), "mismatch" (base is not the
+    fork `fork` of head from `ref`), None when the base stands. The writers keep
+    the text; only the gate's reading of a "mismatch" asks `_landed_base` (#540)."""
     try:
         found = _integration_base(root, head, lagging=False)
     except GitReadError as exc:
-        return (f"a full round's base must be the one fork point of the head: {exc}")
+        return (f"a full round's base must be the one fork point of the head: {exc}",
+                None, None, "ambiguous")
     if found is None and any(
             _git_bytes(root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}") is not None
             and _git_bytes(root, "merge-base", "--is-ancestor", head, ref) is not None
             for ref in integration_refs(root)):
-        return None  # no ref forks it, one contains it: an audit of a merged range
+        return None, None, None, None  # no ref forks it, one contains it: an audit of a merged range
     if found is None:
-        return (f"a full round's base must be the fork point of {head[:12]} from the "
-                f"integration branch, and no integration ref resolves — fetch it; if the "
-                f"remote's default branch is not main/master, run `git remote set-head "
-                f"origin -a` so origin/HEAD names it")
+        return ((f"a full round's base must be the fork point of {head[:12]} from the "
+                 f"integration branch, and no integration ref resolves — fetch it; if the "
+                 f"remote's default branch is not main/master, run `git remote set-head "
+                 f"origin -a` so origin/HEAD names it"), None, None, "unresolved")
     ref, fork = found
     resolved = (_git_bytes(root, "rev-parse", "--verify", "-q", f"{base}^{{commit}}") or b"").strip()
     if resolved.decode(errors="replace") != fork:
-        return (f"base {base[:12]} is not the fork point {fork[:12]} of {head[:12]} from {ref} "
-                f"— a full round reviews the whole branch from the integration branch (Tier 3 "
-                f"needs one); a stacked branch rebases onto {ref} first — a review always "
-                f"covers the whole branch from its fork point")
-    return None
+        return ((f"base {base[:12]} is not the fork point {fork[:12]} of {head[:12]} from {ref} "
+                 f"— a full round reviews the whole branch from the integration branch (Tier 3 "
+                 f"needs one); a stacked branch rebases onto {ref} first — a review always "
+                 f"covers the whole branch from its fork point"), ref, fork, "mismatch")
+    return None, ref, fork, None
+
+
+# --- a stacked base that landed rewritten (#540, E1) ------------------------------
+# A stacked branch B reviewed from its base branch A's tip keeps that REVIEW line
+# once A has landed — also when A was rebased or squashed before it landed, as long
+# as the landed change is provably the same: an equal canonical patch digest of a
+# landed first-parent span. Read only by the gate's and the train's reading of
+# existing records; the writers stay strict (`full_round_base_problem`).
+_LANDED_WALK_CAP = 2000  # first-parent commits walked on the integration ref
+_LANDED_DIGEST_BUDGET = 256  # span name reads and span digests per record
+_LANDED_SPAN_SLACK = 8  # a span may be this many commits longer than the base's range
+_EMPTY_DIGEST = hashlib.sha256(b"").hexdigest()[:32]
+
+
+def landing_ref(root: Path, ref: str | None) -> str | None:
+    """The SHA of `ref` when it is a remote-tracking integration ref the base search
+    trusts (a remote's default, `origin/main`, `origin/master`), read strictly as
+    `refs/remotes/<ref>` — a local `refs/heads/origin/main` shadows the short name
+    and never decides. None for any other ref, or when it does not resolve."""
+    if not ref or ref not in {*_remote_defaults(root), *(f"origin/{n}" for n in INTEGRATION_NAMES)}:
+        return None
+    return _commit_sha(root, f"refs/remotes/{ref}")
+
+
+def _history_unaltered(root: Path) -> bool:
+    """Is the history git shows here the stored one? Not shallow (an explicit
+    `false`), no graft or shallow file named in the environment, no `info/grafts`
+    in the (common) git dir. Read fresh on every call; any failed read: no."""
+    if any(name in os.environ for name in ("GIT_GRAFT_FILE", "GIT_SHALLOW_FILE")):
+        return False
+    if (_git_base(root, "rev-parse", "--is-shallow-repository") or b"").strip() != b"false":
+        return False
+    grafts = (_git_base(root, "rev-parse", "--git-path", "info/grafts") or b"").decode(
+        errors="surrogateescape").rstrip("\r\n")
+    return bool(grafts) and not os.path.lexists(os.path.join(str(root), grafts))
+
+
+def _ancestry(root: Path, ancestor: str, descendant: str) -> bool | None:
+    """`merge-base --is-ancestor`, unmemoized: True, False, or None when git did
+    not answer (exit other than 0 or 1). git that cannot run raises."""
+    try:
+        r = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", ancestor, descendant],
+                           capture_output=True, timeout=60, env=git_environment())
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise start_failure("merge-base --is-ancestor", exc) from exc
+    return {0: True, 1: False}.get(r.returncode)
+
+
+def _landed_base(root: Path, base_sha: str, head_sha: str, ref_sha: str) -> bool:
+    """Does a full round `base_sha..head_sha` stand although its base is not the
+    head's fork point from the integration ref pinned at `ref_sha` — the base
+    branch landed there rewritten, as the same change (#540, E1)? The caller pins
+    `ref_sha` (`landing_ref`; the train: its boarding base).
+
+    The preconditions are read fresh on every call: unaltered history
+    (`_history_unaltered`), base != head, base an ancestor of head, and base NOT
+    an ancestor of the ref (an exact-tip landing is valid already; a merge-landed
+    base stays refused). Then the pure check `_landed_change`, memoized in `_PURE`
+    by the three SHAs. git that cannot run raises GitUnavailable; every other
+    failure refuses."""
+    if not all(GIT_SHA.fullmatch(s or "") for s in (base_sha, head_sha, ref_sha)) or base_sha == head_sha:
+        return False
+    if not _history_unaltered(root):
+        return False
+    if _ancestry(root, base_sha, head_sha) is not True or _ancestry(root, base_sha, ref_sha) is not False:
+        return False
+    key = ("landed", _addressed(root, (base_sha, head_sha, ref_sha)))
+    if key in _PURE:
+        return _PURE[key]  # type: ignore[return-value]
+    try:
+        answer = _landed_change(root, base_sha, head_sha, ref_sha)
+    except GitUnavailable:
+        raise
+    except (NoForkPoint, ValueError, GitReadError):
+        answer = False  # an ambiguous or missing fork: refused, and definite
+    if answer is not None:
+        _PURE[key] = answer
+    return bool(answer)
+
+
+def _bookkeeping_only(names: set[str] | None) -> bool:
+    return names is not None and all(_is_post_review_bookkeeping(n) for n in names)
+
+
+def _landed_change(root: Path, base: str, head: str, ref: str) -> bool | None:
+    """E1 on full SHAs: True — the change `fork_of_base..base` landed on `ref` as one
+    first-parent span with the same non-empty canonical digest and is still there;
+    False — it did not; None — a git read failed (refused, never memoized)."""
+    fork_of_base = fork_point(root, ref, base)
+    if fork_point(root, ref, head) != fork_of_base:
+        return False  # the head carries an integration commit newer than the base's fork
+    base_digest = canonical_diff_digest(root, fork_of_base, base)
+    if base_digest is None:
+        return None
+    if base_digest == _EMPTY_DIGEST:
+        return False  # a bookkeeping-only base proves nothing
+    names = _names(_git_pure(root, (fork_of_base, base), "diff", "--name-only", "--no-renames",
+                             "--ignore-submodules=none", "-z", fork_of_base, base, "--"))
+    if names is None:
+        return None
+    base_names = {n for n in names if not _is_post_review_bookkeeping(n)}
+    # the change is still on the ref: git merges the base into it with nothing to add
+    auto = _auto_merge(root, ref, base)
+    if auto is None:
+        return None
+    if not _bookkeeping_only(auto[1]):
+        return False
+    left = _names(_git_bytes(root, "diff", "--name-only", "--no-renames", "--ignore-submodules=none",
+                             "-z", auto[0], ref, "--"))
+    if left is None:
+        return None
+    if not _bookkeeping_only(left):
+        return False  # reverted or edited again on the ref
+    count = (_git_pure(root, (fork_of_base, base), "rev-list", "--count", f"{fork_of_base}..{base}")
+             or b"").strip()
+    if not count.isdigit():
+        return None
+    cap = _LANDED_WALK_CAP
+    steps = min(int(count) + _LANDED_SPAN_SLACK, cap)
+    walked = _git_pure(root, (ref, fork_of_base), "rev-list", "--first-parent", "--parents",
+                       f"--max-count={cap + 1}", ref, f"^{fork_of_base}", "--")
+    if walked is None:
+        return None
+    rows = [line.split() for line in walked.decode().splitlines() if line.strip()]
+    if not rows or len(rows) > cap or len(rows[-1]) < 2:
+        return False  # nothing landed, past the cap, or a root commit on the chain
+    chain = [rows[-1][1], *(row[0] for row in reversed(rows))]  # oldest span start first
+    touched: list[set[str]] = []
+    for at in range(1, len(chain)):
+        got = _names(_git_pure(root, (chain[at - 1], chain[at]), "diff", "--name-only", "--no-renames",
+                               "--ignore-submodules=none", "-z", chain[at - 1], chain[at], "--"))
+        if got is None:
+            return None
+        touched.append(got)
+    # every span name read and every span digest spends the budget; spent: refused.
+    # A path outside the base's touched by one step of the span cannot cancel out,
+    # so such a span is skipped without asking git. Newest landing first.
+    budget = _LANDED_DIGEST_BUDGET
+    for end in range(len(chain) - 1, 0, -1):
+        union: set[str] = set()
+        counts: dict[str, int] = {}
+        singles = 0  # paths outside the base's touched exactly once in the span
+        for start in range(end - 1, max(-1, end - 1 - steps), -1):
+            union |= touched[start]
+            for n in touched[start]:
+                if n in base_names or _is_post_review_bookkeeping(n):
+                    continue
+                counts[n] = counts.get(n, 0) + 1
+                singles += 1 if counts[n] == 1 else -1 if counts[n] == 2 else 0
+            if singles or not base_names <= union:
+                continue
+            if budget <= 0:
+                return False
+            budget -= 1
+            span = _names(_git_pure(root, (chain[start], chain[end]), "diff", "--name-only", "--no-renames",
+                                    "--ignore-submodules=none", "-z", chain[start], chain[end], "--"))
+            if span is None:
+                return None
+            if {n for n in span if not _is_post_review_bookkeeping(n)} != base_names:
+                continue
+            if budget <= 0:
+                return False
+            budget -= 1
+            digest = canonical_diff_digest(root, chain[start], chain[end])
+            if digest is None:
+                return None
+            if digest == base_digest:
+                return True
+    return False
 
 
 def push_base(root: Path, tip: str, remote_sha: str) -> str | None:
@@ -2714,6 +2942,8 @@ class History(NamedTuple):
     late: frozenset = frozenset()     # content at the tip that is no reviewed state
     fellow: tuple = ()                # (merge, paths): a train merge of another
     #                                   passenger that adds code of its own
+    resolved: frozenset = frozenset()  # conflict resolutions in non-code paths the
+    #                                    review keeps (#539, `_conflict_resolved`)
 
 
 def decide(h: History, head: str) -> tuple[str, str]:
@@ -2773,6 +3003,7 @@ def _reviewed_merge(root: Path, base: str, heads: list[str]) -> tuple[str, froze
     if key[1] is not None and key in _PURE:
         return _PURE[key]  # type: ignore[return-value]
     current, conflicted = base, set()
+    steps: list[tuple[str, str]] = []
     heads = list(dict.fromkeys(heads))
     # a head another reviewed head contains adds nothing — merging it first
     # would fix its conflicts with main in place before the later review
@@ -2789,6 +3020,8 @@ def _reviewed_merge(root: Path, base: str, heads: list[str]) -> tuple[str, froze
         if auto is None:
             return None
         conflicted |= auto[1]
+        if auto[1]:
+            steps.append((current, head))
         made = _git_bytes(root, "-c", "user.name=review-gate", "-c", "user.email=review-gate@localhost",
                           "commit-tree", "--no-gpg-sign", auto[0], "-p", current, "-p", head,
                           "-m", "review gate: reviewed state")
@@ -2801,14 +3034,27 @@ def _reviewed_merge(root: Path, base: str, heads: list[str]) -> tuple[str, froze
     result = (out.decode().strip(), frozenset(conflicted))
     if key[1] is not None:
         _PURE[key] = result
+        _PURE[("merged-steps", key[1])] = tuple(steps)
     return result
 
 
+def _reviewed_merge_steps(root: Path, base: str, heads: list[str]) -> tuple[tuple[str, str], ...] | None:
+    """The (ours, other) pair of every `_auto_merge` step that conflicted in the
+    last `_reviewed_merge(root, base, heads)`; None when it is not known (a
+    question by ref names is never kept)."""
+    where = _addressed(root, (base, *heads))
+    return _PURE.get(("merged-steps", where)) if where is not None else None  # type: ignore[return-value]
+
+
 def _unreviewed_at(root: Path, head: str, head_base: str, judged: str, integ: str | None,
-                   reviewed: tuple[tuple[str, str], ...]) -> set[str] | None:
+                   reviewed: tuple[tuple[str, str], ...], *,
+                   resolved: set[str] | None = None) -> set[str] | None:
     """The paths of `judged` whose content is no reviewed state (see
-    `_history`), bookkeeping aside; None when git cannot tell."""
+    `_history`), bookkeeping aside; None when git cannot tell. With
+    `resolved`, a conflict resolution in a non-code path moves from the answer
+    into that set (#539, `_conflict_resolved`)."""
     met: list[str] = []
+    whole_state: tuple | None = None  # (base, whole heads, state) where this head counts whole
     if integ:
         bases_out = _git_bytes(root, "merge-base", "--all", judged, integ)
         if bases_out is None:
@@ -2870,6 +3116,9 @@ def _unreviewed_at(root: Path, head: str, head_base: str, judged: str, integ: st
         merged = _reviewed_merge(root, base, whole)
         if merged is None:
             return None
+        if head in whole:
+            # git's own conflicts only: the synthetic `own` paths below are none
+            whole_state = (base, tuple(whole), merged)
         if head not in whole:
             # without this head the state is main's for the paths it
             # changed: those must not pass as main's version (a revert)
@@ -2922,7 +3171,118 @@ def _unreviewed_at(root: Path, head: str, head_base: str, judged: str, integ: st
     for p in sorted(p for p in left if record_kind(p) == "spec-plan"):
         if _records_since_review(root, p, judged, states):
             left.discard(p)
+    if resolved is not None and left and integ and len(met) == 1 and whole_state is not None:
+        moved = _conflict_resolved(root, judged, integ, whole_state, left, at_tip)
+        left -= moved
+        resolved |= moved
     return left
+
+
+CONFLICT_MARKER = re.compile(rb"^(?:<{7,}|>{7,})(?: |$)")
+DOCS_DIR = "docs/"
+
+
+def _conflict_resolved(root: Path, judged: str, integ: str, whole_state: tuple,
+                       left: set[str], at_tip: dict[str, str]) -> set[str]:
+    """The paths of `left` whose conflict resolution keeps the review (#539):
+    git reported an in-place content conflict there when it merged the reviewed
+    heads with main, and the path is no code for this check. Prose and media
+    under `docs/` count as declared inert unless either side's configuration
+    sets `docs_conflict_review: true`; other paths need `areas.inert` as the
+    integration branch has it. Never `docs/process/` (ADRs included), a record,
+    a Spec Kit plan or spec. Every doubt, and any error, keeps the path."""
+    try:
+        return _conflict_resolved_unguarded(root, judged, integ, whole_state, left, at_tip)
+    except Exception:  # noqa: BLE001 — the rule only grants; it never decides on an error
+        return set()
+
+
+def _conflict_resolved_unguarded(root: Path, judged: str, integ: str, whole_state: tuple,
+                                 left: set[str], at_tip: dict[str, str]) -> set[str]:
+    import quiet  # noqa: PLC0415 — quiet imports this module at its top
+    import testing_config  # noqa: PLC0415
+
+    base, whole, state = whole_state
+    candidates = set()
+    for p in left & state[1]:
+        parts = p.split("/")
+        if p.startswith(quiet.PROTECTED_PATHS) or record_kind(p) is not None:
+            continue
+        if len(parts) == 3 and parts[0] == SPECS_DIR and parts[2] in (SPEC_PLAN, "spec.md"):
+            continue
+        candidates.add(p)
+    if not candidates:
+        return set()
+    ref = _commit_id(root, integ)  # one ref for both configurations and `classify`
+    if not ref:
+        return set()
+    configs = [testing_config.config_at_strict(root, ref), testing_config.config_at_strict(root, judged)]
+    if any(cfg is None for cfg in configs):
+        return set()
+    if any(cfg.get("docs_conflict_review") is True for cfg in configs):
+        candidates = {p for p in candidates if not p.startswith(DOCS_DIR)}
+        implied: tuple[str, ...] = ()
+    else:
+        implied = ("docs/**",)
+    if not candidates:
+        return set()
+    classes = quiet.classify(root, candidates, tip=judged, config_tree=judged, ref=ref,
+                             implied_inert=implied, strict_config=True)
+    candidates = {p for p in candidates if classes.get(p) == quiet.INERT_CLASS}
+    if not candidates:
+        return set()
+    # an in-place content conflict: a regular file everywhere git merged it, no rename or copy
+    steps = _reviewed_merge_steps(root, base, list(whole))
+    if not steps:
+        return set()
+    trees = [base, state[0], *whole]
+    for ours, other in steps:
+        bases = _git_pure(root, (ours, other), "merge-base", "--all", ours, other)
+        found = bases.decode(errors="replace").split() if bases is not None else []
+        if len(found) != 1:
+            return set()
+        trees += [ours, other, found[0]]
+        for side in (ours, other):
+            moved = _copied_or_renamed(root, found[0], side)
+            if moved is None:
+                return set()
+            candidates -= moved
+    for tree in dict.fromkeys(trees):
+        entries = _entries(root, tree, candidates)
+        if entries is None:
+            return set()
+        candidates = {p for p in candidates if entries.get(p, "").startswith("100644 ")}
+    kept = set()
+    for p in candidates:
+        mode, _sp, oid = at_tip.get(p, "").partition(" ")
+        if mode != "100644" or not GIT_SHA.fullmatch(oid):
+            continue
+        raw = _git_pure(root, (oid,), "cat-file", "blob", oid)
+        if raw is None or any(CONFLICT_MARKER.match(line) for line in raw.splitlines()):
+            continue
+        kept.add(p)
+    return kept
+
+
+def _copied_or_renamed(root: Path, old: str, new: str) -> set[str] | None:
+    """Every source and destination of a rename or copy git finds from `old` to `new`."""
+    out = _git_pure(root, (old, new), "diff-tree", "-r", "-z", "-M", "-C", "--name-status", old, new)
+    if out is None:
+        return None
+    fields = out.decode(errors="surrogateescape").split("\0")
+    named: set[str] = set()
+    i = 0
+    while i < len(fields):
+        status = fields[i]
+        if not status:
+            i += 1
+            continue
+        if status[0] in "RC":
+            named.update(fields[i + 1:i + 3])
+            i += 3
+        else:
+            i += 2
+    return named
 
 
 def _records_since_review(root: Path, rel: str, judged: str,
@@ -3066,8 +3426,9 @@ def _history(root: Path, head: str, tip: str = "HEAD",
                     elif added:
                         fellow.append((merge, frozenset(added)))
     left: set[str] = set()
+    resolved: set[str] = set()
     for one in judged:
-        found = _unreviewed_at(root, head_id, head_base, one, integ, reviewed)
+        found = _unreviewed_at(root, head_id, head_base, one, integ, reviewed, resolved=resolved)
         if found is None:
             return error
         left |= found
@@ -3080,7 +3441,8 @@ def _history(root: Path, head: str, tip: str = "HEAD",
                 left -= set(update['identical'])
     except (GitReadError, ValueError, OSError, subprocess.TimeoutExpired):
         pass  # unverifiable provenance never grants coverage
-    return History(late=frozenset(left), fellow=tuple(fellow))
+    # a path one carrier resolved and another left unreviewed is unreviewed
+    return History(late=frozenset(left), fellow=tuple(fellow), resolved=frozenset(resolved - left))
 
 
 def _unreviewed_paths(root: Path, head: str, tip: str = "HEAD",
@@ -3549,7 +3911,8 @@ def _residue(rel: str) -> str:
 
 def stale_review(root: Path, passes: list[dict], ids: set[str], tier: int,
                  in_flight: set[str] | None = None,
-                 reviewed: tuple[tuple[str, str], ...] = ()) -> str | None:
+                 reviewed: tuple[tuple[str, str], ...] = (), *,
+                 resolved: set[str] | None = None) -> str | None:
     """Why the clearing reviews of a plan no longer cover the code — None when
     one of them still does.
 
@@ -3563,7 +3926,10 @@ def stale_review(root: Path, passes: list[dict], ids: set[str], tier: int,
     A pass without `head` (older records) counts as current only when no
     pass for the work has one. `in_flight` is kept for callers and no longer
     narrows the check: the range above is the push's own code, and an empty
-    set must never mean "nothing to check"."""
+    set must never mean "nothing to check".
+
+    `resolved` collects the conflict resolutions in non-code paths the pass
+    that keeps the review covered (#539) — none when the review is stale."""
     req = min(tier, 3)
     clearing = [r for r in passes if r["work"] in ids and int(r["tier"]) >= req]
     if not clearing:
@@ -3577,12 +3943,21 @@ def stale_review(root: Path, passes: list[dict], ids: set[str], tier: int,
         return None
     reason = None
     for r in with_head:
-        verdict, why = decide(_history(root, r["head"], reviewed=reviewed, base=r.get("base") or "",
-                                       patch=r.get("patch") or ""), r["head"])
+        h = _history(root, r["head"], reviewed=reviewed, base=r.get("base") or "", patch=r.get("patch") or "")
+        verdict, why = decide(h, r["head"])
         if verdict == "fresh":
+            if resolved is not None:
+                resolved |= h.resolved
             return None
         reason = why
     return reason
+
+
+def conflict_kept_note(paths: set[str]) -> str:
+    """The one soft note of a push whose review a docs conflict resolution kept (#539)."""
+    shown = sorted(paths)
+    return (f"conflict resolution in non-code paths kept the review: {', '.join(shown[:6])}"
+            f"{', …' if len(shown) > 6 else ''}; the gates ran on this push")
 
 
 def issues_on_integration(root: Path, limit: int = 2000) -> set[int]:
@@ -3766,7 +4141,7 @@ def waiver_owner_findings(rel: str, text: str, tier: int, rules: dict) -> list[s
     from attest_evidence import DEFAULTS  # noqa: PLC0415
     # an unreadable policy ({}) is no lifted duty: the template's rows apply (fail closed)
     rows = [r for r in required_records.table(rules or DEFAULTS) if r["kind"] == "owner-decision"]
-    present = {"owner-decision"} if OWNER_DECISION.search(text) else set()
+    present = {"owner-decision"} if any(genuine_owner_line(ln) for ln in text.splitlines()) else set()
     owed, undecided = required_records.owed(rows, {"tier_from": tier, "waived": True}, present, set())
     # a row a fact left undecided is owed too: no pass on what could not be told
     return [f"{rel}: `review-waived:` without the owner's word — record it in the plan as "
@@ -3997,6 +4372,8 @@ def check(root: Path) -> tuple[list[str], list[str]]:
             hard.append(finding)
         else:
             soft.append(f"{finding} [note only: {not_a_merge}]")
+
+    conflict_kept: set[str] = set()  # #539: resolutions a kept review covers, one note
 
     # --- parse all REVIEW attestations from the (recursive) journal ---
     phases.enter("records")
@@ -4312,7 +4689,8 @@ def check(root: Path) -> tuple[list[str], list[str]]:
                 continue
             if merged_work(root, rel, passes, ids, tier):
                 soft.append(_residue(rel))
-            stale = stale_review(root, own, ids, tier, in_flight, _reviewed_heads(own, tier, known_work))
+            stale = stale_review(root, own, ids, tier, in_flight, _reviewed_heads(own, tier, known_work),
+                                 resolved=conflict_kept)
             if stale:
                 presence(f"{rel}: {stale}")
         if active_tier2:
@@ -4353,6 +4731,22 @@ def check(root: Path) -> tuple[list[str], list[str]]:
                 clearing_passes(root, passes, tier, scope_base), ids, tier):
             # its merge is now, as for a plan archived by this push (#241)
             presence(own_family_missing(rel, tier, own_from))
+
+    # one bare-issue REVIEW line clears every plan declaring that issue (`_plan_work_ids`):
+    # say so where this push carries one of them or adds the line (downstream #3282 AC-2; a
+    # note, no block) — only for the plans that line's tier actually clears
+    fresh = _pushed_pass_works(root, located, {id(r) for r in passes}, carried, scope_base)
+    for work in sorted({r["work"] for r in passes if issue_key(r["work"]) is not None}):
+        top = max(int(r["tier"]) for r in passes if r["work"] == work)
+        shared = sorted({rel for rel, text, tier, ids in tiered_plans
+                         if work in ids and tier >= 2 and not review_waived(text) and top >= min(tier, 3)})
+        # a pushed line counts only where its own tier clears more than one of them
+        pushed = sum(1 for rel, _text, tier, _ids in tiered_plans
+                     if rel in shared and fresh.get(work, 0) >= min(tier, 3))
+        if len(shared) > 1 and (carried is None or pushed > 1 or any(rel in carried for rel in shared)):
+            soft.append(f"`REVIEW work={work}` names an issue that {len(shared)} plans declare "
+                        f"({', '.join(shared)}) — the one line clears each of them; write "
+                        f"`work=<plan slug>` to name the plan it reviews")
 
     # the commit-anchored arm: what exists at every merge is the issue plus
     # the commits that CLAIM it (a closing trailer or the `… (#N)` subject —
@@ -4400,9 +4794,13 @@ def check(root: Path) -> tuple[list[str], list[str]]:
             if not _cleared(own, ids, tier):
                 presence(own_family_missing(rel, tier, own_from) + owed_because(number, rel))
                 continue
-            stale = stale_review(root, own, ids, tier, in_flight, _reviewed_heads(own, tier, known_work))
+            stale = stale_review(root, own, ids, tier, in_flight, _reviewed_heads(own, tier, known_work),
+                                 resolved=conflict_kept)
             if stale:
                 presence(f"#{number} ({rel}): {stale}" + owed_because(number, rel))
+
+    if conflict_kept:
+        soft.append(conflict_kept_note(conflict_kept))
 
     # a standing block: the committed records of the pushed range, whatever
     # the tier (see standing_block_findings). `check` may read a directory

@@ -122,8 +122,15 @@ def _ref(root: Path, tip: str) -> tuple[str | None, str | None]:
 
 
 def classify(root: Path, paths: set[str] | list[str], tip: str = "HEAD", *,
-             config_tree: str | None = None) -> dict[str, str]:
-    """path → `bookkeeping`, `inert`, or why it is code. Every doubt is code."""
+             config_tree: str | None = None, ref: str | None = None,
+             implied_inert: tuple[str, ...] = (), strict_config: bool = False) -> dict[str, str]:
+    """path → `bookkeeping`, `inert`, or why it is code. Every doubt is code.
+
+    For the review gate's conflict rule (#539): `ref` replaces the integration
+    ref `_ref` would find, `implied_inert` globs count as named in `inert` on
+    both sides (the integration branch's and this one's), and `strict_config`
+    reads both configurations with `config_at_strict`. The defaults are the
+    quiet-range answer every other caller gets."""
     paths = sorted(set(paths))
     out: dict[str, str] = {}
     candidates = []
@@ -136,15 +143,19 @@ def classify(root: Path, paths: set[str] | list[str], tip: str = "HEAD", *,
             candidates.append(rel)
     if not candidates:
         return out
-    ref, why = _ref(root, tip)
-    base = testing_config.config_at(root, ref) if ref else None
-    tree = testing_config.config_at(root, config_tree)
+    if ref is None:
+        ref, why = _ref(root, tip)
+    else:
+        why = None
+    read = testing_config.config_at_strict if strict_config else testing_config.config_at
+    base = read(root, ref) if ref else None
+    tree = read(root, config_tree)
     if base is None and why is None:
         why = f"`{testing_config.CONFIG}` cannot be read on {ref}"
     if tree is None:
         why = why or f"`{testing_config.CONFIG}` cannot be read here"
     here_has_inert = bool(tree and "inert" in tree["areas"])
-    here = tree["areas"].get("inert", []) if tree else []
+    here = [*(tree["areas"].get("inert", []) if tree else []), *implied_inert]
     base_words, base_globs = testing_config.selection_inputs(base or {})
     tree_words, tree_globs = testing_config.selection_inputs(tree or {})
     words, globs = base_words | tree_words, base_globs + tree_globs
@@ -154,7 +165,7 @@ def classify(root: Path, paths: set[str] | list[str], tip: str = "HEAD", *,
             # a reason only where this checkout names the path inert: elsewhere it is plain code
             out[rel] = f"code — {why}" if named_here else "code"
             continue
-        base_inert = base["areas"].get("inert", [])
+        base_inert = [*base["areas"].get("inert", []), *implied_inert]
         in_base = any(path_matches(g, rel) for g in base_inert)
         # If the branch explicitly narrowed `areas.inert`, intersect fail-closed
         in_tree = named_here if here_has_inert else True

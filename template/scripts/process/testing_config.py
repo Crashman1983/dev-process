@@ -527,7 +527,8 @@ def parse(data) -> dict:
              "preflight_timeout", "preboard", "preboard_timeout", "stacks", "areas", "red_ids",
              "worktree_disposable_ignored", "parcels", "merge_suite_timeout", "deploy_timeout",
              "test_workers", "timeout_signatures", "ui_fixture", "ui_live_acceptance",
-             "select_shadow", "train_select", "train_worktree", "frontend_lane", "scoped_lane"}
+             "select_shadow", "train_select", "train_worktree", "frontend_lane", "scoped_lane",
+             "docs_conflict_review"}
     unknown = sorted(set(data) - known)
     if unknown:
         raise ConfigError(f"unknown key(s): {', '.join(unknown)} (known: {', '.join(sorted(known))})")
@@ -609,6 +610,13 @@ def parse(data) -> dict:
         parsed["scoped_lane"] = "full"
     if "train_select" in data:
         parsed["train_select"] = _train_select(data["train_select"], parsed)
+    # #539: true keeps the code review's rule for a conflict resolved under `docs/`
+    # (docs that are built or tested). Only when present: an unchanged config keeps
+    # the push stamp's hash
+    if "docs_conflict_review" in data:
+        if type(data["docs_conflict_review"]) is not bool:
+            raise ConfigError("docs_conflict_review must be true or false")
+        parsed["docs_conflict_review"] = data["docs_conflict_review"]
     return parsed
 
 
@@ -636,6 +644,47 @@ def config_at(root: Path, ref: str | None) -> dict | None:
     try:
         return parse(json.loads(r.stdout))
     except (ValueError, ConfigError):
+        return None
+
+
+def config_at_strict(root: Path, ref: str | None) -> dict | None:
+    """`config_at` for a gate that grants coverage (#539): the file as it stands
+    at `ref`, read past replace refs and with a deadline. No file there — proven
+    by `ls-tree` — is the empty configuration; anything git, UTF-8, JSON or
+    `parse` cannot read is None, never an empty one, and so is a file that is no
+    regular 100644 blob (a symlink, say) or a `ref` that is no commit (an option,
+    an index stage such as `:0`). `ref=None`: the working tree."""
+    if ref is None:
+        try:
+            cfg = load(root)
+        except ConfigError:
+            return None
+        return cfg if cfg else parse({})
+    if not isinstance(ref, str) or not ref or ref.startswith("-") or ":" in ref:
+        return None
+    import subprocess  # noqa: PLC0415
+
+    from process_git import git_environment  # noqa: PLC0415
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=root, env=git_environment(),
+                              capture_output=True, timeout=30)
+    try:
+        tree = git("ls-tree", "-z", f"{ref}^{{commit}}", "--", CONFIG)
+        if tree.returncode:
+            return None
+        if not tree.stdout:
+            return parse({})  # proven absence at a real commit
+        entry, _tab, path = tree.stdout.rstrip(b"\0").decode("utf-8").partition("\t")
+        mode, kind, oid = (entry.split(" ") + ["", "", ""])[:3]
+        if (path != CONFIG or mode != "100644" or kind != "blob"
+                or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid)):
+            return None
+        blob = git("cat-file", "blob", oid)
+        if blob.returncode:
+            return None
+        return parse(json.loads(blob.stdout.decode("utf-8")))
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError, ValueError, ConfigError):
         return None
 
 

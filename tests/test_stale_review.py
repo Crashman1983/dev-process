@@ -5,6 +5,7 @@ still counted — or one way a fellow merge-train passenger must NOT count.
 """
 import functools
 import importlib.util
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -1427,3 +1428,497 @@ def test_records_inside_the_plan_stay_late(spec_repo, before, after):
     head = _commit(root, _SPEC, before, "reviewed plan")
     _commit(root, _SPEC, after, "attest")
     assert _late(root, head) == {_SPEC}
+
+
+# --- #539: a conflict resolved in prose or media under docs/ keeps the review --------
+
+_CFG = "docs/process/testing.local.json"
+
+
+def _gitr(root, *args, env=None):
+    import os
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True,
+                          env={**os.environ, "GIT_EDITOR": "true", **(env or {})})
+
+
+def _put(root, rel, text):
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if p.is_dir() and not p.is_symlink():
+        p.rmdir()  # an empty directory git left for a gitlink
+    if isinstance(text, bytes):
+        p.write_bytes(text)
+    else:
+        p.write_text(text)
+
+
+def _docs_repo(tmp_path, paths, *, base_files=None, main_cfg=None, feat_cfg=None):
+    """main: `paths` and src/a.py; feat (the reviewed head) edits each of `paths`
+    and src/a.py; main then edits `paths` on the same line. -> (root, head, fork)."""
+    root = tmp_path / "d"
+    root.mkdir(parents=True)
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, "config", "user.email", "t@t")
+    _git(root, "config", "user.name", "t")
+    _put(root, "src/a.py", "a = 0\n")
+    for rel in paths:
+        _put(root, rel, "intro\nline\nend\n")
+    for rel, text in (base_files or {}).items():
+        _put(root, rel, text)
+    if main_cfg is not None:
+        _put(root, _CFG, json.dumps(main_cfg))
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "base")
+    fork = _git(root, "rev-parse", "HEAD")
+    _git(root, "checkout", "-q", "-b", "feat")
+    for rel in paths:
+        _put(root, rel, "intro\nfeat line\nend\n")
+    _put(root, "src/a.py", "a = 1\n")
+    if feat_cfg is not None:
+        _put(root, _CFG, json.dumps(feat_cfg))
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "reviewed work")
+    head = _git(root, "rev-parse", "HEAD")
+    _git(root, "checkout", "-q", "main")
+    for rel in paths:
+        _put(root, rel, "intro\nmain line\nend\n")
+    _put(root, "src/m.py", "m = 1\n")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "main moves on")
+    _git(root, "checkout", "-q", "feat")
+    return root, head, fork
+
+
+def _resolve(root, paths, text="intro\nfeat line\nmain line\nend\n", *, how="merge"):
+    """Merge main into feat (or rebase feat onto it); git must report a conflict."""
+    if how == "merge":
+        r = _gitr(root, "merge", "--no-edit", "main")
+    else:
+        r = _gitr(root, "rebase", "main")
+    assert r.returncode != 0, r.stdout + r.stderr
+    for rel in paths:
+        _put(root, rel, text)
+        _git(root, "add", "--", rel)
+    if how == "merge":
+        _git(root, "commit", "-q", "--no-edit")
+    else:
+        r = _gitr(root, "rebase", "--continue")
+        assert r.returncode == 0, r.stdout + r.stderr
+    return _git(root, "rev-parse", "HEAD")
+
+
+def _judge(root, head, fork, tip="HEAD"):
+    h = _mod()._history(root, head, tip, base=fork)
+    return _mod().decide(h, head)[0], h
+
+
+def test_docs_conflict_resolution_after_main_merge_keeps_review(tmp_path):
+    root, head, fork = _docs_repo(tmp_path, ["docs/guide.md"])
+    _resolve(root, ["docs/guide.md"])
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "fresh", h
+    assert h.resolved == {"docs/guide.md"}
+    # quiet ranges are unchanged: without `inert`, the doc is code for them
+    import importlib
+    sys.path.insert(0, str(_SCRIPT.parent))
+    try:
+        quiet = importlib.import_module("quiet")
+    finally:
+        sys.path.remove(str(_SCRIPT.parent))
+    assert quiet.classify(root, ["docs/guide.md"])["docs/guide.md"] == "code"
+
+
+def test_docs_conflict_resolution_with_other_inert_areas_keeps_review(tmp_path):
+    cfg = {"areas": {"inert": ["assets/**"]}}
+    root, head, fork = _docs_repo(tmp_path, ["docs/guide.md"], main_cfg=cfg)
+    _resolve(root, ["docs/guide.md"])
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "fresh" and h.resolved == {"docs/guide.md"}, h
+
+
+def test_docs_conflict_resolution_after_rebase_keeps_review(tmp_path):
+    root, head, fork = _docs_repo(tmp_path, ["docs/guide.md"])
+    _resolve(root, ["docs/guide.md"], how="rebase")
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "fresh" and h.resolved == {"docs/guide.md"}, h
+
+
+def test_declared_inert_outside_docs(tmp_path):
+    cfg = {"areas": {"inert": ["notes/**"]}}
+    root, head, fork = _docs_repo(tmp_path, ["notes/guide.md"], main_cfg=cfg)
+    _resolve(root, ["notes/guide.md"])
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "fresh" and h.resolved == {"notes/guide.md"}, h
+    # the branch narrowed `inert`: no longer inert here
+    root2, head2, fork2 = _docs_repo(tmp_path / "n", ["notes/guide.md"], main_cfg=cfg,
+                                     feat_cfg={"areas": {"inert": ["assets/**"]}})
+    _resolve(root2, ["notes/guide.md"])
+    verdict, h = _judge(root2, head2, fork2)
+    assert verdict == "stale" and not h.resolved, h
+
+
+def test_code_conflict_resolution_stays_stale(tmp_path):
+    root, head, fork = _docs_repo(tmp_path, ["src/b.py"])
+    _resolve(root, ["src/b.py"])
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "stale" and "src/b.py" in h.late and not h.resolved, h
+    root2, head2, fork2 = _docs_repo(tmp_path / "both", ["src/b.py", "docs/guide.md"])
+    _resolve(root2, ["src/b.py", "docs/guide.md"])
+    verdict, h = _judge(root2, head2, fork2)
+    assert verdict == "stale" and h.late == {"src/b.py"}, h
+
+
+def test_unconflicted_doc_edit_after_review_stays_stale(tmp_path):
+    root, head, fork = _docs_repo(tmp_path, ["docs/guide.md"])
+    _resolve(root, ["docs/guide.md"])
+    _commit(root, "docs/other.md", "later\n", "a doc edit nobody reviewed")
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "stale" and h.late == {"docs/other.md"}, h
+
+
+def test_a_doc_of_a_head_not_counted_whole_stays_stale(tmp_path):
+    # a slice review (base above the fork) rebased away: its own paths are no
+    # git conflict, whatever was resolved there
+    root, _head, _fork = _docs_repo(tmp_path, [], base_files={"docs/guide.md": "intro\nline\nend\n"})
+    _git(root, "checkout", "-q", "main")
+    _commit(root, "docs/guide.md", "intro\nmain line\nend\n", "main edits the doc")
+    _git(root, "checkout", "-q", "feat")
+    slice_base = _commit(root, "src/c.py", "c = 1\n", "below the slice")
+    head = _commit(root, "docs/guide.md", "intro\nslice line\nend\n", "the slice")
+    r = _gitr(root, "rebase", "main")
+    assert r.returncode != 0
+    _put(root, "docs/guide.md", "intro\nslice line\nmain line\nend\n")
+    _git(root, "add", "docs/guide.md")
+    assert _gitr(root, "rebase", "--continue").returncode == 0
+    verdict, h = _judge(root, head, slice_base)
+    assert verdict == "stale" and "docs/guide.md" in h.late and not h.resolved, h
+
+
+_STACK = {"paths": ["src/"], "runner": ["true", "{paths}"], "unmapped": "skip",
+          "pins": {"docs/policy.md": ["tests/"]}}
+
+
+@pytest.mark.parametrize("rel", [
+    "docs/process/x.json", "docs/process/adr/adr-0001-x.md", "docs/process/guide.md",
+    "docs/conf.py", "docs/process/feature-registry.json", ".github/guide.md",
+    "docs/policy.md", "specs/f/plan.md", "specs/f/spec.md",
+])
+def test_protected_record_and_registry_paths_stay_code(tmp_path, rel):
+    cfg = {"stacks": {"s": _STACK}, "areas": {"inert": "default"}}
+    root, head, fork = _docs_repo(tmp_path, [rel], main_cfg=cfg)
+    _resolve(root, [rel])
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "stale" and rel in h.late and not h.resolved, h
+
+
+def test_the_same_configuration_keeps_a_plain_doc_resolution(tmp_path):
+    # the control of the cases above: their configuration parses, and a doc it
+    # does not single out keeps the review
+    cfg = {"stacks": {"s": _STACK}, "areas": {"inert": "default"}}
+    root, head, fork = _docs_repo(tmp_path, ["docs/guide.md"], main_cfg=cfg)
+    _resolve(root, ["docs/guide.md"])
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "fresh" and h.resolved == {"docs/guide.md"}, h
+
+
+def _mode_repo(tmp_path, *, base_mode=None, main_change=None, feat_change=None):
+    """docs/guide.md conflicts; `*_mode`/`*_change` alter its type on one side or the base."""
+    root, head, fork = None, None, None
+    root = tmp_path / "m"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, "config", "user.email", "t@t")
+    _git(root, "config", "user.name", "t")
+    _put(root, "docs/guide.md", "intro\nline\nend\n")
+    _git(root, "add", "-A")
+    if base_mode:
+        base_mode(root)
+    _git(root, "commit", "-q", "-m", "base")
+    fork = _git(root, "rev-parse", "HEAD")
+    _git(root, "checkout", "-q", "-b", "feat")
+    _put(root, "docs/guide.md", "intro\nfeat line\nend\n")
+    _git(root, "add", "-A")
+    if feat_change:
+        feat_change(root)
+    _git(root, "commit", "-q", "-m", "reviewed work")
+    head = _git(root, "rev-parse", "HEAD")
+    _git(root, "checkout", "-q", "main")
+    _put(root, "docs/guide.md", "intro\nmain line\nend\n")
+    _git(root, "add", "-A")
+    if main_change:
+        main_change(root)
+    _git(root, "commit", "-q", "-m", "main moves on")
+    _git(root, "checkout", "-q", "feat")
+    return root, head, fork
+
+
+def _exec(root):
+    (root / "docs/guide.md").chmod(0o755)
+    _git(root, "add", "-A")
+
+
+def _noexec(root):
+    (root / "docs/guide.md").chmod(0o644)
+    _git(root, "add", "-A")
+
+
+def _symlink(root):
+    (root / "docs/guide.md").unlink()
+    (root / "docs/guide.md").symlink_to("../src/a.py")
+    _git(root, "add", "-A")
+
+
+def _gitlink(root):
+    _git(root, "rm", "-q", "--cached", "docs/guide.md")
+    _git(root, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},docs/guide.md")
+
+
+@pytest.mark.parametrize("shape", ["exec-branch", "exec-main", "exec-fork-only", "symlink-main",
+                                   "gitlink-fork"])
+def test_non_regular_doc_stays_code(tmp_path, shape):
+    kw = {"exec-branch": {"feat_change": _exec}, "exec-main": {"main_change": _exec},
+          "exec-fork-only": {"base_mode": _exec, "feat_change": _noexec, "main_change": _noexec},
+          "symlink-main": {"main_change": _symlink},
+          "gitlink-fork": {"base_mode": _gitlink}}[shape]
+    root, head, fork = _mode_repo(tmp_path, **kw)
+    r = _gitr(root, "merge", "--no-edit", "main")
+    assert r.returncode != 0, r.stdout + r.stderr
+    p = root / "docs/guide.md"
+    if p.is_symlink():
+        p.unlink()
+    elif p.is_dir():
+        p.rmdir()
+    p.write_text("intro\nfeat line\nmain line\nend\n")
+    _git(root, "add", "-A")
+    if shape == "exec-branch":
+        _exec(root)
+    _git(root, "commit", "-q", "--no-edit")
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "stale" and "docs/guide.md" in h.late and not h.resolved, (shape, h)
+
+
+def test_add_add_doc_stays_code(tmp_path):
+    root, head, fork = _docs_repo(tmp_path, [])
+    _git(root, "checkout", "-q", "main")
+    _commit(root, "docs/new.md", "main's new doc\n", "main adds")
+    _git(root, "checkout", "-q", "feat")
+    _git(root, "reset", "-q", "--hard", head)
+    head = _commit(root, "docs/new.md", "feat's new doc\n", "feat adds")
+    _resolve(root, ["docs/new.md"], "both\n")
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "stale" and "docs/new.md" in h.late and not h.resolved, h
+
+
+def test_modify_delete_doc_kept_stays_code(tmp_path):
+    # main deletes the doc, the reviewed head edits it; keeping the file is no
+    # in-place content conflict
+    root, head, fork = _docs_repo(tmp_path, [], base_files={"docs/guide.md": "intro\nline\nend\n"})
+    _git(root, "checkout", "-q", "main")
+    _git(root, "rm", "-q", "docs/guide.md")
+    _git(root, "commit", "-q", "-m", "main deletes")
+    _git(root, "checkout", "-q", "feat")
+    _git(root, "reset", "-q", "--hard", head)
+    head = _commit(root, "docs/guide.md", "intro\nfeat line\nend\n", "feat edits")
+    _resolve(root, ["docs/guide.md"])
+    assert _git(root, "ls-tree", "HEAD", "--", "docs/guide.md").startswith("100644 ")
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "stale" and "docs/guide.md" in h.late and not h.resolved, h
+
+
+_PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+
+
+@pytest.mark.parametrize("tail, verdict", [(b"\x00resolved\x00", "fresh"),
+                                           (b"\x00\n<<<<<<< HEAD\n\x00", "stale")])
+def test_binary_media_doc_conflict(tmp_path, tail, verdict):
+    # an in-place conflict on a binary under docs/: a clean resolution keeps the
+    # review, conflict marker bytes left in it do not
+    rel = "docs/diagram.png"
+    root, head, fork = _docs_repo(tmp_path, [], base_files={rel: _PNG + b"\x00base\x00"})
+    _git(root, "checkout", "-q", "main")
+    _put(root, rel, _PNG + b"\x00main\x00")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "main edits")
+    _git(root, "checkout", "-q", "feat")
+    _git(root, "reset", "-q", "--hard", head)
+    _put(root, rel, _PNG + b"\x00feat\x00")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "feat edits")
+    head = _git(root, "rev-parse", "HEAD")
+    _resolve(root, [rel], _PNG + tail)
+    got, h = _judge(root, head, fork)
+    if verdict == "fresh":
+        assert got == "fresh" and h.resolved == {rel}, h
+    else:
+        assert got == "stale" and rel in h.late and not h.resolved, h
+
+
+@pytest.mark.parametrize("marker", ["<<<<<<< HEAD", "<<<<<<<<<< ours", ">>>>>>>", ">>>>>>> main"])
+def test_a_doc_with_a_leftover_marker_stays_code(tmp_path, marker):
+    root, head, fork = _docs_repo(tmp_path, ["docs/guide.md"])
+    _resolve(root, ["docs/guide.md"], f"intro\n{marker}\nfeat line\nmain line\nend\n")
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "stale" and "docs/guide.md" in h.late, h
+
+
+@pytest.mark.parametrize("where, cfg", [
+    ("main", {"docs_conflict_review": True}),
+    ("feat", {"docs_conflict_review": True}),
+    ("main", {"docs_conflict_review": True, "areas": {"inert": "default"}}),
+    ("main", {"docs_conflict_review": True, "areas": {"inert": ["docs/**"]}}),
+])
+def test_docs_opt_out_stays_stale(tmp_path, where, cfg):
+    kw = {"main_cfg": cfg} if where == "main" else {"feat_cfg": cfg}
+    root, head, fork = _docs_repo(tmp_path, ["docs/guide.md"], **kw)
+    _resolve(root, ["docs/guide.md"])
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "stale" and "docs/guide.md" in h.late and not h.resolved, h
+
+
+def test_docs_opt_out_set_by_main_after_the_fork_stays_stale(tmp_path):
+    root, head, fork = _docs_repo(tmp_path, ["docs/guide.md"])
+    _git(root, "checkout", "-q", "main")
+    _commit(root, _CFG, json.dumps({"docs_conflict_review": True}), "main opts out")
+    _git(root, "checkout", "-q", "feat")
+    _resolve(root, ["docs/guide.md"])
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "stale" and "docs/guide.md" in h.late, h
+
+
+@pytest.mark.parametrize("raw", [b"{ broken", b'{"areas": {"inert": ["d\xff/**"]}}'])
+def test_unreadable_config_on_main_stays_stale(tmp_path, raw):
+    root, head, fork = _docs_repo(tmp_path, ["docs/guide.md"])
+    _git(root, "checkout", "-q", "main")
+    _put(root, _CFG, raw)
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "main breaks its config")
+    _git(root, "checkout", "-q", "feat")
+    _resolve(root, ["docs/guide.md"])
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "stale" and "docs/guide.md" in h.late, h
+
+
+def test_no_integration_ref_stays_stale(tmp_path):
+    root, head, fork = _docs_repo(tmp_path, ["docs/guide.md"])
+    _resolve(root, ["docs/guide.md"])
+    _git(root, "branch", "-D", "main")
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "stale" and not h.resolved, h
+
+
+def test_a_criss_cross_meeting_stays_stale(tmp_path):
+    root, head, fork = _docs_repo(tmp_path, ["docs/guide.md"])
+    _resolve(root, ["docs/guide.md"])
+    # main merges the reviewed head with the same resolution: two merge bases
+    _git(root, "checkout", "-q", "main")
+    _resolve_main = _gitr(root, "merge", "--no-edit", head)
+    assert _resolve_main.returncode != 0
+    _put(root, "docs/guide.md", "intro\nfeat line\nmain line\nend\n")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "--no-edit")
+    _git(root, "checkout", "-q", "feat")
+    assert len(_git(root, "merge-base", "--all", "HEAD", "main").split()) == 2
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "stale" and not h.resolved, h
+
+
+def test_inert_declared_only_on_the_branch_stays_stale(tmp_path):
+    root, head, fork = _docs_repo(tmp_path, ["notes/guide.md"],
+                                  feat_cfg={"areas": {"inert": ["notes/**"]}})
+    _resolve(root, ["notes/guide.md"])
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "stale" and "notes/guide.md" in h.late, h
+
+
+def test_bookkeeping_conflict_keeps_review_pinned(tmp_path):
+    root, head, fork = _docs_repo(tmp_path, [".process-work/notes.md"])
+    _resolve(root, [".process-work/notes.md"])
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "fresh" and not h.resolved, h
+
+
+def test_integ_none_callers_unchanged(tmp_path):
+    root, head, fork = _docs_repo(tmp_path, ["docs/guide.md"])
+    tip = _resolve(root, ["docs/guide.md"])
+    plain = _mod()._unreviewed_at(root, head, fork, tip, None, ())
+    resolved: set = set()
+    assert _mod()._unreviewed_at(root, head, fork, tip, None, (), resolved=resolved) == plain
+    assert "docs/guide.md" in plain and not resolved
+
+
+def test_patch_digest_values_unchanged(tmp_path):
+    root, head, fork = _docs_repo(tmp_path, ["docs/guide.md"])
+    assert not _mod()._is_post_review_bookkeeping("docs/guide.md")
+    with_doc = _mod().canonical_diff_digest(root, fork, head)
+    code_only = _commit(root, "docs/guide.md", "intro\nline\nend\n", "doc back")
+    assert _mod().canonical_diff_digest(root, fork, code_only) != with_doc
+
+
+_LONG = "".join(f"line {i}\n" for i in range(20))
+
+
+def _rename_repo(tmp_path, shape):
+    root = tmp_path / shape
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, "config", "user.email", "t@t")
+    _git(root, "config", "user.name", "t")
+    _put(root, "src/a.py", _LONG)
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "base")
+    fork = _git(root, "rev-parse", "HEAD")
+    feat_text = _LONG.replace("line 5\n", "feat 5\n")
+    main_text = _LONG.replace("line 5\n", "main 5\n")
+    _git(root, "checkout", "-q", "-b", "feat")
+    if shape == "rename-on-branch":
+        (root / "docs").mkdir(exist_ok=True)
+        _git(root, "mv", "src/a.py", "docs/a.md")
+        _put(root, "docs/a.md", feat_text)
+    else:
+        _put(root, "src/a.py", feat_text)
+    if shape == "rename-add":
+        _put(root, "docs/a.md", "feat's own doc\n" + _LONG)
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "reviewed work")
+    head = _git(root, "rev-parse", "HEAD")
+    _git(root, "checkout", "-q", "main")
+    if shape in ("rename-on-main", "rename-add"):
+        (root / "docs").mkdir(exist_ok=True)
+        _git(root, "mv", "src/a.py", "docs/a.md")
+        _put(root, "docs/a.md", main_text)
+    elif shape == "rename-on-branch":
+        _put(root, "src/a.py", main_text)
+    else:  # copy: main edits the source and copies it into docs/, the branch adds its own
+        _put(root, "src/a.py", main_text)
+        _put(root, "docs/a.md", main_text)
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "main")
+    _git(root, "checkout", "-q", "feat")
+    if shape == "copy":
+        _git(root, "reset", "-q", "--hard", fork)
+        _put(root, "src/a.py", feat_text)
+        _put(root, "docs/a.md", feat_text)
+        _git(root, "add", "-A")
+        _git(root, "commit", "-q", "-m", "reviewed work")
+        head = _git(root, "rev-parse", "HEAD")
+    return root, head, fork
+
+
+@pytest.mark.parametrize("shape", ["rename-on-main", "rename-on-branch", "rename-add", "copy"])
+def test_rename_into_docs_stays_stale(tmp_path, shape):
+    root, head, fork = _rename_repo(tmp_path, shape)
+    r = _gitr(root, "merge", "--no-edit", "main")
+    assert r.returncode != 0, r.stdout + r.stderr
+    _git(root, "rm", "-q", "--cached", "-r", "--ignore-unmatch", "src/a.py")
+    for rel in ("src/a.py",):
+        if (root / rel).exists():
+            (root / rel).unlink()
+    _put(root, "docs/a.md", _LONG.replace("line 5\n", "feat 5\nmain 5\n"))
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "--no-edit")
+    conflicted = _mod()._auto_merge(root, _git(root, "rev-parse", "HEAD^2"), head)
+    verdict, h = _judge(root, head, fork)
+    assert verdict == "stale" and "docs/a.md" in h.late and not h.resolved, (shape, h, conflicted)
+    # the rename or copy itself is seen, source and destination
+    side = head if shape == "rename-on-branch" else _git(root, "rev-parse", "main")
+    assert {"src/a.py", "docs/a.md"} <= _mod()._copied_or_renamed(root, fork, side), shape

@@ -145,7 +145,7 @@ def parse_usage(text: str) -> dict:
 
 def write_report(root: Path, state: str, *, issue: int | None, note: str, worker: str | None,
                  model: str | None = None, effort: str | None = None, execution: str | None = None,
-                 usage: dict | None = None, track: str | None = None) -> dict:
+                 usage: dict | None = None, track: str | None = None, by: str | None = None) -> dict:
     """One report line into this host's file. `track` (or PROCESS_TRACK, which dispatch sets from the
     issue's phase history) names the issue's track of the mandate's `steering` block; absent when
     neither says one (v2.97)."""
@@ -171,6 +171,9 @@ def write_report(root: Path, state: str, *, issue: int | None, note: str, worker
         **({"execution": execution} if execution else {}),
         **({"usage": usage} if usage else {}),
         **({"track": tr} if (tr := (track or os.environ.get("PROCESS_TRACK") or "").strip()) else {}),
+        # who wrote it, only when told: `steward` marks a steward's hold — the controller never
+        # converts an owner question against it (owner_questions.worker_wrote)
+        **({"by": by} if by else {}),
     }
     p = reports_path(root)
     if p is None:
@@ -442,6 +445,9 @@ def main(argv: list[str]) -> int:
                    help="the packet's mode — delegated to a subagent or kept in this session (`/execute`)")
     p.add_argument("--usage", help="this phase's tokens where no transcript records them: "
                                     "input=<n>,cached=<n>,output=<n>[,cost_usd=<x>]")
+    p.add_argument("--by", choices=("worker", "steward"),
+                   help="who writes this line (optional): `steward` marks a steward's hold on a worker's "
+                        "branch — the controller never converts an owner question against it")
     p.add_argument("--root", default=".")
     p.add_argument("--force", action="store_true",
                    help="record `pushed` without the origin check (marked unverified)")
@@ -474,7 +480,7 @@ def main(argv: list[str]) -> int:
         if why:
             note = f"[unverified: {why}] {note}".strip()
     rec = write_report(root, a.state, issue=a.issue, note=note, worker=a.worker, model=a.model, effort=a.effort,
-                       execution=a.execution, usage=usage)
+                       execution=a.execution, usage=usage, by=a.by)
     print(f"report: {rec['worker']}@{rec['host']} → {rec['state']}"
           + (f" #{rec['issue']}" if rec["issue"] else "") + (f" — {rec['note']}" if rec["note"] else ""))
     if a.sync or os.environ.get("PROCESS_REPORT_SYNC") == "1":

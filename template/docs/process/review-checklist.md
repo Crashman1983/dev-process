@@ -28,6 +28,11 @@ gate, a template or command change — go under their own heading
 (`## Process ideas`) and are never applied in that review: a diff applied
 there lands after the verification and is an unreviewed diff.
 
+**A docs conflict resolution keeps the review** (`testing.md`, "Inert changes"):
+prose and media under `docs/` resolved in place after a merge of main or a rebase
+need no new review unless the project sets `docs_conflict_review: true`; any other
+resolution, `docs/process/` included, does.
+
 ## Does the declared tier hold?
 
 Asked first, from Tier 2 up, by the plan review and the code review alike:

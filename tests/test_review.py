@@ -2330,3 +2330,134 @@ def test_plan_cap_checks_aliases_from_both_reviewed_heads(render, tmp_path, prio
     assert bool(gate.committed_plan_caps(out, tip)) is (prior == "none")
     standing = gate.standing_block_findings(out, tip, allow_non_fast_forward=False)
     assert any("work fetch-plan:" in finding for finding in standing) is (prior != "none"), standing
+
+
+def test_soft_note_once(render, tmp_path):
+    """#539 (AC-13): a merge of main whose conflict was resolved in docs/ keeps the
+    review and says so once; a stale review never carries the note."""
+    import os
+    out = render(tmp_path, {"project_name": "demo"})
+    _git(out, "init", "-q", "-b", "main")
+    _git(out, "config", "user.email", "t@example.com")
+    _git(out, "config", "user.name", "Test")
+    (out / "app.py").write_text("x = 1\n")
+    (out / "docs").mkdir(exist_ok=True)
+    (out / "docs/guide.md").write_text("intro\nline\nend\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "base")
+    _git(out, "checkout", "-q", "-b", "feat")
+    base = _git(out, "rev-parse", "HEAD").stdout.strip()
+    pdir = out / ".process-work/plans"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "2026-12-09-feat.md").write_text(
+        "# Feat\n\ntier: 2\nissue: #11\n\n## Decisions\n\n- ok\n\nAC-1: The reviewed change returns 2.\n")
+    (out / "app.py").write_text("x = 2\n")
+    (out / "docs/guide.md").write_text("intro\nfeat line\nend\n")
+    (out / "tests").mkdir(exist_ok=True)
+    (out / "tests/test_reviewed_change.py").write_text(
+        'from app import x\n\ndef test_reviewed_change():\n    assert x == 2\n')
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: change (#11)")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    rep = out / ".process-work/reviews/r1.md"
+    rep.parent.mkdir(parents=True, exist_ok=True)
+    rep.write_text("review: feat\nwork: #11\n\nAC-1: tests/test_reviewed_change.py::test_reviewed_change\n")
+    att = subprocess.run(
+        [sys.executable, str(out / "scripts/process/attest.py"),
+         "--work", "11", "--tier", "2", "--reviewer", "r", "--model", "claude-opus",
+         "--independence", "bundle,non-implementing,cross-model", "--verdict", "pass",
+         "--base", base, "--head", head, "--with", ".process-work/reviews/r1.md", "--commit"],
+        cwd=out, capture_output=True, text=True)
+    assert att.returncode == 0, att.stdout + att.stderr
+    _git(out, "checkout", "-q", "main")
+    (out / "docs/guide.md").write_text("intro\nmain line\nend\n")
+    _git(out, "commit", "-qam", "main edits the guide")
+    _git(out, "checkout", "-q", "feat")
+    merged = subprocess.run(["git", "merge", "--no-edit", "main"], cwd=out, capture_output=True, text=True)
+    assert merged.returncode != 0, merged.stdout
+    (out / "docs/guide.md").write_text("intro\nfeat line\nmain line\nend\n")
+    _git(out, "add", "docs/guide.md")
+    _git(out, "commit", "-q", "--no-edit")
+    env = {**os.environ, "PROCESS_PUSH_TARGETS": "refs/heads/main"}
+    script = str(out / "scripts/process/check_review.py")
+    ok = subprocess.run([sys.executable, script, str(out)], capture_output=True, text=True, env=env)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    note = "conflict resolution in non-code paths kept the review: docs/guide.md"
+    assert (ok.stdout + ok.stderr).count(note) == 1, ok.stdout + ok.stderr
+    (out / "app.py").write_text("x = 3\n")
+    _git(out, "commit", "-qam", "feat: unreviewed code")
+    stale = subprocess.run([sys.executable, script, str(out)], capture_output=True, text=True, env=env)
+    assert stale.returncode == 1 and note not in stale.stdout + stale.stderr, stale.stdout
+
+
+
+def _sibling_push(root, code_issue: str) -> None:
+    """`rule` (#99) merged on main; the branch adds `code` (`code_issue`) and REVIEW lines."""
+    _archived_plan(root, "2026-07-04-rule.md", "tier: 2\nissue: #99\n")
+    init_repo(root)
+    _git(root, "checkout", "-q", "-b", "feature")
+    _archived_plan(root, "2026-07-05-code.md", f"tier: 2\nissue: #{code_issue}\n")
+    _journal(root, *{_review(work="99", tier="2"), _review(work=code_issue, tier="2")})
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "feat: code")
+
+
+def test_bare_issue_review_clearing_several_plans_is_noted(render, tmp_path):
+    # downstream #3282 AC-2: `work=99` clears every plan declaring #99 — said, not silent;
+    # behaviour unchanged (a note, no block)
+    out = render(tmp_path, {"project_name": "demo"})
+    _sibling_push(out, "99")
+    r = _run(out)
+    assert "`REVIEW work=99` names an issue that 2 plans declare" in r.stdout, r.stdout
+    assert "no clearing REVIEW" not in r.stdout, r.stdout
+
+
+def test_bare_issue_review_of_one_plan_has_no_note(render, tmp_path):
+    out = render(tmp_path, {"project_name": "demo"})
+    _sibling_push(out, "98")
+    r = _run(out)
+    assert "names an issue that" not in r.stdout and "no clearing REVIEW" not in r.stdout, r.stdout
+
+
+def test_bare_issue_review_of_plans_on_main_is_noted(render, tmp_path):
+    # AC-2 (code review r1): both plans of #99 are on main; the push adds only the line
+    out = render(tmp_path, {"project_name": "demo"})
+    _archived_plan(out, "2026-07-04-rule.md", "tier: 2\nissue: #99\n")
+    _archived_plan(out, "2026-07-05-code.md", "tier: 2\nissue: #99\n")
+    init_repo(out)
+    _git(out, "checkout", "-q", "-b", "feature")
+    _journal(out, _review(work="99", tier="2"))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "docs: review")
+    r = _run(out)
+    assert "`REVIEW work=99` names an issue that 2 plans declare" in r.stdout, r.stdout
+
+
+def test_bare_issue_low_tier_pass_has_no_note(render, tmp_path):
+    # a Tier 1 pass clears neither Tier 2 plan: no note that it clears both
+    out = render(tmp_path, {"project_name": "demo"})
+    _archived_plan(out, "2026-07-04-rule.md", "tier: 2\nissue: #99\n")
+    init_repo(out)
+    _git(out, "checkout", "-q", "-b", "feature")
+    _archived_plan(out, "2026-07-05-code.md", "tier: 2\nissue: #99\n")
+    _journal(out, _review(work="99", tier="1"))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: code")
+    r = _run(out)
+    assert "names an issue that" not in r.stdout, r.stdout
+
+
+def test_bare_issue_pushed_low_tier_pass_beside_old_pass_has_no_note(render, tmp_path):
+    # neon r2 minor: a Tier 2 `work=99` pass is already on main; the push adds only a Tier 1
+    # one, which clears neither plan — the push brings no line that clears both: no note
+    out = render(tmp_path, {"project_name": "demo"})
+    _archived_plan(out, "2026-07-04-rule.md", "tier: 2\nissue: #99\n")
+    _archived_plan(out, "2026-07-05-code.md", "tier: 2\nissue: #99\n")
+    _journal(out, _review(work="99", tier="2"))
+    init_repo(out)
+    _git(out, "checkout", "-q", "-b", "feature")
+    _journal(out, _review(work="99", tier="1", rnd="2"), name="2026-07-06.md")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "docs: review")
+    r = _run(out)
+    assert "names an issue that" not in r.stdout, r.stdout

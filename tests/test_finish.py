@@ -1768,3 +1768,97 @@ def test_finish_without_a_narrow_entry_stays_red(render, tmp_path):
 def test_finish_exits_75_when_memory_kills_the_suite_twice(render, tmp_path):
     _out, _suite, r = _heal_repo(render, tmp_path, extra={"SUITE_EXIT": "137"})
     assert r.returncode == 75 and "killed (memory)" in r.stderr, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("resolved", ["docs/guide.md", "src/shared.py"])
+def test_boarding_and_finish_docs_resolution(render, tmp_path, resolved):
+    """#539 (AC-14): a merge of main whose conflict was resolved in a doc finishes on
+    the review; the same resolution in code is stale, and `--apply` refuses it."""
+    out = render(tmp_path, {"project_name": "demo"})
+    init_repo(out)
+    for rel in ("docs/guide.md", "src/shared.py"):
+        (out / rel).parent.mkdir(parents=True, exist_ok=True)
+        (out / rel).write_text("intro\nline\nend\n", encoding="utf-8")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "base files")
+    fork = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _git(out, "checkout", "-q", "-b", "feature")
+    _active_plan(out, "2026-12-09-widget.md", "# Plan\n\ntier: 2\nissue: none\n")
+    (out / "src/widget.py").write_text("w = 1\n", encoding="utf-8")
+    (out / resolved).write_text("intro\nfeat line\nend\n", encoding="utf-8")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: widget")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _journal(out, f"REVIEW work=widget tier=2 reviewer=fresh model=cross "
+                  f"independence=bundle,non-implementing verdict=pass round=1 base={fork} head={head}")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "docs: attest")
+    _git(out, "checkout", "-q", "main")
+    (out / resolved).write_text("intro\nmain line\nend\n", encoding="utf-8")
+    _git(out, "commit", "-qam", "main edits the same line")
+    _git(out, "checkout", "-q", "feature")
+    merged = subprocess.run(["git", "merge", "--no-edit", "main"], cwd=out, capture_output=True, text=True)
+    assert merged.returncode != 0, merged.stdout
+    (out / resolved).write_text("intro\nfeat line\nmain line\nend\n", encoding="utf-8")
+    _git(out, "add", "--", resolved)
+    _git(out, "commit", "-q", "--no-edit")
+    _git(out, "remote", "add", "origin", str(tmp_path / "origin.git"))  # the push tail (#330)
+    r = _run(out)
+    if resolved.startswith("docs/"):
+        assert r.returncode == 0 and "finish: ready" in r.stdout, r.stdout + r.stderr
+        return
+    assert r.returncode == 1 and "code changed after the reviewed head" in r.stdout, r.stdout
+    main_before = _git(out, "rev-parse", "main").stdout.strip()
+    applied = _run_args(out, "--apply", "--tests-passed")
+    assert applied.returncode != 0, applied.stdout
+    assert _git(out, "rev-parse", "main").stdout.strip() == main_before
+
+
+def test_owner_veto_blocks_finish(render, tmp_path):
+    """Q (T5, AC-9): an open owner-veto rework line in the branch's own plans — the archive
+    included — refuses finish and `--apply` before it acts; marked answered, finish goes on."""
+    out, _bare = _repo_with_origin(render, tmp_path)
+    q = "keep the flag?"
+    lines = ("\n## Decisions\n\n"
+             "- DECISION 2026-12-09 proceeded-on-recommendation (veto until 2026-12-10T1200Z, phase execute): "
+             f"option A (keep) — {q} — q=0123456789\n"
+             "  - option A: keep effect: same\n  - option B: drop effect: less\n"
+             f'- DECISION 2026-12-09 owner ("drop it"): veto — {q} — q=0123456789\n'
+             "- DECISION NEEDED 2026-12-09 rework: owner veto — redo the execute phase without option A; "
+             "the owner's words are in the line above — q=0123456789\n")
+    archive = out / PLANS / "archive"
+    archive.mkdir(parents=True, exist_ok=True)
+    _git(out, "mv", f"{PLANS}/2026-09-07-tiny.md", f"{PLANS}/archive/2026-09-07-tiny.md")
+    plan = archive / "2026-09-07-tiny.md"
+    plan.write_text(plan.read_text() + lines, encoding="utf-8")
+    _git(out, "commit", "-qam", "decision: veto q=0123456789")
+    head = _git(out, "rev-parse", "HEAD").stdout
+    r = _run(out)
+    assert r.returncode == 1 and "owner veto q=0123456789" in r.stdout, r.stdout + r.stderr
+    r = _run_args(out, "--apply", "--tests-passed")
+    assert r.returncode != 0 and "owner veto q=0123456789" in r.stdout, r.stdout + r.stderr
+    assert _git(out, "rev-parse", "HEAD").stdout == head
+    plan.write_text(plan.read_text().replace(" rework: owner veto", " rework (answered 2026-12-10): owner veto"),
+                    encoding="utf-8")
+    _git(out, "commit", "-qam", "rework done")
+    assert "owner veto q=" not in _run(out).stdout
+
+
+@pytest.mark.parametrize("line, says", [
+    ("- DECISION NEEDED 2026-12-09 Rework: owner veto — redo the execute phase without option A; "
+     "the owner's words are in the line above — q=0123456789", "owner veto q=0123456789 is open"),
+    ("- DECISION NEEDED 2026-12-09 rework: owner veto — redo the execute phase without option A; "
+     "the owner's words are in the line above — q=0123456789 \t", "owner veto q=0123456789 is open"),
+    # review R2 F7: the line itself is quoted, never the unfenced text's line number
+    ("- DECISION 2026-12-09 something else — q=0123456789",
+     "reads as none of the owner question lines (docs/process/tower.md): '- DECISION 2026-12-09 something"),
+])
+def test_owner_veto_blocks_finish_in_any_spelling(render, tmp_path, line, says):
+    """Review R1 F5/A4: every Q line reaches the parser — a rework line in another spelling
+    and a malformed Q line refuse the finish."""
+    out, _bare = _repo_with_origin(render, tmp_path)
+    plan = out / PLANS / "2026-09-07-tiny.md"
+    plan.write_text(plan.read_text() + "\n## Decisions\n\n" + line + "\n", encoding="utf-8")
+    _git(out, "commit", "-qam", "a q line")
+    r = _run(out)
+    assert r.returncode == 1 and says in r.stdout, r.stdout + r.stderr

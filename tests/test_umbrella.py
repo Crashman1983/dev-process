@@ -948,6 +948,12 @@ def test_ac12_part_review_keys_and_plan_records_are_isolated(repo):
     beta = gate._plan_work_ids("2026-07-04-beta", b_plan, include_dedated=True)
     assert gate.has_cap_owner_decision([ruling], alpha)
     assert not gate.has_cap_owner_decision([ruling], beta)
+    # Q (T7): a question-id owner line backs no cap, and no waiver, even when it says round-cap
+    q_line = 'DECISION 2026-07-04 owner ("go"): option A (round-cap work=#41) — more rounds? — q=0123456789'
+    assert not gate.has_cap_owner_decision([q_line], alpha)
+    rules = {"required_records_extra": [{"kind": "owner-decision", "when": {"tier_from": 2}}]}
+    assert gate.waiver_owner_findings("p.md", PLAN + "\n" + waiver + "\n- " + q_line + "\n", 3, rules)
+    assert not gate.waiver_owner_findings("p.md", PLAN + "\n" + waiver + "\n" + ruling + "\n", 3, rules)
     assert gate.review_waived(PLAN + "\n" + waiver)
     assert not gate.review_waived(b_plan)
     assert gate.record_kind(POLICY) is None

@@ -345,3 +345,149 @@ def test_without_train_select_quiet_is_unchanged(project, tmp_path):
     assert _classify(out, tmp_path, "docs/plain.md", ".process-work/note.md", "src/code.py") == {
         "docs/plain.md": "inert", ".process-work/note.md": "bookkeeping", "src/code.py": "code",
     }
+
+
+# --- #539: the strict configuration reader and the classify keywords -----------
+
+_PROC = Path(__file__).resolve().parents[1] / "template/scripts/process"
+
+
+def _proc(name: str):
+    """A process module from the template tree, without bytecode in it."""
+    import importlib
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    if str(_PROC) not in sys.path:
+        sys.path.insert(0, str(_PROC))
+    try:
+        return importlib.import_module(name)
+    finally:
+        sys.dont_write_bytecode = before
+
+
+def _plain(tmp_path: Path):
+    root = tmp_path / "plain"
+    root.mkdir()
+
+    def git(*a):
+        return subprocess.run(["git", *a], cwd=root, capture_output=True, text=True,
+                              env=_env(tmp_path), check=True).stdout.strip()
+    git("init", "-q", "-b", "main")
+    git("config", "user.email", "t@t")
+    git("config", "user.name", "t")
+    return root, git
+
+
+def test_config_at_strict(tmp_path):
+    tc = _proc("testing_config")
+    root, git = _plain(tmp_path)
+    _write(root, "a.md")
+    git("add", "-A")
+    git("commit", "-qm", "no config")
+    bare = git("rev-parse", "HEAD")
+    # proven absence at a real commit, and no file in the working tree
+    assert tc.config_at_strict(root, bare) == tc.parse({})
+    assert tc.config_at_strict(root, None) == tc.parse({})
+    # an option is no ref; a ref that names nothing is unreadable
+    assert tc.config_at_strict(root, "--output=x") is None
+    assert tc.config_at_strict(root, "no-such-ref") is None
+    _write(root, tc.CONFIG, json.dumps({"docs_conflict_review": True}))
+    git("add", "-A")
+    git("commit", "-qm", "opt out")
+    opted = git("rev-parse", "HEAD")
+    assert tc.config_at_strict(root, opted)["docs_conflict_review"] is True
+    assert tc.config_at_strict(root, None)["docs_conflict_review"] is True
+    # a replace ref that drops the opt-out or forges `inert` is not read
+    (tmp_path / "forged.json").write_text(json.dumps({"areas": {"inert": ["**"]}}))
+    forged = git("hash-object", "-w", str(tmp_path / "forged.json"))
+    real = git("rev-parse", f"{opted}:{tc.CONFIG}")
+    git("replace", real, forged)
+    assert git("show", f"{opted}:{tc.CONFIG}") == json.dumps({"areas": {"inert": ["**"]}})
+    assert tc.config_at_strict(root, opted) == tc.parse({"docs_conflict_review": True})
+    git("replace", "-d", real)
+    # broken JSON, a broken value and bytes that are no UTF-8 are unreadable, never empty
+    for raw in (b"{ broken", b'{"docs_conflict_review": "yes"}', b'{"areas": {"inert": ["d\xff/**"]}}'):
+        (root / tc.CONFIG).write_bytes(raw)
+        git("add", "-A")
+        git("commit", "-qm", "bad")
+        assert tc.config_at_strict(root, git("rev-parse", "HEAD")) is None, raw
+        assert tc.config_at_strict(root, None) is None, raw
+    # an unreadable blob (a corrupt object) is None
+    good = json.dumps({"docs_conflict_review": False})
+    _write(root, tc.CONFIG, good)
+    git("add", "-A")
+    git("commit", "-qm", "good")
+    tip = git("rev-parse", "HEAD")
+    assert tc.config_at_strict(root, tip) == tc.parse({"docs_conflict_review": False})
+    blob = git("rev-parse", f"{tip}:{tc.CONFIG}")
+    obj = root / ".git/objects" / blob[:2] / blob[2:]
+    obj.chmod(0o644)
+    obj.write_bytes(b"garbage")
+    assert tc.config_at_strict(root, tip) is None
+
+
+def test_config_at_strict_needs_a_regular_blob_at_a_commit(tmp_path):
+    tc = _proc("testing_config")
+    root, git = _plain(tmp_path)
+    _write(root, tc.CONFIG, json.dumps({"docs_conflict_review": True}))
+    git("add", "-A")
+    git("commit", "-qm", "opt out")
+    opted = git("rev-parse", "HEAD")
+    assert tc.config_at_strict(root, opted)["docs_conflict_review"] is True
+    # an index stage or a path in a tree is no commit, even where the file is staged
+    for ref in (":0", ":1", f"{opted}:docs", "HEAD:docs/process"):
+        assert tc.config_at_strict(root, ref) is None, ref
+    # a symlink whose target parses as JSON is no configuration
+    (root / tc.CONFIG).unlink()
+    (root / tc.CONFIG).symlink_to("{}")
+    git("add", "-A")
+    git("commit", "-qm", "symlink")
+    linked = git("rev-parse", "HEAD")
+    assert git("ls-tree", linked, "--", tc.CONFIG).startswith("120000 ")
+    assert tc.config_at_strict(root, linked) is None
+    # an executable file is no regular 100644 blob either
+    (root / tc.CONFIG).unlink()
+    _write(root, tc.CONFIG, "{}")
+    (root / tc.CONFIG).chmod(0o755)
+    git("add", "-A")
+    git("commit", "-qm", "exec")
+    assert tc.config_at_strict(root, git("rev-parse", "HEAD")) is None
+
+
+def test_docs_conflict_review_key_only_when_present():
+    tc = _proc("testing_config")
+    assert "docs_conflict_review" not in tc.parse({})
+    assert tc.parse({"docs_conflict_review": True})["docs_conflict_review"] is True
+    with pytest.raises(tc.ConfigError):
+        tc.parse({"docs_conflict_review": 1})
+
+
+def test_classify_defaults_unchanged(tmp_path):
+    quiet = _proc("quiet")
+    root, git = _plain(tmp_path)
+    _write(root, "docs/process/testing.local.json", json.dumps({"areas": {"inert": ["assets/**"]}}))
+    _write(root, "docs/guide.md")
+    _write(root, "assets/a.png")
+    git("add", "-A")
+    git("commit", "-qm", "base")
+    git("checkout", "-q", "-b", "feat")
+    git("commit", "-q", "--allow-empty", "-m", "tip")
+    paths = ["docs/guide.md", "assets/a.png", "docs/process/adr/adr-0001-x.md", "src/a.py"]
+    plain = quiet.classify(root, paths)
+    assert plain == quiet.classify(root, paths, ref=None, implied_inert=(), strict_config=False)
+    assert plain["assets/a.png"] == quiet.INERT_CLASS
+    assert plain["docs/guide.md"] == "code"
+    main = git("rev-parse", "main")
+    tip = git("rev-parse", "HEAD")
+    implied = quiet.classify(root, paths, tip=tip, config_tree=tip, ref=main,
+                             implied_inert=("docs/**",), strict_config=True)
+    assert implied["docs/guide.md"] == quiet.INERT_CLASS
+    assert implied["assets/a.png"] == quiet.INERT_CLASS
+    assert implied["src/a.py"] == "code"
+    # an unreadable configuration on the ref makes nothing inert, implied or not
+    _write(root, "docs/process/testing.local.json", "{ broken")
+    git("commit", "-qam", "break on the branch")
+    tip = git("rev-parse", "HEAD")
+    broken = quiet.classify(root, paths, tip=tip, config_tree=tip, ref=main,
+                            implied_inert=("docs/**",), strict_config=True)
+    assert broken["docs/guide.md"].startswith("code")

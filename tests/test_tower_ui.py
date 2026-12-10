@@ -1424,3 +1424,25 @@ def test_default_browser_poll_spawns_no_flow_process_local_or_remote(flow_ui, re
             assert not marker.exists()
     finally:
         srv.server_close()
+
+
+def test_vetoable_rendered_and_sanitized(render, tmp_path):
+    """Q (T6): the decisions taken on the recommendation reach the UI with repo paths and
+    owner-facing text only, and the page has a section for them."""
+    out = render(tmp_path / "repo", {"project_name": "ui", "modules": {"tower_ui": True}})
+    mod = _load_ui(out, "tower_ui_vetoable")
+    row = {"id": "0123456789", "plan": ".process-work/plans/p.md", "branch": "7-x", "question": "Order?",
+           "frame": "the list", "options": [{"key": "A", "label": "newest", "effect": "fresh", "path": "/abs"}],
+           "recommendation": "A fresh", "chosen": "A", "until": "2026-12-10T1200Z", "merged": False,
+           "state": "open", "commands": ['veto 0123456789 --text "…"'], "worktree": "/home/x/wt",
+           "flags": [{"kind": "owner-veto-held", "because": "/home/x/wt"}]}
+    clean = mod._sanitize_tower_table({"vetoable": [row, {**row, "state": "weird", "merged": "yes"}]})
+    first, second = clean["vetoable"]
+    assert set(first) == {"id", "plan", "branch", "question", "frame", "options", "recommendation", "chosen",
+                          "until", "merged", "state", "commands"}
+    assert first["options"] == [{"key": "A", "label": "newest", "effect": "fresh"}]
+    assert second["state"] == "unknown" and second["merged"] is None
+    assert "/home/x" not in json.dumps(clean)
+    html = mod.INDEX_HTML if hasattr(mod, "INDEX_HTML") else ""
+    page = html or next(v for k, v in vars(mod).items() if isinstance(v, str) and "attention-box" in v)
+    assert 'id="vetoable-box"' in page and "Decided on the recommendation" in page
