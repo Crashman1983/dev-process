@@ -553,6 +553,64 @@ def vetoable(root: Path, now=None) -> list[dict]:
                                             "because": str(exc)[:300]}]}]
 
 
+def owner_examples(root: Path, ref: str | None, inventory: list[dict], *, remote: bool) -> list[dict]:
+    """Pending owner examples on committed branch tips and failures to read them."""
+    from critical_hold import inspect  # noqa: PLC0415
+
+    def unreadable(branch: str, reason: str) -> dict:
+        return {"branch": branch, "work": "(tree)", "issue": None, "risk": None, "outcome": "unknown",
+                "reason": reason, "examples": [], "worktree": None, "preview": None}
+
+    base = _review._commit_id(root, ref or "")
+    if not ref or not base:
+        return [unreadable(ref or "(integration)", "integration ref unavailable")]
+    homes = ("refs/heads", "refs/remotes/origin") if remote else ("refs/heads",)
+    refs = _review._git_bytes(root, "for-each-ref", f"--no-merged={base}", "--sort=refname",
+                             "--format=%(refname) %(objectname)", *homes)
+    if refs is None:
+        return [unreadable("(branches)", "branch tips unavailable")]
+    integration = set(INTEGRATION_NAMES) | {ref.removeprefix("origin/")}
+    paths = {wt["branch"]: wt["path"] for wt in inventory
+             if wt.get("branch") and wt.get("path") and Path(wt["path"]).is_dir()}
+    tips = []
+    seen = set()
+    for line in refs.splitlines():
+        name, _, sha = line.decode(errors="surrogateescape").partition(" ")
+        on_origin = name.startswith("refs/remotes/origin/")
+        branch = name.removeprefix("refs/remotes/origin/" if on_origin else "refs/heads/")
+        if branch in integration or branch == "HEAD" or branch.startswith("train/"):
+            continue
+        # Local heads sort first. Distinct upstream tips can carry a different hold.
+        if on_origin and sha in seen:
+            continue
+        seen.add(sha)
+        tips.append((f"origin/{branch}", sha, None) if on_origin else (branch, sha, paths.get(branch)))
+    script = str(Path(__file__).resolve().with_name("owner_questions.py"))
+    out = []
+    integrated = None
+    for branch, tip, path in sorted(tips, key=lambda source: source[0]):
+        if not tip:
+            out.append(unreadable(branch, "branch tip unavailable"))
+            continue
+        for row in inspect(root, tip, base):
+            if row.outcome not in ("held", "would-hold"):
+                continue
+            if row.outcome == "would-hold" and not row.changed:
+                # Omit an inherited shadow row when its status is identical to integration.
+                if integrated is None:
+                    integrated = {item.work: item for item in inspect(root, base, base)}
+                if integrated.get(row.work) == row:
+                    continue
+            preview = None
+            if row.reason != "plan-deleted" and not row.reason.startswith("plan-unreadable"):
+                command = [script, "--root", path] if path else ["scripts/process/owner_questions.py"]
+                preview = shlex.join(["uv", "run", *command, "confirm", "--examples", "--", row.work])
+            out.append({"branch": branch, "work": row.work, "issue": row.issue, "risk": row.risk,
+                        "outcome": row.outcome, "reason": row.reason, "examples": list(row.examples),
+                        "worktree": path, "preview": preview})
+    return out
+
+
 def questions(root: Path, wts: list[dict], elsewhere: list[dict] | None = None) -> list[dict]:
     """Open `DECISION NEEDED <date> <who>: <question — options … recommendation …>`
     lines in active plans — in every worktree of this clone (a worker's plan
@@ -2330,7 +2388,7 @@ DEFAULT_SECTIONS = (
     "worktrees", "elsewhere", "elsewhere_residue",
     "overlaps", "plans", "questions", "sessions", "reviews",
     "gates", "lanes", "balance", "reports", "historical_done_count",
-    "holds", "wip", "remote_fetched", "findings", "umbrellas", "risks", "vetoable",
+    "holds", "wip", "remote_fetched", "findings", "umbrellas", "risks", "vetoable", "owner_examples",
 )
 SECTIONS = (*DEFAULT_SECTIONS, "controller")
 _SECTION_DEPS: dict[str, tuple[str, ...]] = {
@@ -2430,7 +2488,9 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
     if remote:
         fetch_ok = _git(root, "fetch", "--quiet", "origin") is not None and _report.fetch_reports(root)
     ref = integration_ref(root)
-    inventory = worktrees(root) if need & {"worktrees", "sessions", "holds"} else []
+    # Keep branch-history reads on the CLI's full or focused path.
+    show_examples = "owner_examples" in need and (slow or bool(sections))
+    inventory = worktrees(root) if show_examples or need & {"worktrees", "sessions", "holds"} else []
     wts = [describe_worktree(w, ref) for w in inventory] if "worktrees" in need else []
     now = time.time()
     if wts:
@@ -2464,6 +2524,8 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
         table["questions"] = questions(root, wts, elsewhere)
     if "vetoable" in need:
         table["vetoable"] = vetoable(root)
+    if show_examples:
+        table["owner_examples"] = owner_examples(root, ref, inventory, remote=remote)
     if "sessions" in need:
         table["sessions"] = sessions(root, hold_alarm_minutes=hold_alarm_minutes, now=now, inventory=inventory)
     if "reviews" in need:
@@ -2569,6 +2631,16 @@ def render(table: dict) -> str:
         for v in live:
             lines.append(f"  - q={v['id']} {v['state']} until {v['until']} on {v['branch']}: option "
                          f"{v['chosen']} — {v['question'][:140]}")
+    if pending := table.get("owner_examples"):
+        lines.append(f"Owner examples ({len(pending)}):")
+        for row in pending:
+            issue = f" #{row['issue']}" if row["issue"] is not None else ""
+            risk = f"{row['risk']}, " if row["risk"] else ""
+            lines.append(f"  - {row['work']}{issue} on {row['branch']} — {risk}{row['outcome']} ({row['reason']})")
+            lines.extend(f"      {example}" for example in row["examples"])
+            if row["preview"]:
+                where = "" if row["worktree"] else " (in the branch worktree)"
+                lines.append(f"      Preview{where}: {row['preview']}")
     if table.get("questions"):
         lines.append(f"questions ({len(table['questions'])}):")
         for q in table["questions"]:

@@ -6220,6 +6220,15 @@ def test_ask_is_granted_in_three_phases_and_veto_answer_never(render, tmp_path):
         assert not any(w in g for g in grants for w in ("owner_questions.py veto", "owner_questions.py answer"))
 
 
+def test_confirm_in_no_worker_grant(render, tmp_path):
+    mod = _load_dispatch(render(tmp_path, {"project_name": "d", "modules": {}}))
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    for key in mod.GRANT_KEYS:
+        assert all("owner_questions.py confirm" not in grant for grant in mod.agy_grants(wt, "7-w", key))
+    assert all("owner_questions.py confirm" not in scripts for scripts in mod._PHASE_SCRIPTS.values())
+
+
 @pytest.mark.parametrize("event", ["landed", "moved", "origin-moved", "origin-untracked",
                                    "origin-absent", "origin-absent-local-moved", "origin-unreadable",
                                    "failed", "deleted", "custom"])

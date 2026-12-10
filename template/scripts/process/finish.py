@@ -118,6 +118,7 @@ from check_review import (  # noqa: E402  (one owner for grammar + arithmetic)
     own_family_missing,
     own_family_rule,
     integration_ref,
+    integration_refs,
     issue_refs_in_range,
     merge_base,
     no_clearing_review,
@@ -302,6 +303,38 @@ def _owner_veto_blockers(root: Path, branch: str) -> list[str]:
     return out
 
 
+def critical_hold_blockers(root: Path, branch: str, *, require_base: bool = False,
+                           expected_head: str | None = None) -> list[str]:
+    """Run on live HEAD or on the exact tip pinned for an umbrella push."""
+    from train import _check_critical_hold
+
+    head = _git("rev-parse", "--verify", "HEAD")
+    if expected_head is not None and head != expected_head:
+        return [f"critical hold: {branch}: HEAD differs from the checked tip"]
+    if not head:
+        return [f"critical hold: {branch}: cannot read HEAD"]
+    tip = expected_head or head
+    try:
+        found = _integration_base(root, tip)
+    except GitReadError as exc:
+        return [f"critical hold: {branch}: cannot determine the integration merge base ({exc})"]
+    base = found[1] if found else next(
+        (sha for ref in integration_refs(root)
+         if (sha := _git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"))), None)
+    if base is None and require_base:
+        return [f"critical hold: {branch}: cannot determine the integration ref"]
+    # A standalone preview can still name what is in its own committed tree.
+    return _check_critical_hold(root, tip, base or tip, "finish")[1]
+
+
+def _landing_hold_clear(root: Path, branch: str, *, expected_head: str | None = None) -> bool:
+    # A test run or a local gate may have changed the live branch since check().
+    blockers = critical_hold_blockers(root, branch, require_base=True, expected_head=expected_head)
+    for reason in blockers:
+        print(f"finish: {reason} — nothing merged", file=sys.stderr)
+    return not blockers
+
+
 def check(root: Path, *, snapshot: umbrella.Snapshot | None = None,
           keep_umbrella_route: bool = False) -> tuple[list[str], list[str]]:
     """(blockers, tail) — tail is the printable remaining ritual."""
@@ -324,6 +357,7 @@ def check(root: Path, *, snapshot: umbrella.Snapshot | None = None,
         blockers.append(f"worktree not clean ({len(dirty.splitlines())} "
                         f"entr(y/ies)) — commit or stash before finishing")
     blockers += _owner_veto_blockers(root, branch)
+    blockers += critical_hold_blockers(root, branch)
     try:
         snapshot = snapshot or umbrella.probe(root)
     except (GitReadError, umbrella.PolicyError) as exc:
@@ -639,6 +673,15 @@ def _full_lane(root: Path) -> contextlib.AbstractContextManager:
     return lane.hold(FULL_LANE, label="finish --tests", settings=settings)
 
 
+def _observe_landing(root: Path, base: str | None, sha: str | None, branch: str) -> None:
+    if base is None or sha is None:
+        return
+    import critical_hold
+    from train import _record_hold_landing
+
+    _record_hold_landing(root, sha, "finish", critical_hold.inspect(root, sha, base), [branch])
+
+
 def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
     """--apply: execute the deterministic part of the tail instead of
     printing it for an agent to retype. Cost commit (`_record_cost`), archive
@@ -868,24 +911,32 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
     elsewhere = integration_checkout is not None and integration_checkout.resolve() != root.resolve()
     if local_only:
         return _merge_locally(root, branch, default, integration_checkout if elsewhere else None)
+    if not landing and not _landing_hold_clear(root, branch):
+        return 1
+    previous = _git("rev-parse", "--verify", upstream) or _git("rev-parse", "--verify", default)
     if landing or elsewhere:
         if landing:
+            checked = landing.snapshot
+            if not _landing_hold_clear(root, branch, expected_head=checked.tip):
+                return 1
             if not _umbrella_current(landing):
                 return _umbrella_moved()
-            checked = landing.snapshot
             dest = f"refs/heads/{default}"
             if not _sh(root, ["git", "push", "-q", f"--force-with-lease={dest}:{checked.target}",
                               "origin", f"{checked.tip}:{dest}"], route):
                 print("finish: umbrella push refused — run a fresh finish check", file=sys.stderr)
                 return 1
-            published = checked.tip
+            published = published_sha = checked.tip
+            previous = checked.target
         else:
             if _git("merge-base", "--is-ancestor", f"origin/{default}", "HEAD") is None:
                 print(f"finish: origin/{default} is not an ancestor of HEAD — rebase onto origin/{default} and retry", file=sys.stderr)
                 return 1
+            published_sha = _git("rev-parse", "--verify", "HEAD")
             if not _sh(root, ["git", "push", "-q", "origin", f"HEAD:{default}"], route):
                 return 1
             published = f"origin/{default}"
+        _observe_landing(root, previous, published_sha, branch)
         if elsewhere:
             _refresh_integration(integration_checkout, default, published)
     else:
@@ -894,6 +945,7 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
                           (["git", "push", "-q", "origin", default], route)):
             if not _sh(root, argv, env):
                 return 1
+        _observe_landing(root, previous, _git("rev-parse", "--verify", default), branch)
     _done(root, branch)  # the merge is pushed: whatever fails next, it is done
     remote_branch = _git("ls-remote", "--heads", "origin", f"refs/heads/{branch}")
     if remote_branch:
@@ -1059,6 +1111,9 @@ def _merge_locally(root: Path, branch: str, default: str, other: Path | None) ->
         if not _sh(root, argv, {PUSH_TARGETS_ENV: target}):
             print(f"finish: the gates are red for the merge into {default} — nothing merged")
             return 1
+    if not _landing_hold_clear(root, branch):
+        return 1
+    previous = _git("rev-parse", "--verify", target)
     if other is not None:
         if _git("merge-base", "--is-ancestor", default, "HEAD") is None:
             print(f"finish: {default} is not an ancestor of HEAD — rebase onto {default} "
@@ -1067,6 +1122,7 @@ def _merge_locally(root: Path, branch: str, default: str, other: Path | None) ->
         if not _sh(other, ["git", "merge", "--ff-only", branch]):
             print(f"finish: the fast-forward in {other} failed — nothing merged", file=sys.stderr)
             return 1
+        _observe_landing(root, previous, _git("rev-parse", "--verify", target), branch)
         _done(root, branch)
         kept = (f" {branch} stays, it is checked out here — to delete it: "
                 f"`cd {other} && git worktree remove {root} && git branch -d {branch}`.")
@@ -1074,6 +1130,7 @@ def _merge_locally(root: Path, branch: str, default: str, other: Path | None) ->
         for step in (["git", "checkout", "-q", default], ["git", "merge", "--ff-only", branch]):
             if not _sh(root, step):
                 return 1
+        _observe_landing(root, previous, _git("rev-parse", "--verify", target), branch)
         _done(root, branch)  # merged is merged: a branch that cannot be deleted changes nothing
         kept = "" if _sh(root, ["git", "branch", "-d", branch]) else (
             f" `git branch -d {branch}` failed — it is checked out in another worktree; "

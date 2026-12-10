@@ -29,6 +29,15 @@ The goals are never folded into one score. Security, correctness and
 acceptance are the floor; time, tokens and owner effort are optimized above
 it. Building, running and maintaining the optimization counts as cost too.
 
+The weekly product report (`process_kpis.py product`) keeps three measures separate.
+
+- **Effectiveness** uses owner verdicts, workarounds and project product evidence
+  for work merged that week.
+- **Correctness** shows shipped defects and unconfirmed risky landings. The
+  elevated shadow result follows attributed defects for 30 days after delivery.
+- **Efficiency** shows lead time, rounds per issue and recorded owner touches per
+  exposed issue. Owner touches are a proxy for the owner's effort.
+
 Every number states whether it is **measured**, **estimated** or **missing**
 (a reading whose source was cut says so beside it — `complete: false` — and keeps that quality),
 and the cockpit's honest ceiling applies (telemetry module): within one
