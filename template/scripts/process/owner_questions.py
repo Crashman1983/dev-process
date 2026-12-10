@@ -16,8 +16,9 @@ around the owner's own words. A veto of unmerged work sends it back to the phase
 decided (the controller's `owner-veto.return` row); a veto after the merge opens a
 local follow-up branch `owner-veto/<id>`. Nothing reverts on its own.
 
-Exit codes: 0 done (or already recorded the same way), 2 refused (nothing written),
-3 waits for the owner (`ask`) or lives on another host's branch, 4 the plan has
+Exit codes: 0 done (or already recorded the same way), 2 refused (nothing written; also
+`ask` again for a question the owner vetoed), 3 waits for the owner (`ask`, also when asked
+again while the question still waits) or lives on another host's branch, 4 the plan has
 uncommitted edits, 5 the commit failed (the plan restored), 6 the id already carries
 another record, 7 the follow-up branch could not be made. Sibling imports; stdlib only."""
 from __future__ import annotations
@@ -38,7 +39,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling imports
 import check_review as _review  # noqa: E402
 from markdown_read import fenced_lines  # noqa: E402
-from process_git import git_environment  # noqa: E402
+from process_git import git_environment, worktree_list  # noqa: E402
 
 HOURS_DEFAULT = 24
 HOURS_RANGE = (1, 336)
@@ -66,6 +67,8 @@ def _out(root: Path, *args: str) -> str | None:
 # --- T1: the owner form ----------------------------------------------------------------
 
 _HEAD = re.compile(r"^\s*(?:[-*+]\s+)?DECISION NEEDED\s+(\d{4}-\d{2}-\d{2})\s+owner\s*:\s*(\S.*?)\s*$")
+# L-Q12: the one spelling the controller converts — `ask` and tower.md write exactly this
+_CONVERTIBLE = re.compile(r"^- DECISION NEEDED \d{4}-\d{2}-\d{2} owner: \S")
 _ITEM = re.compile(r"^\s+[-*+]\s+([^:]+?)\s*:(.*)$")
 _OPTION_KEY = re.compile(r"option\s+([a-z]|[1-9])", re.IGNORECASE)
 _REVERSIBLE = re.compile(r"^yes\s+(?:—|–|--|-)\s+\S.*$")
@@ -548,6 +551,15 @@ def _items_after(text: str, n: int) -> list[str]:
     return out
 
 
+def project_root(root: Path) -> Path | None:
+    """The main checkout of `root`'s repository (where the controller reads the policy), or
+    None when git cannot name one (a bare main, no worktree list)."""
+    main = next((w for w in worktree_list(root) if w["main"]), None)
+    if main is None or main["bare"] or not main["path"].is_dir():
+        return None
+    return main["path"]
+
+
 def ask(root: Path, plan: str, data: bytes, *, now: _dt.datetime | None = None) -> int:
     """`ask --plan <rel>`: record the owner question; proceed when it is reversible."""
     now = _utc(now)
@@ -599,14 +611,36 @@ def ask(root: Path, plan: str, data: bytes, *, now: _dt.datetime | None = None) 
         head = found.get("proceeded") or found.get("waiting")
         same = head is not None and _items_after(current, head.line) == list(block.items)
         if same:
+            owner = found.get("owner")
+            if (owner is not None and owner.action == "veto") or "rework" in found:
+                option = (found.get("proceeded") or owner or found["rework"]).option
+                _say(f"q={qid} was vetoed by the owner — redo the work without option {option}; "
+                     "do not ask it again")
+                return EXIT_REFUSED
+            waiting = found.get("waiting")
+            if waiting is not None and waiting.open:
+                print(f"q={qid} is already recorded in {plan} and still waits for the owner — report `blocked`")
+                return EXIT_WAITS
             print(f"q={qid} is already recorded in {plan}")
             return 0
         _say(f"q={qid} already carries another record in {plan} — nothing written")
         return EXIT_OTHER
     d = _dispatch()
-    policy = d.load_policy(root)
     fork = d._integration_base(root, _out(root, "rev-parse", "HEAD") or "HEAD")
+    # the project's policy from the main checkout, never the branch's copy (review R4 F4,
+    # as `proceed_state`); a policy that cannot be read keeps the question with the owner
+    policy, unread = {}, None
+    home = project_root(root)
+    if home is None:
+        unread = "the project's main checkout cannot be found to read the policy"
+    else:
+        try:
+            policy = d.load_policy(home)
+        except SystemExit as exc:
+            unread = f"the project's policy cannot be read ({exc})"
     cls, reasons = classify(block, changed_paths(root, fork) if fork else None, policy)
+    if unread:
+        cls, reasons = "irreversible", [*reasons, unread]
     phase = (rec or {}).get("phase") if (rec or {}).get("phase") in ("brainstorm", "plan", "execute") else "unknown"
     if cls == "reversible":
         until = (now + _dt.timedelta(hours=veto_hours(policy))).strftime(STAMP)
@@ -858,10 +892,10 @@ def _wait_clean(wt: Path, rel: str) -> bool:
 
 def veto_brief(qid: str, question: str, words: str, phase: str, option: str, plan: str, date: str) -> str:
     brief = (f'Owner veto q={qid} on "{question}": "{words}". Redo the {phase} phase without option {option}; '
-             f"mark the rework line (answered {date}) when done.")
+             f"mark the rework line answered as `rework (answered {date}):` when done.")
     if len(brief) > MAX_TEXT:
         brief = (f'Owner veto q={qid} on "{question[:200]}": the owner\'s words are in {plan}, line q={qid}. '
-                 f"Redo the {phase} phase without option {option}; mark the rework line (answered {date}) when done.")
+                 f"Redo the {phase} phase without option {option}; mark the rework line answered as `rework (answered {date}):` when done.")
     return brief
 
 
@@ -1279,7 +1313,7 @@ def proceed_state(root: Path, rec: dict, rep: dict | None, d) -> ProceedState | 
     line = lines[at] if at < len(lines) else ""
     # fail closed (L-Q12): only the owner form exactly as `ask` and tower.md write it is
     # converted — another spelling (`Owner:`, `**DECISION NEEDED**`) keeps today's route
-    if (m.group(2) or "").strip() != "owner" or _HEAD.match(line) is None:
+    if (m.group(2) or "").strip() != "owner" or _CONVERTIBLE.match(line) is None:
         return False
     rest = m.group(3)
     tail = _TAIL.search(rest)

@@ -296,6 +296,51 @@ def test_ask_hours_from_the_policy(oq, repo, capsys):
     assert "veto until 2026-12-09T1400Z" in capsys.readouterr().out
 
 
+def test_ask_policy_from_the_main_checkout_not_the_branch(oq, repo, tmp_path, capsys):
+    # review R4 F4: a branch that drops `owner_veto_words` from its policy copy changes nothing
+    local = "docs/process/model-policy.local.json"
+    git(repo, "checkout", "-q", "main")
+    commit(repo, local, '{"owner_veto_words": ["order"]}', "policy: the project's words")
+    wt = tmp_path / "wt"
+    git(repo, "worktree", "add", "-q", str(wt), "7-feature")
+    commit(wt, local, '{"owner_veto_hours": 1}', "policy: the branch drops the words")
+    assert _ask(oq, wt) == 3
+    assert "policy word `order`" in capsys.readouterr().out
+
+
+def test_ask_without_a_main_checkout_waits(oq, repo, monkeypatch, capsys):
+    # fail closed: no policy to read, no reversible question
+    monkeypatch.setattr(oq, "project_root", lambda _root: None)
+    assert _ask(oq, repo) == 3
+    assert "main checkout cannot be found" in capsys.readouterr().out
+    assert len(oq._review.open_questions((repo / PLAN).read_text())) == 1
+
+
+def test_ask_again_reports_what_the_record_is(oq, repo, capsys):
+    # review R4 F1: a question that still waits waits again; a vetoed one is refused
+    waiting = BLOCK.replace("one line of code", "the deploy")
+    assert _ask(oq, repo, waiting) == 3
+    head = git_out(repo, "rev-parse", "HEAD")
+    capsys.readouterr()
+    assert _ask(oq, repo, waiting) == 3
+    assert "still waits for the owner" in capsys.readouterr().out
+    assert git_out(repo, "rev-parse", "HEAD") == head
+    q2 = "Ship the export now?"
+    answered = waiting.replace(QUESTION, q2)
+    assert _ask(oq, repo, answered) == 3
+    assert _answer(oq, repo, _qid(oq, question=q2), "by name", option="B") == 0
+    assert _ask(oq, repo, answered) == 0  # answered with an option: the same record
+    q3 = "Which colour does the list use?"
+    proceeded = BLOCK.replace(QUESTION, q3)
+    assert _ask(oq, repo, proceeded) == 0
+    assert _veto(oq, repo, _qid(oq, question=q3), "no, by name") == 0
+    head = git_out(repo, "rev-parse", "HEAD")
+    capsys.readouterr()
+    assert _ask(oq, repo, proceeded) == 2
+    assert "vetoed by the owner" in capsys.readouterr().err
+    assert git_out(repo, "rev-parse", "HEAD") == head
+
+
 @pytest.mark.parametrize("case", ["malformed", "not-utf8", "quick", "not-own", "integration", "detached",
                                   "dirty", "no-decisions", "archive", "symlink"])
 def test_ask_refusals_write_nothing(oq, repo, case, capsys):

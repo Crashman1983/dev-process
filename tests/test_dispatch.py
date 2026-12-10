@@ -5686,6 +5686,22 @@ def _q_ask_and_veto(q, words="by name, please"):
     return qid, asked, _qgit(q.root, "rev-parse", "HEAD")
 
 
+def test_start_records_the_worktree_head_as_start_head(render, tmp_path):
+    # review R4 F3: L-Q1's rework session is found from the head the session started on
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    _fake_command(out, "sleep 30\n")
+    r = _dispatch(out, "start", "--issue", "7", "--phase", "plan", "--tier", "2", "--branch", "7-head")
+    assert r.returncode == 0, r.stderr
+    try:
+        wt = out.parent / "repo-7-head"
+        rec = _load_dispatch(out)._load_record(out, "7-head")[1]
+        head = _git(wt, "rev-parse", "HEAD").stdout.strip()
+        assert len(head) == 40 and rec["start_head"] == head
+    finally:
+        _dispatch(out, "stop", "7-head", "--force")
+
+
 def test_owner_veto_returns_an_ended_session_once(q_case, capsys):
     q = q_case
     qid, asked, _vetoed = _q_ask_and_veto(q)
@@ -5695,6 +5711,7 @@ def test_owner_veto_returns_an_ended_session_once(q_case, capsys):
     [stop, (kind, phase, brief), drain] = q.events
     assert stop == ("stop",) and kind == "queue" and phase == "plan" and drain == ("drain",)
     assert f"Owner veto q={qid}" in brief and '"by name, please"' in brief and "without option A" in brief
+    assert "`rework (answered " in brief  # review R4 F7: the one spelling that reads as answered
     q.events.clear()
     assert q.d._chain(q.root) == 0 and q.events == [("drain",)]  # queued once
 
@@ -5895,13 +5912,22 @@ def test_owner_proceed_reads_the_policy_from_root_not_the_branch(q_case, tmp_pat
     assert until - dt.datetime.now(dt.timezone.utc) > dt.timedelta(hours=100)
 
 
-@pytest.mark.parametrize("case", ["two", "irreversible", "worker", "none", "old-ask", "Owner", "styled"])
+@pytest.mark.parametrize("case", ["two", "irreversible", "worker", "none", "old-ask", "Owner", "styled",
+                                  "star", "plus", "no-bullet", "indented", "two-spaces", "owner-space"])
 def test_owner_proceed_fallback_leaves_other_blocks_to_the_steward(q_case, case):
     q = q_case
+    form = "- DECISION NEEDED 2026-12-09 owner:"
     block = {
         # review R1 F3/A2 (L-Q12): another spelling of the owner form is never converted
         "Owner": Q_BLOCK.replace("2026-12-09 owner:", "2026-12-09 Owner:"),
         "styled": Q_BLOCK.replace("- DECISION NEEDED", "- **DECISION NEEDED**"),
+        # review R4 F2: only `- DECISION NEEDED <date> owner:` at column 0, single spaces
+        "star": Q_BLOCK.replace(form, "* DECISION NEEDED 2026-12-09 owner:"),
+        "plus": Q_BLOCK.replace(form, "+ DECISION NEEDED 2026-12-09 owner:"),
+        "no-bullet": Q_BLOCK.replace(form, "DECISION NEEDED 2026-12-09 owner:"),
+        "indented": Q_BLOCK.replace(form, "  " + form),
+        "two-spaces": Q_BLOCK.replace(form, "- DECISION NEEDED  2026-12-09 owner:"),
+        "owner-space": Q_BLOCK.replace(form, "- DECISION NEEDED 2026-12-09 owner :"),
         "two": Q_BLOCK + Q_BLOCK.replace("Which list order", "Which colour"),
         "irreversible": Q_BLOCK.replace("one line of code", "one line; then deploy"),
         "worker": Q_BLOCK.replace("2026-12-09 owner:", "2026-12-09 api:"),
