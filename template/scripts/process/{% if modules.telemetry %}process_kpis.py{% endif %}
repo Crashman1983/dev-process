@@ -5891,9 +5891,12 @@ def owner_wait(root: Path, items: list[dict], since: datetime, until: datetime) 
         # reachable refs, rather than charging the merge's timestamp to both.
         activity = {}
         legacy = False
-        history = _plan_history(root, "--all", since, until, first_parent=False) if items else ()
+        starts = [start for item in items if (start := item.get("start", {}).get("value")) is not None]
+        history_since = min(since, min(starts, default=since))
+        history = _plan_history(root, "--all", history_since, until, first_parent=False) if items else ()
         for when, _stem, keys, text in history:
-            legacy |= any(" — q=" not in line.group(0) for line in review.DECISION_NEEDED.finditer(text))
+            if when >= since:
+                legacy |= any(" — q=" not in line.group(0) for line in review.DECISION_NEEDED.finditer(text))
             for line in owner_questions.q_lines(text):
                 if line.role not in ("waiting", "proceeded", "owner"):
                     continue
@@ -5909,14 +5912,20 @@ def owner_wait(root: Path, items: list[dict], since: datetime, until: datetime) 
     proceeded, response, blocking = [], [], []
     relevant = {item["issue"] for item in items}
     observed = set()
+    unmatched_answers: dict[int, str] = {}
     waits: dict[int, list] = defaultdict(list)
     for qid, q in sorted(activity.items()):
         numbers = {n for repo, n in q["keys"] if repo is None}
+        if not numbers.intersection(relevant):
+            continue
         asked = q.get("proceeded") or q.get("waiting")
         answer = q.get("owner")
         if asked is None or (answer is not None and answer < asked):
+            if answer is not None and since <= answer < until:
+                for number in numbers:
+                    unmatched_answers.setdefault(number, qid)
             continue
-        if not numbers.intersection(relevant) or (answer or until) < since or asked >= until:
+        if (answer or until) < since or asked >= until:
             continue
         observed.update(numbers)
         elapsed = (answer - asked).total_seconds() if answer else None
@@ -5933,8 +5942,10 @@ def owner_wait(root: Path, items: list[dict], since: datetime, until: datetime) 
         idle = item.get("idle_spans")
         wait = item["wait_s"]["value"]
         spans = waits.get(n, [])
-        if n not in observed or idle is None or wait is None:
-            reason = ("no timed q= records for this work" if n not in observed else
+        if n in unmatched_answers or n not in observed or idle is None or wait is None:
+            reason = (f"no matching waiting or proceeded line for q={unmatched_answers[n]}"
+                      if n in unmatched_answers else
+                      "no timed q= records for this work" if n not in observed else
                       "wait_s missing" if wait is None else "idle spans missing")
             unavailable = _unavailable(reason)
             by_issue.append({"issue": n, "blocking_wait_s": unavailable, "blocking_share": unavailable})

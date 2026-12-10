@@ -96,7 +96,7 @@ A starting point, not enforced by any gate:
 - Bug origin, two axes (read by `process_kpis.py outcomes` when the telemetry
   module is on):
   - `cause:{regression,preexisting,unknown}` — a regression also names the
-    issue that introduced it (`Introduced by: #N`; the fix commit carries
+    issue that introduced it (`Introduced-by: #N`; the fix commit carries
     `Regression-of: #N`).
   - `channel:{operator,agent,monitor,other}` — who found it.
 

@@ -4642,22 +4642,32 @@ def test_owner_wait_blocking_vs_response(capture_kpis):
     assert kpis.owner_wait(root, [item], t(0), t(11))["by_issue"][0]["blocking_share"].startswith("unavailable:")
 
 
-def test_owner_wait_history_stops_at_window_and_keeps_old_questions_unknown(capture_kpis):
+@pytest.mark.parametrize("item_start_hours", [30, 4], ids=["known-wait", "missing-wait"])
+def test_owner_wait_answer_to_pre_window_question(capture_kpis, item_start_hours):
+    """AC-9: an answered question can contribute wait before a later question begins."""
     from datetime import datetime, timedelta, timezone
 
     root, kpis, _ = capture_kpis
     now = datetime.now(timezone.utc).replace(microsecond=0)
     hour = timedelta(hours=1)
     plan = ".process-work/plans/widget.md"
-    ask = "issue: #12\n\n- DECISION NEEDED 2026-01-01 owner: A? — q=1111111111\n"
-    _capture_commit(root, plan, ask, now - 20 * hour)
-    _capture_commit(root, plan, ask + '\n- DECISION 2026-01-01 owner ("yes"): option a (A) — A? — q=1111111111\n',
-                    now - hour)
-    item = {"issue": 12, "start": {"value": now - 3 * hour}, "wait_s": {"value": 3600},
-            "idle_spans": [(now - 3 * hour, now - 2 * hour)]}
+    text = "issue: #12\n\n- DECISION NEEDED 2026-01-01 owner: A? — q=1111111111\n"
+    _capture_commit(root, plan, text, now - 20 * hour)
+    text += "- DECISION NEEDED 2026-01-01 owner: B? — q=2222222222\n"
+    _capture_commit(root, plan, text, now - 3 * hour)
+    text += ('- DECISION 2026-01-01 owner ("yes"): option a (A) — A? — q=1111111111\n'
+             '- DECISION 2026-01-01 owner ("yes"): option a (A) — B? — q=2222222222\n')
+    _capture_commit(root, plan, text, now - hour)
+    item = {"issue": 12, "start": {"value": now - item_start_hours * hour}, "wait_s": {"value": 14400},
+            "idle_spans": [(now - 4 * hour, now - hour)]}
     report = kpis.owner_wait(root, [item], now - 4 * hour, now)
-    assert report["questions"] == []
-    assert report["by_issue"][0]["blocking_wait_s"].startswith("unavailable:")
+    if item_start_hours == 30:
+        assert report["by_issue"] == [{"issue": 12, "blocking_wait_s": 10800, "blocking_share": 0.75}]
+        assert report["blocking_s"]["median"] == 10800
+    else:
+        reason = "unavailable: no matching waiting or proceeded line for q=1111111111"
+        assert report["by_issue"] == [{"issue": 12, "blocking_wait_s": reason, "blocking_share": reason}]
+        assert report["blocking_s"].startswith("unavailable:")
 
 
 def test_owner_wait_reader_errors_are_reported(capture_kpis, monkeypatch):

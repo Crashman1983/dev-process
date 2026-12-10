@@ -1769,6 +1769,27 @@ def flow_repo(render, tmp_path):
     return out
 
 
+def test_form_armed_at_accepts_applied_observe_warning(flow_repo):
+    """AC-6: a local shadow warning does not hide the integrated arming record."""
+    from datetime import datetime, timedelta, timezone
+
+    armed = datetime.now(timezone.utc) - timedelta(days=2)
+    gate = "form-strict"
+    path = flow_repo / "docs/process/gate-changes.local.jsonl"
+    restore = {"gate": gate, "action": "restore", "ts": armed.isoformat()}
+    path.write_text(json.dumps(restore) + "\n", encoding="utf-8")
+    _git(flow_repo, "add", str(path))
+    _git(flow_repo, "commit", "-qm", "Record integrated restore")
+    _git(flow_repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    weaken = {"gate": gate, "action": "weaken", "to": "shadow", "observe": True,
+              "decision": "owner — rollback", "ts": (armed + timedelta(days=1)).isoformat()}
+    with path.open("a", encoding="utf-8") as changes:
+        changes.write(json.dumps(weaken) + "\n")
+
+    tower = load_script(flow_repo / "scripts/process/tower.py")
+    assert tower.form_armed_at(flow_repo) == armed
+
+
 def test_flow_panel_without_telemetry_says_so(flow_repo):
     """AC-20."""
     (flow_repo / "scripts/process/process_kpis.py").unlink()

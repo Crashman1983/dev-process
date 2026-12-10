@@ -2134,9 +2134,13 @@ def form_armed_at(root: Path) -> datetime | None:
         rows, problems = gate_modes.read_changes(root, ref)
         # A bad line for another gate is independent. If the file itself
         # cannot be read, there is no trustworthy absence of an arming record.
-        state, invalid = gate_modes.fold([row for row in rows if row["gate"] == gate],
-                                         frozenset(), protected)
-        problems = invalid + [why for why in problems if ": unreadable (" in why]
+        state, fold_problems = gate_modes.fold([row for row in rows if row["gate"] == gate],
+                                               frozenset(), protected)
+        # This warning accompanies an applied shadow record.
+        applied_warning = "--observe is for a gate that never blocked — "
+        problems = [why for why in problems if ": unreadable (" in why]
+        problems.extend(why for why in fold_problems
+                        if not why.partition(f": {gate}: ")[2].startswith(applied_warning))
         if problems:
             raise ValueError(f"{gate}: " + "; ".join(problems))
         return state.get(gate, {})

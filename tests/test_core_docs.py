@@ -479,3 +479,6 @@ def test_capture_weekly_and_bug_template_documented(render_ro):
     bug = (root / ".github/ISSUE_TEMPLATE/bug.md").read_text(encoding="utf-8")
     for marker in ("Introduced-by:", "Duplicate-of:", "severity:critical", "severity:major", "severity:minor"):
         assert marker in bug
+    github_issues = _read(root, "docs/process/modules/github-issues.md")
+    assert "`Introduced-by: #N`" in github_issues
+    assert "Introduced by:" not in github_issues
