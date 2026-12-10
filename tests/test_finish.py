@@ -1884,6 +1884,31 @@ risk: critical
     assert "critical hold: widget" in result.stdout and "unconfirmed" in result.stdout
 
 
+def test_finish_checks_the_pinned_tip_and_refuses_a_moved_head(render, tmp_path, monkeypatch):
+    out = _repo_on_feature(render, tmp_path)
+    _active_plan(out, "widget.md", "# Widget\n\ntier: 1\nrisk: critical\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "feat: critical plan")
+    tip = _git(out, "rev-parse", "HEAD").stdout.strip()
+    finish = _finish_module(out)
+    import train
+
+    monkeypatch.setattr(finish, "ROOT", out)
+    checked = []
+    real_check = train._check_critical_hold
+
+    def inspect(root, sha, base, route):
+        checked.append(sha)
+        return real_check(root, sha, base, route)
+
+    monkeypatch.setattr(train, "_check_critical_hold", inspect)
+    blockers = finish.critical_hold_blockers(out, "feature", expected_head=tip)
+    assert checked == [tip] and any("unconfirmed" in reason for reason in blockers)
+    _git(out, "commit", "--allow-empty", "-qm", "move head")
+    blockers = finish.critical_hold_blockers(out, "feature", expected_head=tip)
+    assert checked == [tip] and any("HEAD differs from the checked tip" in reason for reason in blockers)
+
+
 @pytest.mark.parametrize("plan", [True, False])
 def test_finish_landing_observed_before_cleanup(render, tmp_path, monkeypatch, plan):
     from types import SimpleNamespace

@@ -4562,6 +4562,31 @@ def test_landing_observation_fields_and_unverified(render, tmp_path, monkeypatch
     assert any(row.get("outcome") == "would-hold" for row in seen)
 
 
+def test_hold_observations_dedup_across_board_runs_and_routes(render, tmp_path):
+    from test_train import _branch, _git, _load_train, _repo, _train
+
+    out = render(tmp_path / "hold-report", {"project_name": "demo", "modules": {"telemetry": True}})
+    _repo(out)
+    rel = ".process-work/plans/archive/2026-09-20-risky.md"
+    _branch(out, "risky", {rel: "# Risky\n\ntier: 2\nrisk: critical\n"}, archive=False)
+    head = _git(out, "rev-parse", "risky").stdout.strip()
+    for _ in range(2):
+        result = _train(out, "plan", "--json")
+        assert result.returncode == 0, result.stderr
+    train = _load_train(out)
+    base = _git(out, "rev-parse", "main").stdout.strip()
+    assert train._check_critical_hold(out, head, base, "armed.offer")[1]
+    distinct_decision = train.critical_hold.Observation(
+        "2026-09-20-risky", None, "critical", "clear", "", True)
+    train._hold_observations(out, head, "train.staging", [distinct_decision])
+
+    rows = [json.loads(line) for path in (out / ".git").glob("observations-*.jsonl")
+            for line in path.read_text().splitlines()]
+    assert [(row["sha"], row["outcome"]) for row in rows if row["kind"] == "hold"] == [
+        (head, "held"), (head, "clear"),
+    ]
+
+
 def test_product_report_levels_and_evidence_snapshot(capture_kpis, render, tmp_path, monkeypatch):
     import shutil
 

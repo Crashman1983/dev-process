@@ -5,7 +5,7 @@ import datetime as dt
 import hashlib
 import json
 import re
-import subprocess
+from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
@@ -16,7 +16,9 @@ PLAN_KINDS = (*review.PLAN_KINDS, "plan-archive")
 HOMES = (review.PLANS_ACTIVE, review.SPECS_DIR, review.JOURNAL_DIR)
 RISKS = ("unset", "low", "elevated", "critical")
 RECORDS = review.CONFIRMATIONS_DIR
-_RISK = re.compile(r"^(?:[-*+]\s+)?[*_]*risk[*_]*\s*:[*_]*\s*(.*?)$", re.I)
+REGULAR = ("100644", "100755")
+_HEADER_KEY = re.compile(r"^[a-z][a-z0-9-]*:")
+_RISK = re.compile(r"^risk:[ \t]*(.*?)$")
 _HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 _EXAMPLE = re.compile(r"^(?:[-*+]\s+)?(EX-[1-9][0-9]*):\s*(.+?)\s*→\s*(.+)$")
 _PLACEHOLDER = re.compile(r"^(?:<[^>]+>|\[[^]]+\]|\.{3}|…|[-—]+|TODO\b.*|TBD\b.*|N/A)$", re.I)
@@ -119,7 +121,19 @@ def section(text: str, heading: str) -> tuple[str, ...]:
 
 def parse_plan(rel: str, text: str) -> Plan:
     plain = review.readable(text)
-    risk_lines = [line.strip() for line in plain.splitlines() if _RISK.fullmatch(line.strip())]
+    risk_lines = []
+    has_title = has_fields = False
+    for line in plain.splitlines():
+        if not has_fields and not line.strip():
+            continue
+        if not (has_title or has_fields) and re.match(r"^ {0,3}#[ \t]+", line):
+            has_title = True
+            continue
+        if not _HEADER_KEY.match(line):
+            break
+        has_fields = True
+        if _RISK.fullmatch(line):
+            risk_lines.append(line.rstrip())
     value = _RISK.fullmatch(risk_lines[0])[1].lower() if len(risk_lines) == 1 else ""
     risk = "unset" if not risk_lines else value if value in RISKS[1:] else "critical"
     # Preserve the actual visible declaration in the digest, including malformed duplicates.
@@ -152,15 +166,13 @@ def _entries(root: Path, sha: str) -> dict[str, tuple[str, str]]:
 def _plans(root: Path, entries: dict[str, tuple[str, str]]) -> tuple[dict[str, Plan], list[Observation]]:
     plans = {}
     errors = []
-    regular = {"100644", "100755"}
-    paths = {p: (mode, oid) for p, (mode, oid) in entries.items()
-             if review.record_kind(p) in PLAN_KINDS and not Path(p).name.startswith(review.DESIGN_DOC_PREFIX)}
+    paths = {p: entry for p, entry in entries.items() if _is_plan(p)}
     try:
-        blobs = review._blob_texts(root, [oid for mode, oid in paths.values() if mode in regular])
+        blobs = review._blob_texts(root, [oid for mode, oid in paths.values() if mode in REGULAR])
     except review.GitReadError:
         blobs = {}
     for rel, (mode, oid) in paths.items():
-        raw = blobs.get(oid) if mode in regular else None
+        raw = blobs.get(oid) if mode in REGULAR else None
         if raw is None or "\ufffd" in raw or "\0" in raw:
             errors.append(Observation(review.plan_stem(rel), None, "critical", "held", "plan-unreadable", True))
             continue
@@ -186,69 +198,95 @@ def find_plan(root: Path, tip: str, work: str) -> Plan:
     return matches[0]
 
 
-def _plan_reviews(root: Path, tip: str, base: str,
-                  entries: dict[str, tuple[str, str]]) -> tuple[list[dict], list[Plan]]:
-    # Read historical record blobs reachable on the branch as well as today's
-    # records. Deleting the journal line cannot erase the reviewed risk.
+def _is_plan(path: str) -> bool:
+    return (review.record_kind(path) in PLAN_KINDS
+            and not Path(path).name.startswith(review.DESIGN_DOC_PREFIX))
+
+
+def _selected_entries(root: Path, tree: str, paths) -> dict[str, tuple[str, str]]:
+    entries = review._entries(root, tree, paths)
+    if entries is None:
+        raise ValueError(f"cannot read incoming paths at {tree}")
+    return {path: tuple(entry.split(" ", 1)) for path, entry in entries.items()}
+
+
+def _range_versions(root: Path, tip: str, base: str) -> dict[str, set[tuple[str, str]]]:
+    # Keep versions introduced by the range, even if a later commit deleted
+    # the review that pinned one of them.
     raw = review._git_pure(root, (tip, base), "log", "--format=", "--raw", "--full-history", "-m",
-                           "--no-renames", "--no-abbrev", "-z", f"{base}..{tip}", "--", *HOMES)
+                           "--no-renames", "--no-abbrev", "--no-color", "-z",
+                           f"{base}..{tip}", "--", *HOMES)
     if raw is None:
         raise ValueError("cannot read the plan-review history")
-    ids = {oid for rel, (mode, oid) in entries.items()
-           if review.record_kind(rel) in review.RECORD_KINDS and mode in ("100644", "100755")}
-    historical = set()
+    versions = {}
     items = iter(raw.split(b"\0"))
     for entry in items:
         if not entry:
             continue
-        path = next(items, b"").decode("utf-8", errors="surrogateescape")
+        path = next(items).decode("utf-8", errors="surrogateescape")
         if review.record_kind(path) not in review.RECORD_KINDS:
             continue
-        for mode, oid in zip(entry.lstrip(b":").split()[:2], entry.split()[2:4]):
-            if mode in (b"100644", b"100755"):
-                sha = oid.decode()
-                ids.add(sha)
-                if (review.record_kind(path) in PLAN_KINDS
-                        and not Path(path).name.startswith(review.DESIGN_DOC_PREFIX)):
-                    historical.add((path, sha))
-    blobs = review._blob_texts(root, sorted(ids))
-    records = {}
-    for text in blobs.values():
-        for _, row in review.parse_review_lines(text)[0]:
-            if row["work"].endswith("-plan") and row.get("head"):
-                records[review._record_identity(row)] = row
-    history = [parse_plan(rel, blobs[oid]) for rel, oid in sorted(historical)
-               if "\ufffd" not in blobs[oid] and "\0" not in blobs[oid]]
-    return list(records.values()), history
+        _, mode, _, oid, _ = entry.decode().lstrip("\n:").split()
+        found = versions.setdefault(path, set())
+        if mode in REGULAR:
+            found.add((mode, oid))
+    return versions
 
 
-def _reviewed_plans(root: Path, records: list[dict], history: list[Plan],
-                    present: list[Plan]) -> dict[str, Plan]:
-    # Only current, base, and branch-history work can affect this range.
-    # A historical review of a plan retired before the base is not incoming work.
+def _plan_reviews(root: Path, versions: dict[str, set[tuple[str, str]]],
+                  previous: dict[str, tuple[str, str]]) -> tuple[list[dict], list[Plan]]:
+    baseline = {oid for mode, oid in previous.values() if mode in REGULAR}
+    incoming = {oid for entries in versions.values() for _, oid in entries} - baseline
+    if not incoming:
+        return [], []
+    blobs = review._blob_texts(root, sorted(baseline | incoming))
+
+    def records(oids):
+        return {review._record_identity(row): row for oid in sorted(oids)
+                for _, row in review.parse_review_lines(blobs[oid])[0]
+                if row["work"].endswith("-plan") and row.get("head")}
+
+    inherited = records(baseline)
+    fresh = [row for key, row in records(incoming).items() if key not in inherited]
+    history = [parse_plan(rel, blobs[oid]) for rel, entries in sorted(versions.items()) if fresh and _is_plan(rel)
+               for _, oid in sorted(entries) if "\ufffd" not in blobs[oid] and "\0" not in blobs[oid]]
+    return fresh, history
+
+
+def _named_plan_paths(work: str) -> set[str]:
+    if work in ("", ".", "..") or any(c in work for c in "/\\\0\n\r"):
+        return set()
+    return {f"{review.PLANS_ACTIVE}/{work}.md", f"{review.PLANS_ARCHIVE}/{work}.md",
+            f"{review.SPECS_DIR}/{work}/{review.SPEC_PLAN}"}
+
+
+def _reviewed_plans(root: Path, tip: str, base: str, records: list[dict],
+                    history: list[Plan], present: list[Plan]) -> dict[str, Plan]:
+    if not records:
+        return {}
+    raw = review._git_pure(root, (tip, base), "rev-list", f"{base}..{tip}")
+    if raw is None:
+        raise ValueError("cannot read commits in the hold range")
+    incoming = set(raw.decode().split())
     paths_by_key = {}
     for plan in (*present, *history):
-        paths = {plan.rel}
-        if review.record_kind(plan.rel) != "spec-plan":
-            paths.update(f"{home}/{plan.work}.md" for home in (review.PLANS_ACTIVE, review.PLANS_ARCHIVE))
+        paths = {plan.rel, *_named_plan_paths(plan.work)}
         for alias in plan.ids:
             paths_by_key.setdefault(review.work_key(alias), set()).update(paths)
     latest: dict[str, tuple[int, Plan]] = {}
     for row in records:
         work = row["work"][:-5]
         key = review.work_key(work)
-        paths = paths_by_key.get(key)
+        head = row["head"]
+        paths = paths_by_key.get(key, set())
+        if head in incoming:
+            paths = paths | _named_plan_paths(work)
         if not paths:
             continue
-        head = row["head"]
         if review._commit_id(root, head):
             # The REVIEW line is reachable from the tip. Its referenced object
             # can predate a rebase. Read work identity at that reviewed tree.
-            found = review._entries(root, head, paths)
-            if found is None:
-                raise ValueError(f"unreadable plan paths at reviewed head {head}")
-            entries = {path: tuple(entry.split(" ", 1)) for path, entry in found.items()}
-            plans, errors = _plans(root, entries)
+            plans, errors = _plans(root, _selected_entries(root, head, paths))
             if errors:
                 raise ValueError(f"unreadable plan at reviewed head {head}")
             versions = list(plans.values())
@@ -307,37 +345,55 @@ def riskiest(*values: str) -> str:
     return max(values, key=RISKS.index, default="unset")
 
 
+@lru_cache(maxsize=256)
+def _inspect_at(root: Path, tree: str, base_sha: str) -> tuple[Observation, ...]:
+    base = fork_point(root, base_sha, tree)
+    if base == tree:
+        return ()
+    versions = _range_versions(root, tree, base)
+    base_entries = _selected_entries(root, base, versions)
+    paths = {path for path in versions if _is_plan(path)}
+    tree_entries = _selected_entries(root, tree, paths)
+    changed = {path for path in paths if tree_entries.get(path) != base_entries.get(path)}
+    current, errors = _plans(root, {path: tree_entries[path] for path in changed & tree_entries.keys()})
+    previous, bad_base = _plans(root, {path: base_entries[path] for path in changed & base_entries.keys()})
+    if errors or bad_base:
+        return tuple(dict.fromkeys([*errors, *bad_base]))
+    records, history = _plan_reviews(root, versions, base_entries)
+    reviewed = _reviewed_plans(root, tree, base, records, history, [*current.values(), *previous.values()])
+    extra = {path for work, past in reviewed.items() if work not in current
+             for path in {past.rel, *_named_plan_paths(work)}} - changed
+    still_present, errors = _plans(root, _selected_entries(root, tree, extra))
+    if errors:
+        return tuple(errors)
+    current.update({work: plan for work, plan in still_present.items() if work in reviewed})
+    receipts = _selected_entries(root, tree, {record_path(work) for work in current})
+
+    result = []
+    for work in sorted(current.keys() | previous.keys() | reviewed.keys()):
+        plan, before, past = current.get(work), previous.get(work), reviewed.get(work)
+        risk = riskiest(*(p.risk for p in (plan, before, past) if p is not None))
+        record = _record(root, receipts, plan) if plan is not None else None
+        risk, reason, confirmed = _reason(root, tree, base, plan, risk, record)
+        if plan is None and risk not in ("critical", "elevated"):
+            continue
+        outcome = ("held" if risk == "critical" else "would-hold") if reason else "clear"
+        shown = plan or before or past
+        result.append(Observation(work, shown.issue, risk, outcome, reason, True, shown.examples, confirmed))
+    return tuple(result)
+
+
 def inspect(root: Path, tree_sha: str, base_sha: str) -> list[Observation]:
-    """Assess plans at the pinned tree, including deleted base or reviewed plans."""
+    """Assess changed plans and incoming review pins at a committed tree."""
     try:
         tree = review._commit_id(root, tree_sha)
-        if not tree:
-            raise ValueError("cannot establish the hold's committed tree")
-        base = fork_point(root, base_sha, tree)
-        entries = _entries(root, tree)
-        current, errors = _plans(root, entries)
-        base_entries = _entries(root, base)
-        previous, bad_base = _plans(root, base_entries)
-        if errors or bad_base:
-            return list(dict.fromkeys([*errors, *bad_base]))
-        records, history = _plan_reviews(root, tree, base, entries)
-        reviewed = _reviewed_plans(root, records, history, [*current.values(), *previous.values()])
-        result = []
-        for work in sorted(current.keys() | previous.keys() | reviewed.keys()):
-            plan, before, past = current.get(work), previous.get(work), reviewed.get(work)
-            risk = riskiest(*(p.risk for p in (plan, before, past) if p is not None))
-            record = _record(root, entries, plan) if plan is not None else None
-            risk, reason, confirmed = _reason(root, tree, base, plan, risk, record)
-            if plan is None and risk not in ("critical", "elevated"):
-                continue
-            outcome = ("held" if risk == "critical" else "would-hold") if reason else "clear"
-            shown = plan or before or past
-            sidecar = record_path(work)
-            changed = plan != before or entries.get(sidecar) != base_entries.get(sidecar)
-            result.append(Observation(work, shown.issue, risk, outcome, reason, changed, shown.examples, confirmed))
-        return result
-    except (ValueError, OSError, review.GitReadError, subprocess.SubprocessError) as exc:
-        return [Observation("(tree)", None, "critical", "held", "plan-unreadable", True, detail=str(exc))]
+        base = review._commit_id(root, base_sha)
+        if not tree or not base:
+            raise ValueError("cannot establish the hold's committed tree or base")
+        return list(_inspect_at(root, tree, base))
+    except Exception as exc:  # noqa: BLE001 — any failed inspection must hold publication
+        detail = f"{type(exc).__name__}: {exc}"
+        return [Observation("(tree)", None, "critical", "held", "plan-unreadable", True, detail=detail)]
 
 
 def status(root: Path, tree_sha: str, base_sha: str) -> list[Hold]:

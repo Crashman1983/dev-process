@@ -883,24 +883,49 @@ def _hold_observations(root: Path, sha: str, route: str,
         import observe_events
     except ImportError:
         return
-    seen = set()
+    now = _dt.datetime.now(_dt.timezone.utc)
+    events = {}
     for row in rows:
-        key = (row.work, sha, route)
-        if key in seen or not (row.changed if landed else row.changed or row.outcome == "held"):
+        if not (row.changed if landed else row.changed or row.outcome == "held"):
             continue
-        seen.add(key)
-        event = {"w": 1, "at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+        event = {"w": 1, "at": now.isoformat(),
                  "kind": "hold.landed" if landed else "hold", "work": row.work,
                  "issue": row.issue, "sha": sha, "route": route, "risk": row.risk}
         if landed:
             event["confirmed"] = row.confirmed
         else:
             event.update(outcome=row.outcome, reason=row.reason)
-        try:
-            observe_events.append(root, event)
-        except (OSError, ValueError):
-            # Observation loss does not change a publication decision.
-            continue
+        events.setdefault((row.work, sha, route if landed else row.outcome), event)
+    if not events:
+        return
+    try:
+        if landed:
+            for event in events.values():
+                observe_events.append(root, event)
+            return
+        common = _git_directory(root, "--git-common-dir")
+        if common is None:
+            raise OSError("the clone's Git directory is unavailable")
+        # Serialize hold readers and writers across board runs. A's append
+        # uses its own lock, also shared by the other observation kinds.
+        with process_git.FileLock(common / "hold-observations.lock", nonblocking=True):
+            first = min((p.stem.removeprefix("observations-") for p in common.glob("observations-????-??.jsonl")
+                         if re.fullmatch(r"observations-[0-9]{4}-(0[1-9]|1[0-2])", p.stem)), default=None)
+            seen = set()
+            if first is not None:
+                since = _dt.date.fromisoformat(f"{first}-01")
+                start = _dt.datetime.combine(since, _dt.time(), tzinfo=_dt.timezone.utc)
+                until = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(microseconds=1)
+                if start < until:
+                    prior, _coverage = observe_events.read(root, start, until)
+                    seen = {(row.get("work"), row.get("sha"), row.get("outcome"))
+                            for row in prior if row.get("kind") == "hold" and row.get("sha") == sha}
+            for key, event in events.items():
+                if key not in seen and not observe_events.append(root, event):
+                    print(f"critical hold: observation unavailable for {event['work']} at {sha}", file=sys.stderr)
+    except (OSError, ValueError, TypeError) as exc:
+        # Observation loss cannot change the gate's decision.
+        print(f"critical hold: observations unavailable at {sha}: {exc}", file=sys.stderr)
 
 
 def _record_hold_landing(root: Path, sha: str, route: str,

@@ -303,29 +303,33 @@ def _owner_veto_blockers(root: Path, branch: str) -> list[str]:
     return out
 
 
-def critical_hold_blockers(root: Path, branch: str, *, require_base: bool = False) -> list[str]:
-    """Run beside the gates on the live HEAD, even for an umbrella merge operand."""
+def critical_hold_blockers(root: Path, branch: str, *, require_base: bool = False,
+                           expected_head: str | None = None) -> list[str]:
+    """Run on live HEAD or on the exact tip pinned for an umbrella push."""
     from train import _check_critical_hold
 
     head = _git("rev-parse", "--verify", "HEAD")
-    try:
-        found = _integration_base(root, head) if head else None
-    except GitReadError as exc:
-        return [f"critical hold: {branch}: cannot determine the integration merge base ({exc})"]
+    if expected_head is not None and head != expected_head:
+        return [f"critical hold: {branch}: HEAD differs from the checked tip"]
     if not head:
         return [f"critical hold: {branch}: cannot read HEAD"]
+    tip = expected_head or head
+    try:
+        found = _integration_base(root, tip)
+    except GitReadError as exc:
+        return [f"critical hold: {branch}: cannot determine the integration merge base ({exc})"]
     base = found[1] if found else next(
         (sha for ref in integration_refs(root)
          if (sha := _git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"))), None)
     if base is None and require_base:
         return [f"critical hold: {branch}: cannot determine the integration ref"]
     # A standalone preview can still name what is in its own committed tree.
-    return _check_critical_hold(root, head, base or head, "finish")[1]
+    return _check_critical_hold(root, tip, base or tip, "finish")[1]
 
 
-def _landing_hold_clear(root: Path, branch: str) -> bool:
+def _landing_hold_clear(root: Path, branch: str, *, expected_head: str | None = None) -> bool:
     # A test run or a local gate may have changed the live branch since check().
-    blockers = critical_hold_blockers(root, branch, require_base=True)
+    blockers = critical_hold_blockers(root, branch, require_base=True, expected_head=expected_head)
     for reason in blockers:
         print(f"finish: {reason} — nothing merged", file=sys.stderr)
     return not blockers
@@ -907,14 +911,16 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
     elsewhere = integration_checkout is not None and integration_checkout.resolve() != root.resolve()
     if local_only:
         return _merge_locally(root, branch, default, integration_checkout if elsewhere else None)
-    if not _landing_hold_clear(root, branch):
+    if not landing and not _landing_hold_clear(root, branch):
         return 1
     previous = _git("rev-parse", "--verify", upstream) or _git("rev-parse", "--verify", default)
     if landing or elsewhere:
         if landing:
+            checked = landing.snapshot
+            if not _landing_hold_clear(root, branch, expected_head=checked.tip):
+                return 1
             if not _umbrella_current(landing):
                 return _umbrella_moved()
-            checked = landing.snapshot
             dest = f"refs/heads/{default}"
             if not _sh(root, ["git", "push", "-q", f"--force-with-lease={dest}:{checked.target}",
                               "origin", f"{checked.tip}:{dest}"], route):

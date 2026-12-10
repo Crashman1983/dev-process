@@ -3,6 +3,7 @@ import hashlib
 import json
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -98,6 +99,7 @@ def test_an_environment_red_hold_check_reports_the_offender_once(train_with_fail
 
 
 RISK_PLAN = ".process-work/plans/archive/2026-09-20-risky.md"
+PLAN_REVIEW = "tier=2 reviewer=fresh model=cross independence=bundle,non-implementing verdict=pass round=1"
 RISK_TEXT = """# Risky
 
 tier: 2
@@ -175,18 +177,178 @@ def test_downgrade_after_review_held(render, tmp_path, change):
     assert finish.returncode == 1 and expected in finish.stdout
 
 
-@pytest.mark.parametrize(("risk", "reasons"), [
-    ("risk: low", []), ("", []), ("risk: elevated", []),
-    ("risk: elevated\nrisk: low", ["unconfirmed"]),
-])
-def test_risk_status_and_shadow(render, tmp_path, risk, reasons):
+def test_elevated_is_shadow_only(render, tmp_path):
+    out = _risk_repo(render, tmp_path)
+    _branch(out, "risky", {RISK_PLAN: RISK_TEXT.replace("risk: critical", "risk: elevated")}, archive=False)
+    hold = _hold_module(out)
+    observation, = hold.inspect(out, "risky", "main")
+    assert observation.outcome == "would-hold"
+    train = _load_train(out)
+    assert _run_in_process(train, out, push=False, keep_branches=True) == 0
+    assert _git(out, "merge-base", "--is-ancestor", "risky", "main").returncode == 0
+
+
+@pytest.mark.parametrize("risk", ["risk: low", ""])
+def test_low_and_unset_unchanged(render, tmp_path, risk):
     out = _risk_repo(render, tmp_path)
     _branch(out, "risky", {RISK_PLAN: RISK_TEXT.replace("risk: critical", risk)}, archive=False)
+    observation, = _hold_module(out).inspect(out, "risky", "main")
+    assert observation.outcome == "clear"
+    train = _load_train(out)
+    assert _run_in_process(train, out, push=False, keep_branches=True) == 0
+    assert _git(out, "merge-base", "--is-ancestor", "risky", "main").returncode == 0
+
+
+@pytest.mark.parametrize("declaration", ["risk: elevated\nrisk: low", "risk: unknown"])
+def test_invalid_or_ambiguous_header_risk_is_held(render, tmp_path, declaration):
+    out = _risk_repo(render, tmp_path)
+    _branch(out, "risky", {RISK_PLAN: RISK_TEXT.replace("risk: critical", declaration)}, archive=False)
+    assert [h.reason for h in _hold_module(out).status(out, "risky", "main")] == ["unconfirmed"]
+
+
+def test_unchanged_legacy_archive_does_not_hold_unrelated_work(render, tmp_path):
+    out = _risk_repo(render, tmp_path)
+    archive = (out / RISK_PLAN).parent
+    archive.mkdir(parents=True, exist_ok=True)
+    (archive / "prose.md").write_text("# Legacy\n\ntier: 2\n\n## Review\n\n- Risk: Keine Daten gehen verloren.\n")
+    (archive / "headerless.md").write_text("Historische Notizen ohne Kopfzeile.\n")
+    (archive / "old-metadata.md").write_text("# Legacy\n\nrisk: unbekannt\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "import legacy plans")
+    _branch(out, "incoming", {"src/change.py": "pass\n"})
+
+    assert _hold_module(out).status(out, "incoming", "main") == []
+    assert json.loads(_train(out, "plan", "--json").stdout)["candidates"][0]["eligible"]
+
+
+@pytest.mark.parametrize("line", ["Risk: critical", "- Risk: critical", "**Risk:** critical",
+                                  "risk: critical"])
+def test_body_risk_prose_is_ignored_even_in_a_changed_plan(render, tmp_path, line):
+    out = _risk_repo(render, tmp_path)
+    _branch(out, "incoming", {RISK_PLAN: f"# Incoming\n\ntier: 1\n\n## Review\n\n{line}\n"}, archive=False)
+    observation, = _hold_module(out).inspect(out, "incoming", "main")
+    assert (observation.risk, observation.outcome) == ("unset", "clear")
+
+
+def test_risk_after_header_paragraph_is_prose(render, tmp_path):
+    out = _risk_repo(render, tmp_path)
+    _branch(out, "incoming", {
+        RISK_PLAN: "# Incoming\n\ntier: 1\n\nDiscussion follows.\n\nrisk: critical\n"
+    }, archive=False)
+    observation, = _hold_module(out).inspect(out, "incoming", "main")
+    assert observation.risk == "unset"
+
+
+def test_review_with_in_range_head_checks_an_unchanged_named_plan(render, tmp_path):
+    out = _risk_repo(render, tmp_path)
+    (out / RISK_PLAN).parent.mkdir(parents=True, exist_ok=True)
+    (out / RISK_PLAN).write_text(RISK_TEXT.replace("risk: critical", "risk: unclear"))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "import the plan")
+    _branch(out, "risky", {"src/change.py": "pass\n"}, archive=False)
+    _git(out, "checkout", "-q", "risky")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    base = _git(out, "rev-parse", "main").stdout.strip()
+    journal = out / ".process-work/journal/2026-09-20-risky.md"
+    journal.write_text(journal.read_text() +
+                       f"REVIEW work=2026-09-20-risky-plan {PLAN_REVIEW} base={base} head={head}\n")
+    _git(out, "commit", "-qam", "review the named work at an incoming head")
+
+    observation, = _hold_module(out).inspect(out, "HEAD", "main")
+    assert (observation.risk, observation.outcome, observation.changed) == ("critical", "held", True)
+
+
+def test_old_review_in_a_touched_shard_does_not_apply_to_the_range(render, tmp_path):
+    out = _risk_repo(render, tmp_path)
+    _branch(out, "retired", {RISK_PLAN: RISK_TEXT}, reviewed=False, archive=False)
+    head = _git(out, "rev-parse", "retired").stdout.strip()
+    base = _git(out, "rev-parse", "main").stdout.strip()
+    journal = out / ".process-work/journal/shared.md"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text(f"REVIEW work=risky-plan {PLAN_REVIEW} base={base} head={head}\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "import an old review record")
+    _branch(out, "incoming", {
+        RISK_PLAN: RISK_TEXT.replace("risk: critical", "risk: low"),
+        str(journal.relative_to(out)): journal.read_text() + "\nA new note.\n",
+    }, reviewed=False, archive=False)
+
+    observation, = _hold_module(out).inspect(out, "incoming", "main")
+    assert (observation.risk, observation.outcome) == ("low", "clear")
+
+
+def test_inspect_reads_only_incoming_blobs_and_memoises_pinned_pair(render, tmp_path, monkeypatch):
+    out = _risk_repo(render, tmp_path)
+    archive = (out / RISK_PLAN).parent
+    archive.mkdir(parents=True, exist_ok=True)
+    journal = out / ".process-work/journal"
+    journal.mkdir(parents=True, exist_ok=True)
+    for i in range(2000):
+        (archive / f"retired-{i}.md").write_text(f"# Retired {i}\n")
+        (journal / f"retired-{i}.md").write_text(
+            f"REVIEW work=retired-{i}-plan {PLAN_REVIEW}\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "import synthetic archive")
+    _branch(out, "incoming", {RISK_PLAN: RISK_TEXT}, archive=False)
+    head = _git(out, "rev-parse", "incoming").stdout.strip()
+    base = _git(out, "rev-parse", "main").stdout.strip()
     hold = _hold_module(out)
-    assert [h.reason for h in hold.status(out, "risky", "main")] == reasons
+    blobs = hold.review._blob_texts
+    git_pure = hold.review._git_pure
+    reads = []
+    wide_listings = []
+
+    def read_blobs(root, oids, **kwargs):
+        reads.extend(oids)
+        return blobs(root, oids, **kwargs)
+
+    def read_git(root, revs, *args):
+        if args[:2] == ("ls-tree", "-r"):
+            wide_listings.append(args)
+        return git_pure(root, revs, *args)
+
+    monkeypatch.setattr(hold.review, "_blob_texts", read_blobs)
+    monkeypatch.setattr(hold.review, "_git_pure", read_git)
+    start = time.perf_counter()
+    first = hold.inspect(out, head, base)
+    elapsed = time.perf_counter() - start
+    print(f"cold hold inspect with 2000 archived plans and 2000 journal shards: {elapsed:.3f}s")
+    assert [row.reason for row in first] == ["unconfirmed"]
+    assert not wide_listings
+    assert 0 < len(set(reads)) <= 2
+    assert elapsed < 2
+    reads.clear()
+    first.clear()
+    assert [row.reason for row in hold.inspect(out, head, base)] == ["unconfirmed"]
+    assert reads == []
+
+
+def test_headless_plan_review_does_not_keep_earlier_risk(render, tmp_path):
+    out = _risk_repo(render, tmp_path)
+    _branch(out, "risky", {RISK_PLAN: RISK_TEXT}, archive=False)
+    _git(out, "checkout", "-q", "risky")
+    journal = out / ".process-work/journal/2026-09-20-risky.md"
+    journal.write_text(journal.read_text() +
+                       f"REVIEW work=risky-plan {PLAN_REVIEW}\n")
+    _git(out, "commit", "-qam", "legacy review without an object id")
+    (out / RISK_PLAN).write_text(RISK_TEXT.replace("risk: critical", "risk: low"))
+    _git(out, "commit", "-qam", "lower risk")
+    observation, = _hold_module(out).inspect(out, "HEAD", "main")
+    assert (observation.risk, observation.outcome) == ("low", "clear")
+
+
+def test_unexpected_inspection_error_is_a_named_hold(render, tmp_path, monkeypatch):
+    out = _risk_repo(render, tmp_path)
+    _branch(out, "risky", {RISK_PLAN: RISK_TEXT}, archive=False)
+    hold = _hold_module(out)
+
+    def broken_reader(*_args):
+        raise TypeError("malformed evidence shape")
+
+    monkeypatch.setattr(hold, "_reason", broken_reader)
     observation, = hold.inspect(out, "risky", "main")
-    assert observation.outcome == ("would-hold" if risk == "risk: elevated"
-                                   else "held" if reasons else "clear")
+    assert (observation.outcome, observation.reason) == ("held", "plan-unreadable")
+    assert "malformed evidence shape" in hold.blocker(observation)
 
 
 def test_risk_gate_fails_closed_on_nonregular_plan(render, tmp_path):
@@ -225,6 +387,21 @@ def _confirmed_plan():
             "confirmed_at": dt.datetime.now(dt.timezone.utc).isoformat(), "via": "session",
         }),
     }
+
+
+def test_staging_ex_mapping_rejects_a_broken_seal(render, tmp_path):
+    out = _risk_repo(render, tmp_path)
+    files = _confirmed_plan()
+    files["tests/test_risky.py"] = "def test_paid():\n    pass\n\ndef test_unpaid():\n    pass\n"
+    _branch(out, "confirmed", files, archive=False)
+    hold = _hold_module(out)
+    assert hold.status(out, "confirmed", "main") == []
+    _git(out, "checkout", "-q", "confirmed")
+    plan = out / RISK_PLAN
+    plan.write_text(plan.read_text().replace("shall free the stock", "shall reserve the stock"))
+    _git(out, "commit", "-qam", "change the sealed requirement")
+
+    assert [row.reason for row in hold.status(out, "HEAD", "main")] == ["ex-unmapped"]
 
 
 def test_staging_tree_held_though_tips_clear(render, tmp_path, capsys):
