@@ -805,8 +805,11 @@ def _unread_reason(unread: list[str]) -> str:
             "repair the clone (`git fsck`, fetch) and run the train again")
 
 
-def _hold_reason(hold: dict) -> str:
+def _hold_reason(hold: dict, stale: dict | None = None) -> str:
     note = f": {hold['note']}" if hold.get("note") else ""
+    if stale and stale["stale"]:
+        return (f"latest report `blocked` ({hold['minutes_ago']} min ago{note}) — "
+                f"stale: {_tower.blocked_display(stale)}")
     return (f"latest report `blocked` ({hold['minutes_ago']} min ago{note}) — "
             f"`report.py pushed` after the fix, or `review-pass`, releases it")
 
@@ -920,6 +923,17 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
     holds = _tower.train_holds(root, rows=rows)
     origin_holds, origin_refused = (_origin_report_vetoes(root, origin_reports, rows, holds)
                                     if origin_reports is not None else ({}, set()))
+    stale_of = {}
+    if holds or origin_holds:
+        try:
+            landing = _tower.merge_snapshot(root, refreshed=False)
+            if pinned is not None and origin_reports is not None:
+                # The origin boarding snapshot was already read and pinned for this run.
+                landing = (base, base_sha)
+            stale_of = _tower.blocked_views(root, [*holds.values(), *origin_holds.values()],
+                                            now=time.time(), ref=landing)
+        except Exception:
+            pass
     never_held_parent = {local, base, base.removeprefix("origin/")}
     placed = _placed_issues(root)  # dispatch's records, once for every branch (#398)
     local_sha = tips.get(local, local)
@@ -1006,7 +1020,7 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
             # nothing below could board it (#426): say why from what is read, read no further
             c["skipped"] = True
             hold = origin_holds.get(b) or hold  # a same-epoch veto across hosts is said too
-            c["reasons"] += ([_hold_reason(hold)] if hold else []) + [
+            c["reasons"] += ([_hold_reason(hold, stale_of.get(_tower.report_identity(hold)))] if hold else []) + [
                 DONE_BOARDS_NOTHING if rep and rep["state"] == "done" else NOT_FINISHED]
             if unreadable:  # what git could not read for every branch (the base's archive): said here too
                 c["reasons"].append(_unread_reason(unreadable))
@@ -1156,7 +1170,7 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
             hold = origin_holds.get(b)
         report_blocked = bool(hold)
         if report_blocked:
-            c["reasons"].append(_hold_reason(hold))
+            c["reasons"].append(_hold_reason(hold, stale_of.get(_tower.report_identity(hold))))
         stacked_blocked = False
         origin_cleared = False
         process_unreviewed = origin_path is None and bool(touches_process) and not _covers(
@@ -7829,7 +7843,8 @@ def _checked_out(root: Path, b: str) -> bool:
 
 def _write(root: Path, state: str, note: str, worker: str) -> None:
     try:
-        _report.write_report(root, state, issue=None, note=note, worker=worker)
+        _report.write_report(root, state, issue=None, note=note, worker=worker,
+                             blocked_class="red" if state == "blocked" else None)
     except SystemExit:
         pass
 

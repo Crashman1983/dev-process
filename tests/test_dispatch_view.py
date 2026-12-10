@@ -7,6 +7,7 @@ import time
 import pytest
 
 from test_dispatch import _commit_file, _git, _load_dispatch, _origin_pair
+from test_dispatch import answered_session as answered_session
 
 
 @pytest.fixture
@@ -330,3 +331,31 @@ def test_view_distinguishes_empty_symlinked_directory_from_damage(local, tmp_pat
 
     view = d.controller_view(root)
     assert bool(view["errors"]) == (link != "directory")
+
+
+@pytest.mark.parametrize("event", ["ended", "live", "remote", "changed"])
+def test_owner_answer_view_reports_the_hold_without_effects(answered_session, monkeypatch, event):
+    q = answered_session
+    out, d = q.root, q.d
+    if event == "live":
+        monkeypatch.setattr(d, "_same_process", lambda _rec: True)
+    elif event == "remote":
+        d._write_record(out, q.rec["branch"], {**q.rec, "remote": True})
+    elif event == "changed":
+        monkeypatch.setattr(d, "owner_answered_question", lambda *_args: False)
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("the controller view tried to fetch or queue")
+
+    monkeypatch.setattr(d._report, "fetch_reports", unexpected)
+    monkeypatch.setattr(d, "queue_add", unexpected)
+    before = _bytes(out)
+    [item] = d.controller_view(out)["items"]
+    assert item["row"] == ("remote" if event == "remote" else "owner-answer.blocked")
+    assert item["actor"] == {"ended": "controller", "live": "steward",
+                             "remote": "elsewhere", "changed": "steward"}[event]
+    if event != "remote":
+        assert item["reason"] == "owner-answer" and item["blocked"]["class"] == "decision"
+        assert {"ended": "queue re-check", "live": "session still runs",
+                "changed": "answer changed under the tick"}[event] in item["why"]
+    assert _bytes(out) == before

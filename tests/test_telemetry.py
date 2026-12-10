@@ -4160,3 +4160,23 @@ def test_handoff_report_without_an_issue_does_not_create_an_association(render, 
     _host_report(out, _at(2, 10), "planned", "work-1", 1)
     row = _flow_module(out).flow_panel(out, now=_dt(7))["rows"]["plan_wait"]
     assert row["median_h"] == 1 and row["estimated"] == 1
+
+
+def test_intake_consumes_landing_filtered_wip(render, tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    out = _merges_repo(render, tmp_path)
+    intake = _flow_module(out)
+    import tower
+
+    _g(out, "checkout", "-qb", "7-work")
+    _put(out, "change", {"work": "first"}, _at(2))
+    tower._report.write_report(out, "pushed", issue=7, note="", worker="7-work")
+    _g(out, "checkout", "-q", "main")
+    _g(out, "merge", "--no-ff", "-m", "Land #7", "7-work")
+    snapshot = tower.merge_snapshot(out, refreshed=False)
+    read = tower.in_progress
+    monkeypatch.setattr(tower, "in_progress", lambda root, **kwargs: read(root, snapshot=snapshot, **kwargs))
+    seen = intake.intake_table(out, now=datetime.now(timezone.utc), fetch=_fetch([_issue(7, "Open")]),
+                               label_claims=_no_claims)
+    assert seen["counts"]["tower"]["value"] == 0

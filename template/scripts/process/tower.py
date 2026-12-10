@@ -56,6 +56,7 @@ import time
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling imports
@@ -993,6 +994,128 @@ REPORT_OVER = ("done", "idle", "failed")
 DORMANT_DAYS = 14
 FETCH_TIMEOUT_S = 15  # the deadline of the fetch before the count (dispatch: also of its sync)
 UNDERCOUNT_NOTE = "other hosts not read — may undercount"
+MERGE_WALK_CAP = 2000
+MERGE_READ_ERRORS = (process_git.GitReadError, OSError, subprocess.TimeoutExpired, UnicodeError)
+MergeSnapshot = tuple[str, str] | str
+
+
+class Landing(NamedTuple):
+    fact: str
+
+
+def _landing_candidates(root: Path) -> tuple[str, ...]:
+    defaults = [name for name in _review._remote_defaults(root) if name.startswith("origin/")]
+    return tuple(dict.fromkeys([*defaults, *(f"origin/{n}" for n in _review.INTEGRATION_NAMES)]))
+
+
+def _has_origin(root: Path) -> bool:
+    return "origin" in _merge_git(root, "remote").splitlines()
+
+
+def _merge_git(root: Path, *args: str, timeout: float = FETCH_TIMEOUT_S) -> str:
+    result = process_git.git_run(root, *args, timeout=timeout, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    if result.returncode or result.stderr:
+        raise process_git.GitReadError(f"git {args[0]}: {result.stderr.strip()[:200] or result.returncode}")
+    return result.stdout
+
+
+def merge_snapshot(root: Path, *, refreshed: bool) -> MergeSnapshot:
+    """Pin one verified integration commit or describe why the count stays conservative."""
+    try:
+        return _merge_snapshot(root, refreshed=refreshed)
+    except MERGE_READ_ERRORS as exc:
+        return f"integration snapshot unreadable ({exc}) — check git refs and fetch origin"
+
+
+def _merge_snapshot(root: Path, *, refreshed: bool,
+                    fetched: tuple[str, ...] | None = None) -> MergeSnapshot:
+    origin = _has_origin(root)
+    if fetched is not None and not origin:
+        return "origin changed during refresh — counted; check git remote -v"
+    if origin and not refreshed:
+        return "refresh failed — counted; check git fetch origin"
+    if not _review._history_unaltered(root):
+        return "shallow or grafted history — git fetch --unshallow; check info/grafts"
+    for label in _landing_candidates(root):
+        if origin:
+            if fetched is not None and label not in fetched:
+                continue
+            sha = _review.landing_ref(root, label)
+        else:
+            label = label.removeprefix("origin/")
+            sha = _review._commit_sha(root, f"refs/heads/{label}")
+        if sha and _review.GIT_SHA.fullmatch(sha):
+            return label, sha
+    return "no integration ref landing_ref accepts — counted (custom default: R1); check git remote set-head origin -a"
+
+
+def refresh_merge_snapshot(root: Path) -> MergeSnapshot:
+    """Fetch integration candidates once. Absent remote branches cannot authorize landing."""
+    try:
+        if not _has_origin(root):
+            return merge_snapshot(root, refreshed=False)
+        names = _landing_candidates(root)
+        refs = {label: f"refs/heads/{label.removeprefix('origin/')}" for label in names}
+        # An explicit refspec for an absent main/master makes the whole fetch fail.
+        advertised = {line.partition("\t")[2] for line in
+                      _merge_git(root, "ls-remote", "--refs", "origin", *refs.values()).splitlines()}
+        fetched = tuple(label for label, ref in refs.items() if ref in advertised)
+        if fetched:
+            _merge_git(root, "fetch", "--quiet", "--atomic", "origin",
+                       *(f"+{refs[label]}:refs/remotes/{label}" for label in fetched))
+        return _merge_snapshot(root, refreshed=True, fetched=fetched)
+    except MERGE_READ_ERRORS as exc:
+        return f"refresh failed — counted ({exc}); check git fetch origin"
+
+
+def _branch_tip_refs(root: Path, worker: str) -> list[str]:
+    refs = {f"refs/heads/{worker}", f"refs/remotes/origin/{worker}"}
+    listed = _merge_git(root, "for-each-ref", "--format=%(refname)", *sorted(refs))
+    tips = refs.intersection(listed.splitlines())
+    # for-each-ref silently hides a symbolic ref whose target has disappeared.
+    for ref in sorted(refs - tips):
+        symbolic = process_git.git_run(root, "symbolic-ref", "--quiet", "--no-recurse", ref,
+                                      timeout=FETCH_TIMEOUT_S)
+        if symbolic.returncode != 1 or symbolic.stderr:
+            raise process_git.GitReadError(f"current tip {ref} unreadable; check git show-ref {ref}")
+    return sorted(tips)
+
+
+def landed(root: Path, word: dict, snap: tuple[str, str]) -> Landing | None | str:
+    """Positive ancestry of both the reported and current tips, with keep-open checks."""
+    head = word.get("head")
+    if not isinstance(head, str) or not _review.GIT_SHA.fullmatch(head) or word.get("own") is not True:
+        return None
+    label, sha = snap
+    try:
+        ancestry = _review._ancestry(root, head, sha)
+        if ancestry is False:
+            return None
+        if ancestry is None:
+            return "reported head ancestry unreadable; check git fetch origin"
+        for ref in _branch_tip_refs(root, word["worker"]):
+            tip = _review._commit_sha(root, ref)
+            ancestry = _review._ancestry(root, tip, sha) if tip else None
+            if ancestry is False:
+                return None
+            if ancestry is None:
+                return f"current tip {ref} unreadable; check git show-ref {ref}"
+        plans = _review.record_texts(root, ("plan", "spec-plan"), ref=sha)
+        if plans is None:
+            return "integration plans unreadable; check git fetch origin"
+        issue = _issue_number(word.get("issue"))
+        if any(issue in _review.local_issue_numbers(text) for _, text in plans):
+            return None
+        subjects = _merge_git(root, "log", "--ancestry-path", f"--max-count={MERGE_WALK_CAP + 1}",
+                              "--format=%x1e%B", f"{head}..{sha}", "--")
+        if subjects.count("\x1e") > MERGE_WALK_CAP:
+            return "ancestry walk over 2000 commits; check git log --ancestry-path"
+        for line in subjects.splitlines():
+            if re.match(r"^\s*Refs\s", line, re.IGNORECASE) and re.search(rf"(?<![\w/])#{issue}\b", line):
+                return None
+    except MERGE_READ_ERRORS as exc:
+        return f"landing unreadable ({exc}); check git fetch origin"
+    return Landing(f"head {head[:10]} and branch tip on {label} {sha[:10]}")
 
 
 def _issue_number(value: object) -> int | None:
@@ -1031,7 +1154,7 @@ def issue_facts(root: Path, issue: int, *, reports: list[dict] | None = None,
 
 
 def in_progress(root: Path, *, fetch: bool = True, now: float | None = None,
-                timeout: float = FETCH_TIMEOUT_S) -> dict:
+                timeout: float = FETCH_TIMEOUT_S, snapshot: MergeSnapshot | None = None) -> dict:
     """The issues in progress over every host, the one rule (v2.97; it replaces the reading of
     v2.96 `intake`): the issue of each worker's last report whose state is not `done`, `idle` or
     `failed`, and the issue of a dispatch record no report of its branch followed since its start
@@ -1057,6 +1180,12 @@ def in_progress(root: Path, *, fetch: bool = True, now: float | None = None,
     for rec in reports:
         latest[rec["worker"]] = rec
     word: dict[int, dict] = {}
+    overtaken: list[dict] = []
+    notes = [UNDERCOUNT_NOTE] if fetched is False else []
+    if snapshot is None:
+        notes.append("landing not checked (no fresh fetch)")
+    elif isinstance(snapshot, str):
+        notes.append(f"merge facts not read: {snapshot}")
 
     def take(n: int, seen: dict) -> None:
         if n not in word or seen["last"] >= word[n]["last"]:
@@ -1069,6 +1198,14 @@ def in_progress(root: Path, *, fetch: bool = True, now: float | None = None,
         if n is None or rec.get("state") in REPORT_OVER:
             continue
         host = str(rec.get("host") or "")
+        if isinstance(snapshot, tuple):
+            fact = landed(root, {**rec, "issue": n}, snapshot)
+            if isinstance(fact, Landing):
+                overtaken.append({"issue": n, "worker": worker, "host": host, "state": rec["state"],
+                                   "epoch": _epoch_of(rec.get("epoch")), "fact": fact.fact})
+                continue
+            if isinstance(fact, str):
+                notes.append(f"merge fact unknown for #{n} ({fact})")
         take(n, {"state": rec.get("state"), "worker": worker, "host": host, "source": "report",
                  "remote": host != own, "last": _epoch_of(rec.get("epoch"))})
     for rec in recs:
@@ -1092,9 +1229,9 @@ def in_progress(root: Path, *, fetch: bool = True, now: float | None = None,
         host = str(rec.get("host") or "")
         if host and host != own:
             hosts[host] = max(0, int((now - _epoch_of(rec.get("epoch"))) // 60))
-    notes = [UNDERCOUNT_NOTE] if fetched is False else []
     notes += [f"host {h} as of {m} min ago" for h, m in sorted(hosts.items())]
-    return {"in_progress": counted, "dormant": dormant, "fetched": fetched, "hosts": hosts, "notes": notes}
+    return {"in_progress": counted, "dormant": dormant, "fetched": fetched, "hosts": hosts, "notes": notes,
+            "landed": overtaken, "merge_ref": snapshot[0] if isinstance(snapshot, tuple) else None}
 
 
 WIP_OVERRIDE_DAYS = 7
@@ -1123,7 +1260,7 @@ def _wip_overrides(root: Path, days: int = WIP_OVERRIDE_DAYS) -> Counter:
     return out
 
 
-def wip(root: Path) -> list[dict]:
+def wip(root: Path, *, snapshot: MergeSnapshot | None = None, notes: list[str] | None = None) -> list[dict]:
     """One row per track of the mandate's `steering` block — its limit, the issues in progress on it
     (`in_progress`, as last fetched) and the WIP overrides of the last 7 days — plus `untracked`
     when work carries no track. [] without the block. The tower decides nothing: dispatch refuses."""
@@ -1131,11 +1268,18 @@ def wip(root: Path) -> list[dict]:
     settings, _problems = optimize.steering(root)
     if not optimize.holds_wip(settings):  # no WIP limit: nothing is published, nothing to count
         return []
-    seen = in_progress(root, fetch=False)
+    seen = in_progress(root, fetch=False, snapshot=snapshot)
+    if notes is not None:
+        notes.extend(seen["notes"])
     work = seen["in_progress"]
     overrides = _wip_overrides(root)
+    by_track: dict[str, list[dict]] = {}
+    for row in seen["landed"]:
+        track, _claimed = issue_facts(root, row["issue"])
+        by_track.setdefault(track or "untracked", []).append(row)
     names = list(dict.fromkeys([*(settings.get("tracks") or {}), optimize.PROCESS_TRACK,
-                                *sorted(e["track"] for e in work if e["track"])]))
+                                *sorted(e["track"] for e in work if e["track"]),
+                                *(track for track in by_track if track != "untracked")]))
     rows = []
     for name in names:
         key = "process_issues_in_progress" if name == optimize.PROCESS_TRACK else "wip_per_track"
@@ -1143,11 +1287,14 @@ def wip(root: Path) -> list[dict]:
                      "in_progress": sorted(e["issue"] for e in work if e["track"] == name),
                      "overrides_7d": overrides.get(name, 0)})
     loose = sorted(e["issue"] for e in work if not e["track"])
-    if loose:
+    if loose or "untracked" in by_track:
         rows.append({"track": "untracked", "limit": None, "in_progress": loose, "overrides_7d": 0})
     dormant = sorted(e["issue"] for e in seen.get("dormant") or [])
     if dormant:  # shown apart, never counted: silent for DORMANT_DAYS
         rows.append({"track": "dormant", "limit": None, "in_progress": dormant, "overrides_7d": 0})
+    for row in rows:
+        if facts := by_track.get(row["track"]):
+            row["landed"] = facts
     return rows
 
 
@@ -1185,6 +1332,118 @@ def report_identity(rec: dict) -> tuple:
     # train (refute v2.90)
     return (str(rec.get("worker")), str(rec.get("epoch")), str(rec.get("state")), str(rec.get("note") or ""),
             str(rec.get("host") or ""))
+
+
+STALE_BLOCKED_HOURS = 24
+
+
+def blocked_view(root: Path, rec: dict, *, now: float, reports: list[dict] | None,
+                 recs: list[dict] | None, ref: MergeSnapshot | None, worktrees: list[dict]) -> dict:
+    """Display newer facts without changing the report or the train's hold rules."""
+    import dispatch
+    import owner_questions as oq
+
+    cls = _report.blocked_class(rec)
+    worker = rec["worker"]
+    epoch = _epoch_of(rec.get("epoch"))
+    age = int(max(0.0, now - epoch) // 3600) if epoch else None
+    superseded, unread = [], []
+    line = f"{worker}@{rec.get('host') or '?'} {rec.get('ts') or epoch}: {str(rec.get('note') or '')[:120]}"
+    view = {"class": cls, "age_hours": age, "firm": rec.get("by") == "steward",
+            "superseded": superseded, "unread": unread, "line": line}
+    if reports is None:
+        unread.append("later reports: unreadable")
+    else:
+        later = [row for row in reports if row.get("worker") == worker
+                 and _epoch_of(row.get("epoch")) > epoch
+                 and row.get("state") in ("planned", "idle", "done", "failed", "started")]
+        if later:
+            latest = max(later, key=lambda row: row["epoch"])
+            superseded.append(f"later {latest['state']} from {latest.get('host') or '?'}")
+    question_place = None
+    wt = next((w for w in worktrees if w.get("branch") == worker and w.get("path")), None)
+    if wt is not None:
+        try:
+            path = Path(wt["path"])
+            head = _review._commit_sha(path, f"refs/heads/{worker}")
+            hit = oq._grep(dispatch, path, head, oq.NEED_MARK) if head else None
+            if hit is True:
+                plans = oq.own_plan_texts(path, head, worker, dispatch)
+                if plans is None:
+                    unread.append("own plans: unreadable")
+                else:
+                    for rel, content in plans:
+                        if opened := _review.open_questions(content):
+                            line_number = content.count("\n", 0, opened[0].start(1)) + 1
+                            question_place = f"{rel}:{line_number}"
+                            view["class_read"] = "decision"
+                            break
+            elif hit is not False:
+                unread.append("own plans: unreadable")
+        except (Exception, SystemExit):
+            unread.append("own plans: unreadable")
+    head = rec.get("head")
+    if isinstance(head, str) and _review.GIT_SHA.fullmatch(head):
+        try:
+            if not _review._history_unaltered(root):
+                raise process_git.GitReadError("unaltered history required")
+            for tip in _branch_tip_refs(root, worker):
+                tip_sha = _review._commit_sha(root, tip)
+                if not tip_sha:
+                    raise process_git.GitReadError("unreadable branch tip")
+                if int(_merge_git(root, "rev-list", "--count", f"{head}..{tip_sha}", "--")) > 0:
+                    superseded.append(f"commits after reported head on {tip}")
+        except (*MERGE_READ_ERRORS, ValueError):
+            unread.append("branch commits: unreadable")
+    if isinstance(ref, tuple):
+        fact = landed(root, rec, ref)
+        if isinstance(fact, Landing):
+            superseded.append(fact.fact)
+        elif isinstance(fact, str):
+            unread.append(f"landing: unreadable ({fact})")
+    elif isinstance(ref, str):
+        unread.append(f"landing: unreadable ({ref})")
+    if recs is None:
+        unread.append("newer dispatch session: unreadable")
+    elif any(row.get("branch") == worker and _epoch_of(row.get("started")) > epoch for row in recs):
+        superseded.append("newer dispatch session")
+    stale = not view["firm"] and (bool(superseded) or (age is not None and age >= STALE_BLOCKED_HOURS))
+    view["stale"], view["who"] = stale, ""
+    if stale:
+        if cls == "decision" and isinstance(qid := rec.get("question"), str) and oq.ID.fullmatch(qid):
+            view["who"] = (f"the owner answers q={qid} (owner_questions.py answer); "
+                           "the controller resumes eligible work once its session ended")
+        elif cls == "decision" or view.get("class_read") == "decision":
+            where = f" in {question_place}" if question_place else ""
+            view["who"] = f"the steward routes the question{where} to the owner"
+        else:
+            view["who"] = "the steward decides: the worker reports again after the fix, or the hold stays"
+    return view
+
+
+def blocked_display(view: dict) -> str:
+    facts = "; ".join(view["superseded"]) or "no newer fact"
+    age = f"{view['age_hours']} h" if view["age_hours"] is not None else "age unknown"
+    return f"{age} [class {view['class']}]; {facts}; {view['line']}; {view['who']}"
+
+
+def blocked_views(root: Path, rows: list[dict], *, now: float,
+                  ref: MergeSnapshot | None = None, inventory: list[dict] | None = None) -> dict:
+    """One read of report, worktree and record evidence for all display rows."""
+    if not rows:
+        return {}
+    import dispatch
+
+    try:
+        reports = _report.read_reports(root, remote=True, strict=True)
+    except _report.ReportReadError:
+        reports = None
+    records = dispatch._record_files(root, strict=True)
+    recs = None if records.scan_error else records
+    inventory = worktrees(root) if inventory is None else inventory
+    unique = {report_identity(row): row for row in rows}
+    return {identity: blocked_view(root, row, now=now, reports=reports, recs=recs, ref=ref, worktrees=inventory)
+            for identity, row in unique.items()}
 
 
 def report_ids(root: Path, *, rows: list[dict] | None = None) -> frozenset:
@@ -1683,7 +1942,8 @@ def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUT
         if rep["state"] == "blocked" and rep["minutes_ago"] >= stale_minutes:
             out.append({"kind": "blocked", "severity": "high", "branch": rep["worker"],
                         **_blocked.hold_reason("blocked"),
-                        "what": f"{rep['worker']} blocked for {rep['minutes_ago']} min: {rep.get('note') or 'no reason given'}",
+                        "what": f"{rep['worker']} blocked for {rep['minutes_ago']} min: "
+                                f"{rep.get('note') or 'no reason given'} [class {_report.blocked_class(rep)}]",
                         "because": "a blocked worker burns nothing but delivers nothing — unblock or reassign"})
     # a hold the reports above hide (#336): an `idle` or `planned` after the `blocked`, or
     # another host's `blocked` a table without --remote does not list — the train holds the
@@ -1697,9 +1957,24 @@ def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUT
                     **_blocked.hold_reason("train-hold"),
                     "what": f"{rec['worker']}: the train holds it — `blocked` {rec['minutes_ago']} min ago"
                             f"{' on ' + rec['host'] if rec.get('host') else ''} "
-                            f"({rec.get('note') or 'no reason given'}); latest report here: {latest or 'none'}",
+                            f"({rec.get('note') or 'no reason given'}); latest report here: {latest or 'none'} "
+                            f"[class {_report.blocked_class(rec)}]",
                     "because": "`idle` and `planned` release nothing: the branch boards again on a newer "
                                "`pushed` (after the fix) or `review-pass`"})
+    stale_seen = set()
+    for rec in [*table["reports"], *table.get("holds", [])]:
+        view = rec.get("stale")
+        if rec.get("state") != "blocked" or not view or not view["stale"]:
+            continue
+        ident = report_identity(rec)
+        if ident in stale_seen:
+            continue
+        stale_seen.add(ident)
+        age = f"{view['age_hours']} h" if view["age_hours"] is not None else "age unknown"
+        out.append({"kind": "stale-blocked", "severity": "medium", "branch": rec["worker"],
+                    **_blocked.hold_reason("train-hold"),
+                    "what": f"{rec['worker']}: stale blocked, {age} [class {view['class']}]",
+                    "because": blocked_display(view)})
     order = {"high": 0, "medium": 1, "low": 2}
     return sorted(out, key=lambda f: order[f["severity"]])
 
@@ -2078,7 +2353,7 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
     if remote:
         fetch_ok = _git(root, "fetch", "--quiet", "origin") is not None and _report.fetch_reports(root)
     ref = integration_ref(root)
-    inventory = worktrees(root) if need & {"worktrees", "sessions"} else []
+    inventory = worktrees(root) if need & {"worktrees", "sessions", "holds"} else []
     wts = [describe_worktree(w, ref) for w in inventory] if "worktrees" in need else []
     now = time.time()
     if wts:
@@ -2128,8 +2403,18 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
         table["reports"] = latest_reports(root, remote=remote)
     if "holds" in need:
         table["holds"] = live_holds(root, ref)
+    snapshot = refresh_merge_snapshot(root) if remote and need & {"wip", "holds", "reports"} else None
+    display_rows = [rec for rec in [*table.get("reports", []), *table.get("holds", [])]
+                    if rec.get("state") == "blocked"]
+    if display_rows:
+        views = blocked_views(root, display_rows, now=now, ref=snapshot, inventory=inventory)
+        for rec in display_rows:
+            rec["stale"] = views[report_identity(rec)]
     if "wip" in need:
-        table["wip"] = wip(root)
+        notes = []
+        table["wip"] = wip(root, snapshot=snapshot, notes=notes)
+        if notes:
+            table["wip_notes"] = notes
     umbrella_findings = []
     if "umbrellas" in need or "findings" in need:
         groups, umbrella_findings = _umbrella_sections(root)
@@ -2229,9 +2514,11 @@ def render(table: dict) -> str:
             said = [", ".join(f"#{i}" for i in w["in_progress"])] if n else []
             if w["overrides_7d"]:
                 said.append(f"{w['overrides_7d']} override{'s' if w['overrides_7d'] > 1 else ''} in 7 d")
+            said.extend(f"#{row['issue']} {row['worker']} landed ({row['fact']})" for row in w.get("landed", []))
             return (f"{w['track']} {n}" + (f"/{w['limit']}" if w["limit"] is not None else "")
                     + (f" ({', '.join(said)})" if said else ""))
         lines.append("wip: " + "; ".join(_wip_row(w) for w in table["wip"]))
+        lines.extend(f"  {note}" for note in table.get("wip_notes", []))
     if table.get("holds"):
         lines.append("train holds: " + "; ".join(f"{r['worker']} ({r['minutes_ago']} min)" for r in table["holds"]))
     for group in table.get("umbrellas", []):

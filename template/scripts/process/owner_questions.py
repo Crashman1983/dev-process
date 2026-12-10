@@ -1112,6 +1112,15 @@ class ProceedState(NamedTuple):
     date: str = ""
 
 
+class AnswerState(NamedTuple):
+    id: str
+    plan: str
+    option: str
+    label: str
+    answer_sha: str
+    blocked_id: tuple
+
+
 def _worktree_head(rec: dict, d) -> tuple[Path, str] | bool | str:
     """(worktree, HEAD) of a record, False without a worktree directory (no git call), an
     unborn or empty HEAD; a string (unknown) when git fails."""
@@ -1286,12 +1295,159 @@ def veto_return(ctx, d) -> None:
 def worker_wrote(rec: dict, rep: dict | None) -> bool:
     """Audit problem 5: is this `blocked` positively the session's own worker's? A dispatched
     worker reports from its own checkout (`report.py` records the `branch` it ran on) in the
-    phase dispatch exported (`PROCESS_PHASE`). A steward's hold — `report.py blocked --worker
+    phase dispatch exported (`PROCESS_PHASE`). A steward's hold — `report.py blocked --class other --worker
     <b>` from its own checkout, or `--by steward` anywhere — and a line that cannot say (legacy,
     another phase) are not: the controller never converts against the steward."""
     return (isinstance(rep, dict) and rep.get("by") != "steward"
             and isinstance(rep.get("branch"), str) and rep.get("branch") == rec.get("branch")
             and isinstance(rep.get("phase"), str) and rep.get("phase") == rec.get("phase"))
+
+
+def newest_block(root: Path, branch: str, identity: tuple, d) -> dict | bool | str:
+    """A positive unique newest line, over the ordered local and fetched reports."""
+    import tower
+
+    try:
+        rows = [r for r in d._report.read_reports(root, remote=True, strict=True) if r["worker"] == branch]
+    except d._report.ReportReadError as exc:
+        return f"reports unreadable ({exc})"
+    if not rows:
+        return False
+    # Legacy rows without epoch cannot prove the ordering of a firm intervention.
+    if any(not r.get("epoch") for r in rows):
+        return "a branch report has no epoch"
+    newest = max(int(r["epoch"]) for r in rows)
+    tied = [r for r in rows if int(r["epoch"]) == newest]
+    if len(tied) != 1:
+        return False
+    [line] = tied
+    return line if (line["state"] == "blocked" and line.get("by") != "steward"
+                    and tower.report_identity(line) == identity) else False
+
+
+def answer_state(root: Path, rec: dict, rep: dict | None, d, *, checked_report: bool = False
+                 ) -> AnswerState | bool | str:
+    """The pinned waiting question became an owner option in HEAD's sole parent step."""
+    import tower
+
+    if (not worker_wrote(rec, rep) or rep.get("state") != "blocked"
+            or d._report.blocked_class(rep) != "decision" or rep.get("class_given") is not None):
+        return False
+    if d.session_report(rec, [rep]) is None:
+        return False
+    qid, pinned = rep.get("question"), rep.get("head")
+    if (not isinstance(qid, str) or not ID.fullmatch(qid)
+            or not isinstance(pinned, str) or not _review.GIT_SHA.fullmatch(pinned)):
+        return False
+    if rec.get("phase") not in PHASES or any(rec.get(k) for k in ("quick", "warm", "fix_round", "plan_review", "lens")):
+        return False
+    try:
+        return _answer_state(root, rec, rep, d, qid, pinned, tower.report_identity(rep), checked_report)
+    except (_review.GitReadError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return str(exc)
+
+
+def _answer_state(root, rec, rep, d, qid, pinned, identity, checked_report) -> AnswerState | bool | str:
+    got = _worktree_head(rec, d)
+    if not isinstance(got, tuple):
+        return got
+    wt, head = got
+    branch = rec["branch"]
+    if d._out(wt, "symbolic-ref", "HEAD") != f"refs/heads/{branch}":
+        return "the waiting session's checkout branch cannot be verified"
+    subject = d._git(wt, "log", "-1", "--format=%s", head)
+    if subject.returncode != 0 or subject.stderr:
+        return f"the subject at {head[:12]} cannot be read"
+    if subject.stdout.strip() != f"decision: answer q={qid}":
+        return False
+    if not _review._history_unaltered(wt):
+        return "shallow or altered history"
+    parents = d._git(wt, "rev-list", "--parents", "-n", "1", head)
+    if parents.returncode != 0 or parents.stderr:
+        return f"the parents of {head[:12]} cannot be read"
+    if parents.stdout.split() != [head, pinned]:
+        return False
+    start = rec.get("start_head")
+    if not isinstance(start, str) or not _review.GIT_SHA.fullmatch(start):
+        return f"the record's start_head {start!r} is malformed"
+    if head == start:
+        return False
+    before = own_plan_texts(wt, pinned, branch, d)
+    after = own_plan_texts(wt, head, branch, d)
+    if before is None or after is None:
+        return f"the own plans of {branch} cannot be read"
+
+    matched = []
+    for plans in (before, after):
+        hits = []
+        for rel, text in plans:
+            lines = q_lines(text)
+            if any(line.role == "malformed" for line in lines):
+                return f"a malformed Q line in {rel}"
+            roles = find(lines, qid)
+            if isinstance(roles, str):
+                return f"q={qid} is {roles} in {rel}"
+            if roles:
+                hits.append((rel, roles))
+        if len(hits) != 1:
+            return False
+        matched.append(hits[0])
+    (old_rel, old), (rel, new) = matched
+    waiting, answered, owner = old.get("waiting"), new.get("waiting"), new.get("owner")
+    if (old_rel != rel or waiting is None or waiting.open is not True or "owner" in old or "proceeded" in old
+            or answered is None or answered.open is not False or owner is None or owner.action != "option"
+            or "proceeded" in new or waiting.question != answered.question or owner.question != answered.question):
+        return False
+    if any(_review.open_questions(text) for _, text in after):
+        return False
+    if d._chain_issue(rec) is None:
+        return "an answered question on a record without an issue"
+    if not checked_report:
+        newest = newest_block(root, branch, identity, d)
+        if not isinstance(newest, dict):
+            return newest
+        if newest != rep:
+            return False
+    return AnswerState(qid, rel, owner.option, owner.label, head, identity)
+
+
+def answer_brief(state: AnswerState, phase: str) -> str:
+    return (f"Owner answered q={state.id}: option {state.option} ({state.label}); the owner's words are "
+            f"in {state.plan}, line q={state.id}. Continue the {phase} phase with it.")[:MAX_TEXT]
+
+
+def answer_resume(ctx, d) -> None:
+    """Queue an ended local session's phase through the locked, conflict-checked queue path."""
+    rec = ctx.record
+    branch, phase = rec["branch"], rec["phase"]
+    state = ctx.answer
+    if not isinstance(state, AnswerState):
+        print(f"dispatch: {branch} — owner answer changed under the tick — retried next tick", file=sys.stderr)
+        return
+    resume = {"answer": state.answer_sha, "blocked": list(state.blocked_id), "q": state.id}
+
+    def recheck() -> str | None:
+        with d._strict_record_reads():
+            loaded = d._load_record(ctx.root, branch)
+        if not loaded or not d._chain_identity_matches(rec, loaded[1], remote=False):
+            return "waiting session changed"
+        current = d._probe_liveness(dict(loaded[1]))
+        if current.get("state") not in ("gone", "dead"):
+            return "waiting session has not positively ended"
+        if answer_state(ctx.root, current, ctx.report, d) != state:
+            return "owner answer or blocked report changed"
+        return None
+
+    try:
+        d.queue_add(ctx.root, issue=ctx.issue, phase=phase, tier=rec.get("tier"), branch=branch,
+                    brief=answer_brief(state, phase), cls=rec.get("cls"), track=rec.get("track"),
+                    harness=d.carried_harness(rec, phase), resume=resume, resume_check=recheck)
+        if not any(row.get("resume") == resume and row.get("branch") == branch for row in d.queue_load(ctx.root)):
+            raise ValueError("the resume entry could not be verified")
+    except (OSError, ValueError, SystemExit) as exc:
+        print(f"dispatch: {branch} — owner answer not queued: {exc} (the steward decides)", file=sys.stderr)
+        return
+    print(f"dispatch: {branch} — owner answer q={state.id}; {phase} queued again")
 
 
 def proceed_state(root: Path, rec: dict, rep: dict | None, d) -> ProceedState | bool | str:

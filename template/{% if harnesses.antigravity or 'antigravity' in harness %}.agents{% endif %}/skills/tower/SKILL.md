@@ -21,3 +21,5 @@ Run the tower and act as the owner's interactive partner: brainstorm ideas, slic
 - **Screens**
   - With `ui_live_acceptance` enabled on integration, run `uv run scripts/process/ui_evidence.py today [--url <tower URL>]` each round. Omit `--url` when Tower UI is off. On success, send any non-empty output to the owner, then run `uv run scripts/process/ui_evidence.py today --mark`.
   - For projects without live acceptance: Where tower_ui.py is running (`modules.tower_ui`): each round, run `uv run scripts/process/ui_evidence.py today --mark --url <tower URL>`; send a non-empty line to the owner as it is (at most one a day: screens changed, merged and in progress, with the tower link).
+
+For a `blocked` report, supply a non-empty `--note` and one `--class` value from `decision`, `form`, `red`, `wait`, `infra`, or `other`.

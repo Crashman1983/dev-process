@@ -62,6 +62,7 @@ unknown independently of the review rows. The driver reads both
 - **remote-residue** — unmerged branches on origin untouched for 14 days, counted not listed
 - **train-hold** (medium) — a live local branch ahead of the base that the train holds by its own rule (`tower.train_holds`, the one owner the train reads too), while a later report (`idle`, `planned`) hides the hold from the reports list; a `blocked` that is the latest report is the `blocked` finding instead
 - **blocked** — a worker that reported `blocked` an hour ago and nothing since
+- **stale-blocked** (medium) — a worker's hold is at least 24 hours old or a later report, commit, landing or session has overtaken it. The finding gives its age, report identity, superseding facts and who acts. The hold stays in force. A steward's hold stays firm and shows its age.
 - **process-heavy** (low) — more than 40% of at least 20 commits in the last 7 days touch only process records: look where the rounds go and whether bookkeeping is batched
 - **far-behind** — 50+ commits behind the integration branch
 
@@ -98,7 +99,11 @@ is evidence for a steward, not a security boundary.
 
 Workers report state transitions with `/report` (`scripts/process/report.py`):
 `planned`, `pushed`, `review-pass`, `blocked`, `failed`, `done`, `idle`. One line per
-transition, the reason on `blocked` and `failed`. A steward that writes a
+transition. A `blocked` report requires `--class` and a non-empty `--note` explaining
+what blocks the work and what would unblock it. Classes are `decision` (question),
+`form` (invalid form), `red` (gate or review failure), `wait` (dependency),
+`infra` (infrastructure), and `other`. Older reports read as `unclassified`.
+Include the reason on `failed`, too. A steward that writes a
 line for a worker's branch adds `--by steward` (optional; see the controller's
 `owner-proceed.blocked` row below). `failed` is a run that broke —
 a crash, a timeout, a signal — and the tower lists it at high severity; `blocked`
@@ -360,12 +365,18 @@ other spelling stays the steward's), converts it to a proceed once and
 queues the phase again. It takes only the worker's own `blocked`: the line
 `report.py` wrote from the branch's checkout (its `branch`) in the phase
 dispatch started (`PROCESS_PHASE`). A steward that holds a branch for the owner
-reports `report.py blocked --worker <branch> --by steward` (`--by` is optional
+reports `report.py blocked --class other --worker <branch> --by steward --note "<reason>"` (`--by` is optional
 and recorded only when given), and that hold — like any line that cannot show
 it is the worker's — is never converted. Only the latest report counts, so the
 firm stop stays `dispatch.py stop <branch>`; a question that must wait for the
 owner is written `reversible: no`. A fact either row cannot read shows as
 `unknown: <why>` for the steward.
+
+`owner-answer.blocked` queues the same phase when the owner answers the pinned
+question with an option and the local waiting session has ended. The controller
+checks the answer's parent and the committed question before queueing. It checks
+the answer commit and latest report again before launch. A new report or a
+same-second tie leaves the decision with the steward. The session ends on its own.
 
 The tower flags a live worker that printed
 nothing for 30 minutes while its phase is not over: `waiting-for-input`
@@ -709,6 +720,22 @@ the worker's prompt and a line for the steward; it never refuses. A first start
 writes a `started` report and publishes it at once (also when the phase is handed
 to another host), so the other host counts it before the worker's first report;
 `dispatch.py stop` publishes its `idle` the same way.
+
+### Merged means done
+
+Before a WIP check, dispatch refreshes origin's integration refs and pins one
+integration commit. A report frees its slot when its recorded tip contains work
+of its own and that tip and every known current tip of its branch are ancestors
+of the pinned commit. An active plan for the issue or a `Refs #N` commit on the
+ancestry path keeps the issue open. A live sibling branch of the issue still counts.
+
+An unreadable fact keeps the work counted and appears in the WIP diagnostic.
+Check the remote with `git fetch origin`, set a missing remote default with
+`git remote set-head origin -a`, or complete a shallow clone with
+`git fetch --unshallow`. Use `tower.py --remote` to refresh before displaying
+landing facts. Older reports without pins, squash merges, rewritten tips and
+custom defaults without a recognized tracking ref keep counting until the
+worker reports completion.
 
 ## What the tower is not
 

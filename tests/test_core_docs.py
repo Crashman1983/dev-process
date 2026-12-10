@@ -441,3 +441,18 @@ def test_armed_selection_is_documented(render_ro):
     for needle in ("train_select", "test_select.py arm", "--without-evidence", "test_select.py disarm",
                    "test_select.py nightly", "selected tests only", "selection-suspect"):
         assert needle in content
+
+
+def test_status_docs_name_the_blocked_classes_and_answer_row(render_ro):
+    out = render_ro({"project_name": "demo", "harnesses": {"claude": True, "antigravity": True}})
+    tower = _read(out, "docs/process/tower.md")
+    for token in ("Merged means done", "stale-blocked", "owner-answer.blocked", "unclassified"):
+        assert token in tower
+    for rel in ("docs/process/tower.md", "docs/process/train.md",
+                ".claude/commands/execute.md", ".claude/commands/plan.md", ".claude/commands/report.md",
+                ".agents/skills/execute/SKILL.md", ".agents/skills/report/SKILL.md",
+                ".agents/skills/tower/SKILL.md"):
+        text = _read(out, rel)
+        assert "--class" in text
+        for cls in ("decision", "form", "red", "wait", "infra", "other"):
+            assert f"`{cls}`" in text, (rel, cls)

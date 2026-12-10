@@ -618,7 +618,7 @@ def test_a_refused_attest_leaves_the_worktree_clean_and_can_be_handed_off_again(
     assert _git(out, "status", "--porcelain") == "" and _git(out, "rev-parse", "HEAD") == head
     done = json.loads((Path(rec["evidence"]) / codex.HANDOFF).read_text())
     assert done["state"] == "refused" and "AC-1" in done["reasons"]
-    assert [r for r in d._report.read_reports(out) if r.get("state") == "blocked"]
+    assert [r["blocked_class"] for r in d._report.read_reports(out) if r.get("state") == "blocked"] == ["red"]
     # Full duty accepts the appended skip. Light duty still needs review evidence.
     plan = out / ".process-work/plans/2026-10-15-widget.md"
     appended = plan.read_text() + "\nskipped ac-trace work=7: the criterion is checked by hand\n"

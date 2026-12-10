@@ -669,3 +669,12 @@ def test_timeout_signatures_reach_the_train_and_the_preboard(render, tmp_path, m
     monkeypatch.setattr(train, "run", lambda root, **kw: got.update(kw) or 0)
     assert train.main(["run", "--root", str(out), "--force", "--suite", "true"]) == 0
     assert got["timeout_signatures"] == ["waitFor gave up"]
+
+
+def test_train_writes_explicit_red_class(render, tmp_path):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    train = _load_train(out)
+    train._write(out, "blocked", "dropped from train: verified red", "main")
+    [line] = train._report.read_reports(out)
+    assert line["blocked_class"] == "red"

@@ -2,6 +2,7 @@
 """report — a worker's state transition, one line, to the tower.
 
     uv run scripts/process/report.py <state> [--issue N] [--note TEXT] [--worker NAME]
+    uv run scripts/process/report.py blocked --class decision --note "<what blocks>" [--issue N]
 
 States: planned | pushed | review-pass | blocked | done | idle. Five or six
 lines per issue, sent only when the state actually changes — never a
@@ -55,6 +56,7 @@ from pathlib import Path
 # `started`: dispatch's claim on an issue's first start under a `steering` block, published so the
 # other host's WIP count sees it before the worker's first report (never a phase's end)
 STATES = ("planned", "pushed", "review-pass", "blocked", "failed", "done", "idle", "started")
+CLASSES = ("decision", "form", "red", "wait", "infra", "other")
 REPORTS_DIR = "process-tower"
 REPORTS_FILE = "reports.jsonl"
 REPORT_REFS = "refs/process/reports"
@@ -143,12 +145,89 @@ def parse_usage(text: str) -> dict:
     return out
 
 
+def blocked_class(rec: dict) -> str:
+    value = rec.get("blocked_class")
+    return value if value in CLASSES else "unclassified"
+
+
+def _checkout_identity(root: Path) -> tuple[str, str]:
+    return _git(root, "symbolic-ref", "--short", "HEAD"), _git(root, "rev-parse", "HEAD")
+
+
+def _capture_checkout(root: Path) -> tuple[str, str]:
+    try:
+        return _checkout_identity(root)
+    except Exception:
+        return "", ""
+
+
+def _own_commits(root: Path, head: str) -> bool | None:
+    import check_review as review
+    names = [ref for ref in review._remote_defaults(root) if ref.startswith("origin/")]
+    names.extend(f"origin/{name}" for name in review.INTEGRATION_NAMES)
+    baselines = {sha for name in dict.fromkeys(names) if (sha := review.landing_ref(root, name))}
+    baselines.update(sha for ref in review.INTEGRATION_TARGET_REFS if (sha := review._commit_sha(root, ref)))
+    if not baselines or not review._history_unaltered(root):
+        return None
+    count = review._git_pure(root, (head, *baselines), "rev-list", "--count", head, "--not",
+                             *sorted(baselines), "--")
+    return int(count) > 0 if count is not None else None
+
+
+def _question_class(root: Path, worker: str, checkout: tuple[str, str], cls: str) -> dict:
+    branch, head = checkout
+    if branch and worker != branch:
+        return {"class_check": "not-own-checkout"}
+    try:
+        import check_review as review
+        import owner_questions as oq
+
+        plans = oq.own_plan_texts(root, head, worker) if branch and review.GIT_SHA.fullmatch(head) else None
+        if plans is None:
+            return {"class_check": "unread"}
+        opened = [(rel, text) for rel, text in plans for _ in review.open_questions(text)]
+        if not opened:
+            return {}
+        rel, text = opened[0]
+        fields = {"blocked_class": "decision"}
+        if cls != "decision":
+            fields["class_given"] = cls
+        if len(opened) == 1:
+            lines = [line for line in oq.q_lines(text) if line.role == "waiting" and line.open]
+            if len(lines) == 1:
+                fields["question"] = lines[0].id
+        if cls != "decision":
+            print(f"report: an open DECISION NEEDED in {rel} — recorded as class decision (you said {cls})",
+                  file=sys.stderr)
+        return fields
+    except (Exception, SystemExit):
+        return {"class_check": "unread"}
+
+
 def write_report(root: Path, state: str, *, issue: int | None, note: str, worker: str | None,
                  model: str | None = None, effort: str | None = None, execution: str | None = None,
-                 usage: dict | None = None, track: str | None = None, by: str | None = None) -> dict:
+                 usage: dict | None = None, track: str | None = None, by: str | None = None,
+                 blocked_class: str | None = None, class_given: str | None = None,
+                 class_check: str | None = None, question: str | None = None,
+                 _checkout: tuple[str, str] | None = None) -> dict:
     """One report line into this host's file. `track` (or PROCESS_TRACK, which dispatch sets from the
     issue's phase history) names the issue's track of the mandate's `steering` block; absent when
     neither says one (v2.97)."""
+    checkout = _capture_checkout(root) if _checkout is None else _checkout
+    branch, head = checkout
+    worker = worker or os.environ.get("PROCESS_WORKER") or branch or default_worker(root)
+    pins = {}
+    try:
+        from check_review import GIT_SHA
+        if branch and branch == worker and GIT_SHA.fullmatch(head):
+            own = _own_commits(root, head)
+            pins = {"head": head}
+            if own is not None:
+                pins["own"] = own
+            if question:
+                pins["question"] = question
+    except Exception:
+        pins = {}
     # never empty: an empty model was indistinguishable from a lost field downstream
     model = (model or os.environ.get("PROCESS_MODEL") or "").strip()
     if not model:
@@ -158,7 +237,7 @@ def write_report(root: Path, state: str, *, issue: int | None, note: str, worker
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "epoch": int(time.time()),
         "host": host_name(),
-        "worker": worker or default_worker(root),
+        "worker": worker,
         "branch": _git(root, "rev-parse", "--abbrev-ref", "HEAD"),
         "issue": issue,
         "state": state,
@@ -174,10 +253,15 @@ def write_report(root: Path, state: str, *, issue: int | None, note: str, worker
         # who wrote it, only when told: `steward` marks a steward's hold — the controller never
         # converts an owner question against it (owner_questions.worker_wrote)
         **({"by": by} if by else {}),
+        **({"blocked_class": blocked_class} if blocked_class is not None else {}),
+        **({"class_given": class_given} if class_given is not None else {}),
+        **({"class_check": class_check} if class_check is not None else {}),
     }
     p = reports_path(root)
     if p is None:
         raise SystemExit("report: not a git clone — nowhere shared to write")
+    if pins and record["branch"] == branch and _capture_checkout(root) == checkout:
+        record.update(pins)
     _append_report(p, record)
     return record
 
@@ -436,6 +520,9 @@ def main(argv: list[str]) -> int:
     p.add_argument("state", choices=STATES)
     p.add_argument("--issue", type=int)
     p.add_argument("--note", default="")
+    p.add_argument("--class", dest="cls", choices=CLASSES,
+                   help="blocked only: decision (owner choice), form (invalid form), red (gate or review), "
+                        "wait (dependency), infra (infrastructure), other")
     p.add_argument("--worker", help="the branch (default: PROCESS_WORKER or the current branch); it must "
                                      "be a local or remote-tracking branch — `done` and `idle` also take a "
                                      "deleted one that dispatch or a former report knows")
@@ -455,6 +542,15 @@ def main(argv: list[str]) -> int:
                    help="publish this host's reports to origin (refs/process/reports/<host>)")
     a = p.parse_args(argv)
     root = Path(a.root).resolve()
+    checkout = _capture_checkout(root)
+    if (a.state == "blocked" and (a.cls is None or not a.note.strip())
+            or a.state != "blocked" and a.cls is not None):
+        why = ("a `blocked` without its class and why" if a.state == "blocked"
+               else "`--class` outside a `blocked`")
+        print(f"report: refusing {why} — run: uv run scripts/process/report.py blocked "
+              f"--class <{'|'.join(CLASSES)}> --note \"<what blocks, what would unblock it>\""
+              + (f" --issue {a.issue}" if a.issue is not None else ""), file=sys.stderr)
+        return 2
     if a.effort is not None and a.effort not in efforts():
         print(f"report: --effort {a.effort!r} is not one of {', '.join(efforts())}", file=sys.stderr)
         return 2
@@ -465,8 +561,8 @@ def main(argv: list[str]) -> int:
         except ValueError as exc:
             print(f"report: --usage {exc}", file=sys.stderr)
             return 2
+    worker = a.worker or os.environ.get("PROCESS_WORKER") or checkout[0] or default_worker(root)
     if _git(root, "rev-parse", "--git-dir"):  # outside a clone, write_report names that
-        worker = a.worker or default_worker(root)
         refused = worker_refusal(root, a.state, worker)
         if refused:
             print(f"report: {refused}", file=sys.stderr)
@@ -479,8 +575,11 @@ def main(argv: list[str]) -> int:
             return 2
         if why:
             note = f"[unverified: {why}] {note}".strip()
-    rec = write_report(root, a.state, issue=a.issue, note=note, worker=a.worker, model=a.model, effort=a.effort,
-                       execution=a.execution, usage=usage, by=a.by)
+    fields = {"blocked_class": a.cls}
+    if a.state == "blocked":
+        fields.update(_question_class(root, worker, checkout, a.cls))
+    rec = write_report(root, a.state, issue=a.issue, note=note, worker=worker, model=a.model, effort=a.effort,
+                       execution=a.execution, usage=usage, by=a.by, _checkout=checkout, **fields)
     print(f"report: {rec['worker']}@{rec['host']} → {rec['state']}"
           + (f" #{rec['issue']}" if rec["issue"] else "") + (f" — {rec['note']}" if rec["note"] else ""))
     if a.sync or os.environ.get("PROCESS_REPORT_SYNC") == "1":
