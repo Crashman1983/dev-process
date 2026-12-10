@@ -1282,9 +1282,23 @@ def veto_return(ctx, d) -> None:
     _requeue(ctx, d, state.target, return_brief(state.vetoes))
 
 
+def worker_wrote(rec: dict, rep: dict | None) -> bool:
+    """Audit problem 5: is this `blocked` positively the session's own worker's? A dispatched
+    worker reports from its own checkout (`report.py` records the `branch` it ran on) in the
+    phase dispatch exported (`PROCESS_PHASE`). A steward's hold — `report.py blocked --worker
+    <b>` from its own checkout, or `--by steward` anywhere — and a line that cannot say (legacy,
+    another phase) are not: the controller never converts against the steward."""
+    return (isinstance(rep, dict) and rep.get("by") != "steward"
+            and isinstance(rep.get("branch"), str) and rep.get("branch") == rec.get("branch")
+            and isinstance(rep.get("phase"), str) and rep.get("phase") == rec.get("phase"))
+
+
 def proceed_state(root: Path, rec: dict, rep: dict | None, d) -> ProceedState | bool | str:
     """A parked worker whose only open question is one reversible owner question in the
-    owner's form (or a conversion already committed and not yet resumed)."""
+    owner's form (or a conversion already committed and not yet resumed). Only the worker's
+    own `blocked` is taken (`worker_wrote`): a steward's hold keeps today's route."""
+    if not worker_wrote(rec, rep):
+        return False
     got = _worktree_head(rec, d)
     if not isinstance(got, tuple):
         return got

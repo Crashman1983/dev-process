@@ -98,7 +98,9 @@ is evidence for a steward, not a security boundary.
 
 Workers report state transitions with `/report` (`scripts/process/report.py`):
 `planned`, `pushed`, `review-pass`, `blocked`, `failed`, `done`, `idle`. One line per
-transition, the reason on `blocked` and `failed`. `failed` is a run that broke —
+transition, the reason on `blocked` and `failed`. A steward that writes a
+line for a worker's branch adds `--by steward` (optional; see the controller's
+`owner-proceed.blocked` row below). `failed` is a run that broke —
 a crash, a timeout, a signal — and the tower lists it at high severity; `blocked`
 is a question or a red gate handed over (#270). A harness whose tokens no
 transcript records states them with `--usage input=<n>,cached=<n>,output=<n>[,cost_usd=<x>]`
@@ -355,7 +357,14 @@ vetoed phase is the rework session — and `owner-proceed.blocked` takes a
 `blocked` worker whose only open question is one reversible owner question,
 spelled exactly as the form above (`- DECISION NEEDED <date> owner:`; any
 other spelling stays the steward's), converts it to a proceed once and
-queues the phase again. A fact either row cannot read shows as
+queues the phase again. It takes only the worker's own `blocked`: the line
+`report.py` wrote from the branch's checkout (its `branch`) in the phase
+dispatch started (`PROCESS_PHASE`). A steward that holds a branch for the owner
+reports `report.py blocked --worker <branch> --by steward` (`--by` is optional
+and recorded only when given), and that hold — like any line that cannot show
+it is the worker's — is never converted. Only the latest report counts, so the
+firm stop stays `dispatch.py stop <branch>`; a question that must wait for the
+owner is written `reversible: no`. A fact either row cannot read shows as
 `unknown: <why>` for the steward.
 
 The tower flags a live worker that printed

@@ -342,6 +342,26 @@ def test_a_report_never_records_an_empty_model(render, tmp_path):
     assert models == ["not measured", "env-model", "flag-model"]
 
 
+def test_a_report_records_who_wrote_it_only_when_told(render, tmp_path):
+    """Audit problem 5: `--by steward` marks a steward's hold (optional; without it a line
+    stays as before, no `by` field), and the branch it ran on is recorded either way."""
+    import os
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    env = {k: v for k, v in os.environ.items() if k not in ("PROCESS_MODEL", "PROCESS_PHASE")}
+    run = lambda *a: subprocess.run(  # noqa: E731
+        [sys.executable, str(out / "scripts/process/report.py"), *a, "--model", "m"],
+        cwd=out, capture_output=True, text=True, env=env)
+    assert run("blocked", "--note", "worker").returncode == 0
+    assert run("blocked", "--note", "hold", "--by", "steward").returncode == 0
+    assert run("blocked", "--by", "someone").returncode == 2
+    common = _git(out, "rev-parse", "--git-common-dir").stdout.strip()
+    ledger = Path(common if Path(common).is_absolute() else out / common) / "process-tower/reports.jsonl"
+    lines = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert [ln.get("by") for ln in lines] == [None, "steward"] and "by" not in lines[0]
+    assert all(ln["branch"] == "main" for ln in lines)
+
+
 def test_report_rejects_unknown_state(render, tmp_path):
     out = render(tmp_path, {"project_name": "d", "modules": {}})
     _repo(out)

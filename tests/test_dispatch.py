@@ -5848,13 +5848,45 @@ def test_owner_veto_view_names_the_row_and_its_reason(q_case):
     assert q.events == []  # the view has no effects
 
 
+def _worker_blocked(q):
+    """A `blocked` as the dispatched worker writes it: from its own checkout (`branch`) with
+    the phase dispatch exported (`PROCESS_PHASE`)."""
+    q.rep.update(state="blocked", branch=q.rec["branch"], phase=q.rec["phase"])
+
+
+@pytest.mark.parametrize("who", ["steward-from-main", "steward-flag", "legacy", "other-phase"])
+def test_owner_proceed_never_overrides_a_steward_hold(q_case, capsys, who):
+    """Audit problem 5: the steward can always stop the controller. A `blocked` that is not
+    positively the session's own worker's — written from another checkout (the steward's
+    `report.py blocked --worker <b>`), marked `--by steward`, a legacy line without its
+    checkout, or another phase's — never converts the owner question: today's route holds."""
+    q = q_case
+    _q_blocked(q)
+    for key in ("branch", "phase"):
+        q.rep.pop(key)
+    q.rep.update({"steward-from-main": {"branch": "main", "phase": ""},
+                  "steward-flag": {"branch": "7-feature", "phase": "execute", "by": "steward"},
+                  "legacy": {},
+                  "other-phase": {"branch": "7-feature", "phase": "plan"}}[who])
+    head = _qgit(q.root, "rev-parse", "HEAD")
+    assert q.d._chain(q.root) == 0 and q.events == [("drain",)]
+    assert _qgit(q.root, "rev-parse", "HEAD") == head  # nothing converted
+    assert q.oq.proceed_fact(q.root, q.rec, q.rep, q.d) is False
+    q.oq._dispatch()._write_record(q.root, "7-feature", q.rec)
+    [item] = [i for i in q.d.controller_view(q.root)["items"] if i.get("branch") == "7-feature"]
+    assert item["row"] == "default" and item["actor"] == "steward", item
+    _worker_blocked(q)  # the worker's own word converts, as before
+    q.rep.pop("by", None)
+    assert q.oq.proceed_fact(q.root, q.rec, q.rep, q.d) is True
+
+
 def _q_blocked(q, block=Q_BLOCK, plan=Q_PLAN):
     path = q.root / plan
     path.write_text(path.read_text() + block)
     _qgit(q.root, "add", "-A")
     _qgit(q.root, "commit", "-qm", "worker: a question for the owner")
     q.rec.update(phase="execute", start_head=_qgit(q.root, "rev-parse", "HEAD~1"))
-    q.rep["state"] = "blocked"
+    _worker_blocked(q)
 
 
 def test_owner_proceed_fallback(q_case):
@@ -5898,7 +5930,7 @@ def test_owner_proceed_reads_the_policy_from_root_not_the_branch(q_case, tmp_pat
     _qgit(wt, "add", Q_PLAN)
     _qgit(wt, "commit", "-qm", "worker: a question for the owner")
     q.rec.update(phase="execute", start_head=_qgit(wt, "rev-parse", "HEAD~1"))
-    q.rep["state"] = "blocked"
+    _worker_blocked(q)
     head = _qgit(wt, "rev-parse", "HEAD")
     assert q.d._chain(q.root) == 0 and q.events == [("drain",)]  # the owner's word: not converted
     assert _qgit(wt, "rev-parse", "HEAD") == head
@@ -5938,7 +5970,7 @@ def test_owner_proceed_fallback_leaves_other_blocks_to_the_steward(q_case, case)
         q.rec["phase"] = "execute"
         assert q.oq.ask(q.root, Q_PLAN, Q_BLOCK.encode(), now=q.now) == 0
         q.rec["start_head"] = _qgit(q.root, "rev-parse", "HEAD~1")
-        q.rep["state"] = "blocked"
+        _worker_blocked(q)
     else:
         _q_blocked(q, block)
     head = _qgit(q.root, "rev-parse", "HEAD")
@@ -5965,7 +5997,7 @@ def test_owner_proceed_converts_an_asked_question_and_the_owner_still_vetoes(q_c
     (q.root / "scratch.key").unlink()
     qid = _qgit(q.root, "log", "-1", "--format=%s").rsplit("=", 1)[1]
     q.rec.update(phase="execute", start_head=_qgit(q.root, "rev-parse", "HEAD~1"))
-    q.rep["state"] = "blocked"
+    _worker_blocked(q)
     q.d.stop = lambda *_a, **_kw: q.events.append(("stop",)) or 1
     assert q.d._chain(q.root) == 0
     assert _qgit(q.root, "log", "-1", "--format=%s") == f"decision: controller-proceeded q={qid}"
@@ -6009,7 +6041,7 @@ def test_owner_proceed_fresh_branch_on_main_with_an_archived_question_is_default
     _qgit(q.root, "commit", "-qm", "archive")
     _qgit(q.root, "checkout", "-q", "-B", "7-feature", "main")
     q.rec.update(phase="plan", start_head=_qgit(q.root, "rev-parse", "HEAD"))
-    q.rep["state"] = "blocked"
+    _worker_blocked(q)
     assert q.d._chain(q.root) == 0 and q.events == [("drain",)]
     assert "unknown" not in capsys.readouterr().err
 
