@@ -1111,6 +1111,13 @@ def ended(root: Path, rec: dict, rep: dict | None, d) -> bool:
             or (rep or {}).get("state") == "blocked")
 
 
+def rework_ended(root: Path, rec: dict, rep: dict | None, d) -> bool:
+    """A rework session is over once it ended, and also once an `execute` rework reports
+    `pushed` (review R3 A1): its own report is enough, git-local, no network — a missing or
+    stale tracking ref must never send it on to `execute.pushed` past the open rework line."""
+    return ended(root, rec, rep, d) or (rec.get("phase") == "execute" and (rep or {}).get("state") == "pushed")
+
+
 def rework_session(wt: Path, rec: dict, branch: str, ids, d) -> bool | str:
     """L-Q1's tree check: is `rec` the rework session of these vetoes — did the branch's own
     plans at its `start_head` already hold each open rework line? A record without a
@@ -1184,7 +1191,7 @@ def veto_state(root: Path, rec: dict, rep: dict | None, d) -> VetoState | bool |
     rework = rework_session(wt, rec, branch, [v.id for v in mine], d) if rec.get("phase") == target else False
     if isinstance(rework, str):
         return rework
-    return VetoState(target, mine, rework, ended(root, rec, rep, d))
+    return VetoState(target, mine, rework, rework_ended(root, rec, rep, d) if rework else ended(root, rec, rep, d))
 
 
 def veto_fact(root: Path, rec: dict, rep: dict | None, d) -> bool | str:
@@ -1283,7 +1290,7 @@ def proceed_state(root: Path, rec: dict, rep: dict | None, d) -> ProceedState | 
         return False
     fork = d._integration_base(wt, head)
     try:
-        policy = d.load_policy(wt)
+        policy = d.load_policy(root)  # the project's policy, never the branch's copy (review R3 A2)
     except SystemExit as exc:
         return f"the policy cannot be read ({exc})"
     if classify(block, changed_paths(wt, fork) if fork else None, policy)[0] != "reversible":
@@ -1317,7 +1324,7 @@ def proceed_resume(ctx, d, *, now: _dt.datetime | None = None) -> None:
         return
     phase = rec["phase"]
     if state.kind == "convert":
-        option = convert(ctx.worktree, state, phase, d, now=now)
+        option = convert(ctx.worktree, state, phase, d, now=now, root=ctx.root)
         if option is None:
             print(f"dispatch: {branch} — owner-proceed [steward]: the conversion of q={state.id} could not be "
                   "committed; the plan is restored", file=sys.stderr)
@@ -1335,7 +1342,8 @@ def _proceeded_option(wt: Path, qid: str, branch: str, d) -> str:
     return "?"
 
 
-def convert(wt: Path, state: ProceedState, phase: str, d, *, now: _dt.datetime | None = None) -> str | None:
+def convert(wt: Path, state: ProceedState, phase: str, d, *, root: Path,
+            now: _dt.datetime | None = None) -> str | None:
     """Write the proceeded line, mark the question resolved, commit only the plan."""
     now = _utc(now)
     path = wt / state.plan
@@ -1353,7 +1361,7 @@ def convert(wt: Path, state: ProceedState, phase: str, d, *, now: _dt.datetime |
     opened = len(_review.open_questions(text))
     lines[idx[0]] = marked
     block = state.block
-    until = (now + _dt.timedelta(hours=veto_hours(d.load_policy(wt)))).strftime(STAMP)
+    until = (now + _dt.timedelta(hours=veto_hours(d.load_policy(root)))).strftime(STAMP)
     date = now.strftime("%Y-%m-%d")
     head = (f"- DECISION {date} proceeded-on-recommendation (veto until {until}, phase {phase}): option "
             f"{block.recommendation} ({block.option(block.recommendation).label}) — {block.question} — q={state.id}")
@@ -1496,7 +1504,7 @@ def vetoable(root: Path, now: _dt.datetime | None = None) -> list[dict]:
                         except (OSError, ValueError):  # ReportReadError is a ValueError
                             reports = []
                             unread = True
-                    takes = not unread and not ended(root, rec, d.session_report(rec, reports), d)
+                    takes = not unread and not rework_ended(root, rec, d.session_report(rec, reports), d)
                 if not takes:
                     row["flags"].append({"kind": "owner-veto-held", "severity": "high", "branch": branch,
                                          "plan": rel,

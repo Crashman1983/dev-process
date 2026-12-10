@@ -1976,6 +1976,36 @@ def test_vetoable_held_unless_the_rework_session_takes_it(render, tmp_path, monk
     assert held(start_head=vetoed)
 
 
+def test_vetoable_held_when_an_execute_rework_reports_pushed(render, tmp_path, monkeypatch):
+    """Review R3 A1: an `execute` rework session that reports `pushed` has ended, as the
+    chain reads it — with no `refs/remotes/origin/<branch>` the veto is still held."""
+    import datetime as dt
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    tower = load_script(out / "scripts/process/tower.py")
+    oq = load_script(out / "scripts/process/owner_questions.py")
+    d = oq._dispatch()
+    now = dt.datetime(2026, 12, 9, 12, 0, tzinfo=dt.timezone.utc)
+    wt = _worktree(out, "7-feature", {}, plan=_Q_PLAN)
+    rel = ".process-work/plans/2026-09-20-7-feature.md"
+    rec = {"branch": "7-feature", "phase": "execute", "issue": 7, "worktree": str(wt), "state": "live"}
+    d._write_record(out, "7-feature", rec)
+    assert oq.ask(wt, rel, _Q_BLOCK.encode(), now=now) == 0
+    qid = _git(wt, "log", "-1", "--format=%s").stdout.strip().rsplit("=", 1)[1]
+    assert oq.veto(wt, qid, b"by name", now=now) == 0
+    d._write_record(out, "7-feature", {**rec, "start_head": _git(wt, "rev-parse", "HEAD").stdout.strip()})
+    monkeypatch.setattr(d, "_same_process", lambda _rec: True)
+
+    def held(state):
+        monkeypatch.setattr(d._report, "read_reports",
+                            lambda *_a, **_kw: [{"worker": "7-feature", "state": state, "epoch": 1}])
+        [row] = [r for r in tower.vetoable(out, now) if r["id"] == qid]
+        return "owner-veto-held" in [f["kind"] for f in row["flags"]]
+
+    assert not held("started")
+    assert held("pushed")
+
+
 def test_vetoable_follow_up_veto_reads_as_vetoed(render, tmp_path):
     """Review R1 A9: the follow-up branch's owner line is read with the question from the
     integration ref — a question carrying `"): option …` still reads as a veto."""

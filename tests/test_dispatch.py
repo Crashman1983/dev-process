@@ -5734,6 +5734,36 @@ def test_owner_veto_rework_session_is_not_returned(q_case, capsys):
     assert [e[:2] for e in q.events] == [("stop",), ("queue", "execute"), ("drain",)]  # plan.planned again
 
 
+def test_owner_veto_pushed_execute_rework_holds_without_a_tracking_ref(q_case, tmp_path, capsys):
+    """Review R3 A1: an `execute` rework session that reports `pushed` with its rework line
+    open is held — a missing `refs/remotes/origin/<branch>` (a single-branch clone, a push
+    by URL) never lets it fall through to `execute.pushed` and on to review."""
+    q = q_case
+    q.oq._dispatch()._write_record(q.root, "7-feature", {"branch": "7-feature", "phase": "execute", "issue": 7})
+    q.rec["phase"] = "execute"
+    qid, _asked, vetoed = _q_ask_and_veto(q)
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    subprocess.run(["git", "remote", "remove", "origin"], cwd=q.root, capture_output=True)
+    _qgit(q.root, "remote", "add", "origin", str(bare))
+    _qgit(q.root, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+    _qgit(q.root, "push", "-q", "origin", "main")
+    q.rec.update(start_head=vetoed)
+    (q.root / "code.py").write_text("x = 1\n")
+    _qgit(q.root, "add", "-A")
+    _qgit(q.root, "commit", "-qm", "rework code")
+    _qgit(q.root, "push", "-q", "origin", "7-feature")
+    assert subprocess.run(["git", "rev-parse", "-q", "--verify", "refs/remotes/origin/7-feature"],
+                          cwd=q.root, capture_output=True).returncode != 0  # no tracking ref
+    q.rep["state"] = "pushed"
+    capsys.readouterr()
+    assert q.d._chain(q.root) == 0 and q.events == [("drain",)]
+    assert f"rework ended without marking q={qid} answered" in capsys.readouterr().err
+    q.oq._dispatch()._write_record(q.root, "7-feature", q.rec)
+    [item] = [i for i in q.d.controller_view(q.root)["items"] if i.get("branch") == "7-feature"]
+    assert item["row"] == "owner-veto.return", item
+
+
 def test_owner_veto_live_session_or_refused_stop_holds(q_case, capsys):
     q = q_case
     _qid, asked, _vetoed = _q_ask_and_veto(q)
@@ -5831,6 +5861,38 @@ def test_owner_proceed_fallback(q_case):
     q.rec["start_head"] = converted  # the resumed session: nothing to do
     q.events.clear()
     assert q.d._chain(q.root) == 0 and q.events == [("drain",)]
+
+
+def test_owner_proceed_reads_the_policy_from_root_not_the_branch(q_case, tmp_path):
+    """Review R3 A2: the project's `owner_veto_words` and `owner_veto_hours` on root rule; a
+    stale or edited policy in the branch worktree never converts a question they forbid."""
+    q = q_case
+    local = "docs/process/model-policy.local.json"
+    _qgit(q.root, "checkout", "-q", "main")
+    wt = tmp_path / "wt"
+    _qgit(q.root, "worktree", "add", "-q", str(wt), "7-feature")
+    q.rec["worktree"] = str(wt)
+    (q.root / local).write_text('{"owner_veto_words": ["overview"], "owner_veto_hours": 168}\n')
+    (wt / local).write_text('{"owner_veto_words": [], "owner_veto_hours": 24}\n')
+    _qgit(wt, "add", "-f", local)
+    _qgit(wt, "commit", "-qm", "the branch edits its policy copy")
+    path = wt / Q_PLAN
+    path.write_text(path.read_text() + Q_BLOCK)
+    _qgit(wt, "add", Q_PLAN)
+    _qgit(wt, "commit", "-qm", "worker: a question for the owner")
+    q.rec.update(phase="execute", start_head=_qgit(wt, "rev-parse", "HEAD~1"))
+    q.rep["state"] = "blocked"
+    head = _qgit(wt, "rev-parse", "HEAD")
+    assert q.d._chain(q.root) == 0 and q.events == [("drain",)]  # the owner's word: not converted
+    assert _qgit(wt, "rev-parse", "HEAD") == head
+    (q.root / local).write_text('{"owner_veto_hours": 168}\n')  # the root's hours, not the branch's
+    q.d.stop = lambda *_a, **_kw: q.events.append(("stop",)) or 1
+    assert q.d._chain(q.root) == 0
+    assert "(veto until 2026-12-" in (wt / Q_PLAN).read_text()
+    stamp = (wt / Q_PLAN).read_text().split("(veto until ", 1)[1].split(",", 1)[0]
+    import datetime as dt
+    until = dt.datetime.strptime(stamp, q.oq.STAMP).replace(tzinfo=dt.timezone.utc)
+    assert until - dt.datetime.now(dt.timezone.utc) > dt.timedelta(hours=100)
 
 
 @pytest.mark.parametrize("case", ["two", "irreversible", "worker", "none", "old-ask", "Owner", "styled"])
