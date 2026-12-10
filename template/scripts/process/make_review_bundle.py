@@ -437,7 +437,8 @@ accepts, use the same arguments and `--with` files to commit.
 
     {attest_cmd} --commit
 
-Attest takes the reviewed range from the `REVIEW_ARTIFACT` line above.
+Attest takes the reviewed range from the `REVIEW_ARTIFACT` line above. Use
+`--bundle` and do NOT type `base=… head=…` yourself.
 Code committed after that head is unreviewed for the gate.
 
 - `verdict`: one of {sorted(_review_gate.VERDICTS)}.

@@ -571,13 +571,21 @@ def _checked_test(root: Path, rel: str, raw: str, value: str) -> str:
     if not all(review.GIT_SHA.fullmatch(sha) and attest._full_or_none(root, sha)
                for sha in (base, head)):
         raise OSError(f"{rel}: the report needs a readable full artifact base and head")
-    try:
-        integration = (None if review.report_header(raw, strict=True).get("phase") == ["plan"]
-                       else review._integration_base(root, head, lagging=False))
-    except review.GitReadError as exc:
-        raise OSError(f"{rel}: cannot read the reviewed fork — {exc}") from exc
-    # A non-plan report's bounded post-pass delta uses the full round's fork policy.
-    policy, problem = ev.review_policy(root, integration[1] if integration else base)
+    header = review.report_header(raw, strict=True)
+    plan_review = header.get("phase") == ["plan"]
+    # Evidence is normally written before the verdict. Prepare it for a pass.
+    verdict = header.get("verdict", ["pass"])[0]
+    tier = None
+    if not plan_review and verdict == "pass" and header.get("work"):
+        try:
+            _, plan = _pinned_plan(root, header["work"][0], head)
+        except ValueError:
+            pass  # without a bound plan a Tier 2 delta cannot stand
+        else:
+            tier = review.plan_tier(plan)
+    delta_fork = attest.review_delta_fork(root, base, head, tier=tier, verdict=verdict,
+                                          plan_review=plan_review)
+    policy, problem = ev.review_policy(root, delta_fork or base)
     if problem:
         raise OSError(f"{rel}: {problem}")
     (file, name), = ev.claimed_tests(body)

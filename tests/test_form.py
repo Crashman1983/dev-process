@@ -559,6 +559,62 @@ def test_evidence_test_uses_reviewed_base_policy(repo):
     ok(repo, *args, "tests/check_widget.py::test_widget")
 
 
+@pytest.mark.parametrize("action", ["add", "set"])
+def test_evidence_test_uses_base_when_fork_is_ambiguous(repo, action):
+    """AC-2. An unreadable fork leaves the policy at the report's artifact base."""
+    main = git(repo, "rev-parse", "main")
+    test = "tests/test_widget.py"
+    (repo / test).parent.mkdir(exist_ok=True)
+    (repo / test).write_text("def test_widget():\n    assert True\n")
+    git(repo, "add", test)
+    git(repo, "commit", "-qm", "test: provide evidence")
+    branch = git(repo, "rev-parse", "HEAD")
+    tree = git(repo, "rev-parse", "HEAD^{tree}")
+    other = git(repo, "commit-tree", tree, "-p", main, "-m", "parallel change")
+    head = git(repo, "commit-tree", tree, "-p", branch, "-p", other, "-m", "branch merge")
+    git(repo, "reset", "--hard", head)
+    ok(repo, *new_report(repo, "--out", REPORT))
+    remote = git(repo, "commit-tree", tree, "-p", other, "-p", branch, "-m", "remote merge")
+    git(repo, "update-ref", "refs/remotes/origin/main", remote)
+    assert set(git(repo, "merge-base", "--all", head, remote).splitlines()) == {branch, other}
+
+    ok(repo, "evidence", action, "--report", REPORT, "--ac", "1", "--test", f"{test}::test_widget")
+
+
+@pytest.mark.parametrize(("tier", "verdict", "collection"), [
+    (2, "pass", "test_fork.py"),
+    (2, None, "test_fork.py"),
+    (2, "block", "test_base.py"),
+    (3, "pass", "test_base.py"),
+])
+def test_evidence_test_selects_fork_only_for_tier_two_code_pass(repo, tier, verdict, collection):
+    """AC-2. A draft can prepare a delta pass, while a block uses its own base."""
+    policy = "docs/process/model-policy.local.json"
+    git(repo, "checkout", "-q", "main")
+    (repo / policy).write_text(json.dumps({"review_evidence": {"python_files": ["test_fork.py"]}}))
+    git(repo, "add", policy)
+    git(repo, "commit", "-qm", "test: pin fork policy")
+    fork = git(repo, "rev-parse", "main")
+    git(repo, "checkout", "-q", "7-widget")
+    git(repo, "merge", "-q", "--no-edit", "main")
+    (repo / PLAN).write_text(BASE_TEXT.replace("tier: 2", f"tier: {tier}"))
+    (repo / policy).write_text(json.dumps({"review_evidence": {"python_files": ["test_base.py"]}}))
+    git(repo, "commit", "-qam", "test: pin a different policy at the artifact base")
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / "tests").mkdir(exist_ok=True)
+    for candidate in ("test_fork.py", "test_base.py"):
+        (repo / "tests" / candidate).write_text("def test_widget():\n    assert True\n")
+    git(repo, "add", "tests")
+    git(repo, "commit", "-qm", "test: provide candidates at head")
+    flags = ("--verdict", verdict) if verdict else ()
+    ok(repo, *new_report(repo, "--out", REPORT, *flags))
+    path = repo / REPORT
+    path.write_text(path.read_text().replace(f"base={fork}", f"base={base}"))
+
+    ok(repo, "evidence", "set", "--report", REPORT, "--ac", "1", "--test",
+       f"tests/{collection}::test_widget")
+
+
 def test_skip_plan_review_id(repo):
     """AC-3. Refuse foreign ids and a duplicate even through the historical alias."""
     (repo / PLAN).write_text(BASE_TEXT.replace("#7", "#42"))

@@ -470,23 +470,46 @@ def _record_event(path: Path | None, context: dict, gate: str, *, mode: str,
                               "duration_s": round(duration_s, 3), "reason": reason, **context})
 
 
-_FORM_FINDING = re.compile(r"\s+- (.+?): (form\.[a-z0-9.-]+): (\S.*)")
+_FORM_FINDING = re.compile(r"(?:form: )?(.+?): (form\.[a-z0-9.-]+): (\S.*)")
+# plan-structure prints the shared criteria reader's legacy text. Recognize it
+# here so plan-structure can keep printing the same output.
+_PLAN_FORM_FINDING = re.compile(r"(.+:\d+): (form criteria\b.*)")
+_GATE_FRAME = re.compile(
+    r"(?:.*[ :])?FAILED:|(?:\S+: )?REFUSED(?: — [^:]+)?:|"
+    r"(?:\S+: )?OK(?: \(.+\))?|(?:FAILED|ABORTED) gates: .*|"
+    r"={2,}.*={2,}|_{3,}.*_{3,}|[-=_]{3,}")
+
+
+def _diagnostic_lines(output: str):
+    traceback = False
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(PHASE_MARK) or _NOTE_LINE.match(line) or _GATE_FRAME.fullmatch(line):
+            continue
+        if line == "Traceback (most recent call last):" or raw.startswith('  File "'):
+            traceback = True
+            continue
+        if traceback and raw[0].isspace():
+            continue  # source excerpt and carets, before the exception itself
+        traceback = False
+        if finding := line.removeprefix("- ").strip():
+            yield finding
 
 
 def fail_reason(stdout: str, stderr: str, rc: int) -> str:
     """Keep the first actionable gate finding in a bounded event field."""
+    first = None
     for output in (stdout, stderr):
-        for line in output.splitlines():
+        for line in _diagnostic_lines(output):
             if match := _FORM_FINDING.fullmatch(line):
                 rel, rule, message = match.groups()
                 return f"{rule} {rel}: {message}"[:240]
-    for output in (stdout, stderr):
-        failed = False
-        for line in output.splitlines():
-            if failed and line.startswith("  - ") and line[4:].strip():
-                return line[4:].strip()[:240]
-            failed |= line.rstrip().endswith("FAILED:")
-    return next((line.strip()[:240] for line in stderr.splitlines() if line.strip()), f"exit {rc}")
+            if match := _PLAN_FORM_FINDING.fullmatch(line):
+                rel, message = match.groups()
+                return f"form.plan.criteria {rel}: {message}"[:240]
+            if first is None:
+                first = line
+    return (first or f"exit {rc}")[:240]
 
 
 def _emit(output: str, known: set[str], seen: set[str], show_all: bool) -> int:

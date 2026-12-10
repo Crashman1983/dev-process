@@ -3198,5 +3198,6 @@ def test_bundle_prints_probe_after_verdict(render, tmp_path, plan_review):
     assert preview.removesuffix(" --dry-run") == commit.removesuffix(" --commit")
     assert '--bundle "<this file>"' in preview and '--with "<report>"' in preview
     assert ("--plan-review" in preview) == plan_review
+    assert "do NOT type `base=… head=…` yourself" in grammar
     if not plan_review:
         assert grammar.index("form.py evidence set") < grammar.index("form.py report verdict")
