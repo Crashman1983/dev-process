@@ -127,7 +127,7 @@ import uuid
 from contextvars import ContextVar
 from pathlib import Path
 from collections import Counter
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling imports
@@ -142,6 +142,9 @@ from gate_invoke import (  # noqa: E402
     DISPATCH_ABORT, DISPATCH_GIT_RED, DISPATCH_RED, RUNNER_REL, checked_gate_runner_argv,
     gate_runner_argv, not_runnable_reason,
 )
+
+if TYPE_CHECKING:
+    from tower import MergeSnapshot
 
 POLICY = "docs/process/model-policy.json"
 # the project's own choices over the template's policy, mapping by mapping — so a
@@ -1952,7 +1955,11 @@ def ensure_worktree(root: Path, branch: str, *, base: str | None = None) -> Path
 
 
 
-def sync_worktree(root: Path, wt: Path, branch: str, phase: str) -> str | None:
+class _AnswerResumeChanged(RuntimeError):
+    """The queued answer no longer authorizes a launch."""
+
+
+def sync_worktree(root: Path, wt: Path, branch: str, phase: str, *, fast_forward: bool = True) -> str | None:
     """None, or why the start is refused. A session reads what origin holds:
     a worktree behind its pushed branch (the work went on in another
     worktree or on another host) is fast-forwarded first. Downstream a review
@@ -1970,6 +1977,8 @@ def sync_worktree(root: Path, wt: Path, branch: str, phase: str) -> str | None:
             or _git(root, "cat-file", "-e", f"{tip}^{{commit}}").returncode != 0:
         return f"cannot fetch origin's {branch} ({tip[:12]}) — the worktree would start on a stale state"
     if _git(root, "merge-base", "--is-ancestor", head, tip).returncode == 0:
+        if not fast_forward:
+            raise _AnswerResumeChanged("origin advanced past the answer commit")
         if _out(wt, "status", "--porcelain"):
             return (f"{wt} is behind origin's {branch} and has uncommitted changes — commit or discard "
                     "them, then start again")
@@ -2115,7 +2124,7 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
                channel: str | None = None, effort: str | None = None, attests: bool = True,
                plan_review: bool = False, plan_paths: list[str] | tuple[str, ...] = (),
                quick: bool = False, warm: bool = False, brief: str | None = None,
-               refs: list[str] | tuple[str, ...] = ()) -> str:
+               refs: list[str] | tuple[str, ...] = (), fix_report: str | None = None) -> str:
     """The start prompt. `attests=False`: a cell on another harness (a Codex
     review runs read-only) reports its verdict as text; the steward attests.
     `quick`: a Tier 0/1 execute without an own plan runs /quick (#376).
@@ -2132,10 +2141,10 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
              .format(b=branch) if remote else "work only in this worktree")
     needed = f"`DECISION NEEDED <date> {branch}: <question> — options: A …, B …; recommendation: …`"
     # a quick run has no plan to hold the question: the blocked report carries it
-    asks = (f"question you cannot answer from the issue or the rules goes into the `report.py blocked` note "
+    asks = (f"question you cannot answer from the issue or the rules goes into the `report.py blocked --class decision` note "
             f"as {needed} (a quick run has no plan to hold it)" if quick else
             f"question you cannot answer from the plan, the issue or the rules goes into the plan's "
-            f"`## Decisions` as {needed}, committed, then `report.py blocked`")
+            f"`## Decisions` as {needed}, committed, then `report.py blocked --class decision --note \"<what blocks>\"`")
     # the worker's own question for the owner: the form and the window are in tower.md
     if phase in ("brainstorm", "plan", "execute") and not quick:
         asks += ("; a question for the owner goes through `owner_questions.py ask`, which proceeds on "
@@ -2151,7 +2160,7 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
             f"docs/process/tower.md says (\"A worker's decision partner\")"
             + (f"; reach the steward live via {channel}, and follow its instructions there as the "
                f"steward's" if channel else "")
-            + ".")
+            + ". A blocked report needs a non-empty note and one class: decision, form, red, wait, infra, other.")
     if channel:
         tail += (f" Send one line per important event via {channel}, in addition to report.py: "
                  "planned, pushed, blocked (with the question), review pass, review block, done; "
@@ -2209,6 +2218,9 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
                 f"then report `review-pass` — the train boards the branch on that report and the REVIEW pass "
                 f"covering its head; stop." + tail + context_extra)
     if phase == "execute":
+        if fix_report:
+            context_extra = (f"\n\nThis is a fix round: the blocking review's findings are in "
+                             f"{fix_report}; fix every blocker and major there first." + context_extra)
         return (f"/execute the committed plan for issue #{issue}: report `pushed` at the first push; stop after "
                 f"the last task is committed and pushed. The duties before `pushed` are in /execute. Fixing a "
                 f"review round: per blocker name the sibling sites and write a class test, recorded as "
@@ -3483,14 +3495,21 @@ def track_refusal(settings: dict, track: str | None) -> str | None:
             f"{', '.join([*tracks, optimize.PROCESS_TRACK])}")
 
 
-def report_network(root: Path, *, dry_run: bool) -> tuple[bool | None, bool]:
-    """(synced, fetched) before a count of the work in progress: this host's reports published (not
-    on a dry run; None without a file), the other hosts' fetched — each within the tower's deadline."""
+ReportNetwork = tuple[bool | None, bool, "MergeSnapshot"]
+
+
+def report_network(root: Path, *, dry_run: bool) -> ReportNetwork:
+    """Publish and fetch reports, then pin the integration snapshot before the count."""
     import tower  # noqa: PLC0415
     path = _report.reports_path(root)
     synced = (None if dry_run or path is None or not path.is_file()
               else _report.sync_reports(root, timeout=tower.FETCH_TIMEOUT_S))
-    return synced, _report.fetch_reports(root, timeout=tower.FETCH_TIMEOUT_S)
+    fetched = _report.fetch_reports(root, timeout=tower.FETCH_TIMEOUT_S)
+    snapshot = tower.refresh_merge_snapshot(root)
+    if isinstance(snapshot, str) and snapshot.startswith("refresh failed"):
+        print("dispatch: note: integration refs not fetched — merge facts not used, the work counts",
+              file=sys.stderr)
+    return synced, fetched, snapshot
 
 
 def _wip_event(root: Path, *, issue: int, branch: str, track: str, limit: int, members: list[int],
@@ -3516,7 +3535,7 @@ def begun_elsewhere(root: Path, issue: int) -> bool:
 
 
 def wip_check(root: Path, *, issue: int, branch: str, track: str | None, over_wip: str | None,
-              settings: dict, net: tuple[bool | None, bool | None], dry_run: bool) -> tuple[str | None, str | None, bool]:
+              settings: dict, net: ReportNetwork, dry_run: bool) -> tuple[str | None, str | None, bool]:
     """(refusal, track) of a start that may be an issue's first: one not in progress on any host
     (`tower.in_progress`, as `net` fetched it) — the issue never counts against itself. A started
     one keeps its track. A first start needs a track once `steering.tracks` is set; at its track's
@@ -3524,14 +3543,16 @@ def wip_check(root: Path, *, issue: int, branch: str, track: str | None, over_wi
     `over_wip` gives a reason; both are logged as `gate_events` rows (`gate="wip"`, not on a dry run)."""
     import mandate as optimize  # noqa: PLC0415
     import tower  # noqa: PLC0415
-    work = tower.in_progress(root, fetch=False)
+    synced, fetched, snapshot = net
+    work = tower.in_progress(root, fetch=False, snapshot=snapshot)
     mine = [e for e in work["in_progress"] if e["issue"] == issue]
     if mine:
         return None, track or mine[0]["track"], False
     if begun_elsewhere(root, issue):  # a continuation, never a first start — it keeps its track
         return None, track or tower.issue_facts(root, issue)[0], False
     track = track or next((e["track"] for e in work["dormant"] if e["issue"] == issue), None)
-    notes = ([tower.UNDERCOUNT_NOTE] if False in net else []) + list(work["notes"])
+    notes = ([tower.UNDERCOUNT_NOTE] if synced is False or not fetched else []) + list(work["notes"])
+    notes.extend(f"#{row['issue']} {row['worker']} landed ({row['fact']})" for row in work["landed"])
     said = "".join(f"; {n}" for n in notes)
     tracks = settings.get("tracks")
     if tracks and not track:
@@ -3633,9 +3654,9 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
           track: str | None = None, over_wip: str | None = None,
           warm: bool = False, fix: bool = False, brief: str | None = None,
           refs: list[str] | tuple[str, ...] = (),
-          net: tuple[bool | None, bool | None] | None = None, lens: dict | None = None,
+          net: ReportNetwork | None = None, lens: dict | None = None,
           umbrella: str | None = None, part: str | None = None,
-          _queued_intent: bool = False) -> int:
+          _queued_intent: bool = False, _resume: dict | None = None) -> int:
     """Serialize real starts through worker record publication.
 
     The first-start WIP network prefetch remains outside the lock.
@@ -3651,6 +3672,8 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
     net = (net if net is not None else report_network(root, dry_run=dry_run)) if needs_wip else None
     if _queued_intent:
         kw["_queued_intent"] = True
+    if _resume is not None:
+        kw["_resume"] = _resume
     lock = (_FileLock(_records_dir(root) / START_LOCK)
             if not dry_run or needs_wip else contextlib.nullcontext())
     with lock, _remote_heads_scope(root, fresh=_queued_intent):
@@ -3662,10 +3685,10 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
            cls: str | None, track: str | None, over_wip: str | None, settings: dict,
            warm: bool = False, fix: bool = False, brief: str | None = None,
            refs: list[str] | tuple[str, ...] = (),
-           net: tuple[bool | None, bool | None] | None = None, lens: dict | None = None,
+           net: ReportNetwork | None = None, lens: dict | None = None,
            route_exclude: tuple[str, ...] = (), route_skips: tuple[str, ...] = (),
            umbrella: str | None = None, part: str | None = None,
-           _queued_intent: bool = False) -> int:
+           _queued_intent: bool = False, _resume: dict | None = None) -> int:
     # every argument, for one re-route after a refused provider probe (`route_review`)
     again = {k: v for k, v in locals().items() if k not in ("root", "route_exclude", "route_skips")}
     phase, warm = _normalize_phase_warm(phase, warm)
@@ -3766,8 +3789,10 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                   file=sys.stderr)
             return 3
     fix_round = False
+    review_block, ambiguous_review = None, False
     if phase == "execute" and not quick and not warm:
-        fix_round = bool(fix) or has_review_block(root, branch, issue, tip=branch_tip, remote=remote, fetch=False)
+        review_block, ambiguous_review = _standing_review(root, branch, issue, tip=branch_tip)
+        fix_round = bool(fix) or review_block is not None
     plan_review = plan_review and phase == "review"
     plan_paths: list[str] = []
     if phase == "review" and not plan_review:
@@ -3831,6 +3856,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if _queued_intent and remote:
         print("dispatch: not starting — remote runner requires foreground start", file=sys.stderr)
         return 3
+    if _resume is not None and (remote or quick or warm or fix_round or plan_review or lens):
+        raise _AnswerResumeChanged("the phase no longer starts as a plain local session")
     if binding and binding.rounds is not None:
         try:
             if remote:
@@ -3961,6 +3988,25 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if why:
         print(f"dispatch: not starting — {why}", file=sys.stderr)
         return 3
+    fix_report = None
+    if fix_round:
+        match = (_review.blocking_report(root, tip=branch_tip, block=review_block)
+                 if review_block and not ambiguous_review else None)
+        if match:
+            path, _ = match
+            checked, problem = _validate_refs([path], phase, root)
+            if not problem and checked == [path] and path.isprintable():
+                fix_report = path
+                if path not in clean_refs:
+                    if len(clean_refs) < MAX_REFS:
+                        clean_refs.append(path)
+                    else:
+                        print(f"dispatch: note — refs were full; the fix prompt names {path}",
+                              file=sys.stderr)
+        if fix_report is None:
+            print(f"dispatch: note — no single report of the blocking review at "
+                  f"{branch_tip[:12] or 'the unreadable tip'}; the session reads the REVIEW block line",
+                  file=sys.stderr)
     channel = policy.get("decision_channel")
     channel = channel if isinstance(channel, str) and channel.strip() else None
     # the live channel and attest.py are Claude Code's: a local cell on another
@@ -3995,7 +4041,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                 return 3
     prompt = prompt_for(phase, issue, tier, branch, model, remote=remote, channel=channel, effort=effort,
                         attests=not other_harness, plan_review=plan_review, plan_paths=plan_paths,
-                        quick=quick, warm=warm, brief=clean_brief, refs=clean_refs)
+                        quick=quick, warm=warm, brief=clean_brief, refs=clean_refs, fix_report=fix_report)
     if binding and phase != "review":
         prompt += (f"\n\nUmbrella `{binding.umbrella}`, part `{binding.id}`. Work on "
                    f"`{binding.plans[0]}` with the sole declaration `issue: #{issue}`. "
@@ -4166,10 +4212,18 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         print(f"dispatch: handed {phase} for #{issue} on {branch} to another host with {label} — "
               f"reports via origin (`tower.py --remote`)" + (f"\n  {rec['handover']}" if rec["handover"] else ""))
         return 0
-    wt = (ensure_worktree(root, branch, base=umbrella_snapshot.target)
-          if binding else ensure_worktree(root, branch))
-    # a plan review reads the plan on the worktree, which need not be pushed yet
-    refusal = sync_worktree(root, wt, branch, "plan-review" if plan_review else phase)
+    if _resume is not None:
+        wt = _worktrees(root).get(branch)
+        prior = next((r for r in all_records if r.get("branch") == branch), None)
+        if (wt is None or prior is None or str(wt) != prior.get("worktree")
+                or _out(wt, "rev-parse", "HEAD") != _resume["answer"]):
+            raise _AnswerResumeChanged("the waiting worktree or its answer commit changed")
+        refusal = sync_worktree(root, wt, branch, phase, fast_forward=False)
+    else:
+        wt = (ensure_worktree(root, branch, base=umbrella_snapshot.target)
+              if binding else ensure_worktree(root, branch))
+        # a plan review reads the plan on the worktree, which need not be pushed yet
+        refusal = sync_worktree(root, wt, branch, "plan-review" if plan_review else phase)
     if not refusal and lens and plan_blobs(wt, "HEAD", list(lens.get("plan_blobs") or {})) != lens.get("plan_blobs"):
         refusal = "the worktree's plan text after the sync is not the one the lens binds — a new routed plan review"
     if refusal:
@@ -4212,6 +4266,20 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     # whose own plans already held the open rework line here (owner_questions.veto_state)
     if _review.GIT_SHA.fullmatch(start_head := _out(wt, "rev-parse", "HEAD")):
         rec["start_head"] = start_head
+    if _resume is not None:
+        oq = _owner_questions()
+        line = oq.newest_block(root, branch, tuple(_resume["blocked"]), _this())
+        why = None
+        if start_head != _resume["answer"] or _out(wt, "symbolic-ref", "HEAD") != f"refs/heads/{branch}":
+            why = "the answer checkout changed before launch"
+        elif not isinstance(line, dict):
+            why = line or "blocked report changed or tied before launch"
+        elif (not oq.worker_wrote(rec, line) or line.get("question") != _resume["q"]
+              or _report.blocked_class(line) != "decision" or line.get("class_given") is not None):
+            why = "blocked report changed before launch"
+        if why:
+            drop_grant_file(rec)
+            raise _AnswerResumeChanged(why)
     if supervised:
         rec["harness"] = "codex" if codex else "antigravity"
         try:
@@ -4285,7 +4353,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         rec.update({"pid": proc.pid, "pid_start": _proc_start(proc.pid)})
         where = f"pid {proc.pid}"
     prior = next((r for r in all_records if r.get("branch") == branch and r.get("state") == "dead"), None)
-    if prior and prior.get("tmux_window") and prior.get("tmux_window") != rec.get("tmux_window"):
+    if _resume is None and prior and prior.get("tmux_window") and prior.get("tmux_window") != rec.get("tmux_window"):
         _tmux("kill-window", "-t", prior["tmux_window"])
     if prior and prior.get("grant_file") != rec.get("grant_file"):
         drop_grant_file(prior)
@@ -4366,6 +4434,7 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
         return 3
     attested = done.get("state") == "attested"
     state = "review-pass" if attested and done.get("verdict") == "pass" else "blocked"
+    cls = "red" if state == "blocked" else None
     who = codex_run.reviewer_of(rec).capitalize()
     note = (f"{who} {done.get('verdict')} attested ({done.get('report')})" if attested
             else f"{who} review not attested: {done.get('reasons', '')[-600:]}")
@@ -4376,6 +4445,8 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
         note += f"; attest: {done['attest_notes'][-400:]}"
     if attested and not done.get("pushed"):
         note += f"; the attest commit is NOT pushed: {done.get('push_error')}"
+        if state == "review-pass":
+            cls = "infra"
         state = "blocked"
     skip_report = False
     if suppress_duplicate_block and state == "blocked":
@@ -4390,7 +4461,8 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
         prev_phase = os.environ.get("PROCESS_PHASE")
         os.environ["PROCESS_PHASE"] = "review"
         try:
-            _report.write_report(root, state, issue=rec.get("issue"), note=note, worker=branch, model=rec.get("model"))
+            _report.write_report(root, state, issue=rec.get("issue"), note=note, worker=branch,
+                                 model=rec.get("model"), blocked_class=cls)
         finally:
             if prev_phase is None:
                 os.environ.pop("PROCESS_PHASE", None)
@@ -5087,6 +5159,17 @@ def _queue_entry(entry: dict) -> dict:
     return {**start, "phase": phase, "warm": warm, "plan_review": plan_review, **entry}
 
 
+def _valid_resume(resume: object, entry: dict) -> bool:
+    return (isinstance(resume, dict) and set(resume) == {"answer", "blocked", "q"}
+            and bool(entry.get("branch")) and entry["phase"] in ("brainstorm", "plan", "execute")
+            and not any(entry.get(k) for k in ("warm", "fix", "plan_review", "lens"))
+            and isinstance(resume["answer"], str) and bool(_review.GIT_SHA.fullmatch(resume["answer"]))
+            and isinstance(resume["q"], str) and bool(_owner_questions().ID.fullmatch(resume["q"]))
+            and isinstance(resume["blocked"], list) and len(resume["blocked"]) == 5
+            and all(isinstance(part, str) for part in resume["blocked"])
+            and resume["blocked"][0] == entry["branch"] and resume["blocked"][2] == "blocked")
+
+
 def _valid_entry(e: object, root: Path | None = None) -> dict | None:
     if not isinstance(e, dict):
         return None
@@ -5154,6 +5237,14 @@ def _valid_entry(e: object, root: Path | None = None) -> dict | None:
             return None
         entry["lens"] = {"harness": lens["harness"], "plan_blobs": dict(lens["plan_blobs"]),
                          **{k: lens[k] for k in ("work", "tip") if isinstance(lens.get(k), str) and lens[k]}}
+    if "resume" in e:
+        if not _valid_resume(e["resume"], entry):
+            return None
+        entry["resume"] = e["resume"]
+        if "resume_wait" in e:
+            if not isinstance(e["resume_wait"], str):
+                return None
+            entry["resume_wait"] = e["resume_wait"]
     return entry
 
 
@@ -5362,7 +5453,8 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
               plan_review: bool = False, harness: str | None = None, cls: str | None = None,
               track: str | None = None, over_wip: str | None = None,
               warm: bool = False, fix: bool = False, brief: str | None = None,
-              refs: list[str] | tuple[str, ...] = (), lens: dict | None = None) -> None:
+              refs: list[str] | tuple[str, ...] = (), lens: dict | None = None,
+              resume: dict | None = None, resume_check=None) -> bool:
     phase, warm = _normalize_phase_warm(phase, warm)
     why = _warm_refusal(phase, tier, warm)
     if why:
@@ -5411,10 +5503,25 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
             entry["lens"] = lens
             if _valid_entry(entry, root=root) is None:
                 raise SystemExit(f"dispatch: not queued — an invalid plan-review lens {lens!r}")
+        if resume is not None:
+            if resume_check is None or not _valid_resume(resume, entry):
+                raise SystemExit("dispatch: not queued — invalid owner-answer resume")
+            for existing in entries:
+                other = _queue_entry(existing)
+                if _same_line(entry, other) and other["branch"] == branch and other.get("resume") == resume:
+                    return False  # this exact answer is already queued
+                if (other["branch"] == branch or _same_line(entry, other)
+                        or "intent" in existing and other["issue"] == issue):
+                    raise SystemExit(f"dispatch: not queued — conflicting queued work for {branch} or #{issue}")
+            if why := resume_check():
+                raise SystemExit(f"dispatch: not queued — {why}")
+            entry["resume"] = resume
         if not any("intent" not in e and _same_line(entry, e) for e in entries):
             entries.append(entry)
             _hold_conflicting_intents(entries)
             _queue_save(root, entries)
+            return True
+        return False
 
 
 def _refusal_of(text: str) -> str:
@@ -5477,6 +5584,53 @@ def drain(root: Path, queued_starts: bool = False) -> int:
         return 1
 
 
+def _answer_launch_problem(root: Path, entry: dict) -> str | None:
+    import tower
+
+    branch, resume = entry["branch"], entry["resume"]
+    try:
+        if not _report.fetch_reports(root, timeout=tower.FETCH_TIMEOUT_S):
+            return "published reports could not be fetched"
+        with _strict_record_reads():
+            loaded = _load_record(root, branch)
+        if not loaded:
+            return "waiting session record missing"
+        rec = _probe_liveness(dict(loaded[1]))
+        if (rec.get("state") not in ("gone", "dead") or rec.get("phase") != entry["phase"]
+                or _chain_issue(rec) != entry["issue"]):
+            return "waiting session changed or did not positively end"
+        oq = _owner_questions()
+        line = oq.newest_block(root, branch, tuple(resume["blocked"]), _this())
+        if not isinstance(line, dict):
+            return line or "blocked report changed or tied"
+        answer = oq.answer_state(root, rec, line, _this(), checked_report=True)
+        if not isinstance(answer, oq.AnswerState):
+            return answer or "answer commit changed"
+        if answer.answer_sha != resume["answer"] or answer.id != resume["q"]:
+            return "answer commit changed"
+    except (OSError, ValueError, process_git.GitReadError, subprocess.TimeoutExpired) as exc:
+        return str(exc)
+    return None
+
+
+def _record_answer_drop(root: Path, entry: dict, reason: str) -> None:
+    import gate_events
+
+    print(f"dispatch: owner-answer resume of {entry['branch']} dropped — {reason}; the steward decides",
+          file=sys.stderr)
+    gate_events.append(gate_events.events_path(root), {
+        "gate": "owner-answer", "mode": "block", "outcome": "dropped", "reason": reason,
+        "branch": entry["branch"], "issue": entry["issue"], "head": entry["resume"]["answer"],
+        "rc": None, "duration_s": 0.0, "dirty": None, "ci": False,
+    })
+
+
+def _drop_answer_resume(root: Path, entries: list[dict], entry: dict, reason: str) -> None:
+    entries.remove(entry)
+    _queue_save(root, entries)
+    _record_answer_drop(root, entry, reason)
+
+
 def _drain(root: Path, queued_starts: bool) -> int:
     import contextlib  # noqa: PLC0415
     import io  # noqa: PLC0415
@@ -5497,6 +5651,9 @@ def _drain(root: Path, queued_starts: bool) -> int:
             if e["issue"] in pending_issues:
                 # Only a chain drain can settle the conflict before launching the legacy entry.
                 continue
+            if e.get("resume") and (why := _answer_launch_problem(root, e)):
+                _drop_answer_resume(root, entries, e, why)
+                continue
             if e.get("lens") and e.get("branch") and lens_changed(root, e["branch"], e["lens"]):
                 # the plan moved since the first lens passed: this lens would read another plan —
                 # replaced, in this same save, by a plain plan review of the new text
@@ -5516,15 +5673,24 @@ def _drain(root: Path, queued_starts: bool) -> int:
                                cls=e.get("cls"), track=e.get("track"), over_wip=e.get("over_wip"),
                                warm=bool(e.get("warm")), fix=bool(e.get("fix")),
                                brief=e.get("brief"), refs=e.get("refs") or (), net=net,
-                               lens=e.get("lens"))
+                               lens=e.get("lens"), **({"_resume": e["resume"]} if "resume" in e else {}))
+            except _AnswerResumeChanged as exc:
+                _drop_answer_resume(root, entries, e, str(exc))
+                sys.stderr.write(said.getvalue())
+                continue
             except SystemExit as exc:
                 print(f"dispatch: queued #{e['issue']} {e['phase']} could not start: {exc}", file=said)
                 rc = 1
-            sys.stderr.write(said.getvalue())
             if rc != 0:
                 reason = _refusal_of(said.getvalue()) or "refused (no reason printed)"
-                print(f"dispatch: queued #{e['issue']} {e['phase']} waits — {reason}", file=sys.stderr)
-            if rc == 0:
+                if not e.get("resume") or e.get("resume_wait") != reason:
+                    if e.get("resume"):
+                        e["resume_wait"] = reason
+                        _queue_save(root, entries)
+                    sys.stderr.write(said.getvalue())
+                    print(f"dispatch: queued #{e['issue']} {e['phase']} waits — {reason}", file=sys.stderr)
+            else:
+                sys.stderr.write(said.getvalue())
                 entries.remove(e)
                 started += 1
                 _queue_save(root, entries)
@@ -6253,17 +6419,27 @@ def has_review_block(root: Path, branch: str, issue: int, *, tip: str | None = N
     verdict in `.process-work/journal/` at `tip` (normalized canonically so `42` and `#42`
     merge, ranked across aliases via `_verdict_rank` so a newer pass clears an older alias
     block). Never leaks an epic's ID from a package branch name or base epic plan."""
-    import check_review as _review  # noqa: PLC0415
     at = tip if tip is not None else reviewed_tip(root, branch, remote=remote, fetch=fetch)
-    if not at:
-        return False
+    return bool(standing_review_block(root, branch, issue, tip=at))
+
+
+def standing_review_block(root: Path, branch: str, issue: int, *, tip: str | None) -> dict | None:
+    """Read the standing block's original fields from the pinned branch tip."""
+    return _standing_review(root, branch, issue, tip=tip)[0]
+
+
+def _standing_review(root: Path, branch: str, issue: int, *, tip: str | None
+                     ) -> tuple[dict | None, bool]:
+    """The routing verdict and whether equally ranked blocks disagree on the report binding."""
+    if not tip:
+        return None, False
     own_ids: set[str] = {str(issue)}
-    branch_plans = set(own_plans_at(root, at, branch, include_base=False))
-    all_plans = own_plans_at(root, at, branch, include_base=True)
+    branch_plans = set(own_plans_at(root, tip, branch, include_base=False))
+    all_plans = own_plans_at(root, tip, branch, include_base=True)
     for rel in all_plans:
         is_branch_own = rel in branch_plans
         norm_rel = rel[: -len("tasks.md")] + "plan.md" if rel.endswith("/tasks.md") else rel
-        text = _out(root, "show", f"{at}:{norm_rel}")
+        text = _out(root, "show", f"{tip}:{norm_rel}")
         if not text:
             continue
         ids = _review._plan_work_ids(_review.plan_stem(norm_rel), _review.readable(text), include_dedated=True)
@@ -6271,24 +6447,25 @@ def has_review_block(root: Path, branch: str, issue: int, *, tip: str | None = N
         if is_branch_own or str(issue) in ids:
             own_ids.update(ids)
     own_keys = {_review._verdict_key(w) for w in own_ids if w and not str(w).endswith("-plan")}
-    if not own_keys:
-        return False
-    names = [n for n in _out(root, "ls-tree", "-r", "--name-only", at, "--", _review.JOURNAL_DIR).splitlines()
+    names = [n for n in _out(root, "ls-tree", "-r", "--name-only", tip, "--", _review.JOURNAL_DIR).splitlines()
              if n.endswith(".md")]
     all_fields: list[dict] = []
     for n in names:
-        text = _out(root, "show", f"{at}:{n}")
+        text = _out(root, "show", f"{tip}:{n}")
         if not text:
             continue
         recs, _errs = _review.parse_review_lines(text)
         all_fields.extend(fields for _ln, fields in recs)
-    if not all_fields:
-        return False
     standing = _review.latest_verdicts(all_fields, canonical=True)
     matched = [standing[k] for k in own_keys if k in standing]
-    if not matched:
-        return False
-    return max(matched, key=_review._verdict_rank).get("verdict") == "block"
+    winner = max(matched, key=_review._verdict_rank, default=None)
+    if winner is None or winner["verdict"] != "block":
+        return None, False
+    rank = _review._verdict_rank(winner)
+    bindings = {(_review._blocking_work(f["work"]), f.get("base"), f.get("head"), f.get("patch"))
+                for f in all_fields
+                if _review._verdict_rank(f) == rank and _review._verdict_key(f["work"]) in own_keys}
+    return winner, len(bindings) != 1
 
 
 def _has_surrogate(text: str) -> bool:
@@ -6434,7 +6611,7 @@ def _emit_once_blocked(root: Path, rec: dict, note: str) -> None:
     os.environ["PROCESS_PHASE"] = "review"
     try:
         _report.write_report(root, "blocked", issue=rec.get("issue"), note=note,
-                             worker=rec["branch"], model=rec.get("model"))
+                             worker=rec["branch"], model=rec.get("model"), blocked_class="infra")
     except (OSError, SystemExit):
         pass
     finally:
@@ -6632,6 +6809,9 @@ CHAIN_ROWS = (
     Row("owner-proceed.blocked", "local", None, ("blocked",), False, None, (),
         "convert, stop, queue the same phase", "controller", "judge_owner_proceed",
         when="reversible_owner_questions_only", reason="owner-proceed"),
+    Row("owner-answer.blocked", "local", None, ("blocked",), False, None, (),
+        "queue the same phase", "controller", "judge_owner_answer",
+        when="owner_answered_question", reason="owner-answer"),
     Row("no-report", "local", None, ("no-report",), None, None, (), "hold", "worker", "judge_hold"),
     Row("no-issue", "local", None, None, None, None, (), "hold", "steward", "judge_no_issue"),
     Row("plan.planned", "local", "plan", ("planned",), None, None, (),
@@ -6743,6 +6923,7 @@ class ChainContext(NamedTuple):
     service_tick: bool = False
     row: Row | None = None
     why: str = ""  # an unknown fact's diagnostic (Q's `when` rows)
+    answer: object = None
 
 
 class GateResult(NamedTuple):
@@ -6772,10 +6953,18 @@ def _chain_context(root: Path, rec: dict, reports: list[dict], dry: bool, *,
     if rep is not None:
         issue = _chain_issue(rec)
     why = ""
+    answer = None
 
     def when(row: Row) -> bool | str:
-        nonlocal why
-        verdict = globals()[row.when](root, rec, rep)
+        nonlocal why, answer
+        if row.when == "owner_answered_question":
+            oq = _owner_questions()
+            answer = oq.answer_state(root, rec, rep, _this())
+            verdict = True if isinstance(answer, oq.AnswerState) else answer
+            if isinstance(verdict, str):
+                verdict = f"owner answer — {verdict}"
+        else:
+            verdict = globals()[row.when](root, rec, rep)
         if isinstance(verdict, str):
             why = verdict
         return verdict
@@ -6787,7 +6976,8 @@ def _chain_context(root: Path, rec: dict, reports: list[dict], dry: bool, *,
         wt = Path(rec["worktree"]) if rec.get("worktree") else None
     else:
         wt = Path(rec["worktree"]) if kind == "local" and rep is not None and issue is not None and rec.get("worktree") else None
-    return row, ChainContext(root, rec, rep, issue, wt, dry, service_tick=service_tick, row=row, why=why)
+    return row, ChainContext(root, rec, rep, issue, wt, dry, service_tick=service_tick, row=row, why=why,
+                             answer=answer)
 
 
 def judge_hold(ctx: ChainContext) -> Hold:
@@ -6852,6 +7042,29 @@ def judge_owner_proceed(ctx: ChainContext) -> Hold | Advance:
 
 def owner_proceed_resume(ctx: ChainContext) -> None:
     _owner_questions().proceed_resume(ctx, _this())
+
+
+def owner_answered_question(root: Path, rec: dict, rep: dict | None):
+    return _owner_questions().answer_state(root, rec, rep, _this())
+
+
+def judge_owner_answer(ctx: ChainContext) -> Hold | Advance:
+    branch, rec = ctx.record["branch"], ctx.record
+    oq = _owner_questions()
+    state = owner_answered_question(ctx.root, rec, ctx.report)
+    if not isinstance(state, oq.AnswerState) or state != ctx.answer:
+        message = "owner answer changed under the tick — retried next tick"
+    elif rec.get("state") == "live":
+        message = f"answered q={state.id}; the session still runs — it resumes once the session ended"
+    elif rec.get("state") not in ("gone", "dead"):
+        message = f"answered q={state.id}; session liveness unknown — the steward decides"
+    else:
+        return Advance(rec["phase"], effect="owner_answer_resume")
+    return Hold(f"dispatch: {branch} — {message}", "stderr", "owner-answer", "steward")
+
+
+def owner_answer_resume(ctx: ChainContext) -> None:
+    _owner_questions().answer_resume(ctx, _this())
 
 
 class RemoteReviewOutcome(NamedTuple):
@@ -7128,6 +7341,9 @@ def _chain_worktree_clean(state: ChainProgress) -> ChainProgress | None:
 def _chain_dry_run(state: ChainProgress) -> ChainProgress | None:
     ctx, nxt = state.ctx, state.advance.phase
     if dry_run(ctx):
+        if state.advance.effect == "owner_answer_resume":
+            print(f"dispatch: would queue {ctx.record['branch']} ({nxt}) after the owner answer")
+            return None
         if ctx.service_tick and nxt == "execute":
             saved = _saved_plan_gate_view(ctx.root, ctx.record)
             print(f"dispatch: {ctx.record['branch']} — saved plan-gate evidence "
@@ -7216,6 +7432,8 @@ def _chain_plan_gates(state: ChainProgress) -> ChainProgress | None:
 
 def _chain_same_session(state: ChainProgress) -> ChainProgress | None:
     ctx, advance = state.ctx, state.advance
+    if advance.effect == "owner_answer_resume":
+        return state  # rechecked with strict reads under the queue lock
     if advance.phase:
         try:
             queue_load(ctx.root)
@@ -7358,6 +7576,10 @@ def _veto_needs_liveness(root: Path, rec: dict, reports: list[dict]) -> bool:
     return isinstance(oq.veto_state(root, rec, session_report(rec, reports), _this()), oq.VetoState)
 
 
+def _answer_needs_liveness(row: Row) -> bool:
+    return row.name == "owner-answer.blocked"
+
+
 def controller_view(root: Path) -> dict:
     """Project the declared rows and their pending checks from local snapshots."""
     now = time.time()
@@ -7378,11 +7600,18 @@ def controller_view(root: Path) -> dict:
     for rec in snapshot:
         row, ctx = _chain_context(root, rec, reports, True, actor=False)
         held = None
-        if not report_error and _veto_needs_liveness(root, rec, reports):
+        if not report_error and _answer_needs_liveness(row):
+            probed = _probe_liveness(dict(rec))
+            if probed.get("state") == "unknown":
+                row, ctx = _chain_context(root, probed, reports, True, actor=False)
+            else:
+                ctx = ctx._replace(record=probed)
+        elif not report_error and _veto_needs_liveness(root, rec, reports):
             # audit problem 2: an open veto's row and hold turn on whether the session ended —
             # read it as the chain does, and say the chain's own hold (actor, reason, sentence)
             row, ctx = _chain_context(root, _probe_liveness(dict(rec)), reports, True, actor=False)
-        if not report_error and row.when is not None:
+        unknown_answer = row.name == "unknown" and ctx.why.startswith("owner answer —")
+        if not report_error and (row.when is not None or unknown_answer):
             verdict = globals()[row.judge](ctx)  # Q's judges only read git
             held = verdict if isinstance(verdict, Hold) else None
         guard = next((name for name in row.facts if name != "dry_run"), None)
@@ -7398,10 +7627,16 @@ def controller_view(root: Path) -> dict:
         if held is not None:
             guard, actor, reason = None, held.actor, held.reason
             why = held.msg.removeprefix(f"dispatch: {rec['branch']} — ") or reason
+        elif _answer_needs_liveness(row):
+            why = f"answered q={ctx.answer.id}; awaiting the queue re-check"
         items.append({"subject": rec["branch"], "branch": rec["branch"], "issue": ctx.issue if ctx.issue is not None else rec.get("issue"),
                       "phase": rec.get("phase"), "report": ctx.report, "row": row.name,
                       "actor": actor, "reason": reason, "status": "unknown" if reason == "unknown" else "hold",
                       "why": why, "row_action": row.action, "next_guard": guard})
+        if (ctx.report or {}).get("state") == "blocked":
+            import tower
+            views = tower.blocked_views(root, [ctx.report], now=now)
+            items[-1]["blocked"] = views[tower.report_identity(ctx.report)]
         if row.name in ("plan.planned", "review.plan.review-pass"):
             saved = _saved_plan_gate_view(root, rec)
             if saved is not None:

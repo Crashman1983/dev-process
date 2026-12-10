@@ -119,7 +119,7 @@ def test_reports_feed_the_tower_and_stale_workers_are_found(render, tmp_path):
     t2b = json.loads(_tower(out, "--json", "--stale-minutes", "0").stdout)
     assert not any(f["kind"] == "stale-worker" for f in t2b["findings"])
     # a blocked report older than the budget is a high finding
-    _report(wt, "blocked", "--issue", "7", "--note", "lane held")
+    _report(wt, "blocked", "--class", "wait", "--issue", "7", "--note", "lane held")
     t3 = json.loads(_tower(out, "--json", "--stale-minutes", "0").stdout)
     blocked = [f for f in t3["findings"] if f["kind"] == "blocked"]
     assert blocked and "lane held" in blocked[0]["what"]
@@ -352,8 +352,8 @@ def test_a_report_records_who_wrote_it_only_when_told(render, tmp_path):
     run = lambda *a: subprocess.run(  # noqa: E731
         [sys.executable, str(out / "scripts/process/report.py"), *a, "--model", "m"],
         cwd=out, capture_output=True, text=True, env=env)
-    assert run("blocked", "--note", "worker").returncode == 0
-    assert run("blocked", "--note", "hold", "--by", "steward").returncode == 0
+    assert run("blocked", "--class", "wait", "--note", "worker").returncode == 0
+    assert run("blocked", "--class", "wait", "--note", "hold", "--by", "steward").returncode == 0
     assert run("blocked", "--by", "someone").returncode == 2
     common = _git(out, "rev-parse", "--git-common-dir").stdout.strip()
     ledger = Path(common if Path(common).is_absolute() else out / common) / "process-tower/reports.jsonl"
@@ -1187,7 +1187,7 @@ def test_a_hold_behind_a_later_idle_is_a_train_hold_in_tower_and_train(render, t
     _repo(out)
     _worktree(out, "alpha", {"src/a.py": "a\n"})
     _git(out, "branch", "gamma", "alpha")
-    _report(out, "blocked", "--worker", "alpha", "--note", "wait for #12")
+    _report(out, "blocked", "--class", "wait", "--worker", "alpha", "--note", "wait for #12")
     _report(out, "idle", "--worker", "alpha")
     _published(out, "otherhost", {"worker": "gamma", "epoch": int(time.time()), "state": "blocked",
                                   "note": "steward: hold", "host": "otherhost"})
@@ -1217,7 +1217,7 @@ def test_a_blocked_latest_report_is_the_blocked_finding_only(render, tmp_path):
     _repo(out)
     _worktree(out, "alpha", {"src/a.py": "a\n"})
     _report(out, "idle", "--worker", "alpha")
-    _report(out, "blocked", "--worker", "alpha", "--note", "wait for #12")
+    _report(out, "blocked", "--class", "wait", "--worker", "alpha", "--note", "wait for #12")
     t = json.loads(_tower(out, "--json", "--stale-minutes", "0").stdout)
     assert [h["worker"] for h in t["holds"]] == ["alpha"]
     assert _hold_kinds(t) == [("blocked", "alpha blocked for 0 min")], t["findings"]
@@ -1234,7 +1234,7 @@ def test_a_merged_or_deleted_branch_shows_no_train_hold(render, tmp_path):
     _git(out, "merge", "-q", "--ff-only", "merged")
     _git(out, "branch", "gone")  # a worker is a branch when it reports (v2.97 B8)
     for worker in ("merged", "gone"):  # merged: not ahead; gone: no branch at all
-        _report(out, "blocked", "--worker", worker, "--note", "old")
+        _report(out, "blocked", "--class", "wait", "--worker", worker, "--note", "old")
         _report(out, "idle", "--worker", worker)
     _git(out, "branch", "-D", "gone")
     t = json.loads(_tower(out, "--json").stdout)
@@ -1518,7 +1518,7 @@ def test_in_progress_is_the_last_report_per_worker_or_a_record_without_one(rende
     assert got[7]["state"] == "review-pass" and got[7]["worker"] == "w2"
     assert got[12]["track"] == "process" and got[12]["source"] == "record"
     assert got[13]["track"] is None and got[13]["remote"] is True and got[13]["state"] == "remote"
-    assert t["fetched"] is None and t["notes"] == []
+    assert t["fetched"] is None and t["notes"] == ["landing not checked (no fresh fetch)"]
     # with the fetch and no origin: the other hosts are not read, and it says so
     t = tower.in_progress(out, now=NOW)
     assert t["fetched"] is False and "other hosts not read — may undercount" in t["notes"]
@@ -1633,7 +1633,7 @@ def test_p23_done_report_filter_and_all_reports_flag(render, tmp_path, monkeypat
         {"worker": "old-blocked", "branch": "old-blocked", "state": "blocked", "epoch": old},
         {"worker": "main", "branch": "main", "state": "done", "epoch": old},  # active worktree
     ]
-    monkeypatch.setattr(tower._report, "read_reports", lambda _root, remote=False: sample)
+    monkeypatch.setattr(tower._report, "read_reports", lambda _root, remote=False, strict=False: sample)
     assert len(tower.latest_reports(out)) == 4  # layer untouched
 
     t = tower.build(out)
@@ -2171,3 +2171,248 @@ def test_vetoable_follow_up_veto_reads_as_vetoed(render, tmp_path):
     assert oq.veto(out, qid, b"no", now=now) == 0
     rows = [r for r in tower.vetoable(out, now) if r["id"] == qid and r["merged"]]
     assert [r["state"] for r in rows] == ["vetoed"]
+
+
+@pytest.mark.parametrize("moved,sibling", [(False, False), (True, False), (False, True)])
+def test_in_progress_drops_words_whose_tips_landed_from_real_writer(
+        render, tmp_path, monkeypatch, moved, sibling):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    worker = _worktree(out, "7-work", {"work": "first"})
+    monkeypatch.setenv("PROCESS_HOST", "worker-host")
+    result = _report(worker, "pushed", "--force", "--issue", "7")
+    assert result.returncode == 0, result.stderr
+    [rec] = map(json.loads, _ledger(out).read_text().splitlines())
+    assert rec["head"] == _git(worker, "rev-parse", "HEAD").stdout.strip()
+    assert rec["own"] is True
+    _published(out, "worker-host", rec)
+    _ledger(out).unlink()
+    monkeypatch.setenv("PROCESS_HOST", "steward-host")
+    _git(out, "merge", "--no-ff", "7-work")
+    if moved:
+        _git(worker, "commit", "--allow-empty", "-m", "New work after boarding")
+    if sibling:
+        _published(out, "sibling-host", {**rec, "worker": "7-other", "host": "sibling-host", "own": False})
+    tower = _load_tower(out)
+    snapshot = tower.merge_snapshot(out, refreshed=False)
+    seen = tower.in_progress(out, fetch=False, snapshot=snapshot, now=time.time())
+    assert [entry["issue"] for entry in seen["in_progress"]] == ([7] if moved or sibling else [])
+    assert [entry["worker"] for entry in seen["landed"]] == ([] if moved else ["7-work"])
+
+
+@pytest.mark.parametrize("kind", ["active", "refs", "clear"])
+def test_landed_keeps_open_even_with_closing_message(render, tmp_path, kind):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    worker = _worktree(out, "7-work", {"work": "change"},
+                       "# Plan\n\nissue: #7\n" if kind == "active" else None)
+    head = _git(worker, "rev-parse", "HEAD").stdout.strip()
+    note = "Closes #7\n\nRefs #7" if kind == "refs" else "Closes #7"
+    _git(out, "merge", "--no-ff", "-m", note, "7-work")
+    tower = _load_tower(out)
+    snapshot = tower.merge_snapshot(out, refreshed=False)
+    assert isinstance(snapshot, tuple)
+    _git(out, "commit", "--allow-empty", "-m", "Refs #7")
+    landed = tower.landed(out, {"worker": "7-work", "issue": 7, "head": head, "own": True}, snapshot)
+    if kind == "clear":
+        assert landed.fact.endswith(snapshot[1][:10])
+    else:
+        assert landed is None
+
+
+def test_merge_snapshot_requires_refresh_and_ignores_local_origin_main(render, tmp_path):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    _git(out, "remote", "add", "origin", str(tmp_path / "absent"))
+    _git(out, "branch", "origin/main")
+    tower = _load_tower(out)
+    assert "refresh failed" in tower.merge_snapshot(out, refreshed=False)
+    assert "no integration ref" in tower.merge_snapshot(out, refreshed=True)
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _git(out, "update-ref", "refs/remotes/origin/main", head)
+    assert "origin advertisement unreadable" in tower.merge_snapshot(out, refreshed=True)
+
+
+@pytest.mark.parametrize("event", ["label-moved", "origin-absent", "origin-absent-local-moved",
+                                   "origin-unreadable"])
+def test_merge_snapshot_uses_pinned_facts_and_names_unreadable_words(render, tmp_path, event):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    base = _git(out, "rev-parse", "main").stdout.strip()
+    worker = _worktree(out, "7-work", {"work": "change"})
+    assert _report(worker, "pushed", "--force", "--issue", "7").returncode == 0
+    _git(out, "merge", "--no-ff", "7-work")
+    bare = tmp_path / "bare"
+    _git(out, "init", "--bare", str(bare))
+    _git(out, "remote", "add", "origin", str(bare))
+    _git(out, "push", "origin", "main")
+    _git(out, "push", "origin", "7-work")
+    if event != "label-moved":
+        _git(out, "push", "origin", "--delete", "7-work")
+        if event == "origin-absent-local-moved":
+            _git(worker, "commit", "--allow-empty", "-m", "Unmerged work after origin deletion")
+        if event == "origin-unreadable":
+            _git(out, "remote", "set-url", "origin", str(tmp_path / "offline.git"))
+        _mandate(out, {"wip_per_track": 1})
+        result = _tower(out, "--remote", "--json")
+        assert result.returncode == 0, result.stderr
+        table = json.loads(result.stdout)
+        counted = [issue for row in table["wip"] for issue in row["in_progress"]]
+        landed = [word["worker"] for row in table["wip"] for word in row.get("landed", [])]
+        assert counted == ([] if event == "origin-absent" else [7])
+        assert landed == (["7-work"] if event == "origin-absent" else [])
+        if event == "origin-unreadable":
+            assert any("git ls-remote" in note for note in table["wip_notes"])
+        return
+    tower = _load_tower(out)
+    snapshot = tower.refresh_merge_snapshot(out)
+    _git(out, "update-ref", "refs/remotes/origin/main", base)
+
+    seen = tower.in_progress(out, fetch=False, snapshot=snapshot, now=time.time())
+    assert seen["in_progress"] == []
+    [landed] = seen["landed"]
+    integrated = _git(out, "rev-parse", "main").stdout.strip()
+    assert landed["fact"].endswith(integrated[:10])
+
+
+def test_plain_tower_wip_has_no_merge_notes_without_a_snapshot(render, tmp_path):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    _mandate(out, {"wip_per_track": 1})
+    _published(out, "other-host", {"worker": "7-work", "state": "pushed",
+                                  "epoch": int(time.time()), "issue": 7, "track": "product"})
+
+    result = _tower(out)
+    assert result.returncode == 0, result.stderr
+    assert "product 1/1 (#7)" in result.stdout
+    assert "landing not checked" not in result.stdout
+    assert "host other-host as of" not in result.stdout
+
+
+def test_report_head_capture_without_baseline_or_across_checkout_move(render, tmp_path, monkeypatch):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    _git(out, "branch", "-m", "custom")
+    tower = _load_tower(out)
+    report = tower._report
+    rec = report.write_report(out, "planned", issue=7, note="", worker="custom")
+    assert rec["head"] == _git(out, "rev-parse", "HEAD").stdout.strip()
+    assert "own" not in rec
+    _git(out, "branch", "main")
+    identity = report._checkout_identity
+
+    def move_after_capture(root):
+        captured = identity(root)
+        if captured[1] == rec["head"]:
+            _git(root, "commit", "--allow-empty", "-m", "Move HEAD")
+        return captured
+
+    monkeypatch.setattr(report, "_checkout_identity", move_after_capture)
+    moved = report.write_report(out, "blocked", issue=7, note="Wait", worker="custom",
+                                blocked_class="decision", question="0123456789")
+    assert not {"head", "own", "question"} & moved.keys()
+
+
+@pytest.mark.parametrize("args", [
+    ("blocked", "--note", "Hold"),
+    ("blocked", "--class", "wait", "--note", "\u2003"),
+    ("planned", "--class", "wait"),
+])
+def test_report_blocked_class_refuses_incomplete_or_wrong_state(render, tmp_path, args):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    result = _report(out, *args, "--issue", "7")
+    assert result.returncode == 2
+    assert "report.py blocked --class" in result.stderr and "--issue 7" in result.stderr
+    assert not _ledger(out).exists()
+
+
+def test_report_blocked_class_pins_committed_owner_question(render, tmp_path):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    worker = _worktree(out, "7-work", {"work": "change"},
+                       "# Plan\n\nissue: #7\n\n"
+                       "- DECISION NEEDED 2026-12-10 owner: Which option? — q=0123456789\n")
+    result = _report(worker, "blocked", "--class", "wait", "--note", "Which option?")
+    assert result.returncode == 0, result.stderr
+    [rec] = map(json.loads, _ledger(out).read_text().splitlines())
+    assert (rec["blocked_class"], rec["class_given"], rec["question"]) == (
+        "decision", "wait", "0123456789")
+    report = _load_tower(out)._report
+    [legacy] = report._parse('{"state":"blocked","worker":"7-work"}', "other", strict=True)
+    assert report.blocked_class(legacy) == "unclassified"
+
+
+@pytest.mark.parametrize("event", ["idle", "duplicate", "unread", "steward"])
+def test_blocked_view_in_build_keeps_the_hold(render, tmp_path, monkeypatch, event):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    _worktree(out, "7-work", {"work": "change"})
+    now = int(time.time())
+    rec = {"worker": "7-work", "host": "worker", "state": "blocked", "epoch": now - 60,
+           "ts": "the blocked line timestamp", "note": "Wait", "blocked_class": "wait"}
+    if event == "steward":
+        rec.update(by="steward", epoch=now - 48 * 3600)
+    if event == "duplicate":
+        rec["epoch"] = now - 48 * 3600
+    if event == "unread":
+        rec.update(head="a" * 40, own=True)
+    _put_reports(out, rec)
+    if event in ("idle", "steward"):
+        _published(out, "other", {**rec, "host": "other", "state": "idle", "epoch": now})
+    tower = _load_tower(out)
+    view = tower.build(out, sections=["findings", "holds"], slow=False)
+    [hold] = view["holds"]
+    assert hold["state"] == "blocked"
+    stale = [f for f in view["findings"] if f["kind"] == "stale-blocked"]
+    assert len(stale) == int(event in ("idle", "duplicate"))
+    if stale:
+        assert "the blocked line timestamp" in stale[0]["because"]
+        assert "the steward decides" in stale[0]["because"]
+        assert "report.py pushed" not in stale[0]["because"]
+    if event == "idle":
+        assert "idle" in stale[0]["because"]
+    if event == "unread":
+        assert hold["stale"]["unread"] and not hold["stale"]["superseded"]
+    if event == "steward":
+        assert hold["stale"]["firm"]
+
+
+@pytest.mark.parametrize("event", ["shallow", "cap", "dangling"])
+def test_merge_snapshot_or_landed_counts_unreadable_history(render, tmp_path, monkeypatch, event):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    worker = _worktree(out, "7-work", {"work": "change"})
+    head = _git(worker, "rev-parse", "HEAD").stdout.strip()
+    _git(out, "merge", "--no-ff", "7-work")
+    tower = _load_tower(out)
+    if event == "shallow":
+        clone = tmp_path / "shallow"
+        _git(out, "clone", "--depth=1", out.as_uri(), str(clone))
+        assert "shallow or grafted" in tower.merge_snapshot(clone, refreshed=True)
+        return
+    if event == "cap":
+        monkeypatch.setattr(tower, "MERGE_WALK_CAP", 1)
+        _git(out, "commit", "--allow-empty", "-m", "Follow-up")
+    else:
+        _git(out, "symbolic-ref", "refs/remotes/origin/7-work", "refs/heads/missing")
+    fact = tower.landed(out, {"worker": "7-work", "issue": 7, "head": head, "own": True},
+                        tower.merge_snapshot(out, refreshed=False))
+    assert isinstance(fact, str)
+    assert ("walk over" if event == "cap" else "current tip") in fact
+
+
+def test_in_progress_keeps_zero_commit_and_legacy_words(render, tmp_path):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    _git(out, "checkout", "-qb", "7-empty")
+    result = _report(out, "planned", "--issue", "7", "--note", "Placed")
+    assert result.returncode == 0, result.stderr
+    [line] = map(json.loads, _ledger(out).read_text().splitlines())
+    assert line["own"] is False
+    now = time.time()
+    _published(out, "legacy", {"worker": "8-old", "issue": 8, "epoch": int(now), "state": "pushed"})
+    tower = _load_tower(out)
+    got = tower.in_progress(out, fetch=False, now=now, snapshot=tower.merge_snapshot(out, refreshed=False))
+    assert {row["issue"] for row in got["in_progress"]} == {7, 8}
+    assert got["landed"] == []

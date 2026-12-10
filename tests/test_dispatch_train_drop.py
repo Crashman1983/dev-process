@@ -41,7 +41,7 @@ def test_emit_once_blocked_writes_under_a_train_drop(review_session):
     dispatch._emit_once_blocked(out, rec, "review failed")
 
     hold = tower.train_holds(out).get(rec["branch"])
-    assert hold and hold["note"] == "review failed"
+    assert hold and hold["note"] == "review failed" and hold["blocked_class"] == "infra"
 
 
 @pytest.mark.parametrize(("failure", "note_prefix"), [
@@ -73,7 +73,7 @@ def test_autopilot_failure_paths_report_blocked_under_a_train_drop(
     dispatch._autopilot_review_handoffs(out)
 
     hold = tower.train_holds(out).get(rec["branch"])
-    assert hold and hold["note"].startswith(note_prefix)
+    assert hold and hold["note"].startswith(note_prefix) and hold["blocked_class"] == "infra"
 
 
 def test_handoff_dedupe_ignores_a_train_drop(review_session, monkeypatch):
@@ -88,7 +88,7 @@ def test_handoff_dedupe_ignores_a_train_drop(review_session, monkeypatch):
     assert dispatch.handoff(out, rec["branch"], suppress_duplicate_block=True) == 0
 
     hold = tower.train_holds(out).get(rec["branch"])
-    assert hold and hold["note"] == "Codex block attested (review.md)"
+    assert hold and hold["note"] == "Codex block attested (review.md)" and hold["blocked_class"] == "red"
 
 
 def test_handoff_dedupes_a_session_blocked_followed_by_a_train_drop(review_session, monkeypatch):
@@ -118,3 +118,14 @@ def test_a_genuine_session_blocked_still_suppresses_a_duplicate(review_session, 
 
     assert dispatch._report.read_reports(out) == before
     assert tower.train_holds(out)[rec["branch"]]["note"] == "review already failed"
+
+
+def test_unpushed_pass_is_an_infra_block(review_session, monkeypatch):
+    out, dispatch, tower, rec = review_session
+    import _dispatch_codex as codex
+
+    monkeypatch.setattr(codex, "handoff", lambda *args, **kwargs: {
+        "state": "attested", "verdict": "pass", "report": "review.md", "pushed": False,
+    })
+    assert dispatch.handoff(out, rec["branch"]) == 1
+    assert tower.train_holds(out)[rec["branch"]]["blocked_class"] == "infra"

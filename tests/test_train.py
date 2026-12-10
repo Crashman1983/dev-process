@@ -1562,6 +1562,8 @@ def _package_branch(out, name, work):
 
 def _report(out, worker, issue=None, state="review-pass", *flags, note=""):
     extra = ["--issue", str(issue)] if issue is not None else []
+    if state == "blocked":
+        extra += ["--class", "wait"]
     extra += ["--note", note] if note else []
     subprocess.run([sys.executable, str(out / "scripts/process/report.py"), state, "--worker", worker,
                     *extra, *flags], cwd=out, check=True, capture_output=True)
@@ -4226,7 +4228,7 @@ def test_a_blocked_report_written_during_the_run_drops_the_passenger(render, tmp
     _repo(out)
     _branch(out, "alpha", {"src/a.py": "a\n"})
     _branch(out, "beta", {"src/b.py": "b\n"})
-    r, row, log = _held_run(out, _suite_reporting(out, tmp_path, "blocked --worker beta --note 'wait for #12'"))
+    r, row, log = _held_run(out, _suite_reporting(out, tmp_path, "blocked --class wait --worker beta --note 'wait for #12'"))
     assert r.returncode == 0, r.stdout + r.stderr
     assert row["held"] == ["beta"] and row["branches"] == ["alpha"], row
     assert [x["red_path"] for x in row["rounds"]] == ["green", "green"], row["rounds"]
@@ -4245,7 +4247,7 @@ def test_a_blocked_released_again_during_the_run_still_drops(render, tmp_path):
     _repo(out)
     _branch(out, "alpha", {"src/a.py": "a\n"})
     _branch(out, "beta", {"src/b.py": "b\n"})
-    r, row, _log = _held_run(out, _suite_reporting(out, tmp_path, "blocked --worker beta --note fix",
+    r, row, _log = _held_run(out, _suite_reporting(out, tmp_path, "blocked --class wait --worker beta --note fix",
                                                    "review-pass --worker beta"))
     assert r.returncode == 0, r.stdout + r.stderr
     assert row["held"] == ["beta"] and row["branches"] == ["alpha"], row
@@ -4279,7 +4281,7 @@ def test_a_train_written_blocked_during_the_run_holds_nothing(render, tmp_path):
     _branch(out, "alpha", {"src/a.py": "a\n"})
     _branch(out, "beta", {"src/b.py": "b\n"})
     r, row, _log = _held_run(out, _suite_reporting(
-        out, tmp_path, "blocked --worker beta --note 'dropped from train 20261104-0000: red with it aboard'"))
+        out, tmp_path, "blocked --class wait --worker beta --note 'dropped from train 20261104-0000: red with it aboard'"))
     assert r.returncode == 0, r.stdout + r.stderr
     assert row["held"] == [] and sorted(row["branches"]) == ["alpha", "beta"], row
 
@@ -4294,7 +4296,7 @@ def test_a_stacked_passenger_that_contains_a_held_one_is_held_too(render, tmp_pa
     _branch(out, "beta-more", {"src/c.py": "c\n"}, tier=1, reviewed=False, start="beta")
     by = {c["branch"]: c for c in json.loads(_train(out, "plan", "--json").stdout)["candidates"]}
     assert all(by[b]["eligible"] for b in ("alpha", "beta", "beta-more")), {b: c["reasons"] for b, c in by.items()}
-    r, row, log = _held_run(out, _suite_reporting(out, tmp_path, "blocked --worker beta --note hold"))
+    r, row, log = _held_run(out, _suite_reporting(out, tmp_path, "blocked --class wait --worker beta --note hold"))
     assert r.returncode == 0, r.stdout + r.stderr
     assert sorted(row["held"]) == ["beta", "beta-more"] and row["branches"] == ["alpha"], row
     assert "beta-more held during the run — it contains beta" in log
@@ -4305,7 +4307,7 @@ def test_the_round_before_the_hold_keeps_its_flaky(render, tmp_path):
     _repo(out)
     _branch(out, "alpha", {"src/a.py": "a\n"})
     _branch(out, "beta", {"src/b.py": "b\n"})
-    r, row, _log = _held_run(out, _suite_reporting(out, tmp_path, "blocked --worker beta --note hold", first_rc=1))
+    r, row, _log = _held_run(out, _suite_reporting(out, tmp_path, "blocked --class wait --worker beta --note hold", first_rc=1))
     assert r.returncode == 0, r.stdout + r.stderr
     assert [x["red_path"] for x in row["rounds"]] == ["flaky", "green"], row["rounds"]
     assert row["held"] == ["beta"] and row["branches"] == ["alpha"]
@@ -4316,7 +4318,7 @@ def test_every_passenger_held_during_the_run_merges_nothing(render, tmp_path):
     _repo(out)
     _branch(out, "alpha", {"src/a.py": "a\n"})
     head = _git(out, "rev-parse", "main").stdout
-    r, row, _log = _held_run(out, _suite_reporting(out, tmp_path, "blocked --worker alpha --note hold"))
+    r, row, _log = _held_run(out, _suite_reporting(out, tmp_path, "blocked --class wait --worker alpha --note hold"))
     assert r.returncode == 1, r.stdout + r.stderr
     assert row["held"] == ["alpha"] and row["branches"] == [] and row["result"] == "red", row
     assert _git(out, "rev-parse", "main").stdout == head
@@ -7046,3 +7048,23 @@ def test_published_origin_keeps_the_cheap_skip_and_existing_boarding_routes(rend
                                  origin_reports=plan["origin_reports_seen"])
     assert _decisions(refreshed) == _decisions(legacy)
     assert all(not c["eligible"] for c in refreshed)  # these branches have no frontend lane evidence
+
+
+@pytest.mark.parametrize("old", [False, True])
+def test_stale_hold_is_shown_and_still_holds(render, tmp_path, old):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    _branch(out, "alpha", {"work": "change"})
+    _report(out, "alpha", None, "blocked", note="Waiting for the API")
+    ledger = out / ".git/process-tower/reports.jsonl"
+    row = json.loads(ledger.read_text())
+    row["epoch"] = int(time.time()) - (48 * 3600 if old else 0)
+    ledger.write_text(json.dumps(row) + "\n")
+    result = _candidate(out, "alpha")
+    assert not result["eligible"]
+    reason = next(reason for reason in result["reasons"] if "latest report `blocked`" in reason)
+    if old:
+        assert "stale" in reason and "the steward decides" in reason and "report.py pushed" not in reason
+    else:
+        assert reason == ("latest report `blocked` (0 min ago: Waiting for the API) — "
+                          "`report.py pushed` after the fix, or `review-pass`, releases it")

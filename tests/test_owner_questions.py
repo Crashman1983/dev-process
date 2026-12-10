@@ -724,3 +724,34 @@ def test_veto_cli(repo):
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert "answered-via: session" in git_out(repo, "log", "-1", "--format=%B")
+
+
+@pytest.mark.parametrize("event", ["option", "confirm", "veto", "other-open"])
+def test_answer_resume_requires_waiting_to_answered_transition(oq, repo, monkeypatch, event):
+    now = dt.datetime.now(dt.timezone.utc)
+    start = git_out(repo, "rev-parse", "HEAD")
+    was_waiting = event in ("option", "other-open")
+    block = BLOCK.replace("reversible: yes", "reversible: no") if was_waiting else BLOCK
+    assert _ask(oq, repo, block, now=now) == (3 if was_waiting else 0)
+    qid = git_out(repo, "log", "-1", "--format=%s").rsplit("=", 1)[1]
+    if event == "other-open":
+        assert _ask(oq, repo, block.replace(QUESTION, "Which export is in scope?"), now=now) == 3
+
+    d = oq._dispatch()
+    monkeypatch.setenv("PROCESS_PHASE", "plan")
+    # Give even the negative cases the pins of an otherwise eligible report.
+    report = d._report.write_report(repo, "blocked", issue=7, note="Choice", worker="7-feature",
+                                    blocked_class="decision", question=qid)
+    rec = {"branch": "7-feature", "phase": "plan", "issue": 7, "worktree": str(repo),
+           "started": report["epoch"] - 60, "start_head": start}
+    if event == "veto":
+        assert _veto(oq, repo, qid, "Prefer names", now=now) == 0
+    else:
+        selected = "B" if was_waiting else "A"
+        assert _answer(oq, repo, qid, "Use this option", option=selected, now=now) == 0
+
+    state = oq.answer_state(repo, rec, report, d)
+    if event == "option":
+        assert isinstance(state, oq.AnswerState) and state.option == "B" and state.id == qid
+    else:
+        assert state is False

@@ -225,6 +225,7 @@ class Evidence:
     plan_text: str = ""
     plan_ids: frozenset = frozenset()
     skip_ids: frozenset = frozenset()
+    report_sources: tuple[tuple[str, str], ...] = ()
     journal_keys: frozenset = frozenset()
     # T7 (#478): the reviewer's and the measured authors' families (`family_of`; None:
     # unknown), their relation, and whether a recorded cross-model lens of the same
@@ -598,6 +599,10 @@ def _binds(claimed: str, ids: set) -> bool:
     check compares them (`make_review_bundle._unrefuted`: the string itself) —
     never by an `owner/repo#N`, which names another (or an unprovable) repository."""
     return "/" not in claimed and claimed in ids
+
+
+def skip_ids(plan_ids: set[str], plan_review: bool) -> set[str]:
+    return {f"{i}-plan" for i in plan_ids} if plan_review else plan_ids
 
 
 def _skip_kind(m) -> str:
@@ -1735,9 +1740,8 @@ def _criteria(plan: str, spec: str, items: dict[str, set[str]] | None = None, *,
 
 def _source_line(text: str, line: int) -> int:
     """The line of `text` that line `line` of `readable(text)` is: the reader drops fences
-    and HTML comments, the refusal names the file's own line. Matched in order, line by line;
-    a line an inline comment changed keeps the reader's number."""
-    src = fenced_lines(text)[0]
+    and HTML comments, the refusal names the file's own line. Match visible text in order."""
+    src = [(n, content if content.strip() else "") for n, content in visible_lines(text)]
     at = 0
     for n, shown in enumerate(readable(text).split("\n"), start=1):
         k = next((k for k in range(at, len(src)) if src[k][1] == shown), None)
@@ -2882,14 +2886,14 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
                 if key not in status:
                     status[key] = test_status(root, head, *key, policy)
     tokens = set(independence.split(","))
-    skip_ids = {f"{i}-plan" for i in plan_ids} if plan_review else plan_ids
+    phase_ids = skip_ids(plan_ids, plan_review)
     # a code pass: the blocked code rounds the branch adds, and its journal records (ROOT-CAUSE,
     # skips) beside the plan's; a plan review asks no code round's records (facts None)
     rounds, journal, journal_keys = (None, "", frozenset()) if plan_review else _branch_records(
-        root, head, blocks, journal_dir, plan_ids, skip_ids, snapshot)
+        root, head, blocks, journal_dir, plan_ids, phase_ids, snapshot)
     mine = [own, journal]
     # a journal skip lifts only the per-round duties; every other kind counts from the plan
-    skips = _skips([own], skip_ids) | (_skips([journal], skip_ids) & JOURNAL_SKIPS)
+    skips = _skips([own], phase_ids) | (_skips([journal], phase_ids) & JOURNAL_SKIPS)
     replanned = {int(m.group("round")) for m in REPLAN_LINE.finditer(own) if _binds(m.group("work"), plan_ids)}
     # T7: the measured families, at the base's policy; the panel from the snapshot's T0
     # records (committed shards, today's shard, the riding files) — never E alone
@@ -2932,7 +2936,8 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         plan_session=session, plan_session_source=source,
         has_reports=bool(reports), claims=claims, test_status=status,
         light_report=light_report, light_problem=light_problem, merge_certificate=proved,
-        plan_text=plan_text, plan_ids=frozenset(plan_ids), skip_ids=frozenset(skip_ids),
+        plan_text=plan_text, plan_ids=frozenset(plan_ids), skip_ids=frozenset(phase_ids),
+        report_sources=tuple((f.rel, f.data.decode("utf-8", errors="replace")) for f in report_files),
         journal_keys=journal_keys, reviewer_family=reviewer, author_families=tuple(authors),
         relation=relation(reviewer, authors), panel=panel, tree=tree, carry_problems=tuple(carry_problems),
         usability=tuple(usability), ac_ambiguous=ac_ambiguous)
@@ -3061,7 +3066,15 @@ def _cross_model(ev: Evidence, what: str) -> list[str]:
     if ev.cross_model or ev.panel or (ev.single_family and "cross-model" in ev.skips):
         return []
     if ev.single_family:
-        return [f"{what} declares single-family without a reason — commit {_skip('cross-model', ev)}"]
+        msg = f"{what} declares single-family without a reason — commit {_skip('cross-model', ev)}"
+        if record_kind(ev.plan_rel) == "plan" and _binds(ev.work, ev.skip_ids):
+            cmd = shlex.join(("python", "scripts/process/form.py", "skip", "--plan", ev.plan_rel,
+                              "--kind", "cross-model", "--work", ev.work, "--reason", "<why>"))
+            msg += f" — fix: {cmd}; attest with --with {shlex.quote(ev.plan_rel)}"
+        elif ev.plan_rel:
+            ids = ", ".join(sorted(i for i in ev.skip_ids if "/" not in i))
+            msg += f" — fix: append a reasoned cross-model skip to {ev.plan_rel} for one of {ids}"
+        return [msg]
     return [f"{what} without 'cross-model' — run the second family, or declare 'single-family' "
             f"and commit {_skip('cross-model', ev)}"]
 
@@ -3169,17 +3182,49 @@ def _owed_records(ev: Evidence, *, kinds: set[str] | None = None) -> list[str]:
     return out
 
 
+def _evidence_fix(ev: Evidence, n: str, *, struck: bool = False) -> str:
+    sources = ev.report_sources
+    if not sources:
+        return ""
+    if len(sources) == 1:
+        rel, raw = sources[0]
+        if _is_report_path(rel) and marker_lines(raw.splitlines(), "report"):
+            from form import can_set_evidence  # the writer owns its publishable form
+
+            if can_set_evidence(rel, raw, n):
+                proof = ("--struck",) if struck else ("--test", "<path>::<test>")
+                cmd = shlex.join(("python", "scripts/process/form.py", "evidence", "set",
+                                  "--report", rel, "--ac", n, *proof))
+                return f" — fix: {cmd}"
+    locations = []
+    for rel, raw in sources:
+        rows = [i for i, line in visible_lines(raw)
+                if (m := AC_LINE.fullmatch(line)) and ac_key(m) == n]
+        if rows:
+            locations.extend(f"{rel}:{i}" for i in rows)
+    body = "struck" if struck else "<path>::<test>"
+    if locations:
+        section = (" in the final Acceptance section of a marked report"
+                   if any(marker_lines(raw.splitlines(), "report") for _, raw in sources) else "")
+        return (f" — fix: edit {', '.join(locations)}: replace these AC rows with one"
+                f" AC-{n}: {body}{section}")
+    ends = ", ".join(f"{rel}:{max(1, len(raw.splitlines()))}" for rel, raw in sources)
+    return f" — fix: write one line AC-{n}: {body} at the end of a riding report ({ends})"
+
+
 def _optional_claim_problems(ev: Evidence, *, check_strikes: bool = True) -> list[str]:
     problems = []
     for n, bodies in ev.claims.items():
         if _unproven(bodies):
-            problems.append(f"AC-{n} is unproven — no test goes red when it breaks")
+            problems.append(f"AC-{n} is unproven — no test goes red when it breaks"
+                            + _evidence_fix(ev, n, struck=n in ev.plan_struck))
         for file, test in sorted({key for body in bodies for key in claimed_tests(body)}):
             why = ev.test_status.get((file, test), "not checked at head")
             if why:
-                problems.append(f"AC-{n}: {why}")
+                problems.append(f"AC-{n}: {why}" + _evidence_fix(ev, n, struck=n in ev.plan_struck))
         if check_strikes and n in ev.plan_struck and any(_NAMES_A_TEST.search(b) for b in bodies):
-            problems.append(f"AC-{n} is struck, yet its report line names a test")
+            problems.append(f"AC-{n} is struck, yet its report line names a test"
+                            + _evidence_fix(ev, n, struck=True))
     return problems
 
 
@@ -3218,17 +3263,21 @@ def _decide_code(ev: Evidence) -> list[str]:
         bodies = ev.claims.get(n, [])
         if not any(_STRUCK_CONFIRMED.match(b.strip()) for b in bodies):
             out.append(f"AC-{n} is struck in {ev.plan_rel} or its spec — the report confirms the "
-                       f"strike with a line `AC-{n}: struck`")
+                       f"strike with a line `AC-{n}: struck`" + _evidence_fix(ev, n, struck=True))
         # struck and proven at once is one claim too many: a criterion misread as
         # struck must not ride on a test nobody checks (refute)
         if any(_NAMES_A_TEST.search(b) for b in bodies):
             out.append(f"AC-{n} is struck, yet its report line names a test — strike it "
-                       f"(`AC-{n}: struck`) or prove it (unstrike it in the plan)")
+                       f"(`AC-{n}: struck`) or prove it (unstrike it in the plan)"
+                       + _evidence_fix(ev, n, struck=True))
     for n, where, line, stories in ev.plan_unqualified:
         qualified = " or ".join(f"`{s}#AC{n}`" for s in stories)
         out.append(f"{where}: qualify `AC{n}` as {qualified} (line {line}) — the feature registry "
                    f"holds AC{n} in {', '.join(stories)}, so a bare `AC{n}` is no criterion of the "
-                   f"work; if it is the work's own, declare it (`- AC-{n}: …`)")
+                   f"work; if it is the work's own, declare it (`- AC-{n}: …`)"
+                   f" — fix: edit {where}:{line}: write "
+                   + " or ".join(f"{story}#AC{n}" for story in stories)
+                   + ", then commit the edit and rebuild the bundle")
     if not ev.plan_acs and not ev.plan_struck and not ev.plan_unqualified:
         alternative = (f"commit {_skip('ac-trace', ev)}" if full_duty(ev) else
                        "supply a bound light report with a matching merge certificate")
@@ -3239,18 +3288,21 @@ def _decide_code(ev: Evidence) -> list[str]:
         cited = f"; if the plan only cites another issue's AC-{n}, write it `#<issue>/AC-{n}` (#287)"
         if not bodies:
             out.append(f"AC-{n} has no line in the report — name the test that goes red when it "
-                       f"breaks (`AC-{n}: <path>::<test>`) or `AC-{n}: unproven`{cited}")
+                       f"breaks (`AC-{n}: <path>::<test>`) or `AC-{n}: unproven`{cited}"
+                       + _evidence_fix(ev, n))
         # a heading or a prose line of the criterion is no claim; one naming a test is
         if _unproven(bodies):
-            out.append(f"AC-{n} is unproven — no test goes red when it breaks{cited}")
+            out.append(f"AC-{n} is unproven — no test goes red when it breaks{cited}"
+                       + _evidence_fix(ev, n))
             continue
         named = [key for b in bodies for key in claimed_tests(b)]
         if bodies and not named:
-            out.append(f"AC-{n}: `{bodies[0]}` names no `<path>::<test>`{cited}")
+            out.append(f"AC-{n}: `{bodies[0]}` names no `<path>::<test>`{cited}"
+                       + _evidence_fix(ev, n))
         for key in named:
             why = ev.test_status.get(key, "not checked at head")
             if why:
-                out.append(f"AC-{n}: {why}")
+                out.append(f"AC-{n}: {why}" + _evidence_fix(ev, n))
     return out
 
 

@@ -470,6 +470,56 @@ def _record_event(path: Path | None, context: dict, gate: str, *, mode: str,
                               "duration_s": round(duration_s, 3), "reason": reason, **context})
 
 
+_FORM_FINDING = re.compile(r"(?:form: )?(.+?): (form\.[a-z0-9.-]+): (\S.*)")
+# plan-structure prints the shared criteria reader's legacy text. Recognize it
+# here so plan-structure can keep printing the same output.
+_PLAN_FORM_FINDING = re.compile(r"(.+:\d+): (form criteria\b.*)")
+_GATE_FRAME = re.compile(
+    r"(?:.*[ :])?FAILED:|(?:\S+: )?REFUSED(?: — [^:]+)?:|"
+    r"(?:\S+: )?OK(?: \(.+\))?|(?:FAILED|ABORTED) gates: .*|"
+    r"[-=]{2,}.*[-=]{2,}|_{3,}.*_{3,}|[-=_]{3,}")
+_PYTEST_FRAME = ("platform ", "rootdir:", "configfile:", "plugins:", "collected ", "cachedir:")
+_FAILURE_LINE = re.compile(
+    r"^(?:(?:FAILED|ERROR)\s+|E {3,})\S|\b(?:error:|Error\b|\w+Error:|refused\b)")
+
+
+def _diagnostic_lines(output: str):
+    traceback = False
+    for raw in output.splitlines():
+        line = raw.strip()
+        if (not line or line.startswith(PHASE_MARK) or line.startswith(_PYTEST_FRAME)
+                or _NOTE_LINE.match(line) or _GATE_FRAME.fullmatch(line)):
+            continue
+        if line == "Traceback (most recent call last):" or raw.startswith('  File "'):
+            traceback = True
+            continue
+        if traceback and raw[0].isspace():
+            continue  # source excerpt and carets, before the exception itself
+        traceback = False
+        if finding := line.removeprefix("- ").strip():
+            yield finding
+
+
+def fail_reason(stdout: str, stderr: str, rc: int) -> str:
+    """Keep the first actionable gate finding in a bounded event field."""
+    failure = None
+    fallback = None
+    for output in (stdout, stderr):
+        first_line = None
+        for line in _diagnostic_lines(output):
+            if match := _FORM_FINDING.fullmatch(line):
+                rel, rule, message = match.groups()
+                return f"{rule} {rel}: {message}"[:240]
+            if match := _PLAN_FORM_FINDING.fullmatch(line):
+                rel, message = match.groups()
+                return f"form.plan.criteria {rel}: {message}"[:240]
+            if failure is None and _FAILURE_LINE.search(line):
+                failure = line
+            first_line = first_line or line
+        fallback = first_line or fallback  # stderr takes precedence for unclassified lines
+    return (failure or fallback or f"exit {rc}")[:240]
+
+
 def _emit(output: str, known: set[str], seen: set[str], show_all: bool) -> int:
     """Print a gate's output, holding back notes already in the ledger.
     Returns the number of suppressed notes."""
@@ -1080,8 +1130,10 @@ def main() -> int:
                           duration_s=finished - started, reason=abort)
             continue
         outcome = "timeout" if rc is None else "pass" if rc == 0 else "fail"
+        event_reason = (reasons.get(name) if rc is None else
+                        fail_reason(proc.stdout, proc.stderr, rc) if rc else None)
         _record_event(events, context, name, mode=mode, outcome=outcome, rc=rc,
-                      duration_s=finished - started, reason=reasons.get(name) if rc is None else None)
+                      duration_s=finished - started, reason=event_reason)
         if rc != 0 and node_mode in ("shadow", "sampled"):
             shadow_failed.append(name)
             arm = (f"observing a new gate — `gate_modes.py restore {name}` arms it" if node.get("observe")

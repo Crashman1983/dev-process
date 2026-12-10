@@ -1004,6 +1004,18 @@ def _write_phase_steps(root: Path, snap, target_rel: str, target_bytes: bytes, m
     return True
 
 
+def review_delta_fork(root: Path, base: str, head: str, *, tier: int | None, verdict: str,
+                      plan_review: bool) -> str | None:
+    """The policy fork for a possible Tier 2 code-pass delta on a resolved range."""
+    if tier != 2 or verdict != "pass" or plan_review:
+        return None
+    try:
+        integration = _integration_base(root, head, lagging=False)
+    except GitReadError:
+        return None  # build_line reports the ordinary range problem
+    return integration[1] if integration and integration[1] != base else None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="write a computed, validated REVIEW line")
     ap.add_argument("--work", required=True)
@@ -1091,14 +1103,11 @@ def main() -> int:
             round_issues.append(f"cannot determine whether another plan round is allowed: {exc}")
     args.round_ = counted
     delta_fork = None
-    if (args.tier == "2" and args.verdict == "pass" and not args.plan_review and not args.exception
-            and not range_problems and base_r and GIT_SHA.fullmatch(base_r) and resolved_head):
-        try:
-            integration = _integration_base(root, resolved_head, lagging=False)
-        except GitReadError:
-            integration = None  # build_line reports the ordinary range problem
-        if integration and integration[1] != base_r:
-            delta_fork = integration[1]
+    if (not args.exception and not range_problems and base_r and GIT_SHA.fullmatch(base_r)
+            and resolved_head):
+        delta_fork = review_delta_fork(root, base_r, resolved_head,
+                                       tier=2 if args.tier == "2" else None,
+                                       verdict=args.verdict, plan_review=args.plan_review)
     line, problems = build_line(args, root, journal_dir, rng, delta_fork=delta_fork)
     # the evidence a Tier 2+ pass must show (attest_evidence.py), read at the
     # range the line names — known only once build_line has it

@@ -1483,6 +1483,7 @@ def test_the_start_prompt_names_the_steward_and_the_execute_duties(render, tmp_p
         text = mod.prompt_for(phase, 7, 2, "7-work", "m")
         assert "Your decision partner is the steward, not the owner" in text, phase
         assert "DECISION NEEDED" in text and "report.py blocked" in text and "never a question in chat" in text
+        assert "report.py blocked --class decision" in text and "non-empty note" in text
         assert "reach the steward live" not in text
     execute = mod.prompt_for("execute", 7, 2, "7-work", "m")
     assert "ROOT-CAUSE work=<id> round=<r>: <cause> — sites: <sites> — <tests>" in execute
@@ -6217,3 +6218,428 @@ def test_ask_is_granted_in_three_phases_and_veto_answer_never(render, tmp_path):
         oq = [g for g in grants if "owner_questions.py" in g]
         assert all(g.endswith("owner_questions.py ask)") for g in oq), (key, oq)
         assert not any(w in g for g in grants for w in ("owner_questions.py veto", "owner_questions.py answer"))
+
+
+@pytest.mark.parametrize("event", ["landed", "moved", "origin-moved", "origin-untracked",
+                                   "origin-absent", "origin-absent-local-moved", "origin-unreadable",
+                                   "failed", "deleted", "custom"])
+def test_wip_fetches_missing_tracking_ref_and_counts_unknown_or_moved(render, tmp_path, event):
+    out = _wip_repo(render, tmp_path, **TRACKS)
+    _git(out, "checkout", "-qb", "7-work")
+    _git(out, "commit", "-qm", "Implement", "--allow-empty")
+    report = subprocess.run([sys.executable, str(out / "scripts/process/report.py"),
+                             "pushed", "--force", "--issue", "7"],
+                            cwd=out, env={**os.environ, "PROCESS_TRACK": "A"},
+                            capture_output=True, text=True)
+    assert report.returncode == 0, report.stderr
+    _git(out, "checkout", "main")
+    _git(out, "merge", "--no-ff", "7-work")
+    bare = tmp_path / "origin.git"
+    _git(out, "init", "--bare", str(bare))
+    _git(out, "remote", "add", "origin", str(bare))
+    _git(out, "push", "origin", "main")
+    _git(out, "push", "origin", "7-work")
+    if event in ("origin-moved", "origin-untracked"):
+        other = tmp_path / "other"
+        _git(out, "clone", "--branch", "7-work", str(bare), str(other))
+        _git(other, "-c", "user.name=Worker", "-c", "user.email=worker@example.com",
+             "commit", "-qm", "More work with no new report", "--allow-empty")
+        _git(other, "push", "origin", "7-work")
+        assert _qgit(out, "rev-parse", "refs/remotes/origin/7-work") != _qgit(other, "rev-parse", "HEAD")
+    if event == "origin-untracked":
+        _git(out, "branch", "-D", "7-work")
+        _git(out, "update-ref", "-d", "refs/remotes/origin/7-work")
+    if event in ("origin-absent", "origin-absent-local-moved", "origin-unreadable"):
+        _git(out, "push", "origin", "--delete", "7-work")
+    if event in ("moved", "origin-absent-local-moved"):
+        _git(out, "checkout", "7-work")
+        _git(out, "commit", "-qm", "Moved since boarding", "--allow-empty")
+        _git(out, "checkout", "main")
+    if event in ("failed", "origin-unreadable"):
+        if event == "failed":
+            _git(bare, "update-ref", "refs/heads/main", _qgit(out, "rev-parse", "7-work^"))
+        _git(out, "remote", "set-url", "origin", str(tmp_path / "offline.git"))
+    elif event == "custom":
+        _git(bare, "branch", "-m", "main", "integration")
+        _git(bare, "symbolic-ref", "HEAD", "refs/heads/integration")
+    elif event == "deleted":
+        _git(bare, "update-ref", "-d", "refs/heads/main")
+    else:
+        _git(out, "update-ref", "-d", "refs/remotes/origin/main")
+    args = ("start", "--issue", "8", "--phase", "plan", "--branch", "8-work", "--track", "A")
+    if event == "landed":
+        try:
+            result = _dispatch(out, *args)
+            assert result.returncode == 0 and "#7 7-work landed" in result.stdout, result.stderr
+            assert _qgit(out, "rev-parse", "refs/remotes/origin/main") == _qgit(out, "rev-parse", "main")
+        finally:
+            _stop_all(out, "8-work")
+    elif event == "origin-absent":
+        result = _dispatch(out, *args, "--dry-run")
+        assert result.returncode == 0 and "#7 7-work landed" in result.stdout, result.stderr
+    else:
+        result = _dispatch(out, *args, "--dry-run")
+        assert result.returncode == 3 and "at its limit 1" in result.stderr, result.stderr
+        if event == "failed":
+            assert "refresh failed" in result.stderr
+        if event == "origin-unreadable":
+            assert "refresh failed" in result.stderr and "git ls-remote" in result.stderr
+        if event in ("deleted", "custom"):
+            assert "no integration ref" in result.stderr
+
+
+@pytest.fixture
+def answered_session(render_git, tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    out = render_git(tmp_path / "repo", {"project_name": "q", "modules": {}})
+    _fake_command(out, "exit 0\n")
+    d = _load_dispatch(out)
+    oq = d._owner_questions()
+    (out / Q_PLAN).parent.mkdir(parents=True, exist_ok=True)
+    _git(out, "checkout", "-qb", "7-feature")
+    base = _qgit(out, "rev-parse", "HEAD")
+    (out / Q_PLAN).write_text(Q_PLAN_TEXT)
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "plan")
+    now = datetime.now(timezone.utc)
+    assert oq.ask(out, Q_PLAN, Q_BLOCK.replace("reversible: yes", "reversible: no").encode(), now=now) == 3
+    qid = _qgit(out, "log", "-1", "--format=%s").rsplit("=", 1)[1]
+    result = subprocess.run([sys.executable, str(out / "scripts/process/report.py"),
+                             "blocked", "--class", "decision", "--issue", "7", "--note", "Owner choice"],
+                            cwd=out, env={**os.environ, "PROCESS_PHASE": "plan"},
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    [rep] = d._report.read_reports(out)
+    stamp = datetime.fromtimestamp(rep["epoch"], timezone.utc).isoformat()
+    result = subprocess.run([sys.executable, str(out / "scripts/process/owner_questions.py"), "answer",
+                             qid, "--option", "B", "--text", "Use the names"],
+                            cwd=out, env={**os.environ, "GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp},
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert int(_qgit(out, "log", "-1", "--format=%ct")) == rep["epoch"]
+    _git(out, "init", "--bare", str(tmp_path / "bare"))
+    _git(out, "remote", "add", "origin", str(tmp_path / "bare"))
+    _git(out, "push", "origin", "main")
+    rec = {"branch": "7-feature", "phase": "plan", "issue": 7, "tier": 1,
+           "worktree": str(out), "started": rep["epoch"] - 60, "start_head": base}
+    d._write_record(out, rec["branch"], rec)
+
+    def never_stop(*_args, **_kwargs):
+        pytest.fail("answer resume must not stop")
+
+    monkeypatch.setattr(d, "stop", never_stop)
+    return SimpleNamespace(d=d, oq=oq, root=out, rec=rec, rep=rep, qid=qid,
+                           answer=_qgit(out, "rev-parse", "HEAD"))
+
+
+@pytest.mark.parametrize("intervention", ["none", "enqueue", "drain", "queue", "intent", "live", "unknown"])
+def test_owner_answer_queues_and_rechecks_before_launch(answered_session, monkeypatch, capsys, intervention):
+    q = answered_session
+    d, out = q.d, q.root
+    drain = d.drain
+    monkeypatch.setattr(d, "drain", lambda *_a: 0)
+    launched = []
+
+    def start(root, **kwargs):
+        launched.append(kwargs)
+        d._write_record(root, q.rec["branch"], {**q.rec, "start_head": q.answer})
+        return 0
+
+    def idle():
+        d._report._append_report(d._report.reports_path(out),
+                                {**q.rep, "state": "idle", "note": "Stop in the same second"})
+
+    monkeypatch.setattr(d, "start", start)
+    if intervention == "enqueue":
+        queue_add = d.queue_add
+
+        def intervening_add(*args, **kwargs):
+            idle()
+            return queue_add(*args, **kwargs)
+
+        monkeypatch.setattr(d, "queue_add", intervening_add)
+    if intervention == "queue":
+        d.queue_add(out, issue=8, phase="plan", tier=1, branch="7-feature")
+    if intervention == "intent":
+        assert _dispatch(out, "start", "--issue", "7", "--phase", "plan", "--enqueue").returncode == 0
+    if intervention == "live":
+        monkeypatch.setattr(d, "_same_process", lambda _rec: True)
+        item = d.controller_view(out)["items"][0]
+        assert item["row"] == "owner-answer.blocked" and "session still runs" in item["why"]
+    if intervention == "unknown":
+        git = d._git
+
+        def unreadable(root, *args):
+            if args[:2] == ("rev-list", "--parents"):
+                return subprocess.CompletedProcess(args, 128, "", "history failed")
+            return git(root, *args)
+
+        monkeypatch.setattr(d, "_git", unreadable)
+        item = d.controller_view(out)["items"][0]
+        assert item["row"] == "unknown" and "owner answer" in item["why"]
+
+    with d._ChainLock(out):
+        assert d._chain(out) == 0
+    entries = d.queue_load(out)
+    if intervention not in ("none", "drain"):
+        assert not any("resume" in entry for entry in entries)
+        assert not launched
+        return
+    [entry] = entries
+    assert entry["phase"] == "plan" and entry["resume"]["answer"] == q.answer
+    assert f"q={q.qid}: option B (by name)" in entry["brief"]
+    if intervention == "drain":
+        idle()
+    assert drain(out) == 0 and d.queue_load(out) == []
+    if intervention == "drain":
+        assert not launched
+        assert "owner-answer resume of 7-feature dropped" in capsys.readouterr().err
+        assert _events(out)[-1]["outcome"] == "dropped"
+    else:
+        [launch] = launched
+        assert launch["phase"] == "plan" and launch["brief"] == entry["brief"]
+        with d._ChainLock(out):
+            assert d._chain(out) == 0
+        assert d.queue_load(out) == []
+
+
+@pytest.mark.parametrize("change", ["qid", "parent", "red", "class-given", "legacy", "non-plain",
+                                   "started-on-answer", "remote", "changed-at-judge"])
+def test_owner_answer_refuses_a_mismatched_pin_or_session(answered_session, monkeypatch, capsys, change):
+    q = answered_session
+    out, d = q.root, q.d
+    rep = dict(q.rep)
+    if change == "qid":
+        rep["question"] = "0123456789"
+    if change == "parent":
+        rep["head"] = q.rec["start_head"]
+    if change == "red":
+        rep["blocked_class"] = "red"
+    if change == "class-given":
+        rep["class_given"] = "wait"
+    if change == "legacy":
+        rep.pop("head")
+    if change == "non-plain":
+        q.rec["warm"] = True
+    if change == "started-on-answer":
+        q.rec["start_head"] = q.answer
+    if change == "remote":
+        q.rec["remote"] = True
+    if change == "changed-at-judge":
+        fact = q.oq.answer_state
+        monkeypatch.setattr(d, "owner_answered_question", lambda *_args: False)
+        # Selection still sees the concrete state. The independent judge does not.
+        assert isinstance(fact(out, q.rec, rep, d._this()), q.oq.AnswerState)
+    d._report.reports_path(out).write_text(json.dumps(rep) + "\n")
+    d._write_record(out, q.rec["branch"], q.rec)
+    state = d.controller_view(out)["items"][0]
+    assert state["row"] == {"remote": "remote", "changed-at-judge": "owner-answer.blocked"}.get(change, "default")
+    with d._ChainLock(out):
+        assert d._chain(out) == 0
+    assert d.queue_load(out) == []
+    if change == "changed-at-judge":
+        assert "owner answer changed under the tick" in capsys.readouterr().err
+
+
+def test_owner_answer_drops_when_origin_would_fast_forward_the_answer(answered_session, monkeypatch, capsys):
+    q = answered_session
+    out, d = q.root, q.d
+    drain = d.drain
+    monkeypatch.setattr(d, "drain", lambda *_a: 0)
+    with d._ChainLock(out):
+        assert d._chain(out) == 0
+    [entry] = d.queue_load(out)
+    assert entry["resume"]["answer"] == q.answer
+
+    tree = _qgit(out, "rev-parse", "HEAD^{tree}")
+    next_head = _qgit(out, "commit-tree", tree, "-p", q.answer, "-m", "New work on another host")
+    _git(out, "push", "origin", f"{next_head}:refs/heads/7-feature")
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("the superseded answer launched a session")
+
+    # Retain the real start and its synchronization. Intercept the actual worker spawn.
+    monkeypatch.setattr(d, "_write_record", unexpected)
+    assert drain(out) == 0
+    assert _qgit(out, "rev-parse", "HEAD") == q.answer
+    assert d.queue_load(out) == []
+    assert "owner-answer resume of 7-feature dropped" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("change", ["none", "head", "worktree", "steward"])
+def test_owner_answer_checks_the_real_launch_after_the_drain_recheck(
+        answered_session, monkeypatch, capsys, change):
+    q = answered_session
+    out, d = q.root, q.d
+    wt = out.with_name("waiting worktree")
+    _git(out, "checkout", "main")
+    _git(out, "worktree", "add", str(wt), "7-feature")
+    q.rec["worktree"] = str(wt)
+    d._write_record(out, q.rec["branch"], q.rec)
+    _fake_command(out, "exit 0\n")
+    check = d._answer_launch_problem
+
+    def intervene_after_check(root, entry):
+        assert check(root, entry) is None
+        if change == "worktree":
+            _git(out, "worktree", "move", str(wt), str(wt.with_name("moved worktree")))
+        elif change == "steward":
+            result = subprocess.run(
+                [sys.executable, str(out / "scripts/process/report.py"), "blocked", "--class", "wait",
+                 "--by", "steward", "--note", "Firm hold"],
+                cwd=wt, env={**os.environ, "PROCESS_PHASE": "plan"}, capture_output=True, text=True)
+            assert result.returncode == 0, result.stderr
+            # Move the written line past the blocked second without waiting for the clock.
+            ledger = d._report.reports_path(out)
+            blocked, firm = map(json.loads, ledger.read_text().splitlines())
+            firm["epoch"] = blocked["epoch"] + 1
+            ledger.write_text(json.dumps(blocked) + "\n" + json.dumps(firm) + "\n")
+        return None
+
+    if change == "head":
+        phase_base = d.phase_base
+
+        def intervene_at_launch(root, branch):
+            base = phase_base(root, branch)
+            _git(wt, "commit", "--allow-empty", "-m", "New work after start synchronized")
+            return base
+
+        monkeypatch.setattr(d, "phase_base", intervene_at_launch)
+    elif change != "none":
+        monkeypatch.setattr(d, "_answer_launch_problem", intervene_after_check)
+    with d._ChainLock(out):
+        assert d._chain(out) == 0
+    assert d.queue_load(out) == []
+    [record] = d.records(out)
+    captured = capsys.readouterr()
+    if change == "none":
+        assert record["start_head"] == q.answer and record["pid"] > 0
+        assert record["worktree"] == str(wt) and record["phase"] == "plan"
+        assert "1 started, 0 waiting" in captured.out
+    else:
+        assert record["start_head"] == q.rec["start_head"] and "pid" not in record
+        assert "owner-answer resume of 7-feature dropped" in captured.err
+        assert _events(out)[-1]["outcome"] == "dropped"
+        assert _events(out)[-1]["reason"] == {
+            "head": "the answer checkout changed before launch",
+            "worktree": "the waiting worktree or its answer commit changed",
+            "steward": "blocked report changed or tied before launch",
+        }[change]
+
+
+def test_owner_answer_waiting_queue_entry_is_announced_once(answered_session, capsys):
+    q = answered_session
+    out, d = q.root, q.d
+    tree = _qgit(out, "rev-parse", "HEAD^{tree}")
+    other = _qgit(out, "commit-tree", tree, "-p", q.rec["start_head"], "-m", "Diverged on origin")
+    _git(out, "push", "origin", f"{other}:refs/heads/7-feature")
+
+    with d._ChainLock(out):
+        assert d._chain(out) == 0
+    [entry] = d.queue_load(out)
+    assert entry["resume"]["answer"] == q.answer
+    first = capsys.readouterr()
+    assert "plan queued again" in first.out and "queued #7 plan waits" in first.err
+
+    with d._ChainLock(out):
+        assert d._chain(out) == 0
+    assert d.queue_load(out) == [entry]
+    second = capsys.readouterr()
+    assert "plan queued again" not in second.out
+    assert "owner answer not queued" not in second.err
+    assert "queued #7 plan waits" not in second.err
+
+
+def test_owner_answer_respects_concurrent_queue_add(answered_session, monkeypatch, capsys):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    q = answered_session
+    out, d = q.root, q.d
+    qlock, queue_load = d._QueueLock, d.queue_load
+    queue_locked, resume_waiting = threading.Event(), threading.Event()
+    chain_thread = threading.current_thread()
+
+    class ObservedQueueLock(qlock):
+        def __enter__(self):
+            if threading.current_thread() is chain_thread:
+                resume_waiting.set()
+            return super().__enter__()
+
+    def load_with_competitor_held(root, **kwargs):
+        if threading.current_thread() is not chain_thread:
+            queue_locked.set()
+            assert resume_waiting.wait(timeout=20)
+        return queue_load(root, **kwargs)
+
+    monkeypatch.setattr(d, "_QueueLock", ObservedQueueLock)
+    monkeypatch.setattr(d, "queue_load", load_with_competitor_held)
+    monkeypatch.setattr(d, "drain", lambda *_args: 0)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        competing = pool.submit(d.queue_add, out, issue=8, phase="plan", tier=1, branch="7-feature")
+        assert queue_locked.wait(timeout=20)
+        with d._ChainLock(out):
+            assert d._chain(out) == 0
+        competing.result(timeout=20)
+    [entry] = d.queue_load(out)
+    assert entry["issue"] == 8 and "resume" not in entry
+    assert "conflicting queued work" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("case", ["match", "pass-only", "other-head", "other-base", "two",
+                                  "dated", "dedated", "full", "uncommitted", "tied-blocks", "plan-phase"])
+def test_fix_round_block_report(render_git, tmp_path, monkeypatch, capsys, case):
+    """AC-6. Hand over only one exact match, using capacity after track refs."""
+    out = render_git(tmp_path, {"project_name": "d", "modules": {}})
+    mod = _load_dispatch(out)
+    prompts = _started_prompts(mod, monkeypatch)
+    branch = "42-widget"
+    stem = "2026-12-10-42-widget"
+    _git(out, "checkout", "-qb", branch)
+    base = _git(out, "rev-parse", "main").stdout.strip()
+    _commit_file(out, f".process-work/plans/{stem}.md",
+                 "# Widget\n\ntier: 2\nissue: #42\n\n## Decisions\n\n- [ ] Fix widget\n", "docs: plan")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    block_work = stem if case in {"dated", "dedated"} else "42"
+    verdict = "pass" if case == "pass-only" else "block"
+    artifact_head = base if case == "other-head" else head
+    artifact_base = head if case == "other-base" else base
+    report_work = branch if case == "dedated" else stem if case == "dated" else "#42"
+    body = (f"work: {report_work}\nverdict: {verdict}\nround: 1\n"
+            f"artifact: base={artifact_base} head={artifact_head}\n\nFix the edge case.\n")
+    if case == "plan-phase":
+        body = "phase: plan\n" + body
+    rel = ".process-work/reviews/lens.md"
+    if case != "uncommitted":
+        _commit_file(out, rel, body, "docs: record review")
+    if case == "two":
+        _commit_file(out, ".process-work/reviews/other.md", body, "docs: record second review")
+    block = (f"REVIEW work={block_work} tier=2 reviewer=lens model=claude-opus-5 "
+             f"independence=bundle,non-implementing verdict=block round=1 base={base} head={head}\n")
+    if case == "tied-blocks":
+        _commit_file(out, ".process-work/reviews/alias.md", body.replace("work: #42", f"work: {stem}"),
+                     "docs: review the same plan under its full stem")
+        block += block.replace("work=42 ", f"work={stem} ")
+    _commit_file(out, ".process-work/journal/42/review.md", block, "docs: attest block")
+    if case == "uncommitted":
+        report = out / rel
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(body)
+    if case == "full":
+        (out / "docs/process/model-policy.local.json").write_text(json.dumps(
+            {"track_refs": {"ui": [f"docs/r{i}.md" for i in range(mod.MAX_REFS)]}}))
+    rc = mod.start(out, issue=42, phase="execute", tier=2, branch=branch, title=None,
+                   dry_run=True, track="ui" if case == "full" else None)
+    stderr = capsys.readouterr().err
+    assert rc == 0, stderr
+    prompt = prompts[-1]
+    if case in {"match", "dated", "full"}:
+        assert f"the blocking review's findings are in {rel}" in prompt
+        refs = next(line for line in prompt.splitlines() if line.startswith("Reference artifacts"))
+        assert (f"`{rel}`" in refs) == (case != "full"), refs
+        if case == "full":
+            assert "refs were full" in stderr
+    else:
+        assert rel not in prompt and "This is a fix round" not in prompt
+        assert "no single report of the blocking review" in stderr

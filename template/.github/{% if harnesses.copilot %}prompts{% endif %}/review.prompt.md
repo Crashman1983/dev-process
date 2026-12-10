@@ -21,6 +21,11 @@ Write one substantive independent report with visible `work: <id>`,
 `review: pass` (or `verdict: pass`) and `artifact: base=<sha> head=<sha>`
 in its header before the first blank line. The report can omit AC claims
 on that route. See “Evidence at the writer” in verification-independence.md.
+Use the bundle's `form.py report new` command and write the evidence.
+Use `form.py evidence set` to replace a criterion's rows. Set the verdict with
+`form.py report verdict`, then run attest with `--dry-run` and the report and
+any accompanying records in `--with`. Fix what it names and probe again after
+each edit. When it accepts, use the same arguments and files with `--commit`.
 Name a concrete `--model` for plan reviews. The writer appends the `REVIEW` line the core `review` gate parses
 (`journal-state-plans.md`). A findings-producing or Tier 3 review also writes
 `FINDING sev=… action=… issue=… gate=…` lines in a `.process-work/reviews/`

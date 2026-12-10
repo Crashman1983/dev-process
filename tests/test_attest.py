@@ -1728,3 +1728,56 @@ def test_plan_phase_record_grammar(render, tmp_path, tier, verdict, phase, range
         f"independence=bundle,non-implementing verdict={verdict} round=1{bounds}{phase}")
     assert bool(records) is valid
     assert bool(errors) is not valid
+
+
+@pytest.mark.parametrize("route", ["trace", "unproven", "light"])
+def test_dry_run_matches_final(render, tmp_path, route):
+    """AC-4. Use the same report bytes, including a verdict written after a probe."""
+    from test_attest_evidence import MERGE_CONFIG, _certify_merge, _merge_config
+
+    root, base, head = _repo(render, tmp_path)
+    if route == "light":
+        _merge_config(root, MERGE_CONFIG)
+        base = _git(root, "merge-base", "main", "HEAD").stdout.strip()
+        head = _git(root, "rev-parse", "HEAD").stdout.strip()
+        _certify_merge(root)
+    rel = ".process-work/reviews/widget.md"
+    script = [sys.executable, "scripts/process/form.py"]
+    binding = ["--base", base, "--head", head]
+
+    def form(*args):
+        return subprocess.run([*script, *args], cwd=root, capture_output=True, text=True, check=True)
+
+    form("report", "new", "--work", "widget", "--reviewer", "lens", "--model", "gpt-5.3-codex",
+         "--out", rel, *binding)
+    report = root / rel
+    if route == "light":
+        text = report.read_text().replace("# Review\n", "# Review\n\nThe widget answers through its public function.\n")
+        report.write_text(text)
+    else:
+        body = EVIDENCE if route == "trace" else "AC-1: unproven\n"
+        with report.open("a") as out:
+            out.write(body)
+    args = [sys.executable, "scripts/process/attest.py", "--work", "widget", "--tier", "2",
+            "--reviewer", "lens", "--model", "gpt-5.3-codex", "--verdict", "pass",
+            "--independence", "bundle,non-implementing,cross-model", *binding, "--with", rel]
+
+    def attest(mode):
+        return subprocess.run([*args, mode, "."], cwd=root, capture_output=True, text=True)
+
+    if route == "light":
+        assert attest("--dry-run").returncode == 1  # no full trace and no pass verdict yet
+    form("report", "verdict", "--report", rel, "pass")
+    expected = 1 if route == "unproven" else 0
+    before = report.read_bytes()
+    preview = attest("--dry-run")
+    assert preview.returncode == expected, preview.stderr
+    assert _git(root, "rev-parse", "HEAD").stdout.strip() == head
+    assert report.read_bytes() == before
+    final = attest("--commit")
+    assert final.returncode == expected, final.stderr
+    if expected:
+        assert "AC-1 is unproven" in preview.stderr and "AC-1 is unproven" in final.stderr
+    else:
+        assert report.read_bytes() == before == subprocess.check_output(
+            ["git", "show", f"HEAD:{rel}"], cwd=root)

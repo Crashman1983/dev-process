@@ -89,7 +89,7 @@ _STALE_KINDS = frozenset({"stale", "stale-worker"})
 # kinds the row's status or `waits_on` speaks for; any other high or medium
 # finding stays in Needs attention beside the row (code review R2, refute 1)
 _ROW_KINDS = _FAILED_KINDS | _STALE_KINDS | frozenset({
-    "blocked", "train-hold", "permission-prompt", "prompt", "question", "waiting-for-input", "question-unrouted"})
+    "blocked", "train-hold", "stale-blocked", "permission-prompt", "prompt", "question", "waiting-for-input", "question-unrouted"})
 # findings whose text quotes the worker's screen — log content, kept behind the token
 _SCREEN_KINDS = frozenset({"permission-prompt", "prompt", "question-unrouted"})
 LEFTOVER_HOURS = 6
@@ -807,6 +807,8 @@ def _apply_remote_preserve(table: dict[str, Any], preserved: dict[str, Any] | No
 def _remote_finding(f: dict[str, Any], remote_branches: set[str], remote_workers: set[str]) -> bool:
     """A finding only a fetching build computes: about another host's branch or report."""
     what, kind = str(f.get("what") or ""), f.get("kind")
+    if kind == "stale-blocked":
+        return f.get("branch") in remote_workers
     if kind in ("failed", "blocked"):  # the note is free text: only the worker tells
         return any(what.startswith(f"{w} ") for w in remote_workers)
     if (kind == "remote-residue" or "(another host)" in what or ", another host]" in what

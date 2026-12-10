@@ -98,8 +98,9 @@ main checkout), `OLD` (the old clone) and `HOME_WT` (the new home).
    the held tips, including origin-only parents and work whose local copy
    is behind. Resolve a divergent branch with its owner before proceeding.
    Fetch in the main checkout. Reissue each hold that still applies from
-   there with `python3 scripts/process/report.py blocked --worker <branch>
-   --note "<reason>"`. Check the destination inventory for each branch and
+   there with `python3 scripts/process/report.py blocked --class other --by steward --worker <branch>
+   --note "<reason>"`. Choose the applicable class from `decision`, `form`,
+   `red`, `wait`, `infra`, and `other`. Check the destination inventory for each branch and
    reason. Have workers issue a fresh `review-pass` in the main checkout where
    one is needed.
 4. Create and lock the home as above. Set up its environment and re-install
