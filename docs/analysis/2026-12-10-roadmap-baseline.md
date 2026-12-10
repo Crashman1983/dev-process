@@ -116,10 +116,11 @@ Floors that hold in every release: no tier lowering, no lower review independenc
 2. **Same definitions.** Every later number uses the same definition and denominator: shipped work, the same follow-up window, defects deduplicated across finders.
 3. **Commands.** `process_kpis.py works --window … --json` (`rows[].plan_rounds`, `rows[].code_rounds`), `train-phases`, `flow-panel`, `outcomes`, `nodes --days 56 --json`, plus the v2.131 capture events. The weekly product report carries the effectiveness axis.
 4. **After v2.135**, rerun the analyses that produced section 3 (per-era table, defect classification, history of tags and code size) for the window after v2.131, and put both side by side per axis. The full analysis scripts and raw tables are kept outside the repository with the owner; section 3 holds the numbers needed for the comparison.
-5. **Reading the result.** A metric that improved while effectiveness did not is not a success. Targets marked *hypothesis* are re-set after the baseline cohort; a missed hypothesis is a finding, not a failure to hide.
+5. **Reading the result.** Every result drawn from the one downstream project is reported as "one project" and not as general proof. A metric that improved while effectiveness did not is not a success. Targets marked *hypothesis* are re-set after the baseline cohort; a missed hypothesis is a finding, not a failure to hide.
 
 ## 6. Rules of the roadmap
 
+- **Generic, not calibrated on one project.** The only downstream project is one measurement point (n=1), not the norm. Template defaults come from general practice; a threshold or target read from that project's data goes into its project config with its source. Metric definitions follow common industry measures where one exists (delivery frequency, lead time, change failure rate, time to restore), so they mean the same in any project. From v2.132 every new mechanism is tested on at least two synthetic project shapes besides the downstream one (library/CLI, web service, mobile app, data pipeline), and plan review asks whether it works for a project without UI, without device, or without a train.
 - **Release ≠ activation.** A tag ships code; a discretionary change becomes effective only when its activation row (baseline, denominator, target, command and field, minimum sample, window, rollback, missing evidence, who acts) is met. Until then it runs in shadow.
 - At most one decision-changing activation per project at a time. A pilot is active for at most 14 days, followed by 30 days of observation.
 - Shadow runs measure decision differences, not product effects.
@@ -151,6 +152,8 @@ Owner decisions (quoted answers):
 - Roadmap: "Wir werden die Roadmap einhalten" — binding; deviations are pointed out before acting.
 - "Backlog + Notizen": off-roadmap issues closed; process code and duties stay until v2.135.
 - v2.130 approved for release by the owner ("130 ist freigegeben").
+
+- "ich möchte ja den Prozess nicht auf Kenny kalibrieren … generisch für alle Arten von Software" and "es gibt gerade kein zweites Projekt … mit deinem allgemeinen Wissen dafür sorgen": no calibration on the one downstream project; general knowledge and synthetic project shapes stand in for a second project (section 6).
 
 Lead decisions:
 - Roadmap built in review loops: two rounds of an independent plan reviewer, one blind planner on the same data, one external cross-check; all seven review blockers disposed and fixed (see the roadmap artifact).
