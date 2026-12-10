@@ -414,6 +414,16 @@ DECISION_LINE = re.compile(_RECORD_LEAD + r"[*_]*DECISION[*_]*[ \t]+\d{4}-\d{2}-
 # — what a `review-waived:` line stands on (required_records, #282)
 OWNER_DECISION = re.compile(_RECORD_LEAD + r"[*_]*DECISION[*_]*[ \t]+\d{4}-\d{2}-\d{2}[ \t]+owner\b",
                             re.MULTILINE)
+# an owner line that answers one question (`owner_questions.py veto|answer`, ` — q=<id>`): it
+# answers that question only and backs no cap, waiver or owner decision (read anywhere: fail closed)
+OWNER_Q = re.compile(r"\sq=[0-9a-f]{10}\b")
+
+
+def genuine_owner_line(line: str) -> bool:
+    """Is `line` the owner's own word — an owner DECISION that is no question-id line?"""
+    return bool(OWNER_DECISION.match(line)) and not OWNER_Q.search(line)
+
+
 # an owner's override written by `attest.py --exception`: `REVIEW-EXCEPTION work=<id> round=<r>: …`
 REVIEW_EXCEPTION_LINE = re.compile(
     _RECORD_LEAD + r"REVIEW-EXCEPTION[ \t]+work=(?P<work>(?!<)(?!TODO\b)[^\s:]+)[ \t]+round=(?P<round>\d+):",
@@ -442,7 +452,7 @@ def has_cap_owner_decision(texts: list[str], work_ids: set[str]) -> bool:
         return False
     for text in texts:
         for line in readable(text).splitlines():
-            if not (OWNER_DECISION.match(line) and _CAP_TAG.search(line)):
+            if not (genuine_owner_line(line) and _CAP_TAG.search(line)):
                 continue
             explicit = [m.group("work").rstrip(".,;:)`'\"") for m in _CAP_EXPLICIT_WORK.finditer(line)]
             tokens = explicit if explicit else [m.group("num") for m in _CAP_ISSUE_REF.finditer(line)]
@@ -4131,7 +4141,7 @@ def waiver_owner_findings(rel: str, text: str, tier: int, rules: dict) -> list[s
     from attest_evidence import DEFAULTS  # noqa: PLC0415
     # an unreadable policy ({}) is no lifted duty: the template's rows apply (fail closed)
     rows = [r for r in required_records.table(rules or DEFAULTS) if r["kind"] == "owner-decision"]
-    present = {"owner-decision"} if OWNER_DECISION.search(text) else set()
+    present = {"owner-decision"} if any(genuine_owner_line(ln) for ln in text.splitlines()) else set()
     owed, undecided = required_records.owed(rows, {"tier_from": tier, "waived": True}, present, set())
     # a row a fact left undecided is owed too: no pass on what could not be told
     return [f"{rel}: `review-waived:` without the owner's word — record it in the plan as "

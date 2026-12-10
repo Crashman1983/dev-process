@@ -728,6 +728,19 @@ def _sanitize_tower_table(table: dict[str, Any], *, redact_screen: bool = False)
          "remote": bool(q.get("remote"))}
         for q in (table.get("questions") or [])
     ]
+    # Q: decisions taken on the recommendation — repo paths and the owner-facing text only
+    vetoable = [
+        {"id": str(v.get("id") or ""), "plan": str(v.get("plan") or ""), "branch": str(v.get("branch") or ""),
+         "question": str(v.get("question") or "")[:500], "frame": str(v.get("frame") or "")[:500],
+         "options": [{"key": str(o.get("key") or ""), "label": str(o.get("label") or "")[:200],
+                      "effect": str(o.get("effect") or "")[:300]} for o in (v.get("options") or [])[:26]
+                     if isinstance(o, dict)],
+         "recommendation": str(v.get("recommendation") or "")[:300], "chosen": str(v.get("chosen") or ""),
+         "until": str(v.get("until") or ""), "merged": v.get("merged") if isinstance(v.get("merged"), bool) else None,
+         "state": v.get("state") if v.get("state") in ("open", "closed", "vetoed", "confirmed") else "unknown",
+         "commands": [str(c)[:200] for c in (v.get("commands") or [])[:2]]}
+        for v in (table.get("vetoable") or []) if isinstance(v, dict)
+    ]
     wip = list(table.get("wip") or [])
     lanes = list(table.get("lanes") or [])
     elsewhere = [
@@ -740,6 +753,7 @@ def _sanitize_tower_table(table: dict[str, Any], *, redact_screen: bool = False)
         "overlaps": overlaps,
         "findings": findings,
         "questions": questions,
+        "vetoable": vetoable,
         "wip": wip,
         "lanes": lanes,
         "elsewhere": elsewhere,
@@ -1416,6 +1430,14 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 
     <section class="sec">
       <div class="sec-head">
+        <h2 id="vetoable-heading">Decided on the recommendation</h2>
+        <span class="xs mono muted">the owner can still veto</span>
+      </div>
+      <div id="vetoable-box" class="box"><div class="empty">Loading…</div></div>
+    </section>
+
+    <section class="sec">
+      <div class="sec-head">
         <h2 id="attention-heading">Needs attention</h2>
         <span id="slow-line" class="xs mono muted"></span>
       </div>
@@ -1782,7 +1804,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         logCache.clear();
         openLogs.clear();
         dropImages();
-        for (const boxId of [...SECTIONS.map(s => s[3]), "attention-box", "queue-box"]) {
+        for (const boxId of [...SECTIONS.map(s => s[3]), "vetoable-box", "attention-box", "queue-box"]) {
           const box = document.getElementById(boxId);
           box.textContent = "";
           box.appendChild(el("div", "empty", "Locked — loading…"));
@@ -2318,6 +2340,25 @@ _HTML_PAGE = r"""<!DOCTYPE html>
             r.appendChild(el("span", "mono muted", (q.branch || "") + " " + (q.plan || "")));
             box.appendChild(r);
           }
+        }
+
+        // Decisions taken on the recommendation: open ones first, the recommendation, each option's effect
+        const vet = latest.vetoable || [];
+        document.getElementById("vetoable-heading").textContent =
+          "Decided on the recommendation (" + vet.filter(v => v.state === "open").length + " open)";
+        const vBox = document.getElementById("vetoable-box");
+        vBox.textContent = "";
+        if (!vet.length) vBox.appendChild(el("div", "empty", "None."));
+        for (const v of vet) {
+          const r = el("div", "q-row xs");
+          r.appendChild(el("span", "mono st-" + (v.state === "open" ? "blocked" : v.state === "vetoed" ? "failed"
+            : v.state === "unknown" ? "stale" : "idle"), v.state + (v.state === "open" ? " until " + v.until : "")));
+          r.appendChild(el("span", "", v.question + " — went on with " + v.chosen + ": " + v.recommendation));
+          for (const o of v.options || []) r.appendChild(el("span", "muted", o.key + " " + o.label + ": " + o.effect));
+          r.appendChild(el("span", "mono muted", (v.branch || "") + " " + (v.plan || "")
+            + (v.merged ? " (merged)" : "")));
+          for (const c of v.commands || []) r.appendChild(el("span", "mono", "owner_questions.py " + c));
+          vBox.appendChild(r);
         }
 
         // Findings no row carries

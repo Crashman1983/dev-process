@@ -249,6 +249,16 @@ def load_policy(root: Path, harness: str | None = None) -> dict:
         if (quiet is not None or key == "hold_alarm_minutes" and key in data) and (
                 isinstance(quiet, bool) or not isinstance(quiet, int) or quiet <= 0):
             raise SystemExit(f"dispatch: {name} `{key}` must be a positive integer, got {quiet!r}")
+    # Q: the veto window of a decision taken on the recommendation, and the words that keep a
+    # question the owner's (owner_questions.py); absent keys change nothing
+    hours = data.get("owner_veto_hours")
+    if "owner_veto_hours" in data and (isinstance(hours, bool) or not isinstance(hours, int)
+                                       or not 1 <= hours <= 336):
+        raise SystemExit(f"dispatch: {name} `owner_veto_hours` must be an integer from 1 to 336, got {hours!r}")
+    words = data.get("owner_veto_words")
+    if "owner_veto_words" in data and not (isinstance(words, list) and all(
+            isinstance(w, str) and w.strip() for w in words)):
+        raise SystemExit(f"dispatch: {name} `owner_veto_words` must be a list of non-empty words, got {words!r}")
     for key in ("phases", "tiers", "default"):
         if not isinstance(data.get(key) or {}, dict):
             raise SystemExit(f"dispatch: {name} `{key}` must be an object")
@@ -1143,12 +1153,14 @@ _TEXT_TOOLS = ("grep", "rg", "ls", "head", "tail", "wc", "sed -n", "cat")
 # the process scripts each phase's prompt (`prompt_for`) and agy skill (.agents/skills) tell
 # the worker to run — granted in every spelling the shipped text uses (round-2 finding 3)
 _PHASE_SCRIPTS = {
-    "brainstorm": ("report.py",),
+    # `owner_questions.py ask` only: `veto` and `answer` are the owner's, never a worker's
+    "brainstorm": ("report.py", "owner_questions.py ask"),
     "plan": ("report.py", "gate_runner.py", "process_context.py", "make_review_bundle.py", "attest.py",
-             "check_ui.py", "news.py new", "form.py"),
+             "check_ui.py", "news.py new", "form.py", "owner_questions.py ask"),
     # `dispatch.py policy` only: the read-only cell lookup a delegating execute names, never `start`
     "execute": ("report.py", "gate_runner.py", "process_context.py", "make_review_bundle.py", "attest.py",
-                "red_evidence.py", "news.py new", "dispatch.py policy", "ui_evidence.py check"),
+                "red_evidence.py", "news.py new", "dispatch.py policy", "ui_evidence.py check",
+                "owner_questions.py ask"),
     # `form.py`: the review bundle tells the reviewer to write the report header, verdict and evidence with it
     "review": ("report.py", "make_review_bundle.py", "attest.py", "form.py"),
     "plan_review": ("report.py", "make_review_bundle.py", "attest.py", "form.py"),
@@ -2124,6 +2136,11 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
             f"as {needed} (a quick run has no plan to hold it)" if quick else
             f"question you cannot answer from the plan, the issue or the rules goes into the plan's "
             f"`## Decisions` as {needed}, committed, then `report.py blocked`")
+    # the worker's own question for the owner: the form and the window are in tower.md
+    if phase in ("brainstorm", "plan", "execute") and not quick:
+        asks += ("; a question for the owner goes through `owner_questions.py ask`, which proceeds on "
+                 "your recommendation only when it is reversible; otherwise, and for every other "
+                 "question")
     tail = (f" You are the {phase} session for issue #{issue} on branch `{branch}` ({tier_s}), running as "
             f"{labelled(model, effort)}; {where}. Report each state transition with "
             f"`python3 scripts/process/report.py <state> --issue {issue} --model {model}"
@@ -3201,7 +3218,7 @@ def _valid_record(rec: object) -> bool:
     if not isinstance(rec, dict) or not isinstance(rec.get("branch"), str) or not rec["branch"]:
         return False
     for name in ("branch", "phase", "worktree", "tmux_window", "pid_start", "evidence", "invocation",
-                 "harness", "harness_source", "cls"):
+                 "harness", "harness_source", "cls", "start_head"):
         value = rec.get(name)
         if value is not None and (not isinstance(value, str) or "\0" in value):
             return False
@@ -4185,6 +4202,10 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
            **({"grant_file": str(grant_path), "grants": grants_mode} if grant_path else {}),
            **({"grants": grants_mode} if grants_mode == "own-settings" else {})}
     rec["started"] = started_at
+    # Q: the commit the session starts on — the rework session of an owner veto is the one
+    # whose own plans already held the open rework line here (owner_questions.veto_state)
+    if _review.GIT_SHA.fullmatch(start_head := _out(wt, "rev-parse", "HEAD")):
+        rec["start_head"] = start_head
     if supervised:
         rec["harness"] = "codex" if codex else "antigravity"
         try:
@@ -6584,6 +6605,10 @@ class Row(NamedTuple):
     actor: str
     judge: str
     hold_offer: bool = False
+    # Q: a row that selects only when its fact says so — `when` names a global
+    # `fact(root, rec, rep) -> True | False | str` (a string: unknown, with its diagnostic)
+    when: str | None = None
+    reason: str = "judgement"
 
 
 HOLD_REFUSED_OFFERS = False
@@ -6596,6 +6621,11 @@ CHAIN_ROWS = (
         ("_remote_review_outcome",), "hold", "elsewhere", "judge_remote_review"),
     Row("remote", "remote", None, None, None, None, (), "hold", "elsewhere", "judge_hold"),
     Row("unknown", "unknown", None, None, None, None, (), "hold", "steward", "judge_hold"),
+    Row("owner-veto.return", "local", None, None, False, None, (), "stop, queue the deciding phase",
+        "controller", "judge_owner_veto", when="open_owner_veto", reason="owner-veto"),
+    Row("owner-proceed.blocked", "local", None, ("blocked",), False, None, (),
+        "convert, stop, queue the same phase", "controller", "judge_owner_proceed",
+        when="reversible_owner_questions_only", reason="owner-proceed"),
     Row("no-report", "local", None, ("no-report",), None, None, (), "hold", "worker", "judge_hold"),
     Row("no-issue", "local", None, None, None, None, (), "hold", "steward", "judge_no_issue"),
     Row("plan.planned", "local", "plan", ("planned",), None, None, (),
@@ -6637,8 +6667,10 @@ CHAIN_TAIL = (
 
 
 def _chain_select(kind: str, phase: str | None, state: str, quick: bool,
-                  plan_review: bool, has_issue: bool) -> Row:
-    """Select the first matching declaration, including explicit pre-check cells."""
+                  plan_review: bool, has_issue: bool, when=None) -> Row:
+    """Select the first matching declaration, including explicit pre-check cells. A row
+    with a `when` fact asks `when(row)` only after its other fields match: True selects,
+    False goes on, a string selects the `unknown` row; without a callback it never selects."""
     if kind not in ("remote", "local"):
         kind = "unknown"
     for row in CHAIN_ROWS:
@@ -6651,7 +6683,16 @@ def _chain_select(kind: str, phase: str | None, state: str, quick: bool,
                 and (row.states is None or state in row.states)
                 and (row.quick is None or row.quick == quick)
                 and (row.plan_review is None or row.plan_review == plan_review)):
-            return row
+            if row.when is None:
+                return row
+            if when is None:
+                continue
+            verdict = when(row)
+            if isinstance(verdict, str):
+                return next(r for r in CHAIN_ROWS if r.name == "unknown")
+            if verdict is True:
+                return row
+            continue
     raise AssertionError("chain table has no default")
 
 
@@ -6659,7 +6700,7 @@ def _chain_rows_check() -> None:
     assert CHAIN_ROWS[-1].name == "default"
     assert len({row.name for row in CHAIN_ROWS}) == len(CHAIN_ROWS)
     for row in CHAIN_ROWS:
-        for reader in (*row.facts, row.judge):
+        for reader in (*row.facts, row.judge, *((row.when,) if row.when else ())):
             assert callable(globals().get(reader)), reader
     for step in CHAIN_TAIL:
         assert callable(globals().get(step.run)), step.run
@@ -6695,6 +6736,7 @@ class ChainContext(NamedTuple):
     head: str = ""
     service_tick: bool = False
     row: Row | None = None
+    why: str = ""  # an unknown fact's diagnostic (Q's `when` rows)
 
 
 class GateResult(NamedTuple):
@@ -6723,16 +6765,87 @@ def _chain_context(root: Path, rec: dict, reports: list[dict], dry: bool, *,
     issue = None
     if rep is not None:
         issue = _chain_issue(rec)
+    why = ""
+
+    def when(row: Row) -> bool | str:
+        nonlocal why
+        verdict = globals()[row.when](root, rec, rep)
+        if isinstance(verdict, str):
+            why = verdict
+        return verdict
+
     row = _chain_select(kind, rec.get("phase"), rep.get("state") if rep is not None else "no-report",
-                        bool(rec.get("quick")), bool(rec.get("plan_review")), issue is not None)
-    wt = Path(rec["worktree"]) if kind == "local" and rep is not None and issue is not None and rec.get("worktree") else None
-    return row, ChainContext(root, rec, rep, issue, wt, dry, service_tick=service_tick, row=row)
+                        bool(rec.get("quick")), bool(rec.get("plan_review")), issue is not None, when)
+    if row.when is not None:  # Q's rows read the record's issue and worktree even without a report
+        issue = _chain_issue(rec)
+        wt = Path(rec["worktree"]) if rec.get("worktree") else None
+    else:
+        wt = Path(rec["worktree"]) if kind == "local" and rep is not None and issue is not None and rec.get("worktree") else None
+    return row, ChainContext(root, rec, rep, issue, wt, dry, service_tick=service_tick, row=row, why=why)
 
 
 def judge_hold(ctx: ChainContext) -> Hold:
+    if ctx.row is not None and ctx.row.name == "unknown" and ctx.why:
+        return Hold(f"dispatch: {ctx.record.get('branch')} — unknown: {ctx.why} (the steward looks)", "stderr",
+                    reason="unknown")
     if ctx.record.get("state") == "unknown" or (ctx.report or {}).get("state") == "unknown":
         return Hold(reason="unknown")
     return Hold(actor=ctx.row.actor if ctx.row is not None else "steward")
+
+
+# --- Q: an owner decision taken on the recommendation (owner_questions.py) --------------------
+# Thin globals: the facts read git only; the effects stop and queue through this module.
+
+def _owner_questions():
+    import owner_questions  # noqa: PLC0415  (Q's lines, facts and effects)
+    return owner_questions
+
+
+def _this():
+    """This module as Q's helpers call it (a test's monkeypatched names included)."""
+    import types  # noqa: PLC0415
+    return types.SimpleNamespace(**globals())
+
+
+def open_owner_veto(root: Path, rec: dict, rep: dict | None) -> bool | str:
+    return _owner_questions().veto_fact(root, rec, rep, _this())
+
+
+def reversible_owner_questions_only(root: Path, rec: dict, rep: dict | None) -> bool | str:
+    return _owner_questions().proceed_fact(root, rec, rep, _this())
+
+
+def judge_owner_veto(ctx: ChainContext) -> Hold | Advance:
+    oq, branch = _owner_questions(), ctx.record["branch"]
+    state = oq.veto_state(ctx.root, ctx.record, ctx.report, _this())
+    if not isinstance(state, oq.VetoState):
+        return Hold(f"dispatch: {branch} — owner veto unknown: {state or 'it changed under the tick'}",
+                    "stderr", "unknown", "steward")
+    ids = ", ".join(f"q={v.id}" for v in state.vetoes)
+    if state.rework:
+        return Hold(f"dispatch: {branch} — rework ended without marking {ids} answered; the steward decides",
+                    "stderr", "owner-veto", "steward")
+    if not state.ended:
+        return Hold(f"dispatch: {branch} — owner veto {ids}: the session still runs; the steward holds it "
+                    f"until it ends, then it returns to {state.target}", "stderr", "owner-veto", "steward")
+    return Advance(phase=state.target, effect="owner_veto_return")
+
+
+def owner_veto_return(ctx: ChainContext) -> None:
+    _owner_questions().veto_return(ctx, _this())
+
+
+def judge_owner_proceed(ctx: ChainContext) -> Hold | Advance:
+    oq = _owner_questions()
+    state = oq.proceed_state(ctx.root, ctx.record, ctx.report, _this())
+    if not isinstance(state, oq.ProceedState):
+        return Hold(f"dispatch: {ctx.record['branch']} — owner question unknown: {state or 'it changed'}",
+                    "stderr", "owner-proceed", "steward")
+    return Advance(phase=ctx.record.get("phase"), effect="owner_proceed_resume")
+
+
+def owner_proceed_resume(ctx: ChainContext) -> None:
+    _owner_questions().proceed_resume(ctx, _this())
 
 
 class RemoteReviewOutcome(NamedTuple):
@@ -7023,8 +7136,14 @@ def _chain_dry_run(state: ChainProgress) -> ChainProgress | None:
 def _chain_fork_point(state: ChainProgress) -> ChainProgress | None:
     ctx = state.ctx
     wt = ctx.worktree
-    if state.advance.phase != "execute":
-        return state
+    if state.advance.effect is not None and state.advance.phase == "execute" and (
+            ctx.record.get("phase") in ("brainstorm", "plan") or ctx.record.get("plan_review")):
+        # a named effect returns work, it never carries a plan past its review and gates
+        print(f"dispatch: {ctx.record['branch']} — {state.advance.effect} would skip the plan gates; "
+              "nothing queued (the steward looks)", file=sys.stderr)
+        return None
+    if state.advance.phase != "execute" or state.advance.effect is not None:
+        return state  # a named effect (Q's returns) runs no plan gates
     if wt is None or not wt.is_dir():
         if ctx.service_tick:
             hold = _plan_gate_hold(ctx, "unknown", "steward", "the worktree is unavailable")
@@ -7249,9 +7368,9 @@ def controller_view(root: Path) -> dict:
         if report_error and not rec.get("remote"):
             row = _chain_select("unknown", None, "no-report", False, False, False)
             guard = None
-        why = (report_error or "record state unknown") if row.name == "unknown" else (
+        why = (report_error or ctx.why or "record state unknown") if row.name == "unknown" else (
             f"awaiting {guard}" if guard else row.name)
-        reason = "unknown" if row.name == "unknown" else "judgement"
+        reason = "unknown" if row.name == "unknown" else row.reason
         items.append({"subject": rec["branch"], "branch": rec["branch"], "issue": ctx.issue if ctx.issue is not None else rec.get("issue"),
                       "phase": rec.get("phase"), "report": ctx.report, "row": row.name,
                       "actor": row.actor, "reason": reason, "status": "unknown" if row.name == "unknown" else "hold",

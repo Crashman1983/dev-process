@@ -785,6 +785,27 @@ def test_an_owner_decision_row_of_the_project_is_met_by_the_owners_line(repo):
     assert "no owner's word" not in r.stderr, r.stderr
 
 
+def test_a_question_id_owner_line_backs_no_owner_decision(repo):
+    """Q (T7): an owner line written by `owner_questions.py veto|answer` (` — q=<id>`) answers that
+    question only; it never stands in for the owner's word a project row owes. The genuine line does."""
+    _git(repo, "checkout", "-q", "main")
+    (repo / "docs/process/model-policy.local.json").write_text(json.dumps({"review_evidence": {
+        "required_records_extra": [{"kind": "owner-decision", "when": {"tier_from": 2}}]}}))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "chore: policy")
+    _git(repo, "checkout", "-q", "7-widget")
+    _git(repo, "rebase", "-q", "main")
+    plan = repo / ".process-work/plans/2026-10-14-widget.md"
+    plan.write_text(plan.read_text() + '\n- DECISION 2026-10-21 owner ("fine"): option A (keep) — keep it? — q=0123456789\n')
+    _git(repo, "commit", "-qam", "decision: answer q=0123456789")
+    r = _attest(repo, "--with", _report(repo))
+    assert r.returncode == 1 and "no owner's word" in r.stderr, r.stderr
+    plan.write_text(plan.read_text() + "\n- DECISION 2026-10-21 owner: ship the widget as planned\n")
+    _git(repo, "commit", "-qam", "docs: owner decides")
+    r = _attest(repo, "--with", _report(repo))
+    assert "no owner's word" not in r.stderr, r.stderr
+
+
 def test_a_plan_review_skip_names_the_plan_work(repo):
     plan = repo / ".process-work/plans/2026-10-14-widget.md"
     plan.write_text(PLAN + "\nskipped plan-review work=widget: the sonnet session wrote it\n")

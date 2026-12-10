@@ -24,6 +24,7 @@ conversations.
 | `reports` | the latest `report.py` line per worker | state each worker claims, and how long ago |
 | `sessions` | every worker `dispatch.py` started: phase, model, where (tmux window or pid), alive, last printed line and when | the look at the workers; `dispatch.py log <branch>` for more |
 | `questions` | open `DECISION NEEDED` lines in active plans | what a worker cannot decide — the steward decides a technical one or asks the owner ("A worker's decision partner", below), answered as a `DECISION` line (a question kept in place and marked `(answered …)` before its colon counts as answered too) |
+| `vetoable` | questions a worker proceeded on its recommendation (`owner_questions.py ask`): question, options, the chosen one, the veto window, merged or not, state, the owner's commands | what the owner can still veto ("A worker's decision partner", below) |
 | `findings` | deterministic, each with a *because* | the list to act on |
 | `umbrellas` | committed umbrella groups with part states, local caps, observed plan and code verdicts, and local runtime | coordinate each open part and archive closed packages |
 | `--wait`, `--section` (flags) | `--wait [--timeout S] [--states a,b]` blocks on this host's reports file and prints each new matching line as JSON (exit 0; 3 on timeout; 2 outside a clone); with `stale` among the states it also ends on a live session silent too long, with `prompt` on a tmux session at a permission prompt (below); `--json --section NAME` (repeatable) prints only those keys | the steward's harness-neutral watch (`/tower`); a small read instead of the whole table |
@@ -40,6 +41,10 @@ unknown independently of the review rows. The driver reads both
 - **umbrella-unreadable** (high) — the committed policy, part state or review history could not be read. Pause action on the affected policy or part, including when there are no group rows.
 - **umbrella-closed** — all parts have landed or dropped. A lead branch can land the exact umbrella archive move through finish.
 - **question** (high) — a worker wrote `DECISION NEEDED … — options: …; recommendation: …` into its plan: sort it now — decide or ask the owner ("A worker's decision partner") — and answer in the plan
+- **owner-veto-followup** (medium) — the owner vetoed a question after its work merged: the local branch `owner-veto/<id>` holds a follow-up plan with an open steward question; nothing reverts on its own — turn it into a work item ("A worker's decision partner")
+- **owner-veto-raced** (high) — the owner's line on a branch did not merge with its work: rerun `owner_questions.py veto <id>` with the owner's words (it is idempotent and opens the follow-up branch from the integration ref)
+- **owner-veto-held** (high) — a vetoed branch has an open rework line, its phase is not queued and no session takes it: queue the phase with the owner's words (`dispatch.py queue add --phase <p> --branch <b> --brief …`)
+- **proceeded-touches-protected** (low) — a question proceeded on a branch that changes protected paths: the armed train holds it for the manual train; the owner sees it before the window closes
 - **overlap** (high for a shared file, low for a shared directory) — never with the integration branch, and `.process-work/` (which every branch writes) is not a shared directory
 - **plan-without-issue** — Tier 2+ plan, no issue, not waived
 - **plan-without-decisions** — Tier 2+ plan without a `## Decisions` section
@@ -291,7 +296,67 @@ fix or accepts with its reasons as `DECISION <date> steward:
 usability-limited work=<id> after=<id7>,… — <reasons>` (an owner grant,
 #498: it covers only the AFTERs it names, a new render voids it; `not
 usable` is never accepted). That line is a decision, not a review: the
-steward still writes no REVIEW line and no report. The tower flags a live worker that printed
+steward still writes no REVIEW line and no report.
+
+*Recommendation and veto window.* A worker that has a question for the owner
+does not wait for the steward: in brainstorm, plan or execute (not quick) it
+writes the owner form with its Write tool to a scratch file (the prompt's
+temp space, never the plan) and runs `owner_questions.py ask --plan <plan>
+--file <file>` (`--stdin` for a caller that may pipe); `ask` inserts the
+block into the plan's `## Decisions` and commits it, so the plan stays
+unedited until then (a plan with uncommitted edits is refused):
+
+```
+- DECISION NEEDED <date> owner: <question in plain words>
+  - frame: <what the work is for, why it stopped, where in the flow it stands>
+  - option A: <label> effect: <what the owner would feel: time, cost, risk, users>
+  - option B: <label> effect: <…>
+  - recommendation: A <why>
+  - reversible: yes — <why undoing it is an ordinary code change> | no — <why>
+```
+
+`ask` gives the question an id (`q=<10 hex>`, the last field of every line it
+writes) and commits the plan. Only a well-formed block that the worker
+declares reversible, whose text names no owner step or irreversible class
+(a cap, a waiver, an exception, a release, a budget, the goal or scope, data
+and migrations, secrets, costs, a deploy, a publication, an owner-approved
+basis, the policy's `owner_veto_words`) and whose branch changes no
+protected path, proceeds: the line becomes
+`DECISION <date> proceeded-on-recommendation (veto until <YYYY-MM-DDTHHMMZ>,
+phase <p>): option <L> (<label>) — <question> — q=<id>` and the worker goes
+on with its recommendation. Code can only make a question irreversible, never
+reversible; unsure, malformed or unreadable waits as an open `DECISION NEEDED
+<date> owner:` with a `blocked` report, as before. The window is
+`owner_veto_hours` (policy, default 24, 1–336) from the proceed; the merge
+does not wait for it. The tower's `vetoable` section shows each proceeded
+question with its commands. Only `owner_questions.py veto <id>` and
+`owner_questions.py answer <id> [--option <L>]`, with the owner's own words
+(`--text` or `--stdin`, `--via session|bridge|…`), write an `owner` line for
+a question id — a q-id `owner` line never backs a round cap, a review waiver
+or an owner decision in the attest evidence; those keep their own lines and
+`attest.py --exception`. A veto before the merge writes an open
+`DECISION NEEDED <date> rework: owner veto — redo the <p> phase without
+option <L>` line: train and finish hold the branch, and the controller
+returns the phase to a new session once the running one ended (it never
+types into a live one). The rework session marks the line answered in one
+spelling only, the mark right after `rework` and the rest of the line kept:
+`DECISION NEEDED <date> rework (answered <date>): owner veto — …`; a mark
+anywhere else reads as malformed (`unknown` for the steward). A veto after the merge (W2) makes a local branch
+`owner-veto/<id>` with a follow-up plan holding a steward question; there is
+no automatic revert. A late veto (after the window) is recorded the same way
+and marked ` (late)`. Two controller rows act on these lines:
+`owner-veto.return` stops an ended session of a vetoed branch and queues the
+phase named in the rework line once — never the rework session itself, and
+never forward: a session before that phase (a plan before an execute veto)
+runs its own row with its review and gates, and the next session of the
+vetoed phase is the rework session — and `owner-proceed.blocked` takes a
+`blocked` worker whose only open question is one reversible owner question,
+spelled exactly as the form above (`- DECISION NEEDED <date> owner:`; any
+other spelling stays the steward's), converts it to a proceed once and
+queues the phase again. A fact either row cannot read shows as
+`unknown: <why>` for the steward.
+
+The tower flags a live worker that printed
 nothing for 30 minutes while its phase is not over: `waiting-for-input`
 when it routed its question (an open `DECISION NEEDED`, a `blocked`
 report), `question-unrouted` when it did not — then the question sits on

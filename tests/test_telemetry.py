@@ -660,6 +660,33 @@ def test_flow_traces_one_issue_from_planning_to_deploy_and_follow_up(render, tmp
     assert it["tokens"]["quality"] == "missing"  # no transcripts glob: never a zero
 
 
+def test_flow_counts_quoted_owner_lines_and_q_lines(render, tmp_path):
+    """Q (T8): an owner line with the owner's words in quotes (a veto, an answer, colons and
+    `"): ` inside) is owner effort; `owner-team` and `owners` are not; `proceeded` and
+    `vetoed` are counted from Q's own parser."""
+    from datetime import datetime, timezone
+    out = _flow_repo(render, tmp_path)
+    plan = out / ".process-work/plans/archive/2026-10-01-faster.md"
+    plan.write_text(plan.read_text() + "".join([
+        "- DECISION 2026-10-01 proceeded-on-recommendation (veto until 2026-10-02T1000Z, phase plan): "
+        "option A (keep) — keep it? — q=0123456789\n",
+        "  - option A: keep effect: same\n  - option B: drop effect: less\n",
+        '- DECISION 2026-10-01 owner ("no: drop it"): veto — keep it? — q=0123456789\n',
+        "- DECISION 2026-10-01 proceeded-on-recommendation (veto until 2026-10-02T1000Z, phase plan): "
+        "option A (yes) — name it? — q=abcdefabcd\n",
+        "  - option A: yes effect: named\n  - option B: no effect: unnamed\n",
+        '- DECISION 2026-10-01 owner ("fine"): option A (yes) — name it? — q=abcdefabcd\n',
+        "- DECISION 2026-10-01 owner (by mail): keep the cache\n",
+        "- DECISION 2026-10-01 owner-team: not the owner\n",
+        "- DECISION 2026-10-01 owners: neither\n",
+    ]), encoding="utf-8")
+    m = _flow_module(out)
+    [it] = m.flow_items(out, issue=12, now=datetime(2026, 12, 31, tzinfo=timezone.utc))
+    assert it["owner_decisions"]["value"] == 4
+    assert it["proceeded"] == {"value": 2, "quality": "proxy"}
+    assert it["vetoed"] == {"value": 1, "quality": "proxy"}
+
+
 def test_flow_says_what_is_missing_instead_of_guessing(render, tmp_path):
     out = _flow_repo(render, tmp_path)
     (out / ".git/process-train/phases.jsonl").unlink()

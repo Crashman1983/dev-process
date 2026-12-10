@@ -62,7 +62,7 @@ sys.dont_write_bytecode = True
 from check_review import (  # noqa: E402  (sibling import; the guard above keeps it clean)
     DATE_PREFIX,
     DESIGN_DOC_PREFIX,
-    OWNER_DECISION,
+    genuine_owner_line,
     PLACEHOLDER,
     PLAN_KINDS,
     PLANS_ARCHIVE,
@@ -2917,7 +2917,7 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         skips=skips, refute=_refuted([own], plan_ids),
         report_refute=_refuted(report_texts, plan_ids),
         root_cause=_root_caused(mine, plan_ids),
-        owner_decision=bool(OWNER_DECISION.search(_unfenced(own))),
+        owner_decision=any(genuine_owner_line(ln) for ln in _unfenced(own).splitlines()),
         fix_streak=None if plan_review else _fix_streak(root, review_base, head),
         blocked_rounds=None if rounds is None else len(rounds),
         # the follow-up blocks: every blocked round but the lowest

@@ -537,6 +537,21 @@ def _read_blobs(root: Path, oids: list[str]) -> dict[str, str]:
     return {o: found[o] for o in oids if o in found}
 
 
+def vetoable(root: Path, now=None) -> list[dict]:
+    """Decisions a worker took on the recommendation, with the veto window — the rows and
+    their findings come from `owner_questions.vetoable` (Q's one parser of its lines)."""
+    import owner_questions  # noqa: PLC0415
+
+    try:
+        return owner_questions.vetoable(root, now)
+    except Exception as exc:  # noqa: BLE001 — an unreadable source costs a row, never the table
+        return [{"id": "", "plan": "", "branch": "", "question": "", "frame": "", "options": [],
+                 "recommendation": "", "chosen": "", "until": "", "merged": None, "state": "unknown",
+                 "commands": [], "flags": [{"kind": "vetoable-error", "severity": "medium",
+                                            "what": "the decisions taken on the recommendation cannot be read",
+                                            "because": str(exc)[:300]}]}]
+
+
 def questions(root: Path, wts: list[dict], elsewhere: list[dict] | None = None) -> list[dict]:
     """Open `DECISION NEEDED <date> <who>: <question — options … recommendation …>`
     lines in active plans — in every worktree of this clone (a worker's plan
@@ -1506,6 +1521,9 @@ def findings(table: dict, stale_minutes: int, prompt_minutes: int = PROMPT_MINUT
                                "decision partner\"): decide a technical one as a DECISION … steward: line and "
                                "tell the owner in two plain sentences, or ask the owner the rest in the owner's "
                                "terms; write the answer back as a DECISION line"})
+    for row in table.get("vetoable", []):
+        for flag in row.get("flags") or []:
+            out.append({"plan": row.get("plan"), "branch": row.get("branch"), **flag})
     for o in table["overlaps"]:
         out.append({"kind": "overlap", "severity": "high" if o["kind"] == "file" else "low",
                     "what": f"{o['a']} and {o['b']} both carry {o['kind']}(s): {', '.join(o['paths'][:5])}",
@@ -1952,7 +1970,7 @@ DEFAULT_SECTIONS = (
     "worktrees", "elsewhere", "elsewhere_residue",
     "overlaps", "plans", "questions", "sessions", "reviews",
     "gates", "lanes", "balance", "reports", "historical_done_count",
-    "holds", "wip", "remote_fetched", "findings", "umbrellas", "risks",
+    "holds", "wip", "remote_fetched", "findings", "umbrellas", "risks", "vetoable",
 )
 SECTIONS = (*DEFAULT_SECTIONS, "controller")
 _SECTION_DEPS: dict[str, tuple[str, ...]] = {
@@ -1961,11 +1979,12 @@ _SECTION_DEPS: dict[str, tuple[str, ...]] = {
     "overlaps": ("worktrees", "elsewhere"),
     "plans": ("worktrees",),
     "questions": ("worktrees", "elsewhere"),
+    "vetoable": ("worktrees", "elsewhere"),
     "reports": ("worktrees",),
     "historical_done_count": ("reports",),
     "findings": ("worktrees", "elsewhere", "elsewhere_residue", "overlaps",
                  "plans", "questions", "sessions", "gates", "reports",
-                 "holds", "balance"),
+                 "holds", "balance", "vetoable"),
 }
 
 
@@ -2083,6 +2102,8 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
         table["plans"] = plans_everywhere(root, wts)
     if "questions" in need:
         table["questions"] = questions(root, wts, elsewhere)
+    if "vetoable" in need:
+        table["vetoable"] = vetoable(root)
     if "sessions" in need:
         table["sessions"] = sessions(root, hold_alarm_minutes=hold_alarm_minutes, now=now, inventory=inventory)
     if "reviews" in need:
@@ -2171,6 +2192,12 @@ def render(table: dict) -> str:
             lines.append(f"  - {s['branch']}: {s['phase']} #{s['issue']} {s['model']} {s['where']} "
                          f"{s['state'].upper()}"
                          + (f" · {s['minutes_since_output']} min ago: {s['last_output'][-100:]}" if s['last_output'] else ""))
+    live = [v for v in table.get("vetoable") or [] if v.get("state") in ("open", "unknown")]
+    if live:
+        lines.append(f"decided on the recommendation, veto open ({len(live)}):")
+        for v in live:
+            lines.append(f"  - q={v['id']} {v['state']} until {v['until']} on {v['branch']}: option "
+                         f"{v['chosen']} — {v['question'][:140]}")
     if table.get("questions"):
         lines.append(f"questions ({len(table['questions'])}):")
         for q in table["questions"]:
