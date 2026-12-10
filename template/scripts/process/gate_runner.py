@@ -477,14 +477,18 @@ _PLAN_FORM_FINDING = re.compile(r"(.+:\d+): (form criteria\b.*)")
 _GATE_FRAME = re.compile(
     r"(?:.*[ :])?FAILED:|(?:\S+: )?REFUSED(?: — [^:]+)?:|"
     r"(?:\S+: )?OK(?: \(.+\))?|(?:FAILED|ABORTED) gates: .*|"
-    r"={2,}.*={2,}|_{3,}.*_{3,}|[-=_]{3,}")
+    r"[-=]{2,}.*[-=]{2,}|_{3,}.*_{3,}|[-=_]{3,}")
+_PYTEST_FRAME = ("platform ", "rootdir:", "configfile:", "plugins:", "collected ", "cachedir:")
+_FAILURE_LINE = re.compile(
+    r"^(?:(?:FAILED|ERROR)\s+|E {3,})\S|\b(?:error:|Error\b|\w+Error:|refused\b)")
 
 
 def _diagnostic_lines(output: str):
     traceback = False
     for raw in output.splitlines():
         line = raw.strip()
-        if not line or line.startswith(PHASE_MARK) or _NOTE_LINE.match(line) or _GATE_FRAME.fullmatch(line):
+        if (not line or line.startswith(PHASE_MARK) or line.startswith(_PYTEST_FRAME)
+                or _NOTE_LINE.match(line) or _GATE_FRAME.fullmatch(line)):
             continue
         if line == "Traceback (most recent call last):" or raw.startswith('  File "'):
             traceback = True
@@ -498,8 +502,10 @@ def _diagnostic_lines(output: str):
 
 def fail_reason(stdout: str, stderr: str, rc: int) -> str:
     """Keep the first actionable gate finding in a bounded event field."""
-    first = None
+    failure = None
+    fallback = None
     for output in (stdout, stderr):
+        first_line = None
         for line in _diagnostic_lines(output):
             if match := _FORM_FINDING.fullmatch(line):
                 rel, rule, message = match.groups()
@@ -507,9 +513,11 @@ def fail_reason(stdout: str, stderr: str, rc: int) -> str:
             if match := _PLAN_FORM_FINDING.fullmatch(line):
                 rel, message = match.groups()
                 return f"form.plan.criteria {rel}: {message}"[:240]
-            if first is None:
-                first = line
-    return (first or f"exit {rc}")[:240]
+            if failure is None and _FAILURE_LINE.search(line):
+                failure = line
+            first_line = first_line or line
+        fallback = first_line or fallback  # stderr takes precedence for unclassified lines
+    return (failure or fallback or f"exit {rc}")[:240]
 
 
 def _emit(output: str, known: set[str], seen: set[str], show_all: bool) -> int:

@@ -192,12 +192,17 @@ def test_nodes_cli_prints_and_says_so_when_nothing_ran(render, tmp_path):
 
 
 @pytest.mark.parametrize(("stdout", "stderr", "expected"), [
-    ("form FAILED:\n  - generic\n  - .process-work/r.md: form.report.layout: missing row\n",
-     "ignored\n", "form.report.layout .process-work/r.md: missing row"),
-    ("check FAILED:\n\n  - rule broke\n  - another finding\n", "ignored\n", "rule broke"),
-    ("bare output\n", "\n  stderr detail\nother\n", "bare output"),
+    ("form FAILED:\n  - error: generic\n", "  - .process-work/r.md: form.report.layout: missing row\n",
+     "form.report.layout .process-work/r.md: missing row"),
+    ("check FAILED:\n\n  - rule broke\n  - another finding\n", "", "rule broke"),
+    ("bare output\n", "\n  stderr detail\nother\n", "stderr detail"),
+    ("progress\nERROR tests/test_gate.py\n", "stderr detail\n", "ERROR tests/test_gate.py"),
+    ("progress\nError loading policy\n", "stderr detail\n", "Error loading policy"),
+    ("progress\npolicy check refused input\n", "stderr detail\n", "policy check refused input"),
     ("check: note: setup\ncheck FAILED:\n", "\n  stderr detail\nother\n", "stderr detail"),
     ("== Running local check ==\n", "gate-phase: check start 1.0\n", "exit 1"),
+    ("platform linux -- Python\nrootdir: /tmp\nconfigfile: pytest.ini\nplugins: xdist\n"
+     "collected 0 items\ncachedir: .pytest_cache\n--- session summary ---\n", "", "exit 1"),
     ("form: .process-work/r.md: form.report.layout: missing row\n", "ordinary failure\n",
      "form.report.layout .process-work/r.md: missing row"),
     ("", "", "exit 1"),
@@ -207,6 +212,40 @@ def test_fail_event_reason(render_ro, stdout, stderr, expected):
     """AC-5. A form rule takes precedence, with bounded fallbacks."""
     runner = load_script(render_ro({"project_name": "d"}) / "scripts/process/gate_runner.py")
     assert runner.fail_reason(stdout, stderr, 1) == expected
+
+
+def test_failing_pytest_gate_records_the_failure(render, tmp_path, monkeypatch):
+    """AC-5. A real pytest run records an assertion or failed test node."""
+    out = _project(render, tmp_path)
+    rel = "tests/test_failing.py"
+    write(out, rel, "def test_failure():\n    assert 1 == 2\n")
+    write(out, "docs/process/gates.local.json", json.dumps({
+        "pytest": {"module": None, "exec": [sys.executable, "-m", "pytest", "--color=no", rel]},
+    }))
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+
+    run = _run(out)
+    assert run.returncode == 1 and f"FAILED {rel}::test_failure" in run.stdout
+    event, = (event for event in _events(out) if event["gate"] == "pytest")
+    assert event["outcome"] == "fail"
+    reason = event["reason"]
+    assert reason.startswith(f"FAILED {rel}::test_failure") or reason.split(maxsplit=1) == ["E", "assert 1 == 2"]
+
+
+def test_failing_gate_records_stderr_error_after_stdout_progress(render, tmp_path):
+    """AC-5. The event names the error from a gate that uses both streams."""
+    out = _project(render, tmp_path)
+    write(out, "scripts/bad_gate.py", "import sys\nprint('running checks...')\n"
+          "print('loading policy', file=sys.stderr)\n"
+          "sys.exit('error: invalid policy')\n")
+
+    run = _run(out)
+    assert run.returncode == 1 and "running checks..." in run.stdout
+    assert "error: invalid policy" in run.stderr
+    event, = (event for event in _events(out) if event["gate"] == "bad")
+    assert event["outcome"] == "fail"
+    assert event["reason"] == "error: invalid policy"
 
 
 def test_gate_output_pinned(render, tmp_path):
