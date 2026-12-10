@@ -1266,7 +1266,8 @@ def _requeue(ctx, d, phase: str, brief: str) -> None:
                     brief=brief, cls=rec.get("cls"), harness=d.carried_harness(rec, phase))
     except (OSError, SystemExit) as exc:
         print(f"dispatch: {branch} stopped, but {phase} could not be queued ({exc}) — queue it by hand: "
-              f"dispatch.py queue add --issue {ctx.issue} --phase {phase} --branch {branch} --brief "
+              f"dispatch.py queue add --issue {ctx.issue} --phase {phase}"
+              + (f" --tier {tier}" if tier is not None else "") + f" --branch {branch} --brief "
               f"{json.dumps(brief, ensure_ascii=False)}", file=sys.stderr)
         return
     print(f"dispatch: {branch} — {phase} queued again ({brief[:120]})")
