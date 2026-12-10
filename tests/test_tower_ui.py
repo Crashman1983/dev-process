@@ -465,7 +465,7 @@ def test_tower_ui_regressions_review_and_refutation(render, tmp_path, monkeypatc
     # Steward-written report via real report.py (branch=main, worker=feat/77, note=...) must bind to feat/77, not main
     rep_run = subprocess.run(
         [sys.executable, str(out / "scripts/process/report.py"), "blocked",
-         "--worker", "feat/77", "--note", "REAL_REPORT_NOTE_77"],
+         "--class", "other", "--worker", "feat/77", "--note", "REAL_REPORT_NOTE_77"],
         cwd=out, capture_output=True, text=True, check=True,
     )
     assert rep_run.returncode == 0
@@ -1446,3 +1446,18 @@ def test_vetoable_rendered_and_sanitized(render, tmp_path):
     html = mod.INDEX_HTML if hasattr(mod, "INDEX_HTML") else ""
     page = html or next(v for k, v in vars(mod).items() if isinstance(v, str) and "attention-box" in v)
     assert 'id="vetoable-box"' in page and "Decided on the recommendation" in page
+
+
+def test_stale_blocked_finding_survives_remote_cooldown(render, tmp_path):
+    out = render(tmp_path, {"project_name": "d", "modules": {"tower_ui": True}})
+    ui = _load_ui(out, "tower_stale_blocked")
+    finding = {"kind": "stale-blocked", "severity": "medium", "branch": "7-work",
+               "what": "7-work: stale blocked, 48 h [class wait]",
+               "because": "48 h; later idle; 7-work@other yesterday; the steward decides"}
+    snapshot = {"host": "here", "reports": [{"worker": "7-work", "host": "other", "state": "blocked"}],
+                "findings": [finding]}
+    preserved = ui._extract_remote_preserve(snapshot)
+    local = {"host": "here", "findings": []}
+    ui._apply_remote_preserve(local, preserved)
+    assert local["findings"] == [finding]
+    assert ui._sanitize_tower_table(local, redact_screen=True)["findings"] == [finding]

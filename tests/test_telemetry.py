@@ -1676,6 +1676,7 @@ def test_a_worker_states_its_usage_and_models_shows_it(render, tmp_path):
     rep = out / "scripts/process/report.py"
     env = {**os.environ, "PROCESS_PHASE": "execute", "PROCESS_MODEL": "deepseek-v4.1-flash"}
     r = subprocess.run([sys.executable, str(rep), "blocked", "--issue", "7", "--worker", "w7",
+                        "--class", "red", "--note", "Review found a failure",
                         "--usage", "input=1000,cached=200,output=300,cost_usd=0.02"],
                        cwd=out, capture_output=True, text=True, env=env)
     assert r.returncode == 0, r.stderr
@@ -1694,7 +1695,8 @@ def test_a_worker_states_its_usage_and_models_shows_it(render, tmp_path):
     assert "1,500 (1)" in row and "$0.02" in row, text
     # cross-model review: a re-dispatch on another model dropped the first model's stated tokens
     later = {**env, "PROCESS_MODEL": "claude-opus-5"}
-    subprocess.run([sys.executable, str(rep), "blocked", "--issue", "7", "--worker", "w7"],
+    subprocess.run([sys.executable, str(rep), "blocked", "--issue", "7", "--worker", "w7",
+                    "--class", "red", "--note", "Failure still needs a fix"],
                    cwd=out, capture_output=True, text=True, env=later, check=True)
     text = subprocess.run([sys.executable, str(out / "scripts/process/process_kpis.py"), "models"],
                           cwd=out, capture_output=True, text=True).stdout
@@ -4160,3 +4162,20 @@ def test_handoff_report_without_an_issue_does_not_create_an_association(render, 
     _host_report(out, _at(2, 10), "planned", "work-1", 1)
     row = _flow_module(out).flow_panel(out, now=_dt(7))["rows"]["plan_wait"]
     assert row["median_h"] == 1 and row["estimated"] == 1
+
+
+def test_intake_counts_reported_work_without_a_verified_merge_snapshot(render, tmp_path):
+    from datetime import datetime, timezone
+
+    out = _merges_repo(render, tmp_path)
+    intake = _flow_module(out)
+    import tower
+
+    _g(out, "checkout", "-qb", "7-work")
+    _put(out, "change", {"work": "first"}, _at(2))
+    tower._report.write_report(out, "pushed", issue=7, note="", worker="7-work")
+    _g(out, "checkout", "-q", "main")
+    _g(out, "merge", "--no-ff", "-m", "Land #7", "7-work")
+    seen = intake.intake_table(out, now=datetime.now(timezone.utc), fetch=_fetch([_issue(7, "Open")]),
+                               label_claims=_no_claims)
+    assert seen["counts"]["tower"]["value"] == 1

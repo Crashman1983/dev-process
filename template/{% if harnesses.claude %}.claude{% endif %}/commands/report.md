@@ -9,7 +9,7 @@ whole budget.
     uv run scripts/process/report.py planned      --issue N --model <id> --note "plan committed, tier 2"
     uv run scripts/process/report.py pushed       --issue N --model <id>
     uv run scripts/process/report.py review-pass  --issue N --model <id>
-    uv run scripts/process/report.py blocked      --issue N --model <id> --note "lane held by full run; waiting"
+    uv run scripts/process/report.py blocked      --class wait --issue N --model <id> --note "lane held by full run; waiting"
     uv run scripts/process/report.py idle                   --model <id> --note "ready for the next issue"
 
 `--model` is your own model id, verbatim (a dispatched session has it in
@@ -32,3 +32,5 @@ local or remote-tracking branch — the train and the tower match reports by
 branch; a detached `HEAD` or an unknown name exits 2. `done` and `idle` may
 name a branch already deleted after its merge, if the phase history or an
 earlier report knows it.
+
+For a `blocked` report, supply a non-empty `--note` and one `--class` value from `decision`, `form`, `red`, `wait`, `infra`, or `other`.

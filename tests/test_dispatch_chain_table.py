@@ -122,6 +122,11 @@ def test_rows_select_and_are_reachable(chain_case):
     proceed = d._chain_select("local", "plan", "blocked", False, False, True,
                               lambda r: r.name == "owner-proceed.blocked")
     assert proceed.name == "owner-proceed.blocked" and proceed.reason == "owner-proceed"
+    order = [row.name for row in d.CHAIN_ROWS]
+    assert order[order.index("owner-proceed.blocked") + 1] == "owner-answer.blocked"
+    answer = d._chain_select("local", "plan", "blocked", False, False, True,
+                             lambda r: r.name == "owner-answer.blocked")
+    assert answer.name == "owner-answer.blocked" and answer.reason == "owner-answer"
     # a fact is asked only after its row's other fields match: quick and remote records never ask
     asked.clear()
     assert d._chain_select("local", "execute", "blocked", True, False, True, lambda r: asked.append(r) or True).name \

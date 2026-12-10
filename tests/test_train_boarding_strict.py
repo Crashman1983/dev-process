@@ -936,8 +936,9 @@ def published_origin(render_git, tmp_path, monkeypatch):
 
 
 def _published_report(other, worker, state, *, host="review-host"):
+    extra = ["--class", "wait", "--note", "Waiting for a fresh pass"] if state == "blocked" else []
     subprocess.run([sys.executable, str(other / "scripts/process/report.py"), state,
-                    "--worker", worker, "--model", "fixture", "--sync"], cwd=other,
+                    "--worker", worker, "--model", "fixture", "--sync", *extra], cwd=other,
                    env={**os.environ, "PROCESS_HOST": host}, check=True, capture_output=True)
 
 
@@ -1028,7 +1029,7 @@ def test_origin_passenger_is_revalidated_after_the_suite(
     if change == "late-report":
         commands.append(["env", "PROCESS_HOST=review-host", sys.executable,
                          str(other / "scripts/process/report.py"), "blocked", "--worker", branch,
-                         "--model", "fixture", "--root", str(other), "--sync"])
+                         "--class", "wait", "--note", "late hold", "--model", "fixture", "--root", str(other), "--sync"])
     suite_file.write_text("set -eu\n" + "\n".join(shlex.join(args) for args in commands + [["touch", str(ran)]]) + "\n")
     before = _git(origin, "for-each-ref", "refs/process/reports/").stdout
     git = _train_mod._git
