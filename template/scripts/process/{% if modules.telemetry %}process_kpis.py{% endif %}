@@ -6468,7 +6468,8 @@ def product_table(root: Path, week: str | None = None, *, now: datetime | None =
     except (OSError, ValueError) as exc:
         works = _unavailable(str(exc))
     try:
-        touches = _owner_week(_owner_activity(root, tip, hi), lo, hi)
+        import owner_touch  # noqa: PLC0415 — capture moved owner activity out of process_kpis
+        touches = owner_touch._owner_week(owner_touch._owner_activity(root, [(lo, hi)]), lo, hi)
     except (OSError, ValueError) as exc:
         touches = _unavailable(str(exc))
     return {"week": week, "since": lo.isoformat(), "until": hi.isoformat(), "as_of": now.isoformat(),
