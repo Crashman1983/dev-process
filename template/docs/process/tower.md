@@ -341,7 +341,9 @@ returns the phase to a new session once the running one ended (it never
 types into a live one). The rework session marks the line answered in one
 spelling only, the mark right after `rework` and the rest of the line kept:
 `DECISION NEEDED <date> rework (answered <date>): owner veto — …`; a mark
-anywhere else reads as malformed (`unknown` for the steward). A veto after the merge (W2) makes a local branch
+anywhere else reads as malformed (`unknown` for the steward). Only the rework session marks it: the
+steward never decides, marks or rewrites a `rework` line (the tower's `question`
+finding for one says so), since a mark alone closes the veto with no rework done. A veto after the merge (W2) makes a local branch
 `owner-veto/<id>` with a follow-up plan holding a steward question; there is
 no automatic revert. A late veto (after the window) is recorded the same way
 and marked ` (late)`. Two controller rows act on these lines:

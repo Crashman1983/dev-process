@@ -665,6 +665,24 @@ def test_a_quiet_worker_with_no_routed_question_is_unrouted(render, tmp_path):
     assert "DECISION NEEDED" in f[0]["because"]
 
 
+def test_a_rework_line_is_never_offered_for_the_steward_to_decide(render, tmp_path):
+    """Audit problem 6: an owner veto's open `rework:` line is closed only by the rework
+    session — the tower never invites the steward to decide or mark it; an ordinary
+    question keeps the steward's advice."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    tower = _load_tower(out)
+    q = {"plan": "p.md", "branch": "7-work", "issue": "#7", "date": "2026-12-10"}
+    rework = dict(q, who="rework", question="owner veto — redo the plan phase without option A — q=0123456789")
+    steward = dict(q, who="steward", question="Which cache?")
+    found = {f["who"]: f for f in [dict(f, who=w) for w in ("rework", "steward")
+                                   for f in tower.findings(_table([], [rework if w == "rework" else steward]), 60)
+                                   if f["kind"] == "question"]}
+    assert "DECISION … steward" in found["steward"]["because"]
+    because = found["rework"]["because"]
+    assert "steward:" not in because and "decide" not in because
+    assert "only the rework session" in because
+
+
 def test_a_routed_question_is_waiting_for_the_steward(render, tmp_path):
     out = render(tmp_path, {"project_name": "d", "modules": {}})
     tower = _load_tower(out)
