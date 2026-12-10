@@ -895,7 +895,8 @@ def _names_sibling(rel: str, head: dict[str, list[str]], slugs: list[str],
     return best(siblings) > best(slugs)
 
 
-def report_header(text: str, *, strict: bool = False) -> dict[str, list[str]]:
+def report_header(text: str, *, strict: bool = False,
+                  literal_work: bool = False) -> dict[str, list[str]]:
     """The `review:`/`audit:`/`work:`/`phase:`/`round:`/`verdict:` values of a report's header
     block — the lines from the top to the first blank one
     (journal-state-plans.md). The report names its work there, not necessarily
@@ -916,7 +917,10 @@ def report_header(text: str, *, strict: bool = False) -> dict[str, list[str]]:
                     words = []
                 if key == "review" and len(words) > 1 and ref_token(words[0]).lower() in ("pass", "block"):
                     words = []
-                out.setdefault(key, []).append(DATE_PREFIX.sub("", ref_token(words[0])) if words else "")
+                token = words[0] if words else ""
+                if key != "work" or not literal_work:
+                    token = DATE_PREFIX.sub("", ref_token(token))
+                out.setdefault(key, []).append(token)
             elif words:
                 out.setdefault(key, []).append(DATE_PREFIX.sub("", ref_token(words[0])))
     return out
@@ -1042,6 +1046,51 @@ def prior_report(root: Path, slugs, issues, since: str, head: str,
         if text is not None:
             candidates.append((rel, text))
     return report_of(candidates, slugs, issues, siblings)
+
+
+def _blocking_work(work: str) -> str:
+    """Review handover preserves a work's spelling except for a local number's #."""
+    return re.sub(r"^#(?=[0-9]+$)", "", work)
+
+
+def blocking_report(root: Path, *, tip: str, block: dict) -> tuple[str, str] | None:
+    """Return the sole committed code report for this review block."""
+    head, base, work = (block.get(key, "") for key in ("head", "base", "work"))
+    if block.get("verdict") != "block" or not head or not work:
+        return None
+    work = _blocking_work(work)
+    # Keep the modes as well as the NUL-delimited names. A symlink under the
+    # reports directory cannot stand in for the committed Markdown it names.
+    listed = _git_bytes(root, "ls-tree", "-r", "-z", tip, "--", REVIEW_REPORTS)
+    if listed is None:
+        return None
+    match = None
+    for entry in listed.split(b"\0"):
+        meta, _, name = entry.partition(b"\t")
+        if not name.endswith(b".md") or not meta.startswith((b"100644 blob ", b"100755 blob ")):
+            continue
+        rel = os.fsdecode(name)
+        raw = _git_bytes(root, "cat-file", "blob", meta.split()[-1].decode("ascii"))
+        if raw is None:
+            return None
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        shown = readable(text)
+        header = report_header(shown, strict=True, literal_work=True)
+        artifact = report_artifact(shown, strict=True)
+        works = header.get("work", [])
+        if (header.get("verdict") != ["block"] or header.get("phase", []) not in ([], ["code"])
+                or len(works) != 1 or _blocking_work(works[0]) != work
+                or artifact.get("head") != head or (base and artifact.get("base") not in (None, base))
+                or header != report_header(text, strict=True, literal_work=True)
+                or artifact != report_artifact(text, strict=True)):
+            continue
+        if match is not None:
+            return None
+        match = rel, text
+    return match
 
 
 def _commit_sha(root: Path, ref: str) -> str | None:

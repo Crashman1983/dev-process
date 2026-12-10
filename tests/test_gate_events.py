@@ -7,6 +7,9 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+import pytest
+
+from _helpers import git, load_script, write
 
 _PASS = "import sys; sys.exit(0)\n"
 _FAIL = "import sys; print('nope'); sys.exit(1)\n"
@@ -186,3 +189,132 @@ def test_nodes_cli_prints_and_says_so_when_nothing_ran(render, tmp_path):
     assert r.returncode == 0 and "bad" in r.stdout and "blocked 1 commits" in r.stdout
     r = subprocess.run([*cli, "--json"], cwd=out, capture_output=True, text=True)
     assert json.loads(r.stdout)["days"] == 30
+
+
+@pytest.mark.parametrize(("stdout", "stderr", "expected"), [
+    ("form FAILED:\n  - error: generic\n", "  - .process-work/r.md: form.report.layout: missing row\n",
+     "form.report.layout .process-work/r.md: missing row"),
+    ("check FAILED:\n\n  - rule broke\n  - another finding\n", "", "rule broke"),
+    ("bare output\n", "\n  stderr detail\nother\n", "stderr detail"),
+    ("progress\nERROR tests/test_gate.py\n", "stderr detail\n", "ERROR tests/test_gate.py"),
+    ("progress\nError loading policy\n", "stderr detail\n", "Error loading policy"),
+    ("progress\npolicy check refused input\n", "stderr detail\n", "policy check refused input"),
+    ("check: note: setup\ncheck FAILED:\n", "\n  stderr detail\nother\n", "stderr detail"),
+    ("== Running local check ==\n", "gate-phase: check start 1.0\n", "exit 1"),
+    ("platform linux -- Python\nrootdir: /tmp\nconfigfile: pytest.ini\nplugins: xdist\n"
+     "collected 0 items\ncachedir: .pytest_cache\n--- session summary ---\n", "", "exit 1"),
+    ("form: .process-work/r.md: form.report.layout: missing row\n", "ordinary failure\n",
+     "form.report.layout .process-work/r.md: missing row"),
+    ("", "", "exit 1"),
+    ("", "x" * 250 + "\nextra", "x" * 240),
+])
+def test_fail_event_reason(render_ro, stdout, stderr, expected):
+    """AC-5. A form rule takes precedence, with bounded fallbacks."""
+    runner = load_script(render_ro({"project_name": "d"}) / "scripts/process/gate_runner.py")
+    assert runner.fail_reason(stdout, stderr, 1) == expected
+
+
+def test_failing_pytest_gate_records_the_failure(render, tmp_path, monkeypatch):
+    """AC-5. A real pytest run records an assertion or failed test node."""
+    out = _project(render, tmp_path)
+    rel = "tests/test_failing.py"
+    write(out, rel, "def test_failure():\n    assert 1 == 2\n")
+    write(out, "docs/process/gates.local.json", json.dumps({
+        "pytest": {"module": None, "exec": [sys.executable, "-m", "pytest", "--color=no", rel]},
+    }))
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+
+    run = _run(out)
+    assert run.returncode == 1 and f"FAILED {rel}::test_failure" in run.stdout
+    event, = (event for event in _events(out) if event["gate"] == "pytest")
+    assert event["outcome"] == "fail"
+    reason = event["reason"]
+    assert reason.startswith(f"FAILED {rel}::test_failure") or reason.split(maxsplit=1) == ["E", "assert 1 == 2"]
+
+
+def test_failing_gate_records_stderr_error_after_stdout_progress(render, tmp_path):
+    """AC-5. The event names the error from a gate that uses both streams."""
+    out = _project(render, tmp_path)
+    write(out, "scripts/bad_gate.py", "import sys\nprint('running checks...')\n"
+          "print('loading policy', file=sys.stderr)\n"
+          "sys.exit('error: invalid policy')\n")
+
+    run = _run(out)
+    assert run.returncode == 1 and "running checks..." in run.stdout
+    assert "error: invalid policy" in run.stderr
+    event, = (event for event in _events(out) if event["gate"] == "bad")
+    assert event["outcome"] == "fail"
+    assert event["reason"] == "error: invalid policy"
+
+
+def test_gate_output_pinned(render, tmp_path):
+    """AC-5. The event gains a reason while the emitted gate text stays exact."""
+    out = _project(render, tmp_path)
+    run = _run(out)
+    assert run.returncode == 1
+    # Captured from the pre-change runner on this fixture.
+    assert run.stdout == """\
+== running kernel ==
+kernel: OK
+== running decision-records ==
+decision-records: OK
+== running review ==
+review: note: git could not list the paths this push carries (`git diff <base>...HEAD` failed) — every active plan is treated as in flight
+review: note: no REVIEW attestations yet — expected pre-adoption
+review: OK
+== running clarification ==
+clarification: OK
+== running plan-structure ==
+plan-structure: note: no branch range against an integration ref — no plan is checked
+plan-structure: OK
+== running product-frame ==
+product-frame: note: product frame not onboarded yet — fill it in the start-here onboarding dialogue and flip 'status:' to 'onboarded'
+product-frame: OK
+== running overlays ==
+overlays: OK (0 overlays fit the template)
+== running ui-check ==
+ui-check: note: no branch range against an integration ref — no plan is checked
+ui-check: OK
+== running ok ==
+== running bad ==
+nope
+== running flip ==
+FAILED gates: bad
+"""
+    assert run.stderr == ""
+    bad, = (event for event in _events(out) if event["gate"] == "bad")
+    assert bad["reason"] == "nope"
+
+
+def test_review_failure_reason_skips_phase_and_traceback_framing(render, tmp_path):
+    """AC-5. A crash inside the real review gate leaves the error in the event."""
+    out = _project(render, tmp_path)
+    script = out / "scripts/process/check_review.py"
+    script.write_text(script.read_text().replace('phases.enter("records")',
+                      'phases.enter("records")\n    raise RuntimeError("could not read records")', 1))
+
+    run = _run(out)
+    assert run.returncode == 1 and "RuntimeError: could not read records" in run.stderr
+    assert "gate-phase:" not in run.stderr
+    review, = (event for event in _events(out) if event["gate"] == "review")
+    assert review["outcome"] == "fail"
+    assert review["reason"] == "RuntimeError: could not read records"
+
+
+def test_plan_structure_event_prefers_form_finding(render, tmp_path):
+    """AC-5. The built-in gate's legacy form text identifies the failed rule."""
+    out = _project(render, tmp_path)
+    git(out, "checkout", "-qb", "7-widget")
+    rel = ".process-work/plans/2026-10-14-widget.md"
+    write(out, rel, "# Widget\n\ntier: 2\n\n<!-- form:criteria v1 seal=0000000000000000 -->\n"
+          "- AC-1: unsealed\n<!-- /form:criteria -->\n\n<!-- left open\n")
+    git(out, "add", rel)
+    git(out, "commit", "-qm", "docs: add a plan with a damaged criteria block")
+
+    run = _run(out)
+    assert run.returncode == 1
+    assert run.stdout.index("an HTML comment opens here") < run.stdout.index(f"  - {rel}:5: form criteria")
+    plan, = (event for event in _events(out) if event["gate"] == "plan-structure")
+    assert plan["outcome"] == "fail"
+    assert plan["reason"].startswith(f"form.plan.criteria {rel}:5:")

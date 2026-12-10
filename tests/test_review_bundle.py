@@ -3181,3 +3181,23 @@ def test_form_review_instructions_keep_prose_above_acceptance_and_keep_delta_rou
     line = next(line for line in text.splitlines() if "**Merge danger**" in line)
     assert "above `## Acceptance`" in line
     assert "Tier 2 post-pass delta" in text and "P..H" in text
+
+
+@pytest.mark.parametrize("plan_review", [True, False])
+def test_bundle_prints_probe_after_verdict(render, tmp_path, plan_review):
+    """AC-4. The preview and commit use the same pinned bundle, phase and report."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _seed_repo(out)
+    phase = ("--plan-review",) if plan_review else ()
+    text = _bundle(out, "--base", "main", "--plan", "widget", *phase).stdout
+    grammar = text.split("## Required output grammar", 1)[1]
+    commands = [line.strip() for line in grammar.splitlines()
+                if line.strip().startswith("python scripts/process/attest.py")]
+    preview, commit = commands
+    assert grammar.index("form.py report verdict") < grammar.index(preview) < grammar.index(commit)
+    assert preview.removesuffix(" --dry-run") == commit.removesuffix(" --commit")
+    assert '--bundle "<this file>"' in preview and '--with "<report>"' in preview
+    assert ("--plan-review" in preview) == plan_review
+    assert "do NOT type `base=… head=…` yourself" in grammar
+    if not plan_review:
+        assert grammar.index("form.py evidence set") < grammar.index("form.py report verdict")

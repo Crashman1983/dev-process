@@ -6585,3 +6585,61 @@ def test_owner_answer_respects_concurrent_queue_add(answered_session, monkeypatc
     [entry] = d.queue_load(out)
     assert entry["issue"] == 8 and "resume" not in entry
     assert "conflicting queued work" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("case", ["match", "pass-only", "other-head", "other-base", "two",
+                                  "dated", "dedated", "full", "uncommitted", "tied-blocks", "plan-phase"])
+def test_fix_round_block_report(render_git, tmp_path, monkeypatch, capsys, case):
+    """AC-6. Hand over only one exact match, using capacity after track refs."""
+    out = render_git(tmp_path, {"project_name": "d", "modules": {}})
+    mod = _load_dispatch(out)
+    prompts = _started_prompts(mod, monkeypatch)
+    branch = "42-widget"
+    stem = "2026-12-10-42-widget"
+    _git(out, "checkout", "-qb", branch)
+    base = _git(out, "rev-parse", "main").stdout.strip()
+    _commit_file(out, f".process-work/plans/{stem}.md",
+                 "# Widget\n\ntier: 2\nissue: #42\n\n## Decisions\n\n- [ ] Fix widget\n", "docs: plan")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    block_work = stem if case in {"dated", "dedated"} else "42"
+    verdict = "pass" if case == "pass-only" else "block"
+    artifact_head = base if case == "other-head" else head
+    artifact_base = head if case == "other-base" else base
+    report_work = branch if case == "dedated" else stem if case == "dated" else "#42"
+    body = (f"work: {report_work}\nverdict: {verdict}\nround: 1\n"
+            f"artifact: base={artifact_base} head={artifact_head}\n\nFix the edge case.\n")
+    if case == "plan-phase":
+        body = "phase: plan\n" + body
+    rel = ".process-work/reviews/lens.md"
+    if case != "uncommitted":
+        _commit_file(out, rel, body, "docs: record review")
+    if case == "two":
+        _commit_file(out, ".process-work/reviews/other.md", body, "docs: record second review")
+    block = (f"REVIEW work={block_work} tier=2 reviewer=lens model=claude-opus-5 "
+             f"independence=bundle,non-implementing verdict=block round=1 base={base} head={head}\n")
+    if case == "tied-blocks":
+        _commit_file(out, ".process-work/reviews/alias.md", body.replace("work: #42", f"work: {stem}"),
+                     "docs: review the same plan under its full stem")
+        block += block.replace("work=42 ", f"work={stem} ")
+    _commit_file(out, ".process-work/journal/42/review.md", block, "docs: attest block")
+    if case == "uncommitted":
+        report = out / rel
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(body)
+    if case == "full":
+        (out / "docs/process/model-policy.local.json").write_text(json.dumps(
+            {"track_refs": {"ui": [f"docs/r{i}.md" for i in range(mod.MAX_REFS)]}}))
+    rc = mod.start(out, issue=42, phase="execute", tier=2, branch=branch, title=None,
+                   dry_run=True, track="ui" if case == "full" else None)
+    stderr = capsys.readouterr().err
+    assert rc == 0, stderr
+    prompt = prompts[-1]
+    if case in {"match", "dated", "full"}:
+        assert f"the blocking review's findings are in {rel}" in prompt
+        refs = next(line for line in prompt.splitlines() if line.startswith("Reference artifacts"))
+        assert (f"`{rel}`" in refs) == (case != "full"), refs
+        if case == "full":
+            assert "refs were full" in stderr
+    else:
+        assert rel not in prompt and "This is a fix round" not in prompt
+        assert "no single report of the blocking review" in stderr
