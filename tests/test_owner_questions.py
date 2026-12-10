@@ -556,6 +556,24 @@ def test_veto_reads_the_plan_after_the_wait(oq, repo, monkeypatch):
     assert not roles["waiting"].open and roles["owner"].option == "B"
 
 
+@pytest.mark.parametrize("action", ["veto", "answer"])
+def test_veto_on_a_dirty_plan_says_it_was_not_recorded(oq, repo, monkeypatch, capsys, action):
+    """Audit problem 4: a plan the worker is still editing keeps the owner's words out — the
+    owner reads that the veto was NOT recorded, a non-zero exit, and the command to retry."""
+    assert _ask(oq, repo) == 0
+    qid, head = _qid(oq), git_out(repo, "rev-parse", "HEAD")
+    write(repo, PLAN, (repo / PLAN).read_text() + "\nworker edits in flight\n")
+    monkeypatch.setattr(oq, "DIRTY_WAIT", 0.0)
+    capsys.readouterr()
+    rc = _veto(oq, repo, qid, "by name") if action == "veto" else _answer(oq, repo, qid, "fine")
+    assert rc == oq.EXIT_DIRTY != 0
+    err = capsys.readouterr().err
+    assert f"the {action} of q={qid} was NOT recorded" in err
+    assert f"owner_questions.py {action} {qid}" in err and "retry" in err
+    assert git_out(repo, "rev-parse", "HEAD") == head
+    assert "owner (" not in (repo / PLAN).read_text()
+
+
 def test_veto_ignores_a_stray_copy_of_a_plan(oq, repo):
     """Review R1 F6/A6 (L-Q4): W1 finds the id in the branch's own plans at HEAD — an
     untracked copy of the plan in the worktree is neither a second hit nor a target."""

@@ -972,7 +972,13 @@ def _w1(root: Path, hit: Hit, qid: str, words: str, raw: str, action: str, optio
     # the plan is read, parsed and judged only once it is clean: a worker's commit during
     # the wait never leaves a stale line number or a missed owner line (review R1 F6)
     if not _wait_clean(wt, rel):
-        _say(f"{rel} in {wt} has uncommitted edits — the worker commits first; nothing written")
+        # audit problem 4: nothing is kept for later — the owner (or whoever relayed his words)
+        # must see that the words did not land and run the same command again
+        again = f'owner_questions.py {action} {qid} --text "<the owner\'s words>"' + (
+            f" --option {option}" if action == "answer" and option else "")
+        _say(f"the {action} of q={qid} was NOT recorded: {rel} in {wt} still had uncommitted edits after "
+             f"{DIRTY_WAIT:g} s (the worker commits first). Nothing was written and nothing is kept — "
+             f"retry once the worker has committed: {again}")
         return EXIT_DIRTY
     path = wt / rel
     try:
