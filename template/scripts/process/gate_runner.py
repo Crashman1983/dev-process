@@ -470,6 +470,25 @@ def _record_event(path: Path | None, context: dict, gate: str, *, mode: str,
                               "duration_s": round(duration_s, 3), "reason": reason, **context})
 
 
+_FORM_FINDING = re.compile(r"\s+- (.+?): (form\.[a-z0-9.-]+): (\S.*)")
+
+
+def fail_reason(stdout: str, stderr: str, rc: int) -> str:
+    """Keep the first actionable gate finding in a bounded event field."""
+    for output in (stdout, stderr):
+        for line in output.splitlines():
+            if match := _FORM_FINDING.fullmatch(line):
+                rel, rule, message = match.groups()
+                return f"{rule} {rel}: {message}"[:240]
+    for output in (stdout, stderr):
+        failed = False
+        for line in output.splitlines():
+            if failed and line.startswith("  - ") and line[4:].strip():
+                return line[4:].strip()[:240]
+            failed |= line.rstrip().endswith("FAILED:")
+    return next((line.strip()[:240] for line in stderr.splitlines() if line.strip()), f"exit {rc}")
+
+
 def _emit(output: str, known: set[str], seen: set[str], show_all: bool) -> int:
     """Print a gate's output, holding back notes already in the ledger.
     Returns the number of suppressed notes."""
@@ -1080,8 +1099,10 @@ def main() -> int:
                           duration_s=finished - started, reason=abort)
             continue
         outcome = "timeout" if rc is None else "pass" if rc == 0 else "fail"
+        event_reason = (reasons.get(name) if rc is None else
+                        fail_reason(proc.stdout, proc.stderr, rc) if rc else None)
         _record_event(events, context, name, mode=mode, outcome=outcome, rc=rc,
-                      duration_s=finished - started, reason=reasons.get(name) if rc is None else None)
+                      duration_s=finished - started, reason=event_reason)
         if rc != 0 and node_mode in ("shadow", "sampled"):
             shadow_failed.append(name)
             arm = (f"observing a new gate — `gate_modes.py restore {name}` arms it" if node.get("observe")

@@ -160,3 +160,16 @@ def test_doc_drift_scans_antigravity_skills_and_all_skills_ship(render, tmp_path
     assert r.returncode == 1
     assert "does-not-exist.md" in (r.stdout + r.stderr)
 
+
+
+def test_every_harness_names_the_probe(render, tmp_path):
+    """AC-4. Every review surface names the same write, probe and commit order."""
+    out = render(tmp_path, {
+        "project_name": "d",
+        "harnesses": {"claude": True, "copilot": True, "agents_md": True, "antigravity": True},
+    })
+    for rel in (".claude/commands/review.md", ".agents/skills/review/SKILL.md",
+                ".github/prompts/review.prompt.md", "AGENTS.md"):
+        text = (out / rel).read_text()
+        assert "form.py evidence set" in text, rel
+        assert text.index("form.py report verdict") < text.index("--dry-run"), rel

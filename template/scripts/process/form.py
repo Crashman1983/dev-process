@@ -6,6 +6,7 @@ import argparse
 import datetime as dt
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -33,7 +34,18 @@ _BUNDLE_WRITER = re.compile(
 _BUNDLE_ROUND = re.compile(r"(?:^|[ \t])--round[ \t]+([0-9]+)(?=[ \t]|$)")
 _UNSAFE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029\ufeff\ufffd]|<!--|-->")
 _PLACEHOLDER = re.compile(review.PLACEHOLDER + r"\S")
-_FIELD_PLACEHOLDER = re.compile(r"<(?:trigger|system|response|path|test|id|issue|reason|name|model)>")
+_FIELD_PLACEHOLDER = re.compile(r"<(?:trigger|system|response|path|test|id|issue|reason|name|model|why)>")
+_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\n[ \t]*\n)[\s\S])*?(?<!`)\1(?!`)")
+
+
+class Finding(NamedTuple):
+    rule: str
+    rel: str
+    message: str
+    fix: str
+
+    def __str__(self) -> str:
+        return f"{self.rel}: {self.rule}: {self.message} — fix: {self.fix}"
 
 
 class Findings(ValueError):
@@ -117,14 +129,17 @@ def _check_report(rel: str, raw: str, data: bytes) -> None:
 def form_findings(rel: str, data: bytes) -> list[str]:
     """Check intrinsic form only, from the caller's already fixed bytes."""
     if ev.plan_form_path(rel):
-        return ev.criteria_block(data.decode("utf-8", errors="replace"), rel)[1]
+        _, problems = ev.criteria_block(data.decode("utf-8", errors="replace"), rel)
+        return [str(Finding("form.plan.criteria", rel, problem.removeprefix(rel + ":").lstrip(),
+                            "correct the Criteria block and use form.py ac seal")) for problem in problems]
     if ev.riding_report_path(rel):
         raw = data.decode("utf-8", errors="replace")
         if ev.marker_lines(raw.splitlines(), "report"):
             try:
                 _check_report(rel, raw, data)
             except Findings as exc:
-                return [f"{rel}: form {exc}"]
+                return [str(Finding("form.report.layout", rel, str(exc),
+                                    "correct the named report header or Acceptance row"))]
     return []
 
 
@@ -154,12 +169,15 @@ def _git(root: Path, *args: str) -> bytes:
     return proc.stdout
 
 
-def _staged_findings(root: Path) -> list[str]:
+def _staged_paths(root: Path) -> list[str]:
     # A rename is an add at its destination and a deletion at its source.
     changed = _git(root, "diff", "--cached", "--no-renames", "--name-only", "-z",
                    "--diff-filter=AMRTU", "--")
-    paths = [rel for rel in os.fsdecode(changed).split("\0")
-             if ev.plan_form_path(rel) or ev.riding_report_path(rel)]
+    return [rel for rel in os.fsdecode(changed).split("\0")
+            if ev.plan_form_path(rel) or ev.riding_report_path(rel)]
+
+
+def _staged_findings(root: Path, paths: list[str]) -> list[str]:
     if not paths:
         return []
     entries = ev._entries(os.fsdecode(_git(root, "--literal-pathspecs", "ls-files", "-s", "-z", "--", *paths)))
@@ -438,16 +456,47 @@ def _new_report(args, root: Path) -> str:
     return rel
 
 
+def _evidence_rows(raw: str, acceptance: int, key: str, body: str, *, replace_rows: bool) -> str:
+    nl = _ending(raw)
+    row = f"- AC-{key}: {body}"
+    lines = raw.splitlines(keepends=True)
+    owned = [i for i in range(acceptance, len(lines))
+             if replace_rows and (m := ev.AC_LINE.fullmatch(lines[i].rstrip("\r\n")))
+             and ev.ac_key(m) == key]
+    if not owned:
+        return _append(raw, row + nl, nl)
+    first, *extra = owned
+    old_line = lines[first]
+    lines[first] = row + old_line[len(old_line.rstrip("\r\n")):]
+    remove = set(extra)
+    return "".join(line for i, line in enumerate(lines) if i not in remove)
+
+
+def can_set_evidence(rel: str, raw: str, key: str) -> bool:
+    """Whether replacing these rows can publish a valid form, given a valid new claim."""
+    if not key.isascii():
+        return False
+    try:
+        _, _, acceptance = _report_layout(raw)
+        candidate = _evidence_rows(raw, acceptance, key, "struck", replace_rows=True)
+        _check_report(rel, candidate, candidate.encode("utf-8"))
+    except Findings:
+        return False
+    return True
+
+
 def _edit_report(args, root: Path) -> str:
     rel = _path(root, args.report, plan=False)
     old = _source(root, rel)
     raw = _decode(old.data)
-    _require_form(rel, old.data)
-    _, sep, _ = _report_layout(raw)
-    nl = _ending(raw)
+    if args.command != "evidence" or args.action != "set":
+        _require_form(rel, old.data)
+    _, sep, acceptance = _report_layout(raw)
     if args.command == "evidence":
-        body = _test(args.test) if args.test is not None else "struck" if args.struck else "unproven"
-        raw = _append(raw, f"- AC-{_id(args.ac)}: {body}{nl}", nl)
+        key = _id(args.ac)
+        body = (_checked_test(root, rel, raw, args.test) if args.test is not None
+                else "struck" if args.struck else "unproven")
+        raw = _evidence_rows(raw, acceptance, key, body, replace_rows=args.action == "set")
     else:
         lines = raw.splitlines(keepends=True)
         for i, line in enumerate(lines[:sep]):
@@ -456,9 +505,111 @@ def _edit_report(args, root: Path) -> str:
                 lines[i] = f"verdict: {args.verdict}" + line[len(line.rstrip("\r\n")):]
                 break
         else:
-            lines.insert(sep, f"verdict: {args.verdict}{nl}")
+            lines.insert(sep, f"verdict: {args.verdict}{_ending(raw)}")
         raw = "".join(lines)
     _publish(root, rel, raw.encode("utf-8"), old)
+    return rel
+
+
+def _qualify_plan(args, root: Path) -> str:
+    rel = _path(root, args.plan, plan=True)
+    old = _source(root, rel)
+    raw = _decode(old.data)
+    key = _id(args.ac)
+    qualified = f"{_line(args.story, 'story id')}#AC{key}"
+    if not ev._REGISTRY_REF.fullmatch(qualified):
+        raise Findings(Finding("form.plan.qualify", rel, "invalid qualified criterion",
+                               "use a registry story id such as NAV-US-003 and a numeric AC"))
+    if any(ev.ac_key(row) == key for row in ev.AC_LINE.finditer(review.readable(raw))):
+        raise Findings(Finding("form.plan.qualify", rel, f"AC-{key} is declared by this plan",
+                               "qualify only the references to the registry item"))
+    lines = raw.splitlines(keepends=True)
+    shown, _ = blanked(raw)
+    prose = "\n".join(shown)
+    masked = list(prose)
+    # Find both kinds of span on the original view. For example, a registry
+    # citation can continue in prose after the first item's closing backtick.
+    for grammar in (_CODE_SPAN, ev._REGISTRY_REF):
+        for span in grammar.finditer(prose):
+            masked[span.start():span.end()] = re.sub(r"[^\n]", " ", span[0])
+    changed = False
+    for i, mask in enumerate("".join(masked).split("\n")):
+        if shown[i].startswith(("    ", "\t")):
+            continue
+        references = [m for m in ev._LOOSE_ITEM.finditer(mask) if m["id"] == key]
+        for ref in reversed(references):
+            current = lines[i]
+            start, end = ref.span()
+            wanted = shown[i][:start] + qualified + shown[i][end:]
+            if current.rstrip("\r\n") == shown[i]:
+                lines[i] = current[:start] + qualified + current[end:]
+            else:
+                # Inline comments can hide an identical token on this line.
+                # Accept only the edit that changes the intended rendered text.
+                for actual in ev._LOOSE_ITEM.finditer(current):
+                    if actual["id"] != key:
+                        continue
+                    lines[i] = current[:actual.start()] + qualified + current[actual.end():]
+                    if dict(visible_lines("".join(lines))).get(i + 1) == wanted:
+                        break
+                else:
+                    raise Findings(Finding("form.plan.qualify", rel, f"cannot isolate AC{key} on line {i + 1}",
+                                           f"edit line {i + 1} to write {qualified}"))
+            shown[i] = wanted
+            changed = True
+    if not changed:
+        raise Findings(Finding("form.plan.qualify", rel, f"no bare AC{key} in visible prose",
+                               "name an unqualified item in the plan"))
+    _publish(root, rel, "".join(lines).encode("utf-8"), old)
+    return rel
+
+
+def _checked_test(root: Path, rel: str, raw: str, value: str) -> str:
+    body = _test(value)
+    artifact = review.report_artifact(raw, strict=True)
+    base, head = artifact.get("base", ""), artifact.get("head", "")
+    if not all(review.GIT_SHA.fullmatch(sha) and attest._full_or_none(root, sha)
+               for sha in (base, head)):
+        raise OSError(f"{rel}: the report needs a readable full artifact base and head")
+    try:
+        integration = (None if review.report_header(raw, strict=True).get("phase") == ["plan"]
+                       else review._integration_base(root, head, lagging=False))
+    except review.GitReadError as exc:
+        raise OSError(f"{rel}: cannot read the reviewed fork — {exc}") from exc
+    # A non-plan report's bounded post-pass delta uses the full round's fork policy.
+    policy, problem = ev.review_policy(root, integration[1] if integration else base)
+    if problem:
+        raise OSError(f"{rel}: {problem}")
+    (file, name), = ev.claimed_tests(body)
+    if why := ev.test_status(root, head, file, name, policy):
+        raise Findings(Finding("form.report.test-at-head", rel, why,
+                               "name a test collected at the report's artifact head"))
+    return body
+
+
+def _write_skip(args, root: Path) -> str:
+    rel = _path(root, args.plan, plan=True, write=True)
+    old = _source(root, rel)
+    raw = _decode(old.data)
+    work = _line(args.work, "work")
+    reason = _line(args.reason, "reason")
+    ids = review._plan_work_ids(review.plan_stem(rel), review._unfenced(raw), include_dedated=True)
+    line = f"skipped {args.kind} work={work}: {reason}"
+    match = review.SKIP_LINE.fullmatch(line)
+    rule = "form.plan.skip"
+    if not match or not ev._binds(work, ev.skip_ids(ids, False) | ev.skip_ids(ids, True)):
+        raise Findings(Finding(rule, rel, "skip does not bind to this plan",
+                               "use one of the plan's work ids, suffixed -plan for a plan review"))
+    if ev._skip_kind(match) in ev._bound_skips(review.readable(raw), {work}):
+        raise Findings(Finding(rule, rel, "this kind and work already have a skip",
+                               "carry the existing skip with --with"))
+    nl = _ending(raw)
+    candidate = _append(raw, line + nl, nl, blank=True)
+    if not review.records_only(raw, candidate):
+        raise Findings(Finding(rule, rel, "skip would not be a visible appended record",
+                               "end the open Markdown block before adding the skip"))
+    _publish(root, rel, candidate.encode("utf-8"), old)
+    print(f"attest with --with {shlex.quote(rel)}")
     return rel
 
 
@@ -490,13 +641,25 @@ def _parser() -> argparse.ArgumentParser:
     verdict = reports.add_parser("verdict")
     verdict.add_argument("--report", required=True)
     verdict.add_argument("verdict", choices=("pass", "block"))
-    evidence = commands.add_parser("evidence").add_subparsers(dest="action", required=True).add_parser("add")
-    evidence.add_argument("--report", required=True)
-    evidence.add_argument("--ac", required=True)
-    proof = evidence.add_mutually_exclusive_group(required=True)
-    proof.add_argument("--test")
-    proof.add_argument("--struck", action="store_true")
-    proof.add_argument("--unproven", action="store_true")
+    evidence = commands.add_parser("evidence").add_subparsers(dest="action", required=True)
+    for action in ("add", "set"):
+        edit = evidence.add_parser(action)
+        edit.add_argument("--report", required=True)
+        edit.add_argument("--ac", required=True)
+        proof = edit.add_mutually_exclusive_group(required=True)
+        proof.add_argument("--test")
+        proof.add_argument("--struck", action="store_true")
+        proof.add_argument("--unproven", action="store_true")
+    skip = commands.add_parser("skip")
+    skip.add_argument("--plan", required=True)
+    skip.add_argument("--kind", choices=review.SKIP_KINDS, required=True)
+    skip.add_argument("--work", required=True)
+    skip.add_argument("--reason", required=True)
+    plans = commands.add_parser("plan").add_subparsers(dest="action", required=True)
+    qualify = plans.add_parser("qualify")
+    qualify.add_argument("--plan", required=True)
+    qualify.add_argument("--ac", required=True)
+    qualify.add_argument("--story", required=True)
     check = commands.add_parser("check").add_mutually_exclusive_group(required=True)
     check.add_argument("--staged", action="store_true")
     check.add_argument("--plan")
@@ -508,10 +671,18 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> int:
     args = _parser().parse_args(argv)
     started = time.monotonic()
     rc = 0
+    reason = None
+    paths = []
+    path = getattr(args, "plan", None) or getattr(args, "report", None) or getattr(args, "out", None)
+    if path:
+        rel, _ = ev._lexical_rel(root, Path(path))
+        if rel:
+            paths.append(rel)
     try:
         if args.command == "check":
             if args.staged:
-                findings = _staged_findings(root)
+                paths = _staged_paths(root)
+                findings = _staged_findings(root, paths)
             else:
                 rel = _path(root, args.plan or args.report, plan=bool(args.plan))
                 findings = form_findings(rel, _source(root, rel).data)
@@ -524,18 +695,26 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> int:
                     rel = _edit_ac(args, root)
                 elif args.command == "report" and args.action == "new":
                     rel = _new_report(args, root)
+                elif args.command == "skip":
+                    rel = _write_skip(args, root)
+                elif args.command == "plan":
+                    rel = _qualify_plan(args, root)
                 else:
                     rel = _edit_report(args, root)
             print(rel)
+            paths = [rel]
     except Findings as exc:
         print(f"form: {exc}", file=sys.stderr)
+        reason = next(iter(str(exc).splitlines()), "invalid form")[:240]
         rc = 1
     except (OSError, ValueError) as exc:
         print(f"form: {exc}", file=sys.stderr)
+        reason = next(iter(str(exc).splitlines()), "unreadable form input")[:240]
         rc = 2
     gate_events.append(gate_events.events_path(root), {
         "gate": f"form:{args.command}", "mode": "form", "rc": rc,
         "outcome": "fail" if rc else "pass", "duration_s": round(time.monotonic() - started, 3),
+        "reason": reason, "paths": paths[:20],
     })
     return rc
 

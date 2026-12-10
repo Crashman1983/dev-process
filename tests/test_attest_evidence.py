@@ -1803,7 +1803,8 @@ def test_423_the_registry_guard_twin_refuses_a_bare_item_with_its_line(ev_mod):
     ev = mod.Evidence(**{**OK_CODE, "plan_unqualified": (("19", "p.md", 7, ("NAV-US-003",)),)})
     assert mod.decide(ev) == ["p.md: qualify `AC19` as `NAV-US-003#AC19` (line 7) — the feature "
                               "registry holds AC19 in NAV-US-003, so a bare `AC19` is no criterion "
-                              "of the work; if it is the work's own, declare it (`- AC-19: …`)"]
+                              "of the work; if it is the work's own, declare it (`- AC-19: …`)"
+                              " — fix: edit p.md:7: write NAV-US-003#AC19, then commit the edit and rebuild the bundle"]
 
 
 KENNI_THEMES = """import { test, expect } from "@playwright/test";

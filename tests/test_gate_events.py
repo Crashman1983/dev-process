@@ -7,6 +7,9 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+import pytest
+
+from _helpers import load_script
 
 _PASS = "import sys; sys.exit(0)\n"
 _FAIL = "import sys; print('nope'); sys.exit(1)\n"
@@ -186,3 +189,28 @@ def test_nodes_cli_prints_and_says_so_when_nothing_ran(render, tmp_path):
     assert r.returncode == 0 and "bad" in r.stdout and "blocked 1 commits" in r.stdout
     r = subprocess.run([*cli, "--json"], cwd=out, capture_output=True, text=True)
     assert json.loads(r.stdout)["days"] == 30
+
+
+@pytest.mark.parametrize(("stdout", "stderr", "expected"), [
+    ("form FAILED:\n  - generic\n  - .process-work/r.md: form.report.layout: missing row\n",
+     "ignored\n", "form.report.layout .process-work/r.md: missing row"),
+    ("check FAILED:\n\n  - rule broke\n  - another finding\n", "ignored\n", "rule broke"),
+    ("bare output\n", "\n  stderr detail\nother\n", "stderr detail"),
+    ("", "", "exit 1"),
+    ("", "x" * 250 + "\nextra", "x" * 240),
+])
+def test_fail_event_reason(render_ro, stdout, stderr, expected):
+    """AC-5. A form rule takes precedence, with bounded fallbacks."""
+    runner = load_script(render_ro({"project_name": "d"}) / "scripts/process/gate_runner.py")
+    assert runner.fail_reason(stdout, stderr, 1) == expected
+
+
+def test_gate_output_pinned(render, tmp_path):
+    """AC-5. The event gains a reason while the emitted gate text stays exact."""
+    out = _project(render, tmp_path)
+    run = _run(out)
+    assert run.returncode == 1
+    assert "== running bad ==\nnope\n" in run.stdout
+    assert run.stdout.splitlines(keepends=True)[-1] == "FAILED gates: bad\n"
+    bad, = (event for event in _events(out) if event["gate"] == "bad")
+    assert bad["reason"] == "exit 1"

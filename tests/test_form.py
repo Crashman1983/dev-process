@@ -498,3 +498,111 @@ def test_report_publication_refuses_a_file_created_after_the_path_check(repo, mo
     assert mod.main(list(new_report(repo, "--out", REPORT)), root=repo) == 2
     assert target.read_bytes() == other
     assert not list(target.parent.glob(".form-*"))
+
+
+@pytest.mark.parametrize("marked", [True, False])
+def test_evidence_set_keeps_other_rows(repo, marked):
+    """AC-2. Replace the first occurrence and remove all duplicates in one write."""
+    ok(repo, *new_report(repo, "--out", REPORT))
+    path = repo / REPORT
+    header = path.read_bytes().replace(b"\n", b"\r\n")
+    if not marked:
+        header = header.replace(b"<!-- form:report v1 -->\r\n", b"")
+    other = b"  - AC-2: unproven\t\n"
+    before = header + b"- AC-1: unproven\r\n" + other + b"- AC-1: struck\r\n"
+    path.write_bytes(before)
+    result = form(repo, "evidence", "set", "--report", REPORT, "--ac", "1", "--struck")
+    assert result.returncode == (0 if marked else 1), result.stderr
+    assert path.read_bytes() == (header + b"- AC-1: struck\r\n" + other if marked else before)
+
+
+@pytest.mark.parametrize("action", ["set", "add"])
+def test_evidence_test_is_checked_at_artifact_head(repo, action):
+    """AC-2. The current checkout cannot lend a test to an older artifact."""
+    ok(repo, *new_report(repo, "--out", REPORT))
+    path = repo / REPORT
+    before = path.read_bytes()
+    test = "tests/test_widget.py"
+    (repo / test).parent.mkdir(exist_ok=True)
+    (repo / test).write_text("def test_widget():\n    assert True\n")
+    git(repo, "add", test)
+    git(repo, "commit", "-qm", "test: add a later test")
+    args = ("evidence", action, "--report", REPORT, "--ac", "1", "--test", f"{test}::test_widget")
+    rejected = form(repo, *args)
+    assert rejected.returncode == 1 and "form.report.test-at-head" in rejected.stderr, rejected.stderr
+    assert "does not exist at head" in rejected.stderr
+    assert path.read_bytes() == before
+    path.unlink()
+    ok(repo, *new_report(repo, "--out", REPORT))
+    ok(repo, *args)
+
+
+def test_evidence_test_uses_reviewed_base_policy(repo):
+    """AC-2. A change to the policy at head cannot lend a test to its own review."""
+    policy = repo / "docs/process/model-policy.local.json"
+    git(repo, "checkout", "-q", "main")
+    policy.write_text(json.dumps({"review_evidence": {"python_files": ["check_*.py"]}}))
+    git(repo, "add", str(policy))
+    git(repo, "commit", "-qm", "test: set the base's collection pattern")
+    git(repo, "checkout", "-q", "7-widget")
+    git(repo, "merge", "-q", "--no-edit", "main")
+    policy.write_text(json.dumps({"review_evidence": {"python_files": ["test_*.py"]}}))
+    (repo / "tests").mkdir(exist_ok=True)
+    for path in ("tests/check_widget.py", "tests/test_widget.py"):
+        (repo / path).write_text("def test_widget():\n    assert True\n")
+    git(repo, "add", str(policy), "tests")
+    git(repo, "commit", "-qm", "test: provide tests with conflicting collection rules")
+    ok(repo, *new_report(repo, "--out", REPORT))
+    args = ("evidence", "set", "--report", REPORT, "--ac", "1", "--test")
+    refused = form(repo, *args, "tests/test_widget.py::test_widget")
+    assert refused.returncode == 1 and "form.report.test-at-head" in refused.stderr
+    ok(repo, *args, "tests/check_widget.py::test_widget")
+
+
+def test_skip_plan_review_id(repo):
+    """AC-3. Refuse foreign ids and a duplicate even through the historical alias."""
+    (repo / PLAN).write_text(BASE_TEXT.replace("#7", "#42"))
+    git(repo, "commit", "-qam", "docs: name issue 42")
+    args = ("skip", "--plan", PLAN, "--kind", "cross-model", "--reason", "No second family.")
+    assert form(repo, *args, "--work", "9-plan").returncode == 1
+    result = ok(repo, *args, "--work", "42-plan")
+    assert f"attest with --with {PLAN}" in result.stdout
+    before = (repo / PLAN).read_bytes()
+    assert before.endswith(b"\n\nskipped cross-model work=42-plan: No second family.\n")
+    duplicate = form(repo, "skip", "--plan", PLAN, "--kind", "codex-review", "--work", "42-plan",
+                     "--reason", "Repeat the same record.")
+    assert duplicate.returncode == 1 and "already" in duplicate.stderr
+    assert (repo / PLAN).read_bytes() == before
+
+
+def test_form_fail_event_records_rule_and_paths(repo):
+    """AC-5. A form failure is visible both to the caller and in the event."""
+    ok(repo, *new_report(repo, "--out", REPORT))
+    result = form(repo, "evidence", "set", "--report", REPORT, "--ac", "1",
+                  "--test", "tests/test_missing.py::test_missing")
+    assert result.returncode == 1 and "form.report.test-at-head" in result.stderr
+    event = json.loads((repo / ".git/process-gate-events.jsonl").read_text().splitlines()[-1])
+    assert event["paths"] == [REPORT]
+    assert event["outcome"] == "fail" and "form.report.test-at-head" in event["reason"]
+
+
+def test_plan_qualify_preserves_code_comments_and_existing_citations(repo):
+    """AC-1. Qualify prose while keeping the rest of the plan byte-identical."""
+    path = repo / PLAN
+    tail = ("AC19 and AC19 apply.\n"
+            "Compare <!-- AC19 is hidden --> AC19 to NAV-US-003#AC18,AC19.\n"
+            "The existing citations are `NAV-US-003#AC18`, AC19.\n"
+            "The example command is `echo AC19`.\n"
+            "```\nAC19 is an example.\n```\n"
+            "\n    echo AC19\n")
+    before = (BASE_TEXT + "\n" + tail).replace("\n", "\r\n").encode()
+    path.write_bytes(before)
+    args = ("plan", "qualify", "--plan", PLAN, "--ac", "19")
+    result = form(repo, *args, "--story", "unqualified")
+    assert result.returncode == 1 and path.read_bytes() == before
+    ok(repo, *args, "--story", "NAV-US-003")
+    after = before.replace(b"AC19 and AC19 apply", b"NAV-US-003#AC19 and NAV-US-003#AC19 apply").replace(
+        b"hidden --> AC19 to", b"hidden --> NAV-US-003#AC19 to")
+    assert path.read_bytes() == after
+    assert form(repo, *args, "--story", "NAV-US-003").returncode == 1
+    assert path.read_bytes() == after

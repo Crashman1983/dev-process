@@ -2115,7 +2115,7 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
                channel: str | None = None, effort: str | None = None, attests: bool = True,
                plan_review: bool = False, plan_paths: list[str] | tuple[str, ...] = (),
                quick: bool = False, warm: bool = False, brief: str | None = None,
-               refs: list[str] | tuple[str, ...] = ()) -> str:
+               refs: list[str] | tuple[str, ...] = (), fix_report: str | None = None) -> str:
     """The start prompt. `attests=False`: a cell on another harness (a Codex
     review runs read-only) reports its verdict as text; the steward attests.
     `quick`: a Tier 0/1 execute without an own plan runs /quick (#376).
@@ -2209,6 +2209,9 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
                 f"then report `review-pass` — the train boards the branch on that report and the REVIEW pass "
                 f"covering its head; stop." + tail + context_extra)
     if phase == "execute":
+        if fix_report:
+            context_extra = (f"\n\nThis is a fix round: the blocking review's findings are in "
+                             f"{fix_report}; fix every blocker and major there first." + context_extra)
         return (f"/execute the committed plan for issue #{issue}: report `pushed` at the first push; stop after "
                 f"the last task is committed and pushed. The duties before `pushed` are in /execute. Fixing a "
                 f"review round: per blocker name the sibling sites and write a class test, recorded as "
@@ -3766,8 +3769,10 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                   file=sys.stderr)
             return 3
     fix_round = False
+    review_block, ambiguous_review = None, False
     if phase == "execute" and not quick and not warm:
-        fix_round = bool(fix) or has_review_block(root, branch, issue, tip=branch_tip, remote=remote, fetch=False)
+        review_block, ambiguous_review = _standing_review(root, branch, issue, tip=branch_tip)
+        fix_round = bool(fix) or review_block is not None
     plan_review = plan_review and phase == "review"
     plan_paths: list[str] = []
     if phase == "review" and not plan_review:
@@ -3961,6 +3966,25 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if why:
         print(f"dispatch: not starting — {why}", file=sys.stderr)
         return 3
+    fix_report = None
+    if fix_round:
+        match = (_review.blocking_report(root, tip=branch_tip, block=review_block)
+                 if review_block and not ambiguous_review else None)
+        if match:
+            path, _ = match
+            checked, problem = _validate_refs([path], phase, root)
+            if not problem and checked == [path] and path.isprintable():
+                fix_report = path
+                if path not in clean_refs:
+                    if len(clean_refs) < MAX_REFS:
+                        clean_refs.append(path)
+                    else:
+                        print(f"dispatch: note — refs were full; the fix prompt names {path}",
+                              file=sys.stderr)
+        if fix_report is None:
+            print(f"dispatch: note — no single report of the blocking review at "
+                  f"{branch_tip[:12] or 'the unreadable tip'}; the session reads the REVIEW block line",
+                  file=sys.stderr)
     channel = policy.get("decision_channel")
     channel = channel if isinstance(channel, str) and channel.strip() else None
     # the live channel and attest.py are Claude Code's: a local cell on another
@@ -3995,7 +4019,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                 return 3
     prompt = prompt_for(phase, issue, tier, branch, model, remote=remote, channel=channel, effort=effort,
                         attests=not other_harness, plan_review=plan_review, plan_paths=plan_paths,
-                        quick=quick, warm=warm, brief=clean_brief, refs=clean_refs)
+                        quick=quick, warm=warm, brief=clean_brief, refs=clean_refs, fix_report=fix_report)
     if binding and phase != "review":
         prompt += (f"\n\nUmbrella `{binding.umbrella}`, part `{binding.id}`. Work on "
                    f"`{binding.plans[0]}` with the sole declaration `issue: #{issue}`. "
@@ -6253,17 +6277,27 @@ def has_review_block(root: Path, branch: str, issue: int, *, tip: str | None = N
     verdict in `.process-work/journal/` at `tip` (normalized canonically so `42` and `#42`
     merge, ranked across aliases via `_verdict_rank` so a newer pass clears an older alias
     block). Never leaks an epic's ID from a package branch name or base epic plan."""
-    import check_review as _review  # noqa: PLC0415
     at = tip if tip is not None else reviewed_tip(root, branch, remote=remote, fetch=fetch)
-    if not at:
-        return False
+    return bool(standing_review_block(root, branch, issue, tip=at))
+
+
+def standing_review_block(root: Path, branch: str, issue: int, *, tip: str | None) -> dict | None:
+    """Read the standing block's original fields from the pinned branch tip."""
+    return _standing_review(root, branch, issue, tip=tip)[0]
+
+
+def _standing_review(root: Path, branch: str, issue: int, *, tip: str | None
+                     ) -> tuple[dict | None, bool]:
+    """The routing verdict and whether equally ranked blocks disagree on the report binding."""
+    if not tip:
+        return None, False
     own_ids: set[str] = {str(issue)}
-    branch_plans = set(own_plans_at(root, at, branch, include_base=False))
-    all_plans = own_plans_at(root, at, branch, include_base=True)
+    branch_plans = set(own_plans_at(root, tip, branch, include_base=False))
+    all_plans = own_plans_at(root, tip, branch, include_base=True)
     for rel in all_plans:
         is_branch_own = rel in branch_plans
         norm_rel = rel[: -len("tasks.md")] + "plan.md" if rel.endswith("/tasks.md") else rel
-        text = _out(root, "show", f"{at}:{norm_rel}")
+        text = _out(root, "show", f"{tip}:{norm_rel}")
         if not text:
             continue
         ids = _review._plan_work_ids(_review.plan_stem(norm_rel), _review.readable(text), include_dedated=True)
@@ -6271,24 +6305,25 @@ def has_review_block(root: Path, branch: str, issue: int, *, tip: str | None = N
         if is_branch_own or str(issue) in ids:
             own_ids.update(ids)
     own_keys = {_review._verdict_key(w) for w in own_ids if w and not str(w).endswith("-plan")}
-    if not own_keys:
-        return False
-    names = [n for n in _out(root, "ls-tree", "-r", "--name-only", at, "--", _review.JOURNAL_DIR).splitlines()
+    names = [n for n in _out(root, "ls-tree", "-r", "--name-only", tip, "--", _review.JOURNAL_DIR).splitlines()
              if n.endswith(".md")]
     all_fields: list[dict] = []
     for n in names:
-        text = _out(root, "show", f"{at}:{n}")
+        text = _out(root, "show", f"{tip}:{n}")
         if not text:
             continue
         recs, _errs = _review.parse_review_lines(text)
         all_fields.extend(fields for _ln, fields in recs)
-    if not all_fields:
-        return False
     standing = _review.latest_verdicts(all_fields, canonical=True)
     matched = [standing[k] for k in own_keys if k in standing]
-    if not matched:
-        return False
-    return max(matched, key=_review._verdict_rank).get("verdict") == "block"
+    winner = max(matched, key=_review._verdict_rank, default=None)
+    if winner is None or winner["verdict"] != "block":
+        return None, False
+    rank = _review._verdict_rank(winner)
+    bindings = {(_review._blocking_work(f["work"]), f.get("base"), f.get("head"), f.get("patch"))
+                for f in all_fields
+                if _review._verdict_rank(f) == rank and _review._verdict_key(f["work"]) in own_keys}
+    return winner, len(bindings) != 1
 
 
 def _has_surrogate(text: str) -> bool:

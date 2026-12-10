@@ -401,12 +401,16 @@ def _grammar_section(plan_review: bool = False, review_round: int | None = None,
     work_arg = shlex.quote(_shown(work)) if work else '"<exact plan slug>"'
     phase_arg = " --plan-review" if plan_review else ""
     round_arg = f" --round {review_round}" if review_round is not None else ""
+    attest_cmd = (f'python scripts/process/attest.py --bundle "<this file>" --work {work_arg} '
+                  '--tier "<tier>" --reviewer "<name>" --model "<model>" --independence "<tokens>" '
+                  f'--verdict "<pass or block>" --with "<report>"{phase_arg}{round_arg}')
     # #225: attest.py refuses a Tier 2+ code-review pass whose report misses this
     ac_note = ("" if plan_review else
                "One line per acceptance criterion the plan names — the test that goes red "
                "when that behaviour breaks, or `unproven`:\n\n"
                '    python scripts/process/form.py evidence add --report "<report>" --ac "<id>" '
                '--test "<path>::<test>"\n\n'
+               "Use `form.py evidence set` with the same arguments to replace the criterion's rows.\n\n"
                "Use `--struck` to confirm a strike or `--unproven` to record missing proof.\n\n"
                "Ask of each named test: would it fail if the behaviour were deleted, or does it "
                "pass on a stub, a mocked-away call, state outside its temp dir? An `unproven` "
@@ -419,14 +423,22 @@ Create the report from this bundle's pinned range and use the plain work id.
 
     python scripts/process/form.py report new --bundle "<this file>" --work {work_arg} --reviewer "<name>" --model "<model>"{phase_arg}{round_arg}
 
-Write findings and observations above `## Acceptance`. Record the verdict
-with `python scripts/process/form.py report verdict --report "<report>" pass`
-or use `block`. Pass the report to attest with `--with`.
+Write findings and observations above `## Acceptance`.
 
-Bind your verdict to the reviewed range: do NOT type `base=… head=…`
-yourself — run `python scripts/process/attest.py --bundle <this file> …`,
-which takes them from the `REVIEW_ARTIFACT` line above. Code committed after
-that head is unreviewed for the gate. Never invent these values.
+{ac_note}Record the verdict
+with `python scripts/process/form.py report verdict --report "<report>" pass`
+or use `block`. Probe those bytes, using the verdict you wrote and including
+the report and any other records you intend to carry with `--with`.
+
+    {attest_cmd} --dry-run
+
+Apply the fixes the probe names and rerun it after each edit. When it
+accepts, use the same arguments and `--with` files to commit.
+
+    {attest_cmd} --commit
+
+Attest takes the reviewed range from the `REVIEW_ARTIFACT` line above.
+Code committed after that head is unreviewed for the gate.
 
 - `verdict`: one of {sorted(_review_gate.VERDICTS)}.
 - `independence`: comma-joined tokens from {sorted(_review_gate.INDEP_TOKENS)} —
@@ -464,7 +476,7 @@ For each finding, one line:
   Lines count from 1; write a space in a path as `%20`. `process_kpis.py rounds`
   reads it to tell a block on code round 1 already saw from one on new code.
 
-{round_note}{ac_note}Judge against the checklist and the rules above; cite file:line evidence; a
+{round_note}Judge against the checklist and the rules above; cite file:line evidence; a
 `pass` with unfixed blockers is a false green — verdict `block` instead.{plan_note}"""
 
 
