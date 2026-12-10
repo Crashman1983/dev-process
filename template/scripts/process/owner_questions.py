@@ -1472,6 +1472,55 @@ def _proceeded_ids(texts: list[tuple[str, str]]) -> list[tuple[str, str, str]]:
     return [(ln.id, rel, text) for rel, text in texts for ln in q_lines(text) if ln.role == "proceeded"]
 
 
+def held_why(root: Path, rec: dict | None, rework: QLine, d, reports: list[dict]) -> str:
+    """Why nothing returns a vetoed phase — "" when the controller acts on its own (audit
+    problem 3): a live rework session takes it, any other session of a known local record is
+    returned by `owner-veto.return` once it ended, and a session before the vetoed phase runs
+    its own row (the next session of that phase is the rework session)."""
+    if rec is None:
+        return "no dispatch record"
+    if rec.get("state") not in ("live", "gone", "dead"):
+        return f"its record is {rec.get('state') or 'unknown'}"
+    state = veto_state(root, rec, d.session_report(rec, reports), d)
+    if isinstance(state, VetoState):
+        return "the rework session ended with the line open" if state.rework and state.ended else ""
+    if state is False:
+        stage = 2 if rec.get("phase") == "review" and rec.get("plan_review") else _STAGE.get(rec.get("phase"))
+        if stage is not None and rework.phase in _STAGE and stage < _STAGE[rework.phase]:
+            return ""
+        return "the controller does not see the veto on this record"
+    return f"unknown: {state}"
+
+
+def held_command(root: Path, branch: str, wt: Path, rel: str, text: str, qid: str, rec: dict | None, d) -> str:
+    """The one command that returns a held veto as the controller would (`_requeue`): the
+    issue, phase, tier, class and harness, and the controller's brief with the owner's words.
+    A branch with a record is stopped first, so the queued phase can start."""
+    import shlex  # noqa: PLC0415
+    roles = find(q_lines(text), qid)
+    rw, owner, proceeded = (roles.get(k) for k in ("rework", "owner", "proceeded"))
+    brief = return_brief((Veto(qid, rel, rw.phase, rw.option, proceeded.question if proceeded else "",
+                               owner.words if owner else "", rw.date),))
+    issue = d._chain_issue(rec) if rec is not None else None
+    if issue is None:
+        placed = d.issues_of(root, branch)
+        found = re.search(r"^issue:\s*#?(\d+)\b", text, re.MULTILINE)
+        issue = next(iter(placed)) if len(placed) == 1 else int(found.group(1)) if found else None
+    tier = (rec or {}).get("tier")
+    if not isinstance(tier, int) or isinstance(tier, bool):
+        tier = highest_tier(own_plan_texts(wt, "HEAD", branch, d) or [])
+    args = ["dispatch.py", "queue", "add", "--issue", str(issue) if issue is not None else "<issue>",
+            "--phase", rw.phase if rw.phase in PHASES else "<brainstorm|plan|execute>",
+            *(("--tier", str(tier)) if tier is not None else ()), "--branch", branch]
+    if rec is not None and rec.get("cls"):
+        args += ["--class", rec["cls"]]
+    harness = d.carried_harness(rec, rw.phase) if rec is not None else None
+    if harness:
+        args += ["--harness", harness]
+    cmd = shlex.join([*args, "--brief", brief])
+    return f"dispatch.py stop {shlex.quote(branch)} && {cmd}" if rec is not None else cmd
+
+
 def vetoable(root: Path, now: _dt.datetime | None = None) -> list[dict]:
     """Every decision taken on the recommendation that this clone can see: the worktrees'
     plans, the integration ref's active, archived and Spec Kit plans, and every local
@@ -1545,27 +1594,27 @@ def vetoable(root: Path, now: _dt.datetime | None = None) -> list[dict]:
                     rec = _record(root, branch)
                 except ValueError:
                     pass
-                # held unless the live rework session takes it (L-Q1's tree check, review R1 F4):
-                # only a `live` record that has not ended its phase — `unknown`, `remote` or a
-                # parked session takes nothing (review R2 F1); unreadable reports hold too
-                takes = (rec is not None and rec.get("state") == "live"
-                         and rec.get("phase") == rework.phase
-                         and rework_session(Path(wt), rec, branch, [qid], d) is True)
-                if takes:
+                # held unless the controller acts (audit problem 3): a live rework session takes
+                # it (L-Q1's tree check, review R1 F4), and the controller returns any other
+                # session of a known local record itself; `unknown`, `remote`, no record, an
+                # ended rework and unreadable reports are the steward's (review R2 F1)
+                if rec is not None and rec.get("state") in ("live", "gone", "dead"):
                     if reports is None:
                         try:
                             reports = d._report.read_reports(root, strict=True)
                         except (OSError, ValueError):  # ReportReadError is a ValueError
                             reports = []
                             unread = True
-                    takes = not unread and not rework_ended(root, rec, d.session_report(rec, reports), d)
-                if not takes:
+                why = ("the reports cannot be read" if unread and rec is not None
+                       and rec.get("state") in ("live", "gone", "dead")
+                       else held_why(root, rec, rework, d, reports or []))
+                if why:
+                    cmd = held_command(root, branch, Path(wt), rel, text, qid, rec, d)
                     row["flags"].append({"kind": "owner-veto-held", "severity": "high", "branch": branch,
-                                         "plan": rel,
+                                         "plan": rel, "command": cmd,
                                          "what": f"owner veto q={qid} on {branch}: the {rework.phase} phase is not "
-                                                 "queued and no session takes it",
-                                         "because": f"queue it with the owner's words: dispatch.py queue add --phase "
-                                                    f"{rework.phase} --branch {branch} --brief …"})
+                                                 f"queued and the controller will not return it ({why})",
+                                         "because": f"queue it with the owner's words: {cmd}"})
             if row["state"] == "open":
                 fork = d._integration_base(Path(wt), "HEAD")
                 paths = changed_paths(Path(wt), fork) if fork else None
