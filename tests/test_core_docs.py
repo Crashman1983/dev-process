@@ -456,3 +456,18 @@ def test_status_docs_name_the_blocked_classes_and_answer_row(render_ro):
         assert "--class" in text
         for cls in ("decision", "form", "red", "wait", "infra", "other"):
             assert f"`{cls}`" in text, (rel, cls)
+
+
+def test_capture_commands_documented(render_ro):
+    root = render_ro({"project_name": "d", "modules": {"telemetry": True, "optimization": True,
+                                                     "github_issues": True}})
+    docs = root / "docs/process"
+    optimization = (docs / "optimization.md").read_text(encoding="utf-8")
+    weekly = (docs / "improvement-weekly.md").read_text(encoding="utf-8")
+    assert "Measuring honestly" in optimization and "observed" in optimization
+    assert "cohort freeze" in optimization and "kpi.json" in optimization
+    for command in ("attest", "owner-touch", "cohort check", "yield", "waste"):
+        assert f"process_kpis.py {command}" in weekly
+    bug = (root / ".github/ISSUE_TEMPLATE/bug.md").read_text(encoding="utf-8")
+    for marker in ("Introduced-by:", "Duplicate-of:", "severity:critical", "severity:major", "severity:minor"):
+        assert marker in bug

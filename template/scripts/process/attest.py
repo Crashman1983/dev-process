@@ -886,6 +886,8 @@ def _write_phase(root: Path, snap, target_rel: str, target_bytes: bytes, message
         return _write_phase_steps(root, snap, target_rel, target_bytes, message, commit, index_too)
     except _Refused as why:
         print(f"attest: REFUSED — {why}", file=sys.stderr)
+        if _OBS is not None:
+            _OBS["problems"] = [str(why)]
         return False
 
 
@@ -980,6 +982,8 @@ def _write_phase_steps(root: Path, snap, target_rel: str, target_bytes: bytes, m
     if add.returncode:
         why = add.stderr.decode(errors="replace").strip() or f"exit {add.returncode}"
         _take_back(target_path, target.data)
+        if _OBS is not None:
+            _OBS["problems"] = [f"git add failed ({why})"]
         print(f"attest: REFUSED — git add failed ({why}); the line is taken back out of "
               f"{target_rel} — git may have staged some paths before it failed: check "
               f"`git status`, then rerun attest", file=sys.stderr)
@@ -989,11 +993,15 @@ def _write_phase_steps(root: Path, snap, target_rel: str, target_bytes: bytes, m
     # `git commit --only` records the worktree's bytes: they must be the checked ones
     moved = _changed_since_snapshot(root_p, snap.files, target_rel, target_bytes)
     if moved:
+        if _OBS is not None:
+            _OBS["outcome"] = "written-uncommitted"
         print(f"attest: REFUSED — {moved} changed while attest wrote; the attestation is staged, "
               f"nothing committed — check {moved} and rerun attest", file=sys.stderr)
         return False
     res = _git_run(root_p, "commit", "--only", "-m", message, "--", *literal)
     if res.returncode:
+        if _OBS is not None:
+            _OBS["outcome"] = "written-uncommitted"
         said = (res.stdout + res.stderr).decode(errors="replace").strip()
         if said:
             print(said, file=sys.stderr)
@@ -1016,7 +1024,10 @@ def review_delta_fork(root: Path, base: str, head: str, *, tier: int | None, ver
     return integration[1] if integration and integration[1] != base else None
 
 
-def main() -> int:
+_OBS: dict | None = None
+
+
+def _main() -> int:
     ap = argparse.ArgumentParser(description="write a computed, validated REVIEW line")
     ap.add_argument("--work", required=True)
     ap.add_argument("--tier", required=True)
@@ -1044,13 +1055,17 @@ def main() -> int:
     ap.add_argument("--journal-dir", default=None)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("root", nargs="?", default=str(ROOT))
-    args = ap.parse_args()
+    args = ap.parse_args(namespace=_OBS["args"] if _OBS is not None else None)
     root = Path(args.root).resolve()
+    if _OBS is not None:
+        _OBS["root"] = root
     journal_dir = Path(args.journal_dir) if args.journal_dir else Path(JOURNAL_DIR)
     if not journal_dir.is_absolute():
         journal_dir = root / journal_dir
     refused = journal_dir_problem(root, journal_dir)
     if refused:
+        if _OBS is not None:
+            _OBS.update(outcome="refused", problems=[refused])
         print(f"attest: REFUSED — nothing written:\n  - {refused}", file=sys.stderr)
         return 1
     # lexical on purpose: `snapshot` checks every component before any read, so a
@@ -1061,6 +1076,8 @@ def main() -> int:
     # only then the count, the line, the evidence and the refusals, all from it
     rng = artifact_range(args)
     head = _commit_id(root, rng[1]) if rng[1] else ""
+    if _OBS is not None:
+        _OBS["head"] = head
     with_files = [root / rel for rel in args.with_ or []]
     snap = snapshot(root, target, with_files, journal_dir, head=head or None)
     # T1: the range bound to what the reviewer saw — the report's range from the snapshot's
@@ -1070,6 +1087,8 @@ def main() -> int:
     for note in range_notes:
         print(f"attest: note — {note}", file=sys.stderr)
     resolved_head = _commit_id(root, head_r) if head_r else ""
+    if _OBS is not None:
+        _OBS["head"] = resolved_head
     if resolved_head and resolved_head != snap.head:
         snap = with_head(root, snap, resolved_head)
     records = snap.records_T0
@@ -1077,9 +1096,12 @@ def main() -> int:
         # unknown is no "no records" (design §7): a symlink or submodule as a record or
         # as a directory records lie under, or a tree git cannot read
         print("attest: REFUSED — nothing written:", file=sys.stderr)
-        for p in [*snap.problems, "the records of the snapshot cannot be read — a symlink or submodule "
-                  "is committed as a record or as a directory records lie under (or git cannot read "
-                  "the tree); replace it by the file or directory itself"]:
+        problems = [*snap.problems, "the records of the snapshot cannot be read — a symlink or submodule "
+                    "is committed as a record or as a directory records lie under (or git cannot read "
+                    "the tree); replace it by the file or directory itself"]
+        if _OBS is not None:
+            _OBS.update(outcome="refused", problems=problems)
+        for p in problems:
             print(f"  - {p}", file=sys.stderr)
         return 1
     suffix_refusal = ""
@@ -1162,6 +1184,8 @@ def main() -> int:
         problems.append("the note carries REVIEW-looking lines — the validated line is the "
                         "only REVIEW writer")
     if problems:
+        if _OBS is not None:
+            _OBS.update(outcome="refused", problems=problems)
         print("attest: REFUSED — nothing written:", file=sys.stderr)
         for p in problems:
             print(f"  - {p}", file=sys.stderr)
@@ -1173,6 +1197,8 @@ def main() -> int:
         print(f"attest: dry run — would append to {target.relative_to(root) if target.is_relative_to(root) else target}")
         _fix_streak_notes(root, args.verdict)
         _block_notes(args, written=False, total_blocks=total_blocks)
+        if _OBS is not None:
+            _OBS["outcome"] = "would-write"
         return 0
     # what the evidence check read is what this attestation writes: the checked bytes,
     # never a fresh read after the validation (R4 TOCTOU)
@@ -1199,6 +1225,8 @@ def main() -> int:
     staged = bool(args.commit or args.with_)
     if not _write_phase(root, snap, target_rel, target_bytes, message, commit=args.commit,
                         index_too=staged):
+        if _OBS is not None and _OBS.get("outcome") != "written-uncommitted":
+            _OBS.update(outcome="refused", code="write-failed")
         return 1
     print(f"attest: appended to {_shown(root, target)}")
     _fix_streak_notes(root, args.verdict)
@@ -1207,7 +1235,58 @@ def main() -> int:
         print(f"attest: committed: {message}")
     elif staged:
         print(f'attest: staged — commit with: git commit -m "{message}"')
+    if _OBS is not None:
+        _OBS["outcome"] = "written"
     return 0
+
+
+def main() -> int:
+    """Observe the attempt without substituting a verdict or changing the CLI result."""
+    global _OBS
+    try:
+        import observe_events
+        from attest_codes import classify
+    except ImportError:
+        observe_events = None
+    observation = {"args": argparse.Namespace(), "root": ROOT}
+    _OBS = observation if observe_events is not None else None
+    try:
+        return _main()
+    except SystemExit as exc:
+        if exc.code == 2:
+            observation.update(outcome="usage", code="usage", problems=["usage"])
+        elif exc.code != 0:
+            observation.update(outcome="error", code="unclassified", exception=type(exc).__name__)
+        raise
+    except BaseException as exc:
+        observation.update(outcome="error", code="unclassified", exception=type(exc).__name__)
+        raise
+    finally:
+        _OBS = None
+        if observe_events is not None and "outcome" in observation:
+            args = observation["args"]
+            problems = observation.get("problems", [])
+            try:
+                observe_events.append(observation["root"], {
+                    "at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    "kind": "attest",
+                    "outcome": observation["outcome"],
+                    "mode": ("dry-run" if getattr(args, "dry_run", False) else
+                             "commit" if getattr(args, "commit", False) else "stage"),
+                    "work": getattr(args, "work", None),
+                    "head": observation.get("head") or None,
+                    "plan_review": getattr(args, "plan_review", False),
+                    "round": getattr(args, "round_", None),
+                    "tier": getattr(args, "tier", None),
+                    "n_problems": len(problems),
+                    "first_problem": problems[0][:240] if problems else None,
+                    "codes": ([classify(observation["code"])] if "code" in observation else
+                              [classify(problem) for problem in problems]),
+                    **({"exception": observation["exception"]} if "exception" in observation else {}),
+                })
+            except Exception:
+                # The observation sink is best effort, even on an already failing invocation.
+                pass
 
 
 def _family_record(args, record: dict, family: dict) -> str | None:

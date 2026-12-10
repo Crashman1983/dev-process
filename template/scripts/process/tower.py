@@ -2130,7 +2130,10 @@ def source_findings(root: Path) -> list[dict]:
 
     out: list[dict] = []
     now = time.time()
-    for name, fn_name, ttl, timeout in FINDING_SOURCES:
+    sources = FINDING_SOURCES
+    if (root / "scripts/process/process_kpis.py").is_file():
+        sources += (("process_kpis", "owner_touch_findings", 0, 15.0),)
+    for name, fn_name, ttl, timeout in sources:
         key = (str(root), name, fn_name)
         with _SOURCE_LOCK:  # the state a timed-out call's thread also writes
             st = _SOURCE_STATE.setdefault(key, {"at": None, "result": None, "running_since": None, "skipped": 0})

@@ -1781,3 +1781,88 @@ def test_dry_run_matches_final(render, tmp_path, route):
     else:
         assert report.read_bytes() == before == subprocess.check_output(
             ["git", "show", f"HEAD:{rel}"], cwd=root)
+
+
+@pytest.mark.parametrize(("scenario", "exit_code", "outcome", "code"), [
+    ("help", 0, None, None),
+    ("usage", 2, "usage", ["usage", "mechanical"]),
+    ("journal", 1, "refused", None),
+    ("no-range", 1, "refused", ["range", "mechanical"]),
+    ("unproven", 1, "refused", ["ac-unproven", "substantive"]),
+    ("locked-index", 1, "refused", ["write-failed", "substantive"]),
+    ("failed-commit", 1, "written-uncommitted", None),
+    ("commit", 0, "written", None),
+    ("stage", 0, "written", None),
+    ("dry-pass", 0, "would-write", None),
+    ("exception", 1, "error", ["unclassified", "substantive"]),
+])
+def test_one_observation_per_exit_path(render, tmp_path, scenario, exit_code, outcome, code):
+    out, base, head = _repo(render, tmp_path, {"telemetry": True})
+    script = out / "scripts/process/attest.py"
+    args = ["--base", base, "--head", head]
+    if scenario == "help":
+        result = subprocess.run([sys.executable, str(script), "--help"],
+                                cwd=out, capture_output=True, text=True)
+    elif scenario == "usage":
+        result = subprocess.run([sys.executable, str(script), "--work=widget", "--dry-run"],
+                                cwd=out, capture_output=True, text=True)
+    elif scenario == "journal":
+        result = _attest(out, *args, "--journal-dir", ".process-work/journal/feature")
+    elif scenario == "no-range":
+        result = _attest(out, "--dry-run")
+    elif scenario == "unproven":
+        report = out / ".process-work/reviews/unproven.md"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text("AC-1: unproven\n", encoding="utf-8")
+        result = _attest(out, *args, "--verdict", "block", "--verdict", "pass",
+                         "--with", str(report), "--dry-run")
+    elif scenario == "exception":
+        result = _attest(out, "--bundle", "missing.md")
+    else:
+        if scenario == "locked-index":
+            (out / ".git/index.lock").touch()
+        if scenario == "failed-commit":
+            hook = out / ".git/hooks/pre-commit"
+            hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            hook.chmod(0o755)
+        extra = (["--dry-run"] if scenario == "dry-pass" else
+                 [] if scenario == "stage" else ["--commit"])
+        result = _attest(out, *args, *extra)
+    assert result.returncode == exit_code, result.stdout + result.stderr
+    rows = [json.loads(line) for path in (out / ".git").glob("observations-*.jsonl")
+            for line in path.read_text(encoding="utf-8").splitlines()]
+    if outcome is None:
+        assert rows == []
+        return
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["kind"] == "attest" and row["work"] == "widget"
+    assert row["outcome"] == outcome
+    if scenario in {"unproven", "locked-index", "failed-commit", "commit", "stage", "dry-pass"}:
+        assert row["head"] == head
+    if scenario in {"usage", "no-range", "unproven", "dry-pass"}:
+        assert row["mode"] == "dry-run"
+    if code:
+        assert code in row["codes"]
+    if scenario == "exception":
+        assert row["exception"] == "FileNotFoundError"
+
+
+@pytest.mark.parametrize("scenario", ["dry-pass", "refused", "exception"])
+def test_output_identical_with_and_without_writer(render, tmp_path, scenario):
+    out, base, head = _repo(render, tmp_path, {"telemetry": True})
+    path = out / "scripts/process/observe_events.py"
+    def result():
+        flags = {"dry-pass": ("--base", base, "--head", head, "--dry-run"),
+                 "refused": ("--dry-run",),
+                 "exception": ("--bundle", "missing.md")}
+        done = _attest(out, *flags[scenario])
+        return done.returncode, done.stdout, done.stderr
+
+    with_writer = result()
+    assert with_writer[0] == (0 if scenario == "dry-pass" else 1)
+    assert list((out / ".git").glob("observations-*.jsonl"))
+    path.write_text("def append(*args):\n    raise OSError('disk error')\n", encoding="utf-8")
+    assert result() == with_writer
+    path.unlink()
+    assert result() == with_writer

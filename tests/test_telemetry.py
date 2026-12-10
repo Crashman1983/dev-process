@@ -4179,3 +4179,351 @@ def test_intake_counts_reported_work_without_a_verified_merge_snapshot(render, t
     seen = intake.intake_table(out, now=datetime.now(timezone.utc), fetch=_fetch([_issue(7, "Open")]),
                                label_claims=_no_claims)
     assert seen["counts"]["tower"]["value"] == 1
+
+
+@pytest.fixture
+def capture_kpis(render_git, tmp_path):
+    from _helpers import load_script
+
+    root = render_git(tmp_path / "capture", {"project_name": "d", "modules": {"telemetry": True}})
+    scripts = root / "scripts/process"
+    return root, load_script(scripts / "process_kpis.py"), load_script(scripts / "observe_events.py")
+
+
+def _capture_git(root, *args, at=None):
+    env = dict(os.environ)
+    if at is not None:
+        env.update(GIT_AUTHOR_DATE=at.isoformat(), GIT_COMMITTER_DATE=at.isoformat())
+    return subprocess.run(["git", "-C", str(root), *args], env=env, check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def _capture_row(now, n=1, **change):
+    return {"at": now.isoformat(), "kind": "attest", "work": f"#{n}",
+            "head": f"{n:040x}", "mode": "dry-run", "outcome": "refused",
+            "codes": [["range", "mechanical"], ["test-at-head", "substantive"]], **change}
+
+
+def test_attest_chains_upstream_move_no_credit(capture_kpis):
+    from datetime import datetime, timedelta, timezone
+
+    root, kpis, events = capture_kpis
+    now = datetime.now(timezone.utc)
+    day = timedelta(days=1)
+    original = _capture_row(now)
+    assert events.append(root, original)
+    for entry, offset in (("bundle", day), ("push", 2 * day)):
+        fixed = _capture_row(now + offset, kind="form", outcome="refused",
+                             entry=entry, mode="armed", eligible=True, rules=["form.plan-tier"])
+        shadow = {**fixed, "mode": "shadow", "outcome": "would-refuse"}
+        for row in (fixed, shadow, {**shadow, "eligible": False}, {**fixed, "eligible": False}):
+            assert events.append(root, row)
+    before = kpis.attest_table(root, now, now + day)
+    assert before["rate"] == 1 and before["by_code"]["test-at-head"] == 1
+    for entry, offset in (("bundle", day), ("push", 2 * day)):
+        after = kpis.attest_table(root, now + offset, now + offset + day)
+        assert before["chains"] == after["chains"] == 1
+        assert after["rate"] == before["rate"]
+        assert after["mech_refusals"] == after["by_entry"][entry] == 1
+        assert after["would_refuse"] == {"eligible": 1, "ineligible": 1}
+    done = _kpis(root, "attest", "--since", now.isoformat(), "--until", (now + day).isoformat(),
+                 "--json")
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == before
+
+
+def test_attest_plan_work_and_armed_form_use_one_chain(capture_kpis):
+    from datetime import datetime, timedelta, timezone
+
+    root, kpis, events = capture_kpis
+    now = datetime.now(timezone.utc)
+    review = _capture_row(now, work="#1-plan", plan_review=True)
+    assert events.append(root, review)
+    assert events.append(root, {**review, "kind": "form", "entry": "push", "mode": "armed",
+                                "plan_review": None, "eligible": True, "rules": ["form.plan-tier"]})
+    result = kpis.attest_table(root, now, now + timedelta(days=1))
+    assert result["issues"] == 1
+    assert result["chains"] == 1 and result["rate"] == 2
+
+
+def test_attest_inconclusive_and_zero_pilot(capture_kpis):
+    from datetime import datetime, timedelta, timezone
+
+    root, kpis, events = capture_kpis
+    now = datetime.now(timezone.utc)
+    day = timedelta(days=1)
+    for n in range(40):
+        assert events.append(root, _capture_row(now, n % 5 + 1, head=f"{n:040x}"))
+        assert events.append(root, _capture_row(now + day, n % 5 + 1, head=f"{n:040x}",
+                                                outcome="written", codes=[]))
+        assert events.append(root, _capture_row(now + 2 * day, n % 4 + 1, head=f"{n:040x}",
+                                                codes=[["unclassified", "substantive"]]))
+    base = kpis.attest_table(root, now, now + day)
+    assert base["status"] == "observed" and base["rate"] == 1
+    zero = kpis.attest_table(root, now + day, now + 2 * day, baseline=base)
+    assert zero["rate"] == 0 and zero["delta"] == -1 and zero["status"] == "observed"
+    bad = kpis.attest_table(root, now + 2 * day, now + 3 * day, baseline=zero)
+    assert bad["status"] == "inconclusive"
+    assert {"fewer than 5 issues", "over 10% unclassified codes", "zero baseline rate"} <= set(bad["reasons"])
+    assert "fewer than 40 chains" in kpis.attest_table(root, now - day, now)["reasons"]
+    assert kpis.attest_table(root, now + day, now + 2 * day, baseline={})["status"] == "inconclusive"
+
+
+def test_attest_issue_aliases(capture_kpis):
+    from datetime import datetime, timedelta, timezone
+
+    root, kpis, events = capture_kpis
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    plan = root / ".process-work/plans/2026-01-01-widget.md"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text("# Plan\n\nissue: #26\n", encoding="utf-8")
+    _capture_git(root, "add", "--", str(plan.relative_to(root)))
+    _capture_git(root, "commit", "-qm", "docs: plan", at=now - timedelta(minutes=10))
+    head = _capture_git(root, "rev-parse", "HEAD")
+    for work in ("#26", "26", "widget", "2026-01-01-widget", "987-unrelated"):
+        assert events.append(root, _capture_row(now, work=work, head=head))
+    assert events.append(root, _capture_row(now, work="widget", head=None, mode="stage",
+                                            outcome="usage", codes=[["usage", "mechanical"]]))
+    line = (f"REVIEW work=widget tier=1 reviewer=fresh model=sol independence=bundle "
+            f"verdict=pass round=1 base={head} head={head}")
+    _journal(root, line + "\n" + line + "\n")
+    _capture_git(root, "add", "--", JOURNAL)
+    _capture_git(root, "commit", "-qm", "docs: attest", at=now)
+    result = kpis.attest_table(root, now, now + timedelta(seconds=1))
+    assert result["issues"] == 1
+    assert result["unattributed"] == 1
+    assert result["chains"] == 3 and result["chains_without_head"] == 1
+    assert result["unobserved"] == [line]
+    assert events.append(root, _capture_row(now, work="#26", head=head, mode="commit",
+                                            outcome="written", codes=[]))
+    assert kpis.attest_table(root, now, now + timedelta(seconds=1))["unobserved"] == []
+
+
+def _capture_commit(root, path, text, when):
+    record = root / path
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(text, encoding="utf-8")
+    _capture_git(root, "add", "-A")
+    _capture_git(root, "commit", "-qm", "docs: capture fixture", at=when)
+    return _capture_git(root, "rev-parse", "HEAD")
+
+
+def test_owner_touch_weekly_triggers(capture_kpis):
+    from datetime import datetime, timedelta, timezone
+
+    root, kpis, _ = capture_kpis
+    armed = datetime(2040, 1, 16, tzinfo=timezone.utc)  # Monday
+    assert armed.weekday() == 0
+    day = timedelta(days=1)
+    for week, count in ((-2, 5), (-1, 5), (0, 6), (1, 7), (2, 1)):
+        for n in range(1, 6 if week != 2 else 2):
+            rel = f".process-work/plans/widget-{n}.md"
+            path = root / rel
+            prev = path.read_text(encoding="utf-8") if path.exists() else f"# Plan\n\nissue: #{n}\n"
+            lines = "".join(f'- DECISION 2026-01-01 owner: week {week}, issue {n}, line {i}\n'
+                            for i in range(1 + (n == 1) * (count - (5 if week != 2 else 1))))
+            if week == 1 and n == 1:
+                lines += '- DECISION 2026-01-01 owner ("yes: do it"): option a (A) — Q? — q=0123456789\n'
+            _capture_commit(root, rel, prev + "\n" + lines, armed + (week * 7 + 1) * day)
+    old = root / ".process-work/plans/widget-2.md"
+    dest = old.parent / "archive" / old.name
+    dest.parent.mkdir(exist_ok=True)
+    _capture_git(root, "mv", str(old), str(dest))
+    _capture_git(root, "commit", "-qm", "archive", at=armed + 9 * day)
+    settings = "docs/process/gate-changes.local.jsonl"
+    _capture_commit(root, settings, json.dumps({"gate": "form-strict", "action": "restore",
+                                               "ts": armed.isoformat(), "id": "test"}) + "\n",
+                    armed + 9 * day)
+    first = kpis.owner_touch_table(root, weeks=4, now=armed + 6 * day)
+    assert first["baseline"] == 1
+    assert not first["triggers"]
+    second = kpis.owner_touch_table(root, weeks=4, now=armed + 13 * day)
+    assert second["weeks"][-1]["owner_lines"] == 8
+    assert second["weeks"][-1]["exposed_issues"] == 5
+    assert second["triggers"] == ["tower", "weekly"]
+    assert 'gate_modes.py weaken form-strict --to shadow --decision "owner …"' in second["command"]
+    last = kpis.owner_touch_table(root, weeks=4, now=armed + 20 * day)
+    assert last["weeks"][-1]["inconclusive"] and not last["triggers"]
+    assert kpis.owner_touch_findings(root, now=armed + 13 * day)[0]["kind"] == "owner-touch"
+
+
+def test_cohort_config_freeze_check(capture_kpis, tmp_path, capsys):
+    from datetime import datetime, timedelta, timezone
+
+    root, kpis, _ = capture_kpis
+    now = datetime.now(timezone.utc)
+    assert kpis._cohort_config(root)["exclude_labels"] == ["type:process", "type:finding"]
+    _capture_commit(root, ".copier-answers.yml", "_commit: v2.130.9\n", now - timedelta(days=3))
+    adopted = _capture_commit(root, ".copier-answers.yml", "_commit: v2.131.0\n",
+                              now - timedelta(days=2))
+    _capture_commit(root, "docs/process/kpi.json",
+                    '{"product_labels":["product"],"exclude_labels":["process"]}\n',
+                    now - timedelta(days=1))
+    issues = [
+        dict(number=n, closedAt=(now + timedelta(seconds=n // 2)).isoformat(), state="CLOSED",
+             stateReason="COMPLETED", labels=["product", "process"] if n % 2 else ["product"])
+        for n in range(60, 0, -1)
+    ]
+    out = tmp_path / "cohort.json"
+    assert kpis.cohort(root, "freeze", out, fetch=_fetch(issues[:12])) == 0
+    assert not out.exists() and "baseline: not available" in capsys.readouterr().out
+    assert kpis.cohort(root, "freeze", out, fetch=_fetch(issues, cut={"reason": "page error"})) == 2
+    assert not out.exists()
+    assert kpis.cohort(root, "freeze", out, fetch=_fetch(issues)) == 0
+    baseline = json.loads(out.read_text(encoding="utf-8"))
+    assert baseline["adoption_sha"] == adopted
+    assert [it["number"] for it in baseline["issues"]] == list(range(2, 52, 2))
+    assert kpis.cohort(root, "check", out, fetch=_fetch(issues)) == 0
+    reopened = [{**issue, "state": "OPEN"} if issue["number"] == 2 else issue for issue in issues]
+    assert kpis.cohort(root, "check", out, fetch=_fetch(reopened)) == 2
+    assert "issues" in capsys.readouterr().err
+    for field in ("adoption_sha", "adoption_at", "template_version", "definitions", "config", "issues"):
+        capsys.readouterr()
+        out.write_text(json.dumps({**baseline, field: None}), encoding="utf-8")
+        assert kpis.cohort(root, "check", out, fetch=_fetch(issues)) == 2
+        assert field in capsys.readouterr().err
+
+    shallow = tmp_path / "shallow"
+    _capture_git(root, "clone", "-q", "--depth", "1", "--no-local", str(root), str(shallow))
+    assert kpis.cohort(shallow, "freeze", tmp_path / "shallow.json", fetch=_fetch(issues)) == 2
+    assert "shallow" in capsys.readouterr().err
+
+
+def test_shipped_defects_window_and_roots(capture_kpis, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    root, kpis, _ = capture_kpis
+    assert "body" in kpis._ISSUE_FIELDS.split()
+    assert kpis._flat_issue({"body": "Introduced-by: #12"}, "a/b")["body"] == "Introduced-by: #12"
+    now = datetime.now(timezone.utc)
+    day = timedelta(days=1)
+    delivered = now - 29 * day
+    first = delivered - 3 * day
+    work = {"first": first, "end": now - day, "events": [
+        {"when": first, "kind": "train", "branch": "12-widget"},
+        {"when": now - day, "kind": "train", "branch": "12-fix"},
+    ]}
+    monkeypatch.setattr(kpis, "flow_items", lambda *_a, **_kw: [])
+    monkeypatch.setattr(kpis, "merged_works", lambda *_a, **_kw: {"works": {12: work}})
+    monkeypatch.setattr(kpis, "_train_rows", lambda *_a: [
+        {"branches": ["12-fix"], "ended": now.isoformat(), "deployed": True},
+        {"branches": ["12-widget"], "ended": delivered.isoformat(), "deployed": True},
+    ])
+
+    def bug(n, when, body, *labels):
+        return {**_issue(n, "bug", labels=["type:bug", *labels], created=when.isoformat()), "body": body}
+
+    link = "Introduced-by: #12"
+    issues = [
+        bug(100, delivered, link), bug(101, delivered + 30 * day, link, "severity:major"),
+        bug(102, delivered + 31 * day, link), bug(103, delivered + day, "Duplicate-of: #90",
+                                                "channel:agent"),
+        bug(104, delivered + day, "Duplicate-of: #404"), bug(105, delivered + day, ""),
+        bug(106, delivered + day, "Duplicate-of: #107"), bug(107, delivered + day, "Duplicate-of: #106"),
+    ]
+    def source(_root, number):
+        if number == 90:
+            return bug(90, delivered + day, link, "severity:minor", "channel:operator")
+
+    # First check the delivery still inside its 30-day observation horizon.
+    recent = kpis.outcomes_table(root, now=now, days=40, fetch=_fetch(issues),
+                                 fetch_issue=source)["shipped_defects"]
+    assert recent["defects"][0]["preliminary"] is True
+    block = kpis.outcomes_table(root, now=now + 5 * day, days=45, fetch=_fetch(issues),
+                                fetch_issue=source)["shipped_defects"]
+    assert block["count"] == 2 and block["outside_window"] == [100, 102]
+    assert block["unknown_origin"] == [105]
+    assert block["cycles"] == [[106, 107]]
+    assert block["incomplete"] == [404]
+    defects = {r["number"]: r for r in block["defects"]}
+    assert defects[90]["finders"] == ["agent", "operator"]
+    assert defects[90]["severity"] == "minor" and defects[90]["delivery_source"] == "deploy"
+    assert defects[101]["preliminary"] is False
+
+
+def test_device_waiver_per_closure(capture_kpis, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    root, kpis, _ = capture_kpis
+    now = datetime.now(timezone.utc)
+    day = timedelta(days=1)
+    rel = ".process-work/plans/widget.md"
+    _capture_commit(root, rel, "issue: #12\n\n- AC-1: moved to #20\n- AC-2: struck — moved\n",
+                    now - 3 * day)
+    sidecar = ".process-work/widget/ac-provenance.json"
+    data = {"work": "widget", "plan": rel, "rows": {"AC-1": {"kind": "device"}, "AC-2": {"kind": "device"}}}
+    _capture_commit(root, sidecar, json.dumps(data), now - 2 * day)
+    stale_plan = ".process-work/plans/stale.md"
+    _capture_commit(root, stale_plan, "issue: #14\n\n- AC-1: A criterion that remains\n", now - 2 * day)
+    merged = _capture_commit(root, ".process-work/stale/ac-provenance.json",
+                             json.dumps({"work": "stale", "plan": stale_plan,
+                                         "rows": {"AC-2": {"kind": "device"}}}), now - 2 * day)
+    _capture_commit(root, sidecar, json.dumps({**data, "rows": {}}), now - day / 2)
+    work = {"first": now - 2 * day, "end": now - 2 * day, "events": [
+        {"sha": merged, "when": now - 2 * day, "kind": "finish", "branch": "widget"},
+    ]}
+    monkeypatch.setattr(kpis, "merged_works", lambda *_a, **_kw: {"works": {12: work, 13: work, 14: work}})
+    monkeypatch.setattr(kpis, "flow_items", lambda *_a, **_kw: [])
+    rows = [_issue(n, "feature", "CLOSED", closed=(now - day).isoformat()) for n in (12, 13, 14)]
+    block = kpis.outcomes_table(root, now=now, fetch=_fetch(rows))["device_waiver"]
+    assert block == {"closures": 3, "with_device": 1, "waived": 1,
+                     "unknown_provenance": 2, "rate": 1.0}
+
+
+def test_yield_waste_positive_and_unavailable(render, tmp_path, monkeypatch):
+    root = _families_repo(render, tmp_path)
+    kpis = _flow_module(root)
+    _journal(root, _review_line(9, 1, "alpha-1") + _review_line("widget", 1, "beta-1")
+             + _review_line(9, 2, "alpha-1"))
+    _rated(root, "ambiguous", "#9", 1, _BLOCKER)
+    _rated(root, "alpha", "#9", 2, _BLOCKER)
+    monkeypatch.setattr(kpis, "_review_costs", lambda *_a: {9: [3, 10]})
+    yields = kpis.yield_table(root)
+    assert yields["findings"] == {"alpha": {"block": 1}, "ambiguous": {"block": 1}}
+    assert yields["code_round_tokens"] == [{"issue": 9, "round": 1, "tokens": 3},
+                                           {"issue": 9, "round": 2, "tokens": 10}]
+    assert yields["plan_round_cost"].startswith("unavailable:")
+    train = root / ".git/process-train/phases.jsonl"
+    train.parent.mkdir(exist_ok=True)
+    train.write_text(json.dumps({"rounds": [{"runs": {
+        "first": {"n": 1, "suite_s": 9.5}, "retry_gates": {"n": 1, "suite_s": 0.0},
+    }}]}) + "\n", encoding="utf-8")
+    waste = kpis.waste_table(root)
+    assert waste["by_kind"] == {"first": {"attempts": 1, "suite_s": 9.5},
+                                "retry_gates": {"attempts": 1, "suite_s": 0.0}}
+    assert waste["lane"].startswith("unavailable:")
+
+
+def test_owner_wait_blocking_vs_response(capture_kpis):
+    from datetime import datetime, timedelta, timezone
+
+    root, kpis, _ = capture_kpis
+    now = datetime.now(timezone.utc)
+    start = now - timedelta(hours=5)
+    rel = ".process-work/plans/widget.md"
+    text = "issue: #12\n"
+    asks = [
+        ('- DECISION NEEDED 2026-01-01 owner: A? — q=1111111111\n', 1),
+        ('- DECISION NEEDED 2026-01-01 owner: B? — q=2222222222\n', 2),
+        ('- DECISION 2026-01-01 proceeded-on-recommendation (veto until 2026-01-02T0000Z, '
+         'phase plan): option a (A) — C? — q=3333333333\n', 3),
+    ]
+    for line, sec in asks + [
+        ('- DECISION 2026-01-01 owner ("yes"): option a (A) — A? — q=1111111111\n', 6),
+        ('- DECISION 2026-01-01 owner ("yes"): option a (A) — B? — q=2222222222\n', 8),
+        ('- DECISION 2026-01-01 owner ("yes"): option a (A) — C? — q=3333333333 (late)\n', 10),
+    ]:
+        text += line
+        _capture_commit(root, rel, text, start + timedelta(seconds=sec))
+    def t(s):
+        return start.replace(microsecond=0) + timedelta(seconds=s)
+    item = {"issue": 12, "start": {"value": t(0)}, "wait_s": {"value": 6},
+            "idle_spans": [(t(0), t(3)), (t(5), t(8))]}
+    block = kpis.owner_wait(root, [item], t(0), t(11))
+    assert block["proceeded_response_s"]["median"] == 7
+    assert block["blocking_s"]["median"] == 5
+    assert block["by_issue"][0]["blocking_share"] == 5 / 6
+    unknown = kpis.owner_wait(root, [{**item, "issue": 99}], t(0), t(11))
+    assert unknown["by_issue"][0]["blocking_share"] == "unavailable: no timed q= records for this work"
+    item["wait_s"]["value"] = 0
+    assert kpis.owner_wait(root, [item], t(0), t(11))["by_issue"][0]["blocking_share"].startswith("unavailable:")

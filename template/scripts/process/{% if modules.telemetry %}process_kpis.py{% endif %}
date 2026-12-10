@@ -3,12 +3,11 @@
 # requires-python = ">=3.11"
 # dependencies = ["pyyaml>=6,<7"]
 # ///
-"""Process KPI cockpit — a read-only aggregator over EXISTING traces.
+"""Process KPI cockpit over workflow records and passive observations.
 
 Reads the artifacts the workflow already produces (review records, git
 history, `gh` issue data, optional harness transcripts) and cuts them into
-decision families. It is not a measurement pipeline: no new instrumentation,
-no hook/gate/daemon, only reading. It never blocks and never mutates.
+decision families. The cohort freeze command writes the baseline file.
 
 Guiding principle: measured numbers carry confidence and an action. A number that yields no action does not belong
 in the cockpit. Confidence is `high`
@@ -59,6 +58,11 @@ difference. See "honest ceiling" in the module doc.
   process_kpis.py nodes         [--days D] [--json]
                                                 # per gate: cost, blocks, distinct inputs,
                                                 # sole blocks, flips, triaged blocks
+  process_kpis.py attest        --since D --until D [--baseline FILE] [--json]
+  process_kpis.py owner-touch   [--weeks N] [--json]
+  process_kpis.py cohort        freeze|check [--out FILE]
+  process_kpis.py yield         [--json]
+  process_kpis.py waste         [--json]
   process_kpis.py report                        # cost, cfr, clusters, share, flow, losses, nodes,
                                                 # baseline, works, load, size
 
@@ -70,7 +74,7 @@ needs them back.
 
 Stdlib itself; the header declares PyYAML for `rounds`, whose FINDING reader
 (check_issues) imports it — `uv run` resolves it, and without it `rounds`
-names the missing dependency. Not a gate. Reads only; never writes.
+names the missing dependency.
 """
 from __future__ import annotations
 
@@ -831,9 +835,11 @@ class Report(NamedTuple):
     head: str | None  # the reviewed head of its `artifact:` header, a full SHA; "" when that
     # header names a head that is no full SHA (`HEAD`, a branch); None without one
     unreadable: bool = False  # the file could not be read: no findings known
+    path: str = ""
+    text: str = ""
 
 
-def _review_reports(root: Path, phase: str | None = None) -> list[Report] | str:
+def _review_reports(root: Path, phase: str | None = None, *, with_source: bool = False) -> list[Report] | str:
     """(work ids, round, FINDING fields, reviewed head) of every review report — plan reviews only
     (`phase="plan"`), the others (`"code"`) or all (None) — or why they were not read
     (`_blockers_by_work` names the cases). A report names its work in its `work:`
@@ -870,7 +876,9 @@ def _review_reports(root: Path, phase: str | None = None) -> list[Report] | str:
         art = _review.report_artifact(text)
         sha = art.get("head")
         out.append(Report(works, _report_round(p.name, head), found,
-                          None if sha is None else (sha if _review.GIT_SHA.match(sha) else "")))
+                          None if sha is None else (sha if _review.GIT_SHA.match(sha) else ""),
+                          path=p.relative_to(root).as_posix() if with_source else "",
+                          text=text if with_source else ""))
     return out
 
 
@@ -3360,14 +3368,8 @@ def flow_items(root: Path, *, issue: int | None = None, branch: str | None = Non
                 unended += 1
             else:
                 spans.append((s["ts"], fin))
-        work = 0.0
-        last_end = None
-        for a, b in sorted(spans):
-            if last_end is not None and a < last_end:
-                a = last_end
-            if b > a:
-                work += (b - a).total_seconds()
-            last_end = b if last_end is None else max(last_end, b)
+        spans = _span_union(spans)
+        work = _seconds(spans)
         unended += reused  # a shared branch name: attribution is an estimate
         if reused:
             # git's merge time names its issue itself: no shared name blurs it
@@ -3420,6 +3422,7 @@ def flow_items(root: Path, *, issue: int | None = None, branch: str | None = Non
             "work_s": {"value": work if spans else None,
                        "quality": "missing" if not spans else ("estimated" if unended else "measured")},
             "wait_s": {"value": wait, "quality": quality},
+            "idle_spans": _idle_intervals(spans, start["value"], end["value"]),
             "tokens": {"value": tokens[0] if tokens and tokens[0] else None,
                        "sessions": tokens[1] if tokens else 0,
                        "coverage": coverage[2] if coverage else {},
@@ -3556,6 +3559,7 @@ def losses_table(root: Path, *, days: int = _LOSS_DAYS, now: datetime | None = N
         "delay": {**_sum_measure(items, "wait_s"), "unit": "issue-h"},
         "owner_effort": {"decisions": sum(it["owner_decisions"]["value"] for it in items),
                          "minutes": None, "quality": "proxy"},
+        "owner_wait": owner_wait(root, items, since, now),
         "tokens": {"value": tokens or None, "issues": len(with_tokens),
                    "missing": len(items) - len(with_tokens),
                    "quality": ("missing" if not with_tokens else
@@ -3588,6 +3592,7 @@ def losses(root: Path | None = None, *, days: int = _LOSS_DAYS, as_json: bool = 
     print(f"[losses] last {days} days over {t['issues']} dispatched issue(s) — four measures, never summed")
     if not t["issues"]:
         print("  no dispatched issue in the window (dispatch logs, worker reports) — losses skipped")
+        print("  owner wait  unavailable: no issue with an observed wait horizon")
         return 0
 
     def _m(m: dict) -> str:
@@ -3599,6 +3604,16 @@ def losses(root: Path | None = None, *, days: int = _LOSS_DAYS, as_json: bool = 
     print(f"  occupancy   {_m(t['occupancy'])}{no_reports if t['occupancy']['value'] is None else ''}")
     print(f"  delay       {_m(t['delay'])}{no_reports if t['delay']['value'] is None else ''}")
     print(f"  owner       {t['owner_effort']['decisions']} decision(s) [proxy; minutes not measured]")
+    if "owner_wait" in t:
+        waiting = t["owner_wait"]
+        print(f"  owner wait  {waiting['status']}")
+        for field in ("blocking_s", "blocking_response_s", "proceeded_response_s"):
+            if field in waiting:
+                print(f"    {field}: {waiting[field]}")
+        if waiting.get("legacy"):
+            print(f"    questions without q=: {waiting['legacy']}")
+        for work in waiting.get("by_issue", []):
+            print(f"    #{work['issue']}: blocking wait {work['blocking_wait_s']}, share {work['blocking_share']}")
     tok = t["tokens"]
     tok_text = ("not measured" if not tok["value"] else
                 " / ".join(f"{k} {v:,}" for k, v in sorted(tok["value"].items())))
@@ -4016,7 +4031,8 @@ CHANNELS = ("operator", "agent", "monitor", "other")
 RATE_FLOOR = 500  # GraphQL points left under which the reader stops
 MAX_PAGES = 40  # queries per run: list pages, sub-issue pages and batches together
 _BATCH = 50  # aliases per batch query
-_ISSUE_FIELDS = "number title state stateReason createdAt closedAt updatedAt labels(first:30){nodes{name}}"
+_ISSUE_FIELDS = ("number title body state stateReason createdAt closedAt updatedAt "
+                 "labels(first:100){nodes{name} pageInfo{hasNextPage}}")
 _SUB_PAGE = "nodes{number repository{nameWithOwner}} pageInfo{hasNextPage endCursor}"
 _ISSUES_QUERY = ("query($owner:String!,$name:String!,$after:String<SINCE_VAR>){rateLimit{remaining} "
                  "repository(owner:$owner,name:$name){issues(first:100,after:$after,states:<STATES>,<FILTER>"
@@ -4098,10 +4114,13 @@ def _gh_repo(gh: str, root: Path) -> tuple[str, str] | str:
 
 
 def _flat_issue(n: dict, repo: str) -> dict:
+    labels = n.get("labels") or {}
     return {"number": n.get("number"), "title": n.get("title") or "", "state": n.get("state"),
             "stateReason": n.get("stateReason"), "createdAt": n.get("createdAt"), "closedAt": n.get("closedAt"),
-            "updatedAt": n.get("updatedAt"), "repository": repo,
-            "labels": [lb.get("name") for lb in ((n.get("labels") or {}).get("nodes") or [])]}
+            "updatedAt": n.get("updatedAt"), "repository": repo, "body": n.get("body"),
+            "labels": [lb.get("name") for lb in (labels.get("nodes") or [])
+                       if isinstance(lb, dict) and isinstance(lb.get("name"), str)],
+            "labels_complete": (labels.get("pageInfo") or {}).get("hasNextPage") is not True}
 
 
 def _sub_refs(page: dict | None) -> tuple[list[tuple[str, int]], str | None]:
@@ -4179,6 +4198,9 @@ def _gh_issues(root: Path, since: datetime, *, resolve_subs: bool
             if not isinstance(info, dict) or not isinstance(info.get("hasNextPage"), bool):
                 # a page without its paging facts cannot say the list ended: a cut, never complete
                 cut = {"pages": budget.pages, "reason": why or "a page without pageInfo", "list": label}
+                break
+            if why:
+                cut = {"pages": budget.pages, "reason": why, "list": label}
                 break
             cursor = info.get("endCursor") if info["hasNextPage"] else None
             if info["hasNextPage"] and not cursor:
@@ -4276,8 +4298,185 @@ def _days(a: datetime | None, b: datetime | None) -> float | None:
     return None if a is None or b is None else round((b - a).total_seconds() / 86400, 2)
 
 
+_BUG_LINKS = {
+    key: re.compile(r"^ {0,3}(?:[-*+]\s+)?"+key+r":[ \t]*#([1-9]\d*)[ \t]*$", re.MULTILINE)
+    for key in ("Introduced-by", "Duplicate-of")
+}
+_SEVERITIES = ("critical", "major", "minor")
+
+
+def _gh_single_issue(root: Path, number: int) -> dict | None:
+    import shutil
+
+    gh = shutil.which("gh")
+    if gh is None:
+        return None
+    repo = _gh_repo(gh, root)
+    if isinstance(repo, str):
+        return None
+    owner = "/".join(repo)
+    data, why = _gh_graphql(gh, root, _batch_query([(owner, number)], _ISSUE_FIELDS), [])
+    node = (((data or {}).get("a0") or {}).get("issue"))
+    return _flat_issue(node, owner) if why is None and isinstance(node, dict) else None
+
+
+def _ship_deliveries(works: dict, rows: list[dict], now: datetime) -> dict:
+    deliveries = {}
+    for number, work in works.items():
+        first = work.get("first")
+        if first is None or first > now:
+            continue
+        branches = {event["branch"] for event in work["events"] if event["when"] == first
+                    and event["kind"] == "train" and event.get("branch")}
+        deploys = [_aware(row.get("ended")) for row in rows
+                   if row.get("deployed") is True and isinstance(row.get("branches"), list)
+                   and any(isinstance(branch, str) and branch in branches for branch in row["branches"])]
+        deployed = min((at for at in deploys if at is not None and first <= at <= now), default=None)
+        deliveries[number] = (deployed or first, "deploy" if deployed else "merge")
+    return deliveries
+
+
+def _shipped_defects(root: Path, issues: list[dict], deliveries: dict, since: datetime, now: datetime,
+                    *, bug_labels: list[str], cut: dict | None, fetch_issue) -> dict:
+    import check_review as review
+
+    indexed = {issue["number"]: issue for issue in issues}
+    groups: dict[int, set[int]] = defaultdict(set)
+    incomplete = set()
+    cycles = set()
+    unknown_origin, outside_window, defects = [], [], []
+    lookups = 0
+
+    def links(issue: dict, key: str) -> set[int]:
+        return set(map(int, _BUG_LINKS[key].findall(review.readable(issue.get("body") or ""))))
+
+    for bug in issues:
+        created = _when(bug.get("createdAt"))
+        if created is None or not since <= created <= now or not set(bug["labels"]).intersection(bug_labels):
+            continue
+        current = bug["number"]
+        chain: list[int] = []
+        while current not in chain:
+            if current not in indexed:
+                indexed[current] = fetch_issue(root, current) if lookups < MAX_PAGES else None
+                lookups += 1
+            issue = indexed[current]
+            if issue is None or issue.get("number") != current:
+                incomplete.add(current)
+                break
+            chain.append(current)
+            targets = links(issue, "Duplicate-of")
+            if len(targets) > 1:
+                incomplete.add(current)
+                break
+            if not targets:
+                groups[current].update(chain)
+                break
+            current = next(iter(targets))
+        else:
+            cycles.add(tuple(sorted(chain[chain.index(current):])))
+
+    for number, members in sorted(groups.items()):
+        issue = indexed[number]
+        origin = links(issue, "Introduced-by")
+        created = _when(issue.get("createdAt"))
+        if created is None:
+            incomplete.add(number)
+            continue
+        if not since <= created <= now:
+            continue
+        if len(origin) != 1 or (intro := next(iter(origin))) not in deliveries:
+            unknown_origin.append(number)
+            continue
+        delivery, source = deliveries[intro]
+        horizon = delivery + timedelta(days=30)
+        if not delivery < created <= horizon:
+            outside_window.append(number)
+            continue
+        severity = [label.removeprefix("severity:") for label in issue["labels"]
+                    if label.startswith("severity:")]
+        severity = (severity[0] if len(severity) == 1 and severity[0] in _SEVERITIES
+                    and issue.get("labels_complete") is not False else "unknown_severity")
+        finders = {label.removeprefix("channel:") for member in members
+                   for label in indexed[member]["labels"] if label.startswith("channel:")}
+        defects.append({"number": number, "introduced_by": intro, "created_at": created.isoformat(),
+                        "delivered_at": delivery.isoformat(), "delivery_source": source,
+                        "preliminary": now < horizon, "severity": severity, "finders": sorted(finders)})
+    return {"count": len(defects), "defects": defects, "unknown_origin": unknown_origin,
+            "outside_window": outside_window, "incomplete": sorted(incomplete),
+            "cycles": [list(c) for c in sorted(cycles)],
+            "unknown_severity": sum(row["severity"] == "unknown_severity" for row in defects),
+            "status": "incomplete" if cut or incomplete or cycles else "observed"}
+
+
+def _device_waiver(root: Path, ref: str | None, works: dict, issues: list[dict],
+                   since: datetime, now: datetime) -> dict:
+    import attest_evidence as evidence
+    import check_review as review
+    from attest import archive_rel
+
+    snapshots = {}
+    closures = with_device = waived = unknown = 0
+    for issue in issues:
+        number = issue["number"]
+        closed = _when(issue.get("closedAt"))
+        work = works.get(number)
+        if (issue.get("state") != "CLOSED" or issue.get("stateReason") not in (None, "COMPLETED")
+                or closed is None or not since <= closed <= now or not work
+                or work.get("first") is None or work["first"] > closed):
+            continue
+        closures += 1
+        sha = ((_git_out(root, "log", ref, "--first-parent", "-1", f"--before={closed.isoformat()}",
+                         "--format=%H") or "").strip() if ref else "")
+        if sha not in snapshots:
+            plans = review.record_texts(root, (*review.PLAN_KINDS, "plan-archive"), ref=sha) if sha else None
+            paths = _git_out(root, "ls-tree", "-r", "-z", "--name-only", sha, "--", ".process-work") if sha else None
+            provenance = {}
+            for path in (paths or "").split("\0"):
+                if not re.fullmatch(r"\.process-work/[^/]+/ac-provenance\.json", path):
+                    continue
+                try:
+                    record = json.loads(_git_out(root, "show", f"{sha}:{path}") or "")
+                except ValueError:
+                    continue
+                if isinstance(record, dict) and record.get("work") == path.split("/")[1]:
+                    plan = record.get("plan")
+                    rows = record.get("rows")
+                    if isinstance(plan, str) and isinstance(rows, dict) and rows:
+                        provenance.setdefault(plan, []).append(rows)
+                        if (archived := archive_rel(plan)) != plan:
+                            provenance.setdefault(archived, []).append(rows)
+            snapshots[sha] = (plans or [], provenance)
+        plans, provenance = snapshots[sha]
+        found = device = strike = False
+        for path, plan in plans:
+            _, keys = review.plan_report_keys(path, plan)
+            if (None, number) not in keys:
+                continue
+            candidates = provenance.get(path, [])
+            if len(candidates) != 1:
+                continue
+            rows = candidates[0]
+            if not all(re.fullmatch(r"AC-[\w.-]+", key) and isinstance(data, dict)
+                       and data.get("kind") in ("unit", "integration", "device", "runtime", "other")
+                       for key, data in rows.items()):
+                continue
+            active, struck, _, _ = evidence._criteria(review.readable(plan), "")
+            readable_rows = [(key[3:], data) for key, data in rows.items() if key[3:] in active | struck]
+            kinds = {key for key, data in readable_rows if data["kind"] == "device"}
+            found |= bool(readable_rows)
+            device |= bool(kinds)
+            strike |= bool(kinds.intersection(struck))
+        with_device += device
+        waived += strike
+        unknown += not found
+    return {"closures": closures, "with_device": with_device, "waived": waived,
+            "unknown_provenance": unknown, "rate": waived / with_device if with_device else None}
+
 def outcomes_table(root: Path, *, days: int = _OUTCOME_DAYS, now: datetime | None = None,
-                   fetch=None) -> dict:
+                   fetch=None, fetch_issue=None) -> dict:
+    import tower
+
     now = now or datetime.now(timezone.utc)
     since = now - timedelta(days=days)
     cfg, config_problems = _outcome_config(root)
@@ -4288,6 +4487,15 @@ def outcomes_table(root: Path, *, days: int = _OUTCOME_DAYS, now: datetime | Non
     issues, why, cut = (fetch or _gh_issues)(root, since, resolve_subs=resolve)
     if issues is None:
         return {"available": False, "reason": why, "days": days}
+    ref = tower.integration_ref(root)
+    history = merged_works(root, ref)
+    works = history["works"]
+    deliveries = _ship_deliveries(works, _train_rows(_common_dir(root)), now)
+    defects = _shipped_defects(root, issues, deliveries, since, now,
+                               bug_labels=cfg["bug_labels"], cut=cut,
+                               fetch_issue=fetch_issue or _gh_single_issue)
+    if "events" in history and (history["events"] is None or history.get("shallow")):
+        defects.update(status="incomplete", reason=history.get("why") or "shallow integration history")
     delivered: dict[int, tuple[datetime | None, str]] = {}
     for it in flow_items(root, now=now):
         if it["deployed"]["value"]:
@@ -4381,6 +4589,8 @@ def outcomes_table(root: Path, *, days: int = _OUTCOME_DAYS, now: datetime | Non
         "epics": epics, "epics_unread": unread,
         "o1_epic_usable": _median_block([(e["days_to_usable"], e["quality"]) for e in reached]),
         "o2_disruptive_fixed": {**_median_block(fixes), "open": len(disruptive) - len(fixes)},
+        "shipped_defects": defects,
+        "device_waiver": _device_waiver(root, ref, works, issues, since, now),
         "bug_origin": {
             "bugs": len(bugs), "with_cause": len(with_cause), "with_channel": len(with_channel),
             "coverage": round(coverage, 2) if coverage is not None else None,
@@ -4422,6 +4632,21 @@ def outcomes(root: Path | None = None, *, days: int = _OUTCOME_DAYS, as_json: bo
           + (" — blind spot: label cause:* and channel:* where the bug is filed" if bo["blind_spot"] else "")
           + (f"; regression share {bo['regression_share']:.0%} [{bo['quality']}]" if bo["regression_share"] is not None else ""))
     print(f"  ({t['sample']}; a bare closure is a proxy, a deploy in the flow is measured)")
+    defects = t["shipped_defects"]
+    print(f"  shipped defects ({defects['status']}): {defects['count']}; "
+          f"unknown origin {len(defects['unknown_origin'])}; outside 30 days {len(defects['outside_window'])}; "
+          f"unknown severity {defects['unknown_severity']}")
+    if defects.get("reason"):
+        print(f"    delivery history: {defects['reason']}")
+    for row in defects["defects"]:
+        print(f"    #{row['number']} from #{row['introduced_by']} ({row['delivery_source']} at "
+              f"{row['delivered_at']}); {row['severity']}; finders {', '.join(row['finders']) or 'unknown'}"
+              + ("; preliminary" if row["preliminary"] else ""))
+    if defects["incomplete"] or defects["cycles"]:
+        print(f"    incomplete roots {defects['incomplete']}; duplicate cycles {defects['cycles']}")
+    device = t["device_waiver"]
+    print(f"  device AC waived or moved: {device['waived']}/{device['with_device']} closures with device AC; "
+          f"unknown provenance {device['unknown_provenance']}")
     return 0
 
 
@@ -5227,10 +5452,629 @@ def flow_panel(root: Path = ROOT, *, days: int = 28, now: datetime | None = None
             "shadow": _panel_shadows(heads, plans, plan_records is None, journal)}
 
 
+# --- passive capture and activation evidence -----------------------------------------------
+
+def _capture_time(value: str) -> datetime:
+    try:
+        when = datetime.fromisoformat(value)
+        return (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid ISO date or time: {value!r}") from None
+
+
+def _committed_reviews(root: Path, lo: datetime, hi: datetime) -> dict[str, dict] | None:
+    """Full REVIEW lines first introduced in the window, across committed refs."""
+    import check_review as review
+
+    log = _git_out(root, "log", "--all", "--reverse", "--topo-order", "--format=%x00%cI",
+                   "-p", "--root", "--no-renames", "--no-ext-diff", "--no-textconv",
+                   "--diff-merges=first-parent", "-U0", "--", review.JOURNAL_DIR,
+                   timeout=_HISTORY_TIMEOUT)
+    if log is None:
+        return None
+    seen = set()
+    lines = {}
+    for chunk in log.split("\0")[1:]:
+        stamp, _, patch = chunk.partition("\n")
+        when = _when(stamp)
+        if when is None:
+            continue
+        for line in patch.splitlines():
+            if not line.startswith("+") or "REVIEW" not in line or line[1:] in seen:
+                continue
+            raw = line[1:]
+            records, _ = review.parse_review_lines(raw)
+            if records:
+                seen.add(raw)
+                if lo <= when < hi:
+                    lines[raw] = records[0][1]
+    return lines
+
+
+def _attest_sample(table: dict) -> list[str]:
+    chains, issues, unknown = (table.get(k) for k in ("chains", "issues", "unclassified_share"))
+    if not (type(chains) is int and type(issues) is int
+            and type(unknown) in (float, int) and 0 <= unknown <= 1):
+        return ["invalid sample fields"]
+    reasons = []
+    if chains < 40:
+        reasons.append("fewer than 40 chains")
+    if issues < 5:
+        reasons.append("fewer than 5 issues")
+    if unknown > 0.1:
+        reasons.append("over 10% unclassified codes")
+    return reasons
+
+
+def attest_table(root: Path, since: datetime, until: datetime, *, baseline: dict | None = None) -> dict:
+    import check_review as review
+    import observe_events
+
+    records, coverage = observe_events.read(root, since, until)
+    identities: dict[tuple[str, str], tuple] = {}
+
+    def resolve(work: str, head: str) -> tuple:
+        if (work, head) not in identities:
+            # Try the plan at the reviewed commit first, then current plans for
+            # unknown heads and plans that could not be read at that commit.
+            ref = head if review.GIT_SHA.fullmatch(head) else None
+            ids, (slugs, issue_keys) = review.expand_work(root, {work}, ref)
+            if ref and ids == {work}:
+                _, (slugs, issue_keys) = review.expand_work(root, {work})
+            key = review.work_key(work)
+            if len(slugs) == 1 and len(issue_keys) == 1:
+                key = slugs[0]
+            identities[work, head] = (key, issue_keys)
+        return identities[work, head]
+
+    def identity(work: str, head: str) -> tuple:
+        key, issue_keys = resolve(work, head)
+        if not issue_keys and work.endswith("-plan"):
+            plain_key, issue_keys = resolve(work.removesuffix("-plan"), head)
+            if issue_keys:
+                key = (f"#{plain_key[1]}" if isinstance(plain_key, tuple) else plain_key) + "-plan"
+        return (key, head), issue_keys
+
+    chains, written, issues, unattributed = set(), set(), set(), set()
+    by_entry: Counter = Counter()
+    by_code: Counter = Counter()
+    would_refuse = {"eligible": 0, "ineligible": 0}
+    errors = 0
+    for row in records:
+        kind, outcome = row["kind"], row.get("outcome")
+        if kind == "form" and outcome == "would-refuse" and row.get("mode") == "shadow":
+            would_refuse["eligible" if row.get("eligible") is True else "ineligible"] += 1
+            continue
+        upstream = (kind == "form" and outcome == "refused" and row.get("mode") == "armed"
+                    and row.get("eligible") is True and row.get("entry") in ("bundle", "push"))
+        if kind != "attest" and not upstream:
+            continue
+        errors += outcome == "error"
+        work = row.get("work")
+        head = row.get("head") if outcome != "usage" else None
+        head = head if isinstance(head, str) and review.GIT_SHA.fullmatch(head) else "unknown"
+        if isinstance(work, str) and work.strip():
+            key, issue_keys = identity(work.strip(), head)
+            chains.add(key)
+            issues.update(issue_keys)
+            if not issue_keys:
+                unattributed.add(key)
+            if kind == "attest" and outcome == "written":
+                written.add(key)
+        else:
+            unattributed.add((None, head))
+            continue
+        if upstream:
+            by_entry[row["entry"]] += 1
+            rules = row.get("rules")
+            by_code.update(rule for rule in (rules if isinstance(rules, list) else [])
+                           if isinstance(rule, str))
+        else:
+            codes = row.get("codes")
+            pairs = [(c[0], c[1]) for c in (codes if isinstance(codes, list) else [])
+                     if isinstance(c, list) and len(c) == 2 and isinstance(c[0], str)]
+            by_code.update(code for code, _nature in pairs)
+            if outcome in ("refused", "usage") and any(nature == "mechanical" for _, nature in pairs):
+                by_entry[f"attest-{row.get('mode')}"] += 1
+
+    reviews = _committed_reviews(root, since, until)
+    unobserved = None if reviews is None else [
+        raw for raw, fields in reviews.items()
+        if identity(fields["work"], fields.get("head", "unknown"))[0] not in written
+    ]
+    mech = sum(by_entry.values())
+    result = {
+        "chains": len(chains), "chains_without_head": sum(key[1] == "unknown" for key in chains),
+        "mech_refusals": mech, "rate": mech / len(chains) if chains else None,
+        "by_entry": dict(by_entry), "by_code": dict(by_code),
+        "unclassified_share": by_code["unclassified"] / sum(by_code.values()) if by_code else 0,
+        "would_refuse": would_refuse, "errors": errors, "issues": len(issues),
+        "unattributed": len(unattributed), "coverage": coverage, "unobserved": unobserved,
+    }
+    reasons = _attest_sample(result)
+    if baseline is not None:
+        baseline_rate = baseline.get("rate")
+        reasons += [f"baseline: {why}" for why in _attest_sample(baseline)]
+        if baseline_rate == 0:
+            reasons.append("zero baseline rate")
+        elif type(baseline_rate) not in (int, float) or not math.isfinite(baseline_rate) or baseline_rate < 0:
+            reasons.append("invalid baseline rate")
+        result["delta"] = None if reasons else result["rate"] / baseline_rate - 1
+    result.update(status="inconclusive" if reasons else coverage["status"], reasons=reasons)
+    return result
+
+
+def _capture_result(name: str, result: dict, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"[{name}]")
+        for key, value in result.items():
+            shown = "unavailable" if value is None else value
+            print(f"  {key}: {shown}")
+    return 0
+
+
+def _attest_cli(root: Path, args) -> int:
+    try:
+        baseline = json.loads(args.baseline.read_text(encoding="utf-8")) if args.baseline else None
+        if args.baseline and not isinstance(baseline, dict):
+            raise ValueError(f"{args.baseline}: baseline must be a JSON object")
+        result = attest_table(root, args.since, args.until, baseline=baseline)
+    except (OSError, ValueError) as exc:
+        print(f"attest KPI: {exc}", file=sys.stderr)
+        return 2
+    return _capture_result("attest", result, args.json)
+
+def _capture_ref(root: Path) -> str:
+    import tower
+
+    ref = tower.integration_ref(root)
+    if ref is None:
+        raise ValueError("integration branch unavailable")
+    return ref
+
+
+def _changed_snapshots(root: Path, ref: str, *paths: str, first_parent: bool = True):
+    """Introductions including files added by a merge or moved to an archive."""
+    traversal = ("--first-parent",) if first_parent else ()
+    raw = _git_out(root, "log", ref, *traversal, "--reverse", "--format=%x1e%H%x1f%cI",
+                   "-z", "--name-only", "--diff-merges=first-parent", "--no-renames",
+                   "--diff-filter=AMT", "--", *paths, timeout=_HISTORY_TIMEOUT)
+    if raw is None:
+        raise ValueError(f"cannot read {ref} history for {', '.join(paths)}")
+    for entry in raw.split("\x1e")[1:]:
+        marker, _, files = entry.partition("\0")
+        sha, _, stamp = marker.partition("\x1f")
+        when = _when(stamp)
+        if when is None:
+            raise ValueError(f"{sha}: commit timestamp unreadable")
+        yield sha, when.astimezone(timezone.utc), files.removeprefix("\n").strip("\0").split("\0")
+
+
+def _plan_history(root: Path, ref: str, until: datetime, *, first_parent: bool = True):
+    import check_review as review
+
+    for sha, when, paths in _changed_snapshots(root, ref, review.PLANS_ACTIVE, review.SPECS_DIR,
+                                              first_parent=first_parent):
+        if when >= until:
+            continue
+        for path in paths:
+            if review.record_kind(path) not in (*review.PLAN_KINDS, "plan-archive"):
+                continue
+            raw = _git_out(root, "show", f"{sha}:{path}")
+            if raw is None:
+                raise ValueError(f"cannot read plan {path} at {sha}")
+            stem = review.plan_stem(path)
+            _, keys = review.plan_report_keys(path, raw)
+            if not keys:
+                _, (_, keys) = review.expand_work(root, {stem}, sha)
+            yield when, stem, keys, review.readable(raw)
+
+
+def _owner_activity(root: Path, ref: str, until: datetime) -> list:
+    import owner_questions
+    from process_context import DECISION
+
+    added = []
+    seen = set()
+    for when, stem, keys, text in _plan_history(root, ref, until):
+        decisions = {m.group(0).strip() for m in DECISION.finditer(text)
+                     if _is_owner(m.group(2)) and " — q=" not in m.group(0)}
+        decisions.update(line.raw.strip() for line in owner_questions.q_lines(text) if line.role == "owner")
+        first = {(stem, line) for line in decisions} - seen
+        added.append((when, keys, len(first)))
+        seen.update(first)
+    return added
+
+
+def _week_start(when: datetime) -> datetime:
+    day = when.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    return day - timedelta(days=day.weekday())
+
+
+def _owner_week(activity: list, lo: datetime, hi: datetime) -> dict:
+    lines = 0
+    exposed = set()
+    for when, keys, n in activity:
+        if lo <= when < hi:
+            lines += n
+            exposed.update(keys)
+    calendar = lo.isocalendar()
+    return {"week": f"{calendar.year}-W{calendar.week:02d}", "owner_lines": lines,
+            "exposed_issues": len(exposed), "per_issue": lines / len(exposed) if exposed else None,
+            "inconclusive": len(exposed) < 5}
+
+
+_OWNER_WEAKEN = 'gate_modes.py weaken form-strict --to shadow --decision "owner …"'
+
+
+def _form_armed_at(root: Path) -> datetime | None:
+    import gate_modes
+
+    state, problems = gate_modes.effective(root)
+    form = state.get("form-strict", {})
+    if problems:
+        raise ValueError("; ".join(problems))
+    when = form.get("since")
+    try:
+        when = datetime.fromisoformat(when) if when else None
+    except (TypeError, ValueError):
+        when = None
+    if form.get("mode") == "block" and form.get("armed"):
+        if when is None or when.utcoffset() is None:
+            raise ValueError("form-strict arming time unavailable")
+        return when.astimezone(timezone.utc)
+    return None
+
+
+def owner_touch_triggers(activity: list, armed: datetime | None, now: datetime) -> dict:
+    """Return advisory triggers for the weekly report and tower, using only eligible weeks."""
+    if armed is None or armed >= now:
+        return {"baseline": None, "triggers": [], "command": None}
+    week = timedelta(days=7)
+    before = [_owner_week(activity, armed - k * week, armed - (k - 1) * week) for k in (2, 1)]
+    if any(row["inconclusive"] for row in before):
+        return {"baseline": None, "triggers": [], "command": None}
+    baseline = statistics.mean(row["per_issue"] for row in before)
+    start = _week_start(now)
+    after = [_owner_week(activity, max(armed, start - k * week), min(now, start + (1 - k) * week))
+             for k in (1, 0)]
+    previous, latest = [None if row["inconclusive"] else row["per_issue"] for row in after]
+    triggers = []
+    if latest is not None and latest > 1.2 * baseline:
+        triggers.append("tower")
+    if previous is not None and latest is not None and min(previous, latest) > baseline:
+        triggers.append("weekly")
+    return {"baseline": baseline, "triggers": triggers, "command": _OWNER_WEAKEN if triggers else None}
+
+
+def owner_touch_table(root: Path, *, weeks: int = 4, now: datetime | None = None) -> dict:
+    if weeks < 1:
+        raise ValueError("--weeks must be positive")
+    now = now or datetime.now(timezone.utc)
+    activity = _owner_activity(root, _capture_ref(root), now)
+    week = timedelta(days=7)
+    monday = _week_start(now)
+    return {
+        "weeks": [_owner_week(activity, monday - i * week, min(now, monday + (1 - i) * week))
+                  for i in reversed(range(weeks))],
+        **owner_touch_triggers(activity, _form_armed_at(root), now),
+    }
+
+
+def owner_touch_findings(root: Path, *, now: datetime | None = None) -> list[dict]:
+    """Tower adapter. It has no gate-mode write path."""
+    armed = _form_armed_at(root)
+    if armed is None:
+        return []
+    now = now or datetime.now(timezone.utc)
+    result = owner_touch_triggers(_owner_activity(root, _capture_ref(root), now), armed, now)
+    if "tower" not in result["triggers"]:
+        return []
+    return [{"kind": "owner-touch", "severity": "high", "what": "form-strict",
+             "because": f"Owner touches per exposed issue exceed the pre-arming mean by >20%. "
+                        f"Owner decision: {result['command']}"}]
+
+
+_COHORT_CONFIG = "docs/process/kpi.json"
+_COHORT_FILE = "docs/process/cohort.json"
+_COHORT_DEFAULT = {"product_labels": [], "exclude_labels": ["type:process", "type:finding"]}
+_COHORT_MIN_RELEASE = (2, 131, 0)
+_COHORT_DEFINITIONS = "v2.131-1"
+_COHORT_SIZE = 25
+
+
+def _cohort_config(root: Path) -> dict:
+    try:
+        config = json.loads((root / _COHORT_CONFIG).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        config = {}
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{_COHORT_CONFIG}: {exc}") from exc
+    if not isinstance(config, dict) or set(config) - _COHORT_DEFAULT.keys():
+        raise ValueError(f"{_COHORT_CONFIG}: expected product_labels and exclude_labels")
+    effective = {**_COHORT_DEFAULT, **config}
+    for key, labels in effective.items():
+        if not isinstance(labels, list) or not all(isinstance(s, str) and s.strip() == s and s for s in labels):
+            raise ValueError(f"{_COHORT_CONFIG}: {key} must be a list of non-empty label names")
+    return effective
+
+
+def _cohort_adoption(root: Path) -> tuple[str, datetime, str]:
+    answers = ".copier-answers.yml"
+    ref = _capture_ref(root)
+    shallow = (_git_out(root, "rev-parse", "--is-shallow-repository") or "").strip()
+    if shallow != "false":
+        raise ValueError("adoption_sha: " + ("shallow integration history" if shallow == "true"
+                                             else "cannot verify integration history depth"))
+    for sha, when, _ in _changed_snapshots(root, ref, answers):
+        raw = _git_out(root, "show", f"{sha}:{answers}")
+        if raw is None:
+            raise ValueError(f"adoption_sha {sha}: cannot read {answers}")
+        match = _ANSWERS_COMMIT.search(raw)
+        version = match[1] if match else ""
+        if re.fullmatch(r"v?\d+\.\d+\.\d+", version):
+            if tuple(map(int, version.removeprefix("v").split("."))) >= _COHORT_MIN_RELEASE:
+                return sha, when, version
+    raise ValueError(f"adoption_sha: no qualifying {answers} commit on the integration branch")
+
+
+def cohort(root: Path, action: str, path: Path, *, fetch=None) -> int:
+    from process_git import atomic_write_json
+
+    try:
+        old = json.loads(path.read_text(encoding="utf-8")) if action == "check" else None
+        if action == "check" and not isinstance(old, dict):
+            raise ValueError(f"{path}: frozen cohort must be a JSON object")
+        sha, when, version = _cohort_adoption(root)
+        config = _cohort_config(root)
+        result = {"adoption_sha": sha, "adoption_at": when.isoformat(), "template_version": version,
+                  "definitions": _COHORT_DEFINITIONS, "config": config}
+        if old is not None:
+            changed = [key for key, value in result.items() if old.get(key) != value]
+            if changed:
+                raise ValueError("changed " + ", ".join(changed))
+        issues, why, cut = (fetch or _gh_issues)(root, when, resolve_subs=False)
+        if issues is None or why or cut is not None:
+            raise ValueError(why or f"issue reader incomplete ({cut})")
+        product, exclude = (set(config[key]) for key in ("product_labels", "exclude_labels"))
+        closures = []
+        for issue in issues:
+            if issue.get("state") != "CLOSED" or issue.get("stateReason") != "COMPLETED":
+                continue
+            at = _when(issue.get("closedAt"))
+            labels = issue.get("labels")
+            number = issue.get("number")
+            if at is None or not isinstance(labels, list) or type(number) is not int:
+                raise ValueError(f"issue {number}: closure or labels unreadable")
+            if issue.get("labels_complete") is False:
+                raise ValueError(f"issue #{number}: labels truncated")
+            if at >= when and (not product or product.intersection(labels)) and not exclude.intersection(labels):
+                closures.append((at.astimezone(timezone.utc), number))
+        result["issues"] = [{"number": number, "closedAt": at.isoformat()}
+                            for at, number in sorted(set(closures))[:_COHORT_SIZE]]
+        if action == "check":
+            changed = [key for key in old.keys() | result.keys() if old.get(key) != result.get(key)
+                       or (key in old) != (key in result)]
+            if changed or len(result["issues"]) != _COHORT_SIZE:
+                raise ValueError("changed " + ", ".join(sorted(changed or ["issues (fewer than 25)"])))
+            print(f"cohort: verified {path} ({_COHORT_SIZE} issues)")
+        elif len(result["issues"]) < _COHORT_SIZE:
+            print(f"baseline: not available (n={len(result['issues'])})")
+        else:
+            atomic_write_json(path, result)
+            print(f"cohort: froze {_COHORT_SIZE} issues in {path}")
+    except (OSError, TypeError, ValueError) as exc:
+        print(f"cohort: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+def _unavailable(why: str) -> str:
+    return f"unavailable: {why}"
+
+
+def yield_table(root: Path) -> dict:
+    import check_review as review
+    from attest_evidence import review_policy
+
+    findings: dict[str, Counter] = {}
+    code_rounds = set()
+    costs = _review_costs(root)
+    rules, problem = review_policy(root, "HEAD")
+    journals = review.record_texts(root, ("journal",))
+    lenses: dict[tuple[bool, int], list] = defaultdict(list)
+    for _, text in journals or []:
+        for _, record in review.parse_review_lines(text)[0]:
+            plan = record.get("phase") == "plan" or record["work"].endswith("-plan")
+            plain = record["work"].removesuffix("-plan") if plan else record["work"]
+            ids, (slugs, issue_keys) = review.expand_work(root, {plain})
+            round_ = int(record["round"])
+            lenses[plan, round_].append((record, ids, slugs, issue_keys))
+            if not plan and len(issue_keys) == 1 and issue_keys[0][0] is None:
+                code_rounds.add((issue_keys[0][1], round_))
+    coverage = []
+    for phase in ("plan", "code"):
+        reports = _review_reports(root, phase, with_source=True)
+        if isinstance(reports, str):
+            coverage.append(reports)
+            continue
+        if not reports:
+            coverage.append(f"no {phase} review reports")
+        elif any(report.unreadable for report in reports):
+            coverage.append(f"unreadable {phase} review reports")
+        for report in reports:
+            matches = [record for record, ids, slugs, issues in lenses[phase == "plan", report.round]
+                       if (report.head is None or report.head == record.get("head"))
+                       and review.report_of([(report.path, report.text)], slugs, issues, ids)]
+            if len(matches) > 1:
+                family = "ambiguous"
+            elif matches:
+                family = (_family_of(matches[0]["model"], rules.get("ranks") or {},
+                                     rules.get("families") or []) if not problem else None) or "unknown"
+            else:
+                family = "unmatched"
+            verdicts = {record["verdict"] for record in matches}
+            verdict = next(iter(verdicts)) if len(verdicts) == 1 else "unknown"
+            if report.findings:
+                findings.setdefault(family, Counter())[verdict] += len(report.findings)
+    known_cost = [{"issue": n, "round": rnd, "tokens": costs[n][rnd - 1]}
+                  for n, rnd in sorted(code_rounds) if 0 < rnd <= len(costs.get(n, []))]
+    return {
+        "findings": findings,
+        "coverage": [_unavailable(why) for why in dict.fromkeys(coverage + ([problem] if problem else []))],
+        "code_round_tokens": known_cost or _unavailable("no code round has a recorded review run cost"),
+        "code_rounds_without_cost": len(code_rounds) - len(known_cost),
+        "code_round_cost_quality": "estimated by recorded run order",
+        "plan_round_cost": _unavailable("review-run usage does not identify plan rounds"),
+        "per_lens_cost": _unavailable("review-run usage does not identify lenses"),
+        "empty_runs": _unavailable("no trace identifies runs without a report"),
+    }
+
+
+def waste_table(root: Path) -> dict:
+    counts: dict[str, dict] = {}
+    for row in _train_rows(_common_dir(root)):
+        rounds = row.get("rounds")
+        if not isinstance(rounds, list):
+            continue
+        for round_ in rounds:
+            runs = round_.get("runs") if isinstance(round_, dict) else None
+            if not isinstance(runs, dict):
+                continue
+            for kind, sample in runs.items():
+                if not isinstance(sample, dict) or type(sample.get("n")) is not int or sample["n"] <= 0:
+                    continue
+                total = counts.setdefault(kind, {"attempts": 0, "suite_s": 0.0})
+                total["attempts"] += sample["n"]
+                secs = sample.get("suite_s")
+                if type(secs) not in (int, float) or not math.isfinite(secs) or secs < 0:
+                    total["suite_s"] = _unavailable("attempt without readable suite timing")
+                elif isinstance(total["suite_s"], float):
+                    total["suite_s"] += secs
+    return {"by_kind": counts or _unavailable("no recorded train attempts by kind"),
+            "lane": _unavailable("train phase rows do not identify per-attempt lanes"),
+            "per_attempt_timeout": _unavailable("train phase rows do not record per-attempt timeouts"),
+            "same_tree_reruns": _unavailable("attempts in phase rows have no tree id"),
+            "push_timeouts": _unavailable("train phase rows do not record push timeouts")}
+
+
+def _span_union(spans: list) -> list:
+    joined = []
+    for start, end in sorted(spans):
+        if not joined or joined[-1][1] < start:
+            joined.append((start, end))
+        elif end > joined[-1][1]:
+            joined[-1] = (joined[-1][0], end)
+    return joined
+
+
+def _idle_intervals(spans: list, start: datetime | None, end: datetime | None) -> list | None:
+    if not spans or start is None or end is None or end < start:
+        return None
+    idle = []
+    edge = start
+    for a, b in spans:
+        if edge < min(a, end):
+            idle.append((edge, min(a, end)))
+        edge = max(edge, b)
+    if edge < end:
+        idle.append((edge, end))
+    return idle
+
+
+def _seconds(spans: list) -> float:
+    return sum((b - a).total_seconds() for a, b in spans)
+
+
+def owner_wait(root: Path, items: list[dict], since: datetime, until: datetime) -> dict:
+    import check_review as review
+    import owner_questions
+
+    try:
+        # Owner answers often land on the worker branch before the plan merges.
+        # Read timestamps from the commits that introduced each q= record on
+        # reachable refs, rather than charging the merge's timestamp to both.
+        activity = {}
+        legacy = False
+        for when, _stem, keys, text in _plan_history(root, "--all", until, first_parent=False):
+            legacy |= any(" — q=" not in line.group(0) for line in review.DECISION_NEEDED.finditer(text))
+            for line in owner_questions.q_lines(text):
+                if line.role not in ("waiting", "proceeded", "owner"):
+                    continue
+                q = activity.setdefault(line.id, {"keys": set()})
+                q["keys"].update(keys)
+                previous = q.get(line.role)
+                if previous is None or when < previous:
+                    q[line.role] = when
+    except (OSError, ValueError) as exc:
+        return {"status": _unavailable(str(exc))}
+    questions = []
+    by_issue = []
+    proceeded, response, blocking = [], [], []
+    relevant = {item["issue"] for item in items}
+    observed = set()
+    waits: dict[int, list] = defaultdict(list)
+    for qid, q in sorted(activity.items()):
+        numbers = {n for repo, n in q["keys"] if repo is None}
+        asked = q.get("proceeded") or q.get("waiting")
+        answer = q.get("owner")
+        if asked is None or (answer is not None and answer < asked):
+            continue
+        if not numbers.intersection(relevant) or (answer or until) < since or asked >= until:
+            continue
+        observed.update(numbers)
+        elapsed = (answer - asked).total_seconds() if answer else None
+        role = "proceeded" if "proceeded" in q else "waiting"
+        questions.append({"q": qid, "issues": sorted(numbers), "role": role,
+                          "response_s": elapsed if elapsed is not None else _unavailable("no owner answer")})
+        if elapsed is not None:
+            (proceeded if role == "proceeded" else response).append(elapsed)
+        if role == "waiting":
+            for number in numbers:
+                waits[number].append((asked, answer or until))
+    for item in items:
+        n = item["issue"]
+        idle = item.get("idle_spans")
+        wait = item["wait_s"]["value"]
+        spans = waits.get(n, [])
+        if n not in observed or idle is None or wait is None:
+            reason = ("no timed q= records for this work" if n not in observed else
+                      "wait_s missing" if wait is None else "idle spans missing")
+            unavailable = _unavailable(reason)
+            by_issue.append({"issue": n, "blocking_wait_s": unavailable, "blocking_share": unavailable})
+            continue
+        intersections = []
+        for a, b in _span_union(spans):
+            for x, y in idle:
+                lo, hi = max(a, x, since), min(b, y, until)
+                if lo < hi:
+                    intersections.append((lo, hi))
+        seconds = _seconds(intersections)
+        if seconds > wait:
+            unavailable = _unavailable("idle spans exceed wait_s")
+            by_issue.append({"issue": n, "blocking_wait_s": unavailable, "blocking_share": unavailable})
+        else:
+            if spans:
+                blocking.append(seconds)
+            share = seconds / wait if wait else _unavailable("wait_s is zero")
+            by_issue.append({"issue": n, "blocking_wait_s": seconds, "blocking_share": share})
+
+    def spread(values, reason):
+        return ({"median": statistics.median(values), "p90": _percentile(values, 0.9), "n": len(values)}
+                if values else _unavailable(reason))
+
+    return {"status": "observed" if questions else _unavailable("no timed q= records in the window"),
+            "questions": questions, "by_issue": by_issue,
+            "blocking_s": spread(blocking, "no blocking questions with measured idle time"),
+            "blocking_response_s": spread(response, "no answered blocking questions"),
+            "proceeded_response_s": spread(proceeded, "no answered proceeded questions"),
+            "legacy": "unavailable (legacy)" if legacy else None}
+
 def main() -> int:
     import tower
 
-    p = argparse.ArgumentParser(description="process KPI cockpit (read-only)")
+    p = argparse.ArgumentParser(description="process KPI cockpit")
     sub = p.add_subparsers(dest="cmd")
     k = sub.add_parser("cost")
     k.add_argument("--transcripts")
@@ -5296,6 +6140,19 @@ def main() -> int:
     nd = sub.add_parser("nodes")
     nd.add_argument("--days", type=int, default=_NODE_DAYS)
     nd.add_argument("--json", action="store_true")
+    at = sub.add_parser("attest")
+    at.add_argument("--since", type=_capture_time, required=True)
+    at.add_argument("--until", type=_capture_time, required=True)
+    at.add_argument("--baseline", type=Path)
+    at.add_argument("--json", action="store_true")
+    ot = sub.add_parser("owner-touch")
+    ot.add_argument("--weeks", type=int, default=4)
+    ot.add_argument("--json", action="store_true")
+    co = sub.add_parser("cohort").add_subparsers(dest="cohort_action", required=True)
+    co.add_parser("freeze").add_argument("--out", type=Path, default=ROOT / _COHORT_FILE)
+    co.add_parser("check").add_argument("--out", type=Path, default=ROOT / _COHORT_FILE)
+    sub.add_parser("yield").add_argument("--json", action="store_true")
+    sub.add_parser("waste").add_argument("--json", action="store_true")
     sub.add_parser("report")
     args = p.parse_args()
 
@@ -5337,6 +6194,21 @@ def main() -> int:
         return intake(weeks=args.weeks, label=args.label, as_json=args.json)
     if args.cmd == "nodes":
         return nodes(days=args.days, as_json=args.json)
+    if args.cmd == "attest":
+        return _attest_cli(ROOT, args)
+    if args.cmd == "owner-touch":
+        try:
+            result = owner_touch_table(ROOT, weeks=args.weeks)
+        except (OSError, ValueError) as exc:
+            print(f"owner-touch: {exc}", file=sys.stderr)
+            return 2
+        return _capture_result("owner-touch", result, args.json)
+    if args.cmd == "cohort":
+        return cohort(ROOT, args.cohort_action, args.out)
+    if args.cmd == "yield":
+        return _capture_result("yield", yield_table(ROOT), args.json)
+    if args.cmd == "waste":
+        return _capture_result("waste", waste_table(ROOT), args.json)
 
     if args.cmd == "cost" and args.issue is not None:
         import dispatch  # one reader of dispatch records, policy and transcripts

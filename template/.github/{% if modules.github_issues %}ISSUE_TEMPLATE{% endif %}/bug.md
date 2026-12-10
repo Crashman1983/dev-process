@@ -11,8 +11,13 @@ labels: type:bug
 ## Origin (when discovered mid-work)
 
 - Discovered during: <the issue/story/plan being worked when this surfaced, #N — or 'standalone'>
-- Introduced by: <the issue whose merged change caused it, #N — or 'unknown'; the fix commit carries `Regression-of: #N`>
-- Origin labels (two axes, set both): cause — `cause:regression` (with the line above), `cause:preexisting` or `cause:unknown`; channel — who found it: `channel:operator`, `channel:agent`, `channel:monitor` or `channel:other`. An owner-reported regression carries `cause:regression` and `channel:operator`.
+- Introduced-by: <#N for the delivered issue that caused the defect, or 'unknown'>
+- Duplicate-of: <#N for the original bug, or leave blank>
+- Set the cause label (`cause:regression`, `cause:preexisting` or `cause:unknown`), the finder
+  (`channel:operator`, `channel:agent`, `channel:monitor` or `channel:other`) and the severity
+  (`severity:critical`, `severity:major` or `severity:minor`). The fix commit for a regression
+  carries `Regression-of: #N`. An owner-reported regression carries `cause:regression` and
+  `channel:operator`.
 
 <When an origin issue exists, comment on it referencing this bug so the trail
 runs both ways; keep the current change focused and fix the bug here.>

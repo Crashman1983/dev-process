@@ -300,6 +300,33 @@ reviewed like any change to the process configuration.
   minimum n fixed in the Criteria, the result is inconclusive by rule.
 - Generalise from one project only with a stated reason why it transfers.
 
+Telemetry writes monthly `observations-YYYY-MM.jsonl` files in the Git common
+directory. Worktrees of a clone share these files. Coverage is `observed` when
+a file was read. The reader counts invalid rows and torn tails, and lists
+committed REVIEW lines without a matching write observation as `unobserved`.
+
+- `process_kpis.py attest` uses UTC half-open windows. The rate is mechanical
+  refusals per `(work, head)` chain. It includes dry runs and eligible armed
+  bundle and push refusals and shows shadow observations separately. Save
+  the baseline as JSON and pass it to the later window with `--baseline`.
+- `process_kpis.py owner-touch` counts newly committed owner lines on the
+  integration branch by UTC ISO week and divides by the issues whose plans
+  changed that week. Five exposed issues are required per sample. When the
+  threshold is crossed, the weekly report or tower shows the weaken command
+  for the owner to decide on.
+- Run `process_kpis.py cohort freeze` after 25 qualifying product issues close
+  following adoption. Commit `cohort.json` in `docs/process` and validate it with
+  `process_kpis.py cohort check`. The optional tracked `kpi.json` in that directory
+  uses `product_labels` (empty accepts any) and `exclude_labels` (defaults to
+  `type:process` and `type:finding`).
+- `process_kpis.py outcomes` follows explicit `Introduced-by:` and
+  `Duplicate-of:` links. It counts each root once when filed after delivery
+  and within 30 days, and marks deliveries still inside that horizon
+  preliminary. Device AC waiver counts use the plan and provenance at issue
+  closure.
+
+These commands and observations require the `telemetry` module.
+
 Starting points, set in the mandate and calibrated against the baseline:
 about 20–30 issues for a first bottleneck analysis, 30 days of follow-up for
 escapes, one live trial per project at a time (`optimize.py check` refuses a

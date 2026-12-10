@@ -1,0 +1,102 @@
+"""Clone-local, passive observations. The gate event stream is independent."""
+from __future__ import annotations
+
+import json
+import time
+from datetime import datetime, timezone
+from os import SEEK_END
+from pathlib import Path
+
+from process_git import FileLock, git_out
+
+
+class _Busy(Exception):
+    """Only lock contention is retried."""
+
+
+def _common_dir(root: Path) -> Path | None:
+    if git_out(root, "rev-parse", "--is-inside-work-tree") != "true":
+        return None
+    common = git_out(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return Path(common) if common else None
+
+
+def _utc(value: datetime | str) -> datetime:
+    at = datetime.fromisoformat(value) if isinstance(value, str) else value
+    if not isinstance(at, datetime) or at.utcoffset() is None:
+        raise ValueError("observation timestamps must include an offset")
+    return at.astimezone(timezone.utc)
+
+
+def append(root: Path, row: dict) -> bool:
+    """Append one versioned line under the clone lock. Failure only loses the observation."""
+    try:
+        common = _common_dir(root)
+        if common is None:
+            return False
+        at = _utc(row["at"])
+        if not isinstance(row.get("kind"), str) or not row["kind"]:
+            return False
+        payload = (json.dumps({**row, "w": 1, "at": at.isoformat()}, allow_nan=False) + "\n").encode()
+        path = common / f"observations-{at:%Y-%m}.jsonl"
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                with FileLock(common / "observations.lock", nonblocking=True, busy_exc=_Busy):
+                    with path.open("a+b") as out:
+                        separator = b""
+                        if out.seek(0, SEEK_END):
+                            out.seek(-1, SEEK_END)
+                            if out.read(1) != b"\n":
+                                # Finish the old line while appending the new row.
+                                # The old bytes remain visible to the reader.
+                                separator = b"\n"
+                        out.write(separator + payload)
+                        out.flush()
+                return True
+            except _Busy:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                time.sleep(min(0.01, remaining))
+    except (OSError, KeyError, OverflowError, TypeError, ValueError):
+        return False
+
+
+def read(root: Path, since: datetime, until: datetime) -> tuple[list[dict], dict]:
+    """Read overlapping UTC months. Unreadable files raise with their path."""
+    lo, hi = _utc(since), _utc(until)
+    if lo >= hi:
+        raise ValueError("observation window must have since < until")
+    rows = []
+    coverage = {"status": "none", "partial_tail": 0, "bad_lines": 0}
+    common = _common_dir(root)
+    if common is None:
+        return rows, coverage
+    month = lo.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    while month < hi:
+        path = common / f"observations-{month:%Y-%m}.jsonl"
+        try:
+            stream = path.open("rb")
+        except FileNotFoundError:
+            stream = None
+        if stream is not None:
+            with stream:
+                coverage["status"] = "observed"
+                for line in stream:
+                    try:
+                        row = json.loads(line.decode("utf-8"))
+                        if not isinstance(row, dict) or row.get("w") != 1 or not row.get("kind"):
+                            raise ValueError("invalid observation row")
+                        at = _utc(row["at"])
+                    except (KeyError, OverflowError, TypeError, ValueError):
+                        field = "bad_lines" if line.endswith(b"\n") else "partial_tail"
+                        coverage[field] += 1
+                        continue
+                    if lo <= at < hi:
+                        rows.append(row)
+        if (month.year, month.month) == (hi.year, hi.month):
+            break
+        month = (month.replace(year=month.year + 1, month=1) if month.month == 12
+                 else month.replace(month=month.month + 1))
+    return rows, coverage

@@ -2,8 +2,8 @@
 
 A brief for whoever runs the week's improvement pass: the steward, or a
 session it starts. Any harness can run it (Claude Code, Codex, another); it
-needs the repository, `uv` and, for `outcomes`, `gh`. The contract behind it
-is `optimization.md`; this page says what to do in one sitting.
+needs the repository, `uv` and `gh` for `outcomes` and `cohort check`.
+The contract is in `optimization.md`.
 
 **Your freedom.** Diagnose, propose and design freely: a gate to weaken or
 add, an order to change, a model per phase, a product signal instead of a
@@ -16,8 +16,20 @@ through normal code review.
 
 Read, do not change:
 
+- `uv run scripts/process/process_kpis.py attest --since <UTC-start> --until <UTC-end> --json`
+  — mechanical refusals per submission chain, with `--baseline <file>` for the
+  pilot comparison.
+- `uv run scripts/process/process_kpis.py owner-touch` — owner touches per
+  exposed issue. Include any weaken command it prints in the weekly report
+  for the owner to decide on.
+- `uv run scripts/process/process_kpis.py cohort check` — verify the committed
+  baseline cohort before interpreting the pilot.
+- `uv run scripts/process/process_kpis.py yield` and
+  `uv run scripts/process/process_kpis.py waste` — review findings and
+  recorded train attempts with suite time.
 - `uv run scripts/process/process_kpis.py losses` — occupancy, delay, owner
-  effort and tokens, each against its own past.
+  effort and tokens, each against its own past. Read blocking owner wait and
+  response time for proceeded questions separately.
 - `uv run scripts/process/process_kpis.py nodes` — each gate's cost against
   its blocks; flips; triage so far.
 - `uv run scripts/process/process_kpis.py outcomes` — epics to usable,
