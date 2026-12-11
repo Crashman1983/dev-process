@@ -202,8 +202,10 @@ def test_low_and_unset_unchanged(render, tmp_path, risk):
 @pytest.mark.parametrize("declaration", ["risk: elevated\nrisk: low", "risk: unknown"])
 def test_invalid_or_ambiguous_header_risk_is_held(render, tmp_path, declaration):
     out = _risk_repo(render, tmp_path)
-    _branch(out, "risky", {RISK_PLAN: RISK_TEXT.replace("risk: critical", declaration)}, archive=False)
+    text = RISK_TEXT.replace("risk: critical", declaration)
+    _branch(out, "risky", {RISK_PLAN: text}, archive=False)
     assert [h.reason for h in _hold_module(out).status(out, "risky", "main")] == ["unconfirmed"]
+    _assert_form_risk_agrees(out, text, None)
 
 
 def test_unchanged_legacy_archive_does_not_hold_unrelated_work(render, tmp_path):
@@ -225,17 +227,29 @@ def test_unchanged_legacy_archive_does_not_hold_unrelated_work(render, tmp_path)
                                   "risk: critical"])
 def test_body_risk_prose_is_ignored_even_in_a_changed_plan(render, tmp_path, line):
     out = _risk_repo(render, tmp_path)
-    _branch(out, "incoming", {RISK_PLAN: f"# Incoming\n\ntier: 1\n\n## Review\n\n{line}\n"}, archive=False)
+    text = f"# Incoming\n\ntier: 1\n\n## Review\n\n{line}\n"
+    _branch(out, "incoming", {RISK_PLAN: text}, archive=False)
     observation, = _hold_module(out).inspect(out, "incoming", "main")
     assert (observation.risk, observation.outcome) == ("unset", "clear")
+    _assert_form_risk_agrees(out, text, None)
+
+
+def _assert_form_risk_agrees(out, text, risk):
+    from _helpers import load_script
+
+    hold = _hold_module(out)
+    form = load_script(out / "scripts/process/form.py")
+    assert hold.header_risk(text) == risk
+    findings = form.contract_findings(RISK_PLAN, text.encode())
+    assert any(": form.risk:" in item for item in findings) is (risk is None)
 
 
 def test_risk_after_header_paragraph_is_held(render, tmp_path):
     out = _risk_repo(render, tmp_path)
-    _branch(out, "incoming", {
-        RISK_PLAN: "# Incoming\n\ntier: 1\n\nDiscussion follows.\n\nrisk: critical\n"
-    }, archive=False)
+    text = "# Incoming\n\ntier: 1\n\nDiscussion follows.\n\nrisk: critical\n"
+    _branch(out, "incoming", {RISK_PLAN: text}, archive=False)
     assert [h.reason for h in _hold_module(out).status(out, "incoming", "main")] == ["unconfirmed"]
+    _assert_form_risk_agrees(out, text, "critical")
 
 
 @pytest.mark.parametrize("header", [
@@ -247,23 +261,25 @@ def test_risk_after_header_paragraph_is_held(render, tmp_path):
 ])
 def test_header_risk_variants_are_held(render, tmp_path, header):
     out = _risk_repo(render, tmp_path)
-    _branch(out, "incoming", {RISK_PLAN: f"# Incoming\n\n{header}\n\n## Review\n"}, archive=False)
+    text = f"# Incoming\n\n{header}\n\n## Review\n"
+    _branch(out, "incoming", {RISK_PLAN: text}, archive=False)
     assert [h.reason for h in _hold_module(out).status(out, "incoming", "main")] == ["unconfirmed"]
+    _assert_form_risk_agrees(out, text, "critical")
 
 
-@pytest.mark.parametrize("header", [
-    "risk: low\nrisk: low",
-    "risk: low\n- **Risk:** low",
-    "-   RiSk : low",
+@pytest.mark.parametrize("header,risk", [
+    ("risk: low\nrisk: low", None),
+    ("risk: low\n- **Risk:** low", None),
+    ("-   RiSk : low", "low"),
 ])
-def test_agreeing_and_formatted_header_risk_keeps_its_value(render, tmp_path, header):
+def test_agreeing_and_formatted_header_risk_keeps_its_value(render, tmp_path, header, risk):
     out = _risk_repo(render, tmp_path)
     hold = _hold_module(out)
     text = f"# Incoming\n\ntier: 2\n{header}\n\n## Review\nrisk: critical\n"
     plan = hold.parse_plan(RISK_PLAN, text)
 
     assert (plan.risk, plan.valid_risk) == ("low", True)
-    assert hold.header_risk(text) == "low"
+    _assert_form_risk_agrees(out, text, risk)
 
 
 def test_invalid_formatted_header_risk_cannot_be_confirmed(render, tmp_path):
@@ -273,7 +289,7 @@ def test_invalid_formatted_header_risk_cannot_be_confirmed(render, tmp_path):
     plan = hold.parse_plan(RISK_PLAN, text)
 
     assert (plan.risk, plan.valid_risk) == ("critical", False)
-    assert hold.header_risk(text) == "critical"
+    _assert_form_risk_agrees(out, text, None)
 
 
 def test_review_with_in_range_head_checks_an_unchanged_named_plan(render, tmp_path):
@@ -459,7 +475,7 @@ def _confirmed_plan():
                         *rows, "<!-- /form:criteria -->", ""])
     return {
         RISK_PLAN: RISK_TEXT + "\n" + sealed,
-        f".process-work/{work}/ac-provenance.json": json.dumps({"work": work, "plan": RISK_PLAN, "rows": {
+        ".process-work/risky/ac-provenance.json": json.dumps({"work": "risky", "plan": RISK_PLAN, "rows": {
             "AC-1": {"source": "EX-1", "verified": "passed", "kind": "unit"},
             "AC-2": {"source": "EX-2", "verified": "passed", "kind": "unit"},
         }}),

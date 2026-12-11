@@ -140,8 +140,9 @@ def _risk_header(text: str) -> tuple[str | None, str, bool]:
 
 
 def header_risk(text: str) -> str | None:
-    """Return the risk declared before the first `## ` line, if any."""
-    return _risk_header(text)[0]
+    """Return the risk from exactly one valid header declaration."""
+    risk, declaration, valid = _risk_header(text)
+    return risk if valid and "\n" not in declaration else None
 
 
 def parse_plan(rel: str, text: str) -> Plan:

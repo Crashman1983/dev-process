@@ -72,7 +72,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling import
 from attest_evidence import (  # noqa: E402
     _NAMES_A_TEST, _STRUCK_MARK, CriterionRow, criteria_block, criteria_rows, seal_issue_findings,
-    table_test_reference,
+    provenance_work, table_test_reference,
 )
 from check_review import (  # noqa: E402  (one owner for plan grammar and fences)
     DECISION_LINE,
@@ -694,12 +694,19 @@ def check(root: Path, env: dict[str, str] | None = None) -> tuple[list[str], lis
             continue  # untiered plans are the review gate's finding
         tiered_plans.append((rel, raw, text))
     bound_rels = bound_set(root, ref, [rel for rel, _, _ in tiered_plans])
+    from form import example_findings, observe_reality, required_marker
+
+    head = (_git(root, "rev-parse", "--verify", "HEAD").stdout.strip() or None) if bound_rels else None
     for rel, raw, text in tiered_plans:
         if rel not in bound_rels:
             continue  # old plans are history
         # #327: owed from the first push, not from the first tick or the merge — a branch
         # whose plan owed them only at the merge passed branch push and review and failed at main
         need_tests = True
+        plan_data = raw.encode("utf-8")
+        soft += example_findings(rel, plan_data)
+        observe_reality(root, rel, plan_data, entry="plan-structure",
+                        work=f"{provenance_work(rel)}-plan", head=head)
         hard += _ambiguity(rel, raw)
         seal, form_findings = criteria_block(raw, rel)
         hard += form_findings
@@ -708,9 +715,7 @@ def check(root: Path, env: dict[str, str] | None = None) -> tuple[list[str], lis
         rows = list(criteria_rows(text))
         findings = _criteria_findings(rel, rows, shall_words, need_tests=need_tests)
         if any(row.table and row.key for row in rows):
-            from form import required_marker
-
-            if not required_marker(rel, raw.encode("utf-8")):
+            if not required_marker(rel, plan_data):
                 # Table diagnostics are advisory for legacy plans. List evidence
                 # still has to meet the same requirements it had before tables.
                 legacy = _criteria_findings(rel, [row for row in rows if not row.table],

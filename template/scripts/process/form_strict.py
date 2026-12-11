@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from attest_evidence import plan_form_path, riding_report_path  # noqa: E402
+from attest_evidence import _regular_blob_at, plan_form_path, riding_report_path  # noqa: E402
 from check_review import DATE_PREFIX, integration_refs, plan_stem, report_header  # noqa: E402
 from form import Finding, contract_findings, form_findings, form_observation, required_marker  # noqa: E402
 from gate_modes_core import base_ref  # noqa: E402
@@ -107,7 +107,8 @@ def check(root: Path, base: str, head: str, mode: str) -> int:
             data = _blob(root, new_mode, new_oid, rel)
             marked = required_marker(rel, data)
             if marked:
-                findings = form_findings(rel, data) + contract_findings(rel, data)
+                findings = form_findings(rel, data) + contract_findings(
+                    rel, data, read=lambda path: _regular_blob_at(root, head, path))
             elif required_marker(old, before):
                 findings = [str(Finding("form.marker-removed", rel, "required form marker removed",
                                         "restore the marker or archive the file with git mv"))]

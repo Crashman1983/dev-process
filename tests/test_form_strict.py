@@ -80,6 +80,27 @@ def test_block_refuses_with_fix(render_git, tmp_path):
     assert _observations(root)[0]["outcome"] == "refused"
 
 
+def test_armed_push_uses_example_provenance_from_the_pushed_head(render_git, tmp_path):
+    from test_form import risky_form
+
+    root = _setup(render_git, tmp_path)
+    (root / PLAN).write_text(risky_form())
+    without_sidecar = _commit(root, PLAN)
+    base = git_out(root, "rev-parse", "origin/main")
+    for n in (1, 2):
+        written = _run(root, "form", "ac", "meta", PLAN, f"AC-{n}", "--source", f"EX-{n}")
+        assert written.returncode == 0, written.stderr
+    missing = _run(root, "form_strict", "--base", base, "--head", without_sidecar, "--mode", "armed")
+    assert missing.returncode == 1 and missing.stdout.count("form.ex-unmapped") == 2
+    sidecar = ".process-work/widget/ac-provenance.json"
+    git(root, "add", "-f", sidecar)
+    git(root, "commit", "-qm", "docs: bind owner examples")
+    (root / sidecar).unlink()
+    checked = _run(root, "form_strict", "--base", base, "--head", git_out(root, "rev-parse", "HEAD"),
+                   "--mode", "armed")
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+
+
 def test_marker_removed_and_archive_move(render_git, tmp_path):
     root = _setup(render_git, tmp_path)
     path = root / PLAN

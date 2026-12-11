@@ -22,7 +22,7 @@ sys.dont_write_bytecode = True
 import attest  # noqa: E402
 import attest_evidence as ev  # noqa: E402
 import check_review as review  # noqa: E402
-from critical_hold import parse_plan, section  # noqa: E402
+from critical_hold import header_risk, parse_plan, section  # noqa: E402
 import gate_events  # noqa: E402
 from check_plan_structure import _heading_level, _is_proof  # noqa: E402
 from markdown_read import ambiguity_problem, blanked, headings, visible_lines  # noqa: E402
@@ -217,7 +217,7 @@ def required_marker(rel: str, data: bytes) -> bool:
                for n in ev.marker_lines(lines, name))
 
 
-def contract_findings(rel: str, data: bytes) -> list[str]:
+def contract_findings(rel: str, data: bytes, *, read=None) -> list[str]:
     """Check the new byte contract separately from the legacy form checks."""
     raw = data.decode("utf-8", errors="replace")
     if ev.riding_report_path(rel):
@@ -239,14 +239,13 @@ def contract_findings(rel: str, data: bytes) -> list[str]:
     header = "\n".join(lines[:next((h.lineno - 1 for h in sections if h.level > 1), len(lines))])
     shown_header = review.readable(header)
     tier = list(review.TIER_DECL.finditer(shown_header))
-    risks = re.findall(r"^risk:[ \t]*(\S+)[ \t]*$", shown_header, re.MULTILINE)
+    risk = header_risk(raw)
     if len(tier) != 1:
         finding("tier", "expected one numeric tier declaration", "fill the tier: header")
-    if len(risks) != 1 or risks[0] not in ("critical", "elevated", "low"):
+    if risk is None:
         finding("risk", "expected one risk declaration (critical, elevated, low)", "fill the risk: header")
-    needed = PLAN_SECTIONS + (("Owner examples",) if set(risks) & {"critical", "elevated"} else ())
     visible = dict(visible_lines(raw))
-    for name in needed:
+    for name in PLAN_SECTIONS:
         matches = [h.lineno for h in sections if h.level == 2 and h.text.casefold() == name.casefold()]
         if len(matches) != 1:
             finding("section-missing", f"expected one ## {name} section", f"fill ## {name}")
@@ -269,12 +268,14 @@ def contract_findings(rel: str, data: bytes) -> list[str]:
         if (row := ev.AC_LINE.fullmatch(line)) and row["body"] == TEST_PLACEHOLDER:
             finding("placeholder", f"AC-{ev.ac_key(row)} has a placeholder test",
                     f"run form.py ac test --plan {shlex.quote(rel)} --id AC-{ev.ac_key(row)} --test PATH::TEST")
+    if risk in ("critical", "elevated"):
+        out.extend(example_findings(rel, data, read=read))
     return out
 
 
 def form_observation(root: Path, *, entry: str, mode: str, work: str | None,
                      head: str | None, eligible: bool, findings: list[str], rel: str,
-                     once: bool = False) -> None:
+                     once: bool = False, advisory: bool = False) -> None:
     """Write the capture plan's passive observation when telemetry is present."""
     try:
         import observe_events
@@ -284,7 +285,8 @@ def form_observation(root: Path, *, entry: str, mode: str, work: str | None,
     row = {
         "at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "kind": "form", "entry": entry, "mode": mode,
-        "outcome": "refused" if eligible and mode == "armed" else "would-refuse",
+        "outcome": "observed" if advisory else (
+            "refused" if eligible and mode == "armed" else "would-refuse"),
         "work": work, "head": head, "eligible": eligible, "rules": rules,
     }
     if not once:
@@ -309,6 +311,13 @@ def form_observation(root: Path, *, entry: str, mode: str, work: str | None,
             observe_events.append(root, row)
     except (OSError, ValueError) as exc:
         print(f"form: observation unavailable: {exc}", file=sys.stderr)
+
+
+def observe_reality(root: Path, rel: str, data: bytes, *, entry: str, work: str,
+                    head: str | None, mode: str = "observe") -> None:
+    if findings := reality_findings(rel, data):
+        form_observation(root, entry=entry, mode=mode, work=work, head=head,
+                         eligible=False, findings=findings, rel=rel, advisory=True)
 
 
 def _pinned_plan(root: Path, work: str, tip: str) -> tuple[str, str]:
@@ -348,7 +357,16 @@ def _staged_paths(root: Path) -> list[str]:
 def _staged_findings(root: Path, paths: list[str]) -> list[str]:
     if not paths:
         return []
-    entries = ev._entries(os.fsdecode(_git(root, "--literal-pathspecs", "ls-files", "-s", "-z", "--", *paths)))
+    listing = _git(root, "--literal-pathspecs", "ls-files", "-s", "-z", "--", ".process-work")
+    entries = ev._entries(os.fsdecode(listing))
+
+    def read(rel: str) -> str | None:
+        mode, oid = entries.get(rel, ("", ""))
+        if mode not in ("100644", "100755") or not review.GIT_SHA.fullmatch(oid):
+            return None
+        text = _git(root, "cat-file", "blob", oid).decode("utf-8", errors="replace")
+        return text if ev.form_encoding_ok(text) else None
+
     findings = []
     for rel in paths:
         mode, oid = entries.get(rel, ("", ""))
@@ -359,6 +377,10 @@ def _staged_findings(root: Path, paths: list[str]) -> list[str]:
         except OSError as exc:
             raise OSError(f"{rel}: cannot read staged blob — {exc}") from exc
         findings += form_findings(rel, data)
+        if required_marker(rel, data):
+            # The bundle and form-strict push gate own contract enforcement.
+            for note in contract_findings(rel, data, read=read):
+                print(f"form: note — {note}", file=sys.stderr)
     return findings
 
 
@@ -524,14 +546,14 @@ def _ac_meta(args, root: Path) -> str:
     key = _id(args.ac)
     if block is None or key not in block.ids:
         raise Findings("\n".join([*problems, f"AC-{key} must be in the plan's seal"]))
-    work = review.DATE_PREFIX.sub("", review.plan_stem(rel))
+    work = ev.provenance_work(rel)
     if not work or work in (".", ".."):
         raise Findings(f"{rel}: use a plan name with a work slug")
     if work.casefold() in _RESERVED_WORK_DIRS:
         renamed = Path(rel).with_stem(f"{Path(rel).stem}-work").as_posix()
         raise Findings(f"{rel}: work slug {work!r} collides with a reserved .process-work directory — "
                        f"fix: mv -i -- {shlex.quote(rel)} {shlex.quote(renamed)}")
-    sidecar, why = ev._repo_rel(root, Path(".process-work") / work / "ac-provenance.json")
+    sidecar, why = ev._repo_rel(root, Path(ev.provenance_path(work)))
     if sidecar is None:
         raise OSError(why)
     old = _source(root, sidecar) if (root / sidecar).exists() else None

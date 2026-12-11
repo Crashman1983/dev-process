@@ -480,9 +480,9 @@ def _risky_plan(repo, first, *, archive=False, risk="elevated"):
     if archive:
         (repo / active).unlink()
     (repo / rel).write_text(text)
-    meta = repo / ".process-work" / work / "ac-provenance.json"
+    meta = repo / ".process-work/widget/ac-provenance.json"
     meta.parent.mkdir()
-    meta.write_text(json.dumps({"work": work, "plan": active, "rows": {
+    meta.write_text(json.dumps({"work": "widget", "plan": active, "rows": {
         "AC-1": {"source": "EX-1", "confirmed": False, "verified": "named", "kind": "unit"},
         "AC-2": {"source": "EX-2", "confirmed": False, "verified": "present", "kind": "unit"},
     }}))

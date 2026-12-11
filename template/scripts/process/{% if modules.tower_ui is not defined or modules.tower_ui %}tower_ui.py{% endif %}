@@ -1811,6 +1811,9 @@ _HTML_PAGE = r"""<!DOCTYPE html>
           box.textContent = "";
           box.appendChild(el("div", "empty", "Locked — loading…"));
         }
+        for (const id of ["flow-box", "flow-status", "footer-status", "fresh-line", "slow-line", "wip-line"]) {
+          document.getElementById(id).textContent = "";
+        }
         setEcho("Locked (read-only)");
         renderTokenControls(true);
         fetchState(false);

@@ -4449,16 +4449,21 @@ def _device_waiver(root: Path, ref: str | None, works: dict, issues: list[dict],
             paths = _git_out(root, "ls-tree", "-r", "-z", "--name-only", sha, "--", ".process-work") if sha else None
             provenance = {}
             for path in (paths or "").split("\0"):
-                if not re.fullmatch(r"\.process-work/[^/]+/ac-provenance\.json", path):
+                parts = path.split("/")
+                if len(parts) != 3 or parts[0] != ".process-work":
                     continue
+                work = parts[1]
                 try:
-                    record = json.loads(_git_out(root, "show", f"{sha}:{path}") or "")
+                    if path != evidence.provenance_path(work):
+                        continue
+                    record = json.loads(evidence._regular_blob_at(root, sha, path) or "")
                 except ValueError:
                     continue
-                if isinstance(record, dict) and record.get("work") == path.split("/")[1]:
+                if isinstance(record, dict) and record.get("work") == work:
                     plan = record.get("plan")
                     rows = record.get("rows")
-                    if isinstance(plan, str) and isinstance(rows, dict) and rows:
+                    if (isinstance(plan, str) and evidence.provenance_work(plan) == work
+                            and isinstance(rows, dict) and rows):
                         provenance.setdefault(plan, []).append(rows)
                         if (archived := archive_rel(plan)) != plan:
                             provenance.setdefault(archived, []).append(rows)
@@ -6597,7 +6602,9 @@ def _judge_findings(root: Path, tip: str, lo: datetime, hi: datetime) -> dict:
 
 
 def _judge_provenance(root: Path, tip: str, plans: list[tuple[str, str]]) -> dict:
-    from attest_evidence import criteria_block, marker_lines, marker_visible
+    from attest_evidence import (
+        _regular_blob_at, criteria_block, marker_lines, marker_visible, provenance_path, provenance_work,
+    )
     from check_review import plan_stem, record_kind
     from critical_hold import PLAN_KINDS
 
@@ -6613,16 +6620,17 @@ def _judge_provenance(root: Path, tip: str, plans: list[tuple[str, str]]) -> dic
         if block is None:
             continue
         total += len(block.ids)
-        work = plan_stem(path)
-        metadata = _git_out(root, "show", f"{tip}:.process-work/{work}/ac-provenance.json")
+        work = provenance_work(path)
         try:
+            metadata = _regular_blob_at(root, tip, provenance_path(work))
             doc = json.loads(metadata) if metadata is not None else None
         except ValueError:
             continue
         if not isinstance(doc, dict) or doc.get("work") != work or not isinstance(doc.get("rows"), dict):
             continue
         source_plan = doc.get("plan")
-        if not isinstance(source_plan, str) or record_kind(source_plan) not in PLAN_KINDS or plan_stem(source_plan) != work:
+        if (not isinstance(source_plan, str) or record_kind(source_plan) not in PLAN_KINDS
+                or plan_stem(source_plan) != plan_stem(path)):
             continue
         for ident in block.ids:
             row = doc["rows"].get(f"AC-{ident}")

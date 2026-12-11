@@ -1055,8 +1055,16 @@ class FormContractError(ValueError):
 
 
 def _check_plan_forms(root: Path, plan_texts: dict[Path, str], *, plan_review: bool) -> None:
-    from form import contract_findings, form_observation, required_marker
+    from attest_evidence import _repo_file, form_encoding_ok
+    from form import contract_findings, form_observation, observe_reality, required_marker
     from gate_modes_core import form_mode
+
+    def read(rel: str) -> str | None:
+        checked, data, _ = _repo_file(root, Path(rel), may_be_missing=True)
+        if checked is None or data is None:
+            return None
+        text = data.decode("utf-8", errors="replace")
+        return text if form_encoding_ok(text) else None
 
     mode, problems = form_mode(root)
     for problem in problems:
@@ -1066,16 +1074,18 @@ def _check_plan_forms(root: Path, plan_texts: dict[Path, str], *, plan_review: b
     for plan, raw in plan_texts.items():
         rel = _rel(root, plan)
         data = raw.encode("utf-8")
-        findings = contract_findings(rel, data)
+        slug = _review_gate.DATE_PREFIX.sub("", _review_gate.plan_stem(rel))
+        work = f"{slug}-plan" if plan_review else slug
+        observe_reality(root, rel, data, entry="bundle", work=work, head=head, mode=mode)
+        findings = contract_findings(rel, data, read=read)
         if not findings:
             continue
         eligible = required_marker(rel, data)
         refused |= eligible and mode == "armed"
         for finding in findings:
             print(f"make_review_bundle: {finding}", file=sys.stderr)
-        slug = _review_gate.DATE_PREFIX.sub("", _review_gate.plan_stem(rel))
-        form_observation(root, entry="bundle", mode=mode, work=f"{slug}-plan" if plan_review else slug,
-                         head=head, eligible=eligible, findings=findings, rel=rel)
+        form_observation(root, entry="bundle", mode=mode, work=work, head=head,
+                         eligible=eligible, findings=findings, rel=rel)
     if refused:
         raise FormContractError("form-strict refused the marked plan — apply the fixes and rebuild")
 

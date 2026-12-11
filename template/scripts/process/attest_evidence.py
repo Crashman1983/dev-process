@@ -1782,6 +1782,18 @@ def _example_plan_stem(rel: object) -> str | None:
     return None
 
 
+def provenance_work(plan_rel: str) -> str:
+    """The existing de-dated work slug used for AC metadata."""
+    return DATE_PREFIX.sub("", plan_stem(plan_rel))
+
+
+def provenance_path(work: str) -> str:
+    """Repository-relative AC metadata for one work slug."""
+    if work in ("", ".", "..") or any(c in work for c in "/\\\0\n\r"):
+        raise ValueError(f"invalid provenance work id {work!r}")
+    return f".process-work/{work}/ac-provenance.json"
+
+
 def unproven_examples(plan_rel: str, work: str, text: str, examples: Iterable[str], *,
                       read: Callable[[str], str | None], rules: dict | None = None) -> list[str]:
     """Examples missing a live sealed criterion with a test reference.
@@ -1798,12 +1810,15 @@ def unproven_examples(plan_rel: str, work: str, text: str, examples: Iterable[st
     block, _ = criteria_block(text, plan_rel)
     if block is None:
         return ids
-    raw = read(f".process-work/{work}/ac-provenance.json")
+    slug = provenance_work(plan_rel)
+    if slug in ("", ".", ".."):
+        return ids
+    raw = read(provenance_path(slug))
     try:
         provenance = json.loads(raw) if raw is not None else None
     except (ValueError, RecursionError):
         return ids
-    if (not isinstance(provenance, dict) or provenance.get("work") != work
+    if (not isinstance(provenance, dict) or provenance.get("work") != slug
             or not isinstance(rows := provenance.get("rows"), dict)):
         return ids
     origin = provenance.get("plan")

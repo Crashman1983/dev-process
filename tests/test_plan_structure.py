@@ -57,6 +57,20 @@ def test_clean_render_and_a_good_plan_pass(render, tmp_path):
     assert r.returncode == 0 and "plan-structure: OK" in r.stdout, r.stdout
 
 
+def test_owner_examples_and_reality_are_advisory_in_plan_structure(render, tmp_path):
+    from test_form import OWNER_EXAMPLES, risky_form
+
+    out = _repo(render(tmp_path, {"project_name": "demo", "modules": {"telemetry": True}}))
+    _plan(out, risky_form().replace(OWNER_EXAMPLES, ""))
+    result = _run(out)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.count("form.owner-examples") == 1
+    [row] = [json.loads(line) for path in (out / ".git").glob("observations-*.jsonl")
+             for line in path.read_text().splitlines()]
+    assert (row["kind"], row["entry"], row["outcome"], row["rules"]) == (
+        "form", "plan-structure", "observed", ["form.reality-unset"])
+
+
 def test_a_shallow_clone_without_a_fork_point_refuses(render, tmp_path):
     """#302: a shallow clone holds origin/main but not the commit the branch forked from —
     which plans the branch adds is unknown, so the gate fails closed and names the remedy

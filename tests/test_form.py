@@ -18,6 +18,18 @@ REPORT = ".process-work/reviews/widget.md"
 TITLE = "When opened, the widget shall display the summary."
 TRACES = f"- AC-1: {TITLE}\n- AC-1: `web/a.spec.ts::Titel (dark)`\n"
 BASE_TEXT = "# Widget\n\nissue: #7\ntier: 2\n"
+OWNER_EXAMPLES = ("## Owner examples\n\n- EX-1: Open the widget → The summary appears.\n"
+                  "- EX-2: Close the widget → The summary disappears.\n")
+
+
+def risky_form():
+    rows = (f"- AC-1: {TITLE}\n- AC-1: `tests/test_widget.py::test_open`\n"
+            "- AC-2: When closed, the widget shall hide the summary.\n"
+            "- AC-2: `tests/test_widget.py::test_close`\n")
+    return (BASE_TEXT + "risk: elevated\n\n<!-- form:plan v1 required -->\n\n"
+            "## Core goal\n\nShow the summary.\n\n## Tasks\n\nBuild the widget.\n\n"
+            "## Tests\n\nExercise both actions.\n\n## Acceptance criteria\n\n" + sealed(rows)
+            + "\n## Residuals\n\nNone.\n\n" + OWNER_EXAMPLES)
 
 
 def sealed(rows=TRACES):
@@ -70,7 +82,7 @@ def test_ex_unmapped_finding(repo):
             "## Acceptance criteria\n\n" + sealed(TRACES +
                 "- AC-2: When closed, the widget shall hide the summary.\n"
                 "- AC-2: `web/a.spec.ts::Close the widget`\n"))
-    work = "2026-10-14-widget"
+    work = "widget"
     sidecar = f".process-work/{work}/ac-provenance.json"
     provenance = {"work": work, "plan": PLAN, "rows": {"AC-1": {"source": "EX-1"}}}
     findings = mod.example_findings(PLAN, text.encode(), read={sidecar: json.dumps(provenance)}.get)
@@ -78,6 +90,63 @@ def test_ex_unmapped_finding(repo):
     assert "form.ex-unmapped" in findings[0] and "EX-2" in findings[0]
     provenance["rows"]["AC-2"] = {"source": "EX-2"}
     assert mod.example_findings(PLAN, text.encode(), read={sidecar: json.dumps(provenance)}.get) == []
+
+
+def test_staged_form_checks_the_index_for_example_provenance(repo):
+    (repo / PLAN).write_text(risky_form())
+    git(repo, "add", PLAN)
+    for n in (1, 2):
+        ok(repo, "ac", "meta", PLAN, f"AC-{n}", "--source", f"EX-{n}")
+    missing = ok(repo, "check", "--staged")
+    assert missing.stderr.count("form.ex-unmapped") == 2
+    sidecar = ".process-work/widget/ac-provenance.json"
+    git(repo, "add", "-f", sidecar)
+    (repo / sidecar).unlink()
+    assert "form.ex-unmapped" not in ok(repo, "check", "--staged").stderr
+
+
+def test_written_example_provenance_reaches_attest_and_product_judge(render_git, tmp_path):
+    root = render_git(tmp_path, {"project_name": "d", "modules": {"telemetry": True}})
+    git(root, "checkout", "-qb", "7-widget")
+    (root / PLAN).write_text(risky_form())
+    test = root / "tests/test_widget.py"
+    test.parent.mkdir(exist_ok=True)
+    test.write_text("def test_open():\n    assert True\n\ndef test_close():\n    assert True\n")
+    git(root, "add", PLAN, str(test))
+    git(root, "commit", "-qm", "test: exercise the widget examples")
+
+    def attest_notes():
+        (root / REPORT).unlink(missing_ok=True)
+        ok(root, *new_report(root, "--out", REPORT))
+        for n, action in enumerate(("open", "close"), start=1):
+            ok(root, "evidence", "set", "--report", REPORT, "--ac", str(n), "--test",
+               f"tests/test_widget.py::test_{action}")
+        result = subprocess.run(
+            [sys.executable, "scripts/process/attest.py", "--work", "widget", "--with", REPORT,
+             "--tier", "2", "--reviewer", "lens", "--model", "gpt-5.3-codex", "--verdict", "pass",
+             "--independence", "bundle,non-implementing,cross-model", "--dry-run"],
+            cwd=root, capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        return result.stderr
+
+    assert attest_notes().count("ex-unproven") == 2
+    for n in (1, 2):
+        ok(root, "ac", "meta", PLAN, f"AC-{n}", "--source", f"EX-{n}",
+           "--verified", "present", "--kind", "unit")
+    git(root, "add", "-f", ".process-work/widget/ac-provenance.json")
+    git(root, "commit", "-qm", "docs: bind owner examples")
+    notes = attest_notes()
+    assert "ex-unproven" not in notes, notes
+    git(root, "checkout", "-q", "main")
+    git(root, "merge", "-q", "--ff-only", "7-widget")
+    now = datetime.now(timezone.utc)
+    judge = subprocess.run(
+        [sys.executable, "scripts/process/process_kpis.py", "judge", "--json",
+         "--since", (now - timedelta(days=1)).isoformat(),
+         "--until", (now + timedelta(days=1)).isoformat()],
+        cwd=root, capture_output=True, text=True)
+    assert judge.returncode == 0, judge.stderr
+    assert json.loads(judge.stdout)["ac_provenance"] == {"total": 2, "filled": 2, "rate": 1.0}
 
 
 @pytest.mark.parametrize("incomplete", ["missing-section", "missing-field", "invalid-outcome",
@@ -771,7 +840,9 @@ def test_plan_new_sealed_passes_contract(repo):
     missing = form(repo, *command)
     assert missing.returncode == 2 and "--ac" in missing.stderr
     assert not path.exists()
-    ok(repo, *command, "--ac", TITLE, "--test", "AC-1=tests/widget.py::test_open")
+    ok(repo, *command, "--ac", TITLE, "--test", "AC-1=tests/widget.py::test_open",
+       "--ac", "When closed, the widget shall hide the summary.",
+       "--test", "AC-2=tests/widget.py::test_close")
     original = path.read_bytes()
     assert b"<!-- form:plan v1 required -->" in original
     assert b"## Owner examples" in original and b"## Reality check" in original
@@ -780,8 +851,11 @@ def test_plan_new_sealed_passes_contract(repo):
     assert path.read_bytes() == original
     mod = load_script(repo / "scripts/process/form.py")
     findings = mod.contract_findings(rel, original)
-    assert findings and all("form.placeholder" in f for f in findings), findings
-    path.write_text(original.decode().replace("TODO", "Filled"))
+    assert findings and all("form.placeholder" in f or "form.owner-examples" in f for f in findings), findings
+    draft, _ = original.decode().split("## Owner examples", 1)
+    path.write_text(draft.replace("TODO", "Filled") + OWNER_EXAMPLES)
+    for n in (1, 2):
+        ok(repo, "ac", "meta", rel, f"AC-{n}", "--source", f"EX-{n}")
     ok(repo, "check", "--plan", rel)
     assert not mod.contract_findings(rel, path.read_bytes())
     git(repo, "add", rel)

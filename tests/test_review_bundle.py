@@ -3225,9 +3225,45 @@ def test_unmarked_plan_bundle_continues_worktree_untouched(render, tmp_path, mar
     assert result.returncode == (2 if marker and armed else 0), result.stderr
     assert "form.section-missing" in result.stderr and "fix:" in result.stderr
     assert plan.read_bytes() == original and _git(out, "status", "--porcelain").stdout == status
-    [row] = [json.loads(line) for path in (out / ".git").glob("observations-*.jsonl")
-             for line in path.read_text().splitlines()]
+    [row] = [row for path in (out / ".git").glob("observations-*.jsonl")
+             for line in path.read_text().splitlines()
+             if (row := json.loads(line))["outcome"] != "observed"]
     assert row["entry"] == "bundle" and row["eligible"] is marker
     assert row["work"] == "widget-plan" and row["head"] == _git(out, "rev-parse", "HEAD").stdout.strip()
     assert row["mode"] == ("armed" if armed else "shadow")
     assert row["outcome"] == ("refused" if marker and armed else "would-refuse")
+
+
+def test_armed_plan_bundle_checks_example_provenance_and_observes_reality(render, tmp_path):
+    from test_form import OWNER_EXAMPLES, ok, risky_form
+
+    out = render(tmp_path, {"project_name": "d", "modules": {"telemetry": True}})
+    _seed_repo(out)
+    rel = ".process-work/plans/2026-07-09-widget.md"
+    plan = out / rel
+    raw = risky_form()
+    plan.write_text(raw.replace(OWNER_EXAMPLES, ""))
+    arm = subprocess.run([sys.executable, "scripts/process/gate_modes.py", "restore",
+                          "form-strict", "--reason", "pilot"], cwd=out, capture_output=True, text=True)
+    assert arm.returncode == 0, arm.stderr
+
+    def bundle():
+        return subprocess.run([sys.executable, "-S", "scripts/process/make_review_bundle.py",
+                               "--base", "main", "--plan", "widget", "--plan-review"],
+                              cwd=out, capture_output=True, text=True)
+
+    invalid = bundle()
+    assert invalid.returncode == 2 and invalid.stderr.count("form.owner-examples") == 1
+    assert "form.section-missing" not in invalid.stderr
+    plan.write_text(raw)
+    unmapped = bundle()
+    assert unmapped.returncode == 2 and unmapped.stderr.count("form.ex-unmapped") == 2
+    for n in (1, 2):
+        ok(out, "ac", "meta", rel, f"AC-{n}", "--source", f"EX-{n}")
+    valid = bundle()
+    assert valid.returncode == 0, valid.stderr
+    rows = [json.loads(line) for path in (out / ".git").glob("observations-*.jsonl")
+            for line in path.read_text().splitlines()]
+    advisory = [row for row in rows if row["rules"] == ["form.reality-unset"]]
+    assert advisory and all(row["kind"] == "form" and row["entry"] == "bundle"
+                            and row["outcome"] == "observed" for row in advisory)
