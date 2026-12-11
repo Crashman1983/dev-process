@@ -349,6 +349,10 @@ def _fake_push(train, monkeypatch, fail=False):
         if args[:2] == ("merge", "--ff-only"):
             from types import SimpleNamespace
             return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if args == ("rev-parse", "--verify", "refs/heads/train/x^{commit}"):
+            # the stub train branch is the judged checkout itself (v2.131 critical hold
+            # names the exact staging tree before the push)
+            return real(cwd, "rev-parse", "--verify", "HEAD", **kw)
         return real(cwd, *args, **kw)
     monkeypatch.setattr(train, "_git", git)
     monkeypatch.setattr(train, "_train_worktree", lambda root: root)
