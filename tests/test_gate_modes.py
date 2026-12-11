@@ -350,3 +350,58 @@ def test_weaken_hold_until_blocks_restore(render, tmp_path):
     _changes(out, *rows)
     _land(out)
     assert "would restore form-strict" in _modes(out, "sentinel", "--dry-run").stdout
+
+
+@pytest.mark.parametrize("shape", ["cli", "service"])
+@pytest.mark.parametrize("failure", ["rolled", "unreadable", "invalid-utf8"])
+def test_sentinel_restores_from_both_generations(render, tmp_path, shape, failure):
+    """AC-1, AC-2: a rolled failure or unreadable file requires a visible restore."""
+    from _helpers import load_script
+
+    out = _project(render, tmp_path)
+    if shape == "service":
+        (out / "service").mkdir()
+        (out / "service/routes.py").write_text("routes = {}\n")
+        _land(out, "add service")
+        assert _modes(out, "weaken", "ok", "--to", "shadow", "--decision", "owner: try").returncode == 0
+    assert _modes(out, "weaken", "bad", "--to", "shadow", "--decision", "owner: try").returncode == 0
+    _land(out, "shadow")
+    writer = load_script(out / "scripts/process/gate_events.py")
+    path = writer.events_path(out)
+    rolled = path.with_suffix(".jsonl.1")
+    if failure == "rolled":
+        assert _gates(out).returncode == 0
+        writer.MAX_BYTES = 1
+        writer.append(path, {"gate": "bad", "outcome": "pass"})
+        assert rolled.is_file()
+    elif failure == "unreadable":
+        rolled.mkdir()
+    else:
+        path.write_bytes(b"\xff\n")
+
+    result = _modes(out, "sentinel")
+    assert result.returncode == 0
+    assert "restored bad" in result.stdout
+    if failure != "rolled" and shape == "service":
+        assert "restored ok" in result.stdout
+
+
+@pytest.mark.parametrize("shape", ["cli", "service"])
+def test_weak_failures_superset_of_main_through_writer(render_git, tmp_path, shape):
+    """AC-3: main reads current only; the same sequence also retains a rolled failure."""
+    from _helpers import load_script
+
+    out = render_git(tmp_path / shape, {"project_name": shape})
+    writer = load_script(out / "scripts/process/gate_events.py")
+    modes = load_script(out / "scripts/process/gate_modes.py")
+    path = writer.events_path(out)
+    gate = "lint" if shape == "cli" else "contract"
+    row = {"gate": gate, "mode": "shadow", "outcome": "fail", "dirty": False}
+    writer.MAX_BYTES = 1
+    writer.append(path, {**row, "head": "rolled"})
+    writer.append(path, {**row, "head": "current"})
+    main_heads = {event["head"] for event in _events(out)
+                  if event["gate"] == gate and event["mode"] in ("shadow", "sampled")
+                  and event["outcome"] in ("fail", "timeout") and event["dirty"] is False}
+    assert main_heads == {"current"}
+    assert set(modes._weak_failures(out, gate, None)) == main_heads | {"rolled"}

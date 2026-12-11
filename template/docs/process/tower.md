@@ -243,12 +243,12 @@ skipped candidate is named in the record's `route` (`absent`, `ineligible`,
 `class`, `multi-plan`, `unclassed`, `author-family`, `unavailable` after a
 refused launch, which routes once more without it); with no candidate the
 base harness runs it as `none-other`, a residual the attest evidence judges.
-`--harness` always wins (`reason: steward`). From `plan_review_also.from_tier`
-(3) a passed plan review from another harness queues a second lens on
-`plan_review_also.harness`, bound to the plans' blob ids: a plan changed in
-between replaces the lens with a new plan review in the same queue save; an
-`also` harness not set up here lets execute proceed (residual), one set up
-that fails blocks like any review. A supervised review's handoff writes
+`--harness` always wins (`reason: steward`). New renders queue execute after a
+passing plan review. A project can set `review_routing.plan_review_also` to queue a
+second lens on its configured harness from its configured tier. The lens binds the
+plans' blob ids. A changed plan replaces the lens with a new plan review in the same
+queue save. An unavailable lens harness lets execute proceed (residual), and a
+configured lens that fails blocks like any review. A supervised review's handoff writes
 `intent.json` before its attest commit (only an announced commit is ever
 finished after a crash) and records `reviewed_head` in its receipt.
 

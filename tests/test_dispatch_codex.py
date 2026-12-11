@@ -1445,3 +1445,113 @@ def test_handoff_ac_lines_of_selected_plan(review_repo):
     assert d.handoff(out, "7-widget") == 0
     journal = "\n".join(p.read_text() for p in (out / ".process-work/journal").glob("**/*.md"))
     assert "REVIEW work=7 tier=2" in journal and "verdict=pass" in journal
+
+
+@pytest.mark.parametrize("implementer", ["gpt", "gpt-6-luna"])
+def test_handoff_unchanged_with_start_rows(review_repo, implementer):
+    """AC-12: the route record and the real attested handoff keep their existing evidence."""
+    from datetime import datetime, timedelta, timezone
+    from _helpers import load_script
+
+    now = datetime.now(timezone.utc)
+    out, d, codex = review_repo(PASS, implementer=implementer)
+    _single_family_reason(out)
+    rec = _run_review(out, d, codex)
+    obs = load_script(out / "scripts/process/observe_events.py")
+    rows, _ = obs.read(out, now - timedelta(days=1), now + timedelta(days=1))
+    starts = [row for row in rows if row["kind"] == "review.start"]
+    assert len(starts) == 1
+    assert starts[0]["harness"] == "codex" and starts[0]["reviewer_proof"] == "argv"
+    assert starts[0]["head"] == rec["binding"]["head"] and starts[0]["base"] == rec["binding"]["base"]
+    assert rec["route"] == {"preferred": None, "chosen": "codex", "reason": "steward",
+                            "author_models": [], "skips": []}
+    assert d.handoff(out, "7-widget") == 0
+    journal = "\n".join(p.read_text() for p in (out / ".process-work/journal").glob("**/*.md"))
+    assert "single-family" in journal and "cross-model" not in journal
+    assert _git(out, "status", "--porcelain") == ""
+
+
+def test_supervisor_does_not_count_a_review_when_worker_never_started(review_repo, monkeypatch):
+    """AC-9, AC-10: the supervisor's PID is insufficient when its worker exec fails."""
+    from datetime import datetime, timedelta, timezone
+    from _helpers import load_script
+
+    now = datetime.now(timezone.utc)
+    out, d, codex = review_repo(PASS)
+    activate = codex.activate
+
+    def remove_worker_before_activation(rec):
+        evidence = Path(rec["evidence"])
+        executable = json.loads((evidence / "launch.json").read_text())["argv"][0]
+        Path(executable).unlink()
+        activate(rec)
+
+    monkeypatch.setattr(codex, "activate", remove_worker_before_activation)
+    assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None,
+                   dry_run=False, harness="codex") == 0
+    rec = d._load_record(out, "7-widget")[1]
+    _wait(codex, d, rec, "failed")
+    assert not (Path(rec["evidence"]) / "started.json").exists()
+    obs = load_script(out / "scripts/process/observe_events.py")
+    rows, _ = obs.read(out, now - timedelta(days=1), now + timedelta(days=1))
+    assert not [row for row in rows if row["kind"] == "review.start"]
+
+
+def test_review_start_authors_match_the_active_plan(review_repo):
+    """AC-10: include the bound plan's qualified alias and exclude an archived sibling."""
+    from datetime import datetime, timedelta, timezone
+    from _helpers import load_script
+
+    now = datetime.now(timezone.utc)
+    out, d, codex = review_repo(PASS)
+    active = out / ".process-work/plans/2026-10-15-widget.md"
+    active.write_text(active.read_text() + "\nissue: example/component#18\n")
+    archived = active.parent / "archive/old-widget.md"
+    archived.parent.mkdir(parents=True, exist_ok=True)
+    archived.write_text("# Old widget\n\nissue: #7\nissue: #8\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "test: add distinct plan aliases")
+    _git(out, "push", "-q", "origin", "7-widget")
+    d._report.write_report(out, "pushed", issue=8, note="", worker="7-widget", model="gpt-6-sol")
+    d._report.write_report(out, "pushed", issue=18, note="", worker="7-widget",
+                           model=d._report.UNMEASURED)
+    _run_review(out, d, codex)
+    obs = load_script(out / "scripts/process/observe_events.py")
+    rows, _ = obs.read(out, now - timedelta(days=1), now + timedelta(days=1))
+    row, = [r for r in rows if r["kind"] == "review.start"]
+    assert row["author_models"] == ["claude-opus-5"]
+    assert row["authors_unmeasured"] == 1 and row["relation"] == "unknown"
+
+
+def test_review_observation_cannot_delay_the_supervisor_deadline(review_repo, tmp_path, monkeypatch):
+    """AC-9, AC-12: telemetry may wait for I/O while the supervisor interrupts the worker."""
+    from threading import Event
+
+    out, d, codex = review_repo(PASS)
+    evidence = tmp_path / "deadline-evidence"
+    evidence.mkdir()
+    config = {"cwd": str(out), "argv": [sys.executable, "-c", "import time; time.sleep(60)"],
+              "deadline_s": 1, "review_start_path": "flag",
+              "record": {"invocation": "deadline", "phase": "review", "harness": "codex"}}
+    codex.atomic_json(evidence / "launch.json", config)
+    (evidence / "go").touch()
+    terminal_written, capture_started = Event(), Event()
+    recorded = []
+    atomic_json = codex.atomic_json
+
+    def observe(*_a, **_kw):
+        capture_started.set()
+        recorded.append(terminal_written.wait(10))
+
+    def write(path, row):
+        atomic_json(path, row)
+        if path.name == "terminal.json":
+            terminal_written.set()
+
+    monkeypatch.setattr(d, "_record_review_start", observe)
+    monkeypatch.setattr(codex, "atomic_json", write)
+    monkeypatch.setattr(codex.signal, "signal", lambda *_a: None)
+    assert codex.supervise(evidence) == 0
+    assert (evidence / "started.json").is_file() and capture_started.is_set()
+    assert json.loads((evidence / "terminal.json").read_text())["outcome"] == "interrupted"
+    assert recorded == [True]

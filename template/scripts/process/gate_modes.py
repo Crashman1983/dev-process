@@ -146,22 +146,23 @@ def _weak_failures(root: Path, gate: str, since: str | None) -> list[str]:
         return []
     start = _when(since)
     heads = []
-    try:
-        lines = (common / EVENTS).read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return []
-    for line in lines:
+    for name in (EVENTS + ".1", EVENTS):
         try:
-            ev = json.loads(line)
-        except ValueError:
+            lines = (common / name).read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
             continue
-        when = _when(ev.get("ts")) if isinstance(ev, dict) else None
-        if when is None:
-            continue
-        if (ev.get("gate") == gate and ev.get("mode") in ("shadow", "sampled")
-                and ev.get("outcome") in ("fail", "timeout") and ev.get("dirty") is False
-                and (start is None or when >= start)):
-            heads.append(str(ev.get("head")))
+        for line in lines:
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            when = _when(ev.get("ts")) if isinstance(ev, dict) else None
+            if when is None:
+                continue
+            if (ev.get("gate") == gate and ev.get("mode") in ("shadow", "sampled")
+                    and ev.get("outcome") in ("fail", "timeout") and ev.get("dirty") is False
+                    and (start is None or when >= start)):
+                heads.append(str(ev.get("head")))
     return heads
 
 
@@ -268,13 +269,14 @@ def sentinel(root: Path, *, dry_run: bool = False) -> list[dict]:
         if st["mode"] in ("shadow", "sampled") and not st.get("observe"):
             try:
                 heads = _weak_failures(root, gate, st["since"])
+                if not heads:
+                    continue
+                reason = f"a {st['mode']} run failed on {heads[-1][:12]}"
             except Exception as exc:  # noqa: BLE001 — the sentinel restores when it cannot see
-                heads = [f"(its runs are unreadable: {exc})"]
-            if heads:
-                restores.append({"gate": gate, "action": "restore", "lock": True, "by": "sentinel",
-                                 "of": st["record"],
-                                 "reason": f"a {st['mode']} run failed on {heads[-1][:12]} — "
-                                           f"blocking again until triaged"})
+                reason = f"gate events unreadable: {exc}"
+            restores.append({"gate": gate, "action": "restore", "lock": True, "by": "sentinel",
+                             "of": st["record"],
+                             "reason": f"{reason} — blocking again until triaged"})
     limits, _gproblems = guardrails(root)
     known = {g["name"] for g in limits}
     for g in limits:

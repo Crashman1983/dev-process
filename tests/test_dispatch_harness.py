@@ -421,9 +421,16 @@ def _plan_repo(out: Path) -> str:
     return ".process-work/plans/2026-12-01-w.md"
 
 
+def _configure_second_lens(out: Path) -> None:
+    (out / "docs/process/model-policy.local.json").write_text(json.dumps({
+        "review_routing": {"plan_review_also": {"from_tier": 3, "harness": "claude"}},
+    }))
+
+
 def test_absent_also_proceeds_configured_failure_blocks(mods, monkeypatch):
     out, d, _codex = mods()
     rel = _plan_repo(out)
+    _configure_second_lens(out)
     rec = {"issue": 7, "tier": 3, "harness": "codex", "plan_review": True, "plan_paths": [rel]}
     monkeypatch.setattr(d, "runnable", lambda argv: "not installed")
     lens, note = d.second_lens(out, rec, "7-w")
@@ -757,6 +764,7 @@ def test_cr2_a_plan_review_without_a_tier_takes_the_plan_tier(mods, monkeypatch)
     counts, and no tier at all queues no execute."""
     out, d, _codex = mods()
     rel = _plan_repo(out)
+    _configure_second_lens(out)
     monkeypatch.setattr(d, "runnable", lambda argv: None)
     rec = {"issue": 7, "tier": None, "harness": "codex", "plan_review": True, "plan_paths": [rel]}
     lens, _note = d.second_lens(out, rec, "7-w", 3)
@@ -821,3 +829,128 @@ def test_review_sandbox_hides_a_socket_behind_a_symlinked_folder_and_skips_a_mis
     r = subprocess.run(argv, capture_output=True, text=True)
     assert r.returncode == 0 and "STARTED" in r.stdout, r.stderr
     assert "SECRET" not in r.stdout
+
+
+@pytest.mark.parametrize("base_harness", ["claude", "agy"])
+def test_rendered_tier3_chain_queues_no_lens(mods, monkeypatch, base_harness):
+    """AC-13: both defaults queue execute after a passed Tier 3 plan review."""
+    out, d, _ = mods(AGY_ONLY if base_harness == "agy" else None)
+    rel = _plan_repo(out)
+    monkeypatch.setattr(d, "plan_review_state", lambda *_: (3, True))
+    monkeypatch.setattr(d, "runnable", lambda _: None)
+    rec = {"issue": 7, "tier": 3, "branch": "7-w", "phase": "review", "harness": "codex",
+           "plan_review": True, "plan_paths": [rel]}
+    status = {"state": "review-pass"}
+    row = d._chain_select("local", "review", "review-pass", False, True, True)
+    ctx = d.ChainContext(out, rec, status, 7, out, False, row=row)
+    advance = d.judge_plan_review(ctx)
+    assert advance.phase == "execute"
+    assert "plan_review_also" not in d.load_policy(out)["review_routing"]
+    d._chain_queue(d.ChainProgress(row, ctx, advance))
+    queued, = d.queue_load(out)
+    assert queued["phase"] == "execute" and not queued.get("lens")
+
+
+@pytest.mark.parametrize(("shape", "path", "proof", "relation"), [
+    ("cli", "route", "argv", "cross"),
+    ("service", "route", "argv", "cross"),
+    ("cli", "flag", "argv", "cross"),
+    ("service", "cell", "argv", "cross"),
+    ("cli", "lens", "argv", "cross"),
+    ("service", "remote", "none", "unknown"),
+    ("cli", "remote-failed", "none", "unknown"),
+    ("service", "other", "none", "unknown"),
+    ("cli", "mixed", "argv", "unknown"),
+    ("cli", "refused", None, None),
+    ("service", "telemetry-off", None, None),
+    ("cli", "lost", "argv", "cross"),
+])
+def test_review_start_row_every_path(mods, tmp_path, monkeypatch, capsys, shape, path, proof, relation):
+    """AC-9, AC-10: capture follows a dispatch launch and measures only proven review models."""
+    from datetime import datetime, timedelta, timezone
+    from uuid import UUID
+    from _helpers import load_script
+
+    now = datetime.now(timezone.utc)
+    out, d, _ = mods({"project_name": shape, "modules": {"telemetry": path != "telemetry-off"}})
+    rel = _plan_repo(out)
+    if path == "lens":
+        with (out / rel).open("a", encoding="utf-8") as plan:
+            plan.write("issue: #7\n")
+        _git_out(out, "commit", "-qam", "bind the plan to its issue")
+    if shape == "service":
+        (out / "routes.py").write_text("routes = {}\n")
+        _git_out(out, "add", "routes.py")
+        _git_out(out, "commit", "-qm", "add service")
+    base, head = (_git_out(out, "rev-parse", ref) for ref in ("main", "HEAD"))
+    base_epoch = int(_git_out(out, "show", "-s", "--format=%ct", base))
+    bin_dir = tmp_path / "bin"
+    _fake_bin(bin_dir, "claude")
+    _fake_bin(bin_dir, "other")
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(d, "plan_review_due_plans", lambda *a, **k: None)
+    monkeypatch.setattr(d, "ensure_worktree", lambda *_: out)
+    monkeypatch.setattr(d, "sync_worktree", lambda *_: None)
+    monkeypatch.setattr(d, "held_lanes", lambda _: set())
+    monkeypatch.setattr(d, "disk_refusal", lambda _: None)
+    monkeypatch.setattr(d, "_remote_head", lambda *_: head)
+    launched = []
+
+    def tmux_start(session, window, cwd, argv, extra, log, **kwargs):
+        launched.append((argv, cwd))
+        return (None, "no tmux") if path == "refused" else ("@5", None)
+
+    monkeypatch.setattr(d, "_tmux_start", tmux_start)
+    policy = {"review_routing": {"review": ["claude"]}, "runner": "tmux"}
+    if path == "cell":
+        policy["tiers"] = {"2": {"review": {"model": "claude-opus-5", "harness": "claude"}}}
+    if path.startswith("remote"):
+        policy["phases"] = {"review": {"remote": True}}
+    if path == "remote-failed":
+        policy["phases"]["review"].update(runner="detached", command="false {prompt}")
+    if path == "other":
+        policy.update(review_routing=None, phases={"review": {"command": "other {prompt}"}})
+    (out / d.LOCAL_POLICY).write_text(json.dumps(policy))
+    expect_plan = path == "lens"
+    author = {"issue": 7, "state": "planned" if expect_plan else "pushed",
+              "branch": "7-w", "epoch": base_epoch, "model": "gpt-6-sol"}
+    reports = [author, {**author, "epoch": base_epoch - 1, "model": "claude-opus-5"},
+               {**author, "branch": "irrelevant", "model": "claude-opus-5"}]
+    if path == "mixed":
+        reports += [{**author, "model": "claude-opus-5"}, {**author, "model": None}]
+    monkeypatch.setattr(d._report, "read_reports", lambda *a, **kw: reports)
+    lens = ({"harness": "claude", "plan_blobs": d.plan_blobs(out, head, [rel])}
+            if expect_plan else None)
+    kwargs = {"issue": 7, "phase": "review", "tier": 2, "branch": "7-w", "title": None,
+              "harness": "claude" if path == "flag" else None, "plan_review": expect_plan, "lens": lens}
+    assert d.start(out, **kwargs, dry_run=True) == 0
+    assert not list((out / ".git").glob("observations-*.jsonl")) and not launched
+    if path == "lost":
+        (out / ".git/observations.lock").mkdir()
+    assert d.start(out, **kwargs, dry_run=False) == (1 if path in ("refused", "remote-failed") else 0)
+    if path != "remote-failed":
+        assert len(launched) == 1
+        assert launched[0][1] == out
+    if path == "telemetry-off":
+        assert not list((out / ".git").glob("observations-*.jsonl"))
+        return
+    if path == "lost":
+        assert "lost review.start" in capsys.readouterr().err
+        return
+    obs = load_script(out / "scripts/process/observe_events.py")
+    rows, _ = obs.read(out, now - timedelta(days=1), now + timedelta(days=1))
+    rows = [r for r in rows if r["kind"] == "review.start"]
+    if path == "refused":
+        assert rows == []
+        return
+    assert len(rows) == 1
+    row, = rows
+    assert UUID(row["attempt"]).version == 4
+    expected_path = {"mixed": "route", "remote-failed": "remote"}.get(path, path)
+    assert row["path"] == expected_path and row["reviewer_proof"] == proof
+    assert row["relation"] == relation and row["base"] == base and row["head"] == head
+    assert row["author_models"] == (["claude-opus-5", "gpt-6-sol"] if path == "mixed" else ["gpt-6-sol"])
+    assert row["reviewer_model"] == ("claude-opus-5" if proof == "argv" else None)
+    assert row["authors_unmeasured"] == (1 if path == "mixed" else 0)
+    assert row["work"] == "7" and row["plan_review"] is expect_plan
+    assert row["round"] == (None if expected_path == "remote" else 1)
