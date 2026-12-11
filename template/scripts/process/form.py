@@ -378,8 +378,13 @@ def _staged_findings(root: Path, paths: list[str]) -> list[str]:
             raise OSError(f"{rel}: cannot read staged blob — {exc}") from exc
         findings += form_findings(rel, data)
         if required_marker(rel, data):
-            # The bundle and form-strict push gate own contract enforcement.
-            for note in contract_findings(rel, data, read=read):
+            # The bundle and form-strict push gate own contract enforcement;
+            # an advisory note never blocks the commit, not even on an error.
+            try:
+                notes = contract_findings(rel, data, read=read)
+            except Exception as exc:  # noqa: BLE001 — advisory only
+                notes = [f"{rel}: contract notes unavailable — {type(exc).__name__}: {exc}"]
+            for note in notes:
                 print(f"form: note — {note}", file=sys.stderr)
     return findings
 
