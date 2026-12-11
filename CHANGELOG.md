@@ -10,6 +10,21 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.131.1 — A later plan-review round no longer lowers a critical risk unconfirmed · 2026-12-11
+
+**Why.** A downstream plan review found that the critical hold took the risk from the latest plan-review round. When round 1 reviewed a plan at `risk: critical` and round 2 at `risk: low`, the hold was released without the owner's confirmation.
+
+**What changes.**
+- [required] The hold takes the highest risk any reviewed round saw. Lowering it still needs the owner's `owner_questions.py confirm <work> --risk`. The tower shows such a plan as `downgrade-unconfirmed`.
+- [optional] `docs/process/news.md` names the weekly step that renders the news (step 7).
+
+**Changed sections.**
+- `scripts/process/critical_hold.py`, `docs/process/news.md`
+
+**Update.** `template_update.py` as usual.
+
+**Details.** [docs/analysis/2026-12-11-v2.131.md](docs/analysis/2026-12-11-v2.131.md).
+
 ## v2.131.0 — Truth: passive measurement, strict forms in shadow, and a hold for critical stories · 2026-12-11
 
 **Why.**

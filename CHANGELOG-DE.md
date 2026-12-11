@@ -9,6 +9,21 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.131.1 — Eine spätere Planreview-Runde senkt ein kritisches Risiko nicht mehr unbestätigt · 2026-12-11
+
+**Warum.** Ein Planreview im Downstream-Projekt fand: Der kritische Halt nahm das Risiko aus der jeweils letzten Planreview-Runde. Prüfte Runde 1 einen Plan mit `risk: critical` und Runde 2 mit `risk: low`, wurde der Halt ohne Bestätigung des Owners aufgehoben.
+
+**Was sich ändert.**
+- [required] Der Halt nimmt das höchste Risiko, das irgendeine geprüfte Runde gesehen hat. Herabstufen braucht weiter `owner_questions.py confirm <work> --risk` durch den Owner. Der Tower zeigt einen solchen Plan als `downgrade-unconfirmed`.
+- [optional] `docs/process/news.md` nennt den Wochenschritt, der die News rendert (Schritt 7).
+
+**Geänderte Abschnitte.**
+- `scripts/process/critical_hold.py`, `docs/process/news.md`
+
+**Update.** `template_update.py` wie gewohnt.
+
+**Details.** [docs/analysis/2026-12-11-v2.131.md](docs/analysis/2026-12-11-v2.131.md).
+
 ## v2.131.0 — Wahrheit: passive Messung, strenge Formulare im Schatten und ein Halt für kritische Stories · 2026-12-11
 
 **Warum.**

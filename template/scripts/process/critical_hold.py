@@ -321,10 +321,13 @@ def _reviewed_plans(root: Path, tip: str, base: str, records: list[dict],
         exact = [plan for plan in versions if plan.work == work]
         candidates = exact or [plan for plan in versions if key in {review.work_key(i) for i in plan.ids}]
         for plan in candidates:
-            rank = (int(row["round"]), RISKS.index(plan.risk))
+            # The highest risk any reviewed round saw wins, not the latest round:
+            # a later round that reads a lower risk is a downgrade and needs the
+            # owner's `confirm --risk` (downstream #3312 plan review).
+            rank = (RISKS.index(plan.risk), int(row["round"]))
             old = latest.get(plan.work)
-            if old is None or rank > (old[0], RISKS.index(old[1].risk)):
-                latest[plan.work] = (rank[0], plan)
+            if old is None or rank > (RISKS.index(old[1].risk), old[0]):
+                latest[plan.work] = (rank[1], plan)
     return {work: plan for work, (_, plan) in latest.items()}
 
 

@@ -141,6 +141,32 @@ def test_unconfirmed_critical_is_held(render, tmp_path):
                for reason in candidate["reasons"])
 
 
+def test_a_later_round_reading_a_lower_risk_stays_held(render, tmp_path):
+    """Round 1 reviewed the plan at `critical`, round 2 at `low`: still a downgrade the owner
+    has not confirmed, never a release of the hold (downstream #3312 plan review)."""
+    out = _risk_repo(render, tmp_path)
+    _branch(out, "risky", {RISK_PLAN: RISK_TEXT}, archive=False)
+    _git(out, "checkout", "-q", "risky")
+    base = _git(out, "rev-parse", "main").stdout.strip()
+    journal = out / ".process-work/journal/2026-09-20-risky.md"
+    first = _git(out, "rev-parse", "HEAD").stdout.strip()
+    journal.write_text(journal.read_text() +
+                       f"REVIEW work=risky-plan tier=2 reviewer=fresh model=cross "
+                       f"independence=bundle,non-implementing verdict=block round=1 base={base} head={first}\n")
+    (out / RISK_PLAN).write_text(RISK_TEXT.replace("risk: critical", "risk: low"))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "lower the risk between plan review rounds")
+    second = _git(out, "rev-parse", "HEAD").stdout.strip()
+    journal.write_text(journal.read_text() +
+                       f"REVIEW work=risky-plan tier=2 reviewer=fresh model=cross "
+                       f"independence=bundle,non-implementing verdict=pass round=2 base={base} head={second}\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "record plan review round 2")
+    holds = _hold_module(out).status(out, "HEAD", base)
+    assert [h.reason for h in holds] == ["downgrade-unconfirmed"], holds
+    _git(out, "checkout", "-q", "main")
+
+
 @pytest.mark.parametrize("change", ["risk: low", "", None])
 def test_downgrade_after_review_held(render, tmp_path, change):
     out = _risk_repo(render, tmp_path)

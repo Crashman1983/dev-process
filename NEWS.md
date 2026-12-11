@@ -7,6 +7,10 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.131.1 — A later plan-review round no longer lowers a critical risk unconfirmed
+
+When one plan-review round saw a plan as critical and a later round as low, the critical hold let it through without the owner's confirmation. Now the highest risk any round saw counts, and lowering it needs the owner's confirmation again.
+
 ## v2.131.0 — Truth: passive measurement, strict forms in shadow, and a hold for critical stories
 
 This is the first release of the five-step roadmap. From the update on, the process measures itself and the product with fixed definitions. It counts refusals at attest, owner effort, shipped defects with their severity, review yield and test waste. The first 25 product issues after the update form the frozen baseline that later releases are compared against. A plan now declares its risk. A critical story reaches main only after the owner has confirmed two or three concrete examples of what it must do. Older plans are not affected. New plans and review reports are written through forms. The strict form check runs in shadow first, records what it would refuse and refuses nothing yet. A weekly product report asks the owner for a verdict on up to five landed features. Locking the tower now clears all numbers at once.
