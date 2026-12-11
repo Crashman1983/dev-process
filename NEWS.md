@@ -7,6 +7,12 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.131.0 — Truth: passive measurement, strict forms in shadow, and a hold for critical stories
+
+This is the first release of the five-step roadmap. From the update on, the process measures itself and the product with fixed definitions. It counts refusals at attest, owner effort, shipped defects with their severity, review yield and test waste. The first 25 product issues after the update form the frozen baseline that later releases are compared against. A plan now declares its risk. A critical story reaches main only after the owner has confirmed two or three concrete examples of what it must do. Older plans are not affected. New plans and review reports are written through forms. The strict form check runs in shadow first, records what it would refuse and refuses nothing yet. A weekly product report asks the owner for a verdict on up to five landed features. Locking the tower now clears all numbers at once.
+
+Known limitations: gate-log changes and real device runs come in v2.132. Targets drawn from one project's data stay hypotheses for that project.
+
 ## v2.130.0 — Status from facts, resume after an owner answer, and form helpers for review reports
 
 A branch that has landed now frees its work slot by itself, even after it was deleted on origin; the WIP check says why a branch still counts. A `blocked` report that newer facts have overtaken shows in the tower as stale, with its age and who acts, but the hold stays in force until it is lifted. A `blocked` report must now carry a class and a note. Once the owner answers a question that a local session waited on and that session has ended, the controller starts the same phase again on its own. For review reports, `form.py` fills and replaces evidence rows, writes reasoned skip records and qualifies plan references; every attest refusal names the command that fixes it, and `attest.py --dry-run` checks a report before the commit. Gate events record the first meaningful failure line instead of a pytest header. Known limitations: hand-written new reports and plans are not refused yet (that comes in v2.131), and the resume after an answer works only for local sessions.
