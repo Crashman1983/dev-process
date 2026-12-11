@@ -1503,8 +1503,10 @@ def criteria_rows(text: str):
                 yield _table_criterion(n, _cells(line))
 
 
-def struck(text: str) -> set[str]:
+def struck(text: str, *, include_tables: bool = True) -> set[str]:
     """The criteria a text strikes, each with a reason."""
+    if not include_tables:
+        return {ac_key(m) for m in STRUCK_LINE.finditer(text)}
     rows = list(criteria_rows(text))
     live_list = {row.key for row in rows if not row.table and row.requirement and not row.struck}
     return {row.key for row in rows if row.struck and (not row.table or row.key not in live_list)}
@@ -1598,11 +1600,9 @@ def _named_criteria(plan: str, spec: str) -> tuple[str, str, set[str], set[str],
 
 
 def _criteria_mentions(text: str) -> tuple[set[str], set[str]]:
-    table = {row.line: row.key for row in criteria_rows(text) if row.table and row.key}
-    prose = "\n".join(line for n, line in enumerate(text.split("\n"), 1) if n not in table)
-    names = set(table.values())
-    return (names | {ac_key(m) for m in AC_ID.finditer(prose)},
-            names | {ac_key(m) for m in _BARE_MENTION.finditer(prose)})
+    table_keys = {row.key for row in criteria_rows(text) if row.table and row.key}
+    return (table_keys | {ac_key(m) for m in AC_ID.finditer(text)},
+            table_keys | {ac_key(m) for m in _BARE_MENTION.finditer(text)})
 
 
 CRITERIA_MARKER = "<!-- form:criteria v1 seal={seal} -->"
@@ -1744,11 +1744,10 @@ def criteria_block(raw: str, rel: str = "plan", *, reseal: bool = False
                 outside[-1] = previous, text + line
             else:
                 outside.append((n, line))
-    table = {row.line: row.key for row in criteria_rows(raw) if row.table}
+    table = {row.line: row.key for row in criteria_rows(raw) if row.table and row.key}
     for n, line in outside:
-        if n in table:
-            if key := table[n]:
-                findings.append(f"{rel}:{n}: form criteria declare AC-{key} outside the sealed block")
+        if key := table.get(n):
+            findings.append(f"{rel}:{n}: form criteria declare AC-{key} outside the sealed block")
             continue
         match = (AC_LINE.fullmatch(line) or _FORM_DECLARATION.match(_EXAMPLE_SPAN.sub(" ", line))
                  or _TICKED_DECLARATION.search(line)
@@ -1822,7 +1821,9 @@ def _criteria(plan: str, spec: str, items: dict[str, set[str]] | None = None, *,
         r"(?<![\w-])" + re.escape(s) + r"(?![\w-])", plan + "\n" + spec)) if items else []
     plan, spec, named, in_spec, foreign = _named_criteria(plan, spec)
     open_ = held_open(plan)
-    gone = (struck(spec) | (struck(plan) - in_spec)) - open_
+    # Table recognition only adds obligations at attest. A strike recorded
+    # solely in a table cannot waive an obligation from the full-text scan.
+    gone = (struck(spec, include_tables=False) | (struck(plan, include_tables=False) - in_spec)) - open_
     # #423: a bare `AC<n>` the registry resolves to an item of a named story is ambiguous —
     # refused with its line (fail closed), not demanded as a report line. A declaration line
     # (`AC_LINE`) is never resolved away, and an id the work declares itself binds every

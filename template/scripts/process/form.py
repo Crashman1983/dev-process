@@ -32,6 +32,11 @@ REPORT_MARKERS = ("<!-- form:report v1 -->", "<!-- form:report v1 required -->")
 PLAN_MARKERS = ("<!-- form:plan v1 -->", "<!-- form:plan v1 required -->")
 PLAN_SECTIONS = ("Core goal", "Tasks", "Tests", "Acceptance criteria", "Residuals")
 TEST_PLACEHOLDER = "`tests/TODO.py::test_TODO`"
+# These template directories are reserved even before their first use.
+_RESERVED_WORK_DIRS = frozenset({
+    "improvement", "journal", "live", "optimizations", "plans", "reports", "reviews",
+    "state", "template-delta", "tmp", "umbrellas",
+})
 EFFECTS = "## Finding effects"
 EFFECT_COLUMNS = "| finding | repeat-of | property | effect |"
 EFFECT_DIVIDER = "| --- | --- | --- | --- |"
@@ -475,7 +480,11 @@ def _ac_meta(args, root: Path) -> str:
     work = review.DATE_PREFIX.sub("", review.plan_stem(rel))
     if not work or work in (".", ".."):
         raise Findings(f"{rel}: use a plan name with a work slug")
-    sidecar, why = ev._repo_rel(root, Path(".process-work/ac-provenance") / work / "ac-provenance.json")
+    if work.casefold() in _RESERVED_WORK_DIRS:
+        renamed = Path(rel).with_stem(f"{Path(rel).stem}-work").as_posix()
+        raise Findings(f"{rel}: work slug {work!r} collides with a reserved .process-work directory — "
+                       f"fix: mv -i -- {shlex.quote(rel)} {shlex.quote(renamed)}")
+    sidecar, why = ev._repo_rel(root, Path(".process-work") / work / "ac-provenance.json")
     if sidecar is None:
         raise OSError(why)
     old = _source(root, sidecar) if (root / sidecar).exists() else None

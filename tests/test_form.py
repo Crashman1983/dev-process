@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import shlex
 import subprocess
@@ -150,6 +151,30 @@ def test_form_rejects_an_underscored_declaration_even_when_the_legacy_reader_can
     (repo / PLAN).write_text(BASE_TEXT + "\n" + sealed() + "\n- _AC-9_: The widget shall flush.\n")
     result = form(repo, "check", "--plan", PLAN)
     assert result.returncode == 1 and "outside the sealed block" in result.stderr
+
+
+def test_289_attest_cannot_hide_a_later_cell_criterion_behind_a_seal(repo):
+    """AC-11: a keyless table outside the seal still carries main's evidence obligation."""
+    add_ac(repo, "tests/test_widget.py::test_open")
+    plan = repo / PLAN
+    plan.write_text(plan.read_text() + "\n## Acceptance criteria\n\n"
+                    "| # | Criterion |\n| --- | --- |\n"
+                    "| 2 | AC-2: When closed, the widget shall stop. |\n")
+    test = repo / "tests/test_widget.py"
+    test.parent.mkdir(exist_ok=True)
+    test.write_text("def test_open():\n    assert True\n")
+    git(repo, "add", PLAN, str(test))
+    git(repo, "commit", "-qm", "test: name widget coverage")
+    ok(repo, *new_report(repo, "--out", REPORT))
+    ok(repo, "evidence", "set", "--report", REPORT, "--ac", "1", "--test",
+       "tests/test_widget.py::test_open")
+    run = subprocess.run(
+        [sys.executable, "scripts/process/attest.py", "--work", "widget", "--with", REPORT,
+         "--tier", "2", "--reviewer", "lens", "--model", "gpt-5.3-codex", "--verdict", "pass",
+         "--independence", "bundle,non-implementing,cross-model", "--dry-run"],
+        cwd=repo, capture_output=True, text=True,
+    )
+    assert run.returncode == 1 and "AC-2 has no line in the report" in run.stderr, run.stderr
 
 
 @pytest.mark.parametrize("criterion", ["1", "AC-1", "AC1", "AC 1"])
@@ -815,7 +840,7 @@ def test_ac_meta_sidecar_leaves_seal_valid(repo):
               "--independence", "bundle,non-implementing,cross-model", "--dry-run"]
     before = subprocess.run(attest, cwd=repo, capture_output=True, text=True)
     assert before.returncode == 0, before.stderr
-    rel = ".process-work/ac-provenance/widget/ac-provenance.json"
+    rel = ".process-work/widget/ac-provenance.json"
     sidecar = repo / rel
     ok(repo, "ac", "meta", PLAN, "AC-1", "--source", "EX-1", "--confirmed", "yes",
        "--verified", "red-green", "--kind", "integration")
@@ -840,16 +865,39 @@ def test_ac_meta_sidecar_leaves_seal_valid(repo):
     assert sidecar.read_bytes() == prior
 
 
-@pytest.mark.parametrize("work", ["reviews", "reports", "journal", "plans"])
-def test_ac_meta_namespaces_slugs_outside_record_directories(repo, work):
+@pytest.mark.parametrize("work", [
+    "improvement", "journal", "live", "optimizations", "plans", "reports", "reviews",
+    "state", "template-delta", "tmp", "umbrellas", "Reviews",
+])
+def test_ac_meta_refuses_reserved_process_work_slugs(repo, work):
+    """AC-13, R2-2: metadata cannot occupy a reserved work directory."""
     add_ac(repo)
     plan = PLAN.replace("widget", work)
     (repo / PLAN).rename(repo / plan)
-    result = ok(repo, "ac", "meta", plan, "AC-1", "--kind", "integration")
-    sidecar = f".process-work/ac-provenance/{work}/ac-provenance.json"
-    assert sidecar in result.stdout
-    assert json.loads((repo / sidecar).read_text())["plan"] == plan
+    result = form(repo, "ac", "meta", plan, "AC-1", "--kind", "integration")
+    assert result.returncode != 0
+    assert "reserved .process-work directory" in result.stderr and work in result.stderr
+    assert f"mv -i -- {plan} {plan.removesuffix('.md')}-work.md" in result.stderr
     assert not (repo / ".process-work" / work / "ac-provenance.json").exists()
+
+
+def test_ac_meta_device_provenance_round_trips_to_kpis(render_git, tmp_path):
+    """AC-13, R2-2: the reader sees the real sidecar in the closure snapshot."""
+    root = render_git(tmp_path, {"project_name": "d", "modules": {"telemetry": True}})
+    (root / PLAN).write_text(BASE_TEXT)
+    add_ac(root)
+    ok(root, "ac", "meta", PLAN, "AC-1", "--kind", "device")
+    now = datetime.now(timezone.utc)
+    recorded = now - timedelta(days=2)
+    closed = now - timedelta(days=1)
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "docs: record device evidence",
+        env=dict(os.environ, GIT_AUTHOR_DATE=recorded.isoformat(), GIT_COMMITTER_DATE=recorded.isoformat()))
+    kpis = load_script(root / "scripts/process/process_kpis.py")
+    issue = {"number": 7, "state": "CLOSED", "closedAt": closed.isoformat()}
+    block = kpis._device_waiver(root, "HEAD", {7: {"first": recorded}}, [issue], recorded, now)
+    assert block == {"closures": 1, "with_device": 1, "waived": 0,
+                     "unknown_provenance": 0, "rate": 0.0}
 
 
 @pytest.mark.parametrize("tier", ["0", "4"])

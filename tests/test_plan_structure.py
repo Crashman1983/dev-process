@@ -1052,7 +1052,7 @@ def test_289_table_row_layouts():
     assert all(f"AC-{n}" not in findings for n in (3, 6, 9))
 
 
-def test_289_only_keyed_rows_treat_later_ids_as_citations(monkeypatch):
+def test_289_keyed_and_keyless_rows_keep_later_ids_at_attest(monkeypatch):
     from _helpers import TEMPLATE_SCRIPTS
 
     monkeypatch.syspath_prepend(str(TEMPLATE_SCRIPTS))
@@ -1060,7 +1060,61 @@ def test_289_only_keyed_rows_treat_later_ids_as_citations(monkeypatch):
     text = ("## Acceptance criteria\n| Criterion | Requirement |\n| --- | --- |\n"
             "| AC-1 | When asked, the app shall answer (see AC-9). |\n"
             "| Notes | AC-8 is a citation here. |\n")
-    assert mod.required_criteria(text, "") == {"1", "8"}
+    assert mod.required_criteria(text, "") == {"1", "8", "9"}
+
+
+def _main_required_criteria(ev, plan, spec):
+    """Main (772ee489)'s full-text _named_criteria and _criteria, without a registry or seal."""
+    plan, spec = (ev._registry_refs_blanked(ev._EXAMPLE_SPAN.sub(" ", t)) for t in (plan, spec))
+    spec, cited_in_spec = ev._cited_elsewhere(spec, declared_in=plan)
+    in_spec = {ev.ac_key(m) for m in ev.AC_ID.finditer(spec)}
+    plan, cited = ev._cited_elsewhere(plan)
+    cited |= cited_in_spec
+    bare = {ev.ac_key(m) for m in ev._BARE_MENTION.finditer(plan)}
+    named = {ev.ac_key(m) for m in ev.AC_ID.finditer(plan)} | in_spec | (cited & bare)
+    open_ = ev.held_open(plan)
+    spec_strikes = {ev.ac_key(m) for m in ev.STRUCK_LINE.finditer(spec)}
+    plan_strikes = {ev.ac_key(m) for m in ev.STRUCK_LINE.finditer(plan)}
+    gone = (spec_strikes | (plan_strikes - in_spec)) - open_
+    return named - open_ - gone
+
+
+@pytest.mark.parametrize("body", [
+    "| 1 | AC-1: When opened, the app shall load |",
+    "| When opened, the app shall load | AC-3 |",
+    "- AC-1: When opened, the app shall load\n"
+    "| 2 | AC-2: When closed, the app shall stop | tests/a.py::test_close |",
+    "| AC-1 | When opened, the app shall load, see AC-4 |",
+    "| AC-1 (load) | When opened, the app shall load as AC-5 does |",
+    "- AC-1: When opened, the app shall load\n- AC-1: tests/a.py::test_a\n"
+    "| AC-1 | tests/a.py::test_a |",
+    "- AC-1: When opened, the app shall load\n| AC-1 | tests/a.py::test_a AC-6 |",
+    "| AC-1 | When opened, the app shall load | tests/a.py::test_a | AC-7 also |",
+    "| **AC-1** | When opened, the app shall load, AC-8 depends |",
+    "| AC-1: When opened, the app shall load | tests/a.py::test_a |\n"
+    "| AC-9: tests/b.py::test_b | x |",
+    "| ~~AC-1~~ | struck — merged into AC-10 |",
+    "| AC-1 | tests/test_a.py |\n| AC-2 | When opened, the app shall load |",
+    "| AC-1, AC-2 | When opened, the app shall load |",
+    "| AC-1 / AC-2 | When opened, the app shall load |",
+    "| AC-1–AC-3 | When opened, the app shall load |",
+    "| AC-1 | When opened, the app shall load | AC-2: When closed, the app shall stop |",
+    "| AC-1 |  | AC-2: When closed, the app shall stop |",
+    "| AC-1 | AC-2: When closed, the app shall stop |",
+    "| AC-1: When opened, the app shall load | tests/a.py::test_a | AC-2 too |",
+    "| AC-1 | When opened, the app shall load; see #42/AC-2 |\n"
+    "| AC-3 | When restored, the app shall resume AC-2-Messung |",
+])
+def test_289_required_table_criteria_never_shrink_main(monkeypatch, body):
+    """AC-11: keep main's criteria across the legacy table layouts in both review rounds."""
+    from _helpers import TEMPLATE_SCRIPTS
+
+    monkeypatch.syspath_prepend(str(TEMPLATE_SCRIPTS))
+    import attest_evidence as ev
+
+    text = "## Acceptance criteria\n\n" + body + "\n"
+    for plan, spec in ((text, ""), ("", text), (GOOD + "\n" + text, "")):
+        assert ev.required_criteria(plan, spec) >= _main_required_criteria(ev, plan, spec)
 
 
 @pytest.mark.parametrize(("plan", "expected"), [

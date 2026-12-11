@@ -1981,11 +1981,21 @@ def test_487_case_and_whitespace_normalised(render, tmp_path):
 
 
 def test_289_table_strike_needs_confirmation(render, tmp_path):
-    """AC-11, R2-7: table strikes use the report's existing strike confirmation."""
+    """AC-11: a table strike alone cannot waive a legacy evidence requirement."""
     out, base, _ = _repo(render, tmp_path)
     plan = next((out / ".process-work/plans").glob("*.md"))
     plan.write_text("# Plan\n\ntier: 2\n\n## Acceptance criteria\n\n| Id | Requirement |\n"
                     "| -- | -- |\n| ~~AC-1~~ | struck — no longer needed |\n")
+    _commit_path(out, plan)
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    report = out / _artifact_report(out, base, head)
+    run = _attest_raw(out, "--with", str(report), "--dry-run")
+    assert run.returncode == 0, run.stderr
+    (out / report).write_text((out / report).read_text().replace(EVIDENCE, "AC-1: struck\n"))
+    run = _attest_raw(out, "--with", str(report), "--dry-run")
+    assert run.returncode == 1 and "AC-1" in run.stderr, run.stderr
+
+    plan.write_text(plan.read_text() + "\n- AC-1: struck — no longer needed\n")
     _commit_path(out, plan)
     head = _git(out, "rev-parse", "HEAD").stdout.strip()
     report = out / _artifact_report(out, base, head)
@@ -2008,6 +2018,24 @@ def test_289_code_attest_requires_evidence_for_numbered_table_row(render, tmp_pa
     report = _artifact_report(out, base, head)
     result = _attest_raw(out, "--with", report, "--dry-run")
     assert result.returncode == 1 and "AC-2 has no line in the report" in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize(("row", "missing"), [
+    ("| AC-1, AC-2 | When asked, the widget shall answer |", 2),
+    ("| AC-1–AC-3 | When asked, the widget shall answer |", 3),
+    ("| AC-1 | When asked, the widget shall answer | AC-2: When closed, the widget shall stop |", 2),
+    ("| AC-1 | When asked, the widget shall answer (see AC-2) |", 2),
+], ids=["comma-keys", "range-key", "later-declaration", "later-citation"])
+def test_289_code_attest_requires_evidence_for_later_ids_in_keyed_rows(render, tmp_path, row, missing):
+    """AC-11: a report for the first key alone cannot certify the plan."""
+    out, base, _ = _repo(render, tmp_path)
+    plan = next((out / ".process-work/plans").glob("*.md"))
+    plan.write_text(PLAN + "\n## Acceptance criteria\n\n" + row + "\n")
+    _commit_path(out, plan)
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    report = _artifact_report(out, base, head)
+    run = _attest_raw(out, "--with", report, "--dry-run")
+    assert run.returncode == 1 and f"AC-{missing} has no line in the report" in run.stderr, run.stderr
 
 
 @pytest.mark.parametrize("sealed_plan", [False, True])
