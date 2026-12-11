@@ -7,6 +7,12 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.131.0 — Wahrheit: passive Messung, strenge Formulare im Schatten und ein Halt für kritische Stories
+
+Das ist das erste Release der Roadmap in fünf Schritten. Ab dem Update misst der Prozess sich selbst und das Produkt mit festen Definitionen. Er zählt Ablehnungen beim Attest, Owner-Aufwand, ausgelieferte Defekte mit ihrer Schwere, den Ertrag von Reviews und verschwendete Testzeit. Die ersten 25 Produkt-Issues nach dem Update bilden die eingefrorene Ausgangsbasis, mit der spätere Releases verglichen werden. Ein Plan nennt jetzt sein Risiko. Eine kritische Story erreicht main erst, wenn der Owner zwei oder drei konkrete Beispiele bestätigt hat, was sie tun muss. Ältere Pläne sind davon nicht betroffen. Neue Pläne und Reviewberichte entstehen über Formulare. Die strenge Formprüfung läuft zuerst im Schattenbetrieb: Sie hält fest, was sie ablehnen würde, und lehnt noch nichts ab. Ein wöchentlicher Produktbericht fragt den Owner nach einem Urteil zu bis zu fünf gelandeten Funktionen. Das Sperren des Towers leert jetzt alle Zahlen sofort.
+
+Bekannte Einschränkungen: Änderungen am Gate-Log und echte Geräteläufe kommen mit v2.132. Zielwerte aus den Daten eines Projekts bleiben Hypothesen für dieses Projekt.
+
 ## v2.130.0 — Status aus Fakten, Weiterarbeit nach Owner-Antwort und Formular-Helfer für Reviewberichte
 
 Ein gelandeter Branch gibt seinen Arbeitsplatz jetzt selbst frei, auch wenn er auf origin schon gelöscht ist; die WIP-Diagnose sagt, warum ein Branch noch zählt. Eine `blocked`-Meldung, die neuere Fakten überholt haben, zeigt der Tower als veraltet an, mit Alter und Zuständigkeit; die Sperre bleibt aber wirksam, bis sie aufgehoben wird. Eine `blocked`-Meldung braucht jetzt eine Klasse und eine Notiz. Beantwortet der Owner eine Frage, auf die eine lokale Sitzung gewartet hat, und ist diese Sitzung beendet, startet der Controller dieselbe Phase von sich aus neu. Für Reviewberichte füllt und ersetzt `form.py` Nachweiszeilen, schreibt begründete Skip-Einträge und qualifiziert Planverweise; jede Attest-Ablehnung nennt den Befehl, der sie behebt, und `attest.py --dry-run` prüft einen Bericht vor dem Commit. Gate-Ereignisse halten die erste aussagekräftige Fehlerzeile fest statt einer pytest-Kopfzeile. Bekannte Einschränkungen: Handgeschriebene neue Berichte und Pläne werden noch nicht abgelehnt (das kommt in v2.131), und die Weiterarbeit nach einer Antwort gilt nur für lokale Sitzungen.

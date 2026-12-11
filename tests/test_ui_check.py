@@ -420,7 +420,10 @@ def test_a_local_gate_only_on_the_ref_keeps_the_default_off(project):
     _git(out, "push", "-q", "origin", "HEAD:main")
     _write(out, "docs/process/gates.local.json", "{}")
     _commit(out)
-    assert "template-default" not in _modes(out, "status").stdout
+    result = _modes(out, "status", "ui-check")
+    assert result.returncode == 0, result.stderr
+    [line] = [line for line in result.stdout.splitlines() if line.strip().startswith("ui-check ")]
+    assert "block" in line and "template-default" not in line, line
 
 
 def test_always_is_no_module_name(project):

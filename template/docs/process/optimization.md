@@ -29,6 +29,15 @@ The goals are never folded into one score. Security, correctness and
 acceptance are the floor; time, tokens and owner effort are optimized above
 it. Building, running and maintaining the optimization counts as cost too.
 
+The weekly product report (`process_kpis.py product`) keeps three measures separate.
+
+- **Effectiveness** uses owner verdicts, workarounds and project product evidence
+  for work merged that week.
+- **Correctness** shows shipped defects and unconfirmed risky landings. The
+  elevated shadow result follows attributed defects for 30 days after delivery.
+- **Efficiency** shows lead time, rounds per issue and recorded owner touches per
+  exposed issue. Owner touches are a proxy for the owner's effort.
+
 Every number states whether it is **measured**, **estimated** or **missing**
 (a reading whose source was cut says so beside it — `complete: false` — and keeps that quality),
 and the cockpit's honest ceiling applies (telemetry module): within one
@@ -300,6 +309,42 @@ reviewed like any change to the process configuration.
   minimum n fixed in the Criteria, the result is inconclusive by rule.
 - Generalise from one project only with a stated reason why it transfers.
 
+Telemetry writes monthly `observations-YYYY-MM.jsonl` files in the Git common
+directory. Worktrees of a clone share these files. Coverage is `observed` when
+a file was read. The reader counts invalid rows and torn tails, and lists
+committed REVIEW lines without a matching write observation as `unobserved`.
+
+- `process_kpis.py attest` uses UTC half-open windows. The rate is mechanical
+  refusals per `(work, head)` chain. It includes dry runs and eligible armed
+  bundle and push refusals and shows shadow observations separately. Save
+  the baseline as JSON and pass it to the later window with `--baseline`.
+  A successful dry run records the outcome `would-write`. It counts in the
+  chain denominator and leaves the REVIEW line unwritten.
+- `process_kpis.py owner-touch` counts newly committed owner lines on the
+  integration branch by UTC ISO week and divides by the issues whose plans
+  changed that week. Five exposed issues are required per sample.
+  Compare the last two completed ISO weeks before arming with completed
+  weeks after arming. Two weeks above the baseline produce a weekly advisory.
+  The local tower shows the weaken command for the owner to decide on when
+  the last completed week exceeds the baseline by more than 20%.
+- Run `process_kpis.py cohort freeze` after 25 qualifying product issues close
+  following adoption. Commit `cohort.json` in `docs/process` and validate it with
+  `process_kpis.py cohort check`. The optional tracked `kpi.json` in that directory
+  uses `product_labels` (empty accepts any) and `exclude_labels` (defaults to
+  `type:process` and `type:finding`).
+- `process_kpis.py outcomes` follows explicit `Introduced-by:` and
+  `Duplicate-of:` links. It counts each root once when filed after delivery
+  and within 30 days, and marks deliveries still inside that horizon
+  preliminary. Device AC waiver counts use the plan and provenance at issue
+  closure.
+- `process_kpis.py yield` joins review findings with their report authors,
+  grouping ambiguous joins. `process_kpis.py waste` shows recorded train
+  attempts and suite time. `process_kpis.py losses` shows blocking owner wait
+  within measured idle spans and reports response time after proceeding
+  separately. Missing measurements carry a reason.
+
+These commands and observations require the `telemetry` module.
+
 Starting points, set in the mandate and calibrated against the baseline:
 about 20–30 issues for a first bottleneck analysis, 30 days of follow-up for
 escapes, one live trial per project at a time (`optimize.py check` refuses a
@@ -332,3 +377,36 @@ decided once real experiments have run.
 reviewed, and proven for the affected generic scope.** A positive trial in
 one project does not prove portability; a correct release of the process
 does not prove value in the project.
+
+### Arming the form gate
+
+`form-strict` starts in shadow. New plans and reports carry the marker from
+`form.py plan new` and `form.py report new`. The bundle diagnoses incomplete
+legacy plans and records them as ineligible. A project with its own gate
+named `form-strict` needs to rename it. Push stamps from before the update
+are renewed on the next push.
+
+1. Wait until the critical hold has run for 14 days. Commit the cohort from
+   `process_kpis.py cohort freeze` and verify it with `cohort check`.
+2. Save the previous 14 days as JSON with
+   `process_kpis.py attest --since START --until END --json`. Require at
+   least 40 chains from at least five issues, a positive baseline rate and
+   at most 10% unclassified. Use `process_kpis.py owner-touch` to capture
+   owner touches per exposed issue. Keep shadow when telemetry is absent
+   or the baseline is inconclusive, and record the reason in the weekly report.
+3. Arm with `gate_modes.py restore form-strict --reason "form gate pilot, baseline RATE"`.
+   Measure the next 14 days with `attest --baseline FILE`, then observe for
+   30 days. Compare with the baseline for a 50% reduction in mechanical
+   refusals per chain and no increase in owner touches per exposed issue.
+   The weekly report shows the rate, `would_refuse`, and owner touches.
+4. A rollback trigger gives the owner
+   `gate_modes.py weaken form-strict --to shadow --decision "owner …" [--hold-until YYYY-MM-DD]`.
+   Commit the owner record to the integration branch. The sentinel respects
+   the hold date in UTC, which defaults to 30 days after the record.
+   `gate_modes.py status form-strict` shows the effective mode, its source
+   record and the hold date.
+
+Record judge metadata with `form.py finding effect REPORT --n N --property PROPERTY
+--effect EFFECT` or `form.py ac meta PLAN AC-N --source SOURCE --verified LEVEL --kind KIND`.
+An optional `--repeat-of` records a finding ID. The judge counts unresolved
+IDs and incomplete metadata without using them to decide a verdict.

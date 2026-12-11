@@ -594,7 +594,15 @@ else:
     key = {{"sha": head, "tree": tree, "reach": {ancestor!r}}}[kind]
     if kind == "reach":
         proved = certificate.evidence_hash(proved + "\\0app/code")
-    pre_push._stamp_path(root).write_text(f"{{kind}} {{key}} branch code {{proved}}\\n")
+        proof = proved
+    else:
+        from form_strict import comparison_base
+        from gate_modes_core import form_mode
+
+        mode = certificate.evidence_hash(form_mode(root)[0])
+        base = comparison_base(root, head) or "none"
+        proof = f"{{proved}} modes={{mode}} base={{base}}"
+    pre_push._stamp_path(root).write_text(f"{{kind}} {{key}} branch code {{proof}}\\n")
 """])
     assert seed.returncode == 0, seed.stderr
     before = _stores(project)

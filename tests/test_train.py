@@ -623,8 +623,13 @@ def test_after_a_drop_the_rest_gets_its_own_flake_rerun(render, tmp_path, monkey
     monkeypatch.setattr(train, "build_train", lambda root, base, subset, stamp, log, **kw: (wt, "train/x", list(subset), []))
     monkeypatch.setattr(train, "_run_gates", lambda *a, **k: True)
     monkeypatch.setattr(train, "_sh", lambda cwd, cmd, log, **kw: next(states))
-    monkeypatch.setattr(train, "_git", lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""))
-    monkeypatch.setattr(train, "_out", lambda *a, **k: "")
+    staged = "a" * 40
+    monkeypatch.setattr(train, "_git", lambda root, *args, **kw: SimpleNamespace(
+        returncode=0, stdout=staged if args == ("rev-parse", "--verify", "refs/heads/train/x^{commit}") else "",
+        stderr=""))
+    monkeypatch.setattr(train, "_out", lambda root, *args: staged if root == wt and args == (
+        "rev-parse", "--verify", "HEAD") else "")
+    monkeypatch.setattr(train, "_check_critical_hold", lambda *_args: ([], []))
     monkeypatch.setattr(train, "_cleanup", lambda *a: None)
     monkeypatch.setattr(train, "_write", lambda *a, **k: None)
     p = {"base": "origin/main", "candidates": [{"branch": "b1", "hours_waiting": 2}, {"branch": "b2", "hours_waiting": 1}]}
@@ -1077,8 +1082,13 @@ def test_a_suite_the_base_has_but_the_combined_tree_lost_is_red(render, tmp_path
     monkeypatch.setattr(train, "build_train", lambda root, base, subset, stamp, log, **kw: (wt, "train/x", list(subset), []))
     monkeypatch.setattr(train, "_run_gates", lambda *a, **k: True)
     monkeypatch.setattr(train, "_sh", lambda cwd, cmd, log, **kw: next(states))
-    monkeypatch.setattr(train, "_git", lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""))
-    monkeypatch.setattr(train, "_out", lambda *a, **k: "")
+    staged = "a" * 40
+    monkeypatch.setattr(train, "_git", lambda root, *args, **kw: SimpleNamespace(
+        returncode=0, stdout=staged if args == ("rev-parse", "--verify", "refs/heads/train/x^{commit}") else "",
+        stderr=""))
+    monkeypatch.setattr(train, "_out", lambda root, *args: staged if root == wt and args == (
+        "rev-parse", "--verify", "HEAD") else "")
+    monkeypatch.setattr(train, "_check_critical_hold", lambda *_args: ([], []))
     monkeypatch.setattr(train, "_cleanup", lambda *a: None)
     monkeypatch.setattr(train, "_write", lambda root, state, note, worker: written.append((state, worker)))
     p = {"base": "origin/main", "candidates": [{"branch": "b1", "hours_waiting": 2}, {"branch": "b2", "hours_waiting": 1}]}

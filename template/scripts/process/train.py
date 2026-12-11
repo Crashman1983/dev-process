@@ -134,6 +134,7 @@ from urllib.parse import urlsplit
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling imports
 import certificate  # noqa: E402
+import critical_hold  # noqa: E402
 import flakes  # noqa: E402  (the retry rule and the id readers, #490)
 import check_review as _review  # noqa: E402
 from gate_invoke import gate_runner_argv, not_runnable_reason  # noqa: E402
@@ -876,6 +877,76 @@ def _origin_plan_path(snap: Snapshot, branch: str, new: set[str], gone: set[str]
     return None
 
 
+def _hold_observations(root: Path, sha: str, route: str,
+                       rows: list[critical_hold.Observation], *, landed: bool = False) -> None:
+    try:
+        import observe_events
+    except ImportError:
+        return
+    now = _dt.datetime.now(_dt.timezone.utc)
+    events = {}
+    for row in rows:
+        if not (row.changed if landed else row.changed or row.outcome == "held"):
+            continue
+        event = {"w": 1, "at": now.isoformat(),
+                 "kind": "hold.landed" if landed else "hold", "work": row.work,
+                 "issue": row.issue, "sha": sha, "route": route, "risk": row.risk}
+        if landed:
+            event["confirmed"] = row.confirmed
+        else:
+            event.update(outcome=row.outcome, reason=row.reason)
+        events.setdefault((row.work, sha, route if landed else row.outcome), event)
+    if not events:
+        return
+    try:
+        if landed:
+            for event in events.values():
+                observe_events.append(root, event)
+            return
+        common = _git_directory(root, "--git-common-dir")
+        if common is None:
+            raise OSError("the clone's Git directory is unavailable")
+        # Serialize hold readers and writers across board runs. A's append
+        # uses its own lock, also shared by the other observation kinds.
+        with process_git.FileLock(common / "hold-observations.lock", nonblocking=True):
+            first = min((p.stem.removeprefix("observations-") for p in common.glob("observations-????-??.jsonl")
+                         if re.fullmatch(r"observations-[0-9]{4}-(0[1-9]|1[0-2])", p.stem)), default=None)
+            seen = set()
+            if first is not None:
+                since = _dt.date.fromisoformat(f"{first}-01")
+                start = _dt.datetime.combine(since, _dt.time(), tzinfo=_dt.timezone.utc)
+                until = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(microseconds=1)
+                if start < until:
+                    prior, _coverage = observe_events.read(root, start, until)
+                    seen = {(row.get("work"), row.get("sha"), row.get("outcome"))
+                            for row in prior if row.get("kind") == "hold" and row.get("sha") == sha}
+            for key, event in events.items():
+                if key not in seen and not observe_events.append(root, event):
+                    print(f"critical hold: observation unavailable for {event['work']} at {sha}", file=sys.stderr)
+    except (OSError, ValueError, TypeError) as exc:
+        # Observation loss cannot change the gate's decision.
+        print(f"critical hold: observations unavailable at {sha}: {exc}", file=sys.stderr)
+
+
+def _record_hold_landing(root: Path, sha: str, route: str,
+                         rows: list[critical_hold.Observation], branches: list[str]) -> None:
+    if not any(row.changed for row in rows):
+        # A legacy, planless work still advanced integration. Retain the
+        # branch identity and its issue when the branch names one.
+        rows = [critical_hold.Observation(
+            branch, int(issue) if (issue := _review.branch_issue(branch)) else None,
+            "unset", "clear", "", True,
+        ) for branch in branches]
+    _hold_observations(root, sha, route, rows, landed=True)
+
+
+def _check_critical_hold(root: Path, sha: str, base: str,
+                         route: str) -> tuple[list[critical_hold.Observation], list[str]]:
+    rows = critical_hold.inspect(root, sha, base)
+    _hold_observations(root, sha, route, rows)
+    return rows, [critical_hold.blocker(row) for row in rows if row.outcome == "held"]
+
+
 def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, *,
                frontend_lane: bool = False, pinned: Snapshot | None = None,
                origin_reports: dict[str, list[dict]] | None = None) -> list[dict]:
@@ -1026,6 +1097,8 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
                 c["reasons"].append(_unread_reason(unreadable))
             out.append(c)
             continue
+        _, critical_blocked = _check_critical_hold(root, tip, base_sha, "train.eligibility")
+        c["reasons"].extend(critical_blocked)
         read_in_full += 1
         listed = _paths(root, "diff", "--name-only", "-z", *(("--no-renames",) if origin_path else ()),
                         f"{base_sha}...{tip}")
@@ -1269,7 +1342,7 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
         # (v2.55) — downstream three reviewed branches waited a train for a
         # shared test, contract doc or registry file
         can_board = (c["by"] or origin_cleared) and not (open_q or branch_unreadable or template_blocked
-                                                       or report_blocked)
+                                                       or report_blocked or critical_blocked)
         carried_holds = origin_holds if origin_path is not None else holds
         if can_board and carried_holds.keys() - never_held_parent - {b}:
             carried = _carried_holds(root, base_sha, tip, b, carried_holds,
@@ -4846,11 +4919,16 @@ def _armed_sources(root: Path) -> dict[str, list[dict]]:
         raise _review.GitReadError(f"cannot read the reports: {exc}") from exc
 
 
-def _armed_veto(root: Path, sources: dict[str, list[dict]], branch: str) -> str | None:
+def _armed_veto(root: Path, sources: dict[str, list[dict]], branch: str, *,
+                tip: str | None = None, base: str | None = None) -> str | None:
     """The effective hold or terminal report of one passenger, across every source."""
     rows = [row for source in sources.values() for row in source]
     holds, refused = _origin_report_vetoes(root, sources, rows, _tower.train_holds(root, rows=rows))
     hold = holds.get(branch)
+    if tip is not None and base is not None:
+        _, critical_blocked = _check_critical_hold(root, tip, base, "armed.offer")
+        if critical_blocked:
+            return "; ".join(critical_blocked)
     return (f"{branch} is held: {_hold_reason(hold)}" if hold is not None
             else f"{branch} has a terminal report" if branch in refused else None)
 
@@ -4983,7 +5061,7 @@ def _armed_offer(root: Path, common: Path, local: str, state: dict, pin: tuple[s
     if candidate is None or candidate["sha"] != tip or not candidate["eligible"]:
         why = "; ".join(candidate["reasons"]) if candidate else "not on the board"
         raise ValueError(f"the passenger is not eligible: {why}")
-    if veto := _armed_veto(root, sources, branch):
+    if veto := _armed_veto(root, sources, branch, tip=tip, base=sha):
         raise ValueError(veto)
     if problem := _armed_clearance(root, sha, tip, review, candidate):
         raise ValueError(f"no armed clearance: {problem}")
@@ -5200,7 +5278,7 @@ def _armed_select(root: Path, local: str, state: dict, endpoint: str, digest: st
         if not _armed_review_current(root, row["review"], tip):
             skipped.append(f"{branch}: its review decision is no longer current")
             continue
-        if veto := _armed_veto(root, sources, branch):
+        if veto := _armed_veto(root, sources, branch, tip=tip, base=sha):
             skipped.append(f"{branch}: {veto}")
             continue
         if problem := _armed_clearance(root, sha, tip, row["review"], candidate):
@@ -5386,6 +5464,7 @@ def _armed_publish(root: Path, local: str, cfg: dict, state: dict, endpoint: str
     if r.returncode != 0:
         said = "\n".join((r.stdout.strip() + "\n" + r.stderr.strip()).strip().splitlines()[-20:])
         raise _ArmedRefusal(f"the push to {local} was rejected; the staging ref {staging} stays:\n{said}", 1)
+    _record_hold_landing(root, staged, "armed", critical_hold.inspect(root, staged, sha), [branch])
     log(f"pushed {staged} as {target} to the pinned endpoint")
     if (_out(root, "symbolic-ref", "--quiet", "HEAD") != f"refs/heads/{local}"
             or _out(root, "rev-parse", "HEAD") != sha or certificate.clean_tree_problem(root)):
@@ -5428,6 +5507,9 @@ def _armed_authorize(context: dict) -> str | None:
             return f"the reports of {branch} changed during the departure"
         if problem := _armed_staged_problem(wt, staged):
             return problem
+        _, critical_blocked = _check_critical_hold(home, staged, context["old"], "armed.authorize")
+        if critical_blocked:
+            return "; ".join(critical_blocked)
         state = arm_state(home)
         if (state["state"] != "armed" or state.get("generation") != context["generation"]
                 or state.get("endpoint_digest") != context["endpoint_digest"]):
@@ -7533,6 +7615,19 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                 or _out(root, "symbolic-ref", "--short", "HEAD") != local:
             raise EnvironmentRed("the frontend lane's integration checkout or base changed before landing")
         require_clean_lane_head(last_wt, judged_lane_sha)
+    if frontend_lane:
+        staged = judged_lane_sha
+    else:
+        ref = f"refs/heads/{branch}"
+        staged = _git(root, "rev-parse", "--verify", f"{ref}^{{commit}}", check=True).stdout.strip()
+        if staged != _out(last_wt, "rev-parse", "--verify", "HEAD"):
+            raise EnvironmentRed("the staging ref and checked-out tree differ before the critical hold")
+    if not staged:
+        raise EnvironmentRed("cannot identify the staging tree for the critical hold")
+    hold_rows, critical_blocked = _check_critical_hold(root, staged, base, "train.staging")
+    if critical_blocked:
+        _report_dropped(conflicts=False)
+        raise EnvironmentRed("; ".join(critical_blocked))
     if push:
         # origin first, local second: a rejected push (branch protection, a
         # race with another push) must leave local main untouched and the
@@ -7542,7 +7637,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         # the route marker rides on this one push: the pre-push guard
         # (merge_route.py) refuses a push to main that does not name its route
         push_wt = last_wt if frontend_lane else _train_worktree(root)
-        push_args = [f"HEAD:{local}"]
+        push_args = [f"{staged}:refs/heads/{local}"]
         if selected_verdict and not _selection_route(root, push_wt, push=push, frontend_lane=frontend_lane):
             raise EnvironmentRed("a selected landing requires the standalone pre-push guard")
         if frontend_lane:
@@ -7550,7 +7645,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             hook = push_wt / hook_path if hook_path else None
             if hook is None or not hook.is_file() or not os.access(hook, os.X_OK):
                 raise EnvironmentRed("frontend lane publication requires the project's executable pre-push hook")
-            push_args = ["--no-follow-tags", f"{judged_lane_sha}:refs/heads/{local}"]
+            push_args = ["--no-follow-tags", f"{staged}:refs/heads/{local}"]
         r = timed("push", lambda: _git(push_wt, "push", "origin", *push_args,
                                        env={MERGE_ROUTE_ENV: MERGE_ROUTE}))
         if r.returncode != 0:
@@ -7564,6 +7659,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             print(f"train: the push to {local} failed: {why}. Nothing merged locally; the train "
                   f"branch {branch} stays for inspection:\n{said}", file=sys.stderr)
             return 1
+        _record_hold_landing(root, staged, "train", hold_rows, aboard)
         if selected_verdict:
             for line in (r.stdout + "\n" + r.stderr).splitlines():
                 if "merge-select certificate of tree" in line or "a selection certificate is no full pass" in line:
@@ -7577,7 +7673,9 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                   "changed during the push, so no local fast-forward was attempted", file=sys.stderr)
             _cleanup(root, stamp)
             return 1
-    _git(root, "merge", "--ff-only", judged_lane_sha if frontend_lane else branch, check=True)
+    _git(root, "merge", "--ff-only", staged, check=True)
+    if not push:
+        _record_hold_landing(root, staged, "train", hold_rows, aboard)
     if outcome is not None:
         outcome["branches"] = list(aboard)
         if selected_verdict:

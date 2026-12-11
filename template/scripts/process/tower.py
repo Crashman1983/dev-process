@@ -553,6 +553,64 @@ def vetoable(root: Path, now=None) -> list[dict]:
                                             "because": str(exc)[:300]}]}]
 
 
+def owner_examples(root: Path, ref: str | None, inventory: list[dict], *, remote: bool) -> list[dict]:
+    """Pending owner examples on committed branch tips and failures to read them."""
+    from critical_hold import inspect  # noqa: PLC0415
+
+    def unreadable(branch: str, reason: str) -> dict:
+        return {"branch": branch, "work": "(tree)", "issue": None, "risk": None, "outcome": "unknown",
+                "reason": reason, "examples": [], "worktree": None, "preview": None}
+
+    base = _review._commit_id(root, ref or "")
+    if not ref or not base:
+        return [unreadable(ref or "(integration)", "integration ref unavailable")]
+    homes = ("refs/heads", "refs/remotes/origin") if remote else ("refs/heads",)
+    refs = _review._git_bytes(root, "for-each-ref", f"--no-merged={base}", "--sort=refname",
+                             "--format=%(refname) %(objectname)", *homes)
+    if refs is None:
+        return [unreadable("(branches)", "branch tips unavailable")]
+    integration = set(INTEGRATION_NAMES) | {ref.removeprefix("origin/")}
+    paths = {wt["branch"]: wt["path"] for wt in inventory
+             if wt.get("branch") and wt.get("path") and Path(wt["path"]).is_dir()}
+    tips = []
+    seen = set()
+    for line in refs.splitlines():
+        name, _, sha = line.decode(errors="surrogateescape").partition(" ")
+        on_origin = name.startswith("refs/remotes/origin/")
+        branch = name.removeprefix("refs/remotes/origin/" if on_origin else "refs/heads/")
+        if branch in integration or branch == "HEAD" or branch.startswith("train/"):
+            continue
+        # Local heads sort first. Distinct upstream tips can carry a different hold.
+        if on_origin and sha in seen:
+            continue
+        seen.add(sha)
+        tips.append((f"origin/{branch}", sha, None) if on_origin else (branch, sha, paths.get(branch)))
+    script = str(Path(__file__).resolve().with_name("owner_questions.py"))
+    out = []
+    integrated = None
+    for branch, tip, path in sorted(tips, key=lambda source: source[0]):
+        if not tip:
+            out.append(unreadable(branch, "branch tip unavailable"))
+            continue
+        for row in inspect(root, tip, base):
+            if row.outcome not in ("held", "would-hold"):
+                continue
+            if row.outcome == "would-hold" and not row.changed:
+                # Omit an inherited shadow row when its status is identical to integration.
+                if integrated is None:
+                    integrated = {item.work: item for item in inspect(root, base, base)}
+                if integrated.get(row.work) == row:
+                    continue
+            preview = None
+            if row.reason != "plan-deleted" and not row.reason.startswith("plan-unreadable"):
+                command = [script, "--root", path] if path else ["scripts/process/owner_questions.py"]
+                preview = shlex.join(["uv", "run", *command, "confirm", "--examples", "--", row.work])
+            out.append({"branch": branch, "work": row.work, "issue": row.issue, "risk": row.risk,
+                        "outcome": row.outcome, "reason": row.reason, "examples": list(row.examples),
+                        "worktree": path, "preview": preview})
+    return out
+
+
 def questions(root: Path, wts: list[dict], elsewhere: list[dict] | None = None) -> list[dict]:
     """Open `DECISION NEEDED <date> <who>: <question — options … recommendation …>`
     lines in active plans — in every worktree of this clone (a worker's plan
@@ -2118,11 +2176,48 @@ FINDING_SOURCES: tuple[tuple[str, str, int, float], ...] = (
     ("train", "arm_findings", 0, 3.0),
 )
 
-_SOURCE_STATE: dict[tuple[str, str, str], dict] = {}  # (root, module, function) -> {"at", "result", "running_since", "skipped"}
+_SOURCE_STATE: dict[tuple[str, str, str, datetime | None], dict] = {}
 _SOURCE_LOCK = threading.Lock()
 
 
-def source_findings(root: Path) -> list[dict]:
+def form_armed_at(root: Path) -> datetime | None:
+    """Read explicit form-strict arming records without loading the gate runner."""
+    import gate_modes
+
+    gate = "form-strict"
+    base = gate_modes.base_ref(root)
+    protected = gate_modes.protected_gates(root, base)
+
+    def form_record(ref: str | None) -> dict:
+        rows, problems = gate_modes.read_changes(root, ref)
+        # A bad line for another gate is independent. If the file itself
+        # cannot be read, there is no trustworthy absence of an arming record.
+        state, fold_problems = gate_modes.fold([row for row in rows if row["gate"] == gate],
+                                               frozenset(), protected)
+        # This warning accompanies an applied shadow record.
+        applied_warning = "--observe is for a gate that never blocked — "
+        problems = [why for why in problems if ": unreadable (" in why]
+        problems.extend(why for why in fold_problems
+                        if not why.partition(f": {gate}: ")[2].startswith(applied_warning))
+        if problems:
+            raise ValueError(f"{gate}: " + "; ".join(problems))
+        return state.get(gate, {})
+
+    local = form_record(None)
+    integrated = form_record(base) if base else {}
+    form = local if local.get("mode") == "block" else integrated
+    if form.get("mode") != "block" or not form.get("armed"):
+        return None
+    try:
+        when = datetime.fromisoformat(form.get("since"))
+        if when.utcoffset() is not None:
+            return when.astimezone(_dt.timezone.utc)
+    except (TypeError, ValueError):
+        pass
+    raise ValueError(f"{gate}: arming time unavailable")
+
+
+def source_findings(root: Path, *, include_owner_touch: bool = True) -> list[dict]:
     import importlib  # noqa: PLC0415
 
     def error(name: str, why: str) -> dict:
@@ -2130,8 +2225,18 @@ def source_findings(root: Path) -> list[dict]:
 
     out: list[dict] = []
     now = time.time()
-    for name, fn_name, ttl, timeout in FINDING_SOURCES:
-        key = (str(root), name, fn_name)
+    sources = FINDING_SOURCES
+    armed = None
+    if include_owner_touch and (root / "scripts/process/process_kpis.py").is_file():
+        try:
+            armed = form_armed_at(root)
+        except Exception as exc:  # an unreadable advisory source costs a finding
+            out.append(error("owner_touch", f"{type(exc).__name__}: {exc}"))
+        if armed is not None and armed.timestamp() < now:
+            sources += (("owner_touch", "owner_touch_findings", 300, 30.0),)
+    for name, fn_name, ttl, timeout in sources:
+        kwargs = {"armed": armed} if name == "owner_touch" else {}
+        key = (str(root), name, fn_name, kwargs.get("armed"))
         with _SOURCE_LOCK:  # the state a timed-out call's thread also writes
             st = _SOURCE_STATE.setdefault(key, {"at": None, "result": None, "running_since": None, "skipped": 0})
             since = st["running_since"]
@@ -2151,7 +2256,7 @@ def source_findings(root: Path) -> list[dict]:
         else:
             box: dict = {}
 
-            def run(box=box, st=st, name=name, fn_name=fn_name) -> None:
+            def run(box=box, st=st, name=name, fn_name=fn_name, kwargs=kwargs) -> None:
                 # the import runs here too: a module that fails or hangs on import
                 # is contained by the same timeout as the call (R1 refute A3)
                 try:
@@ -2160,7 +2265,7 @@ def source_findings(root: Path) -> list[dict]:
                     except Exception as exc:  # noqa: BLE001 — SyntaxError, NameError … at import
                         box["error"] = f"registered source cannot be loaded: {type(exc).__name__}: {exc}"
                         return
-                    box["result"] = fn(root)
+                    box["result"] = fn(root, **kwargs)
                 except Exception as exc:  # noqa: BLE001 — a broken source costs a finding
                     box["error"] = f"{type(exc).__name__}: {exc}"
                 finally:
@@ -2283,7 +2388,7 @@ DEFAULT_SECTIONS = (
     "worktrees", "elsewhere", "elsewhere_residue",
     "overlaps", "plans", "questions", "sessions", "reviews",
     "gates", "lanes", "balance", "reports", "historical_done_count",
-    "holds", "wip", "remote_fetched", "findings", "umbrellas", "risks", "vetoable",
+    "holds", "wip", "remote_fetched", "findings", "umbrellas", "risks", "vetoable", "owner_examples",
 )
 SECTIONS = (*DEFAULT_SECTIONS, "controller")
 _SECTION_DEPS: dict[str, tuple[str, ...]] = {
@@ -2383,7 +2488,9 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
     if remote:
         fetch_ok = _git(root, "fetch", "--quiet", "origin") is not None and _report.fetch_reports(root)
     ref = integration_ref(root)
-    inventory = worktrees(root) if need & {"worktrees", "sessions", "holds"} else []
+    # Keep branch-history reads on the CLI's full or focused path.
+    show_examples = "owner_examples" in need and (slow or bool(sections))
+    inventory = worktrees(root) if show_examples or need & {"worktrees", "sessions", "holds"} else []
     wts = [describe_worktree(w, ref) for w in inventory] if "worktrees" in need else []
     now = time.time()
     if wts:
@@ -2417,6 +2524,8 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
         table["questions"] = questions(root, wts, elsewhere)
     if "vetoable" in need:
         table["vetoable"] = vetoable(root)
+    if show_examples:
+        table["owner_examples"] = owner_examples(root, ref, inventory, remote=remote)
     if "sessions" in need:
         table["sessions"] = sessions(root, hold_alarm_minutes=hold_alarm_minutes, now=now, inventory=inventory)
     if "reviews" in need:
@@ -2462,7 +2571,8 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
             except Exception as exc:  # noqa: BLE001 — a trace that cannot be read costs a finding, never the table
                 table["findings"].append({"kind": "local-findings-error", "severity": "low",
                                           "what": "codex traces", "because": str(exc)})
-            table["findings"] += source_findings(root)
+            source_options = {"include_owner_touch": False} if remote else {}
+            table["findings"] += source_findings(root, **source_options)
         if remote and not fetch_ok:
             table["findings"].insert(0, {"kind": "remote-unreachable", "severity": "high",
                                          "what": "fetch from origin failed or timed out — `elsewhere` and "
@@ -2521,6 +2631,16 @@ def render(table: dict) -> str:
         for v in live:
             lines.append(f"  - q={v['id']} {v['state']} until {v['until']} on {v['branch']}: option "
                          f"{v['chosen']} — {v['question'][:140]}")
+    if pending := table.get("owner_examples"):
+        lines.append(f"Owner examples ({len(pending)}):")
+        for row in pending:
+            issue = f" #{row['issue']}" if row["issue"] is not None else ""
+            risk = f"{row['risk']}, " if row["risk"] else ""
+            lines.append(f"  - {row['work']}{issue} on {row['branch']} — {risk}{row['outcome']} ({row['reason']})")
+            lines.extend(f"      {example}" for example in row["examples"])
+            if row["preview"]:
+                where = "" if row["worktree"] else " (in the branch worktree)"
+                lines.append(f"      Preview{where}: {row['preview']}")
     if table.get("questions"):
         lines.append(f"questions ({len(table['questions'])}):")
         for q in table["questions"]:

@@ -53,6 +53,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from itertools import groupby
 from typing import NamedTuple
@@ -102,7 +103,7 @@ from check_review import (  # noqa: E402  (sibling import; the guard above keeps
     root_cause_parts,
     work_key,
 )
-from markdown_read import _comment_spans, ambiguity_problem, visible, visible_lines  # noqa: E402
+from markdown_read import _comment_spans, ambiguity_problem, headings, visible, visible_lines  # noqa: E402
 import required_records  # noqa: E402
 from process_git import git_environment  # noqa: E402
 
@@ -212,6 +213,7 @@ class Evidence:
     # a bare `AC<n>` the registry resolves to an item of a named story (#423): (id, file,
     # line, stories) — refused until qualified, never demanded as a report line
     plan_unqualified: tuple = ()
+    seal_problems: tuple = ()
     plan_session: str | None = None  # None: no source names it
     plan_session_source: str = "none"  # report | plan-line | none
     light_report: bool = False
@@ -240,6 +242,7 @@ class Evidence:
     # stand (`ui_evidence.decisive`); () when no pair is judged or it stands
     usability: tuple = ()
     ac_ambiguous: tuple[tuple[str, str], ...] = ()
+    example_notes: tuple[str, ...] = ()  # advisory at attest
 
 
 # --- git -------------------------------------------------------------------------
@@ -256,6 +259,17 @@ def _resolvable(root: Path, sha: str | None) -> bool:
 def _show(root: Path, ref: str, rel: str) -> str | None:
     r = _git(root, "show", f"{ref}:{rel}")
     return r.stdout if r.returncode == 0 else None
+
+
+def _regular_blob_at(root: Path, ref: str, rel: str) -> str | None:
+    listing = _git(root, "--literal-pathspecs", "ls-tree", "-z", ref, "--", rel)
+    if listing.returncode:
+        return None
+    mode, oid = _entries(listing.stdout).get(rel, ("", ""))
+    if mode not in ("100644", "100755"):
+        return None
+    blob = _git(root, "cat-file", "blob", oid)
+    return blob.stdout if blob.returncode == 0 and form_encoding_ok(blob.stdout) else None
 
 
 def _changed(root: Path, base: str, head: str) -> list[str] | None:
@@ -1425,9 +1439,90 @@ _NAMES_A_TEST = re.compile(r"[\w./-]+\.\w+::\w")
 _STRUCK_CONFIRMED = re.compile(r"(?:struck|dropped)(?:[ \t]*[—–:]|[ \t]+--?[ \t]|[ \t]*$)|" + _MOVED)
 
 
-def struck(text: str) -> set[str]:
+class CriterionRow(NamedTuple):
+    line: int
+    key: str
+    body: str = ""
+    proof: str = ""
+    struck: bool = False
+    table: bool = False
+    malformed: bool = False
+
+    @property
+    def requirement(self) -> bool:
+        return bool(self.body) and (self.table or not _NAMES_A_TEST.search(self.body))
+
+
+_TABLE_ID = re.compile(_AC)
+_TABLE_KEY = re.compile(_AC + r"(?:[ \t]+\([^()\n]+\))?")
+_TABLE_STRIKE = re.compile(r"~~" + _AC + r"~~")
+_TABLE_TEST_FILE = re.compile(
+    r"(?:[\w.-]+/)*(?:(?:tests?|specs?|__tests__)/[\w./-]+|"
+    r"(?:test_[\w.-]+|[\w.-]+[._-](?:test|spec|tests)))\.[\w]+",
+    re.IGNORECASE,
+)
+
+
+def table_test_reference(cell: str) -> bool:
+    value = cell.strip("`*_").strip()
+    return bool(_NAMES_A_TEST.match(value) or _TABLE_TEST_FILE.fullmatch(value))
+
+
+def _table_criterion(n: int, cells: list[str]) -> CriterionRow:
+    first = cells[0]
+    while len(cells) > 1 and not cells[-1]:
+        cells.pop()
+    if strike := _TABLE_STRIKE.fullmatch(first):
+        key = ac_key(strike)
+        valid = len(cells) == 2 and STRUCK_LINE.match(f"AC-{key}: {cells[1]}") is not None
+        return CriterionRow(n, key, struck=valid, table=True, malformed=not valid)
+    if match := AC_LINE.fullmatch(first):
+        if match["body"] and len(cells) <= 2:
+            if table_test_reference(match["body"]):
+                return CriterionRow(n, ac_key(match), proof=match["body"], table=True)
+            return CriterionRow(n, ac_key(match), match["body"], cells[1] if len(cells) == 2 else "",
+                                table=True)
+    if match := _TABLE_KEY.fullmatch(first.strip("`*_")):
+        if len(cells) >= 2 and table_test_reference(cells[1]):
+            return CriterionRow(n, ac_key(match), proof=cells[1], table=True)
+        if len(cells) in (2, 3) and cells[1]:
+            return CriterionRow(n, ac_key(match), cells[1], cells[2] if len(cells) == 3 else "", table=True)
+    if match := _TABLE_ID.match(first.lstrip("~`*_")):
+        return CriterionRow(n, ac_key(match), table=True, malformed=True)
+    return CriterionRow(n, "", table=True)
+
+
+def criteria_rows(text: str):
+    """List criteria everywhere, and pipe rows only in visible Acceptance criteria sections."""
+    lines = text.split("\n")
+    in_acceptance = False
+    if "|" in text:
+        from check_plan_structure import _cells, _is_delimiter, _is_row
+
+        boundaries = {h.lineno: h.level == 2 and h.text.casefold() == "acceptance criteria"
+                      for h in headings(text) if h.level <= 2}
+        shown = dict(visible_lines(text))
+    else:
+        boundaries, shown = {}, {}
+    for n, line in enumerate(lines, 1):
+        if n in boundaries:
+            in_acceptance = boundaries[n]
+        if match := AC_LINE.fullmatch(line):
+            yield CriterionRow(n, ac_key(match), match["body"], struck=bool(STRUCK_LINE.match(line)))
+        elif in_acceptance and "|" in line and shown.get(n) == line and _is_row(line):
+            if _is_delimiter(line) or (n < len(lines) and _is_delimiter(lines[n])):
+                yield CriterionRow(n, "", table=True)
+            else:
+                yield _table_criterion(n, _cells(line))
+
+
+def struck(text: str, *, include_tables: bool = True) -> set[str]:
     """The criteria a text strikes, each with a reason."""
-    return {ac_key(m) for m in STRUCK_LINE.finditer(text)}
+    if not include_tables:
+        return {ac_key(m) for m in STRUCK_LINE.finditer(text)}
+    rows = list(criteria_rows(text))
+    live_list = {row.key for row in rows if not row.table and row.requirement and not row.struck}
+    return {row.key for row in rows if row.struck and (not row.table or row.key not in live_list)}
 
 
 # another issue's criterion, cited qualified: `#2659/AC-11`, `owner/repo#9/AC-2` (#287).
@@ -1509,12 +1604,18 @@ def _named_criteria(plan: str, spec: str) -> tuple[str, str, set[str], set[str],
     """The legacy view before strikes, held-open and registry ambiguity exclusions."""
     plan, spec = (_registry_refs_blanked(_EXAMPLE_SPAN.sub(" ", t)) for t in (plan, spec))
     spec, cited_in_spec = _cited_elsewhere(spec, declared_in=plan)
-    in_spec = {ac_key(m) for m in AC_ID.finditer(spec)}
+    in_spec, _ = _criteria_mentions(spec)
     plan, cited = _cited_elsewhere(plan)
     cited |= cited_in_spec
-    bare = {ac_key(m) for m in _BARE_MENTION.finditer(plan)}
-    named = {ac_key(m) for m in AC_ID.finditer(plan)} | in_spec | (cited & bare)
+    named, bare = _criteria_mentions(plan)
+    named |= in_spec | (cited & bare)
     return plan, spec, named, in_spec, cited - named
+
+
+def _criteria_mentions(text: str) -> tuple[set[str], set[str]]:
+    table_keys = {row.key for row in criteria_rows(text) if row.table and row.key}
+    return (table_keys | {ac_key(m) for m in AC_ID.finditer(text)},
+            table_keys | {ac_key(m) for m in _BARE_MENTION.finditer(text)})
 
 
 CRITERIA_MARKER = "<!-- form:criteria v1 seal={seal} -->"
@@ -1656,13 +1757,110 @@ def criteria_block(raw: str, rel: str = "plan", *, reseal: bool = False
                 outside[-1] = previous, text + line
             else:
                 outside.append((n, line))
+    table = {row.line: row.key for row in criteria_rows(raw) if row.table and row.key}
     for n, line in outside:
+        if key := table.get(n):
+            findings.append(f"{rel}:{n}: form criteria declare AC-{key} outside the sealed block")
+            continue
         match = (AC_LINE.fullmatch(line) or _FORM_DECLARATION.match(_EXAMPLE_SPAN.sub(" ", line))
                  or _TICKED_DECLARATION.search(line)
                  or ("|" in line and AC_ID.search(line)))
         if match:
             findings.append(f"{rel}:{n}: form criteria declare AC-{ac_key(match)} outside the sealed block")
     return (None, findings) if findings else (CriteriaBlock(start, end, ids), [])
+
+
+def _example_plan_stem(rel: object) -> str | None:
+    if not isinstance(rel, str) or any(c in rel for c in "\\\0\n\r"):
+        return None
+    if any(part in ("", ".", "..") for part in rel.split("/")):
+        return None
+    kind = record_kind(rel)
+    if kind == "spec-plan" or (kind in ("plan", "plan-archive")
+                              and not Path(rel).name.startswith(DESIGN_DOC_PREFIX)):
+        return plan_stem(rel)
+    return None
+
+
+def provenance_work(plan_rel: str) -> str:
+    """The existing de-dated work slug used for AC metadata."""
+    return DATE_PREFIX.sub("", plan_stem(plan_rel))
+
+
+def provenance_path(work: str) -> str:
+    """Repository-relative AC metadata for one work slug."""
+    if work in ("", ".", "..") or any(c in work for c in "/\\\0\n\r"):
+        raise ValueError(f"invalid provenance work id {work!r}")
+    return f".process-work/{work}/ac-provenance.json"
+
+
+def unproven_examples(plan_rel: str, work: str, text: str, examples: Iterable[str], *,
+                      read: Callable[[str], str | None], rules: dict | None = None) -> list[str]:
+    """Examples missing a live sealed criterion with a test reference.
+
+    `read` reads regular repo-relative files from the same snapshot. Plan review
+    omits `rules` to accept a planned test, while code and merge checks supply
+    the evidence policy and verify the referenced test in that snapshot.
+    """
+    ids = list(examples)
+    if not ids:
+        return []
+    if _example_plan_stem(plan_rel) != work or work in ("", ".", ".."):
+        return ids
+    block, _ = criteria_block(text, plan_rel)
+    if block is None:
+        return ids
+    slug = provenance_work(plan_rel)
+    if slug in ("", ".", ".."):
+        return ids
+    raw = read(provenance_path(slug))
+    try:
+        provenance = json.loads(raw) if raw is not None else None
+    except (ValueError, RecursionError):
+        return ids
+    if (not isinstance(provenance, dict) or provenance.get("work") != slug
+            or not isinstance(rows := provenance.get("rows"), dict)):
+        return ids
+    origin = provenance.get("plan")
+    if _example_plan_stem(origin) != work:
+        return ids
+    if origin != plan_rel and "spec-plan" in (record_kind(plan_rel), record_kind(origin)):
+        return ids
+    proven = set()
+    for line in text.splitlines()[block.start:block.end - 1]:
+        match = AC_LINE.fullmatch(line)
+        # A valid seal prevents a strike and a proof from sharing an ID.
+        if not match or STRUCK_LINE.match(line) or not form_test_ref(match["body"], quoted=True):
+            continue
+        row = rows.get(f"AC-{ac_key(match)}")
+        source = row.get("source") if isinstance(row, dict) else None
+        if source not in ids or source in proven:
+            continue
+        file, name = claimed_tests(match["body"])[0]
+        if rules is None or text_status(read(file), file, name, rules) is None:
+            proven.add(source)
+    return [example for example in ids if example not in proven]
+
+
+def _example_notes(root: Path, head: str, rel: str, text: str, policy: dict) -> tuple[str, ...]:
+    from critical_hold import parse_plan
+
+    plan = parse_plan(rel, text)
+    if plan.risk not in {"critical", "elevated"}:
+        return ()
+    if not plan.valid_examples:
+        return (f"ex-unproven: {rel} needs 2–3 distinct, well-formed owner examples",)
+    missing = unproven_examples(rel, plan.work, text, plan.example_ids,
+                                read=lambda path: _regular_blob_at(root, head, path), rules=policy)
+    return tuple(f"ex-unproven: {rel} {example} needs a live sealed AC with a test at head — "
+                 "bind it using form.py ac meta and commit the provenance and test" for example in missing)
+
+
+def seal_issue_findings(rel: str, plan: str, block: CriteriaBlock) -> list[str]:
+    local, _ = _cited_elsewhere(readable(plan))
+    missing = {ac_key(m) for m in _QUALIFIED.finditer(local)} - block.ids
+    return [f"{rel}:{block.start}: form criteria: AC-{key} is missing from the seal — "
+            "declare it with form.py ac add" for key in sorted(missing)]
 
 
 class Unqualified(NamedTuple):
@@ -1722,14 +1920,16 @@ def _criteria(plan: str, spec: str, items: dict[str, set[str]] | None = None, *,
         r"(?<![\w-])" + re.escape(s) + r"(?![\w-])", plan + "\n" + spec)) if items else []
     plan, spec, named, in_spec, foreign = _named_criteria(plan, spec)
     open_ = held_open(plan)
-    gone = (struck(spec) | (struck(plan) - in_spec)) - open_
+    # Table recognition only adds obligations at attest. A strike recorded
+    # solely in a table cannot waive an obligation from the full-text scan.
+    gone = (struck(spec, include_tables=False) | (struck(plan, include_tables=False) - in_spec)) - open_
     # #423: a bare `AC<n>` the registry resolves to an item of a named story is ambiguous —
     # refused with its line (fail closed), not demanded as a report line. A declaration line
     # (`AC_LINE`) is never resolved away, and an id the work declares itself binds every
     # mention to its own criterion (#287; plan review r2 B1, r3 M4)
     unqualified: list[Unqualified] = []
     if named_stories:
-        declared = {ac_key(m) for m in AC_LINE.finditer(plan)} | {ac_key(m) for m in AC_LINE.finditer(spec)}
+        declared = {row.key for text in (plan, spec) for row in criteria_rows(text) if row.key}
         unqualified = (_unqualified(plan, "plan", declared, items, named_stories)
                        + _unqualified(spec, "spec", declared, items, named_stories))
     ambiguous = {u.key for u in unqualified}
@@ -2912,6 +3112,8 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
     if not plan_review and tier == 2 and verdict == "pass" and gate_code is False and state == "ok":
         light_report, light_problem = _light_report(root, report_files, report_texts, rel, plan_text, base, head)
         proved = light_report and _merge_certificate(root, head, tree)
+    examples = (_example_notes(root, head, rel, plan_text, policy)
+                if not plan_review and verdict == "pass" and tier >= 2 and state == "ok" else ())
     return Evidence(
         work=work, tier=tier, verdict=verdict, plan_review=plan_review, model=model,
         cross_model_from=policy["cross_model_from_tier"], ranks=dict(policy["ranks"]),
@@ -2930,6 +3132,7 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         records=tuple(required_records.table(policy)),
         plan_state=state, plan_rel=rel, plan_gate_code=bool(mentions), plan_gate_mentions=mentions,
         plan_acs=crit[0], plan_struck=crit[1], plan_foreign=crit[2],
+        seal_problems=tuple(seal_issue_findings(rel, plan_text, marked)) if marked else (),
         plan_unqualified=tuple(
             (u.key, rel if u.where == "plan" else spec_rel,
              _source_line(plan_text if u.where == "plan" else spec, u.line), u.stories) for u in crit[3]),
@@ -2940,7 +3143,7 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         report_sources=tuple((f.rel, f.data.decode("utf-8", errors="replace")) for f in report_files),
         journal_keys=journal_keys, reviewer_family=reviewer, author_families=tuple(authors),
         relation=relation(reviewer, authors), panel=panel, tree=tree, carry_problems=tuple(carry_problems),
-        usability=tuple(usability), ac_ambiguous=ac_ambiguous)
+        usability=tuple(usability), ac_ambiguous=ac_ambiguous, example_notes=examples)
 
 
 def usability_problems(root: Path, rel: str, head: str, snapshot, plan_text: str,
@@ -3351,7 +3554,7 @@ def decide(ev: Evidence) -> list[str]:
         return [ev.policy_problem]
     plan = _plan_problem(ev)
     rest = _decide_plan_review(ev) if ev.plan_review else _decide_code(ev)
-    return ([plan] if plan else []) + _family_problem(ev) + rest
+    return ([plan] if plan else []) + list(ev.seal_problems) + _family_problem(ev) + rest
 
 
 TEMPLATE_UPDATE = re.compile(r"^template-update:\s*true\s*$", re.MULTILINE)
@@ -3453,6 +3656,8 @@ def evidence_problems(root: Path, *, work: str, ids: set[str], tier: int, verdic
     # under an owner's exception attest writes the line as declared: no rewrite to name (Neon 7)
     for note in family_notes(ev) if ev.head_ok and not ev.policy_problem and not (
             exception and family_rewrite(ev)) else []:
+        print(f"attest: note — {note}", file=sys.stderr)
+    for note in ev.example_notes:
         print(f"attest: note — {note}", file=sys.stderr)
     if ev.plan_state == "ok" and ev.plan_rel and _plan_differs(root, ev.plan_rel, ev.plan_text):
         ev = replace(ev, plan_state="differs")

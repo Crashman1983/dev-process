@@ -3,12 +3,11 @@
 # requires-python = ">=3.11"
 # dependencies = ["pyyaml>=6,<7"]
 # ///
-"""Process KPI cockpit — a read-only aggregator over EXISTING traces.
+"""Process KPI cockpit over workflow records and passive observations.
 
 Reads the artifacts the workflow already produces (review records, git
 history, `gh` issue data, optional harness transcripts) and cuts them into
-decision families. It is not a measurement pipeline: no new instrumentation,
-no hook/gate/daemon, only reading. It never blocks and never mutates.
+decision families. The cohort freeze command writes the baseline file.
 
 Guiding principle: measured numbers carry confidence and an action. A number that yields no action does not belong
 in the cockpit. Confidence is `high`
@@ -59,6 +58,13 @@ difference. See "honest ceiling" in the module doc.
   process_kpis.py nodes         [--days D] [--json]
                                                 # per gate: cost, blocks, distinct inputs,
                                                 # sole blocks, flips, triaged blocks
+  process_kpis.py attest        --since D --until D [--baseline FILE] [--json]
+  process_kpis.py owner-touch   [--weeks N] [--json]
+  process_kpis.py cohort        freeze|check [--out FILE]
+  process_kpis.py product      [--week YYYY-Www] [--json] | select | verdict
+  process_kpis.py judge        [--since DATE --until DATE] [--json]
+  process_kpis.py yield         [--json]
+  process_kpis.py waste         [--json]
   process_kpis.py report                        # cost, cfr, clusters, share, flow, losses, nodes,
                                                 # baseline, works, load, size
 
@@ -70,7 +76,7 @@ needs them back.
 
 Stdlib itself; the header declares PyYAML for `rounds`, whose FINDING reader
 (check_issues) imports it — `uv run` resolves it, and without it `rounds`
-names the missing dependency. Not a gate. Reads only; never writes.
+names the missing dependency.
 """
 from __future__ import annotations
 
@@ -83,6 +89,7 @@ import subprocess
 import sys
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
+from html import escape, unescape
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import unquote
@@ -90,6 +97,14 @@ from urllib.parse import unquote
 ROOT = Path(__file__).resolve().parents[2]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling import
+
+from owner_touch import (  # noqa: E402
+    is_owner as _is_owner,
+    owner_touch_findings as owner_touch_findings,
+    owner_touch_table as owner_touch_table,
+    owner_touch_triggers as owner_touch_triggers,
+    plan_history as _plan_history,
+)
 
 # --- thresholds, with their honesty labels -------------------------------
 _N_THRESHOLD = 20
@@ -629,7 +644,7 @@ def _rounds_of_issue(root: Path, rounds: dict[str, dict], issue,
             "blocked": set().union(*(h["blocked"] for h in hits)), "heads": heads}
 
 
-def _review_rounds(root: Path) -> dict[str, dict]:
+def _review_rounds(root: Path, *, texts=None) -> dict[str, dict]:
     """Work items from every REVIEW
     line in the journal: `pass_round` is the first passing round (None before
     it), `blocked` the distinct rounds with a block verdict, `heads` round → the
@@ -638,11 +653,11 @@ def _review_rounds(root: Path) -> dict[str, dict]:
     whose `-plan` suffix marks the phase."""
     import check_review as _review
     out: dict[str, dict] = {}
-    jdir = root / _review.JOURNAL_DIR
-    if not jdir.is_dir():
-        return out
-    for f in jdir.glob("**/*.md"):
-        recs, _e = _review.parse_review_lines(f.read_text(encoding="utf-8", errors="replace"))
+    if texts is None:
+        jdir = root / _review.JOURNAL_DIR
+        texts = (f.read_text(encoding="utf-8", errors="replace") for f in jdir.glob("**/*.md"))
+    for text in texts:
+        recs, _e = _review.parse_review_lines(text)
         for _ln, r in recs:
             e = out.setdefault(r["work"], {"max_round": 0, "passed": False, "tier": r.get("tier"),
                                            "pass_round": None, "blocked": set(), "heads": {},
@@ -831,9 +846,11 @@ class Report(NamedTuple):
     head: str | None  # the reviewed head of its `artifact:` header, a full SHA; "" when that
     # header names a head that is no full SHA (`HEAD`, a branch); None without one
     unreadable: bool = False  # the file could not be read: no findings known
+    path: str = ""
+    text: str = ""
 
 
-def _review_reports(root: Path, phase: str | None = None) -> list[Report] | str:
+def _review_reports(root: Path, phase: str | None = None, *, with_source: bool = False) -> list[Report] | str:
     """(work ids, round, FINDING fields, reviewed head) of every review report — plan reviews only
     (`phase="plan"`), the others (`"code"`) or all (None) — or why they were not read
     (`_blockers_by_work` names the cases). A report names its work in its `work:`
@@ -870,7 +887,9 @@ def _review_reports(root: Path, phase: str | None = None) -> list[Report] | str:
         art = _review.report_artifact(text)
         sha = art.get("head")
         out.append(Report(works, _report_round(p.name, head), found,
-                          None if sha is None else (sha if _review.GIT_SHA.match(sha) else "")))
+                          None if sha is None else (sha if _review.GIT_SHA.match(sha) else ""),
+                          path=p.relative_to(root).as_posix() if with_source else "",
+                          text=text if with_source else ""))
     return out
 
 
@@ -2661,12 +2680,6 @@ def _owner_decisions(root: Path) -> dict[int, int]:
     return out
 
 
-def _is_owner(who: str) -> bool:
-    """`owner`, also with the owner's words or a note in parentheses after it (`owner ("…")`,
-    read up to the first colon) — never `owner-team` or `owners`."""
-    return re.fullmatch(r"owner(?:\s*\(.*)?", who.strip(), re.IGNORECASE) is not None
-
-
 def _q_counts(root: Path) -> dict[int, tuple[int, int]]:
     """issue → (decisions proceeded on the recommendation, owner vetoes) in its plans —
     read by Q's own line parser (`owner_questions.q_lines`), never the ledger's colon split."""
@@ -3360,14 +3373,8 @@ def flow_items(root: Path, *, issue: int | None = None, branch: str | None = Non
                 unended += 1
             else:
                 spans.append((s["ts"], fin))
-        work = 0.0
-        last_end = None
-        for a, b in sorted(spans):
-            if last_end is not None and a < last_end:
-                a = last_end
-            if b > a:
-                work += (b - a).total_seconds()
-            last_end = b if last_end is None else max(last_end, b)
+        spans = _span_union(spans)
+        work = _seconds(spans)
         unended += reused  # a shared branch name: attribution is an estimate
         if reused:
             # git's merge time names its issue itself: no shared name blurs it
@@ -3420,6 +3427,7 @@ def flow_items(root: Path, *, issue: int | None = None, branch: str | None = Non
             "work_s": {"value": work if spans else None,
                        "quality": "missing" if not spans else ("estimated" if unended else "measured")},
             "wait_s": {"value": wait, "quality": quality},
+            "idle_spans": _idle_intervals(spans, start["value"], end["value"]),
             "tokens": {"value": tokens[0] if tokens and tokens[0] else None,
                        "sessions": tokens[1] if tokens else 0,
                        "coverage": coverage[2] if coverage else {},
@@ -3556,6 +3564,7 @@ def losses_table(root: Path, *, days: int = _LOSS_DAYS, now: datetime | None = N
         "delay": {**_sum_measure(items, "wait_s"), "unit": "issue-h"},
         "owner_effort": {"decisions": sum(it["owner_decisions"]["value"] for it in items),
                          "minutes": None, "quality": "proxy"},
+        "owner_wait": owner_wait(root, items, since, now),
         "tokens": {"value": tokens or None, "issues": len(with_tokens),
                    "missing": len(items) - len(with_tokens),
                    "quality": ("missing" if not with_tokens else
@@ -3588,6 +3597,7 @@ def losses(root: Path | None = None, *, days: int = _LOSS_DAYS, as_json: bool = 
     print(f"[losses] last {days} days over {t['issues']} dispatched issue(s) — four measures, never summed")
     if not t["issues"]:
         print("  no dispatched issue in the window (dispatch logs, worker reports) — losses skipped")
+        print("  owner wait  unavailable: no issue with an observed wait horizon")
         return 0
 
     def _m(m: dict) -> str:
@@ -3599,6 +3609,16 @@ def losses(root: Path | None = None, *, days: int = _LOSS_DAYS, as_json: bool = 
     print(f"  occupancy   {_m(t['occupancy'])}{no_reports if t['occupancy']['value'] is None else ''}")
     print(f"  delay       {_m(t['delay'])}{no_reports if t['delay']['value'] is None else ''}")
     print(f"  owner       {t['owner_effort']['decisions']} decision(s) [proxy; minutes not measured]")
+    if "owner_wait" in t:
+        waiting = t["owner_wait"]
+        print(f"  owner wait  {waiting['status']}")
+        for field in ("blocking_s", "blocking_response_s", "proceeded_response_s"):
+            if field in waiting:
+                print(f"    {field}: {waiting[field]}")
+        if waiting.get("legacy"):
+            print(f"    questions without q=: {waiting['legacy']}")
+        for work in waiting.get("by_issue", []):
+            print(f"    #{work['issue']}: blocking wait {work['blocking_wait_s']}, share {work['blocking_share']}")
     tok = t["tokens"]
     tok_text = ("not measured" if not tok["value"] else
                 " / ".join(f"{k} {v:,}" for k, v in sorted(tok["value"].items())))
@@ -3666,13 +3686,23 @@ _WORK_FIELDS = ("lead_h", "work_h", "plan_rounds", "code_rounds", "product_lines
 
 
 def works_table(root: Path, lo: datetime = _ALL_TIME[0], hi: datetime = _ALL_TIME[1], *,
-                items: list[dict] | None = None) -> dict:
+                items: list[dict] | None = None, records_at: str | None = None) -> dict:
     """One row per work merged in the window: issue, tier, kind, plan and code review rounds,
     lead time (start to its last merge), active session time (`work_s`) and sessions per model
     family where the host has them, product lines; median and p90 by tier and by kind."""
     items = flow_items(root) if items is None else items
     merged = _merged_in(items, lo, hi)
-    plans, rounds = _plans(root), _review_rounds(root)
+    if records_at is None:
+        plans, rounds = _plans(root), _review_rounds(root)
+    else:
+        import check_review as review
+
+        plan_kinds = (*review.PLAN_KINDS, "plan-archive")
+        records = _panel_records(root, (*plan_kinds, "journal"), records_at)
+        if records is None:
+            raise ValueError(f"cannot read plans and review journal at {records_at}")
+        plans = [(rel, review._unfenced(text)) for rel, text in records if review.record_kind(rel) in plan_kinds]
+        rounds = _review_rounds(root, texts=(text for rel, text in records if review.record_kind(rel) == "journal"))
     sessions = _sessions_by_issue(root)
     rows = []
     for it in merged:
@@ -4016,7 +4046,8 @@ CHANNELS = ("operator", "agent", "monitor", "other")
 RATE_FLOOR = 500  # GraphQL points left under which the reader stops
 MAX_PAGES = 40  # queries per run: list pages, sub-issue pages and batches together
 _BATCH = 50  # aliases per batch query
-_ISSUE_FIELDS = "number title state stateReason createdAt closedAt updatedAt labels(first:30){nodes{name}}"
+_ISSUE_FIELDS = ("number title body state stateReason createdAt closedAt updatedAt "
+                 "labels(first:100){nodes{name} pageInfo{hasNextPage}}")
 _SUB_PAGE = "nodes{number repository{nameWithOwner}} pageInfo{hasNextPage endCursor}"
 _ISSUES_QUERY = ("query($owner:String!,$name:String!,$after:String<SINCE_VAR>){rateLimit{remaining} "
                  "repository(owner:$owner,name:$name){issues(first:100,after:$after,states:<STATES>,<FILTER>"
@@ -4098,10 +4129,13 @@ def _gh_repo(gh: str, root: Path) -> tuple[str, str] | str:
 
 
 def _flat_issue(n: dict, repo: str) -> dict:
+    labels = n.get("labels") or {}
     return {"number": n.get("number"), "title": n.get("title") or "", "state": n.get("state"),
             "stateReason": n.get("stateReason"), "createdAt": n.get("createdAt"), "closedAt": n.get("closedAt"),
-            "updatedAt": n.get("updatedAt"), "repository": repo,
-            "labels": [lb.get("name") for lb in ((n.get("labels") or {}).get("nodes") or [])]}
+            "updatedAt": n.get("updatedAt"), "repository": repo, "body": n.get("body"),
+            "labels": [lb.get("name") for lb in (labels.get("nodes") or [])
+                       if isinstance(lb, dict) and isinstance(lb.get("name"), str)],
+            "labels_complete": (labels.get("pageInfo") or {}).get("hasNextPage") is not True}
 
 
 def _sub_refs(page: dict | None) -> tuple[list[tuple[str, int]], str | None]:
@@ -4124,7 +4158,7 @@ def _batch_query(refs: list[tuple[str, int]], body: str) -> str:
     return "query{rateLimit{remaining} " + " ".join(parts) + "}"
 
 
-def _gh_issues(root: Path, since: datetime, *, resolve_subs: bool
+def _gh_issues(root: Path, since: datetime, *, resolve_subs: bool, require_complete: bool = False
                ) -> tuple[list[dict] | None, str | None, dict | None]:
     """(issues, why, cut): the closed issues changed since `since`, then every open one, then the
     ones closed while the run read — merged by number, the newer `updatedAt` winning. Each
@@ -4179,6 +4213,9 @@ def _gh_issues(root: Path, since: datetime, *, resolve_subs: bool
             if not isinstance(info, dict) or not isinstance(info.get("hasNextPage"), bool):
                 # a page without its paging facts cannot say the list ended: a cut, never complete
                 cut = {"pages": budget.pages, "reason": why or "a page without pageInfo", "list": label}
+                break
+            if require_complete and why:
+                cut = {"pages": budget.pages, "reason": why, "list": label}
                 break
             cursor = info.get("endCursor") if info["hasNextPage"] else None
             if info["hasNextPage"] and not cursor:
@@ -4276,8 +4313,191 @@ def _days(a: datetime | None, b: datetime | None) -> float | None:
     return None if a is None or b is None else round((b - a).total_seconds() / 86400, 2)
 
 
+_BUG_LINKS = {
+    key: re.compile(r"^ {0,3}(?:[-*+]\s+)?"+key.replace("-", "[ -]")
+                    + r":[ \t]*#([1-9]\d*)[ \t]*$", re.MULTILINE)
+    for key in ("Introduced-by", "Duplicate-of")
+}
+_SEVERITIES = ("critical", "major", "minor")
+
+
+def _gh_single_issue(root: Path, number: int) -> dict | None:
+    import shutil
+
+    gh = shutil.which("gh")
+    if gh is None:
+        return None
+    repo = _gh_repo(gh, root)
+    if isinstance(repo, str):
+        return None
+    owner = "/".join(repo)
+    data, why = _gh_graphql(gh, root, _batch_query([(owner, number)], _ISSUE_FIELDS), [])
+    node = (((data or {}).get("a0") or {}).get("issue"))
+    return _flat_issue(node, owner) if why is None and isinstance(node, dict) else None
+
+
+def _ship_deliveries(works: dict, rows: list[dict], now: datetime) -> dict:
+    deliveries = {}
+    for number, work in works.items():
+        first = work.get("first")
+        if first is None or first > now:
+            continue
+        branches = {event["branch"] for event in work["events"] if event["when"] == first
+                    and event["kind"] == "train" and event.get("branch")}
+        deploys = [_aware(row.get("ended")) for row in rows
+                   if row.get("deployed") is True and isinstance(row.get("branches"), list)
+                   and any(isinstance(branch, str) and branch in branches for branch in row["branches"])]
+        deployed = min((at for at in deploys if at is not None and first <= at <= now), default=None)
+        deliveries[number] = (deployed or first, "deploy" if deployed else "merge")
+    return deliveries
+
+
+def _shipped_defects(root: Path, issues: list[dict], deliveries: dict, since: datetime, now: datetime,
+                    *, bug_labels: list[str], cut: dict | None, fetch_issue) -> dict:
+    import check_review as review
+
+    indexed = {issue["number"]: issue for issue in issues}
+    groups: dict[int, set[int]] = defaultdict(set)
+    incomplete = set()
+    cycles = set()
+    unknown_origin, outside_window, defects = [], [], []
+    lookups = 0
+
+    def links(issue: dict, key: str) -> set[int]:
+        return set(map(int, _BUG_LINKS[key].findall(review.readable(issue.get("body") or ""))))
+
+    for bug in issues:
+        created = _when(bug.get("createdAt"))
+        if created is None or not since <= created <= now or not set(bug["labels"]).intersection(bug_labels):
+            continue
+        current = bug["number"]
+        chain: list[int] = []
+        while current not in chain:
+            if current not in indexed:
+                indexed[current] = fetch_issue(root, current) if lookups < MAX_PAGES else None
+                lookups += 1
+            issue = indexed[current]
+            if issue is None or issue.get("number") != current:
+                incomplete.add(current)
+                break
+            chain.append(current)
+            targets = links(issue, "Duplicate-of")
+            if len(targets) > 1:
+                incomplete.add(current)
+                break
+            if not targets:
+                groups[current].update(chain)
+                break
+            current = next(iter(targets))
+        else:
+            cycles.add(tuple(sorted(chain[chain.index(current):])))
+
+    for number, members in sorted(groups.items()):
+        issue = indexed[number]
+        origin = links(issue, "Introduced-by")
+        created = _when(issue.get("createdAt"))
+        if created is None:
+            incomplete.add(number)
+            continue
+        if not since <= created <= now:
+            continue
+        if len(origin) != 1 or (intro := next(iter(origin))) not in deliveries:
+            unknown_origin.append(number)
+            continue
+        delivery, source = deliveries[intro]
+        horizon = delivery + timedelta(days=30)
+        if not delivery < created <= horizon:
+            outside_window.append(number)
+            continue
+        severity = [label.removeprefix("severity:") for label in issue["labels"]
+                    if label.startswith("severity:")]
+        severity = (severity[0] if len(severity) == 1 and severity[0] in _SEVERITIES
+                    and issue.get("labels_complete") is not False else "unknown_severity")
+        finders = {label.removeprefix("channel:") for member in members
+                   for label in indexed[member]["labels"] if label.startswith("channel:")}
+        defects.append({"number": number, "introduced_by": intro, "created_at": created.isoformat(),
+                        "delivered_at": delivery.isoformat(), "delivery_source": source,
+                        "preliminary": now < horizon, "severity": severity, "finders": sorted(finders)})
+    return {"count": len(defects), "defects": defects, "unknown_origin": unknown_origin,
+            "outside_window": outside_window, "incomplete": sorted(incomplete),
+            "cycles": [list(c) for c in sorted(cycles)],
+            "unknown_severity": sum(row["severity"] == "unknown_severity" for row in defects),
+            "status": "incomplete" if cut or incomplete or cycles else "observed"}
+
+
+def _device_waiver(root: Path, ref: str | None, works: dict, issues: list[dict],
+                   since: datetime, now: datetime) -> dict:
+    import attest_evidence as evidence
+    import check_review as review
+    from attest import archive_rel
+
+    snapshots = {}
+    closures = with_device = waived = unknown = 0
+    for issue in issues:
+        number = issue["number"]
+        closed = _when(issue.get("closedAt"))
+        work = works.get(number)
+        if (issue.get("state") != "CLOSED" or issue.get("stateReason") not in (None, "COMPLETED")
+                or closed is None or not since <= closed <= now or not work
+                or work.get("first") is None or work["first"] > closed):
+            continue
+        closures += 1
+        sha = ((_git_out(root, "log", ref, "--first-parent", "-1", f"--before={closed.isoformat()}",
+                         "--format=%H") or "").strip() if ref else "")
+        if sha not in snapshots:
+            plans = review.record_texts(root, (*review.PLAN_KINDS, "plan-archive"), ref=sha) if sha else None
+            paths = _git_out(root, "ls-tree", "-r", "-z", "--name-only", sha, "--", ".process-work") if sha else None
+            provenance = {}
+            for path in (paths or "").split("\0"):
+                parts = path.split("/")
+                if len(parts) != 3 or parts[0] != ".process-work":
+                    continue
+                work = parts[1]
+                try:
+                    if path != evidence.provenance_path(work):
+                        continue
+                    record = json.loads(evidence._regular_blob_at(root, sha, path) or "")
+                except ValueError:
+                    continue
+                if isinstance(record, dict) and record.get("work") == work:
+                    plan = record.get("plan")
+                    rows = record.get("rows")
+                    if (isinstance(plan, str) and evidence.provenance_work(plan) == work
+                            and isinstance(rows, dict) and rows):
+                        provenance.setdefault(plan, []).append(rows)
+                        if (archived := archive_rel(plan)) != plan:
+                            provenance.setdefault(archived, []).append(rows)
+            snapshots[sha] = (plans or [], provenance)
+        plans, provenance = snapshots[sha]
+        found = device = strike = False
+        for path, plan in plans:
+            _, keys = review.plan_report_keys(path, plan)
+            if (None, number) not in keys:
+                continue
+            candidates = provenance.get(path, [])
+            if len(candidates) != 1:
+                continue
+            rows = candidates[0]
+            if not all(re.fullmatch(r"AC-[\w.-]+", key) and isinstance(data, dict)
+                       and data.get("kind") in ("unit", "integration", "device", "runtime", "other")
+                       for key, data in rows.items()):
+                continue
+            active, struck, _, _ = evidence._criteria(review.readable(plan), "")
+            readable_rows = [(key[3:], data) for key, data in rows.items() if key[3:] in active | struck]
+            kinds = {key for key, data in readable_rows if data["kind"] == "device"}
+            found |= bool(readable_rows)
+            device |= bool(kinds)
+            strike |= bool(kinds.intersection(struck))
+        with_device += device
+        waived += strike
+        unknown += not found
+    return {"closures": closures, "with_device": with_device, "waived": waived,
+            "unknown_provenance": unknown, "rate": waived / with_device if with_device else None}
+
 def outcomes_table(root: Path, *, days: int = _OUTCOME_DAYS, now: datetime | None = None,
-                   fetch=None) -> dict:
+                   fetch=None, fetch_issue=None) -> dict:
+    import tower
+
     now = now or datetime.now(timezone.utc)
     since = now - timedelta(days=days)
     cfg, config_problems = _outcome_config(root)
@@ -4288,6 +4508,15 @@ def outcomes_table(root: Path, *, days: int = _OUTCOME_DAYS, now: datetime | Non
     issues, why, cut = (fetch or _gh_issues)(root, since, resolve_subs=resolve)
     if issues is None:
         return {"available": False, "reason": why, "days": days}
+    ref = tower.integration_ref(root)
+    history = merged_works(root, ref)
+    works = history["works"]
+    deliveries = _ship_deliveries(works, _train_rows(_common_dir(root)), now)
+    defects = _shipped_defects(root, issues, deliveries, since, now,
+                               bug_labels=cfg["bug_labels"], cut=cut,
+                               fetch_issue=fetch_issue or _gh_single_issue)
+    if "events" in history and (history["events"] is None or history.get("shallow")):
+        defects.update(status="incomplete", reason=history.get("why") or "shallow integration history")
     delivered: dict[int, tuple[datetime | None, str]] = {}
     for it in flow_items(root, now=now):
         if it["deployed"]["value"]:
@@ -4381,6 +4610,8 @@ def outcomes_table(root: Path, *, days: int = _OUTCOME_DAYS, now: datetime | Non
         "epics": epics, "epics_unread": unread,
         "o1_epic_usable": _median_block([(e["days_to_usable"], e["quality"]) for e in reached]),
         "o2_disruptive_fixed": {**_median_block(fixes), "open": len(disruptive) - len(fixes)},
+        "shipped_defects": defects,
+        "device_waiver": _device_waiver(root, ref, works, issues, since, now),
         "bug_origin": {
             "bugs": len(bugs), "with_cause": len(with_cause), "with_channel": len(with_channel),
             "coverage": round(coverage, 2) if coverage is not None else None,
@@ -4422,6 +4653,21 @@ def outcomes(root: Path | None = None, *, days: int = _OUTCOME_DAYS, as_json: bo
           + (" — blind spot: label cause:* and channel:* where the bug is filed" if bo["blind_spot"] else "")
           + (f"; regression share {bo['regression_share']:.0%} [{bo['quality']}]" if bo["regression_share"] is not None else ""))
     print(f"  ({t['sample']}; a bare closure is a proxy, a deploy in the flow is measured)")
+    defects = t["shipped_defects"]
+    print(f"  shipped defects ({defects['status']}): {defects['count']}; "
+          f"unknown origin {len(defects['unknown_origin'])}; outside 30 days {len(defects['outside_window'])}; "
+          f"unknown severity {defects['unknown_severity']}")
+    if defects.get("reason"):
+        print(f"    delivery history: {defects['reason']}")
+    for row in defects["defects"]:
+        print(f"    #{row['number']} from #{row['introduced_by']} ({row['delivery_source']} at "
+              f"{row['delivered_at']}); {row['severity']}; finders {', '.join(row['finders']) or 'unknown'}"
+              + ("; preliminary" if row["preliminary"] else ""))
+    if defects["incomplete"] or defects["cycles"]:
+        print(f"    incomplete roots {defects['incomplete']}; duplicate cycles {defects['cycles']}")
+    device = t["device_waiver"]
+    print(f"  device AC waived or moved: {device['waived']}/{device['with_device']} closures with device AC; "
+          f"unknown provenance {device['unknown_provenance']}")
     return 0
 
 
@@ -5227,10 +5473,1215 @@ def flow_panel(root: Path = ROOT, *, days: int = 28, now: datetime | None = None
             "shadow": _panel_shadows(heads, plans, plan_records is None, journal)}
 
 
+# --- passive capture and activation evidence -----------------------------------------------
+
+def _capture_time(value: str) -> datetime:
+    try:
+        when = datetime.fromisoformat(value)
+        return (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid ISO date or time: {value!r}") from None
+
+
+def _committed_reviews(root: Path, lo: datetime, hi: datetime) -> dict[str, dict] | None:
+    """Full REVIEW lines first introduced in the window, across committed refs."""
+    import check_review as review
+
+    log = _git_out(root, "log", "--all", "--reverse", "--topo-order", "--format=%x00%cI",
+                   "-p", "--root", "--no-renames", "--no-ext-diff", "--no-textconv",
+                   "--diff-merges=first-parent", "-U0", "--", review.JOURNAL_DIR,
+                   timeout=_HISTORY_TIMEOUT)
+    if log is None:
+        return None
+    seen = set()
+    lines = {}
+    for chunk in log.split("\0")[1:]:
+        stamp, _, patch = chunk.partition("\n")
+        when = _when(stamp)
+        if when is None:
+            continue
+        for line in patch.splitlines():
+            if not line.startswith("+") or "REVIEW" not in line or line[1:] in seen:
+                continue
+            raw = line[1:]
+            records, _ = review.parse_review_lines(raw)
+            if records:
+                seen.add(raw)
+                if lo <= when < hi:
+                    lines[raw] = records[0][1]
+    return lines
+
+
+def _attest_sample(table: dict) -> list[str]:
+    chains, issues, unknown = (table.get(k) for k in ("chains", "issues", "unclassified_share"))
+    if not (type(chains) is int and type(issues) is int
+            and type(unknown) in (float, int) and 0 <= unknown <= 1):
+        return ["invalid sample fields"]
+    reasons = []
+    if chains < 40:
+        reasons.append("fewer than 40 chains")
+    if issues < 5:
+        reasons.append("fewer than 5 issues")
+    if unknown > 0.1:
+        reasons.append("over 10% unclassified codes")
+    return reasons
+
+
+def attest_table(root: Path, since: datetime, until: datetime, *, baseline: dict | None = None) -> dict:
+    import check_review as review
+    import observe_events
+
+    records, coverage = observe_events.read(root, since, until)
+    identities: dict[tuple[str, str], tuple] = {}
+
+    def resolve(work: str, head: str) -> tuple:
+        if (work, head) not in identities:
+            # Try the plan at the reviewed commit first, then current plans for
+            # unknown heads and plans that could not be read at that commit.
+            ref = head if review.GIT_SHA.fullmatch(head) else None
+            ids, (slugs, issue_keys) = review.expand_work(root, {work}, ref)
+            if ref and ids == {work}:
+                _, (slugs, issue_keys) = review.expand_work(root, {work})
+            key = review.work_key(work)
+            if len(slugs) == 1 and len(issue_keys) == 1:
+                key = slugs[0]
+            identities[work, head] = (key, issue_keys)
+        return identities[work, head]
+
+    def identity(work: str, head: str) -> tuple:
+        key, issue_keys = resolve(work, head)
+        if not issue_keys and work.endswith("-plan"):
+            plain_key, issue_keys = resolve(work.removesuffix("-plan"), head)
+            if issue_keys:
+                key = (f"#{plain_key[1]}" if isinstance(plain_key, tuple) else plain_key) + "-plan"
+        return (key, head), issue_keys
+
+    chains, written, issues, unattributed = set(), set(), set(), set()
+    by_entry: Counter = Counter()
+    by_code: Counter = Counter()
+    would_refuse = {"eligible": 0, "ineligible": 0}
+    errors = 0
+    for row in records:
+        kind, outcome = row["kind"], row.get("outcome")
+        if kind == "form" and outcome == "would-refuse" and row.get("mode") == "shadow":
+            would_refuse["eligible" if row.get("eligible") is True else "ineligible"] += 1
+            continue
+        upstream = (kind == "form" and outcome == "refused" and row.get("mode") == "armed"
+                    and row.get("eligible") is True and row.get("entry") in ("bundle", "push"))
+        if kind != "attest" and not upstream:
+            continue
+        errors += outcome == "error"
+        work = row.get("work")
+        head = row.get("head") if outcome != "usage" else None
+        head = head if isinstance(head, str) and review.GIT_SHA.fullmatch(head) else "unknown"
+        if isinstance(work, str) and work.strip():
+            work = work.strip()
+            if row.get("plan_review") is True and not work.endswith("-plan"):
+                work += "-plan"
+            key, issue_keys = identity(work, head)
+            chains.add(key)
+            issues.update(issue_keys)
+            if not issue_keys:
+                unattributed.add(key)
+            if kind == "attest" and outcome == "written":
+                written.add(key)
+        else:
+            unattributed.add((None, head))
+            continue
+        if upstream:
+            by_entry[row["entry"]] += 1
+            rules = row.get("rules")
+            by_code.update(rule for rule in (rules if isinstance(rules, list) else [])
+                           if isinstance(rule, str))
+        else:
+            codes = row.get("codes")
+            pairs = [(c[0], c[1]) for c in (codes if isinstance(codes, list) else [])
+                     if isinstance(c, list) and len(c) == 2 and isinstance(c[0], str)]
+            by_code.update(code for code, _nature in pairs)
+            if outcome in ("refused", "usage") and any(nature == "mechanical" for _, nature in pairs):
+                by_entry[f"attest-{row.get('mode')}"] += 1
+
+    reviews = _committed_reviews(root, since, until)
+    unobserved = None if reviews is None else [
+        raw for raw, fields in reviews.items()
+        if identity(fields["work"], fields.get("head", "unknown"))[0] not in written
+    ]
+    mech = sum(by_entry.values())
+    result = {
+        "chains": len(chains), "chains_without_head": sum(key[1] == "unknown" for key in chains),
+        "mech_refusals": mech, "rate": mech / len(chains) if chains else None,
+        "by_entry": dict(by_entry), "by_code": dict(by_code),
+        "unclassified_share": by_code["unclassified"] / sum(by_code.values()) if by_code else 0,
+        "would_refuse": would_refuse, "errors": errors, "issues": len(issues),
+        "unattributed": len(unattributed), "coverage": coverage, "unobserved": unobserved,
+    }
+    reasons = _attest_sample(result)
+    if baseline is not None:
+        baseline_rate = baseline.get("rate")
+        reasons += [f"baseline: {why}" for why in _attest_sample(baseline)]
+        if baseline_rate == 0:
+            reasons.append("zero baseline rate")
+        elif type(baseline_rate) not in (int, float) or not math.isfinite(baseline_rate) or baseline_rate < 0:
+            reasons.append("invalid baseline rate")
+        result["delta"] = None if reasons else result["rate"] / baseline_rate - 1
+    result.update(status="inconclusive" if reasons else coverage["status"], reasons=reasons)
+    return result
+
+
+def _capture_result(name: str, result: dict, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"[{name}]")
+        for key, value in result.items():
+            shown = value
+            if value is None:
+                shown = "unavailable"
+                if name == "owner-touch" and key == "command":
+                    shown = "none"
+                elif name == "owner-touch" and key == "baseline":
+                    shown = _unavailable(result["baseline_reason"])
+                elif name == "attest" and key in ("rate", "delta"):
+                    shown = _unavailable(", ".join(result["reasons"]))
+                elif name == "attest" and key == "unobserved":
+                    shown = _unavailable("committed REVIEW lines could not be read")
+            print(f"  {key}: {shown}")
+    return 0
+
+
+def _attest_cli(root: Path, args) -> int:
+    try:
+        baseline = json.loads(args.baseline.read_text(encoding="utf-8")) if args.baseline else None
+        if args.baseline and not isinstance(baseline, dict):
+            raise ValueError(f"{args.baseline}: baseline must be a JSON object")
+        result = attest_table(root, args.since, args.until, baseline=baseline)
+    except (OSError, ValueError) as exc:
+        print(f"attest KPI: {exc}", file=sys.stderr)
+        return 2
+    return _capture_result("attest", result, args.json)
+
+def _capture_ref(root: Path) -> str:
+    import tower
+
+    ref = tower.integration_ref(root)
+    if ref is None:
+        raise ValueError("integration branch unavailable")
+    return ref
+
+
+def _changed_snapshots(root: Path, ref: str, *paths: str, first_parent: bool = True):
+    """Introductions including files added by a merge or moved to an archive."""
+    traversal = ("--first-parent",) if first_parent else ()
+    raw = _git_out(root, "log", ref, *traversal, "--reverse", "--format=%x1e%H%x1f%cI",
+                   "-z", "--name-only", "--diff-merges=first-parent", "--no-renames",
+                   "--diff-filter=AMT", "--", *paths, timeout=_HISTORY_TIMEOUT)
+    if raw is None:
+        raise ValueError(f"cannot read {ref} history for {', '.join(paths)}")
+    for entry in raw.split("\x1e")[1:]:
+        marker, _, files = entry.partition("\0")
+        sha, _, stamp = marker.partition("\x1f")
+        when = _when(stamp)
+        if when is None:
+            raise ValueError(f"{sha}: commit timestamp unreadable")
+        yield sha, when.astimezone(timezone.utc), files.removeprefix("\n").strip("\0").split("\0")
+
+
+_COHORT_CONFIG = "docs/process/kpi.json"
+_COHORT_FILE = "docs/process/cohort.json"
+_COHORT_DEFAULT = {"product_labels": [], "exclude_labels": ["type:process", "type:finding"]}
+_COHORT_MIN_RELEASE = (2, 131, 0)
+_COHORT_DEFINITIONS = "v2.131-1"
+_COHORT_SIZE = 25
+
+
+def _cohort_config(root: Path, *, ref: str | None = None) -> dict:
+    try:
+        if ref is None:
+            raw = (root / _COHORT_CONFIG).read_text(encoding="utf-8")
+        else:
+            entry = _git_out(root, "ls-tree", ref, "--", _COHORT_CONFIG)
+            if entry is None:
+                raise ValueError(f"cannot list {_COHORT_CONFIG} at {ref}")
+            raw = _git_out(root, "show", f"{ref}:{_COHORT_CONFIG}") if entry else "{}"
+            if raw is None:
+                raise ValueError(f"cannot read {_COHORT_CONFIG} at {ref}")
+        config = json.loads(raw)
+    except FileNotFoundError:
+        config = {}
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{_COHORT_CONFIG}: {exc}") from exc
+    if not isinstance(config, dict) or set(config) - _COHORT_DEFAULT.keys():
+        raise ValueError(f"{_COHORT_CONFIG}: expected product_labels and exclude_labels")
+    effective = {**_COHORT_DEFAULT, **config}
+    for key, labels in effective.items():
+        if not isinstance(labels, list) or not all(isinstance(s, str) and s.strip() == s and s for s in labels):
+            raise ValueError(f"{_COHORT_CONFIG}: {key} must be a list of non-empty label names")
+    return effective
+
+
+def _is_product_issue(config: dict, labels: list[str]) -> bool:
+    product, exclude = config["product_labels"], config["exclude_labels"]
+    present = set(labels)
+    return (not product or bool(present.intersection(product))) and not present.intersection(exclude)
+
+
+def _cohort_adoption(root: Path) -> tuple[str, datetime, str]:
+    answers = ".copier-answers.yml"
+    ref = _capture_ref(root)
+    shallow = (_git_out(root, "rev-parse", "--is-shallow-repository") or "").strip()
+    if shallow != "false":
+        raise ValueError("adoption_sha: " + ("shallow integration history" if shallow == "true"
+                                             else "cannot verify integration history depth"))
+    for sha, when, _ in _changed_snapshots(root, ref, answers):
+        raw = _git_out(root, "show", f"{sha}:{answers}")
+        if raw is None:
+            raise ValueError(f"adoption_sha {sha}: cannot read {answers}")
+        match = _ANSWERS_COMMIT.search(raw)
+        version = match[1] if match else ""
+        if re.fullmatch(r"v?\d+\.\d+\.\d+", version):
+            if tuple(map(int, version.removeprefix("v").split("."))) >= _COHORT_MIN_RELEASE:
+                return sha, when, version
+    raise ValueError(f"adoption_sha: no qualifying {answers} commit on the integration branch")
+
+
+def cohort(root: Path, action: str, path: Path, *, fetch=None) -> int:
+    from process_git import atomic_write_json
+
+    try:
+        old = json.loads(path.read_text(encoding="utf-8")) if action == "check" else None
+        if action == "check" and not isinstance(old, dict):
+            raise ValueError(f"{path}: frozen cohort must be a JSON object")
+        sha, when, version = _cohort_adoption(root)
+        config = _cohort_config(root)
+        result = {"adoption_sha": sha, "adoption_at": when.isoformat(), "template_version": version,
+                  "definitions": _COHORT_DEFINITIONS, "config": config}
+        if old is not None:
+            changed = [key for key, value in result.items() if old.get(key) != value]
+            if changed:
+                raise ValueError("changed " + ", ".join(changed))
+        if fetch is None:
+            issues, why, cut = _gh_issues(root, when, resolve_subs=False, require_complete=True)
+        else:
+            issues, why, cut = fetch(root, when, resolve_subs=False)
+        if issues is None or why or cut is not None:
+            raise ValueError(why or f"issue reader incomplete ({cut})")
+        closures = []
+        for issue in issues:
+            if issue.get("state") != "CLOSED" or issue.get("stateReason") != "COMPLETED":
+                continue
+            at = _when(issue.get("closedAt"))
+            labels = issue.get("labels")
+            number = issue.get("number")
+            if at is None or not isinstance(labels, list) or type(number) is not int:
+                raise ValueError(f"issue {number}: closure or labels unreadable")
+            if issue.get("labels_complete") is False:
+                raise ValueError(f"issue #{number}: labels truncated")
+            if at >= when and _is_product_issue(config, labels):
+                closures.append((at.astimezone(timezone.utc), number))
+        result["issues"] = [{"number": number, "closedAt": at.isoformat()}
+                            for at, number in sorted(set(closures))[:_COHORT_SIZE]]
+        if action == "check":
+            changed = [key for key in old.keys() | result.keys() if old.get(key) != result.get(key)
+                       or (key in old) != (key in result)]
+            if changed or len(result["issues"]) != _COHORT_SIZE:
+                raise ValueError("changed " + ", ".join(sorted(changed or ["issues (fewer than 25)"])))
+            print(f"cohort: verified {path} ({_COHORT_SIZE} issues)")
+        elif len(result["issues"]) < _COHORT_SIZE:
+            print(f"baseline: not available (n={len(result['issues'])})")
+        else:
+            atomic_write_json(path, result)
+            print(f"cohort: froze {_COHORT_SIZE} issues in {path}")
+    except (OSError, TypeError, ValueError) as exc:
+        print(f"cohort: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+def _unavailable(why: str) -> str:
+    return f"unavailable: {why}"
+
+
+def yield_table(root: Path) -> dict:
+    import check_review as review
+    from attest_evidence import review_policy
+
+    findings: dict[str, Counter] = {}
+    code_rounds = set()
+    costs = _review_costs(root)
+    rules, problem = review_policy(root, "HEAD")
+    journals = review.record_texts(root, ("journal",))
+    lenses: dict[tuple[bool, int], list] = defaultdict(list)
+    for _, text in journals or []:
+        for _, record in review.parse_review_lines(text)[0]:
+            plan = record.get("phase") == "plan" or record["work"].endswith("-plan")
+            plain = record["work"].removesuffix("-plan") if plan else record["work"]
+            ids, (slugs, issue_keys) = review.expand_work(root, {plain})
+            round_ = int(record["round"])
+            lenses[plan, round_].append((record, ids, slugs, issue_keys))
+            if not plan and len(issue_keys) == 1 and issue_keys[0][0] is None:
+                code_rounds.add((issue_keys[0][1], round_))
+    coverage = []
+    for phase in ("plan", "code"):
+        reports = _review_reports(root, phase, with_source=True)
+        if isinstance(reports, str):
+            coverage.append(reports)
+            continue
+        if not reports:
+            coverage.append(f"no {phase} review reports")
+        elif any(report.unreadable for report in reports):
+            coverage.append(f"unreadable {phase} review reports")
+        for report in reports:
+            matches = [record for record, ids, slugs, issues in lenses[phase == "plan", report.round]
+                       if (report.head is None or report.head == record.get("head"))
+                       and review.report_of([(report.path, report.text)], slugs, issues, ids)]
+            if len(matches) > 1:
+                family = "ambiguous"
+            elif matches:
+                family = (_family_of(matches[0]["model"], rules.get("ranks") or {},
+                                     rules.get("families") or []) if not problem else None) or "unknown"
+            else:
+                family = "unmatched"
+            verdicts = {record["verdict"] for record in matches}
+            verdict = next(iter(verdicts)) if len(verdicts) == 1 else "unknown"
+            if report.findings:
+                findings.setdefault(family, Counter())[verdict] += len(report.findings)
+    known_cost = [{"issue": n, "round": rnd, "tokens": costs[n][rnd - 1]}
+                  for n, rnd in sorted(code_rounds) if 0 < rnd <= len(costs.get(n, []))]
+    return {
+        "findings": findings,
+        "coverage": [_unavailable(why) for why in dict.fromkeys(coverage + ([problem] if problem else []))],
+        "code_round_tokens": known_cost or _unavailable("no code round has a recorded review run cost"),
+        "code_rounds_without_cost": len(code_rounds) - len(known_cost),
+        "code_round_cost_quality": "estimated by recorded run order",
+        "plan_round_cost": _unavailable("review-run usage does not identify plan rounds"),
+        "per_lens_cost": _unavailable("review-run usage does not identify lenses"),
+        "empty_runs": _unavailable("no trace identifies runs without a report"),
+    }
+
+
+def waste_table(root: Path) -> dict:
+    counts: dict[str, dict] = {}
+    for row in _train_rows(_common_dir(root)):
+        rounds = row.get("rounds")
+        if not isinstance(rounds, list):
+            continue
+        for round_ in rounds:
+            runs = round_.get("runs") if isinstance(round_, dict) else None
+            if not isinstance(runs, dict):
+                continue
+            for kind, sample in runs.items():
+                if not isinstance(sample, dict) or type(sample.get("n")) is not int or sample["n"] <= 0:
+                    continue
+                total = counts.setdefault(kind, {"attempts": 0, "suite_s": 0.0})
+                total["attempts"] += sample["n"]
+                secs = sample.get("suite_s")
+                if type(secs) not in (int, float) or not math.isfinite(secs) or secs < 0:
+                    total["suite_s"] = _unavailable("attempt without readable suite timing")
+                elif isinstance(total["suite_s"], float):
+                    total["suite_s"] += secs
+    return {"by_kind": counts or _unavailable("no recorded train attempts by kind"),
+            "lane": _unavailable("train phase rows do not identify per-attempt lanes"),
+            "per_attempt_timeout": _unavailable("train phase rows do not record per-attempt timeouts"),
+            "same_tree_reruns": _unavailable("attempts in phase rows have no tree id"),
+            "push_timeouts": _unavailable("train phase rows do not record push timeouts")}
+
+
+def _span_union(spans: list) -> list:
+    joined = []
+    for start, end in sorted(spans):
+        if not joined or joined[-1][1] < start:
+            joined.append((start, end))
+        elif end > joined[-1][1]:
+            joined[-1] = (joined[-1][0], end)
+    return joined
+
+
+def _idle_intervals(spans: list, start: datetime | None, end: datetime | None) -> list | None:
+    if not spans or start is None or end is None or end < start:
+        return None
+    idle = []
+    edge = start
+    for a, b in spans:
+        if edge < min(a, end):
+            idle.append((edge, min(a, end)))
+        edge = max(edge, b)
+    if edge < end:
+        idle.append((edge, end))
+    return idle
+
+
+def _seconds(spans: list) -> float:
+    return sum((b - a).total_seconds() for a, b in spans)
+
+
+def owner_wait(root: Path, items: list[dict], since: datetime, until: datetime) -> dict:
+    try:
+        import check_review as review
+        import owner_questions
+
+        # Owner answers often land on the worker branch before the plan merges.
+        # Read timestamps from the commits that introduced each q= record on
+        # reachable refs, rather than charging the merge's timestamp to both.
+        activity = {}
+        legacy = False
+        starts = [start for item in items if (start := item.get("start", {}).get("value")) is not None]
+        history_since = min(since, min(starts, default=since))
+        history = _plan_history(root, "--all", history_since, until, first_parent=False) if items else ()
+        for when, _stem, keys, text in history:
+            if when >= since:
+                legacy |= any(" — q=" not in line.group(0) for line in review.DECISION_NEEDED.finditer(text))
+            for line in owner_questions.q_lines(text):
+                if line.role not in ("waiting", "proceeded", "owner"):
+                    continue
+                q = activity.setdefault(line.id, {"keys": set()})
+                q["keys"].update(keys)
+                previous = q.get(line.role)
+                if previous is None or when < previous:
+                    q[line.role] = when
+    except Exception as exc:
+        return {"status": _unavailable(str(exc) or type(exc).__name__)}
+    questions = []
+    by_issue = []
+    proceeded, response, blocking = [], [], []
+    relevant = {item["issue"] for item in items}
+    observed = set()
+    unmatched_answers: dict[int, str] = {}
+    waits: dict[int, list] = defaultdict(list)
+    for qid, q in sorted(activity.items()):
+        numbers = {n for repo, n in q["keys"] if repo is None}
+        if not numbers.intersection(relevant):
+            continue
+        asked = q.get("proceeded") or q.get("waiting")
+        answer = q.get("owner")
+        if asked is None or (answer is not None and answer < asked):
+            if answer is not None and since <= answer < until:
+                for number in numbers:
+                    unmatched_answers.setdefault(number, qid)
+            continue
+        if (answer or until) < since or asked >= until:
+            continue
+        observed.update(numbers)
+        elapsed = (answer - asked).total_seconds() if answer else None
+        role = "proceeded" if "proceeded" in q else "waiting"
+        questions.append({"q": qid, "issues": sorted(numbers), "role": role,
+                          "response_s": elapsed if elapsed is not None else _unavailable("no owner answer")})
+        if elapsed is not None:
+            (proceeded if role == "proceeded" else response).append(elapsed)
+        if role == "waiting":
+            for number in numbers:
+                waits[number].append((asked, answer or until))
+    for item in items:
+        n = item["issue"]
+        idle = item.get("idle_spans")
+        wait = item["wait_s"]["value"]
+        spans = waits.get(n, [])
+        if n in unmatched_answers or n not in observed or idle is None or wait is None:
+            reason = (f"no matching waiting or proceeded line for q={unmatched_answers[n]}"
+                      if n in unmatched_answers else
+                      "no timed q= records for this work" if n not in observed else
+                      "wait_s missing" if wait is None else "idle spans missing")
+            unavailable = _unavailable(reason)
+            by_issue.append({"issue": n, "blocking_wait_s": unavailable, "blocking_share": unavailable})
+            continue
+        intersections = []
+        for a, b in _span_union(spans):
+            for x, y in idle:
+                lo, hi = max(a, x, since), min(b, y, until)
+                if lo < hi:
+                    intersections.append((lo, hi))
+        seconds = _seconds(intersections)
+        if seconds > wait:
+            unavailable = _unavailable("idle spans exceed wait_s")
+            by_issue.append({"issue": n, "blocking_wait_s": unavailable, "blocking_share": unavailable})
+        else:
+            if spans:
+                blocking.append(seconds)
+            share = seconds / wait if wait else _unavailable("wait_s is zero")
+            by_issue.append({"issue": n, "blocking_wait_s": seconds, "blocking_share": share})
+
+    def spread(values, reason):
+        return ({"median": statistics.median(values), "p90": _percentile(values, 0.9), "n": len(values)}
+                if values else _unavailable(reason))
+
+    return {"status": "observed" if questions else _unavailable("no timed q= records in the window"),
+            "questions": questions, "by_issue": by_issue,
+            "blocking_s": spread(blocking, "no blocking questions with measured idle time"),
+            "blocking_response_s": spread(response, "no answered blocking questions"),
+            "proceeded_response_s": spread(proceeded, "no answered proceeded questions"),
+            "legacy": "unavailable (legacy)" if legacy else None}
+
+# --- weekly product evidence and judge fill rates -----------------------------------------
+
+_PRODUCT_EVIDENCE = "docs/process/product-evidence.json"
+_VERDICT_SECTION = "Product verdicts"
+_VERDICTS = ("ja", "teils", "nein", "unanswered")
+_VERDICT_ROW = re.compile(r"- #([1-9][0-9]*) (.+): (ja|teils|nein|unanswered)")
+_WORKAROUND_SEPARATOR = " · workaround: "
+_REALITY_OUTCOMES = ("build", "no-build", "reuse", "recut", "consolidate", "unset")
+# The ordinal is lexical and independent of GitHub issue validation.
+_JUDGE_FINDING_LINE = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*FINDING\s+(\S+=.*)$")
+
+
+def _product_week(week: str | None, now: datetime) -> tuple[str, datetime, datetime]:
+    if week is None:
+        year, number, _ = now.astimezone(timezone.utc).isocalendar()
+        week = f"{year:04d}-W{number:02d}"
+    match = re.fullmatch(r"([0-9]{4})-W([0-9]{2})", week)
+    if not match:
+        raise ValueError(f"invalid ISO week: {week!r}")
+    try:
+        start = datetime.fromisocalendar(int(match[1]), int(match[2]), 1).replace(tzinfo=timezone.utc)
+        return week, start, start + timedelta(days=7)
+    except (ValueError, OverflowError):
+        raise ValueError(f"invalid ISO week: {week!r}") from None
+
+
+def _product_git_env() -> dict:
+    import os
+    from process_git import git_environment, repository_overrides
+
+    env = dict(os.environ)
+    for key in repository_overrides(env):
+        env.pop(key)
+    return git_environment(env)
+
+
+def _product_git(root: Path, env: dict, *args: str) -> str | None:
+    from process_git import git_run
+
+    try:
+        result = git_run(root, *args, env=env, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.rstrip("\n") if result.returncode == 0 else None
+
+
+def _product_snapshot(root: Path) -> tuple[str, str]:
+    from check_review import INTEGRATION_REFS
+
+    env = _product_git_env()
+    # The same remote-default order as integration_refs, read without hook worktree overrides.
+    heads = _product_git(root, env, "for-each-ref", "--format=%(symref)", "refs/remotes")
+    if heads is None:
+        raise ValueError("cannot read integration refs")
+    defaults = [ref.removeprefix("refs/remotes/") for ref in heads.splitlines() if ref.startswith("refs/remotes/")]
+    local = [ref.split("/", 1)[1] for ref in defaults if "/" in ref]
+    for ref in dict.fromkeys([*defaults, *local, *INTEGRATION_REFS]):
+        sha = _product_git(root, env, "rev-parse", "--verify", f"{ref}^{{commit}}")
+        if sha:
+            return ref, sha
+    raise ValueError("integration branch unavailable")
+
+
+def _product_history(root: Path, tip: str, lo: datetime, hi: datetime) -> tuple[dict, list[dict], dict]:
+    """Use each integration commit's time. A fast-forward without an archive carries no merge time."""
+    history = merged_works(root, tip)
+    if history["events"] is None:
+        raise ValueError(history["why"])
+    commits = history["table"]
+    order = {}
+    sha = tip
+    while sha in commits:
+        order[sha] = len(order)
+        sha = next(iter(commits[sha]["parents"]), None)
+    direct, side_issues, known_commits = {}, defaultdict(set), set()
+    finished = set()
+    for event in history["events"]:
+        if event["via"]:
+            side_issues[event["via"]].update(event["issues"])
+        else:
+            direct[event["sha"]] = event
+        if event["kind"] == "finish":
+            known_commits.update(event["commits"])
+            if not event["via"]:
+                finished.update(event["issues"])
+    landings, possible_ff = [], set()
+    for sha in order:
+        commit = commits[sha]
+        at = datetime.fromtimestamp(commit["ct"], tz=timezone.utc)
+        if not lo <= at < hi:
+            continue
+        event = direct.get(sha)
+        claims = _claims(commit["message"])
+        if event is not None or len(commit["parents"]) > 1:
+            route = event["kind"] if event else "other"
+            issues = set(event["issues"]) if event else claims | side_issues[sha]
+            if not issues and len(commit["parents"]) > 1:
+                introduced = _rev_list(root, f"{commit['parents'][0]}..{sha}")
+                if introduced is None:
+                    history["claims_unread"] = True
+                else:
+                    issues.update(n for child in introduced if child in commits
+                                  for n in _claims(commits[child]["message"]))
+            landings.append({"sha": sha, "kind": route, "issues": sorted(issues), "when": at})
+        elif sha not in known_commits:
+            possible_ff.update(claims - finished)
+    return {**history, "possible_ff": sorted(possible_ff)}, landings, order
+
+
+def _product_population(root: Path, tip: str, landings: list[dict], issues: list[dict], fetch_issue) -> list[dict]:
+    config = _cohort_config(root, ref=tip)
+    index = {issue["number"]: issue for issue in issues}
+    merged = {}
+    for entry in sorted(landings, key=lambda event: event["when"]):
+        for number in entry["issues"]:
+            merged.setdefault(number, entry["when"])
+    rows = []
+    for number, at in sorted(merged.items(), key=lambda pair: (pair[1], pair[0])):
+        issue = index.get(number) or fetch_issue(root, number)
+        if (issue is None or issue.get("number") != number or issue.get("labels_complete") is False
+                or not isinstance(issue.get("labels"), list) or not isinstance(issue.get("title"), str)
+                or not issue["title"].strip()):
+            raise ValueError(f"issue #{number}: title or labels unavailable from gh")
+        if _is_product_issue(config, issue["labels"]):
+            rows.append({"issue": number, "title": " ".join(issue["title"].split()), "merged_at": at.isoformat()})
+    return rows
+
+
+def _product_evidence(root: Path, ref: str, tip: str) -> list:
+    from process_git import run_isolated
+
+    env = _product_git_env()
+
+    def clean_snapshot() -> bool:
+        worktree = _product_git(root, env, "rev-parse", "--show-toplevel")
+        return (worktree is not None and Path(worktree).resolve() == root.resolve()
+                and _product_git(root, env, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none") == ""
+                and _product_git(root, env, "rev-parse", "--verify", "HEAD") == tip
+                and _product_git(root, env, "rev-parse", "--verify", f"{ref}^{{commit}}") == tip)
+
+    raw = _product_git(root, env, "show", f"{tip}:{_PRODUCT_EVIDENCE}")
+    if raw is None:
+        return [_unavailable(f"{_PRODUCT_EVIDENCE} missing or unreadable at {ref}")]
+    if not clean_snapshot():
+        return [_unavailable(f"checkout not at {ref}")]
+    try:
+        config = json.loads(raw)
+        if not isinstance(config, dict) or set(config) != {"commands"} or not isinstance(config["commands"], list):
+            raise ValueError("expected a commands list of argv arrays")
+    except ValueError as exc:
+        return [_unavailable(f"{_PRODUCT_EVIDENCE}: {exc}")]
+    results = []
+    for n, argv in enumerate(config["commands"], start=1):
+        if not clean_snapshot():
+            return [_unavailable(f"checkout not at {ref}")]
+        try:
+            if (not isinstance(argv, list) or not argv or not all(isinstance(arg, str) and "\0" not in arg for arg in argv)
+                    or not argv[0].strip()):
+                raise ValueError("expected a nonempty argv array")
+            result = run_isolated(argv, cwd=root, env=env, capture_output=True, timeout=120)
+            result.check_returncode()
+            row = json.loads(result.stdout)
+            fields = ("name", "unit", "when", "source")
+            if (not isinstance(row, dict) or set(row) != {*fields, "value"}
+                    or not all(isinstance(row[k], str) and row[k].strip() for k in fields)):
+                raise ValueError("expected one JSON object with name, value, unit, when and source")
+            json.dumps(row, allow_nan=False)
+            results.append(row)
+        except subprocess.TimeoutExpired:
+            results.append(_unavailable(f"evidence command {n}: timed out after 120 seconds"))
+        except subprocess.CalledProcessError as exc:
+            results.append(_unavailable(f"evidence command {n}: exit {exc.returncode}"))
+        except (OSError, ValueError) as exc:
+            results.append(_unavailable(f"evidence command {n}: {exc}"))
+    if not clean_snapshot():
+        return [_unavailable(f"checkout not at {ref}")]
+    return results or [_unavailable("no product evidence commands configured")]
+
+
+def _section_bounds(text: str, name: str) -> tuple[int, int] | None:
+    from markdown_read import headings
+
+    sections = [h for h in headings(text) if h.level <= 2]
+    indices = [i for i, h in enumerate(sections) if h.level == 2 and h.text == name]
+    if len(indices) > 1:
+        raise ValueError(f"duplicate {name} sections")
+    if not indices:
+        return None
+    i = indices[0]
+    end = sections[i + 1].lineno - 1 if i + 1 < len(sections) else len(text.splitlines())
+    return sections[i].lineno, end
+
+
+def _verdicts(text: str) -> tuple[bool, dict]:
+    from markdown_read import visible_lines
+
+    bounds = _section_bounds(text, _VERDICT_SECTION)
+    if bounds is None:
+        return False, {}
+    start, stop = bounds
+    rows = {}
+    for n, line in visible_lines(text):
+        vote, _, workaround = line.partition(_WORKAROUND_SEPARATOR)
+        if start < n <= stop and (match := _VERDICT_ROW.fullmatch(vote)):
+            issue = int(match[1])
+            if issue in rows:
+                raise ValueError(f"duplicate verdict for #{issue}")
+            rows[issue] = (n - 1, match[2], match[3], unescape(workaround) or None)
+    return True, rows
+
+
+def _verdict_text(value: str) -> str:
+    return escape(" ".join(value.split()), quote=False).replace("·", "&#183;")
+
+
+def _read_product_report(path: Path) -> str:
+    try:
+        return path.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        return ""
+
+
+def _plan_changes(root: Path, tip: str, lo: datetime, hi: datetime):
+    """First-parent plan differences, including renames with content edits and deleted plans."""
+    from critical_hold import PLAN_KINDS
+    from check_review import PLANS_ACTIVE, SPECS_DIR, record_kind
+
+    log = _git_out(root, "log", tip, "--first-parent", "--reverse", "--format=%x1e%H%x1f%cI", "-z",
+                   "--name-status", "--diff-merges=first-parent", "--find-renames", "--", PLANS_ACTIVE, SPECS_DIR,
+                   timeout=_HISTORY_TIMEOUT)
+    if log is None:
+        raise ValueError("cannot read first-parent plan history")
+    for entry in log.split("\x1e")[1:]:
+        marker, _, files = entry.partition("\0")
+        sha, _, stamp = marker.partition("\x1f")
+        when = _when(stamp)
+        if when is None or not lo <= when < hi or not files:
+            continue
+        paths = iter(files.removeprefix("\n").strip("\0").split("\0"))
+        edits = []
+        for status in paths:
+            path = next(paths)
+            old = path if status == "D" or status.startswith("R") else None
+            if status.startswith("R"):
+                path = next(paths)
+            if record_kind(path) not in PLAN_KINDS and (old is None or record_kind(old) not in PLAN_KINDS):
+                continue
+            removed = status == "D" or record_kind(path) not in PLAN_KINDS
+            if removed:
+                path = old
+            raw = _git_out(root, "show", f"{sha + '^1' if removed else sha}:{path}")
+            if raw is None:
+                raise ValueError(f"cannot read {path} at {sha}")
+            edits.append((removed, old, path, raw))
+        # Git cannot pair a full rewrite with the old file by similarity. Read
+        # deletions first so the replacement with the same plan stem wins.
+        for _, old, path, raw in sorted(edits, key=lambda edit: not edit[0]):
+            yield sha, old, path, raw
+
+
+def _changed_plans(changes: list) -> dict:
+    from check_review import plan_stem, record_kind
+
+    def identity(path: str) -> tuple[str, str]:
+        return ("spec" if record_kind(path) == "spec-plan" else "plan", plan_stem(path))
+
+    plans = {}
+    for _, old, path, raw in changes:
+        if old is not None and record_kind(old):
+            plans.pop(identity(old), None)
+        plans[identity(path)] = raw
+    return plans
+
+
+def _reality_counts(changes: list) -> dict:
+    from form import reality_outcome
+
+    counts = Counter(reality_outcome(raw) for raw in _changed_plans(changes).values())
+    return {outcome: counts[outcome] for outcome in _REALITY_OUTCOMES}
+
+
+def _train_publications(root: Path, ref: str, order: dict, commits: dict) -> dict:
+    """A clone-local ref update can bind several contiguous train merges to one published SHA."""
+    env = _product_git_env()
+    name = _product_git(root, env, "rev-parse", "--symbolic-full-name", "--verify", ref)
+    if not name or not name.startswith("refs/"):
+        return {}
+    path = _product_git(root, env, "rev-parse", "--path-format=absolute", "--git-path", f"logs/{name}")
+    if not path:
+        return {}
+    try:
+        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return {}
+    chain = list(order)
+    published = defaultdict(set)
+    for line in lines:
+        record, _, reason = line.partition("\t")
+        ids = record.split(maxsplit=2)
+        if len(ids) != 3:
+            continue
+        before, sha, _ = ids
+        if reason not in ("update by push", f"merge {sha}: Fast-forward") or sha not in order or before not in order:
+            continue
+        span = tuple(chain[order[sha]:order[before]])
+        if span and all(len(commits[s]["parents"]) == 2 and _TRAIN_MERGE.fullmatch(
+                commits[s]["message"].split("\n", 1)[0]) for s in span):
+            published[sha].add(span)
+    return {sha: next(iter(spans)) for sha, spans in published.items() if len(spans) == 1}
+
+
+def _product_landing_rows(root: Path, lo: datetime, hi: datetime, now: datetime) -> tuple[list[dict], dict]:
+    import observe_events
+
+    until = now + timedelta(microseconds=1)
+    if lo >= until:
+        return [], {"status": "none", "partial_tail": 0, "bad_lines": 0}
+    rows, coverage = observe_events.read(root, lo, min(hi, until))
+    if hi < until:
+        late, late_coverage = observe_events.read(root, hi, until)
+        rows.extend(late)
+        if late_coverage["status"] == "observed":
+            coverage["status"] = "observed"
+    return rows, coverage
+
+
+def _product_hold(root: Path, ref: str, lo: datetime, hi: datetime, now: datetime, landings: list[dict],
+                  order: dict, commits: dict, changes: list, defects: dict, history_problem: bool) -> dict:
+    from check_review import GIT_SHA
+    from critical_hold import RISKS, parse_plan
+
+    by_sha = defaultdict(set)
+    for sha, _, path, raw in changes:
+        plan = parse_plan(path, raw)
+        by_sha[sha].add((plan.work, plan.issue))
+    expected = set()
+    outside = {entry["sha"] for entry in landings if entry["kind"] == "other"}
+    for event in landings:
+        sha, route = event["sha"], event["kind"]
+        if route == "other":
+            continue
+        plans = by_sha[sha]
+        expected.update((sha, route, work, issue) for work, issue in plans)
+        expected.update((sha, route, None, issue) for issue in set(event["issues"]) - {n for _, n in plans})
+        if not plans and not event["issues"]:
+            expected.add((sha, route, None, None))
+    try:
+        rows, coverage = _product_landing_rows(root, lo, hi, now)
+    except (ImportError, OSError, ValueError) as exc:
+        return {"status": "unverified", "coverage": "none", "reason": str(exc), "outside_routes": len(outside)}
+    train_batches = _train_publications(root, ref, order, commits)
+    observations, matched, read_in_week = {}, [], set()
+    invalid, unmatched = 0, 0
+    for row in rows:
+        if row.get("kind") != "hold.landed":
+            continue
+        work, issue, sha, route, risk, confirmed = (row.get(k) for k in ("work", "issue", "sha", "route", "risk", "confirmed"))
+        in_week = lo <= _when(row["at"]) < hi
+        if (type(row.get("w")) is not int or not isinstance(work, str) or not work.strip()
+                or not isinstance(sha, str) or not GIT_SHA.fullmatch(sha) or "issue" not in row or not (issue is None or type(issue) is int and issue > 0)
+                or route not in ("train", "armed", "finish") or risk not in RISKS or type(confirmed) is not bool):
+            invalid += in_week
+            continue
+        key = (work, sha, route)
+        if in_week:
+            read_in_week.add(key)
+        payload = issue, risk, confirmed
+        if observations.setdefault(key, payload) != payload:
+            observations[key] = None
+    for (work, sha, route), payload in sorted(observations.items(),
+                                              key=lambda entry: -order.get(entry[0][1], -1)):
+        scope = train_batches.get(sha, (sha,)) if route in ("train", "armed") else (sha,)
+        anchored = next((entry for entry in scope if entry in order), None)
+        if payload is None:
+            if any(entry[0] in scope and entry[2] == work for entry in expected):
+                invalid += 1
+            continue
+        issue, risk, confirmed = payload
+        choices = [entry for entry in expected if issue is not None and entry[3] == issue and entry[2] == work
+                   and entry[1] == ("train" if route == "armed" else route) and entry[0] in scope]
+        if not choices:
+            if anchored is None:
+                unmatched += (work, sha, route) in read_in_week
+            elif anchored not in outside:
+                when = datetime.fromtimestamp(commits[anchored]["ct"], tz=timezone.utc)
+                unmatched += lo <= when < hi
+            continue
+        expected.difference_update(choices)
+        matched.append((issue, risk, confirmed))
+    shadow = {issue for issue, risk, ok in matched if risk == "elevated" and not ok}
+    unavailable = (history_problem or coverage["status"] != "observed" or coverage["partial_tail"]
+                   or coverage["bad_lines"] or expected or unmatched or invalid or not matched)
+    return {"status": "unverified" if unavailable else "observed", "coverage": coverage["status"],
+            "partial_tail": coverage["partial_tail"], "bad_lines": coverage["bad_lines"], "invalid": invalid,
+            "unmatched": unmatched, "missing_issues": sorted({entry[3] for entry in expected if entry[3] is not None}),
+            "missing_landings": len(expected), "observed_landings": len(matched), "outside_routes": len(outside),
+            "critical_landed": sum(risk == "critical" for _, risk, _ in matched),
+            "elevated_landed": sum(risk == "elevated" for _, risk, _ in matched),
+            "critical_landed_unconfirmed": sum(risk == "critical" and not ok for _, risk, ok in matched),
+            "elevated_landed_unconfirmed": sum(risk == "elevated" and not ok for _, risk, ok in matched),
+            "elevated_issues": sorted(shadow),
+            "elevated_defects": [defect for defect in defects.get("defects", []) if defect["introduced_by"] in shadow],
+            "elevated_preliminary": sorted(shadow.intersection(defects.get("preliminary", ()))),
+            "elevated_defect_status": defects["status"]}
+
+
+def _product_defects(root: Path, lo: datetime, now: datetime, works: dict, issues: list[dict] | None,
+                     problem: str | None, cut: dict | None, fetch_issue, history_problem: bool) -> dict:
+    if issues is None:
+        return {"status": _unavailable(problem or "gh issue data unreadable")}
+    config, _ = _outcome_config(root)
+    deliveries = _ship_deliveries(works, _train_rows(_common_dir(root)), now)
+    block = _shipped_defects(root, issues, deliveries, lo, now, bug_labels=config["bug_labels"],
+                             cut=cut, fetch_issue=fetch_issue)
+    block["preliminary"] = sorted(n for n, (at, _) in deliveries.items() if now < at + timedelta(days=30))
+    if history_problem:
+        block["status"] = "incomplete"
+    return block
+
+
+def product_table(root: Path, week: str | None = None, *, now: datetime | None = None, fetch=None, fetch_issue=None) -> dict:
+    now = now or datetime.now(timezone.utc)
+    week, lo, hi = _product_week(week, now)
+    ref, tip = _product_snapshot(root)
+    history, landings, order = _product_history(root, tip, lo, hi)
+    history_problem = bool(history["shallow"] or history.get("shallow_unread"))
+    partial_history = bool(history["possible_ff"] or history.get("claims_unread"))
+    fetch_issue = fetch_issue or _gh_single_issue
+    issues, why, cut = (fetch or _gh_issues)(root, lo, resolve_subs=False) if lo <= now else ([], None, None)
+    try:
+        if history_problem or issues is None:
+            raise ValueError(why or "integration history incomplete")
+        population = _product_population(root, tip, landings, issues, fetch_issue)
+        population_status = "incomplete: merge time or issue claims unavailable" if partial_history else "observed"
+    except ValueError as exc:
+        population, population_status = [], _unavailable(str(exc))
+    selected = {row["issue"] for row in population}
+    path = root / ".process-work/improvement" / f"{week}.md"
+    _, votes = _verdicts(_read_product_report(path))
+    verdicts = dict.fromkeys(_VERDICTS, 0)
+    workarounds = []
+    for n, (_, _, verdict, workaround) in votes.items():
+        verdicts[verdict] += 1
+        if workaround:
+            workarounds.append({"issue": n, "text": workaround})
+    changes = list(_plan_changes(root, tip, lo, hi))
+    defects = _product_defects(root, lo, now, history["works"], issues, why, cut, fetch_issue, history_problem)
+    hold = _product_hold(root, ref, lo, hi, now, landings, order, history["table"], changes, defects,
+                         history_problem or partial_history)
+    if "defects" in defects:
+        rows = [row for row in defects["defects"] if row["introduced_by"] in selected]
+        defects.update(defects=rows, count=len(rows), unknown_severity=sum(r["severity"] == "unknown_severity" for r in rows),
+                       preliminary=sorted(selected.intersection(defects["preliminary"])))
+        if population_status != "observed":
+            defects["status"] = population_status
+    week_tip = _window_end(root, tip, hi - timedelta(seconds=1))
+    items = [item for item in flow_items(root, branch=week_tip, now=now) if item["issue"] in selected] if week_tip and selected else []
+    try:
+        metrics = works_table(root, lo, hi, items=items, records_at=week_tip)["rows"] if items else []
+        fields = ("issue", "lead_h", "plan_rounds", "code_rounds")
+        works = [{field: row[field] for field in fields} for row in metrics]
+    except (OSError, ValueError) as exc:
+        works = _unavailable(str(exc))
+    try:
+        import owner_touch  # noqa: PLC0415 — capture moved owner activity out of process_kpis
+        touches = owner_touch._owner_week(owner_touch._owner_activity(root, [(lo, hi)]), lo, hi)
+    except (OSError, ValueError) as exc:
+        touches = _unavailable(str(exc))
+    return {"week": week, "since": lo.isoformat(), "until": hi.isoformat(), "as_of": now.isoformat(),
+            "integration": tip, "population": population, "population_status": population_status,
+            "possible_fast_forward_issues": history["possible_ff"],
+            "effectiveness": {"verdicts": verdicts, "workarounds": workarounds,
+                              "project_evidence": _product_evidence(root, ref, tip), "reality": _reality_counts(changes)},
+            "correctness": {"shipped_defects": defects, "hold": hold},
+            "efficiency": {"works": works, "owner_touch": touches}}
+
+
+def _edit_product(root: Path, args, week: str, lo: datetime, hi: datetime) -> str:
+    from process_git import FileLock, atomic_write_text
+
+    path = root / ".process-work/improvement" / f"{week}.md"
+    common = _common_dir(root)
+    if common is None:
+        raise ValueError("cannot lock the weekly report outside a git checkout")
+    with FileLock(common / "product-verdicts.lock"):
+        text = _read_product_report(path)
+        section, votes = _verdicts(text)
+        if args.product_action == "select":
+            if section:
+                return f"product: kept {len(votes)} selected in {week}"
+            _, tip = _product_snapshot(root)
+            history, landings, _ = _product_history(root, tip, lo, hi)
+            if (history["shallow"] or history.get("shallow_unread") or history["possible_ff"]
+                    or history.get("claims_unread")):
+                raise ValueError("integration history incomplete")
+            issues, why, _ = _gh_issues(root, lo, resolve_subs=False)
+            if issues is None:
+                raise ValueError(why or "gh issue data unreadable")
+            selected = _product_population(root, tip, landings, issues, _gh_single_issue)[:5]
+            nl = "\r\n" if "\r\n" in text else "\n"
+            rows = [f"- #{row['issue']} {_verdict_text(row['title'])}: unanswered{nl}" for row in selected]
+            existing = text.rstrip("\r\n") if text else f"# Improvement {week}"
+            updated = existing + f"{nl}{nl}## {_VERDICT_SECTION}{nl}{nl}" + "".join(rows)
+            visible, written = _verdicts(updated)
+            if not visible or written.keys() != {row["issue"] for row in selected}:
+                raise ValueError(f"cannot add a visible {_VERDICT_SECTION} section to {path.name}")
+            atomic_write_text(path, updated)
+            return f"product: selected {len(rows)} for {week}"
+        match = re.fullmatch(r"#?([1-9][0-9]*)", args.issue)
+        issue = int(match[1]) if match else None
+        if issue not in votes:
+            raise ValueError(f"{args.issue} was not selected for {week}")
+        index, title, _, _ = votes[issue]
+        workaround = _verdict_text(args.workaround or "")
+        detail = _WORKAROUND_SEPARATOR + workaround if workaround else ""
+        lines = text.splitlines(keepends=True)
+        ending = lines[index][len(lines[index].rstrip("\r\n")):]
+        lines[index] = f"- #{issue} {title}: {args.verdict}{detail}{ending}"
+        updated = "".join(lines)
+        _, written = _verdicts(updated)
+        if issue not in written or written[issue][2:] != (args.verdict, unescape(workaround) or None):
+            raise ValueError(f"cannot write a visible verdict for #{issue}")
+        atomic_write_text(path, updated)
+        return f"product: saved #{issue} for {week}"
+
+
+def _fill_rate(total: int, filled: int) -> dict:
+    return {"total": total, "filled": filled, "rate": filled / total if total else None}
+
+
+def _finding_ids(path: str, text: str, findings: list[str]) -> dict[str, int]:
+    from check_review import report_header
+
+    head = report_header(text, strict=True, literal_work=True)
+    work, phase = head.get("work", []), head.get("phase", [])
+    phase = phase[0] if len(phase) == 1 else "code" if not phase else None
+    round_ = _report_round(path, head)
+    header = re.split(r"\n[ \t]*\n", text, maxsplit=1)[0]
+    model = re.search(r"(?mi)^model:[ \t]*([a-z0-9]+)", header)
+    if len(work) != 1 or not work[0] or phase not in ("plan", "code") or not round_:
+        return {}
+    ids = {}
+    for ordinal, line in enumerate(findings, 1):
+        by = re.search(r"(?:^|\s)by=([a-z][a-z0-9-]*)(?:\s|$)", line)
+        family = model[1].lower() if model else by[1] if by else None
+        if family:
+            ids[f"{work[0]}-{phase}-r{round_}-{family}-{ordinal}"] = ordinal
+    return ids
+
+
+def _judge_findings(root: Path, tip: str, lo: datetime, hi: datetime) -> dict:
+    from check_review import REVIEW_REPORTS, readable
+    from critical_hold import section
+
+    reports = {}
+    for sha, when, paths in _changed_snapshots(root, tip, REVIEW_REPORTS):
+        if when >= hi:
+            continue
+        for path in paths:
+            if not path.endswith(".md"):
+                continue
+            raw = _git_out(root, "show", f"{sha}:{path}")
+            if raw is None:
+                raise ValueError(f"cannot read {path} at {sha}")
+            first = reports[path][0] if path in reports else when
+            reports[path] = first, readable(raw)
+    total = filled = unresolved = 0
+    known = set()
+    for path, (when, raw) in sorted(reports.items(), key=lambda item: (item[1][0], item[0])):
+        findings = [match[1] for line in raw.splitlines() if (match := _JUDGE_FINDING_LINE.match(line))]
+        ids = _finding_ids(path, raw, findings)
+        if lo <= when < hi:
+            total += len(findings)
+            rows = defaultdict(list)
+            for line in section(raw, "Finding effects"):
+                if line.startswith("|") and line.endswith("|"):
+                    cells = tuple(cell.strip() for cell in line[1:-1].split("|"))
+                    if len(cells) == 4 and cells[0] in ids:
+                        rows[cells[0]].append(cells[1:])
+            for ident, group in rows.items():
+                if len(group) != 1:
+                    continue
+                repeat, prop, effect = group[0]
+                if prop in ("", "-", "—") or effect in ("", "-", "—"):
+                    continue
+                filled += 1
+                unresolved += (repeat not in ("", "-", "—") and repeat not in known
+                               and ids.get(repeat, ids[ident]) >= ids[ident])
+        known.update(ids)
+    return {**_fill_rate(total, filled), "unresolved": unresolved}
+
+
+def _judge_provenance(root: Path, tip: str, plans: list[tuple[str, str]]) -> dict:
+    from attest_evidence import (
+        _regular_blob_at, criteria_block, marker_lines, marker_visible, provenance_path, provenance_work,
+    )
+    from check_review import plan_stem, record_kind
+    from critical_hold import PLAN_KINDS
+
+    total = filled = 0
+    for path, raw in plans:
+        lines = raw.splitlines()
+        markers = marker_lines(lines, "plan")
+        if (len(markers) != 1 or lines[markers[0] - 1] not in
+                ("<!-- form:plan v1 -->", "<!-- form:plan v1 required -->")
+                or not marker_visible(lines, markers[0])):
+            continue
+        block, _ = criteria_block(raw, path)
+        if block is None:
+            continue
+        total += len(block.ids)
+        work = provenance_work(path)
+        try:
+            metadata = _regular_blob_at(root, tip, provenance_path(work))
+            doc = json.loads(metadata) if metadata is not None else None
+        except ValueError:
+            continue
+        if not isinstance(doc, dict) or doc.get("work") != work or not isinstance(doc.get("rows"), dict):
+            continue
+        source_plan = doc.get("plan")
+        if (not isinstance(source_plan, str) or record_kind(source_plan) not in PLAN_KINDS
+                or plan_stem(source_plan) != plan_stem(path)):
+            continue
+        for ident in block.ids:
+            row = doc["rows"].get(f"AC-{ident}")
+            if (isinstance(row, dict) and isinstance(row.get("source"), str) and row["source"].strip()
+                    and row.get("verified") in ("named", "present", "run", "passed", "red-green", "confirmed")
+                    and row.get("kind") in ("unit", "integration", "device", "runtime", "other")):
+                filled += 1
+    return _fill_rate(total, filled)
+
+
+def judge_table(root: Path, lo: datetime, hi: datetime) -> dict:
+    if lo >= hi:
+        raise ValueError("judge window must have since < until")
+    from critical_hold import PLAN_KINDS
+
+    _, tip = _product_snapshot(root)
+    cutoff = hi.replace(microsecond=0) if hi.microsecond else hi - timedelta(seconds=1)
+    snapshot = _window_end(root, tip, cutoff)
+    plans = _panel_records(root, PLAN_KINDS, snapshot) if snapshot else []
+    provenance = _unavailable("cannot read integration plans") if plans is None else _judge_provenance(root, snapshot, plans)
+    return {"since": lo.isoformat(), "until": hi.isoformat(),
+            "finding_effects": _judge_findings(root, tip, lo, hi), "ac_provenance": provenance}
+
+
+def _product_cli(root: Path, args) -> int:
+    try:
+        week, lo, hi = _product_week(args.week, datetime.now(timezone.utc))
+        if args.product_action:
+            print(_edit_product(root, args, week, lo, hi))
+        else:
+            report = product_table(root, week)
+            if args.json:
+                print(json.dumps(report, ensure_ascii=False))
+            else:
+                print(f"[product] {week} · {len(report['population'])} issues · {report['population_status']}")
+                for issue in report["population"]:
+                    print(f"  #{issue['issue']} {issue['title']} ({issue['merged_at']})")
+                for level in ("effectiveness", "correctness", "efficiency"):
+                    print(f"\n{level.capitalize()}")
+                    for key, value in report[level].items():
+                        print(f"  {key}: {json.dumps(value, ensure_ascii=False)}")
+    except (OSError, ValueError) as exc:
+        print(f"product: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def main() -> int:
     import tower
 
-    p = argparse.ArgumentParser(description="process KPI cockpit (read-only)")
+    p = argparse.ArgumentParser(description="process KPI cockpit")
     sub = p.add_subparsers(dest="cmd")
     k = sub.add_parser("cost")
     k.add_argument("--transcripts")
@@ -5296,6 +6747,34 @@ def main() -> int:
     nd = sub.add_parser("nodes")
     nd.add_argument("--days", type=int, default=_NODE_DAYS)
     nd.add_argument("--json", action="store_true")
+    at = sub.add_parser("attest")
+    at.add_argument("--since", type=_capture_time, required=True)
+    at.add_argument("--until", type=_capture_time, required=True)
+    at.add_argument("--baseline", type=Path)
+    at.add_argument("--json", action="store_true")
+    ot = sub.add_parser("owner-touch")
+    ot.add_argument("--weeks", type=int, default=4)
+    ot.add_argument("--json", action="store_true")
+    co = sub.add_parser("cohort").add_subparsers(dest="cohort_action", required=True)
+    co.add_parser("freeze").add_argument("--out", type=Path, default=ROOT / _COHORT_FILE)
+    co.add_parser("check").add_argument("--out", type=Path, default=ROOT / _COHORT_FILE)
+    product = sub.add_parser("product")
+    product.add_argument("--json", action="store_true")
+    product.add_argument("--week")
+    operations = product.add_subparsers(dest="product_action")
+    select = operations.add_parser("select")
+    select.add_argument("--week", default=argparse.SUPPRESS)
+    verdict = operations.add_parser("verdict")
+    verdict.add_argument("issue")
+    verdict.add_argument("verdict", choices=_VERDICTS[:-1])
+    verdict.add_argument("--week", default=argparse.SUPPRESS)
+    verdict.add_argument("--workaround")
+    judge = sub.add_parser("judge")
+    judge.add_argument("--since", type=_capture_time)
+    judge.add_argument("--until", type=_capture_time)
+    judge.add_argument("--json", action="store_true")
+    sub.add_parser("yield").add_argument("--json", action="store_true")
+    sub.add_parser("waste").add_argument("--json", action="store_true")
     sub.add_parser("report")
     args = p.parse_args()
 
@@ -5337,6 +6816,33 @@ def main() -> int:
         return intake(weeks=args.weeks, label=args.label, as_json=args.json)
     if args.cmd == "nodes":
         return nodes(days=args.days, as_json=args.json)
+    if args.cmd == "attest":
+        return _attest_cli(ROOT, args)
+    if args.cmd == "owner-touch":
+        try:
+            result = owner_touch_table(ROOT, weeks=args.weeks)
+        except (OSError, ValueError) as exc:
+            print(f"owner-touch: {exc}", file=sys.stderr)
+            return 2
+        return _capture_result("owner-touch", result, args.json)
+    if args.cmd == "cohort":
+        return cohort(ROOT, args.cohort_action, args.out)
+    if args.cmd == "product":
+        return _product_cli(ROOT, args)
+    if args.cmd == "judge":
+        try:
+            if (args.since is None) != (args.until is None):
+                raise ValueError("pass both --since and --until")
+            _, lo, hi = _product_week(None, datetime.now(timezone.utc))
+            result = judge_table(ROOT, args.since or lo, args.until or hi)
+        except (OSError, ValueError) as exc:
+            print(f"judge: {exc}", file=sys.stderr)
+            return 2
+        return _capture_result("judge", result, args.json)
+    if args.cmd == "yield":
+        return _capture_result("yield", yield_table(ROOT), args.json)
+    if args.cmd == "waste":
+        return _capture_result("waste", waste_table(ROOT), args.json)
 
     if args.cmd == "cost" and args.issue is not None:
         import dispatch  # one reader of dispatch records, policy and transcripts

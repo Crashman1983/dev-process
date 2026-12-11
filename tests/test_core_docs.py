@@ -45,6 +45,20 @@ def test_core_docs_present_clean_and_no_leaks(render_ro):
             assert k not in text, f"reference-project term '{k}' leaked in {rel}"
 
 
+def test_product_contract_in_core_process_docs(render_ro):
+    out = render_ro({"project_name": "demo"})
+    workflow = _read(out, "docs/process/workflow.md")
+    for token in ("## Reality check", "build|no-build|reuse|recut|consolidate",
+                  "## Owner examples", "EX-<n>", "ac-provenance.json", "ex-unproven"):
+        assert token in workflow, token
+    tower = _read(out, "docs/process/tower.md")
+    for token in ("--section owner_examples", "confirm <work> --examples", "--digest", "--risk"):
+        assert token in tower, token
+    optimization = _read(out, "docs/process/optimization.md")
+    for token in ("Effectiveness", "Correctness", "Efficiency", "process_kpis.py product"):
+        assert token in optimization, token
+
+
 def test_kernel_and_dynamic_module_lists(render_ro):
     out = render_ro({
         "project_name": "demo",
@@ -456,3 +470,44 @@ def test_status_docs_name_the_blocked_classes_and_answer_row(render_ro):
         assert "--class" in text
         for cls in ("decision", "form", "red", "wait", "infra", "other"):
             assert f"`{cls}`" in text, (rel, cls)
+
+
+def test_capture_commands_documented(render_ro):
+    root = render_ro({"project_name": "d"}, raw=True)
+    docs = root / "docs/process"
+    assert not (docs / "improvement-weekly.md").exists()
+    optimization = (docs / "optimization.md").read_text(encoding="utf-8")
+    for command in ("attest", "owner-touch", "cohort freeze", "cohort check", "outcomes",
+                    "yield", "waste", "losses"):
+        assert f"process_kpis.py {command}" in optimization
+    assert "`would-write`" in optimization and "blocking owner wait" in optimization
+
+
+def test_capture_weekly_and_bug_template_documented(render_ro):
+    root = render_ro({"project_name": "d", "modules": {"telemetry": True, "optimization": True,
+                                                     "github_issues": True}})
+    docs = root / "docs/process"
+    weekly = (docs / "improvement-weekly.md").read_text(encoding="utf-8")
+    for command in ("attest", "owner-touch", "cohort check", "yield", "waste"):
+        assert f"process_kpis.py {command}" in weekly
+    bug = (root / ".github/ISSUE_TEMPLATE/bug.md").read_text(encoding="utf-8")
+    for marker in ("Introduced-by:", "Duplicate-of:", "severity:critical", "severity:major", "severity:minor"):
+        assert marker in bug
+    github_issues = _read(root, "docs/process/modules/github-issues.md")
+    assert "`Introduced-by: #N`" in github_issues
+    assert "Introduced by:" not in github_issues
+
+
+def test_new_plan_and_report_commands_use_forms_in_all_harnesses(render_ro):
+    out = render_ro({"project_name": "d", "harnesses": {
+        "claude": True, "agents_md": True, "copilot": True, "antigravity": True,
+    }})
+    for rel in (".claude/commands/plan.md", ".agents/skills/plan/SKILL.md",
+                ".github/prompts/plan.prompt.md", "AGENTS.md"):
+        assert "form.py plan new" in _read(out, rel), rel
+    for rel in (".claude/commands/review.md", ".agents/skills/review/SKILL.md",
+                ".github/prompts/review.prompt.md", "AGENTS.md"):
+        assert "form.py report new" in _read(out, rel), rel
+    optimization = _read(out, "docs/process/optimization.md")
+    for term in ("restore form-strict", "weaken form-strict", "--hold-until", "status form-strict", "40 chains"):
+        assert term in optimization

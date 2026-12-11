@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 import shlex
 import subprocess
 import sys
@@ -16,6 +18,18 @@ REPORT = ".process-work/reviews/widget.md"
 TITLE = "When opened, the widget shall display the summary."
 TRACES = f"- AC-1: {TITLE}\n- AC-1: `web/a.spec.ts::Titel (dark)`\n"
 BASE_TEXT = "# Widget\n\nissue: #7\ntier: 2\n"
+OWNER_EXAMPLES = ("## Owner examples\n\n- EX-1: Open the widget → The summary appears.\n"
+                  "- EX-2: Close the widget → The summary disappears.\n")
+
+
+def risky_form():
+    rows = (f"- AC-1: {TITLE}\n- AC-1: `tests/test_widget.py::test_open`\n"
+            "- AC-2: When closed, the widget shall hide the summary.\n"
+            "- AC-2: `tests/test_widget.py::test_close`\n")
+    return (BASE_TEXT + "risk: elevated\n\n<!-- form:plan v1 required -->\n\n"
+            "## Core goal\n\nShow the summary.\n\n## Tasks\n\nBuild the widget.\n\n"
+            "## Tests\n\nExercise both actions.\n\n## Acceptance criteria\n\n" + sealed(rows)
+            + "\n## Residuals\n\nNone.\n\n" + OWNER_EXAMPLES)
 
 
 def sealed(rows=TRACES):
@@ -58,6 +72,103 @@ def new_report(root, *args, explicit=True):
 
 def add_ac(root, test="web/a.spec.ts::Titel (dark)"):
     return ok(root, "ac", "add", "--plan", PLAN, "--text", TITLE, "--test", test)
+
+
+def test_ex_unmapped_finding(repo):
+    mod = load_script(repo / "scripts/process/form.py")
+    text = (BASE_TEXT + "risk: critical\n\n## Owner examples\n\n"
+            "- EX-1: Open the widget → The summary appears.\n"
+            "- EX-2: Close the widget → The summary disappears.\n\n"
+            "## Acceptance criteria\n\n" + sealed(TRACES +
+                "- AC-2: When closed, the widget shall hide the summary.\n"
+                "- AC-2: `web/a.spec.ts::Close the widget`\n"))
+    work = "widget"
+    sidecar = f".process-work/{work}/ac-provenance.json"
+    provenance = {"work": work, "plan": PLAN, "rows": {"AC-1": {"source": "EX-1"}}}
+    findings = mod.example_findings(PLAN, text.encode(), read={sidecar: json.dumps(provenance)}.get)
+    assert len(findings) == 1
+    assert "form.ex-unmapped" in findings[0] and "EX-2" in findings[0]
+    provenance["rows"]["AC-2"] = {"source": "EX-2"}
+    assert mod.example_findings(PLAN, text.encode(), read={sidecar: json.dumps(provenance)}.get) == []
+
+
+def test_staged_form_checks_the_index_for_example_provenance(repo):
+    (repo / PLAN).write_text(risky_form())
+    git(repo, "add", PLAN)
+    for n in (1, 2):
+        ok(repo, "ac", "meta", PLAN, f"AC-{n}", "--source", f"EX-{n}")
+    missing = ok(repo, "check", "--staged")
+    assert missing.stderr.count("form.ex-unmapped") == 2
+    sidecar = ".process-work/widget/ac-provenance.json"
+    git(repo, "add", "-f", sidecar)
+    (repo / sidecar).unlink()
+    assert "form.ex-unmapped" not in ok(repo, "check", "--staged").stderr
+
+
+def test_written_example_provenance_reaches_attest_and_product_judge(render_git, tmp_path):
+    root = render_git(tmp_path, {"project_name": "d", "modules": {"telemetry": True}})
+    git(root, "checkout", "-qb", "7-widget")
+    (root / PLAN).write_text(risky_form())
+    test = root / "tests/test_widget.py"
+    test.parent.mkdir(exist_ok=True)
+    test.write_text("def test_open():\n    assert True\n\ndef test_close():\n    assert True\n")
+    git(root, "add", PLAN, str(test))
+    git(root, "commit", "-qm", "test: exercise the widget examples")
+
+    def attest_notes():
+        (root / REPORT).unlink(missing_ok=True)
+        ok(root, *new_report(root, "--out", REPORT))
+        for n, action in enumerate(("open", "close"), start=1):
+            ok(root, "evidence", "set", "--report", REPORT, "--ac", str(n), "--test",
+               f"tests/test_widget.py::test_{action}")
+        result = subprocess.run(
+            [sys.executable, "scripts/process/attest.py", "--work", "widget", "--with", REPORT,
+             "--tier", "2", "--reviewer", "lens", "--model", "gpt-5.3-codex", "--verdict", "pass",
+             "--independence", "bundle,non-implementing,cross-model", "--dry-run"],
+            cwd=root, capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        return result.stderr
+
+    assert attest_notes().count("ex-unproven") == 2
+    for n in (1, 2):
+        ok(root, "ac", "meta", PLAN, f"AC-{n}", "--source", f"EX-{n}",
+           "--verified", "present", "--kind", "unit")
+    git(root, "add", "-f", ".process-work/widget/ac-provenance.json")
+    git(root, "commit", "-qm", "docs: bind owner examples")
+    notes = attest_notes()
+    assert "ex-unproven" not in notes, notes
+    git(root, "checkout", "-q", "main")
+    git(root, "merge", "-q", "--ff-only", "7-widget")
+    now = datetime.now(timezone.utc)
+    judge = subprocess.run(
+        [sys.executable, "scripts/process/process_kpis.py", "judge", "--json",
+         "--since", (now - timedelta(days=1)).isoformat(),
+         "--until", (now + timedelta(days=1)).isoformat()],
+        cwd=root, capture_output=True, text=True)
+    assert judge.returncode == 0, judge.stderr
+    assert json.loads(judge.stdout)["ac_provenance"] == {"total": 2, "filled": 2, "rate": 1.0}
+
+
+@pytest.mark.parametrize("incomplete", ["missing-section", "missing-field", "invalid-outcome",
+                                         "duplicate-outcome", "placeholder"])
+def test_reality_unset_only_produces_an_observation(repo, incomplete):
+    mod = load_script(repo / "scripts/process/form.py")
+    reality = ("\n## Reality check\n\n- exists: A summary\n- solved: The contents are present\n"
+               "- reuse: Existing summary\n- cut: Duplicate tab\n- systemic: Two paths disagree\n"
+               "- outcome: reuse\n")
+    incomplete_reality = {
+        "missing-section": "",
+        "missing-field": reality.replace("- cut: Duplicate tab\n", ""),
+        "invalid-outcome": reality.replace("outcome: reuse", "outcome: later"),
+        "duplicate-outcome": reality + "- outcome: build\n",
+        "placeholder": reality.replace("Two paths disagree", "TODO"),
+    }[incomplete]
+    assert mod.reality_outcome(BASE_TEXT + reality) == "reuse"
+    assert mod.reality_findings(PLAN, (BASE_TEXT + reality).encode()) == []
+    data = (BASE_TEXT + incomplete_reality).encode()
+    findings = mod.reality_findings(PLAN, data)
+    assert len(findings) == 1 and "form.reality-unset" in findings[0]
+    assert mod.form_findings(PLAN, data) == []
 
 
 def test_ac_writers_round_trip_and_preserve_crlf(repo):
@@ -149,6 +260,30 @@ def test_form_rejects_an_underscored_declaration_even_when_the_legacy_reader_can
     (repo / PLAN).write_text(BASE_TEXT + "\n" + sealed() + "\n- _AC-9_: The widget shall flush.\n")
     result = form(repo, "check", "--plan", PLAN)
     assert result.returncode == 1 and "outside the sealed block" in result.stderr
+
+
+def test_289_attest_cannot_hide_a_later_cell_criterion_behind_a_seal(repo):
+    """AC-11: a keyless table outside the seal still carries main's evidence obligation."""
+    add_ac(repo, "tests/test_widget.py::test_open")
+    plan = repo / PLAN
+    plan.write_text(plan.read_text() + "\n## Acceptance criteria\n\n"
+                    "| # | Criterion |\n| --- | --- |\n"
+                    "| 2 | AC-2: When closed, the widget shall stop. |\n")
+    test = repo / "tests/test_widget.py"
+    test.parent.mkdir(exist_ok=True)
+    test.write_text("def test_open():\n    assert True\n")
+    git(repo, "add", PLAN, str(test))
+    git(repo, "commit", "-qm", "test: name widget coverage")
+    ok(repo, *new_report(repo, "--out", REPORT))
+    ok(repo, "evidence", "set", "--report", REPORT, "--ac", "1", "--test",
+       "tests/test_widget.py::test_open")
+    run = subprocess.run(
+        [sys.executable, "scripts/process/attest.py", "--work", "widget", "--with", REPORT,
+         "--tier", "2", "--reviewer", "lens", "--model", "gpt-5.3-codex", "--verdict", "pass",
+         "--independence", "bundle,non-implementing,cross-model", "--dry-run"],
+        cwd=repo, capture_output=True, text=True,
+    )
+    assert run.returncode == 1 and "AC-2 has no line in the report" in run.stderr, run.stderr
 
 
 @pytest.mark.parametrize("criterion", ["1", "AC-1", "AC1", "AC 1"])
@@ -507,7 +642,7 @@ def test_evidence_set_keeps_other_rows(repo, marked):
     path = repo / REPORT
     header = path.read_bytes().replace(b"\n", b"\r\n")
     if not marked:
-        header = header.replace(b"<!-- form:report v1 -->\r\n", b"")
+        header = header.replace(b"<!-- form:report v1 required -->\r\n", b"")
     other = b"  - AC-2: unproven\t\n"
     before = header + b"- AC-1: unproven\r\n" + other + b"- AC-1: struck\r\n"
     path.write_bytes(before)
@@ -662,3 +797,229 @@ def test_plan_qualify_preserves_code_comments_and_existing_citations(repo):
     assert path.read_bytes() == after
     assert form(repo, *args, "--story", "NAV-US-003").returncode == 1
     assert path.read_bytes() == after
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_both_report_markers_full_chain(repo, legacy):
+    """AC-1/2, R2-1: both markers survive writers, staged checks and attest."""
+    bundle = repo / "bundle.md"
+    built = subprocess.run(
+        [sys.executable, "scripts/process/make_review_bundle.py", "--base", "main",
+         "--skip-preflight", "-o", str(bundle)], cwd=repo, capture_output=True, text=True)
+    assert built.returncode == 0, built.stderr
+    assert "form: required" in bundle.read_text().split("\n\n", 1)[0]
+    ok(repo, *new_report(repo, "--bundle", str(bundle), "--out", REPORT, explicit=False))
+    path = repo / REPORT
+    required = "<!-- form:report v1 required -->"
+    assert required in path.read_text()
+    assert f"bundle: sha256={hashlib.sha256(bundle.read_bytes()).hexdigest()}" in path.read_text()
+    if legacy:
+        path.write_text(path.read_text().replace(required, "<!-- form:report v1 -->"))
+    path.write_text(path.read_text().replace("## Acceptance",
+                                            "FINDING sev=minor action=accept by=codex State question\n\n## Acceptance"))
+    ok(repo, "finding", "effect", REPORT, "--n", "1", "--property", "State", "--effect", "Named a boundary")
+    ok(repo, "evidence", "set", "--report", REPORT, "--ac", "1", "--unproven")
+    ok(repo, "report", "verdict", "--report", REPORT, "block")
+    git(repo, "add", REPORT)
+    ok(repo, "check", "--staged")
+    run = subprocess.run(
+        [sys.executable, "scripts/process/attest.py", "--work", "widget", "--with", REPORT,
+         "--bundle", str(bundle), "--tier", "2", "--reviewer", "lens", "--model", "gpt-5.3-codex",
+         "--independence", "bundle,non-implementing", "--verdict", "block"],
+        cwd=repo, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr + run.stdout
+    assert path.read_text().rsplit("\n## ", 1)[1] == "Acceptance\n- AC-1: unproven\n"
+
+
+def test_plan_new_sealed_passes_contract(repo):
+    """AC-1/9, R2-12: a new plan is sealed and can graduate from placeholders."""
+    rel = ".process-work/plans/2026-10-14-new-widget.md"
+    path = repo / rel
+    command = ("plan", "new", "--path", rel, "--title", "New widget", "--issue", "#8",
+               "--tier", "2", "--risk", "elevated")
+    missing = form(repo, *command)
+    assert missing.returncode == 2 and "--ac" in missing.stderr
+    assert not path.exists()
+    ok(repo, *command, "--ac", TITLE, "--test", "AC-1=tests/widget.py::test_open",
+       "--ac", "When closed, the widget shall hide the summary.",
+       "--test", "AC-2=tests/widget.py::test_close")
+    original = path.read_bytes()
+    assert b"<!-- form:plan v1 required -->" in original
+    assert b"## Owner examples" in original and b"## Reality check" in original
+    assert b"AC-1: `tests/widget.py::test_open`" in original
+    assert form(repo, *command, "--ac", TITLE).returncode == 2
+    assert path.read_bytes() == original
+    mod = load_script(repo / "scripts/process/form.py")
+    findings = mod.contract_findings(rel, original)
+    assert findings and all("form.placeholder" in f or "form.owner-examples" in f for f in findings), findings
+    draft, _ = original.decode().split("## Owner examples", 1)
+    path.write_text(draft.replace("TODO", "Filled") + OWNER_EXAMPLES)
+    for n in (1, 2):
+        ok(repo, "ac", "meta", rel, f"AC-{n}", "--source", f"EX-{n}")
+    ok(repo, "check", "--plan", rel)
+    assert not mod.contract_findings(rel, path.read_bytes())
+    git(repo, "add", rel)
+    git(repo, "commit", "-qm", "docs: fill plan")
+    bundle = subprocess.run(
+        [sys.executable, "scripts/process/make_review_bundle.py", "--base", "main",
+         "--plan-review", "--plan", "new-widget"], cwd=repo, capture_output=True, text=True)
+    assert bundle.returncode == 0 and "form." not in bundle.stderr, bundle.stderr
+
+
+def test_plan_new_without_tests_returns_editable_sealed_draft(repo):
+    rel = ".process-work/plans/draft.md"
+    ok(repo, "plan", "new", "--path", rel, "--title", "Draft", "--issue", "#8", "--tier", "2",
+       "--risk", "low", "--ac", TITLE)
+    mod = load_script(repo / "scripts/process/form.py")
+    data = (repo / rel).read_bytes()
+    findings = mod.contract_findings(rel, data)
+    assert all("form.placeholder" in f for f in findings)
+    assert any("AC-1" in f and "ac test" in f for f in findings)
+    ok(repo, "ac", "test", "--plan", rel, "--id", "AC-1", "--test", "tests/widget.py::test_open")
+    assert not any("AC-1" in f for f in mod.contract_findings(rel, (repo / rel).read_bytes()))
+
+
+def test_missing_section_and_seal_are_findings(repo):
+    mod = load_script(repo / "scripts/process/form.py")
+    data = b"# Widget\n\n<!-- form:plan v1 required -->\n\nissue: #7\ntier: 2\nrisk: low\n"
+    findings = mod.contract_findings(PLAN, data)
+    assert any("form.section-missing" in f and "## Acceptance criteria" in f for f in findings)
+    assert any("form.seal-missing" in f and "form.py ac" in f for f in findings)
+
+
+@pytest.mark.parametrize(("line", "placeholder"), [
+    ("<details>More details</details>", False),
+    ("<details>\nMore details\n</details>", False),
+    ("<https://example.test/>", False),
+    ("...the remainder follows.", False),
+    ("TODO is the name of the imported field.", False),
+    ("<replace this>", True),
+    ("...", True),
+    ("TODO", True),
+])
+def test_contract_placeholders_are_whole_values(repo, line, placeholder):
+    ok(repo, "plan", "new", "--path", PLAN.replace("widget", "sample"), "--title", "Sample",
+       "--issue", "#7", "--tier", "1", "--risk", "low", "--ac", TITLE,
+       "--test", "AC-1=tests/test_app.py::test_open")
+    sample = PLAN.replace("widget", "sample")
+    data = (repo / sample).read_text().replace("TODO: describe the outcome.", line, 1).encode()
+    findings = load_script(repo / "scripts/process/form.py").contract_findings(sample, data)
+    assert any("form.placeholder" in f and "## Core goal" in f for f in findings) is placeholder
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_finding_ids_differ_by_phase(repo, legacy):
+    """R2-11: matching work, ordinal, family and round remain distinct by phase."""
+    reports = Path(REPORT).parent
+    original_finding = "FINDING sev=minor action=follow-up by=codex A finding about state"
+    ids = []
+    for phase in ("plan", "code"):
+        report = (reports / f"{phase}.md").as_posix()
+        flags = ("--plan-review",) if phase == "plan" else ()
+        ok(repo, *new_report(repo, "--round", "1", "--out", report, *flags))
+        path = repo / report
+        raw = path.read_text().replace("## Acceptance", f"{original_finding}\n\n## Acceptance")
+        if legacy:
+            raw = raw.replace("form:report v1 required", "form:report v1")
+        path.write_text(raw)
+        fix = ("finding", "effect", report, "--n", "1", "--property", "Form state",
+               "--effect", "Named a missing transition")
+        ok(repo, *fix)
+        expected = f"widget-{phase}-r1-codex-1"
+        ids.append(expected)
+        assert f"| {expected} | - | Form state | Named a missing transition |" in path.read_text()
+        ok(repo, *fix, "--repeat-of", "earlier-code-r1-codex-1")
+        assert path.read_text().count(f"| {expected} |") == 1
+        assert path.read_text().count(original_finding + "\n") == 1
+        assert path.read_text().rsplit("\n## ", 1)[1] == "Acceptance\n"
+        ok(repo, "check", "--report", report)
+    assert ids[0] != ids[1]
+
+
+def test_ac_meta_sidecar_leaves_seal_valid(repo):
+    """AC-13, R2-2: provenance has its own bytes and requires a sealed criterion."""
+    add_ac(repo, "tests/test_widget.py::test_open")
+    path = repo / PLAN
+    original = path.read_bytes()
+    test = repo / "tests/test_widget.py"
+    test.parent.mkdir(exist_ok=True)
+    test.write_text("def test_open():\n    assert True\n")
+    git(repo, "add", PLAN, str(test))
+    git(repo, "commit", "-qm", "test: name widget coverage")
+    ok(repo, *new_report(repo, "--out", REPORT))
+    ok(repo, "evidence", "set", "--report", REPORT, "--ac", "1", "--test",
+       "tests/test_widget.py::test_open")
+    attest = [sys.executable, "scripts/process/attest.py", "--work", "widget", "--with", REPORT,
+              "--tier", "2", "--reviewer", "lens", "--model", "gpt-5.3-codex", "--verdict", "pass",
+              "--independence", "bundle,non-implementing,cross-model", "--dry-run"]
+    before = subprocess.run(attest, cwd=repo, capture_output=True, text=True)
+    assert before.returncode == 0, before.stderr
+    rel = ".process-work/widget/ac-provenance.json"
+    sidecar = repo / rel
+    ok(repo, "ac", "meta", PLAN, "AC-1", "--source", "EX-1", "--confirmed", "yes",
+       "--verified", "red-green", "--kind", "integration")
+    assert json.loads(sidecar.read_bytes()) == {
+        "work": "widget", "plan": PLAN, "rows": {
+            "AC-1": {"source": "EX-1", "confirmed": True, "verified": "red-green", "kind": "integration"},
+        },
+    }
+    assert path.read_bytes() == original
+    git(repo, "add", PLAN)
+    ok(repo, "check", "--staged")
+    after = subprocess.run(attest, cwd=repo, capture_output=True, text=True)
+    assert (after.returncode, after.stdout, after.stderr) == (before.returncode, before.stdout, before.stderr)
+    ok(repo, "ac", "meta", PLAN, "AC-1", "--kind", "unit")
+    prior = sidecar.read_bytes()
+    assert json.loads(prior)["rows"]["AC-1"]["source"] == "EX-1"
+    denied = form(repo, "ac", "meta", PLAN, "AC-2", "--source", "EX-2")
+    assert denied.returncode != 0 and "seal" in denied.stderr
+    ok(repo, "ac", "strike", "--plan", PLAN, "--id", "AC-1", "--reason", "superseded")
+    denied = form(repo, "ac", "meta", PLAN, "AC-1", "--source", "EX-2")
+    assert denied.returncode != 0 and "struck" in denied.stderr
+    assert sidecar.read_bytes() == prior
+
+
+@pytest.mark.parametrize("work", [
+    "improvement", "journal", "live", "optimizations", "plans", "reports", "reviews",
+    "state", "template-delta", "tmp", "umbrellas", "Reviews",
+])
+def test_ac_meta_refuses_reserved_process_work_slugs(repo, work):
+    """AC-13, R2-2: metadata cannot occupy a reserved work directory."""
+    add_ac(repo)
+    plan = PLAN.replace("widget", work)
+    (repo / PLAN).rename(repo / plan)
+    result = form(repo, "ac", "meta", plan, "AC-1", "--kind", "integration")
+    assert result.returncode != 0
+    assert "reserved .process-work directory" in result.stderr and work in result.stderr
+    assert f"mv -i -- {plan} {plan.removesuffix('.md')}-work.md" in result.stderr
+    assert not (repo / ".process-work" / work / "ac-provenance.json").exists()
+
+
+def test_ac_meta_device_provenance_round_trips_to_kpis(render_git, tmp_path):
+    """AC-13, R2-2: the reader sees the real sidecar in the closure snapshot."""
+    root = render_git(tmp_path, {"project_name": "d", "modules": {"telemetry": True}})
+    (root / PLAN).write_text(BASE_TEXT)
+    add_ac(root)
+    ok(root, "ac", "meta", PLAN, "AC-1", "--kind", "device")
+    now = datetime.now(timezone.utc)
+    recorded = now - timedelta(days=2)
+    closed = now - timedelta(days=1)
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "docs: record device evidence",
+        env=dict(os.environ, GIT_AUTHOR_DATE=recorded.isoformat(), GIT_COMMITTER_DATE=recorded.isoformat()))
+    kpis = load_script(root / "scripts/process/process_kpis.py")
+    issue = {"number": 7, "state": "CLOSED", "closedAt": closed.isoformat()}
+    block = kpis._device_waiver(root, "HEAD", {7: {"first": recorded}}, [issue], recorded, now)
+    assert block == {"closures": 1, "with_device": 1, "waived": 0,
+                     "unknown_provenance": 0, "rate": 0.0}
+
+
+@pytest.mark.parametrize("tier", ["0", "4"])
+def test_plan_new_preserves_supported_plan_tiers(repo, tier):
+    rel = ".process-work/plans/another.md"
+    ok(repo, "plan", "new", "--path", rel, "--title", "Another", "--issue", "#8", "--tier", tier,
+       "--risk", "low", "--ac", TITLE, "--test", "AC-1=tests/widget.py::test_open")
+    data = (repo / rel).read_bytes()
+    assert f"tier: {tier}\n".encode() in data
+    mod = load_script(repo / "scripts/process/form.py")
+    assert all("form.placeholder" in f for f in mod.contract_findings(rel, data))

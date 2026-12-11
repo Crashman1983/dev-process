@@ -885,16 +885,21 @@ const SCENARIO = process.argv[2];
     out.after401 = text("token-controls");
   } else if (SCENARIO === "lock-clears-all") {
     await unlock();
+    document.getElementById("flow-panel").open = true;
     take("/api/state").resolve(resp(200, state({ items: [row()],
-      attention: [{ kind: "question-unrouted", severity: "high", what: "SCREEN_X" }] })));
+      attention: [{ kind: "question-unrouted", severity: "high", what: "SCREEN_X" }],
+      flow: JSON.parse(process.argv[3]), flow_age_seconds: 4, gates: [{ gate: "GATE_X" }] })));
     await flush();
-    out.before = all().includes("SCREEN_X");
+    const privateContent = () => ["SCREEN_X", "Start → production", "Updated 4 s ago", "GATE_X"]
+      .filter(value => all().includes(value));
+    out.before = privateContent();
     btn("token-controls", "Token active (lock)").onclick();
     await flush();
+    out.during = privateContent();
     out.controlsDuring = text("token-controls");
     take("/api/state").resolve(resp(503, {}, { "Retry-After": "2" }));
     await flush();
-    out.leak = all().includes("SCREEN_X");
+    out.leak = privateContent();
     out.controls = text("token-controls");
   } else if (SCENARIO === "log-401") {
     await unlock();
@@ -1144,8 +1149,9 @@ def test_page_waiting_counts_each_question_once_per_branch(page):
 
 def test_page_lock_clears_every_box_and_offers_unlock(page):
     """Code review R1 #5."""
-    got = page("lock-clears-all")
-    assert got["before"] and got["leak"] is False
+    got = page("lock-clears-all", {"v": 1, "days": 28, "why": "module_unavailable"})
+    assert got["before"] == ["SCREEN_X", "Start → production", "Updated 4 s ago", "GATE_X"]
+    assert got["during"] == got["leak"] == []
     assert "Unlock" in got["controlsDuring"] and "Unlock" in got["controls"]
 
 

@@ -68,8 +68,9 @@ def test_each_gate_run_leaves_one_event_with_cost_outcome_and_input(render, tmp_
     assert ev["bad"]["outcome"] == "fail" and ev["bad"]["rc"] == 1
     for e in ev.values():
         assert e["head"] == head and e["dirty"] is False and e["branch"] == "main"
-        # ui-check observes by template default (v2.84); every other gate blocks
-        assert e["mode"] == ("shadow" if e["gate"] == "ui-check" else "block") and e["ci"] is False
+        # ui-check and form-strict observe by template default.
+        assert e["mode"] == ("shadow" if e["gate"] in ("ui-check", "form-strict") else "block")
+        assert e["ci"] is False
         assert e["duration_s"] >= 0 and e["ts"].endswith("+00:00")
     # the runner goes on after a failing gate: the verdicts on one commit sit side by side
     assert {"kernel", "ok", "bad", "flip"} <= set(ev)
@@ -251,10 +252,11 @@ def test_failing_gate_records_stderr_error_after_stdout_progress(render, tmp_pat
 def test_gate_output_pinned(render, tmp_path):
     """AC-5. The event gains a reason while the emitted gate text stays exact."""
     out = _project(render, tmp_path)
+    head = git(out, "rev-parse", "HEAD").stdout.strip()
     run = _run(out)
     assert run.returncode == 1
-    # Captured from the pre-change runner on this fixture.
-    assert run.stdout == """\
+    assert run.stdout == f"""\
+form-strict: mode=shadow base={head}
 == running kernel ==
 kernel: OK
 == running decision-records ==
@@ -276,6 +278,7 @@ overlays: OK (0 overlays fit the template)
 == running ui-check ==
 ui-check: note: no branch range against an integration ref — no plan is checked
 ui-check: OK
+== running form-strict ==
 == running ok ==
 == running bad ==
 nope

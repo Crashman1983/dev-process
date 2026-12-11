@@ -1,6 +1,7 @@
 import json
 import pytest
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -49,6 +50,119 @@ def test_core_tools_present(render, tmp_path):
     assert (out / "scripts/process/report.py").is_file()
     assert (out / ".claude/commands/report.md").is_file()
     assert (out / "docs/process/tower.md").is_file()
+
+
+def test_tower_owner_examples_show_committed_risky_works_on_their_branches(render, tmp_path):
+    out = render(tmp_path / "repo with spaces", {"project_name": "d", "modules": {}})
+    _repo(out)
+    inherited = ".process-work/plans/2026-09-20-inherited.md"
+    examples = "EX-1: expired invitation → access refused\nEX-2: valid invitation → access granted"
+    (out / inherited).parent.mkdir(parents=True, exist_ok=True)
+    (out / inherited).write_text(f"risk: elevated\n\n## Owner examples\n{examples}\n", encoding="utf-8")
+    _git(out, "add", inherited)
+    _git(out, "commit", "-qm", "base has an unrelated plan")
+    critical = _worktree(
+        out, "access-rights", {},
+        f"# Invitation rights\n\nissue: #43\nrisk: critical\n\n## Owner examples\n{examples}\n")
+    elevated = _worktree(
+        out, "send-email", {}, f"# Email\n\nissue: #44\nrisk: elevated\n\n## Owner examples\n{examples}\n")
+    _git(out, "worktree", "remove", str(elevated))
+    _worktree(out, "small-copy", {}, "# Copy\n\nissue: #45\nrisk: low\n")
+    (critical / ".process-work/plans/2026-09-20-access-rights.md").write_text(
+        "risk: low\n", encoding="utf-8")
+
+    result = _tower(out, "--json", "--section", "owner_examples")
+    assert result.returncode == 0, result.stderr
+    data = json.loads(result.stdout)
+    assert set(data) == {"owner_examples"}
+    held, shadow = data["owner_examples"]
+    assert (held["branch"], held["work"], held["issue"], held["risk"], held["outcome"], held["reason"]) == (
+        "access-rights", "2026-09-20-access-rights", 43, "critical", "held", "unconfirmed")
+    assert (shadow["branch"], shadow["risk"], shadow["outcome"]) == ("send-email", "elevated", "would-hold")
+    assert shadow["worktree"] is None and "--root" not in shlex.split(shadow["preview"])
+    assert held["examples"] == examples.splitlines()
+    command = shlex.split(held["preview"])
+    assert command[:2] == ["uv", "run"]
+    assert command[command.index("--root") + 1] == str(critical)
+    assert "confirm" in command and "--examples" in command and held["work"] in command
+    assert "--digest" not in command
+    preview = subprocess.run([sys.executable, *command[2:]], cwd=out, capture_output=True, text=True)
+    assert preview.returncode == 0, preview.stderr
+    assert examples in preview.stdout and "digest: " in preview.stdout
+    assert not (critical / "docs/process/confirmations/2026-09-20-access-rights.json").exists()
+    plain = _tower(out)
+    assert plain.returncode == 0, plain.stderr
+    assert "Owner examples" in plain.stdout and held["preview"] in plain.stdout
+    assert all(line in plain.stdout for line in examples.splitlines())
+    assert "critical" in plain.stdout and "would-hold" in plain.stdout
+
+
+def test_tower_owner_examples_report_unreadable_plans(render, tmp_path):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    broken = _worktree(out, "broken", {}, "# Broken\n")
+    path = broken / ".process-work/plans/2026-09-20-broken.md"
+    path.write_bytes(b"\xff")
+    _git(broken, "add", str(path))
+    _git(broken, "commit", "-qm", "unreadable plan")
+
+    result = _tower(out, "--json", "--section", "owner_examples")
+    assert result.returncode == 0, result.stderr
+    [row] = json.loads(result.stdout)["owner_examples"]
+    assert (row["branch"], row["work"], row["reason"]) == ("broken", path.stem, "plan-unreadable")
+    assert row["preview"] is None
+    assert "plan-unreadable" in _tower(out).stdout
+
+
+def test_tower_owner_examples_keep_reviewed_critical_work_after_plan_deletion(render, tmp_path):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    risky = _worktree(out, "risky", {}, "issue: #43\nrisk: critical\n")
+    head = _git(risky, "rev-parse", "HEAD").stdout.strip()
+    base = _git(out, "rev-parse", "HEAD").stdout.strip()
+    journal = risky / ".process-work/journal/2026-09-20-risky.md"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text(
+        "REVIEW work=risky-plan tier=2 reviewer=fresh model=cross "
+        f"independence=bundle,non-implementing verdict=pass round=1 base={base} head={head}\n")
+    (risky / ".process-work/plans/2026-09-20-risky.md").unlink()
+    _git(risky, "add", "-A")
+    _git(risky, "commit", "-qm", "drop plan after review")
+
+    result = _tower(out, "--json", "--section", "owner_examples")
+    assert result.returncode == 0, result.stderr
+    [row] = json.loads(result.stdout)["owner_examples"]
+    assert (row["branch"], row["risk"], row["reason"]) == ("risky", "critical", "plan-deleted")
+    assert row["preview"] is None
+
+
+def test_tower_owner_examples_read_divergent_upstream_with_same_branch_name(render, tmp_path):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    origin = tmp_path / "origin.git"
+    _git(tmp_path, "init", "--bare", "--initial-branch=main", str(origin))
+    _git(out, "remote", "add", "origin", str(origin))
+    _git(out, "push", "--no-verify", "origin", "main")
+    _worktree(out, "access", {"README.md": "local work\n"})
+    pushed = _worktree(out, "risk-source", {}, "issue: #43\nrisk: critical\n")
+    _git(pushed, "push", "--no-verify", "origin", "HEAD:refs/heads/access")
+    _git(out, "worktree", "remove", str(pushed))
+    _git(out, "branch", "-D", "risk-source")
+    _git(out, "fetch", "origin")
+    _git(out, "branch", "--set-upstream-to", "origin/access", "access")
+
+    def pending():
+        result = _tower(out, "--remote", "--json", "--section", "owner_examples")
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)["owner_examples"]
+
+    [remote] = pending()
+    assert (remote["branch"], remote["risk"], remote["outcome"]) == ("origin/access", "critical", "held")
+    assert remote["worktree"] is None
+
+    _git(out, "branch", "local-copy", "origin/access")
+    [local] = pending()
+    assert (local["branch"], local["work"]) == ("local-copy", remote["work"])
 
 
 def test_tower_sees_worktrees_and_overlaps(render, tmp_path):
@@ -1769,6 +1883,27 @@ def flow_repo(render, tmp_path):
     return out
 
 
+def test_form_armed_at_accepts_applied_observe_warning(flow_repo):
+    """AC-6: a local shadow warning does not hide the integrated arming record."""
+    from datetime import datetime, timedelta, timezone
+
+    armed = datetime.now(timezone.utc) - timedelta(days=2)
+    gate = "form-strict"
+    path = flow_repo / "docs/process/gate-changes.local.jsonl"
+    restore = {"gate": gate, "action": "restore", "ts": armed.isoformat()}
+    path.write_text(json.dumps(restore) + "\n", encoding="utf-8")
+    _git(flow_repo, "add", str(path))
+    _git(flow_repo, "commit", "-qm", "Record integrated restore")
+    _git(flow_repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    weaken = {"gate": gate, "action": "weaken", "to": "shadow", "observe": True,
+              "decision": "owner — rollback", "ts": (armed + timedelta(days=1)).isoformat()}
+    with path.open("a", encoding="utf-8") as changes:
+        changes.write(json.dumps(weaken) + "\n")
+
+    tower = load_script(flow_repo / "scripts/process/tower.py")
+    assert tower.form_armed_at(flow_repo) == armed
+
+
 def test_flow_panel_without_telemetry_says_so(flow_repo):
     """AC-20."""
     (flow_repo / "scripts/process/process_kpis.py").unlink()
@@ -1827,7 +1962,11 @@ def test_flow_is_absent_from_default_and_remote_builds(flow_repo):
     """AC-22."""
     marker = flow_repo / "ran-flow"
     (flow_repo / "scripts/process/process_kpis.py").write_text(
-        f"from pathlib import Path\nPath({str(marker)!r}).touch()\n"
+        "from pathlib import Path\n"
+        "def owner_touch_findings(root):\n"
+        "    return []\n"
+        "if __name__ == '__main__':\n"
+        f"    Path({str(marker)!r}).touch()\n"
     )
     for flags in ([], ["--remote"]):
         proc = _tower(flow_repo, "--json", *flags)

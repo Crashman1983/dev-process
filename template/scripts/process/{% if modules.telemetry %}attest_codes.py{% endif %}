@@ -1,0 +1,70 @@
+"""Classify attest diagnostics for measurement. Unknown problems stay substantive."""
+from __future__ import annotations
+
+import re
+
+# Form findings start with the code itself or with Finding's location field.
+_FORM = re.compile(r"^(?:(?:[^:\n]+:)(?:\d+:)?\s+)?(form\.[a-z][a-z0-9._-]*)(?=[:\s]|$)")
+
+# Match diagnostic shapes (including fields emitted before the static text).
+# A suggestion later in the message must never supply its classification.
+_FAMILIES = (
+    ("usage", "mechanical", r"usage\b"),
+    ("write-failed", "substantive", r"write-failed\b"),
+    ("ac-unproven", "substantive", r"AC-\S+ is unproven\b"),
+    ("test-at-head", "substantive",
+     r"AC-\S+: (?:not checked at head|[^\n]+? (?:does not exist at head|does not parse at head|"
+     r"has no test |declares no test |is no test (?:module|file|function)|is no class pytest collects|"
+     r"is (?:skipped|empty)))"),
+    ("ac-unqualified", "mechanical", r"[^\n]+?: qualify `AC\d+` as "),
+    ("ac-row", "mechanical", r"AC-\S+ (?:has no line in the report|is struck in )|"
+     r"AC-\S+: `[^\n]*?` names no `<path>::<test>`|a pass without its review report|"
+     r"the note carries REVIEW-looking lines|"
+     r"a carrying report rides alone|an earlier pass's carrying report rides again|"
+     r"[^\n]+? has \d+ `carries:` lines|"
+     r"[^\n]+?:\d+: `[^\n]*?` is neither at \S+ nor carried by this attestation"),
+    ("range", "mechanical",
+     r"no reviewed range\b|no REVIEW_ARTIFACT line\b|--base and --head go together|"
+     r"a Tier 2\+ pass reads its evidence at the reviewed range|a full round's base must be |"
+     r"the riding review reports name different ranges|base \S+ is not the fork point |"
+     r"[^\n]+? (?:names the range |names \S+\.\.\S+, the flags another range|"
+     r"is an older delta bundle |carries \d+ `artifact:` lines)|[^\n]+?: its `artifact:` line repeats a key"),
+    ("sha", "mechanical",
+     r"--(?:base|head) \S+ names \S+ — a ref counts only |"
+     r"malformed: (?:base|head) must be .*?SHA|commit \S+ does not exist in this clone|"
+     r"[^\n]+?: its `artifact:` (?:base|head) is no full "),
+    ("usage", "mechanical", r"malformed: "),
+    ("work-id", "mechanical", r"work=\S+ names no plan or issue|"
+     r"(?:no|several) plans? of work \S+ at head|"
+     r"`[^\n]*?` (?:does not belong to the attested work|carries `phase: plan` in a code review)"),
+    ("snapshot", "mechanical",
+     r"--journal-dir [^\n]+? is the shard attest adds itself|"
+     r"--with: [^\n]+? is not a process record|"
+     r"(?:git cannot build the snapshot's trees|the records of the snapshot cannot be read)|"
+     r"[^\n]+? (?:is outside this repository|cannot be (?:checked|read) \(|"
+     r"is a symlink|lies under the symlink|is no directory — |is no file in this repository|"
+     r"is not a regular file|is no journal shard|is named twice and read with different bytes|"
+     r"is in conflict in the index|is at HEAD but missing in the worktree|"
+     r"is staged as removed|is staged with other bytes)|[^\n]+?: git hash-object failed"),
+    ("skip-missing", "mechanical", r"(?:a pass at tier \d+|a plan naming gate code[^\n]*?, reviewed)"
+     r" declares single-family without a reason"),
+    ("round-cap", "substantive", r"work=\S+ has \S+ prior blocking round\(s\) [^\n]*? — reached the "
+     r"\S+-round cap;|plan review capped — build"),
+    ("root-cause", "substantive", r"no root cause for the fix of blocking round\(s\)|"
+     r"work[ =]\S+ (?:has no ROOT-CAUSE line|has no class test for blocked round\(s\))"),
+    ("independence", "substantive", r"independence: |the pass declares 'cross-model', but |"
+     r"plan-review pass by |plan session model |(?:a pass at tier \d+|a plan naming gate code[^\n]*?, reviewed)"
+     r" without 'cross-model'"),
+)
+_PREFIXES = tuple((re.compile(prefix, re.IGNORECASE), code, nature)
+                  for code, nature, prefix in _FAMILIES)
+
+
+def classify(text: str) -> tuple[str, str]:
+    text = text.strip()
+    if match := _FORM.match(text):
+        return match[1], "mechanical"
+    for prefix, code, nature in _PREFIXES:
+        if prefix.match(text):
+            return code, nature
+    return "unclassified", "substantive"

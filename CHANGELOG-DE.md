@@ -9,6 +9,66 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.131.0 — Wahrheit: passive Messung, strenge Formulare im Schatten und ein Halt für kritische Stories · 2026-12-11
+
+**Warum.**
+- **Messung.** Die Roadmap v2.131–v2.135 misst, ob der Prozess das Richtige baut und ob er es richtig baut, und sie darf sich nicht an der Geschichte eines einzelnen Projekts ausrichten. Attest-Ablehnungen, Owner-Aufwand, ausgelieferte Defekte und der Ertrag von Reviews ließen sich bisher nicht mit festen Definitionen zählen. Keine spätere Änderung konnte deshalb mit einem Ausgangswert verglichen werden.
+- **Formulare.** v2.130 brachte Formular-Helfer, aber neue Pläne und Reviewberichte konnten weiter von Hand und mit Formfehlern geschrieben werden. Eine Tabelle mit Akzeptanzkriterien wurde nicht zuverlässig gelesen (#289), und einige Formen von Issue-Kopfzeilen und Bereichsangaben wurden grundlos abgelehnt (#291, #487).
+- **Produkt.** Eine Story, die Daten, Geld oder Rechte berührt, konnte landen, ohne dass der Owner je konkrete Beispiele gesehen hatte, was sie tun soll. Nichts verfolgte Woche für Woche, ob das Produkt für seinen Hauptnutzer tatsächlich besser wurde.
+
+**Was sich ändert.**
+
+*Messung (passiv, keine Entscheidung ändert sich)*
+
+- [recommended] Mit `process_kpis.py attest` mechanische Ablehnungen pro Einreichungskette in UTC-Zeitfenstern vergleichen. Ablehnungen in Probeläufen sowie Bundle- und Push-Ablehnungen im scharfen Modus zählen mit. Die monatlichen Beobachtungen liegen lokal im Klon und werden beim Lesen als `observed` ausgewiesen.
+- [recommended] Mit `process_kpis.py owner-touch` den Owner-Aufwand pro bearbeitetem Issue prüfen. Ist `form-strict` scharfgeschaltet, werten Wochenbericht und lokaler Tower abgeschlossene ISO-Wochen in UTC aus. Wird eine Schwelle überschritten, zeigen sie dem Owner den Befehl zum Abschwächen. Ein Gate zu lockern bleibt Entscheidung des Owners.
+- [recommended] Sobald nach dem Update 25 passende Produkt-Issues geschlossen sind, `process_kpis.py cohort freeze` ausführen, die Kohortendatei committen und sie mit `cohort check` prüfen, bevor sie als Aktivierungsnachweis dient.
+- [optional] Über `docs/process/kpi.json` die Produkt- und Ausschlusslabels des Projekts festlegen. Standardmäßig sind `type:process` und `type:finding` ausgeschlossen.
+- [recommended] In Bugreports `Introduced-by:`, `Duplicate-of:` und `severity:*` eintragen. Vorhandene Links mit `Introduced by:` zählen weiterhin. `outcomes` zählt jeden verknüpften ausgelieferten Defekt innerhalb von 30 Tagen nach der Auslieferung einmal und erfasst Geräte-ACs, die beim Schließen zurückgestellt wurden.
+- [optional] Mit `yield`, `waste` und `losses` Findings, aufgezeichnete Train-Versuche und blockierende Owner-Wartezeit prüfen. Lässt sich eine Wartezeit nicht vollständig messen, steht sie mit Grund als nicht verfügbar im Bericht, nie als halbe Zahl.
+
+*Strenge Formulare (im Schattenbetrieb)*
+
+- [recommended] Neue Pläne mit `form.py plan new` anlegen und neue Reviewberichte mit dem `form.py report new`-Befehl aus dem Bundle. Bestehende Dateien ohne Marker bleiben im bisherigen Ablauf.
+- [required] Ein projekteigenes Gate namens `form-strict` in `docs/process/gates.local.json` umbenennen. Die Vorlage reserviert diesen Namen.
+- [recommended] `form-strict` kommt im Schattenbetrieb: Es hält fest, was es ablehnen würde, und lehnt nichts ab. `gate_modes.py status form-strict` zeigt den wirksamen Modus. Die Scharfschaltung folgt der Aktivierungsregel der Roadmap, nach dem Pilotbetrieb des kritischen Halts.
+- [optional] Akzeptanzkriterien dürfen in den beschriebenen Listen- oder Tabellenformen stehen. Die Tabellenerkennung fügt Pflichten nur hinzu: Attest verlangt weiterhin für jedes Kriterium einen Nachweis, das es schon vorher verlangt hat.
+- [optional] Die Wirkung von Findings mit `form.py finding effect` und die Herkunft von Kriterien mit `form.py ac meta` festhalten. Die Herkunft liegt unter `.process-work/<work>/ac-provenance.json`, das Plansiegel bleibt gültig.
+
+*Produkt (ein aktiver Halt, alles andere im Schattenbetrieb)*
+
+- [recommended] `risk: low`, `risk: elevated` oder `risk: critical` im Plankopf eintragen, vor der ersten Zeile, die mit `## ` beginnt. Ein Plan ohne diese Angabe verhält sich wie bisher. Ein unveränderter älterer Plan hält nie etwas an.
+- [required] Kritische Arbeit wird vor main angehalten, bis der Owner sie bestätigt:
+  - zwei oder drei unterschiedliche Owner-Beispiele mit erwarteten Ergebnissen festhalten;
+  - jedes einem gültigen, versiegelten Kriterium mit Test zuordnen;
+  - den Digest mit `owner_questions.py confirm <work> --examples` anzeigen und vom Owner bestätigen lassen.
+
+  Train, scharfgeschalteter Train und Finish setzen das durch. Ein ungültiger oder widersprüchlicher Risikowert in einem geänderten Plan zählt als kritisch. Eine Herabstufung braucht `confirm --risk`.
+- [recommended] Der Tower listet Owner-Beispiele, deren Bestätigung aussteht. Der Halt für erhöhtes Risiko läuft nur im Schattenbetrieb und zählt, was er angehalten hätte.
+- [recommended] Im Wochenbericht `process_kpis.py product` Wirksamkeit, Korrektheit und Effizienz prüfen: bis zu fünf gelandete Funktionen auswählen und das Urteil des Owners erfassen.
+- [optional] Projektspezifische Nachweisbefehle in `docs/process/product-evidence.json` hinterlegen. Sie laufen aus einem sauberen Checkout auf dem Integrationsstand.
+- [optional] `process_kpis.py judge` zeigt Ausfüllquoten. `review_eval.py` schreibt unverblindete Kalibrierungsnachweise, die nichts entscheiden.
+
+*Tower*
+
+- [optional] Beim Sperren der Tower-Oberfläche werden jetzt auch die Fluss-Kennzahlen und die Statuszeilen sofort geleert. So bleibt aus der entsperrten Sitzung nichts sichtbar, bis frische Daten da sind.
+
+**Wirkung.** Ab dem Update sammelt der Prozess die Zahlen, an denen die Roadmap gemessen wird: die Ausgangskohorte, den „Messpunkt Null“. Die Definitionen sind fest und bedeuten in jedem Projekt dasselbe. Kritische Stories erreichen main nur mit vom Owner bestätigten Beispielen. Jede andere neue Regel zeigt zuerst im Schattenbetrieb, was sie geändert hätte.
+
+**Bekannte Einschränkungen.**
+- Änderungen am Gate-Log (Regel-IDs, geprüfte Eingabe, Aufbewahrung), echte Geräteläufe und Kandidatenläufe kommen mit v2.132.
+- Beobachtungen liegen lokal im Klon und monatlich vor. Ihre Abdeckung heißt `observed`, nie vollständig.
+- Zielwerte aus den Daten eines Projekts sind Hypothesen für dieses Projekt, keine Vorgaben des Templates.
+
+**Geänderte Abschnitte.**
+- `scripts/process/observe_events.py`, `scripts/process/attest_codes.py`, `scripts/process/owner_touch.py`, `scripts/process/process_kpis.py`, `scripts/process/attest.py`, `scripts/process/tower.py`, `scripts/process/tower_ui.py`, `docs/process/optimization.md`, `docs/process/improvement-weekly.md`, `docs/process/modules/github-issues.md`, `.github/ISSUE_TEMPLATE/bug.md`
+- `scripts/process/form.py`, `scripts/process/form_strict.py`, `scripts/process/gate_modes.py`, `scripts/process/gate_modes_core.py`, `scripts/process/gate_runner.py`, `scripts/process/pre_push.py`, `scripts/process/make_review_bundle.py`, `scripts/process/check_plan_structure.py`, `scripts/process/check_review.py`, `scripts/process/attest_evidence.py`, `.claude/commands/plan.md`, `.claude/commands/review.md`, `.agents/skills/plan/SKILL.md`, `.agents/skills/review/SKILL.md`, `.github/prompts/plan.prompt.md`, `.github/prompts/review.prompt.md`, `AGENTS.md`, `docs/process/workflow.md`
+- `scripts/process/critical_hold.py`, `scripts/process/review_eval.py`, `scripts/process/train.py`, `scripts/process/finish.py`, `scripts/process/owner_questions.py`, `docs/process/tower.md`
+
+**Update.** `template_update.py` wie gewohnt. Ein projekteigenes Gate namens `form-strict` umbenennen, falls vorhanden. Sind 25 Produkt-Issues geschlossen, die Ausgangskohorte mit `process_kpis.py cohort freeze` einfrieren.
+
+**Details.** [docs/analysis/2026-12-11-v2.131.md](docs/analysis/2026-12-11-v2.131.md) mit den Teilen [Erfassung](docs/analysis/2026-12-11-v2.131-capture.md), [Formulare](docs/analysis/2026-12-11-v2.131-forms.md) und [Produkt](docs/analysis/2026-12-11-v2.131-product.md). Roadmap und Ausgangswerte: [docs/analysis/2026-12-10-roadmap-baseline.md](docs/analysis/2026-12-10-roadmap-baseline.md). Issues: #289, #291, #310, #316, #317, #329, #487.
+
 ## v2.130.0 — Status aus Fakten, Weiterarbeit nach Owner-Antwort und Formular-Helfer für Reviewberichte · 2026-12-10
 
 **Warum.**

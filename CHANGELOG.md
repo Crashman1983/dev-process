@@ -10,6 +10,61 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.131.0 — Truth: passive measurement, strict forms in shadow, and a hold for critical stories · 2026-12-11
+
+**Why.**
+- **Measurement.** The roadmap v2.131–v2.135 measures whether the process builds the right thing and builds it right, and it must not tune itself on one project's history. Until now, attest refusals, owner effort, shipped defects and review yield could not be counted with fixed definitions, so no later change could be compared with a baseline.
+- **Forms.** v2.130 brought form helpers, but new plans and review reports could still be written by hand with form errors. A table of acceptance criteria was not read reliably (#289), and a few issue-header and range shapes were refused for no reason (#291, #487).
+- **Product.** A story that touches data, money or rights could land without the owner ever seeing concrete examples of what it should do. Nothing tracked each week whether the product actually got better for its main user.
+
+**What changes.**
+
+*Measurement (passive, nothing changes a decision)*
+
+- [recommended] Use `process_kpis.py attest` to compare mechanical refusals per submission chain over UTC windows. Dry-run refusals and eligible armed bundle or push refusals count toward the rate. Monthly observations are clone-local and labelled `observed` when read.
+- [recommended] Use `process_kpis.py owner-touch` to check owner effort per exposed issue. After `form-strict` is armed, the weekly report and the local tower evaluate completed UTC ISO weeks and show the owner the weaken command when a threshold is crossed. Loosening a gate stays the owner's decision.
+- [recommended] After 25 qualifying product issues close following the update, run `process_kpis.py cohort freeze`, commit the cohort file, and verify it with `cohort check` before using it as activation evidence.
+- [optional] Add `docs/process/kpi.json` to set the project's product and exclusion labels. By default `type:process` and `type:finding` are excluded.
+- [recommended] Use `Introduced-by:`, `Duplicate-of:` and `severity:*` on bug reports. Existing `Introduced by:` links still count. `outcomes` counts each linked shipped defect once within 30 days of delivery, and reads device ACs waived at closure.
+- [optional] Use `yield`, `waste` and `losses` to review findings, recorded train attempts and blocking owner wait. A wait that cannot be measured completely is reported as unavailable, with its reason, never as a partial number.
+
+*Strict forms (ship in shadow)*
+
+- [recommended] Create new plans with `form.py plan new` and new review reports with the bundle's `form.py report new` command. Existing unmarked files keep their legacy route.
+- [required] Rename any project-defined gate named `form-strict` in `docs/process/gates.local.json`. The template reserves that name.
+- [recommended] `form-strict` ships in shadow: it records what it would refuse and refuses nothing. Use `gate_modes.py status form-strict` to see the effective mode. Arming follows the roadmap's activation rule, after the critical hold's pilot.
+- [optional] Acceptance criteria may use the documented list or table forms. Table recognition only adds obligations: attest still requires evidence for every criterion it required before.
+- [optional] Record finding effects with `form.py finding effect` and criterion provenance with `form.py ac meta` (stored at `.process-work/<work>/ac-provenance.json`; the plan's seal stays intact).
+
+*Product (one active hold, everything else in shadow)*
+
+- [recommended] Declare `risk: low`, `risk: elevated` or `risk: critical` in the plan header, before the first line starting with `## `. A plan without it behaves as before. An unchanged older plan never holds.
+- [required] Critical work is held before main until the owner confirms it. Record two or three distinct owner examples with expected outputs, map each to a live sealed criterion with a test, preview the digest with `owner_questions.py confirm <work> --examples`, and have the owner confirm it. The train, the armed train and finish enforce this. An invalid or conflicting risk value in a changed plan counts as critical; a downgrade needs `confirm --risk`.
+- [recommended] The tower lists owner examples awaiting confirmation. The elevated hold runs in shadow only and counts what it would have held.
+- [recommended] Use the weekly `process_kpis.py product` report for effectiveness, correctness and efficiency: select up to five landed features and record the owner's verdict.
+- [optional] Add project evidence commands in `docs/process/product-evidence.json`. They run from a clean checkout at the integration revision.
+- [optional] `process_kpis.py judge` shows evidence fill rates; `review_eval.py` writes unblinded calibration receipts that decide nothing.
+
+*Tower*
+
+- [optional] Locking the tower UI now also clears the flow metrics and the status lines at once, so nothing from the unlocked session stays visible until fresh data arrives.
+
+**Effect.** From the update on, the process collects the numbers the roadmap is measured by (the baseline cohort, "Messpunkt Null"), with fixed definitions that mean the same in any project. Critical stories reach main only with the owner's confirmed examples. Every other new rule first shows, in shadow, what it would have changed.
+
+**Known limitations.**
+- Gate-log changes (rule ids, checked input, retention), real device runs and candidate runs come in v2.132.
+- Observations are clone-local and monthly; their coverage is reported as `observed`, never complete.
+- Targets read from one project's data are hypotheses for that project, not template defaults.
+
+**Changed sections.**
+- `scripts/process/observe_events.py`, `scripts/process/attest_codes.py`, `scripts/process/owner_touch.py`, `scripts/process/process_kpis.py`, `scripts/process/attest.py`, `scripts/process/tower.py`, `scripts/process/tower_ui.py`, `docs/process/optimization.md`, `docs/process/improvement-weekly.md`, `docs/process/modules/github-issues.md`, `.github/ISSUE_TEMPLATE/bug.md`
+- `scripts/process/form.py`, `scripts/process/form_strict.py`, `scripts/process/gate_modes.py`, `scripts/process/gate_modes_core.py`, `scripts/process/gate_runner.py`, `scripts/process/pre_push.py`, `scripts/process/make_review_bundle.py`, `scripts/process/check_plan_structure.py`, `scripts/process/check_review.py`, `scripts/process/attest_evidence.py`, `.claude/commands/plan.md`, `.claude/commands/review.md`, `.agents/skills/plan/SKILL.md`, `.agents/skills/review/SKILL.md`, `.github/prompts/plan.prompt.md`, `.github/prompts/review.prompt.md`, `AGENTS.md`, `docs/process/workflow.md`
+- `scripts/process/critical_hold.py`, `scripts/process/review_eval.py`, `scripts/process/train.py`, `scripts/process/finish.py`, `scripts/process/owner_questions.py`, `docs/process/tower.md`
+
+**Update.** `template_update.py` as usual. Rename a project gate called `form-strict` if you have one. After 25 product issues have closed, freeze the baseline cohort with `process_kpis.py cohort freeze`.
+
+**Details.** [docs/analysis/2026-12-11-v2.131.md](docs/analysis/2026-12-11-v2.131.md) with its parts [capture](docs/analysis/2026-12-11-v2.131-capture.md), [forms](docs/analysis/2026-12-11-v2.131-forms.md) and [product](docs/analysis/2026-12-11-v2.131-product.md); roadmap and baseline: [docs/analysis/2026-12-10-roadmap-baseline.md](docs/analysis/2026-12-10-roadmap-baseline.md); #289, #291, #310, #316, #317, #329, #487.
+
 ## v2.130.0 — Status from facts, resume after an owner answer, and form helpers for review reports · 2026-12-10
 
 **Why.**

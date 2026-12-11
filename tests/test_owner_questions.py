@@ -1,6 +1,7 @@
 """Q (questions): a reversible owner decision proceeds on the recommendation, the owner keeps a veto."""
 import datetime as dt
 import importlib.util
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -724,6 +725,244 @@ def test_veto_cli(repo):
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert "answered-via: session" in git_out(repo, "log", "-1", "--format=%B")
+
+
+CONFIRM_WORK = Path(PLAN).stem
+CONFIRM_RECORD = f"docs/process/confirmations/{CONFIRM_WORK}.json"
+OWNER_EXAMPLES = "\n## Owner examples\n\n- EX-1: two files → both appear\n- EX-2: no files → empty list\n"
+
+
+def _confirm_cli(repo, *args, work=CONFIRM_WORK):
+    script = repo / "scripts/process/owner_questions.py"
+    return subprocess.run([sys.executable, str(script), "confirm", work, "--examples", *args],
+                          cwd=repo, capture_output=True, text=True)
+
+
+def _confirmation_preview(repo, *args, work=CONFIRM_WORK):
+    result = _confirm_cli(repo, *args, work=work)
+    assert result.returncode == 0, result.stderr
+    digest, = [line.split(":", 1)[1].strip() for line in result.stdout.splitlines()
+               if line.startswith("digest:")]
+    return digest, result.stdout
+
+
+def _risky_plan(repo, risk="critical"):
+    return commit(repo, PLAN, PLAN_TEXT.replace("tier: 1", f"tier: 1\nrisk: {risk}")
+                  + OWNER_EXAMPLES, "define owner examples")
+
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_confirm_writes_sidecar_only(repo, archived):
+    _risky_plan(repo)
+    if archived:
+        rel = PLAN.replace("plans/", "plans/archive/")
+        (repo / rel).parent.mkdir(exist_ok=True)
+        git(repo, "mv", PLAN, rel)
+        git(repo, "commit", "-qm", "archive plan")
+        git(repo, "checkout", "-q", "main")
+        linked = repo.parent / "linked checkout"
+        git(repo, "worktree", "add", "-q", str(linked), "7-feature")
+        repo = linked
+    else:
+        rel = PLAN
+    before = git_out(repo, "rev-parse", "HEAD")
+    plan_before = (repo / rel).read_bytes()
+    write(repo, "staged.txt", "worker staging\n")
+    git(repo, "add", "--", "staged.txt")
+    write(repo, "staged.txt", "worker worktree edits\n")
+    status = git_out(repo, "status", "--porcelain")
+    staged = git_out(repo, "ls-files", "--stage", "staged.txt")
+
+    digest, preview = _confirmation_preview(repo)
+    assert "risk: critical" in preview and "EX-1: two files → both appear" in preview
+    assert "EX-2: no files → empty list" in preview and len(digest) == 64
+    assert git_out(repo, "rev-parse", "HEAD") == before
+    assert not (repo / CONFIRM_RECORD).exists()
+
+    result = _confirm_cli(repo, "--digest", digest, "--via", "bridge")
+    assert result.returncode == 0, result.stderr
+    assert git_out(repo, "rev-parse", "HEAD^") == before
+    assert git_out(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD") == CONFIRM_RECORD
+    assert (repo / rel).read_bytes() == plan_before
+    assert git_out(repo, "status", "--porcelain") == status
+    assert git_out(repo, "ls-files", "--stage", "staged.txt") == staged
+    record = json.loads((repo / CONFIRM_RECORD).read_bytes())
+    assert {key: record[key] for key in ("work", "issue", "risk", "digest", "via")} == {
+        "work": CONFIRM_WORK, "issue": 7, "risk": "critical", "digest": digest, "via": "bridge",
+    }
+    assert dt.datetime.fromisoformat(record["confirmed_at"]).utcoffset() == dt.timedelta(0)
+
+
+@pytest.mark.parametrize("race", [False, True])
+def test_reconfirm_failure_restores_previous_record(repo, race):
+    _risky_plan(repo)
+    digest, _ = _confirmation_preview(repo)
+    assert _confirm_cli(repo, "--digest", digest).returncode == 0
+    path = repo / CONFIRM_RECORD
+    previous = path.read_bytes()
+    tip = git_out(repo, "rev-parse", "HEAD")
+    write(repo, "staged.txt", "worker staging\n")
+    git(repo, "add", "--", "staged.txt")
+    status = git_out(repo, "status", "--porcelain")
+
+    if race:
+        git_dir = Path(git_out(repo, "rev-parse", "--absolute-git-dir"))
+        worker_tip = git_out(repo, "commit-tree", "HEAD^{tree}", "-p", tip, "-m", "worker commit")
+        hook = git_dir / "hooks/pre-commit"
+        hook.write_text(f"#!/bin/sh\ngit update-ref HEAD {worker_tip} {tip}\n")
+        hook.chmod(0o755)
+        expected_tip, expected_exit = worker_tip, 4
+    else:
+        _fail_hook(repo)
+        expected_tip, expected_exit = tip, 5
+
+    result = _confirm_cli(repo, "--digest", digest, "--via", "bridge")
+    assert (result.returncode, git_out(repo, "rev-parse", "HEAD")) == (expected_exit, expected_tip), result.stderr
+    assert path.read_bytes() == previous
+    assert git_out(repo, "status", "--porcelain") == status
+
+
+def test_confirm_preserves_new_tip_in_ref_update_race(oq, repo, monkeypatch):
+    _risky_plan(repo)
+    digest, _ = _confirmation_preview(repo)
+    assert _confirm_cli(repo, "--digest", digest).returncode == 0
+    original = git_out(repo, "rev-parse", "HEAD")
+    worker = git_out(repo, "commit-tree", "HEAD^{tree}", "-p", original, "-m", "worker advances branch")
+    record = (repo / CONFIRM_RECORD).read_bytes()
+    write(repo, "staged.txt", "worker staging\n")
+    git(repo, "add", "--", "staged.txt")
+    index = (repo / git_out(repo, "rev-parse", "--git-path", "index"))
+    previous_index = index.read_bytes()
+    run_git = oq._git
+
+    def competing_update(root, *args, **kwargs):
+        if args[0] == "update-ref" and args[-1] == original:
+            git(root, "update-ref", "refs/heads/7-feature", worker, original)
+        return run_git(root, *args, **kwargs)
+
+    monkeypatch.setattr(oq, "_git", competing_update)
+    assert oq.confirm(repo, CONFIRM_WORK, digest=digest, via="bridge") == 4
+    assert git_out(repo, "rev-parse", "HEAD") == worker
+    assert (repo / CONFIRM_RECORD).read_bytes() == record and index.read_bytes() == previous_index
+
+
+def test_confirm_refuses_commit_hook_staging_another_path(repo):
+    original = _risky_plan(repo)
+    digest, _ = _confirmation_preview(repo)
+    write(repo, "staged.txt", "worker staging\n")
+    git(repo, "add", "--", "staged.txt")
+    index = (repo / git_out(repo, "rev-parse", "--git-path", "index"))
+    previous_index = index.read_bytes()
+    hooks = Path(git_out(repo, "rev-parse", "--absolute-git-dir")) / "hooks"
+    hook = hooks / "pre-commit"
+    hook.write_text("#!/bin/sh\ngit add -- staged.txt\n")
+    hook.chmod(0o755)
+
+    result = _confirm_cli(repo, "--digest", digest)
+    assert result.returncode == 5, result.stderr
+    assert git_out(repo, "rev-parse", "HEAD") == original
+    assert not (repo / CONFIRM_RECORD).exists() and index.read_bytes() == previous_index
+
+
+def test_confirm_preserves_prepared_index_after_index_install_error(oq, repo, monkeypatch, capsys):
+    original = _risky_plan(repo)
+    digest, _ = _confirmation_preview(repo)
+    write(repo, "staged.txt", "worker staging\n")
+    git(repo, "add", "--", "staged.txt")
+    index = (repo / git_out(repo, "rev-parse", "--git-path", "index"))
+    lock = index.with_name("index.lock")
+    previous_index = index.read_bytes()
+    staged = git_out(repo, "ls-files", "--stage", "staged.txt")
+    replace = oq.os.replace
+
+    def failed_index_install(source, target):
+        if (source, target) == (lock, index):
+            raise OSError("index install failed")
+        return replace(source, target)
+
+    monkeypatch.setattr(oq.os, "replace", failed_index_install)
+    assert oq.confirm(repo, CONFIRM_WORK, digest=digest) == 5
+    head = git_out(repo, "rev-parse", "HEAD")
+    assert git_out(repo, "rev-parse", "HEAD^") == original
+    assert git_out(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD") == CONFIRM_RECORD
+    assert index.read_bytes() == previous_index and lock.exists()
+    prepared = oq._git(repo, "ls-files", "--stage", "--", "staged.txt", index=lock)
+    assert prepared.returncode == 0 and prepared.stdout.decode().strip() == staged
+    output = capsys.readouterr().err
+    assert head in output and str(lock) in output
+
+
+def test_confirm_override_is_explicit(repo):
+    _risky_plan(repo, "low")
+    digest, preview = _confirmation_preview(repo, "--risk", "low")
+    assert "risk: low" in preview
+    result = _confirm_cli(repo, "--digest", digest, "--risk", "low")
+    assert result.returncode == 0, result.stderr
+    saved = json.loads((repo / CONFIRM_RECORD).read_text())
+    assert saved["risk"] == "low" and saved["risk_override"] is True
+
+
+@pytest.mark.parametrize("risk", ["low", "critical"])
+def test_confirm_override_requires_the_plan_to_declare_it(repo, risk):
+    tip = _risky_plan(repo, "elevated")
+    digest, _ = _confirmation_preview(repo)
+    result = _confirm_cli(repo, "--digest", digest, "--risk", risk)
+    assert result.returncode == 2, result.stderr
+    assert "plan" in result.stderr and "risk" in result.stderr
+    assert not (repo / CONFIRM_RECORD).exists() and git_out(repo, "rev-parse", "HEAD") == tip
+
+
+def test_confirm_preview_uses_committed_plan_and_write_waits_for_clean(oq, repo, monkeypatch):
+    tip = _risky_plan(repo)
+    digest, _ = _confirmation_preview(repo)
+    write(repo, PLAN, (repo / PLAN).read_text().replace("both appear", "the newest appears"))
+    current, preview = _confirmation_preview(repo)
+    assert current == digest and "both appear" in preview
+    monkeypatch.setattr(oq, "DIRTY_WAIT", 0.0)
+    assert oq.confirm(repo, CONFIRM_WORK, digest=digest) == 4
+    assert not (repo / CONFIRM_RECORD).exists() and git_out(repo, "rev-parse", "HEAD") == tip
+
+
+def test_confirm_failed_first_commit_leaves_index_and_worktree_intact(repo):
+    tip = _risky_plan(repo)
+    digest, _ = _confirmation_preview(repo)
+    write(repo, "staged.txt", "worker staging\n")
+    git(repo, "add", "--", "staged.txt")
+    index = (repo / git_out(repo, "rev-parse", "--git-path", "index"))
+    before = index.read_bytes()
+    _fail_hook(repo)
+    result = _confirm_cli(repo, "--digest", digest)
+    assert result.returncode == 5, result.stderr
+    assert git_out(repo, "rev-parse", "HEAD") == tip and index.read_bytes() == before
+    assert not (repo / CONFIRM_RECORD).exists()
+
+
+def test_changed_example_unconfirms(oq, repo):
+    _risky_plan(repo)
+    digest, _ = _confirmation_preview(repo)
+    assert _confirm_cli(repo, "--digest", digest).returncode == 0
+    path = repo / CONFIRM_RECORD
+    saved = path.read_bytes()
+    tip = commit(repo, PLAN, (repo / PLAN).read_text().replace("both appear", "the newest appears"),
+                 "change owner example")
+    result = _confirm_cli(repo, "--digest", digest)
+    assert result.returncode == 2 and "digest" in result.stderr
+    assert path.read_bytes() == saved and git_out(repo, "rev-parse", "HEAD") == tip
+    assert oq._hold.status(repo, tip, "main") == [oq._hold.Hold(CONFIRM_WORK, 7, "digest-changed")]
+
+
+def test_copied_confirmation_rejected(oq, repo):
+    _risky_plan(repo)
+    digest, _ = _confirmation_preview(repo)
+    assert _confirm_cli(repo, "--digest", digest).returncode == 0
+    copied_work = "2026-12-09-other-feature"
+    commit(repo, f".process-work/plans/{copied_work}.md", (repo / PLAN).read_bytes(), "copy examples")
+    result = _confirm_cli(repo, "--digest", digest, work=copied_work)
+    assert result.returncode == 2 and "digest" in result.stderr
+    copied_record = f"docs/process/confirmations/{copied_work}.json"
+    assert not (repo / copied_record).exists()
+    tip = commit(repo, copied_record, (repo / CONFIRM_RECORD).read_bytes(), "copy confirmation")
+    assert oq._hold.Hold(copied_work, 7, "unconfirmed") in oq._hold.status(repo, tip, "main")
 
 
 @pytest.mark.parametrize("event", ["option", "confirm", "veto", "other-open"])

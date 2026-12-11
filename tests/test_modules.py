@@ -226,3 +226,19 @@ def test_doc_drift_reports_non_utf8_instead_of_crashing(render, tmp_path):
     assert r.returncode == 1
     assert "Traceback" not in r.stderr
     assert "not valid UTF-8" in r.stdout
+
+
+def test_telemetry_off_attest_unchanged(render_git, tmp_path):
+    import subprocess
+    import sys
+
+    out = render_git(tmp_path / "off", {"project_name": "d"})
+    scripts = out / "scripts/process"
+    assert not (scripts / "observe_events.py").exists()
+    assert not (scripts / "attest_codes.py").exists()
+    assert not (scripts / "owner_touch.py").exists()
+    done = subprocess.run([sys.executable, str(scripts / "attest.py"), "--work", "widget"],
+                          cwd=out, capture_output=True, text=True)
+    assert done.returncode == 2
+    assert done.stdout == "" and "the following arguments are required" in done.stderr
+    assert not list((out / ".git").glob("observations*"))
