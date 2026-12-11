@@ -24,6 +24,19 @@ def test_gate_detects_broken_reference(render, tmp_path):
     assert subprocess.run([sys.executable, str(script), str(out)]).returncode != 0
 
 
+def test_gate_passes_with_every_module_on(render, tmp_path):
+    """A fresh project with all modules on has no broken reference: a doc never names an
+    optional project file as a repo path (downstream v2.131 product-evidence.json)."""
+    modules = {"speckit": True, "doc_drift_gate": True, "arch_onboarding": True, "feature_registry": True,
+               "github_issues": True, "git_hooks": True, "sbom": True, "telemetry": True,
+               "design_contracts": True, "sim_pool": True, "tower_ui": True, "optimization": True,
+               "inventories": True, "live_preview": True}
+    out = render(tmp_path, {"project_name": "d", "modules": modules})
+    script = out / "scripts/process/check_doc_drift.py"
+    result = subprocess.run([sys.executable, str(script), str(out)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_gate_skips_runtime_process_work_paths(render, tmp_path):
     # .process-work/ files are runtime working memory, never shipped — a doc
     # referencing one literally (e.g. .process-work/inbox.md) must not be flagged

@@ -9,7 +9,7 @@ English version: [NEWS.md](NEWS.md).
 
 ## v2.131.1 — Eine spätere Planreview-Runde senkt ein kritisches Risiko nicht mehr unbestätigt
 
-Sah eine Planreview-Runde einen Plan als kritisch und eine spätere als niedrig, ließ der kritische Halt ihn ohne Bestätigung des Owners durch. Jetzt zählt das höchste Risiko, das irgendeine Runde gesehen hat, und eine Herabstufung braucht wieder die Bestätigung des Owners.
+Sah eine Planreview-Runde einen Plan als kritisch und eine spätere als niedrig, ließ der kritische Halt ihn ohne Bestätigung des Owners durch. Jetzt zählt das höchste Risiko, das irgendeine Runde gesehen hat, und eine Herabstufung braucht wieder die Bestätigung des Owners. Das Gate doc-drift wird wegen der optionalen Produktnachweis-Datei nicht mehr rot.
 
 ## v2.131.0 — Wahrheit: passive Messung, strenge Formulare im Schatten und ein Halt für kritische Stories
 

@@ -9,7 +9,7 @@ Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
 ## v2.131.1 — A later plan-review round no longer lowers a critical risk unconfirmed
 
-When one plan-review round saw a plan as critical and a later round as low, the critical hold let it through without the owner's confirmation. Now the highest risk any round saw counts, and lowering it needs the owner's confirmation again.
+When one plan-review round saw a plan as critical and a later round as low, the critical hold let it through without the owner's confirmation. Now the highest risk any round saw counts, and lowering it needs the owner's confirmation again. The doc-drift gate no longer turns red over the optional product-evidence file.
 
 ## v2.131.0 — Truth: passive measurement, strict forms in shadow, and a hold for critical stories
 
