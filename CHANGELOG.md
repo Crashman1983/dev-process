@@ -10,6 +10,22 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.131.1 — A later plan-review round no longer lowers a critical risk unconfirmed, and doc-drift is green again · 2026-12-11
+
+**Why.** A downstream plan review found that the critical hold took the risk from the latest plan-review round. When round 1 reviewed a plan at `risk: critical` and round 2 at `risk: low`, the hold was released without the owner's confirmation. After the v2.131 update, the doc-drift gate was red in every project without `product-evidence.json`, an optional file.
+
+**What changes.**
+- [required] The hold takes the highest risk any reviewed round saw. Lowering it still needs the owner's `owner_questions.py confirm <work> --risk`. The tower shows such a plan as `downgrade-unconfirmed`.
+- [recommended] The weekly guide names `product-evidence.json` as optional, so doc-drift no longer reports it. A placeholder file created only for the gate can be removed.
+- [optional] `docs/process/news.md` names the weekly step that renders the news (step 7).
+
+**Changed sections.**
+- `scripts/process/critical_hold.py`, `docs/process/news.md`, `docs/process/improvement-weekly.md`
+
+**Update.** `template_update.py` as usual.
+
+**Details.** [docs/analysis/2026-12-11-v2.131.md](docs/analysis/2026-12-11-v2.131.md).
+
 ## v2.131.0 — Truth: passive measurement, strict forms in shadow, and a hold for critical stories · 2026-12-11
 
 **Why.**

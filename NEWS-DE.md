@@ -7,6 +7,10 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.131.1 — Eine spätere Planreview-Runde senkt ein kritisches Risiko nicht mehr unbestätigt
+
+Sah eine Planreview-Runde einen Plan als kritisch und eine spätere als niedrig, ließ der kritische Halt ihn ohne Bestätigung des Owners durch. Jetzt zählt das höchste Risiko, das irgendeine Runde gesehen hat, und eine Herabstufung braucht wieder die Bestätigung des Owners. Das Gate doc-drift wird wegen der optionalen Produktnachweis-Datei nicht mehr rot.
+
 ## v2.131.0 — Wahrheit: passive Messung, strenge Formulare im Schatten und ein Halt für kritische Stories
 
 Das ist das erste Release der Roadmap in fünf Schritten. Ab dem Update misst der Prozess sich selbst und das Produkt mit festen Definitionen. Er zählt Ablehnungen beim Attest, Owner-Aufwand, ausgelieferte Defekte mit ihrer Schwere, den Ertrag von Reviews und verschwendete Testzeit. Die ersten 25 Produkt-Issues nach dem Update bilden die eingefrorene Ausgangsbasis, mit der spätere Releases verglichen werden. Ein Plan nennt jetzt sein Risiko. Eine kritische Story erreicht main erst, wenn der Owner zwei oder drei konkrete Beispiele bestätigt hat, was sie tun muss. Ältere Pläne sind davon nicht betroffen. Neue Pläne und Reviewberichte entstehen über Formulare. Die strenge Formprüfung läuft zuerst im Schattenbetrieb: Sie hält fest, was sie ablehnen würde, und lehnt noch nichts ab. Ein wöchentlicher Produktbericht fragt den Owner nach einem Urteil zu bis zu fünf gelandeten Funktionen. Das Sperren des Towers leert jetzt alle Zahlen sofort.

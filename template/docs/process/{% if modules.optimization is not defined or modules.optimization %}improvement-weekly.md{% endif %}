@@ -67,7 +67,7 @@ say what you could not see.
    product select --week YYYY-Www` to keep up to five issues in merge order. The
    owner can record `product verdict '#N' ja|teils|nein --week YYYY-Www` and add
    `--workaround "<text>"`. Preserve the selection and verdicts when editing the report.
-   A project's committed `docs/process/product-evidence.json` can list commands as
+   A project may commit an optional `product-evidence.json` in `docs/process/` that lists commands as
    `{"commands": [["python3", "scripts/product_evidence.py"]]}`. Each command runs
    with a 120-second limit and returns one JSON object with `name`, `value`,
    `unit`, `when` and `source`. When telemetry is off, record product evidence as unavailable.
