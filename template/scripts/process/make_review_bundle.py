@@ -1050,6 +1050,36 @@ def build(root: Path, base: str | None, plan_filter: str | None = None,
     return text
 
 
+class FormContractError(ValueError):
+    """The armed form gate refused a marked plan before bundle publication."""
+
+
+def _check_plan_forms(root: Path, plan_texts: dict[Path, str], *, plan_review: bool) -> None:
+    from form import contract_findings, form_observation, required_marker
+    from gate_modes_core import form_mode
+
+    mode, problems = form_mode(root)
+    for problem in problems:
+        print(f"make_review_bundle: {problem}", file=sys.stderr)
+    head = (_git(root, "rev-parse", "--verify", "HEAD") or "").strip() or None
+    refused = False
+    for plan, raw in plan_texts.items():
+        rel = _rel(root, plan)
+        data = raw.encode("utf-8")
+        findings = contract_findings(rel, data)
+        if not findings:
+            continue
+        eligible = required_marker(rel, data)
+        refused |= eligible and mode == "armed"
+        for finding in findings:
+            print(f"make_review_bundle: {finding}", file=sys.stderr)
+        slug = _review_gate.DATE_PREFIX.sub("", _review_gate.plan_stem(rel))
+        form_observation(root, entry="bundle", mode=mode, work=f"{slug}-plan" if plan_review else slug,
+                         head=head, eligible=eligible, findings=findings, rel=rel)
+    if refused:
+        raise FormContractError("form-strict refused the marked plan — apply the fixes and rebuild")
+
+
 def _build(root: Path, base: str | None, plan_filter: str | None, since: str | None,
            plans: list[Path] | None, declared_tier: int | None, plan_review: bool, *,
            work: str | None) -> tuple[str, list[Path]]:
@@ -1059,6 +1089,8 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
     if plans is None:
         plans = _plans_under_review(root, resolved, plan_filter)
     plan_texts = {plan: _read_plan(plan) for plan in plans}
+    if plan_review or plan_filter is not None:
+        _check_plan_forms(root, plan_texts, plan_review=plan_review)
     work_rel = None
     work_note = None
     state = None
@@ -1094,7 +1126,7 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
              if not plan.name.startswith(_review_gate.DESIGN_DOC_PREFIX) and not _review_gate.review_waived(text)}
     touches = _delta_files(root, since) if since else None
 
-    add("# Review bundle — read-only\n")
+    add("# Review bundle — read-only\nform: required\n")
     add("You are an INDEPENDENT reviewer. This bundle is your complete input: "
         "do not consult the implementing agent's context, do not edit anything, "
         "and do not trust claims you can check in the diff. Your deliverable is "
@@ -1892,10 +1924,14 @@ def main(argv: list[str]) -> int:
         if not ok:
             print(detail, file=sys.stderr)
             return status
-    text, included = _build(root, base, plan_filter, since, None, declared_tier, plan_review, work=work)
+    try:
+        text, included = _build(root, base, plan_filter, since, None, declared_tier, plan_review, work=work)
+    except FormContractError as exc:
+        print(f"make_review_bundle: {exc}", file=sys.stderr)
+        return 2
     if merge_note:  # the reviewer reads the bundle, not this stderr (refute v2.87)
-        head, sep, rest = text.partition("\n")
-        text = f"{head}{sep}\n**MERGE WARNING:** {merge_note}\n{sep}{rest}"
+        header, sep, rest = text.partition("\n\n")
+        text = f"{header}{sep}**MERGE WARNING:** {merge_note}{sep}{rest}"
     preamble_lines = text.split("\n## The binding rules (kernel)\n", 1)[0].splitlines()
     for warn in (ln for ln in preamble_lines if ln.startswith(("**SIZE WARNING:**", "**REFUTE WARNING:**",
                                                                "**FIX-PASS WARNING:**", "**ROUND-CAP WARNING:**",

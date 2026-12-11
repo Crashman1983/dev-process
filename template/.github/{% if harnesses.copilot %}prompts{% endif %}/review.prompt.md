@@ -17,11 +17,8 @@ writer, never by hand: `python scripts/process/attest.py --work <id> --tier <n>
 evidence carry the full trace, with `AC-<id>: <path>::<test>` per criterion.
 For eligible Tier 2 product code, record a matching local merge certificate
 at the reviewed head with `test_select.py run --class merge --certify`.
-Write one substantive independent report with visible `work: <id>`,
-`review: pass` (or `verdict: pass`) and `artifact: base=<sha> head=<sha>`
-in its header before the first blank line. The report can omit AC claims
-on that route. See “Evidence at the writer” in verification-independence.md.
-Use the bundle's `form.py report new` command and write the evidence.
+The report can omit AC claims on that route. See “Evidence at the writer” in verification-independence.md.
+Create one independent report with the bundle's `form.py report new` command. Pass the same reviewed bundle file to attest.
 Use `form.py evidence set` to replace a criterion's rows. Set the verdict with
 `form.py report verdict`, then run attest with `--dry-run` and the report and
 any accompanying records in `--with`. Fix what it names and probe again after

@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 _PASS = "import sys; sys.exit(0)\n"
 _FAIL = "import sys; print('nope'); sys.exit(1)\n"
 
@@ -289,5 +291,62 @@ def test_an_observed_new_gate_keeps_its_failures_and_weakened_gates_are_named(re
     g = _gates(out)
     assert g.returncode == 0
     # ui-check observes by template default (v2.84) and is named beside it
-    assert "2 not blocking: ui-check shadow, bad shadow" in g.stdout and "not blocking by record" in g.stderr
+    assert "3 not blocking: ui-check shadow, form-strict shadow, bad shadow" in g.stdout and "not blocking by record" in g.stderr
     assert "nothing to restore" in _modes(out, "sentinel", "--dry-run").stdout
+
+
+@pytest.mark.parametrize("at_ref", [False, True])
+def test_form_mode_names_unreadable_local_gates_and_uses_default(render, tmp_path, at_ref):
+    out = _project(render, tmp_path)
+    path = out / "docs/process/gates.local.json"
+    original = path.read_bytes()
+    path.write_bytes(b"\xff")
+    if at_ref:
+        _land(out, "unreadable integration config")
+        path.write_bytes(original)
+    code = ("import sys; from pathlib import Path; sys.path.insert(0, 'scripts/process'); "
+            "from gate_modes_core import form_mode; mode, problems = form_mode(Path.cwd()); "
+            "print(mode); print(*problems, sep='\\n')")
+    result = subprocess.run([sys.executable, "-S", "-c", code], cwd=out,
+                            capture_output=True, text=True, check=True)
+    assert result.stdout.splitlines()[0] == "shadow", result.stdout
+    assert "gates.local.json" in result.stdout and "unreadable" in result.stdout
+    if at_ref:
+        assert "origin/main" in result.stdout
+
+
+def test_weaken_hold_until_blocks_restore(render, tmp_path):
+    """AC-8, R2-10: both sentinel triggers respect the owner rollback window."""
+    from datetime import UTC, datetime, timedelta
+
+    out = _project(render, tmp_path)
+    now = datetime.now(UTC)
+    future = (now.date() + timedelta(days=7)).isoformat()
+    assert _modes(out, "restore", "form-strict", "--reason", "pilot").returncode == 0
+    restored = _modes(out, "status", "form-strict")
+    assert restored.returncode == 0 and "armed" in restored.stdout
+    default = _modes(out, "weaken", "form-strict", "--to", "shadow", "--decision", "owner: rollback")
+    assert default.returncode == 0, default.stderr
+    changes = out / "docs/process/gate-changes.local.jsonl"
+    row = json.loads(changes.read_text().splitlines()[-1])
+    assert row["hold_until"] == (datetime.fromisoformat(row["ts"]).date() + timedelta(days=30)).isoformat()
+    override = _modes(out, "weaken", "form-strict", "--to", "shadow",
+                      "--decision", "owner: pilot rollback", "--hold-until", future)
+    assert override.returncode == 0, override.stderr
+    (out / "docs/process/optimization.local.json").write_text(json.dumps({
+        "guardrails": {"limits": [{"name": "regressions", "metric": "regressions", "max": 0}]},
+    }))
+    _land(out, "fix: rollback\n\nRegression-of: #27")
+    status = _modes(out, "status", "form-strict")
+    assert status.returncode == 0 and "shadow" in status.stdout and future in status.stdout
+    assert "GC-0003" in status.stdout
+    event = {"gate": "form-strict", "mode": "shadow", "outcome": "fail", "dirty": False,
+             "head": "a" * 40, "ts": (now + timedelta(days=1)).isoformat()}
+    (out / ".git/process-gate-events.jsonl").write_text(json.dumps(event) + "\n")
+    assert "nothing to restore" in _modes(out, "sentinel", "--dry-run").stdout
+    since = (now - timedelta(days=2)).isoformat()
+    rows = [json.loads(line) for line in changes.read_text().splitlines()]
+    rows[-1].update(ts=since, hold_until=(now.date() - timedelta(days=1)).isoformat())
+    _changes(out, *rows)
+    _land(out)
+    assert "would restore form-strict" in _modes(out, "sentinel", "--dry-run").stdout

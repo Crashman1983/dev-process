@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 PLANS = ".process-work/plans"
 GOOD = ("# Plan\n\ntier: 2\nissue: #7\n\n## Decisions\n\n"
         "- AC-1: When the user saves, the editor shall keep the cursor.\n"
@@ -1028,3 +1030,143 @@ def test_marked_plan_form_is_checked_only_in_the_bound_push_loop(render, tmp_pat
     _git(out, "checkout", "-q", "main")
     r = _run(out)
     assert r.returncode == 0 and "no branch range" in r.stdout, r.stdout
+
+
+def test_289_table_row_layouts():
+    """AC-11: both layouts, duplicates, malformed rows, strikes and citations."""
+    from _helpers import TEMPLATE_SCRIPTS, load_script
+
+    mod = load_script(TEMPLATE_SCRIPTS / "check_plan_structure.py")
+    table = ("## Acceptance criteria\n\n| Id | Requirement | Proof |\n| --- | --- | --- |\n"
+             "| AC-1: When opened, the app shall load | tests/test_app.py::test_open |\n"
+             "| AC-2 | When closed, the app shall stop | tests/test_app.py::test_close |\n"
+             "| ~~AC-3~~ | struck — superseded |\n"
+             "| See also | AC-9 is cited in another cell |\n")
+    assert not mod.criteria_findings("plan.md", table, ["shall"], need_tests=True)
+    table += ("| AC-4: Broken |\n| AC-5 invalid cell | unrecognised layout |\n"
+              "- AC-2: When closed, the app shall stop\n"
+              "## Notes\n| AC-6: Not an acceptance row |\n")
+    findings = "\n".join(mod.criteria_findings("plan.md", table, ["shall"], need_tests=True))
+    assert "AC-4 has 0" in findings and "AC-4 names no planned test" in findings
+    assert "AC-2 is named twice" in findings and "AC-5" in findings
+    assert all(f"AC-{n}" not in findings for n in (3, 6, 9))
+
+
+def test_289_keyed_and_keyless_rows_keep_later_ids_at_attest(monkeypatch):
+    from _helpers import TEMPLATE_SCRIPTS
+
+    monkeypatch.syspath_prepend(str(TEMPLATE_SCRIPTS))
+    import attest_evidence as mod
+    text = ("## Acceptance criteria\n| Criterion | Requirement |\n| --- | --- |\n"
+            "| AC-1 | When asked, the app shall answer (see AC-9). |\n"
+            "| Notes | AC-8 is a citation here. |\n")
+    assert mod.required_criteria(text, "") == {"1", "8", "9"}
+
+
+def _main_required_criteria(ev, plan, spec):
+    """Main (772ee489)'s full-text _named_criteria and _criteria, without a registry or seal."""
+    plan, spec = (ev._registry_refs_blanked(ev._EXAMPLE_SPAN.sub(" ", t)) for t in (plan, spec))
+    spec, cited_in_spec = ev._cited_elsewhere(spec, declared_in=plan)
+    in_spec = {ev.ac_key(m) for m in ev.AC_ID.finditer(spec)}
+    plan, cited = ev._cited_elsewhere(plan)
+    cited |= cited_in_spec
+    bare = {ev.ac_key(m) for m in ev._BARE_MENTION.finditer(plan)}
+    named = {ev.ac_key(m) for m in ev.AC_ID.finditer(plan)} | in_spec | (cited & bare)
+    open_ = ev.held_open(plan)
+    spec_strikes = {ev.ac_key(m) for m in ev.STRUCK_LINE.finditer(spec)}
+    plan_strikes = {ev.ac_key(m) for m in ev.STRUCK_LINE.finditer(plan)}
+    gone = (spec_strikes | (plan_strikes - in_spec)) - open_
+    return named - open_ - gone
+
+
+@pytest.mark.parametrize("body", [
+    "| 1 | AC-1: When opened, the app shall load |",
+    "| When opened, the app shall load | AC-3 |",
+    "- AC-1: When opened, the app shall load\n"
+    "| 2 | AC-2: When closed, the app shall stop | tests/a.py::test_close |",
+    "| AC-1 | When opened, the app shall load, see AC-4 |",
+    "| AC-1 (load) | When opened, the app shall load as AC-5 does |",
+    "- AC-1: When opened, the app shall load\n- AC-1: tests/a.py::test_a\n"
+    "| AC-1 | tests/a.py::test_a |",
+    "- AC-1: When opened, the app shall load\n| AC-1 | tests/a.py::test_a AC-6 |",
+    "| AC-1 | When opened, the app shall load | tests/a.py::test_a | AC-7 also |",
+    "| **AC-1** | When opened, the app shall load, AC-8 depends |",
+    "| AC-1: When opened, the app shall load | tests/a.py::test_a |\n"
+    "| AC-9: tests/b.py::test_b | x |",
+    "| ~~AC-1~~ | struck — merged into AC-10 |",
+    "| AC-1 | tests/test_a.py |\n| AC-2 | When opened, the app shall load |",
+    "| AC-1, AC-2 | When opened, the app shall load |",
+    "| AC-1 / AC-2 | When opened, the app shall load |",
+    "| AC-1–AC-3 | When opened, the app shall load |",
+    "| AC-1 | When opened, the app shall load | AC-2: When closed, the app shall stop |",
+    "| AC-1 |  | AC-2: When closed, the app shall stop |",
+    "| AC-1 | AC-2: When closed, the app shall stop |",
+    "| AC-1: When opened, the app shall load | tests/a.py::test_a | AC-2 too |",
+    "| AC-1 | When opened, the app shall load; see #42/AC-2 |\n"
+    "| AC-3 | When restored, the app shall resume AC-2-Messung |",
+])
+def test_289_required_table_criteria_never_shrink_main(monkeypatch, body):
+    """AC-11: keep main's criteria across the legacy table layouts in both review rounds."""
+    from _helpers import TEMPLATE_SCRIPTS
+
+    monkeypatch.syspath_prepend(str(TEMPLATE_SCRIPTS))
+    import attest_evidence as ev
+
+    text = "## Acceptance criteria\n\n" + body + "\n"
+    for plan, spec in ((text, ""), ("", text), (GOOD + "\n" + text, "")):
+        assert ev.required_criteria(plan, spec) >= _main_required_criteria(ev, plan, spec)
+
+
+@pytest.mark.parametrize(("plan", "expected"), [
+    ("| 1 | AC-1: When opened, the app shall load |\n", {"1"}),
+    ("- AC-1: When opened, the app shall load.\n\n"
+     "| 2 | AC-2: When closed, the app shall stop | tests/test_app.py::test_close |\n", {"1", "2"}),
+])
+def test_289_keyless_rows_keep_legacy_criteria(monkeypatch, plan, expected):
+    from _helpers import TEMPLATE_SCRIPTS
+
+    monkeypatch.syspath_prepend(str(TEMPLATE_SCRIPTS))
+    from attest_evidence import required_criteria
+
+    assert required_criteria("## Acceptance criteria\n\n" + plan, "") == expected
+
+
+@pytest.mark.parametrize("proof", ["`tests/test_app.py::test_open`", "tests/test_app.py"])
+def test_289_legacy_proof_table_does_not_duplicate_a_list_requirement(render, tmp_path, proof):
+    out = _repo(render(tmp_path, {"project_name": "demo"}))
+    _plan(out, GOOD + "\n## Acceptance criteria\n\n| Id | Proof |\n| --- | --- |\n"
+          f"| AC-1 | {proof} |\n")
+    result = _run(out, merge=True)
+    assert result.returncode == 0, result.stdout
+
+
+@pytest.mark.parametrize("proof", ["", "\n- AC-1: tests/test_app.py::test_open\n"])
+def test_289_labelled_key_preserves_legacy_plan_pass(render, tmp_path, proof):
+    out = _repo(render(tmp_path, {"project_name": "demo"}))
+    _plan(out, "# Plan\n\ntier: 2\nissue: #7\n\n## Acceptance criteria\n\n"
+          "| Id | Requirement |\n| --- | --- |\n"
+          "| AC-1 (load) | When opened, the app shall load |\n" + proof)
+    result = _run(out, merge=True)
+    assert result.returncode == 0, result.stdout
+
+
+def test_289_legacy_list_requirement_still_owes_its_planned_test(render, tmp_path):
+    out = _repo(render(tmp_path, {"project_name": "demo"}))
+    _plan(out, GOOD.split("\n- AC-1: `")[0] + "\n\n## Acceptance criteria\n\n"
+          "| Id | Proof |\n| --- | --- |\n| AC-1 | tests/test_editor.py |\n")
+    result = _run(out, merge=True)
+    assert result.returncode == 1 and "AC-1 names no planned test" in result.stdout, result.stdout
+
+
+def test_289_mixed_list_and_table_declarations_cannot_hide_a_requirement(monkeypatch):
+    from _helpers import TEMPLATE_SCRIPTS
+
+    monkeypatch.syspath_prepend(str(TEMPLATE_SCRIPTS))
+    from attest_evidence import required_criteria
+    from check_plan_structure import criteria_findings
+
+    plan = ("## Acceptance criteria\n\n- AC-1: When opened, the app shall load.\n\n"
+            "| Id | Requirement |\n| --- | --- |\n| ~~AC-1~~ | struck — obsolete |\n")
+    findings = criteria_findings("plan.md", plan, ["shall"], need_tests=True)
+    assert any("AC-1 is named twice" in finding for finding in findings)
+    assert required_criteria(plan, "") == {"1"}

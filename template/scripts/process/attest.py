@@ -80,6 +80,7 @@ a hook that refuses leaves the line written and staged, HEAD unmoved.
 from __future__ import annotations
 
 import argparse
+import hashlib
 from collections import Counter
 import datetime as dt
 import os
@@ -99,6 +100,7 @@ from attest_evidence import (  # noqa: E402  (one file-set owner)
     _rev,
     evidence_problems,
     family_line,
+    report_carries,
     riding_report_path,
     snapshot,
     with_head,
@@ -559,8 +561,13 @@ def artifact_range(args, *, bundle_text: str | None = None
     problems: list[str] = []
     base = head = None
     if args.bundle:
-        text = (Path(args.bundle).read_text(encoding="utf-8", errors="replace")
-                if bundle_text is None else bundle_text)
+        if bundle_text is None:
+            data = Path(args.bundle).read_bytes()
+            args.bundle_digest = hashlib.sha256(data).hexdigest()
+            text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        else:
+            text = bundle_text
+        args.bundle_requires_form = "form: required" in text.split("\n\n", 1)[0].splitlines()
         m = ARTIFACT_LINE.search(text)
         if not m:
             problems.append(f"no REVIEW_ARTIFACT line in {args.bundle}")
@@ -576,6 +583,58 @@ def artifact_range(args, *, bundle_text: str | None = None
             problems.append("--base and --head go together")
         base, head = args.base, args.head
     return base, head, problems
+
+
+def _form_range_arg(value: str | None) -> str | None:
+    if value is None:
+        return None
+    value = value.strip()
+    return value.lower() if re.fullmatch(r"[a-fA-F0-9]{4,64}", value) else value
+
+
+def _report_origin_findings(root: Path, args, carried, head: str | None) -> tuple[list[str], list[str]]:
+    from form import Finding, form_observation, required_marker
+    from gate_modes_core import form_mode
+
+    findings, notes = [], []
+    reports = [(rel, data) for rel, data in carried if data is not None and riding_report_path(rel)]
+    targets: set[str] = set()
+    if not args.plan_review and not args.exception and args.verdict == "pass" and args.tier in ("2", "3"):
+        # The evidence checker requires the carrier to ride alone and reads the old
+        # claims from their original attest commit. Keep checking the carrier's digest.
+        targets = {links[0] for rel, data in reports if len(links := report_carries(data)) == 1
+                   and links[0] != rel}
+    for rel, data in reports:
+        if rel in targets and not report_carries(data):
+            continue
+        marked = required_marker(rel, data)
+        if args.bundle and getattr(args, "bundle_requires_form", False) and not marked:
+            findings.append(Finding("form.report-unmarked", rel, "the bundle requires a form report",
+                                    "use form.py report new --bundle on the reviewed bundle"))
+        if not marked:
+            continue
+        if not args.bundle:
+            notes.append(f"{rel}: form.bundle-unchecked: no --bundle supplied; using the report's artifact range")
+            continue
+        header = data.decode("utf-8", errors="replace").splitlines()
+        end = next((i for i, line in enumerate(header) if not line.strip()), len(header))
+        hashes = [line.partition(":")[2].strip() for line in header[:end]
+                  if line.lower().startswith("bundle:")]
+        if hashes != [f"sha256={args.bundle_digest}"]:
+            findings.append(Finding("form.bundle-mismatch", rel, "the report names different bundle bytes",
+                                    "use the reviewed bundle or regenerate with form.py report new --bundle"))
+    if findings:
+        mode, problems = form_mode(root)
+        for problem in problems:
+            print(f"attest: note — {problem}", file=sys.stderr)
+        if mode == "shadow":
+            for finding in findings:
+                note = str(finding)
+                notes.append(note)
+                form_observation(root, entry="attest", mode=mode, work=args.work, head=head,
+                                 eligible=True, findings=[note], rel=finding.rel)
+            return [], notes
+    return [str(finding) for finding in findings], notes
 
 
 _HEX_PREFIX = re.compile(r"[0-9a-f]{4,63}")
@@ -1056,6 +1115,8 @@ def _main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("root", nargs="?", default=str(ROOT))
     args = ap.parse_args(namespace=_OBS["args"] if _OBS is not None else None)
+    args.work = args.work.strip()
+    args.base, args.head = _form_range_arg(args.base), _form_range_arg(args.head)
     root = Path(args.root).resolve()
     if _OBS is not None:
         _OBS["root"] = root
@@ -1141,6 +1202,11 @@ def _main() -> int:
     for rel, data in carried:
         if data is not None:
             carried_problems += form_findings(rel, data)
+    origin_problems, origin_notes = _report_origin_findings(root, args, carried, resolved_head or None)
+    carried_problems += origin_problems
+    for note in origin_notes:
+        print(f"attest: note — {note}", file=sys.stderr)
+    origin_code = {"code": origin_notes[0]} if origin_notes else {}
     family: dict = {}
     evidence = evidence_problems(
         root, work=args.work, ids=round_ids(argparse.Namespace(work=plain), root, records),
@@ -1198,7 +1264,7 @@ def _main() -> int:
         _fix_streak_notes(root, args.verdict)
         _block_notes(args, written=False, total_blocks=total_blocks)
         if _OBS is not None:
-            _OBS["outcome"] = "would-write"
+            _OBS.update(outcome="would-write", **origin_code)
         return 0
     # what the evidence check read is what this attestation writes: the checked bytes,
     # never a fresh read after the validation (R4 TOCTOU)
@@ -1236,7 +1302,7 @@ def _main() -> int:
     elif staged:
         print(f'attest: staged — commit with: git commit -m "{message}"')
     if _OBS is not None:
-        _OBS["outcome"] = "written"
+        _OBS.update(outcome="written", **origin_code)
     return 0
 
 

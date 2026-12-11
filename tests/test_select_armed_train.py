@@ -343,6 +343,9 @@ import json, sys
 from pathlib import Path
 sys.path.insert(0, "scripts/process")
 import certificate, lane, pre_push, test_select, testing_config
+from form_strict import comparison_base
+from gate_modes_core import form_mode
+from process_git import git_out
 root, wt = Path(sys.argv[1]), Path.cwd()
 cfg = testing_config.load(wt)
 tree = certificate.evidence_tree(wt)
@@ -355,7 +358,9 @@ for flag, evidence in zip(sys.argv[2:4], (full, sel.evidence)):
         assert certificate.write(wt, "merge", evidence, before_tree=tree, writer="earlier train")[0]
 if sys.argv[4] == "True":
     proved = certificate.evidence_hash(json.dumps(cfg, sort_keys=True) + lane.evidence_suffix(wt))
-    pre_push._write_stamps(wt, [f"tree {tree} merge code {proved}"])
+    mode = certificate.evidence_hash(form_mode(wt)[0])
+    form_base = comparison_base(wt, git_out(wt, "rev-parse", "HEAD")) or "none"
+    pre_push._write_stamps(wt, [f"tree {tree} merge code {proved} modes={mode} base={form_base}"])
 """
     subprocess.run([sys.executable, "-c", code, str(repo), str(full), str(selected), str(stamp)],
                    cwd=wt, env=env, check=True, capture_output=True, text=True)

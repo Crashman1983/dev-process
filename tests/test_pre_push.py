@@ -525,6 +525,28 @@ def test_the_remote_side_of_an_update_bounds_the_change_without_a_base(project, 
     assert _probe(tmp_path) == ["g", "t app_tests"]
 
 
+def test_push_stamps_a_shadow_comparison_without_a_base(project, tmp_path):
+    """AC-5: a repeat of the same single-branch push can reuse the shadow result."""
+    out, _bare, git = project
+    assert _push(git, "origin", "feature").returncode == 0
+    _probe(tmp_path)
+    _drop_integration_refs(out, git)
+    _write(out, "app/code.py", "x = 4\n")
+    git("commit", "-qam", "more")
+
+    first = _push(git, "--dry-run", "origin", "feature")
+    assert first.returncode == 0, first.stderr
+    assert "form-strict: mode=shadow base=none" in first.stderr + first.stdout
+    head = git("rev-parse", "HEAD").stdout.strip()
+    stamps = (out / ".git/process-push-ok").read_text().splitlines()
+    assert any(line.startswith(f"sha {head} ") and line.endswith(" base=none") for line in stamps)
+    assert _probe(tmp_path) == ["g", "t app_tests"]
+
+    second = _push(git, "--dry-run", "origin", "feature")
+    assert second.returncode == 0 and "passed this push before" in second.stderr, second.stderr
+    assert _probe(tmp_path) == []
+
+
 def test_a_failing_selector_cannot_judge_the_push(project, tmp_path):
     """Refute m3: exit 2, not a frame crash."""
     out, bare, git = project
@@ -943,3 +965,62 @@ def test_deploy_log_does_not_change_gate_outcome_or_certificate_reuse(render, tm
         assert json.loads(panel.stdout)["deploy"]["why"] == ("deploy_invalid" if malformed else None)
         assert push_probe() == baseline
     assert not _remote(bare, "refs/heads/feature")
+
+
+@pytest.mark.parametrize("moved", ["mode", "base"])
+@pytest.mark.parametrize("target", ["refs/heads/another", "refs/heads/main"])
+def test_stamp_only_on_matching_mode_and_base(project, moved, target):
+    """AC-5, R2-4: a clean push must not stamp a different runner comparison."""
+    out, _bare, git = project
+    runner = out / "scripts/process/gate_runner.py"
+    source = runner.read_text()
+    if moved == "mode":
+        change = '\nform_label = lambda _mode: "armed"\n'
+    else:
+        change = ("\nimport form_strict\n"
+                  "form_strict.comparison_base = lambda _root, head, _ref: head\n")
+    runner.write_text(source.replace('if __name__ == "__main__":', change + '\nif __name__ == "__main__":'))
+    git("add", str(runner))
+    git("commit", "-qm", "test: runner used a different input")
+    result = _push(git, "origin", f"HEAD:{target}", env=ROUTE)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "no stamp" in result.stderr and "form-strict" in result.stderr
+    stamp = out / ".git/process-push-ok"
+    assert not stamp.exists() or not stamp.read_text().strip()
+
+
+def test_restore_invalidates_push_stamp(project):
+    out, _bare, git = project
+    rel = ".process-work/plans/2026-12-10-widget.md"
+    _write(out, rel, "# Widget\n\ntier: 1\nissue: #7\n\n<!-- form:plan v1 required -->\n")
+    git("add", rel)
+    git("commit", "-qm", "docs: draft form")
+    shadow = _push(git, "origin", "HEAD:refs/heads/shadow-proof")
+    assert shadow.returncode == 0, shadow.stderr + shadow.stdout
+    assert (out / ".git/process-push-ok").read_text().strip()
+    restored = subprocess.run([sys.executable, "scripts/process/gate_modes.py",
+                               "restore", "form-strict", "--reason", "pilot"], cwd=out,
+                              capture_output=True, text=True)
+    assert restored.returncode == 0, restored.stderr
+    armed = _push(git, "origin", "HEAD:refs/heads/armed-proof")
+    assert armed.returncode != 0 and "form.section-missing" in armed.stderr + armed.stdout
+
+
+def test_frame_binds_form_gate_to_advertised_push_tip(project):
+    """AC-3: the frame pins the advertised SHA even if checkout HEAD moves."""
+    out, _bare, git = project
+    rel = ".process-work/plans/2026-12-10-widget.md"
+    _write(out, rel, "# Widget\n\ntier: 1\nissue: #7\n\n<!-- form:plan v1 required -->\n")
+    runner = out / "scripts/process/gate_runner.py"
+    source = runner.read_text()
+    change = ('\nsubprocess.run(["git", "update-ref", "HEAD", "refs/remotes/origin/main"], check=True)\n')
+    runner.write_text(source.replace('if __name__ == "__main__":', change + '\nif __name__ == "__main__":'))
+    git("add", rel, str(runner))
+    git("commit", "-qm", "docs: draft form")
+    restored = subprocess.run([sys.executable, "scripts/process/gate_modes.py",
+                               "restore", "form-strict", "--reason", "pilot"], cwd=out,
+                              capture_output=True, text=True)
+    assert restored.returncode == 0, restored.stderr
+    result = _push(git, "origin", "HEAD:refs/heads/armed-proof")
+    assert result.returncode != 0
+    assert "form.section-missing" in result.stdout + result.stderr

@@ -2349,6 +2349,7 @@ def test_an_unanswered_merge_check_is_named_with_its_base_never_clean(render, tm
     assert "Review bundle" in r.stdout
     # the reviewer reads the bundle, not stderr: the note is in it (refute v2.87)
     assert "**MERGE WARNING:** conflict pre-check: could not check (" in r.stdout, r.stdout[:400]
+    assert "form: required" in r.stdout.split("\n\n", 1)[0].splitlines()
 
 
 def test_a_stacked_branch_names_its_conflicting_parent(render, tmp_path):
@@ -3201,3 +3202,32 @@ def test_bundle_prints_probe_after_verdict(render, tmp_path, plan_review):
     assert "do NOT type `base=… head=…` yourself" in grammar
     if not plan_review:
         assert grammar.index("form.py evidence set") < grammar.index("form.py report verdict")
+
+
+@pytest.mark.parametrize(("marker", "armed"), [(False, False), (False, True), (True, False), (True, True)])
+def test_unmarked_plan_bundle_continues_worktree_untouched(render, tmp_path, marker, armed):
+    """Only marked plans are refused, only when armed. Always surface the diagnostic."""
+    out = render(tmp_path, {"project_name": "d", "modules": {"telemetry": True}})
+    _seed_repo(out)
+    plan = out / ".process-work/plans/2026-07-09-widget.md"
+    if marker:
+        plan.write_text(plan.read_text() + "\n<!-- form:plan v1 required -->\n")
+    if armed:
+        restored = subprocess.run([sys.executable, "scripts/process/gate_modes.py",
+                                   "restore", "form-strict", "--reason", "pilot"],
+                                  cwd=out, capture_output=True, text=True)
+        assert restored.returncode == 0, restored.stderr
+    original = plan.read_bytes()
+    status = _git(out, "status", "--porcelain").stdout
+    result = subprocess.run([sys.executable, "-S", "scripts/process/make_review_bundle.py",
+                             "--base", "main", "--plan", "widget", "--plan-review"],
+                            cwd=out, capture_output=True, text=True)
+    assert result.returncode == (2 if marker and armed else 0), result.stderr
+    assert "form.section-missing" in result.stderr and "fix:" in result.stderr
+    assert plan.read_bytes() == original and _git(out, "status", "--porcelain").stdout == status
+    [row] = [json.loads(line) for path in (out / ".git").glob("observations-*.jsonl")
+             for line in path.read_text().splitlines()]
+    assert row["entry"] == "bundle" and row["eligible"] is marker
+    assert row["work"] == "widget-plan" and row["head"] == _git(out, "rev-parse", "HEAD").stdout.strip()
+    assert row["mode"] == ("armed" if armed else "shadow")
+    assert row["outcome"] == ("refused" if marker and armed else "would-refuse")

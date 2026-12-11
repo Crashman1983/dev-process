@@ -638,8 +638,9 @@ def test_a_committed_opt_in_is_an_ordinary_config_change(project, tmp_path):
     r = _push(git, "origin", "feature")
     assert r.returncode == 0 and "t app_tests" in _probe(tmp_path), r.stderr
     old_sha = next(row for row in before if row.startswith("sha "))
-    _, _, klass, scope, proved = old_sha.split()
-    assert f"sha {head} {klass} {scope} {proved}" in _stamps(out, git)
+    _, _, klass, scope, proved, modes, base = old_sha.split()
+    assert modes.startswith("modes=") and base.startswith("base=")
+    assert f"sha {head} {klass} {scope} {proved} {modes} {base}" in _stamps(out, git)
 
 
 def test_no_train_select_keeps_the_stamp(project, tmp_path):

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
+import json
 import os
 import re
 import shlex
@@ -24,10 +26,21 @@ from critical_hold import parse_plan, section  # noqa: E402
 import gate_events  # noqa: E402
 from check_plan_structure import _heading_level, _is_proof  # noqa: E402
 from markdown_read import ambiguity_problem, blanked, headings, visible_lines  # noqa: E402
-from process_git import FileLock, git_environment  # noqa: E402
+from process_git import FileLock, git_environment, git_out  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
-REPORT_MARKER = "<!-- form:report v1 -->"
+REPORT_MARKERS = ("<!-- form:report v1 -->", "<!-- form:report v1 required -->")
+PLAN_MARKERS = ("<!-- form:plan v1 -->", "<!-- form:plan v1 required -->")
+PLAN_SECTIONS = ("Core goal", "Tasks", "Tests", "Acceptance criteria", "Residuals")
+TEST_PLACEHOLDER = "`tests/TODO.py::test_TODO`"
+# These template directories are reserved even before their first use.
+_RESERVED_WORK_DIRS = frozenset({
+    "improvement", "journal", "live", "optimizations", "plans", "reports", "reviews",
+    "state", "template-delta", "tmp", "umbrellas",
+})
+EFFECTS = "## Finding effects"
+EFFECT_COLUMNS = "| finding | repeat-of | property | effect |"
+EFFECT_DIVIDER = "| --- | --- | --- | --- |"
 ACCEPTANCE = "## Acceptance"
 _MODEL = re.compile(review._REPORT_FIELD.format(keys="model"), re.IGNORECASE)
 _BUNDLE_WRITER = re.compile(
@@ -35,6 +48,8 @@ _BUNDLE_WRITER = re.compile(
 _BUNDLE_ROUND = re.compile(r"(?:^|[ \t])--round[ \t]+([0-9]+)(?=[ \t]|$)")
 _UNSAFE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029\ufeff\ufffd]|<!--|-->")
 _PLACEHOLDER = re.compile(review.PLACEHOLDER + r"\S")
+_SECTION_PLACEHOLDER = re.compile(r"<[\w.…][^<>:/=@]*>|\.{3}|…|(?i:TODO)(?::[ \t]+.*)?")
+_CLOSING_TAG = re.compile(r"</[A-Za-z][\w-]*>")
 _FIELD_PLACEHOLDER = re.compile(r"<(?:trigger|system|response|path|test|id|issue|reason|name|model|why)>")
 _REALITY_FIELDS = {"exists", "solved", "reuse", "cut", "systemic", "outcome"}
 _REALITY_OUTCOMES = {"build", "no-build", "reuse", "recut", "consolidate"}
@@ -60,7 +75,7 @@ def _report_layout(raw: str) -> tuple[list[str], int, int]:
     lines = raw.splitlines()
     sep = next((i for i, line in enumerate(lines) if not line.strip()), len(lines))
     markers = ev.marker_lines(lines, "report")
-    if (markers != [sep + 2] or lines[sep + 1] != REPORT_MARKER
+    if (markers != [sep + 2] or lines[sep + 1] not in REPORT_MARKERS
             or not ev.marker_visible(lines, sep + 2)):
         raise Findings("report needs one visible form marker immediately after the header separator")
     shown, continued = blanked(raw)
@@ -190,6 +205,112 @@ def reality_findings(rel: str, data: bytes) -> list[str]:
                         "fill exists, solved, reuse, cut, systemic and outcome under `## Reality check`"))]
 
 
+def required_marker(rel: str, data: bytes) -> bool:
+    if ev.plan_form_path(rel):
+        name, marker = "plan", PLAN_MARKERS[1]
+    elif ev.riding_report_path(rel):
+        name, marker = "report", REPORT_MARKERS[1]
+    else:
+        return False
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    return any(lines[n - 1] == marker and ev.marker_visible(lines, n)
+               for n in ev.marker_lines(lines, name))
+
+
+def contract_findings(rel: str, data: bytes) -> list[str]:
+    """Check the new byte contract separately from the legacy form checks."""
+    raw = data.decode("utf-8", errors="replace")
+    if ev.riding_report_path(rel):
+        return []  # report layout and rows are already checked by form_findings
+    if not ev.plan_form_path(rel):
+        return []
+    out: list[str] = []
+
+    def finding(rule: str, message: str, fix: str) -> None:
+        out.append(str(Finding(f"form.{rule}", rel, message, fix)))
+
+    lines = raw.splitlines()
+    markers = ev.marker_lines(lines, "plan")
+    if (len(markers) != 1 or lines[markers[0] - 1] not in PLAN_MARKERS
+            or not ev.marker_visible(lines, markers[0])):
+        finding("plan-marker", "expected one visible plan marker",
+                "use form.py plan new for a new plan")
+    sections = headings(raw)
+    header = "\n".join(lines[:next((h.lineno - 1 for h in sections if h.level > 1), len(lines))])
+    shown_header = review.readable(header)
+    tier = list(review.TIER_DECL.finditer(shown_header))
+    risks = re.findall(r"^risk:[ \t]*(\S+)[ \t]*$", shown_header, re.MULTILINE)
+    if len(tier) != 1:
+        finding("tier", "expected one numeric tier declaration", "fill the tier: header")
+    if len(risks) != 1 or risks[0] not in ("critical", "elevated", "low"):
+        finding("risk", "expected one risk declaration (critical, elevated, low)", "fill the risk: header")
+    needed = PLAN_SECTIONS + (("Owner examples",) if set(risks) & {"critical", "elevated"} else ())
+    visible = dict(visible_lines(raw))
+    for name in needed:
+        matches = [h.lineno for h in sections if h.level == 2 and h.text.casefold() == name.casefold()]
+        if len(matches) != 1:
+            finding("section-missing", f"expected one ## {name} section", f"fill ## {name}")
+            continue
+        start = matches[0]
+        end = next((h.lineno for h in sections if h.lineno > start and h.level <= 2), len(lines) + 1)
+        body = [visible[n].strip() for n in range(start + 1, end) if visible.get(n, "").strip()]
+        opening_tags = {"<" + line[2:].casefold() for line in body if _CLOSING_TAG.fullmatch(line)}
+        if not body or any(_SECTION_PLACEHOLDER.fullmatch(line) and line.casefold() not in opening_tags
+                           for line in body):
+            finding("placeholder", f"unfinished ## {name} section", f"fill ## {name}")
+    block, _ = ev.criteria_block(raw, rel)
+    acceptance = next((h.lineno for h in sections if h.level == 2
+                       and h.text.casefold() == "acceptance criteria"), None)
+    if block is None or acceptance is None or not acceptance < block.start < block.end < next(
+            (h.lineno for h in sections if h.lineno > acceptance and h.level <= 2), len(lines) + 1):
+        finding("seal-missing", "expected a valid seal inside ## Acceptance criteria",
+                "correct the rows and run form.py ac seal")
+    for line in visible.values():
+        if (row := ev.AC_LINE.fullmatch(line)) and row["body"] == TEST_PLACEHOLDER:
+            finding("placeholder", f"AC-{ev.ac_key(row)} has a placeholder test",
+                    f"run form.py ac test --plan {shlex.quote(rel)} --id AC-{ev.ac_key(row)} --test PATH::TEST")
+    return out
+
+
+def form_observation(root: Path, *, entry: str, mode: str, work: str | None,
+                     head: str | None, eligible: bool, findings: list[str], rel: str,
+                     once: bool = False) -> None:
+    """Write the capture plan's passive observation when telemetry is present."""
+    try:
+        import observe_events
+    except ImportError:
+        return
+    rules = sorted({line.removeprefix(f"{rel}: ").partition(":")[0] for line in findings})
+    row = {
+        "at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "kind": "form", "entry": entry, "mode": mode,
+        "outcome": "refused" if eligible and mode == "armed" else "would-refuse",
+        "work": work, "head": head, "eligible": eligible, "rules": rules,
+    }
+    if not once:
+        observe_events.append(root, row)
+        return
+    # Serialize the lookup and append with other form gates. The observation
+    # stream itself supplies the deduplication history across worktrees.
+    try:
+        git_common = git_out(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if not git_common:
+            return
+        common = Path(git_common)
+        with FileLock(common / "form-observation.lock"):
+            months = sorted(common.glob("observations-????-??.jsonl"))
+            if months:
+                first, last = (dt.datetime.fromisoformat(path.stem.removeprefix("observations-") + "-01")
+                               .replace(tzinfo=dt.timezone.utc) for path in (months[0], months[-1]))
+                rows, _ = observe_events.read(root, first, last + dt.timedelta(days=32))
+                keys = ("kind", "entry", "outcome", "head", "rules")
+                if any(all(old.get(key) == row[key] for key in keys) for old in rows):
+                    return
+            observe_events.append(root, row)
+    except (OSError, ValueError) as exc:
+        print(f"form: observation unavailable: {exc}", file=sys.stderr)
+
+
 def _pinned_plan(root: Path, work: str, tip: str) -> tuple[str, str]:
     if not review.GIT_SHA.fullmatch(tip) or attest._full_or_none(root, tip) is None:
         raise ValueError(f"unreadable tip {tip!r} — pass a full commit SHA present in this clone")
@@ -282,7 +403,8 @@ def _require_form(rel: str, data: bytes) -> None:
         raise Findings("\n".join(findings))
 
 
-def _publish(root: Path, rel: str, data: bytes, old: Source | None = None) -> None:
+def _publish(root: Path, rel: str, data: bytes, old: Source | None = None,
+             *, replace_new: bool = False) -> None:
     _require_form(rel, data)
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -295,7 +417,12 @@ def _publish(root: Path, rel: str, data: bytes, old: Source | None = None) -> No
             checked, why = ev._repo_rel(root, path)
             if checked is None:
                 raise OSError(why)
-            os.link(tmp, path)  # completed file, exclusive publication
+            if replace_new:
+                if path.exists():
+                    raise FileExistsError(f"{rel}: metadata appeared during the edit — retry")
+                os.replace(tmp, path)
+            else:
+                os.link(tmp, path)  # completed file, exclusive publication
         else:
             os.chmod(tmp, old.mode)
             if _source(root, rel) != old:
@@ -389,9 +516,98 @@ def _edit_ac(args, root: Path) -> str:
     return rel
 
 
+def _ac_meta(args, root: Path) -> str:
+    rel = _path(root, args.plan, plan=True)
+    plan = _source(root, rel)
+    raw = _decode(plan.data)
+    block, problems = ev.criteria_block(raw, rel)
+    key = _id(args.ac)
+    if block is None or key not in block.ids:
+        raise Findings("\n".join([*problems, f"AC-{key} must be in the plan's seal"]))
+    work = review.DATE_PREFIX.sub("", review.plan_stem(rel))
+    if not work or work in (".", ".."):
+        raise Findings(f"{rel}: use a plan name with a work slug")
+    if work.casefold() in _RESERVED_WORK_DIRS:
+        renamed = Path(rel).with_stem(f"{Path(rel).stem}-work").as_posix()
+        raise Findings(f"{rel}: work slug {work!r} collides with a reserved .process-work directory — "
+                       f"fix: mv -i -- {shlex.quote(rel)} {shlex.quote(renamed)}")
+    sidecar, why = ev._repo_rel(root, Path(".process-work") / work / "ac-provenance.json")
+    if sidecar is None:
+        raise OSError(why)
+    old = _source(root, sidecar) if (root / sidecar).exists() else None
+    data = json.loads(old.data) if old else {"work": work, "plan": rel, "rows": {}}
+    old_plan = data.get("plan") if isinstance(data, dict) else None
+    if (not isinstance(old_plan, str) or not ev.plan_form_path(old_plan)
+            or Path(old_plan).name != Path(rel).name or data.get("work") != work
+            or not isinstance(data.get("rows"), dict)):
+        raise Findings(f"{sidecar}: expected provenance for {rel}")
+    fields = ("source", "confirmed", "verified", "kind")
+    row = data["rows"].setdefault(f"AC-{key}", dict.fromkeys(fields))
+    if not isinstance(row, dict):
+        raise Findings(f"{sidecar}: expected metadata fields for AC-{key}")
+    updates = {field: getattr(args, field) for field in fields if getattr(args, field) is not None}
+    if not updates:
+        raise ValueError("ac meta needs at least one of --source, --confirmed, --verified or --kind")
+    if "source" in updates:
+        updates["source"] = _line(updates["source"], "AC source")
+    if "confirmed" in updates:
+        updates["confirmed"] = updates["confirmed"] == "yes"
+    row.update(updates)
+    source = row.get("source")
+    if isinstance(source, str) and source.startswith("EX-"):
+        if not re.fullmatch(r"EX-[1-9][0-9]*", source):
+            raise Findings("use an owner example id such as EX-1")
+        if key in ev.struck(raw):
+            raise Findings(f"AC-{key} is struck — an owner example needs a live criterion")
+    data["plan"] = rel
+    if _source(root, rel) != plan:
+        raise OSError(f"{rel}: plan changed while writing provenance — retry")
+    _publish(root, sidecar, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+             old, replace_new=True)
+    return sidecar
+
+
 def _sealed(rows: list[str], nl: str) -> str:
     opening = ev.CRITERIA_MARKER.format(seal=ev.criteria_seal([line.rstrip("\r\n") for line in rows]))
     return opening + nl + "".join(rows) + ev.CRITERIA_END + nl
+
+
+def _new_plan(args, root: Path) -> str:
+    rel = _path(root, args.path, plan=True, write=True)
+    if not re.fullmatch(r"#[1-9][0-9]*", args.issue):
+        raise ValueError("--issue needs #N")
+    if args.tier < 0:
+        raise ValueError("--tier needs a nonnegative integer")
+    title = _line(args.title, "title")
+    tests = {}
+    valid_keys = {f"AC-{n}" for n in range(1, len(args.ac) + 1)}
+    for value in args.test:
+        key, sep, reference = value.partition("=")
+        if not sep or key not in valid_keys or key in tests:
+            raise ValueError("--test needs one AC-N=PATH::TEST per declared criterion")
+        tests[key] = _test(reference)
+    rows = []
+    for n, value in enumerate(args.ac, 1):
+        criterion = _line(value, "--ac")
+        key = f"AC-{n}"
+        rows.extend([f"- {key}: {criterion}\n", f"- {key}: {tests.get(key, TEST_PLACEHOLDER)}\n"])
+    sections = {
+        "Core goal": "TODO: describe the outcome.",
+        "Tasks": "TODO: describe the tasks.",
+        "Tests": "TODO: describe how the change will be verified.",
+        "Acceptance criteria": _sealed(rows, "\n").rstrip("\n"),
+        "Residuals": "TODO: name remaining work or write None.",
+    }
+    if args.risk in ("critical", "elevated"):
+        sections["Owner examples"] = "TODO: supply owner examples with expected outputs."
+    sections["Reality check"] = (
+        "exists: TODO\nsolved: TODO\nreuse: TODO\ncut: TODO\nsystemic: TODO\noutcome: TODO"
+    )
+    raw = (f"# {title}\n\n{PLAN_MARKERS[1]}\n\n"
+           f"tier: {args.tier}\nrisk: {args.risk}\nissue: {args.issue}\n")
+    raw += "".join(f"\n## {name}\n\n{body}\n" for name, body in sections.items())
+    _publish(root, rel, raw.encode("utf-8"))
+    return rel
 
 
 def _added_rows(args, key: str, nl: str) -> list[str]:
@@ -441,12 +657,15 @@ def _new_report(args, root: Path) -> str:
     if args.bundle and (args.base or args.head):
         raise ValueError("pass --bundle or --base and --head")
     bundle = None
+    bundle_digest = None
     if args.bundle:
         path = Path(args.bundle)
         if not path.is_absolute() and not path.exists():
             path = root / path
         # A bundle includes diff bytes and uses the same text view as attest.
-        bundle = path.read_text(encoding="utf-8", errors="replace")
+        data = path.read_bytes()
+        bundle_digest = hashlib.sha256(data).hexdigest()
+        bundle = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     base, head, problems = attest.artifact_range(args, bundle_text=bundle)
     if problems:
         raise Findings("\n".join(problems))
@@ -489,13 +708,15 @@ def _new_report(args, root: Path) -> str:
         target = f"{review.REVIEW_REPORTS}/{dt.date.today()}-{work}{phase}-{reviewer}{suffix}.md"
     rel = _path(root, target, plan=False, write=True)
     lines = [f"work: {work}", f"review: {reviewer}", f"artifact: base={base} head={head}", f"model: {model}"]
+    if bundle_digest is not None:
+        lines.insert(3, f"bundle: sha256={bundle_digest}")
     if args.plan_review:
         lines.append("phase: plan")
     if number is not None:
         lines.append(f"round: {number}")
     if args.verdict:
         lines.append(f"verdict: {args.verdict}")
-    raw = "\n".join([*lines, "", REPORT_MARKER, "# Review", "", ACCEPTANCE, ""])
+    raw = "\n".join([*lines, "", REPORT_MARKERS[1], "# Review", "", ACCEPTANCE, ""])
     slugs, issues = review.plan_report_keys(plan, plan_text)
     if not review.report_matches_work(rel, raw, (*slugs, review.plan_stem(plan)), issues):
         raise Findings(f"{rel}: its work field does not bind to {plan} at the reviewed head")
@@ -555,6 +776,85 @@ def _edit_report(args, root: Path) -> str:
             lines.insert(sep, f"verdict: {args.verdict}{_ending(raw)}")
         raw = "".join(lines)
     _publish(root, rel, raw.encode("utf-8"), old)
+    return rel
+
+
+def _finding_family(root: Path, raw: str, n: int) -> str:
+    try:
+        from check_issues import report_findings
+    except ImportError:
+        lines = re.findall(r"^[ \t]*(?:[-*+]\s+)?[*_]*FINDING\s+(\S+=.*)$",
+                           review._unfenced(raw), re.MULTILINE)
+        if not 1 <= n <= len(lines):
+            raise Findings(f"finding {n} does not name a visible FINDING line")
+        by = re.search(r"(?:^|\s)by=([a-z][a-z0-9.-]*)(?=\s|$)", lines[n - 1])
+        if by:
+            return by[1]
+    else:
+        findings = report_findings(raw)
+        if not 1 <= n <= len(findings):
+            raise Findings(f"finding {n} does not name a visible FINDING line")
+        fields, problem, _ = findings[n - 1]
+        if fields is None:
+            raise Findings(f"finding {n}: {problem}")
+        if family := fields.get("by"):
+            return family
+    header = raw.split("\n\n", 1)[0].splitlines()
+    model = next((m[2].strip() for line in header if (m := _MODEL.fullmatch(line))), None)
+    base = review.report_artifact(raw, strict=True).get("base")
+    policy, _ = ev.review_policy(root, base)
+    model_cls = ev.model_class(model, policy.get("ranks", {}), policy.get("families", ())) if model else None
+    return model_cls[0].split("-", 1)[0] if model_cls else "unknown"
+
+
+def _effect_cell(value: str, field: str) -> str:
+    value = _line(value, field)
+    if "|" in value:
+        raise Findings(f"{field} cannot contain a table pipe")
+    return value
+
+
+def _finding_effect(args, root: Path) -> str:
+    rel = _path(root, args.report, plan=False, write=True)
+    old = _source(root, rel)
+    raw = _decode(old.data)
+    _require_form(rel, old.data)
+    _, _, acceptance = _report_layout(raw)
+    header = review.report_header(raw, strict=True)
+    round_ = attest.report_round(header.get("round", [""])[0])
+    if round_ is None:
+        raise Findings("finding effect needs the report's positive round: header")
+    phase = header.get("phase", ["code"])[0]
+    work = _effect_cell(header["work"][0], "report work")
+    family = _finding_family(root, raw, args.n)
+    finding = f"{work}-{phase}-r{round_}-{family}-{args.n}"
+    repeat = _effect_cell(args.repeat_of, "repeat-of") if args.repeat_of is not None else "-"
+    prop = _effect_cell(args.property, "property")
+    effect = _effect_cell(args.effect, "effect")
+    sections = headings(raw)
+    matches = [h.lineno for h in sections if h.level == 2 and h.text.casefold() == "finding effects"]
+    if len(matches) > 1:
+        raise Findings("use one ## Finding effects section")
+    nl = _ending(raw)
+    lines = raw.splitlines(keepends=True)
+    rows = {}
+    if matches:
+        start = matches[0]
+        end = next(h.lineno - 1 for h in sections if h.lineno > start and h.level <= 2)
+        table = [line.strip() for line in lines[start:end] if line.strip()]
+        if table[:2] != [EFFECT_COLUMNS, EFFECT_DIVIDER]:
+            raise Findings("use the finding, repeat-of, property and effect columns in ## Finding effects")
+        for line in table[2:]:
+            cells = line.split("|")
+            if len(cells) != 6 or cells[0] or cells[-1] or cells[1].strip() in rows:
+                raise Findings("invalid or duplicate row in ## Finding effects")
+            rows[cells[1].strip()] = line
+        left, right = "".join(lines[:start - 1]), "".join(lines[end:])
+    else:
+        left, right = "".join(lines[:acceptance - 1]), "".join(lines[acceptance - 1:])
+    rows[finding] = f"| {finding} | {repeat} | {prop} | {effect} |"
+    section = nl.join((EFFECTS, "", EFFECT_COLUMNS, EFFECT_DIVIDER, *rows.values(), "", ""))
+    _publish(root, rel, (_append(left, section, nl, blank=True) + right).encode("utf-8"), old)
     return rel
 
 
@@ -672,6 +972,13 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     ac = commands.add_parser("ac").add_subparsers(dest="action", required=True)
+    meta = ac.add_parser("meta")
+    meta.add_argument("plan")
+    meta.add_argument("ac")
+    meta.add_argument("--source")
+    meta.add_argument("--confirmed", choices=("yes", "no"), nargs="?", const="yes")
+    meta.add_argument("--verified", choices=("named", "present", "run", "passed", "red-green", "confirmed"))
+    meta.add_argument("--kind", choices=("unit", "integration", "device", "runtime", "other"))
     for action in ("add", "edit", "test", "strike", "seal"):
         cmd = ac.add_parser(action)
         cmd.add_argument("--plan", required=True)
@@ -696,6 +1003,13 @@ def _parser() -> argparse.ArgumentParser:
     verdict = reports.add_parser("verdict")
     verdict.add_argument("--report", required=True)
     verdict.add_argument("verdict", choices=("pass", "block"))
+    findings = commands.add_parser("finding").add_subparsers(dest="action", required=True)
+    effect = findings.add_parser("effect")
+    effect.add_argument("report")
+    effect.add_argument("--n", type=int, required=True)
+    effect.add_argument("--repeat-of")
+    effect.add_argument("--property", required=True)
+    effect.add_argument("--effect", required=True)
     evidence = commands.add_parser("evidence").add_subparsers(dest="action", required=True)
     for action in ("add", "set"):
         edit = evidence.add_parser(action)
@@ -711,6 +1025,13 @@ def _parser() -> argparse.ArgumentParser:
     skip.add_argument("--work", required=True)
     skip.add_argument("--reason", required=True)
     plans = commands.add_parser("plan").add_subparsers(dest="action", required=True)
+    new_plan = plans.add_parser("new")
+    for field in ("path", "title", "issue"):
+        new_plan.add_argument("--" + field, required=True)
+    new_plan.add_argument("--tier", type=int, required=True)
+    new_plan.add_argument("--risk", choices=("critical", "elevated", "low"), required=True)
+    new_plan.add_argument("--ac", action="append", required=True)
+    new_plan.add_argument("--test", action="append", default=[])
     qualify = plans.add_parser("qualify")
     qualify.add_argument("--plan", required=True)
     qualify.add_argument("--ac", required=True)
@@ -747,13 +1068,15 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> int:
             metadata = Path(os.fsdecode(_git(root, "rev-parse", "--absolute-git-dir")).rstrip("\r\n"))
             with FileLock(metadata / "process-form.lock", nonblocking=True):
                 if args.command == "ac":
-                    rel = _edit_ac(args, root)
+                    rel = _ac_meta(args, root) if args.action == "meta" else _edit_ac(args, root)
+                elif args.command == "finding":
+                    rel = _finding_effect(args, root)
                 elif args.command == "report" and args.action == "new":
                     rel = _new_report(args, root)
                 elif args.command == "skip":
                     rel = _write_skip(args, root)
                 elif args.command == "plan":
-                    rel = _qualify_plan(args, root)
+                    rel = _new_plan(args, root) if args.action == "new" else _qualify_plan(args, root)
                 else:
                     rel = _edit_report(args, root)
             print(rel)

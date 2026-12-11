@@ -496,3 +496,18 @@ def test_capture_weekly_and_bug_template_documented(render_ro):
     github_issues = _read(root, "docs/process/modules/github-issues.md")
     assert "`Introduced-by: #N`" in github_issues
     assert "Introduced by:" not in github_issues
+
+
+def test_new_plan_and_report_commands_use_forms_in_all_harnesses(render_ro):
+    out = render_ro({"project_name": "d", "harnesses": {
+        "claude": True, "agents_md": True, "copilot": True, "antigravity": True,
+    }})
+    for rel in (".claude/commands/plan.md", ".agents/skills/plan/SKILL.md",
+                ".github/prompts/plan.prompt.md", "AGENTS.md"):
+        assert "form.py plan new" in _read(out, rel), rel
+    for rel in (".claude/commands/review.md", ".agents/skills/review/SKILL.md",
+                ".github/prompts/review.prompt.md", "AGENTS.md"):
+        assert "form.py report new" in _read(out, rel), rel
+    optimization = _read(out, "docs/process/optimization.md")
+    for term in ("restore form-strict", "weaken form-strict", "--hold-until", "status form-strict", "40 chains"):
+        assert term in optimization
