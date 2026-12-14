@@ -323,6 +323,15 @@ def test_usability_verdict_docs_v2119(render_ro):
     assert '{"synthetic": true, "entries": <int>, "longest": <int>, "empty": <bool>}' in testing
     assert "never reads production or customer data" in testing
     assert "`ui-fixture.json` in evidence directories" in flat("docs/process/journal-state-plans.md")
+    # v2.133 U1/U3/U4 (#372): intended hierarchy in the design, early look at a required render,
+    # the six meanings name the visible consequence; six keys, whole AFTER first, vetoes stay
+    design = flat("docs/process/design-template.md")
+    assert "For visual work, the intended reading order, grouping and emphasis as space changes" in design
+    assert "the most revealing of these renders as soon as the intended state shows" in dod
+    assert "it is the final AFTER only if nothing changed since" in dod
+    assert "`UX primary:` (the primary action sits where the eye starts — hierarchy, size and contrast" \
+        in checklist
+    assert "**`limited` and `not usable` block:**" in checklist
 
 
 def test_failure_catalog_pointers_pass_doc_drift(render_ro):

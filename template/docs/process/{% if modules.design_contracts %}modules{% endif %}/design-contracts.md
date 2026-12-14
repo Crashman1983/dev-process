@@ -294,7 +294,9 @@ not the answers. The reviewer judges them against the board.
    contract's amendment log with provenance (who, when, which issue)
 
 A lower norm never silently overrides a higher one; the conflict is resolved
-in the same piece of work and the loser is corrected.
+in the same piece of work and the loser is corrected. Repository files own
+values and rules; an export or snapshot illustrates them and never redefines
+an approved target.
 
 ## The lifecycle
 

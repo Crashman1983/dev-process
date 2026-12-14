@@ -1284,6 +1284,10 @@ def test_usability_problems_unit(text, ok, says):
 
 
 def test_usability_limited_ok_waives_only_limited():
+    # v2.133 U4: six keys unchanged; meanings name the visible consequence, #498 clause kept
+    assert ue.UX_KEYS == ("purpose", "primary", "controls", "volume", "states", "tasks")
+    assert "hierarchy, size and contrast lead to it" in ue.UX_MEANING["primary"]
+    assert "a new navigation surface says what it does" in ue.UX_MEANING["purpose"]
     limited = f"{_ux(volume='issue')}\n{_S}\n{_D}\nUsability: limited — names cut at 40 characters"
     assert ue.usability_problems(limited, [_p()], limited_ok=True) == []
     worse = f"{_ux()}\n{_S}\n{_D}\nUsability: not usable — broken here"

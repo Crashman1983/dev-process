@@ -34,6 +34,8 @@ blocking.
 ## Intent
 What problem this solves and why now — the *what/why*, no implementation. Name
 the product goal (`PRODUCT.md`) it serves, or that it is product-neutral.
+For visual work, the intended reading order, grouping and emphasis as space
+changes, and the approved reference a delegated task must carry.
 
 ## Constraints read
 The decision records (`docs/process/adr/`) and product-frame entries read as
