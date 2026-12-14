@@ -633,6 +633,8 @@ def test_the_copied_design_template_passes(render, tmp_path):
     assert "| Test |" in section and "one test per row" in section
     assert "rows of one equivalence class may name the same test" in section
     assert "\nInvariant: " in section and "from the first push" in section  # #312, #327
+    # v2.133 I: the example's invariant is an observable result with its distinguishing case
+    assert "a second submit while one is open is refused" in section
     _plan(out, GOOD + "\n" + section + "\n- [x] T1 states\n")
     r = _run(out, merge=True)
     assert r.returncode == 0, r.stdout

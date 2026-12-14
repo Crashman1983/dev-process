@@ -101,7 +101,7 @@ section.
 | approved | submit | forbidden | tests/test_order.py::test_submit_after_approval_is_refused |
 | approved | price list changed | approval expires → draft | struck — prices are frozen at approval in this release |
 
-Invariant: an order has at most one open review — owner: `orders.review:submit` — tests/test_order.py::test_one_open_review
+Invariant: a second submit while one is open is refused, one after a rejection opens a new review — owner: `orders.review:submit` — tests/test_order.py::test_one_open_review
 
 ## Fresh-worktree dry run (migrations; deleted or replaced gate, hook or lane scripts)
 Required before the first plan review when the plan migrates (a template
