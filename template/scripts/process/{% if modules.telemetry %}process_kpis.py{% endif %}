@@ -81,6 +81,7 @@ names the missing dependency.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import math
 import re
@@ -2510,32 +2511,22 @@ def _disk_full_lines(every: list[dict], window: list[dict]) -> list[str]:
     return _streak_lines(every, window, _disk_full_line, "halted on")
 
 
-def train_phases(runs: int = 20) -> int:
-    """Median and maximum seconds per phase over the last `runs` trains
-    (`process-train/phases.jsonl`, written by train.py): a slow merge is
-    a wait, a suite, a bisection or a deploy — each has its own lever."""
-    import json  # noqa: PLC0415
-
-    print(f"[train-phases] the last {runs} train runs")
-    r = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--git-common-dir"],
-                       capture_output=True, text=True)
-    common = Path(r.stdout.strip()) if r.returncode == 0 else None
-    if common is not None and not common.is_absolute():
-        common = ROOT / common
-    rows = []
-    try:
-        for line in (common / "process-train" / "phases.jsonl").read_text(encoding="utf-8").splitlines():
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(row, dict):
-                rows.append(row)
-    except (OSError, TypeError):
-        pass
-    every, rows = rows, rows[-runs:]
+def train_phases(runs: int = 20, *, since: datetime | None = None, nights: int = 14) -> int:
+    """Phase timings and train outcomes, with nightly coverage even without a train."""
+    print(f"[train-phases] the last {runs} train runs" if since is None
+          else f"[train-phases] train runs since {since.isoformat()}")
+    every = _train_rows(_common_dir(ROOT))
+    if since is None:
+        rows, legacy = every[-runs:], sum(_aware(row.get("started")) is None for row in every[-runs:])
+    else:
+        rows, legacy = _departure_window(every, since, None)
+    nightly = nightly_report(ROOT, every, nights=nights)
     if not rows:
         print("  no train run recorded yet — train-phases skipped")
+        if since is not None:
+            print(_train_summary(_train_totals(rows, legacy)))
+        for line in _nightly_lines(nightly):
+            print(line)
         return 0
     for phase in _TRAIN_PHASES:
         values = [float(row.get(phase) or 0) for row in rows
@@ -2576,6 +2567,13 @@ def train_phases(runs: int = 20) -> int:
     print(f"  {confidence(n)} · {action(_level(n, False, False, _N_THRESHOLD), 'shorten the phase with the largest median first: plan → fewer unmerged stale branches to read (tidy.py), suite → test selection and certificates, bisect → smaller batches, retry → flaky tests (failure-catalog.md)', thin='let more trains run before acting on a phase')}")
     for line in _red_path_lines(rows):
         print(line)
+    summary = _train_summary(_train_totals(rows, legacy))
+    if isinstance(nightly, str):
+        print(f"{summary}; nightly {nightly}")
+    else:
+        print(summary)
+        for line in _nightly_lines(nightly):
+            print(line)
     return 0
 
 
@@ -5858,14 +5856,120 @@ def yield_table(root: Path) -> dict:
     }
 
 
-def waste_table(root: Path) -> dict:
-    counts: dict[str, dict] = {}
-    for row in _train_rows(_common_dir(root)):
-        rounds = row.get("rounds")
-        if not isinstance(rounds, list):
+_RED_CLASSES = ("after-merge", "environment", "train-aborted", "base", "passenger", "not-blamed", "unknown")
+
+
+def _phase_rounds(row: dict) -> list[dict]:
+    rounds = row.get("rounds")
+    return [entry for entry in rounds if isinstance(entry, dict)] if isinstance(rounds, list) else []
+
+
+def _departure_window(rows: list[dict], since: datetime | None,
+                      until: datetime | None) -> tuple[list[dict], int]:
+    stamped = [(row, _aware(row.get("started"))) for row in rows]
+    legacy = sum(start is None for _, start in stamped)
+    if since is None and until is None:
+        return rows, legacy
+    return [row for row, start in stamped if start is not None
+            and (since is None or start >= since) and (until is None or start < until)], legacy
+
+
+def _train_red_class(row: dict, blamed: bool) -> str:
+    path = (_ending(row) or {}).get("red_path")
+    if row.get("deployed") is False or path in ("push-rejected", "local-checkout-changed-after-push"):
+        return "after-merge"
+    if row.get("result") == "environment" or path in ("suite-aborted", "disk-full", "lane-held", "load-stop",
+                                                       "environment"):
+        return "environment"
+    if path == "aborted":
+        return "train-aborted"
+    if path == "base-red":
+        return "base"
+    if blamed:
+        return "passenger"
+    if (path in ("conflicts", "undefined", "none-survived", "red")
+            or isinstance(path, str) and path.startswith("dropped:")
+            or path == "green" and not row.get("branches")):
+        return "not-blamed"
+    return "unknown"
+
+
+def _sample_seconds(values: list[float]) -> dict:
+    ordered = sorted(values)
+    n = len(ordered)
+    return {"n": n, "median": statistics.median(ordered) if n else None,
+            "p90": ordered[math.ceil(n * .9) - 1] if n else None}
+
+
+def _train_totals(rows: list[dict], legacy: int) -> dict:
+    classes = dict.fromkeys(_RED_CLASSES, 0)
+    wall, phase_sums = [], []
+    preboard = blamed_then_stopped = 0
+    for row in rows:
+        if row.get("result") == "preboard":
+            preboard += 1
             continue
-        for round_ in rounds:
-            runs = round_.get("runs") if isinstance(round_, dict) else None
+        started, ended = _aware(row.get("started")), _aware(row.get("ended"))
+        if started is not None and ended is not None and started <= ended:
+            wall.append((ended - started).total_seconds())
+        phases = [row.get(phase) for phase in (*_TRAIN_PHASES, "load_wait")]
+        timings = [value for value in phases if _valid_seconds(value)]
+        if timings:
+            phase_sums.append(sum(timings))
+        if row.get("result") == "green":
+            continue
+        blamed = any(isinstance(offender := entry.get("offender"), dict)
+                     and isinstance(rule := offender.get("rule"), str) and rule and rule != "unattributed"
+                     for entry in _phase_rounds(row))
+        category = _train_red_class(row, blamed)
+        classes[category] += 1
+        blamed_then_stopped += blamed and category in _RED_CLASSES[:4]
+    n = len(rows) - preboard
+    return {"runs": n, "preboard": preboard, "legacy": legacy,
+            "wall_s": _sample_seconds(wall), "phase_sum_s": _sample_seconds(phase_sums),
+            "not_green": sum(classes.values()) / n if n else None,
+            "product_red": classes["passenger"] / n if n else None,
+            "classes": classes, "blamed_then_stopped": blamed_then_stopped}
+
+
+def _train_summary(data: dict) -> str:
+    n, wall = data["runs"], data["wall_s"]
+    span = f"{wall['median'] / 60:.1f}, p90 {wall['p90'] / 60:.1f} min" if wall["n"] else "unavailable"
+    split = ", ".join(f"{key.replace('-', ' ')} {value / n:.1%}" for key, value in data["classes"].items()) if n else ""
+    outcomes = f"{data['not_green']:.1%} ({split})" if n else "unavailable"
+    return (f"  wall median {span} ({wall['n']} measured); not green {outcomes} "
+            f"({n} runs, {data['legacy']} legacy, {data['blamed_then_stopped']} blamed then stopped)")
+
+
+def _valid_seconds(value) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def _abort_cause(entry: object) -> str:
+    if isinstance(entry, dict):
+        if "cause" in entry:
+            cause = entry["cause"]
+            if cause in ("marker", "tempfail", "memory-exit", "memory-host", "disk-full"):
+                return cause
+        elif isinstance(reason := entry.get("reason"), str) and reason.strip():
+            return " ".join(_abort_key(reason))
+    return "unattributed"
+
+
+def waste_table(root: Path, since: datetime | None = None, until: datetime | None = None) -> dict:
+    every = _train_rows(_common_dir(root))
+    rows, legacy = _departure_window(every, since, until)
+    counts: dict[str, dict] = {}
+    lanes, aborts, retry_seconds = Counter(), Counter(), Counter()
+    lane_sample = legacy_lanes = 0
+    for row in rows:
+        missing_lanes = False
+        for round_ in _phase_rounds(row):
+            entries = round_.get("aborts")
+            causes = [_abort_cause(entry) for entry in entries] if isinstance(entries, list) else []
+            aborts.update(causes)
+            distinct = set(causes)
+            runs = round_.get("runs")
             if not isinstance(runs, dict):
                 continue
             for kind, sample in runs.items():
@@ -5874,15 +5978,175 @@ def waste_table(root: Path) -> dict:
                 total = counts.setdefault(kind, {"attempts": 0, "suite_s": 0.0})
                 total["attempts"] += sample["n"]
                 secs = sample.get("suite_s")
-                if type(secs) not in (int, float) or not math.isfinite(secs) or secs < 0:
+                if not _valid_seconds(secs):
                     total["suite_s"] = _unavailable("attempt without readable suite timing")
                 elif isinstance(total["suite_s"], float):
                     total["suite_s"] += secs
+                if kind == "retry_abort" and _valid_seconds(secs):
+                    cause = next(iter(distinct)) if len(distinct) == 1 else "unattributed"
+                    retry_seconds[cause] += secs
+                attribution = sample.get("lanes")
+                if isinstance(attribution, dict):
+                    lane_sample += sample["n"]
+                    lanes.update({key: n for key, n in attribution.items() if type(n) is int and n > 0})
+                else:
+                    missing_lanes = True
+        legacy_lanes += missing_lanes
+    missing = _unavailable(f"predates lane attribution ({legacy_lanes} rows)") if legacy_lanes else None
+    lane_report = {"counts": dict(lanes), "attempts": lane_sample}
+    if missing:
+        lane_report["unavailable"] = missing
     return {"by_kind": counts or _unavailable("no recorded train attempts by kind"),
-            "lane": _unavailable("train phase rows do not identify per-attempt lanes"),
+            "lane": lane_report if lane_sample else missing or _unavailable("no recorded lane attempts"),
+            "aborts": {"counts": dict(aborts), "retry_abort_s": dict(retry_seconds)},
+            "trains": _train_totals(rows, legacy),
+            "nightly": nightly_report(root, every),
             "per_attempt_timeout": _unavailable("train phase rows do not record per-attempt timeouts"),
             "same_tree_reruns": _unavailable("attempts in phase rows have no tree id"),
             "push_timeouts": _unavailable("train phase rows do not record push timeouts")}
+
+_WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_JUDGED_NIGHTLY = ("green", "red")
+
+
+def _nightly_schedule(root: Path) -> tuple[dt.date, dict[str, set[int]]] | str:
+    try:
+        raw = json.loads((root / _COHORT_CONFIG).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raw = {}
+    except (OSError, ValueError):
+        return _unavailable("kpi.json nightly malformed")
+    if isinstance(raw, dict) and "nightly" not in raw:
+        return _unavailable("nightly schedule not declared")
+    try:
+        config = raw["nightly"]
+        since = dt.date.fromisoformat(config["since"])
+        if since.isoformat() != config["since"]:
+            raise ValueError
+        jobs = {}
+        for job, spec in config["jobs"].items():
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", job):
+                raise ValueError
+            days = spec["days"]
+            if days == "daily":
+                jobs[job] = set(range(7))
+            elif isinstance(days, list) and days and all(day in _WEEKDAYS for day in days):
+                jobs[job] = {_WEEKDAYS.index(day) for day in days}
+            else:
+                raise ValueError
+        if not jobs:
+            raise ValueError
+        return since, jobs
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return _unavailable("kpi.json nightly malformed")
+
+
+def _selected_between(root: Path, green: str | None, red: str | None, landings: set[str]) -> bool:
+    if not landings or not all(isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", head)
+                               for head in (green, red)):
+        return False
+    history = _git_out(root, "rev-list", "--first-parent", "--boundary", f"{green}..{red}", "--")
+    seen = set(history.splitlines()) if history else set()
+    # The boundary is the previous green only if Git can place it on the first-parent chain.
+    return f"-{green}" in seen and bool(landings & seen)
+
+
+def _nightly_dates(by_date: dict[dt.date, list[dict]], scheduled: list[dt.date], daily: bool) -> dict:
+    judged, missed = Counter(), Counter()
+    for day in scheduled:
+        attempts = by_date.get(day, [])
+        last_judged = next((row for row in reversed(attempts) if row["result"] in _JUDGED_NIGHTLY), None)
+        if last_judged is None:
+            missed[attempts[-1]["result"] if attempts else "absent"] += 1
+        else:
+            judged[last_judged["result"]] += 1
+    n = len(scheduled)
+    target = 12 / 14 if daily else .85
+    total = sum(judged.values())
+    return {"scheduled": n, "judged": total, "green": judged["green"], "red": judged["red"],
+            "missed": dict(missed), "target": target,
+            "status": "inconclusive" if n < 10 else "met" if total / n >= target else "below target"}
+
+
+def nightly_report(root: Path, trains: list[dict], *, nights: int = 14, today: dt.date | None = None) -> dict | str:
+    schedule = _nightly_schedule(root)
+    if isinstance(schedule, str):
+        return schedule
+    today = today or dt.date.today()
+    since, jobs = schedule
+    first = max(since, today - timedelta(days=nights))
+    # T reads UTC producer timestamps. Include the UTC dates on both sides, then
+    # select completed writer-local dates below.
+    attempts = []
+    if first < today:
+        try:
+            reader = globals().get("runs_rows")
+            if reader is None:
+                from process_kpis import runs_rows as reader  # noqa: PLC0415 — supplied by plan T
+            attempts = reader(root, first - timedelta(days=1), today + timedelta(days=1), "nightly")
+        except ImportError:
+            return _unavailable("nightly observations")
+        except (OSError, RuntimeError, ValueError) as exc:
+            return _unavailable(f"nightly observations: {exc}")
+    if any(row.get("conflicting") for row in attempts):
+        return _unavailable("nightly observations contain conflicting attempts")
+
+    by_job: dict[str, dict[dt.date, list[dict]]] = {name: defaultdict(list) for name in jobs}
+    full = []
+    try:
+        for row in sorted(attempts, key=lambda row: (_aware(row["at"]), row["attempt"])):
+            day, job = dt.date.fromisoformat(row["local_date"]), row["job"]
+            if row["result"] not in (*_JUDGED_NIGHTLY, "busy", "refused", "error", "unjudged",
+                                     "aborted", "launch-failed"):
+                raise ValueError
+            if first <= day < today and job in by_job:
+                by_job[job][day].append(row)
+                if job == "full":
+                    full.append(row)
+    except (KeyError, TypeError, ValueError):
+        return _unavailable("malformed nightly observation")
+
+    report = {}
+    for job, weekdays in jobs.items():
+        scheduled = [day for i in range((today - first).days)
+                     if (day := first + timedelta(days=i)).weekday() in weekdays]
+        report[job] = _nightly_dates(by_job[job], scheduled, len(weekdays) == 7)
+    if "full" in report:
+        landings = {head for row in trains if row.get("selected") is True
+                    and isinstance(head := row.get("landed_head"), str)}
+        from itertools import groupby  # noqa: PLC0415
+        green, possible, unattributed = None, 0, 0
+        for _, simultaneous in groupby(full, key=lambda row: _aware(row["at"])):
+            following_green = green
+            for row in simultaneous:
+                if row["result"] == "green":
+                    following_green = row["head"]
+                elif row["result"] == "red":
+                    caught = _selected_between(root, green, row["head"], landings)
+                    possible += caught
+                    unattributed += not caught
+            green = following_green
+        report["full"].update(possible_selection_misses=possible, unattributed_reds=unattributed)
+    return report
+
+
+def _nightly_lines(report: dict | str) -> list[str]:
+    if isinstance(report, str):
+        return [f"  nightly: {report}"]
+    lines = []
+    for job, data in report.items():
+        missed = data["missed"]
+        reasons = ", ".join(f"{key} {count}" for key, count in sorted(missed.items()))
+        suffix = f" ({reasons})" if reasons else ""
+        line = (f"  nightly {job}: judged {data['judged']}/{data['scheduled']} scheduled "
+                f"(green {data['green']}, red {data['red']}); missed {sum(missed.values())}{suffix}; "
+                f"{data['status']} (target {data['target']:.1%})")
+        if job == "full":
+            line += (f"; possible selection misses {data['possible_selection_misses']}, "
+                     f"unattributed reds {data['unattributed_reds']}; a selected landing preceded each possible miss, "
+                     "whether the failing test was selected is unknown")
+        lines.append(line)
+    return lines
 
 
 def _span_union(spans: list) -> list:
@@ -6725,6 +6989,8 @@ def main() -> int:
                     help="weeks to judge over (default: the mandate's steering.process_share_window_weeks, else 4)")
     tp = sub.add_parser("train-phases")
     tp.add_argument("--runs", type=int, default=20)
+    tp.add_argument("--since", type=_capture_time)
+    tp.add_argument("--nights", type=int, default=14)
     fl = sub.add_parser("flow")
     fl.add_argument("--issue", type=int)
     fl.add_argument("--json", action="store_true")
@@ -6774,7 +7040,10 @@ def main() -> int:
     judge.add_argument("--until", type=_capture_time)
     judge.add_argument("--json", action="store_true")
     sub.add_parser("yield").add_argument("--json", action="store_true")
-    sub.add_parser("waste").add_argument("--json", action="store_true")
+    waste = sub.add_parser("waste")
+    waste.add_argument("--since", type=_capture_time)
+    waste.add_argument("--until", type=_capture_time)
+    waste.add_argument("--json", action="store_true")
     sub.add_parser("report")
     args = p.parse_args()
 
@@ -6801,7 +7070,9 @@ def main() -> int:
     if args.cmd == "share":
         return share(args.weeks)
     if args.cmd == "train-phases":
-        return train_phases(args.runs)
+        if args.nights < 1:
+            p.error("--nights must be positive")
+        return train_phases(args.runs, since=args.since, nights=args.nights)
     if args.cmd == "flow":
         return flow(issue=args.issue, as_json=args.json, follow_up_days=args.follow_up_days)
     if args.cmd == "flow-panel":
@@ -6842,7 +7113,9 @@ def main() -> int:
     if args.cmd == "yield":
         return _capture_result("yield", yield_table(ROOT), args.json)
     if args.cmd == "waste":
-        return _capture_result("waste", waste_table(ROOT), args.json)
+        if args.since is not None and args.until is not None and args.since >= args.until:
+            p.error("--since must precede --until")
+        return _capture_result("waste", waste_table(ROOT, args.since, args.until), args.json)
 
     if args.cmd == "cost" and args.issue is not None:
         import dispatch  # one reader of dispatch records, policy and transcripts
