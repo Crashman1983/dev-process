@@ -134,6 +134,54 @@ def test_tower_owner_examples_keep_reviewed_critical_work_after_plan_deletion(re
     [row] = json.loads(result.stdout)["owner_examples"]
     assert (row["branch"], row["risk"], row["reason"]) == ("risky", "critical", "plan-deleted")
     assert row["preview"] is None
+    assert row["detail"] == "restore the plan with a lowered risk: line, then confirm --risk with owner examples"
+    assert row["detail"] in _tower(out).stdout
+
+
+@pytest.mark.parametrize("worktree", [False, True])
+def test_tower_shows_one_owner_preview_per_missing_pin(render, tmp_path, worktree):
+    from test_train_hold_check import _write_pin
+
+    out = render(tmp_path / "repo with spaces", {"project_name": "d", "modules": {}})
+    _repo(out)
+    wt = _worktree(out, "pathless", {"payload.txt": "payload\n"})
+    readable_head = _git(wt, "rev-parse", "HEAD").stdout.strip()
+    missing_head = "1" * 40
+    work = "acme/widget#7"
+    _write_pin(wt, work, missing_head)
+    _write_pin(wt, work, readable_head, round_number=2)
+    _git(wt, "add", "-A")
+    _git(wt, "commit", "-qm", "retain pathless pins")
+    if not worktree:
+        _git(out, "worktree", "remove", str(wt))
+
+    result = _tower(out, "--json", "--section", "owner_examples")
+    assert result.returncode == 0, result.stderr
+    [row] = json.loads(result.stdout)["owner_examples"]
+    assert row["reason"] == "review-head-unreadable"
+    commands = [shlex.split(line) for line in row["preview"].splitlines()]
+    assert len(commands) == 2
+    assert {cmd[cmd.index("--missing-pin") + 1] for cmd in commands} == {missing_head, readable_head}
+    for cmd in commands:
+        assert cmd[-2:] == ["--work", work]
+        assert "--examples" not in cmd
+        if worktree:
+            assert cmd[cmd.index("--root") + 1] == str(wt)
+            preview = subprocess.run([sys.executable, *cmd[2:]], cwd=out, capture_output=True, text=True)
+            assert preview.returncode == 0 and "digest: " in preview.stdout, preview.stderr
+        else:
+            assert "--root" not in cmd
+    plain = _tower(out)
+    label = "Preview:" if worktree else "Preview (in the branch worktree):"
+    assert all(f"{label} {line}" in plain.stdout for line in row["preview"].splitlines())
+
+
+def test_tower_documents_the_pin_and_deleted_plan_exits(render, tmp_path):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    docs = (out / "docs/process/tower.md").read_text()
+    assert "confirm --missing-pin <head> --work <work>" in docs
+    assert "needs no owner examples" in docs
+    assert "restore the plan with a lowered `risk:` line" in docs
 
 
 def test_tower_owner_examples_read_divergent_upstream_with_same_branch_name(render, tmp_path):

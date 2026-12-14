@@ -930,7 +930,7 @@ def _hold_observations(root: Path, sha: str, route: str,
 
 def _record_hold_landing(root: Path, sha: str, route: str,
                          rows: list[critical_hold.Observation], branches: list[str]) -> None:
-    if not any(row.changed for row in rows):
+    if not rows:
         # A legacy, planless work still advanced integration. Retain the
         # branch identity and its issue when the branch names one.
         rows = [critical_hold.Observation(

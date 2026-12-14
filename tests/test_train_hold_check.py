@@ -405,8 +405,9 @@ def test_inspect_reads_only_incoming_blobs_and_memoises_pinned_pair(render, tmp_
 
 def test_inspect_parses_each_blob_once_and_preserves_its_plan_aliases(render, tmp_path, monkeypatch):
     out = _risk_repo(render, tmp_path)
+    critical = RISK_TEXT + "\nA unique draft for the blob cache test.\n"
     copy = RISK_PLAN.replace("-risky.md", "-copy.md")
-    _branch(out, "incoming", {RISK_PLAN: RISK_TEXT, copy: RISK_TEXT}, reviewed=False, archive=False)
+    _branch(out, "incoming", {RISK_PLAN: critical, copy: critical}, reviewed=False, archive=False)
     _git(out, "checkout", "-q", "incoming")
     base = _git(out, "rev-parse", "main").stdout.strip()
     first = _git(out, "rev-parse", "HEAD").stdout.strip()
@@ -416,7 +417,7 @@ def test_inspect_parses_each_blob_once_and_preserves_its_plan_aliases(render, tm
     journal.parent.mkdir(parents=True, exist_ok=True)
     journal.write_text("".join(f"REVIEW work={work}-plan {PLAN_REVIEW} base={base} head={head}\n"
                                for work, head in [("risky", first), ("copy", second)]))
-    low = RISK_TEXT.replace("risk: critical", "risk: low")
+    low = critical.replace("risk: critical", "risk: low")
     for path in (RISK_PLAN, copy):
         (out / path).write_text(low)
     _git(out, "add", "-A")
@@ -443,8 +444,8 @@ def test_inspect_parses_each_blob_once_and_preserves_its_plan_aliases(render, tm
         ("2026-09-20-copy", "downgrade-unconfirmed"), ("2026-09-20-risky", "downgrade-unconfirmed"),
     ]
     assert len(parsed) == len(indexed) == 2
-    assert sorted(parsed) == sorted([RISK_TEXT, low])
-    assert sorted(indexed) == sorted(map(hold.review.readable, [RISK_TEXT, low]))
+    assert sorted(parsed) == sorted([critical, low])
+    assert sorted(indexed) == sorted(map(hold.review.readable, [critical, low]))
 
 
 def test_headless_plan_review_keeps_earlier_risk(render, tmp_path):
@@ -810,3 +811,128 @@ def test_reviewed_risk_header_spellings_stay_held(render, tmp_path, declaration)
     (out / RISK_PLAN).write_text(RISK_TEXT.replace("risk: critical", declaration))
     _hold_commit(out, "edit the risk header")
     assert _hold_module(out).status(out, "HEAD", "main")
+
+
+@pytest.mark.parametrize("unrelated", ["replacement", "duplicate"])
+def test_unrelated_bad_plans_do_not_hold_pinned_work(render, tmp_path, unrelated, monkeypatch):
+    out = _risk_repo(render, tmp_path)
+    old = ".process-work/plans/2026-09-21-old.md"
+    archived = old.replace("/plans/", "/plans/archive/")
+    broken = {archived: "# Old\n\nrisk: low\n\nBad � text\n"}
+    if unrelated == "duplicate":
+        broken = {old: "# Old\n\nrisk: low\n", archived: "# Copy\n\nrisk: critical\n"}
+    for rel, text in broken.items():
+        path = out / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    _hold_commit(out, "add unrelated plans on main")
+    low = RISK_TEXT.replace("risk: critical", "risk: low")
+    _branch(out, "incoming", {RISK_PLAN: low}, reviewed=False, archive=False)
+    _git(out, "checkout", "-q", "incoming")
+    _write_pin(out, "2026-09-20-risky", _git(out, "rev-parse", "HEAD").stdout.strip())
+    _hold_commit(out, "pin a named plan")
+    hold = _hold_module(out)
+    listings = []
+    entries = hold._entries
+
+    def track_tree(*args):
+        listings.append(args)
+        return entries(*args)
+
+    monkeypatch.setattr(hold, "_entries", track_tree)
+    assert [(row.work, row.outcome) for row in hold.inspect(out, "HEAD", "main")] == [
+        ("2026-09-20-risky", "clear"),
+    ]
+    assert [homes for _, _, *homes in listings] == [[hold.review.PLANS_ACTIVE]]
+
+
+@pytest.mark.parametrize("work", ["2026-09-20-risky", "risky", "#7"])
+def test_unreadable_matching_plan_at_pinned_head_holds(render, tmp_path, work):
+    out = _risk_repo(render, tmp_path)
+    _branch(out, "reviewed", {RISK_PLAN: RISK_TEXT + "\nBad � text\n"},
+            reviewed=False, archive=False)
+    head = _git(out, "rev-parse", "reviewed").stdout.strip()
+    _branch(out, "incoming", {"payload.txt": "payload\n"}, reviewed=False, archive=False)
+    _git(out, "checkout", "-q", "incoming")
+    _write_pin(out, work, head)
+    _hold_commit(out, "retain a review of the unreadable plan")
+    row, = _hold_module(out).inspect(out, "HEAD", "main")
+    assert (row.outcome, row.reason) == ("held", "plan-unreadable")
+
+
+def test_unreadable_nested_archive_copy_of_pinned_stem_holds(render, tmp_path):
+    out = _risk_repo(render, tmp_path)
+    nested = RISK_PLAN.replace("/archive/", "/archive/retired/")
+    low = RISK_TEXT.replace("risk: critical", "risk: low")
+    _branch(out, "reviewed", {RISK_PLAN: low, nested: low + "\nBad � text\n"},
+            reviewed=False, archive=False)
+    head = _git(out, "rev-parse", "reviewed").stdout.strip()
+    _branch(out, "incoming", {"payload.txt": "payload\n"}, reviewed=False, archive=False)
+    _git(out, "checkout", "-q", "incoming")
+    _write_pin(out, "2026-09-20-risky", head)
+    _hold_commit(out, "retain a review with an unreadable copy of the named plan")
+    assert [(row.outcome, row.reason) for row in _hold_module(out).inspect(out, "HEAD", "main")] == [
+        ("held", "plan-unreadable"),
+    ]
+
+
+@pytest.mark.parametrize("same_tree", [False, True])
+def test_alias_fallback_parses_each_tree_once(render, tmp_path, monkeypatch, same_tree):
+    out = _risk_repo(render, tmp_path)
+    _git(out, "checkout", "-qb", "reviewed")
+    archive = out / ".process-work/plans/archive"
+    archive.mkdir(parents=True, exist_ok=True)
+    label = "shared tree" if same_tree else "distinct trees"
+    for i in range(1500):
+        (archive / f"retired-{i}.md").write_text(f"# Retired {i} ({label})\n\nissue: #{i + 1}\nrisk: critical\n")
+    first = _hold_commit(out, "import archived plans")
+    if same_tree:
+        _git(out, "commit", "--allow-empty", "-qm", "second head with the same tree")
+    else:
+        (out / "payload.txt").write_text("a different tree shares the archive\n")
+        _hold_commit(out, "second head with a different tree")
+    second = _git(out, "rev-parse", "HEAD").stdout.strip()
+    trees = {_git(out, "rev-parse", f"{head}^{{tree}}").stdout.strip() for head in (first, second)}
+
+    _git(out, "checkout", "-qb", "incoming", "main")
+    _write_pin(out, "1500", first)
+    _write_pin(out, "1500", second, round_number=2)
+    tip = _hold_commit(out, "retain both alias pins")
+    _git(out, "commit", "--allow-empty", "-qm", "recheck at another tip")
+    hold = _hold_module(out)
+    parse = hold.parse_plan
+    parsed = []
+    listings = []
+    entries = hold._entries
+
+    def count_parse(rel, text):
+        parsed.append(text)
+        return parse(rel, text)
+
+    def count_list(root, tree):
+        listings.append(tree)
+        return entries(root, tree)
+
+    monkeypatch.setattr(hold, "parse_plan", count_parse)
+    monkeypatch.setattr(hold, "_entries", count_list)
+    for ref in (tip, "HEAD"):
+        row, = hold.inspect(out, ref, "main")
+        assert (row.work, row.reason) == ("retired-1499", "plan-deleted")
+        assert len(parsed) == len(set(parsed)) == 1500
+        assert len(listings) == len(trees) and set(listings) == trees
+
+
+@pytest.mark.parametrize("main_lowers_risk", [False, True])
+def test_merging_main_does_not_evaluate_its_plan_changes(render, tmp_path, main_lowers_risk):
+    out = _risk_repo(render, tmp_path)
+    _branch(out, "incoming", {"payload.txt": "payload\n"}, reviewed=False, archive=False)
+    plan = out / RISK_PLAN
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(RISK_TEXT)
+    _hold_commit(out, "main adds a critical plan")
+    if main_lowers_risk:
+        plan.write_text(RISK_TEXT.replace("risk: critical", "risk: low"))
+        _hold_commit(out, "main lowers the plan")
+    _git(out, "checkout", "-q", "incoming")
+    _git(out, "merge", "-q", "--no-edit", "main")
+    assert _hold_module(out).inspect(out, "HEAD", "main") == []
