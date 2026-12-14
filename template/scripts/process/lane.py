@@ -1982,6 +1982,12 @@ def _run_remote(args, settings: dict, cmd: list[str], spec: dict, deadline: floa
             _TIMING["cleanup"] = round(time.monotonic() - started, 1)
 
 
+def _repo_report_ok(repo: object) -> bool:
+    return (isinstance(repo, dict) and "plan" in repo and repo["plan"] in ("nothing", "roll", "size", None)
+            and all(_peek_size(repo.get(key)) for key in ("eligible", "total", "bytes"))
+            and repo["eligible"] <= repo["total"])
+
+
 def _note_host_findings(root: Path, lane: str, spec: dict, report: dict) -> None:
     """The report's clean-up news: warnings here, the ledger for the tower. Never the
     verdict (owner): leftovers and owed clean-ups change no exit code."""
@@ -2006,10 +2012,17 @@ def _note_host_findings(root: Path, lane: str, spec: dict, report: dict) -> None
               f"after this run's kill — see `lane.py doctor --lane {lane}`", file=sys.stderr, flush=True)
     swept = "leftovers_alive" in report  # only a report whose run swept the host's leftovers
     cleaned = [i for i in report.get("cleaned") or [] if isinstance(i, str)]
-    if not (swept or fresh or cleaned):
+    repo = report.get("repo")
+    if repo is not None and not _repo_report_ok(repo):
+        print(f"⚠ lane {lane}: remote {host} sent an invalid host repo inventory", file=sys.stderr, flush=True)
+        repo = None
+    if not (swept or fresh or cleaned or repo is not None):
         return
 
     def change(rec: dict) -> None:
+        if repo is not None:
+            rec["repo"] = {key: repo[key] for key in ("plan", "eligible", "total", "bytes")}
+            rec["repo"]["time"] = time.time()
         rec["owed"] = [i for i in rec["owed"] if i not in cleaned]
         if swept:
             rec["leftovers_alive"] = alive
@@ -2017,7 +2030,8 @@ def _note_host_findings(root: Path, lane: str, spec: dict, report: dict) -> None
         elif fresh:
             rec["leftovers"] = fresh
 
-    _ledger_update(root, lane, spec, change)
+    if not _ledger_update(root, lane, spec, change) and repo is not None:
+        print(f"⚠ lane {lane}: host repo inventory could not be recorded", file=sys.stderr, flush=True)
 
 
 def _settle_cleanup(root: Path, lane: str, spec: dict, run_id: str) -> None:
@@ -2093,11 +2107,12 @@ def _ledger_update(root: Path, lane: str, spec: dict, change) -> dict:
             change(rec)
             rec["owed"] = list(dict.fromkeys(rec["owed"]))[-OWED_KEEP_MAX:]
             rec["time"] = time.time()
-            if rec["owed"] or rec["leftovers"] or rec["leftovers_alive"]:
+            if rec["owed"] or rec["leftovers"] or rec["leftovers_alive"] or rec.get("repo"):
                 process_git.atomic_write_json(path, rec)
             else:
                 path.unlink(missing_ok=True)
-    return rec
+            return rec
+    return {}
 
 
 def _owed_to_send(root: Path, lane: str, spec: dict) -> list[str]:
@@ -2109,9 +2124,7 @@ def _owed_to_send(root: Path, lane: str, spec: dict) -> list[str]:
 
 
 def cleanup_findings(root: Path) -> list[dict]:
-    """Tower findings (`kind: lane-cleanup`) from the local ledgers only — no ssh: high
-    for a leftover still alive after a later run's kill, medium for a fresh leftover,
-    low for owed clean-ups only."""
+    """Tower findings from local ledgers, with repo inventories separate from cleanup debt."""
     common = _common_dir(root)
     folder = common / "process-lanes" / "remote" if common else None
     out: list[dict] = []
@@ -2121,6 +2134,13 @@ def cleanup_findings(root: Path) -> list[dict]:
         rec = _ledger_read(path)
         lane = path.name.removesuffix(".cleanup.json")
         host = rec.get("host") or "?"
+        because = f"see `scripts/process/lane.py doctor --lane {lane}`"
+        repo = rec.get("repo")
+        if _repo_report_ok(repo) and (repo["plan"] == "size" or repo["eligible"] > DOCTOR_PACK_THRESHOLD):
+            out.append({"kind": "lane-repo", "severity": "low",
+                        "what": f"lane {lane} on {host}: host repo {repo['eligible']} eligible / {repo['total']} "
+                                f"packs, {_size(repo['bytes'])} — compaction due",
+                        "because": because})
         alive, fresh, owed = rec.get("leftovers_alive") or [], rec.get("leftovers") or [], rec.get("owed") or []
         if alive:
             sev, what = "high", f"{len(alive)} leftover process(es) still alive after a later run's kill"
@@ -2132,7 +2152,7 @@ def cleanup_findings(root: Path) -> list[dict]:
             continue
         # `what` carries the problem: the LAN page (tower_ui.py) shows `what`, not `because`
         out.append({"kind": "lane-cleanup", "severity": sev, "what": f"lane {lane} on {host}: {what}",
-                    "because": f"see `scripts/process/lane.py doctor --lane {lane}`"})
+                    "because": because})
     return out
 
 
@@ -2509,40 +2529,46 @@ def _loose(text: str) -> tuple[int, int] | None:
         return None
 
 
-def _host_maintain(rroot: Path, lane: str, protect: str | None, left: float | None) -> str | None:
+def _host_maintain(rroot: Path, lane: str, protect: str | None, left: float | None) -> tuple[str | None, dict | None]:
     """Under a non-blocking `<remote_root>/repo.maintain.lock`: evict kept pairs, then
     one geometric repack when its plan is `roll`, the host git has it, no back-off is
-    running and the budget allows (Decision 5). Never prunes. The problem in words when
-    the repack failed (a warning, never the verdict), else None."""
+    running and the budget allows (Decision 5). Never prunes. Return any maintenance
+    warning and the inventory read before the roll, with its plan when known."""
     fcntl = _fcntl()
     if fcntl is None:
-        return None
+        return None, None
     repo = rroot / "repo.git"
     try:
         fh = open(rroot / "repo.maintain.lock", "a+")  # noqa: SIM115 — closed below
     except OSError:
-        return None
+        return None, None
     with fh:
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            return None  # another lane maintains this repo now
+            return None, None  # another lane maintains this repo now
         _keep_evict(repo, rroot / "keep", protect)
         backoff = rroot / "repo.maintain.backoff"
         with contextlib.suppress(OSError):
             if time.time() - backoff.stat().st_mtime < PRUNE_AGE_S:
-                return None
+                return None, None
         budget = MAINTAIN_TIMEOUT_S if left is None else min(MAINTAIN_TIMEOUT_S, left - MAINTAIN_DEADLINE_MARGIN_S)
         if budget < MAINTAIN_MIN_BUDGET_S:
-            return None
+            return None, None
         inventory = _pack_inventory(repo)
         rc, out = _hgit(repo, "count-objects", "-v")
         loose = _loose(out) if rc == 0 else None
-        if inventory is None or loose is None or _repack_plan(inventory["packs"], *loose) != "roll":
-            return None
+        if inventory is None:
+            return None, None
+        packs = [*inventory["packs"], *inventory["apart"]]
+        plan = _repack_plan(inventory["packs"], *loose) if loose is not None else None
+        repo_state = {"plan": plan, "eligible": len(inventory["packs"]), "total": len(packs),
+                      "bytes": sum(pack[2] for pack in packs)}
+        if plan != "roll":
+            return None, repo_state
         version = _git_version(_hgit(None, "--version")[1])
         if version is None or version < GEOMETRIC_GIT:
-            return None
+            return None, repo_state
 
         def back_off() -> None:
             with contextlib.suppress(OSError):
@@ -2555,15 +2581,15 @@ def _host_maintain(rroot: Path, lane: str, protect: str | None, left: float | No
         except subprocess.TimeoutExpired:
             if budget >= MAINTAIN_TIMEOUT_S:  # a deadline-shortened budget proves no slow host
                 back_off()
-            return f"timed out after {budget:g} s"
+            return f"timed out after {budget:g} s", repo_state
         except OSError as exc:
             back_off()
-            return f"cannot start ({exc})"
+            return f"cannot start ({exc})", repo_state
         if rc != 0:
             back_off()
             last = (err.decode("utf-8", "replace").strip().splitlines() or [""])[-1][:200]
-            return f"exited {rc}" + (f" ({last})" if last else "")
-    return None
+            return f"exited {rc}" + (f" ({last})" if last else ""), repo_state
+    return None, repo_state
 
 
 def _host_checks(root: Path, spec: dict, cfg: dict | None, policy: dict, run_env: dict | None = None) -> str | None:
@@ -2789,8 +2815,11 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
     if args.t0 is not None:  # the session's script started at t0: clone and checkout
         _LIVE["phases"]["clone"] = max(0.0, time.time() - t0)
     where: dict = {"root": None}
+    repo_state = None
 
     def _write(fields: dict) -> None:
+        if repo_state is not None:
+            fields["repo"] = repo_state
         process_git.atomic_write_json(rdir / "report.json", {"id": run_id, "root": where["root"], "nonce": nonce,
                                                              "phases": _phases(), **fields})
 
@@ -2880,7 +2909,7 @@ def _here_remote(args, settings: dict, cmd: list[str]) -> int:
                 return EX_TEMPFAIL
             _phase("maintain")
             try:
-                trouble = _host_maintain(rroot, lane, pair, _left(deadline_epoch))
+                trouble, repo_state = _host_maintain(rroot, lane, pair, _left(deadline_epoch))
             except Exception as exc:  # noqa: BLE001 — maintenance never decides the verdict
                 trouble = f"failed ({exc!r})"
             if trouble:
