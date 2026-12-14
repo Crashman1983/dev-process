@@ -5013,3 +5013,44 @@ def test_product_landing_matches_a_proven_train_batch(capture_kpis):
     report = kpis.product_table(root, "2026-W10", now=_dt(10), fetch=_fetch([_issue(n, str(n)) for n in (12, 13)]))
     assert report["correctness"]["hold"]["status"] == "observed"
     assert report["correctness"]["hold"]["observed_landings"] == 2
+
+
+def test_history_only_and_pathless_rows_not_landed(render, tmp_path, monkeypatch):
+    """AC-8: beside a changed plan, synthetic gate observations add no landing rows."""
+    import subprocess
+    from types import SimpleNamespace
+
+    from test_train import _branch, _git, _load_train, _repo
+    from test_train_hold_check import RISK_PLAN, RISK_TEXT, _hold_commit, _write_pin
+
+    out = render(tmp_path / "holds", {"project_name": "demo", "modules": {"telemetry": True}})
+    _repo(out)
+    _git(out, "checkout", "-qb", "work")
+    plan = out / RISK_PLAN
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(RISK_TEXT)
+    _hold_commit(out, "create a draft")
+    plan.unlink()
+    _write_pin(out, "pathless", "1" * 40)
+    _hold_commit(out, "delete the draft and retain the pin")
+    _git(out, "checkout", "-q", "main")
+    _branch(out, "board", {".process-work/plans/board.md": "# Board\n\nrisk: low\n"},
+            start="work", archive=False)
+    _git(out, "checkout", "-q", "board")
+    cmd = [sys.executable, str(out / "scripts/process/owner_questions.py"), "confirm",
+           "--missing-pin", "1" * 40, "--work", "pathless"]
+    preview = subprocess.run(cmd, cwd=out, capture_output=True, text=True)
+    assert preview.returncode == 0, preview.stdout + preview.stderr
+    digest = preview.stdout.split("digest: ")[1].strip()
+    subprocess.run([*cmd, "--digest", digest], cwd=out, capture_output=True, text=True, check=True)
+
+    train = _load_train(out)
+    rows = train.critical_hold.inspect(out, "HEAD", "main")
+    assert {row.work: row.changed for row in rows} == {
+        "2026-09-20-risky": False, "pathless": False, "board": True,
+    }
+    seen = []
+    monkeypatch.setitem(sys.modules, "observe_events",
+                        SimpleNamespace(append=lambda _root, event: seen.append(event) or True))
+    train._record_hold_landing(out, _git(out, "rev-parse", "HEAD").stdout.strip(), "train", rows, ["board"])
+    assert [row["work"] for row in seen if row["kind"] == "hold.landed"] == ["board"]

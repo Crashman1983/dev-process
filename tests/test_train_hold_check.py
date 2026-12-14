@@ -1,6 +1,7 @@
 import datetime as dt
 import hashlib
 import json
+import shlex
 import subprocess
 import sys
 import time
@@ -334,7 +335,7 @@ def test_review_with_in_range_head_checks_an_unchanged_named_plan(render, tmp_pa
     _git(out, "commit", "-qam", "review the named work at an incoming head")
 
     observation, = _hold_module(out).inspect(out, "HEAD", "main")
-    assert (observation.risk, observation.outcome, observation.changed) == ("critical", "held", True)
+    assert (observation.risk, observation.outcome, observation.changed) == ("critical", "held", False)
 
 
 def test_old_review_in_a_touched_shard_does_not_apply_to_the_range(render, tmp_path):
@@ -446,7 +447,7 @@ def test_inspect_parses_each_blob_once_and_preserves_its_plan_aliases(render, tm
     assert sorted(indexed) == sorted(map(hold.review.readable, [RISK_TEXT, low]))
 
 
-def test_headless_plan_review_does_not_keep_earlier_risk(render, tmp_path):
+def test_headless_plan_review_keeps_earlier_risk(render, tmp_path):
     out = _risk_repo(render, tmp_path)
     _branch(out, "risky", {RISK_PLAN: RISK_TEXT}, archive=False)
     _git(out, "checkout", "-q", "risky")
@@ -457,7 +458,7 @@ def test_headless_plan_review_does_not_keep_earlier_risk(render, tmp_path):
     (out / RISK_PLAN).write_text(RISK_TEXT.replace("risk: critical", "risk: low"))
     _git(out, "commit", "-qam", "lower risk")
     observation, = _hold_module(out).inspect(out, "HEAD", "main")
-    assert (observation.risk, observation.outcome) == ("low", "clear")
+    assert (observation.risk, observation.reason) == ("critical", "downgrade-unconfirmed")
 
 
 def test_unexpected_inspection_error_is_a_named_hold(render, tmp_path, monkeypatch):
@@ -613,3 +614,199 @@ def test_a_plan_deleted_before_departure_base_is_not_a_new_hold(render, tmp_path
     _git(out, "merge", "--ff-only", "risky")
     _branch(out, "other", {"src/other.py": "pass\n"})
     assert _hold_module(out).status(out, "other", "main") == []
+
+
+def _hold_commit(out, message):
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", message)
+    return _git(out, "rev-parse", "HEAD").stdout.strip()
+
+
+def _write_pin(out, work, head, *, round_number=1):
+    journal = out / ".process-work/journal/pins.md"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    base = _git(out, "rev-parse", "main").stdout.strip()
+    with journal.open("a") as stream:
+        stream.write(f"REVIEW work={work}-plan {PLAN_REVIEW.replace('round=1', f'round={round_number}')} "
+                     f"base={base} head={head}\n")
+
+
+def _confirm_risk(out, work):
+    cmd = [sys.executable, str(out / "scripts/process/owner_questions.py"), "confirm",
+           work, "--examples", "--risk", "low"]
+    preview = subprocess.run(cmd, cwd=out, capture_output=True, text=True, check=True)
+    digest = preview.stdout.split("digest: ")[1].strip()
+    subprocess.run([*cmd, "--digest", digest], cwd=out, capture_output=True, text=True, check=True)
+
+
+@pytest.mark.parametrize(("risk", "pin", "outcome"), [
+    ("critical", False, "held"),  # AC-1 p1
+    ("critical", True, "held"),   # AC-1 p5
+    ("elevated", False, "would-hold"),
+])
+def test_lowered_draft_keeps_history_floor(render, tmp_path, risk, pin, outcome):
+    out = _risk_repo(render, tmp_path)
+    _branch(out, "risky", {RISK_PLAN: RISK_TEXT.replace("risk: critical", f"risk: {risk}")},
+            reviewed=False, archive=False)
+    _git(out, "checkout", "-q", "risky")
+    if pin:
+        first = _git(out, "rev-parse", "HEAD").stdout.strip()
+        _write_pin(out, "unrelated", first)
+    (out / RISK_PLAN).write_text(RISK_TEXT.replace("risk: critical", "risk: low"))
+    _hold_commit(out, "lower the draft")
+    hold = _hold_module(out)
+    row = next(row for row in hold.inspect(out, "HEAD", "main") if row.work == "2026-09-20-risky")
+    assert (row.risk, row.outcome, row.reason) == (risk, outcome, "downgrade-unconfirmed")
+    _confirm_risk(out, row.work)
+    row = next(item for item in hold.inspect(out, "HEAD", "main") if item.work == row.work)
+    assert row.outcome == "clear"
+
+
+@pytest.mark.parametrize("restore_instead_of_delete", [True, False])
+def test_history_only_stem_is_evaluated(render, tmp_path, restore_instead_of_delete):
+    """AC-2: a restored base or absent-at-both-ends draft is still evaluated."""
+    out = _risk_repo(render, tmp_path)
+    low = RISK_TEXT.replace("risk: critical", "risk: low")
+    plan = out / RISK_PLAN
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    if restore_instead_of_delete:
+        plan.write_text(low)
+        _hold_commit(out, "base plan")
+    _git(out, "checkout", "-qb", "risky")
+    plan.write_text(RISK_TEXT)
+    _hold_commit(out, "raise the risk")
+    if restore_instead_of_delete:
+        plan.write_text(low)
+    else:
+        plan.unlink()
+    _hold_commit(out, "restore the original tree")
+    hold = _hold_module(out)
+    row, = hold.inspect(out, "HEAD", "main")
+    assert (row.outcome, row.changed) == ("held", False)
+    assert row.reason == ("downgrade-unconfirmed" if restore_instead_of_delete else "plan-deleted")
+    if restore_instead_of_delete:
+        _confirm_risk(out, row.work)
+        assert hold.status(out, "HEAD", "main") == []
+
+
+@pytest.mark.parametrize("rename", [False, True])
+def test_deleted_or_renamed_plan_stays_held_until_restored_and_confirmed(render, tmp_path, rename):
+    """AC-6 (p2b, p6, p7): removal does not erase the floor or create an owner exit."""
+    out = _risk_repo(render, tmp_path)
+    _branch(out, "risky", {RISK_PLAN: RISK_TEXT}, reviewed=False, archive=False)
+    _git(out, "checkout", "-q", "risky")
+    plan = out / RISK_PLAN
+    low = RISK_TEXT.replace("risk: critical", "risk: low")
+    plan.unlink()
+    if rename:
+        plan.with_name("another-plan.md").write_text(low.replace("issue: #7", "issue: #8"))
+    _hold_commit(out, "remove critical plan")
+    hold = _hold_module(out)
+    row, = [row for row in hold.inspect(out, "HEAD", "main") if row.outcome == "held"]
+    assert row.reason == "plan-deleted"
+    assert "restore" in hold.blocker(row) and "confirm --risk" in hold.blocker(row)
+    plan.write_text(low)
+    _hold_commit(out, "restore the plan with lower risk")
+    assert [row.reason for row in hold.status(out, "HEAD", "main")] == ["downgrade-unconfirmed"]
+    _confirm_risk(out, row.work)
+    assert hold.status(out, "HEAD", "main") == []
+
+
+def test_unset_downgrade_explains_how_to_confirm(render, tmp_path):
+    """AC-6 (p7b): an unset draft must first commit a risk declaration."""
+    out = _risk_repo(render, tmp_path)
+    _branch(out, "risky", {RISK_PLAN: RISK_TEXT}, reviewed=False, archive=False)
+    _git(out, "checkout", "-q", "risky")
+    (out / RISK_PLAN).write_text(RISK_TEXT.replace("risk: critical\n", ""))
+    _hold_commit(out, "remove the risk header")
+    hold = _hold_module(out)
+    row, = hold.inspect(out, "HEAD", "main")
+    assert row.reason == "downgrade-unconfirmed"
+    assert "commit a risk: line" in hold.blocker(row) and "confirm --risk" in hold.blocker(row)
+    result = subprocess.run(
+        [sys.executable, str(out / "scripts/process/owner_questions.py"), "confirm", row.work, "--examples",
+         "--risk", "low"], cwd=out, capture_output=True, text=True,
+    )
+    assert result.returncode != 0 and "needs one valid risk declaration" in result.stderr
+
+
+@pytest.mark.parametrize("shape", ["squashed", "pathless", "newer-readable", "head-without-plan"])
+def test_missing_pin_holds_its_work(render, tmp_path, shape):
+    """AC-3: neither a surviving plan nor a newer round can substitute for the pinned object."""
+    out = _risk_repo(render, tmp_path)
+    files = {"payload.txt": "ready\n"} if shape in ("pathless", "head-without-plan") else {
+        RISK_PLAN: RISK_TEXT.replace("risk: critical", "risk: low"),
+    }
+    _branch(out, "risky", files, reviewed=False, archive=False)
+    _git(out, "checkout", "-q", "risky")
+    tip = _git(out, "rev-parse", "HEAD").stdout.strip()
+    head = tip if shape == "head-without-plan" else "1" * 40
+    work = "owner/repo#7" if shape == "pathless" else "risky"
+    _write_pin(out, work, head)
+    if shape == "newer-readable":
+        _write_pin(out, work, tip, round_number=2)
+    _hold_commit(out, "record reviewed heads")
+
+    hold = _hold_module(out)
+    row, = [row for row in hold.inspect(out, "HEAD", "main") if row.outcome == "held"]
+    reason = "review-head-plan-missing" if shape == "head-without-plan" else "review-head-unreadable"
+    assert (row.work, row.reason) == (work, reason)
+    assert shlex.join(["confirm", "--missing-pin", head, "--work", work]) in hold.blocker(row)
+
+
+def test_missing_head_readable_again_uses_max_rule(render, tmp_path):
+    """AC-5, H2#1/#2: fetch the pre-squash tree after acknowledging its pin."""
+    source = _risk_repo(render, tmp_path)
+    out = tmp_path / "squashed"
+    _git(source, "clone", "-q", "--no-local", str(source), str(out))
+    _git(out, "config", "user.name", "Owner")
+    _git(out, "config", "user.email", "owner@example.test")
+    _branch(source, "before-squash", {RISK_PLAN: RISK_TEXT}, reviewed=False, archive=False)
+    head = _git(source, "rev-parse", "before-squash").stdout.strip()
+    _git(out, "checkout", "-qb", "risky")
+    _write_pin(out, "risky", head)
+    _hold_commit(out, "keep only the pin in the squash")
+    hold = _hold_module(out)
+    assert [row.reason for row in hold.status(out, "HEAD", "main")] == ["review-head-unreadable"]
+    cmd = [sys.executable, str(out / "scripts/process/owner_questions.py"), "confirm",
+           "--missing-pin", head, "--work", "risky"]
+    preview = subprocess.run(cmd, cwd=out, capture_output=True, text=True, check=True)
+    subprocess.run([*cmd, "--digest", preview.stdout.split("digest: ")[1].strip()],
+                   cwd=out, capture_output=True, text=True, check=True)
+    assert hold.status(out, "HEAD", "main") == []
+    _git(out, "fetch", "-q", str(source), "before-squash")
+    assert hold.status(out, "HEAD", "main") == [
+        hold.Hold("2026-09-20-risky", 7, "plan-deleted"),
+    ]
+
+
+def test_rebased_pin_uses_its_own_tree_and_alias(render, tmp_path):
+    """P2/p3a/p7: a retained pin recovers the floor and an owner can confirm the downgrade."""
+    out = _risk_repo(render, tmp_path)
+    _branch(out, "reviewed", {RISK_PLAN: RISK_TEXT}, reviewed=False, archive=False)
+    head = _git(out, "rev-parse", "reviewed").stdout.strip()
+    low = RISK_TEXT.replace("risk: critical", "risk: low")
+    _branch(out, "incoming", {RISK_PLAN: low}, reviewed=False, archive=False)
+    _git(out, "checkout", "-q", "incoming")
+    _write_pin(out, "7", head)
+    _write_pin(out, "2026-09-20-risky", _git(out, "rev-parse", "HEAD").stdout.strip(), round_number=2)
+    _hold_commit(out, "retain both reviews after the squash")
+    hold = _hold_module(out)
+    assert [row.reason for row in hold.status(out, "HEAD", "main")] == ["downgrade-unconfirmed"]
+    _confirm_risk(out, "2026-09-20-risky")
+    assert hold.status(out, "HEAD", "main") == []
+
+
+@pytest.mark.parametrize("declaration", [
+    "risk: critical\nrisk: low", "Risk: Low", "**Risk:** low",
+    "risk: low  <!-- note -->", "## Notes\n\nrisk: critical",
+])
+def test_reviewed_risk_header_spellings_stay_held(render, tmp_path, declaration):
+    """P4/p4b: conflicting declarations and a declaration in the body cannot clear a hold."""
+    out = _risk_repo(render, tmp_path)
+    _branch(out, "risky", {RISK_PLAN: RISK_TEXT}, reviewed=False, archive=False)
+    _git(out, "checkout", "-q", "risky")
+    _write_pin(out, "risky", _git(out, "rev-parse", "HEAD").stdout.strip())
+    (out / RISK_PLAN).write_text(RISK_TEXT.replace("risk: critical", declaration))
+    _hold_commit(out, "edit the risk header")
+    assert _hold_module(out).status(out, "HEAD", "main")

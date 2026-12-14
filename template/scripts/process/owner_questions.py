@@ -5,6 +5,7 @@
     uv run scripts/process/owner_questions.py veto <id> (--text T | --stdin) [--via WORD]
     uv run scripts/process/owner_questions.py answer <id> (--text T | --stdin) [--option L] [--via WORD]
     uv run scripts/process/owner_questions.py confirm <work> --examples [--risk CLASS] [--digest HEX] [--via WORD]
+    uv run scripts/process/owner_questions.py confirm --missing-pin SHA --work WORK [--digest HEX] [--via WORD]
 
 A worker that needs an owner decision writes the question in the owner's form
 (docs/process/tower.md, "A worker's decision partner") and runs `ask`. A reversible
@@ -1160,7 +1161,7 @@ def _confirmation_candidate(root: Path, directory: Path, rel: str, record: dict,
         raise OSError("the candidate confirmation is not a regular file")
     oid = meta[2].decode("ascii")
     content = _confirmation_git(root, "cat-file", "blob", oid, index=index)
-    if _hold.valid_record(content, record["work"]) != record:
+    if _hold.valid_confirmation(content, rel) != record:
         raise OSError("the candidate confirmation contents changed while preparing the commit")
     _confirmation_git(root, "diff-files", "--quiet", "--", rel, index=index)
     signing = _git(root, "config", "--bool", "--get", "commit.gpgSign")
@@ -1201,7 +1202,7 @@ def _confirmation_commit(root: Path, rel: str, record: dict, plan_rel: str, bran
         if any((root / p).exists() for p in operations):
             _say("a Git operation is in progress. Retry when it is finished")
             return EXIT_DIRTY
-        if not _path_clean(root, plan_rel) or not _path_clean(root, rel):
+        if not _path_clean(root, plan_rel) or (plan_rel != rel and not _path_clean(root, rel)):
             _say("the plan or confirmation changed. Retry once it is clean")
             return EXIT_DIRTY
         if path.resolve() != path:
@@ -1214,13 +1215,14 @@ def _confirmation_commit(root: Path, rel: str, record: dict, plan_rel: str, bran
         if (previous is not None) != bool(old_entry):
             _say(f"{rel} changed in the worktree. Retry once it is clean")
             return EXIT_DIRTY
-        old = _hold.valid_record(previous, record["work"]) if previous is not None else None
+        old = _hold.valid_confirmation(previous, rel) if previous is not None else None
         if (old is not None and old_entry.startswith("100644 blob ")
                 and {k: v for k, v in old.items() if k != "confirmed_at"}
                 == {k: v for k, v in record.items() if k != "confirmed_at"}):
             print(f"{record['work']}: this confirmation is already recorded")
             return 0
-        subject = f"decision: confirm owner examples for {record['work']}"
+        kind = "missing plan review pin" if "pin_head" in record else "owner examples"
+        subject = f"decision: confirm {kind} for {record['work']}"
         with tempfile.TemporaryDirectory(dir=index.parent, prefix="owner-confirm-") as temporary:
             directory = Path(temporary)
             isolated = directory / "next-index"
@@ -1234,6 +1236,8 @@ def _confirmation_commit(root: Path, rel: str, record: dict, plan_rel: str, bran
                 if not tip_matches():
                     _say("the branch tip moved. Preview and try again")
                     return EXIT_DIRTY
+                if "pin_head" in record:
+                    _missing_pin_at(root, tip, record["work"], record["pin_head"])
                 ref = f"refs/heads/{branch}"
                 result = _git(root, "update-ref", "-m", subject, ref, candidate, tip)
                 if result.returncode and _out(root, "rev-parse", "--verify", ref) != candidate:
@@ -1311,21 +1315,58 @@ def _confirm_at_tip(root: Path, work: str, risk: str | None, digest: str | None,
     return _confirmation_commit(root, rel, record, plan.rel, branch, tip)
 
 
+def _missing_pin_at(root: Path, tip: str, work: str, head: str) -> _hold.MissingPin:
+    base = integration_ref(root)
+    if base is None:
+        raise ValueError("the integration ref is unavailable")
+    return _hold.missing_pin(root, tip, base, work, head)
+
+
+def _confirm_missing_pin_at_tip(root: Path, work: str, head: str, digest: str | None,
+                                via: str | None) -> int:
+    branch = _current_branch(root)
+    tip = _out(root, "rev-parse", "--verify", "HEAD^{commit}")
+    if tip is None or (digest is not None and branch is None):
+        raise ValueError("a committed branch is required")
+    pin = _missing_pin_at(root, tip, work, head)
+    expected = _hold.missing_pin_digest(work, head)
+    if digest is None:
+        print(f"work: {work}\nhead: {head}\nround: {pin.round}\ndigest: {expected}")
+        return 0
+    if digest != expected:
+        raise ValueError(f"the missing-pin digest does not match {work} at {head}. Preview and try again")
+    rel = _hold.missing_pin_record_path(work, head)
+    if not _wait_clean(root, rel):
+        _say("the missing-pin confirmation was NOT recorded. Retry once its record is clean")
+        return EXIT_DIRTY
+    record = {"work": work, "pin_head": head, "digest": digest,
+              "confirmed_at": _utc(None).isoformat(timespec="seconds"), "via": via or "cli"}
+    return _confirmation_commit(root, rel, record, rel, branch, tip)
+
+
 def confirm(root: Path, work: str, *, risk: str | None = None, digest: str | None = None,
-            via: str | None = None) -> int:
-    """Preview the committed examples or record the supplied digest as the owner."""
+            via: str | None = None, missing_pin: str | None = None) -> int:
+    """Preview or record an owner confirmation at the committed branch tip."""
     try:
         root = root.resolve()
         if via is not None and not _VIA.fullmatch(via):
             raise ValueError(f"--via {via!r} must be one lowercase word")
+        if missing_pin is not None and risk is not None:
+            raise ValueError("--missing-pin cannot be combined with --risk")
+
+        def at_tip():
+            if missing_pin is not None:
+                return _confirm_missing_pin_at_tip(root, work, missing_pin, digest, via)
+            return _confirm_at_tip(root, work, risk, digest, via)
+
         if digest is None:
-            return _confirm_at_tip(root, work, risk, digest, via)
+            return at_tip()
         with _owner_record_lock(root):
-            return _confirm_at_tip(root, work, risk, digest, via)
+            return at_tip()
     except ValueError as exc:
         _say(f"confirmation refused: {exc}")
         return EXIT_REFUSED
-    except OSError as exc:
+    except (OSError, _review.GitReadError) as exc:
         _say(f"confirmation failed: {exc}")
         return EXIT_COMMIT
 
@@ -2102,9 +2143,12 @@ def main(argv: list[str]) -> int:
         if name == "answer":
             v.add_argument("--option")
         v.add_argument("--via", help="how the words reached the tool: session, bridge, steward, …")
-    c = sub.add_parser("confirm", help="preview or confirm a plan's owner examples")
-    c.add_argument("work")
-    c.add_argument("--examples", action="store_true", required=True)
+    c = sub.add_parser("confirm", help="preview or confirm owner examples or a missing plan-review pin")
+    c.add_argument("work", nargs="?")
+    c.add_argument("--work", dest="pin_work")
+    mode = c.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--examples", action="store_true")
+    mode.add_argument("--missing-pin", metavar="SHA")
     c.add_argument("--risk", choices=_hold.RISKS[1:])
     c.add_argument("--digest", help="digest printed by the preview")
     c.add_argument("--via", help="how the confirmation reached the tool: session, bridge, steward, …")
@@ -2112,7 +2156,11 @@ def main(argv: list[str]) -> int:
     root = Path(args.root).resolve()
     root = Path(_out(root, "rev-parse", "--show-toplevel") or root)  # from a subdirectory too
     if args.command == "confirm":
-        return confirm(root, args.work, risk=args.risk, digest=args.digest, via=args.via)
+        work = args.work or args.pin_work
+        if not work or (args.work and args.pin_work) or (args.examples and args.pin_work):
+            c.error("supply one work id (as a positional argument, or with --work for --missing-pin)")
+        return confirm(root, work, risk=args.risk, digest=args.digest, via=args.via,
+                       missing_pin=args.missing_pin)
     data = _input(args)
     if data is None:
         return EXIT_REFUSED
