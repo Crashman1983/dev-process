@@ -212,7 +212,7 @@ def test_an_author_family_reviewer_is_skipped_and_none_other_is_residual(mods, t
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}/usr/bin:/bin")
     monkeypatch.setattr(codex, "implementer_models", lambda *a: (["gpt-6-sol"], 0))
     route = d.route_review(out, issue=7, branch="7-w", tier=2, cls=None, plan_review=False, plan_paths=[])
-    assert "author-family:codex" in route["skips"] and "missing:antigravity" in route["skips"]
+    assert "author-family:codex" in route["skips"] and "absent:antigravity" in route["skips"]
     assert route["chosen"] == "base"  # the base Claude policy: another family than the author
     monkeypatch.setattr(codex, "implementer_models", lambda *a: (["claude-opus-5"], 0))
     (out / "docs/process/model-policy.codex.local.json").unlink(missing_ok=True)
@@ -972,16 +972,13 @@ def test_f_missing_candidate_is_classified_after_eligibility(mods, tmp_path, mon
     binary = "codex" if command == "codex" else str(bin_dir / "codex")
     config["phases"]["review"]["command"] = f"{binary} exec --model {{model}} --sandbox read-only {{prompt}}"
     variant.write_text(json.dumps(config))
+    missing = []
     chosen, reason = d._candidate(out, "codex", tier=2, cls=None, plan_review=False, plan_paths=[],
                                   author_families=["gpt-6" if same_family else "ranked"],
-                                  rules={"ranks": {"claude": 1}, "families": ["gpt-6"]})
-    assert chosen is None
-    if command == "configured-path":
-        assert reason == "invalid:codex"
-    elif same_family:
-        assert reason == "author-family:codex"
-    else:
-        assert reason == "missing:codex"
+                                  rules={"ranks": {"claude": 1}, "families": ["gpt-6"]},
+                                  missing_candidates=missing)
+    assert chosen is None and reason == "absent:codex"
+    assert missing == (["codex"] if command == "codex" and not same_family else [])
 
 
 @pytest.mark.parametrize("cause", ["missing", "auth", "profile"])

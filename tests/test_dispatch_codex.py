@@ -1563,6 +1563,7 @@ def test_review_observation_cannot_delay_the_supervisor_deadline(review_repo, tm
     (False, "success"), (True, "success"), (False, "agy"), (False, "rejected"),
     (True, "block"), (False, "unknown-author"), (False, "new-session"),
     (False, "stopped"), (False, "moved"), (False, "changed-output"),
+    (False, "stop-during-push"),
 ])
 def test_f_explicit_fallback(review_repo, tmp_path, monkeypatch, capsys, plan_review, case):
     """F-R2-2/3/5: the latest invocation, range, author and push fence the explicit escape."""
@@ -1618,6 +1619,19 @@ def test_f_explicit_fallback(review_repo, tmp_path, monkeypatch, capsys, plan_re
         hook = tmp_path / "origin.git/hooks/pre-receive"
         hook.write_text("#!/bin/sh\nexit 1\n")
         hook.chmod(0o755)
+    if case == "stop-during-push":
+        original_git = d._git
+
+        def stop_during_push(root, *args):
+            if args[0] == "push":
+                stopped = subprocess.run(
+                    [sys.executable, d.__file__, "--root", str(out), "stop", "7-widget", "--force"],
+                    timeout=5, capture_output=True, text=True, check=False,
+                )
+                assert stopped.returncode == 0, stopped.stderr
+            return original_git(root, *args)
+
+        monkeypatch.setattr(d, "_git", stop_during_push)
     before = _git(out, "rev-parse", "HEAD")
     extra = ["--plan-review"] if plan_review else []
     tower = importlib.import_module("tower")
@@ -1646,16 +1660,26 @@ def test_f_explicit_fallback(review_repo, tmp_path, monkeypatch, capsys, plan_re
             assert len(fallback_rows) == 1 and fallback_rows[0]["row"] == result["fallback_row"]
         assert _git(out, "diff-tree", "--no-commit-id", "--name-only", "-r", remote) == str(plan.relative_to(out))
     else:
-        if case == "rejected":
-            assert remote != _git(out, "rev-parse", "HEAD")
-        else:
+        if case != "stop-during-push":
             assert before == _git(out, "rev-parse", "HEAD")
+        if case == "rejected":
+            assert remote == before
+            assert "skipped cross-model work=7:" not in plan.read_text()
+            assert [r for r in tower.codex_findings(out, [])
+                    if r["kind"] == "review-fallback-available"] == offers
         expected = {"rejected": "push rejected", "block": "review block", "unknown-author": "pushed reports",
                     "new-session": "no qualifying", "stopped": "one current", "moved": "stale",
-                    "changed-output": "readable output"}
+                    "changed-output": "readable output", "stop-during-push": "stopped"}
         assert expected[case] in capsys.readouterr().err
         latest = d._load_record(out, "7-widget")
         assert latest is None or latest[1]["harness_source"] != "family-fallback"
+        if case == "stop-during-push":
+            assert latest is None
+            assert _git(out, "rev-parse", "HEAD") == remote
+        if case == "rejected":
+            hook.unlink()
+            assert d.main(["--root", str(out), "fallback", "--work", "7"]) == 0
+            assert d._load_record(out, "7-widget")[1]["harness_source"] == "family-fallback"
 
 
 @pytest.mark.parametrize("result", [{"verdict": "block"}, {"findings": ["partial"]}, {"verdict": "pass"}])
@@ -1710,3 +1734,84 @@ def test_f_agy_unwrapped_readable_result_vetoes_unavailability(mods, tmp_path):
     codex.activate(rec)
     _wait(codex, d, rec, "failed")
     assert codex.terminal(rec)["readable_envelope"] is True
+
+
+def _without_codex(out, d, tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    (bin_dir / "git").symlink_to(shutil.which("git"))
+    (bin_dir / "codex").unlink()
+    claude = bin_dir / "claude"
+    claude.write_text(f"#!{sys.executable}\n")
+    claude.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    (out / ".git/info/exclude").write_text(f"{d.LOCAL_POLICY}\n{d.CODEX_LOCAL_POLICY}\n")
+    (out / d.CODEX_LOCAL_POLICY).write_text(json.dumps({"phases": {"review": {
+        "command": "codex exec --model {model} --sandbox read-only {prompt}",
+    }}}))
+    (out / d.LOCAL_POLICY).write_text(json.dumps({
+        "command": f"{claude} --model {{model}} {{prompt}}", "runner": "detached", "nice": 0,
+    }))
+
+
+@pytest.mark.parametrize(("tier", "rc"), [(1, 0), (2, 3)])
+def test_f_r1_missing_codex_only_refuses_when_cross_model_is_required(
+    review_repo, tmp_path, monkeypatch, tier, rc,
+):
+    """AC-1/11: a missing command restores the legacy base route below the floor."""
+    out, d, codex = review_repo(None, tier=tier)
+    _without_codex(out, d, tmp_path, monkeypatch)
+    assert d.start(out, issue=7, phase="review", tier=tier, branch="7-widget", title=None,
+                   dry_run=False) == rc
+    rec = d._load_record(out, "7-widget")[1]
+    rows = codex.unavailable_rows(d._records_dir(out))
+    if tier == 1:
+        assert rec["route"]["reason"] == "none-other"
+        assert "absent:codex" in rec["route"]["skips"]
+        assert rec["model"].startswith("claude") and rec["pid"]
+        assert not rows
+    else:
+        assert rec["launch_refusal"]
+        assert [row["cause"] for row in rows] == ["missing"]
+
+
+def test_f_r1_missing_codex_keeps_an_unhanded_block(review_repo, tmp_path, monkeypatch, capsys):
+    """AC-3/6: a refusal cannot erase the current supervised veto."""
+    out, d, codex = review_repo({
+        **PASS, "verdict": "block", "criteria": [],
+        "findings": [{"sev": "major", "action": "fix", "kind": "implementation", "issue": "-",
+                      "class": "testable", "rule": "mutation", "at": "widget.py:1",
+                      "origin": "draft", "title": "wrong"}],
+    })
+    rec = _run_review(out, d, codex)
+    slot = d._record_path(out, "7-widget")
+    original = slot.read_bytes()
+    _without_codex(out, d, tmp_path, monkeypatch)
+    head = _git(out, "rev-parse", "HEAD")
+    assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None,
+                   dry_run=False) == 3
+    assert "dispatch.py fallback --work" not in capsys.readouterr().err
+    assert not [r for r in importlib.import_module("tower").codex_findings(out, [])
+                if r["kind"] == "review-fallback-available"]
+    assert d.main(["--root", str(out), "fallback", "--work", "7"]) != 0
+    assert slot.read_bytes() == original
+    assert json.loads(Path(rec["result"]).read_text())["verdict"] == "block"
+    assert _git(out, "rev-parse", "HEAD") == head
+
+
+def test_f_r1_handoff_writes_an_audit_row_when_the_round_cannot_bind(review_repo, monkeypatch, capsys):
+    """AC-2: a binding failure keeps the manual audit trail."""
+    out, d, codex = review_repo(None)
+    assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None,
+                   dry_run=False, harness="codex") == 0
+    rec = d._load_record(out, "7-widget")[1]
+    _wait(codex, d, rec, "failed")
+
+    def unreadable_round(*_args):
+        raise ValueError("the reviewed round cannot be read")
+
+    monkeypatch.setattr(d, "_fallback_round", unreadable_round)
+    assert d.handoff(out, "7-widget") == 3
+    row, = codex.unavailable_rows(d._records_dir(out))
+    assert row["cause"] is None and row["head"] == rec["binding"]["head"]
+    err = capsys.readouterr().err
+    assert row["id"] in err and "dispatch.py fallback --work" not in err
