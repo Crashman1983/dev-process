@@ -7674,6 +7674,8 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             return 1
         if outcome is not None:
             outcome["landed_head"] = staged
+            if selected_verdict:
+                outcome["selected"] = True
         _record_hold_landing(root, staged, "train", hold_rows, aboard)
         if selected_verdict:
             for line in (r.stdout + "\n" + r.stderr).splitlines():
@@ -7693,7 +7695,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         _record_hold_landing(root, staged, "train", hold_rows, aboard)
     if outcome is not None:
         outcome["branches"] = list(aboard)
-        if selected_verdict:
+        if not push and selected_verdict:
             outcome["selected"] = True
         if quiet_verdict:
             outcome["quiet"] = True

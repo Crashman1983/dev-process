@@ -457,6 +457,21 @@ def test_armed_selection_is_documented(render_ro):
         assert needle in content
 
 
+def test_nightly_job_timeout_is_documented(render_ro):
+    out = render_ro({"project_name": "demo"})
+    testing = _read(out, "docs/process/testing.md").split("A project job works", 1)[1]
+    job = testing.split("A possible selection miss", 1)[0]
+    assert "`merge_suite_timeout`" in job
+    assert "one hour" in job
+
+
+def test_news_documents_nightly_coverage(render_ro):
+    out = render_ro({"project_name": "demo"})
+    news = _read(out, "docs/process/news.md")
+    assert "Nightly coverage" in news
+    assert "possible selection misses" in news
+
+
 def test_status_docs_name_the_blocked_classes_and_answer_row(render_ro):
     out = render_ro({"project_name": "demo", "harnesses": {"claude": True, "antigravity": True}})
     tower = _read(out, "docs/process/tower.md")

@@ -6113,6 +6113,8 @@ def _departure_window(rows: list[dict], since: datetime | None,
 
 
 def _train_red_class(row: dict, blamed: bool) -> str:
+    if row.get("landed_head") and row.get("result") != "green":
+        return "after-merge"
     path = (_ending(row) or {}).get("red_path")
     if row.get("deployed") is False or path in ("push-rejected", "local-checkout-changed-after-push"):
         return "after-merge"
@@ -6283,10 +6285,13 @@ def _selected_between(root: Path, green: str | None, red: str | None, landings: 
     if not landings or not all(isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", head)
                                for head in (green, red)):
         return False
-    history = _git_out(root, "rev-list", "--first-parent", "--boundary", f"{green}..{red}", "--")
-    seen = set(history.splitlines()) if history else set()
-    # The boundary is the previous green only if Git can place it on the first-parent chain.
-    return f"-{green}" in seen and bool(landings & seen)
+    history = _git_out(root, "rev-list", "--first-parent", red, "--")
+    selected = False
+    for head in (history or "").splitlines():
+        if head == green:
+            return selected
+        selected |= head in landings
+    return False
 
 
 def _nightly_dates(by_date: dict[dt.date, list[dict]], scheduled: list[dt.date], daily: bool) -> dict:
@@ -6313,18 +6318,15 @@ def nightly_report(root: Path, trains: list[dict], *, nights: int = 14, today: d
     today = today or dt.date.today()
     since, jobs = schedule
     first = max(since, today - timedelta(days=nights))
-    # T reads UTC producer timestamps. Include the UTC dates on both sides, then
-    # select completed writer-local dates below.
+    # The reader translates the inclusive producer-local window to UTC storage.
     attempts = []
     if first < today:
-        try:
-            reader = globals().get("runs_rows")
-            if reader is None:
-                from process_kpis import runs_rows as reader  # noqa: PLC0415 — supplied by plan T
-            attempts = reader(root, first - timedelta(days=1), today + timedelta(days=1), "nightly")
-        except ImportError:
+        reader = globals().get("runs_rows")
+        if reader is None:
             return _unavailable("nightly observations")
-        except (OSError, RuntimeError, ValueError) as exc:
+        try:
+            attempts, _ = reader(root, first, today - timedelta(days=1), "nightly")
+        except Exception as exc:
             return _unavailable(f"nightly observations: {exc}")
     if any(row.get("conflicting") for row in attempts):
         return _unavailable("nightly observations contain conflicting attempts")

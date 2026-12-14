@@ -777,10 +777,12 @@ project root through the observer, with its arguments after `--`.
 python3 scripts/process/test_select.py nightly --job integration -- make test-integration
 ```
 
-The runner passes argv directly, with the ordinary suite timeout. Exit 0
-counts as green. Exit 75, a timeout or a signal counts as aborted. A launch
-failure exits 127, and other exits count as red. The job name `full` is
-reserved for the built-in suite that supplies selection evidence.
+The runner passes argv directly and uses `merge_suite_timeout` from
+`docs/process/testing.local.json`. The built-in nightly default of one hour
+applies when no timeout is configured. Exit 0 counts as green. Exit 75, a
+timeout or a signal counts as aborted. A launch failure exits 127, and
+other exits count as red. The job name `full` is reserved for the built-in
+suite that supplies selection evidence.
 
 A possible selection miss means a selected landing appears in the
 first-parent history between the latest earlier green full attempt in the

@@ -2054,7 +2054,8 @@ def _nightly_job(root: Path, job: str, cmd: list[str]) -> int:
     row = _nightly_observation(job)
     try:
         try:
-            rc = run_isolated(cmd, cwd=root, timeout=_nightly_timeout(None)).returncode
+            cfg = testing_config.load(root)
+            rc = run_isolated(cmd, cwd=root, timeout=_nightly_timeout(cfg)).returncode
         except OSError as exc:
             row["result"] = "launch-failed"
             print(f"test_select: nightly {job} — cannot launch: {exc}", file=sys.stderr)
@@ -3044,6 +3045,8 @@ def main(argv: list[str]) -> int:
         argv, cmd = argv[:split], argv[split + 1:]
     args = p.parse_args(argv)
     if args.command == "nightly" and cmd is not None and args.job is None:
+        if not cmd:
+            p.error("unrecognized arguments: --")
         night.error("a command requires --job")
     if args.command == "nightly" and args.job is not None:
         if args.job == "full" or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", args.job):

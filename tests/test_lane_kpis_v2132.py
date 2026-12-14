@@ -110,6 +110,28 @@ def test_train_records_published_head(render, tmp_path):
     assert row["landed_head"] == _git(root, "rev-parse", "origin/main").stdout.strip()
 
 
+def test_selected_landing_is_recorded_if_local_fast_forward_fails(render, tmp_path):
+    from test_select_armed_train import SELECTED, _call, _heads, _phase, _runs, _world
+
+    root, env = _world(render, tmp_path)
+    before, _ = _heads(root)
+    path = root / "app/pay/new.py"
+    _branch(root, "alpha", {"app/pay/new.py": "published = True\n"})
+    # The origin creates the obstruction only after accepting the push.
+    hook = tmp_path / "origin.git/hooks/post-receive"
+    hook.write_text(f"#!/bin/sh\necho obstruction > {shlex.quote(str(path))}\n")
+    hook.chmod(0o755)
+    log = _call(root, env, "train", "run", "--force", "--push", rc=1)
+    assert [row[1:] for row in _runs(env)] == [SELECTED], log
+    head, published = _heads(root)
+    assert head == before and published != before
+    assert path.read_text() == "obstruction\n"
+    row = _phase(root)
+    assert row["result"] == "red"
+    assert row["landed_head"] == published
+    assert row["selected"] is True
+
+
 def test_waste_lane_counts_and_legacy(cockpit):
     root, kpis = cockpit
     _phases(root, [{"rounds": [{"runs": {"first": {"n": 2, "suite_s": 1,
@@ -142,6 +164,16 @@ def test_not_green_classes(cockpit):
     assert result["preboard"] == 1
     assert result["product_red"] == pytest.approx(1 / 13)
     assert result["blamed_then_stopped"] == 4
+
+
+def test_published_train_that_aborts_is_after_merge(cockpit):
+    root, kpis = cockpit
+    landing = _git(root, "rev-parse", "HEAD").stdout.strip()
+    row = {"landed_head": landing, "rounds": [{"red_path": "aborted"}]}
+    _phases(root, [{**row, "result": "red"}, {**row, "result": "green"}])
+    classes = kpis.waste_table(root)["trains"]["classes"]
+    assert classes["after-merge"] == 1
+    assert classes["train-aborted"] == 0
 
 
 def test_wall_includes_staging(cockpit, monkeypatch, capsys):
@@ -297,13 +329,13 @@ def test_nightly_calendar(cockpit, monkeypatch):
 
     def runs(root, since, until, kind):
         read.append((since, until, kind))
-        return rows
+        return rows, {}
 
     monkeypatch.setattr(kpis, "runs_rows", runs, raising=False)
     report = kpis.nightly_report(root, [], today=today)["ui"]
     assert (report["scheduled"], report["judged"], report["red"], report["target"]) == (10, 1, 1, .85)
     assert report["missed"] == {"aborted": 1, "absent": 8}
-    assert read == [(first - timedelta(days=1), today + timedelta(days=1), "nightly")]
+    assert read == [(first, today - timedelta(days=1), "nightly")]
 
 
 def test_schedule_in_kpi_config_only(cockpit, monkeypatch):
@@ -340,7 +372,7 @@ def test_possible_selection_miss_by_commit(cockpit, monkeypatch):
                     ("red", with_side_parent), ("red", "0" * 40),
                 ])]
     attempts.append(_attempt("full", first + timedelta(days=3), "green", hour=18, head=red))
-    monkeypatch.setattr(kpis, "runs_rows", lambda *_: attempts, raising=False)
+    monkeypatch.setattr(kpis, "runs_rows", lambda *_: (attempts, {}), raising=False)
     phase_rows = [{"selected": True, "landed_head": landed},
                   {"selected": True, "landed_head": divergent, "ended": attempts[2]["at"]}]
     report = kpis.nightly_report(root, phase_rows, today=today)
@@ -348,6 +380,28 @@ def test_possible_selection_miss_by_commit(cockpit, monkeypatch):
     assert (full["possible_selection_misses"], full["unattributed_reds"]) == (2, 3)
     assert (full["green"], full["red"]) == (2, 4)
     assert "confirmed" not in "\n".join(kpis._nightly_lines(report))
+
+
+def test_green_second_parent_cannot_bound_a_selection_miss(cockpit, monkeypatch):
+    root, kpis = cockpit
+    today = date.today()
+    green_day = today - timedelta(days=2)
+    _schedule(root, green_day, full={"days": "daily"})
+    base = _git(root, "rev-parse", "HEAD").stdout.strip()
+    _git(root, "commit", "--allow-empty", "-qm", "selected landing")
+    landed = _git(root, "rev-parse", "HEAD").stdout.strip()
+    _git(root, "checkout", "--detach", base)
+    _git(root, "commit", "--allow-empty", "-qm", "green side")
+    green = _git(root, "rev-parse", "HEAD").stdout.strip()
+    _git(root, "checkout", "--detach", landed)
+    _git(root, "merge", "--no-ff", "-m", "merge green side", green)
+    red = _git(root, "rev-parse", "HEAD").stdout.strip()
+    assert not kpis._selected_between(root, green, red, {landed})
+    attempts = [_attempt("full", green_day, "green", head=green),
+                _attempt("full", today - timedelta(days=1), "red", head=red)]
+    monkeypatch.setattr(kpis, "runs_rows", lambda *_: (attempts, {}))
+    full = kpis.nightly_report(root, [{"selected": True, "landed_head": landed}], today=today)["full"]
+    assert (full["possible_selection_misses"], full["unattributed_reds"]) == (0, 1)
 
 
 @pytest.mark.parametrize(("shape", "jobs"), [
@@ -360,7 +414,7 @@ def test_nightly_report_shapes(cockpit, monkeypatch, capsys, shape, jobs):
     _schedule(root, first, **{job: {"days": "daily"} for job in jobs})
     if shape != "pipe":
         _phases(root, [{"result": "green"}])
-    monkeypatch.setattr(kpis, "runs_rows", lambda *_: [_attempt(job, first, "green") for job in jobs],
+    monkeypatch.setattr(kpis, "runs_rows", lambda *_: ([_attempt(job, first, "green") for job in jobs], {}),
                         raising=False)
     monkeypatch.setattr(kpis, "ROOT", root)
     assert kpis.train_phases() == 0
@@ -376,17 +430,17 @@ def test_nightly_report_shapes(cockpit, monkeypatch, capsys, shape, jobs):
 def test_record_to_report_contract(cockpit, monkeypatch):
     root, kpis = cockpit
     monkeypatch.syspath_prepend(str(root / "scripts/process"))
-    observe_events = pytest.importorskip("observe_events")
-    if not hasattr(observe_events, "record_row") or not hasattr(kpis, "runs_rows"):
-        pytest.skip("T observation contract is verified at integration")
+    before = date.today()
     assert ts._nightly_job(root, "backfill", [sys.executable, "-c", "pass"]) == 0
-    tomorrow = date.today() + timedelta(days=1)
-    first = tomorrow - timedelta(days=3)
-    _schedule(root, first, backfill={"days": "daily"})
-    [stored] = kpis.runs_rows(root, first - timedelta(days=1), tomorrow + timedelta(days=1), "nightly")
+    [stored], coverage = kpis.runs_rows(root, before, date.today(), "nightly")
     assert (stored["kind"], stored["job"], stored["head"], stored["result"]) == ("nightly", "backfill", None, "green")
     assert stored["at"] == stored["started_at"]
     assert stored["attempt"].startswith("nightly:backfill:")
+    month = datetime.fromisoformat(stored["at"]).astimezone(timezone.utc).strftime("%Y-%m")
+    assert month in coverage
+    day = date.fromisoformat(stored["local_date"])
+    tomorrow = day + timedelta(days=1)
+    _schedule(root, day, backfill={"days": "daily"})
     assert kpis.nightly_report(root, [], today=tomorrow)["backfill"]["judged"] == 1
 
 
@@ -400,10 +454,30 @@ def test_nightly_job_timeout(tmp_path, monkeypatch, recorded):
     assert row["result"] == "aborted"
 
 
-def test_nightly_rejects_a_bare_separator(nightly_repo, recorded):
+@pytest.mark.parametrize("configured", [None, 7200])
+def test_nightly_job_uses_project_or_default_timeout(tmp_path, monkeypatch, recorded, configured):
+    import train
+
+    if configured is not None:
+        config = tmp_path / ts.testing_config.CONFIG
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({"merge_suite_timeout": configured}))
+    timeouts = []
+
+    def run(cmd, *, cwd, timeout):
+        timeouts.append(timeout)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(ts, "run_isolated", run)
+    assert ts._nightly_job(tmp_path, "backfill", ["runner"]) == 0
+    assert timeouts == [train.DEFAULT_SUITE_TIMEOUT if configured is None else configured]
+
+
+def test_nightly_bare_separator_keeps_parser_exit(nightly_repo, recorded, capsys):
     with pytest.raises(SystemExit) as exc:
         ts.main(["nightly", "--"])
     assert exc.value.code == 2
+    assert "unrecognized arguments: --" in capsys.readouterr().err
     assert recorded == []
 
 
@@ -413,8 +487,33 @@ def test_nightly_unreadable_attempt_is_visible(cockpit, monkeypatch):
     _schedule(root, today - timedelta(days=14), full={"days": "daily"})
     row = _attempt("full", today - timedelta(days=1), "green")
     del row["local_date"]
-    monkeypatch.setattr(kpis, "runs_rows", lambda *_: [row], raising=False)
+    monkeypatch.setattr(kpis, "runs_rows", lambda *_: ([row], {}), raising=False)
     assert kpis.nightly_report(root, [], today=today) == "unavailable: malformed nightly observation"
+
+
+def test_nightly_reader_exception_keeps_both_commands_working(cockpit, monkeypatch, capsys):
+    root, kpis = cockpit
+    _schedule(root, date.today() - timedelta(days=1), full={"days": "daily"})
+
+    def read(*args):
+        raise TypeError("reader failed")
+
+    monkeypatch.setattr(kpis, "runs_rows", read)
+    monkeypatch.setattr(kpis, "ROOT", root)
+    assert kpis.train_phases() == 0
+    assert "unavailable: nightly observations: reader failed" in capsys.readouterr().out
+    monkeypatch.setattr(sys, "argv", ["process_kpis.py", "waste", "--json"])
+    assert kpis.main() == 0
+    assert json.loads(capsys.readouterr().out)["nightly"] == "unavailable: nightly observations: reader failed"
+
+
+def test_nightly_missing_reader_does_not_import_itself(cockpit, monkeypatch):
+    root, kpis = cockpit
+    today = date.today()
+    _schedule(root, today - timedelta(days=1), full={"days": "daily"})
+    monkeypatch.delattr(kpis, "runs_rows")
+    monkeypatch.setitem(sys.modules, "process_kpis", SimpleNamespace(runs_rows=lambda *_: []))
+    assert kpis.nightly_report(root, [], today=today) == "unavailable: nightly observations"
 
 
 @pytest.mark.parametrize("shape", ["lib", "pipe"])
