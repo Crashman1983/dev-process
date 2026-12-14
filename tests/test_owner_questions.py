@@ -994,3 +994,74 @@ def test_answer_resume_requires_waiting_to_answered_transition(oq, repo, monkeyp
         assert isinstance(state, oq.AnswerState) and state.option == "B" and state.id == qid
     else:
         assert state is False
+
+
+def _missing_pin_cli(repo, work, head, *args):
+    script = repo / "scripts/process/owner_questions.py"
+    return subprocess.run([sys.executable, str(script), "confirm", "--missing-pin", head,
+                           "--work", work, *args], cwd=repo, capture_output=True, text=True)
+
+
+def _missing_pin_digest(repo, work, head):
+    result = _missing_pin_cli(repo, work, head)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result.stdout.split("digest: ")[1].strip()
+
+
+def test_missing_pin_confirm_per_head(oq, repo):
+    """AC-4, H2#4: a receipt is bound to the exact work alias and head."""
+    import hashlib
+
+    git(repo, "checkout", "-qb", "feature")
+    work, other = "owner/repo#7", "owner/repo#8"
+    first, second = "1" * 40, "2" * 40
+    base = git_out(repo, "rev-parse", "main")
+    journal = ".process-work/journal/pins.md"
+
+    def pin(work, head, round_number):
+        return (f"REVIEW work={work}-plan tier=2 reviewer=fresh model=cross "
+                f"independence=bundle,non-implementing verdict=pass round={round_number} base={base} head={head}\n")
+
+    commit(repo, journal, pin(work, first, 1) + pin(work, second, 2) + pin(other, second, 1), "record the pins")
+    for alias, head in [(work, first), (other, second), (work, second)]:
+        digest = _missing_pin_digest(repo, alias, head)
+        assert digest == hashlib.sha256(f"pin\0{alias}\0{head}".encode()).hexdigest()
+        result = _missing_pin_cli(repo, alias, head, "--digest", digest)
+        assert result.returncode == 0, result.stdout + result.stderr
+        tip = git_out(repo, "rev-parse", "HEAD")
+        path_hash = hashlib.sha256(f"{alias}\0{head}".encode()).hexdigest()[:16]
+        rel = f"docs/process/confirmations/missing-{path_hash}.json"
+        assert git_out(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", tip) == rel
+        result = _missing_pin_cli(repo, alias, head, "--digest", digest)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert git_out(repo, "rev-parse", "HEAD") == tip
+        holds = {row.work for row in oq._hold.status(repo, "HEAD", "main")}
+        assert (work in holds) == ((alias, head) != (work, second))
+
+    # Removing a pin from the committed range (squash) invalidates an old preview.
+    git(repo, "reset", "--hard", "main")
+    result = _missing_pin_cli(repo, work, second, "--digest", digest)
+    assert result.returncode != 0
+    assert "no longer missing" in result.stderr
+    assert git_out(repo, "rev-parse", "HEAD") == base
+
+
+def test_missing_pin_confirmation_rejects_malformed_candidate(repo):
+    """H2#3: the CAS candidate must still contain the exact validated receipt after hooks."""
+    git(repo, "checkout", "-qb", "feature")
+    work, head = "pathless", "3" * 40
+    base = git_out(repo, "rev-parse", "main")
+    tip = commit(repo, ".process-work/journal/pins.md",
+                 f"REVIEW work={work}-plan tier=2 reviewer=fresh model=cross "
+                 f"independence=bundle,non-implementing verdict=pass round=1 base={base} head={head}\n",
+                 "record the pin")
+    digest = _missing_pin_digest(repo, work, head)
+    hook = repo / ".git/hooks/pre-commit"
+    hook.write_text("#!/bin/sh\nfor path in docs/process/confirmations/missing-*.json; do\n"
+                    "  printf '{}\\n' > \"$path\"\n  git add -- \"$path\"\ndone\n")
+    hook.chmod(0o755)
+    result = _missing_pin_cli(repo, work, head, "--digest", digest)
+    assert result.returncode != 0
+    assert "candidate confirmation contents changed" in result.stderr
+    assert git_out(repo, "rev-parse", "HEAD") == tip
+    assert git_out(repo, "status", "--porcelain") == ""

@@ -555,7 +555,7 @@ def vetoable(root: Path, now=None) -> list[dict]:
 
 def owner_examples(root: Path, ref: str | None, inventory: list[dict], *, remote: bool) -> list[dict]:
     """Pending owner examples on committed branch tips and failures to read them."""
-    from critical_hold import inspect  # noqa: PLC0415
+    from critical_hold import inspect, missing_pin_args  # noqa: PLC0415
 
     def unreadable(branch: str, reason: str) -> dict:
         return {"branch": branch, "work": "(tree)", "issue": None, "risk": None, "outcome": "unknown",
@@ -602,12 +602,18 @@ def owner_examples(root: Path, ref: str | None, inventory: list[dict], *, remote
                 if integrated.get(row.work) == row:
                     continue
             preview = None
-            if row.reason != "plan-deleted" and not row.reason.startswith("plan-unreadable"):
-                command = [script, "--root", path] if path else ["scripts/process/owner_questions.py"]
+            command = [script, "--root", path] if path else ["scripts/process/owner_questions.py"]
+            if row.missing_heads:
+                preview = "\n".join(shlex.join(["uv", "run", *command, *missing_pin_args(row.work, head)])
+                                    for head in row.missing_heads)
+            elif row.reason != "plan-deleted" and not row.reason.startswith("plan-unreadable"):
                 preview = shlex.join(["uv", "run", *command, "confirm", "--examples", "--", row.work])
-            out.append({"branch": branch, "work": row.work, "issue": row.issue, "risk": row.risk,
-                        "outcome": row.outcome, "reason": row.reason, "examples": list(row.examples),
-                        "worktree": path, "preview": preview})
+            finding = {"branch": branch, "work": row.work, "issue": row.issue, "risk": row.risk,
+                       "outcome": row.outcome, "reason": row.reason, "examples": list(row.examples),
+                       "worktree": path, "preview": preview}
+            if row.reason == "plan-deleted":
+                finding["detail"] = row.detail
+            out.append(finding)
     return out
 
 
@@ -2638,9 +2644,11 @@ def render(table: dict) -> str:
             risk = f"{row['risk']}, " if row["risk"] else ""
             lines.append(f"  - {row['work']}{issue} on {row['branch']} — {risk}{row['outcome']} ({row['reason']})")
             lines.extend(f"      {example}" for example in row["examples"])
+            if detail := row.get("detail"):
+                lines.append(f"      {detail}")
             if row["preview"]:
                 where = "" if row["worktree"] else " (in the branch worktree)"
-                lines.append(f"      Preview{where}: {row['preview']}")
+                lines.extend(f"      Preview{where}: {command}" for command in row["preview"].splitlines())
     if table.get("questions"):
         lines.append(f"questions ({len(table['questions'])}):")
         for q in table["questions"]:

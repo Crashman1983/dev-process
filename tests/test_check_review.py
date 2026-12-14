@@ -1,4 +1,5 @@
 """Committed report selection for review and fix-round handover."""
+import hashlib
 import json
 
 import pytest
@@ -20,7 +21,20 @@ def test_prior_report_unchanged(render_git, tmp_path):
     assert check.prior_report(root, ["widget"], [], before, head) == (slug, slug_text)
 
 
-@pytest.mark.parametrize("kind", ["record", "invalid", "wrong-work", "executable", "nested", "deleted", "extra", "duplicate"])
+def _pin_receipt(kind):
+    work, head = "acme/widget#7", "1" * 40
+    name = hashlib.sha256(f"{work}\0{head}".encode()).hexdigest()[:16]
+    digest = hashlib.sha256(f"pin\0{work}\0{head}".encode()).hexdigest()
+    if kind == "malformed-pin":
+        digest = "0" * 64
+    return f"docs/process/confirmations/missing-{name}.json", {
+        "work": work, "pin_head": head, "digest": digest, "via": "cli",
+        "confirmed_at": "2026-12-10T12:01:00+00:00",
+    }
+
+
+@pytest.mark.parametrize("kind", ["record", "invalid", "wrong-work", "executable", "nested", "deleted", "extra", "duplicate",
+                                  "pin", "malformed-pin"])
 def test_confirmation_commit_keeps_review(render_git, tmp_path, kind):
     root = render_git(tmp_path, {"project_name": "d"})
     check = load_script(root / "scripts/process/check_review.py")
@@ -36,6 +50,8 @@ def test_confirmation_commit_keeps_review(render_git, tmp_path, kind):
         del record["digest"]
     if kind == "extra":
         record["other"] = "extra field"
+    if kind.endswith("pin"):
+        rel, record = _pin_receipt(kind)
     text = json.dumps(record)
     if kind == "duplicate":
         text = text[:-1] + ', "risk": "critical"}'
@@ -49,14 +65,14 @@ def test_confirmation_commit_keeps_review(render_git, tmp_path, kind):
         git(root, "rm", "--", rel)
         git(root, "commit", "-qm", "delete confirmation")
         tip = git_out(root, "rev-parse", "HEAD")
-    expected = frozenset() if kind == "record" else frozenset({rel})
+    expected = frozenset() if kind in ("record", "pin") else frozenset({rel})
     assert check._history(root, head, tip).late == expected
     code = commit(root, "widget.py", "print('other')\n", "unreviewed implementation")
     assert check._history(root, head, code).late == expected | {"widget.py"}
 
 
 @pytest.mark.parametrize("train", [False, True])
-@pytest.mark.parametrize("kind", ["record", "invalid", "deleted"])
+@pytest.mark.parametrize("kind", ["record", "invalid", "deleted", "pin", "malformed-pin"])
 def test_confirmation_preserves_patch_bound_review_with_missing_head(render_git, tmp_path, train, kind):
     root = render_git(tmp_path, {"project_name": "d"})
     check = load_script(root / "scripts/process/check_review.py")
@@ -69,6 +85,8 @@ def test_confirmation_preserves_patch_bound_review_with_missing_head(render_git,
               "confirmed_at": "2026-12-10T12:01:00+00:00", "via": "cli"}
     if kind == "invalid":
         del record["digest"]
+    if kind.endswith("pin"):
+        rel, record = _pin_receipt(kind)
     recorded = commit(root, rel, json.dumps(record), "confirmation")
     if kind == "deleted":
         head = recorded
@@ -79,5 +97,5 @@ def test_confirmation_preserves_patch_bound_review_with_missing_head(render_git,
         git(root, "checkout", "-qb", "train/candidate", "main")
         git(root, "merge", "-q", "--no-ff", "-m", "stage widget", "7-widget")
     history = check._history(root, "0" * 40, patch=patch)
-    assert history.in_history is (kind == "record")
+    assert history.in_history is (kind in ("record", "pin"))
     assert not history.late

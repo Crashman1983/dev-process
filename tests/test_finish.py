@@ -1967,3 +1967,37 @@ def test_finish_refuses_if_live_head_acquires_a_hold_during_the_suite(render, tm
     result = _finish(out, "--apply", "--tests", f"{sys.executable} {change}")
     assert result.returncode == 1 and "critical hold:" in result.stdout + result.stderr
     assert _git(out, "rev-parse", "main").stdout == base
+
+
+@pytest.mark.parametrize("shape", ["cli"])
+def test_finish_apply_without_train_refuses_missing_head(render, tmp_path, shape):
+    """AC-7, H2#6: a pin object vanishes during the suite after the initial hold check."""
+    import shlex
+
+    out = render(tmp_path / shape, {"project_name": "library", "modules": {}})
+    init_repo(out)
+    plan = out / PLANS / "archive/widget.md"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text("# Widget\n\ntier: 1\nrisk: low\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "base plan")
+    base = _git(out, "rev-parse", "main").stdout.strip()
+    tree = _git(out, "rev-parse", "main^{tree}").stdout.strip()
+    head = _git(out, "commit-tree", tree, "-p", base, "-m", "retained reviewed head").stdout.strip()
+    obj = out / ".git" / "objects" / head[:2] / head[2:]
+    assert obj.is_file()
+    _git(out, "checkout", "-qb", "feature")
+    (out / "payload.txt").write_text("new library behavior\n")
+    _journal(out, f"REVIEW work=widget-plan tier=1 reviewer=fresh model=cross "
+             f"independence=bundle,non-implementing verdict=pass round=1 base={base} head={head}")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "feat: library")
+    preview = _run(out)
+    assert preview.returncode == 0, preview.stdout + preview.stderr
+
+    result = _run_args(out, "--apply", "--tests", shlex.join(["rm", str(obj)]))
+    assert not obj.exists(), result.stdout + result.stderr
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "finish: critical hold: widget: review-head-unreadable" in result.stderr
+    assert "nothing merged" in result.stderr
+    assert _git(out, "rev-parse", "main").stdout.strip() == base
