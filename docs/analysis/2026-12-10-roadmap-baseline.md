@@ -133,10 +133,21 @@ Floors that hold in every release: no tier lowering, no lower review independenc
 | Release | Theme | Core |
 |---|---|---|
 | v2.131 | Truth | passive capture first; mandatory forms for new reports and plans; reality-first as plan fields; judge shadow fields (product property and release effect per finding); weekly product report; review yield and test-waste KPIs |
-| v2.132 | Real world | remote agents with lease, fencing, stop, restart and enforced trust boundaries; measured model independence; first product invariant (as four checks) on the device host |
-| v2.133 | Product invariants | generic invariant slot with owning component, routes, environments; deterministic oracles where possible |
+| v2.132 | Real world | Critical holds, measurement of independence and existing lanes, observation of project invariant runs, and the one-command availability fallback. The first product invariant remains a project responsibility with four checks on the device host. |
+| Intervening remote release | Transport and review handoff | Remote execution with leases, fencing, stop, restart and enforced trust boundaries. Invocation binding, supervised JSON reviews, eligible automatic fallback and the supervised execute handoff (#556). Separate release before v2.133 under the later owner decisions. |
+| v2.133 | Product invariants | [Release plan](2026-12-14-v2.133-first-pass.md) for the existing property and its evidence, first-draft quality, visual composition and reviewer independence. |
 | v2.134 | Convergence | only with prerequisites: reviewer writes the red test (evidence by defect class for plan blockers), one report per round, release by product property, evidence reuse |
 | v2.135 | Prove or remove | removal report with cost and catch per duty; owner decides; empirical model and process choice |
+
+### v2.133 planning update · 2026-12-14
+
+**Scope after review.** [#553](https://github.com/Crashman1983/dev-process/issues/553) defines the [invariant interface](2026-12-14-v2.133-first-pass.md#product-invariants) through the existing criterion, transition or invariant decision and its test. [#552](https://github.com/Crashman1983/dev-process/issues/552) applies it from planning through repair. [#372](https://github.com/Crashman1983/dev-process/issues/372) applies the same method to visual work. [#404](https://github.com/Crashman1983/dev-process/issues/404) keeps design-round coverage and decision write-back. [#554](https://github.com/Crashman1983/dev-process/issues/554) carries the decision-changing part of [#478](https://github.com/Crashman1983/dev-process/issues/478) after measurement and trustworthy invocation binding.
+
+**Replacement budget.** Correct the blanket major directive and repeated delta escalation. The [replacement map](2026-12-14-v2.133-first-pass.md#replacement-map) tests shorter instructions at their source. Keep exact mechanical tasks and genuine stops. Leave approved design choices open and continue independent work within authority. Preserve all reviews, refutations and gates. Neither required actions nor delivered words may increase per route. The [visual substitutions](2026-12-14-v2.133-first-pass.md#visual-quality-within-the-same-steps) reuse existing renders and verdicts.
+
+**Evaluation.** The [paired comparison](2026-12-14-v2.133-first-pass.md#comparison-budget-and-rollback) counts wrong decisions on originals and corrected cases. [Isolate wording changes](2026-12-14-v2.133-first-pass.md#isolating-wording-and-model-effects) at fixed model settings. If the existing budget permits, #372 also compares two design models offline on the same six tasks. Keep model selection with v2.135 and reviewer independence with #554.
+
+**Schedule update against §8.** v2.132 merged in #555 (`5c9b09d7`). The remote draft at `87a8cd75` records the JSON review and #556 decisions. The remote release precedes v2.133. JSON reviews take the former strict-forms activation slot after train selection. Strict forms remain in shadow. The later decision governs over the older queue text. Confirm the resulting predecessor contracts before using them. The [activation plan](2026-12-14-v2.133-first-pass.md#release-and-activation) keeps family enforcement separate and ahead of any new review-method pilots. One decision-changing activation at a time. This update changes no live decision, baseline or quality floor. The original owner record below remains historical.
 
 ## 8. Decisions of 2026-12-10
 
