@@ -855,6 +855,89 @@ def test_unchanged_base_plan_supplies_risk_for_missing_plan(render, tmp_path):
     assert hold.missing_pin(out, "HEAD", "main", "risky", head).reason == "review-head-plan-missing"
 
 
+def test_base_alias_holds_despite_riskless_archive_stem(render, tmp_path):
+    """AC-3: a risk-less archived plan cannot shadow a critical base alias."""
+    out = _risk_repo(render, tmp_path)
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    plan = out / RISK_PLAN
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(RISK_TEXT)
+    plan.with_name("risky.md").write_text("# Retired plan\n\ntier: 2\n")
+    _hold_commit(out, "add plans to main")
+    _git(out, "checkout", "-qb", "risky")
+    _write_pin(out, "risky", head)
+    _hold_commit(out, "record earlier reviewed head")
+
+    row, = _hold_module(out).status(out, "HEAD", "main")
+    assert (row.work, row.reason) == ("risky", "review-head-plan-missing")
+
+
+def test_other_pin_alias_holds_despite_riskless_spec_stem(render, tmp_path):
+    """AC-3/AC-5: a risk-less Spec Kit plan cannot shadow another pin's critical alias."""
+    out = render(tmp_path / "holds", {"project_name": "d", "modules": {"speckit": True}})
+    _repo(out)
+    _branch(out, "reviewed", {
+        RISK_PLAN: RISK_TEXT,
+        ".process-work/plans/neighbor.md": "# Neighbor\n\ntier: 2\n",
+    }, reviewed=False, archive=False)
+    _branch(out, "risky", {"specs/risky/plan.md": "# Risky\n\ntier: 2\n"},
+            reviewed=False, archive=False)
+    _git(out, "checkout", "-q", "risky")
+    head = _git(out, "rev-parse", "main").stdout.strip()
+    _write_pin(out, "risky", head)
+    _write_pin(out, "neighbor", _git(out, "rev-parse", "reviewed").stdout.strip(), round_number=2)
+    _hold_commit(out, "keep pins from both trees")
+
+    held = {(row.work, row.reason) for row in _hold_module(out).status(out, "HEAD", "main")}
+    assert ("risky", "review-head-plan-missing") in held
+
+
+@pytest.mark.parametrize("fresh_clone", [False, True], ids=["readable", "fresh-clone"])
+@pytest.mark.parametrize("change", ["delete", "rename", "lower"])
+@pytest.mark.parametrize("speckit", [False, True], ids=["archive", "speckit"])
+def test_squash_after_review_keeps_risk_from_pin_history(render, tmp_path, change, fresh_clone, speckit):
+    """AC-1/AC-3/AC-5/AC-6: the REVIEW line survives a post-review squash."""
+    if speckit:
+        out = render(tmp_path / "holds", {"project_name": "d", "modules": {"speckit": True}})
+        _repo(out)
+        rel = "specs/2026-09-20-risky/plan.md"
+        renamed = out / "specs/another-plan/plan.md"
+    else:
+        out = _risk_repo(render, tmp_path)
+        rel = RISK_PLAN
+        renamed = (out / rel).with_name("another-plan.md")
+    _branch(out, "risky", {rel: RISK_TEXT}, reviewed=False, archive=False)
+    _git(out, "checkout", "-q", "risky")
+    plan = out / rel
+    if change == "lower":
+        plan.write_text(RISK_TEXT.replace("risk: critical", "risk: low"))
+    else:
+        plan.unlink()
+        if change == "rename":
+            renamed.parent.mkdir(parents=True, exist_ok=True)
+            renamed.write_text(
+                RISK_TEXT.replace("risk: critical\n", "").replace("issue: #7\n", "")
+            )
+    (out / "payload.txt").write_text("code survives the squash\n")
+    head = _hold_commit(out, "change the plan before review")
+    _write_pin(out, "risky", head)
+    _hold_commit(out, "pin the reviewed head")
+
+    hold = _hold_module(out)
+    expected = ("2026-09-20-risky", "downgrade-unconfirmed" if change == "lower" else "plan-deleted")
+    assert expected in {(row.work, row.reason) for row in hold.status(out, "HEAD", "main")}
+    _git(out, "reset", "-q", "--soft", "main")
+    _hold_commit(out, "squash after review")
+    if fresh_clone:
+        clone = tmp_path / "fresh"
+        _git(out, "clone", "-q", "--no-local", "--branch", "risky", str(out), str(clone))
+        _git(clone, "branch", "-q", "main", "origin/main")
+        out = clone
+        expected = ("risky", "review-head-unreadable")
+
+    assert expected in {(row.work, row.reason) for row in hold.status(out, "HEAD", "main")}
+
+
 def test_missing_head_readable_again_uses_max_rule(render, tmp_path):
     """AC-5, H2#1/#2: fetch the pre-squash tree after acknowledging its pin."""
     source = _risk_repo(render, tmp_path)
@@ -1003,7 +1086,9 @@ def test_alias_fallback_parses_each_tree_once(render, tmp_path, monkeypatch, sam
     parse = hold.parse_plan
     parsed = []
     listings = []
+    ranges = []
     entries = hold._entries
+    range_versions = hold._range_versions
 
     def count_parse(rel, text):
         parsed.append(text)
@@ -1013,13 +1098,19 @@ def test_alias_fallback_parses_each_tree_once(render, tmp_path, monkeypatch, sam
         listings.append(tree)
         return entries(root, tree)
 
+    def count_range(root, head, base):
+        ranges.append(head)
+        return range_versions(root, head, base)
+
     monkeypatch.setattr(hold, "parse_plan", count_parse)
     monkeypatch.setattr(hold, "_entries", count_list)
+    monkeypatch.setattr(hold, "_range_versions", count_range)
+    expected = {(f"retired-{i}", "plan-deleted") for i in range(1500)}
     for ref in (tip, "HEAD"):
-        row, = hold.inspect(out, ref, "main")
-        assert (row.work, row.reason) == ("retired-1499", "plan-deleted")
+        assert {(row.work, row.reason) for row in hold.status(out, ref, "main")} == expected
         assert len(parsed) == len(set(parsed)) == 1500
         assert len(listings) == len(trees) and set(listings) == trees
+        assert ranges.count(first) == ranges.count(second) == 1
 
 
 @pytest.mark.parametrize("main_lowers_risk", [False, True])
@@ -1041,8 +1132,11 @@ def test_merging_main_evaluates_inherited_plan_version(render, tmp_path, main_lo
     assert [(row.work, row.reason) for row in holds] == expected
 
 
-def test_merge_restoring_critical_plan_from_before_fork_keeps_history_floor(render, tmp_path):
+@pytest.mark.parametrize("merge_diff", [None, "combined"], ids=["default", "combined"])
+def test_merge_restoring_critical_plan_from_before_fork_keeps_history_floor(render, tmp_path, merge_diff):
     out = _risk_repo(render, tmp_path)
+    if merge_diff:
+        _git(out, "config", "log.diffMerges", merge_diff)
     plan = out / RISK_PLAN
     plan.parent.mkdir(parents=True, exist_ok=True)
     plan.write_text(RISK_TEXT)
