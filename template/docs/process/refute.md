@@ -135,6 +135,9 @@ attack is on the plan's claims and gaps, each answered from the repository:
        "Hardening behind an intact guard".
     1. OWNER — does the plan add a rule, parser, path list or lookup the
        code already owns? Name the owner (file:line); the plan extends it.
+       For a product property the plan relies on or changes, which component owns it?
+       A property without an owner is a finding, at most MAJOR unless the BLOCKER
+       scale applies.
     2. CLAIMS — is every signature, schema, API, existing test or behaviour
        the plan cites true in the code (file:line)? A wrong claim is the
        cheapest finding there is. For a changed name, version, path,

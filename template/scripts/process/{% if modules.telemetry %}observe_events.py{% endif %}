@@ -1,9 +1,12 @@
 """Clone-local, passive observations. The gate event stream is independent."""
 from __future__ import annotations
 
+import argparse
 import json
+import re
+import sys
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from os import SEEK_END
 from pathlib import Path
 
@@ -28,7 +31,7 @@ def _utc(value: datetime | str) -> datetime:
     return at.astimezone(timezone.utc)
 
 
-def append(root: Path, row: dict) -> bool:
+def append(root: Path, row: dict, *, preserve_at: bool = False) -> bool:
     """Append one versioned line under the clone lock. Failure only loses the observation."""
     try:
         common = _common_dir(root)
@@ -37,7 +40,8 @@ def append(root: Path, row: dict) -> bool:
         at = _utc(row["at"])
         if not isinstance(row.get("kind"), str) or not row["kind"]:
             return False
-        payload = (json.dumps({**row, "w": 1, "at": at.isoformat()}, allow_nan=False) + "\n").encode()
+        stamp = row["at"] if preserve_at else at.isoformat()
+        payload = (json.dumps({**row, "w": 1, "at": stamp}, allow_nan=False) + "\n").encode()
         path = common / f"observations-{at:%Y-%m}.jsonl"
         deadline = time.monotonic() + 2
         while True:
@@ -63,7 +67,76 @@ def append(root: Path, row: dict) -> bool:
         return False
 
 
-def read(root: Path, since: datetime, until: datetime) -> tuple[list[dict], dict]:
+RECORD_KINDS = ("run", "invariant", "nightly")
+_TEXT_FIELDS = {
+    "run": ("suite", "env", "capability"),
+    "invariant": ("id", "owner", "check", "route", "env"),
+    "nightly": ("job", "started_at", "local_date"),
+}
+_CHOICES = {
+    "run": {"scope": ("device", "candidate", "other"),
+            "outcome": ("pass", "fail", "skipped", "error")},
+    "invariant": {"result": ("pass", "fail", "inconclusive"), "replay": ("old", "new", None)},
+    "nightly": {"result": ("green", "red", "unjudged", "aborted", "refused", "busy", "error",
+                           "launch-failed")},
+}
+
+
+def _text(row: dict, field: str) -> str:
+    value = row.get(field)
+    if not isinstance(value, str) or not value.strip() or not value.isprintable():
+        raise ValueError(f"{field} must be a non-empty printable string")
+    return value
+
+
+def record_row(root: Path, kind: str, row: dict) -> dict:
+    """Validate a producer row and attempt to store it. Capture loss is advisory."""
+    if kind not in RECORD_KINDS:
+        raise ValueError(f"unsupported observation kind: {kind!r}")
+    if not isinstance(row, dict):
+        raise ValueError("observation must be a JSON object")
+    required = {"attempt", "at", "head", *_TEXT_FIELDS[kind], *_CHOICES[kind]}
+    optional = {"kind", "note"} if kind == "invariant" else {"kind"}
+    if required - row.keys():
+        raise ValueError(f"missing observation fields: {', '.join(sorted(required - row.keys()))}")
+    if row.keys() - required - optional or row.get("kind", kind) != kind:
+        raise ValueError("unexpected observation fields or mismatched kind")
+    if len(_text(row, "attempt")) > 128:
+        raise ValueError("attempt must be at most 128 characters")
+    try:
+        at = _utc(_text(row, "at"))
+        started = _utc(_text(row, "started_at")) if kind == "nightly" else at
+    except (ValueError, OverflowError) as exc:
+        raise ValueError("at and started_at must be ISO timestamps with an offset") from exc
+    if started != at:
+        raise ValueError("at and started_at must name the same start")
+    for field in _TEXT_FIELDS[kind]:
+        _text(row, field)
+    for field, choices in _CHOICES[kind].items():
+        if row[field] not in choices:
+            raise ValueError(f"invalid {field}: {row[field]!r}")
+    head = row["head"]
+    if not (kind == "nightly" and head is None):
+        if not isinstance(head, str) or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", head):
+            raise ValueError("head must be a Git object id")
+    if kind == "invariant" and "note" in row:
+        if row["note"] != "false-red" or row["result"] != "inconclusive":
+            raise ValueError("note: false-red requires result: inconclusive")
+    if kind == "nightly":
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", row["job"]):
+            raise ValueError("invalid nightly job name")
+        local_date = row["local_date"]
+        if date.fromisoformat(local_date).isoformat() != local_date:
+            raise ValueError("local_date must be YYYY-MM-DD")
+
+    stored = {**row, "kind": kind, "w": 1, "ingested_at": datetime.now(timezone.utc).isoformat()}
+    if not append(root, stored, preserve_at=True):
+        print(f"observe-events: lost {kind} observation {row['attempt']}", file=sys.stderr)
+    return stored
+
+
+def read(root: Path, since: datetime, until: datetime, *,
+         by_month: dict[str, str] | None = None) -> tuple[list[dict], dict]:
     """Read overlapping UTC months. Unreadable files raise with their path."""
     lo, hi = _utc(since), _utc(until)
     if lo >= hi:
@@ -71,32 +144,57 @@ def read(root: Path, since: datetime, until: datetime) -> tuple[list[dict], dict
     rows = []
     coverage = {"status": "none", "partial_tail": 0, "bad_lines": 0}
     common = _common_dir(root)
-    if common is None:
-        return rows, coverage
     month = lo.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     while month < hi:
-        path = common / f"observations-{month:%Y-%m}.jsonl"
-        try:
-            stream = path.open("rb")
-        except FileNotFoundError:
-            stream = None
+        stream = None
+        month_key = f"{month:%Y-%m}"
+        if common is not None:
+            path = common / f"observations-{month_key}.jsonl"
+            try:
+                stream = path.open("rb")
+            except FileNotFoundError:
+                pass
+        month_status = "none"
         if stream is not None:
+            month_status = "observed"
             with stream:
                 coverage["status"] = "observed"
                 for line in stream:
                     try:
                         row = json.loads(line.decode("utf-8"))
-                        if not isinstance(row, dict) or row.get("w") != 1 or not row.get("kind"):
+                        if (not isinstance(row, dict) or row.get("w") != 1
+                                or not isinstance(row.get("kind"), str) or not row["kind"]):
                             raise ValueError("invalid observation row")
                         at = _utc(row["at"])
                     except (KeyError, OverflowError, TypeError, ValueError):
                         field = "bad_lines" if line.endswith(b"\n") else "partial_tail"
                         coverage[field] += 1
+                        month_status = "partial"
                         continue
                     if lo <= at < hi:
                         rows.append(row)
+        if by_month is not None:
+            by_month[month_key] = month_status
         if (month.year, month.month) == (hi.year, hi.month):
             break
         month = (month.replace(year=month.year + 1, month=1) if month.month == 12
                  else month.replace(month=month.month + 1))
     return rows, coverage
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="record clone-local observations")
+    record = parser.add_subparsers(dest="command", required=True).add_parser("record")
+    record.add_argument("--kind", choices=RECORD_KINDS, required=True)
+    record.add_argument("--json", required=True)
+    args = parser.parse_args()
+    try:
+        record_row(Path.cwd(), args.kind, json.loads(args.json))
+    except ValueError as exc:
+        print(f"observe-events: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
