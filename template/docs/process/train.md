@@ -650,6 +650,20 @@ appended to `phases.jsonl` (`process_kpis.py train-phases`, including per-round
 `unattributed` lists `{branch, sha}` of each passenger a round left unblamed,
 only when there is one).
 
+Each phase row also carries the time it took the train lock (`started`)
+and the published integration commit (`landed_head`), if the push succeeded.
+`process_kpis.py train-phases --since START` reports wall time from lock to
+finish and includes staging time. `process_kpis.py waste --since START --until END
+--json` uses the same start time for its half-open window. Rows without a
+start are counted separately.
+
+Each recorded run kind counts `lanes` by attempt. A run reporting multiple
+remote lanes contributes once to each. A run without a kept remote summary
+contributes to `no-summary`. Recorded abort entries carry their `cause`
+when known. The cockpit attributes a round's abort-retry suite time when all
+of its aborts share one known cause and counts the remaining time as
+unattributed.
+
 ## Red, undefined, aborted
 
 A suite run returns one of four outcomes: **green** (exit 0), **red** (tree
