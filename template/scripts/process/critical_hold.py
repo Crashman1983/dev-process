@@ -319,7 +319,7 @@ def _selected_entries(root: Path, tree: str, paths) -> dict[str, tuple[str, str]
 def _range_versions(root: Path, tip: str, base: str) -> dict[str, set[tuple[str, str]]]:
     # Keep versions introduced by the range, even if a later commit deleted
     # the review that pinned one of them.
-    raw = review._git_pure(root, (tip, base), "log", "--format=", "--raw", "--full-history", "-m",
+    raw = review._git_pure(root, (tip, base), "log", "--format=", "--raw", "--full-history", "--diff-merges=separate",
                            "--no-renames", "--no-abbrev", "--no-color", "-z",
                            f"{base}..{tip}", "--", *HOMES)
     if raw is None:
