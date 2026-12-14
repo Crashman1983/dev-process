@@ -317,27 +317,71 @@ def _selected_entries(root: Path, tree: str, paths) -> dict[str, tuple[str, str]
     return {path: tuple(entry.split(" ", 1)) for path, entry in entries.items()}
 
 
-def _range_versions(root: Path, tip: str, base: str) -> dict[str, set[tuple[str, str]]]:
+def _range_versions(root: Path, tip: str, base: str, *, pin_history: bool = False
+                    ) -> tuple[dict[str, set[tuple[str, str]]], dict[str, set[str]]]:
     # Keep versions introduced by the range, even if a later commit deleted
     # the review that pinned one of them.
+    rename_args = ("--find-renames=50%", "-l0") if pin_history else ("--no-renames",)
+    homes = (review.PLANS_ACTIVE, review.SPECS_DIR) if pin_history else HOMES
     raw = review._git_pure(root, (tip, base), "log", "--format=", "--raw", "--full-history", "--diff-merges=separate",
-                           "--no-renames", "--no-abbrev", "--no-color", "-z",
-                           f"{base}..{tip}", "--", *HOMES)
+                           *rename_args, "--no-abbrev", "--no-color", "-z", f"{base}..{tip}", "--", *homes)
     if raw is None:
         raise ValueError("cannot read the plan-review history")
     versions = {}
+    rename_sources: dict[str, set[str]] = {}
     items = iter(raw.split(b"\0"))
     for entry in items:
         if not entry:
             continue
         path = next(items).decode("utf-8", errors="surrogateescape")
+        old_mode, mode, old_oid, oid, status = entry.decode().lstrip("\n:").split()
+        if status.startswith("R"):
+            source = path
+            path = next(items).decode("utf-8", errors="surrogateescape")
+            if _is_plan(source) and _is_plan(path) and old_mode in REGULAR and mode in REGULAR:
+                # The pre-rename blob can be the source stem's only version in the scan.
+                versions.setdefault(source, set()).add((old_mode, old_oid))
+                rename_sources.setdefault(review.plan_stem(path), set()).add(review.plan_stem(source))
         if review.record_kind(path) not in review.RECORD_KINDS:
             continue
-        _, mode, _, oid, _ = entry.decode().lstrip("\n:").split()
         found = versions.setdefault(path, set())
         if mode in REGULAR:
             found.add((mode, oid))
-    return versions
+    return versions, rename_sources
+
+
+def _history_plans(versions: dict[str, set[tuple[str, str]]], blobs: dict[str, str]) -> tuple[Plan, ...]:
+    # NUL and replacement characters make an intermediate version unfit for risk parsing.
+    return tuple(_parsed_blob(rel, blobs[oid])
+                 for rel, entries in sorted(versions.items()) if _is_plan(rel)
+                 for _, oid in sorted(entries) if "\ufffd" not in blobs[oid] and "\0" not in blobs[oid])
+
+
+@lru_cache(maxsize=32)
+def _pin_history(root: Path, head: str, base: str) -> tuple[tuple[Plan, ...], dict[str, set[str]]]:
+    """Keep the plan history reachable through a pin after the incoming branch is rewritten."""
+    versions, rename_sources = _range_versions(root, head, base, pin_history=True)
+    oids = {oid for rel, entries in versions.items() if _is_plan(rel) for _, oid in entries}
+    return _history_plans(versions, review._blob_texts(root, sorted(oids))), rename_sources
+
+
+def _pinned_versions(root: Path, tree: str, base: str, pins: tuple[tuple[str, str, int], ...],
+                     readable: dict[str, bool]) -> tuple[Plan, ...]:
+    works_by_head: dict[str, set[str]] = {}
+    for work, head, _ in pins:
+        if readable[head] and head != tree:
+            works_by_head.setdefault(head, set()).add(work)
+    selected = []
+    for head, works in sorted(works_by_head.items()):
+        plans, rename_sources = _pin_history(root, head, base)
+        keys = {review.work_key(work) for work in works}
+        stems = works | {plan.work for plan in plans
+                         if not keys.isdisjoint(review.work_key(alias) for alias in plan.ids)}
+        # A same-diff delete and add can also be independent stories. Only
+        # take sources paired by Git's rename detection with a matching stem.
+        sources = {source for stem in stems for source in rename_sources.get(stem, ())}
+        selected.extend(plan for plan in plans if plan.work in stems or plan.work in sources)
+    return tuple(selected)
 
 
 @lru_cache(maxsize=256)
@@ -345,7 +389,7 @@ def _range_at(root: Path, tree: str, base_sha: str):
     base = fork_point(root, base_sha, tree)
     if base == tree:
         return base, {}, (), {}
-    versions = _range_versions(root, tree, base)
+    versions, _ = _range_versions(root, tree, base)
     previous = _selected_entries(root, base, versions)
     baseline = {oid for mode, oid in previous.values() if mode in REGULAR}
     incoming = {oid for entries in versions.values() for _, oid in entries} - baseline
@@ -448,26 +492,24 @@ def _reviewed_plans(root: Path, pins: tuple[tuple[str, str, int], ...], readable
 
 
 def _filter_missing_plans(root: Path, base: str, readability: tuple[tuple[str, bool], ...],
-                          history: list[Plan], missing: list[MissingPin]) -> list[MissingPin]:
+                          history: tuple[Plan, ...], missing: list[MissingPin]) -> list[MissingPin]:
     works = {pin.work for pin in missing if pin.reason == "review-head-plan-missing"}
     if not works:
         return missing
     keys = {review.work_key(work) for work in works}
     trees = {_plan_tree_id(root, head) for head in {base, *(head for head, readable in readability if readable)}}
     committed = chain.from_iterable(_pinned_tree(root, tree)[0].values() for tree in sorted(trees))
-    stems = set()
     critical = set()
     aliases = {}
     for plan in chain(history, committed):
-        stems.add(plan.work)
         if plan.risk == "critical" or not plan.valid_risk:
             critical.add(plan.work)
         for key in keys.intersection(review.work_key(alias) for alias in plan.ids):
             aliases.setdefault(key, set()).add(plan.work)
 
-    # Resolve exact stems first, then carry matching aliases across versions.
+    # Carry risk from exact stems and from aliases across versions.
     qualifying = {work for work in works
-                  if critical.intersection({work} if work in stems else aliases.get(review.work_key(work), ()))}
+                  if work in critical or not critical.isdisjoint(aliases.get(review.work_key(work), ()))}
     return [pin for pin in missing if pin.reason != "review-head-plan-missing" or pin.work in qualifying]
 
 
@@ -536,10 +578,7 @@ def riskiest(*values: str) -> str:
 def _inspect_at(root: Path, tree: str, base_sha: str, readability: tuple[tuple[str, bool], ...]
                 ) -> tuple[tuple[Observation, ...], tuple[MissingPin, ...]]:
     base, versions, pins, blobs = _range_at(root, tree, base_sha)
-    # NUL and replacement characters make an intermediate version unfit for risk parsing.
-    history = [_parsed_blob(rel, blobs[oid])
-               for rel, entries in sorted(versions.items()) if _is_plan(rel)
-               for _, oid in sorted(entries) if "\ufffd" not in blobs[oid] and "\0" not in blobs[oid]]
+    history = _history_plans(versions, blobs)
     paths = {path for path in versions if _is_plan(path)}
     paths.update(path for plan in history for path in _named_plan_paths(plan.work))
     tree_plans = _selected_entries(root, tree, paths)
@@ -548,9 +587,17 @@ def _inspect_at(root: Path, tree: str, base_sha: str, readability: tuple[tuple[s
     previous, bad_base = _plans(root, base_plans)
     if errors or bad_base:
         return tuple(dict.fromkeys([*errors, *bad_base])), ()
-    reviewed, missing = _reviewed_plans(root, pins, dict(readability), paths)
+    readable = dict(readability)
+    reviewed, missing = _reviewed_plans(root, pins, readable, paths)
+    pinned_history = _pinned_versions(root, tree, base, pins, readable)
+    history += pinned_history
     missing = _filter_missing_plans(root, base, readability, history, missing)
     extra = {path for work, past in reviewed.items() for path in {past.rel, *_named_plan_paths(work)}} - paths
+    # For stems newly found in pin history, read their actual base and tip plans.
+    # Existing stems keep their path resolution and take the additional risk floor.
+    known_stems = {review.plan_stem(path) for path in paths | extra}
+    extra.update(path for plan in pinned_history if plan.work not in known_stems
+                 for path in {plan.rel, *_named_plan_paths(plan.work)})
     if extra:
         tree_extra = _selected_entries(root, tree, extra)
         base_extra = _selected_entries(root, base, extra)
