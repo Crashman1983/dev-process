@@ -741,8 +741,9 @@ TIER_TWO_BRIEF = (
 
 # what each round judges — owned by verification-independence.md ("What each
 # round judges"); a template test pins these to that paragraph
-FIRST_ROUND_RULE = ("Name every blocker you find, not the first — a blocker held back is "
-                    "a round.")
+FIRST_ROUND_RULE = ("Check the tier first and stop on a mismatch; then effects and counterexamples "
+                    "before the remaining duties. Name every blocker you find, not the first — a "
+                    "blocker held back is a round.")
 BLOCK_RULE = ('**BLOCKER** is a regression, a false green, a false certificate, data loss, or a missed '
               'core goal. A finding must score at least 80 to block. **MAJOR** is another defect '
               'introduced by the change. Fix it in scope or record it as a residual. It cannot alone '
@@ -1148,8 +1149,7 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
             "included so fixes are judged in their original scope. " + DELTA_ROUND_RULE + "\n")
         add(BLOCK_RULE + "\n")
         add("Your verdict binds the whole branch (the `REVIEW_ARTIFACT` line): the delta is "
-            "where to look, not the limit of what you vouch for. If the fix changed a contract, "
-            "the architecture or the risk scope, ask for a full bundle instead.\n")
+            "where to look, not the limit of what you vouch for.\n")
         add("DELTA_TOUCHES files=" + (",".join(_shown(p) for p in touches)
                                       if touches is not None else "(unknown)") + "\n")
         pin = _regression_pin_note(touches or [])

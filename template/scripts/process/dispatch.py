@@ -2239,7 +2239,8 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
     if phase == "execute":
         if fix_report:
             context_extra = (f"\n\nThis is a fix round: the blocking review's findings are in "
-                             f"{fix_report}; fix every blocker and major there first." + context_extra)
+                             f"{fix_report}; fix every blocker there first; fix an in-scope major or record it as a residual "
+                             f"(verification-independence.md)." + context_extra)
         return (f"/execute the committed plan for issue #{issue}: report `pushed` at the first push; stop after "
                 f"the last task is committed and pushed. The duties before `pushed` are in /execute. Fixing a "
                 f"review round: per blocker name the sibling sites and write a class test, recorded as "

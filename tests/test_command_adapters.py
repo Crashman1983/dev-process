@@ -153,6 +153,13 @@ def test_doc_drift_scans_antigravity_skills_and_all_skills_ship(render, tmp_path
         assert f"name: {name}\n" in text and "description:" in text
         assert "{{" not in text and "{%" not in text
     assert _run_gate(out).returncode == 0
+    # v2.133 Q5 (#475 parity): a failed method is diagnosed and a permitted equivalent tried;
+    # a contradiction, a required lane down or a hold stays a real stop in both adapters
+    for rel in (".claude/commands/execute.md", ".agents/skills/execute/SKILL.md"):
+        text = " ".join((out / rel).read_text().split())
+        assert "on any block" not in text, rel
+        assert "If a chosen method fails, diagnose it and try a permitted equivalent within the task" in text, rel
+        assert "contradiction, an open question, a required test lane down or a hold, write `DECISION NEEDED" in text, rel
     broken = out / ".agents/skills/broken/SKILL.md"
     broken.parent.mkdir(parents=True, exist_ok=True)
     broken.write_text("---\nname: broken\ndescription: x\n---\nSee `docs/process/does-not-exist.md`.\n")

@@ -221,8 +221,9 @@ work, model and independence flags. The ordinary REVIEW line binds P to H.
 If a fact is missing, review the whole range from the integration fork.
 
 **What each round judges.** This paragraph owns the rule; `/review` and the
-bundle preamble carry it. Round 1 names every blocker, not the first — a
-blocker held back is a round. A delta round judges the fix diff and the open
+bundle preamble carry it. Round 1 checks the tier first and stops on a
+mismatch; then effects and counterexamples before the remaining duties. It
+names every blocker, not the first — a blocker held back is a round. A delta round judges the fix diff and the open
 findings, and re-checks the fixed failure class everywhere it can recur, not
 only at the fixed spot (downstream, a fifth of the blockers were introduced
 by the previous fix). Route older defects and residuals using [What happens with the findings](refute.md#what-happens-with-the-findings). Its `DELTA_TOUCHES` line lists the files
@@ -253,10 +254,11 @@ rare edge cases and wrong counts. Record them as residuals. **NIT** is
 wording.
 
 A blocking finding names the input or state, the path through the change and
-the wrong outcome. Before attesting a block, a fresh process checks the
-finding against the bundle. Score 0 when the claim fails verification, 25
-when unverified, 50 when real but minor or rare, 75 when verified and
-reachable, and 100 when confirmed by the evidence. A measured old/new
+the wrong outcome. Before attesting a block, a fresh process checks them
+against the strongest contrary evidence in the bundle. Score 0 when
+disproved, 25 when evidence is missing (name it), 50 when real but minor or
+rare, 75 when verified and reachable, and 100 when confirmed; a challenge
+alone lowers no substantiated score. A measured old/new
 difference scores 100. The scorer can refute the measurement. Apply the same threshold to plan
 reviews and second-family verdicts. Route pre-existing findings through
 refute.md's “What happens with the findings.”

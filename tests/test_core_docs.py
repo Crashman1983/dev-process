@@ -569,3 +569,38 @@ def test_f_dispatch_fallback_contract_is_documented(render_ro):
     assert "review-fallback-available" in tower
     assert "dispatch.py fallback --work" in tower and "fast-forward" in tower
     assert "dispatch.py fallback --work" in independence and "--plan-review" in independence
+
+
+def test_v2133_q_wording_and_its_protections(render_ro):
+    """v2.133 Q (#552): the replaced directions name the observable result; the protection
+    each old sentence carried still reaches the same reader (protection map)."""
+    out = render_ro({"project_name": "demo", "harnesses": {"claude": True}})
+
+    def flat(rel: str) -> str:
+        return " ".join(_read(out, rel).split())
+    wf = flat("docs/process/workflow.md")
+    # Q1: hits grouped by the decision they share; search quoted, every hit in a task
+    assert "`## Consumers` holds only the search for its readers and writers (command and hits)" in wf
+    assert "every hit goes into a task, grouped by the decision the hits share" in wf
+    # Q2: exact code only in a [mechanical] task; anchors and proving command stay
+    assert "tasks with exact files, code, and test commands" not in wf
+    assert "`[mechanical]` where behaviour and interfaces are decided (exact files, code, contract, test, command)" in wf
+    assert "every task carries its anchors (`file:line`, the narrow command, red before and green after)" in wf
+    refute = flat("docs/process/refute.md")
+    # Q3: the gaps question asks for the plausible implementation that breaks the promise
+    assert "which plausible implementation passes the checks the plan names yet breaks a promise" in refute
+    assert "Each spec risk without a countermeasure and a test is one." in refute
+    assert "6. EXECUTABLE — could a small model run each `[mechanical]` task without deciding anything?" in refute
+    assert "is a touched dimension left undecided?" in flat("docs/process/review-checklist.md")
+    # Q6: after the first confirmed failure, vary one causal condition; PATTERN once
+    assert refute.count("varies one causal condition across") == 2
+    assert "PATTERN: <shared cause and owner, or \"no common cause\">" in refute
+    # Q4: closest permitted counterpart, contradicting assertion challenged, rendered layer
+    testing = flat("docs/process/testing.md")
+    for token in ("the closest permitted counterpart", "is checked against the spec, not copied",
+                  "on the rendered geometry", "Expected values come from a source independent of the code"):
+        assert token in testing, token
+    # Q8: check against the strongest contrary evidence; scores and threshold stay
+    vi = flat("docs/process/verification-independence.md")
+    assert "against the strongest contrary evidence in the bundle" in vi
+    assert "A finding must score at least 80 to block." in vi and "A measured old/new difference scores 100." in vi

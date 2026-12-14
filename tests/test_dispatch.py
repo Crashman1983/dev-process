@@ -6645,6 +6645,10 @@ def test_fix_round_block_report(render_git, tmp_path, monkeypatch, capsys, case)
     prompt = prompts[-1]
     if case in {"match", "dated", "full"}:
         assert f"the blocking review's findings are in {rel}" in prompt
+        # v2.133 Q9: no blanket major command against the MAJOR disposition
+        assert "blocker and major there first" not in prompt
+        assert ("fix every blocker there first; fix an in-scope major or record it as a residual "
+                "(verification-independence.md)") in prompt
         refs = next(line for line in prompt.splitlines() if line.startswith("Reference artifacts"))
         assert (f"`{rel}`" in refs) == (case != "full"), refs
         if case == "full":

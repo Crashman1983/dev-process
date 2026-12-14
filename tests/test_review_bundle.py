@@ -441,10 +441,18 @@ def test_delta_bundle_carries_findings_and_exact_delta_artifact(render, tmp_path
     # moved a contract — round 1's "name every blocker" is not repeated here
     preamble = text.split("## The binding rules", 1)[0]
     assert "re-check the fixed failure class everywhere it can recur" in preamble
-    assert "ask for a full bundle" in preamble
+    assert preamble.count("ask for a full bundle") == 1  # v2.133 Q10: DELTA_ROUND_RULE only
     assert "Name every blocker you find, not the first" not in preamble
     first = _run(out, "--base", "main").stdout.split("## The binding rules", 1)[0]
     assert "Name every blocker you find, not the first" in first
+    # v2.133 Q7: tier first, then effects and counterexamples — the constant carries the
+    # owning paragraph of verification-independence.md ("What each round judges")
+    assert ("Check the tier first and stop on a mismatch; then effects and counterexamples "
+            "before the remaining duties.") in first
+    assert "Check the tier first" not in preamble
+    vi = " ".join((out / "docs/process/verification-independence.md").read_text().split())
+    assert ("Round 1 checks the tier first and stops on a mismatch; then effects and "
+            "counterexamples before the remaining duties.") in vi
     assert "re-check the fixed failure class" not in first
 
 
