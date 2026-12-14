@@ -8,6 +8,12 @@ Release: the remote release, after v2.132 and before v2.133 (umbrella v2.132, "R
 Route: plan review Sol, 2 rounds; Codex implements; code review per the Codex/Neon method.
 Gate code: `_dispatch_codex.py`, `dispatch.py`, `form.py`, `attest.py`, `process_kpis.py`.
 
+## Owner decisions
+
+- DECISION 2026-12-14 owner: JSON reviews take the place of `form-strict` in the activation queue; `form-strict` stays in shadow.
+- DECISION 2026-12-14 owner: a Claude reviewer has the same read-only rights as the other reviewers by default.
+- DECISION 2026-12-14 owner: the old self-attesting path may be removed once the activation row holds, no earlier than v2.135.
+
 ## 1. Goal and the brake it removes
 
 **Owner goal (2026-12-14).** Every reviewer returns the same schema-checked JSON, Claude included.
