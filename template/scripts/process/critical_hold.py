@@ -8,6 +8,7 @@ import re
 import shlex
 from dataclasses import dataclass, replace
 from functools import cached_property, lru_cache
+from itertools import chain
 from pathlib import Path
 from typing import NamedTuple
 
@@ -382,6 +383,13 @@ def _pinned_tree(root: Path, tree_id: str) -> tuple[dict[str, Plan], dict[str, f
     return _plan_files(root, _entries(root, tree_id))
 
 
+def _plan_tree_id(root: Path, head: str) -> str:
+    raw = review._git_pure(root, (head,), "rev-parse", "--verify", f"{head}^{{tree}}")
+    if not raw:
+        raise ValueError(f"cannot resolve the plan tree at {head}")
+    return raw.decode().strip()
+
+
 def _pinned_candidates(root: Path, head: str, work: str, paths: set[str]) -> list[Plan]:
     key = review.work_key(work)
 
@@ -413,10 +421,7 @@ def _pinned_candidates(root: Path, head: str, work: str, paths: set[str]) -> lis
             archived, bad_copies = _plan_files(root, copies)
             return select(files | archived, unreadable | bad_copies, exact=True)
         return candidates
-    raw = review._git_pure(root, (head,), "rev-parse", "--verify", f"{head}^{{tree}}")
-    if not raw:
-        raise ValueError(f"cannot resolve the tree for reviewed head {head}")
-    files, unreadable = _pinned_tree(root, raw.decode().strip())
+    files, unreadable = _pinned_tree(root, _plan_tree_id(root, head))
     return select(files, unreadable, exact=True) or select(files, unreadable, exact=False)
 
 
@@ -440,6 +445,30 @@ def _reviewed_plans(root: Path, pins: tuple[tuple[str, str, int], ...], readable
             if old is None or rank > (RISKS.index(old[1].risk), old[0]):
                 latest[plan.work] = (round_number, plan)
     return {work: plan for work, (_, plan) in latest.items()}, list(missing.values())
+
+
+def _filter_missing_plans(root: Path, base: str, readability: tuple[tuple[str, bool], ...],
+                          history: list[Plan], missing: list[MissingPin]) -> list[MissingPin]:
+    works = {pin.work for pin in missing if pin.reason == "review-head-plan-missing"}
+    if not works:
+        return missing
+    keys = {review.work_key(work) for work in works}
+    trees = {_plan_tree_id(root, head) for head in {base, *(head for head, readable in readability if readable)}}
+    committed = chain.from_iterable(_pinned_tree(root, tree)[0].values() for tree in sorted(trees))
+    stems = set()
+    critical = set()
+    aliases = {}
+    for plan in chain(history, committed):
+        stems.add(plan.work)
+        if plan.risk == "critical" or not plan.valid_risk:
+            critical.add(plan.work)
+        for key in keys.intersection(review.work_key(alias) for alias in plan.ids):
+            aliases.setdefault(key, set()).add(plan.work)
+
+    # Resolve exact stems first, then carry matching aliases across versions.
+    qualifying = {work for work in works
+                  if critical.intersection({work} if work in stems else aliases.get(review.work_key(work), ()))}
+    return [pin for pin in missing if pin.reason != "review-head-plan-missing" or pin.work in qualifying]
 
 
 def _record(root: Path, entries: dict[str, tuple[str, str]], path: str) -> dict | None:
@@ -520,6 +549,7 @@ def _inspect_at(root: Path, tree: str, base_sha: str, readability: tuple[tuple[s
     if errors or bad_base:
         return tuple(dict.fromkeys([*errors, *bad_base])), ()
     reviewed, missing = _reviewed_plans(root, pins, dict(readability), paths)
+    missing = _filter_missing_plans(root, base, readability, history, missing)
     extra = {path for work, past in reviewed.items() for path in {past.rel, *_named_plan_paths(work)}} - paths
     if extra:
         tree_extra = _selected_entries(root, tree, extra)
