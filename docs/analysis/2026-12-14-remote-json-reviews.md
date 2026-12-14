@@ -215,6 +215,10 @@ Residuals:
   4. `reviewer_proof: envelope`;
   5. the shadow comparison beyond verdict and AC rows.
 
+## 8a. Carried from the previous release (lead)
+
+- Critical hold R9 (hold plan, 2026-12-11-v2.132-hold.md): after a post-review squash with readable old commits, a critical draft that was lowered before review and renamed releases in four shapes. Those shapes are a heavy rewrite, a delete and an add split across separate commits, and a two-step rename chain. Close it by taking pin-history stems that share an issue id with the pinned plan, and by following rename sources transitively. This is a tightening, so it is live with the update.
+
 ## 9. Implementation tasks (Codex)
 
 | # | Task | Files | Tests (red first) |
