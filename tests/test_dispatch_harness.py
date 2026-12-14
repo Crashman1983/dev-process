@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from test_dispatch_codex import fake_codex, review_repo as review_repo
+
 sys.dont_write_bytecode = True
 
 MODULES = ("dispatch", "_dispatch_codex", "attest", "attest_evidence", "check_review", "report", "process_git",
@@ -206,6 +208,7 @@ def test_an_author_family_reviewer_is_skipped_and_none_other_is_residual(mods, t
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=out, check=True)
     bin_dir = tmp_path / "bin"
     _fake_bin(bin_dir, "codex")
+    _fake_bin(bin_dir, "bwrap")
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}/usr/bin:/bin")
     monkeypatch.setattr(codex, "implementer_models", lambda *a: (["gpt-6-sol"], 0))
     route = d.route_review(out, issue=7, branch="7-w", tier=2, cls=None, plan_review=False, plan_paths=[])
@@ -979,3 +982,55 @@ def test_review_start_row_every_path(mods, tmp_path, monkeypatch, capsys, shape,
     assert row["authors_unmeasured"] == (1 if path == "mixed" else 0)
     assert row["work"] == "7" and row["plan_review"] is expect_plan
     assert row["round"] == (None if expected_path == "remote" else 1)
+
+
+@pytest.mark.parametrize("command", ["codex", "configured-path"])
+@pytest.mark.parametrize("same_family", [False, True])
+def test_f_missing_candidate_is_classified_after_eligibility(mods, tmp_path, monkeypatch, command, same_family):
+    """F-R2-1/6: a missing PATH binary differs from a broken configured path."""
+    out, d, _codex = mods()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", str(bin_dir))
+    variant = out / d.CODEX_POLICY
+    config = json.loads(variant.read_text())
+    binary = "codex" if command == "codex" else str(bin_dir / "codex")
+    config["phases"]["review"]["command"] = f"{binary} exec --model {{model}} --sandbox read-only {{prompt}}"
+    variant.write_text(json.dumps(config))
+    missing = []
+    chosen, reason = d._candidate(out, "codex", tier=2, cls=None, plan_review=False, plan_paths=[],
+                                  author_families=["gpt-6" if same_family else "ranked"],
+                                  rules={"ranks": {"claude": 1}, "families": ["gpt-6"]},
+                                  missing_candidates=missing)
+    assert chosen is None and reason == "absent:codex"
+    assert missing == (["codex"] if command == "codex" and not same_family else [])
+
+
+@pytest.mark.parametrize("cause", ["missing", "auth", "profile"])
+def test_f_launch_refusal_binds_only_an_eligible_invocation(review_repo, tmp_path, monkeypatch, capsys, cause):
+    out, d, codex = review_repo(None)
+    bin_dir = tmp_path / "bin"
+    (bin_dir / "git").symlink_to(shutil.which("git"))
+    monkeypatch.setenv("PATH", str(bin_dir))
+    if cause == "missing":
+        (bin_dir / "codex").unlink()
+        (out / d.CODEX_LOCAL_POLICY).write_text(json.dumps({"phases": {"review": {
+            "command": "codex exec --model {model} --sandbox read-only {prompt}",
+        }}}))
+    else:
+        fake_codex(bin_dir, mode=cause)
+    assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None,
+                   dry_run=False, harness="codex" if cause == "profile" else None) == 3
+    rows = codex.unavailable_rows(d._records_dir(out))
+    assert len(rows) == 1
+    err = capsys.readouterr().err
+    if cause == "profile":
+        assert "profile cannot be verified" in err
+        assert rows[0]["cause"] is None and d._load_record(out, "7-widget") is None
+    else:
+        row, = rows
+        rec = d._load_record(out, "7-widget")[1]
+        assert row["cause"] == cause and row["work"] == "7" and row["round"] == 1
+        assert row["head"] == rec["start_head"] == _git_out(out, "rev-parse", "HEAD")
+        assert row["invocation"] == rec["invocation"]
+        assert "dispatch.py fallback --work 7" in err

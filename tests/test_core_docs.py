@@ -545,3 +545,12 @@ def test_repository_text_is_data_on_every_surface(render, tmp_path):
         assert token in rule
     plan_review = _read(out, "docs/process/refute.md").split("## Refuting a plan", 1)[1]
     assert "which component owns it?" in plan_review and "at most MAJOR" in plan_review
+
+
+def test_f_dispatch_fallback_contract_is_documented(render_ro):
+    out = render_ro({"project_name": "demo"})
+    tower = _read(out, "docs/process/tower.md")
+    independence = _read(out, "docs/process/verification-independence.md")
+    assert "review-fallback-available" in tower
+    assert "dispatch.py fallback --work" in tower and "fast-forward" in tower
+    assert "dispatch.py fallback --work" in independence and "--plan-review" in independence

@@ -19,7 +19,7 @@ from _helpers import init_repo
 sys.dont_write_bytecode = True
 
 MODULES = ("dispatch", "_dispatch_codex", "attest", "attest_evidence", "check_review", "report", "process_git",
-           "tower", "lane", "gate_invoke", "merge_route", "check_fix_streak", "plan_drift")
+           "tower", "lane", "gate_invoke", "merge_route", "check_fix_streak", "plan_drift", "form", "observe_events")
 PLAN = ("# Plan\n\nissue: #7\ntier: 2\nplan-session model: claude-opus-5\n\n## Decisions\n\n"
         "## Acceptance criteria\n\n- AC-1: When x, the widget shall answer 42.\n\n"
         "## Acceptance → tests\n\nAC-1: tests/test_widget.py::test_widget\n")
@@ -357,8 +357,10 @@ def test_a_review_without_a_valid_result_runs_once_more_then_fails(mods, tmp_pat
 def review_repo(render, tmp_path, monkeypatch):
     """A rendered project on branch 7-widget (plan, code, test) with a bare origin, an
     implementer report, and the Codex variant pointing at a fake CLI."""
-    def build(result: dict, *, implementer="claude-opus-5", tier=2, gate=False, sibling=False):
-        out = render(tmp_path / "r", {"project_name": "d", "modules": {"telemetry": True}})
+    def build(result: dict, *, implementer="claude-opus-5", tier=2, gate=False, sibling=False,
+              shape="claude", telemetry=True):
+        out = render(tmp_path / "r", {"project_name": "d", "harness": shape,
+                                      "modules": {"telemetry": telemetry}})
         origin = tmp_path / "origin.git"
         subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
         _git(out, "init", "-q", "-b", "main")
@@ -1113,14 +1115,14 @@ def test_a_finding_renders_as_one_report_line(review_repo, title):
     assert codex._validated({**PASS, "criteria": [f"AC-1: {title}"]}, rec) is None
 
 
-def test_a_result_off_its_schema_at_handoff_is_the_way_out(review_repo, monkeypatch, capsys):
-    """CR2: a completed run whose result the handoff cannot use records the way out."""
+def test_a_readable_result_off_its_schema_at_handoff_is_refused(review_repo, monkeypatch, capsys):
+    """F-R2-1: a completed run with readable output stays on the refusal path."""
     out, d, codex = review_repo(PASS)
     _run_review(out, d, codex)
     monkeypatch.setattr(codex, "_validated", lambda *_a: None)
     assert d.handoff(out, "7-widget") == 3
-    assert "codex unavailable" in capsys.readouterr().err
-    assert (d._records_dir(out) / "codex" / codex.UNAVAILABLE).is_file()
+    assert "does not match its schema" in capsys.readouterr().err
+    assert not (d._records_dir(out) / "codex" / codex.UNAVAILABLE).exists()
 
 
 def test_a_bad_codex_policy_names_its_own_file(mods):
@@ -1555,3 +1557,261 @@ def test_review_observation_cannot_delay_the_supervisor_deadline(review_repo, tm
     assert (evidence / "started.json").is_file() and capture_started.is_set()
     assert json.loads((evidence / "terminal.json").read_text())["outcome"] == "interrupted"
     assert recorded == [True]
+
+
+@pytest.mark.parametrize(("plan_review", "case"), [
+    (False, "success"), (True, "success"), (False, "agy"), (False, "rejected"),
+    (True, "block"), (False, "unknown-author"), (False, "new-session"),
+    (False, "stopped"), (False, "moved"), (False, "changed-output"),
+    (False, "stop-during-push"),
+])
+def test_f_explicit_fallback(review_repo, tmp_path, monkeypatch, capsys, plan_review, case):
+    """F-R2-2/3/5: the latest invocation, range, author and push fence the explicit escape."""
+    agy = case == "agy"
+    success = case in ("success", "agy")
+    failed_harness = "antigravity" if agy else "codex"
+    out, d, codex = review_repo(None, implementer=None if case == "unknown-author" else "claude-opus-5",
+                                shape="claude+antigravity" if agy else "claude", telemetry=not agy)
+    bin_dir = tmp_path / "bin"
+    (bin_dir / "git").symlink_to(shutil.which("git"))
+    if agy:
+        cli = bin_dir / "agy"
+        cli.write_text(f"#!{sys.executable}\nraise SystemExit(7)\n")
+        cli.chmod(0o755)
+        sandbox = bin_dir / "bwrap"
+        sandbox.write_text(f"#!{sys.executable}\nimport os, sys\n"
+                           "argv = sys.argv[sys.argv.index('--') + 1:]\nos.execv(argv[0], argv)\n")
+        sandbox.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    if plan_review and case != "unknown-author":
+        d._report.write_report(out, "planned", issue=7, note="", worker="7-widget", model="claude-opus-5")
+    head = _git(out, "rev-parse", "HEAD")
+    if case == "block":
+        journal = out / ".process-work/journal/fallback.md"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        suffix = "-plan" if plan_review else ""
+        journal.write_text(f"REVIEW work=7{suffix} tier=2 base={head} head={head} reviewer=codex verdict=block "
+                           "independence=cross-model round=1 model=gpt-6-sol\n")
+        _git(out, "add", str(journal))
+        _git(out, "commit", "-qm", "test: standing block above reviewed head")
+    assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None,
+                   dry_run=False, harness=failed_harness, plan_review=plan_review) == 0
+    rec = d._load_record(out, "7-widget")[1]
+    _wait(codex, d, rec, "failed")
+    assert d.handoff(out, "7-widget") == 3
+    assert _git(out, "rev-parse", "HEAD") == rec["binding"]["head"]
+    assert codex.unavailable_ids(d._records_dir(out), failed_harness)
+    cli = bin_dir / "claude"
+    cli.write_text(f"#!{sys.executable}\n")
+    cli.chmod(0o755)
+    (out / ".git/info/exclude").write_text(d.LOCAL_POLICY + "\n")
+    (out / d.LOCAL_POLICY).write_text(json.dumps({"command": f"{cli} --model {{model}} {{prompt}}",
+                                                  "runner": "detached", "nice": 0}))
+    if case == "new-session":
+        d._write_record(out, "7-widget", {**rec, "invocation": "newer"})
+    if case == "stopped":
+        assert d.stop(out, "7-widget", force=True) == 0
+    if case == "moved":
+        _git(out, "commit", "--allow-empty", "-qm", "test: newer head")
+    if case == "changed-output":
+        Path(rec["result"]).write_text('{"verdict":"block"}')
+    if case == "rejected":
+        hook = tmp_path / "origin.git/hooks/pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+    if case == "stop-during-push":
+        original_git = d._git
+
+        def stop_during_push(root, *args):
+            if args[0] == "push":
+                stopped = subprocess.run(
+                    [sys.executable, d.__file__, "--root", str(out), "stop", "7-widget", "--force"],
+                    timeout=5, capture_output=True, text=True, check=False,
+                )
+                assert stopped.returncode == 0, stopped.stderr
+            return original_git(root, *args)
+
+        monkeypatch.setattr(d, "_git", stop_during_push)
+    before = _git(out, "rev-parse", "HEAD")
+    extra = ["--plan-review"] if plan_review else []
+    tower = importlib.import_module("tower")
+    offers = [r for r in tower.codex_findings(out, []) if r["kind"] == "review-fallback-available"]
+    assert len(offers) == (0 if case in ("block", "new-session", "stopped", "moved", "changed-output") else 1)
+    if offers:
+        assert failed_harness in offers[0]["what"] and "without a readable result" in offers[0]["what"]
+    assert d.main(["--root", str(out), "fallback", "--work", "7", *extra]) == (0 if success else 3)
+    remote = _git(out, "ls-remote", "origin", "refs/heads/7-widget").split()[0]
+    plan = out / ".process-work/plans/2026-10-15-widget.md"
+    if success:
+        result = d._load_record(out, "7-widget")[1]
+        assert result["harness_source"] == "family-fallback" and result["plan_review"] == plan_review
+        assert result["start_head"] == remote == _git(out, "rev-parse", "HEAD")
+        key = "7-plan" if plan_review else "7"
+        assert f"skipped cross-model work={key}: {failed_harness} unavailable " in plan.read_text()
+        evidence = importlib.import_module("attest_evidence")
+        assert "cross-model" in evidence._bound_skips(plan.read_text(), {key})
+        assert "cross-model" not in evidence._bound_skips(plan.read_text(), {"7" if plan_review else "7-plan"})
+        observations = list((out / ".git").glob("observations-*.jsonl"))
+        fallback_rows = [json.loads(line) for path in observations for line in path.read_text().splitlines()
+                         if json.loads(line)["kind"] == "review.fallback"]
+        if agy:
+            assert fallback_rows == []
+        else:
+            assert len(fallback_rows) == 1 and fallback_rows[0]["row"] == result["fallback_row"]
+        assert _git(out, "diff-tree", "--no-commit-id", "--name-only", "-r", remote) == str(plan.relative_to(out))
+    else:
+        if case != "stop-during-push":
+            assert before == _git(out, "rev-parse", "HEAD")
+        if case == "rejected":
+            assert remote == before
+            assert "skipped cross-model work=7:" not in plan.read_text()
+            assert [r for r in tower.codex_findings(out, [])
+                    if r["kind"] == "review-fallback-available"] == offers
+        expected = {"rejected": "push rejected", "block": "review block", "unknown-author": "pushed reports",
+                    "new-session": "no qualifying", "stopped": "one current", "moved": "stale",
+                    "changed-output": "readable output", "stop-during-push": "stopped"}
+        assert expected[case] in capsys.readouterr().err
+        latest = d._load_record(out, "7-widget")
+        assert latest is None or latest[1]["harness_source"] != "family-fallback"
+        if case == "stop-during-push":
+            assert latest is None
+            assert _git(out, "rev-parse", "HEAD") == remote
+        if case == "rejected":
+            hook.unlink()
+            assert d.main(["--root", str(out), "fallback", "--work", "7"]) == 0
+            assert d._load_record(out, "7-widget")[1]["harness_source"] == "family-fallback"
+
+
+@pytest.mark.parametrize("result", [{"verdict": "block"}, {"findings": ["partial"]}, {"verdict": "pass"}])
+def test_f_readable_attempt_is_never_unavailability(review_repo, result):
+    """F-R2-1: an off-schema first attempt can leave evidence before the retry."""
+    out, d, codex = review_repo(None)
+    binary = Path(json.loads((out / d.CODEX_POLICY).read_text())["phases"]["review"]["command"].split()[0])
+    count = binary.parent / "attempt"
+    source = binary.read_text()
+    binary.write_text(source.replace("    print('reviewer stdout', flush=True)", f"""
+    p = pathlib.Path({str(count)!r})
+    if not p.exists():
+        p.touch()
+        pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text({json.dumps(result)!r})
+    else:
+        raise SystemExit(7)
+"""))
+    assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None,
+                   dry_run=False, harness="codex") == 0
+    rec = d._load_record(out, "7-widget")[1]
+    _wait(codex, d, rec, "failed")
+    assert d.handoff(out, "7-widget") == 3
+    assert not (d._records_dir(out) / "codex" / codex.UNAVAILABLE).exists()
+
+
+@pytest.mark.parametrize("outcome", ["interrupted", "unknown"])
+def test_f_stop_or_unknown_is_never_unavailability(review_repo, outcome):
+    out, d, codex = review_repo(None)
+    assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None,
+                   dry_run=False, harness="codex") == 0
+    rec = d._load_record(out, "7-widget")[1]
+    _wait(codex, d, rec, "failed")
+    path = Path(rec["evidence"]) / "terminal.json"
+    if outcome == "unknown":
+        path.unlink()
+    else:
+        receipt = json.loads(path.read_text())
+        path.write_text(json.dumps({**receipt, "outcome": outcome}))
+    assert d.handoff(out, "7-widget") == 3
+    assert not (d._records_dir(out) / "codex" / codex.UNAVAILABLE).exists()
+
+
+def test_f_agy_unwrapped_readable_result_vetoes_unavailability(mods, tmp_path):
+    mod, _ = mods
+    d, codex = mod("dispatch"), mod("_dispatch_codex")
+    schema = tmp_path / "schema.json"
+    schema.write_text(json.dumps(codex._schema(plan_review=False, gate=False)))
+    argv = [sys.executable, "-c", """print('{"verdict":"block"}'); raise SystemExit(7)"""]
+    rec = codex.launch(tmp_path / "ev", argv, tmp_path, os.environ.copy(),
+                       {"phase": "review", "harness": "antigravity", "model": "m",
+                        "schema": str(schema), "result": str(tmp_path / "result.json")}, deadline_s=60)
+    codex.activate(rec)
+    _wait(codex, d, rec, "failed")
+    assert codex.terminal(rec)["readable_envelope"] is True
+
+
+def _without_codex(out, d, tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    (bin_dir / "git").symlink_to(shutil.which("git"))
+    (bin_dir / "codex").unlink()
+    claude = bin_dir / "claude"
+    claude.write_text(f"#!{sys.executable}\n")
+    claude.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    (out / ".git/info/exclude").write_text(f"{d.LOCAL_POLICY}\n{d.CODEX_LOCAL_POLICY}\n")
+    (out / d.CODEX_LOCAL_POLICY).write_text(json.dumps({"phases": {"review": {
+        "command": "codex exec --model {model} --sandbox read-only {prompt}",
+    }}}))
+    (out / d.LOCAL_POLICY).write_text(json.dumps({
+        "command": f"{claude} --model {{model}} {{prompt}}", "runner": "detached", "nice": 0,
+    }))
+
+
+@pytest.mark.parametrize(("tier", "rc"), [(1, 0), (2, 3)])
+def test_f_r1_missing_codex_only_refuses_when_cross_model_is_required(
+    review_repo, tmp_path, monkeypatch, tier, rc,
+):
+    """AC-1/11: a missing command restores the legacy base route below the floor."""
+    out, d, codex = review_repo(None, tier=tier)
+    _without_codex(out, d, tmp_path, monkeypatch)
+    assert d.start(out, issue=7, phase="review", tier=tier, branch="7-widget", title=None,
+                   dry_run=False) == rc
+    rec = d._load_record(out, "7-widget")[1]
+    rows = codex.unavailable_rows(d._records_dir(out))
+    if tier == 1:
+        assert rec["route"]["reason"] == "none-other"
+        assert "absent:codex" in rec["route"]["skips"]
+        assert rec["model"].startswith("claude") and rec["pid"]
+        assert not rows
+    else:
+        assert rec["launch_refusal"]
+        assert [row["cause"] for row in rows] == ["missing"]
+
+
+def test_f_r1_missing_codex_keeps_an_unhanded_block(review_repo, tmp_path, monkeypatch, capsys):
+    """AC-3/6: a refusal cannot erase the current supervised veto."""
+    out, d, codex = review_repo({
+        **PASS, "verdict": "block", "criteria": [],
+        "findings": [{"sev": "major", "action": "fix", "kind": "implementation", "issue": "-",
+                      "class": "testable", "rule": "mutation", "at": "widget.py:1",
+                      "origin": "draft", "title": "wrong"}],
+    })
+    rec = _run_review(out, d, codex)
+    slot = d._record_path(out, "7-widget")
+    original = slot.read_bytes()
+    _without_codex(out, d, tmp_path, monkeypatch)
+    head = _git(out, "rev-parse", "HEAD")
+    assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None,
+                   dry_run=False) == 3
+    assert "dispatch.py fallback --work" not in capsys.readouterr().err
+    assert not [r for r in importlib.import_module("tower").codex_findings(out, [])
+                if r["kind"] == "review-fallback-available"]
+    assert d.main(["--root", str(out), "fallback", "--work", "7"]) != 0
+    assert slot.read_bytes() == original
+    assert json.loads(Path(rec["result"]).read_text())["verdict"] == "block"
+    assert _git(out, "rev-parse", "HEAD") == head
+
+
+def test_f_r1_handoff_writes_an_audit_row_when_the_round_cannot_bind(review_repo, monkeypatch, capsys):
+    """AC-2: a binding failure keeps the manual audit trail."""
+    out, d, codex = review_repo(None)
+    assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None,
+                   dry_run=False, harness="codex") == 0
+    rec = d._load_record(out, "7-widget")[1]
+    _wait(codex, d, rec, "failed")
+
+    def unreadable_round(*_args):
+        raise ValueError("the reviewed round cannot be read")
+
+    monkeypatch.setattr(d, "_fallback_round", unreadable_round)
+    assert d.handoff(out, "7-widget") == 3
+    row, = codex.unavailable_rows(d._records_dir(out))
+    assert row["cause"] is None and row["head"] == rec["binding"]["head"]
+    err = capsys.readouterr().err
+    assert row["id"] in err and "dispatch.py fallback --work" not in err

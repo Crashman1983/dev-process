@@ -46,9 +46,23 @@ REVIEWS = ".process-work/reviews"
 _OWNED: dict[str, subprocess.Popen] = {}
 
 
-class CodexUnavailable(ValueError):
-    """The run gave no usable review — failed, interrupted, or no valid result: the
-    recorded way out applies (`record_unavailable`), unlike a stale or tampered one."""
+class ProviderUnavailable(ValueError):
+    """A classified refusal, separate from a configuration or receipt error."""
+
+    def __init__(self, cause: str, reason: str):
+        super().__init__(reason)
+        self.cause = cause
+
+
+class CodexUnavailable(ProviderUnavailable):
+    """A finished supervised review without a readable result in any attempt."""
+
+    def __init__(self, reason: str):
+        super().__init__("failed", reason)
+
+
+def _missing_binary(word: str, reason: str) -> ValueError:
+    return ValueError(reason) if "/" in word else ProviderUnavailable("missing", reason)
 
 
 # --- the CLI and its provider ------------------------------------------------------
@@ -75,7 +89,7 @@ def executable(argv: list[str], model: str, phase: str, effort: str | None, prev
     if not binary and preview:
         return argv[0]
     if not binary:
-        raise ValueError("no codex binary on this host — install and log in to the Codex CLI")
+        raise _missing_binary(argv[0], "no codex binary on this host — install and log in to the Codex CLI")
     return str(Path(binary).resolve())
 
 
@@ -91,7 +105,7 @@ def agy_executable(argv: list[str], model: str, effort: str | None, preview: boo
     if not binary and preview:
         return argv[0]
     if not binary:
-        raise ValueError("no agy binary on this host — install and log in to the Antigravity CLI")
+        raise _missing_binary(argv[0], "no agy binary on this host — install and log in to the Antigravity CLI")
     return str(Path(binary).resolve())
 
 
@@ -194,7 +208,10 @@ def probe(binary: str, cwd: Path, env: dict[str, str], model: str, effort: str |
                     if row.get("id") != counter:
                         continue
                     if "error" in row or not isinstance(row.get("result"), dict):
-                        raise ValueError(f"Codex catalog {method} failed — check the CLI login and provider")
+                        reason = f"Codex catalog {method} failed — check the CLI login and provider"
+                        if method == "account/read" and "error" in row:
+                            raise ProviderUnavailable("auth", reason)
+                        raise ValueError(reason)
                     return row["result"]
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not selector.select(remaining):
@@ -217,8 +234,11 @@ def probe(binary: str, cwd: Path, env: dict[str, str], model: str, effort: str |
             raise ValueError("a custom Codex endpoint, catalog or active profile cannot be verified")
         if (values.get("model_providers") or {}).get("openai"):  # a provider named openai may point elsewhere
             raise ValueError("an overridden OpenAI provider cannot be verified")
-        if not rpc("account/read", {"refreshToken": False}).get("account"):
-            raise ValueError("Codex has no logged-in account — run `codex login` on this host")
+        account = rpc("account/read", {"refreshToken": False})
+        if "account" in account and account["account"] is None:
+            raise ProviderUnavailable("auth", "Codex has no logged-in account — run `codex login` on this host")
+        if not account.get("account"):
+            raise ValueError("Codex catalog returned invalid account evidence")
         catalog: list[dict] = []
         cursor = None
         seen: set[str] = set()
@@ -245,6 +265,8 @@ def probe(binary: str, cwd: Path, env: dict[str, str], model: str, effort: str |
         if effort and effort not in [i.get("reasoningEffort") for i in row.get("supportedReasoningEfforts", [])]:
             raise ValueError(f"Codex model {model!r} does not support effort {effort!r}")
         return {"model": model, "provider": "openai", "binary": binary, "verified_at": int(time.time())}
+    except ProviderUnavailable:
+        raise
     except (OSError, ValueError, TypeError, RecursionError, AttributeError) as exc:
         raise ValueError(f"Codex provider check refused: {exc}") from exc
     finally:
@@ -263,47 +285,56 @@ def probe(binary: str, cwd: Path, env: dict[str, str], model: str, effort: str |
 # --- when Codex cannot review: a recorded way out ------------------------------------
 
 def record_unavailable(records: Path, *, issue: int, phase: str, model: str, branch: str, reason: str,
-                       head: str | None = None, harness: str = "codex") -> str:
+                       head: str | None = None, harness: str = "codex", cause: str | None = None,
+                       work: str | None = None, plan_review: bool = False, round_: int | None = None,
+                       invocation: str | None = None) -> str:
     """One line in `<records>/codex/unavailable.jsonl`; its id is what the skip line
     names, so a `codex unavailable` skip points at a recorded attempt."""
     folder = records / "codex"
     folder.mkdir(parents=True, exist_ok=True)
     row_id = uuid.uuid4().hex[:12]
     row = {"id": row_id, "ts": _dt.datetime.now().isoformat(timespec="seconds"), "issue": issue, "phase": phase,
-           "model": model, "branch": branch, "head": head, "reason": reason[:500], "harness": harness}
+           "model": model, "branch": branch, "head": head, "reason": reason[:500], "harness": harness,
+           "cause": cause, "work": work, "plan_review": plan_review, "round": round_, "invocation": invocation}
     with (folder / UNAVAILABLE).open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     return row_id
 
 
-def unavailable_ids(records: Path) -> set[str]:
+def unavailable_rows(records: Path) -> list[dict]:
     try:
         lines = (records / "codex" / UNAVAILABLE).read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return set()
-    out = set()
-    for ln in lines:
+    except (OSError, UnicodeError):
+        return []
+    out = []
+    for line in lines:
         try:
-            row = json.loads(ln)
-            if row.get("harness", "codex") == "codex":  # an agy failure certifies no `codex unavailable`
-                out.add(str(row["id"]))
-        except (ValueError, KeyError, TypeError, RecursionError, AttributeError):
+            row = json.loads(line)
+            if isinstance(row, dict) and isinstance(row.get("id"), str):
+                out.append(row)
+        except (ValueError, RecursionError):
             continue
     return out
 
 
+def unavailable_ids(records: Path, harness: str = "codex") -> set[str]:
+    return {row["id"] for row in unavailable_rows(records) if row.get("harness", "codex") == harness}
+
+
 def fallback_hint(issue: int, phase: str, plan_review: bool, row: str | None, tier: int | None = None,
-                  work: str | None = None, harness: str = "codex") -> str:
+                  work: str | None = None, harness: str = "codex", *, offered: bool = False) -> str:
+    how = (f"dispatch: steward or owner: dispatch.py fallback --work {work or issue}"
+           + (" --plan-review" if plan_review else "") + "\n") if offered else ""
     if harness != "codex":
         # an agy review that failed proves nothing about Codex: route the review again without agy
-        return ("dispatch: the agy review gave no usable result — it is no Codex skip evidence; "
+        return (how + "dispatch: the agy review gave no usable result — it is no Codex skip evidence; "
                 f"start the review on another harness:\n  dispatch.py start --issue "
                 f"{issue} --phase review" + (f" --tier {tier}" if tier is not None else "")
                 + (" --plan-review" if plan_review else "") + " --harness codex   (or claude)")
     if phase != "review":
         return "dispatch: start it with --harness claude, or fix the Codex CLI on this host"
     work = f"{work or issue}-plan" if plan_review else (work or str(issue))
-    return ("dispatch: without Codex the review still runs — the recorded way out (docs/process/tower.md):\n"
+    return (how + "dispatch: without Codex the review still runs — the recorded way out (docs/process/tower.md):\n"
             f"  1. dispatch.py start --issue {issue} --phase review"
             + (f" --tier {tier}" if tier is not None else "")
             + (" --plan-review" if plan_review else "") + " --harness claude\n"
@@ -467,6 +498,23 @@ def _result_ok(rec: dict) -> bool:
         return False
 
 
+def _readable_envelope(path: Path) -> bool:
+    """Any JSON object vetoes fallback, even if it cannot be attested."""
+    try:
+        with path.open("rb") as source:
+            data = source.read(MAX_RESULT_BYTES + 1)
+    except FileNotFoundError:
+        return path.is_symlink()
+    except OSError:
+        return True
+    if len(data) > MAX_RESULT_BYTES:
+        return True  # lack of proof, including a result too large to inspect
+    try:
+        return isinstance(json.loads(data), dict)
+    except (ValueError, UnicodeError, RecursionError):
+        return False
+
+
 def supervise(evidence: Path) -> int:
     """Own, wait for and reap the worker; the only writer of the exit receipt. A
     review whose output is empty or off its schema runs once more (a known Codex
@@ -477,6 +525,7 @@ def supervise(evidence: Path) -> int:
     rec = config["record"]
     identity = {"invocation": rec["invocation"], "pid": os.getpid(), "pid_start": _proc_start(os.getpid())}
     interrupted = False
+    readable_envelope = False
     worker = None
     code = None
     used = 0
@@ -552,9 +601,13 @@ def supervise(evidence: Path) -> int:
                 with (evidence / "stdout.log").open("rb") as fh:
                     fh.seek(offset)
                     chunk = fh.read(4 * MAX_RESULT_BYTES + 1)  # an envelope beyond that is no result
-                (evidence / f"stdout.{used}.log").write_bytes(chunk)
+                attempt_log = evidence / f"stdout.{used}.log"
+                attempt_log.write_bytes(chunk)
+                readable_envelope |= _readable_envelope(attempt_log)
                 if len(chunk) <= 4 * MAX_RESULT_BYTES:
                     structured_result(chunk, Path(rec["result"]))
+            if rec.get("result"):
+                readable_envelope |= _readable_envelope(Path(rec["result"]))
             if interrupted or code != 0 or rec.get("phase") != "review" or _result_ok(rec):
                 break
         status = "interrupted" if interrupted or (code is not None and code < 0) else (
@@ -574,7 +627,7 @@ def supervise(evidence: Path) -> int:
         except ValueError:
             at_exit = {"head_at_exit": None, "dirty_at_exit": ["<unreadable>"]}
         atomic_json(evidence / "terminal.json", {
-            **identity, "exit_code": code, "outcome": status, "attempt": used, **at_exit,
+            **identity, "exit_code": code, "outcome": status, "attempt": used, "readable_envelope": readable_envelope, **at_exit,
             "stdout_sha256": digest(stdout_path) if stdout_path.exists() else None,
             "result_sha256": digest(result_path) if result_path and result_path.exists() else None})
         # The worker's deadline and terminal receipt cannot wait on observation I/O.
@@ -874,6 +927,26 @@ def _announced(rec: dict, previous: dict) -> bool:
         return False
 
 
+def check_failed_review(rec: dict) -> None:
+    """Revalidate the failed artifact and output before offering or consuming a skip."""
+    row = terminal(rec)
+    wt = Path(rec["worktree"])
+    artifact = rec["binding"]
+    if (row["outcome"] != "failed" or row.get("readable_envelope") is not False
+            or row.get("exit_code") is None):
+        raise ValueError("the review lacks a failed receipt without readable output")
+    if row.get("head_at_exit") != artifact["head"] or row.get("dirty_at_exit") != []:
+        raise ValueError("the failed review did not exit on its clean reviewed head")
+    if dirty(wt) or binding(wt, Path(artifact["bundle"])) != artifact:
+        raise ValueError("the bundle or the Git artifact changed since the failed review ran")
+    result = Path(rec["result"])
+    result_digest = digest(result) if result.exists() else None
+    if (row.get("result_sha256") != result_digest
+            or row.get("stdout_sha256") != digest(Path(rec["evidence"]) / "stdout.log")
+            or _readable_envelope(result)):
+        raise ValueError("the failed review has changed or readable output; evidence kept")
+
+
 def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
     """A finished Codex review, verified and attested in one step, in the worker's
     worktree: receipts and digests against the bundle and the Git artifact, the result
@@ -918,15 +991,18 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
         ended = outcome(rec, _same_process(rec))
         if ended == "running":
             raise ValueError("the review is still running — hand it off when it ends")
-        if ended in ("failed", "interrupted"):
-            raise CodexUnavailable(f"the review run ended {ended}, with no usable result")
-        if ended != "completed":  # no valid receipt: evidence lost or altered — never a way out
+        if ended == "interrupted":
+            raise ValueError("the review run was interrupted; evidence kept")
+        if ended not in ("failed", "completed"):  # no valid receipt: evidence lost or altered — never a way out
             raise ValueError(f"the review run's receipts are {ended} — the evidence is kept; look at "
                              f"{rec['evidence']} before anything else")
         row = terminal(rec)
         if "head_at_exit" in row and (row.get("head_at_exit") != b["head"] or row.get("dirty_at_exit")):
             raise ValueError("the reviewer left the worktree moved or changed (head or files at its exit) — "
                              "never attested; evidence kept")
+        if ended == "failed":
+            check_failed_review(rec)
+            raise CodexUnavailable("the review run failed without a readable result")
         line = _committed_attest(wt, rec, work, plan_review)
         if line:
             # a handoff that stopped after its own attest commit: finish it, never attest again
@@ -950,9 +1026,9 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
         try:
             result = _validated(json.loads(raw), rec)
         except (json.JSONDecodeError, RecursionError) as exc:
-            raise CodexUnavailable(f"the review result is no JSON ({exc})") from exc
+            raise ValueError(f"the review result is no JSON ({exc})") from exc
         if result is None:
-            raise CodexUnavailable("the review result does not match its schema")
+            raise ValueError("the review result does not match its schema; evidence kept")
         follow = [f["title"] for f in result["findings"] if f["action"] == "follow-up" and f["issue"] in ("", "-")]
         if follow:
             raise ValueError(f"a follow-up finding names no issue: {follow[0]!r}")

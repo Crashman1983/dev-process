@@ -5302,3 +5302,20 @@ def test_nightly_timestamp_fields_name_the_same_start(capture_kpis):
     assert obs.record_row(root, "nightly", row)["at"] == row["at"]
     with pytest.raises(ValueError, match="same start"):
         obs.record_row(root, "nightly", {**row, "started_at": (now - timedelta(days=1)).isoformat()})
+
+
+def test_f_independence_counts_explicit_fallbacks_without_launch_join(render_git, tmp_path):
+    """F-R2-4: the window counts fallback observations independently of launch observations."""
+    from datetime import datetime, timedelta, timezone
+    from _helpers import load_script
+
+    now = datetime.now(timezone.utc)
+    out = render_git(tmp_path / "fallback", {"project_name": "library", "modules": {"telemetry": True}})
+    obs = load_script(out / "scripts/process/observe_events.py")
+    assert obs.append(out, {"kind": "review.fallback", "at": now.isoformat(), "row": "abcd1234abcd"})
+    result = _kpis(out, "independence", "--since", (now - timedelta(days=1)).date().isoformat(),
+                   "--until", (now + timedelta(days=1)).date().isoformat(), "--json")
+    assert result.returncode == 0, result.stderr
+    table = json.loads(result.stdout)
+    assert table["fallbacks"] == 1
+    assert table["launches"] == 0
