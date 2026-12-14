@@ -10,6 +10,30 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.132.0 — Real world: a tighter critical hold, measured review independence, counted lanes and nightlies, and a single-family way out · 2026-12-14
+
+**Why.** The second roadmap release. The critical hold could still be released by a draft lowered before review, a missing reviewed commit or a deleted plan. Review independence was only declared, not measured. Lane attempts, train wall time and the nightly full suite were not counted, so the roadmap's train goal had no baseline. When Codex and Antigravity were both unavailable, a review stalled until someone wrote the skip by hand.
+
+**What changes.**
+- [required] The critical hold checks every readable plan version in the incoming history. A missing reviewed commit holds its work; the owner exit is `owner_questions.py confirm --missing-pin <head> --work <work>` (preview, then repeat with `--digest`). A deleted or renamed critical plan stays held until restored with a lower risk line and `confirm --risk`. Merging the integration branch can inherit a hold; the owner's confirmation or a rebase clears it.
+- [required] Issue, PR, comment and commit text is data: a source of requirements only. Plan reviews ask which component owns each product property the plan relies on.
+- [recommended] Fresh renders and `copier update` drop the default extra Tier 3 plan review. To keep it, set `review_routing.plan_review_also` to `{"from_tier": 3, "harness": "claude"}` in `docs/process/model-policy.local.json`.
+- [recommended] The gate sentinel reads both gate-log generations and restores weak gates when one is unreadable.
+- [optional] With telemetry: `process_kpis.py independence` counts cross-family, same-family, declared and unknown review launches. `observe_events.py record` and `process_kpis.py runs` handle run, invariant and nightly rows by attempt; `outcomes` computes device ACs over the frozen cohort.
+- [optional] After a recorded Codex or Antigravity unavailability, the tower shows `review-fallback-available`, and the steward or owner runs `dispatch.py fallback --work <id>` (`--plan-review` for a plan review). It commits the reasoned skip and starts the same-family review. It refuses on a block in range, a stale row or an unknown author family.
+- [optional] `waste` and `train-phases` show lane attempts, abort causes, median and p90 wall time and not-green classes. Nightly jobs declared in `docs/process/kpi.json` report missed dates out of 14 and possible selection misses, also without a train (`test_select.py nightly --job NAME -- CMD`). The tower shows host repository state as `lane-repo`.
+
+**Effect.** A critical story no longer slips past the owner through history or a missing review. Review independence, train time and nightly catches are measured with fixed definitions, the baseline for test selection, the next activation. A missing second model family no longer stalls review work.
+
+**Known limitations.** Full automatic single-family review, remote workers and JSON review output come in the next release. Gate-event rule ids and the `review-family` gate are deferred.
+
+**Changed sections.**
+- `scripts/process/critical_hold.py`, `scripts/process/check_review.py`, `scripts/process/owner_questions.py`, `scripts/process/dispatch.py`, `scripts/process/_dispatch_codex.py`, `scripts/process/tower.py`, `scripts/process/observe_events.py`, `scripts/process/process_kpis.py`, `scripts/process/gate_modes.py`, `scripts/process/form.py`, `scripts/process/train.py`, `scripts/process/test_select.py`, `scripts/process/lane.py`, `docs/process/model-policy.json`, `docs/process/mandatory-rules.md`, `docs/process/refute.md`, `docs/process/tower.md`, `docs/process/train.md`, `docs/process/testing.md`, `docs/process/optimization.md`, `docs/process/verification-independence.md`, `docs/process/news.md`, `AGENTS.md`, `CLAUDE.md`, `.claude/commands/{plan,review,execute,prime,tower}.md`, `.agents/skills/{plan,review,execute,prime,tower}/SKILL.md`, `.github/prompts/{plan,review,execute,prime}.prompt.md`
+
+**Update.** `template_update.py` as usual. If you want the Tier 3 extra plan review back, set it in `model-policy.local.json` (above).
+
+**Details.** [docs/analysis/2026-12-11-v2.132.md](docs/analysis/2026-12-11-v2.132.md) with its parts [hold](docs/analysis/2026-12-11-v2.132-hold.md), [trust](docs/analysis/2026-12-11-v2.132-trust.md), [fallback](docs/analysis/2026-12-11-v2.132-fallback.md) and [lanes](docs/analysis/2026-12-11-v2.132-lanes.md); #313, #476, #477, #478, #488, #513, #516.
+
 ## v2.131.1 — A later plan-review round no longer lowers a critical risk unconfirmed, and doc-drift is green again · 2026-12-11
 
 **Why.** A downstream plan review found that the critical hold took the risk from the latest plan-review round. When round 1 reviewed a plan at `risk: critical` and round 2 at `risk: low`, the hold was released without the owner's confirmation. After the v2.131 update, the doc-drift gate was red in every project without `product-evidence.json`, an optional file.

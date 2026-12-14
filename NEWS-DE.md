@@ -7,6 +7,12 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.132.0 — Echte Welt: strengerer kritischer Halt, gemessene Review-Unabhängigkeit, gezählte Lanes und Nightlies
+
+Eine kritische Story kommt nicht mehr über einen früher herabgestuften Entwurf, ein fehlendes Review oder einen gelöschten Plan am Owner vorbei; im Zweifel hält der Prozess an und fragt. Der Prozess misst jetzt, ob ein Review wirklich von einer zweiten Modellfamilie kam, wie lange der Zug braucht und was die nächtliche volle Suite findet, die Grundlage für schnellere Züge mit Testauswahl als Nächstes. Ist die zweite Modellfamilie nicht verfügbar, hält ein einziger Befehl den Grund fest und startet das Review mit derselben Familie, statt die Arbeit liegen zu lassen. Das zusätzliche dritte Planreview für große Stories entfällt standardmäßig.
+
+Bekannte Grenzen: vollautomatische Reviews mit einer Familie, Remote-Worker und strukturierte Review-Ausgabe kommen im nächsten Release.
+
 ## v2.131.1 — Eine spätere Planreview-Runde senkt ein kritisches Risiko nicht mehr unbestätigt
 
 Sah eine Planreview-Runde einen Plan als kritisch und eine spätere als niedrig, ließ der kritische Halt ihn ohne Bestätigung des Owners durch. Jetzt zählt das höchste Risiko, das irgendeine Runde gesehen hat, und eine Herabstufung braucht wieder die Bestätigung des Owners. Das Gate doc-drift wird wegen der optionalen Produktnachweis-Datei nicht mehr rot.
