@@ -198,10 +198,25 @@ reviews run read-only on a fresh bundle.
 `dispatch.py handoff <branch>` verifies receipts/digests, derives independence
 (`cross-model` vs. `single-family`; `--implementer <model>` when no report
 exists), writes the review report, runs `attest.py --dry-run` + `--commit`,
-and pushes the branch. If Codex is unavailable or fails, dispatch logs a row
-in `<records>/codex/unavailable.jsonl` so you can fall back to
-`--harness claude` with `skipped cross-model work=<id>: codex unavailable <row-id> — <reason>`
-(tower flags `codex-skip-unmatched` and `codex-block-overridden`).
+and pushes the branch. A supervised review that fails without a readable
+result records its invocation, work, round and reviewed head in
+`<records>/codex/unavailable.jsonl`. Eligible launch refusals include a
+missing CLI on PATH or a provider login refusal. Configuration refusals
+remain diagnostic. A stop, deadline, unknown outcome or readable result
+keeps the review on the normal refusal path.
+
+The tower shows `review-fallback-available` for the latest qualifying
+invocation at the current head when the integration range contains no block
+for the work. The steward or owner can run `dispatch.py fallback --work <id>`
+(with `--plan-review` for a plan review). Dispatch requires measured author
+family evidence and a runnable review cell of that family. It commits
+`skipped cross-model work=<id>: <harness> unavailable <row-id> — <reason>`
+to the active plan, pushes the branch fast-forward and starts the review on
+the published commit. A rejected push leaves the skip commit locally and
+exits before launch. The command is explicit. With telemetry enabled,
+`process_kpis.py independence` counts successful fallback launches in the
+selected window. Tower matches each skip to the named harness's rows and
+continues to flag `codex-block-overridden`.
 
 **Antigravity workers (`--harness antigravity`).** Uses the installed, logged-in
 Antigravity CLI (`agy`) with `docs/process/model-policy.antigravity.json`
@@ -230,7 +245,8 @@ print mode with the output schema (`--output-format json --json-schema`,
 its own pid/ipc/session namespace, the steward's tmux, the session bus,
 agents and container sockets hidden, one private scratch folder as `TMPDIR`.
 The network stays (the provider needs it) and abstract sockets are a
-residual; without `bwrap` an agy review is not routed. Repositories rendered with `harness: antigravity` or `claude+antigravity`
+residual; without `bwrap` an agy review is not routed. A failed agy review
+uses the same fallback evidence store with `harness: antigravity`. Repositories rendered with `harness: antigravity` or `claude+antigravity`
 also install `AGENTS.md` and native `.agents/skills/<name>/SKILL.md` commands so an
 Antigravity CLI session can run `/tower` (the steward), `/plan`, `/execute`, or `/review` directly.
 
@@ -239,10 +255,12 @@ first harness of the base policy's `review_routing.review` (a plan review:
 `.plan_review`) that is set up on this host (policy file and CLI; agy also
 needs `bwrap`), can take the review with its effective cell and command, and
 is of another family than every author model the reports measured. Each
-skipped candidate is named in the record's `route` (`absent`, `ineligible`,
-`class`, `multi-plan`, `unclassed`, `author-family`, `unavailable` after a
-refused launch, which routes once more without it); with no candidate the
-base harness runs it as `none-other`, a residual the attest evidence judges.
+skipped candidate is named in the record's `route` (`absent`, `missing`,
+`invalid`, `ineligible`, `class`, `multi-plan`, `unclassed`, `author-family`,
+or `unavailable` after a refused launch). Dispatch can route once more to
+another eligible provider. A qualifying provider refusal with no remaining
+candidate leaves a fallback offer. In the other no-candidate cases the base
+harness runs as `none-other`, a residual the attest evidence judges.
 `--harness` always wins (`reason: steward`). New renders queue execute after a
 passing plan review. A project can set `review_routing.plan_review_also` to queue a
 second lens on its configured harness from its configured tier. The lens binds the

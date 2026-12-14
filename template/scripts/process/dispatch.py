@@ -599,7 +599,8 @@ SUPERVISED = ("codex", "antigravity")  # review runs under the supervisor (`_dis
 def supervised_run(rec: dict) -> bool:
     """A run the supervisor owns: every Codex run, an agy one started under it (it has an
     invocation; an agy tmux or detached run has none)."""
-    return rec.get("harness") == "codex" or (rec.get("harness") in SUPERVISED and bool(rec.get("invocation")))
+    return not rec.get("launch_refusal") and (
+        rec.get("harness") == "codex" or (rec.get("harness") in SUPERVISED and bool(rec.get("invocation"))))
 
 
 def _check_review_routing(routing: object, name: str) -> None:
@@ -625,8 +626,8 @@ def _candidate(root: Path, h: str, *, tier: int | None, cls: str | None, plan_re
                plan_paths: list[str], author_families: list[str | None], rules: dict,
                branch: str = "", base_runtime: str | None = None) -> tuple[str | None, str]:
     """(None, why skipped) or (h, "") — one routing candidate judged on the cell and command its
-    launch would use. `absent:` means not set up on this host (no policy file, no CLI); every
-    other skip is a refusal of a set-up harness."""
+    launch would use. A missing PATH binary is distinguished from a missing policy
+    and a broken configured command."""
     import _dispatch_codex as codex_run  # noqa: PLC0415
     on_base = h == base_runtime  # the base policy (with its local file) runs this harness
     name = POLICY if on_base else _POLICY_FILES.get(h, (POLICY,))[0]
@@ -652,8 +653,10 @@ def _candidate(root: Path, h: str, *, tier: int | None, cls: str | None, plan_re
         return None, f"ineligible:{h}"
     effort, _note = effective_effort(pol, key, cell, command)
     argv = build_argv(pol, cell.model, "PROMPT", branch or "b", 0, "review", effort, cell.command)
-    if runnable(argv):
-        return None, f"absent:{h}"
+    unavailable = runnable(argv)
+    word = _command_word(argv)
+    if unavailable and (not word or "/" in word):
+        return None, f"invalid:{h}"
     if branch and override_refusal(root, "review", cell.model, argv, branch, False):
         return None, f"ineligible:{h}"
     if h == "antigravity" and not shutil.which("bwrap"):
@@ -664,7 +667,7 @@ def _candidate(root: Path, h: str, *, tier: int | None, cls: str | None, plan_re
         if h == "codex":
             codex_run.executable(argv, cell.model, "review", effort, preview=True)
         elif h == "antigravity":
-            codex_run.agy_executable(argv, cell.model, effort)
+            codex_run.agy_executable(argv, cell.model, effort, preview=True)
     except ValueError:
         return None, f"ineligible:{h}"
     mine = codex_run.family(cell.model, rules.get("ranks") or {}, rules.get("families") or [])
@@ -672,6 +675,8 @@ def _candidate(root: Path, h: str, *, tier: int | None, cls: str | None, plan_re
         return None, f"unclassed:{h}"
     if mine in author_families:
         return None, f"author-family:{h}"
+    if unavailable:
+        return None, f"missing:{h}" if h in SUPERVISED else f"absent:{h}"
     return h, ""
 
 
@@ -2301,7 +2306,7 @@ def _write_record(root: Path, branch: str, rec: dict) -> None:
     # a replaced run's grant file (dead, gone or supervised) goes with it — never this run's own
     if isinstance(replaced, dict) and replaced.get("grant_file") != rec.get("grant_file"):
         drop_grant_file(replaced)
-    if rec.get("issue") is not None and rec.get("phase") in PHASES:
+    if rec.get("issue") is not None and rec.get("phase") in PHASES and not rec.get("launch_refusal"):
         _note_phase(path.parent / "phases", int(rec["issue"]), branch, rec)
 
 
@@ -3700,7 +3705,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
            route_exclude: tuple[str, ...] = (), route_skips: tuple[str, ...] = (),
            umbrella: str | None = None, part: str | None = None,
            _queued_intent: bool = False, _resume: dict | None = None,
-           observations: list[Callable[[], None]]) -> int:
+           observations: list[Callable[[], None]], _fallback: dict | None = None) -> int:
     # every argument, for one re-route after a refused provider probe (`route_review`)
     again = {k: v for k, v in locals().items() if k not in ("root", "route_exclude", "route_skips")}
     phase, warm = _normalize_phase_warm(phase, warm)
@@ -3845,7 +3850,9 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     # which harness runs it: `--harness`, else the cell's, else (a local review) the route (#477, #478)
     harness_source = "flag" if harness else "base"
     route: dict | None = None
-    if not harness and not lens and cell.harness:
+    if _fallback:
+        harness_source = "family-fallback"
+    elif not harness and not lens and cell.harness:
         # a cell pinned to a harness wins over the route — the base one included (#477)
         harness_source = "cell"
         harness = None if cell.harness == runtime_harness(policy, phase) else cell.harness
@@ -3857,6 +3864,13 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             harness_source = "route"
             harness = chosen["chosen"] if chosen["chosen"] != "base" else None
             print(f"dispatch: review route — {chosen['chosen']} ({chosen['reason']})")
+            if (not dry_run and not route_exclude and chosen["reason"] == "none-other"
+                    and chosen["author"] == "measured"):
+                # A higher-priority usable other family still wins normal routing.
+                # If only a missing eligible provider remains, let its normal
+                # start preflight record the failed invocation.
+                harness = next((skip.removeprefix("missing:") for skip in chosen["skips"]
+                                if skip.startswith("missing:")), None)
     if harness_source in ("cell", "route") and harness:
         policy = load_policy(root, harness=harness)
         pp = phase_policy(policy, phase)
@@ -3895,6 +3909,9 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
               f"{harness or 'the base harness'}", file=sys.stderr)
         return 3
     model, status_file = cell.model, cell.status_file
+    if _fallback:
+        if remote or plan_review != _fallback["plan_review"] or model != _fallback["model"]:
+            raise ValueError("the published fallback no longer matches the normal review start")
     why = effort_refusal(policy, cell_key, cell)
     if why:
         print(f"dispatch: not starting — {why}", file=sys.stderr)
@@ -4086,6 +4103,11 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         block = shell_form(policy)
     if block:
         prompt += "\n\n" + block
+    fallback_prompt = ""
+    if _fallback:
+        fallback_prompt = (f"\n\nThe other family was unavailable (row {_fallback['id']}). "
+                           "The plan carries the committed skip. Attest single-family.")
+        prompt += fallback_prompt
     started_at = int(time.time())
     # an agy run gets its session grants and trust through `--settings` (#491, #479); a
     # supervised review runs in the read-only sandbox instead (`_dispatch_codex`)
@@ -4121,11 +4143,47 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
 
         def codex_refused(exc: ValueError) -> int:
             head = _out(root, "rev-parse", "--verify", "-q", f"{branch}^{{commit}}") or None
-            row = None if dry_run else codex_run.record_unavailable(
-                _records_dir(root), issue=issue, phase=phase, model=model, branch=branch, reason=str(exc),
-                head=head, harness="codex" if codex else "antigravity")
-            # once, and only for a routed other harness: the base has nothing left to route to
-            if harness_source == "route" and harness and not route_exclude:
+            row = None
+            offered = False
+            if (not dry_run and phase == "review" and not remote and not lens and not _fallback
+                    and head and isinstance(exc, codex_run.ProviderUnavailable)):
+                failed_harness = "codex" if codex else "antigravity"
+                rec = {"branch": branch, "issue": issue, "phase": phase, "plan_review": plan_review,
+                       "plan_paths": plan_paths, "tier": tier, "cls": cls, "track": track,
+                       "model": model, "harness": failed_harness, "start_head": head,
+                       "invocation": uuid.uuid4().hex, "started": started_at, "runner": runner,
+                       "work": review_work(root, head, branch, issue, plan_paths), "launch_refusal": True}
+                try:
+                    base = _integration_base(root, head)
+                    rules, problem = _fallback_policy(root, base)
+                    authors = _review_start_authors(root, rec, rec["work"], head, base)
+                    families = [_fallback_family(author, rules) for author in authors]
+                    reviewer = _fallback_family(model, rules)
+                    eligible = (reviewer and families and None not in families and reviewer not in families
+                                and not problem and (codex or shutil.which("bwrap"))
+                                and not (plan_review and len(plan_paths) > 1))
+                    if eligible:
+                        # Keep the qualified row and the invocation in the same slot used
+                        # by normal starts. A stop or a later start supersedes the offer.
+                        row = _record_review_unavailable(root, rec, str(exc), exc.cause)
+                        _write_record(root, branch, rec)
+                        offered = True
+                except (ValueError, OSError, _review.GitReadError) as error:
+                    print(f"dispatch: cannot bind provider refusal — {error}", file=sys.stderr)
+            if row is None and not dry_run:
+                # The legacy audit trail and routed config refusal remain diagnostic.
+                row = codex_run.record_unavailable(
+                    _records_dir(root), issue=issue, phase=phase, model=model, branch=branch, reason=str(exc),
+                    head=head, harness="codex" if codex else "antigravity")
+            # Config refusals retain routing. With an eligible refusal, only
+            # route on if another other-family provider can actually be selected.
+            reroute = harness_source == "route" and harness and not route_exclude
+            if reroute and offered:
+                alternate = route_review(root, issue=issue, branch=branch, tier=tier, cls=cls,
+                                         plan_review=plan_review, plan_paths=plan_paths,
+                                         exclude=(*route_exclude, str(harness)))
+                reroute = alternate and alternate["reason"] != "none-other"
+            if reroute:
                 # the routed provider refused at launch: one more pass of the route without it
                 print(f"dispatch: {harness} refused ({exc}) — routing on")
                 return _start(root, **again, route_exclude=(*route_exclude, str(harness)),
@@ -4133,7 +4191,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             work = review_work(root, head or "", branch, issue, plan_paths) if phase == "review" else None
             print(f"dispatch: not starting — {exc}\n"
                   + codex_run.fallback_hint(issue, phase, plan_review, row, tier, work,
-                                            harness="codex" if codex else "antigravity"), file=sys.stderr)
+                                            harness="codex" if codex else "antigravity", offered=offered),
+                  file=sys.stderr)
             return 3
 
         try:
@@ -4148,7 +4207,10 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         argv[0] = codex_binary
     # Check the original Claude argv before adding the dispatcher's own nice/env wrapper.
     observe_review = phase == "review" and Path(__file__).with_name("observe_events.py").is_file()
-    reviewer_pinned = observe_review and not remote and not supervised and _claude_pins_model(argv, model)
+    claude_pinned = not remote and not supervised and _claude_pins_model(argv, model)
+    if _fallback and not (supervised or claude_pinned):
+        raise ValueError("the same-family review command no longer pins its model")
+    reviewer_pinned = observe_review and claude_pinned
     review_harness = _COMMAND_HARNESS.get(cell_word, "other")
     if not remote:
         why = runnable(argv)
@@ -4174,7 +4236,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
               f"({'remote, ' if remote else ''}{runner}):\n  {shown}")
         return 0
     review_path = "remote" if remote else "lens" if lens else (
-        harness_source if harness_source in ("route", "flag", "cell") else "other")
+        harness_source if harness_source in ("route", "flag", "cell", "family-fallback") else "other")
 
     def remember_review_start(checkout: Path, record: dict, *, head: str | None = None) -> None:
         if observe_review:
@@ -4242,7 +4304,19 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         print(f"dispatch: handed {phase} for #{issue} on {branch} to another host with {label} — "
               f"reports via origin (`tower.py --remote`)" + (f"\n  {rec['handover']}" if rec["handover"] else ""))
         return 0
-    if _resume is not None:
+    if _fallback:
+        wt = _worktrees(root).get(branch)
+        with _remote_heads_scope(root, fresh=True):
+            published = _remote_head_or_none(root, branch)
+        if (wt is None or _out(wt, "rev-parse", "HEAD") != _fallback["head"]
+                or published != _fallback["head"]):
+            raise ValueError("the fallback commit is no longer the local and published review head")
+        import _dispatch_codex as fallback_run
+
+        if fallback_run.dirty(wt):
+            raise ValueError("the fallback worktree changed after the skip was published")
+        refusal = None
+    elif _resume is not None:
         wt = _worktrees(root).get(branch)
         prior = next((r for r in all_records if r.get("branch") == branch), None)
         if (wt is None or prior is None or str(wt) != prior.get("worktree")
@@ -4292,6 +4366,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
            **({"grant_file": str(grant_path), "grants": grants_mode} if grant_path else {}),
            **({"grants": grants_mode} if grants_mode == "own-settings" else {})}
     rec["started"] = started_at
+    if _fallback:
+        rec.update(work=_fallback["work"], fallback_row=_fallback["id"])
     # Q: the commit the session starts on — the rework session of an owner veto is the one
     # whose own plans already held the open rework line here (owner_questions.veto_state)
     if _review.GIT_SHA.fullmatch(start_head := _out(wt, "rev-parse", "HEAD")):
@@ -4325,13 +4401,13 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                 rec["work"] = work
                 if codex:
                     argv = [*argv[:-1], "--output-schema", review["schema"], "-o", review["result"],
-                            codex_run.review_prompt(review)]
+                            codex_run.review_prompt(review) + fallback_prompt]
                 else:
                     scratch = Path(review["schema"]).parent / "scratch"
                     scratch.mkdir()
                     rec["scratch"] = str(scratch)
-                    argv = codex_run.agy_review_argv(argv, review["schema"], codex_run.review_prompt(review),
-                                                     scratch)
+                    argv = codex_run.agy_review_argv(argv, review["schema"],
+                                                     codex_run.review_prompt(review) + fallback_prompt, scratch)
                 if bind_phase_base:
                     with _remote_heads_scope(root, fresh=True):
                         published = phase_base(root, branch)
@@ -4518,6 +4594,214 @@ def set_track(root: Path, issue: int, track: str) -> int:
     return 0
 
 
+def _fallback_policy(root: Path, base: str) -> tuple[dict, str | None]:
+    from attest_evidence import review_policy
+
+    return review_policy(root, base) if base else ({}, "the reviewed base is unknown")
+
+
+def _fallback_family(model: str | None, rules: dict) -> str | None:
+    from attest_evidence import family_of
+
+    return family_of(model, rules.get("ranks") or {}, rules.get("families") or [])
+
+
+def _fallback_round(root: Path, work: str, plan_review: bool, head: str) -> int:
+    import attest
+    from attest_evidence import _records_at
+
+    rows = _records_at(root, head, _review.PLAN_KINDS + ("plan-archive",), _review.JOURNAL_DIR)
+    if rows is None:
+        raise ValueError("the reviewed round cannot be read")
+    args = argparse.Namespace(work=work + ("-plan" if plan_review else ""), round_=None)
+    return attest.round_problems(args, root, root / _review.JOURNAL_DIR, rows)[0]
+
+
+def _record_review_unavailable(root: Path, rec: dict, reason: str, cause: str) -> str:
+    import _dispatch_codex as codex_run
+
+    branch = rec["branch"]
+    head = (rec.get("binding") or {}).get("head") or rec["start_head"]
+    plan_review = bool(rec["plan_review"])
+    work = rec.get("work") or review_work(root, head, branch, rec["issue"], rec.get("plan_paths", []))
+    return codex_run.record_unavailable(
+        _records_dir(root), issue=rec["issue"], phase="review", model=rec["model"], branch=branch,
+        reason=reason, head=head, harness=rec["harness"], cause=cause, work=work,
+        plan_review=plan_review, round_=_fallback_round(root, work, plan_review, head),
+        invocation=rec["invocation"])
+
+
+def _fallback_offer(root: Path, rec: dict, rows: list[dict]) -> tuple[dict, str, str]:
+    """Resolve the current slot, bound row and plan without touching the checkout."""
+    import _dispatch_codex as codex_run
+    from attest_evidence import _plan
+
+    if (rec.get("phase") != "review" or rec.get("lens") or rec.get("remote") or rec.get("fallback_row")
+            or rec.get("harness") not in SUPERVISED or not rec.get("invocation")):
+        raise ValueError("the latest session does not allow fallback")
+    branch = rec["branch"]
+    if f"refs/heads/{branch}" in _review.integration_targets(root):
+        raise ValueError("fallback requires a work branch")
+    head = (rec.get("binding") or {}).get("head") or rec.get("start_head")
+    work = rec.get("work")
+    if not head or not work or _out(root, "rev-parse", "--verify", f"refs/heads/{branch}") != head:
+        raise ValueError("the unavailable invocation is stale or the reviewed head is unknown")
+    launch_refusal = rec.get("launch_refusal")
+    causes = ("auth", "missing") if launch_refusal else ("failed",)
+    row = next((r for r in reversed(rows) if r.get("cause") in causes and
+                all(r.get(key) == value for key, value in (
+                    ("branch", branch), ("invocation", rec["invocation"]), ("head", head),
+                    ("work", work), ("plan_review", bool(rec.get("plan_review"))),
+                    ("harness", rec["harness"]), ("model", rec.get("model")), ("issue", rec.get("issue")),
+                ))), None)
+    if row is None:
+        raise ValueError("the latest invocation has no qualifying unavailability row")
+    if not launch_refusal:
+        if codex_run.outcome(rec, _same_process(rec)) != "failed":
+            raise ValueError("the latest review no longer has a failed receipt")
+        codex_run.check_failed_review(rec)
+
+    base = _integration_base(root, head)
+    if not base or (not launch_refusal and rec["binding"].get("base") != base):
+        raise ValueError("the review's integration base changed or is unreadable")
+    state, plan, text, _ = _plan(root, {_review.work_key(work)}, head, work=work, strict_identity=True)
+    if state != "ok" or _review.record_kind(plan) == "plan-archive":
+        raise ValueError(f"expected a single active plan for {work}, found {state}")
+    if rec.get("plan_review") and rec.get("plan_paths") and rec["plan_paths"] != [plan]:
+        raise ValueError("the review's plan paths do not bind one active plan")
+    ids = _review._plan_work_ids(_review.plan_stem(plan), _review.readable(text), include_dedated=True) | {work}
+    keys = {_review._verdict_key(key) for item in ids for key in (item, item + "-plan")}
+    compared = _review.range_records(root, base, head)
+    if not compared.cap_readable:
+        raise ValueError("the review journal is unreadable")
+    if any(r["verdict"] == "block" and _review._verdict_key(r["work"]) in keys for _, r in compared.seen):
+        raise ValueError(f"a review block for {work} stands in the integration range")
+    if row.get("round") != _fallback_round(root, work, bool(rec["plan_review"]), head):
+        raise ValueError("the review round changed or is unknown")
+    return row, base, plan
+
+
+def _fallback_target(root: Path, rec: dict, row: dict, base: str) -> tuple[str, str, str | None]:
+    """Pick a runnable review cell whose family is measured on the reviewed base."""
+    rules, problem = _fallback_policy(root, base)
+    authors = _review_start_authors(root, rec, row["work"], row["head"], base)
+    families = {_fallback_family(model, rules) for model in authors}
+    if problem or len(families) != 1 or None in families:
+        state = "planned" if rec["plan_review"] else "pushed"
+        raise ValueError(f"author family is unknown: need attributable {state} reports naming known models "
+                         f"and one family for {rec['branch']}")
+    family, = families
+    failed = _fallback_family(row["model"], rules)
+    if failed is None or failed == family:
+        raise ValueError("the unavailable reviewer must be of a known other family")
+    policy = load_policy(root)
+    base_runtime = runtime_harness(policy, "review")
+    tier, cls, plan_review = rec.get("tier"), rec.get("cls"), rec["plan_review"]
+    if type(tier) is not int:
+        raise ValueError("the failed review has no tier")
+    key = PLAN_REVIEW_CELL if plan_review else "review"
+    for harness in dict.fromkeys((base_runtime, *HARNESSES)):
+        if harness not in HARNESSES or harness == row["harness"]:
+            continue
+        selected, _ = _candidate(root, harness, tier=tier, cls=cls, plan_review=plan_review,
+                                 plan_paths=rec.get("plan_paths", []), author_families=[], rules=rules,
+                                 branch=rec["branch"], base_runtime=base_runtime)
+        if not selected:
+            continue
+        candidate = policy if harness == base_runtime else load_policy(root, harness=harness)
+        cell = cell_for(candidate, tier, key, cls)
+        if _fallback_family(cell.model, rules) != family:
+            continue
+        if harness == "claude":
+            command = command_of(candidate, key, cell)
+            effort, _ = effective_effort(candidate, key, cell, command)
+            argv = build_argv(candidate, cell.model, "PROMPT", rec["branch"], rec["issue"],
+                              "review", effort, cell.command)
+            if not _claude_pins_model(argv, cell.model):
+                continue
+        return harness, cell.model, None if harness == base_runtime and harness != "codex" else harness
+    raise ValueError("no runnable review cell pins a model of the measured author family")
+
+
+def fallback(root: Path, work: str, *, plan_review: bool = False) -> int:
+    """The steward's explicit path. A stopped or superseded invocation cannot authorize it."""
+    import _dispatch_codex as codex_run
+    from form import write_skip
+
+    published = None
+    try:
+        if os.environ.get("PROCESS_WORKER"):
+            raise ValueError("the steward or owner must run fallback outside a worker session")
+        with _FileLock(_records_dir(root) / START_LOCK):
+            sessions = _record_files(root, strict=True)
+            if sessions.scan_error or sessions.invalid:
+                raise ValueError("the local session inventory is unreadable")
+            matches = [r for r in sessions if r.get("phase") == "review"
+                       and r.get("work") == work and bool(r.get("plan_review")) == plan_review]
+            if len(matches) != 1:
+                raise ValueError(f"expected one current review invocation for {work}")
+            rec, = matches
+            branch = rec["branch"]
+            row, base, plan = _fallback_offer(root, rec, codex_run.unavailable_rows(_records_dir(root)))
+            target, model, harness = _fallback_target(root, rec, row, base)
+            wt = _worktrees(root).get(branch)
+            head = row["head"]
+            if (wt is None or _out(wt, "rev-parse", "HEAD") != head or codex_run.dirty(wt)):
+                raise ValueError("fallback needs a clean worktree on the reviewed head")
+            remote = _remote_head_or_none(root, branch)
+            if not remote or _git(root, "merge-base", "--is-ancestor", remote, head).returncode:
+                raise ValueError("origin does not hold a readable ancestor of the reviewed head")
+            key = work + ("-plan" if plan_review else "")
+            reason = " ".join(row["reason"].split())[:160]
+            write_skip(wt, plan, key, "cross-model", f"{row['harness']} unavailable {row['id']} — {reason}")
+            expected = (wt / plan).read_bytes()
+            message = f"process: skipped cross-model (family fallback, row {row['id']})"
+            commit = _git(wt, "--literal-pathspecs", "commit", "-m", message, "--", plan)
+            if commit.returncode:
+                raise ValueError(f"could not commit the skip: {commit.stderr.strip()}")
+            tip = _out(wt, "rev-parse", "HEAD")
+            committed = _git(wt, "show", f"{tip}:{plan}")
+            paths = _git(wt, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", head, tip)
+            if (_out(wt, "rev-list", "--parents", "-n", "1", tip).split() != [tip, head]
+                    or paths.returncode or paths.stdout != plan + "\0" or committed.returncode
+                    or committed.stdout.encode("utf-8", errors="surrogateescape") != expected
+                    or codex_run.dirty(wt)):
+                raise ValueError(f"the local skip commit {tip} changed more than expected")
+            push = _git(wt, "push", "--no-follow-tags", "--recurse-submodules=no", "origin",
+                        f"{tip}:refs/heads/{branch}")
+            if push.returncode:
+                raise ValueError(f"push rejected; local skip commit {tip} remains. {push.stderr.strip()}")
+            published = tip
+            observations: list[Callable[[], None]] = []
+            with _remote_heads_scope(root, fresh=True):
+                rc = _start(root, issue=rec["issue"], phase="review", tier=rec["tier"], branch=branch,
+                            title=None, dry_run=False, owner_approved=False, plan_review=plan_review,
+                            stale_plan_ok=False, harness=harness, cls=rec.get("cls"), track=rec.get("track"),
+                            over_wip=None, settings=steering_settings(root), observations=observations,
+                            _fallback={**row, "head": tip, "model": model})
+        for observe in observations:
+            observe()
+        if rc:
+            print(f"dispatch: fallback skip is published at {tip}; review start failed", file=sys.stderr)
+        elif Path(__file__).with_name("observe_events.py").is_file():
+            observed = {"kind": "review.fallback", "at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+                        "row": row["id"], "work": work, "issue": rec["issue"], "plan_review": plan_review,
+                        "head": tip, "failed_harness": row["harness"], "target_harness": target}
+            try:
+                from observe_events import append
+
+                if not append(root, observed):
+                    print(f"dispatch: lost review.fallback observation for {row['id']}", file=sys.stderr)
+            except (ImportError, OSError, ValueError) as error:
+                print(f"dispatch: lost review.fallback observation for {row['id']} — {error}", file=sys.stderr)
+        return rc
+    except (OSError, ValueError, _review.GitReadError, SystemExit) as exc:
+        print(f"dispatch: fallback refused — {exc}", file=sys.stderr)
+        if published:
+            print(f"dispatch: fallback skip is published at {published}", file=sys.stderr)
+        return 3
+
+
 def handoff(root: Path, branch: str, implementer: str | None = None, *,
             suppress_duplicate_block: bool = False) -> int:
     """A finished Codex review: verified, attested and pushed by `_dispatch_codex.handoff`,
@@ -4533,13 +4817,15 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
         done = codex_run.handoff(root, rec, implementer=implementer)
     except codex_run.CodexUnavailable as exc:
         # no usable review from this run: the recorded way out, with its row id
-        row = codex_run.record_unavailable(
-            _records_dir(root), issue=rec.get("issue"), phase="review", model=rec.get("model", ""),
-            branch=branch, reason=str(exc), head=(rec.get("binding") or {}).get("head"),
-            harness=codex_run.reviewer_of(rec))
+        try:
+            row = _record_review_unavailable(root, rec, str(exc), exc.cause)
+        except (ValueError, OSError, _review.GitReadError) as error:
+            print(f"dispatch: handoff refused — cannot bind review failure: {error}", file=sys.stderr)
+            return 3
         print(f"dispatch: handoff refused — {exc}\n"
               + codex_run.fallback_hint(rec.get("issue"), "review", bool(rec.get("plan_review")), row,
-                                        rec.get("tier"), rec.get("work"), harness=codex_run.reviewer_of(rec)),
+                                        rec.get("tier"), rec.get("work"), harness=codex_run.reviewer_of(rec),
+                                        offered=not rec.get("lens") and not rec.get("fallback_row")),
               file=sys.stderr)
         return 3
     except ValueError as exc:
@@ -5032,6 +5318,11 @@ def _phase_over_by_report(root: Path, rec: dict) -> bool:
 
 
 def stop(root: Path, branch: str, *, force: bool, keep_report: bool = False) -> int:
+    with _FileLock(_records_dir(root) / START_LOCK):
+        return _stop(root, branch, force=force, keep_report=keep_report)
+
+
+def _stop(root: Path, branch: str, *, force: bool, keep_report: bool) -> int:
     try:
         found = _load_record(root, branch)
     except (OSError, ValueError) as exc:
@@ -5043,6 +5334,10 @@ def stop(root: Path, branch: str, *, force: bool, keep_report: bool = False) -> 
         print(f"dispatch: {branch} was not started by this tool — stop only what you started", file=sys.stderr)
         return 2
     p, rec = found
+    if rec.get("launch_refusal"):
+        p.unlink()
+        print(f"dispatch: cleared the launch refusal for {branch}")
+        return 0
     if supervised_run(rec):
         import _dispatch_codex as codex_run  # noqa: PLC0415
         wt = Path(rec["worktree"]) if rec.get("worktree") else None
@@ -6737,8 +7032,8 @@ def _emit_once_blocked(root: Path, rec: dict, note: str) -> None:
 def _autopilot_review_handoffs(root: Path, *, dry_run: bool = False) -> int:
     """Run eligible ended local supervised (Codex, agy) review handoffs with bounded one-shot
     retries and failure markers so corrupt/unpushable/off-schema runs never loop or spam
-    reports. A run that ended failed or interrupted (its deadline) is handed off once too:
-    its way out is recorded and reported `blocked`, once."""
+    reports. Failed and interrupted runs both report `blocked` once. Only a
+    qualifying failure records unavailability."""
     import _dispatch_codex as codex_run  # noqa: PLC0415
     handled = 0
     for rec in records(root):
@@ -7646,6 +7941,8 @@ def _chain(root: Path, *, dry_run: bool = False, service_tick: bool = False) -> 
     for name, why in getattr(snapshot, "invalid", {}).items():
         print(f"dispatch: {name} — record unknown: {why}", file=sys.stderr)
     for rec in snapshot:
+        if rec.get("launch_refusal"):
+            continue  # This is an offer for the steward, not a phase to advance.
         row, ctx = _chain_context(root, rec, reports, dry_run, service_tick=service_tick)
         result = globals()[row.judge](ctx)
         if isinstance(result, Hold):
@@ -7819,6 +8116,9 @@ def main(argv: list[str]) -> int:
     ho = sub.add_parser("handoff", help="verify a finished Codex review, attest it and push")
     ho.add_argument("branch")
     ho.add_argument("--implementer", help="the model that wrote what was reviewed, when no report names it")
+    fb = sub.add_parser("fallback", help="publish a bound skip and start a same-family review")
+    fb.add_argument("--work", required=True)
+    fb.add_argument("--plan-review", action="store_true")
     lg = sub.add_parser("log")
     lg.add_argument("branch")
     lg.add_argument("--lines", type=int, default=30)
@@ -7899,6 +8199,8 @@ def main(argv: list[str]) -> int:
         return set_track(root, a.issue, a.track)
     if a.command == "handoff":
         return handoff(root, a.branch, a.implementer)
+    if a.command == "fallback":
+        return fallback(root, a.work, plan_review=a.plan_review)
     if a.command == "state":
         view = controller_view(root)
         if a.json:

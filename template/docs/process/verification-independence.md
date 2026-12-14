@@ -416,7 +416,12 @@ enforces what a language-agnostic gate honestly can, and no more:
     `model-policy.local.json`; a base older than these rules takes the
     checkout's stricter floor) a code-review pass carries `cross-model`, or
     `single-family` plus `skipped cross-model` — the declaration names why
-    the second family did not run. The value is read at the reviewed
+    the second family did not run. On a qualifying local provider refusal
+    the steward or owner can run `dispatch.py fallback --work <id>` (add
+    `--plan-review` for the plan). The command checks the latest invocation,
+    reviewed head, author-family evidence and standing review records before
+    publishing the skip and starting the review. The skip binds to work and
+    review kind and can cover later passes of that work. The value is read at the reviewed
     **base**: a branch based on a policy that still says 3 keeps 3 until it
     rebases, and a base without the key takes the default. The push gate's
     tier arithmetic (`independence_problems`) still asks this from Tier 3

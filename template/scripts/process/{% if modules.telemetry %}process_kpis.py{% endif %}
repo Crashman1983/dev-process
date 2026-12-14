@@ -5683,7 +5683,8 @@ def independence_table(root: Path, since: datetime, until: datetime) -> dict:
         if type(issue) is int and issue > 0:
             issues.add(issue)
         path = row.get("path")
-        paths[path if path in ("route", "flag", "cell", "remote", "lens", "other") else "unknown"] += 1
+        paths[path if path in ("route", "flag", "cell", "remote", "lens", "other", "family-fallback")
+              else "unknown"] += 1
         model = row.get("reviewer_model")
         relation, reason = "unknown", None
         if row["conflicting"]:
@@ -5730,6 +5731,7 @@ def independence_table(root: Path, since: datetime, until: datetime) -> dict:
         "launches": len(rows), "issues": len(issues), "by_relation": dict(relations),
         "unknown_reasons": dict(reasons), "unknown_share": relations["unknown"] / len(rows) if rows else None,
         "by_path": dict(paths), "declared": list(declarations.values()) if declarations is not None else None,
+        "fallbacks": sum(row["kind"] == "review.fallback" for row in records),
         "refuter": "unknown", "append_losses": "unavailable", "unkeyed": unkeyed, "coverage": coverage,
         "over_two_families": sorted(work for work, families in families_seen.items() if len(families) > 2),
     }

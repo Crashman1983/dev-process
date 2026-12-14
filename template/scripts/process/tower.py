@@ -2079,10 +2079,13 @@ def codex_findings(root: Path, wts: list[dict]) -> list[dict]:
     from attest_evidence import review_policy  # noqa: PLC0415
     import dispatch as _dispatch  # noqa: PLC0415
     out: list[dict] = []
-    known = codex_run.unavailable_ids(_dispatch._records_dir(root))
+    records_dir = _dispatch.common_dir(root) / _dispatch.DISPATCH_DIR
+    rows = codex_run.unavailable_rows(records_dir)
+    known = {(r.get("harness", "codex"), r["id"]) for r in rows
+             if r.get("harness", "codex") in ("codex", "antigravity")}
     rules, _problem = review_policy(root, "HEAD")
     ranks, fams = rules.get("ranks") or {}, rules.get("families") or []
-    seen_skips: set[tuple[str, str]] = set()
+    seen_skips: set[tuple[str, str, str]] = set()
     lines: dict[tuple[str, str], list[tuple[str, str]]] = {}
     active: set[str] = set()  # work ids of active plans: a block answered and merged is history
     valid_roots = [Path(wt["path"]) for wt in (wts or [{"path": str(root)}])
@@ -2093,8 +2096,9 @@ def codex_findings(root: Path, wts: list[dict]) -> list[dict]:
             active |= _work_ids(_review.plan_stem(rel), text)
             for m in _review.SKIP_LINE.finditer(text):
                 reason = m.group("reason").split()
-                if reason[:2] == ["codex", "unavailable"] and len(reason) > 2 and reason[2] not in known:
-                    seen_skips.add((rel, reason[2]))
+                if (len(reason) > 2 and reason[0] in ("codex", "antigravity")
+                        and reason[1] == "unavailable" and (reason[0], reason[2]) not in known):
+                    seen_skips.add((rel, reason[0], reason[2]))
     active_issues = {w for w in active if w.isascii() and w.isdigit()}
     # Pass 2: read journal shards deduplicated by (rel_path, sha256(bytes))
     seen_blobs: set[tuple[str, str]] = set()
@@ -2129,12 +2133,32 @@ def codex_findings(root: Path, wts: list[dict]) -> list[dict]:
                         bucket = lines.setdefault((r["work"], r["head"]), [])
                         if entry not in bucket:
                             bucket.append(entry)
-    for rel, row in sorted(seen_skips):
-        out.append({"kind": "codex-skip-unmatched", "severity": "low",
-                    "what": f"{rel}: `codex unavailable {row}` names no attempt recorded on this host",
-                    "because": "a cross-model skip should point at a recorded Codex refusal "
+    for rel, harness, row in sorted(seen_skips):
+        out.append({"kind": "codex-skip-unmatched" if harness == "codex" else "skip-unmatched",
+                    "severity": "low",
+                    "what": f"{rel}: `{harness} unavailable {row}` names no attempt recorded on this host",
+                    "because": "a cross-model skip should point at a refusal of the named harness "
                                "(dispatch records/codex/unavailable.jsonl) — another host may hold it; if none "
                                "does, the skip was never tried"})
+    if any(row.get("cause") in ("auth", "missing", "failed") for row in rows):
+        sessions = _dispatch._record_files(root, strict=True)
+        if sessions.scan_error or sessions.invalid:
+            out.append({"kind": "local-findings-error", "severity": "low",
+                        "what": "review fallback session inventory", "because": "unreadable dispatch records"})
+        else:
+            for rec in sessions:
+                if rec.get("work") not in active:
+                    continue
+                try:
+                    row, _, _ = _dispatch._fallback_offer(root, rec, rows)
+                except (ValueError, OSError, _review.GitReadError):
+                    continue
+                choice = " --plan-review" if row["plan_review"] else ""
+                command = f"dispatch.py fallback --work {shlex.quote(row['work'])}{choice}"
+                out.append({"kind": "review-fallback-available", "severity": "low", "branch": row["branch"],
+                            "what": f"work={row['work']}: {row['harness']} unavailable {row['id']} "
+                                    f"— {row['reason']}",
+                            "because": f"The steward or owner can run {command}"})
     for (work, head), entries in sorted(lines.items()):
         if work.removesuffix("-plan") not in active:
             continue
