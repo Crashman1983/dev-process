@@ -13,6 +13,7 @@ Gate code: `_dispatch_codex.py`, `dispatch.py`, `form.py`, `attest.py`, `process
 - DECISION 2026-12-14 owner: JSON reviews take the place of `form-strict` in the activation queue; `form-strict` stays in shadow.
 - DECISION 2026-12-14 owner: a Claude reviewer has the same read-only rights as the other reviewers by default.
 - DECISION 2026-12-14 owner: the old self-attesting path may be removed once the activation row holds, no earlier than v2.135.
+- DECISION 2026-12-14 owner: this release also takes the upgrade comparison and the fix for #551 (roadmap deviation). The comparison evaluates the same active review journals with the old and new gates during the update and shows only changed decisions, newly blocked or newly released, with the reason. Unclear cases stay blocked. The #551 fix makes the pass after the owner's round-cap decision clear the blocks of the same round.
 
 ## 1. Goal and the brake it removes
 
