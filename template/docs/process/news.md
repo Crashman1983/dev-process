@@ -36,6 +36,10 @@ Reminders can now be snoozed for an hour or until tomorrow morning.
 writes it with the change; the review asks for it (`review-checklist.md`,
 Completeness). `news.py check` tells whether all fragments are well formed.
 
+For example, a process release could describe **Nightly coverage** this way.
+You can see which scheduled nightly checks ran, which dates were missed and
+which full-suite failures point to possible selection misses.
+
 ## NEWS.md
 
 `uv run scripts/process/news.py render` writes `NEWS.md` from all fragments:

@@ -775,7 +775,7 @@ def test_failed_cleanup_keeps_the_verdict(tmp_path, ref):
     assert len(_ledger(rig)["owed"]) == 1
 
 
-def test_next_run_removes_owed_runs_and_clears_the_ledger(tmp_path):
+def test_next_run_removes_owed_runs_and_clears_cleanup_debt(tmp_path):
     rig = Rig(tmp_path, ignore="out/\nid.txt\n")
     assert rig.run("sh", "-c", _lock_own_ref("head")).returncode == 0
     (owed,) = _ledger(rig)["owed"]
@@ -783,7 +783,9 @@ def test_next_run_removes_owed_runs_and_clears_the_ledger(tmp_path):
         lock.unlink()
     r = rig.run("true")
     assert r.returncode == 0, r.stderr
-    assert _ledger(rig) is None and owed not in rig.runs_left()
+    ledger = _ledger(rig)
+    assert ledger["owed"] == [] and owed not in rig.runs_left()
+    assert "repo" in ledger
     assert not [x for x in rig.lane_refs() if owed in x]
 
 

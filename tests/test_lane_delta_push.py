@@ -668,7 +668,9 @@ def test_duplicate_full_packs_are_left_for_the_host_step(tmp_path, monkeypatch):
     assert len(before) == 2
     monkeypatch.setattr(mod, "MAINTAIN_ROLL_MAX_BYTES", 100)
     assert mod._repack_plan(mod._pack_inventory(repo)["packs"], 0, 0) == "size"
-    assert mod._host_maintain(rroot, "full", None, None) is None
+    warning, inventory = mod._host_maintain(rroot, "full", None, None)
+    assert warning is None and inventory["plan"] == "size"
+    assert inventory["eligible"] == inventory["total"] == len(before)
     assert _packs(repo) == before
 
 
@@ -700,14 +702,16 @@ def test_a_failed_repack_backs_off_for_a_day(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{shim}{os.pathsep}{os.environ['PATH']}")
     evicted = []
     monkeypatch.setattr(mod, "_keep_evict", lambda *a: evicted.append(a))
-    assert "exited 1" in mod._host_maintain(rroot, "full", None, None)
+    warning, inventory = mod._host_maintain(rroot, "full", None, None)
+    assert "exited 1" in warning and inventory["plan"] == "roll"
     backoff = rroot / "repo.maintain.backoff"
     assert backoff.exists()
-    assert mod._host_maintain(rroot, "full", None, None) is None
+    assert mod._host_maintain(rroot, "full", None, None) == (None, None)
     assert log.read_text().split() == ["repack"]
     old = time.time() - 25 * 3600
     os.utime(backoff, (old, old))
-    assert mod._host_maintain(rroot, "full", None, None)
+    warning, inventory = mod._host_maintain(rroot, "full", None, None)
+    assert "exited 1" in warning and inventory["plan"] == "roll"
     assert log.read_text().split() == ["repack", "repack"]
     assert len(evicted) == 3
 
@@ -746,21 +750,25 @@ def test_maintenance_problems_are_warnings_not_the_verdict(tmp_path, monkeypatch
     if case == "timeout-full":
         monkeypatch.setattr(mod, "MAINTAIN_TIMEOUT_S", 0.5)
         monkeypatch.setattr(mod, "MAINTAIN_MIN_BUDGET_S", 0.1)
-        assert "timed out" in mod._host_maintain(rroot, "full", None, None)
+        warning, inventory = mod._host_maintain(rroot, "full", None, None)
+        assert "timed out" in warning and inventory["plan"] == "roll"
         assert backoff.exists()
     elif case == "timeout-short":
         monkeypatch.setattr(mod, "MAINTAIN_TIMEOUT_S", 2.0)
         monkeypatch.setattr(mod, "MAINTAIN_MIN_BUDGET_S", 0.1)
-        assert "timed out" in mod._host_maintain(rroot, "full", None, 30.6)
+        warning, inventory = mod._host_maintain(rroot, "full", None, 30.6)
+        assert "timed out" in warning and inventory["plan"] == "roll"
         assert not backoff.exists()
     elif case == "no-budget":
-        assert mod._host_maintain(rroot, "full", None, 34.0) is None
+        assert mod._host_maintain(rroot, "full", None, 34.0) == (None, None)
         assert not log.exists() and not backoff.exists()
     elif case == "no-deadline":
-        assert mod._host_maintain(rroot, "full", None, None) is None
+        warning, inventory = mod._host_maintain(rroot, "full", None, None)
+        assert warning is None and inventory["plan"] == "roll"
         assert log.read_text().split() == ["repack"]
     else:
-        assert mod._host_maintain(rroot, "full", None, None) is None
+        warning, inventory = mod._host_maintain(rroot, "full", None, None)
+        assert warning is None and inventory["plan"] == "roll"
         assert not log.exists()
     assert len(evicted) == 1
     if case.startswith("timeout"):  # the repack's whole session is dead (a zombie is: Z/X)

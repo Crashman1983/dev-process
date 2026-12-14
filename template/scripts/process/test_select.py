@@ -2029,6 +2029,50 @@ def _nightly_timeout(cfg: dict | None) -> float:
     return (cfg or {}).get("merge_suite_timeout", DEFAULT_SUITE_TIMEOUT)
 
 
+def _nightly_observation(job: str) -> dict:
+    epoch, nanos = divmod(time.time_ns(), 1_000_000_000)
+    started = dt.datetime.fromtimestamp(epoch, dt.timezone.utc).astimezone().replace(microsecond=nanos // 1_000)
+    at = started.isoformat()
+    return {"kind": "nightly", "job": job, "attempt": f"nightly:{job}:{epoch}.{nanos:09d}:{os.getpid()}",
+            "at": at, "started_at": at, "local_date": started.date().isoformat(),
+            "head": None, "result": "error"}
+
+
+def _record_nightly(root: Path, row: dict) -> None:
+    try:
+        try:
+            from observe_events import record_row  # noqa: PLC0415
+        except ImportError:
+            return  # the optional telemetry module (or its newer record API) is absent
+        record_row(root, "nightly", row)
+    except Exception as exc:  # an observation must not change the nightly verdict or exit
+        print(f"test_select: nightly observation {row['attempt']} could not be recorded — {exc}",
+              file=sys.stderr)
+
+
+def _nightly_job(root: Path, job: str, cmd: list[str]) -> int:
+    row = _nightly_observation(job)
+    try:
+        try:
+            cfg = testing_config.load(root)
+            rc = run_isolated(cmd, cwd=root, timeout=_nightly_timeout(cfg)).returncode
+        except OSError as exc:
+            row["result"] = "launch-failed"
+            print(f"test_select: nightly {job} — cannot launch: {exc}", file=sys.stderr)
+            return 127
+        except subprocess.TimeoutExpired as exc:
+            row["result"] = "aborted"
+            print(f"test_select: nightly {job} — timed out after {exc.timeout:g} s", file=sys.stderr)
+            return EX_TEMPFAIL
+        except KeyboardInterrupt:
+            row["result"] = "aborted"
+            raise
+        row["result"] = "green" if rc == 0 else "aborted" if rc == EX_TEMPFAIL or rc < 0 else "red"
+        return 128 - rc if rc < 0 else rc
+    finally:
+        _record_nightly(root, row)
+
+
 def nightly(root: Path, *, status: bool) -> int:
     import train  # noqa: PLC0415
 
@@ -2038,21 +2082,29 @@ def nightly(root: Path, *, status: bool) -> int:
               f"head {str(rec.get('head') or '?')[:12]}"
               + (f"; {problem}" if problem else "; healthy"))
         return 1 if problem else 0
-    if train._refuse_git_overrides():
-        return EX_CANNOT_JUDGE
+    observation = _nightly_observation("full")
     try:
-        with train._TrainLock(root):
-            return _nightly_locked(root, train)
-    except train._TrainBusy as exc:
-        print(f"test_select: nightly — {exc}", file=sys.stderr)
-        return EX_TEMPFAIL
-    except (OSError, RuntimeError, GitReadError, ValueError) as exc:
-        print(f"test_select: nightly — {exc}", file=sys.stderr)
-        return EX_CANNOT_JUDGE
+        if train._refuse_git_overrides():
+            observation["result"] = "refused"
+            return EX_CANNOT_JUDGE
+        try:
+            with train._TrainLock(root):
+                return _nightly_locked(root, train, observation)
+        except train._TrainBusy as exc:
+            observation["result"] = "busy"
+            print(f"test_select: nightly — {exc}", file=sys.stderr)
+            return EX_TEMPFAIL
+        except (OSError, RuntimeError, GitReadError, ValueError) as exc:
+            observation["result"] = "error"
+            print(f"test_select: nightly — {exc}", file=sys.stderr)
+            return EX_CANNOT_JUDGE
+    finally:
+        _record_nightly(root, observation)
 
 
-def _nightly_locked(root: Path, train) -> int:
+def _nightly_locked(root: Path, train, observation: dict) -> int:
     def refuse(why: str) -> int:
+        observation["result"] = "refused"
         print(f"test_select: nightly — {why}; nothing ran, nothing recorded", file=sys.stderr)
         return EX_CANNOT_JUDGE
 
@@ -2083,7 +2135,9 @@ def _nightly_locked(root: Path, train) -> int:
     if not record_full_run(root, tree, None, "running", **keys):
         return refuse("cannot publish the running record")
 
+    observation["head"] = tip
     verdict, evidence, proof, rc = "unjudged", None, None, EX_CANNOT_JUDGE
+    suite_error = False
     try:
         out: list[tuple[str, list[str]]] = []
         os.environ.pop(flakes.SELECT_ENV, None)
@@ -2096,6 +2150,7 @@ def _nightly_locked(root: Path, train) -> int:
             verdict = "red"
             evidence = certificate.run_evidence(root, cfg["merge_suite"], cfg["merge_scope"])
     except Exception as exc:
+        suite_error = True
         print(f"test_select: nightly — suite could not be judged ({exc})", file=sys.stderr)
     finally:
         if not record_full_run(root, tree, evidence, verdict, **keys, if_running=started, proved_stages=proof):
@@ -2103,6 +2158,7 @@ def _nightly_locked(root: Path, train) -> int:
             if verdict == "green":
                 record_full_run(root, tree, None, "unjudged", **keys, if_running=started)
             verdict = "unjudged"
+    observation["result"] = "error" if suite_error else verdict
     print(f"test_select: nightly — {verdict}" + (", recorded" if verdict in ("green", "red") else ""))
     return (0 if verdict == "green" else 1 if verdict == "red"
             else EX_TEMPFAIL if rc == EX_TEMPFAIL else EX_CANNOT_JUDGE)
@@ -2980,8 +3036,23 @@ def main(argv: list[str]) -> int:
     disarm = sub.add_parser("disarm")
     disarm.add_argument("--why")
     night = sub.add_parser("nightly")
-    night.add_argument("--status", action="store_true")
+    mode = night.add_mutually_exclusive_group()
+    mode.add_argument("--status", action="store_true")
+    mode.add_argument("--job", metavar="NAME", help="observe a project command after --")
+    cmd = None
+    if argv[:1] == ["nightly"] and "--" in argv:
+        split = argv.index("--")
+        argv, cmd = argv[:split], argv[split + 1:]
     args = p.parse_args(argv)
+    if args.command == "nightly" and cmd is not None and args.job is None:
+        if not cmd:
+            p.error("unrecognized arguments: --")
+        night.error("a command requires --job")
+    if args.command == "nightly" and args.job is not None:
+        if args.job == "full" or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", args.job):
+            night.error("--job requires a lowercase job name other than full")
+        if not cmd:
+            night.error("--job requires a command after --")
     try:
         root = repo_root()
         if args.command == "arm":
@@ -2989,7 +3060,7 @@ def main(argv: list[str]) -> int:
         if args.command == "disarm":
             return disarm_main(root, args.why)
         if args.command == "nightly":
-            return nightly(root, status=args.status)
+            return _nightly_job(root, args.job, cmd) if args.job is not None else nightly(root, status=args.status)
         cfg = testing_config.load(root)
         if cfg is None:
             if args.command != "scope":

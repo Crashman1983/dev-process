@@ -3493,7 +3493,8 @@ def _rounded_rounds(rounds: list[dict]) -> list[dict]:
     out = []
     for r in rounds:
         runs = {kind: {"n": v["n"], "build_gates_s": round(v["build_gates_s"], 1),
-                       "suite_s": round(v["suite_s"], 1)} for kind, v in r.get("runs", {}).items()}
+                       "suite_s": round(v["suite_s"], 1), "lanes": dict(v.get("lanes", {}))}
+                for kind, v in r.get("runs", {}).items()}
         out.append({**r, "runs": runs})
     return out
 
@@ -3530,6 +3531,7 @@ def _record_phases(root: Path, stamp: str, phases: dict[str, float], result: str
            "stages": stages or {},
            "branches": list(outcome.get("branches") or []), "held": list(outcome.get("held") or []),
            "deployed": outcome.get("deployed"),
+           "started": outcome.get("started"), "landed_head": outcome.get("landed_head"),
            "ended": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
            "rounds": _rounded_rounds((measure or {}).get("rounds") or [])}
     if departure_id := ((measure or {}).get("shadow") or {}).get("departure_id"):
@@ -5932,6 +5934,7 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
         print(f"train: {busy} — another train run is active; exiting 75 without touching worktrees",
               file=sys.stderr)
         return 75
+    outcome["started"] = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
     ready = False
     try:
         if config_check and cfg_sha and _out(root, "rev-parse", "HEAD") != cfg_sha:
@@ -6096,6 +6099,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
     measure = {} if measure is None else measure
     rounds: list[dict] = measure.setdefault("rounds", [])
     run_now: dict[str, float] | None = None  # the run being counted: its suite and preflight seconds
+    run_lanes: set[str] = set()
     red_cache: dict = {}  # the base's blobs, read once across rounds
 
     def timed(phase: str, fn, *args):
@@ -6116,6 +6120,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         suite (a partial run saves only the suite); the preflight counts in neither."""
         nonlocal run_now
         run_now = {"suite": 0.0, "preflight": 0.0}
+        run_lanes.clear()
         started = time.monotonic()
         try:
             yield
@@ -6126,6 +6131,9 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                 entry["n"] += 1
                 entry["suite_s"] += run_now["suite"]
                 entry["build_gates_s"] += max(0.0, wall - run_now["suite"] - run_now["preflight"])
+                lanes = entry.setdefault("lanes", {})
+                for lane in sorted(run_lanes) or ["no-summary"]:
+                    lanes[lane] = lanes.get(lane, 0) + 1
             run_now = None
 
     preflight_done = not preflight
@@ -6281,8 +6289,12 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             memory = bool(abort_causes) and abort_causes[-1] in ("memory-exit", "memory-host")
             env = {**(env or {}), "PROCESS_TEST_WORKERS": str(max(1, test_workers // 2) if memory else test_workers)}
         obs.clear()
+        keep_from = len(keep) if keep is not None else 0
         state, reason, cause = _marked_verdict(root, stamp, wt, cmd, log, timeout=suite_timeout, env=env,
                                                keep=keep, observe=obs, signatures=signatures)
+        if keep is not None and run_now is not None:
+            summaries, _ = flakes.lane_lines("\n".join(keep[keep_from:]))
+            run_lanes.update(f"remote:{line.lane}" for line in summaries)
         if state == "aborted":
             obs.clear()  # an abort measures nothing (v2.119 T: never load-red)
             last_abort = reason
@@ -6841,7 +6853,8 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         """One aborted run in the round's `aborts`: its reason, the seconds waited before
         its repeat and how the wait ended (None: nothing was repeated after it). Returns
         the entry, for a repeat that comes later (after the fresh base)."""
-        entry = {"reason": last_abort, "wait_s": round(waited, 1), "ended": ended}
+        entry = {"reason": last_abort, "wait_s": round(waited, 1), "ended": ended,
+                 "cause": abort_causes[-1] if abort_causes else None}
         if rounds:
             rounds[-1].setdefault("aborts", []).append(entry)
         return entry
@@ -7659,6 +7672,10 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             print(f"train: the push to {local} failed: {why}. Nothing merged locally; the train "
                   f"branch {branch} stays for inspection:\n{said}", file=sys.stderr)
             return 1
+        if outcome is not None:
+            outcome["landed_head"] = staged
+            if selected_verdict:
+                outcome["selected"] = True
         _record_hold_landing(root, staged, "train", hold_rows, aboard)
         if selected_verdict:
             for line in (r.stdout + "\n" + r.stderr).splitlines():
@@ -7678,7 +7695,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         _record_hold_landing(root, staged, "train", hold_rows, aboard)
     if outcome is not None:
         outcome["branches"] = list(aboard)
-        if selected_verdict:
+        if not push and selected_verdict:
             outcome["selected"] = True
         if quiet_verdict:
             outcome["quiet"] = True
