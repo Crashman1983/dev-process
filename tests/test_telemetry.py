@@ -1003,7 +1003,6 @@ def test_outcomes_default_marker_is_a_proxy_and_no_gh_is_unavailable(render, tmp
     assert t["epics"][0]["quality"] == "proxy" and t["epics"][0]["days_to_usable"] == 54.58
     assert t["bug_origin"]["coverage"] is None and t["bug_origin"]["blind_spot"] is False
     gone = m.outcomes_table(out, now=now, fetch=lambda _r, _s, **_k: (None, "gh is not installed", None))
-    assert gone.pop("device_waiver")["cohort"]["inconclusive"] is True
     assert gone == {"available": False, "reason": "gh is not installed", "days": 90}
     # a duplicate or not-planned closure is no delivery; an epic grouped after its work is not negative
     dropped = dict(epic, stateReason="NOT_PLANNED")
@@ -5064,12 +5063,17 @@ def test_runs_invariant_sample(render_git, tmp_path, shape):
     assert table["invariant"]["sample"] == "inconclusive"
 
 
-def test_nightly_record_to_runs_without_train(render_git, tmp_path):
-    """AC-7: the shared nightly contract works with no train; one shape suffices for transport."""
+@pytest.mark.parametrize("harness", ["claude", "antigravity"])
+def test_nightly_record_to_runs_without_train(render_git, tmp_path, harness):
+    """AC-7: the shared nightly contract works on both harnesses with no train."""
     from datetime import datetime, timedelta, timezone
     from _helpers import load_script
 
-    out = render_git(tmp_path / "cli", {"project_name": "cli", "modules": {"telemetry": True}})
+    agy = harness == "antigravity"
+    out = render_git(tmp_path / "cli", {
+        "project_name": "cli", "harness": harness,
+        "harnesses": {"claude": not agy, "antigravity": agy}, "modules": {"telemetry": True},
+    })
     obs = load_script(out / "scripts/process/observe_events.py")
     kpis = load_script(out / "scripts/process/process_kpis.py")
     offset = timezone(timedelta(hours=-6))
@@ -5100,7 +5104,7 @@ def test_nightly_record_to_runs_without_train(render_git, tmp_path):
         assert attempt[field] == row[field]
     assert attempt["conflicting"] is False
     assert report["coverage"] == {f"{since:%Y-%m}": "none", f"{now:%Y-%m}": "observed"}
-    assert kpis.runs_rows(out, since, until, "nightly") == report["rows"]
+    assert kpis.runs_rows(out, since, until, "nightly") == (report["rows"], report["coverage"])
 
     # A torn row is evidence of damage, not coverage for dates with no attempts.
     (out / f".git/observations-{since:%Y-%m}.jsonl").write_text('{"kind":"nightly"')
@@ -5110,6 +5114,32 @@ def test_nightly_record_to_runs_without_train(render_git, tmp_path):
     assert json.loads(result.stdout)["coverage"][f"{since:%Y-%m}"] == "partial"
 
 
+@pytest.mark.parametrize("hours", [-6, 9])
+def test_nightly_runs_uses_inclusive_local_dates(capture_kpis, hours):
+    """AC-7: a local night remains visible across either UTC month boundary."""
+    from datetime import datetime, timedelta, timezone
+
+    root, kpis, obs = capture_kpis
+    local = timezone(timedelta(hours=hours))
+    now = datetime.now(local).replace(day=1, hour=0 if hours > 0 else 23,
+                                     minute=30, second=0, microsecond=0)
+    started = now if hours > 0 else now - timedelta(days=1)
+    day = started.date()
+    for offset in (-1, 0, 1):
+        at = started + timedelta(days=offset)
+        obs.record_row(root, "nightly", {
+            "attempt": str(offset), "at": at.astimezone(timezone.utc).isoformat(),
+            "started_at": at.isoformat(), "local_date": at.date().isoformat(),
+            "job": "full", "head": None, "result": "refused",
+        })
+    # Stay within one local date. Either edge can live in a different UTC month.
+    result = _kpis(root, "runs", "--kind", "nightly", "--since", day.isoformat(),
+                   "--until", day.isoformat(), "--json")
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert [row["attempt"] for row in report["rows"]] == ["0"]
+    assert kpis.runs_rows(root, day, day, "nightly") == (report["rows"], report["coverage"])
+    assert report["coverage"][f"{started.astimezone(timezone.utc):%Y-%m}"] == "observed"
 
 @pytest.mark.parametrize("shape", ["cli", "mobile"])
 def test_device_waiver_frozen_cohort(capture_kpis, shape, monkeypatch):
@@ -5154,8 +5184,13 @@ def test_device_waiver_frozen_cohort(capture_kpis, shape, monkeypatch):
     assert frozen_result["per_50"] == pytest.approx((50 / 3) if shape == "mobile" else 0)
     assert frozen_result["per_50_upper"] == (50 if shape == "mobile" else 0)
     assert frozen_result["rate_with_device"] == (1 if shape == "mobile" else None)
-    offline = kpis.outcomes_table(root, now=now, days=1, fetch=lambda *a, **kw: (None, "offline", None))
-    assert offline["device_waiver"]["cohort"] == frozen_result
+    with monkeypatch.context() as offline_patch:
+        def unavailable_history(*args, **kwargs):
+            raise OSError("history is unreadable")
+
+        offline_patch.setattr(kpis, "_device_at_closure", unavailable_history)
+        offline = kpis.outcomes_table(root, now=now, days=1, fetch=lambda *a, **kw: (None, "offline", None))
+    assert offline == {"available": False, "reason": "offline", "days": 1}
     cohort_file.unlink()
     assert kpis.outcomes_table(root, now=now, days=1, fetch=_fetch([]))[
         "device_waiver"]["cohort"]["inconclusive"] is True

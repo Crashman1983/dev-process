@@ -146,11 +146,13 @@ def _weak_failures(root: Path, gate: str, since: str | None) -> list[str]:
         return []
     start = _when(since)
     heads = []
-    for name in (EVENTS + ".1", EVENTS):
+    # Read current first so a rotation between reads preserves a copy of it.
+    for name in (EVENTS, EVENTS + ".1"):
         try:
             lines = (common / name).read_text(encoding="utf-8").splitlines()
         except FileNotFoundError:
             continue
+        generation_heads = []
         for line in lines:
             try:
                 ev = json.loads(line)
@@ -162,7 +164,8 @@ def _weak_failures(root: Path, gate: str, since: str | None) -> list[str]:
             if (ev.get("gate") == gate and ev.get("mode") in ("shadow", "sampled")
                     and ev.get("outcome") in ("fail", "timeout") and ev.get("dirty") is False
                     and (start is None or when >= start)):
-                heads.append(str(ev.get("head")))
+                generation_heads.append(str(ev.get("head")))
+        heads[:0] = generation_heads  # oldest generation first in the result
     return heads
 
 

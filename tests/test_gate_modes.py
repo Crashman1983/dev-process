@@ -405,3 +405,38 @@ def test_weak_failures_superset_of_main_through_writer(render_git, tmp_path, sha
                   and event["outcome"] in ("fail", "timeout") and event["dirty"] is False}
     assert main_heads == {"current"}
     assert set(modes._weak_failures(out, gate, None)) == main_heads | {"rolled"}
+
+
+@pytest.mark.parametrize("harness", ["claude", "antigravity"])
+def test_weak_failures_sees_rotation_between_reads(render_git, tmp_path, monkeypatch, harness):
+    """AC-3: the failure in the current log remains visible during one rotation."""
+    from _helpers import load_script
+
+    agy = harness == "antigravity"
+    out = render_git(tmp_path / "rotation", {
+        "project_name": "rotation", "harness": harness,
+        "harnesses": {"claude": not agy, "antigravity": agy}, "modules": {"telemetry": agy},
+    })
+    writer = load_script(out / "scripts/process/gate_events.py")
+    modes = load_script(out / "scripts/process/gate_modes.py")
+    path = writer.events_path(out)
+    rolled = path.with_suffix(".jsonl.1")
+    writer.MAX_BYTES = 1
+    writer.append(path, {"gate": "lint", "outcome": "pass"})
+    writer.append(path, {"gate": "lint", "mode": "shadow", "outcome": "fail",
+                         "dirty": False, "head": "before-rotation"})
+
+    read_text = Path.read_text
+    reads = []
+
+    def read_then_rotate(file, *args, **kwargs):
+        body = read_text(file, *args, **kwargs)
+        if file in (path, rolled):
+            reads.append(file)
+            if len(reads) == 1:
+                writer.append(path, {"gate": "lint", "outcome": "pass"})
+        return body
+
+    monkeypatch.setattr(Path, "read_text", read_then_rotate)
+    assert set(modes._weak_failures(out, "lint", None)) == {"before-rotation"}
+    assert reads == [path, rolled]

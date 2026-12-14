@@ -851,6 +851,19 @@ def test_rendered_tier3_chain_queues_no_lens(mods, monkeypatch, base_harness):
     assert queued["phase"] == "execute" and not queued.get("lens")
 
 
+@pytest.mark.parametrize("base_harness", ["claude", "antigravity"])
+@pytest.mark.parametrize(("override", "expected"), [
+    ({"harness": "codex"}, {"from_tier": 3, "harness": "codex"}),
+    ({"from_tier": 2}, {"from_tier": 2, "harness": "claude"}),
+])
+def test_partial_local_plan_review_lens_keeps_old_defaults(mods, base_harness, override, expected):
+    """AC-13: an update preserves each partial opt-in from the local policy."""
+    data = {**AGY_ONLY, "modules": {"telemetry": True}} if base_harness == "antigravity" else None
+    out, d, _ = mods(data)
+    (out / d.LOCAL_POLICY).write_text(json.dumps({"review_routing": {"plan_review_also": override}}))
+    assert d.load_policy(out)["review_routing"]["plan_review_also"] == expected
+
+
 @pytest.mark.parametrize(("shape", "path", "proof", "relation"), [
     ("cli", "route", "argv", "cross"),
     ("service", "route", "argv", "cross"),
@@ -858,7 +871,8 @@ def test_rendered_tier3_chain_queues_no_lens(mods, monkeypatch, base_harness):
     ("service", "cell", "argv", "cross"),
     ("cli", "lens", "argv", "cross"),
     ("service", "remote", "none", "unknown"),
-    ("cli", "remote-failed", "none", "unknown"),
+    ("cli", "remote-failed", None, None),
+    ("cli", "remote-timeout", None, None),
     ("service", "other", "none", "unknown"),
     ("cli", "mixed", "argv", "unknown"),
     ("cli", "refused", None, None),
@@ -872,7 +886,10 @@ def test_review_start_row_every_path(mods, tmp_path, monkeypatch, capsys, shape,
     from _helpers import load_script
 
     now = datetime.now(timezone.utc)
-    out, d, _ = mods({"project_name": shape, "modules": {"telemetry": path != "telemetry-off"}})
+    render_data = {"project_name": shape, "modules": {"telemetry": path != "telemetry-off"}}
+    if shape == "service" and path != "telemetry-off":
+        render_data.update(harness="claude+antigravity", harnesses={"antigravity": True})
+    out, d, _ = mods(render_data)
     rel = _plan_repo(out)
     if path == "lens":
         with (out / rel).open("a", encoding="utf-8") as plan:
@@ -906,8 +923,15 @@ def test_review_start_row_every_path(mods, tmp_path, monkeypatch, capsys, shape,
         policy["tiers"] = {"2": {"review": {"model": "claude-opus-5", "harness": "claude"}}}
     if path.startswith("remote"):
         policy["phases"] = {"review": {"remote": True}}
-    if path == "remote-failed":
+    if path in ("remote-failed", "remote-timeout"):
         policy["phases"]["review"].update(runner="detached", command="false {prompt}")
+    if path == "remote-timeout":
+        def time_out(argv, *args, **kwargs):
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+        run = subprocess.run
+        monkeypatch.setattr(d.subprocess, "run", lambda argv, *a, **kw: (
+            time_out(argv, *a, **kw) if kw.get("timeout") == 300 else run(argv, *a, **kw)))
     if path == "other":
         policy.update(review_routing=None, phases={"review": {"command": "other {prompt}"}})
     (out / d.LOCAL_POLICY).write_text(json.dumps(policy))
@@ -927,8 +951,9 @@ def test_review_start_row_every_path(mods, tmp_path, monkeypatch, capsys, shape,
     assert not list((out / ".git").glob("observations-*.jsonl")) and not launched
     if path == "lost":
         (out / ".git/observations.lock").mkdir()
-    assert d.start(out, **kwargs, dry_run=False) == (1 if path in ("refused", "remote-failed") else 0)
-    if path != "remote-failed":
+    failed = path in ("refused", "remote-failed", "remote-timeout")
+    assert d.start(out, **kwargs, dry_run=False) == int(failed)
+    if path not in ("remote-failed", "remote-timeout"):
         assert len(launched) == 1
         assert launched[0][1] == out
     if path == "telemetry-off":
@@ -940,13 +965,13 @@ def test_review_start_row_every_path(mods, tmp_path, monkeypatch, capsys, shape,
     obs = load_script(out / "scripts/process/observe_events.py")
     rows, _ = obs.read(out, now - timedelta(days=1), now + timedelta(days=1))
     rows = [r for r in rows if r["kind"] == "review.start"]
-    if path == "refused":
+    if failed:
         assert rows == []
         return
     assert len(rows) == 1
     row, = rows
     assert UUID(row["attempt"]).version == 4
-    expected_path = {"mixed": "route", "remote-failed": "remote"}.get(path, path)
+    expected_path = "route" if path == "mixed" else path
     assert row["path"] == expected_path and row["reviewer_proof"] == proof
     assert row["relation"] == relation and row["base"] == base and row["head"] == head
     assert row["author_models"] == (["claude-opus-5", "gpt-6-sol"] if path == "mixed" else ["gpt-6-sol"])

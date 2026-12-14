@@ -233,6 +233,12 @@ def load_policy(root: Path, harness: str | None = None) -> dict:
         if not isinstance(over, dict):
             raise SystemExit(f"dispatch: {local_name} must be an object laid over {name}")
         data = _merged(data, over)
+        # The removed defaults were in the base policy, which owns the lens.
+        local_routing = over.get("review_routing") if local_name == LOCAL_POLICY else None
+        if isinstance(local_routing, dict) and isinstance(local_routing.get("plan_review_also"), dict):
+            routing = data["review_routing"]
+            routing["plan_review_also"] = {"from_tier": 3, "harness": "claude",
+                                           **routing["plan_review_also"]}
     if harness == "codex":
         _check_codex_variant(data)  # `worker_shell_form` is Claude's: the variant ignores it
     elif "worker_shell_form" in data and not isinstance(data["worker_shell_form"], str):
@@ -4225,15 +4231,13 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         try:
             r = subprocess.run(argv, cwd=root, capture_output=True, text=True, timeout=300, env=git_environment(_worker_env(extra)))
         except (OSError, subprocess.TimeoutExpired) as exc:
-            if isinstance(exc, subprocess.TimeoutExpired):
-                remember_review_start(root, rec, head=remote_head)
             print(f"dispatch: remote start failed: {exc}", file=sys.stderr)
             return 1
-        remember_review_start(root, rec, head=remote_head)
         if r.returncode != 0:
             print(f"dispatch: remote start command exited {r.returncode}: {(r.stderr or r.stdout).strip()[-400:]}",
                   file=sys.stderr)
             return 1
+        remember_review_start(root, rec, head=remote_head)
         rec["handover"] = r.stdout.strip()[-400:]
         _write_record(root, branch, rec)
         _remember_issue(root, issue, branch)

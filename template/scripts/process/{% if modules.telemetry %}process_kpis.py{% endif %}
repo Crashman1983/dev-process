@@ -4569,11 +4569,11 @@ def outcomes_table(root: Path, *, days: int = _OUTCOME_DAYS, now: datetime | Non
     # only an acceptance sub-issue by label or title needs the sub-issues read (r2 m5)
     resolve = usable != "epic-closed" and kind in ("label", "title")
     issues, why, cut = (fetch or _gh_issues)(root, since, resolve_subs=resolve)
+    if issues is None:
+        return {"available": False, "reason": why, "days": days}
     ref = tower.integration_ref(root)
     snapshots: dict = {}
     cohort = _device_waiver_cohort(root, ref, snapshots)
-    if issues is None:
-        return {"available": False, "reason": why, "days": days, "device_waiver": {"cohort": cohort}}
     history = merged_works(root, ref)
     works = history["works"]
     deliveries = _ship_deliveries(works, _train_rows(_common_dir(root)), now)
@@ -4711,7 +4711,6 @@ def outcomes(root: Path | None = None, *, days: int = _OUTCOME_DAYS, as_json: bo
     print(f"[outcomes] value over the last {days} days — epics to usable, disruptive bugs to fixed")
     if not t["available"]:
         print(f"  unavailable: {t['reason']} — outcomes skipped (not zero)")
-        _print_device_cohort(t["device_waiver"]["cohort"])
         return 0
     o1, o2, bo = t["o1_epic_usable"], t["o2_disruptive_fixed"], t["bug_origin"]
     for problem in t["config_problems"]:
@@ -5579,24 +5578,40 @@ def _keyed_observations(records: list[dict]) -> tuple[list[dict], int]:
     return list(attempts.values()), unkeyed
 
 
-def _runs_attempts(root: Path, since: date, until: date, kind: str | None,
-                   coverage: dict[str, str]) -> tuple[list[dict], int]:
+def _runs_attempts(root: Path, since: date, until: date,
+                   kind: str | None) -> tuple[list[dict], int, dict[str, str]]:
     import observe_events
 
-    records, _ = observe_events.read(root, datetime.combine(since, time.min, timezone.utc),
-                                    datetime.combine(until, time.min, timezone.utc), by_month=coverage)
+    if since > until:
+        raise ValueError("runs window must have since <= until")
+    # Read the UTC buckets that can overlap the inclusive producer-local dates.
+    lo = datetime.combine(since, time.min, timezone.utc) - timedelta(days=1)
+    hi = datetime.combine(until, time.min, timezone.utc) + timedelta(days=2)
+    coverage: dict[str, str] = {}
+    records, _ = observe_events.read(root, lo, hi, by_month=coverage)
     included = {kind} if kind is not None else set(observe_events.RECORD_KINDS)
-    return _keyed_observations([row for row in records if row["kind"] in included])
+    in_window = []
+    for row in records:
+        if row["kind"] not in included:
+            continue
+        if row["kind"] == "nightly" and "local_date" in row:
+            day = date.fromisoformat(str(row["local_date"]))
+        else:
+            day = datetime.fromisoformat(row["at"]).date()
+        if since <= day <= until:
+            in_window.append(row)
+    rows, unkeyed = _keyed_observations(in_window)
+    return rows, unkeyed, coverage
 
 
-def runs_rows(root: Path, since: date, until: date, kind: str | None) -> list[dict]:
-    """One row per attempt, for the nightly reader and other local consumers."""
-    return _runs_attempts(root, since, until, kind, {})[0]
+def runs_rows(root: Path, since: date, until: date, kind: str | None) -> tuple[list[dict], dict[str, str]]:
+    """Return attempts in the inclusive date window and coverage by UTC storage month."""
+    rows, _, coverage = _runs_attempts(root, since, until, kind)
+    return rows, coverage
 
 
 def runs_table(root: Path, since: date, until: date, kind: str | None) -> dict:
-    coverage: dict[str, str] = {}
-    rows, unkeyed = _runs_attempts(root, since, until, kind, coverage)
+    rows, unkeyed, coverage = _runs_attempts(root, since, until, kind)
     by_kind: dict[str, Counter] = defaultdict(Counter)
     invariant = []
     for row in rows:
@@ -6971,8 +6986,8 @@ def main() -> int:
     nd.add_argument("--days", type=int, default=_NODE_DAYS)
     nd.add_argument("--json", action="store_true")
     runs = sub.add_parser("runs")
-    runs.add_argument("--since", type=date.fromisoformat, required=True)
-    runs.add_argument("--until", type=date.fromisoformat, required=True)
+    runs.add_argument("--since", type=date.fromisoformat, required=True, help="first local date (inclusive)")
+    runs.add_argument("--until", type=date.fromisoformat, required=True, help="last local date (inclusive)")
     runs.add_argument("--kind", choices=("run", "invariant", "nightly"))
     runs.add_argument("--json", action="store_true")
     independence = sub.add_parser("independence")
@@ -7051,7 +7066,7 @@ def main() -> int:
     if args.cmd == "runs":
         try:
             result = runs_table(ROOT, args.since, args.until, args.kind)
-        except (OSError, ValueError) as exc:
+        except (OSError, OverflowError, ValueError) as exc:
             print(f"runs: {exc}", file=sys.stderr)
             return 2
         return _capture_result("runs", result, args.json)
