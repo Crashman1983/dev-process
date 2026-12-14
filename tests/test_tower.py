@@ -145,11 +145,12 @@ def test_tower_shows_one_owner_preview_per_missing_pin(render, tmp_path, worktre
     out = render(tmp_path / "repo with spaces", {"project_name": "d", "modules": {}})
     _repo(out)
     wt = _worktree(out, "pathless", {"payload.txt": "payload\n"})
-    readable_head = _git(wt, "rev-parse", "HEAD").stdout.strip()
-    missing_head = "1" * 40
+    # Two unreadable reviewed heads: one preview each. A readable head without
+    # a matching plan adds no hold unless a version of that plan is critical.
+    missing_head, other_missing = "1" * 40, "2" * 40
     work = "acme/widget#7"
     _write_pin(wt, work, missing_head)
-    _write_pin(wt, work, readable_head, round_number=2)
+    _write_pin(wt, work, other_missing, round_number=2)
     _git(wt, "add", "-A")
     _git(wt, "commit", "-qm", "retain pathless pins")
     if not worktree:
@@ -161,7 +162,7 @@ def test_tower_shows_one_owner_preview_per_missing_pin(render, tmp_path, worktre
     assert row["reason"] == "review-head-unreadable"
     commands = [shlex.split(line) for line in row["preview"].splitlines()]
     assert len(commands) == 2
-    assert {cmd[cmd.index("--missing-pin") + 1] for cmd in commands} == {missing_head, readable_head}
+    assert {cmd[cmd.index("--missing-pin") + 1] for cmd in commands} == {missing_head, other_missing}
     for cmd in commands:
         assert cmd[-2:] == ["--work", work]
         assert "--examples" not in cmd

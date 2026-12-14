@@ -11,9 +11,11 @@ import pytest
 from test_train import (
     _branch,
     _git,
+    _head_pass,
     _load_train,
     _phases,
     _repo,
+    _report,
     _run_in_process,
     _states_of,
     _train,
@@ -731,17 +733,17 @@ def test_unset_downgrade_explains_how_to_confirm(render, tmp_path):
     assert result.returncode != 0 and "needs one valid risk declaration" in result.stderr
 
 
-@pytest.mark.parametrize("shape", ["squashed", "pathless", "newer-readable", "head-without-plan"])
+@pytest.mark.parametrize("shape", ["squashed", "pathless", "newer-readable"])
 def test_missing_pin_holds_its_work(render, tmp_path, shape):
     """AC-3: neither a surviving plan nor a newer round can substitute for the pinned object."""
     out = _risk_repo(render, tmp_path)
-    files = {"payload.txt": "ready\n"} if shape in ("pathless", "head-without-plan") else {
+    files = {"payload.txt": "ready\n"} if shape == "pathless" else {
         RISK_PLAN: RISK_TEXT.replace("risk: critical", "risk: low"),
     }
     _branch(out, "risky", files, reviewed=False, archive=False)
     _git(out, "checkout", "-q", "risky")
     tip = _git(out, "rev-parse", "HEAD").stdout.strip()
-    head = tip if shape == "head-without-plan" else "1" * 40
+    head = "1" * 40
     work = "owner/repo#7" if shape == "pathless" else "risky"
     _write_pin(out, work, head)
     if shape == "newer-readable":
@@ -750,9 +752,107 @@ def test_missing_pin_holds_its_work(render, tmp_path, shape):
 
     hold = _hold_module(out)
     row, = [row for row in hold.inspect(out, "HEAD", "main") if row.outcome == "held"]
-    reason = "review-head-plan-missing" if shape == "head-without-plan" else "review-head-unreadable"
-    assert (row.work, row.reason) == (work, reason)
+    assert (row.work, row.reason) == (work, "review-head-unreadable")
     assert shlex.join(["confirm", "--missing-pin", head, "--work", work]) in hold.blocker(row)
+
+
+@pytest.mark.parametrize("source", ["base", "intermediate"])
+@pytest.mark.parametrize("rename", [False, True])
+def test_pin_after_critical_plan_removal_still_holds(render, tmp_path, source, rename):
+    """AC-3/AC-6: a readable pin taken after removal still needs acknowledgement."""
+    if source == "base":
+        out = render(tmp_path / "holds", {"project_name": "d", "modules": {"speckit": True}})
+        _repo(out)
+        plan = out / "specs/risky/plan.md"
+        renamed = out / "specs/another-plan/plan.md"
+    else:
+        out = _risk_repo(render, tmp_path)
+        plan = out / RISK_PLAN
+        renamed = plan.with_name("another-plan.md")
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    if source == "intermediate":
+        _git(out, "checkout", "-qb", "risky")
+    plan.write_text(RISK_TEXT)
+    _hold_commit(out, "add critical plan")
+    if source == "base":
+        _git(out, "checkout", "-qb", "risky")
+    plan.unlink()
+    if rename:
+        renamed.parent.mkdir(parents=True, exist_ok=True)
+        renamed.write_text(RISK_TEXT.replace("risk: critical\n", ""))
+    head = _hold_commit(out, "remove critical plan stem")
+    _write_pin(out, "risky", head)
+    _hold_commit(out, "pin the tree after the removal")
+
+    hold = _hold_module(out)
+    pin = hold.missing_pin(out, "HEAD", "main", "risky", head)
+    assert pin.reason == "review-head-plan-missing"
+    assert any((row.work, row.reason) == ("risky", pin.reason) for row in hold.status(out, "HEAD", "main"))
+
+
+@pytest.mark.parametrize("risk", ["", "risk: low\n", "risk: elevated\n"])
+def test_renamed_noncritical_plan_with_pin_boards(render, tmp_path, risk):
+    """AC-3/AC-7: a pin taken after a noncritical rename adds no hold or owner exit."""
+    out = _risk_repo(render, tmp_path)
+    _branch(out, "risky", {RISK_PLAN: RISK_TEXT.replace("risk: critical\n", risk),
+                          "src/work.py": "pass\n"}, reviewed=False, archive=False)
+    _git(out, "checkout", "-q", "risky")
+    plan = out / RISK_PLAN
+    plan.rename(plan.with_name("another-plan.md"))
+    head = _hold_commit(out, "rename noncritical plan")
+    _write_pin(out, "risky", head)
+    journal = out / ".process-work/journal/pins.md"
+    with journal.open("a") as stream:
+        stream.write(_head_pass(out, "7", head))
+    _hold_commit(out, "record plan and code reviews")
+    _git(out, "checkout", "-q", "main")
+    _report(out, "risky")
+
+    result = _train(out, "plan", "--json")
+    assert result.returncode == 0, result.stderr
+    candidate, = json.loads(result.stdout)["candidates"]
+    assert candidate["eligible"], candidate["reasons"]
+    with pytest.raises(ValueError, match="no longer missing"):
+        _hold_module(out).missing_pin(out, "risky", "main", "risky", head)
+
+
+@pytest.mark.parametrize(("risk", "other_work"), [
+    ("risk: critical", "7"),
+    ("risk: unknown", "7"),
+    ("risk: low\nrisk: elevated", "7"),
+    ("risk: critical", "neighbor"),
+])
+def test_only_other_pin_head_supplies_risk_for_missing_plan(render, tmp_path, risk, other_work):
+    """AC-3/AC-5: a readable pin can establish critical or invalid risk outside the range."""
+    out = _risk_repo(render, tmp_path)
+    _branch(out, "reviewed", {
+        RISK_PLAN: RISK_TEXT.replace("risk: critical", risk),
+        ".process-work/plans/neighbor.md": "# Neighbor\n\ntier: 2\n",
+    }, reviewed=False, archive=False)
+    _git(out, "checkout", "-qb", "risky")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _write_pin(out, "risky", head)
+    _write_pin(out, other_work, _git(out, "rev-parse", "reviewed").stdout.strip(), round_number=2)
+    _hold_commit(out, "keep pins from both trees")
+
+    hold = _hold_module(out)
+    assert hold.missing_pin(out, "HEAD", "main", "risky", head).reason == "review-head-plan-missing"
+
+
+def test_unchanged_base_plan_supplies_risk_for_missing_plan(render, tmp_path):
+    """AC-3: a pin can predate an unchanged critical plan at the fork base."""
+    out = _risk_repo(render, tmp_path)
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    plan = out / RISK_PLAN
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(RISK_TEXT)
+    _hold_commit(out, "add critical plan to main")
+    _git(out, "checkout", "-qb", "risky")
+    _write_pin(out, "risky", head)
+    _hold_commit(out, "record earlier reviewed head")
+
+    hold = _hold_module(out)
+    assert hold.missing_pin(out, "HEAD", "main", "risky", head).reason == "review-head-plan-missing"
 
 
 def test_missing_head_readable_again_uses_max_rule(render, tmp_path):
