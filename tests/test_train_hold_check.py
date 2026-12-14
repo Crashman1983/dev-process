@@ -923,7 +923,7 @@ def test_alias_fallback_parses_each_tree_once(render, tmp_path, monkeypatch, sam
 
 
 @pytest.mark.parametrize("main_lowers_risk", [False, True])
-def test_merging_main_does_not_evaluate_its_plan_changes(render, tmp_path, main_lowers_risk):
+def test_merging_main_evaluates_inherited_plan_version(render, tmp_path, main_lowers_risk):
     out = _risk_repo(render, tmp_path)
     _branch(out, "incoming", {"payload.txt": "payload\n"}, reviewed=False, archive=False)
     plan = out / RISK_PLAN
@@ -935,4 +935,48 @@ def test_merging_main_does_not_evaluate_its_plan_changes(render, tmp_path, main_
         _hold_commit(out, "main lowers the plan")
     _git(out, "checkout", "-q", "incoming")
     _git(out, "merge", "-q", "--no-edit", "main")
-    assert _hold_module(out).inspect(out, "HEAD", "main") == []
+    holds = _hold_module(out).status(out, "HEAD", "main")
+    # Main is the range base. Its older critical version precedes the base in the lowered case.
+    expected = [] if main_lowers_risk else [("2026-09-20-risky", "unconfirmed")]
+    assert [(row.work, row.reason) for row in holds] == expected
+
+
+def test_merge_restoring_critical_plan_from_before_fork_keeps_history_floor(render, tmp_path):
+    out = _risk_repo(render, tmp_path)
+    plan = out / RISK_PLAN
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(RISK_TEXT)
+    critical = _hold_commit(out, "add critical plan on main")
+    plan.unlink()
+    _hold_commit(out, "delete critical plan before the fork")
+    _branch(out, "incoming", {"payload.txt": "payload\n"}, reviewed=False, archive=False)
+    _git(out, "checkout", "-q", "incoming")
+
+    # Porcelain treats this ancestor as already merged. Build a merge that restores its plan.
+    _git(out, "checkout", critical, "--", RISK_PLAN)
+    tree = _git(out, "write-tree").stdout.strip()
+    merge = _git(out, "commit-tree", tree, "-p", "HEAD", "-p", critical,
+                 "-m", "merge ancestor with its critical plan").stdout.strip()
+    _git(out, "reset", "-q", "--hard", merge)
+    plan.write_text(RISK_TEXT.replace("risk: critical", "risk: low"))
+    _hold_commit(out, "lower plan after merge")
+
+    row, = _hold_module(out).status(out, "HEAD", "main")
+    assert (row.work, row.reason) == ("2026-09-20-risky", "downgrade-unconfirmed")
+
+
+def test_merge_of_critical_orphan_root_keeps_history_floor_with_show_root_disabled(render, tmp_path):
+    out = _risk_repo(render, tmp_path)
+    _git(out, "config", "log.showRoot", "false")
+    _git(out, "checkout", "-q", "--orphan", "orphan")
+    plan = out / RISK_PLAN
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(RISK_TEXT)
+    _hold_commit(out, "orphan root adds critical plan")
+    _git(out, "checkout", "-q", "-b", "incoming", "main")
+    _git(out, "merge", "-q", "--no-edit", "--allow-unrelated-histories", "orphan")
+    plan.write_text(RISK_TEXT.replace("risk: critical", "risk: low"))
+    _hold_commit(out, "lower plan after orphan merge")
+
+    row, = _hold_module(out).status(out, "HEAD", "main")
+    assert (row.work, row.reason) == ("2026-09-20-risky", "downgrade-unconfirmed")

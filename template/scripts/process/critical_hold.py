@@ -319,10 +319,7 @@ def _selected_entries(root: Path, tree: str, paths) -> dict[str, tuple[str, str]
 def _range_versions(root: Path, tip: str, base: str) -> dict[str, set[tuple[str, str]]]:
     # Keep versions introduced by the range, even if a later commit deleted
     # the review that pinned one of them.
-    # A merge diff counts only paths changed from every parent. This omits
-    # versions inherited unchanged from base while retaining merge resolutions.
-    raw = review._git_pure(root, (tip, base), "log", "--format=", "--raw", "--full-history",
-                           "--diff-merges=combined",
+    raw = review._git_pure(root, (tip, base), "log", "--format=", "--raw", "--full-history", "-m",
                            "--no-renames", "--no-abbrev", "--no-color", "-z",
                            f"{base}..{tip}", "--", *HOMES)
     if raw is None:
@@ -335,10 +332,7 @@ def _range_versions(root: Path, tip: str, base: str) -> dict[str, set[tuple[str,
         path = next(items).decode("utf-8", errors="surrogateescape")
         if review.record_kind(path) not in review.RECORD_KINDS:
             continue
-        header = entry.decode().lstrip("\n")
-        fields = header.lstrip(":").split()
-        parents = len(header) - len(header.lstrip(":"))
-        mode, oid = fields[parents], fields[2 * parents + 1]
+        _, mode, _, oid, _ = entry.decode().lstrip("\n:").split()
         found = versions.setdefault(path, set())
         if mode in REGULAR:
             found.add((mode, oid))
