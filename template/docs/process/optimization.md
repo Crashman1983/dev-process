@@ -345,6 +345,34 @@ committed REVIEW lines without a matching write observation as `unobserved`.
 
 These commands and observations require the `telemetry` module.
 
+### Nightly schedule
+
+The optional `nightly` object in `kpi.json` under `docs/process` declares
+when each job is expected. The `since` date is inclusive. Use `"daily"` or a list of
+three-letter lowercase weekdays.
+
+```json
+{
+  "nightly": {
+    "since": "2026-01-01",
+    "jobs": {
+      "full": {"days": "daily"},
+      "integration": {"days": ["mon", "tue", "wed", "thu", "fri"]}
+    }
+  }
+}
+```
+
+Schedule jobs separately in your scheduler. The cockpit reads the last 14
+calendar days by default and excludes today's date. A date counts as judged
+if at least one attempt went green or red. The latest judged attempt supplies
+the daily verdict. Without a judged attempt, the last outcome or an absent
+attempt explains the missed date. The daily target is 12 of 14 and other
+schedules target at least 85% of scheduled dates. Fewer than 10 scheduled
+dates give an inconclusive result. See [testing.md](testing.md#nightly-coverage)
+for the built-in and project commands.
+
+
 Starting points, set in the mandate and calibrated against the baseline:
 about 20–30 issues for a first bottleneck analysis, 30 days of follow-up for
 escapes, one live trial per project at a time (`optimize.py check` refuses a

@@ -7,6 +7,12 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.132.0 — Real world: a tighter critical hold, measured review independence, counted lanes and nightlies
+
+A critical story can no longer slip past the owner through an earlier lowered draft, a missing review or a deleted plan; when in doubt the process holds and asks. The process now measures whether a review really came from a second model family, how long the train takes and what the nightly full suite catches, the basis for faster trains with test selection next. When the second model family is unavailable, one command records the reason and starts the review with the same family instead of leaving the work stuck. The extra third plan review for large stories is gone by default.
+
+Known limitations: fully automatic single-family reviews, remote workers and structured review output come in the next release.
+
 ## v2.131.1 — A later plan-review round no longer lowers a critical risk unconfirmed
 
 When one plan-review round saw a plan as critical and a later round as low, the critical hold let it through without the owner's confirmation. Now the highest risk any round saw counts, and lowering it needs the owner's confirmation again. The doc-drift gate no longer turns red over the optional product-evidence file.

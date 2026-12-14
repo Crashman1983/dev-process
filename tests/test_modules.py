@@ -255,3 +255,21 @@ def test_telemetry_off_attest_unchanged(render_git, tmp_path):
     assert done.returncode == 2
     assert done.stdout == "" and "the following arguments are required" in done.stderr
     assert not list((out / ".git").glob("observations*"))
+
+
+def test_telemetry_off_nightly_unchanged(render_git, tmp_path):
+    out = render_git(tmp_path / "off", {"project_name": "library"})
+    scripts = out / "scripts/process"
+    assert not (scripts / "observe_events.py").exists()
+    cli = [sys.executable, str(scripts / "test_select.py"), "nightly"]
+    status = subprocess.run([*cli, "--status"], cwd=out, capture_output=True, text=True)
+    assert status.returncode == 1
+    assert status.stdout == ("test_select: nightly record — missing, head ?; "
+                             "no committed train_select at the origin integration tip\n")
+    assert status.stderr == ""
+    refused = subprocess.run(cli, cwd=out, capture_output=True, text=True)
+    assert refused.returncode == 2 and refused.stdout == ""
+    assert refused.stderr.startswith("test_select: nightly — ")
+    assert refused.stderr.endswith("; nothing ran, nothing recorded\n")
+    assert not list((out / ".git").glob("observations-*.jsonl"))
+    assert not (out / ".git/process-nightly/full.json").exists()

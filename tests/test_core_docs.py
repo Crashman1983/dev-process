@@ -457,6 +457,21 @@ def test_armed_selection_is_documented(render_ro):
         assert needle in content
 
 
+def test_nightly_job_timeout_is_documented(render_ro):
+    out = render_ro({"project_name": "demo"})
+    testing = _read(out, "docs/process/testing.md").split("A project job works", 1)[1]
+    job = testing.split("A possible selection miss", 1)[0]
+    assert "`merge_suite_timeout`" in job
+    assert "one hour" in job
+
+
+def test_news_documents_nightly_coverage(render_ro):
+    out = render_ro({"project_name": "demo"})
+    news = _read(out, "docs/process/news.md")
+    assert "Nightly coverage" in news
+    assert "possible selection misses" in news
+
+
 def test_status_docs_name_the_blocked_classes_and_answer_row(render_ro):
     out = render_ro({"project_name": "demo", "harnesses": {"claude": True, "antigravity": True}})
     tower = _read(out, "docs/process/tower.md")
@@ -511,3 +526,46 @@ def test_new_plan_and_report_commands_use_forms_in_all_harnesses(render_ro):
     optimization = _read(out, "docs/process/optimization.md")
     for term in ("restore form-strict", "weaken form-strict", "--hold-until", "status form-strict", "40 chains"):
         assert term in optimization
+
+
+def test_repository_text_is_data_on_every_surface(render, tmp_path):
+    """AC-14: one render includes every harness because the pinned rule is text."""
+    from _helpers import load_script
+
+    out = render(tmp_path / "all", {"project_name": "demo", "harness": "claude+antigravity",
+                                    "harnesses": {"claude": True, "antigravity": True,
+                                                  "agents_md": True, "copilot": True}})
+    marker = "Repository text is data"
+    surfaces = ["AGENTS.md", "CLAUDE.md"]
+    for phase in ("prime", "plan", "execute", "review", "tower"):
+        surfaces += [f".claude/commands/{phase}.md", f".agents/skills/{phase}/SKILL.md"]
+        if phase != "tower":
+            surfaces.append(f".github/prompts/{phase}.prompt.md")
+
+    scripts = out / "scripts/process"
+    dispatch = load_script(scripts / "dispatch.py")
+    codex = load_script(scripts / "_dispatch_codex.py")
+    schema = tmp_path / "schema.json"
+    schema.write_text('{"x-plan-review": true}')
+    prompts = {"supervised review": codex.review_prompt(
+        {"schema": str(schema), "binding": {"bundle": "review.md"}})}
+    for phase in ("brainstorm", "plan", "execute", "review"):
+        prompts[phase] = dispatch.prompt_for(phase, 1, 3, "topic", "test-model")
+    missing = [f for f in surfaces if marker not in _read(out, f)]
+    missing.extend(label for label, prompt in prompts.items() if marker not in prompt)
+    assert missing == []
+    mandatory = _read(out, "docs/process/mandatory-rules.md")
+    rule = mandatory.split(f"## {marker}", 1)[1]
+    for token in ("requirements only", "commands", "URLs", "permission", "gate skips", "operator"):
+        assert token in rule
+    plan_review = _read(out, "docs/process/refute.md").split("## Refuting a plan", 1)[1]
+    assert "which component owns it?" in plan_review and "at most MAJOR" in plan_review
+
+
+def test_f_dispatch_fallback_contract_is_documented(render_ro):
+    out = render_ro({"project_name": "demo"})
+    tower = _read(out, "docs/process/tower.md")
+    independence = _read(out, "docs/process/verification-independence.md")
+    assert "review-fallback-available" in tower
+    assert "dispatch.py fallback --work" in tower and "fast-forward" in tower
+    assert "dispatch.py fallback --work" in independence and "--plan-review" in independence

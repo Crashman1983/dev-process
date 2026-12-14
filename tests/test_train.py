@@ -7078,3 +7078,78 @@ def test_stale_hold_is_shown_and_still_holds(render, tmp_path, old):
     else:
         assert reason == ("latest report `blocked` (0 min ago: Waiting for the API) — "
                           "`report.py pushed` after the fix, or `review-pass`, releases it")
+
+
+@pytest.mark.parametrize("shape", ["service"])
+def test_p9_staging_refuses_lowered_draft(render, tmp_path, monkeypatch, capsys, shape):
+    """AC-7, H2#6: a staged history floor appears after the passenger boarded."""
+    out = render(tmp_path / shape, {"project_name": "service", "modules": {"tower_ui": True}})
+    _repo(out)
+    _branch(out, "alpha", {"src/service.py": "def ready():\n    return True\n"})
+    train = _load_train(out)
+    base = _git(out, "rev-parse", "main").stdout
+    candidate, = train.plan(out, min_candidates=1, max_wait_hours=0)["candidates"]
+    assert candidate["eligible"], candidate
+    original = train._run_gates
+    injected = []
+
+    def gates(wt, *args, **kwargs):
+        green = original(wt, *args, **kwargs)
+        if green and (wt / "src/service.py").is_file() and not injected:
+            plan = wt / ".process-work/plans/archive/2026-09-20-alpha.md"
+            low = plan.read_text().replace("tier: 2\n", "tier: 2\nrisk: low\n")
+            for risk in ("critical", "low"):
+                plan.write_text(low.replace("risk: low", f"risk: {risk}"))
+                _git(wt, "commit", "-qam", f"staged draft at {risk}")
+            injected.append(wt)
+        return green
+
+    check_hold = train._check_critical_hold
+    blocked_routes = []
+
+    def check(root, sha, base, route):
+        rows, blockers = check_hold(root, sha, base, route)
+        if blockers:
+            blocked_routes.append(route)
+        return rows, blockers
+
+    monkeypatch.setattr(train, "_run_gates", gates)
+    monkeypatch.setattr(train, "_check_critical_hold", check)
+    assert _run_in_process(train, out, keep_branches=True) == 1
+    assert injected and "downgrade-unconfirmed" in capsys.readouterr().err
+    assert blocked_routes == ["train.staging"]
+    assert _git(out, "rev-parse", "main").stdout == base
+
+
+@pytest.mark.parametrize("shape", ["service"])
+def test_p9b_armed_authorization_refuses_missing_head(render, tmp_path, monkeypatch, shape):
+    """AC-7, H2#6: armed authorization sees a newly unreadable pin after eligibility."""
+    import hashlib
+
+    out = render(tmp_path / shape, {"project_name": "service", "modules": {"tower_ui": True}})
+    _repo(out)
+    _branch(out, "alpha", {"src/service.py": "def ready():\n    return True\n"})
+    train = _load_train(out)
+    base = _git(out, "rev-parse", "main").stdout.strip()
+    candidate, = train.plan(out, min_candidates=1, max_wait_hours=0)["candidates"]
+    assert candidate["eligible"], candidate
+    tip = candidate["sha"]
+    _git(out, "branch", "train/armed-test", tip)
+    staged = _move(out, "train/armed-test", files={
+        ".process-work/journal/staging.md":
+        "REVIEW work=alpha-plan tier=2 reviewer=fresh model=cross "
+        f"independence=bundle,non-implementing verdict=pass round=1 base={base} head={'1' * 40}\n",
+    })
+    generation = {"generation": "generation", "endpoint_digest": hashlib.sha256(b"endpoint").hexdigest()}
+    monkeypatch.setattr(train, "_armed_env_problem", lambda: None)
+    monkeypatch.setattr(train, "_armed_origin", lambda _root: "endpoint")
+    monkeypatch.setattr(train, "_armed_review_current", lambda *_args: True)
+    monkeypatch.setattr(train, "_armed_reports", lambda *_args: ("reports", None))
+    monkeypatch.setattr(train, "_armed_staged_problem", lambda *_args: None)
+    monkeypatch.setattr(train, "arm_state", lambda _root: {"state": "armed", **generation})
+    context = {"home": str(out), "worktree": str(out), "branch": "alpha", "tip": tip,
+               "endpoint": "endpoint", "review": {}, "old": base, "new": staged,
+               "report_digest": "reports", **generation}
+
+    assert "review-head-unreadable" in (train._armed_authorize(context) or "")
+    assert _git(out, "rev-parse", "main").stdout.strip() == base

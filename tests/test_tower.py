@@ -134,6 +134,55 @@ def test_tower_owner_examples_keep_reviewed_critical_work_after_plan_deletion(re
     [row] = json.loads(result.stdout)["owner_examples"]
     assert (row["branch"], row["risk"], row["reason"]) == ("risky", "critical", "plan-deleted")
     assert row["preview"] is None
+    assert row["detail"] == "restore the plan with a lowered risk: line, then confirm --risk with owner examples"
+    assert row["detail"] in _tower(out).stdout
+
+
+@pytest.mark.parametrize("worktree", [False, True])
+def test_tower_shows_one_owner_preview_per_missing_pin(render, tmp_path, worktree):
+    from test_train_hold_check import _write_pin
+
+    out = render(tmp_path / "repo with spaces", {"project_name": "d", "modules": {}})
+    _repo(out)
+    wt = _worktree(out, "pathless", {"payload.txt": "payload\n"})
+    # Two unreadable reviewed heads: one preview each. A readable head without
+    # a matching plan adds no hold unless a version of that plan is critical.
+    missing_head, other_missing = "1" * 40, "2" * 40
+    work = "acme/widget#7"
+    _write_pin(wt, work, missing_head)
+    _write_pin(wt, work, other_missing, round_number=2)
+    _git(wt, "add", "-A")
+    _git(wt, "commit", "-qm", "retain pathless pins")
+    if not worktree:
+        _git(out, "worktree", "remove", str(wt))
+
+    result = _tower(out, "--json", "--section", "owner_examples")
+    assert result.returncode == 0, result.stderr
+    [row] = json.loads(result.stdout)["owner_examples"]
+    assert row["reason"] == "review-head-unreadable"
+    commands = [shlex.split(line) for line in row["preview"].splitlines()]
+    assert len(commands) == 2
+    assert {cmd[cmd.index("--missing-pin") + 1] for cmd in commands} == {missing_head, other_missing}
+    for cmd in commands:
+        assert cmd[-2:] == ["--work", work]
+        assert "--examples" not in cmd
+        if worktree:
+            assert cmd[cmd.index("--root") + 1] == str(wt)
+            preview = subprocess.run([sys.executable, *cmd[2:]], cwd=out, capture_output=True, text=True)
+            assert preview.returncode == 0 and "digest: " in preview.stdout, preview.stderr
+        else:
+            assert "--root" not in cmd
+    plain = _tower(out)
+    label = "Preview:" if worktree else "Preview (in the branch worktree):"
+    assert all(f"{label} {line}" in plain.stdout for line in row["preview"].splitlines())
+
+
+def test_tower_documents_the_pin_and_deleted_plan_exits(render, tmp_path):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    docs = (out / "docs/process/tower.md").read_text()
+    assert "confirm --missing-pin <head> --work <work>" in docs
+    assert "needs no owner examples" in docs
+    assert "restore the plan with a lowered `risk:` line" in docs
 
 
 def test_tower_owner_examples_read_divergent_upstream_with_same_branch_name(render, tmp_path):
@@ -2555,3 +2604,24 @@ def test_in_progress_keeps_zero_commit_and_legacy_words(render, tmp_path):
     got = tower.in_progress(out, fetch=False, now=now, snapshot=tower.merge_snapshot(out, refreshed=False))
     assert {row["issue"] for row in got["in_progress"]} == {7, 8}
     assert got["landed"] == []
+
+
+def test_f_unmatched_skip_uses_the_named_harness(render, tmp_path):
+    """F-R2-2: a row from one harness cannot certify a skip for another."""
+    out = render(tmp_path / "pipeline", {"project_name": "pipeline", "modules": {"telemetry": False}})
+    _repo(out)
+    plan = out / ".process-work/plans/2026-09-20-pipeline.md"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text("# Pipeline\n\nissue: #7\n\nskipped cross-model work=7: antigravity unavailable aaaa — CLI\n"
+                    "skipped cross-model work=7-plan: codex unavailable aaaa — CLI\n"
+                    "skipped cross-model work=7: antigravity unavailable bbbb — CLI\n")
+    folder = out / ".git" / load_script(out / "scripts/process/dispatch.py").DISPATCH_DIR / "codex"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "unavailable.jsonl").write_text(json.dumps({"id": "aaaa", "harness": "antigravity"}) + "\n")
+    result = _tower(out, "--json", "--section", "findings")
+    assert result.returncode == 0, result.stderr
+    findings = json.loads(result.stdout)["findings"]
+    messages = [row["what"] for row in findings if "skip-unmatched" in row["kind"]]
+    assert any("codex unavailable aaaa" in msg for msg in messages)
+    assert any("antigravity unavailable bbbb" in msg for msg in messages)
+    assert all("antigravity unavailable aaaa" not in msg for msg in messages)

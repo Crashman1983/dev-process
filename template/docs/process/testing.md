@@ -760,6 +760,40 @@ Only a full suite can supply a full certificate.
    The committed opt-in can stay in place. Check for `armed: off` with
    `test_select.py arm --status`.
 
+## Nightly coverage
+
+With telemetry enabled, the built-in nightly records one observation per
+invocation, including busy, refused and unjudged attempts. The optional
+`nightly` schedule in [optimization.md](optimization.md#nightly-schedule)
+lets the cockpit count completed scheduled dates in the runner's local
+calendar. Use `process_kpis.py train-phases --nights 14` or
+`process_kpis.py waste --json` to see judged and missed dates. Status checks
+only read the full-suite record.
+
+A project job works in a clone without a train. Run the command from the
+project root through the observer, with its arguments after `--`.
+
+```sh
+python3 scripts/process/test_select.py nightly --job integration -- make test-integration
+```
+
+The runner passes argv directly and uses `merge_suite_timeout` from
+`docs/process/testing.local.json`. The built-in nightly default of one hour
+applies when no timeout is configured. Exit 0 counts as green. Exit 75, a
+timeout or a signal counts as aborted. A launch failure exits 127, and
+other exits count as red. The job name `full` is reserved for the built-in
+suite that supplies selection evidence.
+
+A possible selection miss means a selected landing appears in the
+first-parent history between the latest earlier green full attempt in the
+window and a red full attempt. The report cannot tell whether the failing
+test was selected. Each red attempt contributes, including a red followed by
+a green on the same date.
+
+In train attempt counts, `no-summary` means the output provides no remote
+lane summary. Local runs, early aborts and attempts without captured output
+can all produce this count.
+
 ## Areas — gates by what a change contains
 
 A project's own gates apply to what a change contains: a UI lint has nothing to

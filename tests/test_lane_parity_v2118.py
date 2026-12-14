@@ -190,7 +190,9 @@ def test_cancelled_run_is_owed_and_cleaned_next(tmp_path):
     assert _wait_for(lambda: _lane_mod().peek(alive) is not False, 20)
     r = rig.run("true")
     assert r.returncode == 0, r.stderr
-    assert not ledger.exists() and owed not in rig.runs_left(), r.stderr
+    remaining = json.loads(ledger.read_text())
+    assert remaining["owed"] == [] and owed not in rig.runs_left(), r.stderr
+    assert "repo" in remaining
 
 
 # ------------------------------------------------------------------ G2 timing per phase

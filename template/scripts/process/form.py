@@ -970,13 +970,20 @@ def _checked_test(root: Path, rel: str, raw: str, value: str) -> str:
 
 
 def _write_skip(args, root: Path) -> str:
-    rel = _path(root, args.plan, plan=True, write=True)
+    rel = write_skip(root, args.plan, args.work, args.kind, args.reason)
+    print(f"attest with --with {shlex.quote(rel)}")
+    return rel
+
+
+def write_skip(root: Path, plan: str, work: str, kind: str, reason: str) -> str:
+    """Append a bound, visible skip using the form command's validation."""
+    rel = _path(root, plan, plan=True, write=True)
     old = _source(root, rel)
     raw = _decode(old.data)
-    work = _line(args.work, "work")
-    reason = _line(args.reason, "reason")
+    work = _line(work, "work")
+    reason = _line(reason, "reason")
     ids = review._plan_work_ids(review.plan_stem(rel), review._unfenced(raw), include_dedated=True)
-    line = f"skipped {args.kind} work={work}: {reason}"
+    line = f"skipped {kind} work={work}: {reason}"
     match = review.SKIP_LINE.fullmatch(line)
     rule = "form.plan.skip"
     if not match or not ev._binds(work, ev.skip_ids(ids, False) | ev.skip_ids(ids, True)):
@@ -991,7 +998,6 @@ def _write_skip(args, root: Path) -> str:
         raise Findings(Finding(rule, rel, "skip would not be a visible appended record",
                                "end the open Markdown block before adding the skip"))
     _publish(root, rel, candidate.encode("utf-8"), old)
-    print(f"attest with --with {shlex.quote(rel)}")
     return rel
 
 

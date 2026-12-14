@@ -555,7 +555,7 @@ def vetoable(root: Path, now=None) -> list[dict]:
 
 def owner_examples(root: Path, ref: str | None, inventory: list[dict], *, remote: bool) -> list[dict]:
     """Pending owner examples on committed branch tips and failures to read them."""
-    from critical_hold import inspect  # noqa: PLC0415
+    from critical_hold import inspect, missing_pin_args  # noqa: PLC0415
 
     def unreadable(branch: str, reason: str) -> dict:
         return {"branch": branch, "work": "(tree)", "issue": None, "risk": None, "outcome": "unknown",
@@ -602,12 +602,18 @@ def owner_examples(root: Path, ref: str | None, inventory: list[dict], *, remote
                 if integrated.get(row.work) == row:
                     continue
             preview = None
-            if row.reason != "plan-deleted" and not row.reason.startswith("plan-unreadable"):
-                command = [script, "--root", path] if path else ["scripts/process/owner_questions.py"]
+            command = [script, "--root", path] if path else ["scripts/process/owner_questions.py"]
+            if row.missing_heads:
+                preview = "\n".join(shlex.join(["uv", "run", *command, *missing_pin_args(row.work, head)])
+                                    for head in row.missing_heads)
+            elif row.reason != "plan-deleted" and not row.reason.startswith("plan-unreadable"):
                 preview = shlex.join(["uv", "run", *command, "confirm", "--examples", "--", row.work])
-            out.append({"branch": branch, "work": row.work, "issue": row.issue, "risk": row.risk,
-                        "outcome": row.outcome, "reason": row.reason, "examples": list(row.examples),
-                        "worktree": path, "preview": preview})
+            finding = {"branch": branch, "work": row.work, "issue": row.issue, "risk": row.risk,
+                       "outcome": row.outcome, "reason": row.reason, "examples": list(row.examples),
+                       "worktree": path, "preview": preview}
+            if row.reason == "plan-deleted":
+                finding["detail"] = row.detail
+            out.append(finding)
     return out
 
 
@@ -2079,10 +2085,13 @@ def codex_findings(root: Path, wts: list[dict]) -> list[dict]:
     from attest_evidence import review_policy  # noqa: PLC0415
     import dispatch as _dispatch  # noqa: PLC0415
     out: list[dict] = []
-    known = codex_run.unavailable_ids(_dispatch._records_dir(root))
+    records_dir = _dispatch.common_dir(root) / _dispatch.DISPATCH_DIR
+    rows = codex_run.unavailable_rows(records_dir)
+    known = {(r.get("harness", "codex"), r["id"]) for r in rows
+             if r.get("harness", "codex") in ("codex", "antigravity")}
     rules, _problem = review_policy(root, "HEAD")
     ranks, fams = rules.get("ranks") or {}, rules.get("families") or []
-    seen_skips: set[tuple[str, str]] = set()
+    seen_skips: set[tuple[str, str, str]] = set()
     lines: dict[tuple[str, str], list[tuple[str, str]]] = {}
     active: set[str] = set()  # work ids of active plans: a block answered and merged is history
     valid_roots = [Path(wt["path"]) for wt in (wts or [{"path": str(root)}])
@@ -2093,8 +2102,9 @@ def codex_findings(root: Path, wts: list[dict]) -> list[dict]:
             active |= _work_ids(_review.plan_stem(rel), text)
             for m in _review.SKIP_LINE.finditer(text):
                 reason = m.group("reason").split()
-                if reason[:2] == ["codex", "unavailable"] and len(reason) > 2 and reason[2] not in known:
-                    seen_skips.add((rel, reason[2]))
+                if (len(reason) > 2 and reason[0] in ("codex", "antigravity")
+                        and reason[1] == "unavailable" and (reason[0], reason[2]) not in known):
+                    seen_skips.add((rel, reason[0], reason[2]))
     active_issues = {w for w in active if w.isascii() and w.isdigit()}
     # Pass 2: read journal shards deduplicated by (rel_path, sha256(bytes))
     seen_blobs: set[tuple[str, str]] = set()
@@ -2129,12 +2139,32 @@ def codex_findings(root: Path, wts: list[dict]) -> list[dict]:
                         bucket = lines.setdefault((r["work"], r["head"]), [])
                         if entry not in bucket:
                             bucket.append(entry)
-    for rel, row in sorted(seen_skips):
-        out.append({"kind": "codex-skip-unmatched", "severity": "low",
-                    "what": f"{rel}: `codex unavailable {row}` names no attempt recorded on this host",
-                    "because": "a cross-model skip should point at a recorded Codex refusal "
+    for rel, harness, row in sorted(seen_skips):
+        out.append({"kind": "codex-skip-unmatched" if harness == "codex" else "skip-unmatched",
+                    "severity": "low",
+                    "what": f"{rel}: `{harness} unavailable {row}` names no attempt recorded on this host",
+                    "because": "a cross-model skip should point at a refusal of the named harness "
                                "(dispatch records/codex/unavailable.jsonl) — another host may hold it; if none "
                                "does, the skip was never tried"})
+    if any(row.get("cause") in ("auth", "missing", "failed") for row in rows):
+        sessions = _dispatch._record_files(root, strict=True)
+        if sessions.scan_error or sessions.invalid:
+            out.append({"kind": "local-findings-error", "severity": "low",
+                        "what": "review fallback session inventory", "because": "unreadable dispatch records"})
+        else:
+            for rec in sessions:
+                if rec.get("work") not in active:
+                    continue
+                try:
+                    row, _, _ = _dispatch._fallback_offer(root, rec, rows)
+                except (ValueError, OSError, _review.GitReadError):
+                    continue
+                choice = " --plan-review" if row["plan_review"] else ""
+                command = f"dispatch.py fallback --work {shlex.quote(row['work'])}{choice}"
+                out.append({"kind": "review-fallback-available", "severity": "low", "branch": row["branch"],
+                            "what": f"work={row['work']}: {row['harness']} unavailable {row['id']} "
+                                    f"— {row['reason']}",
+                            "because": f"The steward or owner can run {command}"})
     for (work, head), entries in sorted(lines.items()):
         if work.removesuffix("-plan") not in active:
             continue
@@ -2638,9 +2668,11 @@ def render(table: dict) -> str:
             risk = f"{row['risk']}, " if row["risk"] else ""
             lines.append(f"  - {row['work']}{issue} on {row['branch']} — {risk}{row['outcome']} ({row['reason']})")
             lines.extend(f"      {example}" for example in row["examples"])
+            if detail := row.get("detail"):
+                lines.append(f"      {detail}")
             if row["preview"]:
                 where = "" if row["worktree"] else " (in the branch worktree)"
-                lines.append(f"      Preview{where}: {row['preview']}")
+                lines.extend(f"      Preview{where}: {command}" for command in row["preview"].splitlines())
     if table.get("questions"):
         lines.append(f"questions ({len(table['questions'])}):")
         for q in table["questions"]:

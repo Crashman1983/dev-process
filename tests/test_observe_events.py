@@ -91,3 +91,50 @@ def test_append_error_returns_false(capture):
     assert not month.exists()
     month.mkdir()
     assert module.append(root, row) is False
+
+
+@pytest.mark.parametrize("shape", ["pipeline", "mobile"])
+def test_record_contract(render_git, tmp_path, shape):
+    """AC-5: validated ingestion retains the producer offset, and errors stay visible."""
+    root = render_git(tmp_path / shape, {"project_name": shape, "modules": {"telemetry": True}})
+    script = root / "scripts/process/observe_events.py"
+    module = load_script(script)
+    now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+    common = {"attempt": f"{shape}:1", "at": now.isoformat(), "head": "a" * 40}
+    if shape == "pipeline":
+        kind = "invariant"
+        row = {**common, "id": "balanced", "owner": "ledger", "check": "balance",
+               "route": "batch", "env": "local", "result": "inconclusive",
+               "replay": None, "note": "false-red"}
+        invalid = {"replay": "maybe"}
+    else:
+        kind = "run"
+        row = {**common, "suite": "smoke", "scope": "device", "env": "local",
+               "capability": "emulator", "outcome": "pass"}
+        invalid = {"scope": "all"}
+
+    def record(event_kind, payload):
+        return subprocess.run([sys.executable, str(script), "record", "--kind", event_kind,
+                               "--json", json.dumps(payload)], cwd=root,
+                              capture_output=True, text=True)
+
+    result = record(kind, row)
+    assert result.returncode == 0, result.stderr
+    rows, _ = module.read(root, now - timedelta(days=1), now + timedelta(days=1))
+    assert len(rows) == 1
+    stored, = rows
+    assert stored["at"] == row["at"] and stored["kind"] == kind and stored["w"] == 1
+    assert datetime.fromisoformat(stored["ingested_at"]).utcoffset() == timedelta(0)
+    for payload in ({**row, **invalid}, {**row, "unexpected": True},
+                    {**row, "at": now.replace(tzinfo=None).isoformat()},
+                    {**row, "attempt": "x" * 129},
+                    {k: v for k, v in row.items() if k != "attempt"},
+                    {k: v for k, v in row.items() if k != "at"}):
+        assert record(kind, payload).returncode == 2
+    for reserved in ("attest", "form", "hold", "hold.landed", "review.start"):
+        assert record(reserved, row).returncode == 2
+    path = root / f".git/observations-{now.astimezone(timezone.utc):%Y-%m}.jsonl"
+    path.unlink()
+    path.mkdir()
+    lost = record(kind, row)
+    assert lost.returncode == 0 and "lost" in lost.stderr

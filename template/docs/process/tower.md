@@ -25,7 +25,7 @@ conversations.
 | `sessions` | every worker `dispatch.py` started: phase, model, where (tmux window or pid), alive, last printed line and when | the look at the workers; `dispatch.py log <branch>` for more |
 | `questions` | open `DECISION NEEDED` lines in active plans | what a worker cannot decide — the steward decides a technical one or asks the owner ("A worker's decision partner", below), answered as a `DECISION` line (a question kept in place and marked `(answered …)` before its colon counts as answered too) |
 | `vetoable` | questions a worker proceeded on its recommendation (`owner_questions.py ask`): question, options, the chosen one, the veto window, merged or not, state, the owner's commands | what the owner can still veto ("A worker's decision partner", below) |
-| `owner_examples` | committed branch tips with critical holds, pending elevated examples or read failures | give the owner the example lines and the confirmation preview ("Confirming owner examples") |
+| `owner_examples` | committed branch tips with critical holds, pending elevated examples or read failures | give the owner the confirmation previews or the restore instructions ("Confirming owner examples") |
 | `findings` | deterministic, each with a *because* | the list to act on |
 | `umbrellas` | committed umbrella groups with part states, local caps, observed plan and code verdicts, and local runtime | coordinate each open part and archive closed packages |
 | `--wait`, `--section` (flags) | `--wait [--timeout S] [--states a,b]` blocks on this host's reports file and prints each new matching line as JSON (exit 0; 3 on timeout; 2 outside a clone); with `stale` among the states it also ends on a live session silent too long, with `prompt` on a tmux session at a permission prompt (below); `--json --section NAME` (repeatable) prints only those keys | the steward's harness-neutral watch (`/tower`); a small read instead of the whole table |
@@ -198,10 +198,25 @@ reviews run read-only on a fresh bundle.
 `dispatch.py handoff <branch>` verifies receipts/digests, derives independence
 (`cross-model` vs. `single-family`; `--implementer <model>` when no report
 exists), writes the review report, runs `attest.py --dry-run` + `--commit`,
-and pushes the branch. If Codex is unavailable or fails, dispatch logs a row
-in `<records>/codex/unavailable.jsonl` so you can fall back to
-`--harness claude` with `skipped cross-model work=<id>: codex unavailable <row-id> — <reason>`
-(tower flags `codex-skip-unmatched` and `codex-block-overridden`).
+and pushes the branch. A supervised review that fails without a readable
+result records its invocation, work, round and reviewed head in
+`<records>/codex/unavailable.jsonl`. Eligible launch refusals include a
+missing CLI on PATH or a provider login refusal. Configuration refusals
+remain diagnostic. A stop, deadline, unknown outcome or readable result
+keeps the review on the normal refusal path.
+
+The tower shows `review-fallback-available` for the latest qualifying
+invocation at the current head when the integration range contains no block
+for the work. The steward or owner can run `dispatch.py fallback --work <id>`
+(with `--plan-review` for a plan review). Dispatch requires measured author
+family evidence and a runnable review cell of that family. It commits
+`skipped cross-model work=<id>: <harness> unavailable <row-id> — <reason>`
+to the active plan, pushes the branch fast-forward and starts the review on
+the published commit. A rejected push leaves the skip commit locally and
+exits before launch. The command is explicit. With telemetry enabled,
+`process_kpis.py independence` counts successful fallback launches in the
+selected window. Tower matches each skip to the named harness's rows and
+continues to flag `codex-block-overridden`.
 
 **Antigravity workers (`--harness antigravity`).** Uses the installed, logged-in
 Antigravity CLI (`agy`) with `docs/process/model-policy.antigravity.json`
@@ -230,7 +245,8 @@ print mode with the output schema (`--output-format json --json-schema`,
 its own pid/ipc/session namespace, the steward's tmux, the session bus,
 agents and container sockets hidden, one private scratch folder as `TMPDIR`.
 The network stays (the provider needs it) and abstract sockets are a
-residual; without `bwrap` an agy review is not routed. Repositories rendered with `harness: antigravity` or `claude+antigravity`
+residual; without `bwrap` an agy review is not routed. A failed agy review
+uses the same fallback evidence store with `harness: antigravity`. Repositories rendered with `harness: antigravity` or `claude+antigravity`
 also install `AGENTS.md` and native `.agents/skills/<name>/SKILL.md` commands so an
 Antigravity CLI session can run `/tower` (the steward), `/plan`, `/execute`, or `/review` directly.
 
@@ -239,16 +255,19 @@ first harness of the base policy's `review_routing.review` (a plan review:
 `.plan_review`) that is set up on this host (policy file and CLI; agy also
 needs `bwrap`), can take the review with its effective cell and command, and
 is of another family than every author model the reports measured. Each
-skipped candidate is named in the record's `route` (`absent`, `ineligible`,
-`class`, `multi-plan`, `unclassed`, `author-family`, `unavailable` after a
-refused launch, which routes once more without it); with no candidate the
-base harness runs it as `none-other`, a residual the attest evidence judges.
-`--harness` always wins (`reason: steward`). From `plan_review_also.from_tier`
-(3) a passed plan review from another harness queues a second lens on
-`plan_review_also.harness`, bound to the plans' blob ids: a plan changed in
-between replaces the lens with a new plan review in the same queue save; an
-`also` harness not set up here lets execute proceed (residual), one set up
-that fails blocks like any review. A supervised review's handoff writes
+skipped candidate is named in the record's `route` (`absent`, `missing`,
+`invalid`, `ineligible`, `class`, `multi-plan`, `unclassed`, `author-family`,
+or `unavailable` after a refused launch). Dispatch can route once more to
+another eligible provider. A qualifying provider refusal with no remaining
+candidate leaves a fallback offer. In the other no-candidate cases the base
+harness runs as `none-other`, a residual the attest evidence judges.
+`--harness` always wins (`reason: steward`). After a fresh render or `copier update`,
+a passing plan review queues execute by default. To keep the former Tier 3 lens,
+set `review_routing.plan_review_also` to `{"from_tier": 3, "harness": "claude"}` in
+`docs/process/model-policy.local.json`. The lens binds the
+plans' blob ids. A changed plan replaces the lens with a new plan review in the same
+queue save. An unavailable lens harness lets execute proceed (residual), and a
+configured lens that fails blocks like any review. A supervised review's handoff writes
 `intent.json` before its attest commit (only an announced commit is ever
 finished after a crash) and records `reviewed_head` in its receipt.
 
@@ -768,6 +787,19 @@ previewed digest still matches. If the risk declaration or examples change,
 preview and confirm again. To approve a changed risk class explicitly,
 commit the new `risk:` line and pass the same `--risk <class>` to both
 commands. From another checkout, put `--root <worktree>` before `confirm`.
+
+For `review-head-unreadable` or `review-head-plan-missing`, the owner previews
+each missing pin on the work's branch, then repeats the command with its
+displayed digest. This confirmation needs no owner examples.
+
+```sh
+uv run scripts/process/owner_questions.py confirm --missing-pin <head> --work <work>
+uv run scripts/process/owner_questions.py confirm --missing-pin <head> --work <work> --digest <hex>
+```
+
+For `plan-deleted`, restore the plan with a lowered `risk:` line under its
+original work. A restored or lowered plan still requires owner examples
+and confirmation with `--examples --risk <class>`.
 
 ## What the tower is not
 

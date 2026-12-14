@@ -3049,32 +3049,22 @@ def _confirmation_paths(root: Path, paths: set[str], entries: dict[str, str] | N
                         *, tree: str = "") -> set[str]:
     """The regular files whose committed contents are owner confirmation records."""
     prefix = CONFIRMATIONS_DIR + "/"
-    possible = {path: path[len(prefix):-len(".json")] for path in paths
-                if path.startswith(prefix) and path.endswith(".json")}
-    if not possible:
+    candidates = {path for path in paths if path.startswith(prefix) and path.endswith(".json")}
+    if not candidates:
         return set()
     import critical_hold  # noqa: PLC0415 — uses the plan readers in this module
 
-    candidates = {}
-    for path, work in possible.items():
-        try:
-            if critical_hold.record_path(work) == path:
-                candidates[path] = work
-        except ValueError:
-            continue
-    if not candidates:
-        return set()
     if entries is None:
         entries = _entries(root, tree, candidates)
         if entries is None:
             return set()
     valid = set()
-    for path, work in candidates.items():
+    for path in candidates:
         mode, _, oid = entries.get(path, "").partition(" ")
         if mode != "100644" or not GIT_SHA.fullmatch(oid):
             continue
         raw = _git_pure(root, (oid,), "cat-file", "blob", oid)
-        if raw is not None and critical_hold.valid_record(raw, work) is not None:
+        if raw is not None and critical_hold.valid_confirmation(raw, path) is not None:
             valid.add(path)
     return valid
 

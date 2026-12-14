@@ -9,6 +9,30 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.132.0 — Echte Welt: strengerer kritischer Halt, gemessene Review-Unabhängigkeit, gezählte Lanes und Nightlies und ein Ausweg mit einer Modellfamilie · 2026-12-14
+
+**Warum.** Das zweite Release der Roadmap. Der kritische Halt ließ sich noch über einen vor dem Review herabgestuften Entwurf, einen fehlenden geprüften Commit oder einen gelöschten Plan lösen. Die Unabhängigkeit von Reviews war nur erklärt, nicht gemessen. Lane-Versuche, Zuglaufzeit und die nächtliche volle Suite wurden nicht gezählt, das Zugziel der Roadmap hatte keine Basis. Waren Codex und Antigravity beide nicht verfügbar, blieb ein Review stehen, bis jemand den Skip von Hand schrieb.
+
+**Was sich ändert.**
+- [required] Der kritische Halt prüft jeden lesbaren Planstand im eingehenden Verlauf. Ein fehlender geprüfter Commit hält seine Arbeit; der Ausweg des Owners ist `owner_questions.py confirm --missing-pin <Head> --work <Arbeit>` (Vorschau, dann mit `--digest` wiederholen). Ein gelöschter oder umbenannter kritischer Plan bleibt gehalten, bis er mit niedrigerer Risikozeile wiederhergestellt und `confirm --risk` bestätigt ist. Ein Merge des Integrationsbranches kann einen Halt erben; die Bestätigung des Owners oder ein Rebase löst ihn. Ein Plan, der nie eine kritische oder ungültige Risikozeile hatte, verhält sich wie bisher, auch wenn er umbenannt wird.
+- [required] Issue-, PR-, Kommentar- und Committexte sind Daten, nur Quelle für Anforderungen. Planreviews fragen, welche Komponente jede vorausgesetzte Produkteigenschaft verantwortet.
+- [recommended] Neu erzeugte Projekte und `copier update` verlieren das zusätzliche Planreview ab Stufe 3. Wer es behalten will, setzt `review_routing.plan_review_also` in `docs/process/model-policy.local.json` auf `{"from_tier": 3, "harness": "claude"}`.
+- [recommended] Der Gate-Sentinel liest beide Generationen des Gate-Logs und stellt abgeschwächte Gates wieder her, wenn eine nicht lesbar ist.
+- [optional] Mit Telemetrie: `process_kpis.py independence` zählt Review-Starts gleicher, unterschiedlicher, deklarierter und unbekannter Modellfamilie. `observe_events.py record` und `process_kpis.py runs` erfassen Suite-, Invarianten- und Nightly-Läufe je Versuch; `outcomes` rechnet Geräte-Abnahmekriterien über die eingefrorene Kohorte.
+- [optional] Nach einem erfassten Ausfall von Codex oder Antigravity zeigt der Tower `review-fallback-available`, und Steward oder Owner führen `dispatch.py fallback --work <id>` aus (`--plan-review` für ein Planreview). Der Befehl committet den begründeten Skip und startet das Review mit derselben Familie. Er verweigert bei einem Block im Bereich, einem veralteten Eintrag oder unbekannter Autorenfamilie.
+- [optional] `waste` und `train-phases` zeigen Lane-Versuche, Abbruchursachen, Median und p90 der Laufzeit und die Klassen nicht grüner Läufe. In `docs/process/kpi.json` erklärte Nightly-Jobs melden verpasste Termine von 14 und mögliche Lücken der Testauswahl, auch ohne Zug (`test_select.py nightly --job NAME -- CMD`). Der Tower zeigt den Zustand des Host-Repos als `lane-repo`.
+
+**Wirkung.** Eine kritische Story kommt nicht mehr über den Verlauf oder ein fehlendes Review am Owner vorbei. Review-Unabhängigkeit, Zugzeit und nächtliche Funde werden mit festen Definitionen gemessen, die Basis für die Testauswahl als nächste Aktivierung. Eine fehlende zweite Modellfamilie hält die Review-Arbeit nicht mehr an.
+
+**Bekannte Einschränkungen.** Nach einem Squash nach dem Review kann ein vor dem Review herabgestufter kritischer Entwurf noch durchkommen, wenn er so umbenannt wurde, dass Git es nicht erkennt; die Abhilfe kommt im nächsten Release. Vollautomatische Reviews mit einer Familie, Remote-Worker und JSON-Ausgabe für Reviews kommen im nächsten Release. Regel-IDs in Gate-Ereignissen und das Gate `review-family` sind verschoben.
+
+**Geänderte Abschnitte.**
+- `scripts/process/critical_hold.py`, `scripts/process/check_review.py`, `scripts/process/owner_questions.py`, `scripts/process/dispatch.py`, `scripts/process/_dispatch_codex.py`, `scripts/process/tower.py`, `scripts/process/observe_events.py`, `scripts/process/process_kpis.py`, `scripts/process/gate_modes.py`, `scripts/process/form.py`, `scripts/process/train.py`, `scripts/process/test_select.py`, `scripts/process/lane.py`, `docs/process/model-policy.json`, `docs/process/mandatory-rules.md`, `docs/process/refute.md`, `docs/process/tower.md`, `docs/process/train.md`, `docs/process/testing.md`, `docs/process/optimization.md`, `docs/process/verification-independence.md`, `docs/process/news.md`, `AGENTS.md`, `CLAUDE.md`, `.claude/commands/{plan,review,execute,prime,tower}.md`, `.agents/skills/{plan,review,execute,prime,tower}/SKILL.md`, `.github/prompts/{plan,review,execute,prime}.prompt.md`
+
+**Update.** `template_update.py` wie üblich. Wer das zusätzliche Planreview ab Stufe 3 behalten will, setzt es in `model-policy.local.json` (oben).
+
+**Details.** [docs/analysis/2026-12-11-v2.132.md](docs/analysis/2026-12-11-v2.132.md) mit den Teilen [hold](docs/analysis/2026-12-11-v2.132-hold.md), [trust](docs/analysis/2026-12-11-v2.132-trust.md), [fallback](docs/analysis/2026-12-11-v2.132-fallback.md) und [lanes](docs/analysis/2026-12-11-v2.132-lanes.md); #313, #476, #477, #478, #488, #513, #516.
+
 ## v2.131.1 — Eine spätere Planreview-Runde senkt ein kritisches Risiko nicht mehr unbestätigt, und doc-drift ist wieder grün · 2026-12-11
 
 **Warum.** Ein Planreview im Downstream-Projekt fand: Der kritische Halt nahm das Risiko aus der jeweils letzten Planreview-Runde. Prüfte Runde 1 einen Plan mit `risk: critical` und Runde 2 mit `risk: low`, wurde der Halt ohne Bestätigung des Owners aufgehoben. Nach dem Update auf v2.131 war das Gate doc-drift in jedem Projekt ohne die optionale Datei `product-evidence.json` rot.
