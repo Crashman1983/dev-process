@@ -4579,6 +4579,7 @@ def test_device_waiver_per_closure(capture_kpis, monkeypatch):
     monkeypatch.setattr(kpis, "flow_items", lambda *_a, **_kw: [])
     rows = [_issue(n, "feature", "CLOSED", closed=(now - day).isoformat()) for n in (12, 13, 14)]
     block = kpis.outcomes_table(root, now=now, fetch=_fetch(rows))["device_waiver"]
+    assert block.pop("cohort")["inconclusive"] is True
     assert block == {"closures": 3, "with_device": 1, "waived": 1,
                      "unknown_provenance": 2, "rate": 1.0}
 
@@ -5057,3 +5058,247 @@ def test_history_only_and_pathless_rows_not_landed(render, tmp_path, monkeypatch
                         SimpleNamespace(append=lambda _root, event: seen.append(event) or True))
     train._record_hold_landing(out, _git(out, "rev-parse", "HEAD").stdout.strip(), "train", rows, ["board"])
     assert [row["work"] for row in seen if row["kind"] == "hold.landed"] == expected
+
+
+@pytest.mark.parametrize("shape", ["pipeline", "mobile"])
+def test_runs_invariant_sample(render_git, tmp_path, shape):
+    """AC-6: retries deduplicate, conflicts do not improve the judged sample."""
+    from datetime import datetime, timedelta, timezone
+    from _helpers import load_script
+
+    out = render_git(tmp_path / shape, {"project_name": shape, "modules": {"telemetry": True}})
+    obs = load_script(out / "scripts/process/observe_events.py")
+    now = datetime.now(timezone.utc).replace(hour=12)
+    start = now - timedelta(days=35)
+    base = {"kind": "invariant", "id": "balance", "owner": shape, "check": "balance",
+            "route": shape, "env": "test", "head": "b" * 40}
+    for i in range(15):
+        days = i * 2 if shape == "pipeline" else i
+        row = {**base, "attempt": str(i), "at": (start + timedelta(days=days)).isoformat(),
+               "result": "fail" if i == 0 else "pass",
+               "replay": "old" if i == 0 else "new" if i == 1 else None}
+        assert obs.append(out, row)
+    assert obs.append(out, {**row, "ingested_at": now.isoformat()})
+    assert obs.append(out, {**row, "attempt": "false-red", "result": "inconclusive", "replay": None})
+    assert obs.append(out, {k: v for k, v in row.items() if k != "attempt"})
+
+    def report(since=start.date()):
+        result = _kpis(out, "runs", "--kind", "invariant", "--since", since.isoformat(),
+                       "--until", now.date().isoformat(), "--json")
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    table = report()
+    assert len(table["rows"]) == 16 and table["unkeyed"] == 1
+    assert table["invariant"]["judged"] == 15
+    assert table["invariant"]["inconclusive"] == 1
+    assert table["invariant"]["days_spanned"] == (28 if shape == "pipeline" else 14)
+    assert table["invariant"]["replay_pair"] is True
+    assert table["invariant"]["sample"] == ("sufficient" if shape == "pipeline" else "inconclusive")
+    assert report(start.date() + timedelta(days=1))["invariant"]["sample"] == "inconclusive"
+
+    # Conflict on an already-inconclusive key still invalidates an otherwise sufficient sample.
+    assert obs.append(out, {**row, "attempt": "false-red", "result": "pass", "replay": None})
+    table = report()
+    assert table["conflicting"] == 1 and len(table["rows"]) == 16
+    conflict, = [r for r in table["rows"] if r["conflicting"]]
+    assert conflict["attempt"] == "false-red" and "result" not in conflict
+    assert table["invariant"]["judged"] == 15
+    assert table["invariant"]["sample"] == "inconclusive"
+
+
+@pytest.mark.parametrize("harness", ["claude", "antigravity"])
+def test_nightly_record_to_runs_without_train(render_git, tmp_path, harness):
+    """AC-7: the shared nightly contract works on both harnesses with no train."""
+    from datetime import datetime, timedelta, timezone
+    from _helpers import load_script
+
+    agy = harness == "antigravity"
+    out = render_git(tmp_path / "cli", {
+        "project_name": "cli", "harness": harness,
+        "harnesses": {"claude": not agy, "antigravity": agy}, "modules": {"telemetry": True},
+    })
+    obs = load_script(out / "scripts/process/observe_events.py")
+    kpis = load_script(out / "scripts/process/process_kpis.py")
+    offset = timezone(timedelta(hours=-6))
+    now = datetime.now(timezone.utc).replace(day=1, hour=2, minute=0, second=0, microsecond=0)
+    started = now.astimezone(offset)
+    row = {"kind": "nightly", "attempt": "nightly:full:1:2", "at": started.isoformat(),
+           "started_at": started.isoformat(), "local_date": started.date().isoformat(),
+           "job": "full", "head": None, "result": "launch-failed"}
+    result = subprocess.run([sys.executable, str(out / "scripts/process/observe_events.py"),
+                             "record", "--kind", "nightly", "--json", json.dumps(row)],
+                            cwd=out, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    rows, _ = obs.read(out, now - timedelta(days=1), now + timedelta(days=1))
+    assert len(rows) == 1
+    stored = obs.record_row(out, "nightly", row)
+    assert stored["at"] == row["at"] and stored["result"] == "launch-failed"
+    for invalid in ({"job": "../full"}, {"result": "pass"}, {"started_at": "bad"},
+                    {"local_date": "20260202"}, {"head": False}, {"ended": row["at"]}):
+        with pytest.raises(ValueError):
+            obs.record_row(out, "nightly", {**row, **invalid})
+    since, until = now.date() - timedelta(days=2), now.date() + timedelta(days=2)
+    result = _kpis(out, "runs", "--kind", "nightly", "--since", since.isoformat(),
+                   "--until", until.isoformat(), "--json")
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    attempt, = report["rows"]
+    for field in ("job", "attempt", "at", "started_at", "local_date", "head", "result"):
+        assert attempt[field] == row[field]
+    assert attempt["conflicting"] is False
+    assert report["coverage"] == {f"{since:%Y-%m}": "none", f"{now:%Y-%m}": "observed"}
+    assert kpis.runs_rows(out, since, until, "nightly") == (report["rows"], report["coverage"])
+
+    # A torn row is evidence of damage, not coverage for dates with no attempts.
+    (out / f".git/observations-{since:%Y-%m}.jsonl").write_text('{"kind":"nightly"')
+    result = _kpis(out, "runs", "--kind", "nightly", "--since", since.isoformat(),
+                   "--until", until.isoformat(), "--json")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["coverage"][f"{since:%Y-%m}"] == "partial"
+
+
+@pytest.mark.parametrize("hours", [-6, 9])
+def test_nightly_runs_uses_inclusive_local_dates(capture_kpis, hours):
+    """AC-7: a local night remains visible across either UTC month boundary."""
+    from datetime import datetime, timedelta, timezone
+
+    root, kpis, obs = capture_kpis
+    local = timezone(timedelta(hours=hours))
+    now = datetime.now(local).replace(day=1, hour=0 if hours > 0 else 23,
+                                     minute=30, second=0, microsecond=0)
+    started = now if hours > 0 else now - timedelta(days=1)
+    day = started.date()
+    for offset in (-1, 0, 1):
+        at = started + timedelta(days=offset)
+        obs.record_row(root, "nightly", {
+            "attempt": str(offset), "at": at.astimezone(timezone.utc).isoformat(),
+            "started_at": at.isoformat(), "local_date": at.date().isoformat(),
+            "job": "full", "head": None, "result": "refused",
+        })
+    # Stay within one local date. Either edge can live in a different UTC month.
+    result = _kpis(root, "runs", "--kind", "nightly", "--since", day.isoformat(),
+                   "--until", day.isoformat(), "--json")
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert [row["attempt"] for row in report["rows"]] == ["0"]
+    assert kpis.runs_rows(root, day, day, "nightly") == (report["rows"], report["coverage"])
+    assert report["coverage"][f"{started.astimezone(timezone.utc):%Y-%m}"] == "observed"
+
+@pytest.mark.parametrize("shape", ["cli", "mobile"])
+def test_device_waiver_frozen_cohort(capture_kpis, shape, monkeypatch):
+    """AC-8: frozen IDs and closure times govern, and partial provenance cannot classify."""
+    from datetime import datetime, timedelta, timezone
+
+    root, kpis, _ = capture_kpis
+    now = datetime.now(timezone.utc)
+    closed = now - timedelta(days=30)
+    before = closed - timedelta(days=1)
+    numbers = (41,) if shape == "cli" else (41, 42, 43)
+    for n in numbers:
+        work = f"work-{n}"
+        kind = "unit" if shape == "cli" else "device"
+        rel = f".process-work/plans/{work}.md"
+        plan = f"issue: #{n}\n\n- AC-1: struck — moved\n- AC-2: Still checked\n"
+        if n == 43:
+            plan += "\nDoD-deviation: open AC-2 — moved to a follow-up\n"
+        _capture_commit(root, rel, plan, before)
+        provenance = {"work": work, "plan": rel, "rows": {"AC-1": {"kind": kind}}}
+        if n == 41:
+            provenance["rows"]["AC-2"] = {"kind": "unit"}
+        _capture_commit(root, f".process-work/{work}/ac-provenance.json",
+                        json.dumps(provenance), before)
+
+    cohort_file = root / "docs/process/cohort.json"
+    frozen = {"issues": [{"number": n, "closedAt": closed.isoformat()} for n in numbers]}
+    _capture_commit(root, "docs/process/cohort.json", json.dumps(frozen), closed + timedelta(days=1))
+    # A reopened closure and a later provenance rewrite cannot rewrite the cohort at the first close.
+    _capture_commit(root, ".process-work/work-41/ac-provenance.json", "{}", closed + timedelta(days=2))
+    monkeypatch.setattr(kpis, "flow_items", lambda *_a, **_kw: [])
+    recent = [_issue(41, "feature", "CLOSED", closed=(now - timedelta(hours=5)).isoformat())]
+    moving = kpis.outcomes_table(root, now=now, days=1, fetch=_fetch(recent))
+    frozen_result = moving["device_waiver"]["cohort"]
+    assert frozen_result["issues"] == list(numbers)
+    assert frozen_result["classified"] == 1
+    assert frozen_result["unclassified"] == len(numbers) - 1
+    assert frozen_result["inconclusive"] is (shape == "mobile")
+    assert frozen_result["with_device"] == (shape == "mobile")
+    assert frozen_result["applicable"] is (shape == "mobile")
+    assert frozen_result["waived"] == (shape == "mobile")
+    assert frozen_result["per_50"] == pytest.approx((50 / 3) if shape == "mobile" else 0)
+    assert frozen_result["per_50_upper"] == (50 if shape == "mobile" else 0)
+    assert frozen_result["rate_with_device"] == (1 if shape == "mobile" else None)
+    with monkeypatch.context() as offline_patch:
+        def unavailable_history(*args, **kwargs):
+            raise OSError("history is unreadable")
+
+        offline_patch.setattr(kpis, "_device_at_closure", unavailable_history)
+        offline = kpis.outcomes_table(root, now=now, days=1, fetch=lambda *a, **kw: (None, "offline", None))
+    assert offline == {"available": False, "reason": "offline", "days": 1}
+    cohort_file.unlink()
+    assert kpis.outcomes_table(root, now=now, days=1, fetch=_fetch([]))[
+        "device_waiver"]["cohort"]["inconclusive"] is True
+
+
+@pytest.mark.parametrize("shape", ["cli", "service"])
+def test_independence_report(render_git, tmp_path, shape):
+    """AC-11: launch evidence and declared FAMILY lines have separate denominators."""
+    from datetime import datetime, timedelta, timezone
+    from _helpers import load_script
+
+    now = datetime.now(timezone.utc)
+    out = render_git(tmp_path / shape, {"project_name": shape, "modules": {"telemetry": True}})
+    scripts = out / "scripts/process"
+    obs = load_script(scripts / "observe_events.py")
+    base = _capture_git(out, "rev-parse", "HEAD")
+    declared = (f"FAMILY work=99 round=1 tier=3 base={base} head={base} tree={base} "
+                "author=own reviewer=gpt relation=cross")
+    journal = ".process-work/journal/" + now.strftime("%Y/%m/%d.md")
+    _capture_commit(out, journal, declared + "\n", now)
+    replayed = {"at": now.isoformat(), "kind": "review.start", "issue": 7, "work": "7", "path": "route",
+                "base": base, "head": base, "reviewer_proof": "argv", "reviewer_model": "gpt-6-sol",
+                "authors_unmeasured": 0, "author_models": ["claude-opus-5"]}
+    for key, rel, extra in (
+        ("cross", "cross", {}),
+        ("same", "same", {"reviewer_model": "claude-sonnet-5", "path": "flag"}),
+        ("remote", "unknown", {"reviewer_proof": "none", "reviewer_model": None, "path": "remote"}),
+        ("missing", "unknown", {"authors_unmeasured": 1}),
+        ("unclassed", "cross", {"reviewer_model": "undocumented", "issue": 8, "work": "8"}),
+    ):
+        row = {**replayed, **extra, "attempt": key, "relation": rel}
+        assert obs.append(out, row)
+    assert obs.append(out, {**replayed, "attempt": "cross", "relation": "cross"})
+    if shape == "service":
+        assert obs.append(out, {**replayed, "attempt": "third", "reviewer_model": "gemini-4-neon",
+                                "relation": "cross", "path": "cell"})
+    _journal(out, declared.replace("work=99", "work=100"))  # no uncommitted declarations
+    result = _kpis(out, "independence", "--since", (now - timedelta(days=1)).date().isoformat(),
+                   "--until", (now + timedelta(days=1)).date().isoformat(), "--json")
+    assert result.returncode == 0, result.stderr
+    table = json.loads(result.stdout)
+    assert table["launches"] == (6 if shape == "service" else 5)
+    assert table["issues"] == 2 and table["by_relation"]["same"] == 1
+    assert table["by_relation"]["cross"] == (2 if shape == "service" else 1)
+    assert table["by_relation"]["unknown"] == 3
+    assert table["unknown_share"] == 3 / table["launches"]
+    assert table["unknown_reasons"] == {"reviewer-unproven": 1, "author-unmeasured": 1, "unclassed": 1}
+    assert table["by_path"]["route"] == 3 and table["by_path"]["remote"] == 1
+    (line,) = table["declared"]
+    assert line["work"] == "99" and line["relation"] == "cross"
+    assert table["refuter"] == "unknown" and table["append_losses"] == "unavailable"
+    assert table["over_two_families"] == (["7"] if shape == "service" else [])
+
+
+
+def test_nightly_timestamp_fields_name_the_same_start(capture_kpis):
+    """AC-5, AC-7: filtering by at and attributing started_at describe one attempt."""
+    from datetime import datetime, timedelta, timezone
+
+    root, _, obs = capture_kpis
+    now = datetime.now(timezone(timedelta(hours=-6)))
+    row = {"attempt": "nightly:full:1:2", "at": now.isoformat(),
+           "started_at": now.astimezone(timezone.utc).isoformat(), "local_date": now.date().isoformat(),
+           "job": "full", "head": None, "result": "refused"}
+    assert obs.record_row(root, "nightly", row)["at"] == row["at"]
+    with pytest.raises(ValueError, match="same start"):
+        obs.record_row(root, "nightly", {**row, "started_at": (now - timedelta(days=1)).isoformat()})
