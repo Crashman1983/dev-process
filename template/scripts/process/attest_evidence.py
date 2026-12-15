@@ -200,7 +200,7 @@ class Evidence:
     evidence_problems: tuple = ()
     # required_records rows in force at the base (gather reads them; the template's by default)
     records: tuple = tuple(DEFAULTS["required_records"])
-    report_refute: bool = False  # a REFUTE line of the work in this attest's review report
+    report_refute: bool = False  # a REFUTE line in this attest's review report: read, never counted (T5)
     plan_state: str = "ok"  # ok | missing | ambiguous | differs | unreadable
     plan_rel: str = ""
     plan_gate_code: bool = False
@@ -3324,8 +3324,8 @@ def _decide_plan_review(ev: Evidence) -> list[str]:
 
 # what each owed kind asks for, by the record that satisfies it
 _RECORD_ASK = {
-    "refute": ("work {w} has no REFUTE line at head — refute it (`docs/process/refute.md`) and "
-               "commit `REFUTE work={w} round=<r>: <finding or survives: …>`"),
+    "refute": ("work {w} has no REFUTE line at head — a separate refuter's report, rated by the reviewer "
+               "(`refute_rated.py`), counted into the plan by `refute_line.py` (`docs/process/refute.md`)"),
     "root-cause": ("work {w} has no ROOT-CAUSE line (its plan at head, or new in its journal) — "
                    "find the cause the fix commits share "
                    "(mandatory rule 6) and commit `ROOT-CAUSE work={w} round=<r>: <the cause>`"),
@@ -3358,10 +3358,9 @@ def _owed_records(ev: Evidence, *, kinds: set[str] | None = None) -> list[str]:
     facts = {"tier_from": ev.tier, "gate_code": ev.gate_code, "fix_streak": ev.fix_streak,
              "blocked_rounds": ev.blocked_rounds,
              "waived": False}  # a waived plan has no pass to attest; the gate asks its owner
-    # a REFUTE in the review report counts for gate code below Tier 3 on a cross-model pass
-    # (the refute ran inside that review; refute.md)
-    # — not a lens attest writes as single-family (Neon 7)
-    refuted = ev.refute or (ev.report_refute and ev.cross_model and not family_rewrite(ev) and ev.tier < 3)
+    # only the plan's record counts: a REFUTE in the review report is the reviewer's own
+    # attack, never the separate refute (structural rebuild T5, AC-10; refute.md)
+    refuted = ev.refute
     # per round: present only when every blocked round has its record, and the rounds are known
     rounds_known = ev.blocked_rounds is not None
     present = {k for k, have in (("refute", refuted), ("root-cause", ev.root_cause),
