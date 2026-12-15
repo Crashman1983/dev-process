@@ -101,10 +101,11 @@ section.
 | in review | approve | approved | tests/test_order.py::test_decision_ends_review |
 | in review | reject | draft | tests/test_order.py::test_decision_ends_review |
 | in review | submit | forbidden | tests/test_order.py::test_one_open_review |
+| in review | import opens a review | forbidden | tests/test_order.py::test_one_open_review |
 | approved | submit | forbidden | tests/test_order.py::test_submit_after_approval_is_refused |
 | approved | price list changed | approval expires → draft | struck — prices are frozen at approval in this release |
 
-Invariant: an order has at most one open review: a submit during review is refused, one after rejection opens a new one — owner: `orders.review:submit` — tests/test_order.py::test_one_open_review
+Invariant: an order has at most one open review (ADR 0007): a submit during review is refused, one after rejection opens a new one — owner: `orders.review:submit` — tests/test_order.py::test_one_open_review
 
 ## Fresh-worktree dry run (migrations; deleted or replaced gate, hook or lane scripts)
 Required before the first plan review when the plan migrates (a template
