@@ -173,3 +173,17 @@ def test_a_missing_repair_rule_stops_the_start_with_a_message(render, tmp_path, 
     monkeypatch.setattr(mod, "prompt_for", lambda *a, **k: real("execute", 7, 2, "7-work", "m"))
     rc = mod.start(out, issue=7, phase="execute", tier=1, branch="b", title=None, dry_run=True)
     assert rc == 3 and "docs/process/rules/phase-repair.md" in capsys.readouterr().err
+
+
+def test_t6_the_implementer_meets_the_first_render_question_only_behind_the_ui_condition(render, tmp_path):
+    """T6 (design §5, §8): before review, a change that touches what counts as UI is asked what
+    its first render shows against the intent and what was improved; a headless change meets
+    the question only behind that existing condition, so it owes no render and no waiver."""
+    out = render(tmp_path, ALL)
+    condition = "If the change touches what counts as UI (`areas.ui` or a design contract's `paths`, DoD D8):"
+    for harness in ("claude", "antigravity"):
+        text = _flat((out / ADAPTERS[harness].format("execute")).read_text(encoding="utf-8"))
+        assert text.count(condition) == 1, harness
+        before, after = text.split(condition)
+        assert "first render" not in before, harness
+        assert "what does your first render show against the intent, and what did you improve?" in after, harness
