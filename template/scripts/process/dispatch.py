@@ -5037,12 +5037,14 @@ def _land_hold(root: Path, rec: dict) -> str | None:
     started = int(rec.get("started") or 0)
     mine = [r for r in rows if r.get("worker") == rec.get("branch") and int(r.get("epoch") or 0) >= started]
     held = tower.train_holds(root, rows=mine).get(rec.get("branch"))
-    for rep in (held, session_report(rec, [r for r in mine if not tower._train_written(r)])):
-        if isinstance(rep, dict) and rep.get("state") == "blocked":
-            if not oq.worker_wrote(rec, rep):
-                return "a steward hold (`blocked`) stands on the session"
-            if _report.blocked_class(rep) == "decision":
-                return "the worker is blocked on an owner decision"
+    if isinstance(held, dict) and not oq.worker_wrote(rec, held):
+        return "a steward hold (`blocked`) stands on the session"
+    rep = session_report(rec, [r for r in mine if not tower._train_written(r)])
+    if isinstance(rep, dict) and rep.get("state") == "blocked":
+        if not oq.worker_wrote(rec, rep):
+            return "a steward hold (`blocked`) stands on the session"
+        if _report.blocked_class(rep) == "decision":
+            return "the worker is blocked on an owner decision"
     return None
 
 

@@ -2366,6 +2366,16 @@ def test_r1_a_steward_hold_is_not_released_by_a_later_idle_row(landing, monkeypa
     assert starts == [] and _pushed_rows(d, out) == []
 
 
+def test_r1_a_worker_decision_block_answered_by_a_later_worker_row_does_not_stop_land(landing, monkeypatch):
+    """Review r1 #2: the decision check reads the session's newest row only — the branch-hold
+    reading is for steward holds; a later worker row ends the worker's decision block."""
+    out, d, codex, rec, oid, starts = landing
+    _blocked(d, out, monkeypatch, cls="decision")
+    d._report.write_report(out, "started", issue=7, note="resumed", worker="7-widget", model="m")
+    assert d.land(out, "7-widget") == 0
+    assert len(starts) == 1 and len(_pushed_rows(d, out)) == 1
+
+
 def test_r1_land_never_reports_an_unpinned_push(landing, monkeypatch):
     """Review r1 #5, refute r1 #6: the row carries the pushed head or is not written."""
     out, d, codex, rec, oid, starts = landing
