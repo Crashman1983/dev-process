@@ -224,7 +224,9 @@ id or round the line could not count under.
 
 Each plan records its own `REFUTE` line (active plan under `.process-work/plans/`
 or active `specs/<dir>/plan.md` touched by the branch / with unticked tasks);
-stacked plans and sibling plans of the same issue do not share lines. After a
+stacked plans and sibling plans of the same issue do not share lines, so name
+a sibling's report by its plan's slug. A report covers the gate code it saw:
+a later gate change on the branch needs a new refute round. After a
 fix round, a delta re-review (`--since`) expects a fresh `REFUTE` round when
 the delta touches gate code.
 
