@@ -5,6 +5,7 @@ hooks, UI, device pool, telemetry or any optional module. A scripted Codex CLI i
 worker (one commit) and the reviewer (a pass or a block). Synthetic data only."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -25,6 +26,7 @@ BLOCK = {"verdict": "block", "findings": [{"sev": "major", "action": "fix", "kin
 # copier.yml's default module set (git hooks on)
 DEFAULT = {**{k: True for k in BARE}, "sim_pool": False, "tower_ui": False, "optimization": False,
            "inventories": False, "live_preview": False}
+UNWAIVED = PLAN + "\n## Tasks\n\n- [x] T1 widget\n"  # the speckit gate refuses this plan
 TASKED = (PLAN.replace("tier: 2\n", "tier: 2\nspec-waived: a synthetic fixture, no user story\n")
           + "\n## Tasks\n\n- [x] T1 widget\n")
 
@@ -39,9 +41,9 @@ def _git(root: Path, *args: str) -> str:
                           env=_env()).stdout.strip()
 
 
-def _dispatch(root: Path, *args: str) -> subprocess.CompletedProcess:
+def _dispatch(root: Path, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, "scripts/process/dispatch.py", *args], cwd=root, capture_output=True,
-                          text=True, env=_env(), timeout=600)
+                          text=True, env={**_env(), **(env or {})}, timeout=600)
 
 
 def _record(root: Path, branch: str = "7-widget") -> dict:
@@ -75,50 +77,54 @@ def _rows(root: Path) -> list[dict]:
     return [json.loads(x) for x in path.read_text().splitlines() if x.strip()] if path.exists() else []
 
 
+def _setup(out: Path, tmp_path: Path, shape: str, result: dict, *, waived: bool = True) -> Path:
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    _git(out, "init", "-q", "-b", "main")
+    _git(out, "config", "user.email", "t@t")
+    _git(out, "config", "user.name", "t")
+    _git(out, "remote", "add", "origin", str(origin))
+    _variant(out, fake_codex(tmp_path / "bin", mode="commit", result=result,
+                             models=("gpt-6-sol", "claude-opus-5")))
+    # the scripted worker writes as another family than the scripted reviewer, so the
+    # chain routes the review to it (review routing: never the author's family)
+    policy = out / "docs/process/model-policy.codex.json"
+    v = json.loads(policy.read_text())
+    for row in [v["default"], *v["tiers"].values(), *v["classes"].values()]:
+        for ph in ("execute", "fix", "build"):
+            if ph in row:
+                row[ph] = "claude-opus-5"
+    policy.write_text(json.dumps(v))
+    (out / "docs/process/model-policy.local.json").write_text(json.dumps(
+        {"review_routing": {"review": ["codex", "claude"], "plan_review": ["codex", "claude"]}}))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "base")
+    _git(out, "push", "-q", "origin", "main")
+    _git(out, "checkout", "-q", "-b", "7-widget")
+    (out / ".process-work/plans").mkdir(parents=True, exist_ok=True)
+    (out / ".process-work/plans/2026-10-15-widget.md").write_text(TASKED if waived else UNWAIVED)
+    (out / "widget.py").write_text("def widget():\n    return 42\n")
+    (out / "tests").mkdir(exist_ok=True)
+    (out / "tests/test_widget.py").write_text(TEST)
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: widget plan and code")
+    _git(out, "push", "-q", "origin", "7-widget")
+    _git(out, "checkout", "-q", "main")
+    if shape == "default-hooks":
+        r = subprocess.run([sys.executable, "scripts/process/install_hooks.py"], cwd=out, capture_output=True,
+                           text=True, env=_env())
+        assert r.returncode == 0, r.stderr
+        assert (out / ".git/hooks/pre-push").is_file()
+    return out
+
+
 @pytest.fixture(params=["default-hooks", "bare"])
 def project(request, render, tmp_path):
-    def build(result: dict) -> Path:
+    def build(result: dict, *, waived: bool = True) -> Path:
         shape = request.param
-        data = {"project_name": "d", "modules": DEFAULT if shape == "default-hooks" else BARE}
-        out = render(tmp_path / "p", data)
-        origin = tmp_path / "origin.git"
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
-        _git(out, "init", "-q", "-b", "main")
-        _git(out, "config", "user.email", "t@t")
-        _git(out, "config", "user.name", "t")
-        _git(out, "remote", "add", "origin", str(origin))
-        _variant(out, fake_codex(tmp_path / "bin", mode="commit", result=result,
-                                 models=("gpt-6-sol", "claude-opus-5")))
-        # the scripted worker writes as another family than the scripted reviewer, so the
-        # chain routes the review to it (review routing: never the author's family)
-        policy = out / "docs/process/model-policy.codex.json"
-        v = json.loads(policy.read_text())
-        for row in [v["default"], *v["tiers"].values(), *v["classes"].values()]:
-            for ph in ("execute", "fix", "build"):
-                if ph in row:
-                    row[ph] = "claude-opus-5"
-        policy.write_text(json.dumps(v))
-        (out / "docs/process/model-policy.local.json").write_text(json.dumps(
-            {"review_routing": {"review": ["codex", "claude"], "plan_review": ["codex", "claude"]}}))
-        _git(out, "add", "-A")
-        _git(out, "commit", "-q", "-m", "base")
-        _git(out, "push", "-q", "origin", "main")
-        _git(out, "checkout", "-q", "-b", "7-widget")
-        (out / ".process-work/plans").mkdir(parents=True, exist_ok=True)
-        (out / ".process-work/plans/2026-10-15-widget.md").write_text(TASKED)
-        (out / "widget.py").write_text("def widget():\n    return 42\n")
-        (out / "tests").mkdir(exist_ok=True)
-        (out / "tests/test_widget.py").write_text(TEST)
-        _git(out, "add", "-A")
-        _git(out, "commit", "-q", "-m", "feat: widget plan and code")
-        _git(out, "push", "-q", "origin", "7-widget")
-        _git(out, "checkout", "-q", "main")
-        if shape == "default-hooks":
-            r = subprocess.run([sys.executable, "scripts/process/install_hooks.py"], cwd=out, capture_output=True,
-                               text=True, env=_env())
-            assert r.returncode == 0, r.stderr
-            assert (out / ".git/hooks/pre-push").is_file()
-        return out
+        out = render(tmp_path / "p", {"project_name": "d", "modules": DEFAULT if shape == "default-hooks" else BARE})
+        return _setup(out, tmp_path, shape, result, waived=waived)
+    build.shape = request.param
     return build
 
 
@@ -189,6 +195,99 @@ def test_ac7_an_in_flight_legacy_receipt_retries_through_the_guard(project):
         hookless.unlink()
     else:
         hookless.write_bytes(saved)
+    wt = Path(rec["worktree"])
+    (wt / "stray.txt").write_text("x\n")
+    r = _dispatch(out, "handoff", "7-widget")
+    assert r.returncode == 1 and json.loads(receipt.read_text())["push_error"].startswith("revoked: ")
+    (wt / "stray.txt").unlink()
+    r = _dispatch(out, "handoff", "7-widget")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _remote(out) == legacy["attest_commit"] and _rows(out)[-1]["state"] == "review-pass"
+
+
+def test_ac4_the_installed_gate_runs_despite_an_inherited_skip(project):
+    """Review r1 #8: the real pre-push frame, not a stand-in hook — with `PROCESS_SKIP=gates`
+    and `SKIP=process-gates` in the caller's environment the gates still run and refuse."""
+    if project.shape != "default-hooks":
+        pytest.skip("the bare shape has no installed gate")
+    out = project(PASS, waived=False)
+    r = _dispatch(out, "start", "--issue", "7", "--phase", "execute", "--tier", "2", "--branch", "7-widget",
+                  "--harness", "codex")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _wait(out)["outcome"] == "completed"
+    before = _remote(out)
+    skip = {"PROCESS_SKIP": "gates", "PROCESS_SKIP_REASON": "inherited", "SKIP": "process-gates,merge-route"}
+    r = _dispatch(out, "land", "7-widget", env=skip)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "FAILED gates: speckit" in r.stderr and _remote(out) == before
+    assert not [x for x in _rows(out) if x.get("state") == "pushed"]
+
+
+REPO = Path(__file__).resolve().parents[1]
+BASE_TAG = "v2.133.0"
+
+
+def _template_repo(src: Path, root: Path) -> Path:
+    """v9.0.0 = the template as released at BASE_TAG, v9.0.1 = this branch's template."""
+    repo = root / "tpl"
+    repo.mkdir()
+    archive = subprocess.run(["git", "-C", str(REPO), "archive", BASE_TAG, "copier.yml", "template"],
+                             capture_output=True, check=True).stdout
+    subprocess.run(["tar", "-x", "-C", str(repo)], input=archive, check=True)
+    run = lambda *a: subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *a],  # noqa: E731
+                                    check=True, capture_output=True)
+    run("init", "-q", "-b", "main")
+    run("add", "-A")
+    run("commit", "-qm", "base release")
+    run("tag", "v9.0.0")
+    shutil.rmtree(repo / "template")
+    shutil.copytree(src / "template", repo / "template")
+    shutil.copy2(src / "copier.yml", repo / "copier.yml")
+    run("add", "-A")
+    run("commit", "-qm", "this branch")
+    run("tag", "v9.0.1")
+    return repo
+
+
+@pytest.mark.skipif(subprocess.run(["git", "-C", str(REPO), "rev-parse", "-q", "--verify", f"{BASE_TAG}^{{tag}}"],
+                                   capture_output=True).returncode != 0
+                    and subprocess.run(["git", "-C", str(REPO), "rev-parse", "-q", "--verify", BASE_TAG],
+                                       capture_output=True).returncode != 0,
+                    reason=f"{BASE_TAG} is not in this clone")
+@pytest.mark.parametrize("shape", ["default-hooks", "bare"])
+def test_ac7_a_copier_update_retries_an_in_flight_receipt_through_the_guard(_template_src, tmp_path, shape):
+    """Review r1 #8: a review attested by the released scripts whose push failed is in flight
+    across a real `copier update`; the updated dispatcher retries it through the guard."""
+    import copier
+    repo = _template_repo(_template_src, tmp_path)
+    out = tmp_path / "p"
+    copier.run_copy(str(repo), str(out), vcs_ref="v9.0.0", defaults=True, unsafe=True, quiet=True,
+                    data={"project_name": "d", "modules": DEFAULT if shape == "default-hooks" else BARE})
+    _setup(out, tmp_path, shape, PASS)
+    hook = out / ".git/hooks/pre-push"
+    saved = hook.read_bytes() if hook.exists() else None
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n")  # the released version's push fails
+    hook.chmod(0o755)
+    r = _dispatch(out, "start", "--issue", "7", "--phase", "review", "--tier", "2", "--branch", "7-widget",
+                  "--harness", "codex")
+    assert r.returncode == 0, r.stdout + r.stderr
+    _wait(out)
+    r = _dispatch(out, "handoff", "7-widget", "--implementer", "claude-opus-5")
+    assert r.returncode == 1, r.stdout + r.stderr
+    rec = _record(out)
+    receipt = Path(rec["evidence"]) / "handoff.json"
+    legacy = json.loads(receipt.read_text())
+    assert legacy["state"] == "attested" and legacy["pushed"] is False and "verify" not in legacy, legacy.get("reasons")
+    if saved is None:
+        hook.unlink()
+    else:
+        hook.write_bytes(saved)
+    copier.run_update(str(out), vcs_ref="v9.0.1", defaults=True, unsafe=True, quiet=True, overwrite=True,
+                      conflict="inline")
+    assert (out / "scripts/process/publish_guard.py").is_file()
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "process: update the template")
     wt = Path(rec["worktree"])
     (wt / "stray.txt").write_text("x\n")
     r = _dispatch(out, "handoff", "7-widget")

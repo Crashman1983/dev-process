@@ -1883,6 +1883,7 @@ def test_ac1_a_revocation_before_the_push_publishes_nothing_and_keeps_the_attest
         return real(root, r, oid, dd)
 
     monkeypatch.setattr(guard, "revoked", revoke_then_check)
+    rows = len(d._report.read_reports(out))
     assert d.handoff(out, "7-widget") == 1
     done = json.loads((Path(rec["evidence"]) / codex.HANDOFF).read_text())
     assert done["state"] == "attested" and done["pushed"] is False
@@ -1890,7 +1891,12 @@ def test_ac1_a_revocation_before_the_push_publishes_nothing_and_keeps_the_attest
     assert starts == [] and _remote(out) == before
     # the attest commit stays on the branch, as after a refused push
     assert _git(out, "rev-parse", "7-widget") == done["attest_commit"] != before
-    assert _last_row(d, out)["state"] == "blocked"
+    if revocation in ("stop", "replaced"):
+        # refute r1 #5: a stopped or replaced run's diagnostic stays in its own receipt — a branch
+        # row would be read as the replacement session's word
+        assert len(d._report.read_reports(out)) == rows
+    else:
+        assert _last_row(d, out)["state"] == "blocked"
 
 
 def test_ac1_a_stop_during_the_remote_probe_starts_no_push(review_repo, monkeypatch):
@@ -1933,7 +1939,7 @@ def test_ac1_a_hook_refusal_then_a_fixed_hook_publishes_the_same_attest_commit(r
 @pytest.mark.parametrize("revocation", ["stop", "veto"])
 def test_ac2_a_revocation_during_the_push_withholds_review_pass(review_repo, monkeypatch, revocation):
     out, d, codex = review_repo(PASS)
-    _run_review(out, d, codex)
+    rec = _run_review(out, d, codex)
     guard, oq = _guard(out), importlib.import_module("owner_questions")
     real = guard.wait_push
 
@@ -1946,9 +1952,15 @@ def test_ac2_a_revocation_during_the_push_withholds_review_pass(review_repo, mon
         return got
 
     monkeypatch.setattr(guard, "wait_push", revoke_while_pushing)
+    rows = len(d._report.read_reports(out))
     assert d.handoff(out, "7-widget") == 1
-    row = _last_row(d, out)
-    assert row["state"] == "blocked" and "revoked after push" in row["note"]
+    if revocation == "stop":  # refute r1 #5: the receipt, not the branch stream
+        assert len(d._report.read_reports(out)) == rows
+        receipt = json.loads((Path(rec["evidence"]) / codex.HANDOFF).read_text())
+        assert "stopped" in receipt["revoked_after_push"]
+    else:
+        row = _last_row(d, out)
+        assert row["state"] == "blocked" and "revoked after push" in row["note"]
     assert not [r for r in d._report.read_reports(out) if r.get("state") == "review-pass"]
     assert _remote(out) == _git(out, "rev-parse", "HEAD")  # the push itself landed on the work branch
 
@@ -2259,3 +2271,180 @@ def test_ac5_start_records_an_absent_branch_as_absent(review_repo):
     assert rec["phase_base_read"] == "absent" and rec["phase_base"] == ""
     assert d.land(out, "7-widget") == 0  # a branch new on origin lands too
     assert _remote(out) == _git(out, "rev-parse", "HEAD") and len(_pushed_rows(d, out)) == 1
+
+
+# --- code round 1 (refute and review of impl/publish-guard) ------------------------------
+
+def test_r1_an_owner_commit_after_the_attest_is_never_pushed(review_repo, monkeypatch):
+    """Review r1 #1: the push names the commit the attest made, never the HEAD after it."""
+    out, d, codex = review_repo(PASS)
+    rec = _run_review(out, d, codex)
+    starts = _count_pushes(monkeypatch, _guard(out))
+    before = _remote(out)
+    real = codex._finish
+
+    def owner_commits_first(*a):
+        (out / "owner.txt").write_text("unreviewed\n")
+        _git(out, "add", "owner.txt")
+        _git(out, "commit", "-q", "-m", "owner: unreviewed")
+        return real(*a)
+
+    monkeypatch.setattr(codex, "_finish", owner_commits_first)
+    assert d.handoff(out, "7-widget") == 1
+    assert starts == [] and _remote(out) == before
+    done = json.loads((Path(rec["evidence"]) / codex.HANDOFF).read_text())
+    assert done["attest_commit"] == _git(out, "rev-parse", "HEAD~1") and done["pushed"] is False
+    assert not [r for r in d._report.read_reports(out) if r.get("state") == "review-pass"]
+
+
+@pytest.mark.parametrize("receipt", ["current", "pre-upgrade"])
+def test_r1_a_replayed_success_receipt_needs_origin_at_the_attest_commit(review_repo, receipt):
+    """Review r1 #3, refute r1 #1: a saved `pushed: true` is re-read against origin first."""
+    out, d, codex = review_repo(PASS)
+    rec = _run_review(out, d, codex)
+    assert d.handoff(out, "7-widget") == 0
+    path = Path(rec["evidence"]) / codex.HANDOFF
+    if receipt == "pre-upgrade":
+        path.write_text(json.dumps({k: v for k, v in json.loads(path.read_text()).items()
+                                    if k not in ("push_error", "verify")}))
+    head = _git(out, "rev-parse", "HEAD")
+    moved = _git(out, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "elsewhere")
+    _git(out, "push", "-q", "origin", f"{moved}:refs/heads/7-widget")
+    passes = len([r for r in d._report.read_reports(out) if r.get("state") == "review-pass"])
+    assert d.handoff(out, "7-widget") == 1
+    assert len([r for r in d._report.read_reports(out) if r.get("state") == "review-pass"]) == passes
+    row = _last_row(d, out)
+    assert row["state"] == "blocked" and "NOT pushed" in row["note"]
+
+
+def _probe_then(monkeypatch, guard, action):
+    real = guard.remote_read
+
+    def probe(root, branch):
+        got = real(root, branch)
+        action()
+        return got
+
+    monkeypatch.setattr(guard, "remote_read", probe)
+
+
+@pytest.mark.parametrize("hold", ["steward-marked", "steward-unmarked", "decision"])
+def test_r1_a_hold_written_during_the_probe_stops_land_before_the_push(landing, monkeypatch, hold):
+    """Review r1 #2, refute r1 #3: the hold is checked again under the slot lock before spawn."""
+    out, d, codex, rec, oid, starts = landing
+    _probe_then(monkeypatch, _guard(out), lambda: _blocked(
+        d, out, monkeypatch, by="steward" if hold == "steward-marked" else None,
+        cls="decision" if hold == "decision" else "other", phase="" if hold == "steward-unmarked" else "execute"))
+    before = _remote(out)
+    assert d.land(out, "7-widget") != 0
+    assert starts == [] and _pushed_rows(d, out) == [] and _remote(out) == before
+
+
+@pytest.mark.parametrize("damage", ["local-line", "fetched-ref"])
+def test_r1_an_unreadable_report_snapshot_refuses_land(landing, capsys, damage):
+    """Review r1 #4, refute r1 #4: a hold that cannot be read is no absent hold."""
+    out, d, codex, rec, oid, starts = landing
+    if damage == "local-line":
+        path = Path(_git(out, "rev-parse", "--path-format=absolute", "--git-common-dir")) / \
+            "process-tower/reports.jsonl"
+        with path.open("a") as fh:
+            fh.write('{"worker": "7-widget", "state": "blocked", "by": "stew\n')
+    else:
+        _git(out, "update-ref", "refs/process/reports/otherhost", "HEAD")  # a commit, not a report blob
+    assert d.land(out, "7-widget") != 0
+    assert "hold state unknown" in capsys.readouterr().err
+    assert starts == [] and _pushed_rows(d, out) == []
+
+
+def test_r1_a_steward_hold_is_not_released_by_a_later_idle_row(landing, monkeypatch, capsys):
+    """Refute r1 #2: only `pushed` or `review-pass` release a branch hold (tower.train_holds)."""
+    out, d, codex, rec, oid, starts = landing
+    _blocked(d, out, monkeypatch, by="steward")
+    d._report.write_report(out, "idle", issue=7, note="stopped", worker="7-widget", model="m")
+    assert d.land(out, "7-widget") != 0
+    assert "steward hold" in capsys.readouterr().err
+    assert starts == [] and _pushed_rows(d, out) == []
+
+
+def test_r1_land_never_reports_an_unpinned_push(landing, monkeypatch):
+    """Review r1 #5, refute r1 #6: the row carries the pushed head or is not written."""
+    out, d, codex, rec, oid, starts = landing
+    real = d._report.write_report
+
+    def checkout_moves_first(root, *a, **k):
+        (out / "later.txt").write_text("x\n")
+        _git(out, "add", "later.txt")
+        _git(out, "commit", "-q", "-m", "later")
+        return real(root, *a, **k)
+
+    monkeypatch.setattr(d._report, "write_report", checkout_moves_first)
+    assert d.land(out, "7-widget") != 0
+    assert _pushed_rows(d, out) == [] and not [
+        r for r in d._report.read_reports(out) if r.get("state") == "pushed" and "land" in r.get("note", "")]
+    assert json.loads((Path(rec["evidence"]) / "land.json").read_text())["reported"] is False
+
+
+@pytest.mark.parametrize("status", ["kept", "lost"])
+def test_r1_a_crash_before_the_transport_record_resumes_from_the_runners_status(landing, monkeypatch, status):
+    """Review r1 #6, refute r1 #7: the push runner records git's exit itself; without that
+    record a published branch is left to the steward (manual reconciliation)."""
+    out, d, codex, rec, oid, starts = landing
+    real = d.process_git.atomic_write_json
+
+    def crash_on_ok(path, data, **k):
+        if isinstance(data, dict) and data.get("transport") == "ok":
+            raise KeyboardInterrupt("controller died")
+        return real(path, data, **k)
+
+    monkeypatch.setattr(d.process_git, "atomic_write_json", crash_on_ok)
+    with pytest.raises(KeyboardInterrupt):
+        d.land(out, "7-widget")
+    monkeypatch.setattr(d.process_git, "atomic_write_json", real)
+    assert _remote(out) == oid and _pushed_rows(d, out) == []
+    if status == "lost":
+        (Path(rec["evidence"]) / "land-push.status").unlink()
+        assert d.land(out, "7-widget") != 0
+        assert _pushed_rows(d, out) == []
+    else:
+        assert d.land(out, "7-widget") == 0
+        assert len(starts) == 1 and len(_pushed_rows(d, out)) == 1
+
+
+def test_r1_the_fixed_hook_retry_runs_through_the_autopilot_tick(review_repo, monkeypatch):
+    """Review r1 #8: the retry of a refused push as the controller runs it, not by hand."""
+    out, d, codex = review_repo(PASS)
+    rec = _run_review(out, d, codex)
+    hook = out / ".git/hooks/pre-push"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    assert d.handoff(out, "7-widget") == 1
+    commit = json.loads((Path(rec["evidence"]) / codex.HANDOFF).read_text())["attest_commit"]
+    hook.unlink()
+    monkeypatch.setattr(d, "_chain", lambda *a, **k: 0)
+    monkeypatch.setattr(d, "drain", lambda *a, **k: 0)
+    d.autopilot(out)
+    assert _remote(out) == commit and _last_row(d, out)["state"] == "review-pass"
+
+
+@pytest.mark.skipif(not _bwrap_works(), reason="no usable bubblewrap on this host")
+def test_r1_an_agy_review_push_is_guarded_too(review_repo, tmp_path, monkeypatch):
+    """Review r1 #8: the shared adapter path — an agy review's push honours a revocation."""
+    out, d, codex = review_repo(PASS)
+    agy = tmp_path / "agybin" / "agy"
+    agy.parent.mkdir()
+    envelope = json.dumps({"type": "result", "structured_output": PASS})
+    agy.write_text(f"#!/bin/sh\nprintf '%s' '{envelope}'\n")
+    agy.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{agy.parent}{os.pathsep}{os.environ['PATH']}")
+    assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=False,
+                   harness="antigravity") == 0
+    rec = d._load_record(out, "7-widget")[1]
+    _wait(codex, d, rec, "completed")
+    oq, guard = importlib.import_module("owner_questions"), _guard(out)
+    monkeypatch.setattr(oq, "veto_state", lambda *a: oq.VetoState("execute", (), False, True))
+    starts = _count_pushes(monkeypatch, guard)
+    before = _remote(out)
+    assert d.handoff(out, "7-widget") == 1
+    assert starts == [] and _remote(out) == before
+    assert json.loads((Path(rec["evidence"]) / codex.HANDOFF).read_text())["push_error"].startswith("revoked: ")
