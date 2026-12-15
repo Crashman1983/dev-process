@@ -603,9 +603,9 @@ def test_the_report_text_carries_no_round_it_was_not_given(mods):
     rec = {"binding": {"base": "b", "head": "h", "diff_sha256": "x"}, "branch": "7-w", "model": "m",
            "invocation": "i", "result_sha256": "r", "issue": 7}
     result = {"verdict": "pass", "findings": [], "criteria": [], "refute": []}
-    text = codex._report_text(rec, result, work="7", plan_review=True, refute_round=None, review_round=3)
+    text = codex._report_text(rec, result, work="7", plan_review=True, review_round=3)
     assert text.split("\n\n", 1)[0].splitlines()[1:4] == ["phase: plan", "work: 7", "round: 3"]
-    assert "round:" not in codex._report_text(rec, result, work="7", plan_review=False, refute_round=None)
+    assert "round:" not in codex._report_text(rec, result, work="7", plan_review=False)
 
 
 @pytest.mark.parametrize("gate", [False, True], ids=["light-duty", "full-duty"])
@@ -625,6 +625,8 @@ def test_a_refused_attest_leaves_the_worktree_clean_and_can_be_handed_off_again(
     # Full duty accepts the appended skip. Light duty still needs review evidence.
     plan = out / ".process-work/plans/2026-10-15-widget.md"
     appended = plan.read_text() + "\nskipped ac-trace work=7: the criterion is checked by hand\n"
+    if gate:  # T5: the reviewer's own refute counts for nothing; the plan's record does
+        appended += "\nREFUTE work=7 round=1: 4 scenarios, 0 findings — a separate refuter, nothing found\n"
     plan.write_text(appended)
     if gate:
         assert d.handoff(out, "7-widget") == 0
@@ -881,17 +883,109 @@ def test_a_finding_names_an_issue_or_none(review_repo, issue):
     assert d.handoff(out, "7-widget") == 3
 
 
-def test_tier_2_gate_code_carries_the_reviewers_refute_in_its_report(review_repo):
+def test_t5_the_supervised_reviewers_own_refute_is_no_separate_refute(review_repo):
+    """AC-10 (replaces the self-refute fixture): on gate code the reviewer's JSON `refute`
+    array alone is reviewer-only evidence — it mints no REFUTE line, and the pass owes the
+    separate refute, so the handoff attests nothing."""
     refuted = {**PASS, "refute": ["survives: a stale stamp cannot reach the gate"]}
     out, d, codex = review_repo(refuted, gate=True)
     rec = _run_review(out, d, codex)
     assert rec["gate_code"] is True
-    assert json.loads(Path(rec["schema"]).read_text())["x-gate-code"] is True
+    assert "refute_report" not in rec or rec["refute_report"] is None
+    assert d.handoff(out, "7-widget") != 0
+    assert "REVIEW work=7" not in _journal(out)
+    plan = (out / ".process-work/plans/2026-10-15-widget.md").read_text()
+    assert "REFUTE" not in plan and not list((out / ".process-work/reviews").glob("*-7-codex-*.md"))
+
+
+def test_t5_a_previous_release_gate_code_receipt_hands_off_unchanged(review_repo):
+    """Lead ruling: the requirement follows the invocation's stored schema. A gate-code pass
+    launched before T5 (no `x-refute`) counts its cross-model JSON `refute` as it did; the
+    same answer under the new schema owes the rated refuter report (test above)."""
+    refuted = {**PASS, "refute": ["survives: a stale stamp cannot reach the gate"]}
+    out, d, codex = review_repo(refuted, gate=True)
+    rec = _run_review(out, d, codex)
+    schema = json.loads(Path(rec["schema"]).read_text())
+    schema.pop("x-refute")
+    Path(rec["schema"]).write_text(json.dumps(schema))
     assert d.handoff(out, "7-widget") == 0
+    plan = _git(out, "show", "HEAD:.process-work/plans/2026-10-15-widget.md")
+    assert "REFUTE work=7 round=1: survives: a stale stamp cannot reach the gate" in plan
+    assert "verdict=pass" in _journal(out)
+
+
+REFUTER = ("# Refute of the widget gate\n\n- SCENARIO 1 OWNER: HELD — one stamp reader\n"
+           "- SCENARIO 2 FAIL-OPEN: CONFIRMED — a missing stamp file reads as a fresh stamp\n\n"
+           "PATTERN: no common cause\n")
+
+
+def _with_refuter(out, report=REFUTER, name="7-refute-r1.md"):
+    rel = f".process-work/reviews/{name}"
+    (out / rel).parent.mkdir(parents=True, exist_ok=True)
+    (out / rel).write_text(report)
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "review: refuter report")
+    _git(out, "push", "-q", "origin", "7-widget")
+    return rel
+
+
+def test_t5_a_rated_refuter_report_is_the_supervised_refute(review_repo):
+    """AC-10: the independent refuter's report, committed on the branch, is bound at start;
+    the reviewer rates its CONFIRMED scenario by the unchanged label; the handoff renders the
+    rated file (the original kept) and the unchanged `refute_line.py` writes the plan's record,
+    which rides the attest commit."""
+    rated = {**PASS, "refute": ["2 FAIL-OPEN: MAJOR NEW"]}
+    out, d, codex = review_repo(rated, gate=True)
+    rel = _with_refuter(out)
+    rec = _run_review(out, d, codex)
+    assert rec["refute_report"]["path"] == rel and rec["refute_report"]["confirmed"] == ["2 FAIL-OPEN"]
+    prompt = codex.review_prompt(rec)
+    # the trusted prompt names the report's path, never its branch-written labels
+    assert rel in prompt and "2 FAIL-OPEN" not in prompt and "this diff touches gate code" not in prompt
+    assert d.handoff(out, "7-widget") == 0
+    plan = _git(out, "show", "HEAD:.process-work/plans/2026-10-15-widget.md")
+    assert f"REFUTE work=7 round=1: 2 scenarios, 1 findings (1 major) — rated from `{rel}`" in plan
+    rated_rel = rel.replace(".md", ".rated.md")
+    text = _git(out, "show", f"HEAD:{rated_rel}")
+    assert "SCENARIO 2 FAIL-OPEN: CONFIRMED MAJOR NEW — a missing stamp file" in text
+    assert _git(out, "show", f"HEAD:{rel}") + "\n" == REFUTER  # the original stays as written
+    assert "verdict=pass" in _journal(out)
     report = next((out / ".process-work/reviews").glob("*-7-codex-*.md")).read_text()
-    assert "REFUTE work=7 round=1: survives: a stale stamp cannot reach the gate" in report
-    # a gate-code result without its refute is no usable review
-    assert codex._validated(PASS, rec) is None
+    assert "REFUTE work=" not in report
+
+
+def test_t5_a_rated_refuter_report_rides_a_tier_2_pass_without_gate_code(review_repo):
+    """The data-loss/concurrency trigger at Tier 2 (no gate code): the rated file rides the
+    attest commit beside the report and does not count as a second review report."""
+    out, d, codex = review_repo({**PASS, "refute": ["2 FAIL-OPEN: MINOR PRE-EXISTING"]})
+    rel = _with_refuter(out)
+    rec = _run_review(out, d, codex)
+    assert rec["gate_code"] is False and rec["refute_report"]["path"] == rel
+    assert d.handoff(out, "7-widget") == 0
+    plan = _git(out, "show", "HEAD:.process-work/plans/2026-10-15-widget.md")
+    assert "REFUTE work=7 round=1: 2 scenarios, 1 findings (1 minor; 1 pre-existing)" in plan
+    assert "verdict=pass" in _journal(out)
+
+
+def test_t5_a_missing_or_foreign_rating_makes_the_answer_unusable(review_repo):
+    out, d, codex = review_repo({**PASS, "refute": ["2 FAIL-OPEN: MAJOR NEW"]}, gate=True)
+    _with_refuter(out)
+    rec = _run_review(out, d, codex)
+    assert codex._validated({**PASS, "refute": ["2 FAIL-OPEN: MAJOR NEW"]}, rec) is not None
+    for refute in ([], ["1 OWNER: MINOR NEW"], ["2 FAIL-OPEN: MAJOR NEW", "2 FAIL-OPEN: MINOR NEW"],
+                   ["survives: a stale stamp cannot reach the gate"]):
+        assert codex._validated({**PASS, "refute": refute}, rec) is None, refute
+
+
+def test_t5_a_refused_attest_takes_the_rated_record_back(review_repo):
+    """The plan record the handoff wrote rides only an attest that succeeds: a refused dry run
+    leaves the plan and the reviews folder as the review found them."""
+    out, d, codex = review_repo({**PASS, "criteria": [], "refute": ["2 FAIL-OPEN: MAJOR NEW"]}, gate=True)
+    rel = _with_refuter(out)
+    _run_review(out, d, codex)
+    assert d.handoff(out, "7-widget") != 0  # no AC line: attest refuses the pass
+    assert "REFUTE" not in (out / ".process-work/plans/2026-10-15-widget.md").read_text()
+    assert not (out / rel.replace(".md", ".rated.md")).exists()
 
 
 def test_a_codex_plan_review_attests_the_plan(review_repo):
@@ -1009,7 +1103,7 @@ def test_a_codex_finding_says_where_it_came_from(review_repo):
     block = {"verdict": "block", "findings": found, "criteria": [], "refute": [], "stop": "none"}
     assert codex._validated(block, rec) is not None
     rec = {**rec, "result_sha256": "x", "invocation": "codex exec", "issue": 7}
-    text = codex._report_text(rec, block, work="7", plan_review=False, refute_round=None, review_round=2)
+    text = codex._report_text(rec, block, work="7", plan_review=False, review_round=2)
     assert "origin=fix" in text and "origin=-" not in text, text
 
 
@@ -1326,7 +1420,7 @@ def test_criteria_ux_lines_rendered_verbatim(mods):
              "SCREEN list-375-light @abcdef1: the whole list, search on top",
              "DELTA list-375-light @abcdef1: the column is wider", "Usability: limited — names cut"]
     result = {"verdict": "block", "findings": [], "criteria": block, "refute": []}
-    text = codex._report_text(rec, result, work="7", plan_review=False, refute_round=None, review_round=2)
+    text = codex._report_text(rec, result, work="7", plan_review=False, review_round=2)
     assert all(f"\n{line}\n" in text for line in block), text
     assert "round: 2" in text.split("\n\n", 1)[0]
 

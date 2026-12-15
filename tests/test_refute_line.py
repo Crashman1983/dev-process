@@ -3,6 +3,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 PLAN = ".process-work/plans/2026-10-19-widget.md"
 REPORT = """# Refute
 
@@ -116,3 +118,81 @@ def test_refuses_what_the_line_could_not_count_under(render, tmp_path):
     (out / "report.md").write_text("SCENARIO A: HELD\nPATTERN: none\n", encoding="utf-8")
     r = _tool(out, "--summary", "fixed")
     assert r.returncode == 1 and "open code fence" in r.stderr, r.stderr
+
+
+# --- structural rebuild T5 (AC-10): the refuter reports, the reviewer rates ---------------
+# The refuter writes scenarios without severity; the reviewer rates each CONFIRMED one by its
+# unchanged label; `refute_rated.py` renders the rated file (the original stays as it is), and
+# the unchanged `refute_line.py` counts that file into the plan's REFUTE line.
+UNRATED = """# Refute of the widget
+
+- SCENARIO 1 OWNER: HELD — one parser
+- SCENARIO 2 FAIL-OPEN: CONFIRMED — `fetch()` timing out reads as an empty, green answer
+
+PATTERN: a failed call reads as an empty answer — `_git` owns it
+"""
+REFUTER = ".process-work/reviews/2026-10-19-widget-refute-r1.md"
+
+
+def _rated(out: Path, *args: str, report: str = REFUTER) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(out / "scripts/process/refute_rated.py"), report, *args],
+                          cwd=out, capture_output=True, text=True)
+
+
+def _refuted(render, tmp_path, report: str = UNRATED) -> Path:
+    out = _setup(render, tmp_path)
+    (out / REFUTER).parent.mkdir(parents=True, exist_ok=True)
+    (out / REFUTER).write_text(report, encoding="utf-8")
+    return out
+
+
+def test_t5_the_unchanged_writer_refuses_the_refuters_unrated_report(render, tmp_path):
+    """The refuter names no severity, so its own report counts nothing until a reviewer rates it."""
+    out = _refuted(render, tmp_path)
+    r = _tool(out, "--summary", "fixed", report=REFUTER)
+    assert r.returncode == 1 and "CONFIRMED <BLOCKER|MAJOR|MINOR>" in r.stderr
+    assert "REFUTE" not in (out / PLAN).read_text(encoding="utf-8")
+
+
+def test_t5_one_confirmed_finding_goes_through_the_rated_file_into_the_plan_record(render, tmp_path):
+    out = _refuted(render, tmp_path)
+    r = _rated(out, "--rate", "2 FAIL-OPEN: MAJOR NEW")
+    assert r.returncode == 0, r.stderr
+    rated = ".process-work/reviews/2026-10-19-widget-refute-r1.rated.md"
+    assert r.stdout.strip() == rated
+    text = (out / rated).read_text(encoding="utf-8")
+    assert f"refute-rated: from `{REFUTER}` sha256=" in text
+    assert "SCENARIO 2 FAIL-OPEN: CONFIRMED MAJOR NEW — `fetch()` timing out reads as an empty" in text
+    assert "SCENARIO 1 OWNER: HELD" in text and "PATTERN: a failed call reads as an empty answer" in text
+    assert (out / REFUTER).read_text(encoding="utf-8") == UNRATED  # the original is kept as it was
+    r = _tool(out, "--summary", "the timeout fixed with a test", report=rated)
+    assert r.returncode == 0, r.stderr
+    assert ("REFUTE work=2026-10-19-widget round=1: 2 scenarios, 1 findings (1 major) — the timeout fixed "
+            "with a test") in (out / PLAN).read_text(encoding="utf-8")
+
+
+def test_t5_the_rated_file_counts_for_the_review_bundle(render, tmp_path):
+    out = _refuted(render, tmp_path)
+    assert _rated(out, "--rate", "2 fail-open: BLOCKER PRE-EXISTING").returncode == 0
+    r = _tool(out, "--work", "77", "--summary", "issue filed",
+              report=".process-work/reviews/2026-10-19-widget-refute-r1.rated.md")
+    assert r.returncode == 0, r.stderr
+    assert "1 findings (1 blocker; 1 pre-existing)" in (out / PLAN).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("report,rates,why", [
+    (UNRATED, [], "2 FAIL-OPEN is CONFIRMED and has no rating"),
+    (UNRATED, ["2 FAIL-OPEN: MAJOR NEW", "7 GHOST: MINOR NEW"], "7 GHOST names no CONFIRMED scenario"),
+    (UNRATED, ["2 FAIL-OPEN: MAJOR NEW", "1 OWNER: MINOR NEW"], "1 OWNER names no CONFIRMED scenario"),
+    (UNRATED, ["2 FAIL-OPEN: MAJOR NEW", "2 fail-open: MINOR NEW"], "rated twice"),
+    (UNRATED, ["2 FAIL-OPEN: SEVERE NEW"], "not `<label>: <BLOCKER|MAJOR|MINOR> <NEW|PRE-EXISTING>`"),
+    (UNRATED.replace("CONFIRMED —", "CONFIRMED MAJOR NEW —"), ["2 FAIL-OPEN: MAJOR NEW"],
+     "the refuter writes no severity"),
+    (UNRATED.replace("PATTERN:", "Pattern-less:"), ["2 FAIL-OPEN: MAJOR NEW"], "no `PATTERN: …` line"),
+    ("no scenarios at all\n\nPATTERN: none\n", [], "no SCENARIO line"),
+])
+def test_t5_the_rated_file_is_refused_where_a_rating_is_missing_or_foreign(render, tmp_path, report, rates, why):
+    out = _refuted(render, tmp_path, report)
+    r = _rated(out, *(x for rate in rates for x in ("--rate", rate)))
+    assert r.returncode == 1 and why in r.stderr, r.stderr
+    assert not (out / ".process-work/reviews/2026-10-19-widget-refute-r1.rated.md").exists()

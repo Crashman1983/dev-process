@@ -711,7 +711,7 @@ def test_cr1_an_agy_failure_is_named_as_agy(mods):
            "issue": 7, "result_sha256": "x", "route": {"reason": "first"},
            "binding": {"base": "b", "head": "h", "diff_sha256": "d"}}
     text = codex._report_text(rec, {"verdict": "pass", "findings": [], "criteria": [], "refute": []},
-                              work="7", plan_review=False, refute_round=None)
+                              work="7", plan_review=False)
     assert text.startswith("review: antigravity review") and "route: first" in text and "Codex" not in text
 
 

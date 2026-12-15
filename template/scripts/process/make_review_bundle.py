@@ -693,17 +693,6 @@ def _refute_owed(rows: list[dict], tier: int | None, gate_code: bool | None) -> 
     return True if owed else (None if undecided else False)
 
 
-# at Tier 2 the review itself answers the refuter's brief (`docs/process/refute.md`)
-TIER_TWO_BRIEF = (
-    "**Tier 2: the review is also the attack.** After tier and route, answer each in your report, with "
-    "evidence (after the first confirmed failure, vary one causal condition in the next applicable "
-    "sibling): "
-    "OWNER — does the diff re-implement a fact or rule existing code already owns (a second "
-    "reader)? Prove it with an input on which both judge differently. FAIL-OPEN — what does a "
-    "missing, failing or unresolved input read as? It must not read as the OK state. EDGE "
-    "CASES — the classes of `docs/process/failure-catalog.md` the change touches. EVIDENCE — "
-    "would a test go red if one branch of the new code were removed?")
-
 # the round-1 order and the judgment rule (blocker rubric, the strongest contrary evidence,
 # the fresh verifier) have one source each: docs/process/rules/, read by process_rules
 # from this checkout. A plan bundle carries the plan brief, never the code attack.
@@ -862,6 +851,36 @@ def _unrefuted(root: Path, plans: dict[Path, str], before: dict[str, str] | None
         if not records:
             missing.append(_label(root, plan))
     return missing
+
+
+def _to_rate(root: Path, plans: dict[Path, str], missing: list[str], since: str | None) -> dict[str, str]:
+    """{plan label: its refuter report} for the plans in `missing` whose separate refuter
+    report is committed and not yet counted (T5, AC-10): the refute ran, and its record waits
+    for the reviewer's ratings (`refute_rated.py`) — no warning that it did not run. A report
+    a REFUTE line already names, or (on a delta) one the delta's start already had, is old."""
+    import refute_rated  # noqa: PLC0415
+    from attest_evidence import _binds  # noqa: PLC0415
+    out: dict[str, str] = {}
+    def rateable(rel: str) -> bool:  # a refuter report in its grammar, not any file of that name
+        body = _git(root, "show", f"HEAD:{rel}")
+        return body is not None and not refute_rated.parse(body)[2]
+    for plan, text in plans.items():
+        label = _label(root, plan)
+        if label not in missing:
+            continue
+        ids = _plan_ids(_rel(root, plan), text)
+        fresh = [rel for _r, rel in refute_rated.reports(root, "HEAD", lambda w, ids=ids: _binds(w, ids))
+                 if f"`{rel}`" not in text and not (since and _git(root, "cat-file", "-e", f"{since}:{rel}") is not None)
+                 and rateable(rel)]
+        if fresh:
+            out[label] = fresh[-1]
+    return out
+
+
+def _rate_note(to_rate: dict[str, str]) -> str:
+    named = ", ".join(f"`{rel}` ({label})" for label, rel in list(to_rate.items())[:3])
+    return (f"**REFUTE TO RATE:** {named} — rate each CONFIRMED scenario of the separate refuter's report "
+            '(`refute.md`, "What happens with the findings").\n')
 
 
 def _tier_warning(by_tier: list[str], tiers: dict[str, int | None]) -> str:
@@ -1130,7 +1149,12 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
         if not evidence_only:
             add(PLAN_BRIEF + "\n")
     elif tier == 2:
-        add(TIER_TWO_BRIEF + "\n")
+        # the Tier 2 refuter rule: in the bundle on a bundle-only route; supervised, the trusted
+        # outer prompt carries it (`_dispatch_codex.review_prompt`, by the tier this bundle names on stderr)
+        if not evidence_only:
+            add(_rules.rule("review-refuter") + "\n")
+    if evidence_only and not plan_review:
+        print(f"bundle-tier: {tier}", file=sys.stderr)
 
     if resolved is not None:
         files, lines = review_size(root, resolved)
@@ -1175,6 +1199,10 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
             # no base, so no gate-code check — the tier needs no git (refutation:
             # the tier warning vanished silently without a base)
             missing = _unrefuted(root, plan_texts)
+            to_rate = _to_rate(root, plan_texts, missing, None)
+            if to_rate:
+                add(_rate_note(to_rate))
+                missing = [label for label in missing if label not in to_rate]
             owes = {label: _refute_owed(refute_rows, tiers.get(label), None) for label in missing}
             by_tier = [label for label in missing if owes[label]]
             if by_tier:
@@ -1189,6 +1217,10 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
             if since and before is None:
                 gate_files = None
             missing = _unrefuted(root, plan_texts, before) if plan_texts else ["(no plan under review)"]
+            to_rate = _to_rate(root, plan_texts, missing, since) if plan_texts else {}
+            if to_rate:
+                add(_rate_note(to_rate))
+                missing = [label for label in missing if label not in to_rate]
             gate_code = None if gate_files is None else bool(gate_files)
             by_gate = [label for label in missing if gate_code and _refute_owed(gate_rows, tiers.get(label), True)]
             by_tier = [] if since else [label for label in missing if label not in by_gate

@@ -188,9 +188,9 @@ def test_the_outer_prompt_reads_the_controller_checkout(render, tmp_path):
     assert _body("review-judgment", out) in _flat(prompt)
     strip = re.compile(r"Read the review bundle at \S+ ")
     # the same rules, word for word; only the gate-code refute duty differs — an edited rule
-    # file is gate code, so the reviewer is told to attack it
+    # file is gate code; without a refuter report there is nothing to rate (T5)
     assert strip.sub("", prompt).split("`refute`")[0] == strip.sub("", before).split("`refute`")[0]
-    assert review["gate_code"] and "this diff touches gate code" in prompt
+    assert review["gate_code"] and "`refute` empty" in prompt
 
 
 @pytest.mark.parametrize("damage", ["missing", "mismatched"])
@@ -256,3 +256,51 @@ def test_the_supervised_bundle_carries_no_report_grammar_and_the_prompt_the_fiel
     assert "pass|block" not in flat and "(`tier-mismatch`, `veto`, `other`)" not in flat
     # a bundle-only bundle still ends with its one executable example
     assert re.search(r"(?m)^## Required output grammar$", _bundle(out, "feat/7-calc", "--tier", "2"))
+
+
+# --- T5: the Tier 2 refuter rule, one source, on its trusted carrier -----------------------
+
+def test_t5_the_tier_two_refuter_rule_rides_its_carrier_once(render, tmp_path):
+    """Placement table, "Tier 2: refuter rule": a bundle-only first-round Tier 2 code bundle
+    carries `rules/review-refuter.md` once; on the supervised route the trusted outer prompt
+    carries it once — attack, then judge — and the evidence bundle not at all. A plan review
+    gets the plan brief, never the code attack."""
+    out = render(tmp_path / "p", {"project_name": "demo"})
+    _seed(out)
+    refuter, judgment = _body("review-refuter", out), _body("review-judgment", out)
+    assert "OWNER" in refuter and "FAIL-OPEN" in refuter and "EVIDENCE" in refuter
+    assert _flat(_bundle(out, "feat/7-calc", "--tier", "2")).count(refuter) == 1
+    prompt, bundle = _supervised(out, tmp_path / "s", "feat/7-calc", tier=2, plan_review=False, plan_paths=[],
+                                 work="7")
+    prompt, bundle = _flat(prompt), _flat(bundle)
+    assert prompt.count(refuter) == 1 and refuter not in bundle and "OWNER — does the diff" not in bundle
+    assert prompt.index(refuter) < prompt.index(judgment)
+    plan_prompt, _ = _supervised(out, tmp_path / "pl", "plan/11-widget", tier=2, plan_review=True,
+                                 plan_paths=[".process-work/plans/2026-12-01-widget.md"])
+    assert refuter not in _flat(plan_prompt)
+
+
+def test_t5_the_supervised_prompt_reads_the_tier_the_bundle_decided(render, tmp_path):
+    """The plan's own `tier: 2` decides even when the caller names no --tier, as the bundle's
+    floor rule does (`--tier` never discounts): the attack is never silently dropped."""
+    out = render(tmp_path / "p", {"project_name": "demo"})
+    _seed(out)
+    prompt, _ = _supervised(out, tmp_path / "s", "feat/7-calc", tier=None, plan_review=False, plan_paths=[],
+                            work="7")
+    assert _body("review-refuter", out) in _flat(prompt)
+    # the counter-case: `--tier 2` is only a floor — a Tier 3 plan gets no Tier 2 attack rule
+    plan = out / ".process-work/plans/2026-12-01-calc.md"
+    plan.write_text(plan.read_text().replace("tier: 2", "tier: 3"))
+    git(out, "commit", "-qam", "tier 3")
+    prompt, _ = _supervised(out, tmp_path / "t3", "feat/7-calc", tier=2, plan_review=False, plan_paths=[],
+                            work="7")
+    assert _body("review-refuter", out) not in _flat(prompt)
+
+
+def test_t5_the_refuter_rule_has_no_python_copy():
+    """One source: the Tier 2 attack text lives in `rules/review-refuter.md`, not in a script."""
+    sentences = _sentences(_body("review-refuter"))
+    for rel in ("make_review_bundle.py", "_dispatch_codex.py"):
+        flat = _flat((REPO / "template/scripts/process" / rel).read_text(encoding="utf-8"))
+        assert not [s for s in sentences if s in flat], rel
+        assert "TIER_TWO_BRIEF" not in flat, rel

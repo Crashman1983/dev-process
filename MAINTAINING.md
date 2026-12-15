@@ -127,6 +127,11 @@ Der bestehende Weg, unverändert:
    Ebenso fragt das Review nach Widersprüchen zu bestehenden Regeln (eine
    neue Pflicht, die eine andere unterläuft) und danach, ob sich die neue
    Regel pro forma erfüllen lässt.
+   **Fix-Hierarchie.** Ein wiederkehrender Fehler wird auf der niedrigsten
+   Stufe der Fix-Hierarchie behoben, die greift, eine neue Regel zuletzt
+   (`template/docs/process/rules/phase-repair.md`). Ein Plan, der einen
+   Regelsatz hinzufügt, sagt, warum Stufen 1–4 nicht greifen; das Plan-Review
+   fragt danach. Ein Gate gibt es dafür nicht.
 4. `uv run ruff check .` und `uv run pytest -n 4 --dist loadfile`.
 5. CHANGELOG-Eintrag auf Englisch (`CHANGELOG.md`) und Deutsch (`CHANGELOG-DE.md`),
    oben eingefügt, in fester Form (englisch: Why, What changes, Effect, Update,

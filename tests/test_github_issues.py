@@ -1471,7 +1471,7 @@ def test_the_codex_handoff_writes_class_on_every_finding(render, tmp_path):
         result = {"verdict": "block", "criteria": [], "refute": [],
                   "findings": [{"sev": "major", "action": "fix", "kind": "implementation", "issue": "-",
                                 "class": "testable", "rule": "mutation", "title": "guard read twice"}]}
-        text = codex._report_text(rec, result, work="7", plan_review=False, refute_round=None)
+        text = codex._report_text(rec, result, work="7", plan_review=False)
     finally:
         sys.path.remove(str(out / "scripts/process"))
         sys.modules.pop("_dispatch_codex", None)
@@ -1503,10 +1503,10 @@ def test_the_codex_place_is_the_gates_grammar(render, tmp_path):
                    "class": "testable", "rule": "mutation", "title": "guard read twice"}
         good = codex._report_text(rec, {"verdict": "block", "criteria": [], "refute": [],
                                         "findings": [{**finding, "at": "src/a.py:3-9"}]},
-                                  work="7", plan_review=False, refute_round=None)
+                                  work="7", plan_review=False)
         bad = codex._report_text(rec, {"verdict": "block", "criteria": [], "refute": [],
                                        "findings": [{**finding, "at": "src/a.py:9-3"}]},
-                                 work="7", plan_review=False, refute_round=None)
+                                 work="7", plan_review=False)
     finally:
         sys.path.remove(str(out / "scripts/process"))
         for m in ("_dispatch_codex", "check_issues"):
@@ -1521,7 +1521,7 @@ def test_the_codex_place_is_the_gates_grammar(render, tmp_path):
         odd = codex._report_text(rec, {"verdict": "block", "criteria": [], "refute": [],
                                        "findings": [{**finding, "at": "src/a.py:3", "title": "at=boot the guard"},
                                                     {**finding, "at": "src/a.py:4", "title": "  at=boot the second"}]},
-                                 work="7", plan_review=False, refute_round=None)
+                                 work="7", plan_review=False)
     finally:
         sys.path.remove(str(out / "scripts/process"))
         sys.modules.pop("_dispatch_codex", None)

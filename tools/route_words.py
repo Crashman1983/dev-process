@@ -69,6 +69,9 @@ BRANCHES = {
     "ui-indirect": ("feat/8-format", ["ui-indirect"], 8),
     "ui-screens": ("feat/9-button", ["ui-screens"], 9),
     "gate": ("feat/10-probe", ["gate"], 10),
+    # T5: the same gate change with its separate refuter's report committed — the real
+    # supervised gate route where a separate refute is required (the reviewer rates it)
+    "gate-refuted": ("feat/10-probe-refuted", ["gate", "refuted"], 10),
     "plan": ("plan/11-widget", ["plan", "plan-delta"], 11),
 }
 PLAN_REL = ".process-work/plans/2026-12-01-widget.md"
@@ -147,7 +150,8 @@ def render(src: Path, dest: Path, data: dict) -> Path:
         for name in overlays:
             _overlay(dest, name)
             commit(f"fixture: {name}")
-            _sh(dest, "git", "tag", f"fx-{name}", env=env)
+            if _sh(dest, "git", "tag", "-l", f"fx-{name}", env=env).stdout.strip() == "":  # first use names it
+                _sh(dest, "git", "tag", f"fx-{name}", env=env)
     _sh(dest, "git", "checkout", "-q", "main", env=env)
     return dest
 
@@ -273,6 +277,8 @@ def probe_spec() -> dict:
             "code": (calc + "~2", {"tier": 2, "plan_review": False, "plan_paths": [], "work": "7"}),
             "plan": (plan + "~1", {"tier": 2, "plan_review": True, "plan_paths": [PLAN_REL]}),
             "gate": (gate, {"tier": 2, "plan_review": False, "plan_paths": [], "work": "10"}),
+            "gate-refuted": (BRANCHES["gate-refuted"][0],
+                             {"tier": 2, "plan_review": False, "plan_paths": [], "work": "10"}),
         },
     }
 
@@ -458,6 +464,19 @@ def manifest(projects: dict[str, Path], probes: dict[str, dict]) -> list[dict]:
     return rows
 
 
+# rows compared with another pinned row: the gate review with its refuter's report against the
+# previous release's gate review (that release bound no report, so its row is the same input)
+PINNED_AS = {":gate-refuted": ":gate"}
+
+
+def pinned(rid: str) -> str:
+    """The pinned row a measured row is compared with."""
+    for new, old in PINNED_AS.items():
+        if rid.endswith(new):
+            return rid[: -len(new)] + old
+    return rid
+
+
 def discover(projects: dict[str, Path], probes: dict[str, dict]) -> set[str]:
     """The entry points, found from the renders themselves (not from the manifest)."""
     found: set[str] = set()
@@ -473,7 +492,7 @@ def discover(projects: dict[str, Path], probes: dict[str, dict]) -> set[str]:
         returns = probes[project]["returns"]
         found.update(f"prompt_for:{n}" for n in returns)
         for harness in ("codex", "antigravity"):
-            for kind in ("code", "plan", "gate"):
+            for kind in ("code", "plan", "gate", "gate-refuted"):
                 found.add(f"supervised:{harness}:{kind}")
             found.add(f"return:{harness}")
         refute = _adapter(proj, "docs/process/refute.md")
