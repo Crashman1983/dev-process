@@ -105,13 +105,16 @@ def test_the_return_turn_is_counted_per_model_call(measured):
 
 
 def test_the_bounded_return_answer_stays_under_its_cap(measured):
-    """Ruling 2: the cap rows' continuation (rule, bounded answer, schema) is within the
-    cap's reach — at most the cap above the small return's continuation."""
+    """Ruling 2, code review r2 (ruling 2): the cap rows' bounded answer reaches the cap
+    exactly (the worst case the cap admits), and their continuation (rule, bounded
+    answer, schema) is within the cap's reach above the small return's continuation."""
     tool = _tool()
     values, _rows, _found, _missed = measured
     codex = REPO / "template/scripts/process/_dispatch_codex.py"
     cap = int(re.search(r"^RETURN_ANSWER_WORDS = (\d+)", codex.read_text(), re.M).group(1))
     assert cap <= 400
+    caps = {rid: v.get("answer") for rid, v in values.items() if "/major-cap" in rid}
+    assert caps and set(caps.values()) == {cap}, caps
     for rid, v in values.items():
         if rid.endswith("/major-cap"):
             first = values[rid.rsplit("/", 1)[0]]["words"]
@@ -121,7 +124,7 @@ def test_the_bounded_return_answer_stays_under_its_cap(measured):
 
 
 def test_reads_follow_obligations_once_per_call(tmp_path):
-    """The counting convention: a read obligation counts its file or named section once;
+    """The counting convention: a path pointer counts its file or named section once;
     a pointer to what the call already carries counts nothing; an absent overlay nothing."""
     tool = _tool()
     docs = tmp_path / "docs/process"
@@ -133,26 +136,47 @@ def test_reads_follow_obligations_once_per_call(tmp_path):
     assert tool.reads(tmp_path, "Read `docs/process/a.md`. Read `docs/process/a.md` again.") == 9
     assert tool.reads(tmp_path, "# A\n\none two three\n\n## Part\n\nfour five\n\nRead docs/process/a.md.") == 0
     assert tool.reads(tmp_path, "Read `docs/process/review.local.md` first if present.") == 0
-    assert tool.reads(tmp_path, "See docs/process/a.md for more.") == 0
+    assert tool.reads(tmp_path, "See docs/process/a.md for more.") == 9
     rules = docs / "rules"
     rules.mkdir()
     (rules / "r.md").write_text("<!-- rule: r v1 -->\nBlock at eighty.\n")
     assert tool.reads(tmp_path, "Block at eighty. Read `docs/process/rules/r.md`.") == 0
 
 
-def test_r1_negated_pointers_are_no_obligation_and_implicit_ones_are(tmp_path):
-    """Code review r1 (ruling 1): "need not read" names no obligation; a workflow or tier
-    reference in parentheses without a recognized verb is one — with its section."""
+def test_r2_every_path_pointer_counts_negated_or_not_with_or_without_a_verb(tmp_path):
+    """Code review r2 (lead ruling 1): no negation heuristic — every path pointer is a read,
+    on both renders alike. The two reproduced misses (a negated pointer in a parenthesis,
+    a negation beside a positive pointer) count both paths; a direct form ("Answer <path>",
+    the Antigravity execute skill) counts; parenthesised references keep their section."""
     tool = _tool()
     docs = tmp_path / "docs/process"
-    docs.mkdir(parents=True)
+    (docs / "rules").mkdir(parents=True)
     (docs / "a.md").write_text("# A\n\none two three\n\n## Part\n\nfour five\n")
+    (docs / "b.md").write_text("six seven\n")
+    (docs / "review-checklist.md").write_text("check one two\n")
+    (docs / "rules/phase-implement.md").write_text("build it, test it, commit\n")
+    assert tool.reads(tmp_path, "Do not re-read the checklist (docs/process/review-checklist.md).") == 3
+    assert tool.reads(tmp_path, "Do not read (docs/process/a.md).") == 9
+    assert tool.reads(tmp_path, "Read docs/process/a.md and do not read docs/process/b.md.") == 9 + 2
     for negated in ("You need not read `docs/process/a.md`.", "Do not re-read docs/process/a.md.",
                     "Never consult `docs/process/a.md` here."):
-        assert tool.reads(tmp_path, negated) == 0, negated
+        assert tool.reads(tmp_path, negated) == 9, negated
+    assert tool.reads(tmp_path, "Answer docs/process/rules/phase-implement.md before you edit.") == 5
     assert tool.reads(tmp_path, "Plan the change (`docs/process/a.md`).") == 9
     assert tool.reads(tmp_path, "Plan the change (docs/process/a.md, Part).") == 4
     assert tool.reads(tmp_path, "Plan the change (/speckit-plan, docs/process/a.md).") == 9
+
+
+def test_r2_the_antigravity_execute_skill_counts_its_rule_read(measured):
+    """Lead ruling 1: the rendered Antigravity execute skill's `Answer docs/process/rules/
+    phase-implement.md` line is a read of that rule (its words are in the row's reads)."""
+    tool = _tool()
+    src = next(REPO.glob("template/*.agents*/skills/execute/SKILL.md.jinja")).read_text()
+    clause = "Answer `docs/process/rules/phase-implement.md`."
+    assert clause in src
+    assert [p for p, _s, _a in tool.pointers(clause)] == ["docs/process/rules/phase-implement.md"]
+    values, _rows, _found, _missed = measured
+    assert values["antigravity/adapter:antigravity:execute"]["reads"] > 0
 
 
 def test_phase_rows_drop_strictly_against_the_previous_release(measured):

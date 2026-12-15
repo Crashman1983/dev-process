@@ -15,14 +15,13 @@ Counting convention (one convention, applied identically to both renders):
 - A route is a list of model calls. A call's delivered words are the whitespace words
   of everything it is handed: the start prompt, the adapter a slash command loads, the
   bundle the prompt points at, the refuter brief.
-- Required reads: every document a read obligation in the call's input names
-  (a sentence with re-read / read / consult / work through / follow / per / attack …
-  and a path ending in `.md`), as a whole file, or only the named section when a
-  heading is quoted, named after a comma, or linked by anchor; transitively through the
-  read texts, each document (section) once per call. A negated pointer ("need not
-  read", "do not read") is no obligation. An implicit one is: a path in a parenthesis —
-  `(docs/process/workflow.md, Review; docs/process/risk-tiers.md)` beside a phase or a
-  command — names what that entry reads, without a verb. A pointer to a
+- Required reads: every document a path pointer in the call's input names (any path
+  ending in `.md`, with or without a verb, negated or not — "Answer
+  docs/process/rules/phase-implement.md", "do not re-read (docs/process/x.md)" alike),
+  as a whole file, or only the named section when a heading is quoted, named after a
+  comma, or linked by anchor; transitively through the read texts, each document
+  (section) once per call. No sentence is parsed for obligation: what is pointed at is
+  counted, on both renders the same. A pointer to a
   rule file whose text the call already carries is the same delivery and counts
   nothing. A file that does not exist in the render (an absent `.local` overlay)
   counts nothing.
@@ -250,7 +249,12 @@ for key, (branch, kwargs) in spec["supervised"].items():
                     if len(codex.return_answer(more).split()) > cap:
                         break
                     big = more
+                # then the last major's title grows word by word to the cap exactly
+                while len(codex.return_answer(big).split()) < cap:
+                    last = big["findings"][-1]
+                    big["findings"][-1] = dict(last, title=last["title"] + " again")
                 out["supervised"][key]["return_cap"] = codex.return_prompt(big)
+                out["supervised"][key]["return_cap_answer"] = len(codex.return_answer(big).split())
     except Exception as exc:  # measured as a failure, never as zero words
         out["supervised"][key] = {"error": f"{type(exc).__name__}: {exc}"}
 git("checkout", "-q", "main")
@@ -319,10 +323,6 @@ def probe(proj: Path) -> dict:
 # --- reads ------------------------------------------------------------------------------
 
 _SENTENCE = re.compile(r"(?<=[.!?:;])\s+(?=[A-Z`*\[(])|\n\s*\n|\n[-*] ")
-_VERB = re.compile(r"\b(re-read|read|reads|consult|work(?:ing)? through|follow|per|attack)\b", re.I)
-# a negated pointer is no obligation ("you need not read", "do not re-read")
-_NEGATED = re.compile(r"\b(?:need not|do not|does not|don't|never|no need to|without)\s+(?:re-read|read|reading|"
-                      r"consult|follow|work through)\b|\bno further read", re.I)
 _PATH = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.md)(#[\w-]+)?")
 _SECTION = re.compile(r'^\s*(?:\)|`)?\s*(?:,|\(|—)?\s*[("“]+([^"”)]{3,80})["”]')
 # an implicit pointer: a path inside a parenthesis; a section may follow it after a comma
@@ -331,7 +331,7 @@ _BARE_SECTION = re.compile(r"^`?\s*,\s*([A-Z][\w -]{2,40}?)\s*(?=[;)]|$)")
 
 
 def pointers(text: str) -> list[tuple[str, str | None, str | None]]:
-    """(path, section name, anchor) of every read obligation in `text`."""
+    """(path, section name, anchor) of every path pointer in `text` — no verb or negation parsed."""
     found = []
 
     def take(m: re.Match, rest: str) -> None:
@@ -341,15 +341,15 @@ def pointers(text: str) -> list[tuple[str, str | None, str | None]]:
         after = _SECTION.match(rest) or _BARE_SECTION.match(rest)
         found.append((rel, after.group(1) if after else None, anchor))
 
-    # implicit: the paths in a parenthesis (no verb needed); the
-    # sentences below no longer see them
+    # a path in a parenthesis may name its section after a comma; the sentences below no
+    # longer see it
     for paren in _PAREN.finditer(text):
         body = paren.group(1)
         for m in _PATH.finditer(body):
             take(m, body[m.end():])
     text = _PAREN.sub(lambda m: " " * len(m.group(0)), text)
     for sentence in _SENTENCE.split(text):
-        if not sentence or not _VERB.search(_NEGATED.sub(" ", sentence)):
+        if not sentence:
             continue
         for m in _PATH.finditer(sentence):
             take(m, sentence[m.end():])
@@ -488,9 +488,9 @@ def manifest(projects: dict[str, Path], probes: dict[str, dict]) -> list[dict]:
     rows: list[dict] = []
 
     def row(rid: str, group: str, entry: str, project: str, calls: list[list[str]],
-            scopes: list | None = None) -> None:
+            scopes: list | None = None, answer: int | None = None) -> None:
         rows.append({"id": rid, "group": group, "entry": entry, "project": project, "calls": calls,
-                     **({"scopes": scopes} if scopes else {})})
+                     **({"scopes": scopes} if scopes else {}), **({"answer": answer} if answer else {})})
 
     for project, proj in projects.items():
         p = probes[project]
@@ -552,7 +552,8 @@ def manifest(projects: dict[str, Path], probes: dict[str, dict]) -> list[dict]:
                 for variant, (which, firsts, backs) in RETURN_VARIANTS.items():
                     back = [[sup[which], sup["schema"]]] * backs if sup.get(which) else []
                     row(f"{project}/{entry}/{variant}", "review", f"return:{harness}", project,
-                        [call] * firsts + back)
+                        [call] * firsts + back,
+                        answer=sup.get("return_cap_answer") if which == "return_cap" and back else None)
         # the standalone refuter: its brief beside the change
         refute = _adapter(proj, "docs/process/refute.md")
         row(f"{project}/refuter/code", "refute", "refuter:code", project, [[refute, b["code-non-ui"]]])
@@ -651,7 +652,9 @@ def measure(projects: dict[str, Path], rows: list[dict]) -> dict[str, dict]:
             read += memo[key]
         failed = any("FAILED" in part[:40] for call in r["calls"] for part in call)
         out[r["id"]] = {"group": r["group"], "entry": r["entry"], "words": words, "reads": read,
-                        "calls": len(r["calls"]), **({"failed": True} if failed else {})}
+                        "calls": len(r["calls"]), **({"failed": True} if failed else {}),
+                        # the cap rows: the bounded answer's words the return carries
+                        **({"answer": r["answer"]} if "answer" in r else {})}
     return out
 
 
