@@ -435,12 +435,17 @@ def test_review_docs_link_to_one_scale_and_use_residual_routing(render_ro):
                      "modules": {"github_issues": True}})
     section = "What blocks, and when the rounds stop"
     canon = _read(out, "docs/process/verification-independence.md").split(section, 1)[-1]
-    for token in ("BLOCKER", "MAJOR", "MINOR", "NIT", "80", "closed list", "round-cap", "phase=plan"):
+    for token in ("rules/review-judgment.md", "closed list", "round-cap", "phase=plan"):
         assert token in canon
-    for rel in ("docs/process/refute.md", "docs/process/review-checklist.md",
-                ".claude/commands/review.md", ".claude/commands/plan.md", ".github/prompts/review.prompt.md",
-                ".agents/skills/plan/SKILL.md"):
+    rule = _read(out, "docs/process/rules/review-judgment.md")
+    for token in ("BLOCKER", "MAJOR", "MINOR", "NIT", "80", "closed list"):
+        assert token in rule
+    # the plan adapters and refute.md link the section; the review adapters build the bundle,
+    # which carries the rule itself (structural rebuild T1)
+    for rel in ("docs/process/refute.md", ".claude/commands/plan.md", ".agents/skills/plan/SKILL.md"):
         assert section in _read(out, rel), rel
+    for rel in (".claude/commands/review.md", ".github/prompts/review.prompt.md"):
+        assert "docs/process/rules/" in _read(out, rel), rel
     rule4 = next(line for line in _read(out, "docs/process/mandatory-rules.md").splitlines()
                  if line.startswith("4. "))
     assert "the owner decides once, at the code-review round cap" in rule4
@@ -633,7 +638,9 @@ def test_v2133_q_wording_and_its_protections(render_ro):
                   "never from an old assertion the spec contradicts", "layout on the rendered geometry",
                   "Expected values come from a source independent of the code"):
         assert token in testing, token
-    # Q8: check against the strongest contrary evidence; scores and threshold stay
-    vi = flat("docs/process/verification-independence.md")
-    assert "against the strongest contrary evidence in the bundle" in vi
-    assert "A finding must score at least 80 to block." in vi and "A measured old/new difference scores 100." in vi
+    # Q8: check against the strongest contrary evidence; scores and threshold stay — in the
+    # one rule file since the structural rebuild, which the owner doc links
+    rule = flat("docs/process/rules/review-judgment.md")
+    assert "check it against the bundle and the strongest contrary evidence" in rule
+    assert "A finding blocks at 80 or more." in rule and "a measured old/new difference scores 100" in rule
+    assert "(rules/review-judgment.md)" in flat("docs/process/verification-independence.md")

@@ -749,9 +749,10 @@ def _arithmetic_violations(rel: str, records: list[tuple[int, dict]]) -> list[st
 
 # gate code as `docs/process/refute.md` defines it, approximated by path: the
 # gates, the hooks, and what starts them (make targets, CI, pre-commit) —
+# the process rule files the review prompts carry (docs/process/rules/) —
 # and the local gate configuration: which gates run, which models review, how the
 # feature registry is checked
-GATE_PATHS = ("scripts/process/", ".githooks/", ".github/workflows/")
+GATE_PATHS = ("scripts/process/", ".githooks/", ".github/workflows/", "docs/process/rules/")
 GATE_FILES = ("Makefile", ".pre-commit-config.yaml", ".copier-answers.yml",
               "docs/process/model-policy.json", "docs/process/testing.local.json",
               "docs/process/gate-changes.local.jsonl", "docs/process/optimization.local.json",

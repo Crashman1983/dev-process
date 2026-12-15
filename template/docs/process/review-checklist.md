@@ -95,9 +95,8 @@ the task that writes its news fragment (`news.md`).
   it is used — a value that is produced and never read is dead data. For a
   field carried across persistence, an API or a worker, the report carries a
   table `field → origin → terminal state → proof` (the test or `file:line`
-  that shows it arrive). A field with no terminal state is a finding; it
-  blocks once its failure scenario meets the threshold in
-  `verification-independence.md` ("What blocks").
+  that shows it arrive). A field with no terminal state is a finding; the
+  judgment rule (`docs/process/rules/review-judgment.md`) rates it.
 - For a changed name, version, path or constant: **run the search for the
   old value yourself** and quote it (command and hits) — any hit left outside
   the intended ones is a finding; a blast radius asserted without a search is
@@ -108,15 +107,13 @@ the task that writes its news fragment (`news.md`).
   `[assumption]` a decision, task or criterion rests on that a read could
   have settled. One severity rule for both: blocking when a decision, task or
   acceptance criterion rests on it and the code or contract contradicts it;
-  otherwise a minor finding, fixed by adding the source or reading it — the
-  severities are the ones `verification-independence.md` gives in "What
-  blocks", and an unverified fact that holds is never a block.
+  otherwise a minor finding, fixed by adding the source or reading it; an
+  unverified fact that holds is never a block.
 - In a plan review: a change to something others read with no
   `## Consumers`, or one that names intent instead of a search and its hits,
   is a finding. A user-visible change without its news fragment, or a
-  fragment a non-technical reader cannot follow, is a finding (minor). For
-  a wrong count or list in the plan, the severity is the one
-  `verification-independence.md` gives in "What blocks".
+  fragment a non-technical reader cannot follow, is a finding (minor), as
+  is a wrong count or list in the plan.
 - A plan that migrates or deletes or replaces a gate, hook or lane script:
   does it carry `## Fresh-worktree dry run` (`design-template.md`) with real
   commands and exit codes from a fresh worktree without caches, and a
@@ -248,14 +245,8 @@ bypass classes it closes.
   owner? A second function, flag, wrapper, or fallback that overlaps something
   already there adds accretion — find the owning layer and change it there
   (mandatory rule 4). A second owner proven by a differential test (an input
-  on which both judge differently, `refute.md`) blocks when its outcome
-  meets [What blocks, and when the rounds stop](verification-independence.md#what-blocks-and-when-the-rounds-stop).
+  on which both judge differently, `refute.md`) blocks when it meets the judgment rule.
   Keep the plan's `DECISION` for a deliberate second owner.
-- For a **static or structural guard** (AST pin, import ban, writer
-  inventory): judge it against the plan's closed list of bypass classes — a
-  finding outside that list without a reachable production path in the diff,
-  or a failure scenario resting only on a hypothetical future edit ("a future
-  writer could …"), is a residual (`minor`), never a block.
 - Is the code **readable** — intention-revealing names, small single-purpose
   units, no magic values (mandatory rule 9, `code-craft.md`)?
 

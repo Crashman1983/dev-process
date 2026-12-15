@@ -9,8 +9,8 @@ expensive blockers came from a second owner of a rule the change did not
 know about.
 
 Gate code needs it most. It decides what may reach the integration branch —
-`scripts/process/`, `.githooks/`, the gate runner's configuration and the
-make targets a hook or the merge train calls — so a defect there does not
+`scripts/process/`, `.githooks/`, the review rules in `docs/process/rules/`, the gate
+runner's configuration and the make targets a hook or the merge train calls — so a defect there does not
 break one feature, it lets every later defect through, or blocks every later
 push.
 
@@ -232,7 +232,7 @@ the delta touches gate code.
 **Enforcement:** `review_evidence.required_records` in `model-policy.json`
 (evaluated by `scripts/process/required_records.py`) requires a `REFUTE` line
 (or `skipped refute work=<id>: <reason>`) in the plan for any Tier 2+ pass
-touching gate code (`scripts/process/`, `.githooks/`, `.github/workflows/`,
+touching gate code (`scripts/process/`, `.githooks/`, `.github/workflows/`, `docs/process/rules/`,
 `Makefile`, `.pre-commit-config.yaml`, local gate/policy files) and any Tier 3
 pass — committed at head or appended after the plan's last line with
 `attest.py --with`. At Tier 2 with a `cross-model` reviewer, the reviewer may

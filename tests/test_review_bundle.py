@@ -447,10 +447,11 @@ def test_delta_bundle_carries_findings_and_exact_delta_artifact(render, tmp_path
     assert order not in preamble
     first = _run(out, "--base", "main").stdout.split("## The binding rules", 1)[0]
     assert order in first
-    # v2.133 Q7: the constant carries the owning paragraph of verification-independence.md
-    vi = " ".join((out / "docs/process/verification-independence.md").read_text().split())
-    assert ("Round 1: follow the review route; check its tier first and stop on mismatch; then effects and "
-            "counterexamples; name every blocker.") in vi
+    # the order has one source, docs/process/rules/ (structural rebuild T1); the owner doc links it
+    rule = " ".join((out / "docs/process/rules/review-first-round.md").read_text().split("\n", 1)[1].split())
+    assert rule == order
+    vi = (out / "docs/process/verification-independence.md").read_text()
+    assert "(rules/review-first-round.md)" in vi
     tier2 = _run(out, "--base", "main", "--tier", "2").stdout
     assert "**Tier 2: the review is also the attack.** After tier and route, answer each" in tier2
     # v2.133 Q6: the Tier 2 review substitutes for refute, so it carries the sibling variation
@@ -2110,8 +2111,8 @@ def test_a_measured_regression_scores_100_and_class_is_asked_of_blockers(render,
     out = render(tmp_path, {"project_name": "d", "modules": {}})
     _seed_repo(out)
     flat = " ".join(_bundle(out, "--base", "main").stdout.split())
-    assert "A measured old/new difference scores 100: the scorer may refute the measurement, " \
-           "never lower the score." in flat
+    assert "a challenge alone lowers no score; a measured old/new difference scores 100 unless " \
+           "refuted." in flat
     assert "`class`: required on every `blocker` and `major`" in flat
 
 
@@ -3142,12 +3143,12 @@ def test_bundle_block_rule_matches_the_rendered_scale_and_tags_residuals(render,
     """AC-1/8–10: render the exact scale and the optional tag guidance in the brief."""
     out = render(tmp_path, {"project_name": "d", "modules": {}})
     _seed_repo(out)
-    canon = (out / "docs/process/verification-independence.md").read_text()
-    first = canon.split("**What blocks, and when the rounds stop.**", 1)[1].strip().split("\n\n")[0]
-    rule = " ".join(first.split())
+    # the scale has one source, docs/process/rules/review-judgment.md (structural rebuild T1)
+    canon = (out / "docs/process/rules/review-judgment.md").read_text().split("\n", 1)[1]
+    rule = " ".join(canon.split())
     body = _bundle(out, "--base", "main").stdout
     assert rule in " ".join(body.split())
-    assert "consult verification-independence.md" in body
+    assert "(rules/review-judgment.md)" in (out / "docs/process/verification-independence.md").read_text()
     assert all(token in body for token in ("[production]", "[data]", "[security]", "risks.md", "DoD-deviation:"))
 
 

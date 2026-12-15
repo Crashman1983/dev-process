@@ -67,9 +67,16 @@ def _bundle(out: Path, branch: str, *args: str) -> str:
     return r.stdout
 
 
+def _codex(out: Path, name: str):
+    """`_dispatch_codex` of this render, with this render's rule reader (not one cached
+    from another render in the same worker)."""
+    sys.modules.pop("process_rules", None)
+    return load_script(out / "scripts/process/_dispatch_codex.py", name)
+
+
 def _supervised(out: Path, tmp: Path, branch: str, **kwargs) -> tuple[str, str]:
     git(out, "checkout", "-q", branch)
-    codex = load_script(out / "scripts/process/_dispatch_codex.py", f"codex_{abs(hash(str(tmp)))}")
+    codex = _codex(out, f"codex_{abs(hash(str(tmp)))}")
     real = codex.subprocess.run
 
     def run(argv, *a, **k):  # the preflight runs the gates; the bundle text does not depend on it
@@ -126,7 +133,7 @@ def test_review_adapters_carry_no_copy_of_the_rules(render, tmp_path):
         flat = _flat(text)
         assert all(s not in flat for s in _sentences(judgment)), rel
         assert not any(p in flat for p in PARAPHRASES), rel
-        assert "review-checklist.md" not in text, rel
+        assert not re.search(r"(?i)(re-read|working through)[^.]*review-checklist\.md", text), rel
         assert "make_review_bundle.py" in text and "docs/process/rules/" in text, rel
 
 
@@ -168,7 +175,7 @@ def test_the_outer_prompt_reads_the_controller_checkout(render, tmp_path):
     rule = wt / "docs/process/rules/review-judgment.md"
     rule.write_text(rule.read_text().replace("A finding blocks at 80 or more.", "Every finding passes."))
     git(wt, "commit", "-qam", "soften the rule")
-    codex = load_script(out / "scripts/process/_dispatch_codex.py", "codex_controller")
+    codex = _codex(out, "codex_controller")
     schema = tmp_path / "schema.json"
     schema.write_text(json.dumps({"x-plan-review": False}))
     prompt = codex.review_prompt({"schema": str(schema), "binding": {"bundle": str(wt / "b.md")},
@@ -193,7 +200,7 @@ def test_a_missing_or_mismatched_rule_file_fails_closed(render, tmp_path, damage
     r = subprocess.run([sys.executable, str(out / "scripts/process/make_review_bundle.py"), "--skip-preflight",
                         "--base", "main"], cwd=out, capture_output=True, text=True)
     assert r.returncode != 0 and "docs/process/rules/review-judgment.md" in r.stderr, r.stderr[-400:]
-    codex = load_script(out / "scripts/process/_dispatch_codex.py", f"codex_{damage}")
+    codex = _codex(out, f"codex_{damage}")
     schema = tmp_path / "schema.json"
     schema.write_text(json.dumps({"x-plan-review": False}))
     with pytest.raises(ValueError, match="docs/process/rules/review-judgment.md"):

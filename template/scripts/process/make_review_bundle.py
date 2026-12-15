@@ -73,6 +73,7 @@ import check_kernel as _kernel_gate  # noqa: E402
 import check_review as _review_gate  # noqa: E402
 import gate_invoke as _launch  # noqa: E402  (one owner for "how to start the runner")
 import ui_evidence as _ui  # noqa: E402  (one owner of UI evidence: pairs, void, visibility)
+import process_rules as _rules  # noqa: E402  (one source per rule: docs/process/rules/)
 
 CHECKLIST = "docs/process/review-checklist.md"
 # the project's own review dimensions (stack, domain) — owned by the project, carried here
@@ -741,18 +742,10 @@ TIER_TWO_BRIEF = (
     "CASES — the classes of `docs/process/failure-catalog.md` the change touches. EVIDENCE — "
     "would a test go red if one branch of the new code were removed?")
 
-# what each round judges — owned by verification-independence.md ("What each
-# round judges"); a template test pins these to that paragraph
-FIRST_ROUND_RULE = ("Follow the review route; check its tier first and stop on mismatch. Then effects and "
-                    "counterexamples. Name every blocker.")
-BLOCK_RULE = ('**BLOCKER** is a regression, a false green, a false certificate, data loss, or a missed '
-              'core goal. A finding must score at least 80 to block. **MAJOR** is another defect '
-              'introduced by the change. Fix it in scope or record it as a residual. It cannot alone '
-              'justify another round. **MINOR** covers pre-existing gaps the change leaves in place, '
-              'rare edge cases and wrong counts. Record them as residuals. **NIT** is wording. '
-              'A measured old/new difference scores 100: the scorer may refute the measurement, never '
-              "lower the score. Apply the static guard's closed list and consult verification-"
-              'independence.md, What blocks, and when the rounds stop.')
+# the round-1 order and the judgment rule (blocker rubric, the strongest contrary evidence,
+# the fresh verifier) have one source each: docs/process/rules/, read by process_rules
+# from this checkout. A plan bundle carries the plan brief, never the code attack.
+PLAN_BRIEF = 'Attack the plan with the plan brief of `docs/process/refute.md` ("Refuting a plan").'
 DELTA_ROUND_RULE = ("Judge the fix diff and the open findings, and re-check the fixed failure "
                     "class everywhere it can recur, not only at the fixed spot. If the fix "
                     "changed a contract, the architecture or the risk scope, say so and ask "
@@ -1094,7 +1087,9 @@ def _check_plan_forms(root: Path, plan_texts: dict[Path, str], *, plan_review: b
 
 def _build(root: Path, base: str | None, plan_filter: str | None, since: str | None,
            plans: list[Path] | None, declared_tier: int | None, plan_review: bool, *,
-           work: str | None) -> tuple[str, list[Path]]:
+           work: str | None, evidence_only: bool = False) -> tuple[str, list[Path]]:
+    """`evidence_only`: the supervised review's bundle — its rules ride in the trusted outer
+    prompt (`_dispatch_codex.review_prompt`), so the bundle carries none of them."""
     out: list[str] = []
     add = out.append
     resolved = _resolve_base(root, base)
@@ -1148,7 +1143,8 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
         add("**Delta re-review.** The diff below is limited to changes since "
             f"`{since}`. Previous findings and the full branch file surface are "
             "included so fixes are judged in their original scope. " + DELTA_ROUND_RULE + "\n")
-        add(BLOCK_RULE + "\n")
+        if not evidence_only:
+            add(_rules.rule("review-judgment") + "\n")
         add("Your verdict binds the whole branch (the `REVIEW_ARTIFACT` line): the delta is "
             "where to look, not the limit of what you vouch for.\n")
         add("DELTA_TOUCHES files=" + (",".join(_shown(p) for p in touches)
@@ -1159,13 +1155,17 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
         fix_pass = _fix_pass_warning(root, since)
         if fix_pass:
             add(fix_pass)
-    else:
-        add(FIRST_ROUND_RULE + " " + BLOCK_RULE + "\n")
+    elif not evidence_only:
+        add(_rules.rule("review-first-round") + "\n")
+        add(_rules.rule("review-judgment") + "\n")
     add("Give every residual a stable label and backticked paths in the plan's Residuals list, "
         "REFUTE summary (residual <label>: <reason>), accepted FINDING title or DoD-deviation: line. "
         "Optional tags [production], [data] and [security] can be combined. See docs/process/risks.md "
         "for vocabulary and refute.md, What happens with the findings, for issue routing.\n")
-    if tier == 2:
+    if plan_review:
+        if not evidence_only:
+            add(PLAN_BRIEF + "\n")
+    elif tier == 2:
         add(TIER_TWO_BRIEF + "\n")
 
     if resolved is not None:
@@ -1838,8 +1838,9 @@ def _design_contracts(root: Path, plans: list[Path]) -> list[str]:
 
 
 USAGE = ("usage: make_review_bundle.py [--skip-preflight] [--base REF] [--plan SLUG] "
-         "[--plan-review] [--work ID] [--tier N] [--since REF] [--strict-records] [-o FILE] — "
-         "--plan-review runs no preflight")
+         "[--plan-review] [--work ID] [--tier N] [--since REF] [--strict-records] [--evidence-only] "
+         "[-o FILE] — --plan-review runs no preflight; --evidence-only (the supervised review) "
+         "leaves the review rules to the outer prompt")
 
 
 def _opt(argv: list[str], flag: str) -> str | None:
@@ -1907,6 +1908,8 @@ def main(argv: list[str]) -> int:
     argv = [a for a in argv if a != "--plan-review"]
     strict_records = "--strict-records" in argv
     argv = [a for a in argv if a != "--strict-records"]
+    evidence_only = "--evidence-only" in argv
+    argv = [a for a in argv if a != "--evidence-only"]
     # an unknown flag must be a hard error, not silently ignored — a typo'd
     # --base would hand the reviewer a bundle diffed against the wrong ref
     if work is not None and plan_review:
@@ -1936,8 +1939,9 @@ def main(argv: list[str]) -> int:
             print(detail, file=sys.stderr)
             return status
     try:
-        text, included = _build(root, base, plan_filter, since, None, declared_tier, plan_review, work=work)
-    except FormContractError as exc:
+        text, included = _build(root, base, plan_filter, since, None, declared_tier, plan_review, work=work,
+                                evidence_only=evidence_only)
+    except (FormContractError, _rules.RuleFileError) as exc:
         print(f"make_review_bundle: {exc}", file=sys.stderr)
         return 2
     if merge_note:  # the reviewer reads the bundle, not this stderr (refute v2.87)

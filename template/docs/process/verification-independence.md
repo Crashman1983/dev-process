@@ -220,9 +220,9 @@ and `artifact: base=<P> head=<H>` headers. Certify the merge suite at H with
 work, model and independence flags. The ordinary REVIEW line binds P to H.
 If a fact is missing, review the whole range from the integration fork.
 
-**What each round judges.** This paragraph owns the rule; `/review` and the
-bundle preamble carry it. Round 1: follow the review route; check its tier first and stop on
-mismatch; then effects and counterexamples; name every blocker. A delta round judges the fix diff and the open
+**What each round judges.** Round 1 follows
+[`docs/process/rules/review-first-round.md`](rules/review-first-round.md), which the bundle
+or, for a supervised review, its outer prompt carries. A delta round judges the fix diff and the open
 findings, and re-checks the fixed failure class everywhere it can recur, not
 only at the fixed spot (downstream, a fifth of the blockers were introduced
 by the previous fix). Route older defects and residuals using [What happens with the findings](refute.md#what-happens-with-the-findings). Its `DELTA_TOUCHES` line lists the files
@@ -244,28 +244,16 @@ round and a containment check of its files; both are gone — the verdict
 binds the whole branch either way, and the machinery that judged a delta's
 reach was a source of defects of its own.)
 
-**What blocks, and when the rounds stop.** **BLOCKER** is a regression, a
-false green, a false certificate, data loss, or a missed core goal. A finding
-must score at least 80 to block. **MAJOR** is another defect introduced by the
-change. Fix it in scope or record it as a residual. It cannot alone justify
-another round. **MINOR** covers pre-existing gaps the change leaves in place,
-rare edge cases and wrong counts. Record them as residuals. **NIT** is
-wording.
-
-A blocking finding names the input or state, the path through the change and
-the wrong outcome; before a block is attested, a fresh process weighs it
-against the strongest contrary evidence in the bundle and scores 0 when
-disproved, 25 when unverified, 50 when real but minor or rare,
-75 when verified and reachable, 100 when confirmed — a challenge alone lowers
-no score. A measured old/new difference scores 100. The scorer can refute the measurement. Apply the same threshold to plan
+**What blocks, and when the rounds stop.** The blocker rubric, the weighing
+against the strongest contrary evidence and the fresh verifier with its score
+scale are one rule, [`docs/process/rules/review-judgment.md`](rules/review-judgment.md); the
+bundle or the supervised outer prompt carries it. Apply the same threshold to plan
 reviews and second-family verdicts. Route pre-existing findings through
 refute.md's “What happens with the findings.”
 
 A plan for a static or structural guard (AST pin,
 import ban, writer inventory) names the bypass classes it closes as a
-closed list: a finding outside that list without a reachable production path in the
-diff, or a failure scenario that rests only on a hypothetical future edit
-("a future writer could …"), is a residual (`minor`), never a block. From the
+closed list; the judgment rule rates a finding outside it. From the
 second blocked
 round of the work the fix session — a fresh one, on the model the policy
 names for the tier's plan phase — decides *increment vs. rebuild the owning

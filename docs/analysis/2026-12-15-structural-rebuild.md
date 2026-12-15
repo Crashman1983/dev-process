@@ -232,6 +232,24 @@ Rules:
 | Execute and fix repair paragraphs | ROOT-CAUSE, sibling sites, REPLAN, differential test (#480) | Repair questions + existing record commands in the prompt |
 | "Downstream" anecdotes | Recurrence of the named incident | Named regression test, else text kept |
 
+**T1 rows** (old `file:line` on the base; entry point → final reader; inapplicable sections: none unless named).
+
+| Old `file:line` | Opening words | Protected failure | Where it lives now |
+|---|---|---|---|
+| `make_review_bundle.py:746–747` | `FIRST_ROUND_RULE` "Follow the review route" | tier stop, all blockers named | `rules/review-first-round.md`; bundle-only: first-round and plan bundles; supervised: `review_prompt` (controller read); `test_rule_parity.py` |
+| `make_review_bundle.py:748–755` | `BLOCK_RULE` "**BLOCKER** is a regression" | rubric, 80 threshold | `rules/review-judgment.md`; every bundle-only bundle, supervised `review_prompt`; AC-1, AC-5 |
+| `_dispatch_codex.py:725–731` | "from make_review_bundle import FIRST_ROUND_RULE" | supervised tier stop | `process_rules` read from the controller checkout; AC-11 tests |
+| `verification-independence.md:223–225` | "This paragraph owns the rule … Round 1" | round-1 order | link to `rules/review-first-round.md` (same reader: bundle or outer prompt) |
+| `verification-independence.md:247–261` | "**BLOCKER** is a regression" … "a fresh process weighs it" | rubric, verifier, scale | `rules/review-judgment.md`; the section keeps the link, the plan-review threshold and routing |
+| `verification-independence.md:264–268` | "a finding outside that list" | static-guard closed list | rubric paragraph of `rules/review-judgment.md` |
+| `review-checklist.md:254–258` | "For a **static or structural guard**" | same | same |
+| `review-checklist.md:99–100, 111–113, 117–119, 251–252` | pointers to "What blocks" | severity of those findings | "the judgment rule", carried by the same bundle; a wrong count stays MINOR in the text |
+| `.claude/commands/review.md:10`, `.agents/skills/review/SKILL.md:10` | "Re-read … `review-checklist.md`" | reviewer judges against the checklist | inlined in every bundle (adapter names it) |
+| `.claude/commands/review.md:15`, `SKILL.md:15` | "verify every blocking finding with a fresh subagent" | fresh verifier at 80 | `rules/review-judgment.md` in the bundle the adapter builds |
+| `review.prompt.md:12–13` | "working through `review-checklist.md`" | same | the prompt now builds the bundle that inlines it |
+| `review.prompt.md:32` | "Use [What blocks …] to score findings and apply the round caps" | scale; round caps | scale: the bundle's judgment rule; caps: pointer to `verification-independence.md` kept |
+| `make_review_bundle.py:1168–1169` (plan bundles) | `TIER_TWO_BRIEF` at Tier 2 | attack before judging | plan bundles: `PLAN_BRIEF` (refute.md, "Refuting a plan"); code bundles unchanged |
+
 ## Acceptance and independent enforcement
 
 | ID | Criterion | Proof |
@@ -250,8 +268,8 @@ Rules:
 
 ## Tasks, in order
 
-- [ ] **T0 · Manifest and measurement.** Build the manifest and its two-way test. Commit `tools/route_words.py`: it renders from a `git archive` snapshot of `copier.yml` + `template` and builds every bundle, prompt and return replay on an in-repo fixture (`tests/fixtures/route-words/`: non-UI, indirect UI consumer, UI with screenshots, plan, delta, P..H). Pin the previous tag.
-- [ ] **T1 · First slice.** Spike the include and the reader. Create the two review rule files with C and the verifier. Wire them per the placement table into the first-round, plan, delta and P..H bundles, `review_prompt` and the three review adapters, with the authority rules. Land AC-1, AC-5 and AC-11 for these rules, and AC-2 for the review rows. Choose include-at-render or the generator.
+- [x] **T0 · Manifest and measurement.** Build the manifest and its two-way test. Commit `tools/route_words.py`: it renders from a `git archive` snapshot of `copier.yml` + `template` and builds every bundle, prompt and return replay on an in-repo fixture (`tests/fixtures/route-words/`: non-UI, indirect UI consumer, UI with screenshots, plan, delta, P..H). Pin the previous tag.
+- [x] **T1 · First slice.** Spike the include and the reader. Create the two review rule files with C and the verifier. Wire them per the placement table into the first-round, plan, delta and P..H bundles, `review_prompt` and the three review adapters, with the authority rules. Land AC-1, AC-5 and AC-11 for these rules, and AC-2 for the review rows. Choose include-at-render or the generator.
 - [ ] **T2 · B and the pre-submit check** (AC-3, AC-4, AC-6).
 - [ ] **T3 · Phase questions.** `rules/phase-*.md`; the brainstorm/plan/execute/quick adapters on all harnesses; `dispatch.py:2140–2270`; `workflow.md.jinja` phase sections. Verify: `uv run pytest -q tests/test_command_adapters.py tests/test_adapters.py tests/test_rule_parity.py`.
 - [ ] **T4 · Trimming** (AC-7). `make_review_bundle.py:381–441,507–609,1454–1457`; `review-checklist.md:322–411`; Codex field text `_dispatch_codex.py:731–749`. Verify: `uv run pytest -q tests/test_review_bundle.py tests/test_route_words.py`.
@@ -340,6 +358,11 @@ DECISION 2026-12-15 owner: "Nur A hält auf" — only Study A's hard rules can s
 
 - Lead 2026-12-15: no separate Tier 2 refuter call beyond the existing triggers in this release.
 - Lead 2026-12-15: corpus-building and probing sessions are not counted against the 160 runs; their count is reported.
+- T1 2026-12-15 (implementation, smallest choices): the spike chose **include-at-render** — an `{% include %}` from an adapter under a conditional directory renders, the `.md` → `.md.jinja` rename survives `copier update`, single braces pass; rule files carry no Jinja delimiter (test). The review adapters include no rule: on their route the session reads the bundle, which carries the rules, so including them too would deliver them twice in one call.
+- T1: no P..H bundle mode exists; the P..H bundle is the `--since P` bundle (no first-round order, judgment yes). The post-pass rule stays in the adapters' post-pass bullet.
+- T1: a rule file is **mismatched** when its first line is not `<!-- rule: <name> v<n> -->` with the version the scripts expect (`process_rules.VERSIONS`).
+- T1: the plan bundle carries the plan brief (a pointer to `refute.md`, "Refuting a plan") instead of the Tier 2 code attack. The Tier 2 refuter rule (`TIER_TWO_BRIEF`) and `DELTA_ROUND_RULE` stay Python text until T5 and T3; on the supervised route the refuter rule still rides in the evidence-only bundle until T5 moves its carrier.
+- T1: the Copilot review prompt builds and reads the bundle like the other review adapters.
 
 ## Review round 1 — answers
 
