@@ -53,6 +53,14 @@ def _sentences(text: str) -> list[str]:
     return [s for s in re.split(r"(?<=[.;?])\s+", text) if len(s.split()) >= 5]
 
 
+@pytest.fixture(autouse=True)
+def _no_cached_rule_reader():
+    """A test here may damage its render's rule files; no later test in this worker may
+    find that render's reader cached under the shared name."""
+    yield
+    sys.modules.pop("process_rules", None)
+
+
 def _dispatch(out: Path):
     sys.modules.pop("process_rules", None)  # this render's rule reader, not one cached from another
     return load_script(out / "scripts/process/dispatch.py", f"dispatch_t3_{abs(hash(str(out)))}")
