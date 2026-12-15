@@ -978,7 +978,7 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
             # the attest commit stood but its push failed: push it again — only while HEAD is
             # that very commit, never one amended or added after it
             if previous.get("pushed") is False and previous.get("attest_commit") == _head(wt):
-                return _finish(rec, wt, done, previous)
+                return _finish(root, rec, wt, done, previous)
             if previous.get("pushed") is False and "attest_commit" not in previous:
                 # a receipt from before the commit was recorded: name the way, push nothing unseen
                 previous["push_error"] = ((previous.get("push_error") or "").rstrip()
@@ -1010,7 +1010,7 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
         line = _committed_attest(wt, rec, work, plan_review)
         if line:
             # a handoff that stopped after its own attest commit: finish it, never attest again
-            return _finish(rec, wt, done, {"invocation": rec["invocation"], "artifact": b, "state": "attested",
+            return _finish(root, rec, wt, done, {"invocation": rec["invocation"], "artifact": b, "state": "attested",
                                            "reviewed_head": b["head"],
                                            "verdict": line.get("verdict"), "report": "(committed)",
                                            "note": "this run's attest commit is HEAD; it is pushed now"})
@@ -1107,7 +1107,7 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
     notes = (r.stdout or "").strip() + ("\n" if r.stdout and r.stderr else "") + (r.stderr or "").strip()
     if notes.strip():
         record["attest_notes"] = notes.strip()[-1500:]  # what attest said beside its pass (#292)
-    return _finish(rec, wt, done, record)
+    return _finish(root, rec, wt, done, record)
 
 
 def _restore(wt: Path, before: set[str]) -> None:
@@ -1137,19 +1137,46 @@ def _head(wt: Path) -> str | None:
         return None
 
 
-def _finish(rec: dict, wt: Path, done: Path, record: dict) -> dict:
+def _finish(root: Path, rec: dict, wt: Path, done: Path, record: dict) -> dict:
     """Push the attest commit through the pre-push hook and record what happened —
-    with the commit itself, so a later handoff pushes again only that commit."""
+    with the commit itself, so a later handoff pushes again only that commit.
+    Refuse-only (#556 plan, §3): the push starts only while no stop or owner veto is
+    seen (checked and started under the slot lock `stop` holds), and it counts as
+    pushed only after git exits 0 and origin's branch is exactly that commit."""
+    import publish_guard as guard  # noqa: PLC0415
+    from dispatch import _review_slot_lock  # noqa: PLC0415
+
     record.setdefault("attest_commit", _head(wt))
-    push = subprocess.run(["git", "-C", str(wt), "push", "origin", f"HEAD:refs/heads/{rec['branch']}"],
-                          capture_output=True, text=True, env=git_environment(), timeout=600, check=False)
-    record.update(pushed=push.returncode == 0,
-                  push_error=None if push.returncode == 0 else (
-                      (push.stderr or push.stdout).strip()[-1000:]
-                      + " — if origin moved during the review, its new head needs a new review"))
+    commit, branch = record["attest_commit"], rec["branch"]
+    if record.pop("verify", None) == "unreadable" and commit and guard.remote_tip(root, branch) == commit:
+        # the last push exited 0 but origin could not be read: it is there now — no second push
+        record.update(pushed=True, push_error=None)
+        atomic_json(done, record)
+        return record
+    with _review_slot_lock(root, branch):
+        reason = guard.revoked(root, rec, commit)
+        proc = None if reason else guard.spawn_push(wt, commit, branch)
+    if proc is None:
+        record.update(pushed=False, push_error=f"revoked: {reason}")
+        atomic_json(done, record)
+        return record
+    code, output = guard.wait_push(proc)
+    if code != 0:
+        record.update(pushed=False, push_error=(output.strip()[-1000:]
+                                                + " — if origin moved during the review, its new head needs a new review"))
+    else:
+        tip = guard.remote_tip(root, branch)
+        if tip == commit:
+            record.update(pushed=True, push_error=None)
+        elif tip is None:
+            record.update(pushed=False, verify="unreadable",
+                          push_error="git pushed, but origin's branch could not be read — hand off again to verify "
+                                     "(no second push when origin then holds the attest commit)")
+        else:
+            record.update(pushed=False, push_error=f"git pushed, but origin's branch is {tip}, not the attest "
+                                                   f"commit {commit} — origin moved; its new head needs a new review")
     atomic_json(done, record)
     return record
-
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--supervise":

@@ -4944,8 +4944,19 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
         prev_phase = os.environ.get("PROCESS_PHASE")
         os.environ["PROCESS_PHASE"] = "review"
         try:
-            _report.write_report(root, state, issue=rec.get("issue"), note=note, worker=branch,
-                                 model=rec.get("model"), blocked_class=cls)
+            if state == "review-pass":
+                # commit point (b), #556 plan §3: a stop or veto seen right before the row withholds the pass
+                import publish_guard  # noqa: PLC0415
+                with _review_slot_lock(root, branch):
+                    reason = publish_guard.revoked(root, rec, done.get("attest_commit"), _this())
+                    if reason:
+                        state, cls = "blocked", "other"
+                        note += f"; revoked after push: {reason}"
+                    _report.write_report(root, state, issue=rec.get("issue"), note=note, worker=branch,
+                                         model=rec.get("model"), blocked_class=cls)
+            else:
+                _report.write_report(root, state, issue=rec.get("issue"), note=note, worker=branch,
+                                     model=rec.get("model"), blocked_class=cls)
         finally:
             if prev_phase is None:
                 os.environ.pop("PROCESS_PHASE", None)
