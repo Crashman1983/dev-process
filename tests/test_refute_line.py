@@ -1,4 +1,5 @@
 """refute_line: the plan's REFUTE line counted from the refuter's report (#124 AC-3)."""
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -196,3 +197,26 @@ def test_t5_the_rated_file_is_refused_where_a_rating_is_missing_or_foreign(rende
     r = _rated(out, *(x for rate in rates for x in ("--rate", rate)))
     assert r.returncode == 1 and why in r.stderr, r.stderr
     assert not (out / ".process-work/reviews/2026-10-19-widget-refute-r1.rated.md").exists()
+
+
+def test_r1_the_cli_rated_file_records_its_range_and_refuses_a_later_gate_change(render, tmp_path):
+    """Code review r1, ruling 6 on the form route: a committed report's rated file names the
+    range the refuter saw (base, the commit that wrote the report, the gate digest); a gate
+    change committed after the report is a revision it never saw — no rated file."""
+    from _helpers import commit, git, init_repo
+
+    out = _refuted(render, tmp_path)
+    (out / REFUTER).unlink()
+    init_repo(out)
+    git(out, "checkout", "-q", "-b", "7-widget")
+    commit(out, "scripts/process/extra_gate.py", "X = 1\n", "feat: gate")
+    commit(out, REFUTER, UNRATED, "refute")
+    r = _rated(out, "--rate", "2 FAIL-OPEN: MAJOR NEW", "--base", "main")
+    assert r.returncode == 0, r.stderr
+    rated = out / ".process-work/reviews/2026-10-19-widget-refute-r1.rated.md"
+    assert re.search(r"^refuted: base=\S+ head=\S+ gate_sha256=[0-9a-f]{64}$", rated.read_text(), re.M)
+    rated.unlink()
+    commit(out, "scripts/process/extra_gate.py", "X = 2\n", "fix: gate")
+    r = _rated(out, "--rate", "2 FAIL-OPEN: MAJOR NEW", "--base", "main")
+    assert r.returncode == 1 and "never saw" in r.stderr, r.stderr
+    assert not rated.exists()

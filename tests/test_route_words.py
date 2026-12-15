@@ -186,3 +186,20 @@ def test_t5_the_supervised_gate_review_with_its_refuter_report_drops_too(measure
         was, new = old[_tool().pinned(rid)], values[rid]
         assert new["words"] < was["words"] and new["reads"] < was["reads"], (rid, was, new)
         assert new["words"] > values[rid.replace(":gate-refuted", ":gate")]["words"], rid  # the rating duty
+
+
+def test_r1_an_agents_md_phase_follows_only_its_own_bullet(tmp_path):
+    """Ruling 1 (S6): a document-only AGENTS.md phase entry follows the shared text and its
+    own bullet — another phase's pointer is no obligation of this entry."""
+    tool = _tool()
+    docs = tmp_path / "docs/process"
+    docs.mkdir(parents=True)
+    (docs / "a.md").write_text("one two three\n")
+    (docs / "b.md").write_text("four five six seven\n")
+    text = ("# Agents\n\nThis harness has no native commands: invoke a phase by reading the named process "
+            "file.\n\n- **plan** — read `docs/process/a.md`.\n- **review** — read `docs/process/b.md`.\n")
+    phases = tool.agents_phases(text)
+    assert set(phases) == {"plan", "review"}
+    assert tool.reads(tmp_path, text, scope=phases["plan"]) == 3
+    assert tool.reads(tmp_path, text, scope=phases["review"]) == 4
+    assert tool.reads(tmp_path, text) == 7

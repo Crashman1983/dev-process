@@ -3122,7 +3122,7 @@ def test_r1_ruling6_the_rated_file_records_the_refuted_range(review_repo):
     assert re.search(r"^refuted: base=\S+ head=\S+ gate_sha256=[0-9a-f]{64}$", text, re.M)
 
 
-def test_r1_ruling6_a_gate_change_after_the_report_is_not_covered_by_it(review_repo):
+def test_r1_ruling6_a_gate_change_after_the_report_is_not_covered_by_it(review_repo, capsys):
     """Ruling 6: a gate change committed after the refuter wrote its report is a revision it
     never saw — the report is not offered, and the gate-code pass owes a new refute."""
     out, d, codex = review_repo({**PASS, "refute": ["2 FAIL-OPEN: MAJOR NEW"]}, gate=True)
@@ -3135,7 +3135,10 @@ def test_r1_ruling6_a_gate_change_after_the_report_is_not_covered_by_it(review_r
     rec = d._load_record(out, "7-widget")[1]
     assert rec.get("refute_report") is None
     _wait(codex, d, rec)
-    assert d.handoff(out, "7-widget") != 0 and "verdict=pass" not in _journal(out)
+    capsys.readouterr()
+    assert d.handoff(out, "7-widget") != 0
+    said = capsys.readouterr()
+    assert "has no REFUTE line at head" in said.out + said.err  # refused for the refute, not another record and "verdict=pass" not in _journal(out)
 
 
 def _legacy(rec):
@@ -3165,7 +3168,7 @@ def _fix_commit(out, blocked=False):
     _git(out, "push", "-q", "origin", "7-widget")
 
 
-def test_r1_ruling7_a_legacy_line_counts_only_for_its_receipt(review_repo):
+def test_r1_ruling7_a_legacy_line_counts_only_for_its_receipt(review_repo, capsys):
     """Ruling 7: the legacy line is tagged with its invocation and counts for that receipt; a
     later new-schema gate-code PASS without an independent refute cannot lean on it."""
     attack = ["survives: a stale stamp cannot reach the gate"]
@@ -3178,11 +3181,14 @@ def test_r1_ruling7_a_legacy_line_counts_only_for_its_receipt(review_repo):
     assert _journal(out).count("verdict=pass") == 1
     _fix_commit(out)
     _run_review(out, d, codex)
+    capsys.readouterr()
     assert d.handoff(out, "7-widget") != 0
+    said = capsys.readouterr()
+    assert "has no REFUTE line at head" in said.out + said.err  # refused for the refute, not another record
     assert _journal(out).count("verdict=pass") == 1
 
 
-def test_r1_ruling7_an_old_block_then_a_new_pass_without_a_refute_is_refused(review_repo):
+def test_r1_ruling7_an_old_block_then_a_new_pass_without_a_refute_is_refused(review_repo, capsys):
     """Ruling 7 (lead's test): a previous-release BLOCK followed by a new-schema gate-code
     PASS without an independent refute is refused."""
     attack = ["survives: a stale stamp cannot reach the gate"]
@@ -3193,6 +3199,9 @@ def test_r1_ruling7_an_old_block_then_a_new_pass_without_a_refute_is_refused(rev
     assert d.handoff(out, "7-widget") == 0
     _fix_commit(out, blocked=True)
     _run_review(out, d, codex)
+    capsys.readouterr()
     assert d.handoff(out, "7-widget") != 0
+    said = capsys.readouterr()
+    assert "has no REFUTE line at head" in said.out + said.err  # refused for the refute, not another record
     assert "verdict=pass" not in _journal(out)
     assert "REFUTE" not in _git(out, "show", "HEAD:.process-work/plans/2026-10-15-widget.md")

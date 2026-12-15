@@ -230,12 +230,36 @@ def stale(root: Path, rated_text: str, head: str) -> bool:
     return now is None or now != m.group("gate")
 
 
+def refuted_range(root: Path, report: str, base: str | None) -> tuple[str | None, str]:
+    """(the `refuted:` line, refusal) for a committed report (code review r1, ruling 6): the
+    range the refuter saw — base, the commit that last wrote the report, the gate digest. A
+    gate change after it is a revision the refuter never saw: refused. An uncommitted report
+    or an unresolvable base gets no line (attest reads such a rated file as before)."""
+    seen = refuted_head(root, "HEAD", report)
+    if seen is None:
+        return None, ""
+    if base is None:
+        from check_review import GitReadError, merge_base  # noqa: PLC0415
+        try:
+            base = merge_base(root, "HEAD")
+        except GitReadError:
+            base = None
+        if base is None:
+            return None, ""
+    then, now = gate_digest(root, base, seen), gate_digest(root, base, "HEAD")
+    if then is None or then != now:
+        return None, (f"the gate code changed after `{report}` was written ({seen[:12]}): it covers a "
+                      "revision the refuter never saw — run a new refute round")
+    return f"refuted: base={base} head={seen} gate_sha256={then}", ""
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="render the refuter's report rated by the reviewer")
     ap.add_argument("report", help="the refuter's report (it stays as it is)")
     ap.add_argument("--rate", action="append", default=[], metavar="RATING",
                     help=f"one per CONFIRMED scenario: {RATING_FORM}")
     ap.add_argument("-o", "--out", help="default: <report>.rated.md beside it")
+    ap.add_argument("--base", help="the integration base of the refuted range (default: the branch's fork point)")
     ap.add_argument("root", nargs="?", default=str(ROOT))
     args = ap.parse_args(argv)
     root = Path(args.root).resolve()
@@ -250,7 +274,11 @@ def main(argv: list[str]) -> int:
         source = report.resolve().relative_to(root).as_posix()
     except ValueError:
         source = report.as_posix()
-    rated, problems = render(text, args.rate, source)
+    refuted, why = refuted_range(root, source, args.base)
+    if why:
+        print(f"refute_rated: {why}", file=sys.stderr)
+        return 1
+    rated, problems = render(text, args.rate, source, refuted)
     if problems:
         for p in problems:
             print(f"refute_rated: {p}", file=sys.stderr)
