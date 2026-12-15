@@ -4673,15 +4673,22 @@ def _review_slot_lock(root: Path, branch: str) -> _FileLock:
 
 @contextlib.contextmanager
 def _fallback_launch(root: Path, rec: dict, intent: dict | None):
-    if intent is None:
-        yield
-        return
+    """Launch and install the record under the branch's review slot lock — every start, so a
+    replacement never lands between a handoff's final check and its row append. The session
+    starts after the branch's last row: one written in the same second stays the old run's."""
     branch = rec["branch"]
     with _review_slot_lock(root, branch):
-        current = _read_optional_json(_record_path(root, branch))
-        if not isinstance(current, dict) or current.get("invocation") != intent["invocation"]:
-            drop_grant_file(rec)
-            raise ValueError("the fallback invocation was stopped or replaced before launch")
+        if intent is not None:
+            current = _read_optional_json(_record_path(root, branch))
+            if not isinstance(current, dict) or current.get("invocation") != intent["invocation"]:
+                drop_grant_file(rec)
+                raise ValueError("the fallback invocation was stopped or replaced before launch")
+        try:
+            last = max((int(r.get("epoch") or 0) for r in _report.read_reports(root) if r.get("worker") == branch),
+                       default=0)
+        except (OSError, ValueError, TypeError):
+            last = 0
+        rec["started"] = max(int(time.time()), int(rec.get("started") or 0), last + 1)
         yield
 
 
@@ -7129,14 +7136,23 @@ def _emit_once_blocked(root: Path, rec: dict, note: str) -> None:
     """Emit a single `blocked` report for a Codex review session unless its latest
     non-train report is already `blocked`, restoring PROCESS_PHASE afterwards."""
     import tower  # noqa: PLC0415
-    prev_rep = session_report(rec, [r for r in _report.read_reports(root) if not tower._train_written(r)])
-    if prev_rep and prev_rep.get("state") == "blocked":
-        return
     prev_phase = os.environ.get("PROCESS_PHASE")
-    os.environ["PROCESS_PHASE"] = "review"
     try:
-        _report.write_report(root, "blocked", issue=rec.get("issue"), note=note,
-                             worker=rec["branch"], model=rec.get("model"), blocked_class="infra")
+        with _review_slot_lock(root, rec["branch"]):
+            # only while this run is still the branch's session — else the note stays in its evidence
+            reason = _session_gone(root, rec)
+            if reason:
+                with contextlib.suppress(OSError, KeyError, TypeError):
+                    (Path(rec["evidence"]) / "autopilot-unreported.json").write_text(json.dumps(
+                        {"invocation": rec.get("invocation"), "state": "blocked", "note": note,
+                         "reason": reason}) + "\n", encoding="utf-8")
+                return
+            prev_rep = session_report(rec, [r for r in _report.read_reports(root) if not tower._train_written(r)])
+            if prev_rep and prev_rep.get("state") == "blocked":
+                return
+            os.environ["PROCESS_PHASE"] = "review"
+            _report.write_report(root, "blocked", issue=rec.get("issue"), note=note,
+                                 worker=rec["branch"], model=rec.get("model"), blocked_class="infra")
     except (OSError, SystemExit):
         pass
     finally:
