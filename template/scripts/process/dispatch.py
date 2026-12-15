@@ -4444,10 +4444,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                 rec["log"] = str(Path(rec["evidence"]) / "stdout.log")
                 _write_record(root, branch, rec)
                 _remember_issue(root, issue, branch)
-                if first and not dry_run and not _fallback:
-                    _publish_claim(root, issue=issue, branch=branch, track=track, model=model)
                 codex_run.activate(rec)
-            if first and not dry_run and _fallback:
+            if first and not dry_run:  # after the slot lock: the claim syncs over the network
                 _publish_claim(root, issue=issue, branch=branch, track=track, model=model)
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             if rec.get("schema") and "pid" not in rec:  # nothing started: no bundle or scratch stays behind

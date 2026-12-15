@@ -2297,6 +2297,32 @@ def test_r3_a_start_waits_for_the_row_append_and_never_reads_the_old_row(review_
     _wait(codex, d, new)
 
 
+def test_r3_a_start_that_wins_the_slot_after_the_push_gets_no_review_pass(review_repo, monkeypatch):
+    """Review r3 #2, the other ordering: a real `start` replaces the session after the push and
+    before the row's check — the handoff appends no review-pass, the outcome stays in the old
+    run's receipt, and the new session reads no row."""
+    out, d, codex = review_repo(PASS)
+    rec = _run_review(out, d, codex)
+    guard = _guard(out)
+    real = guard.wait_push
+
+    def start_after_the_push(proc):
+        got = real(proc)
+        assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=False,
+                       harness="codex") == 0
+        return got
+
+    monkeypatch.setattr(guard, "wait_push", start_after_the_push)
+    assert d.handoff(out, "7-widget") == 1
+    assert not _review_pass_rows(d, out)
+    receipt = json.loads((Path(rec["evidence"]) / codex.HANDOFF).read_text())
+    assert receipt["unreported"]["state"] == "review-pass" and "another run" in receipt["unreported"]["reason"]
+    new = d._load_record(out, "7-widget")[1]
+    assert new["invocation"] != rec["invocation"]
+    assert d.session_report(new, d._report.read_reports(out)) is None
+    _wait(codex, d, new)
+
+
 @pytest.mark.parametrize("how", ["stopped", "replaced"])
 def test_r3_the_autopilots_fallback_block_never_lands_on_another_session(review_repo, how):
     """Review r3 #3, refute r3 #3: `_emit_once_blocked` appends only while the record still
@@ -2352,7 +2378,7 @@ def _legacy_intent(codex, rec):
                                | {"state": "committing"}))
 
 
-@pytest.mark.parametrize("plan_change, publishes", [("records", True), ("content", False)])
+@pytest.mark.parametrize("plan_change, publishes", [("records", True), ("content", False), ("merge", False)])
 def test_r3_a_legacy_intent_lets_appended_plan_records_ride_but_no_plan_content(
         review_repo, monkeypatch, plan_change, publishes):
     """Review r3 #6: a handoff the v2.133 scripts left after their attest commit (no `plans` in
@@ -2362,12 +2388,18 @@ def test_r3_a_legacy_intent_lets_appended_plan_records_ride_but_no_plan_content(
     _crash_after_attest(monkeypatch, d, codex, out)
     _legacy_intent(codex, rec)
     plan = out / ".process-work/plans/2026-10-15-widget.md"
-    if plan_change == "records":
-        plan.write_text(plan.read_text() + "\nskipped ac-trace work=7: checked by hand\n")
+    if plan_change == "merge":  # the same tree as the attest commit, with a foreign second parent
+        reviewed = rec["binding"]["head"]
+        side = _git(out, "commit-tree", f"{reviewed}^{{tree}}", "-p", reviewed, "-m", "side")
+        _git(out, "reset", "-q", "--hard",
+             _git(out, "commit-tree", "HEAD^{tree}", "-p", reviewed, "-p", side, "-m", "attest"))
     else:
-        plan.write_text(plan.read_text().replace("tier: 2", "tier: 1"))
-    _git(out, "add", str(plan))
-    _git(out, "commit", "-q", "--amend", "--no-edit")
+        if plan_change == "records":
+            plan.write_text(plan.read_text() + "\nskipped ac-trace work=7: checked by hand\n")
+        else:
+            plan.write_text(plan.read_text().replace("tier: 2", "tier: 1"))
+        _git(out, "add", str(plan))
+        _git(out, "commit", "-q", "--amend", "--no-edit")
     head, before = _git(out, "rev-parse", "HEAD"), _remote(out)
     rc = d.handoff(out, "7-widget")
     if publishes:
