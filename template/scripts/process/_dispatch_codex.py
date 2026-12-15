@@ -1123,13 +1123,14 @@ def return_prompt(first: dict) -> str:
 
 def kept_majors(first: dict, second: dict) -> list[str]:
     """The first answer's majors a return PASS drops (owner 2026-12-15): each `M<n>` needs its
-    own finding — one-to-one — whose title starts with that id and then the major's unchanged
-    title, as a residual or a resolution. A title that only starts with the id, or only shares
-    the title, matches nothing; two majors with one title need two entries."""
+    own finding — one-to-one — whose title is exactly that id and the major's unchanged title
+    (whitespace-normalised; code review r3), as a residual or a resolution. A title that only
+    starts with the id or the title, or only shares the title, matches nothing; two majors
+    with one title need two entries."""
     def norm(text: str) -> str:
         return " ".join(text.split()).lower()
 
-    free = [norm(f["title"]) for f in second["findings"]]  # exact title (code review r3)
+    free = [norm(f["title"]) for f in second["findings"]]
     dropped = []
     for i, f in enumerate(_majors(first), 1):
         want = norm(f["title"])

@@ -3332,3 +3332,7 @@ def test_r3_ruling3_a_blocker_rating_comes_from_the_rating_grammar_of_a_bound_la
     assert captured("2 API: BLOCKER threshold: MINOR NEW") == []
     assert captured("9 ELSEWHERE: BLOCKER NEW") == []
     assert captured("2 API: BLOCKER threshold: BLOCKER NEW") == ["2 API: BLOCKER threshold: BLOCKER NEW"]
+    # a valid block that already lists the blocker and its rating carries no second copy of either
+    rated, own = "2 API: BLOCKER threshold: BLOCKER NEW", _finding("blocker", "2 API: the limit is skipped")
+    answer = {**PASS, "verdict": "block", "findings": [own], "refute": [rated]}
+    assert codex._carried(answer, [{"line": rated}, {"line": own["title"], "finding": own}]) == []
