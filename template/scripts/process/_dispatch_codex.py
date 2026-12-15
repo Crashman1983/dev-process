@@ -871,8 +871,18 @@ def reviewer_of(rec: dict) -> str:
 INTENT = "intent.json"  # in a run's evidence folder: written before the attest commit
 
 
-def _committed_attest(wt: Path, rec: dict, work: str, plan_review: bool) -> dict | None:
-    """This run's own attest commit, if it is HEAD: a commit straight on the reviewed
+def _attest_oid(wt: Path, rec: dict) -> str | None:
+    """The commit straight on the reviewed head on HEAD's first-parent line — the attest
+    operation's commit candidate, never simply HEAD (a later commit is not published)."""
+    try:
+        line = _git(wt, "rev-list", "--first-parent", "--reverse", f"{rec['binding']['head']}..HEAD").decode().split()
+    except (ValueError, KeyError, TypeError):
+        return None
+    return line[0] if line else None
+
+
+def _committed_attest(wt: Path, rec: dict, work: str, plan_review: bool, commit: str = "HEAD") -> dict | None:
+    """This run's own attest commit `commit` (default HEAD): a commit straight on the reviewed
     head that adds this run's report and a `reviewer=<harness>` REVIEW line of this work,
     model and head — and that this handoff announced (`intent.json`, written before it
     commits). Only then does a handoff that stopped after its commit finish — an
@@ -888,9 +898,9 @@ def _committed_attest(wt: Path, rec: dict, work: str, plan_review: bool) -> dict
             or intent.get("state") != "committing" or intent.get("reviewed_head") != b["head"]:
         return None
     try:
-        if _git(wt, "rev-parse", "HEAD^").decode().strip() != b["head"]:
+        if _git(wt, "rev-parse", f"{commit}^").decode().strip() != b["head"]:
             return None
-        added = _git(wt, "diff", "--name-only", "--diff-filter=AM", "HEAD^", "HEAD").decode().splitlines()
+        added = _git(wt, "diff", "--name-only", "--diff-filter=AM", f"{commit}^", commit).decode().splitlines()
     except ValueError:
         return None
     if intent.get("report") not in added or not any(
@@ -901,7 +911,7 @@ def _committed_attest(wt: Path, rec: dict, work: str, plan_review: bool) -> dict
         if not rel.startswith(".process-work/journal/"):
             continue
         try:
-            text = _git(wt, "show", f"HEAD:{rel}").decode("utf-8", errors="replace")
+            text = _git(wt, "show", f"{commit}:{rel}").decode("utf-8", errors="replace")
         except ValueError:
             continue
         for _ln, r in parse_review_lines(text)[0]:
@@ -984,6 +994,16 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
                 previous["push_error"] = ((previous.get("push_error") or "").rstrip()
                                           + f" — push the attest commit by hand once checked: "
                                             f"git -C {wt} push origin HEAD:refs/heads/{rec['branch']}")
+            if previous.get("pushed") is True:
+                # a saved success (also one from before exact-tip verification) stands only
+                # while origin is exactly its attest commit now — otherwise nothing is reported
+                import publish_guard as guard  # noqa: PLC0415
+                tip = guard.remote_tip(root, rec["branch"])
+                if tip != previous.get("attest_commit"):
+                    return {**previous, "pushed": False,
+                            "push_error": f"the saved push receipt no longer holds: origin's branch is "
+                                          f"{tip or 'unreadable or absent'}, not the attest commit "
+                                          f"{previous.get('attest_commit')} — its new head needs a new review"}
             return previous
     plan_review = bool(rec.get("plan_review"))
     work = rec.get("work") or str(rec["issue"])  # the session's plan slug when the number is ambiguous (#290)
@@ -1007,11 +1027,13 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
         if ended == "failed":
             check_failed_review(rec)
             raise CodexUnavailable("the review run failed without a readable result")
-        line = _committed_attest(wt, rec, work, plan_review)
+        oid = _attest_oid(wt, rec)
+        line = _committed_attest(wt, rec, work, plan_review, oid) if oid else None
         if line:
             # a handoff that stopped after its own attest commit: finish it, never attest again
+            # (the guard pushes it only while it is still HEAD)
             return _finish(root, rec, wt, done, {"invocation": rec["invocation"], "artifact": b, "state": "attested",
-                                           "reviewed_head": b["head"],
+                                           "reviewed_head": b["head"], "attest_commit": oid,
                                            "verdict": line.get("verdict"), "report": "(committed)",
                                            "note": "this run's attest commit is HEAD; it is pushed now"})
         if (previous is None or previous.get("state") != "refused") and dirty(wt):
@@ -1104,6 +1126,9 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
             atomic_json(done, record)
             return record
     record["state"] = "attested"
+    # the commit attest made, proven by its intent and content — not whatever HEAD is by now
+    oid = _attest_oid(wt, rec)
+    record["attest_commit"] = oid if oid and _committed_attest(wt, rec, work, plan_review, oid) else None
     notes = (r.stdout or "").strip() + ("\n" if r.stdout and r.stderr else "") + (r.stderr or "").strip()
     if notes.strip():
         record["attest_notes"] = notes.strip()[-1500:]  # what attest said beside its pass (#292)
@@ -1146,8 +1171,7 @@ def _finish(root: Path, rec: dict, wt: Path, done: Path, record: dict) -> dict:
     import publish_guard as guard  # noqa: PLC0415
     from dispatch import _review_slot_lock  # noqa: PLC0415
 
-    record.setdefault("attest_commit", _head(wt))
-    commit, branch = record["attest_commit"], rec["branch"]
+    commit, branch = record.get("attest_commit"), rec["branch"]
     if record.pop("verify", None) == "unreadable" and commit and guard.remote_tip(root, branch) == commit:
         # the last push exited 0 but origin could not be read: it is there now — no second push
         record.update(pushed=True, push_error=None)

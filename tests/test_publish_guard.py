@@ -113,3 +113,17 @@ def test_the_push_names_one_commit_without_tags_or_force(repo):
     assert argv[-2:] == ["origin", f"{'a' * 40}:refs/heads/7-x"]
     assert "--no-follow-tags" in argv and "--recurse-submodules=no" in argv
     assert not any(a.startswith(("-f", "--force")) or a.startswith("+") for a in argv[3:])
+
+
+def test_a_timed_out_push_ends_with_its_hook_children(repo, monkeypatch):
+    """Review r1 #7, refute r1 #8: a hook child that outlives git must not hold the wait."""
+    import time
+    out, _d, g, _rec = repo
+    hook = out / ".git/hooks/pre-push"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\n(sleep 20) &\nsleep 20\n")
+    hook.chmod(0o755)
+    monkeypatch.setattr(g, "PUSH_TIMEOUT_S", 1)
+    t0 = time.monotonic()
+    code, _output = g.wait_push(g.spawn_push(out, _git(out, "rev-parse", "HEAD"), "7-x"))
+    assert code != 0 and time.monotonic() - t0 < 8

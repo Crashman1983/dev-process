@@ -15,7 +15,9 @@ and a hook that is not installed does not run — the same as a manual push.
 """
 from __future__ import annotations
 
+import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -75,21 +77,67 @@ def push_argv(worktree: Path, oid: str, branch: str) -> list[str]:
             f"{oid}:refs/heads/{branch}"]
 
 
-def spawn_push(worktree: Path, oid: str, branch: str) -> subprocess.Popen:
-    """Start the push (the caller holds the slot lock only for the start)."""
-    return subprocess.Popen(push_argv(worktree, oid, branch), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, env=push_environment())
+def spawn_push(worktree: Path, oid: str, branch: str, status: Path | None = None) -> subprocess.Popen:
+    """Start the push (the caller holds the slot lock only for the start) in its own process
+    group where supported. With `status`, a runner (this file's `--push`) runs git and itself
+    writes `{"oid", "exit"}` there atomically once git exits — independent of the caller."""
+    argv = push_argv(worktree, oid, branch)
+    if status is not None:
+        argv = [sys.executable, "-I", str(Path(__file__).resolve()), "--push", str(status), *argv]
+    return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, env=push_environment(), start_new_session=os.name == "posix")
 
 
 def wait_push(proc: subprocess.Popen) -> tuple[int, str]:
-    """(exit code, its output) — a push past the timeout is killed and failed."""
+    """(exit code, its output) — a push past the timeout is killed with its whole process
+    group (hook children too) and failed; the output drain after the kill is bounded."""
     try:
         out, err = proc.communicate(timeout=PUSH_TIMEOUT_S)
     except subprocess.TimeoutExpired:
-        proc.kill()
-        out, err = proc.communicate()
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            proc.kill()
+        try:
+            out, err = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe:
+                    pipe.close()
+            out = err = ""
         return 124, f"push timed out after {PUSH_TIMEOUT_S} s\n{out or ''}{err or ''}"
     return proc.returncode, f"{out or ''}{err or ''}"
+
+
+def read_push_status(path: Path) -> dict | None:
+    """The runner's `{"oid", "exit"}`, or None when missing or unreadable (outcome unknown)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("exit"), int) else None
+
+
+def _run_push(status: Path, argv: list[str]) -> int:
+    """The runner: git's output passes through; its exit status is persisted before we exit."""
+    oid = argv[-1].split(":", 1)[0]
+    code = subprocess.call(argv)
+    tmp = status.with_name(f".{status.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"oid": oid, "exit": code}), encoding="utf-8")
+    os.replace(tmp, status)
+    return code
+
+
+SESSION_GONE = ("the session was stopped", "the session record names another run")
+
+
+def session_gone(reason: str | None) -> bool:
+    """A stop or a replacement: the diagnostic belongs to that run's receipt, never to the
+    branch's report stream (where the replacing session would read it as its own)."""
+    return bool(reason) and str(reason).removeprefix("revoked: ").startswith(SESSION_GONE)
 
 
 def revoked(root: Path, rec: dict, oid: str | None, d=None) -> str | None:
@@ -135,3 +183,7 @@ def revoked(root: Path, rec: dict, oid: str | None, d=None) -> str | None:
     if isinstance(veto, str):
         return f"the owner veto state cannot be read ({veto})"
     return "an owner veto is open"
+
+
+if __name__ == "__main__" and len(sys.argv) > 3 and sys.argv[1] == "--push":
+    sys.exit(_run_push(Path(sys.argv[2]), sys.argv[3:]))

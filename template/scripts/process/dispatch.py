@@ -4933,6 +4933,12 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
         note += f"; route: fallback ({route.get('reason')})"
     if done.get("attest_notes"):
         note += f"; attest: {done['attest_notes'][-400:]}"
+    import publish_guard  # noqa: PLC0415
+    if attested and not done.get("pushed") and publish_guard.session_gone(done.get("push_error")):
+        # stopped or replaced before the push: this run's receipt holds it, the branch gets no row
+        print(f"dispatch: handoff {branch}: not pushed — {done.get('push_error')} (kept in this run's receipt)",
+              file=sys.stderr)
+        return 1
     if attested and not done.get("pushed"):
         note += f"; the attest commit is NOT pushed: {done.get('push_error')}"
         if state == "review-pass":
@@ -4953,9 +4959,15 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
         try:
             if state == "review-pass":
                 # commit point (b), #556 plan §3: a stop or veto seen right before the row withholds the pass
-                import publish_guard  # noqa: PLC0415
                 with _review_slot_lock(root, branch):
                     reason = publish_guard.revoked(root, rec, done.get("attest_commit"), _this())
+                    if publish_guard.session_gone(reason):
+                        # stopped or replaced after the push: no branch row a new session would inherit
+                        codex_run.atomic_json(Path(rec["evidence"]) / codex_run.HANDOFF,
+                                              {**done, "revoked_after_push": reason})
+                        print(f"dispatch: handoff {branch}: pushed, no review-pass — {reason} "
+                              "(kept in this run's receipt)", file=sys.stderr)
+                        return 1
                     if reason:
                         state, cls = "blocked", "other"
                         note += f"; revoked after push: {reason}"
