@@ -46,7 +46,7 @@ Rebuild the review and work instructions so that every process rule has exactly 
 
 ## Baseline: delivered words per route
 
-Measured 2026-12-15 by rendering a git-free snapshot of the previous tag (copier defaults with Claude; all modules with Claude + Antigravity; Copilot), building the bundles on two synthetic Tier 2 fixtures (a non-UI change; a UI-stack change without screenshots) with the render's own `make_review_bundle.py`, and calling the render's own `prompt_for` and `review_prompt`. Whitespace words. **Delivered** = always-on context file + dispatch prompt + adapter + bundle. **Re-reads** = the documents the carrier tells the model to read in full. Fixture payload (plan + diff, about 500 words) is in the bundle counts and is the same on both tags. All-modules Claude routes differ from default by +2 words (context file) and are not listed twice.
+Measured 2026-12-15 by rendering a git-free snapshot of the previous tag (copier defaults with Claude; all modules with Claude + Antigravity; Copilot), building the bundles on two synthetic Tier 2 fixtures (a non-UI change; a UI-stack change without screenshots) with the render's own `make_review_bundle.py`, and calling the render's own `prompt_for` and `review_prompt`. Whitespace words. **Delivered** = always-on context file + dispatch prompt + adapter + bundle. **Re-reads** = the documents the carrier explicitly tells the model to re-read or to attack by (the adapter's "Re-read …" list; `refute.md` where the prompt says "attack it per refute.md"). Fixture payload (plan + diff, about 500 words) is in the bundle counts and is the same on both tags. All-modules Claude routes differ from default by +2 words (context file) and are not listed twice.
 
 | Route | Delivered | Re-reads | Target |
 |---|---:|---:|---:|
@@ -54,12 +54,12 @@ Measured 2026-12-15 by rendering a git-free snapshot of the previous tag (copier
 | Code review T2, UI-stack fixture, Claude | 7,600 | 5,735 | −30 % |
 | Code review delta round, Claude | 7,757 | 5,735 | −30 % |
 | Code review T2, Codex or Antigravity supervised | 6,638 | – | −30 % |
-| Code review gate code, Codex supervised | 6,661 | 258 | −25 % |
+| Code review gate code, Codex supervised | 6,661 | 2,200 | −25 % |
 | Code review T2, Antigravity skill | 7,655 | 5,735 | −30 % |
 | Code review T2, Copilot prompt | 7,397 | 5,735 | −30 % |
 | Plan review, Claude dispatched | 4,635 | 7,935 | −25 % |
 | Plan review, Codex or Antigravity supervised | 3,566 | 2,200 | −25 % |
-| Refuter brief, code / plan | 258 / 622 | 2,200 | −20 % |
+| Refuter brief section, code / plan (within `refute.md`) | 258 / 622 | 2,200 | −20 % |
 | Brainstorm, Claude / Antigravity / Copilot | 882 / 773 / 601 | – | −20 % |
 | Plan, Claude / Antigravity / Copilot | 1,424 / 1,174 / 766 | – | −20 % |
 | Execute, Claude / Antigravity / Copilot | 1,230 / 1,145 / 709 | 1,280 | −20 % |
@@ -68,43 +68,44 @@ Measured 2026-12-15 by rendering a git-free snapshot of the previous tag (copier
 
 Carriers: context file 311 (Claude), 688 (`AGENTS.md`), 531 (Copilot two files); bundles: code 6,440, delta 6,540, plan 3,406; Codex prompts: code 198, plan 160, gate 221; dispatch prompts 224–370.
 
-**Hard rule:** both columns fall on every route, separately; no offset between routes or columns, and no win by swapping inline text for a pointer the reader must then follow. **Targets** are aims for the plan review to challenge; missing a target is reported, not a block. T0 re-measures this table with an in-repo fixture and pins it; the pinned file, not this table, is the acceptance reference.
+**Hard rule:** delivered words fall on every route; re-reads fall on every route where they are non-zero and stay zero elsewhere; no offset between routes or columns, and no win by swapping inline text for a pointer the reader must then follow. **Targets** are aims for the plan review to challenge; missing a target is reported, not a block. T0 re-measures this table with an in-repo fixture and pins it; the pinned file, not this table, is the acceptance reference.
 
 ## Design
 
 ### 1 · One source per rule
 
-**Source.** One Jinja macro file outside the rendered tree, `rules/process.jinja` at the repository root (copier's loader root is the repository root, so `template/` files can import it, and it never renders into a project). One macro per rule or phase, each a few sentences. Its text is the only copy.
+**Source.** One short plain-Markdown file per rule or phase under `template/docs/process/rules/` (for example `review-judgment.md`, `phase-plan.md`), a few sentences each. It ships into every project like the other process docs. Its text is the only copy.
 
 **Rendering.**
-- Static adapters become `.jinja` files and call the macros: Claude command, Antigravity skill, Copilot prompt. Each adapter keeps only what differs per harness: front matter, tool syntax, command lines, permissions.
-- Runtime prompts: a rendered `scripts/process/_rules.py.jinja` turns each macro into a Python string constant (`{{ macro() | tojson }}`). `make_review_bundle.py`, `_dispatch_codex.py` and `dispatch.py` import from it instead of holding text. `FIRST_ROUND_RULE`, `BLOCK_RULE`, `DELTA_ROUND_RULE` and `TIER_TWO_BRIEF` move there.
-- Owner documents (`verification-independence.md`, `refute.md`, `workflow.md`) render the same macro where they state the rule and keep only rationale that is not a rule.
+- Static adapters become `.jinja` files and `{% include %}` the rule files (copier's loader root is the repository root, so the path is `template/docs/process/rules/<id>.md`). Each adapter keeps only what differs per harness: front matter, tool syntax, command lines, permissions.
+- Runtime prompts read the same files: one small reader in `scripts/process/` returns a rule's text by id. `make_review_bundle.py`, `_dispatch_codex.py` and `dispatch.py` use it instead of holding text; `FIRST_ROUND_RULE`, `BLOCK_RULE`, `DELTA_ROUND_RULE` and `TIER_TWO_BRIEF` become reads. This works unrendered too, so tests that load gates straight from `template/` (`tests/conftest.py`) keep working, and a `git archive` snapshot of `copier.yml` + `template` (the measurement and study renders) contains the source.
+- Owner documents (`verification-independence.md`, `refute.md`, `workflow.md`) link or include the rule where they state it and keep only rationale that is not a rule.
+- Rule files are template-owned. Project changes stay in the existing `.local` overlays, unchanged.
 
-**Parity, by machine.** One test renders default, all modules and Copilot and asserts, from a route map held in the test, that each rule's rendered text appears verbatim in every carrier that needs it, and that no rule sentence appears in a template file outside the macro file (a copy check by normalised sentence).
+**Parity, by machine.** One test renders default, all modules and Copilot and asserts, from a route map held in the test, that each rule's text appears verbatim in every carrier that needs it (static file or built prompt), and that no rule sentence appears in a template file outside `rules/` (a copy check by normalised sentence).
 
-**Fallback (cut list 3).** If the spike shows copier imports break under conditional directory names, updates or Windows paths, the Python constants file becomes the source and a repo-side generator writes the adapters, with the same parity test. The rule count and routes stay the same.
+**Spike in T1 (risks to settle first).** `{% include %}` from adapters under conditional directory names; `copier update` of an existing project (the adapter suffix changes to `.jinja`); a rule file containing Jinja-like braces; Windows paths in the portable smoke. **Fallback (cut list 3):** a repo-side generator writes the adapters from the rule files and commits them, with the same parity test.
 
 ### 2 · B: a block without a ground goes back once
 
-- **Predicate, apart from `_validated`.** `_validated` stays a pure shape check with its two callers. A new pure function `verdict_grounds(result)` in the rules module returns the grounds for a block: a `blocker` finding, a `Usability: limited` or `Usability: not usable` line in `criteria`, an `AC-<id>: unproven` line, or a refute line that reports a defect (not `survives:`). T2 first enumerates every encoded ground from the source (tier mismatch, D9 veto, unproven criterion, refute defect, evidence hold) and adds any missed; a ground the predicate cannot recognise counts as a ground, so the check never turns a valid block into a contradiction.
+- **Predicate, apart from `_validated`.** `_validated` stays a pure shape check with its two callers (Study A's validity class also uses it). A new pure function `verdict_grounds(result)` beside it returns the grounds for a block: a `blocker` finding, a `Usability: limited` or `Usability: not usable` line in `criteria`, an `AC-<id>: unproven` line, or a refute line that reports a defect (not `survives:`). T2 first enumerates every encoded ground from the source (tier mismatch, D9 veto, unproven criterion, refute defect, evidence hold) and adds any missed; a ground the predicate cannot recognise counts as a ground, so the check never turns a valid block into a contradiction.
 - **Return once (supervised Codex and Antigravity).** In handoff, before attesting: a `block` with no ground → write `returned: <reason>` into the run record atomically, then relaunch the review with the same model, effort, schema and binding (bundle digest, base, head) and the original prompt plus one sentence: "Your verdict is BLOCK but no finding is a blocker (only MAJOR: <titles>). Raise a finding to blocker with its input, path and wrong outcome, or return PASS and keep the majors as residuals." Session resume is used where the harness offers it, otherwise a fresh launch; "same reviewer" means same model, settings and binding.
 - **Second answer.** BLOCK → attested as block, with or without a new ground. PASS → attested as the reviewer's own pass. Missing, invalid, timed out or unavailable → the original block is attested; this is never an availability fallback. The marker makes a second return impossible.
-- **Symmetric case, fail closed.** A `pass` that lists a ground (for example a blocker finding) goes back once the same way; a still-contradictory pass is attested as block. Never auto-pass.
+- **Out of scope:** a `pass` that lists a blocker finding is not returned or rewritten by the dispatcher in this release (no verdict rewrite the owner did not ask for); the pre-submit check of item 4 names it to the reviewer.
 
 ### 3 · C on every route
 
-The review judgment macro carries one sentence: "Before you call a finding a blocker, name the strongest evidence that it is not one (a test, a guard, the plan's scope or waiver) and say why it does not hold." It reaches the bundle preamble, the Codex and Antigravity prompts, the three review adapters, the verifier step and the plan-review prompt. The parity test pins it on every review route. It is paid for on the same route by deleting the re-read of the checklist (finding 6) and the paraphrased block-verification sentence in each adapter.
+The review judgment rule carries one sentence, phrased as a weighing (no new output, since the supervised JSON has no place for it and the pilot's reviewer was already wordier): "Weigh each blocker against the strongest contrary evidence (a test, a guard, the plan's scope or waiver); block only if it still holds." It reaches the bundle preamble, the Codex and Antigravity prompts, the three review adapters, the verifier step and the plan-review prompt. The parity test pins it on every review route. It is paid for on the same route by deleting the re-read of the checklist (finding 6) and the paraphrased block-verification sentence in each adapter.
 
 ### 4 · Reviewer and refuter separated; pre-submit check
 
 - **Roles.** The refuter attacks: it produces candidate failures with input, path and observed result, and never a verdict or a severity. The reviewer judges: it weighs every candidate against contrary evidence, assigns severities and gives the verdict. Where a separate refute is due today (gate code, Tier 3), the sessions stay as they are and the reviewer receives the refuter's lines as evidence.
-- **Tier 2.** The four attack questions leave the reviewer's preamble and become the refuter macro. Whether Tier 2 gets its own refuter call is an open owner question below; without an answer, Tier 2 stays one call whose prompt names the two roles in order (attack first, then judge the attack), which keeps cost flat.
+- **Tier 2.** The four attack questions leave the reviewer's preamble and become the refuter rule. Whether Tier 2 gets its own refuter call is an open owner question below; without an answer, Tier 2 stays one call whose prompt names the two roles in order (attack first, then judge the attack), which keeps cost flat.
 - **Pre-submit check.** The last review question: "Does your verdict match your severities? A block needs a blocker, a veto or an unproven criterion; a pass has none." On the form route, `form.py report verdict` and `attest.py --dry-run` print the contradiction found by `verdict_grounds` (same function). They print, they do not refuse: a block is never prevented, and a contradictory pass is already refused where an unproven criterion or veto stands.
 
 ### 5 · Phase questions
 
-Each phase gets three to five concrete questions as one macro, rendered into its adapter, its dispatch prompt and the matching `workflow.md` section. They replace the generic directive paragraphs; commands, report grammar and stops stay. Draft set, for the plan review to sharpen:
+Each phase gets three to five concrete questions as one rule file, rendered into its adapter, its dispatch prompt and the matching `workflow.md` section. They replace the generic directive paragraphs; commands, report grammar and stops stay. Draft set, for the plan review to sharpen:
 
 | Phase | Questions |
 |---|---|
@@ -117,12 +118,12 @@ Each phase gets three to five concrete questions as one macro, rendered into its
 
 ### 6 · Fix hierarchy
 
-One macro, used by the Repair questions, the Debug section (`workflow.md.jinja:139`, whose third-fix trigger already lands at the test level: an invariant record with its table test, kept) and MAINTAINING.md for template changes: remove the cause in the product; else add or sharpen a test; else a machine check; else replace an instruction; a new rule last. A plan that adds a rule sentence names why the earlier levels do not apply; the plan review asks it. No gate.
+One rule file, used by the Repair questions, the Debug section (`workflow.md.jinja:139`, whose third-fix trigger already lands at the test level: an invariant record with its table test, kept) and MAINTAINING.md for template changes: remove the cause in the product; else add or sharpen a test; else a machine check; else replace an instruction; a new rule last. A plan that adds a rule sentence names why the earlier levels do not apply; the plan review asks it. No gate.
 
 ### 7 · Trimming
 
 - **Anecdotes → tests.** Each "downstream" rationale becomes the docstring or name of the regression test that holds the protection; the rule keeps its sentence, not its story. Where no test exists, the anecdote stays until one does.
-- **Stack-conditional text.** `make_review_bundle.py` includes the checklist's Surfaces section, the UI-evidence note and the D9 block only when the diff touches a declared UI path (the same detection the UI section already uses); otherwise one line says the UI floor does not apply. The same for other stack-specific checklist parts the spike finds.
+- **Stack-conditional text.** The checklist's Surfaces section (927 words) is left out only when the change is provably not UI: the project declares its UI paths and the diff touches none of them and no file with a UI extension (markup, style, component or native view sources). An undeclared or unknown case keeps the whole floor. The D8 "no screenshots" hint stays as it is on every code bundle ("the hint stands whatever the plans say", `make_review_bundle.py:1781`). Other stack-specific checklist parts follow the same rule.
 - **Format text.** The bundle's output grammar shrinks to the `form.py` command and the field list the reviewer writes; what `form.py`/`attest.py` check is not restated. The Codex prompt drops field semantics the schema enforces and keeps only the meanings a schema cannot carry (origin, follow-up issue).
 - **Checklist to questions.** Each checklist section keeps its questions and loses its prose; the sections that duplicate the kernel or the DoD point to them once.
 
@@ -147,28 +148,28 @@ One row per removed, moved or reworded sentence, as in the previous release's ma
 - Anecdote rows name the test that now carries the incident.
 - The map is committed with the change and is reviewed and refuted with it.
 
-## Acceptance criteria
+## Acceptance and independent enforcement
 
 | ID | Criterion | Proof |
 |---|---|---|
-| AC-1 | Every rule in the macro file renders verbatim into every carrier the route map lists, on default, all-modules and Copilot renders; no rule sentence exists twice in template source. | `tests/test_rule_parity.py` (new), red on a hand edit in one adapter. |
+| AC-1 | Every rule file renders verbatim into every carrier the route map lists, on default, all-modules and Copilot renders; no rule sentence exists twice in template source outside `rules/`. | `tests/test_rule_parity.py` (new), red on a hand edit in one adapter. |
 | AC-2 | Delivered words and re-reads are each strictly lower than the pinned previous-tag value on every route. | `tests/test_route_words.py` (new) against the pinned baseline file. |
 | AC-3 | A block whose findings are only MAJOR is relaunched once with the contradiction sentence; a second block is attested as block; a second pass is attested as pass; a failed second launch attests the original block; no third launch. | `tests/test_dispatch_codex.py`, fixture `review_repo` with a scripted CLI. |
-| AC-4 | A block with a D9 veto, an unproven criterion, a refute defect or a tier mismatch and no blocker finding is not relaunched. A pass with a blocker finding is returned once and attested as block if unchanged. | Same file, one case per ground. |
+| AC-4 | A block with a D9 veto, an unproven criterion, a refute defect or a tier mismatch and no blocker finding is not relaunched; a pass is never relaunched or rewritten. | Same file, one case per ground. |
 | AC-5 | The contrary-evidence sentence is in every review carrier (bundle, Codex, Antigravity, three adapters, plan review). | AC-1 route map. |
 | AC-6 | `form.py report verdict` and `attest.py --dry-run` name a verdict/severity contradiction and still allow the block. | `tests/test_form.py`, `tests/test_attest.py`. |
-| AC-7 | A non-UI code bundle carries no Surfaces section and no UI-evidence finding note; a UI bundle with seeded screenshots carries both and the D9 block. | `tests/test_review_bundle.py`. |
+| AC-7 | A provably non-UI change (declared UI paths untouched, no UI extension) gets no Surfaces section; an undeclared UI-stack change keeps the full floor and the D8 hint; a UI change with seeded screenshots keeps the floor and the D9 block. | `tests/test_review_bundle.py`, three cases. |
 | AC-8 | Every row of the protection map names a test, check or text location that exists at head. | Map review + refute; a script lists missing anchors. |
 | AC-9 | Each study reports its own verdict against rules frozen before its runs; no study offsets another. | Study documents, results section. |
 
 ## Tasks, in order
 
-- [ ] **T0 · Measurement harness (small).** Commit `tools/route_words.py` (render the three projects from a tag snapshot or the worktree, build bundles on an in-repo fixture under `tests/fixtures/route-words/`, count per carrier and route) and pin the previous tag's counts in `tests/fixtures/route-words/baseline.json`. The fixture adds a UI case with seeded screenshots so the UI route carries its D9 block.
-- [ ] **T1 · First slice: one rule, every review route.** Spike the macro import (copier copy and `copier update`, conditional directories, all three renders). Move `FIRST_ROUND_RULE` + `BLOCK_RULE` with C folded in into one macro; render it into the bundle preamble, `review_prompt` (code, plan, gate), and the Claude, Antigravity and Copilot review adapters; delete the adapter paraphrases and the checklist re-read. Land AC-1 for this one rule and AC-2 for the review routes. This proves single-source rendering into static and runtime carriers before anything else moves. Decide here between the macro source and the fallback generator.
+- [ ] **T0 · Measurement harness (small).** Commit `tools/route_words.py` (render the three projects from a `git archive` snapshot of `copier.yml` + `template` at a tag or the worktree; any new source must live under `template/` so the snapshot carries it; build bundles on an in-repo fixture under `tests/fixtures/route-words/`, count per carrier and route) and pin the previous tag's counts in `tests/fixtures/route-words/baseline.json`. The fixture adds a UI case with seeded screenshots so the UI route carries its D9 block.
+- [ ] **T1 · First slice: one rule, every review route.** Spike the include and the runtime reader (section 1's list). Move `FIRST_ROUND_RULE` + `BLOCK_RULE` with C folded in into one rule file, `rules/review-judgment.md`; render it into the bundle preamble, `review_prompt` (code, plan, gate), and the Claude, Antigravity and Copilot review adapters; delete the adapter paraphrases and the checklist re-read. Land AC-1 for this one rule and AC-2 for the review routes. This proves single-source rendering into static and runtime carriers before anything else moves. Decide here between include-at-render and the fallback generator.
 - [ ] **T2 · Consistency predicate and B.** Enumerate the encoded block grounds from source, write `verdict_grounds`, wire return-once into handoff with the marker, and print the contradiction on the form route (AC-3, AC-4, AC-6).
-- [ ] **T3 · Phase questions.** One macro per phase into adapters, `prompt_for` and `workflow.md`; replace the directive paragraphs; protection map rows.
+- [ ] **T3 · Phase questions.** One rule file per phase into adapters, `prompt_for` and `workflow.md`; replace the directive paragraphs; protection map rows.
 - [ ] **T4 · Trimming.** Stack-conditional bundle sections, output grammar, Codex field text, checklist to questions, anecdotes to tests (AC-7); protection map rows.
-- [ ] **T5 · Roles and fix hierarchy.** Refuter macro and reviewer judge macro; Tier 2 per the owner's answer; fix hierarchy macro and its three users.
+- [ ] **T5 · Roles and fix hierarchy.** Refuter rule and reviewer judge rule; Tier 2 per the owner's answer; fix hierarchy rule and its three users.
 - [ ] **T6 · UI dimensions** in the review and self-check questions and the checklist's Surfaces section.
 - [ ] **T7 · Corpus and Study A** (below), then Study B. Study C design only.
 - [ ] **T8 · Stretch: #558**, only under section 9's condition.
@@ -205,15 +206,19 @@ No study compensates another. An incomplete study is inconclusive with its missi
 
 1. A separate Tier 2 refuter call (if the owner chose it): back to one call with the two roles named in order.
 2. Return-once on Antigravity, then return-once altogether: the predicate stays and marks the block report with the contradiction for the steward. Never an auto-pass.
-3. Runtime constants rendered from the macro file: the Python constants file becomes the source, adapters generated repo-side, same parity test.
+3. Include-at-render: a repo-side generator writes the adapters from the rule files, same parity test.
 4. Checklist-to-questions rewrite: keep the checklist text; stack-conditional sections and the removed re-read carry the word drop.
 5. UI design-quality wording: keep technical and usability as today.
 6. #558, entirely.
 
 Never cut: AC-1, AC-2, the protection map, C on every route, the consistency predicate.
 
+## Decisions
+
+(The owner adds decision lines here.)
+
 ## Open questions for the owner
 
-1. **Does a failed study block the release?** Recommendation: Study A's hard rules gate the review wording (a violation reverts the review macros to the previous text before release); B and C inform only.
+1. **Does a failed study block the release?** Recommendation: Study A's hard rules gate the review wording (a violation reverts the review rule files to the previous text before release); B and C inform only.
 2. **Tier 2: a separate refuter call?** It adds one model call per Tier 2 review. Recommendation: no extra call in this release (one call, roles named in order); Study A then measures the separation in wording only.
 3. **Corpus building and probing by model sessions:** inside or outside the 160 runs? Recommendation: outside (they produce no scored output), reported with their count.
