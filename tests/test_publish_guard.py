@@ -127,3 +127,29 @@ def test_a_timed_out_push_ends_with_its_hook_children(repo, monkeypatch):
     t0 = time.monotonic()
     code, _output = g.wait_push(g.spawn_push(out, _git(out, "rev-parse", "HEAD"), "7-x"))
     assert code != 0 and time.monotonic() - t0 < 8
+
+
+@pytest.mark.parametrize("interactive", [True, False])
+def test_only_a_noninteractive_push_drops_the_terminal_and_session(repo, monkeypatch, interactive):
+    """Review r2 #6: a foreground handoff keeps today's stdin and process session (a credential
+    prompt reaches the terminal); the autopilot's push gets neither."""
+    out, _d, g, _rec = repo
+    seen: dict = {}
+
+    class Recorded:
+        def __init__(self, argv, **kw):
+            seen.update(kw, argv=argv)
+
+    monkeypatch.setattr(g.subprocess, "Popen", Recorded)
+    g.spawn_push(out, "a" * 40, "7-x", interactive=interactive)
+    if interactive:
+        assert "stdin" not in seen and not seen.get("start_new_session")
+    else:
+        assert seen["stdin"] == subprocess.DEVNULL and seen["start_new_session"] is True
+
+
+def test_the_land_push_is_leased_to_the_phase_base(repo):
+    """Refute r2 #3: land's update applies only while origin is where the phase started."""
+    out, _d, g, _rec = repo
+    assert "--force-with-lease=refs/heads/7-x:" + "b" * 40 in g.push_argv(out, "a" * 40, "7-x", "b" * 40)
+    assert "--force-with-lease=refs/heads/7-x:" in g.push_argv(out, "a" * 40, "7-x", "")

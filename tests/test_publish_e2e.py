@@ -249,11 +249,12 @@ def _template_repo(src: Path, root: Path) -> Path:
     return repo
 
 
-@pytest.mark.skipif(subprocess.run(["git", "-C", str(REPO), "rev-parse", "-q", "--verify", f"{BASE_TAG}^{{tag}}"],
-                                   capture_output=True).returncode != 0
-                    and subprocess.run(["git", "-C", str(REPO), "rev-parse", "-q", "--verify", BASE_TAG],
-                                       capture_output=True).returncode != 0,
-                    reason=f"{BASE_TAG} is not in this clone")
+_HAVE_BASE = subprocess.run(["git", "-C", str(REPO), "rev-parse", "-q", "--verify", f"{BASE_TAG}^{{commit}}"],
+                            capture_output=True).returncode == 0
+
+
+# CI fetches the tag (ci.yml) and must run these: a missing tag there is a failure, not a skip
+@pytest.mark.skipif(not _HAVE_BASE and not os.environ.get("CI"), reason=f"{BASE_TAG} is not in this clone")
 @pytest.mark.parametrize("shape", ["default-hooks", "bare"])
 def test_ac7_a_copier_update_retries_an_in_flight_receipt_through_the_guard(_template_src, tmp_path, shape):
     """Review r1 #8: a review attested by the released scripts whose push failed is in flight

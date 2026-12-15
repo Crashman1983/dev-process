@@ -1836,16 +1836,56 @@ def _guard(out):
     return importlib.import_module("publish_guard")
 
 
+class _Starts(list):
+    """The review pushes started in-process, with each call's keyword arguments in `kw`."""
+    kw: list
+
+
 def _count_pushes(monkeypatch, guard) -> list:
-    starts: list = []
+    starts = _Starts()
+    starts.kw = []
     real = guard.spawn_push
 
-    def counted(*a):
+    def counted(*a, **k):
         starts.append(a)
-        return real(*a)
+        starts.kw.append(k)
+        return real(*a, **k)
 
     monkeypatch.setattr(guard, "spawn_push", counted)
     return starts
+
+
+class _PushLog:
+    """Every `git push` started by any process (a `git` shim on PATH): land's runner too."""
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def _lines(self) -> list[str]:
+        return self.path.read_text().splitlines() if self.path.exists() else []
+
+    def __len__(self):
+        return len(self._lines())
+
+    def __eq__(self, other):
+        return self._lines() == list(other)
+
+    def __iter__(self):
+        return iter(self._lines())
+
+    def __repr__(self):
+        return f"_PushLog({self._lines()!r})"
+
+
+def _git_push_log(monkeypatch, where: Path) -> _PushLog:
+    real, shim = shutil.which("git"), where / "git-shim"
+    shim.mkdir(exist_ok=True)
+    log = where / "git-push.log"
+    (shim / "git").write_text(f'#!/bin/sh\nfor a in "$@"; do if [ "$a" = push ]; then echo "$*" >> "{log}"; '
+                              f'break; fi; done\nexec "{real}" "$@"\n')
+    (shim / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shim}{os.pathsep}{os.environ['PATH']}")
+    return _PushLog(log)
 
 
 def _remote(out):
@@ -1957,7 +1997,7 @@ def test_ac2_a_revocation_during_the_push_withholds_review_pass(review_repo, mon
     if revocation == "stop":  # refute r1 #5: the receipt, not the branch stream
         assert len(d._report.read_reports(out)) == rows
         receipt = json.loads((Path(rec["evidence"]) / codex.HANDOFF).read_text())
-        assert "stopped" in receipt["revoked_after_push"]
+        assert "stopped" in receipt["unreported"]["reason"]
     else:
         row = _last_row(d, out)
         assert row["state"] == "blocked" and "revoked after push" in row["note"]
@@ -2001,7 +2041,7 @@ def test_ac3_a_nonzero_exit_is_a_failure_even_when_origin_holds_the_commit(revie
     rec = _run_review(out, d, codex)
     guard = _guard(out)
 
-    def push_then_fail(wt, oid, branch):
+    def push_then_fail(wt, oid, branch, **_k):
         return subprocess.Popen(["sh", "-c", f"git -C '{wt}' push -q origin {oid}:refs/heads/{branch} && exit 1"],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
@@ -2083,7 +2123,7 @@ def landing(review_repo, monkeypatch):
     assert rec["phase_base"] == base and rec["phase_base_read"] == "ref"
     oid = _git(out, "rev-parse", "HEAD")
     assert oid != base
-    starts = _count_pushes(monkeypatch, _guard(out))
+    starts = _git_push_log(monkeypatch, out.parent)
     return out, d, codex, rec, oid, starts
 
 
@@ -2109,7 +2149,7 @@ def _blocked(d, out, monkeypatch, *, by=None, cls="other", phase="execute"):
     monkeypatch.setenv("PROCESS_PHASE", "execute")
 
 
-LAND_REFUSALS = {"quick": "not a supervised", "review-session": "not a supervised",
+LAND_REFUSALS = {"quick": "not a supervised", "review-session": "not a supervised", "agy-execute": "not a supervised",
                  "no-receipt": "no valid exit receipt", "failed": "ended failed", "interrupted": "ended interrupted",
                  "foreign": "no valid exit receipt", "no-identity": "lacks its run identity",
                  "completed-nonzero": "no valid exit receipt", "dirty-at-exit": "uncommitted changes at its exit",
@@ -2126,10 +2166,13 @@ def test_ac5_land_refuses_without_a_push_or_a_row(landing, monkeypatch, capsys, 
     out, d, codex, rec, oid, starts = landing
     oq = importlib.import_module("owner_questions")
     before = _remote(out)
-    if case in ("quick", "review-session", "base-unreadable", "base-missing", "no-new-commit", "no-identity"):
+    if case in ("quick", "review-session", "base-unreadable", "base-missing", "no-new-commit", "no-identity",
+                "agy-execute"):
         changed = dict(rec)
         if case == "quick":
             changed["quick"] = True
+        elif case == "agy-execute":  # review r2 #10: Antigravity execute keeps the manual route
+            changed["harness"] = "antigravity"
         elif case == "review-session":
             changed["phase"] = "review"
         elif case == "base-unreadable":
@@ -2179,6 +2222,7 @@ def test_ac5_land_refuses_without_a_push_or_a_row(landing, monkeypatch, capsys, 
     elif case == "remote-at-oid":
         _git(out, "push", "-q", "origin", f"{oid}:refs/heads/7-widget")
     remote = _remote(out)
+    starts.path.unlink(missing_ok=True)  # the setup's own pushes are not land's
     assert d.land(out, "7-widget") != 0
     err = capsys.readouterr().err
     assert "refused" in err and LAND_REFUSALS[case] in err, err
@@ -2195,8 +2239,9 @@ def test_ac5_land_pushes_once_and_reports_the_pinned_head(landing, monkeypatch, 
     row, = _pushed_rows(d, out)
     assert row["head"] == oid and row["issue"] == 7 and row["phase"] == "execute" and row["branch"] == "7-widget"
     assert _git(out, "ls-remote", "origin", "refs/tags/v9.9.9") == ""  # the tag stays local
-    assert json.loads((Path(rec["evidence"]) / "land.json").read_text()) == {
-        "oid": oid, "transport": "ok", "reported": True}
+    state = json.loads((Path(rec["evidence"]) / "land.json").read_text())
+    assert {k: state[k] for k in ("oid", "transport", "reported")} == {"oid": oid, "transport": "ok", "reported": True}
+    assert state["attempt"]
     # a rerun says so and does nothing (#556 Ask 5)
     assert d.land(out, "7-widget") == 0
     assert "already pushed" in capsys.readouterr().out
@@ -2412,7 +2457,8 @@ def test_r1_a_crash_before_the_transport_record_resumes_from_the_runners_status(
     monkeypatch.setattr(d.process_git, "atomic_write_json", real)
     assert _remote(out) == oid and _pushed_rows(d, out) == []
     if status == "lost":
-        (Path(rec["evidence"]) / "land-push.status").unlink()
+        attempt = json.loads((Path(rec["evidence"]) / "land.json").read_text())["attempt"]
+        (Path(rec["evidence"]) / f"land-push.{attempt}.status").unlink()
         assert d.land(out, "7-widget") != 0
         assert _pushed_rows(d, out) == []
     else:
@@ -2458,3 +2504,207 @@ def test_r1_an_agy_review_push_is_guarded_too(review_repo, tmp_path, monkeypatch
     assert d.handoff(out, "7-widget") == 1
     assert starts == [] and _remote(out) == before
     assert json.loads((Path(rec["evidence"]) / codex.HANDOFF).read_text())["push_error"].startswith("revoked: ")
+
+
+# --- code round 2 -------------------------------------------------------------------------
+
+@pytest.mark.parametrize("hold", ["marked", "unmarked", "before-the-session"])
+def test_r2_a_later_worker_block_never_masks_a_steward_hold(landing, monkeypatch, capsys, hold):
+    """Review r2 #1, refute r2 #1: worker blocks are set aside before the standing steward hold
+    is selected; only a later `pushed` or `review-pass` releases it — also one from before
+    this session."""
+    out, d, codex, rec, oid, starts = landing
+    if hold == "before-the-session":
+        _blocked(d, out, monkeypatch, by="steward")
+        d._write_record(out, "7-widget", {**rec, "started": int(time.time()) + 600})  # the hold predates it
+    else:
+        _blocked(d, out, monkeypatch, by="steward" if hold == "marked" else None,
+                 phase="execute" if hold == "marked" else "")
+    _blocked(d, out, monkeypatch, cls="infra")  # the worker's own certification failure
+    assert d.land(out, "7-widget") != 0
+    assert "steward hold" in capsys.readouterr().err
+    assert starts == [] and _pushed_rows(d, out) == []
+
+
+def test_r2_a_stop_before_the_runner_starts_git_publishes_nothing(landing, monkeypatch):
+    """Review r2 #2: the runner itself checks and starts git under the slot lock — a `stop`
+    that completes while it is paused before git leaves zero push starts."""
+    import signal
+    out, d, codex, rec, oid, starts = landing
+    guard, before = _guard(out), _remote(out)
+    real = guard.start_land_attempt
+
+    def paused(*a, **k):
+        proc = real(*a, **k)
+        os.kill(proc.pid, signal.SIGSTOP)
+        try:
+            r = subprocess.run([sys.executable, str(out / "scripts/process/dispatch.py"), "stop", "7-widget"],
+                               cwd=out, capture_output=True, text=True, timeout=120)
+            assert d._load_record(out, "7-widget") is None, r.stderr
+        finally:
+            os.kill(proc.pid, signal.SIGCONT)
+        return proc
+
+    monkeypatch.setattr(guard, "start_land_attempt", paused)
+    assert d.land(out, "7-widget") != 0
+    assert starts == [] and _pushed_rows(d, out) == [] and _remote(out) == before
+
+
+def test_r2_a_rerun_after_the_controller_dies_consumes_the_first_attempt(landing):
+    """Review r2 #3, refute r2 #4: the controller is killed while a real hook holds the push;
+    the rerun starts no second push and reports from the first attempt's own status."""
+    import threading
+    out, d, codex, rec, oid, starts = landing
+    mark, release = out.parent / "hook-ran", out.parent / "hook-release"
+    hook = out / ".git/hooks/pre-push"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(f"#!/bin/sh\necho x >> '{mark}'\nwhile [ ! -f '{release}' ]; do sleep 0.1; done\nexit 0\n")
+    hook.chmod(0o755)
+    ctrl = subprocess.Popen([sys.executable, str(out / "scripts/process/dispatch.py"), "land", "7-widget"], cwd=out,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.time() + 60
+    while not mark.exists():
+        assert time.time() < deadline, "the hook never ran"
+        time.sleep(0.1)
+    ctrl.kill()
+    ctrl.wait()
+    threading.Timer(2.0, release.touch).start()
+    assert d.land(out, "7-widget") == 0
+    assert len(starts) == 1 and len(mark.read_text().splitlines()) == 1
+    assert _remote(out) == oid and len(_pushed_rows(d, out)) == 1
+
+
+def test_r2_land_never_moves_origin_off_a_base_it_did_not_see(landing, monkeypatch):
+    """Refute r2 #3: origin advances A -> B after land read A; the leased push of C (on
+    A -> B -> C) is refused instead of fast-forwarding B."""
+    out, d, codex, rec, oid, starts = landing
+    (out / "more.txt").write_text("more\n")
+    _git(out, "add", "more.txt")
+    _git(out, "commit", "-q", "-m", "more")
+    head = _git(out, "rev-parse", "HEAD")
+    _terminal(rec, head_at_exit=head)
+    _probe_then(monkeypatch, _guard(out), lambda: _git(out, "push", "-q", "origin", f"{oid}:refs/heads/7-widget"))
+    assert d.land(out, "7-widget") != 0
+    assert _remote(out) == oid and _pushed_rows(d, out) == []
+
+
+def test_r2_an_amended_attest_commit_without_a_receipt_is_never_published(review_repo, monkeypatch):
+    """Review r2 #4: the recovered candidate must change exactly the announced attestation."""
+    out, d, codex = review_repo(PASS)
+    rec = _run_review(out, d, codex)
+    real = codex._finish
+
+    def died(*a, **k):
+        raise KeyboardInterrupt("the handoff died after its attest commit")
+
+    monkeypatch.setattr(codex, "_finish", died)
+    with pytest.raises(KeyboardInterrupt):
+        d.handoff(out, "7-widget")
+    monkeypatch.setattr(codex, "_finish", real)
+    assert not (Path(rec["evidence"]) / codex.HANDOFF).exists()
+    (out / "extra.py").write_text("X = 1\n")
+    _git(out, "add", "extra.py")
+    _git(out, "commit", "-q", "--amend", "--no-edit")
+    starts, before = _count_pushes(monkeypatch, _guard(out)), _remote(out)
+    assert d.handoff(out, "7-widget") != 0
+    assert starts == [] and _remote(out) == before
+    assert not [r for r in d._report.read_reports(out) if r.get("state") == "review-pass"]
+
+
+def test_r2_an_execute_started_without_origin_never_lands(review_repo, monkeypatch, capsys):
+    """Review r2 #5: no origin at start is an unknown baseline, not an absent branch."""
+    out, d, codex = review_repo(PASS, mode="commit")
+    _git(out, "remote", "remove", "origin")
+    rec = _run_execute(out, d, codex)
+    assert rec["phase_base_read"] == "unreadable"
+    empty = out.parent / "empty.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(empty)], check=True)
+    _git(out, "remote", "add", "origin", str(empty))
+    assert d.land(out, "7-widget") != 0
+    assert "start on origin is unknown" in capsys.readouterr().err
+    assert _remote(out) == "" and _pushed_rows(d, out) == []
+
+
+def test_r2_only_the_autopilot_push_is_noninteractive(review_repo, monkeypatch):
+    """Review r2 #6: a foreground handoff keeps the terminal and session; the autopilot's not."""
+    out, d, codex = review_repo(PASS)
+    _run_review(out, d, codex)
+    starts = _count_pushes(monkeypatch, _guard(out))
+    hook = out / ".git/hooks/pre-push"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    assert d.handoff(out, "7-widget") == 1
+    hook.unlink()
+    monkeypatch.setattr(d, "_chain", lambda *a, **k: 0)
+    monkeypatch.setattr(d, "drain", lambda *a, **k: 0)
+    d.autopilot(out)
+    assert [k.get("interactive") for k in starts.kw] == [True, False]
+
+
+def test_r2_a_stopped_reviews_push_failure_stays_in_its_receipt(review_repo, monkeypatch):
+    """Review r2 #7, refute r2 #2: a hook refusal of a run stopped and replaced meanwhile is
+    audited in that run's receipt; the replacement never reads it as its own."""
+    out, d, codex = review_repo(PASS)
+    rec = _run_review(out, d, codex)
+    hook = out / ".git/hooks/pre-push"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    guard = _guard(out)
+    real = guard.wait_push
+
+    def replaced_while_pushing(proc):
+        got = real(proc)
+        d._write_record(out, "7-widget", {**rec, "invocation": "replacement", "phase": "execute",
+                                          "started": int(time.time())})
+        return got
+
+    monkeypatch.setattr(guard, "wait_push", replaced_while_pushing)
+    rows = len(d._report.read_reports(out))
+    assert d.handoff(out, "7-widget") == 1
+    assert len(d._report.read_reports(out)) == rows
+    receipt = json.loads((Path(rec["evidence"]) / codex.HANDOFF).read_text())
+    assert receipt["unreported"]["state"] == "blocked" and "another run" in receipt["unreported"]["reason"]
+    replacement = d._load_record(out, "7-widget")[1]
+    assert (d.session_report(replacement, d._report.read_reports(out)) or {}).get("state") != "blocked"
+
+
+def _publish_reports(out, host: str, rows: list[dict]) -> None:
+    blob = subprocess.run(["git", "-C", str(out), "hash-object", "-w", "--stdin"], check=True, text=True,
+                          capture_output=True, input="".join(json.dumps(r) + "\n" for r in rows)).stdout.strip()
+    _git(out, "update-ref", f"refs/process/reports/{host}", blob)
+
+
+def _row(host, worker, state, **extra):
+    return {"ts": "2026-12-15T10:00:00+0000", "epoch": int(time.time()), "host": host, "worker": worker,
+            "branch": worker, "issue": 1, "state": state, "model": "m", "phase": "", "note": "", "cwd": "/x", **extra}
+
+
+def test_r2_land_parses_each_published_report_once(landing, monkeypatch):
+    """Review r2 #9: published blobs are parsed once per land call; the commit points re-read
+    only the ref listing and the local file."""
+    out, d, codex, rec, oid, starts = landing
+    for host in ("h1", "h2"):
+        _publish_reports(out, host, [_row(host, "other", "idle")])
+    calls: list = []
+    real = d._report._checked_git
+
+    def counted(root, *args):
+        calls.append(args[0])
+        return real(root, *args)
+
+    monkeypatch.setattr(d._report, "_checked_git", counted)
+    assert d.land(out, "7-widget") == 0
+    assert calls.count("cat-file") == 2
+
+
+def test_r2_a_steward_hold_published_between_the_checks_stops_land(landing, monkeypatch, capsys):
+    """Review r2 #9: a changed published ref is read again at the commit point, never reused."""
+    out, d, codex, rec, oid, starts = landing
+    _publish_reports(out, "h1", [_row("h1", "other", "idle")])
+    _probe_then(monkeypatch, _guard(out), lambda: _publish_reports(
+        out, "h1", [_row("h1", "other", "idle"), _row("h1", "7-widget", "blocked", by="steward", issue=7)]))
+    assert d.land(out, "7-widget") != 0
+    assert "steward hold" in capsys.readouterr().err
+    assert starts == [] and _pushed_rows(d, out) == []
