@@ -3272,3 +3272,63 @@ def codex_kept(review_repo, first, *seconds):
     assert codex.terminal(rec)["answers"]["selected"] == "first"
     assert d.handoff(out, "7-widget") == 0 and "verdict=pass" not in _attested(out)
     return tuple(codex.kept_majors(first, s) for s in seconds)
+
+
+# --- code review r3: the attested report, the major's title, the rating grammar -------------
+
+def test_r3_ruling1_a_captured_blocker_rides_the_fallback_block_into_the_committed_report(review_repo):
+    """Lead ruling 1: an off-schema return attempt states a BLOCKER, its retry passes — the
+    saved MAJOR-only block is attested and the committed report carries that BLOCKER, at its
+    original place and class."""
+    leak = {**_finding("blocker", "the stamp leaks"), "at": "widget.py:2", "class": "mechanical"}
+    out, d, codex, rec, _calls = _b_run(review_repo, [MAJOR_ONLY, {**_answer("pass"), "findings": [leak]}, B_PASS])
+    assert codex.terminal(rec)["answers"]["selected"] == "first"
+    assert d.handoff(out, "7-widget") == 0
+    report = _git(out, "show", f"HEAD:{_committed_report(out)}")
+    assert "verdict: block" in report and report.count("the stamp leaks (blocker)") == 1
+    line = next(x for x in report.splitlines() if "the stamp leaks (blocker)" in x)
+    assert line.startswith("FINDING sev=blocker") and "class=mechanical" in line and "at=widget.py:2" in line
+
+
+def test_r3_ruling1_a_captured_blocker_rides_an_unrelated_return_block_too(review_repo):
+    """Lead ruling 1: the return's retry keeps the block with another BLOCKER — the captured
+    BLOCKER still stands in the committed report beside it, once each."""
+    leak = {**_finding("blocker", "the stamp leaks"), "at": "widget.py:2"}
+    out, d, codex, rec, _calls = _b_run(review_repo, [MAJOR_ONLY, {**_answer("pass"), "findings": [leak]},
+                                                      _answer("block", "blocker")])
+    assert codex.terminal(rec)["answers"]["selected"] == "return"
+    assert d.handoff(out, "7-widget") == 0
+    report = _git(out, "show", f"HEAD:{_committed_report(out)}")
+    assert report.count("the stamp leaks (blocker)") == 1 and report.count("wrong (blocker)") == 1
+
+
+def test_r3_ruling2_a_kept_major_matches_its_exact_title(mods):
+    """Lead ruling 2: `M<n>` and the major's title exactly (whitespace-normalised) — a longer
+    title that only starts with it keeps nothing."""
+    load, _out = mods
+    codex = load("_dispatch_codex")
+    first = {"findings": [{"sev": "major", "title": "Save silently discards draft"}]}
+    def kept(title):
+        return codex.kept_majors(first, {"findings": [{"title": title}]})
+    assert kept("M1 Save silently discards drafting metadata") == ["M1"]
+    assert kept("M1 Save silently discards draft and more") == ["M1"]
+    assert kept("M1:  Save silently\n discards draft") == []
+
+
+def test_r3_ruling3_a_blocker_rating_comes_from_the_rating_grammar_of_a_bound_label(mods, tmp_path):
+    """Lead ruling 3: a label carrying `: BLOCKER` rated MINOR captures no BLOCKER; a BLOCKER
+    rating of a bound label does; a BLOCKER rating of an unbound label does not."""
+    load, _out = mods
+    codex = load("_dispatch_codex")
+    schema = tmp_path / "schema.json"
+    schema.write_text(json.dumps({"properties": {"stop": {}}, "x-refute": {"confirmed": ["2 API: BLOCKER threshold"]}}))
+    result = tmp_path / "result.json"
+
+    def captured(*rated):
+        result.write_text(json.dumps({**PASS, "refute": list(rated)}))
+        signals = {"stops": [], "vetoes": []}
+        codex._capture_signals({"schema": str(schema), "result": str(result)}, signals, 1, 1)
+        return [x["line"] for x in signals.get("blockers") or []]
+    assert captured("2 API: BLOCKER threshold: MINOR NEW") == []
+    assert captured("9 ELSEWHERE: BLOCKER NEW") == []
+    assert captured("2 API: BLOCKER threshold: BLOCKER NEW") == ["2 API: BLOCKER threshold: BLOCKER NEW"]

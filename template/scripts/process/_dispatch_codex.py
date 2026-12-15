@@ -1005,7 +1005,8 @@ def _capture_signals(rec: dict, signals: dict, number: int, attempt: int) -> Non
     line — whatever its validity, before a retry reuses the result. Only an invocation
     launched with the schema that carries `stop`."""
     try:
-        if not returns(json.loads(Path(rec["schema"]).read_text())):
+        schema = json.loads(Path(rec["schema"]).read_text())
+        if not returns(schema):
             return
         raw = Path(rec["result"]).read_bytes()
         answer = json.loads(raw) if len(raw) <= MAX_RESULT_BYTES else None
@@ -1028,9 +1029,40 @@ def _capture_signals(rec: dict, signals: dict, number: int, attempt: int) -> Non
         if f.get("sev") == "blocker":
             signals.setdefault("blockers", []).append({**where, "line": " ".join(str(f.get("title", "")).split()),
                                                        "finding": f})
+    # a BLOCKER rating: the rating grammar's severity of a bound scenario's label (code review r3)
+    import refute_rated  # noqa: PLC0415
+    bound = {refute_rated._key(x) for x in ((schema.get("x-refute") or {}).get("confirmed") or [])
+             if isinstance(x, str)} if isinstance(schema.get("x-refute"), dict) else set()
     for line in shaped["refute"]:
-        if re.search(r":\s*BLOCKER\b", line):
+        m = refute_rated.RATING.match(line)
+        if m and m.group("severity") == "BLOCKER" and refute_rated._key(m.group("label")) in bound:
             signals.setdefault("blockers", []).append({**where, "line": " ".join(line.split())})
+
+
+def _carried(result: dict, blockers: list[dict]) -> list[dict]:
+    """The captured BLOCKERs the selected answer does not already list (by normalised title,
+    a rating by its `refute` line), once each, keeping each finding's own valid fields."""
+    def norm(text: object) -> str:
+        return " ".join(str(text).split()).lower()
+
+    have = {norm(f["title"]) for f in result["findings"] if f.get("sev") == "blocker"}
+    have |= {norm(x) for x in result.get("refute") or []}
+    out, seen = [], set()
+    for x in blockers:
+        if norm(x["line"]) in have or norm(x["line"]) in seen:
+            continue
+        seen.add(norm(x["line"]))
+        own = x.get("finding") if isinstance(x.get("finding"), dict) else {}
+        enums = _schema(plan_review=False, gate=False)["properties"]["findings"]["items"]["properties"]
+        keep = {k: own[k] for k in ("kind", "class", "origin") if own.get(k) in enums[k]["enum"]}
+        if isinstance(own.get("rule"), str) and re.match(enums["rule"]["pattern"], own["rule"]):
+            keep["rule"] = own["rule"]
+        if _valid_at(own.get("at")):
+            keep["at"] = own["at"]
+        out.append({"sev": "blocker", "action": "fix", "kind": "implementation", "issue": "-", "class": "judgment",
+                    "rule": "-", "at": "-", "origin": "-", **keep,
+                    "title": f"an attempt of this review stated a BLOCKER: {x['line']}"})
+    return out
 
 
 def returns(schema: dict) -> bool:
@@ -1097,12 +1129,12 @@ def kept_majors(first: dict, second: dict) -> list[str]:
     def norm(text: str) -> str:
         return " ".join(text.split()).lower()
 
-    free = [norm(f["title"]) for f in second["findings"]]
+    free = [norm(f["title"]) for f in second["findings"]]  # exact title (code review r3)
     dropped = []
     for i, f in enumerate(_majors(first), 1):
         want = norm(f["title"])
         hit = next((j for j, t in enumerate(free) if t is not None and (m := re.match(rf"m{i}\b[\s:.—–-]*", t))
-                    and t[m.end():].startswith(want)), None)
+                    and t[m.end():] == want), None)
         if hit is None:
             dropped.append(f"M{i}")
         else:
@@ -1544,14 +1576,11 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None, interactiv
               if isinstance(x, dict) and x.get("stop") in STOPS and x["stop"] != "none"]
     if stated and (result["verdict"] == "pass" or result.get("stop") in (None, "none")):
         result = {**result, "verdict": "block", "stop": stated[0]}
-    # a BLOCKER any readable attempt stated stands: a PASS becomes the block carrying it
+    # a BLOCKER any readable attempt stated stands in the attested report, whatever the selected
+    # verdict (code review r3): a PASS becomes the block carrying it; a block gets it beside its own
     blockers = [x for x in signals.get("blockers") or [] if isinstance(x, dict) and isinstance(x.get("line"), str)]
-    if blockers and result["verdict"] == "pass":
-        carried = [{"sev": "blocker", "action": "fix", "kind": "implementation", "issue": "-", "class": "judgment",
-                    "rule": "-", "at": "-", "origin": "-",
-                    "title": f"an attempt of this review stated a BLOCKER: {x['line']}"}
-                   for x in {x["line"]: x for x in blockers}.values()]
-        result = {**result, "verdict": "block", "findings": [*result["findings"], *carried]}
+    if blockers:
+        result = {**result, "verdict": "block", "findings": [*result["findings"], *_carried(result, blockers)]}
     trial = trial and result["verdict"] == "pass"  # only a return PASS can fall back at the dry run
     kept = list(answers.get("vetoes") or []) if answers and (fallen or answers.get("selected") == "first") else []
     kept += [x["line"] for x in signals.get("vetoes") or [] if isinstance(x, dict) and isinstance(x.get("line"), str)]
