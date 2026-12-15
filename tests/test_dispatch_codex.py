@@ -906,22 +906,6 @@ def test_t5_the_supervised_reviewers_own_refute_is_no_separate_refute(review_rep
     assert "REFUTE" not in plan and not list((out / ".process-work/reviews").glob("*-7-codex-*.md"))
 
 
-def test_t5_a_previous_release_gate_code_receipt_hands_off_unchanged(review_repo):
-    """Lead ruling: the requirement follows the invocation's stored schema. A gate-code pass
-    launched before T5 (no `x-refute`) counts its cross-model JSON `refute` as it did; the
-    same answer under the new schema owes the rated refuter report (test above)."""
-    refuted = {**PASS, "refute": ["survives: a stale stamp cannot reach the gate"]}
-    out, d, codex = review_repo(refuted, gate=True)
-    rec = _run_review(out, d, codex)
-    schema = json.loads(Path(rec["schema"]).read_text())
-    schema.pop("x-refute")
-    Path(rec["schema"]).write_text(json.dumps(schema))
-    assert d.handoff(out, "7-widget") == 0
-    plan = _git(out, "show", "HEAD:.process-work/plans/2026-10-15-widget.md")
-    assert "REFUTE work=7 round=1: survives: a stale stamp cannot reach the gate" in plan
-    assert "verdict=pass" in _journal(out)
-
-
 REFUTER = ("# Refute of the widget gate\n\n- SCENARIO 1 OWNER: HELD — one stamp reader\n"
            "- SCENARIO 2 FAIL-OPEN: CONFIRMED — a missing stamp file reads as a fresh stamp\n\n"
            "PATTERN: no common cause\n")
@@ -1943,7 +1927,8 @@ def _answer(verdict: str, *sevs: str, stop: str = "none", criteria=None) -> dict
 
 
 MAJOR_ONLY = _answer("block", "major", "minor")
-B_PASS = _answer("pass", "major")  # the majors stay residuals
+# the majors stay residuals, each by its id and unchanged title (owner 2026-12-15)
+B_PASS = {**_answer("pass"), "findings": [{**_finding("major", "M1 wrong"), "action": "accept"}]}
 CONTRADICTION = "Your verdict is BLOCK but your highest finding is MAJOR"
 
 
@@ -2117,8 +2102,8 @@ def test_b_a_veto_in_the_return_keeps_the_block_and_the_veto_in_the_report(revie
 
 
 @pytest.mark.parametrize("second", [
-    {**_answer("pass", "major"), "findings": [{**_finding("major"), "action": "follow-up"}]},
-    _answer("pass", "major", criteria=[]),  # keeps the major (ruling 5), the attest dry run refuses it
+    {**_answer("pass"), "findings": [{**_finding("major", "M1 wrong"), "action": "follow-up"}]},
+    {**B_PASS, "criteria": []},  # keeps the major (ruling 5), the attest dry run refuses it
 ], ids=["follow-up-without-issue", "attest-dry-run-refuses"])
 def test_b_an_unattestable_return_pass_hands_off_the_saved_block(review_repo, second):
     """AC-4: a return PASS that handoff validation or the attest dry run would refuse is
@@ -2919,36 +2904,47 @@ def test_merge_t5_a_rated_refuter_report_rides_a_proven_guarded_attest(review_re
     assert codex._committed_attest(out, rec, "7", False, _remote(out))
 
 
-def test_merge_t5_a_legacy_refute_append_rides_a_proven_guarded_attest(review_repo, monkeypatch):
-    """A previous-release gate-code receipt: the JSON refute lines are appended to the plan before
-    the attest commit, so the records-only plan is an announced path and the push is guarded."""
-    out, d, codex = review_repo({**PASS, "refute": ["survives: a stale stamp cannot reach the gate"]}, gate=True)
-    rec = _run_review(out, d, codex)
-    schema = json.loads(Path(rec["schema"]).read_text())
-    schema.pop("x-refute")
-    Path(rec["schema"]).write_text(json.dumps(schema))
-    starts = _count_pushes(monkeypatch, _guard(out))
-    assert d.handoff(out, "7-widget") == 0
-    _pushed_exactly_the_attest(out, codex, rec, starts)
-    intent = json.loads((Path(rec["evidence"]) / codex.INTENT).read_text())
-    assert intent["plans"] == [".process-work/plans/2026-10-15-widget.md"]
-    assert codex._committed_attest(out, rec, "7", False, intent["attest_commit"])
-
-
 # --- code review round 1 (structural rebuild): stops, vetoes, verdicts and refute bindings ---
 
-def _live_ui(out, *, ui=True):
-    """Live acceptance on; with `ui`, the widget is what counts as UI (a UI fixture)."""
-    cfg = out / "docs/process/testing.local.json"
-    local = json.loads(cfg.read_text()) if cfg.exists() else {}
-    local["ui_live_acceptance"] = True
-    if ui:
-        local.setdefault("areas", {})["ui"] = ["widget.py"]
-    cfg.write_text(json.dumps(local))
+WIDGET_PLAN = ".process-work/plans/2026-10-15-widget.md"
+
+
+def _png(red: int) -> bytes:
+    """A small synthetic RGBA screenshot (the stdlib writer of `ui_evidence`)."""
+    ue = importlib.import_module("ui_evidence")
+    return ue.encode_png(40, 30, [bytes([red, 160, 0, 255] * 40) for _ in range(30)])
+
+
+def _live_ui(out):
+    """Code review r2 (R9): live acceptance that counts. The setting is on in the
+    integration-base commit (main, which the branch is rebased onto), the widget counts as
+    UI, a synthetic before/after pair is committed, and the owner's `LIVE-ACCEPT` record
+    has its own commit naming the after shot — `live_acceptance(...).counts` holds."""
+    ue = importlib.import_module("ui_evidence")
+    _git(out, "checkout", "-q", "main")
+    (out / ue.CONFIG).write_text(json.dumps({"ui_live_acceptance": True, "areas": {"ui": ["widget.py"]}}))
     _git(out, "add", "-A")
-    _git(out, "commit", "-qm", "live acceptance on")
-    _git(out, "push", "-q", "origin", "7-widget")
-    assert importlib.import_module("ui_evidence").live_acceptance_on(out, "HEAD")
+    _git(out, "commit", "-qm", "docs: opt in to live acceptance")
+    _git(out, "push", "-q", "origin", "main")
+    _git(out, "checkout", "-q", "7-widget")
+    _git(out, "rebase", "-q", "main")
+    shots = out / ue.EVIDENCE_DIR / "widget"
+    shots.mkdir(parents=True, exist_ok=True)
+    (shots / "before-list-375-light.png").write_bytes(_png(0))
+    (shots / "after-list-375-light.png").write_bytes(_png(200))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "docs: the widget's screenshots")
+    head = _git(out, "rev-parse", "HEAD")
+    after = _git(out, "rev-parse", f"HEAD:{ue.EVIDENCE_DIR}/widget/after-list-375-light.png")[:7]
+    plan = out / WIDGET_PLAN
+    line = ue.live_acceptance_line("2026-12-15", head, [after], "fits the long names, accepted")
+    plan.write_text(plan.read_text() + "\n## Decisions\n\n" + line + "\n")
+    _git(out, "commit", "-qam", "docs: record acceptance")
+    _git(out, "push", "-q", "-f", "origin", "7-widget")
+    base = _git(out, "merge-base", "main", "HEAD")
+    assert ue.live_acceptance_on(out, base)
+    live = ue.live_acceptance(out, WIDGET_PLAN, "HEAD", base=base)
+    assert live.counts, live.reasons
 
 
 def _report(out) -> str:
@@ -3091,7 +3087,7 @@ def test_r1_ruling5_a_return_pass_that_drops_a_major_keeps_the_block(review_repo
     assert row["answers"]["selected"] == "first" and "M1" in row["answers"]["reason"]
     assert d.handoff(out, "7-widget") == 0
     assert "verdict=block" in _attested(out) and "verdict=pass" not in _attested(out)
-    kept = {**_answer("pass"), "findings": [{**_finding("major", "M1 kept as a residual"), "action": "accept"}]}
+    kept = {**_answer("pass"), "findings": [{**_finding("major", "M1 wrong"), "action": "accept"}]}
     assert codex.kept_majors(MAJOR_ONLY, kept) == [] and codex.kept_majors(MAJOR_ONLY, dropped) == ["M1"]
 
 
@@ -3148,15 +3144,22 @@ def _legacy(rec):
 
 
 def test_r1_ruling7_a_previous_release_block_keeps_its_attack_in_its_report(review_repo):
-    """Ruling 7: only a previous-release PASS gets the compatibility append; a BLOCK's
-    attack stays in its report and never becomes a plan REFUTE record."""
+    """Ruling 7, code review r2 (ruling 6): a previous-release BLOCK's attack (an old receipt,
+    known by its stored schema) is rendered into its attested report, as that release wrote
+    it, and never becomes a plan REFUTE record."""
     attack = ["survives: a stale stamp cannot reach the gate"]
     out, d, codex = review_repo({**_answer("block", "blocker"), "refute": attack}, gate=True)
     rec = _run_review(out, d, codex)
     _legacy(rec)
     assert d.handoff(out, "7-widget") == 0
     assert "verdict=block" in _journal(out)
+    assert f"REFUTE work=7 round=1: {attack[0]}" in _git(out, "show", f"HEAD:{_committed_report(out)}")
     assert "REFUTE" not in _git(out, "show", "HEAD:.process-work/plans/2026-10-15-widget.md")
+
+
+def _committed_report(out) -> str:
+    return next(p for p in _git(out, "show", "--name-only", "--format=", "HEAD").split()
+                if re.search(r"-7-codex-[0-9a-f]{8}\.md$", p))
 
 
 def _fix_commit(out, blocked=False):
@@ -3168,24 +3171,30 @@ def _fix_commit(out, blocked=False):
     _git(out, "push", "-q", "origin", "7-widget")
 
 
-def test_r1_ruling7_a_legacy_line_counts_only_for_its_receipt(review_repo, capsys):
-    """Ruling 7: the legacy line is tagged with its invocation and counts for that receipt; a
-    later new-schema gate-code PASS without an independent refute cannot lean on it."""
+def test_r2_ruling5_a_previous_release_pass_owes_a_fresh_refute_and_a_quoted_invocation_gives_none(
+        review_repo, capsys):
+    """Code review r2 (ruling 5): no previous-release compatibility append — an in-flight
+    previous-release gate-code PASS gets no plan record from its own attack and is refused
+    for a fresh refute; a later review whose report body quotes that old invocation gets no
+    credit from it either."""
     attack = ["survives: a stale stamp cannot reach the gate"]
     out, d, codex = review_repo({**PASS, "refute": attack}, gate=True)
     rec = _run_review(out, d, codex)
     _legacy(rec)
-    assert d.handoff(out, "7-widget") == 0
-    plan = _git(out, "show", "HEAD:.process-work/plans/2026-10-15-widget.md")
-    assert f"{attack[0]} legacy-receipt={rec['invocation']}" in plan
-    assert _journal(out).count("verdict=pass") == 1
+    capsys.readouterr()
+    assert d.handoff(out, "7-widget") != 0
+    said = capsys.readouterr()
+    assert "has no REFUTE line at head" in said.out + said.err
+    assert "REFUTE" not in (out / ".process-work/plans/2026-10-15-widget.md").read_text()
+    binary = Path(json.loads((out / d.CODEX_POLICY).read_text())["phases"]["review"]["command"].split()[0])
+    fake_codex(binary.parent, result={**PASS, "criteria": [*PASS["criteria"], f"invocation: {rec['invocation']}"]})
     _fix_commit(out)
     _run_review(out, d, codex)
     capsys.readouterr()
     assert d.handoff(out, "7-widget") != 0
     said = capsys.readouterr()
-    assert "has no REFUTE line at head" in said.out + said.err  # refused for the refute, not another record
-    assert _journal(out).count("verdict=pass") == 1
+    assert "has no REFUTE line at head" in said.out + said.err
+    assert "verdict=pass" not in _journal(out)
 
 
 def test_r1_ruling7_an_old_block_then_a_new_pass_without_a_refute_is_refused(review_repo, capsys):
@@ -3205,3 +3214,61 @@ def test_r1_ruling7_an_old_block_then_a_new_pass_without_a_refute_is_refused(rev
     assert "has no REFUTE line at head" in said.out + said.err  # refused for the refute, not another record
     assert "verdict=pass" not in _journal(out)
     assert "REFUTE" not in _git(out, "show", "HEAD:.process-work/plans/2026-10-15-widget.md")
+
+
+# --- owner 2026-12-15 ("Verengen"): the return narrowed ------------------------------------
+
+def test_r2_owner_a_bound_refuter_scenario_is_never_returned(review_repo):
+    """(a) The return runs only when no refuter scenario is bound: a MAJOR-only block that
+    rates the bound refuter report is not returned — the saved block stands."""
+    rated = ["2 FAIL-OPEN: MAJOR NEW"]
+    out, d, codex = review_repo(None, gate=True)
+    _with_refuter(out)
+    calls = _sequence(out, d, [{**MAJOR_ONLY, "refute": rated}, {**B_PASS, "refute": rated}])
+    rec = _run_review(out, d, codex)
+    assert rec.get("refute_report") is not None
+    assert len(_prompts(calls)) == 1 and "answers" not in codex.terminal(rec)
+    schema = json.loads(Path(rec["schema"]).read_text())
+    assert not codex.returnable({**MAJOR_ONLY, "refute": rated}, schema)
+    assert not codex.returnable({**MAJOR_ONLY, "refute": rated}, {**schema, "x-refute": None})
+
+
+def test_r2_owner_a_blocker_in_a_return_attempt_is_never_erased(review_repo):
+    """(b) A BLOCKER finding in an off-schema return attempt stands: the retry's valid PASS
+    cannot erase it — the saved block is attested."""
+    out, d, codex, rec, calls = _b_run(review_repo, [MAJOR_ONLY, _answer("pass", "blocker"), B_PASS])
+    assert len(_prompts(calls)) == 3
+    row = codex.terminal(rec)
+    assert row["answers"]["selected"] == "first" and "BLOCKER" in row["answers"]["reason"]
+    assert d.handoff(out, "7-widget") == 0
+    assert "verdict=block" in _attested(out) and "verdict=pass" not in _attested(out)
+
+
+def test_r2_owner_a_blocker_in_a_first_attempt_turns_the_retried_pass_into_a_block(review_repo):
+    """(b) on the first turn: an off-schema attempt lists a BLOCKER, its retry passes — no
+    return, and the handoff attests a block carrying that blocker."""
+    out, d, codex, rec, calls = _b_run(review_repo, [_answer("pass", "blocker"), PASS, B_PASS])
+    assert len(_prompts(calls)) == 2 and "answers" not in codex.terminal(rec)
+    assert d.handoff(out, "7-widget") == 0
+    assert "verdict=block" in _attested(out) and "verdict=pass" not in _attested(out)
+    assert "an attempt of this review stated a BLOCKER: wrong (blocker)" in _report(out)
+
+
+def test_r2_owner_majors_are_kept_one_to_one_by_id(review_repo):
+    """(c) Two first-answer MAJORs with one title at different places need two entries, each
+    `M<n>` and the unchanged title; an `M1: …` with another title matches nothing. A return
+    PASS keeping only one of them leaves the saved block standing."""
+    twin = {**_finding("major", "the carry"), "at": "widget.py:2"}
+    first = {**_answer("block"), "findings": [_finding("major", "the carry"), twin]}
+    one = {**_answer("pass"), "findings": [{**_finding("major", "M1 the carry"), "action": "accept"}]}
+    both = {**one, "findings": [*one["findings"], {**_finding("major", "M2 the carry"), "action": "accept"}]}
+    same = {**one, "findings": [{**_finding("major", "the carry"), "action": "accept"}] * 2}
+    other = {**one, "findings": [{**_finding("major", "M1: an unrelated defect"), "action": "accept"}]}
+    assert codex_kept(review_repo, first, one, both, same, other) == (["M2"], [], ["M1", "M2"], ["M1", "M2"])
+
+
+def codex_kept(review_repo, first, *seconds):
+    out, d, codex, rec, calls = _b_run(review_repo, [first, seconds[0]])
+    assert codex.terminal(rec)["answers"]["selected"] == "first"
+    assert d.handoff(out, "7-widget") == 0 and "verdict=pass" not in _attested(out)
+    return tuple(codex.kept_majors(first, s) for s in seconds)

@@ -553,7 +553,7 @@ def supervise(evidence: Path) -> int:
     observation: threading.Thread | None = None
     # what any readable attempt stated — a stop, a D9 veto — before a retry reuses the result:
     # no later attempt drops it (code review round 1, rulings 3 and 4)
-    signals: dict = {"stops": [], "vetoes": []}
+    signals: dict = {"stops": [], "vetoes": [], "blockers": []}
 
     def interrupt(_sig, _frame):
         nonlocal interrupted
@@ -671,7 +671,7 @@ def supervise(evidence: Path) -> int:
             "stdout_sha256": digest(stdout_path) if stdout_path.exists() else None,
             "result_sha256": digest(result_path) if result_path and result_path.exists() else None,
             **({"answers": answers} if answers is not None else {}),
-            **({"signals": signals} if signals["stops"] or signals["vetoes"] else {})})
+            **({"signals": signals} if signals["stops"] or signals["vetoes"] or signals["blockers"] else {})})
         # The worker's deadline and terminal receipt cannot wait on observation I/O.
         if observation is not None:
             observation.join(timeout=REVIEW_OBSERVATION_FINISH_S)
@@ -690,7 +690,7 @@ def _return_turn(evidence: Path, config: dict, rec: dict, turn, state, signals: 
     first_raw = result.read_bytes()
     first = json.loads(first_raw)
     schema = json.loads(Path(rec["schema"]).read_text())
-    if not returnable(first, schema) or signals["stops"] or signals["vetoes"]:
+    if not returnable(first, schema) or signals["stops"] or signals["vetoes"] or signals.get("blockers"):
         return None
     journal = evidence / RETURN_JOURNAL
     first_sha = hashlib.sha256(first_raw).hexdigest()
@@ -724,7 +724,8 @@ def _return_turn(evidence: Path, config: dict, rec: dict, turn, state, signals: 
                        vetoes=[])
     else:
         later = {"stops": [x for x in signals["stops"] if x.get("turn") == 2],
-                 "vetoes": [x for x in signals["vetoes"] if x.get("turn") == 2]}
+                 "vetoes": [x for x in signals["vetoes"] if x.get("turn") == 2],
+                 "blockers": [x for x in signals.get("blockers") or [] if x.get("turn") == 2]}
         selected, why, vetoes = select_answer(second_raw, rec, first, later)
         if launch_error:
             selected, why, vetoes = "first", launch_error, []
@@ -862,6 +863,7 @@ def refuter_report(cwd: Path, head: str, plan: str, base: str | None = None) -> 
     if refute_rated.parse(text)[2]:
         return None  # not a refuter report in its grammar: nothing to rate; attest asks for the record
     refuted = None
+    base = refute_rated.commit_of(cwd, base) if base else None  # the range by its commit, never a moving name
     if base:
         seen = refute_rated.refuted_head(cwd, head, rel)
         then, now = (refute_rated.gate_digest(cwd, base, seen) if seen else None), refute_rated.gate_digest(cwd, base, head)
@@ -1020,6 +1022,15 @@ def _capture_signals(rec: dict, signals: dict, number: int, attempt: int) -> Non
                           and isinstance(f.get("title", ""), str)] if isinstance(answer.get("findings"), list) else []
     for line in answer_vetoes(shaped):
         signals["vetoes"].append({**where, "line": line})
+    # a BLOCKER finding or BLOCKER rating in any readable attempt stands (owner 2026-12-15:
+    # no later PASS erases it)
+    for f in shaped["findings"]:
+        if f.get("sev") == "blocker":
+            signals.setdefault("blockers", []).append({**where, "line": " ".join(str(f.get("title", "")).split()),
+                                                       "finding": f})
+    for line in shaped["refute"]:
+        if re.search(r":\s*BLOCKER\b", line):
+            signals.setdefault("blockers", []).append({**where, "line": " ".join(line.split())})
 
 
 def returns(schema: dict) -> bool:
@@ -1029,10 +1040,18 @@ def returns(schema: dict) -> bool:
 
 def returnable(result: dict, schema: dict) -> bool:
     """The trigger: a valid block whose highest finding is MAJOR, no stated stop, no D9 veto,
+    no bound refuter scenario (no report bound to rate, no rating given — owner 2026-12-15),
     and a first answer whose continuation fits the cap."""
     return (returns(schema) and result["verdict"] == "block" and highest(result) == "major"
+            and not schema.get("x-refute") and not _ratings_given(result)
             and result.get("stop") == "none" and not answer_vetoes(result)
             and len(return_answer(result).split()) <= RETURN_ANSWER_WORDS)
+
+
+def _ratings_given(result: dict) -> bool:
+    """Does the answer rate a refuter scenario (`<label>: <SEVERITY> <ORIGIN>`)?"""
+    import refute_rated  # noqa: PLC0415
+    return any(refute_rated.RATING.match(x) for x in result.get("refute") or [] if isinstance(x, str))
 
 
 # the bounded continuation (code review round 1, ruling 2): the first answer's part of the
@@ -1071,13 +1090,23 @@ def return_prompt(first: dict) -> str:
 
 
 def kept_majors(first: dict, second: dict) -> list[str]:
-    """The first answer's majors a return PASS drops: each must stay a finding — by its id
-    (`M1` first in the title) or its unchanged title — as a residual or a resolution."""
-    titles = [" ".join(f["title"].split()) for f in second["findings"]]
+    """The first answer's majors a return PASS drops (owner 2026-12-15): each `M<n>` needs its
+    own finding — one-to-one — whose title starts with that id and then the major's unchanged
+    title, as a residual or a resolution. A title that only starts with the id, or only shares
+    the title, matches nothing; two majors with one title need two entries."""
+    def norm(text: str) -> str:
+        return " ".join(text.split()).lower()
+
+    free = [norm(f["title"]) for f in second["findings"]]
     dropped = []
     for i, f in enumerate(_majors(first), 1):
-        if not any(t == " ".join(f["title"].split()) or re.match(rf"M{i}\b", t) for t in titles):
+        want = norm(f["title"])
+        hit = next((j for j, t in enumerate(free) if t is not None and (m := re.match(rf"m{i}\b[\s:.—–-]*", t))
+                    and t[m.end():].startswith(want)), None)
+        if hit is None:
             dropped.append(f"M{i}")
+        else:
+            free[hit] = None
     return dropped
 
 
@@ -1105,6 +1134,8 @@ def select_answer(second_raw: bytes | None, rec: dict, first: dict | None = None
         return "first", "the return carries a usability veto; the block stands with it", vetoes
     if second["verdict"] == "block":
         return "return", "the reviewer kept the block", []
+    if signals.get("blockers"):  # a PASS never erases a BLOCKER an attempt stated (owner 2026-12-15)
+        return "first", "an attempt of the return stated a BLOCKER; the block stands", []
     if signals["stops"]:
         return "first", "an attempt of the return stated a stop; no later answer drops it", []
     if highest(second) == "blocker" or second.get("stop") != "none":
@@ -1165,7 +1196,8 @@ def independence(root: Path, base: str, reviewer: str, implementers: list[str] |
 
 
 def _report_text(rec: dict, result: dict, *, work: str, plan_review: bool, rated: str | None = None,
-                 review_round: int | None = None, kept_vetoes: list[str] | None = None) -> str:
+                 review_round: int | None = None, kept_vetoes: list[str] | None = None,
+                 attack: list[str] | None = None) -> str:
     b = rec["binding"]
     # the header block first: it is the run of lines up to the first blank one
     # (journal-state-plans.md) — a title above it left the report without `review:` (#286);
@@ -1205,6 +1237,8 @@ def _report_text(rec: dict, result: dict, *, work: str, plan_review: bool, rated
                   *kept_vetoes]
     if rated:  # T5: the refuter's report this review rated; the plan's REFUTE line counts it
         lines += ["", f"refute-rated: `{rated}`"]
+    if attack:  # a previous-release receipt's own attack: in its report, as that release wrote it
+        lines += ["", *attack]
     return "\n".join(lines) + "\n"
 
 
@@ -1510,6 +1544,14 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None, interactiv
               if isinstance(x, dict) and x.get("stop") in STOPS and x["stop"] != "none"]
     if stated and (result["verdict"] == "pass" or result.get("stop") in (None, "none")):
         result = {**result, "verdict": "block", "stop": stated[0]}
+    # a BLOCKER any readable attempt stated stands: a PASS becomes the block carrying it
+    blockers = [x for x in signals.get("blockers") or [] if isinstance(x, dict) and isinstance(x.get("line"), str)]
+    if blockers and result["verdict"] == "pass":
+        carried = [{"sev": "blocker", "action": "fix", "kind": "implementation", "issue": "-", "class": "judgment",
+                    "rule": "-", "at": "-", "origin": "-",
+                    "title": f"an attempt of this review stated a BLOCKER: {x['line']}"}
+                   for x in {x["line"]: x for x in blockers}.values()]
+        result = {**result, "verdict": "block", "findings": [*result["findings"], *carried]}
     trial = trial and result["verdict"] == "pass"  # only a return PASS can fall back at the dry run
     kept = list(answers.get("vetoes") or []) if answers and (fallen or answers.get("selected") == "first") else []
     kept += [x["line"] for x in signals.get("vetoes") or [] if isinstance(x, dict) and isinstance(x.get("line"), str)]
@@ -1546,14 +1588,13 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None, interactiv
     # T5: the reviewer's ratings of the independent refuter's report become the plan's
     # REFUTE record (rated file + the unchanged `refute_line.py`); its own attack never does
     rated, undo_rated = _rate_refute(wt, rec, result, who)
-    if rated is None:  # lead ruling: an invocation launched before T5 hands off as it did
-        undo_rated = _legacy_refute(wt, rec, result, work, review_round, token, plan_review)
     rel = f"{REVIEWS}/{_dt.date.today().isoformat()}-{work}{'-plan' if plan_review else ''}-{who}-{rec['invocation'][:8]}.md"
     report = wt / rel
     made = [d for d in (report.parent, *report.parent.parents) if d != wt and wt in d.parents and not d.exists()]
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text(_report_text(rec, result, work=work, plan_review=plan_review, rated=rated,
-                                   review_round=review_round, kept_vetoes=kept), encoding="utf-8")
+                                   review_round=review_round, kept_vetoes=kept,
+                                   attack=_legacy_attack(rec, result, work, review_round)), encoding="utf-8")
     plans = [p for p in dirty(wt) if _records_appended(wt, p)]  # records appended after a refusal ride the attest
     before = set(dirty(wt))
     cmd = [sys.executable, str(Path(attest.__file__).resolve()), "--work", work, "--tier", str(tier),
@@ -1601,34 +1642,18 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None, interactiv
     return _finish(root, rec, wt, done, record, interactive)
 
 
-def _legacy_refute(wt: Path, rec: dict, result: dict, work: str, review_round: int, token: str,
-                   plan_review: bool):
+def _legacy_attack(rec: dict, result: dict, work: str, review_round: int) -> list[str]:
     """An invocation launched under the previous release (its stored schema has no `x-refute`)
-    keeps that release's rule: on gate code below Tier 3, a cross-model reviewer's JSON `refute`
-    lines count. Since attest counts only the plan's record, they are appended to the plan as
-    that record (the requirement follows the stored schema, as B's does). Returns the undo."""
-    plan = rec.get("plan")
+    wrote its gate-code attack into its report; that stays so (code review r2, ruling 6) — the
+    report's REFUTE lines are read, never counted, and the plan gets no record from them
+    (ruling 5: such a pass owes a fresh refute)."""
     try:
         schema = json.loads(Path(rec["schema"]).read_text())
     except (OSError, ValueError, KeyError):
-        return lambda: None
-    # only a PASS being handed off: a previous-release BLOCK's attack stays in its report (ruling 7)
-    if ("x-refute" in schema or plan_review or not plan or not rec.get("gate_code") or token != "cross-model"
-            or int(rec.get("tier") or 3) >= 3 or not result.get("refute") or result.get("verdict") != "pass"):
-        return lambda: None
-    path = wt / plan
-    before = path.read_bytes()
-    text = before.decode("utf-8", errors="replace")
-    # tagged with its invocation: attest counts it for this receipt's report only, never a later review
-    lines = "".join(f"REFUTE work={work} round={review_round}: {x} {LEGACY_TAG}{rec['invocation']}\n"
-                    for x in result["refute"])
-    if lines.splitlines()[0] in text:  # a handoff that stopped after appending them
-        return lambda: None
-    path.write_text(text + ("" if text.endswith("\n") or not text else "\n") + "\n" + lines, encoding="utf-8")
-    return lambda: path.write_bytes(before)
-
-
-LEGACY_TAG = "legacy-receipt="  # attest_evidence reads the same tag
+        return []
+    if "x-refute" in schema or not rec.get("gate_code") or int(rec.get("tier") or 3) >= 3:
+        return []
+    return [f"REFUTE work={work} round={review_round}: {x}" for x in result.get("refute") or []]
 
 
 def _rate_refute(wt: Path, rec: dict, result: dict, who: str) -> tuple[str | None, object]:
