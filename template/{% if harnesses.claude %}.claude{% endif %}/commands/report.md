@@ -19,7 +19,8 @@ Send `planned` when the plan is committed, `pushed` after the phase's work
 is committed AND pushed (the script checks origin and refuses otherwise —
 push, then report; never `--force` to get past it while origin is reachable),
 `review-pass` when the clearing REVIEW is attested, `blocked` the moment
-you cannot proceed (with the reason — that line is what unblocks you),
+you cannot proceed (the reason in a non-empty `--note`, one `--class` of `decision`,
+`form`, `red`, `wait`, `infra`, `other` — that line is what unblocks you),
 `idle` when you have nothing assigned. `done` is written for you after the
 merge — by `finish.py --apply` (with the issue's token line) or the train;
 without either, `report.py done --issue N --model <id>`. Reports land
@@ -32,5 +33,3 @@ local or remote-tracking branch — the train and the tower match reports by
 branch; a detached `HEAD` or an unknown name exits 2. `done` and `idle` may
 name a branch already deleted after its merge, if the phase history or an
 earlier report knows it.
-
-For a `blocked` report, supply a non-empty `--note` and one `--class` value from `decision`, `form`, `red`, `wait`, `infra`, or `other`.

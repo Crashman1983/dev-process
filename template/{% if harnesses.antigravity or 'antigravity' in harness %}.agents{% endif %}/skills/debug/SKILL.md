@@ -1,6 +1,6 @@
 ---
 name: debug
-description: Diagnose a bug from root cause before patching and lock the fix with a regression test.
+description: Diagnose a bug's root cause, then lock the fix with a regression test.
 ---
 # /debug
 

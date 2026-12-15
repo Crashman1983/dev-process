@@ -2,7 +2,7 @@
 
 Overlay: read `docs/process/commands/finish.local.md` first if present (`docs/process/overlays.md`).
 
-Where a steward runs the merge train (`docs/process/train.md`), stop after the archive step (`finish.py --apply` without `--tests`), push, and `report.py review-pass` — the train merges the batch behind one full suite. Without a train, this command is the merge tail:
+Where a steward runs the merge train (`docs/process/train.md`), stop after the archive step (`finish.py --apply` without `--tests`), push, and `report.py review-pass` — the train merges the batch behind one full suite.
 
 Close a feature branch cleanly — the merge tail as one verdict instead of a
 ritual scattered over four docs. Without a train, run the whole tail at once:

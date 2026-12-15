@@ -9,8 +9,7 @@ resume the `SessionStart` hook `scripts/process/rehydrate.py` already
 printed the kernel, the rules and the ledger into this session —
 `rehydrate.py --check` says whether it is installed; `--install` adds it.
 /prime is for the cases the hook does not cover.) Re-read the kernel
-(`docs/process/kernel.md`) and `docs/process/mandatory-rules.md` first — a break
-or compaction may have dropped the always-on rules from context. Then run
+(`docs/process/kernel.md`) and `docs/process/mandatory-rules.md` first. Then run
 `uv run scripts/process/process_context.py` — pass `--issue N` when you know
 the issue; without it the branch name decides, and on `main` you get only the
 index of all plans and specs (`other_plans`/`other_specs`) — pick one and run
