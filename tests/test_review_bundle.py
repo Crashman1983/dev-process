@@ -3320,3 +3320,21 @@ def test_armed_plan_bundle_checks_example_provenance_and_observes_reality(render
     advisory = [row for row in rows if row["rules"] == ["form.reality-unset"]]
     assert advisory and all(row["kind"] == "form" and row["entry"] == "bundle"
                             and row["outcome"] == "observed" for row in advisory)
+
+
+def test_t5_a_committed_refuter_report_waits_for_ratings_not_a_warning(render, tmp_path):
+    """AC-10: the refuter reports without severity, so its record is written only once the
+    reviewer rates — a committed refuter report is a refute that ran: the bundle asks for the
+    ratings instead of warning that no refute ran."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _seed_repo(out)
+    (out / "scripts/process/new_gate.py").write_text("x = 1\n")
+    report = ".process-work/reviews/9-refute-r1.md"
+    (out / report).parent.mkdir(parents=True, exist_ok=True)
+    (out / report).write_text("SCENARIO 1 OWNER: CONFIRMED — two readers\nPATTERN: no common cause\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: a new gate, refuted")
+    r = _run(out, "--base", "main")
+    assert r.returncode == 0, r.stderr
+    assert "REFUTE WARNING" not in r.stdout
+    assert f"**REFUTE TO RATE:** `{report}`" in r.stdout
