@@ -13,6 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # the copier-upgrade tests (tests/test_publish_e2e.py) render the released template from this tag
+      - run: git fetch --no-tags --depth=1 origin +refs/tags/v2.133.0:refs/tags/v2.133.0
       - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
       - run: uv sync --group dev
       - run: uv run ruff check .

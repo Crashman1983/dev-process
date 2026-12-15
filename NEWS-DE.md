@@ -7,6 +7,12 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## Unreleased — Abgesicherter Review-Push
+
+Wenn der Dispatcher ein bestandenes Review veröffentlicht, verhindert ein bereits bestehender Stopp oder ein Veto des Owners jetzt den Push, und Erfolg wird erst gemeldet, wenn genau die geprüfte Attestierung auf dem Server liegt. Ein gestoppter oder ersetzter Lauf hinterlässt keine Meldung mehr, die sein Nachfolger als eigene lesen würde.
+
+Bekannte Grenzen: ein bereits laufender Push wird nicht zurückgeholt, und einen Worker, dessen eigener Push hängen blieb, pusht der Steward weiter von Hand.
+
 ## v2.133.0 — Klarere Anweisungen für die erste Lösung
 
 Der Prozess sagt Modellen jetzt auf jedem Weg, welches Ergebnis sie zeigen sollen, statt wie sie arbeiten sollen, ohne dass ein Schutz wegfällt. Reviews prüfen zuerst Weg und Stufe, dann Wirkungen und Gegenbeispiele. Fix-Runden vergleichen, was sich vor und nach der Reparatur ändert. Invarianten-Entscheidungen bekommen ein Beispiel für ihre Wiederverwendung. UI-Arbeit nennt ihre beabsichtigte Hierarchie, und wer umsetzt, schaut früh auf das Rendering.

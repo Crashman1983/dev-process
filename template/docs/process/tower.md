@@ -198,7 +198,38 @@ reviews run read-only on a fresh bundle.
 `dispatch.py handoff <branch>` verifies receipts/digests, derives independence
 (`cross-model` vs. `single-family`; `--implementer <model>` when no report
 exists), writes the review report, runs `attest.py --dry-run` + `--commit`,
-and pushes the branch. A supervised review that fails without a readable
+and pushes the attest commit itself (`<commit>:refs/heads/<branch>`, no tags,
+no submodules, no force) through the project's pre-push hook; an inherited
+`PROCESS_SKIP*` or a gate hook in `SKIP` is dropped for that push. Right
+before the push and again right before `review-pass` it checks, under the
+slot lock `stop` holds while it removes the record,
+that the session record is still this run, the worktree is on the branch at
+that commit and clean (every untracked file and submodule counted; an
+assume-unchanged or skip-worktree flag refuses), and no owner veto is open
+(unreadable counts as open); a revocation leaves the attest commit on the
+branch (`push_error: revoked: …`) and turns the row into `blocked`. Every row
+the handoff appends is written only while the session record still names this
+run: a stopped or replaced run's outcome (a revocation, a hook refusal) stays
+in its own `handoff.json` (`unreported`; the autopilot's own `blocked` in
+`autopilot-unreported.json`), so the next session never reads it as its own. The pushed commit is the one the attest made: its parent is the
+reviewed head and it changes exactly the announced attestation (the report,
+one journal shard with the REVIEW line it adds, the announced plans) and is
+recorded in `intent.json` right after the attest — a stopped handoff publishes
+only that recorded commit, never a later, amended or merged HEAD, and one
+stopped before recording it stays unpublished (a v2.133 handoff, whose intent
+names no plans, is finished when its plans only gained records). A push counts only when git exits 0 and origin's
+branch is exactly that commit; an unreadable origin after exit 0 is re-read on
+the next handoff without a second push, and a saved success is replayed only
+while origin is still exactly that commit. A foreground `handoff` pushes like
+a manual push (the terminal's stdin, the caller's process session — a
+credential prompt still works); the autopilot's push has no stdin, its own
+process group, and is killed with its hook children past its timeout. Not
+claimed: a push in flight is not recalled, and a veto written between the last
+check and the row may still see the row (the chain's veto row reads it). A
+steward hold before a review push is not read, and a `start` that replaces the
+session between the last check and the row is not fenced.
+
+A supervised review that fails without a readable
 result records its invocation, work, round and reviewed head in
 `<records>/codex/unavailable.jsonl`. Eligible launch refusals include a
 missing CLI on PATH or a provider login refusal. Configuration refusals

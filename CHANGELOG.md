@@ -10,6 +10,24 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## Unreleased — Guarded review push
+
+**Why.** A stop, an owner veto or a steward hold that existed before the dispatcher's review push did not prevent the push or the `review-pass` row, and the push sent `HEAD` and reported success on git's exit code alone (#556).
+
+**What changes.**
+- [recommended] `dispatch.py handoff` pushes the attest commit itself (no tags, no submodules, no force) through the project's pre-push hook, with any inherited `PROCESS_SKIP*` and gate-hook `SKIP` dropped. Right before the push and right before `review-pass` it checks, under the slot lock that `stop` holds while it removes the record, that the session is still this run, the worktree is on the branch at that commit and clean (untracked files and submodules included; index flags that hide edits refuse), and no owner veto is open (unreadable counts as open).
+- The pushed commit is the exact commit the attest made, recorded right after it — never a later, amended or merged HEAD. A handoff that stopped before recording it leaves the attestation unpublished; one the v2.133 scripts left after their attest commit is finished when its plans only gained records. A revocation keeps the attest commit and writes `blocked`.
+- Every row the handoff or the autopilot appends is written only while the session still names the run; a stopped or replaced run's outcome stays in its own receipt (`unreported`).
+- The push counts only when git exits 0 and origin's branch is exactly that commit; an unreadable origin is re-read on the next handoff without a second push, and a saved success is replayed only while origin still holds that commit. A foreground handoff keeps the terminal for the push; the autopilot's push has no stdin and is killed with its hook children past its timeout.
+
+**Effect.** A stop or veto that exists at the check is honoured, and a success row needs the exact commit on origin.
+
+**Known limitations.** A push in flight is not recalled; a veto written between the last check and the row can still see the row (the chain's veto row reads it); a steward hold before a review push is not read; a `start` that replaces the session between the last identity check and the row append is not fenced (as before). The execute handoff (`land`) was cut from this release: a stalled execute run is still pushed and reported by hand.
+
+**Update.** Nothing to do. A review handoff in flight from the previous version is retried through the guard.
+
+**Details.** Plan `docs/analysis/2026-12-15-publish-step.md`; #556.
+
 ## v2.133.0 — Clearer instructions: worked invariants, observable-result review wording, intended visual hierarchy · 2026-12-15
 
 **Why.** The third roadmap release, about first-solution quality. Several process instructions told models *how* to work instead of *what result to show*. Some repeated a rule on the same route, and some were blanket directives ("fix every major") that cost rounds without catching more. Invariant decisions had no worked example of reuse, so two plans could pin the same rule with different tests. Visual work had no stated hierarchy, and the implementer saw the render only at review.
