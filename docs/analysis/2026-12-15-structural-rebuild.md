@@ -1,8 +1,8 @@
 # Structural rebuild · One source per rule, phase questions, first effect measurement
 
-Release plan · 2026-12-15, revised after review rounds 1 and 2 · base: main at the previous release's tag (`c6a9559d`) · status: **plan only**, no implementation, model run or release is authorized by this document · Tier 3 (dispatch and attestation change; gate code)
+Release plan · 2026-12-15, revised after review rounds 1–3 · **ready for implementation after lead rulings** (round 3 closes plan review; code review, two rounds plus refute, is the safety net) · base: main at the previous release's tag (`c6a9559d`) · status: **plan only**, no implementation, model run or release is authorized by this document · Tier 3 (dispatch and attestation change; gate code)
 
-Route per [MAINTAINING.md, "Weg einer Änderung"](../../MAINTAINING.md#weg-einer-änderung): Codex plan review in a fresh session (cap lifted for one third round, owner), refute before the first code round, Codex code review in a fresh session. Claude builds and fixes.
+Route per [MAINTAINING.md, "Weg einer Änderung"](../../MAINTAINING.md#weg-einer-änderung): Codex plan review in a fresh session (cap lifted for one third round, owner; closed by the round-3 lead rulings), refute before the first code round, Codex code review in a fresh session. Claude builds and fixes.
 
 ## Goal
 
@@ -71,9 +71,9 @@ Targets (aims only): review −30 %, plan review and refuter −25 %, other rout
   - Shipped invocation instructions: the native adapters per harness; bundle-only Claude (tools off, the bundle is the whole input); manual Codex; opencode and chat as `verification-independence.md` documents them; the `agents_md` document entry via `AGENTS.md` and the process docs it names.
   - Every `prompt_for` branch and supervised Codex and Antigravity, separately for code, plan and gate code. Also the standalone refuter (code, plan, gate-fix re-refute), warm Tier 2 plan review, and the first-round, delta, P..H and plan bundles.
 - **Coverage test.** It runs in both directions: every entry point has a row, and every row has an entry point.
-- **What a row counts.** The complete delivered input at the final carrier, plus every required read reached through any pointer, counted once. A new pointer counts its target.
+- **What a row counts.** Per **model call**: the complete input (including replayed context, the B return call and any schema retry) plus every required read reached through any pointer. A route's value is the sum over its calls. Deduplication happens only for pointers that resolve to the same delivery within one call. A new pointer counts its target. The documented P..H report-and-attest flow (`--base`/`--head`, no bundle) is its own row.
 - **Separate rows.** Rows are split wherever bytes or read obligations differ. Module-off and copier defaults are separate projects.
-- **Return turn.** For each supervised harness, the same schema-valid, MAJOR-only first answer is replayed on both tags. The complete new invocation (first turn + return) is compared with the old invocation, which ended after the block.
+- **Return turn.** For each supervised harness, the same schema-valid, MAJOR-only first answer is replayed on both tags, with and without a schema retry. The complete new invocation (all calls) is compared with the old invocation, which ended after the block.
 - **AC-2.** Delivered words and reads must be strictly lower than on the previous tag wherever they are non-zero. Equality is allowed only at zero reads. No row offsets another.
 
 ## Design
@@ -97,14 +97,14 @@ Targets (aims only): review −30 %, plan review and refuter −25 %, other rout
 |---|---|---|---|
 | First-round code bundle | yes | yes | Tier 2: refuter rule |
 | Plan bundle | yes | yes | plan brief |
+| Plan delta bundle (`--plan-review --since`) | no | yes | delta rule + every applicable plan stop |
 | Delta bundle | **no** | yes | delta rule |
 | P..H bundle | no | yes | post-pass rule |
-| Supervised outer prompt | carries what its bundle omits | carries what its bundle omits | — |
-| Return continuation | no | no (the bundle stays the input) | contradiction text |
+| Return continuation | no | no (the first call's trusted prompt is replayed) | contradiction text |
 
-- **One delivery per invocation.** For a supervised call, the bundle is built without the rule text that the trusted outer prompt carries. Bundle-only routes keep the rules in the bundle.
+- **Trusted carrier.** These rows describe **bundle-only** reviews. For a **supervised** review, the tier-stop and judgment rules (and the refuter rule at Tier 2) are carried in the trusted outer prompt; the bundle is built without them and is evidence only. One delivery per invocation.
 - **Parity, by machine.**
-  - One test builds the real first-round, delta, P..H and plan bundles, the prompts and the adapters. It asserts the placement table: each rule present where it belongs, absent where it does not, and delivered once.
+  - One test builds the real first-round, delta, P..H, plan and plan-delta (`--plan-review --since`) bundles, the prompts and the adapters. It asserts the placement table and the **carrier**: on supervised routes the rules sit in the trusted outer prompt and not in the bundle; on bundle-only routes in the bundle; each delivered once.
   - It also asserts that no rule sentence exists outside `rules/` in template source.
   - The plan-bundle extractor (`make_review_bundle.py:557–609`) keeps its markers, or the extractor is updated in the same commit. The plan bundle still carries every plan-review stop, including the fresh-worktree dry run (`review-checklist.md:120–124`).
 - **Spike in T1.** Includes under conditional directories, the adapter suffix change on `copier update`, braces in rule text, and Windows paths. The fallback is a repo-side generator with the same tests.
@@ -116,7 +116,7 @@ Targets (aims only): review −30 %, plan review and refuter −25 %, other rout
   - valid, with verdict `block`;
   - its highest finding severity is MAJOR;
   - `stop` is `none`;
-  - no `Usability: not usable` or `limited` line.
+  - the existing D9 veto reader (`ui_evidence.py`, the one handoff and the D8 arm use, with live acceptance active where the project has it) finds no veto in the answer. A malformed or reasonless block, such as a bare `Usability: usable` line, counts as a veto as it does today.
 
   Anything else stands as answered. This includes a stated stop, a D9 veto, and a block whose findings are all MINOR or NIT (as today).
 - **Same reviewer.** Same provider and model, for Codex and Antigravity alike. The return is a new call. Its input is a provider-neutral continuation:
@@ -133,12 +133,14 @@ Targets (aims only): review −30 %, plan review and refuter −25 %, other rout
 | Event | Result |
 |---|---|
 | Second answer valid: `block` | attested as block |
-| Second answer valid: `pass` with no blocker, no `stop`, no D9 block line | attested as pass |
-| Second answer `pass` that lists a blocker, sets `stop` or carries a D9 block line | original block to normal handoff |
+| Second answer valid: `pass` with no blocker, no `stop`, no veto (same reader), and accepted by the existing handoff validation and the attest dry run | attested as pass |
+| Second answer `pass` that lists a blocker or sets `stop`, or that handoff validation or the attest dry run would refuse (unattestable) | unusable: saved original block to normal handoff |
+| Second answer carries a veto | original block selected; the veto is kept in the attested report |
 | Return invalid, missing or timed out, with no explicit stop | original block to normal handoff |
 | Explicit `dispatch.py stop` during the return | invocation stays interrupted; both answers kept as evidence; **no attestation** (today's no-handoff outcome) |
 
 - The exit receipt and digest bind to the selected answer. The form route is not returned; item 4 names the contradiction there.
+- **Schema versions.** Every result is validated against the invocation's stored schema. B and `stop` apply only to invocations launched with the new schema. A completed receipt from the previous release is handed off unchanged after an update.
 
 ### 3 · C and the fresh verifier
 
@@ -151,8 +153,9 @@ Both the reviewer's instruction to invoke the verifier and the verifier's own in
 ### 4 · Roles and the pre-submit check
 
 - **Refuter.** Reports scenarios (input, path, observed result) without severity.
-- **Reviewer.** Weighs them and assigns severity to the unchanged scenario IDs before the existing `REFUTE` record is written. `refute_line.py` is unchanged.
-- **Independent evidence.** Wherever a separate refute is required, its scenarios come from the separate refuter invocation's report file. This covers Tier 3, gate code at any tier, Tier 2 data loss or concurrency, and a fix touching gate code (`refute.md:17–28`). The supervised reviewer's JSON `refute` array alone no longer satisfies that requirement. The single-family and Tier 3 plan-record rules are unchanged.
+- **Reviewer.** Weighs them and assigns severity to the unchanged scenario IDs.
+- **Counted record.** The countable input is a rendered, rated file built from the independent refuter report plus the reviewer's rating per scenario ID (severity, origin; PATTERN kept). The original report is kept beside it. The rated file feeds the unchanged `refute_line.py` writer and the existing plan record, on the supervised and the form paths alike. Skip authority is unchanged.
+- **Independent evidence.** Wherever a separate refute is required (supervised, form, manual and native routes), its scenarios come from the separate refuter invocation's report file. This covers Tier 3, gate code at any tier, Tier 2 data loss or concurrency, and a fix touching gate code (`refute.md:17–28`). The supervised reviewer's JSON `refute` array alone no longer satisfies that requirement. The single-family and Tier 3 plan-record rules are unchanged.
 - **Tier 2 without a trigger.** One call (lead decision). The attack questions become the refuter rule, which the Tier 2 review prompt includes in order: attack, then judge.
 - **Pre-submit check.** The last review question: "Does your verdict match your severities and stops?" On the form route, `form.py report verdict` and `attest.py --dry-run` print any mismatch. They never refuse a block.
 
@@ -213,6 +216,7 @@ Rules:
 - A script checks anchors only.
 - Adequacy is judged by the reviews and the refute: the original failure, equivalent enforcement, the same reader, and paraphrases.
 - At code review, the map is reconciled against every rule-bearing section the diff changes, including Python prompt sentences and adapter stops, so an unmapped deletion is found.
+- Each deletion row also names its **entry point, applicability condition and final reader**, which omitted sections are inapplicable there, and where each remaining duty lands.
 
 **Affected protections, named now.**
 
@@ -232,16 +236,16 @@ Rules:
 
 | ID | Criterion | Proof |
 |---|---|---|
-| AC-1 | Built bundles, prompts and adapters match the placement table: present where listed, absent where not, delivered once per invocation. No rule sentence exists outside `rules/`. Plan-review stops survive the extractor. | `tests/test_rule_parity.py` (new) |
-| AC-2 | The manifest covers every entry point both ways. Per row, including the complete supervised invocation with return, delivered words and reads drop where non-zero. | `tests/test_route_words.py` (new), pinned file |
+| AC-1 | Built bundles (incl. plan delta), prompts and adapters match the placement table and the trusted carrier (supervised: outer prompt; bundle-only: bundle), delivered once per invocation. No rule sentence exists outside `rules/`. Plan-review stops survive the extractor. | `tests/test_rule_parity.py` (new) |
+| AC-2 | The manifest covers every entry point both ways. Per row, summed per model call (incl. return and schema retry, with and without retry on both tags), delivered words and reads drop where non-zero. | `tests/test_route_words.py` (new), pinned file |
 | AC-3 | Codex and Antigravity: an unusable first attempt, then a usable MAJOR-only block, gives exactly one return. Each outcome row of section 2 holds. Restart with a journalled return makes no second launch. Receipts bind to the selected answer. | `tests/test_dispatch_codex.py` |
-| AC-4 | A first answer with `stop` set, then a bare PASS, never attests a pass (no return happens). `Usability: not usable` is never returned. MINOR-only blocks stand. A block with a blocker finding is not returned. | Same |
+| AC-4 | A first answer with `stop` set, then a bare PASS, never attests a pass (no return happens). With live acceptance active, any first-answer veto (including a reasonless `Usability: usable` line) is never returned, and a veto in the return keeps the original block with the veto in the report. An unattestable return PASS hands off the saved block. MINOR-only blocks stand. A block with a blocker finding is not returned. A previous-release receipt hands off unchanged. | Same |
 | AC-5 | C, the verifier invoke instruction and the verifier's instruction are on every route that requires them. | AC-1 |
 | AC-6 | `form.py report verdict` and `attest.py --dry-run` name a mismatch and allow the block. | `tests/test_form.py`, `tests/test_attest.py` |
 | AC-7 | Surfaces is omitted only by a valid section map. It is kept with a missing or invalid map, and for an indirect UI consumer. A UI change with seeded screenshots keeps it and the D9 block. A headless self-check has no render question. | `tests/test_review_bundle.py`, adapter tests |
 | AC-8 | Every map row's anchor exists. The code review reconciles the map against the changed rule-bearing sections. | Script + review + refute |
 | AC-9 | A and B give verdicts against rules frozen before their runs. C's frozen design is accepted in this release, and its verdict is due when it runs. No study offsets another. | Study docs |
-| AC-10 | Every refute trigger yields a refuter report file. Reviewer JSON alone fails the separate-refute requirement. The refuter writes no severity, and the reviewer rates the unchanged IDs. `refute_line.py` is unchanged. | Independent-evidence and negative case replace the self-refute fixture (`tests/test_dispatch_codex.py:883`); `tests/test_refute_line.py` |
+| AC-10 | Every refute trigger yields a refuter report file. Reviewer-only evidence fails the separate-refute requirement on the supervised and form paths. One CONFIRMED finding goes through the rated file to record creation. The refuter writes no severity; the reviewer rates the unchanged IDs. Skip authority and `refute_line.py` are unchanged. | Independent-evidence and negative case replace the self-refute fixture (`tests/test_dispatch_codex.py:883`); `tests/test_refute_line.py` |
 | AC-11 | Rule files are read from the controller checkout. An edited rule file in the reviewed worktree changes no outer prompt. A missing or mismatched rule file after an update fails closed. | Divergence and update tests |
 
 ## Tasks, in order
@@ -249,10 +253,10 @@ Rules:
 - [ ] **T0 · Manifest and measurement.** Build the manifest and its two-way test. Commit `tools/route_words.py`: it renders from a `git archive` snapshot of `copier.yml` + `template` and builds every bundle, prompt and return replay on an in-repo fixture (`tests/fixtures/route-words/`: non-UI, indirect UI consumer, UI with screenshots, plan, delta, P..H). Pin the previous tag.
 - [ ] **T1 · First slice.** Spike the include and the reader. Create the two review rule files with C and the verifier. Wire them per the placement table into the first-round, plan, delta and P..H bundles, `review_prompt` and the three review adapters, with the authority rules. Land AC-1, AC-5 and AC-11 for these rules, and AC-2 for the review rows. Choose include-at-render or the generator.
 - [ ] **T2 · B and the pre-submit check** (AC-3, AC-4, AC-6).
-- [ ] **T3 · Phase questions.**
-- [ ] **T4 · Trimming** (AC-7).
-- [ ] **T5 · Roles, independent refute and fix hierarchy** (AC-10).
-- [ ] **T6 · UI dimensions.**
+- [ ] **T3 · Phase questions.** `rules/phase-*.md`; the brainstorm/plan/execute/quick adapters on all harnesses; `dispatch.py:2140–2270`; `workflow.md.jinja` phase sections. Verify: `uv run pytest -q tests/test_command_adapters.py tests/test_adapters.py tests/test_rule_parity.py`.
+- [ ] **T4 · Trimming** (AC-7). `make_review_bundle.py:381–441,507–609,1454–1457`; `review-checklist.md:322–411`; Codex field text `_dispatch_codex.py:731–749`. Verify: `uv run pytest -q tests/test_review_bundle.py tests/test_route_words.py`.
+- [ ] **T5 · Roles, independent refute and fix hierarchy** (AC-10). `refute.md:17–28,86–184`; `_dispatch_codex.py:745–748,774,861,1059`; `attest_evidence.py:3361`; `refute_line.py` (unchanged); `workflow.md.jinja:139`; MAINTAINING.md. Verify: `uv run pytest -q tests/test_refute_line.py tests/test_dispatch_codex.py tests/test_attest_evidence.py`.
+- [ ] **T6 · UI dimensions.** `review-checklist.md:322–411`; `definition-of-ready-and-done.md:110`; the self-check rule. Verify: `uv run pytest -q tests/test_ui_evidence.py tests/test_review_bundle.py`.
 - [ ] **T7 · Corpus, Study A and the B replay, then Study B.** Study C design only.
 - [ ] **T8 · Stretch: #558.**
 - [ ] **T9 · Package.** Old/new table, reconciled map, release notes in EN and DE, `Changed sections`.
@@ -261,7 +265,9 @@ Each task runs only the test files its ACs name, plus `tests/test_command_adapte
 
 ## Activation and measurement
 
-The rebuilt text ships as default text, guarded by the ACs. Only Study A's hard rules can stop the review wording from shipping (owner). If they are violated, the review rule files revert to the previous text before release. Studies B and C give their own verdicts and do not block.
+The rebuilt text ships as default text, guarded by the ACs. Only Study A's hard rules can stop the review wording from shipping (owner); Studies B and C give their own verdicts and do not block.
+- **A held:** the new wording ships.
+- **A violated or not established:** the fallback candidate ships: the previous judgment wording, with the mandatory C sentence and verifier placement retained. The parity, protection-map and route-word checks and the Study A decision apply to the exact candidate shipped.
 
 **Budget: 160 runs.**
 
@@ -282,7 +288,7 @@ An exhausted reserve makes the affected pair inconclusive. Corpus-building and p
 - Study A scores 12 new cases, frozen and probed before the first run.
 
 **Study A · review quality (48).**
-- A first-answer comparison of the two rendered releases: first-round Tier 2 code review, one model and effort, sandboxed reviewer, blind two-stage scoring as in the pilot. Stops are scored as in the pilot.
+- A first-answer comparison of the two rendered releases. Each arm's input is built through that arm's actual supervised preparation path; prompt, bundle and schema are frozen together, and the B replay consumes the same captured input. First-round Tier 2 code review, one model and effort, sandboxed reviewer, blind two-stage scoring as in the pilot. Stops are scored as in the pilot.
 - **Hard rules:**
   - no newly missed blocker cause;
   - no new block without valid grounds;
@@ -297,7 +303,8 @@ An exhausted reserve makes the affected pair inconclusive. Corpus-building and p
 - **Code phase.** Both arms implement the same shared frozen plan per task. The claim is scoped to first code outputs of the two releases from a common plan.
 - **Oracles.** Hidden tests per task, including the near-input countercase.
 - **Material miss.** A failed hidden criterion test, or a plan missing an oracle decision or countercase. A missing output is a loss.
-- **Hard rule per phase.** No task with a new material miss.
+- **Scoring unit.** Oracle item IDs are frozen. Gains and losses are counted per item per paired task.
+- **Hard rule per phase.** Any newly missed oracle item is a violation for that phase.
 
 **Study C · visual first render, design only (24).** 6 UI tasks × {Sol, Astra} × {previous, this} render; same renderer, content, sizes and limits.
 - **Four pairs per task:** Sol previous vs Sol this; Astra previous vs Astra this; Sol previous vs Astra previous; Sol this vs Astra this.
@@ -366,3 +373,21 @@ DECISION 2026-12-15 owner: "Nur A hält auf" — only Study A's hard rules can s
 | R10 | B claim scoped to first code outputs from a common plan; blind plan scoring; missing output = loss. C: four pairs listed, generation failure = technical loss, infrastructure failures separate. | Studies B, C |
 | R11 | Output grammar labelled with its render inputs; repair text shared by execute and fix round | Current state 2 and 7, Design 5 |
 | S7 | First-render question under UI applicability; nothing for headless projects | Design 5, AC-7 |
+
+## Review round 3 — lead rulings
+
+Plan review closed after this round; the code review (two rounds plus refute) is the safety net.
+
+| Finding | Ruling | Section |
+|---|---|---|
+| R1 | Supervised: tier-stop and judgment rules in the trusted outer prompt, bundle = evidence; bundle-only: in the bundle. AC-1 asserts the carrier. | Design 1, AC-1 |
+| R2, S1 | The existing D9 veto reader is applied to both answers. A first-answer veto means no return. A return veto selects the original block and keeps the veto in the report. Tested with live acceptance, including a reasonless line. | Design 2, AC-4 |
+| S2 | A return PASS that handoff validation or the attest dry run would refuse is unusable, so the saved block is handed off (unless explicitly stopped). | Design 2, AC-4 |
+| R3, S5 | Rated file (refuter report + reviewer ratings per ID, PATTERN kept, original retained) feeds the unchanged writer and plan record on both paths; reviewer-only evidence fails on both | Design 4, AC-10 |
+| R4, S3 | Words and reads counted per model call (replays, return, schema retry) and summed per route. Dedupe only within one call. B measured with and without retry on both tags. The P..H report-and-attest flow is its own row. | T0 manifest, AC-2 |
+| S4 | Plan-delta placement row; `--plan-review --since` in the parity test | Design 1, AC-1 |
+| R5 | Map rows name entry point, condition, final reader, inapplicable sections and where duties land; T3–T6 anchored with narrow commands | Protection map, Tasks |
+| R6, S7 | A held → ships. Violated or not established → fallback = previous judgment wording with C and verifier retained. All checks apply to the exact candidate shipped. | Activation |
+| S6 | Arms built through the actual supervised preparation path; prompt, bundle and schema frozen together; B replay reuses them | Study A |
+| R7 | Oracle item IDs frozen; per-item gains and losses; any newly missed item violates that phase | Study B |
+| R8 | Validation against the stored schema; B and `stop` only on the new schema; a previous-release receipt hands off unchanged | Design 2, AC-4 |
