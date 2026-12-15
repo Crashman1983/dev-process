@@ -28,7 +28,7 @@ CARRIES = {
                "execute": {"phase-implement": "inc", "phase-self-check": "inc", "phase-repair": "read"},
                "quick": {"phase-quick": "inc", "phase-self-check": "read"}},
     "antigravity": {"brainstorm": {"phase-brainstorm": "read"}, "plan": {"phase-plan": "read"},
-                    "execute": {"phase-implement": "inc", "phase-self-check": "inc", "phase-repair": "read"},
+                    "execute": {"phase-implement": "read", "phase-self-check": "inc", "phase-repair": "read"},
                     "quick": {"phase-quick": "read", "phase-self-check": "read"}},
 }
 SECTIONS = {"brainstorm": "Brainstorm", "plan": "Plan", "execute": "Execute", "quick": "Quick"}
@@ -217,3 +217,40 @@ def test_t5_debug_and_maintaining_use_the_one_fix_hierarchy(render, tmp_path):
     maintaining = (REPO / "MAINTAINING.md").read_text(encoding="utf-8")
     assert "template/docs/process/rules/phase-repair.md" in maintaining
     assert "Stufen 1–4" in maintaining  # a plan that adds a rule sentence says why the others fail
+
+
+# --- code review r1, rulings 9 and 10: the repair duties and quick's final check ------------
+
+REPAIR_DUTIES = ("A changed shared function, or a rebuild of what another consumer reads, gets a differential "
+                 "test: old and new reader, one input.",
+                 "fix in steps by failure class, each step tested before the next.")
+QUICK_FINAL = ("Before the first edit and again on the finished diff: can untrusted input reach a sink? Does it "
+               "copy a behaviour instead of changing its owner?")
+
+
+def _delivered(out: Path, harness: str, phase: str, rule: str) -> str:
+    """What the adapter delivers of `rule`: its text when included, the rule file when named."""
+    text = _flat((out / ADAPTERS[harness].format(phase)).read_text(encoding="utf-8"))
+    return text if CARRIES[harness][phase][rule] == "inc" else _body(rule, out)
+
+
+def test_r1_the_repair_duties_ride_every_repair_carrier(render, tmp_path):
+    """Ruling 9: the differential-test duty for a rebuild another consumer reads, and the
+    step-by-step failure-class fix with each step tested before the next, stand in the
+    repair rule — in the dispatched execute and fix prompts and in each execute adapter."""
+    out = render(tmp_path, ALL)
+    mod = _dispatch(out)
+    for kwargs in ({}, {"fix_report": ".process-work/reviews/r1.md"}):
+        text = _flat(mod.prompt_for("execute", 7, 2, "7-work", "m", **kwargs))
+        assert all(duty in text for duty in REPAIR_DUTIES), kwargs
+    for harness in CARRIES:
+        delivered = _delivered(out, harness, "execute", "phase-repair")
+        assert all(duty in delivered for duty in REPAIR_DUTIES), harness
+
+
+def test_r1_quick_asks_ownership_and_untrusted_input_on_the_finished_diff(render, tmp_path):
+    """Ruling 10: the duplicate-ownership and untrusted-input questions apply to quick's
+    finished diff too, on each quick adapter."""
+    out = render(tmp_path, ALL)
+    for harness in CARRIES:
+        assert QUICK_FINAL in _delivered(out, harness, "quick", "phase-quick"), harness
