@@ -29,40 +29,44 @@ What the plan does **not** claim: it does not recall a push already in flight, d
 
 ## 2. The guard (Hard, refuse-only)
 
-`publish_guard.py: revoked(root, rec, oid) -> str | None` — None means no revocation seen; otherwise the reason. Reads only, in `git_environment()` (`process_git.py:189-222`). It checks:
-1. The session record at `_record_path(root, branch)` exists and names the same `invocation` as `rec` (`stop` removes it, `dispatch.py:5425-5441`).
-2. The bound worktree's `HEAD` and the local branch ref equal `oid`; the worktree is clean.
+`publish_guard.py: revoked(root, rec, oid) -> str | None` — None means no revocation seen; otherwise the reason. Local reads only, in `git_environment()` (`process_git.py:189-222`); every network read happens **before** it. It checks:
+1. The session record at `_record_path(root, branch)` exists and names the same `invocation` as `rec` (`stop` removes it under the slot lock, `dispatch.py:5404-5441`).
+2. The bound worktree's symbolic `HEAD` is `refs/heads/<branch>`, it and the local branch ref equal `oid`, and the worktree is clean.
 3. `veto_state` at the worktree is false; unreadable counts as vetoed (`owner_questions.py:1478-1490`).
-4. No steward hold: the newest report row for the session (the existing selection, `dispatch.py:6605-6615`, which binds steward rows written from another checkout by `worker`) is not a `blocked` row for which `worker_wrote` is false (`owner_questions.py:1587-1595` — covers `--by steward` and the unmarked `--worker <b>` route from another checkout).
 
-`remote_holds(root, branch, oid) -> bool`: `git ls-remote origin refs/heads/<branch>` returns exactly `oid`. An unreadable remote is `False`.
+The review guard does **not** read steward holds (round 3: the controller's own failure row would read as one and break the retry). A steward hold before a review push is handled as today. `land` checks holds itself (§4).
 
+`remote_tip(root, branch) -> str | None`: `git ls-remote origin refs/heads/<branch>` (fully qualified, exact ref), the OID or None when absent or unreadable.
+
+**Commit points under the slot lock.** The final `revoked` check and the action it authorizes run under `_review_slot_lock(root, branch)` (`dispatch.py:4669`), which `stop` holds while it removes the record: (a) final check + **spawning** the push process, then the lock is released while Git runs; (b) final check + **appending** a success row. So a completed `stop` is never followed by a push start or a success row. The veto writer does not take this lock; its residual is in §5.
 ## 3. Review handoff (live)
 
 In `_dispatch_codex._finish` (`:1140-1150`), which keeps its receipt, `attest_commit`, `pushed` flag and the existing recovery and one-shot retry marker (`_dispatch_codex.py:972-977, 1006-1012`; `dispatch.py:7140-7175`):
-1. **Before transport:** `revoked(...)` with `oid = attest_commit`. A reason → `pushed: false`, `push_error = "revoked: <reason>"`, no push. The attest commit stays on the branch, exactly as on today's push refusal (`tests/test_dispatch_codex.py:817-833`), so a later legitimate retry still works.
-2. **Transport:** today's command with one change: push the attest commit, not `HEAD` — `git push origin <attest_commit>:refs/heads/<branch>` — still a normal, non-force push through the project's hooks (no lease, no URL resolution; Sol r2 #4, #7, refute #6 do not arise). The environment additionally drops every `PROCESS_SKIP*` and removes the template's gate hook IDs (`merge-route`, `process-gates`) from `SKIP`; nothing else changes.
-3. **After transport:** `pushed` is true only if Git exited 0 **and** `remote_holds(attest_commit)`; a nonzero exit is a failure even if the remote happens to hold the commit (Sol r2 #3).
+1. **Before transport, commit point (a):** `revoked(...)` with `oid = attest_commit`. A reason → `pushed: false`, `push_error = "revoked: <reason>"`, no push. The attest commit stays on the branch exactly as on today's push refusal (`tests/test_dispatch_codex.py:817-833`), so a later legitimate retry still works.
+2. **Transport:** `git push --no-follow-tags --recurse-submodules=no origin <attest_commit>:refs/heads/<branch>` — a normal, non-force push through the project's hooks with the dispatcher's existing branch-only options (`dispatch.py:4839-4840`). The environment additionally drops every `PROCESS_SKIP*` and removes the template's gate hook IDs (`merge-route`, `process-gates`) from `SKIP`.
+3. **After transport:** `pushed` is true only if Git exited 0 **and** `remote_tip == attest_commit`. A nonzero exit is a failure even if the remote happens to hold the commit. A zero exit with an unreadable remote records `pushed: false, verify: "unreadable"`; the existing one-shot retry then re-reads the remote first and, on an exact match, marks it pushed without a second push.
 
-In `dispatch.handoff` (`dispatch.py:4918-4955`), the row is still derived from the verdict exactly as today — `review-pass` for an attested pass, `blocked` for an attested block or a non-attested review (Sol r2 #6, refute #1 do not arise). One change: before writing **`review-pass`**, it calls `revoked(...)` and `remote_holds(...)` again; either failing → it writes `blocked` with the reason ("revoked after push: …" or "remote does not hold the attestation") instead. `blocked` rows are never suppressed.
+In `dispatch.handoff` (`dispatch.py:4918-4955`), the row is derived from the verdict exactly as today — `review-pass` for an attested pass, `blocked` for an attested block or a non-attested review. One change: `review-pass` is appended at commit point (b) — `revoked(...)` under the slot lock, then the append. A reason → `blocked` with "revoked after push: <reason>". No second remote read (the receipt already proved the exact tip). `blocked` rows are never suppressed.
 
-Recovery and retry run through the same `_finish` and `handoff`, so they apply the same checks (Sol r1 #1: recovery = live).
+Recovery and retry run through the same `_finish` and `handoff`, so they apply the same checks.
 
 ## 4. Execute handoff — `dispatch.py land <branch>` (CLI only)
 
-The steward's manual sequence today is: push the finished branch from its worktree, then `report.py pushed` there, which verifies the remote with `pushed_refusal` (`report.py:458-475`). `land` runs exactly that, behind refuse-only preconditions:
+The steward's manual sequence today is: push the finished branch from its worktree, then `report.py pushed`. `land` does the same for an eligible session; the manual route stays documented and valid for every other session (legacy records, non-supervised execute, quick execute).
+
+`land` takes a per-invocation lock (`<evidence>/land.lock`, `FileLock`) for its whole run, so two callers serialize; its durable state is `<evidence>/land.json` (`atomic_write_json`): `{oid, transport: "ok"|"failed"|null, reported: bool}`, which survives report rotation.
 
 Preconditions (any failure → refuse with the reason; nothing pushed, nothing reported):
-1. The session is a supervised `execute` (not `quick`, `dispatch.py:7311-7320`; not `review`).
-2. Its `terminal.json` (`_dispatch_codex.py:620-632`) exists, `outcome == "completed"`, `dirty_at_exit` is empty, `head_at_exit` is set; the supervisor process is not alive.
-3. Branch ref, worktree `HEAD` and `head_at_exit` are the same commit `oid`; the worktree is clean now.
-4. `revoked(root, rec, oid)` is None.
-5. Phase base: `start` now records `phase_base` (the value it already computes for `PROCESS_PHASE_BASE`, `dispatch.py:4374-4375`) and `phase_base_known` (false when the origin read failed) in the session record. `land` refuses when `phase_base_known` is false or missing (a record from before the update → "push by hand as before"), and when `oid == phase_base` (no new commit; same rule as `pushed_refusal`).
-6. If `remote_holds(oid)` already and a `pushed` row for the branch and `oid` exists → print "already pushed" and stop (Sol r2 refute #8: only after the fresh exact check).
+1. A current local session record for a supervised `execute` with a valid issue and branch (not `quick`, `dispatch.py:7311-7320`).
+2. The validated receipt from the existing reader `terminal(rec)` (`_dispatch_codex.py:451-475`; it rejects foreign invocation or identity and nonzero exit with `completed`): `outcome == "completed"`, `dirty_at_exit` empty, `head_at_exit` set; the supervisor is not alive.
+3. `head_at_exit == oid`, and §2 checks 1-3 hold (symbolic `HEAD` on the branch, clean, no veto).
+4. Holds: the newest report row for the session (existing selection, `dispatch.py:6605-6615`) is not a `blocked` row that is a steward hold (`worker_wrote` false, `owner_questions.py:1587-1595`) and not a worker `blocked --class decision` row. A worker's own non-decision `blocked` row (the #556 case: certification failed in the sandbox) does not stop `land`.
+5. Phase base: `start` now records `phase_base` and `phase_base_read` ∈ {`ref`, `absent`, `unreadable`} from one exact `ls-remote origin refs/heads/<branch>` at phase start (distinguishing a missing ref from an unreadable origin, which `phase_base()` collapses, `dispatch.py:426-429`). `land` refuses for `unreadable` or a record without the field, and when `oid == phase_base`.
+6. Remote state, read **before** the final check: `remote_tip`. Allowed: equal to `phase_base` (or absent when `phase_base_read == absent`) → transport; equal to `oid` → only if `land.json` says `transport: "ok"` for this `oid` (restart after a successful push) → skip to reporting; equal to `oid` without that record, or anything else → refuse "remote moved or already published outside land — verify and report by hand".
 
-Then, in the worktree: `git push origin <oid>:refs/heads/<branch>` (normal push, hooks run, environment as in §3), followed by `report.py pushed` with `PROCESS_PHASE_BASE=<phase_base>` — the existing verifier writes the row only if the remote contains the commit and the phase made progress. A hook failure is a push failure: no report (#556 Ask 4). `revoked` is checked once more immediately before `report.py pushed`; a reason → no report, `land` exits nonzero with the reason.
+Transport, at commit point (a) under the slot lock: final `revoked` check, spawn `git push --no-follow-tags --recurse-submodules=no origin <oid>:refs/heads/<branch>` from the worktree (hooks run, environment as in §3), release the lock, wait. Record `transport` in `land.json`. Nonzero exit → no report (#556 Ask 4).
 
-A repeated `land` after success hits precondition 6 (#556 Ask 5). No journal, no automatic caller.
+Reporting: read `remote_tip`; it must equal `oid` exactly. Then at commit point (b): final `revoked` check and hold check 4, then append the `pushed` row through the report module with the explicit issue, branch and head `oid` pinned (not `report.py pushed`, whose ancestry rule fits a manual report), then `reported: true` in `land.json`. A rerun with `reported: true` prints "already pushed" (#556 Ask 5). A crash between append and `reported` can produce one duplicate row on rerun — stated residual, no decision changes (identical content).
 
 ## 5. Residual windows (stated, not claimed away)
 
@@ -70,18 +74,21 @@ A repeated `land` after success hits precondition 6 (#556 Ask 5). No journal, no
 |---|---|---|
 | Stop/veto/hold that exists before the push | ignored | honoured, no push |
 | Stop/veto/hold written while Git is pushing | push lands, success row written | push lands on the **work branch** only; the success row is withheld if the check right before writing sees it |
-| Revocation between that last check and the row append (milliseconds, no common lock) | — | row may be written; the chain's own veto row (`dispatch.py:7299`) still reads the veto at the worktree; a steward hold written after the row is newer and wins session selection |
+| Stop | push and row regardless | a completed stop is never followed by a push start or success row (slot lock commit points) |
+| Owner veto between the final check and the append (no common lock) | — | row may be written; the chain's veto row (`dispatch.py:7299`) still reads the veto at the worktree |
+| Steward hold before a **review** push | ignored | ignored as today (the review guard does not read holds); honoured by `land` |
+| Crash between `land`'s append and its `reported` flag | — | one duplicate identical `pushed` row on rerun |
 | Hook skipped because the local installation is broken | same as a manual push | same as a manual push (owner parity decision) |
 
 ## 6. Acceptance
 
 Tests chosen by importer: `tests/test_publish_guard.py` (new), `tests/test_dispatch_codex.py` (handoff), `tests/test_dispatch.py` (handoff, land, stop, tick), `tests/test_dispatch_chain_table.py` (unchanged), `tests/test_tower.py` (`pushed` refusal unchanged). Full suite in CI.
 
-- **AC-1.** Each guard check 1-4 failing before transport → no push, `pushed: false` with `revoked:` reason, attest commit retained; includes a steward hold written with `--worker <b>` from another checkout without `--by`.
-- **AC-2.** Each revocation written after the push and before `handoff` writes its row → `blocked` with the reason, never `review-pass`. An attested block → `blocked` as today, live and after restart.
+- **AC-1.** Each guard check 1-3 failing before transport → no push, `pushed: false` with `revoked:` reason, attest commit retained. A hook refusal, then hook fixed → manual and autopilot retry publish the same attest commit (the controller's own `blocked` row does not stop it). A `stop` completed during the remote probe → zero push starts.
+- **AC-2.** A stop or veto written after the push and before commit point (b) → `blocked` with the reason, never `review-pass`. An attested block → `blocked` as today, live and after restart. Zero exit with an unreadable remote → retry re-reads and reports without a second push.
 - **AC-3.** Nonzero push exit with the remote already at the commit → `pushed: false`. Remote unreadable after push → `pushed: false`.
 - **AC-4.** `PROCESS_SKIP=gates` and `SKIP=process-gates` inherited → the hook's gate still runs.
-- **AC-5.** `land` refuses for: quick execute, review session, missing/failed/interrupted terminal, dirty at exit, live supervisor, head mismatch, dirty now, veto, steward hold, missing or unknown phase base, no new commit; "already pushed" only with a fresh exact remote match; hook failure → no row; green → one push, one `pushed` row, review chain starts (`judge_pushed`, `dispatch.py:7612`).
+- **AC-5.** `land` refuses with zero pushes and zero rows for: quick execute, review session, missing/failed/interrupted receipt, foreign invocation, missing identity, `completed` with nonzero exit, dirty at exit, live supervisor, head mismatch, detached `HEAD` at the same OID, dirty now, veto, steward hold (marked and unmarked), worker decision block, unreadable or missing phase base, no new commit, remote moved or advanced to a descendant, remote at `oid` without a `land` transport record. Concurrent callers → one push, one row. Crash after push before report → rerun reports without pushing. Hook failure → no row. `push.followTags=true` with an annotated tag → tag not published. Green → one push, one `pushed` row with the pinned head, review chain starts (`judge_pushed`, `dispatch.py:7612`). A worker's non-decision `blocked` row does not stop `land`.
 - **AC-6.** Existing handoff, retry and recovery tests pass unchanged except the push argv (`HEAD` → attest commit); manual fallback, `finish.py` and train tests unchanged; an in-flight legacy receipt (`attested`, `pushed: false`) retries through the guarded `_finish`.
 - **AC-7 (rendered projects, T5).** Two rendered synthetic projects — default modules with git hooks, and one without hooks, UI, device, train, test lane or telemetry — run the dispatcher entry points end to end with a scripted fake reviewer and worker: review pass, review block, `land`, chain consumption, and a copier update with an in-flight legacy receipt.
 
@@ -94,13 +101,17 @@ Tests chosen by importer: `tests/test_publish_guard.py` (new), `tests/test_dispa
 | T3 | `handoff`: guard before `review-pass` | `dispatch.py:4918-4955` | AC-2 |
 | T4 | `start` records `phase_base`/`phase_base_known`; `land` command | `dispatch.py` | AC-5 |
 | T5 | Rendered-project end-to-end script (two shapes) | `tests/` | AC-7 |
-| T6 | Docs: `tower.md` handoff paragraph and the manual-push steps replaced by `land`; release notes | template docs | review |
+| T6 | Docs: `tower.md` handoff paragraph; `land` added as the steward action for eligible sessions, the manual route kept for the rest; release notes | template docs | review |
 
-## 8. Exit rule
+## 8. Activation
+
+The guarded review push is a live correction of an existing path. `land` is a manual steward command. Automatic landing is **not** activated by this release; a later plan defines its baseline, denominator, minimum sample, window, rollback and decision owner, counting recovered stalled handoffs, false successes, duplicate reports and missed revocations.
+
+## 9. Exit rule
 
 If the guarded review push leaks a BLOCKER in both code-review rounds, it is cut and `land` ships alone; if `land` leaks twice, the release does not ship.
 
-## 9. Sources
+## 10. Sources
 
 Earlier drafts of the remote release (2026-12-14) and two Codex Sol rounds; Sol rounds 1 and 2 on this plan (2026-12-15); the v2.133 hold review.
 
@@ -121,3 +132,21 @@ Earlier drafts of the remote release (2026-12-14) and two Codex Sol rounds; Sol 
 | refute #5: unmarked steward hold | `worker_wrote` semantics (§2.4) |
 | refute #8: old `pushed` row | "already pushed" only after a fresh exact remote match |
 | r1 findings | Superseded by the narrower design; r1 #12 references fixed |
+
+## Review round 3 (Codex Sol, owner-lifted cap) — lead rulings, binding; no further plan round
+
+| Finding | Ruling |
+|---|---|
+| r3 #1, refute #1: own failure row read as steward hold | Review guard reads no holds; holds before a review push as today (§2, §5) |
+| r3 #2: stop during network wait | Network reads first; final check + spawn / append under the slot lock (§2 commit points) |
+| r3 #3, refute #4: `land` reports a different tip | Exact full-ref equality before the row; row written with pinned head, not `report.py pushed` (§4) |
+| r3 #4, refute #5: restart and concurrency | Per-invocation lock and `land.json`; restart reports without pushing; duplicate-after-crash residual stated |
+| r3 #5: receipt validation | Existing `terminal(rec)` reader (§4.2) |
+| r3 #6: docs and phase base | Manual route kept; `phase_base_read` distinguishes absent/unreadable |
+| r3 #7: activation | §8: live correction + manual command; automation needs its own plan |
+| refute #2: transient remote read | `verify: unreadable` → retry re-reads, no second push |
+| refute #3: worker decision block | `land` refuses on a worker `blocked --class decision` row |
+| refute #6: detached HEAD | Symbolic `HEAD` check (§2.2) |
+| refute #7: follow tags | `--no-follow-tags --recurse-submodules=no` |
+
+Remaining risk is carried into implementation: refute before the first code review, code review max 2 rounds, exit rule §9.
