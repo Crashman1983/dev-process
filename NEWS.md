@@ -9,7 +9,7 @@ Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
 ## Unreleased — Publication through the dispatcher
 
-When the dispatcher publishes a passed review, a stop or owner veto that is already there now prevents the push, and success is reported only once the exact commit is on the server. A finished worker whose own push got stuck can now be landed with one steward command, `dispatch.py land`, which refuses whenever something is off instead of guessing.
+When the dispatcher publishes a passed review, a stop or owner veto that is already there now prevents the push, and success is reported only once the exact commit is on the server. A finished worker whose own push got stuck can now be landed with one steward command, `dispatch.py land` (Codex workers), which refuses whenever something is off instead of guessing and never pushes over a server branch that moved meanwhile.
 
 Known limits: a push already running is not called back, and automatic landing is not switched on yet.
 

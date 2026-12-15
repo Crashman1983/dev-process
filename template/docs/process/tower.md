@@ -205,40 +205,55 @@ before the push and again right before `review-pass` it checks, under the
 slot lock `stop` holds, that the session record is still this run, the
 worktree is on the branch at that commit and clean, and no owner veto is open
 (unreadable counts as open); a revocation leaves the attest commit on the
-branch (`push_error: revoked: …`) and turns the row into `blocked` — except a
-stop or a replaced session, whose diagnostic stays in that run's
-`handoff.json` (`revoked_after_push`) so the next session does not inherit a
-branch row. The pushed commit is the one the attest made (its parent is the
-reviewed head), never a later HEAD. A push counts only when git exits 0 and
-origin's branch is exactly that commit; an unreadable origin after exit 0 is
-re-read on the next handoff without a second push, and a saved success is
-replayed only while origin is still exactly that commit. A push past its
-timeout is killed with its process group (hook children too). Not claimed: a
-push in flight is not recalled, and a veto
-written between the last check and the row may still see the row (the
-chain's veto row reads it). A steward hold before a review push is not read.
+branch (`push_error: revoked: …`) and turns the row into `blocked`. Every row
+the handoff appends is written only while the session record still names this
+run: a stopped or replaced run's outcome (a revocation, a hook refusal) stays
+in its own `handoff.json` (`unreported`), so the next session never reads it
+as its own. The pushed commit is the one the attest made: its parent is the
+reviewed head and it changes exactly the announced attestation (the report,
+one journal shard with the REVIEW line it adds, the announced plans) — never
+a later or amended HEAD. A push counts only when git exits 0 and origin's
+branch is exactly that commit; an unreadable origin after exit 0 is re-read on
+the next handoff without a second push, and a saved success is replayed only
+while origin is still exactly that commit. A foreground `handoff` pushes like
+a manual push (the terminal's stdin, the caller's process session — a
+credential prompt still works); the autopilot's push has no stdin, its own
+process group, and is killed with its hook children past its timeout. Not
+claimed: a push in flight is not recalled, and a veto written between the last
+check and the row may still see the row (the chain's veto row reads it). A
+steward hold before a review push is not read.
 
 `dispatch.py land <branch>` is the steward's execute handoff for a finished
-supervised (Codex, agy), non-quick execute run whose push stalled: it pushes
-the exit commit from the worktree exactly as above and appends `pushed` with
-that head pinned. It refuses — nothing pushed, nothing reported — without a
-valid completed exit receipt on a clean head, while the supervisor lives,
-when the worktree moved, is detached or dirty, on an open veto, a steward hold
-or a worker's `blocked --class decision` (a worker's other `blocked`, such as
-a red check in its sandbox, does not stop it), when the reports cannot be read
-strictly ("hold state unknown"), when the phase's start on origin is unknown
-(recorded at `start`), without a new commit, or when origin is no longer where
-the phase started. A steward hold counts as released only as the train's
-branch hold is (a later `pushed` or `review-pass`, not `idle`). Hold, veto and
-stop are checked again right before the push starts and right before the row;
-the row is written only with the exit head pinned. A failed push reports
-nothing; a rerun after a push resumes from `land.json` in the run's evidence
-folder and after a report says "already pushed". The push runner itself writes
-git's exit status to `land-push.status` there: if `land` died after the push
-started, a rerun with origin at the commit and status 0 reports without a
-second push; with no status the outcome is unknown and `land` refuses — check
-origin and the hook output, then report `pushed` by hand. Every other session keeps the manual route: push
-the branch from its worktree, then `report.py pushed --issue N`.
+supervised Codex, non-quick execute run whose push stalled: it pushes the exit
+commit from the worktree (no tags, no submodules) and appends `pushed` with
+that head pinned. An Antigravity execute session has no supervisor receipt and
+keeps the manual route. `land` refuses — nothing pushed, nothing reported —
+without a valid completed exit receipt on a clean head, while the supervisor
+lives, when the worktree moved, is detached or dirty, on an open veto, a
+standing steward hold or a worker's `blocked --class decision` on the
+session's newest row (a worker's other `blocked`, such as a red check in its
+sandbox, does not stop it), when the reports cannot be read strictly ("hold
+state unknown"), when the phase's start on origin is unknown (recorded at
+`start` from an exact read of origin's branch — no origin there is unknown,
+not absent), without a new commit, when the exit commit does not descend from
+that start, or when origin is no longer there. A steward hold is any `blocked`
+on the branch the session's own worker did not write, also one from before
+the session; it stands until a later `pushed` or `review-pass` (as the train's
+branch hold — `idle` releases nothing). The push is one attempt with its own
+id (`land.json`): a runner process takes the slot lock `stop` holds, checks
+stop, veto and holds again, starts git and lets go; git's update is leased to
+the phase start (`--force-with-lease=refs/heads/<branch>:<start>`, a
+fast-forward from it), so an origin that moved meanwhile refuses it. The
+runner holds the attempt's lock until it has written git's exit status
+(`land-push.<attempt>.status`, output in `.log`) in the run's evidence folder;
+a rerun never starts a second push while an attempt is unreconciled — it waits
+for that attempt and uses its status. Stop, veto and holds are checked once
+more right before the row, which is written only with the exit head pinned. A
+failed or refused push reports nothing; after a report a rerun says "already
+pushed". An attempt without a status (its runner was killed) is an unknown
+outcome and `land` refuses: check origin and the hook output in the attempt's
+`.log`, then report `pushed` by hand. Every other session keeps the manual
+route: push the branch from its worktree, then `report.py pushed --issue N`.
 
 A supervised review that fails without a readable
 result records its invocation, work, round and reviewed head in
