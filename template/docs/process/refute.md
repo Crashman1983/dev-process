@@ -214,7 +214,7 @@ reviewer rates each CONFIRMED scenario by its label: `refute_rated.py <report>
 --rate "<label>: <BLOCKER|MAJOR|MINOR> <NEW|PRE-EXISTING>"` writes the rated
 file beside the report, which stays as it is. `refute_line.py <rated file>
 --plan <plan> --summary "<fixed / DECISION …>"` counts it into one line after
-the plan's last line, riding the attestation (`--with <plan>`):
+the plan's last line; both ride the attestation (`--with <plan> --with <rated file>`):
 
     REFUTE work=<id> round=<r>: <n> scenarios, <k> findings — <fixed / DECISION / issue / residual …>
 
