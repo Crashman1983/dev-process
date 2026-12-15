@@ -248,6 +248,23 @@ def test_r1_the_repair_duties_ride_every_repair_carrier(render, tmp_path):
         assert all(duty in delivered for duty in REPAIR_DUTIES), harness
 
 
+# code review r2 (lead ruling 7): the blocker without a code defect keeps its short record form
+NON_CODE = "no code defect: `sites: none — <reason>`."
+
+
+def test_r2_a_blocker_without_a_code_defect_keeps_its_record_form_on_every_repair_carrier(render, tmp_path):
+    """A Tier 2 repair reader without a class-test duty still learns the `sites: none —
+    <reason>` path: the repair rule says it, in the dispatched execute and fix prompts and
+    in each execute adapter's delivery of the rule."""
+    assert NON_CODE in _body("phase-repair")
+    out = render(tmp_path, ALL)
+    mod = _dispatch(out)
+    for kwargs in ({}, {"fix_report": ".process-work/reviews/r1.md"}):
+        assert NON_CODE in _flat(mod.prompt_for("execute", 7, 2, "7-work", "m", **kwargs)), kwargs
+    for harness in CARRIES:
+        assert NON_CODE in _delivered(out, harness, "execute", "phase-repair"), harness
+
+
 def test_r1_quick_asks_ownership_and_untrusted_input_on_the_finished_diff(render, tmp_path):
     """Ruling 10: the duplicate-ownership and untrusted-input questions apply to quick's
     finished diff too, on each quick adapter."""

@@ -2242,8 +2242,8 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
         # the repair questions: one source (docs/process/rules/phase-repair.md), read from the
         # checkout whose dispatch.py runs, never a copy here; missing or mixed → RuleFileError
         import process_rules  # noqa: PLC0415
-        return (f"/execute the committed plan for issue #{issue}: report `pushed` at the first push; stop after "
-                f"the last task is committed and pushed. The duties before `pushed` are in /execute. Fixing a "
+        return (f"/execute the committed plan for issue #{issue}: report `pushed` at the first push; stop once "
+                f"the last task is pushed. The duties before `pushed` are in /execute. Fixing a "
                 f"review round: {process_rules.flat('phase-repair')}"
                 + tail + context_extra)
     if plan_review:
