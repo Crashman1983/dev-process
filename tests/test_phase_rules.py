@@ -173,3 +173,29 @@ def test_a_missing_repair_rule_stops_the_start_with_a_message(render, tmp_path, 
     monkeypatch.setattr(mod, "prompt_for", lambda *a, **k: real("execute", 7, 2, "7-work", "m"))
     rc = mod.start(out, issue=7, phase="execute", tier=1, branch="b", title=None, dry_run=True)
     assert rc == 3 and "docs/process/rules/phase-repair.md" in capsys.readouterr().err
+
+
+# --- T5: the fix hierarchy, one source in the repair rule ---------------------------------
+HIERARCHY = ("product", "test", "machine check", "instruction", "new rule last")
+
+
+def test_t5_the_repair_rule_asks_the_fix_hierarchy_in_order():
+    """Design §6: product → test → machine check → replace an instruction → a new rule last,
+    asked by the repair rule (which the execute and fix-round prompts and adapters carry)."""
+    asked = [s for s in _sentences(_body("phase-repair")) if "fix hierarchy" in s]
+    assert len(asked) == 1, asked
+    at = [asked[0].find(word) for word in HIERARCHY]
+    assert -1 not in at and at == sorted(at), at
+
+
+def test_t5_debug_and_maintaining_use_the_one_fix_hierarchy(render, tmp_path):
+    """The Debug section and MAINTAINING.md name the repair rule's hierarchy instead of a copy;
+    the third-fix trigger (invariant record with its table test) stays in Debug."""
+    out = render(tmp_path, {"project_name": "demo"})
+    text = (out / "docs/process/workflow.md").read_text(encoding="utf-8")
+    debug = dict(re.findall(r"^## (\w+)\n(.*?)(?=^## |\Z)", text, re.S | re.M))["Debug"]
+    assert "fix hierarchy" in debug and "`docs/process/rules/phase-repair.md`" in debug
+    assert "Type: invariant" in debug and "table/property test" in debug
+    maintaining = (REPO / "MAINTAINING.md").read_text(encoding="utf-8")
+    assert "template/docs/process/rules/phase-repair.md" in maintaining
+    assert "Stufen 1–4" in maintaining  # a plan that adds a rule sentence says why the others fail
